@@ -6,6 +6,7 @@
 #endif
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <initguid.h>
 #include <mmdeviceapi.h>
 #include <propsys.h>
@@ -800,6 +801,36 @@ struct HookEventPayload {
 static DWORD g_detector_thread_id = 0;
 static HHOOK g_keyboard_hook = nullptr;
 static std::atomic<bool> g_dictation_active{false};
+static std::atomic<DWORD> g_parent_pid{0};
+
+static DWORD find_parent_process_id() {
+  const DWORD self_pid = GetCurrentProcessId();
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return 0;
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof(entry);
+  DWORD parent_pid = 0;
+  if (Process32FirstW(snap, &entry)) {
+    do {
+      if (entry.th32ProcessID == self_pid) {
+        parent_pid = entry.th32ParentProcessID;
+        break;
+      }
+    } while (Process32NextW(snap, &entry));
+  }
+  CloseHandle(snap);
+  return parent_pid;
+}
+
+static bool is_parent_foreground_window() {
+  const DWORD parent_pid = g_parent_pid.load();
+  if (parent_pid == 0) return false;
+  HWND fg = GetForegroundWindow();
+  if (!fg) return false;
+  DWORD fg_pid = 0;
+  GetWindowThreadProcessId(fg, &fg_pid);
+  return fg_pid == parent_pid;
+}
 
 static bool extract_json_bool_field(const std::string& json, const std::string& key, bool& out_val) {
   size_t pos = imcodes::speech::detail::find_json_value_start(json, key);
@@ -835,7 +866,8 @@ static DictationHookKeyDecision decide_dictation_key_event(
     bool is_down,
     bool is_up,
     bool dictation_active,
-    bool modifier_held) {
+    bool modifier_held,
+    bool foreground_app_handled = false) {
   if (is_up) {
     const bool was_consumed = key_state.consumed;
     key_state.down = false;
@@ -848,7 +880,7 @@ static DictationHookKeyDecision decide_dictation_key_event(
       return {key_state.consumed, false};
     }
     key_state.down = true;
-    key_state.consumed = (dictation_active && !modifier_held);
+    key_state.consumed = (dictation_active && !modifier_held && !foreground_app_handled);
     return {key_state.consumed, key_state.consumed};
   }
   return {false, false};
@@ -884,12 +916,16 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
       if (is_target) {
         DictationHookKeyState& key_state = kb->vkCode == VK_SPACE ? s_space_state
             : (kb->vkCode == VK_TAB ? s_tab_state : s_esc_state);
+        // Hand IM.codes foreground windows exclusively to Chromium before-input-event on initial down,
+        // keeping down -> repeat -> up ownership consistent and preserving ShiftDoubleTapDetector keyDown.
+        const bool foreground_app_handled = (is_down && !key_state.down && is_parent_foreground_window());
         const DictationHookKeyDecision decision = decide_dictation_key_event(
             key_state,
             is_down,
             is_up,
             g_dictation_active.load(),
-            any_dictation_action_modifier_held(kb->flags));
+            any_dictation_action_modifier_held(kb->flags),
+            foreground_app_handled);
         if (decision.consume) {
           if (decision.emit_dictation && g_detector_thread_id != 0) {
             auto* payload = new HookEventPayload{wParam, kb->vkCode, kb->flags, true};
@@ -927,6 +963,7 @@ int run_hotkey_command() {
   } state;
 
   g_dictation_active.store(false);
+  g_parent_pid.store(find_parent_process_id());
   std::atomic<bool> quit_flag{false};
   std::atomic<DWORD> hook_tid{0};
   std::thread hook_thread([&]() {
@@ -1111,6 +1148,7 @@ int run_hotkey_command() {
     if (tid != 0) PostThreadMessageW(tid, WM_QUIT, 0, 0);
     hook_thread.join();
   }
+  g_parent_pid.store(0);
   return 0;
 }
 

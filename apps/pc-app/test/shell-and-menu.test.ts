@@ -2285,8 +2285,13 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
   it('intercepts foreground global voice keys in before-input-event before menu shortcuts while respecting shortcut recording', async () => {
     let createdWin!: ReturnType<typeof createFakeShellWindow>;
     const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
-    const onGlobalVoiceKeyInput = vi.fn((input: { type: string; key: string; shift?: boolean }) =>
-      input.type === 'keyDown' && !input.shift && (input.key === 'Tab' || input.key === ' ' || input.key === 'Escape'));
+    const onGlobalVoiceKeyInput = vi.fn(
+      (input: { type: string; key: string; shift?: boolean }, opts?: { altGraphActive?: boolean }) =>
+        !opts?.altGraphActive
+        && input.type === 'keyDown'
+        && !input.shift
+        && (input.key === 'Tab' || input.key === ' ' || input.key === 'Escape'),
+    );
 
     const shell = createPcAppShell({
       platform: 'darwin',
@@ -2379,7 +2384,188 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     childWin.webContentsEmitter.emit('before-input-event', childTabEvent, { type: 'keyDown', key: 'Tab', code: 'Tab' });
     expect(childTabEvent.preventDefault).toHaveBeenCalledOnce();
 
+    // AltGraph tracking blocks Tab/Space/Esc when AltGraph is latched, resets on release/blur, and is isolated per window
+    createdWin.webContentsEmitter.emit('before-input-event', { preventDefault: vi.fn() }, { type: 'keyDown', key: 'AltGraph', code: 'AltRight' });
+    const blockedTabAfterAltGr = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', blockedTabAfterAltGr, { type: 'keyDown', key: 'Tab', code: 'Tab' });
+    expect(blockedTabAfterAltGr.preventDefault).not.toHaveBeenCalled();
+
+    // Releasing Tab without releasing AltGraph keeps AltGraph latched
+    createdWin.webContentsEmitter.emit('before-input-event', { preventDefault: vi.fn() }, { type: 'keyUp', key: 'Tab', code: 'Tab' });
+    const blockedSpaceAfterTabUp = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', blockedSpaceAfterTabUp, { type: 'keyDown', key: ' ', code: 'Space' });
+    expect(blockedSpaceAfterTabUp.preventDefault).not.toHaveBeenCalled();
+
+    // Child window remains unaffected by main window's AltGraph latch
+    const childIndependentTab = { preventDefault: vi.fn() };
+    childWin.webContentsEmitter.emit('before-input-event', childIndependentTab, { type: 'keyDown', key: 'Tab', code: 'Tab' });
+    expect(childIndependentTab.preventDefault).toHaveBeenCalledOnce();
+
+    // Releasing AltGraph restores mainWindow capture
+    createdWin.webContentsEmitter.emit('before-input-event', { preventDefault: vi.fn() }, { type: 'keyUp', key: 'AltGraph', code: 'AltRight' });
+    const restoredTab = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', restoredTab, { type: 'keyDown', key: 'Tab', code: 'Tab' });
+    expect(restoredTab.preventDefault).toHaveBeenCalledOnce();
+
+    // Child window AltGraph latch resets on child blur
+    childWin.webContentsEmitter.emit('before-input-event', { preventDefault: vi.fn() }, { type: 'keyDown', key: 'AltGraph', code: 'AltRight' });
+    const childBlocked = { preventDefault: vi.fn() };
+    childWin.webContentsEmitter.emit('before-input-event', childBlocked, { type: 'keyDown', key: 'Tab', code: 'Tab' });
+    expect(childBlocked.preventDefault).not.toHaveBeenCalled();
+    childWin.webContentsEmitter.emit('blur');
+    const childRestored = { preventDefault: vi.fn() };
+    childWin.webContentsEmitter.emit('before-input-event', childRestored, { type: 'keyDown', key: 'Tab', code: 'Tab' });
+    expect(childRestored.preventDefault).toHaveBeenCalledOnce();
+
     await shell.dispose();
+  });
+
+  it('links createPcAppShell before-input-event with createPcAppGlobalVoice across IME, shortcut recording, AltGraph hold/release, and single-Tab toggle', async () => {
+    const { EventEmitter } = await import('node:events');
+    const { PassThrough } = await import('node:stream');
+    const { createPcAppGlobalVoice } = await import('../src/global-voice.js');
+
+    let createdWin!: ReturnType<typeof createFakeShellWindow>;
+    const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
+    const overlayPayloads: Array<Record<string, unknown>> = [];
+    const spawnHelper = vi.fn((_bin: string, args: string[]) => {
+      const proc = new EventEmitter() as EventEmitter & {
+        stdin: PassThrough;
+        stdout: PassThrough;
+        stderr: PassThrough;
+        kill: ReturnType<typeof vi.fn>;
+        pid: number;
+      };
+      proc.stdin = new PassThrough();
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.kill = vi.fn();
+      proc.pid = 4242;
+      if (args[0] === 'overlay') {
+        proc.stdin.on('data', (chunk: Buffer | string) => {
+          for (const line of String(chunk).split('\n')) {
+            if (!line.trim()) continue;
+            overlayPayloads.push(JSON.parse(line) as Record<string, unknown>);
+          }
+        });
+      }
+      return proc as unknown as ReturnType<NonNullable<Parameters<typeof createPcAppGlobalVoice>[0]['spawnHelper']>>;
+    });
+    const runPasteHelper = vi.fn(async () => '{"type":"ok"}\n');
+    const sendToActiveSession = vi.fn(async () => ({ ok: true, sessionLabel: 'Brain' }));
+    let onVoiceEv: ((ev: { type: string; text?: string; isFinal?: boolean }) => void) | undefined;
+    const stopListening = vi.fn(async () => {
+      onVoiceEv?.({ type: 'end' });
+    });
+    let clock = 50_000;
+    let shellRef!: ReturnType<typeof createPcAppShell>;
+    const globalVoice = createPcAppGlobalVoice({
+      platform: 'darwin',
+      userDataDir: mkdtempSync(path.join(tempDir, 'gv-linked-')),
+      iconPath: null,
+      getLocale: () => 'zh-CN',
+      getMainWindow: () => shellRef.getMainWindow(),
+      getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+      voice: {
+        startListening: async (opts) => {
+          onVoiceEv = opts?.onEvent as typeof onVoiceEv;
+          return { ok: true };
+        },
+        stopListening,
+      },
+      spawnHelper,
+      runPasteHelper,
+      sendToActiveSession,
+      now: () => clock,
+    });
+    globalVoice.setActiveTarget({
+      serverId: 'srv-1',
+      serverName: 'Main',
+      sessionName: 'deck_app_brain',
+      label: 'Brain',
+      isSub: false,
+      state: 'running',
+      recentMessages: [{ role: 'assistant', text: 'Linked context' }],
+    });
+    globalVoice.start();
+
+    shellRef = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      ipcMain: {
+        handle: (channel, handler) => { ipcHandlers.set(channel, handler); },
+        removeHandler: (channel) => { ipcHandlers.delete(channel); },
+      },
+      createMainWindow: (opts) => {
+        createdWin = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        createdWin.webContents.mainFrame = {
+          get url() { return createdWin.webContents.getURL(); },
+          isDestroyed: () => false,
+          parent: null,
+        };
+        return createdWin;
+      },
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+      onGlobalVoiceKeyInput: (input, opts) => globalVoice.handleForegroundKeyInput(input, opts),
+    });
+
+    await shellRef.ensureWindow();
+    await shellRef.addAndSelectServer('https://deck.example.com', 'Main Server');
+
+    await globalVoice.toggleDictation();
+    onVoiceEv?.({ type: 'start' });
+    onVoiceEv?.({ type: 'result', text: '联动测试语音文本', isFinal: true });
+
+    // 1. IME composing Space passes through without pasting
+    const imeSpace = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', imeSpace, { type: 'keyDown', key: ' ', code: 'Space', isComposing: true });
+    expect(imeSpace.preventDefault).not.toHaveBeenCalled();
+    expect(runPasteHelper).not.toHaveBeenCalled();
+
+    // 2. Shortcut recording Tab passes through without toggling or sending
+    const setRec = ipcHandlers.get(PC_APP_SHORTCUTS_CHANNELS.setRecording)!;
+    const mainSenderEv = { sender: createdWin.webContents, senderFrame: createdWin.webContents.mainFrame };
+    expect(await setRec(mainSenderEv, true)).toBe(true);
+    const recTab = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', recTab, { type: 'keyDown', key: 'Tab', code: 'Tab' });
+    expect(recTab.preventDefault).not.toHaveBeenCalled();
+    expect(sendToActiveSession).not.toHaveBeenCalled();
+    expect(await setRec(mainSenderEv, false)).toBe(true);
+
+    // 3. AltGraph held passes through unflagged Tab, then blur resets and single Tab toggles preview ONCE without 2xTab send
+    createdWin.webContentsEmitter.emit('before-input-event', { preventDefault: vi.fn() }, { type: 'keyDown', key: 'AltGraph', code: 'AltRight' });
+    const altGrTab = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', altGrTab, { type: 'keyDown', key: 'Tab', code: 'Tab' });
+    expect(altGrTab.preventDefault).not.toHaveBeenCalled();
+    createdWin.webContentsEmitter.emit('blur');
+
+    clock += 500;
+    const singleTab = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', singleTab, { type: 'keyDown', key: 'Tab', code: 'Tab' });
+    expect(singleTab.preventDefault).toHaveBeenCalledOnce();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(sendToActiveSession).not.toHaveBeenCalled();
+    const lastShow = [...overlayPayloads].reverse().find((p) => p.cmd === 'show');
+    expect(lastShow?.previewExpanded).toBe(true);
+
+    // 4. Direct alt:true on Tab/Space/Esc passes through cleanly
+    for (const altKey of [
+      { type: 'keyDown', key: 'Tab', code: 'Tab', alt: true },
+      { type: 'keyDown', key: ' ', code: 'Space', alt: true },
+      { type: 'keyDown', key: 'Escape', code: 'Escape', alt: true },
+    ]) {
+      const ev = { preventDefault: vi.fn() };
+      createdWin.webContentsEmitter.emit('before-input-event', ev, altKey);
+      expect(ev.preventDefault).not.toHaveBeenCalled();
+    }
+
+    await globalVoice.dispose();
+    await shellRef.dispose();
   });
 
   it('completes mainWindow closed cleanup and reopens cleanly even when win.webContents throws after destruction', async () => {

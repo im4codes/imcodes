@@ -20,7 +20,9 @@ import {
 } from './i18n.js';
 import {
   buildAppMenuTemplate,
+  createAltGraphStateTracker,
   matchPcAppMenuShortcut,
+  type MatchPcAppMenuShortcutOptions,
   type MenuItemOptionsLike,
   type PcAppBeforeInputEventInput,
 } from './menu.js';
@@ -312,7 +314,10 @@ export interface PcAppShellDeps {
   getGlobalVoiceEnabled?: () => boolean;
   onToggleGlobalVoice?: (enabled: boolean) => void;
   onGlobalVoiceActiveTarget?: (target: GlobalVoiceActiveTarget | null) => void;
-  onGlobalVoiceKeyInput?: (input: PcAppBeforeInputEventInput) => boolean;
+  onGlobalVoiceKeyInput?: (
+    input: PcAppBeforeInputEventInput,
+    options?: MatchPcAppMenuShortcutOptions,
+  ) => boolean;
   getStatusTickerEnabled?: () => boolean;
   onToggleStatusTicker?: (enabled: boolean) => void;
   onDesktopStatusSnapshot?: (snapshot: PcAppDesktopStatusSnapshot) => void;
@@ -391,8 +396,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const handleGlobalVoiceBeforeInput = (
     event: { preventDefault?: () => void } | null | undefined,
     input: PcAppBeforeInputEventInput,
+    options?: MatchPcAppMenuShortcutOptions,
   ): boolean => {
-    if (!deps.onGlobalVoiceKeyInput?.(input)) return false;
+    if (!deps.onGlobalVoiceKeyInput?.(input, options)) return false;
     event?.preventDefault?.();
     return true;
   };
@@ -401,10 +407,26 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     wc: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown } | null | undefined,
   ): void => {
     if (!wc || typeof wc.on !== 'function') return;
+    const altGraphTracker = createAltGraphStateTracker();
+    wc.on('did-navigate', () => {
+      altGraphTracker.reset();
+    });
+    wc.on('render-process-gone', () => {
+      altGraphTracker.reset();
+    });
+    wc.on('focus', () => {
+      altGraphTracker.reset();
+    });
+    wc.on('blur', () => {
+      altGraphTracker.reset();
+    });
     wc.on('before-input-event', (event: unknown, input: unknown) => {
+      const typedInput = input as PcAppBeforeInputEventInput;
+      if (altGraphTracker.handleInput(typedInput)) return;
       handleGlobalVoiceBeforeInput(
         event as { preventDefault?: () => void } | null | undefined,
-        input as PcAppBeforeInputEventInput,
+        typedInput,
+        { altGraphActive: altGraphTracker.isAltGraphActive() },
       );
     });
   };
@@ -1525,9 +1547,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       }
     });
 
-    let altGraphDown = false;
+    const mainAltGraphTracker = createAltGraphStateTracker();
     win.webContents.on('did-navigate', () => {
-      altGraphDown = false;
+      mainAltGraphTracker.reset();
       controller.notifyDidNavigate();
       resetWindowMenuShortcutSuppression(mainWebContents);
       reconcileChildShortcutCapture();
@@ -1545,7 +1567,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     });
 
     (win.webContents as { on?: (event: string, listener: () => void) => unknown }).on?.('render-process-gone', () => {
-      altGraphDown = false;
+      mainAltGraphTracker.reset();
       resetWindowMenuShortcutSuppression(mainWebContents);
       reconcileChildShortcutCapture();
       deepLinkController.clearRendererReady();
@@ -1588,25 +1610,25 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     );
 
     win.webContents.on('focus', () => {
-      altGraphDown = false;
+      mainAltGraphTracker.reset();
       if (win.isDestroyed()) return;
       if (win.isMinimized?.()) {
         win.restore?.();
       }
     });
 
+    (win.webContents as { on?: (event: string, listener: () => void) => unknown }).on?.('blur', () => {
+      mainAltGraphTracker.reset();
+    });
+
     win.webContents.on('before-input-event', (event, input) => {
-      if (input.type === 'keyDown' && input.key === 'AltGraph') {
-        altGraphDown = true;
-        return;
-      }
-      if (input.type === 'keyUp' && (input.key === 'AltGraph' || input.code === 'AltRight' || !input.alt)) {
-        altGraphDown = false;
+      if (mainAltGraphTracker.handleInput(input)) {
         return;
       }
       if (shortcutRecordingActive) return;
-      if (handleGlobalVoiceBeforeInput(event, input)) return;
-      const action = matchPcAppMenuShortcut(input, deps.platform, { altGraphActive: altGraphDown });
+      const altGraphActive = mainAltGraphTracker.isAltGraphActive();
+      if (handleGlobalVoiceBeforeInput(event, input, { altGraphActive })) return;
+      const action = matchPcAppMenuShortcut(input, deps.platform, { altGraphActive });
       if (!action) return;
       if (action === 'open-settings' && !controller.currentTrustedOrigin()) {
         return;
@@ -1669,7 +1691,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     });
 
     win.on('closed', () => {
-      altGraphDown = false;
+      mainAltGraphTracker.reset();
       shortcutRecordingActive = false;
       trustedWindowWebContents.delete(mainWebContents);
       remoteDesktopCaptureWebContents.delete(mainWebContents);

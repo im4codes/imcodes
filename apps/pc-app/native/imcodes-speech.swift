@@ -983,10 +983,12 @@ private final class HotkeyTapCoordinator {
   private var dictationActive = false
   private var heldKeys = [Int64: DictationKeyDisposition]()
   let detector: ShiftDoubleTapDetector
+  let parentPid: pid_t
   var eventTap: CFMachPort?
 
-  init(detector: ShiftDoubleTapDetector) {
+  init(detector: ShiftDoubleTapDetector, parentPid: pid_t = getppid()) {
     self.detector = detector
+    self.parentPid = parentPid
   }
 
   func setDictationActive(_ active: Bool) {
@@ -1007,7 +1009,8 @@ private final class HotkeyTapCoordinator {
     isKeyUp: Bool,
     keyCode: Int64,
     isAutoRepeat: Bool,
-    hasDisallowedModifiers: Bool
+    hasDisallowedModifiers: Bool,
+    foregroundAppHandled: Bool = false
   ) -> (consume: Bool, emitType: String?, cancelShiftTap: Bool) {
     lock.lock()
     defer { lock.unlock() }
@@ -1029,7 +1032,7 @@ private final class HotkeyTapCoordinator {
         return (false, nil, !isAutoRepeat)
       }
 
-      if dictationActive && !hasDisallowedModifiers {
+      if dictationActive && !hasDisallowedModifiers && !foregroundAppHandled {
         heldKeys[keyCode] = .consumed
         let emitType: String?
         if keyCode == 49 {
@@ -1095,12 +1098,19 @@ private let hotkeyTapCallback: CGEventTapCallBack = { _, type, event, userInfo i
     }
     let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
     let hasDisallowedModifiers = !event.flags.intersection(disallowedModifiers).isEmpty
+    // Hand IM.codes foreground windows exclusively to Chromium before-input-event so IME composition
+    // and shortcut recording are respected without duplicating events.
+    let foregroundAppHandled =
+      type == .keyDown
+      && !isAutoRepeat
+      && NSWorkspace.shared.frontmostApplication?.processIdentifier == coordinator.parentPid
     let decision = coordinator.decideTargetKey(
       isKeyDown: type == .keyDown,
       isKeyUp: type == .keyUp,
       keyCode: keyCode,
       isAutoRepeat: isAutoRepeat,
-      hasDisallowedModifiers: hasDisallowedModifiers
+      hasDisallowedModifiers: hasDisallowedModifiers,
+      foregroundAppHandled: foregroundAppHandled
     )
     if decision.cancelShiftTap {
       coordinator.detector.handleKeyDown()
@@ -1153,7 +1163,6 @@ func runHotkeyCommand() -> Int32 {
     let spaceKeyCode: UInt16 = 49
     let escKeyCode: UInt16 = 53
     let disallowedNsModifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
-    let parentPid = getppid()
 
     let processEvent: (NSEvent) -> Void = { event in
       switch event.type {
@@ -1167,7 +1176,7 @@ func runHotkeyCommand() -> Int32 {
            coordinator.isDictationActive(),
            !event.isARepeat,
            event.modifierFlags.intersection(disallowedNsModifiers).isEmpty,
-           NSWorkspace.shared.frontmostApplication?.processIdentifier != parentPid {
+           NSWorkspace.shared.frontmostApplication?.processIdentifier != coordinator.parentPid {
           if keyCode == spaceKeyCode {
             emitJson(["type": "confirm_space"])
           } else if keyCode == tabKeyCode {

@@ -854,12 +854,14 @@ describe('createPcAppGlobalVoice', () => {
     expect(hotkeySection).toContain('tab_press');
     expect(hotkeySection).toContain('cancel_esc');
     expect(hotkeySection).toContain('dictation_state');
+    expect(hotkeySection).toContain('getppid()');
+    expect(hotkeySection).toContain('foregroundAppHandled');
+    expect(hotkeySection).toContain('NSWorkspace.shared.frontmostApplication?.processIdentifier == coordinator.parentPid');
     expect(hotkeySection).toContain('NSEvent.addGlobalMonitorForEvents');
     const fallbackSection = swift.slice(swift.indexOf('Graceful read-only fallback when Accessibility is not yet granted'), swift.indexOf('signal(SIGTERM, SIG_IGN)'));
     expect(fallbackSection).toContain('coordinator.isDictationActive()');
     expect(fallbackSection).toContain('!event.isARepeat');
-    expect(fallbackSection).toContain('NSWorkspace.shared.frontmostApplication?.processIdentifier != parentPid');
-    expect(fallbackSection).toContain('getppid()');
+    expect(fallbackSection).toContain('NSWorkspace.shared.frontmostApplication?.processIdentifier != coordinator.parentPid');
     expect(fallbackSection).toContain('tab_press');
     expect(fallbackSection).toContain('confirm_space');
     expect(fallbackSection).toContain('cancel_esc');
@@ -867,6 +869,11 @@ describe('createPcAppGlobalVoice', () => {
     const cppPath = resolve(testDir, '../native/win/imcodes-speech-win.cpp');
     const cpp = readFileSync(cppPath, 'utf8');
     expect(cpp).toContain('g_dictation_active');
+    expect(cpp).toContain('g_parent_pid');
+    expect(cpp).toContain('find_parent_process_id');
+    expect(cpp).toContain('is_parent_foreground_window');
+    expect(cpp).toContain('foreground_app_handled');
+    expect(cpp).toContain('is_down && !key_state.down && is_parent_foreground_window()');
     expect(cpp).toContain('any_dictation_action_modifier_held');
     expect(cpp).toContain('from_dictation');
     expect(cpp).toContain('confirm_space');
@@ -2218,10 +2225,17 @@ describe('createPcAppGlobalVoice', () => {
     const startPromise = controller.toggleDictation();
     const overlay1 = helpers[1]!;
 
-    // Disallowed modifiers, IME composing, keyUp, and unrelated keys pass through
+    // Disallowed modifiers (including alt:true & altGraphActive), IME composing, keyUp, and unrelated keys pass through
     expect(controller.handleForegroundKeyInput({ type: 'keyUp', key: 'Tab', code: 'Tab' })).toBe(false);
     expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab', shift: true })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab', alt: true })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: ' ', code: 'Space', alt: true })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Escape', code: 'Escape', alt: true })).toBe(false);
     expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab', modifiers: ['control'] })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab', modifiers: ['altgr'] })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab' }, { altGraphActive: true })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: ' ', code: 'Space' }, { altGraphActive: true })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Escape', code: 'Escape' }, { altGraphActive: true })).toBe(false);
     expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: ' ', code: 'Space', isComposing: true })).toBe(false);
     expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Process', code: 'Space' })).toBe(false);
     expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Escape', code: 'Escape', meta: true })).toBe(false);

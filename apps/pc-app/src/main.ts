@@ -31,6 +31,7 @@ import {
   createPcAppMacosMenuBarTicker,
   type PcAppMacosMenuBarTickerController,
 } from './macos-menu-bar-ticker.js';
+import { createAltGraphStateTracker } from './menu.js';
 import { createPcAppShell, type PcAppShellInstance } from './shell.js';
 import { PcAppStatusTickerStore } from './status-ticker-core.js';
 import { createPcAppVoiceHud } from './voice-hud.js';
@@ -166,8 +167,14 @@ export async function startPcApp(): Promise<void> {
   });
 
   const attachGlobalVoicePopoverKeyInput = (win: BrowserWindow): BrowserWindow => {
+    const altGraphTracker = createAltGraphStateTracker();
+    win.on('blur', () => altGraphTracker.reset());
+    win.on('hide', () => altGraphTracker.reset());
+    win.webContents.on('focus', () => altGraphTracker.reset());
+    win.webContents.on('blur', () => altGraphTracker.reset());
     win.webContents.on('before-input-event', (event, input) => {
-      if (globalVoice?.handleForegroundKeyInput(input)) {
+      if (altGraphTracker.handleInput(input)) return;
+      if (globalVoice?.handleForegroundKeyInput(input, { altGraphActive: altGraphTracker.isAltGraphActive() })) {
         event.preventDefault();
       }
     });
@@ -202,7 +209,7 @@ export async function startPcApp(): Promise<void> {
     onGlobalVoiceActiveTarget: (target) => {
       globalVoice?.setActiveTarget(target);
     },
-    onGlobalVoiceKeyInput: (input) => globalVoice?.handleForegroundKeyInput(input) ?? false,
+    onGlobalVoiceKeyInput: (input, options) => globalVoice?.handleForegroundKeyInput(input, options) ?? false,
     getStatusTickerEnabled: () => statusTicker?.isEnabled() ?? false,
     onToggleStatusTicker: (enabled) => {
       statusTicker?.setEnabled(enabled);

@@ -496,6 +496,50 @@ export interface MatchPcAppMenuShortcutOptions {
   altGraphActive?: boolean;
 }
 
+export interface AltGraphStateTracker {
+  isAltGraphActive(): boolean;
+  handleInput(input: PcAppBeforeInputEventInput): boolean;
+  reset(): void;
+}
+
+/**
+ * Track per-window AltGraph latch state across `before-input-event` so neither menu
+ * shortcuts nor foreground Global Voice keys fire while AltGraph is held down.
+ */
+export function createAltGraphStateTracker(): AltGraphStateTracker {
+  let altGraphDown = false;
+  let sawAltOnDown = false;
+  return {
+    isAltGraphActive: () => altGraphDown,
+    handleInput: (input) => {
+      if (input.type === 'keyDown' && (input.key === 'AltGraph' || hasAltGraphModifier(input.modifiers))) {
+        altGraphDown = true;
+        sawAltOnDown = Boolean(input.alt);
+        return input.key === 'AltGraph';
+      }
+      if (
+        input.type === 'keyUp'
+        && (
+          input.key === 'AltGraph'
+          || input.code === 'AltRight'
+          || input.key === 'Alt'
+          || input.code === 'AltLeft'
+          || (sawAltOnDown && !input.alt)
+        )
+      ) {
+        altGraphDown = false;
+        sawAltOnDown = false;
+        return input.key === 'AltGraph' || input.code === 'AltRight' || !input.alt;
+      }
+      return false;
+    },
+    reset: () => {
+      altGraphDown = false;
+      sawAltOnDown = false;
+    },
+  };
+}
+
 export type PcAppShortcutAction =
   | 'switch-server'
   | 'add-server'

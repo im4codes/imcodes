@@ -5,7 +5,7 @@ import path, { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { normalizePcAppLocale, tPcApp, type PcAppLocale } from './i18n.js';
-import type { PcAppBeforeInputEventInput } from './menu.js';
+import type { MatchPcAppMenuShortcutOptions, PcAppBeforeInputEventInput } from './menu.js';
 import type { PcAppVoiceEvent } from './voice-ipc.js';
 
 export const GLOBAL_VOICE_LEVEL_MIN_INTERVAL_MS = 66;
@@ -244,7 +244,10 @@ export interface PcAppGlobalVoiceController {
   setEnabled(enabled: boolean): Promise<boolean>;
   setActiveTarget(target: GlobalVoiceActiveTarget | null): void;
   getActiveTarget(): GlobalVoiceActiveTarget | null;
-  handleForegroundKeyInput(input: PcAppBeforeInputEventInput): boolean;
+  handleForegroundKeyInput(
+    input: PcAppBeforeInputEventInput,
+    options?: MatchPcAppMenuShortcutOptions,
+  ): boolean;
   toggleDictation(): Promise<void>;
   dispose(): Promise<void>;
 }
@@ -1891,8 +1894,12 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     }
   };
 
-  const handleForegroundKeyInput = (input: PcAppBeforeInputEventInput): boolean => {
+  const handleForegroundKeyInput = (
+    input: PcAppBeforeInputEventInput,
+    options?: MatchPcAppMenuShortcutOptions,
+  ): boolean => {
     if (!isHotkeyCaptureActive()) return false;
+    if (options?.altGraphActive) return false;
     if (input.type !== 'keyDown') return false;
     if (input.isComposing || input.key === 'Process' || input.key === 'AltGraph') return false;
     if (input.control || input.meta || input.alt || input.shift) return false;
