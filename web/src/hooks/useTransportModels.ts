@@ -59,6 +59,33 @@ export interface CachedTransportModelCatalog {
 }
 
 const memoryModelCatalogCache = new Map<string, CachedTransportModelCatalog>();
+const providerAuthSuccessListeners = new Set<(agentId: string) => void>();
+
+/** Clear cached model catalogs for an agent (or all agents) and trigger live refresh on active pickers. */
+export function notifyProviderAuthSucceeded(agentType?: string): void {
+  const token = agentType ? `\0${agentType}\0` : '';
+  for (const key of [...memoryModelCatalogCache.keys()]) {
+    if (!token || key.includes(token)) {
+      memoryModelCatalogCache.delete(key);
+    }
+  }
+  const storage = getSessionStorage();
+  if (storage) {
+    try {
+      for (let i = storage.length - 1; i >= 0; i--) {
+        const key = storage.key(i);
+        if (key && key.startsWith(STORAGE_PREFIX) && (!token || key.includes(token))) {
+          storage.removeItem(key);
+        }
+      }
+    } catch { /* ignore storage errors */ }
+  }
+  if (agentType) {
+    for (const listener of providerAuthSuccessListeners) {
+      try { listener(agentType); } catch { /* ignore */ }
+    }
+  }
+}
 const STORAGE_PREFIX = 'imcodes:transport-models:';
 
 function getSessionStorage(): Storage | null {
@@ -466,7 +493,14 @@ export function useTransportModels(
       || agentType === AGY_SDK_PROVIDER_ID
       || agentType === 'opencode-sdk',
     );
+    const onAuthRefresh = agentType
+      ? (authedAgent: string) => {
+          if (authedAgent === agentType) fetchModels(true);
+        }
+      : null;
+    if (onAuthRefresh) providerAuthSuccessListeners.add(onAuthRefresh);
     return () => {
+      if (onAuthRefresh) providerAuthSuccessListeners.delete(onAuthRefresh);
       unsub?.();
     };
   }, [ws, wsConnected, agentType, ccPreset, catalogIdentity, scope, fetchModels]);

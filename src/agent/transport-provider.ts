@@ -932,6 +932,12 @@ export interface TransportProvider {
   listModels?(force?: boolean): Promise<ProviderModelList>;
 
   /**
+   * Refresh live authentication and model discovery state in-place after an
+   * external login completes, without dropping active sessions.
+   */
+  refreshAuthAfterLogin?(): Promise<void>;
+
+  /**
    * Report the provider's live managed-MCP registration state when available.
    * The daemon status surface uses this instead of assuming provider readiness.
    */

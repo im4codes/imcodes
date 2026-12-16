@@ -19,6 +19,7 @@ import {
   isSessionAgentChoiceNonInteractive,
   isSessionAgentTypeSelectable,
   getSessionAgentLabel,
+  getSessionAgentLabelById,
   SESSION_AGENT_GROUP_LABEL_KEYS,
 } from "./session-agent-options.js";
 import { SdkModeRecommendation } from "./SdkModeRecommendation.js";
@@ -89,6 +90,11 @@ import { autoResolveServerSupervision, saveSessionIdentityProfile } from '../api
 import { useNonDeveloperMode, useNonDevSupervisionDisabledSessions } from '../hooks/useNonDeveloperMode.js';
 import { SessionIdentityTabs } from './SessionIdentityTabs.js';
 import { requestSessionIdentityRefresh } from '../session-identity-refresh.js';
+import {
+  PROVIDER_AUTH_MSG,
+  PROVIDER_AUTH_STATUS,
+  isAutoLoginCapableAgentType,
+} from "@shared/provider-auth.js";
 
 // Fallback suggestions used only when the daemon probe returns an empty list
 // (offline/unauthenticated). The live list comes from the dynamic models hook.
@@ -197,6 +203,8 @@ export function NewSessionDialog({
     && (!activeListingMatchesOwner || projectDirListing.status === "loading");
   const [gitRemoteUrl, setGitRemoteUrl] = useState("");
   const [agentType, setAgentType] = useState<AgentType>(AGY_SDK_PROVIDER_ID);
+  const agentTypeRef = useRef<AgentType>(agentType);
+  agentTypeRef.current = agentType;
   const [lastUnlockedAgentType, setLastUnlockedAgentType] = useState<AgentType>(AGY_SDK_PROVIDER_ID);
   const [customProviderSdk, setCustomProviderSdk] = useState(false);
   const [requestedModel, setRequestedModel] = useState("");
@@ -618,6 +626,13 @@ export function NewSessionDialog({
     const matchesPendingProject = (value: unknown, pending: PendingStart) =>
       typeof value === "string" && sanitizeProjectName(value) === pending.project;
     const unsub = ws.onMessage((msg) => {
+      if (
+        msg.type === PROVIDER_AUTH_MSG.STATE
+        && msg.status === PROVIDER_AUTH_STATUS.SUCCEEDED
+        && msg.agentId === agentTypeRef.current
+      ) {
+        setError("");
+      }
       const pending = pendingStartRef.current;
       if (!pending) return;
       if (msg.type === "session.event") {
@@ -1612,6 +1627,43 @@ export function NewSessionDialog({
                 {t("new_session.agy_prerequisite_error", { error: transportModels.error })}
               </div>
             )}
+            {isAutoLoginCapableAgentType(agentType)
+              && ws?.connected
+              && !transportModels.loading
+              && (Boolean(transportModels.error) || transportModels.isAuthenticated === false) && (
+              <div
+                role="alert"
+                data-testid="new-session-prestart-signin-banner"
+                style={{
+                  marginTop: 6,
+                  padding: "8px 10px",
+                  borderRadius: 6,
+                  background: "rgba(14, 165, 233, 0.1)",
+                  border: "1px solid rgba(56, 189, 248, 0.35)",
+                  color: "#bae6fd",
+                  fontSize: 12,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                }}
+              >
+                <span>
+                  {transportModels.error
+                    || t("provider_auth.sign_in_prompt", { provider: getSessionAgentLabelById(t, agentType) })}
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  data-testid="new-session-prestart-signin-btn"
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  onClick={() => ws.startProviderAuth(agentType, undefined, "manual")}
+                >
+                  {t("provider_auth.sign_in_btn")}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -1931,7 +1983,8 @@ export function NewSessionDialog({
         </div>
 
         {error && (
-          <p
+          <div
+            role="alert"
             style={{
               color: "var(--light-danger, #f87171)",
               fontSize: 13,
@@ -1940,10 +1993,26 @@ export function NewSessionDialog({
               padding: "8px 12px",
               borderRadius: 4,
               border: "1px solid var(--light-danger, #7f1d1d)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              flexWrap: "wrap",
             }}
           >
-            {error}
-          </p>
+            <span>{error}</span>
+            {isAutoLoginCapableAgentType(agentType) && ws?.connected && (
+              <button
+                type="button"
+                class="btn btn-primary"
+                data-testid="new-session-signin-btn"
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                onClick={() => ws.startProviderAuth(agentType, undefined, "manual")}
+              >
+                {t("provider_auth.sign_in_btn")}
+              </button>
+            )}
+          </div>
         )}
 
         {starting && (

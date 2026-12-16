@@ -6841,5 +6841,28 @@
     "connecting": "Conectando...",
     "open_failed": "No se pudo cargar la sesión",
     "retry": "Reintentar"
+  },
+  "provider_auth": {
+    "title": "Iniciar sesión en {{provider}}",
+    "sign_in_btn": "Iniciar sesión",
+    "open_link": "Abrir página de inicio de sesión",
+    "user_code_label": "Código de verificación",
+    "sign_in_prompt": "{{provider}} requiere iniciar sesión antes de comenzar.",
+    "qr_alt": "Código QR de inicio de sesión de {{provider}}",
+    "qr_hint": "Escanea el código QR con tu teléfono o abre el enlace inferior.",
+    "code_input_label": "Código de autorización o URL de devolución",
+    "code_input_placeholder": "Pega el código o la URL http://localhost/...",
+    "submit_code": "Verificar",
+    "cancel_login": "Cancelar inicio de sesión",
+    "retry_login": "Reintentar",
+    "succeeded_hint": "Sesión iniciada en {{provider}}. Ya puedes reenviar tu mensaje.",
+    "status": {
+      "starting": "Iniciando sesión en {{provider}}...",
+      "awaiting_user": "Completa el acceso en el navegador o escanea el código QR.",
+      "completing": "Verificando inicio de sesión...",
+      "succeeded": "Sesión iniciada en {{provider}}.",
+      "failed": "Error al iniciar sesión en {{provider}}.",
+      "cancelled": "Inicio de sesión en {{provider}} cancelado."
+    }
   }
 }

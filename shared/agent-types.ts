@@ -4,13 +4,15 @@ import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
 import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
 import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
 
+export const QODER_PROVIDER_ID = 'qoder-sdk' as const;
+
 export const SESSION_AGENT_TYPES = [
   AGY_SDK_PROVIDER_ID,
   'claude-code-sdk',
   'claude-code-cli-sdk',
   'claude-code',
   'codex-sdk',
-  'qoder-sdk',
+  QODER_PROVIDER_ID,
   'codex',
   'copilot-sdk',
   'cursor-headless',
@@ -44,7 +46,7 @@ export const TRANSPORT_SESSION_AGENT_TYPES = [
   'claude-code-sdk',
   CLAUDE_CODE_CLI_SDK_AGENT_TYPE,
   'codex-sdk',
-  'qoder-sdk',
+  QODER_PROVIDER_ID,
   'copilot-sdk',
   'cursor-headless',
   'opencode-sdk',

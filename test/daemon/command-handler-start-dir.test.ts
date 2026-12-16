@@ -8,10 +8,19 @@ const {
   startProjectMock,
   launchTransportSessionMock,
   detectInstalledAgentsMock,
+  ensureProviderConnectedMock,
 } = vi.hoisted(() => ({
   startProjectMock: vi.fn(),
   launchTransportSessionMock: vi.fn(),
   detectInstalledAgentsMock: vi.fn(async () => ({ 'agy-sdk': { installed: true }, codex: { installed: false } })),
+  ensureProviderConnectedMock: vi.fn(async () => {
+    throw Object.assign(new Error('TRAE auth failed'), { code: 'AUTH_FAILED' });
+  }),
+}));
+
+vi.mock('../../src/agent/provider-registry.js', () => ({
+  ensureProviderConnected: ensureProviderConnectedMock,
+  getProvider: vi.fn(() => undefined),
 }));
 
 vi.mock('../../src/store/session-store.js', () => ({
@@ -168,5 +177,85 @@ describe('command-handler session.start directory creation & session.detect_agen
     }, { timeout: 3_000, interval: 10 });
 
     expect(detectInstalledAgentsMock).toHaveBeenCalledWith({ forceRefresh: true });
+  });
+
+  it('triggers providerAuthManager.maybeStartAutoAuth on interactive AUTH_FAILED start failures only', async () => {
+    const { providerAuthManager } = await import('../../src/daemon/provider-auth-manager.js');
+    const autoSpy = vi.spyOn(providerAuthManager, 'maybeStartAutoAuth').mockReturnValue(null);
+
+    try {
+      // 1. session.start with AUTH_FAILED -> triggers auto-auth
+      launchTransportSessionMock.mockRejectedValueOnce(
+        Object.assign(new Error('TRAE CLI auth required'), { code: 'AUTH_FAILED' }),
+      );
+      handleWebCommand({
+        type: 'session.start',
+        project: 'auth-start-proj',
+        dir: tempRoot,
+        agentType: 'trae-cli',
+      }, serverLink as any);
+
+      await vi.waitFor(() => {
+        expect(autoSpy).toHaveBeenCalledWith('trae-cli', { code: 'AUTH_FAILED' }, 'deck_auth_start_proj_brain');
+      }, { timeout: 3_000, interval: 10 });
+
+      // 2. Ordinary non-AUTH_FAILED error -> does NOT trigger auto-auth
+      autoSpy.mockClear();
+      launchTransportSessionMock.mockRejectedValueOnce(
+        Object.assign(new Error('Rate limited'), { code: 'RATE_LIMITED' }),
+      );
+      handleWebCommand({
+        type: 'session.start',
+        project: 'rate-proj',
+        dir: tempRoot,
+        agentType: 'trae-cli',
+      }, serverLink as any);
+
+      await vi.waitFor(() => {
+        expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'session.error',
+          project: 'rate_proj',
+          errorCode: 'RATE_LIMITED',
+        }));
+      }, { timeout: 3_000, interval: 10 });
+      expect(autoSpy).not.toHaveBeenCalled();
+
+      // 3. subsession.start with AUTH_FAILED -> triggers auto-auth
+      autoSpy.mockClear();
+      launchTransportSessionMock.mockRejectedValueOnce(
+        Object.assign(new Error('CodeBuddy auth required'), { code: 'AUTH_FAILED' }),
+      );
+      handleWebCommand({
+        type: 'subsession.start',
+        id: 'subauth1',
+        sessionType: 'codebuddy-cn',
+        cwd: tempRoot,
+      }, serverLink as any);
+
+      await vi.waitFor(() => {
+        expect(autoSpy).toHaveBeenCalledWith('codebuddy-cn', { code: 'AUTH_FAILED' }, 'deck_sub_subauth1');
+      }, { timeout: 3_000, interval: 10 });
+
+      // 4. Background transport.list_models probe hitting AUTH_FAILED must NOT trigger auto-auth
+      autoSpy.mockClear();
+      ensureProviderConnectedMock.mockClear();
+      handleWebCommand({
+        type: 'transport.list_models',
+        agentType: 'trae-cli',
+        force: true,
+        requestId: 'req-bg-probe',
+      }, serverLink as any);
+
+      await vi.waitFor(() => {
+        expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'transport.models_response',
+          requestId: 'req-bg-probe',
+        }));
+      }, { timeout: 3_000, interval: 10 });
+      expect(ensureProviderConnectedMock).toHaveBeenCalled();
+      expect(autoSpy).not.toHaveBeenCalled();
+    } finally {
+      autoSpy.mockRestore();
+    }
   });
 });

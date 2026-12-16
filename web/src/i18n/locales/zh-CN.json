@@ -6841,5 +6841,28 @@
     "connecting": "正在连接...",
     "open_failed": "加载会话失败",
     "retry": "重试"
+  },
+  "provider_auth": {
+    "title": "登录 {{provider}}",
+    "sign_in_btn": "立即登录",
+    "open_link": "打开登录页面",
+    "user_code_label": "设备验证码",
+    "sign_in_prompt": "{{provider}} 启动前需要先完成登录授权。",
+    "qr_alt": "{{provider}} 登录二维码",
+    "qr_hint": "请用手机扫码或点击下方按钮在浏览器中完成登录。",
+    "code_input_label": "授权码或回调链接",
+    "code_input_placeholder": "粘贴授权码或 http://localhost/... 回调 URL",
+    "submit_code": "提交验证",
+    "cancel_login": "取消登录",
+    "retry_login": "重试登录",
+    "succeeded_hint": "{{provider}} 已登录成功，现在可以重发消息。",
+    "status": {
+      "starting": "正在启动 {{provider}} 登录...",
+      "awaiting_user": "请在浏览器中授权或扫描二维码完成登录。",
+      "completing": "正在验证登录...",
+      "succeeded": "已登录 {{provider}}。",
+      "failed": "{{provider}} 登录失败。",
+      "cancelled": "已取消 {{provider}} 登录。"
+    }
   }
 }

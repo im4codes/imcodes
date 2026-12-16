@@ -6841,5 +6841,28 @@
     "connecting": "Connecting...",
     "open_failed": "Failed to load session",
     "retry": "Retry"
+  },
+  "provider_auth": {
+    "title": "Sign in to {{provider}}",
+    "sign_in_btn": "Sign in",
+    "open_link": "Open Login Page",
+    "user_code_label": "Verification code",
+    "sign_in_prompt": "{{provider}} requires authentication before starting.",
+    "qr_alt": "{{provider}} login QR code",
+    "qr_hint": "Scan the QR code with your phone or open the login link below.",
+    "code_input_label": "Authorization code or callback URL",
+    "code_input_placeholder": "Paste authorization code or http://localhost/... callback URL",
+    "submit_code": "Verify",
+    "cancel_login": "Cancel login",
+    "retry_login": "Retry",
+    "succeeded_hint": "{{provider}} is now signed in. You can retry your message now.",
+    "status": {
+      "starting": "Starting {{provider}} login...",
+      "awaiting_user": "Complete sign-in in the browser or scan the QR code.",
+      "completing": "Verifying sign-in...",
+      "succeeded": "Signed in to {{provider}}.",
+      "failed": "{{provider}} sign-in failed.",
+      "cancelled": "{{provider}} sign-in cancelled."
+    }
   }
 }

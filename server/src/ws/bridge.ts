@@ -767,6 +767,16 @@ import {
   validateSessionInstallAgentMessage,
   validateSessionInstallAgentProgressMessage,
 } from '../../../shared/agent-availability.js';
+import {
+  PROVIDER_AUTH_MSG,
+  PROVIDER_AUTH_STATUS,
+  isTerminalProviderAuthStatus,
+  validateProviderAuthCancelMessage,
+  validateProviderAuthStartMessage,
+  validateProviderAuthStateMessage,
+  validateProviderAuthSubmitCodeMessage,
+  type ProviderAuthStateMessage,
+} from '../../../shared/provider-auth.js';
 import { P2P_CONFIG_MSG } from '../../../shared/p2p-config-events.js';
 import { p2pSessionConfigLegacyPrefKeys, p2pSessionConfigPrefKey } from '../../../shared/p2p-config-scope.js';
 import { isP2pSavedConfig, type P2pSavedConfig } from '../../../shared/p2p-modes.js';
@@ -3800,6 +3810,7 @@ export class WsBridge {
   }>();
   private activeExternalWorkerRefreshTargets = new Map<string, string | null>();
   private activeExternalWorkerRefreshGeneration: number | null = null;
+  private activeProviderAuthStates = new Map<string, ProviderAuthStateMessage>();
   private browserSockets = new Set<WebSocket>();
   private batchCreatedBrowsers = new WeakSet<WebSocket>();
   /**
@@ -9718,6 +9729,7 @@ export class WsBridge {
           this.broadcastToBrowsers(JSON.stringify({ type: TRANSPORT_MSG.PROVIDER_STATUS, providerId, connected: false }));
         }
         this.providerStatus.clear();
+        this.activeProviderAuthStates.clear();
         this.daemonP2pWorkflowCapabilities = null;
     this.pendingPreAuthDaemonHello = null;
         this.controlledNodeCapabilities.clear();
@@ -10235,6 +10247,11 @@ export class WsBridge {
         const liveState = this.activeSubSessions.get(subName)?.state;
         sendInitial(JSON.stringify(liveState ? { ...meta, state: liveState } : meta));
       }
+      if (this.isOwnerBrowserSocket(ws, userId)) {
+        for (const authState of this.activeProviderAuthStates.values()) {
+          sendInitial(JSON.stringify(authState));
+        }
+      }
     }
     // Worker refresh status is durable per controlled node. Replay the latest
     // validated snapshot to browsers that connect after the daemon emitted it,
@@ -10450,14 +10467,7 @@ export class WsBridge {
       }
 
       if (browserMessageType === AGENT_AVAILABILITY_MSG.INSTALL) {
-        const isOwnerSocket = !this.browserShareStates.has(ws)
-          && !this.standardGroupBrowserSockets.has(ws)
-          && !this.controlledTargetBrowserSockets.has(ws)
-          && this.daemonNodeRole !== NODE_ROLE.CONTROLLED
-          && typeof userId === 'string'
-          && userId.length > 0
-          && (!this.daemonOwnerUserId || userId === this.daemonOwnerUserId);
-        if (!isOwnerSocket) {
+        if (!this.isOwnerBrowserSocket(ws, userId)) {
           safeSend(ws, JSON.stringify({
             type: 'error',
             code: 'unauthorized',
@@ -10486,6 +10496,55 @@ export class WsBridge {
           return;
         }
         this.sendToDaemon(JSON.stringify(parsedInstall));
+        return;
+      }
+
+      if (
+        browserMessageType === PROVIDER_AUTH_MSG.START
+        || browserMessageType === PROVIDER_AUTH_MSG.SUBMIT_CODE
+        || browserMessageType === PROVIDER_AUTH_MSG.CANCEL
+      ) {
+        if (!this.isOwnerBrowserSocket(ws, userId)) {
+          safeSend(ws, JSON.stringify({
+            type: 'error',
+            code: 'unauthorized',
+            originalType: browserMessageType,
+          }));
+          return;
+        }
+        const parsedAuth = browserMessageType === PROVIDER_AUTH_MSG.START
+          ? validateProviderAuthStartMessage(msg)
+          : browserMessageType === PROVIDER_AUTH_MSG.SUBMIT_CODE
+            ? validateProviderAuthSubmitCodeMessage(msg)
+            : validateProviderAuthCancelMessage(msg);
+        if (!parsedAuth) {
+          safeSend(ws, JSON.stringify({
+            type: 'error',
+            code: 'invalid_provider_auth_message',
+            originalType: browserMessageType,
+          }));
+          return;
+        }
+        if (!this.isDaemonConnected()) {
+          if (parsedAuth.type === PROVIDER_AUTH_MSG.START) {
+            safeSend(ws, JSON.stringify({
+              type: PROVIDER_AUTH_MSG.STATE,
+              flowId: `offline-${Date.now()}`,
+              agentId: parsedAuth.agentId,
+              status: PROVIDER_AUTH_STATUS.FAILED,
+              error: 'Daemon offline',
+              updatedAt: Date.now(),
+            }));
+          } else {
+            safeSend(ws, JSON.stringify({
+              type: 'error',
+              code: 'daemon_offline',
+              originalType: browserMessageType,
+            }));
+          }
+          return;
+        }
+        this.sendToDaemon(JSON.stringify(parsedAuth));
         return;
       }
 
@@ -13775,6 +13834,20 @@ export class WsBridge {
       }
       return;
     }
+    if (type === PROVIDER_AUTH_MSG.STATE) {
+      const validatedAuthState = validateProviderAuthStateMessage(msg);
+      if (!validatedAuthState) return;
+      if (isTerminalProviderAuthStatus(validatedAuthState.status)) {
+        const existing = this.activeProviderAuthStates.get(validatedAuthState.agentId);
+        if (!existing || existing.flowId === validatedAuthState.flowId) {
+          this.activeProviderAuthStates.delete(validatedAuthState.agentId);
+        }
+      } else {
+        this.activeProviderAuthStates.set(validatedAuthState.agentId, validatedAuthState);
+      }
+      this.sendToOwnerBrowsers(JSON.stringify(validatedAuthState));
+      return;
+    }
 
     if (type === 'subsession.response') {
       const sessionName = msg.sessionName as string | undefined;
@@ -16569,6 +16642,28 @@ export class WsBridge {
           const outgoing = this.filterShareOutgoingJson(bs, frame, json);
           if (outgoing) bs.send(outgoing);
         }
+      } catch {
+        this.browserSockets.delete(bs);
+      }
+    }
+  }
+
+  private isOwnerBrowserSocket(ws: WebSocket, userId: string | undefined): boolean {
+    return !this.browserShareStates.has(ws)
+      && !this.standardGroupBrowserSockets.has(ws)
+      && !this.controlledTargetBrowserSockets.has(ws)
+      && this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+      && typeof userId === 'string'
+      && userId.length > 0
+      && (!this.daemonOwnerUserId || userId === this.daemonOwnerUserId);
+  }
+
+  private sendToOwnerBrowsers(json: string): void {
+    if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
+    for (const bs of this.browserSockets) {
+      if (!this.isOwnerBrowserSocket(bs, this.browserUserIds.get(bs))) continue;
+      try {
+        safeSend(bs, json);
       } catch {
         this.browserSockets.delete(bs);
       }

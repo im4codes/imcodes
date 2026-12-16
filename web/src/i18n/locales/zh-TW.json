@@ -6841,5 +6841,28 @@
     "connecting": "正在連線...",
     "open_failed": "載入會話失敗",
     "retry": "重試"
+  },
+  "provider_auth": {
+    "title": "登入 {{provider}}",
+    "sign_in_btn": "立即登入",
+    "open_link": "開啟登入頁面",
+    "user_code_label": "裝置驗證碼",
+    "sign_in_prompt": "{{provider}} 啟動前需要先完成登入授權。",
+    "qr_alt": "{{provider}} 登入 QR 碼",
+    "qr_hint": "請用手機掃碼或點擊下方按鈕在瀏覽器中完成登入。",
+    "code_input_label": "授權碼或回呼連結",
+    "code_input_placeholder": "貼上授權碼或 http://localhost/... 回呼 URL",
+    "submit_code": "提交驗證",
+    "cancel_login": "取消登入",
+    "retry_login": "重試登入",
+    "succeeded_hint": "{{provider}} 已登入成功，現在可以重發訊息。",
+    "status": {
+      "starting": "正在啟動 {{provider}} 登入...",
+      "awaiting_user": "請在瀏覽器中授權或掃描 QR 碼完成登入。",
+      "completing": "正在驗證登入...",
+      "succeeded": "已登入 {{provider}}。",
+      "failed": "{{provider}} 登入失敗。",
+      "cancelled": "已取消 {{provider}} 登入。"
+    }
   }
 }

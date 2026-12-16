@@ -1,4 +1,7 @@
 import { SESSION_MODEL_APPLIED } from '../../shared/session-model-control.js';
+import { isAutoLoginCapableAgentType } from '../../shared/provider-auth.js';
+import { getActiveServerLink } from '../daemon/active-server-link.js';
+import { providerAuthManager } from '../daemon/provider-auth-manager.js';
 import { AGY_SDK_PROVIDER_ID, AGY_NATIVE_START_NOT_ATTEMPTED } from '../../shared/agy-agent.js';
 import { AGY_ACP_SESSION_RPC_TIMEOUT_MS } from './providers/agy-acp.js';
 import { resolveAcpSessionRpcTimeoutMs } from './providers/kimi-sdk.js';
@@ -5821,6 +5824,13 @@ export class TransportSessionRuntime implements SessionRuntime {
       recoverable: error.recoverable,
     };
     this._lastProviderErrorAt = Date.now();
+    if (
+      error.code === PROVIDER_ERROR_CODES.AUTH_FAILED
+      && isAutoLoginCapableAgentType(this.provider.id)
+      && getActiveServerLink()
+    ) {
+      providerAuthManager.maybeStartAutoAuth(this.provider.id, error, this.sessionKey);
+    }
   }
 
   private sdkTurnLostRecoveryKey(metadata: SdkTurnLostRecoveryMetadata): string {

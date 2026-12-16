@@ -44,6 +44,7 @@ import {
   getProvider,
 } from '../../src/agent/provider-registry.js';
 import { KimiSdkProvider } from '../../src/agent/providers/kimi-sdk.js';
+import { CodeBuddyChinaProvider } from '../../src/agent/providers/codebuddy.js';
 import {
   DoubaoCliProvider,
   getDoubaoNativeAppRoot,
@@ -629,5 +630,68 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
     });
 
     await doubao.disconnect();
+  });
+
+  it('scopes mapStartError auth mapping to auto-login ACP providers only and refreshes shared ACP auth in-place', async () => {
+    const kimi = new KimiSdkProvider({
+      id: 'kimi-sdk',
+      displayName: 'Kimi',
+      cliName: 'kimi',
+      binaryName: 'kimi',
+      defaultArgs: ['--acp'],
+      approval: 'auto-allow',
+      loadFailure: 'error',
+      privacySafeErrors: true,
+    });
+    const rawErr = new Error('session auth failed');
+    const kimiMapped = (kimi as unknown as { mapStartError: (e: unknown, s: string) => unknown }).mapStartError(rawErr, 'login required');
+    expect(kimiMapped).toBe(rawErr);
+
+    for (const provider of [new TraeCliProvider(), new CodeBuddyChinaProvider(), new DoubaoCliProvider()]) {
+      const mapped = (provider as unknown as { mapStartError: (e: unknown, s: string) => { code?: string } }).mapStartError(
+        new Error('Process exited with code 1'),
+        provider instanceof DoubaoCliProvider ? '请运行 doubao login' : 'Please login first',
+      );
+      expect(mapped.code).toBe(PROVIDER_ERROR_CODES.AUTH_FAILED);
+    }
+
+    // refreshAuthAfterLogin clears cached models without dropping existing sessions, and defers recycle when sibling session is active
+    const cb = new CodeBuddyChinaProvider();
+    let spawnCount = 0;
+    spawnHook.impl = () => {
+      spawnCount += 1;
+      return makeFakeSpawnedAcpChild({ respondInitialize: true });
+    };
+    const internal = cb as unknown as {
+      config: Record<string, unknown> | null;
+      cachedModels: Array<{ id: string }> | null;
+      pendingSharedRecycle: boolean;
+      sessions: Map<string, Record<string, unknown>>;
+    };
+    internal.config = { env: {} };
+    internal.cachedModels = [{ id: 'stale-model' }];
+    internal.sessions.set('s-active', {
+      routeId: 's-active',
+      cwd: '/tmp',
+      loaded: true,
+      promptInFlight: true,
+      replaying: false,
+      activePromptAdmissions: new Map(),
+      toolCalls: new Map(),
+      emittedToolSignatures: new Map(),
+    });
+    await cb.refreshAuthAfterLogin();
+    expect(internal.cachedModels).toBeNull();
+    expect(internal.pendingSharedRecycle).toBe(true);
+    expect(internal.sessions.has('s-active')).toBe(true);
+    expect(spawnCount).toBe(0);
+
+    // When idle, refreshAuthAfterLogin recycles cleanly in-place while preserving existing session entries
+    internal.sessions.get('s-active')!.promptInFlight = false;
+    await cb.refreshAuthAfterLogin();
+    expect(internal.pendingSharedRecycle).toBe(false);
+    expect(internal.sessions.has('s-active')).toBe(true);
+    expect(spawnCount).toBe(1);
+    await cb.disconnect();
   });
 });

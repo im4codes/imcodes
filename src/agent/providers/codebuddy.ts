@@ -738,6 +738,19 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
     }
   }
 
+  protected override mapStartError(error: unknown, stderrTail: string): unknown {
+    const msg = error instanceof Error ? error.message : String(error ?? '');
+    const combined = `${stderrTail}\n${msg}`;
+    if (/auth|login|credential|unauthorized|forbidden|未登录|请.*登录/i.test(combined)) {
+      return this.makeError(
+        PROVIDER_ERROR_CODES.AUTH_FAILED,
+        `${this.profile.displayName} authentication is required. Complete the official CLI login and retry.`,
+        false,
+      );
+    }
+    return error;
+  }
+
   notifyActiveDelegation(
     sessionId: string,
     notification: ProviderDelegationNotification,

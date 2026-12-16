@@ -6841,5 +6841,28 @@
     "connecting": "연결 중...",
     "open_failed": "세션을 불러오지 못했습니다",
     "retry": "다시 시도"
+  },
+  "provider_auth": {
+    "title": "{{provider}} 로그인",
+    "sign_in_btn": "로그인",
+    "open_link": "로그인 페이지 열기",
+    "user_code_label": "인증 코드",
+    "sign_in_prompt": "{{provider}} 시작 전에 로그인이 필요합니다.",
+    "qr_alt": "{{provider}} 로그인 QR 코드",
+    "qr_hint": "휴대폰으로 QR 코드를 스캔하거나 아래 로그인 링크를 여세요.",
+    "code_input_label": "인증 코드 또는 콜백 URL",
+    "code_input_placeholder": "인증 코드 또는 http://localhost/... 콜백 URL 붙여넣기",
+    "submit_code": "확인",
+    "cancel_login": "로그인 취소",
+    "retry_login": "다시 시도",
+    "succeeded_hint": "{{provider}} 로그인이 완료되었습니다. 메시지를 다시 보낼 수 있습니다.",
+    "status": {
+      "starting": "{{provider}} 로그인을 시작하는 중...",
+      "awaiting_user": "브라우저에서 승인하거나 QR 코드를 스캔하여 로그인하세요.",
+      "completing": "로그인 확인 중...",
+      "succeeded": "{{provider}}에 로그인되었습니다.",
+      "failed": "{{provider}} 로그인에 실패했습니다.",
+      "cancelled": "{{provider}} 로그인이 취소되었습니다."
+    }
   }
 }

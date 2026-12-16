@@ -1089,6 +1089,35 @@ export class KimiSdkProvider implements TransportProvider {
     }
   }
 
+  async refreshAuthAfterLogin(): Promise<void> {
+    this.cachedModels = null;
+    this.cachedDefaultModel = null;
+    if (this.isDisconnecting || !this.config) return;
+    if (!this.profile.perSessionTransport) {
+      if (this.hasActiveSharedSessionWork()) {
+        this.pendingSharedRecycle = true;
+        this.scheduleDeferredSharedRecycleIfDrained();
+        return;
+      }
+      await this.recycleSharedAcpServer('auth_refreshed').catch((err) => {
+        logger.warn({ provider: this.id, ...this.errorLogFields(err) }, `${this.profile.displayName} auth refresh recycle failed`);
+      });
+      return;
+    }
+    const idleResets: Array<Promise<void>> = [];
+    for (const state of this.sessions.values()) {
+      if (state.promptInFlight || state.replaying) continue;
+      if (!state.loaded || !state.isolatedTransport?.connection) {
+        idleResets.push(
+          this.disposeIsolatedSession(state, { preserveResumeId: !state.incognito, removeSession: false }).catch(() => {}),
+        );
+      }
+    }
+    if (idleResets.length > 0) {
+      await Promise.all(idleResets);
+    }
+  }
+
   async createSession(config: SessionConfig): Promise<string> {
     const routeId = config.bindExistingKey ?? config.sessionKey;
     const prior = this.sessions.get(routeId);
@@ -5475,7 +5504,7 @@ export class KimiSdkProvider implements TransportProvider {
   }
 
   private async recycleSharedAcpServer(
-    reason: 'binary_changed' | 'worker_spawn_enoent' | 'deferred_drain',
+    reason: 'binary_changed' | 'worker_spawn_enoent' | 'deferred_drain' | 'auth_refreshed',
     excludeSessionId?: string,
   ): Promise<void> {
     if (this.isDisconnecting || !this.config) return;

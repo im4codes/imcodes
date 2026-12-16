@@ -1,7 +1,8 @@
 import { mergeProcessEnv } from '../../../shared/hook-session-credential.js';
-import type {
-  ProviderConfig,
-  ProviderDelegationNotification,
+import {
+  PROVIDER_ERROR_CODES,
+  type ProviderConfig,
+  type ProviderDelegationNotification,
 } from '../transport-provider.js';
 import {
   AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES,
@@ -154,6 +155,19 @@ export class TraeCliProvider extends KimiSdkProvider {
       ? mergeProcessEnv(process.env, config.env as Record<string, string>)
       : process.env;
     return resolveTraeCliBinaryPath(config, { env });
+  }
+
+  protected override mapStartError(error: unknown, stderrTail: string): unknown {
+    const msg = error instanceof Error ? error.message : String(error ?? '');
+    const combined = `${stderrTail}\n${msg}`;
+    if (/auth|login|credential|unauthorized|forbidden|未登录|请.*登录/i.test(combined)) {
+      return this.makeError(
+        PROVIDER_ERROR_CODES.AUTH_FAILED,
+        `${this.profile.displayName} authentication is required. Complete the official CLI login and retry.`,
+        false,
+      );
+    }
+    return error;
   }
 
   notifyActiveDelegation(

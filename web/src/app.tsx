@@ -183,6 +183,15 @@ import { MobileServerMenuToolbar } from './components/MobileServerMenuToolbar.js
 import { MobileServerMenuItem } from './components/MobileServerMenuItem.js';
 import { QrScannerDialog } from './components/QrScannerDialog.js';
 import { QrAuthConfirmModal } from './components/QrAuthConfirmModal.js';
+import { ProviderAuthModal } from './components/ProviderAuthModal.js';
+import {
+  PROVIDER_AUTH_MSG,
+  PROVIDER_AUTH_STATUS,
+  isTerminalProviderAuthStatus,
+  type AutoLoginCapableAgentType,
+  type ProviderAuthStateMessage,
+} from '@shared/provider-auth.js';
+import { notifyProviderAuthSucceeded } from './hooks/useTransportModels.js';
 import { SharedStateIndicator } from './components/SharedStateIndicator.js';
 import { ServerLatencyIndicator } from './components/ServerLatencyIndicator.js';
 import {
@@ -2149,6 +2158,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [showMobileFileBrowser, setShowMobileFileBrowser] = useState(false);
   const [showQrScanner, setShowQrScanner] = useState(false);
   const [qrAuthModalTarget, setQrAuthModalTarget] = useState<{ sessionId: string; qrSecret: string } | null>(null);
+  const [providerAuthState, setProviderAuthState] = useState<ProviderAuthStateMessage | null>(null);
+  const [providerAuthOpen, setProviderAuthOpen] = useState(false);
+  const providerAuthStateRef = useRef<ProviderAuthStateMessage | null>(null);
+  providerAuthStateRef.current = providerAuthState;
+  const dismissedProviderAuthFlowIdsRef = useRef<Set<string>>(new Set());
+  const manualProviderAuthRequestRef = useRef<{
+    serverId: string | null;
+    agentId: AutoLoginCapableAgentType;
+    requestedAt: number;
+  } | null>(null);
+  useEffect(() => {
+    setProviderAuthState(null);
+    setProviderAuthOpen(false);
+    dismissedProviderAuthFlowIdsRef.current.clear();
+    manualProviderAuthRequestRef.current = null;
+  }, [selectedServerId]);
   const [showCloudDocs, setShowCloudDocs] = useState(false);
   const [cloudDocsPreviewActive, setCloudDocsPreviewActive] = useState(false);
   const [showTaskMode, setShowTaskMode] = useState(() =>
@@ -13209,6 +13234,49 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setToasts((prev) => [...prev, { id, sessionName, project: displayProject, kind: 'notification', title: msg.title, message: msg.message }]);
         setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 8000);
       }
+      if (msg.type === PROVIDER_AUTH_MSG.STATE) {
+        if (msg.status === PROVIDER_AUTH_STATUS.SUCCEEDED) {
+          notifyProviderAuthSucceeded(msg.agentId);
+          ws?.detectAgents(true);
+        }
+        const manualPending = manualProviderAuthRequestRef.current;
+        const matchesManualRequest = Boolean(
+          manualPending
+          && manualPending.serverId === targetServerId
+          && manualPending.agentId === msg.agentId,
+        );
+        const isTerminal = isTerminalProviderAuthStatus(msg.status);
+        if (matchesManualRequest) {
+          dismissedProviderAuthFlowIdsRef.current.delete(msg.flowId);
+          manualProviderAuthRequestRef.current = null;
+        }
+        const current = providerAuthStateRef.current;
+        const ignoreStaleTerminal = Boolean(
+          isTerminal
+          && current
+          && current.flowId !== msg.flowId
+          && !isTerminalProviderAuthStatus(current.status),
+        );
+        if (!ignoreStaleTerminal) {
+          const shouldUpdateState = Boolean(
+            matchesManualRequest
+            || !dismissedProviderAuthFlowIdsRef.current.has(msg.flowId)
+            || (current && current.flowId === msg.flowId),
+          );
+          if (shouldUpdateState) {
+            setProviderAuthState(msg);
+          }
+          if (
+            matchesManualRequest
+            || (
+              !dismissedProviderAuthFlowIdsRef.current.has(msg.flowId)
+              && (msg.status === PROVIDER_AUTH_STATUS.STARTING || msg.status === PROVIDER_AUTH_STATUS.AWAITING_USER)
+            )
+          ) {
+            setProviderAuthOpen(true);
+          }
+        }
+      }
       if (msg.type === 'session.error') {
         const errTargetSession = typeof msg.sessionName === 'string' && msg.sessionName
           ? msg.sessionName
@@ -13941,6 +14009,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           requestP2pStatusWithCachedRunConfirmation(ws, reconnectScope);
           appOpenSpecAutoRequestStatusRef.current();
         }
+      }
+    });
+
+    ws.onProviderAuthStart?.((agentId, trigger) => {
+      if (isStaleSocket() || trigger !== 'manual') return;
+      manualProviderAuthRequestRef.current = {
+        serverId: targetServerId,
+        agentId,
+        requestedAt: Date.now(),
+      };
+      const current = providerAuthStateRef.current;
+      if (current && current.agentId === agentId && !isTerminalProviderAuthStatus(current.status)) {
+        dismissedProviderAuthFlowIdsRef.current.delete(current.flowId);
+        setProviderAuthOpen(true);
       }
     });
 
@@ -24652,6 +24734,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           onConfirmed={() => {
             void loadServers();
             void reloadMachines();
+          }}
+        />
+      )}
+
+      {providerAuthOpen && providerAuthState && (
+        <ProviderAuthModal
+          state={providerAuthState}
+          onSubmitCode={(flowId, input) => {
+            wsRef.current?.submitProviderAuthCode(flowId, input);
+          }}
+          onCancel={(flowId, agentId) => {
+            dismissedProviderAuthFlowIdsRef.current.add(flowId);
+            wsRef.current?.cancelProviderAuth({ flowId, agentId });
+            setProviderAuthOpen(false);
+          }}
+          onRetry={(agentId, sessionName) => {
+            wsRef.current?.startProviderAuth(agentId, sessionName, 'manual');
+          }}
+          onClose={() => {
+            dismissedProviderAuthFlowIdsRef.current.add(providerAuthState.flowId);
+            setProviderAuthOpen(false);
           }}
         />
       )}

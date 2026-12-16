@@ -6841,5 +6841,28 @@
     "connecting": "Подключение...",
     "open_failed": "Не удалось загрузить сессию",
     "retry": "Повторить"
+  },
+  "provider_auth": {
+    "title": "Вход в {{provider}}",
+    "sign_in_btn": "Войти",
+    "open_link": "Открыть страницу входа",
+    "user_code_label": "Код подтверждения",
+    "sign_in_prompt": "Для запуска {{provider}} требуется авторизация.",
+    "qr_alt": "QR-код входа в {{provider}}",
+    "qr_hint": "Отсканируйте QR-код телефоном или откройте ссылку ниже.",
+    "code_input_label": "Код авторизации или URL обратного вызова",
+    "code_input_placeholder": "Вставьте код авторизации или URL http://localhost/...",
+    "submit_code": "Подтвердить",
+    "cancel_login": "Отменить вход",
+    "retry_login": "Повторить",
+    "succeeded_hint": "Вход в {{provider}} выполнен. Можно повторить отправку сообщения.",
+    "status": {
+      "starting": "Запуск входа в {{provider}}...",
+      "awaiting_user": "Завершите вход в браузере или отсканируйте QR-код.",
+      "completing": "Проверка входа...",
+      "succeeded": "Выполнен вход в {{provider}}.",
+      "failed": "Ошибка входа в {{provider}}.",
+      "cancelled": "Вход в {{provider}} отменён."
+    }
   }
 }

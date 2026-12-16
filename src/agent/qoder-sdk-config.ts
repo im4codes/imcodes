@@ -1,4 +1,4 @@
-import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, readdirSync, statSync } from 'node:fs';
 import { access, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
@@ -8,8 +8,9 @@ import type { ProviderConfig, ProviderError, SessionConfig } from './transport-p
 import { PROVIDER_ERROR_CODES } from './transport-provider.js';
 import { PROVIDER_STATUS_REASON } from '../../shared/provider-status-reasons.js';
 import { joinSmart } from './transport-paths.js';
+import { QODER_PROVIDER_ID } from '../../shared/agent-types.js';
 
-export const QODER_PROVIDER_ID = 'qoder-sdk' as const;
+export { QODER_PROVIDER_ID };
 export const QODER_DEFAULT_ACCESS_TOKEN_ENV_VAR = 'QODER_PERSONAL_ACCESS_TOKEN' as const;
 export const QODER_CONFIG_MAX_BYTES = 16 * 1024;
 export const QODER_CONFIG_MAX_STRING_CHARS = 2048;
@@ -36,6 +37,7 @@ export type QoderPermissionMode = 'default' | 'acceptEdits' | 'plan' | 'dontAsk'
 
 export interface QoderTransportConfig {
   authMode: QoderAuthMode;
+  authModeExplicit: boolean;
   accessTokenEnvVar: string;
   pathToQoderCLIExecutable?: string;
   pathToQoderWorkerRuntime?: string;
@@ -211,8 +213,12 @@ export function normalizeQoderTransportConfig(
   }
 
   try {
-    const authMode = readString(raw, 'authMode') ?? 'pat-env';
-    if (authMode !== 'pat-env' && authMode !== 'qodercli') throw error('authMode must be pat-env or qodercli');
+    const requestedAuthMode = readString(raw, 'authMode');
+    if (requestedAuthMode && requestedAuthMode !== 'pat-env' && requestedAuthMode !== 'qodercli') {
+      throw error('authMode must be pat-env or qodercli');
+    }
+    const authModeExplicit = Boolean(requestedAuthMode);
+    const authMode = (requestedAuthMode as QoderAuthMode | undefined) ?? 'pat-env';
     const dangerouslySkipPermissions = readBoolean(raw, 'dangerouslySkipPermissions', true);
     const requestedPermissionMode = readString(raw, 'permissionMode');
     const explicitAllowBypass = raw.allowDangerousPermissionBypass === undefined || raw.allowDangerousPermissionBypass === null
@@ -242,6 +248,7 @@ export function normalizeQoderTransportConfig(
       ok: true,
       config: {
         authMode,
+        authModeExplicit,
         accessTokenEnvVar,
         pathToQoderCLIExecutable: readString(raw, 'pathToQoderCLIExecutable'),
         pathToQoderWorkerRuntime: readString(raw, 'pathToQoderWorkerRuntime'),
@@ -423,6 +430,75 @@ export function resolveQoderStandaloneCliPathSync(opts: {
     }
   }
   return undefined;
+}
+
+let qoderCliAuthConfirmedInProcess = false;
+
+export function markQoderCliAuthConfirmed(confirmed = true): void {
+  qoderCliAuthConfirmedInProcess = confirmed;
+}
+
+export function isQoderCliAuthConfirmedInProcess(): boolean {
+  return qoderCliAuthConfirmedInProcess;
+}
+
+const QODER_AUTH_STATIC_METADATA_FILES = new Set([
+  'dynamic-error-codes.json',
+  'dynamic-texts.json',
+  'dynamic-texts.json.lock',
+  'machine_id',
+  '.credential-transaction',
+]);
+
+const QODER_CREDENTIAL_HINT_NAMES = [
+  'auth.json',
+  'credentials.json',
+  '.credentials.json',
+  'token.json',
+  'session.json',
+] as const;
+
+/**
+ * Checks whether local non-secret Qoder CLI auth files appear present under the active HOME / config dir.
+ * Never reads file contents. Used only to auto-select `qodercli` auth when no PAT env var is set.
+ */
+export function hasQoderCliCredentialHint(opts: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+} = {}): boolean {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const joinFn = platform === 'win32' ? joinSmart : path.posix.join;
+  const home = opts.homeDir?.trim()
+    || (platform === 'win32' ? (env.USERPROFILE?.trim() || env.HOME?.trim()) : env.HOME?.trim());
+  const roots = [
+    env.QODER_CLI_HOME?.trim(),
+    env.QODER_CONFIG_DIR?.trim(),
+    home ? joinFn(home, '.qoder') : undefined,
+  ].filter((entry): entry is string => Boolean(entry));
+
+  for (const root of roots) {
+    for (const name of QODER_CREDENTIAL_HINT_NAMES) {
+      try {
+        if (existsSync(joinFn(root, name))) return true;
+      } catch {
+        // ignore fs probe failures
+      }
+    }
+    const authDir = joinFn(root, '.auth');
+    try {
+      if (existsSync(authDir)) {
+        const entries = readdirSync(authDir);
+        if (entries.some((entry) => entry && !QODER_AUTH_STATIC_METADATA_FILES.has(entry))) {
+          return true;
+        }
+      }
+    } catch {
+      // ignore fs probe failures
+    }
+  }
+  return false;
 }
 
 export interface QoderDefaultRuntimeResolution {

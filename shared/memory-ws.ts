@@ -4,6 +4,7 @@ import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
 import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
 import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
+import { QODER_PROVIDER_ID } from './agent-types.js';
 
 export const MEMORY_WS = {
   SEARCH: 'memory.search',
@@ -76,7 +77,7 @@ export const MEMORY_MCP_PROVIDER_ID = {
   HERMES_AGENT: HERMES_AGENT_PROVIDER_ID,
   COPILOT_SDK: 'copilot-sdk',
   CODEX_SDK: 'codex-sdk',
-  QODER_SDK: 'qoder-sdk',
+  QODER_SDK: QODER_PROVIDER_ID,
   CURSOR_HEADLESS: 'cursor-headless',
   OPENCODE_SDK: 'opencode-sdk',
   QWEN: 'qwen',

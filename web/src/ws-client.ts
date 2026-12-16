@@ -28,6 +28,11 @@ import {
   type AgentAvailabilityMap,
   type SessionInstallAgentProgressMessage,
 } from '@shared/agent-availability.js';
+import {
+  PROVIDER_AUTH_MSG,
+  type AutoLoginCapableAgentType,
+  type ProviderAuthStateMessage,
+} from '@shared/provider-auth.js';
 import type { SessionAgentType } from '@shared/agent-types.js';
 import type { ControlledNodeWorkerRefreshStatusMessage } from '@shared/controlled-node-worker-refresh.js';
 import { PEER_AUDIT_MESSAGES } from '@shared/peer-audit.js';
@@ -300,6 +305,7 @@ export type ServerMessage =
   | { type: 'subsession.shells'; shells: string[] }
   | { type: typeof AGENT_AVAILABILITY_MSG.RESULT; agents: AgentAvailabilityMap; checkedAt: number }
   | SessionInstallAgentProgressMessage
+  | ProviderAuthStateMessage
   | { type: 'subsession.response'; sessionName: string; status: 'working' | 'idle'; response?: string }
   | { type: 'discussion.started'; requestId?: string; discussionId: string; topic: string; maxRounds: number; totalHops?: number; filePath: string; participants: Array<{ sessionName: string; roleLabel: string; agentType: string; model?: string }>; sharedActor?: SharedActorEnvelope }
   | { type: 'discussion.update'; requestId?: string; discussionId: string; state: string; currentRound: number; maxRounds: number; completedHops?: number; totalHops?: number; currentSpeaker?: string | null; filePath?: string; lastResponse?: string; sharedActor?: SharedActorEnvelope }
@@ -598,6 +604,7 @@ export class WsClient {
   private ws: WebSocket | null = null;
   private handlers = new Set<MessageHandler>();
   private sessionHandlers = new Map<string, Set<SessionMessageHandler>>();
+  private providerAuthStartHandlers = new Set<(agentId: AutoLoginCapableAgentType, trigger: 'auto' | 'manual') => void>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private wsTicketTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1158,6 +1165,13 @@ export class WsClient {
   onMessage(handler: MessageHandler): () => void {
     this.handlers.add(handler);
     return () => this.handlers.delete(handler);
+  }
+
+  onProviderAuthStart(
+    handler: (agentId: AutoLoginCapableAgentType, trigger: 'auto' | 'manual') => void,
+  ): () => void {
+    this.providerAuthStartHandlers.add(handler);
+    return () => this.providerAuthStartHandlers.delete(handler);
   }
 
   /** Subscribe only to frames belonging to one exact session. Global control frames never fan out here. */
@@ -1902,6 +1916,47 @@ export class WsClient {
       return false;
     }
     this.send({ type: AGENT_AVAILABILITY_MSG.INSTALL, agentId });
+    return true;
+  }
+
+  startProviderAuth(
+    agentId: AutoLoginCapableAgentType,
+    sessionName?: string,
+    trigger: 'auto' | 'manual' = 'manual',
+  ): boolean {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    for (const handler of this.providerAuthStartHandlers) {
+      try { handler(agentId, trigger); } catch { /* ignore */ }
+    }
+    this.send({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId,
+      ...(sessionName ? { sessionName } : {}),
+      trigger,
+    });
+    return true;
+  }
+
+  submitProviderAuthCode(flowId: string, input: string): boolean {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    this.send({ type: PROVIDER_AUTH_MSG.SUBMIT_CODE, flowId, input });
+    return true;
+  }
+
+  cancelProviderAuth(params: { flowId?: string; agentId?: AutoLoginCapableAgentType }): boolean {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    if (!params.flowId && !params.agentId) return false;
+    this.send({
+      type: PROVIDER_AUTH_MSG.CANCEL,
+      ...(params.flowId ? { flowId: params.flowId } : {}),
+      ...(params.agentId ? { agentId: params.agentId } : {}),
+    });
     return true;
   }
 

@@ -6143,6 +6143,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     canRefreshSameSdkModels: Boolean(dynamicModelsAgentType),
     sameSdkModelsLoading: dynamicTransportModels.loading,
     sameSdkModelsError: dynamicTransportModels.error,
+    sameSdkIsAuthenticated: dynamicTransportModels.isAuthenticated,
     onRefreshSameSdkModels: dynamicTransportModels.refresh,
   };
   const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(activeSession, detectedModel);

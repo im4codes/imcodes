@@ -47,6 +47,9 @@ import { isIncognitoSession } from '../../shared/session-incognito-types.js';
 import { onSessionTeardown, withSessionPrivacy } from '../../shared/session-incognito-context.js';
 import logger from '../util/logger.js';
 import { TrailingThrottle } from '../util/trailing-throttle.js';
+import { isAutoLoginCapableAgentType } from '../../shared/provider-auth.js';
+import { getActiveServerLink } from './active-server-link.js';
+import { providerAuthManager } from './provider-auth-manager.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { recordAgyQuotaActivity, refreshAgyQuotaMetadata } from '../agent/agy-usage-quota.js';
 import { getSession } from '../store/session-store.js';
@@ -1078,6 +1081,7 @@ export function wireProviderToRelay(provider: TransportProvider): void {
       text: errorText,
       streaming: false,
       providerErrorCode: error.code,
+      ...(isAutoLoginCapableAgentType(provider.id) ? { providerId: provider.id } : {}),
       providerErrorRecoverable: error.recoverable,
       ...(tracked ? { [TASK_PAIR_TERMINAL_FLUSH_FIELD]: true } : {}),
       // Provider failures are diagnostic UI output, not assistant content.
@@ -1089,6 +1093,10 @@ export function wireProviderToRelay(provider: TransportProvider): void {
       confidence: 'high',
       ...(tracked ? { eventId: tracked.eventId } : {}),
     });
+
+    if (error.code === PROVIDER_ERROR_CODES.AUTH_FAILED && getActiveServerLink()) {
+      providerAuthManager.maybeStartAutoAuth(provider.id, error, sessionName);
+    }
 
     // TransportSessionRuntime is the sole lifecycle owner. It transitions
     // recoverable failures back to idle and unrecoverable failures to error.

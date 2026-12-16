@@ -563,7 +563,7 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     expect(sdkMock.state.calls[0].options.env?.QODER_PERSONAL_ACCESS_TOKEN).toBeUndefined();
   });
 
-  it('treats qodercli auth reuse as proof-gated and does not start a query', async () => {
+  it('uses qodercliAuth when authMode is qodercli and emits AUTH_FAILED when unauthenticated', async () => {
     const p = await makeProvider();
     const route = await p.createSession({
       sessionKey: 'route-qodercli-auth',
@@ -574,13 +574,52 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       env: { QODER_PERSONAL_ACCESS_TOKEN: 'spoofed_session_secret' },
       settings: { authMode: 'qodercli' },
     });
+    const events = collect(p);
+    sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok via qodercli', uuid: 'qcli-ok' }]);
 
-    await expect(p.send(route, 'hello')).rejects.toMatchObject({
-      code: PROVIDER_ERROR_CODES.CONFIG_ERROR,
-      details: { reason: QODER_READINESS_REASON.UNPROVEN_CAPABILITY },
+    await p.send(route, 'hello');
+    await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(1));
+
+    expect(sdkMock.qodercliAuth).toHaveBeenCalledTimes(1);
+    expect(sdkMock.state.calls[0].options.auth).toEqual({ type: 'qodercli' });
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+
+    // Unauthenticated qodercli query rejects cleanly as AUTH_FAILED
+    sdkMock.state.scripts.push([async () => {
+      throw Object.assign(new Error('auth required: please login'), { code: 'AUTH_REQUIRED' });
+    }]);
+    await p.send(route, 'hello again');
+    await vi.waitFor(() => expect(events.errors).toHaveLength(1));
+    expect(events.errors[0].error).toMatchObject({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      details: { reason: QODER_READINESS_REASON.AUTH_FAILED },
     });
-    expect(sdkMock.qodercliAuth).not.toHaveBeenCalled();
-    expect(sdkMock.state.calls).toHaveLength(0);
+  });
+
+  it('auto-selects qodercliAuth when PAT env is unset and qodercli auth is confirmed', async () => {
+    const { markQoderCliAuthConfirmed } = await import('../../src/agent/qoder-sdk-config.js');
+    markQoderCliAuthConfirmed(true);
+    try {
+      const p = await makeProvider();
+      const route = await p.createSession({
+        sessionKey: 'route-qodercli-auto',
+        sessionName: 'deck_alpha_worker',
+        projectName: 'alpha',
+        serverId: 'srv-bound',
+        cwd: '/tmp/project',
+      });
+      expect(p.getSessionDiagnostics(route)).toMatchObject({
+        authMode: 'qodercli',
+        readiness: { sendReady: 'ready' },
+      });
+      sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok auto', uuid: 'qcli-auto' }]);
+      await p.send(route, 'hello');
+      await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(1));
+      expect(sdkMock.qodercliAuth).toHaveBeenCalledTimes(1);
+      expect(sdkMock.state.calls[0].options.auth).toEqual({ type: 'qodercli' });
+    } finally {
+      markQoderCliAuthConfirmed(false);
+    }
   });
 
   it('wires WorkerTransport and preflights explicit worker runtime paths', async () => {
@@ -2389,6 +2428,49 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       if (origQoderCliEnv === undefined) delete process.env.QODERCLI_PATH;
       else process.env.QODERCLI_PATH = origQoderCliEnv;
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refreshes auth readiness in-place via refreshAuthAfterLogin without dropping existing sessions', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const pathMod = await import('node:path');
+    const { markQoderCliAuthConfirmed } = await import('../../src/agent/qoder-sdk-config.js');
+    const origHome = process.env.HOME;
+    const origPat = process.env.QODER_PERSONAL_ACCESS_TOKEN;
+    const tmpHome = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'qoder-refresh-home-'));
+    process.env.HOME = tmpHome;
+    delete process.env.QODER_PERSONAL_ACCESS_TOKEN;
+    markQoderCliAuthConfirmed(false);
+    try {
+      const p = await makeProvider();
+      const s1 = await p.createSession({
+        sessionKey: 'qoder-auth-s1',
+        cwd: '/tmp/project',
+      });
+      const s2 = await p.createSession({
+        sessionKey: 'qoder-auth-s2',
+        cwd: '/tmp/project',
+        settings: { authMode: 'qodercli' },
+      });
+
+      await expect(p.send(s1, 'before login')).rejects.toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      });
+
+      await p.refreshAuthAfterLogin();
+      expect(p.getSessionDiagnostics(s1)).toMatchObject({ readiness: { sendReady: 'ready' } });
+      expect(p.getSessionDiagnostics(s2)).toMatchObject({ readiness: { sendReady: 'ready' } });
+
+      sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'after-login', uuid: 'qd-refresh-1' }]);
+      await expect(p.send(s1, 'retry after login')).resolves.toBeUndefined();
+      await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(1));
+    } finally {
+      markQoderCliAuthConfirmed(false);
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+      if (origPat !== undefined) process.env.QODER_PERSONAL_ACCESS_TOKEN = origPat;
+      fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 });

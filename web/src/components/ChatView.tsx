@@ -46,6 +46,8 @@ import { isPreviewHandleRefreshableFailure } from '@shared/direct-file-transfer.
 import { forgetAttachmentPreview, getAttachmentPreview } from '../attachment-preview-cache.js';
 import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
 import { ConfirmButton } from './ConfirmButton.js';
+import { isAutoLoginCapableAgentType, type AutoLoginCapableAgentType } from '@shared/provider-auth.js';
+import { PROVIDER_ERROR_CODES } from '@shared/provider-error-codes.js';
 /**
  * ChatView — renders TimelineEvent[] as a chat-style view.
  * Merges consecutive streaming assistant.text events into single blocks.
@@ -376,6 +378,8 @@ interface ViewItem {
   taskPairNotification?: Record<string, unknown>;
   /** Chronological entries when multiple events for the same taskId merged into one card. */
   taskPairMergedEvents?: TaskPairMergedEventEntry[];
+  providerErrorCode?: string;
+  providerErrorAgentId?: string;
   /** All events in a collapsed tool group (first, middle..., last) */
   toolEvents?: TimelineEvent[];
   /** memory.context events linked to this event via relatedToEventId */
@@ -426,6 +430,9 @@ interface AssistantBlockProps {
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   ttsSpeaking?: boolean;
   onToggleSpeak?: (messageId: string, rawText: string) => void;
+  providerErrorCode?: string;
+  providerErrorAgentId?: AutoLoginCapableAgentType;
+  onSignInProvider?: (agentId: AutoLoginCapableAgentType) => void;
 }
 
 const USER_MESSAGE_COLLAPSE_LINE_LIMIT = 10;
@@ -1929,6 +1936,8 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
   let pendingExecutionState: SupervisionExecutionState | undefined;
   let pendingDelegationMetadata: Record<string, unknown> | undefined;
   let pendingTaskPairNotification: Record<string, unknown> | undefined;
+  let pendingProviderErrorCode: string | undefined;
+  let pendingProviderErrorAgentId: string | undefined;
   let pendingTools: TimelineEvent[] = [];
   let deferredEvents: TimelineEvent[] = [];
 
@@ -1951,6 +1960,8 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
         ...(pendingExecutionState ? { executionState: pendingExecutionState } : {}),
         ...(pendingDelegationMetadata ? { delegationMetadata: pendingDelegationMetadata } : {}),
         ...(notification ? { taskPairNotification: notification.payload } : {}),
+        ...(pendingProviderErrorCode ? { providerErrorCode: pendingProviderErrorCode } : {}),
+        ...(pendingProviderErrorAgentId ? { providerErrorAgentId: pendingProviderErrorAgentId } : {}),
         ts: pendingFirstTs,
         lastTs: pendingLastTs,
       });
@@ -1961,6 +1972,8 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
       pendingExecutionState = undefined;
       pendingDelegationMetadata = undefined;
       pendingTaskPairNotification = undefined;
+      pendingProviderErrorCode = undefined;
+      pendingProviderErrorAgentId = undefined;
     }
   };
 
@@ -2036,6 +2049,12 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
       if (delegationMetadata) pendingDelegationMetadata = delegationMetadata;
       if (executionState) pendingExecutionState = executionState;
       if (rawNotification) pendingTaskPairNotification = rawNotification.payload;
+      if (typeof event.payload.providerErrorCode === 'string') {
+        pendingProviderErrorCode = event.payload.providerErrorCode;
+      }
+      if (typeof event.payload.providerId === 'string') {
+        pendingProviderErrorAgentId = event.payload.providerId;
+      }
       pendingLastTs = event.ts;
       if (text) pendingText.push(text);
       pendingEventIds.push(event.eventId);
@@ -2246,6 +2265,8 @@ function viewItemRevision(item: ViewItem): string {
       item.lastTs ?? 0,
       item.assistantAutomation === true ? 'automation' : '',
       item.executionState ?? '',
+      item.providerErrorCode ?? '',
+      item.providerErrorAgentId ?? '',
       textRevision(item.text),
       mergedRevision,
     ].join(':');
@@ -3993,7 +4014,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -8223,6 +8244,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   />
                 );
               }
+              const resolvedSignInAgent = item.providerErrorAgentId ?? agentType ?? undefined;
+              const signInAgentId = !readOnlyFiles && !scopeFilesToSession && ws && isAutoLoginCapableAgentType(resolvedSignInAgent)
+                ? resolvedSignInAgent
+                : undefined;
               return (
                 <AssistantBlock
                   key={item.key}
@@ -8251,6 +8276,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   onOpenLocalWebPreview={onOpenLocalWebPreview}
                   ttsSpeaking={ttsState.status === 'speaking' && ttsState.activeMessageId === blockId}
                   onToggleSpeak={!preview && ttsSupported ? handleToggleSpeak : undefined}
+                  providerErrorCode={item.providerErrorCode}
+                  providerErrorAgentId={signInAgentId}
+                  onSignInProvider={signInAgentId && ws ? (id) => { ws.startProviderAuth(id, sessionId ?? undefined, 'manual'); } : undefined}
                 />
               );
             }
@@ -9392,6 +9420,9 @@ const AssistantBlock = memo(function AssistantBlock({
   onOpenLocalWebPreview,
   ttsSpeaking,
   onToggleSpeak,
+  providerErrorCode,
+  providerErrorAgentId,
+  onSignInProvider,
 }: AssistantBlockProps) {
   const { t } = useTranslation();
   const status = executionState === SUPERVISION_EXECUTION_STATES.WAITING
@@ -9411,6 +9442,21 @@ const AssistantBlock = memo(function AssistantBlock({
       data-event-id={eventId}
     >
       {text && <ChatMarkdown text={displayText} cacheKey={eventId} streaming={streaming} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} />}
+      {providerErrorCode === PROVIDER_ERROR_CODES.AUTH_FAILED && !streaming && providerErrorAgentId && onSignInProvider && (
+        <div class="chat-auth-signin-row">
+          <button
+            type="button"
+            class="chat-auth-signin-btn"
+            data-testid="chat-auth-signin-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSignInProvider(providerErrorAgentId);
+            }}
+          >
+            {t('provider_auth.sign_in_btn')}
+          </button>
+        </div>
+      )}
       {status && (
         <span
           class={`chat-execution-status-chip ${status.className}`}

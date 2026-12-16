@@ -6841,5 +6841,28 @@
     "connecting": "接続中...",
     "open_failed": "セッションの読み込みに失敗しました",
     "retry": "再試行"
+  },
+  "provider_auth": {
+    "title": "{{provider}} にサインイン",
+    "sign_in_btn": "サインイン",
+    "open_link": "ログインページを開く",
+    "user_code_label": "確認コード",
+    "sign_in_prompt": "{{provider}} を開始する前にログインが必要です。",
+    "qr_alt": "{{provider}} ログイン QR コード",
+    "qr_hint": "スマートフォンで QR コードを読み取るか、下のリンクを開いてください。",
+    "code_input_label": "認証コードまたはコールバック URL",
+    "code_input_placeholder": "認証コードまたは http://localhost/... URL を貼り付け",
+    "submit_code": "確認",
+    "cancel_login": "ログインをキャンセル",
+    "retry_login": "再試行",
+    "succeeded_hint": "{{provider}} へのサインインが完了しました。メッセージを再送信できます。",
+    "status": {
+      "starting": "{{provider}} のログインを開始しています...",
+      "awaiting_user": "ブラウザで承認するか、QR コードを読み取って完了してください。",
+      "completing": "サインインを確認中...",
+      "succeeded": "{{provider}} にサインインしました。",
+      "failed": "{{provider}} のサインインに失敗しました。",
+      "cancelled": "{{provider}} のサインインがキャンセルされました。"
+    }
   }
 }

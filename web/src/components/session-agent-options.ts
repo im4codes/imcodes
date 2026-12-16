@@ -261,6 +261,14 @@ export function getSessionAgentLabel(
   return choice.labelKey ? t(choice.labelKey) : choice.fallbackLabel;
 }
 
+export function getSessionAgentLabelById(
+  t: (key: string, params?: Record<string, unknown>) => string,
+  agentId: string,
+): string {
+  const match = SESSION_AGENT_CHOICES.find((choice) => choice.id === agentId);
+  return match ? getSessionAgentLabel(t, match) : agentId;
+}
+
 /** Frontend selection policy only; historical types and backend parsing stay intact. */
 export function isSessionAgentTypeSelectable(agentType: string): boolean {
   return agentType !== CLAUDE_CODE_CLI_SDK_AGENT_TYPE && agentType !== 'gemini' && agentType !== 'gemini-sdk';

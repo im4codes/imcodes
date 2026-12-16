@@ -48,11 +48,16 @@ import type { TransportAttachment } from '../../../shared/transport-attachments.
 import { MEMORY_MCP_DEGRADED_REASON, MEMORY_MCP_STATUS, type MemoryMcpProviderStatusView } from '../../../shared/memory-ws.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../shared/memory-mcp-server-name.js';
 import { SESSION_CONTROL_METADATA_COMMAND_FIELD, isSessionControlCommandText } from '../../../shared/session-control-commands.js';
+import { execFileOffMainIdempotent } from '../../util/exec-helper.js';
 import {
   QODER_PROVIDER_ID,
   QODER_READINESS_REASON,
+  type QoderAuthMode,
   type QoderTransportConfig,
+  hasQoderCliCredentialHint,
   inspectQoderSdkPackage,
+  isQoderCliAuthConfirmedInProcess,
+  markQoderCliAuthConfirmed,
   normalizeQoderTransportConfig,
   previewQoderValue,
   redactQoderDiagnostic,
@@ -60,7 +65,7 @@ import {
   resolveQoderStandaloneCliPathSync,
   sanitizeQoderValue,
 } from '../qoder-sdk-config.js';
-import { normalizeTransportCwd } from '../transport-paths.js';
+import { prepareSpawnCommand, resolveExecutableForSpawn, normalizeTransportCwd } from '../transport-paths.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import { composeProviderSystemText } from '../provider-context-routing.js';
 import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
@@ -84,6 +89,28 @@ import {
 
 type QoderSdkModule = typeof import('@qoder-ai/qoder-agent-sdk');
 type QoderSdkPackageMetadata = Awaited<ReturnType<typeof inspectQoderSdkPackage>>;
+
+let qoderCliStatusProbeOverride: ((cliPath: string) => Promise<boolean>) | undefined;
+
+export function __setQoderCliStatusProbeForTests(probe?: (cliPath: string) => Promise<boolean>): void {
+  qoderCliStatusProbeOverride = probe;
+}
+
+async function defaultProbeQoderCliLoggedIn(cliPath: string): Promise<boolean> {
+  try {
+    const resolved = resolveExecutableForSpawn(cliPath, process.env);
+    const prepared = prepareSpawnCommand(resolved, ['status'], process.env);
+    const { stdout, stderr } = await execFileOffMainIdempotent(prepared.command, prepared.args, {
+      timeout: 3_000,
+      windowsHide: true,
+      ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    } as Parameters<typeof execFileOffMainIdempotent>[2]);
+    const combined = `${String(stdout ?? '')}\n${String(stderr ?? '')}`;
+    return /Account:\s*(?!Not logged in\b)\S+/i.test(combined);
+  } catch {
+    return false;
+  }
+}
 
 type QoderReadinessValue = 'ready' | 'degraded' | 'missing' | 'unknown';
 
@@ -488,11 +515,32 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
       const runtime = await resolveDefaultQoderProcessRuntime({
         bundledCliPresent: metadata?.bundledQoderCliPresent === true,
       });
+      const defaultNorm = normalizeQoderTransportConfig(config);
+      const defaultCfg = defaultNorm.ok ? defaultNorm.config : undefined;
+      if (
+        defaultCfg
+        && !defaultCfg.authModeExplicit
+        && !process.env[defaultCfg.accessTokenEnvVar]?.trim()
+        && !isQoderCliAuthConfirmedInProcess()
+        && !hasQoderCliCredentialHint()
+        && runtime.ready
+        && (qoderCliStatusProbeOverride || (process.env.VITEST !== 'true' && process.env.NODE_ENV !== 'test'))
+      ) {
+        const probeCli = runtime.cliExecutablePath ?? resolveQoderStandaloneCliPathSync();
+        if (probeCli) {
+          const probe = qoderCliStatusProbeOverride ?? defaultProbeQoderCliLoggedIn;
+          if (await probe(probeCli)) {
+            markQoderCliAuthConfirmed(true);
+          }
+        }
+      }
+      const initialAuthReady = defaultCfg ? this.resolveAuthReady(defaultCfg) : null;
       this.providerReadiness.runtimeReady = runtime.ready ? 'ready' : 'degraded';
-      this.providerReadiness.sendReady = 'degraded';
-      this.providerReadiness.reasons = runtime.ready
-        ? [QODER_READINESS_REASON.AUTH_MISSING]
-        : [QODER_READINESS_REASON.RUNTIME_MISSING, QODER_READINESS_REASON.AUTH_MISSING];
+      this.providerReadiness.sendReady = runtime.ready && initialAuthReady?.ready ? 'ready' : 'degraded';
+      this.providerReadiness.reasons = [
+        ...(runtime.ready ? [] : [QODER_READINESS_REASON.RUNTIME_MISSING]),
+        ...(initialAuthReady?.ready ? [] : [initialAuthReady?.reason || QODER_READINESS_REASON.AUTH_MISSING]),
+      ];
       logger.info({
         provider: this.id,
         sdkVersion: metadata?.version,
@@ -528,6 +576,36 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
     this.sdkImportError = null;
   }
 
+  async refreshAuthAfterLogin(): Promise<void> {
+    markQoderCliAuthConfirmed(true);
+    const defaultNorm = normalizeQoderTransportConfig(this.config);
+    const defaultCfg = defaultNorm.ok ? defaultNorm.config : undefined;
+    if (defaultCfg) {
+      const runtime = await this.resolveRuntimeReadiness(defaultCfg);
+      const authReady = this.resolveAuthReady(defaultCfg);
+      this.providerReadiness.runtimeReady = runtime.value;
+      this.providerReadiness.sendReady = runtime.ready && authReady.ready ? 'ready' : 'degraded';
+      this.providerReadiness.reasons = [
+        ...runtime.reasons,
+        ...(authReady.ready ? [] : [authReady.reason]),
+      ];
+    }
+    for (const state of this.sessions.values()) {
+      const runtime = await this.resolveRuntimeReadiness(state.config);
+      const authReady = this.resolveAuthReady(state.config, state.env);
+      const mcpReasons = state.mcpStatus.status === MEMORY_MCP_STATUS.DEGRADED
+        ? (state.mcpStatus.degradedReasons ?? [])
+        : [];
+      state.readiness.runtimeReady = runtime.value;
+      state.readiness.sendReady = runtime.ready && authReady.ready ? 'ready' : 'degraded';
+      state.readiness.reasons = [
+        ...runtime.reasons,
+        ...(authReady.ready ? [] : [authReady.reason]),
+        ...mcpReasons,
+      ];
+    }
+  }
+
   async createSession(config: SessionConfig): Promise<string> {
     const routeId = config.bindExistingKey ?? config.sessionKey;
     const normalized = normalizeQoderTransportConfig(this.config, config.settings);
@@ -547,7 +625,7 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
           connected: false,
           degradedReasons: [MEMORY_MCP_DEGRADED_REASON.QODER_MCP_STATUS_UNPROVEN],
         };
-    const authReady = this.resolveAuthReady(normalized.config);
+    const authReady = this.resolveAuthReady(normalized.config, config.env);
     const runtimeReadiness = await this.resolveRuntimeReadiness(normalized.config);
     const readiness: QoderLayeredReadiness = {
       connected: true,
@@ -913,25 +991,38 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
       pendingApprovalCount: state.pendingApprovals.size,
       activeToolCount: state.activeTools.size,
       unknownMessageCount: state.lastUnknownMessages.length,
-      authMode: state.config.authMode,
-      authEnvVar: state.config.authMode === 'pat-env' ? state.config.accessTokenEnvVar : null,
+      authMode: this.resolveAuthReady(state.config, state.env).authMode,
+      authEnvVar: this.resolveAuthReady(state.config, state.env).authMode === 'pat-env' ? state.config.accessTokenEnvVar : null,
       dangerousPermissionBypass: state.config.allowDangerousPermissionBypass,
     };
   }
 
-  private resolveAuthReady(config: QoderTransportConfig): { ready: boolean; reason: string; message: string } {
+  private resolveAuthReady(
+    config: QoderTransportConfig,
+    sessionEnv?: Record<string, string>,
+  ): { ready: boolean; authMode: QoderAuthMode; reason: string; message: string } {
     if (config.authMode === 'qodercli') {
-      return {
-        ready: false,
-        reason: QODER_READINESS_REASON.UNPROVEN_CAPABILITY,
-        message: 'Qoder qodercli auth reuse is proof-gated in IM.codes v1; configure PAT env auth instead.',
-      };
+      return { ready: true, authMode: 'qodercli', reason: '', message: '' };
     }
     if (process.env[config.accessTokenEnvVar]?.trim()) {
-      return { ready: true, reason: '', message: '' };
+      return { ready: true, authMode: 'pat-env', reason: '', message: '' };
+    }
+    const hasIsolatedHomeOverride = Boolean(
+      sessionEnv?.HOME && process.env.HOME && sessionEnv.HOME !== process.env.HOME,
+    );
+    const probeEnv = sessionEnv ? { ...process.env, ...sessionEnv } : process.env;
+    if (
+      !config.authModeExplicit
+      && (
+        (isQoderCliAuthConfirmedInProcess() && !hasIsolatedHomeOverride)
+        || hasQoderCliCredentialHint({ env: probeEnv, homeDir: sessionEnv?.HOME ?? sessionEnv?.USERPROFILE })
+      )
+    ) {
+      return { ready: true, authMode: 'qodercli', reason: '', message: '' };
     }
     return {
       ready: false,
+      authMode: 'pat-env',
       reason: QODER_READINESS_REASON.AUTH_MISSING,
       message: `Qoder PAT env var ${config.accessTokenEnvVar} is not configured in the daemon environment.`,
     };
@@ -980,7 +1071,7 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
   private async assertSendReady(state: QoderSessionState): Promise<void> {
     if (this.sdkImportError) throw this.sdkImportError;
     const runtimeReadiness = await this.resolveRuntimeReadiness(state.config);
-    const authReadiness = this.resolveAuthReady(state.config);
+    const authReadiness = this.resolveAuthReady(state.config, state.env);
     state.readiness.runtimeReady = runtimeReadiness.value;
     state.readiness.sendReady = runtimeReadiness.ready && authReadiness.ready ? 'ready' : 'degraded';
     state.readiness.reasons = [
@@ -999,8 +1090,8 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
         : PROVIDER_ERROR_CODES.AUTH_FAILED;
       throw this.makeError(code, authReadiness.message, false, {
         reason: authReadiness.reason,
-        authMode: state.config.authMode,
-        accessTokenEnvVar: state.config.authMode === 'pat-env' ? state.config.accessTokenEnvVar : undefined,
+        authMode: authReadiness.authMode,
+        accessTokenEnvVar: authReadiness.authMode === 'pat-env' ? state.config.accessTokenEnvVar : undefined,
       });
     }
   }
@@ -1049,6 +1140,7 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
       strictMcpConfig: true,
       allowedMcpServerNames: [IMCODES_MEMORY_MCP_SERVER_NAME],
       onAuthExpired: () => {
+        markQoderCliAuthConfirmed(false);
         state.readiness.sendReady = 'degraded';
         state.readiness.reasons = [...new Set([...state.readiness.reasons, QODER_READINESS_REASON.AUTH_FAILED])];
       },
@@ -1089,7 +1181,7 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
 
   private buildAuthOptions(state: QoderSessionState): QoderAuthOptions {
     if (!this.sdk) throw new Error('Qoder SDK not loaded');
-    if (state.config.authMode === 'qodercli') return this.sdk.qodercliAuth();
+    if (this.resolveAuthReady(state.config, state.env).authMode === 'qodercli') return this.sdk.qodercliAuth();
     return this.sdk.accessTokenFromEnv(state.config.accessTokenEnvVar);
   }
 

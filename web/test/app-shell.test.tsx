@@ -8,6 +8,7 @@ import { createPortal } from 'preact/compat';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
 import { DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
+import { PROVIDER_AUTH_MSG, PROVIDER_AUTH_STATUS } from '@shared/provider-auth.js';
 import { CHAT_MESSAGE_ORIGINS } from '@shared/chat-message-origin.js';
 import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@shared/push-notifications.js';
 import { clearAllSupervisionTaskConsoleCaches } from '../src/supervision-task-console-cache.js';
@@ -142,6 +143,10 @@ const {
     repoDetect: ReturnType<typeof vi.fn>;
     resumeConnection: ReturnType<typeof vi.fn>;
     reconnectNow: ReturnType<typeof vi.fn>;
+    startProviderAuth: ReturnType<typeof vi.fn>;
+    cancelProviderAuth: ReturnType<typeof vi.fn>;
+    submitProviderAuthCode: ReturnType<typeof vi.fn>;
+    onProviderAuthStart: (handler: (agentId: string, trigger: 'auto' | 'manual') => void) => () => void;
     openMachineTerminal: ReturnType<typeof vi.fn>;
     attachMachineTerminal: ReturnType<typeof vi.fn>;
     closeMachineTerminal: ReturnType<typeof vi.fn>;
@@ -464,6 +469,18 @@ vi.mock('../src/ws-client.js', () => ({
     onLatency(handler: ((ms: number) => void) | null): void {
       this.latencyHandler = handler;
     }
+
+    providerAuthStartHandlers = new Set<(agentId: string, trigger: 'auto' | 'manual') => void>();
+    onProviderAuthStart(handler: (agentId: string, trigger: 'auto' | 'manual') => void): () => void {
+      this.providerAuthStartHandlers.add(handler);
+      return () => { this.providerAuthStartHandlers.delete(handler); };
+    }
+    startProviderAuth = vi.fn((agentId: string, _sessionName?: string, trigger: 'auto' | 'manual' = 'manual') => {
+      for (const h of this.providerAuthStartHandlers) h(agentId, trigger);
+      return true;
+    });
+    cancelProviderAuth = vi.fn(() => true);
+    submitProviderAuthCode = vi.fn(() => true);
 
     onPongLiveness(handler: (() => void) | null): void {
       this.pongLivenessHandler = handler;
@@ -29860,4 +29877,73 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       nativeState.value = false;
     }
   }, 20_000);
+
+  it('reopens a dismissed ProviderAuthModal on manual startProviderAuth for the same active flowId without clobbering on unrelated stale terminal frames', async () => {
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      const ws = await getActiveWsClient();
+
+      // Auto-triggered login flow opens modal
+      await act(async () => {
+        ws.emit({
+          type: PROVIDER_AUTH_MSG.STATE,
+          flowId: 'flow_cb_same',
+          agentId: 'codebuddy-cn',
+          status: PROVIDER_AUTH_STATUS.AWAITING_USER,
+          authUrl: 'https://copilot.tencent.com/login?code=1',
+          sessionName: 'deck_alpha_brain',
+          updatedAt: 1_700_000_000_000,
+        });
+      });
+      expect(screen.getByTestId('provider-auth-modal')).toBeTruthy();
+
+      // Dismiss modal -> suppressed for passive auto updates of same flowId
+      fireEvent.click(screen.getByTestId('provider-auth-close-btn'));
+      expect(screen.queryByTestId('provider-auth-modal')).toBeNull();
+
+      await act(async () => {
+        ws.emit({
+          type: PROVIDER_AUTH_MSG.STATE,
+          flowId: 'flow_cb_same',
+          agentId: 'codebuddy-cn',
+          status: PROVIDER_AUTH_STATUS.AWAITING_USER,
+          authUrl: 'https://copilot.tencent.com/login?code=1',
+          sessionName: 'deck_alpha_brain',
+          updatedAt: 1_700_000_000_100,
+        });
+      });
+      expect(screen.queryByTestId('provider-auth-modal')).toBeNull();
+
+      // Explicit manual trigger immediately & via daemon snapshot re-opens the dismissed flow
+      await act(async () => {
+        ws.startProviderAuth('codebuddy-cn', 'deck_alpha_brain', 'manual');
+        ws.emit({
+          type: PROVIDER_AUTH_MSG.STATE,
+          flowId: 'flow_cb_same',
+          agentId: 'codebuddy-cn',
+          status: PROVIDER_AUTH_STATUS.AWAITING_USER,
+          authUrl: 'https://copilot.tencent.com/login?code=1',
+          sessionName: 'deck_alpha_brain',
+          updatedAt: 1_700_000_000_200,
+        });
+      });
+      expect(screen.getByTestId('provider-auth-modal')).toBeTruthy();
+
+      // Stale terminal frame from a different older flow must not close/overwrite active flow
+      await act(async () => {
+        ws.emit({
+          type: PROVIDER_AUTH_MSG.STATE,
+          flowId: 'flow_older_stale',
+          agentId: 'trae-cli',
+          status: PROVIDER_AUTH_STATUS.CANCELLED,
+          updatedAt: 1_700_000_000_250,
+        });
+      });
+      expect(screen.getByTestId('provider-auth-modal')).toBeTruthy();
+      expect(screen.getByTestId('provider-auth-open-link')).toBeTruthy();
+    } finally {
+      view.unmount();
+    }
+  });
 });

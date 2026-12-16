@@ -11,6 +11,7 @@ import {
 import { patchSession, patchSubSession } from '../api.js';
 import { saveAgyModelPreference } from '../agy-model-preference.js';
 import { useAgentAvailability } from '../hooks/useAgentAvailability.js';
+import { isAutoLoginCapableAgentType, type AutoLoginCapableAgentType } from '@shared/provider-auth.js';
 import { AgentInstallControl } from './AgentInstallControl.js';
 import { useCcPresets } from '../hooks/useCcPresets.js';
 import { isShareScopedState } from '../tab-sharing-ui.js';
@@ -76,11 +77,18 @@ interface CrossSdkPreviewCatalogProps {
   effectivePresetEntry?: CcPreset | null;
   switching: boolean;
   refreshNonce: number;
+  canSignIn?: boolean;
+  onSignIn?: () => void;
   onDynamicStateChange?: (state: { identity: string; loading: boolean; error?: string }) => void;
   onSelectCrossModel: (modelId: string | null) => void;
 }
 
-function renderDynamicModelStatus(loading: boolean, error: string | undefined, loadingLabel: string) {
+function renderDynamicModelStatus(
+  loading: boolean,
+  error: string | undefined,
+  loadingLabel: string,
+  signInControl?: { label: string; disabled: boolean; onClick: () => void } | null,
+) {
   return (
     <>
       {loading && (
@@ -92,6 +100,17 @@ function renderDynamicModelStatus(loading: boolean, error: string | undefined, l
         <div class="quick-sdk-error-row" role="alert" data-testid="quick-sdk-model-error">
           {error}
         </div>
+      )}
+      {signInControl && (
+        <button
+          type="button"
+          class="quick-sdk-signin-btn"
+          data-testid="quick-sdk-signin-btn"
+          disabled={signInControl.disabled}
+          onClick={signInControl.onClick}
+        >
+          {signInControl.label}
+        </button>
       )}
     </>
   );
@@ -111,6 +130,8 @@ function CrossSdkPreviewCatalog({
   effectivePresetEntry,
   switching,
   refreshNonce,
+  canSignIn = false,
+  onSignIn,
   onDynamicStateChange,
   onSelectCrossModel,
 }: CrossSdkPreviewCatalogProps) {
@@ -188,7 +209,14 @@ function CrossSdkPreviewCatalog({
         )}
       </button>
 
-      {renderDynamicModelStatus(catalog.loading, dynamicModels.error, t('session.quickSwitch.loadingModels'))}
+      {renderDynamicModelStatus(
+        catalog.loading,
+        dynamicModels.error,
+        t('session.quickSwitch.loadingModels'),
+        canSignIn && onSignIn && !catalog.loading && (Boolean(dynamicModels.error) || dynamicModels.isAuthenticated === false || catalog.models.length === 0)
+          ? { label: t('provider_auth.sign_in_btn'), disabled: switching, onClick: onSignIn }
+          : null,
+      )}
 
       {catalog.models.map((modelId) => {
         const label = formatTransportModelLabel(modelDetails.get(modelId) ?? modelId);
@@ -232,6 +260,7 @@ interface QuickSdkModelMenuProps {
   canRefreshSameSdkModels?: boolean;
   sameSdkModelsLoading?: boolean;
   sameSdkModelsError?: string;
+  sameSdkIsAuthenticated?: boolean;
   onRefreshSameSdkModels?: () => void;
   onSelectSameSdkModel: (model: string) => void;
   onClose: () => void;
@@ -263,6 +292,7 @@ export function QuickSdkModelMenu({
   canRefreshSameSdkModels = false,
   sameSdkModelsLoading = false,
   sameSdkModelsError,
+  sameSdkIsAuthenticated,
   onRefreshSameSdkModels,
   onSelectSameSdkModel,
   onClose,
@@ -777,6 +807,19 @@ export function QuickSdkModelMenu({
                 sameSdkModelsLoading,
                 sameSdkModelsError,
                 t('session.quickSwitch.loadingModels'),
+                !isShareSession
+                  && wsConnected
+                  && isAutoLoginCapableAgentType(currentSdk)
+                  && !sameSdkModelsLoading
+                  && (Boolean(sameSdkModelsError) || sameSdkIsAuthenticated === false || sameSdkItems.length === 0)
+                  ? {
+                      label: t('provider_auth.sign_in_btn'),
+                      disabled: actionDisabled,
+                      onClick: () => {
+                        ws?.startProviderAuth(currentSdk as AutoLoginCapableAgentType, activeSession?.name, 'manual');
+                      },
+                    }
+                  : null,
               )}
               {sameSdkItems.length > 0 ? (
                 sameSdkItems.map((item) => (
@@ -814,6 +857,12 @@ export function QuickSdkModelMenu({
                 effectivePresetEntry={matchedPreviewPreset}
                 switching={actionDisabled}
                 refreshNonce={crossSdkRefreshNonce}
+                canSignIn={!isShareSession && wsConnected && isAutoLoginCapableAgentType(previewSdk)}
+                onSignIn={() => {
+                  if (isAutoLoginCapableAgentType(previewSdk)) {
+                    ws?.startProviderAuth(previewSdk, activeSession?.name, 'manual');
+                  }
+                }}
                 onDynamicStateChange={setCrossSdkDynamicState}
                 onSelectCrossModel={(modelId) => void handleCrossSdkSwitch(previewSdk, modelId, effectivePreviewPreset)}
               />

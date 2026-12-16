@@ -196,6 +196,13 @@ import {
   validateSessionInstallAgentMessage,
 } from '../../shared/agent-availability.js';
 import {
+  PROVIDER_AUTH_MSG,
+  validateProviderAuthCancelMessage,
+  validateProviderAuthStartMessage,
+  validateProviderAuthSubmitCodeMessage,
+} from '../../shared/provider-auth.js';
+import { providerAuthManager, registerProviderAuthModelCacheInvalidator } from './provider-auth-manager.js';
+import {
   detectInstalledAgentsWithMetadata,
   type DetectInstalledAgentsResult,
 } from '../agent/agent-availability.js';
@@ -3150,6 +3157,21 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
     case AGENT_AVAILABILITY_MSG.INSTALL:
       void handleInstallAgent(cmd, serverLink);
       break;
+    case PROVIDER_AUTH_MSG.START: {
+      const parsed = validateProviderAuthStartMessage(cmd);
+      if (parsed) providerAuthManager.startAuth(parsed);
+      break;
+    }
+    case PROVIDER_AUTH_MSG.SUBMIT_CODE: {
+      const parsed = validateProviderAuthSubmitCodeMessage(cmd);
+      if (parsed) providerAuthManager.submitCode(parsed);
+      break;
+    }
+    case PROVIDER_AUTH_MSG.CANCEL: {
+      const parsed = validateProviderAuthCancelMessage(cmd);
+      if (parsed) void providerAuthManager.cancelAuth(parsed);
+      break;
+    }
     case 'subsession.read_response':
       void handleSubSessionReadResponse(cmd, serverLink);
       break;
@@ -4120,7 +4142,17 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
     const message = describeTransportSendError(err);
     const errorCode = extractErrorCode(err);
     try { serverLink.send({ type: 'session.error', project, message, ...(errorCode ? { errorCode } : {}) }); } catch { /* ignore */ }
+    maybeStartAutoAuthForCommandError(agentType, errorCode, sessionName);
   }
+}
+
+function maybeStartAutoAuthForCommandError(
+  agentType: string | undefined,
+  errorCode: string | undefined,
+  sessionName?: string,
+): void {
+  if (!agentType || errorCode !== PROVIDER_ERROR_CODES.AUTH_FAILED) return;
+  providerAuthManager.maybeStartAutoAuth(agentType, { code: errorCode }, sessionName);
 }
 
 function extractErrorCode(err: unknown): string | undefined {
@@ -4259,6 +4291,11 @@ async function handleRestart(cmd: Record<string, unknown>, serverLink: ServerLin
               ...(errorCode ? { errorCode } : {}),
             });
           } catch { /* ignore */ }
+          maybeStartAutoAuthForCommandError(
+            (typeof cmd.agentType === 'string' ? cmd.agentType : undefined) ?? record.agentType,
+            errorCode,
+            sessionName,
+          );
           sendRestartResponse(serverLink, 'session.restart_response', cmd.requestId, { ok: false, rejected: true, error: message, ...(errorCode ? { errorCode } : {}), restartEpoch });
           await handleGetSessions(serverLink);
           throw err;
@@ -10203,6 +10240,7 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
           { source: 'daemon', confidence: 'high' },
         );
         emitSubSessionStartError(e);
+        maybeStartAutoAuthForCommandError(type, extractErrorCode(e), sessionName);
       }
     });
     return;
@@ -10340,6 +10378,11 @@ async function handleSubSessionRestart(cmd: Record<string, unknown>, serverLink:
             ...(errorCode ? { errorCode } : {}),
           });
         } catch { /* ignore */ }
+        maybeStartAutoAuthForCommandError(
+          (typeof cmd.agentType === 'string' ? cmd.agentType : undefined) ?? record.agentType,
+          errorCode,
+          sName,
+        );
         sendRestartResponse(serverLink, 'subsession.restart_response', cmd.requestId, { ok: false, rejected: true, error: message, ...(errorCode ? { errorCode } : {}), restartEpoch });
         try {
           await sendSubSessionSync(serverLink, id, undefined, getSubSessionSyncOptions(sName));
@@ -16591,6 +16634,10 @@ export function __invalidateTransportListModelsCacheForTests(reason = 'test'): v
 export function __resolveTransportListModelsCacheTtlMsForTests(): number {
   return resolveTransportListModelsCacheTtlMs();
 }
+
+registerProviderAuthModelCacheInvalidator((reason) => {
+  invalidateTransportListModelsCache(reason);
+});
 
 // ── File search tiebreakers for fzf (exported for unit testing) ──────────────
 
