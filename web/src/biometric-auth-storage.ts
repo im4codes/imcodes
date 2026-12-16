@@ -1,6 +1,10 @@
 /**
  * Shared storage primitives for server-scoped and multi-account native credentials.
  */
+import { raceWithTimeout } from './util/async-timeout.js';
+
+const NATIVE_PREFS_TIMEOUT_MS = 2_500;
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const isBiometricNative = (): boolean => typeof (globalThis as any).Capacitor?.isNativePlatform === 'function' && (globalThis as any).Capacitor.isNativePlatform();
 
@@ -47,7 +51,11 @@ export async function readStoredValue(key: string): Promise<string | null> {
   if (!isBiometricNative()) return localStorage.getItem(key);
   try {
     const { Preferences } = await import('@capacitor/preferences');
-    const { value } = await Preferences.get({ key });
+    const { value } = await raceWithTimeout(
+      Preferences.get({ key }),
+      NATIVE_PREFS_TIMEOUT_MS,
+      () => ({ value: null }),
+    );
     return value ?? localStorage.getItem(key);
   } catch {
     return localStorage.getItem(key);
@@ -59,10 +67,19 @@ export async function writeStoredValue(key: string, value: string): Promise<void
     localStorage.setItem(key, value);
     return;
   }
+  let completed = false;
   try {
     const { Preferences } = await import('@capacitor/preferences');
-    await Preferences.set({ key, value });
-    localStorage.removeItem(key);
+    completed = await raceWithTimeout(
+      Preferences.set({ key, value }).then(() => true),
+      NATIVE_PREFS_TIMEOUT_MS,
+      () => false,
+    );
+    if (completed) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, value);
+    }
   } catch {
     localStorage.setItem(key, value);
   }
@@ -73,7 +90,11 @@ export async function removeStoredValue(key: string): Promise<void> {
   if (!isBiometricNative()) return;
   try {
     const { Preferences } = await import('@capacitor/preferences');
-    await Preferences.remove({ key });
+    await raceWithTimeout(
+      Preferences.remove({ key }).then(() => undefined),
+      NATIVE_PREFS_TIMEOUT_MS,
+      () => undefined,
+    );
   } catch {
     // ignore
   }

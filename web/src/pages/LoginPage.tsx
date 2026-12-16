@@ -250,6 +250,8 @@ export function LoginPage({
     return readRememberedCredentials();
   })();
   const userEditedCredentialsRef = useRef(false);
+  const usernameInputRef = useRef<HTMLInputElement | null>(null);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
   const [username, setUsername] = useState(initialRemembered.username);
   const [password, setPassword] = useState(initialRemembered.password);
   const [newPassword, setNewPassword] = useState('');
@@ -1039,17 +1041,22 @@ export function LoginPage({
   };
 
   const handlePasswordLogin = async () => {
-    if (!username.trim() || !password) return;
+    const rawUsername = username || usernameInputRef.current?.value || '';
+    const trimmedUsername = rawUsername.trim();
+    const resolvedPassword = password || passwordInputRef.current?.value || '';
+    if (!trimmedUsername || !resolvedPassword) return;
+    if (username !== rawUsername) setUsername(rawUsername);
+    if (password !== resolvedPassword) setPassword(resolvedPassword);
     const attempt = startAuthAttempt();
     if (!attempt) return;
     setLoading(true);
     setError(null);
     try {
       const native = isNative();
-      const res = await passwordLogin(username.trim(), password, native);
+      const res = await passwordLogin(trimmedUsername, resolvedPassword, native);
       if (!attempt.isCurrent()) return;
       if (!multiAccountIsolationActive) {
-        persistRememberedCredentials(rememberPassword, username.trim(), password);
+        persistRememberedCredentials(rememberPassword, trimmedUsername, resolvedPassword);
       }
       if (native && serverUrl && res.passwordMustChange && !res.apiKey && res.accessToken) {
         setPendingNativeAccessToken(res.accessToken);
@@ -1067,7 +1074,7 @@ export function LoginPage({
             userId: res.userId,
             apiKey: res.apiKey,
             keyId: res.keyId,
-            username: username.trim() || null,
+            username: trimmedUsername || null,
           });
         }
       } else if (res.passwordMustChange) {
@@ -1694,30 +1701,52 @@ export function LoginPage({
         })()}
 
         {mode === 'password' && (
-          <>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handlePasswordLogin();
+            }}
+          >
             <input
+              ref={usernameInputRef}
               class="input"
               style={{ width: '100%', marginBottom: 10, boxSizing: 'border-box' }}
               type="text"
+              autoComplete="username"
               placeholder={emailAuthEnabled ? t('login.username_or_email_placeholder') : t('login.username_placeholder')}
               value={username}
               onInput={(e) => {
                 userEditedCredentialsRef.current = true;
                 setUsername((e.target as HTMLInputElement).value);
               }}
+              onChange={(e) => {
+                userEditedCredentialsRef.current = true;
+                setUsername((e.target as HTMLInputElement).value);
+              }}
               autoFocus
             />
             <input
+              ref={passwordInputRef}
               class="input"
               style={{ width: '100%', marginBottom: 10, boxSizing: 'border-box' }}
               type="password"
+              autoComplete="current-password"
               placeholder={t('login.password_placeholder')}
               value={password}
               onInput={(e) => {
                 userEditedCredentialsRef.current = true;
                 setPassword((e.target as HTMLInputElement).value);
               }}
-              onKeyDown={(e) => e.key === 'Enter' && handlePasswordLogin()}
+              onChange={(e) => {
+                userEditedCredentialsRef.current = true;
+                setPassword((e.target as HTMLInputElement).value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handlePasswordLogin();
+                }
+              }}
             />
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 16 }}>
               <label
@@ -1766,10 +1795,14 @@ export function LoginPage({
               )}
             </div>
             <button
+              type="submit"
               class="btn btn-primary"
               style={{ width: '100%', marginBottom: 10 }}
-              onClick={handlePasswordLogin}
-              disabled={loading || !username.trim() || !password}
+              onClick={(e) => {
+                e.preventDefault();
+                void handlePasswordLogin();
+              }}
+              disabled={loading}
             >
               {loading ? t('common.loading') : t('login.signin')}
             </button>
@@ -1797,6 +1830,7 @@ export function LoginPage({
             </button>
 
             <button
+              type="button"
               class="btn btn-ghost"
               style={{ width: '100%', marginBottom: 10 }}
               onClick={() => {
@@ -1835,6 +1869,7 @@ export function LoginPage({
             </button>
 
             <button
+              type="button"
               class="btn btn-ghost"
               style={{ width: '100%' }}
               onClick={() => { setMode('buttons'); setError(null); setResetSuccessMsg(null); }}
@@ -1842,7 +1877,7 @@ export function LoginPage({
             >
               {t('common.cancel')}
             </button>
-          </>
+          </form>
         )}
 
         {mode === 'password_register' && (

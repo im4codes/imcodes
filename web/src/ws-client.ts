@@ -2823,12 +2823,14 @@ export class WsClient {
             method: 'POST',
             body: JSON.stringify({ target: this.shareTarget }),
             signal: ticketAbort.signal,
+            timeoutMs: false,
             ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
           })
           : apiFetch<{ ticket: string }>('/api/auth/ws-ticket', {
             method: 'POST',
             body: JSON.stringify({ serverId: this.serverId }),
             signal: ticketAbort.signal,
+            timeoutMs: false,
             ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
           }),
         ticketTimeout,

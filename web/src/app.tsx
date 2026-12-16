@@ -612,6 +612,8 @@ import { runTimelineAccountCleanup } from './timeline-account-cleanup.js';
 import { AccountSwitcher } from './components/AccountSwitcher.js';
 import { MAX_MULTI_ACCOUNTS, type CompanionAccountInfo, type SavedAccountInfo } from '@shared/multi-account.js';
 import { isNative, getServerUrl, clearServerUrl } from './native.js';
+import { raceWithTimeout } from './util/async-timeout.js';
+import { normalizeServerUrl } from './util/server-url.js';
 import { recordPerfRender } from './perf-render-debug.js';
 import { isExpandedMobileViewport, isMobileDevice, subscribeDeviceLayoutChange } from './mobile-device.js';
 import {
@@ -1789,21 +1791,32 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const activeAuthAttemptSettlementsRef = useRef(new Set<Promise<void>>());
   const authCredentialCleanupCountRef = useRef(0);
   const [authCredentialCleanupPending, setAuthCredentialCleanupPending] = useState(false);
+  const AUTH_CREDENTIAL_CLEANUP_FAILSAFE_MS = 8_000;
   const holdAuthCredentialCleanupGate = useCallback(() => {
     authCredentialCleanupCountRef.current += 1;
     setAuthCredentialCleanupPending(true);
     let released = false;
-    return () => {
+    let failsafeTimer: ReturnType<typeof setTimeout> | null = null;
+    const release = () => {
       if (released) return;
       released = true;
+      if (failsafeTimer !== null) {
+        clearTimeout(failsafeTimer);
+        failsafeTimer = null;
+      }
       authCredentialCleanupCountRef.current = Math.max(
         0,
         authCredentialCleanupCountRef.current - 1,
       );
-      if (authCredentialCleanupCountRef.current === 0) {
+      if (authCredentialCleanupCountRef.current === 0 && appMountedRef.current) {
         setAuthCredentialCleanupPending(false);
       }
     };
+    failsafeTimer = setTimeout(() => {
+      failsafeTimer = null;
+      release();
+    }, AUTH_CREDENTIAL_CLEANUP_FAILSAFE_MS);
+    return release;
   }, []);
   const beginAuthAttempt = useCallback(() => {
     // Explicit user authentication outranks startup verification and every
@@ -1923,7 +1936,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // has completed. Native credential deletion is unconditional, so allowing a
     // fresh login while it is in flight could delete the newly stored key.
     const releaseCleanupGate = holdAuthCredentialCleanupGate();
-    const stopPushPromise = isNative() ? stopAndroidBackgroundPushOnLogout().catch(() => {}) : Promise.resolve();
+    const stopPushPromise = isNative()
+      ? raceWithTimeout(stopAndroidBackgroundPushOnLogout().catch(() => {}), 2_500, () => undefined)
+      : Promise.resolve();
     authMutationGenerationRef.current += 1;
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
@@ -2145,6 +2160,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const serversLoadedRef = useRef(serversLoaded);
   serversLoadedRef.current = serversLoaded;
   const [serversSynced, setServersSynced] = useState(false);
+  const serversSyncedRef = useRef(serversSynced);
+  serversSyncedRef.current = serversSynced;
   const [selectedServerId, setSelectedServerId] = useState<string | null>(
     () => initialHashStateRef.current.serverId,
   );
@@ -2153,6 +2170,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     () => localStorage.getItem('rcc_server_name'),
   );
   const [autoEnteringRecent, setAutoEnteringRecent] = useState(false);
+  const [autoEntryAttemptSettled, setAutoEntryAttemptSettled] = useState(false);
   const [manualDashboard, setManualDashboard] = useState(false);
   const autoEntryRunRef = useRef(0);
   const [showMobileServerMenu, setShowMobileServerMenu] = useState(false);
@@ -3599,6 +3617,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     if (!isNative()) return;
     const NATIVE_STARTUP_ME_TIMEOUT_MS = 1500;
+    const NATIVE_STARTUP_HARD_TIMEOUT_MS = 4500;
     const authGeneration = authMutationGenerationRef.current;
     const isCurrentAuthGeneration = () => (
       authGeneration === authMutationGenerationRef.current
@@ -3614,14 +3633,39 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }).catch(() => {});
     let nativeReadyMarked = false;
+    let startupFailsafeTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearStartupFailsafe = () => {
+      if (startupFailsafeTimer !== null) {
+        clearTimeout(startupFailsafeTimer);
+        startupFailsafeTimer = null;
+      }
+    };
     const markNativeReady = () => {
+      clearStartupFailsafe();
       if (nativeReadyMarked) return;
       nativeReadyMarked = true;
       nativeServerUrlLoadedRef.current = true;
-      setNativeReady(true);
+      if (appMountedRef.current) setNativeReady(true);
       // Hide native splash screen immediately without extra native fade-out delay
       import('@capacitor/splash-screen').then(({ SplashScreen }) => SplashScreen.hide({ fadeOutDuration: 0 })).catch(() => {});
     };
+    startupFailsafeTimer = setTimeout(() => {
+      startupFailsafeTimer = null;
+      if (!nativeServerUrlLoadedRef.current) {
+        let fallbackUrl: string | null = null;
+        try {
+          fallbackUrl = normalizeServerUrl(localStorage.getItem('deck_server_url'));
+        } catch { /* ignore */ }
+        nativeResolvedServerUrlRef.current = fallbackUrl;
+        nativeServerUrlLoadedRef.current = true;
+        nativeServerUrlRef.current = fallbackUrl;
+        if (fallbackUrl && appMountedRef.current) {
+          setNativeServerUrl(fallbackUrl);
+          configureApi(fallbackUrl);
+        }
+      }
+      markNativeReady();
+    }, NATIVE_STARTUP_HARD_TIMEOUT_MS);
     (async () => {
       try {
         const url = await getServerUrl();
@@ -3726,6 +3770,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         markNativeReady();
       }
     })();
+    return () => {
+      clearStartupFailsafe();
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -4861,7 +4908,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const handleForeground = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const now = Date.now();
-      if (now - lastServerRefreshAtRef.current < 10_000) return;
+      if (serversSyncedRef.current && now - lastServerRefreshAtRef.current < 10_000) return;
       void loadServers();
       void refreshSharedEntries({ silent: true, coalesceInFlight: true });
     };
@@ -8944,29 +8991,56 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [activeSession, isIncognitoMainSessionName, navigableMainSessions, sessions, sessionsLoaded, setActiveSession]);
 
   useEffect(() => {
-    if (!auth || selectedServerId || !serversLoaded || servers.length === 0 || manualDashboard || aggregateViewActive) return;
+    if (!auth || selectedServerId || !serversLoaded || servers.length === 0 || manualDashboard || aggregateViewActive) {
+      autoEntryRunRef.current += 1;
+      setAutoEnteringRecent(false);
+      setAutoEntryAttemptSettled(true);
+      return;
+    }
+    const AUTO_ENTRY_WATCH_TIMEOUT_MS = 3_500;
     const runId = ++autoEntryRunRef.current;
     let cancelled = false;
+    const abortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
     setAutoEnteringRecent(true);
+    setAutoEntryAttemptSettled(false);
 
     const choose = async () => {
       const savedServerId = localStorage.getItem('rcc_server');
       const rows: WatchSessionRow[] = [];
-      await Promise.allSettled(servers.map(async (server) => {
-        const result = await apiFetch<{ sessions: WatchSessionRow[] }>(
-          `/api/watch/sessions?serverId=${encodeURIComponent(server.id)}`,
-        );
-        if (!Array.isArray(result.sessions)) return;
-        for (const row of result.sessions) {
-          if (!row || typeof row.sessionName !== 'string') continue;
-          rows.push({
-            serverId: typeof row.serverId === 'string' ? row.serverId : server.id,
-            sessionName: row.sessionName,
-            previewUpdatedAt: typeof row.previewUpdatedAt === 'number' ? row.previewUpdatedAt : undefined,
-            isSubSession: row.isSubSession === true,
-          });
+      let watchTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const watchRequests = Promise.allSettled(servers.map(async (server) => {
+          const result = await apiFetch<{ sessions: WatchSessionRow[] }>(
+            `/api/watch/sessions?serverId=${encodeURIComponent(server.id)}`,
+            {
+              timeoutMs: AUTO_ENTRY_WATCH_TIMEOUT_MS,
+              ...(abortController ? { signal: abortController.signal } : {}),
+            },
+          );
+          if (!Array.isArray(result.sessions)) return;
+          for (const row of result.sessions) {
+            if (!row || typeof row.sessionName !== 'string') continue;
+            rows.push({
+              serverId: typeof row.serverId === 'string' ? row.serverId : server.id,
+              sessionName: row.sessionName,
+              previewUpdatedAt: typeof row.previewUpdatedAt === 'number' ? row.previewUpdatedAt : undefined,
+              isSubSession: row.isSubSession === true,
+            });
+          }
+        }));
+        const watchTimeoutPromise = new Promise<void>((resolve) => {
+          watchTimeoutTimer = setTimeout(() => {
+            abortController?.abort();
+            resolve();
+          }, AUTO_ENTRY_WATCH_TIMEOUT_MS);
+        });
+        await Promise.race([watchRequests, watchTimeoutPromise]);
+      } finally {
+        if (watchTimeoutTimer !== null) {
+          clearTimeout(watchTimeoutTimer);
+          watchTimeoutTimer = null;
         }
-      }));
+      }
       if (cancelled || runId !== autoEntryRunRef.current || selectedServerIdRef.current) return;
 
       const recent = pickMostRecentMainSession(rows.filter((row) => typeof row.previewUpdatedAt === 'number'));
@@ -9037,13 +9111,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       writeSafeHashState(selection.serverId, entered);
     };
 
-    void choose().finally(() => {
-      if (!cancelled && runId === autoEntryRunRef.current) setAutoEnteringRecent(false);
-    });
+    void choose()
+      .catch(() => {})
+      .finally(() => {
+        if (appMountedRef.current && runId === autoEntryRunRef.current) {
+          setAutoEnteringRecent(false);
+          setAutoEntryAttemptSettled(true);
+        }
+      });
     return () => {
       cancelled = true;
+      abortController?.abort();
     };
-  }, [auth, manualDashboard, selectedServerId, servers, serversLoaded, setActiveSession, writeSafeHashState]);
+  }, [aggregateViewActive, auth, manualDashboard, selectedServerId, servers, serversLoaded, setActiveSession, writeSafeHashState]);
 
   const wsRef = useRef<WsClient | null>(null);
 
@@ -17746,23 +17826,38 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   ) => {
     const ownedAttempt = parentAttempt ? null : beginAuthAttempt();
     const attempt = parentAttempt ?? ownedAttempt!;
-    const targetServerUrl = submission.serverUrl;
+    const targetServerUrl = normalizeServerUrl(submission.serverUrl) ?? submission.serverUrl;
     const prevUserId = authRef.current?.userId ?? null;
     const prevApiKey = getApiKey();
     const isAddAccountSwitch = Boolean(addAccountMode && prevUserId && prevUserId !== submission.userId);
-    const isCurrentNativeContext = () =>
-      appMountedRef.current
-      && attempt.isCurrent()
-      && (authRef.current?.baseUrl ?? nativeServerUrlRef.current) === targetServerUrl;
+    const isCurrentNativeContext = () => {
+      const activeContextUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
+      const normalizedActive = activeContextUrl ? (normalizeServerUrl(activeContextUrl) ?? activeContextUrl) : null;
+      return appMountedRef.current
+        && attempt.isCurrent()
+        && normalizedActive === targetServerUrl;
+    };
 
     try {
       if (!isCurrentNativeContext()) return;
       configureApi(targetServerUrl);
-      const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>('/api/auth/user/me', {
+      const fetchCommittedMe = () => apiFetch<{ id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>('/api/auth/user/me', {
         bearerToken: submission.apiKey,
         expectedUserId: submission.userId,
         skipAuthExpired: true,
+        timeoutMs: 10_000,
       });
+      let me: { id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean };
+      try {
+        me = await fetchCommittedMe();
+      } catch (meErr) {
+        const isTransientTransport = meErr instanceof TypeError
+          || (meErr instanceof ApiError && (meErr.status === 0 || meErr.status >= 500));
+        if (!isTransientTransport || !isCurrentNativeContext()) {
+          throw meErr;
+        }
+        me = await fetchCommittedMe();
+      }
       if (!isCurrentNativeContext()) return;
 
       await runWithServerAuthStorageLock(targetServerUrl, async () => {
@@ -17786,10 +17881,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           fromUserId: isAddAccountSwitch ? prevUserId : null,
           fromApiKey: isAddAccountSwitch ? prevApiKey : null,
           requireConfirmed: true,
+          pruneUnrecoverable: !isAddAccountSwitch,
         });
         if (!isCurrentNativeContext()) return;
         if (!pushTeardown.ok) {
-          throw new Error(trans('account.switch_error_generic'));
+          const teardownStatus = typeof pushTeardown.status === 'number' ? pushTeardown.status : 409;
+          const teardownCode = pushTeardown.error || 'account_switch_failed';
+          throw new ApiError(teardownStatus, JSON.stringify({ error: teardownCode }));
         }
 
         // Phase 2: promote saved slot to active and commit runtime auth inside the same lock.
@@ -22109,7 +22207,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       <main class="main">
         <PcAppUpdateBanner onOpenDownloads={() => setShowDownloadsModal(true)} />
         <AndroidUpdateBanner onOpenDownloads={() => setShowDownloadsModal(true)} />
-        {!selectedServerId && !aggregateViewActive && !manualDashboard && (!serversLoaded || autoEnteringRecent || servers.length > 0) ? (
+        {!selectedServerId && !aggregateViewActive && !manualDashboard && (!serversLoaded || autoEnteringRecent || (servers.length > 0 && !autoEntryAttemptSettled)) ? (
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--light-text-muted, #64748b)', flexDirection: 'column', gap: 12 }}>
             <div class="spinner" />
             <div>{trans('common.loading')}</div>

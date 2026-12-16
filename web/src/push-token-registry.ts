@@ -498,11 +498,15 @@ export async function getRegisteredPushTargets(
         if (!parsed || typeof parsed.token !== 'string' || !parsed.token || typeof parsed.serverUrl !== 'string') {
           continue;
         }
+        const parsedUserId = typeof parsed.userId === 'string' && parsed.userId.trim() ? parsed.userId.trim() : null;
+        if (cleanUserId && parsedUserId && parsedUserId !== cleanUserId) {
+          continue;
+        }
         const entry: RegisteredPushTarget = {
           token: parsed.token,
           platform: (parsed.platform ?? 'android') as PushPlatform,
           serverUrl: parsed.serverUrl,
-          userId: typeof parsed.userId === 'string' ? parsed.userId : cleanUserId,
+          userId: parsedUserId ?? cleanUserId,
           generation: 0,
           confirmed: parsed.confirmed !== false,
           unregisterToken: typeof parsed.unregisterToken === 'string' ? parsed.unregisterToken : null,

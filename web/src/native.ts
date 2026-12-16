@@ -4,9 +4,15 @@
  * Native mode: reads/writes @capacitor/preferences, defaults to app.im.codes.
  */
 
-import { isLoopbackServerHostname, resolveLocaleDefaultServers, type LocaleDefaultServerRule } from '@shared/locale-default-servers.js';
+import { resolveLocaleDefaultServers, type LocaleDefaultServerRule } from '@shared/locale-default-servers.js';
 import { isUiLocale } from '@shared/ui-locale.js';
 import { detectUiLanguage } from './i18n/detect-language.js';
+import { raceWithTimeout } from './util/async-timeout.js';
+import { isValidServerUrl, normalizeServerUrl } from './util/server-url.js';
+
+export { isValidServerUrl, normalizeServerUrl };
+
+const NATIVE_PREFS_TIMEOUT_MS = 2_500;
 
 export const DEFAULT_SERVER_URL = 'https://app.im.codes';
 const PREFS_SERVER_URL_KEY = 'deck_server_url';
@@ -87,7 +93,11 @@ export async function getServerUrl(): Promise<string | null> {
   if (!isNative()) return getCurrentOrigin();
   try {
     const { Preferences } = await import('@capacitor/preferences');
-    const { value } = await Preferences.get({ key: PREFS_SERVER_URL_KEY });
+    const { value } = await raceWithTimeout(
+      Preferences.get({ key: PREFS_SERVER_URL_KEY }),
+      NATIVE_PREFS_TIMEOUT_MS,
+      () => ({ value: null }),
+    );
     return normalizeServerUrl(value ?? readLocalStorageValue(PREFS_SERVER_URL_KEY));
   } catch {
     return normalizeServerUrl(readLocalStorageValue(PREFS_SERVER_URL_KEY));
@@ -105,8 +115,16 @@ async function readPersistedServerList(): Promise<string[]> {
   let persistedCurrent: string | null = null;
   try {
     const { Preferences } = await import('@capacitor/preferences');
-    persistedList = (await Preferences.get({ key: PREFS_SERVER_LIST_KEY })).value;
-    persistedCurrent = (await Preferences.get({ key: PREFS_SERVER_URL_KEY })).value;
+    persistedList = (await raceWithTimeout(
+      Preferences.get({ key: PREFS_SERVER_LIST_KEY }),
+      NATIVE_PREFS_TIMEOUT_MS,
+      () => ({ value: null }),
+    )).value;
+    persistedCurrent = (await raceWithTimeout(
+      Preferences.get({ key: PREFS_SERVER_URL_KEY }),
+      NATIVE_PREFS_TIMEOUT_MS,
+      () => ({ value: null }),
+    )).value;
   } catch {
     // Keep going with the localStorage mirror below. The server picker should
     // never become empty just because the native Preferences bridge is late.
@@ -138,7 +156,11 @@ export async function addServerToList(url: string): Promise<void> {
   persistServerListMirror(list);
   if (!isNative()) return;
   const { Preferences } = await import('@capacitor/preferences');
-  await Preferences.set({ key: PREFS_SERVER_LIST_KEY, value: JSON.stringify(list) });
+  await raceWithTimeout(
+    Preferences.set({ key: PREFS_SERVER_LIST_KEY, value: JSON.stringify(list) }).then(() => undefined),
+    NATIVE_PREFS_TIMEOUT_MS,
+    () => undefined,
+  );
 }
 
 /** Remove a URL from the saved server list. Cannot remove any active default server. */
@@ -149,7 +171,11 @@ export async function removeServerFromList(url: string, locale?: string): Promis
   persistServerListMirror(updated);
   if (!isNative()) return;
   const { Preferences } = await import('@capacitor/preferences');
-  await Preferences.set({ key: PREFS_SERVER_LIST_KEY, value: JSON.stringify(updated) });
+  await raceWithTimeout(
+    Preferences.set({ key: PREFS_SERVER_LIST_KEY, value: JSON.stringify(updated) }).then(() => undefined),
+    NATIVE_PREFS_TIMEOUT_MS,
+    () => undefined,
+  );
 }
 
 /** Stores the selected native server URL and mirrors it locally for recovery. */
@@ -160,25 +186,22 @@ export async function setServerUrl(url: string): Promise<void> {
   await addServerToList(normalized);
   if (!isNative()) return;
   const { Preferences } = await import('@capacitor/preferences');
-  await Preferences.set({ key: PREFS_SERVER_URL_KEY, value: normalized });
+  await raceWithTimeout(
+    Preferences.set({ key: PREFS_SERVER_URL_KEY, value: normalized }).then(() => undefined),
+    NATIVE_PREFS_TIMEOUT_MS,
+    () => undefined,
+  );
 }
 
 export async function clearServerUrl(): Promise<void> {
   removeLocalStorageValue(PREFS_SERVER_URL_KEY);
   if (!isNative()) return;
   const { Preferences } = await import('@capacitor/preferences');
-  await Preferences.remove({ key: PREFS_SERVER_URL_KEY });
-}
-
-/** Client-side URL validation: must be HTTPS (except loopback HTTP for dev). */
-export function isValidServerUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol === 'http:' && isLoopbackServerHostname(parsed.hostname)) return true;
-    return parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
+  await raceWithTimeout(
+    Preferences.remove({ key: PREFS_SERVER_URL_KEY }).then(() => undefined),
+    NATIVE_PREFS_TIMEOUT_MS,
+    () => undefined,
+  );
 }
 
 function getCurrentOrigin(): string {
@@ -186,19 +209,6 @@ function getCurrentOrigin(): string {
     return globalThis.location?.origin ?? '';
   } catch {
     return '';
-  }
-}
-
-export function normalizeServerUrl(url: string | null | undefined): string | null {
-  const trimmed = String(url ?? '').trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (!isValidServerUrl(parsed.href)) return null;
-    const cleanPath = parsed.pathname.replace(/\/+$/, '');
-    return `${parsed.origin}${cleanPath}${parsed.search}${parsed.hash}`.replace(/\/+$/, '');
-  } catch {
-    return null;
   }
 }
 

@@ -16,6 +16,10 @@ import { STREAMING_SPEECH_PLUGIN_NAME } from '@shared/voice-recognition.js';
 import { normalizeEnterpriseEdition, type EnterpriseEdition } from '@shared/enterprise-contract.js';
 import { OTA_UPDATE_READY_EVENT, type OtaUpdateReadyDetail } from './app-update';
 import { isNative, getServerUrl } from './native';
+import { raceWithTimeout } from './util/async-timeout.js';
+
+const OTA_IPC_TIMEOUT_MS = 2_500;
+const OTA_MANIFEST_TIMEOUT_MS = 10_000;
 
 export { OTA_UPDATE_READY_EVENT, type OtaUpdateReadyDetail };
 
@@ -240,7 +244,11 @@ async function readOtaOwner(
   Preferences: { get: (opts: { key: string }) => Promise<{ value: string | null }> },
 ): Promise<ActiveOtaOwner | null> {
   try {
-    const { value } = await Preferences.get({ key: slot.key });
+    const { value } = await raceWithTimeout(
+      Preferences.get({ key: slot.key }),
+      OTA_IPC_TIMEOUT_MS,
+      () => ({ value: null }),
+    );
     if (value === '') {
       slot.setMemory(null);
       return null;
@@ -640,12 +648,21 @@ type NativeNextState =
   | { status: 'known'; bundleId: string }
   | { status: 'unknown' };
 
+const OTA_IPC_TIMED_OUT = Symbol('ota_ipc_timed_out');
+
 async function readNativeNextState(CapacitorUpdater: any): Promise<NativeNextState> {
   if (typeof CapacitorUpdater?.getNextBundle !== 'function') {
     return { status: 'unknown' };
   }
   try {
-    const next = await CapacitorUpdater.getNextBundle();
+    const next = await raceWithTimeout<any>(
+      CapacitorUpdater.getNextBundle(),
+      OTA_IPC_TIMEOUT_MS,
+      () => OTA_IPC_TIMED_OUT,
+    );
+    if (next === OTA_IPC_TIMED_OUT) {
+      return { status: 'unknown' };
+    }
     if (next === null || next === undefined) {
       return { status: 'known', bundleId: '' };
     }
@@ -1485,9 +1502,15 @@ async function reconcileNativeFailedUpdateRollback(
 
 async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean> {
   if (typeof CapacitorUpdater?.current !== 'function') return true;
-  let current: { bundle?: { id?: string; version?: string }; native?: string } | null = null;
+  type CurrentBundleResult = { bundle?: { id?: string; version?: string }; native?: string };
+  let current: CurrentBundleResult | null = null;
   try {
-    current = await CapacitorUpdater.current();
+    current = await raceWithTimeout<CurrentBundleResult | null>(
+      CapacitorUpdater.current() as Promise<CurrentBundleResult | null>,
+      OTA_IPC_TIMEOUT_MS,
+      () => null,
+    );
+    if (!current) return true;
   } catch {
     return true;
   }
@@ -1994,14 +2017,15 @@ async function finalizeNonDownloadCheck(
 
 async function checkForUpdate(applyNow: boolean): Promise<void> {
   const generation = ++updateCheckGeneration;
-  const serverUrl = await getServerUrl();
+  const [serverUrl, { CapacitorUpdater }, { Preferences }] = await Promise.all([
+    getServerUrl(),
+    import('@capgo/capacitor-updater'),
+    import('@capacitor/preferences'),
+  ]);
   if (generation !== updateCheckGeneration || !serverUrl) return;
 
   const normalizedServerOrigin = normalizeServerOrigin(serverUrl);
   if (!normalizedServerOrigin) return;
-
-  const { CapacitorUpdater } = await import('@capgo/capacitor-updater');
-  const { Preferences } = await import('@capacitor/preferences');
   const compiledEdition = resolveCompiledEnterpriseEdition();
   const fallbackTargetEdition = knownTargetEditionByOrigin.get(normalizedServerOrigin) ?? compiledEdition;
   const knownPreManifestEdition = knownTargetEditionByOrigin.get(normalizedServerOrigin);
@@ -2009,9 +2033,11 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   // Fetch manifest
   let rawManifestJson: unknown;
   try {
-    const res = await fetch(`${serverUrl.replace(/\/+$/, '')}/api/updates/manifest.json`, {
-      cache: 'no-cache',
-    });
+    const res = await raceWithTimeout(
+      fetch(`${serverUrl.replace(/\/+$/, '')}/api/updates/manifest.json`, { cache: 'no-cache' }),
+      OTA_MANIFEST_TIMEOUT_MS,
+      () => { throw new Error('ota_manifest_timeout'); },
+    );
     if (!res.ok) {
       await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
         applyNow,

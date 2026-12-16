@@ -1299,12 +1299,50 @@ type ApiRequestInit = RequestInit & {
   skipAuthExpired?: boolean;
   shouldNotifyAuthExpired?: () => boolean;
   accountUserId?: string | null;
+  /** Bounded per-attempt timeout in ms; pass `false` to disable automatic timeout. */
+  timeoutMs?: number | false;
 };
+
+const DEFAULT_API_REQUEST_TIMEOUT_MS = 25_000;
+const SERVER_DISCOVERY_REQUEST_TIMEOUT_MS = 8_000;
+const LOGIN_AUTH_REQUEST_TIMEOUT_MS = 12_000;
+const LONG_RUNNING_API_PATH_SEGMENTS = [
+  '/upload',
+  '/uploads',
+  '/download',
+  '/r2-relay',
+  '/speech',
+  '/tts',
+  '/capabilities',
+  '/exec',
+  '/computer-use',
+  '/cloud-docs',
+  '/upgrade',
+  '/install',
+  '/convert',
+  '/export',
+  '/import',
+  '/terminal',
+];
 
 function maybeNotifyAuthExpired(opts: ApiRequestInit, reason: string): void {
   if (opts.skipAuthExpired) return;
   if (opts.shouldNotifyAuthExpired && !opts.shouldNotifyAuthExpired()) return;
   _onAuthExpired?.(reason);
+}
+
+function isTransferOrLongRunningRequest(path: string, fetchOpts: RequestInit): boolean {
+  const body = fetchOpts.body;
+  if (
+    (typeof FormData !== 'undefined' && body instanceof FormData)
+    || (typeof Blob !== 'undefined' && body instanceof Blob)
+    || (typeof ArrayBuffer !== 'undefined' && (body instanceof ArrayBuffer || ArrayBuffer.isView(body)))
+    || (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream)
+  ) {
+    return true;
+  }
+  const normalized = normalizeApiPath(path);
+  return LONG_RUNNING_API_PATH_SEGMENTS.some((seg) => normalized.includes(seg));
 }
 
 async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _baseUrl, cookieEpoch?: number): Promise<Response> {
@@ -1314,9 +1352,11 @@ async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _base
     skipAuthExpired: _skipAuthExpired,
     shouldNotifyAuthExpired: _shouldNotifyAuthExpired,
     accountUserId: _accountUserId,
+    timeoutMs,
     ...fetchOpts
   } = opts;
-  const effectiveBearer = bearerToken?.trim() || _apiKey;
+  const preAuthAnonymous = isPreAuthAnonymousPath(path);
+  const effectiveBearer = bearerToken?.trim() || (preAuthAnonymous ? null : _apiKey);
   const signal = fetchOpts.signal;
   throwIfAborted(signal);
   assertCookieEpoch(cookieEpoch);
@@ -1330,7 +1370,9 @@ async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _base
       if (timezone) headers.set(CLIENT_TIMEZONE_HEADER, timezone);
     } catch { /* restricted or incomplete Intl runtime — cron writes still carry their explicit body value */ }
   }
-  const effectiveExpectedUserId = explicitExpectedUserId !== undefined ? explicitExpectedUserId : _expectedUserId;
+  const effectiveExpectedUserId = explicitExpectedUserId !== undefined
+    ? explicitExpectedUserId
+    : (preAuthAnonymous ? null : _expectedUserId);
   if (effectiveExpectedUserId && !headers.has(EXPECTED_USER_ID_HEADER)) {
     headers.set(EXPECTED_USER_ID_HEADER, effectiveExpectedUserId);
   }
@@ -1360,11 +1402,48 @@ async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _base
   }
   throwIfAborted(signal);
   assertCookieEpoch(cookieEpoch);
+  const cleanRequestPath = (path.split('?')[0] ?? path);
+  const requestMethod = (fetchOpts.method ?? 'GET').toUpperCase();
+  const resolvedTimeoutMs = timeoutMs === false
+    ? 0
+    : (typeof timeoutMs === 'number' && timeoutMs > 0 && Number.isFinite(timeoutMs))
+      ? timeoutMs
+      : isTransferOrLongRunningRequest(path, fetchOpts)
+        ? 0
+        : (requestMethod === 'GET' && (cleanRequestPath === '/api/server' || cleanRequestPath === '/api/machines'))
+          ? SERVER_DISCOVERY_REQUEST_TIMEOUT_MS
+          : DEFAULT_API_REQUEST_TIMEOUT_MS;
   // Native / explicit Bearer auth: omit credentials — no cookies needed, and 'include' would
   // require Access-Control-Allow-Credentials from the server (cross-origin from capacitor://).
   // Web (cookie auth): include credentials so HttpOnly cookies are sent.
-  const fetchPromise = fetch(`${baseUrl}${path}`, { ...fetchOpts, headers, credentials: effectiveBearer ? 'omit' : 'include' });
-  return waitForPromiseWithSignal(fetchPromise, signal);
+  // Always forward the caller's exact `signal` unmodified when provided.
+  const fetchPromise = fetch(`${baseUrl}${path}`, {
+    ...fetchOpts,
+    headers,
+    ...(signal ? { signal } : {}),
+    credentials: effectiveBearer ? 'omit' : 'include',
+  });
+  const responseWaitPromise = waitForPromiseWithSignal(fetchPromise, signal);
+  if (resolvedTimeoutMs <= 0) {
+    return await responseWaitPromise;
+  }
+  let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  const timeoutPromise = new Promise<Response>((_resolve, reject) => {
+    timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      reject(new ApiError(0, 'request_timeout'));
+    }, resolvedTimeoutMs);
+  });
+  try {
+    return await Promise.race([responseWaitPromise, timeoutPromise]);
+  } finally {
+    if (timeoutTimer !== null) clearTimeout(timeoutTimer);
+    if (timedOut) {
+      responseWaitPromise.catch(() => {});
+      fetchPromise.catch(() => {});
+    }
+  }
 }
 
 /**
@@ -1523,6 +1602,26 @@ const NON_SESSION_AUTH_PREFIXES = [
   '/api/auth/passkey/register/',
 ];
 
+const PRE_AUTH_ANONYMOUS_PATHS = new Set([
+  '/api/auth/refresh',
+  '/api/auth/register',
+  AUTH_OAUTH_CONFIG_PATH,
+  '/api/auth/email/config',
+  '/api/auth/password/login',
+  '/api/auth/password/register',
+  '/api/auth/password/reset',
+  '/api/auth/token-exchange',
+  '/api/auth/passkey/native',
+  '/api/auth/passkey/desktop/exchange',
+  '/api/qr-auth/create',
+  '/api/qr-auth/poll',
+  '/api/qr-auth/exchange',
+]);
+
+const PRE_AUTH_ANONYMOUS_PREFIXES = [
+  '/api/auth/passkey/login/',
+];
+
 const CREDENTIAL_VERIFICATION_401_PATHS = new Set([
   '/api/auth/password/change',
 ]);
@@ -1543,6 +1642,12 @@ function isNonSessionAuthPath(path: string): boolean {
   const normalized = normalizeApiPath(path);
   if (NON_SESSION_AUTH_PATHS.has(normalized)) return true;
   return NON_SESSION_AUTH_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
+function isPreAuthAnonymousPath(path: string): boolean {
+  const normalized = normalizeApiPath(path);
+  if (PRE_AUTH_ANONYMOUS_PATHS.has(normalized)) return true;
+  return PRE_AUTH_ANONYMOUS_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
 function isCredentialVerification401Path(path: string): boolean {
@@ -1699,7 +1804,7 @@ export async function apiFetch<T = unknown>(
   const isCookieAccountMutation =
     COOKIE_MUTATING_AUTH_PATHS.has(normalizedPath)
     && !isQrExchangeWithoutBrowserCookie
-    && !(opts.bearerToken?.trim() || _apiKey || isNativeQuery);
+    && !(opts.bearerToken?.trim() || (!isPreAuthAnonymousPath(path) && _apiKey) || isNativeQuery);
   if (isCookieAccountMutation) {
     if (normalizedPath === '/api/auth/switch-account' || normalizedPath === '/api/auth/logout') {
       stopProactiveRefresh();
@@ -3661,7 +3766,10 @@ export interface MeResponse {
 }
 
 export async function fetchMe(opts?: ApiRequestInit): Promise<MeResponse> {
-  return apiFetch<MeResponse>('/api/auth/user/me', opts);
+  return apiFetch<MeResponse>('/api/auth/user/me', {
+    timeoutMs: 10_000,
+    ...opts,
+  });
 }
 
 export async function updateDisplayName(displayName: string): Promise<MeResponse> {
@@ -3935,6 +4043,7 @@ export async function passwordRegister(
     method: 'POST',
     expectedUserId: null,
     skipAuthExpired: true,
+    timeoutMs: LOGIN_AUTH_REQUEST_TIMEOUT_MS,
     body: JSON.stringify({
       username,
       password,
@@ -3955,6 +4064,7 @@ export async function passwordLogin(
     method: 'POST',
     expectedUserId: null,
     skipAuthExpired: true,
+    timeoutMs: LOGIN_AUTH_REQUEST_TIMEOUT_MS,
     headers: native ? { [CLIENT_CAPABILITIES_HEADER]: DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY } : undefined,
     body: JSON.stringify({ username, password, ...(native ? { native: true } : {}) }),
   });
