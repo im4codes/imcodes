@@ -237,6 +237,12 @@ impl VideoSessionState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueuePushOutcome {
+    pub dropped: usize,
+    pub h264_chain_broken: bool,
+}
+
 /// Bounded drop-oldest outbound frame queue so slow WS links never accumulate frames in RAM.
 pub struct BoundedDropOldestFrameQueue {
     capacity: usize,
@@ -274,12 +280,17 @@ impl BoundedDropOldestFrameQueue {
     /// Pushes a frame, evicting the oldest non-keyframe first under backpressure so the
     /// latest keyframe is preserved whenever possible. Returns how many frames were dropped.
     pub fn push_drop_oldest(&self, frame: PendingVideoFrame) -> usize {
-        self.push_drop_oldest_checked(None, frame)
+        self.push_drop_oldest_checked(None, frame).dropped
     }
 
     /// Pushes a frame only if `active_generation == expected_gen`, preventing late frames
-    /// from an older stopped/restarted session generation from leaking to new viewers.
-    pub fn push_drop_oldest_for_gen(&self, expected_gen: u64, frame: PendingVideoFrame) -> usize {
+    /// from an older stopped/restarted session generation from leaking to new viewers,
+    /// and avoiding breaking an unconsumed active H.264 GOP with orphan P-frames.
+    pub fn push_drop_oldest_for_gen(
+        &self,
+        expected_gen: u64,
+        frame: PendingVideoFrame,
+    ) -> QueuePushOutcome {
         self.push_drop_oldest_checked(Some(expected_gen), frame)
     }
 
@@ -287,25 +298,46 @@ impl BoundedDropOldestFrameQueue {
         &self,
         expected_gen: Option<u64>,
         frame: PendingVideoFrame,
-    ) -> usize {
+    ) -> QueuePushOutcome {
         if self.closed.load(Ordering::Acquire) {
-            return 0;
+            return QueuePushOutcome::default();
         }
         let mut dropped = 0usize;
         if let Ok(mut guard) = self.items.lock() {
             if self.closed.load(Ordering::Acquire) {
-                return 0;
+                return QueuePushOutcome::default();
             }
             if let Some(exp) = expected_gen {
                 if self.active_generation.load(Ordering::Acquire) != exp {
-                    return 0;
+                    return QueuePushOutcome::default();
                 }
             }
             let incoming_is_kf = frame.keyframe == Some(true);
+            let protect_gop_chain = expected_gen.is_some()
+                && frame.mime_type == KvmFrameMimeType::H264
+                && !incoming_is_kf;
             while guard.len() >= self.capacity {
                 if incoming_is_kf {
                     guard.pop_front();
                     dropped += 1;
+                } else if protect_gop_chain {
+                    let last_kf_idx = guard.iter().rposition(|f| f.keyframe == Some(true));
+                    let safe_evict_idx = guard.iter().enumerate().position(|(idx, f)| {
+                        f.mime_type != KvmFrameMimeType::H264
+                            || last_kf_idx.is_some_and(|kf_idx| idx < kf_idx)
+                    });
+                    if let Some(idx) = safe_evict_idx {
+                        guard.remove(idx);
+                        dropped += 1;
+                    } else {
+                        // Queue holds intact GOP frames (e.g. [IDR, P1] or [P0, P1]); evicting
+                        // any queued delta frame before pushing P2 would corrupt decoder pixels.
+                        // Drop incoming P2 and signal chain break so caller repairs with IDR.
+                        return QueuePushOutcome {
+                            dropped: dropped + 1,
+                            h264_chain_broken: true,
+                        };
+                    }
                 } else if let Some(non_kf_idx) =
                     guard.iter().position(|f| f.keyframe != Some(true))
                 {
@@ -316,15 +348,21 @@ impl BoundedDropOldestFrameQueue {
                     dropped += 1;
                 } else {
                     // Queue capacity is 1 and holds the sole keyframe; drop incoming P-frame.
-                    return dropped + 1;
+                    return QueuePushOutcome {
+                        dropped: dropped + 1,
+                        h264_chain_broken: false,
+                    };
                 }
             }
             guard.push_back(frame);
         } else {
-            return 0;
+            return QueuePushOutcome::default();
         }
         self.notify.notify_one();
-        dropped
+        QueuePushOutcome {
+            dropped,
+            h264_chain_broken: false,
+        }
     }
 
     pub async fn pop(&self) -> Option<PendingVideoFrame> {
@@ -384,7 +422,6 @@ pub struct KvmVideoController {
     state: Arc<Mutex<VideoSessionState>>,
     session_handle: Arc<Mutex<Option<StreamSession>>>,
     lifecycle_stop_tx: watch::Sender<bool>,
-    keyframe_notify: Arc<Notify>,
     outbound_queue: Arc<StdMutex<Arc<BoundedDropOldestFrameQueue>>>,
     queue_gen_atomic: Arc<AtomicU64>,
     latest_frame: Arc<Mutex<Option<CachedJpegFrame>>>,
@@ -460,7 +497,6 @@ impl KvmVideoController {
             state: Arc::new(Mutex::new(VideoSessionState::default())),
             session_handle: Arc::new(Mutex::new(None)),
             lifecycle_stop_tx,
-            keyframe_notify: Arc::new(Notify::new()),
             outbound_queue: Arc::new(StdMutex::new(Arc::new(BoundedDropOldestFrameQueue::new(
                 KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES,
             )))),
@@ -884,7 +920,6 @@ impl KvmVideoController {
 
         let viewer_count = st.viewers.len();
         let mut replay_frames: Vec<(u64, PendingVideoFrame)> = Vec::new();
-        let mut notify_force_idr = false;
         let reply_codec;
         let reply_encoder;
         let reply_fps;
@@ -909,7 +944,6 @@ impl KvmVideoController {
             let session_handle_weak = Arc::downgrade(&self.session_handle);
             let outbound_queue_ref = Arc::clone(&self.outbound_queue);
             let queue_gen_atomic = Arc::clone(&self.queue_gen_atomic);
-            let keyframe_notify = Arc::clone(&self.keyframe_notify);
             let latest_frame = Arc::clone(&self.latest_frame);
             let last_input = Arc::clone(&self.last_input_epoch_ms);
             let seq = Arc::clone(&self.seq);
@@ -942,7 +976,6 @@ impl KvmVideoController {
                     session_handle_weak,
                     outbound_queue_ref,
                     queue_gen_atomic,
-                    keyframe_notify,
                     latest_frame,
                     last_input,
                     seq,
@@ -976,28 +1009,30 @@ impl KvmVideoController {
             reply_encoder = rt.actual_backend;
             reply_fps = rt.actual_fps;
             reply_tier = rt.performance_tier;
+            // Only a standalone 1-frame [IDR] leaves headroom for the next delta frame inside a
+            // 2-slot queue; multi-frame GOPs (>=2) or incomplete GOPs push the latest JPEG
+            // preview immediately and mark the next real change frame to encode as a fresh IDR
+            // without touching FFmpeg on a static screen.
             if rt.actual_codec == KvmVideoCodec::H264
                 && !rt.gop_incomplete
-                && !rt.cached_gop.is_empty()
-                && rt.cached_gop.len() <= KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES
+                && rt.cached_gop.len() == 1
             {
-                for au in &rt.cached_gop {
-                    let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    replay_frames.push((
-                        rt.queue_gen,
-                        PendingVideoFrame {
-                            payload_bytes: au.data.clone(),
-                            mime_type: KvmFrameMimeType::H264,
-                            codec: Some(KvmVideoCodec::H264),
-                            keyframe: Some(au.keyframe),
-                            width: rt.cached_dims.map(|d| d.0),
-                            height: rt.cached_dims.map(|d| d.1),
-                            seq: seq_num,
-                            timestamp_ms: now_epoch_ms(),
-                            heartbeat: false,
-                        },
-                    ));
-                }
+                let au = &rt.cached_gop[0];
+                let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                replay_frames.push((
+                    rt.queue_gen,
+                    PendingVideoFrame {
+                        payload_bytes: au.data.clone(),
+                        mime_type: KvmFrameMimeType::H264,
+                        codec: Some(KvmVideoCodec::H264),
+                        keyframe: Some(au.keyframe),
+                        width: rt.cached_dims.map(|d| d.0),
+                        height: rt.cached_dims.map(|d| d.1),
+                        seq: seq_num,
+                        timestamp_ms: now_epoch_ms(),
+                        heartbeat: false,
+                    },
+                ));
             } else {
                 if let Some(cached) = self.latest_frame.lock().await.clone() {
                     let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1017,11 +1052,7 @@ impl KvmVideoController {
                     ));
                 }
                 if rt.actual_codec == KvmVideoCodec::H264 {
-                    // GOP exceeded queue capacity, had gaps, or wasn't populated yet: trigger
-                    // immediate IDR regeneration so late joiner receives a complete reference
-                    // chain before any future P-frame arrives.
                     st.force_idr_seq = st.force_idr_seq.wrapping_add(1);
-                    notify_force_idr = true;
                 }
             }
         } else {
@@ -1031,16 +1062,13 @@ impl KvmVideoController {
             reply_tier = plan.performance_tier;
         }
         drop(st);
-        if notify_force_idr {
-            self.keyframe_notify.notify_one();
-        }
         if !replay_frames.is_empty() {
             let q = self.frame_queue();
             for (qgen, frame) in replay_frames {
-                let dropped = q.push_drop_oldest_for_gen(qgen, frame);
-                if dropped > 0 {
+                let outcome = q.push_drop_oldest_for_gen(qgen, frame);
+                if outcome.dropped > 0 {
                     self.dropped_frames_total
-                        .fetch_add(dropped as u64, Ordering::Relaxed);
+                        .fetch_add(outcome.dropped as u64, Ordering::Relaxed);
                 }
             }
         }
@@ -1218,6 +1246,10 @@ struct FrameEmitter {
     dropped_total: Arc<AtomicU64>,
     state: Arc<Mutex<VideoSessionState>>,
     viewer_count_atomic: Arc<AtomicUsize>,
+    handled_force_idr_seq: u64,
+    force_idr_on_next_change: bool,
+    chain_repair_pending: bool,
+    deferred_frame: Option<KvmCapturedFrame>,
     last_sent_hash: Option<[u8; 32]>,
     last_fed_hash: Option<[u8; 32]>,
     last_sent_at: Option<Instant>,
@@ -1230,6 +1262,9 @@ impl FrameEmitter {
     fn reset_for_new_encoder(&mut self) {
         self.last_fed_hash = None;
         self.last_emit_at = None;
+        self.deferred_frame = None;
+        self.chain_repair_pending = false;
+        self.force_idr_on_next_change = false;
     }
 
     fn current_queue(&self) -> Option<Arc<BoundedDropOldestFrameQueue>> {
@@ -1239,8 +1274,22 @@ impl FrameEmitter {
             .ok()
     }
 
+    async fn is_current_session(&self) -> bool {
+        let st = self.state.lock().await;
+        st.runtime
+            .as_ref()
+            .is_some_and(|rt| rt.generation == self.my_gen && rt.queue_gen == self.queue_gen)
+    }
+
     async fn current_fps_or_empty(&self) -> Option<(u64, u64)> {
         let st = self.state.lock().await;
+        if st
+            .runtime
+            .as_ref()
+            .is_none_or(|rt| rt.generation != self.my_gen || rt.queue_gen != self.queue_gen)
+        {
+            return None;
+        }
         if st.viewers.is_empty() {
             self.viewer_count_atomic.store(0, Ordering::Release);
             return None;
@@ -1297,28 +1346,14 @@ impl FrameEmitter {
             .max(Duration::from_millis(1_500))
     }
 
-    fn enqueue_pending(&mut self, pending: PendingVideoFrame, mark_emit_time: bool) {
-        if let Some(q) = self.current_queue() {
-            let dropped = q.push_drop_oldest_for_gen(self.queue_gen, pending);
-            if dropped > 0 {
-                self.dropped_total.fetch_add(dropped as u64, Ordering::Relaxed);
-            }
-        }
-        let now_inst = Instant::now();
-        self.last_sent_at = Some(now_inst);
-        if mark_emit_time {
-            self.last_emit_at = Some(now_inst);
-        }
-    }
-
-    fn emit_mjpeg_frame(
+    async fn emit_mjpeg_frame(
         &mut self,
         jpeg_bytes: Vec<u8>,
         width: Option<u32>,
         height: Option<u32>,
         fingerprint: [u8; 32],
         heartbeat: bool,
-    ) {
+    ) -> bool {
         let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let pending = PendingVideoFrame {
             payload_bytes: jpeg_bytes,
@@ -1331,27 +1366,42 @@ impl FrameEmitter {
             timestamp_ms: now_epoch_ms(),
             heartbeat,
         };
-        self.enqueue_pending(pending, true);
+        let queue_ref = self.current_queue();
+        let outcome = {
+            let st = self.state.lock().await;
+            let is_current = st
+                .runtime
+                .as_ref()
+                .is_some_and(|rt| rt.generation == self.my_gen && rt.queue_gen == self.queue_gen);
+            if !is_current {
+                return false;
+            }
+            if let Some(q) = queue_ref {
+                q.push_drop_oldest_for_gen(self.queue_gen, pending)
+            } else {
+                QueuePushOutcome::default()
+            }
+        };
+        if outcome.dropped > 0 {
+            self.dropped_total
+                .fetch_add(outcome.dropped as u64, Ordering::Relaxed);
+        }
+        let now_inst = Instant::now();
+        self.last_sent_at = Some(now_inst);
+        self.last_emit_at = Some(now_inst);
         self.last_sent_hash = Some(fingerprint);
+        true
     }
 
     async fn enqueue_h264_au(
         &mut self,
         au: super::encoder::AnnexBAccessUnit,
         dims: Option<(u32, u32)>,
-    ) {
-        {
-            let mut st = self.state.lock().await;
-            if let Some(ref mut rt) = st.runtime {
-                if rt.generation == self.my_gen {
-                    rt.record_gop_au(au.clone(), dims);
-                }
-            }
-        }
+    ) -> bool {
         let (width, height) = dims.map(|(w, h)| (Some(w), Some(h))).unwrap_or((None, None));
         let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let pending = PendingVideoFrame {
-            payload_bytes: au.data,
+            payload_bytes: au.data.clone(),
             mime_type: KvmFrameMimeType::H264,
             codec: Some(KvmVideoCodec::H264),
             keyframe: Some(au.keyframe),
@@ -1361,8 +1411,46 @@ impl FrameEmitter {
             timestamp_ms: now_epoch_ms(),
             heartbeat: false,
         };
+        let queue_ref = self.current_queue();
+        let outcome = {
+            let mut st = self.state.lock().await;
+            let is_current = st
+                .runtime
+                .as_ref()
+                .is_some_and(|rt| rt.generation == self.my_gen && rt.queue_gen == self.queue_gen);
+            if !is_current {
+                return false;
+            }
+            if let Some(ref mut rt) = st.runtime {
+                rt.record_gop_au(au, dims);
+            }
+            if let Some(q) = queue_ref {
+                q.push_drop_oldest_for_gen(self.queue_gen, pending)
+            } else {
+                QueuePushOutcome::default()
+            }
+        };
+        if outcome.dropped > 0 {
+            self.dropped_total
+                .fetch_add(outcome.dropped as u64, Ordering::Relaxed);
+        }
         // Do not overwrite last_emit_at on async AU output; input cadence is governed by when frames are fed.
-        self.enqueue_pending(pending, false);
+        self.last_sent_at = Some(Instant::now());
+        if outcome.h264_chain_broken {
+            self.force_idr_on_next_change = true;
+            self.chain_repair_pending = true;
+            self.last_fed_hash = None;
+            if self.deferred_frame.is_none() {
+                if let Some(cached) = self.latest_frame.lock().await.clone() {
+                    self.deferred_frame = Some(KvmCapturedFrame {
+                        jpeg_bytes: cached.bytes,
+                        width: cached.width,
+                        height: cached.height,
+                    });
+                }
+            }
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1374,19 +1462,23 @@ impl FrameEmitter {
         caps: &[String],
         backend_id: &str,
         reason: &str,
-    ) {
+    ) -> bool {
         let clamped_fps = new_fps.max(KVM_LIMIT_MIN_FPS);
+        let mut st = self.state.lock().await;
+        let is_current = st
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| rt.generation == self.my_gen && rt.queue_gen == self.queue_gen);
+        if !is_current {
+            return false;
+        }
         self.active_plan.fps = clamped_fps;
         self.overload_fps_cap = Some(clamped_fps);
-        {
-            let mut st = self.state.lock().await;
-            if let Some(ref mut rt) = st.runtime {
-                if rt.generation == self.my_gen {
-                    rt.actual_fps = clamped_fps;
-                }
-            }
+        if let Some(ref mut rt) = st.runtime {
+            rt.actual_fps = clamped_fps;
         }
-        let vc = self.viewer_count_atomic.load(Ordering::Acquire);
+        let vc = st.viewers.len();
+        self.viewer_count_atomic.store(vc, Ordering::Release);
         emit_video_streaming_state(
             auth_rx,
             out_tx,
@@ -1397,6 +1489,7 @@ impl FrameEmitter {
             &self.active_plan,
             Some(reason),
         );
+        true
     }
 
     async fn trip_to_mjpeg(
@@ -1408,9 +1501,17 @@ impl FrameEmitter {
         caps: &[String],
         backend_id: &str,
         reason: &str,
-    ) {
+    ) -> bool {
         if let Some(proc) = encoder_proc.take() {
             proc.shutdown().await;
+        }
+        let mut st = self.state.lock().await;
+        let is_current = st
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| rt.generation == self.my_gen && rt.queue_gen == self.queue_gen);
+        if !is_current {
+            return false;
         }
         let fallback_fps = overload.current_fps().max(KVM_LIMIT_MIN_FPS);
         self.active_plan.codec = KvmVideoCodec::Mjpeg;
@@ -1419,30 +1520,29 @@ impl FrameEmitter {
         self.overload_fps_cap = Some(fallback_fps);
         self.last_fed_hash = None;
         self.last_sent_hash = None;
-        let vc = self.viewer_count_atomic.load(Ordering::Acquire);
-        {
-            let mut st = self.state.lock().await;
-            let new_qgen = if let Some(q) = self.current_queue() {
-                st.bump_queue_gen(&q, &self.queue_gen_atomic)
-            } else {
-                st.queue_gen = st.queue_gen.wrapping_add(1);
-                self.queue_gen_atomic.store(st.queue_gen, Ordering::Release);
-                st.queue_gen
-            };
-            self.queue_gen = new_qgen;
-            if let Some(ref mut rt) = st.runtime {
-                if rt.generation == self.my_gen {
-                    rt.queue_gen = new_qgen;
-                    rt.actual_codec = KvmVideoCodec::Mjpeg;
-                    rt.actual_backend = KvmEncoderBackend::MjpegPassthrough;
-                    rt.actual_fps = fallback_fps;
-                    rt.circuit_broken_to_mjpeg = true;
-                    rt.cached_gop.clear();
-                    rt.cached_gop_bytes = 0;
-                    rt.gop_incomplete = false;
-                }
-            }
+        self.deferred_frame = None;
+        self.force_idr_on_next_change = false;
+        self.chain_repair_pending = false;
+        let new_qgen = if let Some(q) = self.current_queue() {
+            st.bump_queue_gen(&q, &self.queue_gen_atomic)
+        } else {
+            st.queue_gen = st.queue_gen.wrapping_add(1);
+            self.queue_gen_atomic.store(st.queue_gen, Ordering::Release);
+            st.queue_gen
+        };
+        self.queue_gen = new_qgen;
+        if let Some(ref mut rt) = st.runtime {
+            rt.queue_gen = new_qgen;
+            rt.actual_codec = KvmVideoCodec::Mjpeg;
+            rt.actual_backend = KvmEncoderBackend::MjpegPassthrough;
+            rt.actual_fps = fallback_fps;
+            rt.circuit_broken_to_mjpeg = true;
+            rt.cached_gop.clear();
+            rt.cached_gop_bytes = 0;
+            rt.gop_incomplete = false;
         }
+        let vc = st.viewers.len();
+        self.viewer_count_atomic.store(vc, Ordering::Release);
         emit_video_streaming_state(
             auth_rx,
             out_tx,
@@ -1453,6 +1553,7 @@ impl FrameEmitter {
             &self.active_plan,
             Some(reason),
         );
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1490,7 +1591,7 @@ impl FrameEmitter {
         let width = raw_dims.map(|d| d.0);
         let height = raw_dims.map(|d| d.1);
 
-        // Always cache the original lossless JPEG frame for OCU screenshot().
+        // Always cache the original lossless JPEG frame for OCU screenshot() and late-joiner previews.
         *self.latest_frame.lock().await = Some(CachedJpegFrame {
             bytes: frame.jpeg_bytes.clone(),
             width,
@@ -1501,9 +1602,36 @@ impl FrameEmitter {
         let Some(min_interval) = self.min_interval_ms().await else {
             return false;
         };
+        let fingerprint = sha256_bytes(&frame.jpeg_bytes);
         if let Some(prev_emit) = self.last_emit_at {
             if prev_emit.elapsed() < min_interval {
+                let changed = if self.active_plan.codec == KvmVideoCodec::H264 {
+                    self.chain_repair_pending || self.last_fed_hash != Some(fingerprint)
+                } else {
+                    self.last_sent_hash != Some(fingerprint)
+                };
+                if changed {
+                    self.deferred_frame = Some(frame);
+                } else {
+                    self.deferred_frame = None;
+                }
                 return true;
+            }
+        }
+        self.deferred_frame = None;
+
+        {
+            let st = self.state.lock().await;
+            let is_current = st
+                .runtime
+                .as_ref()
+                .is_some_and(|rt| rt.generation == self.my_gen && rt.queue_gen == self.queue_gen);
+            if !is_current {
+                return false;
+            }
+            if st.force_idr_seq != self.handled_force_idr_seq {
+                self.handled_force_idr_seq = st.force_idr_seq;
+                self.force_idr_on_next_change = true;
             }
         }
 
@@ -1515,17 +1643,20 @@ impl FrameEmitter {
                     || proc
                         .oldest_in_flight_elapsed()
                         .is_some_and(|elapsed| elapsed > stall_limit);
-                if stalled {
-                    self.trip_to_mjpeg(
-                        encoder_proc,
-                        overload,
-                        auth_rx,
-                        out_tx,
-                        caps,
-                        backend_id,
-                        "FFmpeg encoder stalled; falling back to MJPEG passthrough",
-                    )
-                    .await;
+                if stalled
+                    && !self
+                        .trip_to_mjpeg(
+                            encoder_proc,
+                            overload,
+                            auth_rx,
+                            out_tx,
+                            caps,
+                            backend_id,
+                            "FFmpeg encoder stalled; falling back to MJPEG passthrough",
+                        )
+                        .await
+                {
+                    return false;
                 }
             }
 
@@ -1533,26 +1664,33 @@ impl FrameEmitter {
                 match overload.record_mem_available(mem_probe()) {
                     OverloadDecision::Ok => {}
                     OverloadDecision::StepDown { new_fps, reason } => {
-                        self.sync_step_down(new_fps, auth_rx, out_tx, caps, backend_id, &reason)
-                            .await;
+                        if !self
+                            .sync_step_down(new_fps, auth_rx, out_tx, caps, backend_id, &reason)
+                            .await
+                        {
+                            return false;
+                        }
                     }
                     OverloadDecision::TripCircuitBreaker { reason } => {
-                        self.trip_to_mjpeg(
-                            encoder_proc,
-                            overload,
-                            auth_rx,
-                            out_tx,
-                            caps,
-                            backend_id,
-                            &reason,
-                        )
-                        .await;
+                        if !self
+                            .trip_to_mjpeg(
+                                encoder_proc,
+                                overload,
+                                auth_rx,
+                                out_tx,
+                                caps,
+                                backend_id,
+                                &reason,
+                            )
+                            .await
+                        {
+                            return false;
+                        }
                     }
                 }
             }
         }
 
-        let fingerprint = sha256_bytes(&frame.jpeg_bytes);
         let is_duplicate = self.last_sent_hash == Some(fingerprint);
 
         if self.active_plan.codec != KvmVideoCodec::H264 {
@@ -1562,19 +1700,32 @@ impl FrameEmitter {
             if is_duplicate && !heartbeat_due {
                 return true;
             }
-            self.emit_mjpeg_frame(
-                frame.jpeg_bytes,
-                width,
-                height,
-                fingerprint,
-                is_duplicate && heartbeat_due,
-            );
+            return self
+                .emit_mjpeg_frame(
+                    frame.jpeg_bytes,
+                    width,
+                    height,
+                    fingerprint,
+                    is_duplicate && heartbeat_due,
+                )
+                .await;
+        }
+
+        // H.264 path: deduplicate strictly against the currently running encoder's fed frames
+        // unless recovering a broken P-frame chain (which must emit a standalone repair IDR).
+        if encoder_proc.is_some()
+            && self.last_fed_hash == Some(fingerprint)
+            && !self.chain_repair_pending
+        {
             return true;
         }
 
-        // H.264 path: deduplicate strictly against the currently running encoder's fed frames.
-        if encoder_proc.is_some() && self.last_fed_hash == Some(fingerprint) {
-            return true;
+        if self.force_idr_on_next_change {
+            shutdown_encoder(encoder_proc).await;
+            if !self.is_current_session().await {
+                return false;
+            }
+            self.force_idr_on_next_change = false;
         }
 
         if encoder_proc.is_none() {
@@ -1585,33 +1736,43 @@ impl FrameEmitter {
                         *encoder_proc = Some(proc);
                     }
                     Err(err) => {
-                        self.trip_to_mjpeg(
-                            encoder_proc,
-                            overload,
-                            auth_rx,
-                            out_tx,
-                            caps,
-                            backend_id,
-                            &err,
-                        )
-                        .await;
-                        self.emit_mjpeg_frame(frame.jpeg_bytes, width, height, fingerprint, false);
-                        return true;
+                        if !self
+                            .trip_to_mjpeg(
+                                encoder_proc,
+                                overload,
+                                auth_rx,
+                                out_tx,
+                                caps,
+                                backend_id,
+                                &err,
+                            )
+                            .await
+                        {
+                            return false;
+                        }
+                        return self
+                            .emit_mjpeg_frame(frame.jpeg_bytes, width, height, fingerprint, false)
+                            .await;
                     }
                 }
             } else {
-                self.trip_to_mjpeg(
-                    encoder_proc,
-                    overload,
-                    auth_rx,
-                    out_tx,
-                    caps,
-                    backend_id,
-                    "FFmpeg binary missing; falling back to MJPEG passthrough",
-                )
-                .await;
-                self.emit_mjpeg_frame(frame.jpeg_bytes, width, height, fingerprint, false);
-                return true;
+                if !self
+                    .trip_to_mjpeg(
+                        encoder_proc,
+                        overload,
+                        auth_rx,
+                        out_tx,
+                        caps,
+                        backend_id,
+                        "FFmpeg binary missing; falling back to MJPEG passthrough",
+                    )
+                    .await
+                {
+                    return false;
+                }
+                return self
+                    .emit_mjpeg_frame(frame.jpeg_bytes, width, height, fingerprint, false)
+                    .await;
             }
         }
 
@@ -1621,19 +1782,26 @@ impl FrameEmitter {
                     self.last_fed_hash = Some(fingerprint);
                     self.last_sent_hash = Some(fingerprint);
                     self.last_emit_at = Some(Instant::now());
+                    self.chain_repair_pending = false;
                 }
                 Err(err) => {
-                    self.trip_to_mjpeg(
-                        encoder_proc,
-                        overload,
-                        auth_rx,
-                        out_tx,
-                        caps,
-                        backend_id,
-                        &err,
-                    )
-                    .await;
-                    self.emit_mjpeg_frame(frame.jpeg_bytes, width, height, fingerprint, false);
+                    if !self
+                        .trip_to_mjpeg(
+                            encoder_proc,
+                            overload,
+                            auth_rx,
+                            out_tx,
+                            caps,
+                            backend_id,
+                            &err,
+                        )
+                        .await
+                    {
+                        return false;
+                    }
+                    return self
+                        .emit_mjpeg_frame(frame.jpeg_bytes, width, height, fingerprint, false)
+                        .await;
                 }
             }
         }
@@ -1665,8 +1833,8 @@ async fn recv_encoder_event(proc_opt: &mut Option<FfmpegEncoderProcess>) -> Opti
     }
 }
 
-async fn encoder_stall_sleep(stall_deadline: Option<tokio::time::Instant>) {
-    match stall_deadline {
+async fn optional_sleep_until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending::<()>().await,
     }
@@ -1685,7 +1853,7 @@ async fn handle_encoder_event(
     caps: &[String],
     backend_id: &str,
     timings: &StreamTimings,
-) {
+) -> bool {
     match enc_event {
         Some(EncoderOutputEvent::AccessUnit { au, .. }) => {
             let (encode_dur, input_dims) = encoder_proc
@@ -1698,7 +1866,9 @@ async fn handle_encoder_event(
                 })
             });
             *h264_aus_emitted = h264_aus_emitted.saturating_add(1);
-            emitter.enqueue_h264_au(au, dims).await;
+            if !emitter.enqueue_h264_au(au, dims).await {
+                return false;
+            }
             if let Some(deadline) = idle_deadline {
                 *deadline = tokio::time::Instant::now() + timings.stream_idle_timeout;
             }
@@ -1707,12 +1877,15 @@ async fn handle_encoder_event(
                     match overload.record_encode_duration(dur) {
                         OverloadDecision::Ok => {}
                         OverloadDecision::StepDown { new_fps, reason } => {
-                            emitter
+                            if !emitter
                                 .sync_step_down(new_fps, auth_rx, out_tx, caps, backend_id, &reason)
-                                .await;
+                                .await
+                            {
+                                return false;
+                            }
                         }
                         OverloadDecision::TripCircuitBreaker { reason } => {
-                            emitter
+                            if !emitter
                                 .trip_to_mjpeg(
                                     encoder_proc,
                                     overload,
@@ -1722,11 +1895,15 @@ async fn handle_encoder_event(
                                     backend_id,
                                     &reason,
                                 )
-                                .await;
+                                .await
+                            {
+                                return false;
+                            }
                         }
                     }
                 }
             }
+            true
         }
         Some(EncoderOutputEvent::Failed(reason)) => {
             emitter
@@ -1739,7 +1916,7 @@ async fn handle_encoder_event(
                     backend_id,
                     &reason,
                 )
-                .await;
+                .await
         }
         None => {
             if encoder_proc.is_some() {
@@ -1753,7 +1930,9 @@ async fn handle_encoder_event(
                         backend_id,
                         "FFmpeg encoder exited unexpectedly; falling back to MJPEG passthrough",
                     )
-                    .await;
+                    .await
+            } else {
+                true
             }
         }
     }
@@ -1766,75 +1945,15 @@ async fn shutdown_encoder(proc_opt: &mut Option<FfmpegEncoderProcess>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn check_and_handle_force_idr(
-    state: &Arc<Mutex<VideoSessionState>>,
-    handled_force_idr_seq: &mut u64,
-    encoder_proc: &mut Option<FfmpegEncoderProcess>,
-    emitter: &mut FrameEmitter,
-    ffmpeg_bin: Option<&str>,
-    write_timeout: Duration,
-    overload: &mut OverloadMonitor,
-    mem_probe: &Arc<dyn Fn() -> Option<u64> + Send + Sync>,
-    auth_rx: &watch::Receiver<bool>,
-    out_tx: &mpsc::UnboundedSender<Value>,
-    caps: &[String],
-    backend_id: &str,
-) -> bool {
-    let req_seq = {
-        let st = state.lock().await;
-        st.force_idr_seq
-    };
-    if req_seq == *handled_force_idr_seq {
-        return true;
-    }
-    *handled_force_idr_seq = req_seq;
-    if emitter.active_plan.codec != KvmVideoCodec::H264 {
-        return true;
-    }
-    shutdown_encoder(encoder_proc).await;
-    emitter.reset_for_new_encoder();
-    emitter.last_emit_at = None;
-    let cached_opt = emitter.latest_frame.lock().await.clone();
-    if let Some(cached) = cached_opt {
-        let frame = KvmCapturedFrame {
-            jpeg_bytes: cached.bytes,
-            width: cached.width,
-            height: cached.height,
-        };
-        if !emitter
-            .emit_if_accepted(
-                frame,
-                encoder_proc,
-                ffmpeg_bin,
-                write_timeout,
-                overload,
-                mem_probe,
-                auth_rx,
-                out_tx,
-                caps,
-                backend_id,
-            )
-            .await
-        {
-            return false;
-        }
-        // Synthetic late-joiner IDR sync must not rate-limit-drop an immediate real change frame.
-        emitter.last_emit_at = None;
-    }
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn run_video_capture_loop(
     my_gen: u64,
     initial_queue_gen: u64,
-    mut handled_force_idr_seq: u64,
+    handled_force_idr_seq: u64,
     driver: Arc<dyn KvmDriver>,
     state: Arc<Mutex<VideoSessionState>>,
     session_handle_weak: Weak<Mutex<Option<StreamSession>>>,
     outbound_queue_ref: Arc<StdMutex<Arc<BoundedDropOldestFrameQueue>>>,
     queue_gen_atomic: Arc<AtomicU64>,
-    keyframe_notify: Arc<Notify>,
     latest_frame: Arc<Mutex<Option<CachedJpegFrame>>>,
     last_input: Arc<AtomicU64>,
     seq: Arc<AtomicU64>,
@@ -1863,6 +1982,10 @@ async fn run_video_capture_loop(
         dropped_total,
         state: Arc::clone(&state),
         viewer_count_atomic,
+        handled_force_idr_seq,
+        force_idr_on_next_change: false,
+        chain_repair_pending: false,
+        deferred_frame: None,
         last_sent_hash: None,
         last_fed_hash: None,
         last_sent_at: None,
@@ -1905,28 +2028,6 @@ async fn run_video_capture_loop(
                 break 'outer;
             }
 
-            if !check_and_handle_force_idr(
-                &state,
-                &mut handled_force_idr_seq,
-                &mut encoder_proc,
-                &mut emitter,
-                ffmpeg_bin.as_deref(),
-                write_timeout,
-                &mut overload,
-                &mem_probe,
-                &auth_rx_err,
-                &out_tx_err,
-                &caps_for_err,
-                &backend_id,
-            )
-            .await
-            {
-                let _ = attempt_stop_tx.send(true);
-                driver_handle.abort();
-                let _ = driver_handle.await;
-                break 'outer;
-            }
-
             let active_deadline = if !got_first_frame {
                 first_frame_deadline
             } else {
@@ -1936,6 +2037,20 @@ async fn run_video_capture_loop(
             let stall_deadline = encoder_proc
                 .as_ref()
                 .and_then(|p| p.in_flight_stall_deadline(stall_limit));
+            let deferred_deadline = if emitter.deferred_frame.is_some() {
+                let Some(min_int) = emitter.min_interval_ms().await else {
+                    let _ = attempt_stop_tx.send(true);
+                    driver_handle.abort();
+                    let _ = driver_handle.await;
+                    break 'outer;
+                };
+                match emitter.last_emit_at {
+                    Some(prev) => Some(tokio::time::Instant::from_std(prev + min_int)),
+                    None => Some(tokio::time::Instant::now()),
+                }
+            } else {
+                None
+            };
 
             tokio::select! {
                 biased;
@@ -1955,29 +2070,8 @@ async fn run_video_capture_loop(
                         break 'outer;
                     }
                 }
-                _ = keyframe_notify.notified() => {
-                    if !check_and_handle_force_idr(
-                        &state,
-                        &mut handled_force_idr_seq,
-                        &mut encoder_proc,
-                        &mut emitter,
-                        ffmpeg_bin.as_deref(),
-                        write_timeout,
-                        &mut overload,
-                        &mem_probe,
-                        &auth_rx_err,
-                        &out_tx_err,
-                        &caps_for_err,
-                        &backend_id,
-                    ).await {
-                        let _ = attempt_stop_tx.send(true);
-                        driver_handle.abort();
-                        let _ = driver_handle.await;
-                        break 'outer;
-                    }
-                }
                 enc_event = recv_encoder_event(&mut encoder_proc) => {
-                    handle_encoder_event(
+                    if !handle_encoder_event(
                         enc_event,
                         &mut encoder_proc,
                         &mut emitter,
@@ -1989,10 +2083,15 @@ async fn run_video_capture_loop(
                         &caps_for_err,
                         &backend_id,
                         &timings,
-                    ).await;
+                    ).await {
+                        let _ = attempt_stop_tx.send(true);
+                        driver_handle.abort();
+                        let _ = driver_handle.await;
+                        break 'outer;
+                    }
                 }
-                _ = encoder_stall_sleep(stall_deadline) => {
-                    emitter.trip_to_mjpeg(
+                _ = optional_sleep_until(stall_deadline) => {
+                    if !emitter.trip_to_mjpeg(
                         &mut encoder_proc,
                         &mut overload,
                         &auth_rx_err,
@@ -2000,7 +2099,33 @@ async fn run_video_capture_loop(
                         &caps_for_err,
                         &backend_id,
                         "FFmpeg encoder stalled; falling back to MJPEG passthrough",
-                    ).await;
+                    ).await {
+                        let _ = attempt_stop_tx.send(true);
+                        driver_handle.abort();
+                        let _ = driver_handle.await;
+                        break 'outer;
+                    }
+                }
+                _ = optional_sleep_until(deferred_deadline) => {
+                    if let Some(deferred) = emitter.deferred_frame.take() {
+                        if !emitter.emit_if_accepted(
+                            deferred,
+                            &mut encoder_proc,
+                            ffmpeg_bin.as_deref(),
+                            write_timeout,
+                            &mut overload,
+                            &mem_probe,
+                            &auth_rx_err,
+                            &out_tx_err,
+                            &caps_for_err,
+                            &backend_id,
+                        ).await {
+                            let _ = attempt_stop_tx.send(true);
+                            driver_handle.abort();
+                            let _ = driver_handle.await;
+                            break 'outer;
+                        }
+                    }
                 }
                 _ = tokio::time::sleep_until(active_deadline) => {
                     last_stream_err = Some(KvmError::new(
@@ -2064,13 +2189,15 @@ async fn run_video_capture_loop(
         emitter.reset_for_new_encoder();
 
         if let Some(err) = fatal_err {
-            emit_video_error_state(
-                &auth_rx_err,
-                &out_tx_err,
-                &caps_for_err,
-                &backend_id,
-                &err,
-            );
+            if emitter.is_current_session().await {
+                emit_video_error_state(
+                    &auth_rx_err,
+                    &out_tx_err,
+                    &caps_for_err,
+                    &backend_id,
+                    &err,
+                );
+            }
             break 'outer;
         }
 
@@ -2105,7 +2232,7 @@ async fn run_video_capture_loop(
                             }
                         }
                         enc_event = recv_encoder_event(&mut encoder_proc) => {
-                            handle_encoder_event(
+                            if !handle_encoder_event(
                                 enc_event,
                                 &mut encoder_proc,
                                 &mut emitter,
@@ -2117,10 +2244,12 @@ async fn run_video_capture_loop(
                                 &caps_for_err,
                                 &backend_id,
                                 &timings,
-                            ).await;
+                            ).await {
+                                break 'outer;
+                            }
                         }
-                        _ = encoder_stall_sleep(stall_deadline) => {
-                            emitter.trip_to_mjpeg(
+                        _ = optional_sleep_until(stall_deadline) => {
+                            if !emitter.trip_to_mjpeg(
                                 &mut encoder_proc,
                                 &mut overload,
                                 &auth_rx_err,
@@ -2128,7 +2257,9 @@ async fn run_video_capture_loop(
                                 &caps_for_err,
                                 &backend_id,
                                 "FFmpeg encoder stalled; falling back to MJPEG passthrough",
-                            ).await;
+                            ).await {
+                                break 'outer;
+                            }
                         }
                         res = &mut snap_fut => break res,
                     }
@@ -2161,24 +2292,28 @@ async fn run_video_capture_loop(
                         err.code,
                         KVM_ERROR_AUTH_FAILED | KVM_ERROR_DRIVER_NOT_IMPLEMENTED
                     ) {
-                        emit_video_error_state(
-                            &auth_rx_err,
-                            &out_tx_err,
-                            &caps_for_err,
-                            &backend_id,
-                            &err,
-                        );
+                        if emitter.is_current_session().await {
+                            emit_video_error_state(
+                                &auth_rx_err,
+                                &out_tx_err,
+                                &caps_for_err,
+                                &backend_id,
+                                &err,
+                            );
+                        }
                         break 'outer;
                     }
                     if !snapshot_ok_once && !emitted_outage_err {
                         let report = last_stream_err.as_ref().unwrap_or(&err);
-                        emit_video_error_state(
-                            &auth_rx_err,
-                            &out_tx_err,
-                            &caps_for_err,
-                            &backend_id,
-                            report,
-                        );
+                        if emitter.is_current_session().await {
+                            emit_video_error_state(
+                                &auth_rx_err,
+                                &out_tx_err,
+                                &caps_for_err,
+                                &backend_id,
+                                report,
+                            );
+                        }
                         emitted_outage_err = true;
                     }
                     break;
@@ -2193,6 +2328,17 @@ async fn run_video_capture_loop(
                 let stall_deadline = encoder_proc
                     .as_ref()
                     .and_then(|p| p.in_flight_stall_deadline(stall_limit));
+                let deferred_deadline = if emitter.deferred_frame.is_some() {
+                    let Some(min_int) = emitter.min_interval_ms().await else {
+                        break 'outer;
+                    };
+                    match emitter.last_emit_at {
+                        Some(prev) => Some(tokio::time::Instant::from_std(prev + min_int)),
+                        None => Some(tokio::time::Instant::now()),
+                    }
+                } else {
+                    None
+                };
                 tokio::select! {
                     biased;
                     _ = stop_rx.changed() => {
@@ -2206,7 +2352,7 @@ async fn run_video_capture_loop(
                         }
                     }
                     enc_event = recv_encoder_event(&mut encoder_proc) => {
-                        handle_encoder_event(
+                        if !handle_encoder_event(
                             enc_event,
                             &mut encoder_proc,
                             &mut emitter,
@@ -2218,10 +2364,12 @@ async fn run_video_capture_loop(
                             &caps_for_err,
                             &backend_id,
                             &timings,
-                        ).await;
+                        ).await {
+                            break 'outer;
+                        }
                     }
-                    _ = encoder_stall_sleep(stall_deadline) => {
-                        emitter.trip_to_mjpeg(
+                    _ = optional_sleep_until(stall_deadline) => {
+                        if !emitter.trip_to_mjpeg(
                             &mut encoder_proc,
                             &mut overload,
                             &auth_rx_err,
@@ -2229,24 +2377,26 @@ async fn run_video_capture_loop(
                             &caps_for_err,
                             &backend_id,
                             "FFmpeg encoder stalled; falling back to MJPEG passthrough",
-                        ).await;
-                    }
-                    _ = keyframe_notify.notified() => {
-                        if !check_and_handle_force_idr(
-                            &state,
-                            &mut handled_force_idr_seq,
-                            &mut encoder_proc,
-                            &mut emitter,
-                            ffmpeg_bin.as_deref(),
-                            write_timeout,
-                            &mut overload,
-                            &mem_probe,
-                            &auth_rx_err,
-                            &out_tx_err,
-                            &caps_for_err,
-                            &backend_id,
                         ).await {
                             break 'outer;
+                        }
+                    }
+                    _ = optional_sleep_until(deferred_deadline) => {
+                        if let Some(deferred) = emitter.deferred_frame.take() {
+                            if !emitter.emit_if_accepted(
+                                deferred,
+                                &mut encoder_proc,
+                                ffmpeg_bin.as_deref(),
+                                write_timeout,
+                                &mut overload,
+                                &mem_probe,
+                                &auth_rx_err,
+                                &out_tx_err,
+                                &caps_for_err,
+                                &backend_id,
+                            ).await {
+                                break 'outer;
+                            }
                         }
                     }
                     _ = tokio::time::sleep_until(next_snap_at) => break,
@@ -2274,7 +2424,7 @@ async fn run_video_capture_loop(
                     }
                 }
                 enc_event = recv_encoder_event(&mut encoder_proc) => {
-                    handle_encoder_event(
+                    if !handle_encoder_event(
                         enc_event,
                         &mut encoder_proc,
                         &mut emitter,
@@ -2286,7 +2436,9 @@ async fn run_video_capture_loop(
                         &caps_for_err,
                         &backend_id,
                         &timings,
-                    ).await;
+                    ).await {
+                        break 'outer;
+                    }
                 }
                 _ = tokio::time::sleep_until(flush_deadline) => break,
             }
@@ -2297,13 +2449,15 @@ async fn run_video_capture_loop(
         if !snapshot_ok_once {
             if !emitted_outage_err {
                 if let Some(ref err) = last_stream_err {
-                    emit_video_error_state(
-                        &auth_rx_err,
-                        &out_tx_err,
-                        &caps_for_err,
-                        &backend_id,
-                        err,
-                    );
+                    if emitter.is_current_session().await {
+                        emit_video_error_state(
+                            &auth_rx_err,
+                            &out_tx_err,
+                            &caps_for_err,
+                            &backend_id,
+                            err,
+                        );
+                    }
                     emitted_outage_err = true;
                 }
             }
