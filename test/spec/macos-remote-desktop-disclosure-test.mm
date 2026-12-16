@@ -71,6 +71,10 @@ public:
     ++activity_count;
   }
 
+  void SetAccessPaused(bool paused) noexcept override {
+    access_paused = paused;
+  }
+
   void Fire(macos::MacosDisclosureEvent event, std::uint64_t event_generation) {
     visible = false;
     if (event_sink) {
@@ -93,6 +97,7 @@ public:
   int show_count = 0;
   int hide_count = 0;
   int activity_count = 0;
+  bool access_paused = false;
 };
 
 } // namespace
@@ -367,6 +372,12 @@ int main() {
   backend_ptr->event_during_show = false;
   Require(disclosure.BeginSession(110) && disclosure.Show(1, 0),
           "monotonic-generation fixture becomes visible");
+  disclosure.SetAccessPaused(true);
+  Require(backend_ptr->access_paused && backend_ptr->viewers == 1,
+          "SetAccessPaused(true) updates paused state without altering viewer count");
+  disclosure.SetAccessPaused(false);
+  Require(!backend_ptr->access_paused && backend_ptr->viewers == 1,
+          "SetAccessPaused(false) clears paused state");
   const int hide_count_before_stale_begin = backend_ptr->hide_count;
   Require(!disclosure.BeginSession(109),
           "stale BeginSession cannot replace the live generation");

@@ -56,6 +56,7 @@ public:
                     std::uint64_t generation,
                     MacosDisclosureEventSink event_sink) noexcept = 0;
   virtual void NotifyInputActivity() noexcept {}
+  virtual void SetAccessPaused(bool paused) noexcept { (void)paused; }
   virtual void Hide() noexcept = 0;
 };
 
@@ -85,6 +86,7 @@ public:
   [[nodiscard]] common::ReadinessState ProbeReadiness() override;
   bool Show(std::uint32_t viewers, std::uint32_t controllers) override;
   void NotifyInputActivity() noexcept;
+  void SetAccessPaused(bool paused) noexcept;
   void Hide() noexcept override;
 
 private:

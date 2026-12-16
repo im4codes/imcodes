@@ -1199,6 +1199,8 @@ describe('aiDesk persistent local affordance', () => {
           '    assert(std::string(s.stop_all).size() > 0);',
           '    assert(std::string(s.confirm_stop_all).size() > 0);',
           '    assert(std::string(s.stopping).size() > 0);',
+          '    assert(std::string(s.tooltip_active).size() > 0);',
+          '    assert(std::string(s.accessibility_active).size() > 0);',
           '    const std::string heading = FormatLocalIndicatorHeading(loc);',
           '    assert(heading.find(kAiDeskProductName) == 0);',
           '    assert(heading.find(s.surface_name) != std::string::npos);',
@@ -1212,10 +1214,23 @@ describe('aiDesk persistent local affordance', () => {
           '    assert(FormatLocalIndicatorStopLabel(loc, false, true) == s.confirm_stop_all);',
           '    assert(FormatLocalIndicatorStopLabel(loc, true, false) == s.stopping);',
           '    assert(FormatLocalIndicatorStopLabel(loc, true, true) == s.stopping);',
+          '    assert(FormatLocalIndicatorTooltip(loc, false, 0, 0) == s.tooltip_active);',
+          '    assert(FormatLocalIndicatorTooltip(loc, false, 2, 1).find(s.tooltip_active) == 0);',
+          '    assert(FormatLocalIndicatorTooltip(loc, false, 2, 1).find(s.viewing) != std::string::npos);',
+          '    assert(FormatLocalIndicatorTooltip(loc, true, 2, 1).find(s.access_paused) != std::string::npos);',
+          '    assert(FormatLocalIndicatorAccessibilityLabel(loc, false, 0, 0) == s.accessibility_active);',
+          '    assert(FormatLocalIndicatorAccessibilityLabel(loc, false, 2, 1).find(s.accessibility_active) == 0);',
+          '    assert(FormatLocalIndicatorAccessibilityLabel(loc, true, 2, 1).find(s.access_paused) != std::string::npos);',
+          '    assert(FormatLocalIndicatorViewerCountLabel(loc, 3) == std::string(s.viewing) + ": 3");',
+          '    assert(FormatLocalIndicatorControllerCountLabel(loc, 1) == std::string(s.controlling) + ": 1");',
           '  }',
           '  assert(FormatLocalIndicatorHeading(LocalIndicatorLocale::kEn) == "aiDesk.to by IM.codes  \\xC2\\xB7  Remote Desktop");',
           '  assert(FormatLocalIndicatorDetail(LocalIndicatorLocale::kEn, false, 2, 1) == "2 VIEWING  \\xC2\\xB7  1 CONTROLLING");',
+          '  assert(FormatLocalIndicatorTooltip(LocalIndicatorLocale::kEn, false, 0, 0) == "aiDesk.to remote desktop is active");',
           '  assert(FormatLocalIndicatorDetail(LocalIndicatorLocale::kZhCn, false, 3, 2).find("\\xE6\\x9F\\xA5\\xE7\\x9C\\x8B") != std::string::npos);',
+          '  assert(FormatLocalIndicatorTooltip(LocalIndicatorLocale::kZhCn, false, 1, 0).find("\\xE8\\xBF\\x9C\\xE7\\xA8\\x8B\\xE6\\xA1\\x8C\\xE9\\x9D\\xA2") != std::string::npos);',
+          '  assert(FormatLocalIndicatorAccessibilityLabel(LocalIndicatorLocale::kJa, true, 1, 0).find("\\xE4\\xB8\\x80\\xE6\\x99\\x82\\xE5\\x81\\x9C\\xE6\\xAD\\xA2\\xE4\\xB8\\xAD") != std::string::npos);',
+          '  assert(FormatLocalIndicatorViewerCountLabel(LocalIndicatorLocale::kKo, 4).find(": 4") != std::string::npos);',
           '  return 0;',
           '}',
         ].join('\n'),
@@ -1233,9 +1248,13 @@ describe('aiDesk persistent local affordance', () => {
     }
 
     const winSource = await readSourceAsync('native/windows-remote-desktop/local_indicator.cc');
+    expect(winSource).toContain('class ScopedHandle');
+    expect(winSource).toContain('class ScopedImpersonation');
+    expect(winSource).toContain('if (RevertToSelf() == FALSE)');
+    expect(winSource).toContain('TerminateProcess(GetCurrentProcess(), 17);');
     expect(winSource).toContain('WTSQueryUserToken(');
     expect(winSource).toContain('ImpersonateLoggedOnUser(');
-    expect(winSource).toContain('RevertToSelf()');
+    expect(winSource.match(/RevertToSelf\(\)/g)).toHaveLength(1);
     expect(winSource).toContain('GetUserPreferredUILanguages(');
     expect(winSource).toContain('GetSystemDefaultUILanguage()');
     expect(winSource).toContain('case WM_SETTINGCHANGE:');

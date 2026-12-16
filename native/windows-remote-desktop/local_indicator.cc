@@ -11,6 +11,7 @@
 #include "third_party/imcodes_remote_desktop/common/local_management_open_window.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <optional>
@@ -345,25 +346,72 @@ std::optional<std::wstring> LocaleTagFromLangId(LANGID lang_id) {
   return std::wstring(locale_name, static_cast<std::size_t>(chars - 1));
 }
 
+class ScopedHandle {
+ public:
+  explicit ScopedHandle(HANDLE handle = nullptr) noexcept : handle_(handle) {}
+  ~ScopedHandle() {
+    if (handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE) {
+      CloseHandle(handle_);
+    }
+  }
+  ScopedHandle(const ScopedHandle&) = delete;
+  ScopedHandle& operator=(const ScopedHandle&) = delete;
+
+  HANDLE get() const noexcept { return handle_; }
+  HANDLE* out_ptr() noexcept { return &handle_; }
+  explicit operator bool() const noexcept {
+    return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
+  }
+
+ private:
+  HANDLE handle_ = nullptr;
+};
+
+class ScopedImpersonation {
+ public:
+  explicit ScopedImpersonation(HANDLE user_token) noexcept {
+    if (user_token != nullptr && user_token != INVALID_HANDLE_VALUE) {
+      active_ = ImpersonateLoggedOnUser(user_token) != FALSE;
+    }
+  }
+  ~ScopedImpersonation() { Revert(); }
+  ScopedImpersonation(const ScopedImpersonation&) = delete;
+  ScopedImpersonation& operator=(const ScopedImpersonation&) = delete;
+
+  bool active() const noexcept { return active_; }
+
+  void Revert() noexcept {
+    if (!active_) return;
+    if (RevertToSelf() == FALSE) {
+      // Never continue running UI or SendInput under an un-reverted
+      // interactive user token.
+      TerminateProcess(GetCurrentProcess(), 17);
+      std::abort();
+    }
+    active_ = false;
+  }
+
+ private:
+  bool active_ = false;
+};
+
 bool IsCurrentProcessLocalSystem() {
-  HANDLE token = nullptr;
-  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE ||
-      token == nullptr) {
+  ScopedHandle token;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token.out_ptr()) ==
+          FALSE ||
+      !token) {
     return false;
   }
   DWORD required = 0;
-  GetTokenInformation(token, TokenUser, nullptr, 0, &required);
+  GetTokenInformation(token.get(), TokenUser, nullptr, 0, &required);
   if (required == 0) {
-    CloseHandle(token);
     return false;
   }
   std::vector<BYTE> token_buf(required);
-  if (GetTokenInformation(token, TokenUser, token_buf.data(), required,
+  if (GetTokenInformation(token.get(), TokenUser, token_buf.data(), required,
                           &required) == FALSE) {
-    CloseHandle(token);
     return false;
   }
-  CloseHandle(token);
 
   BYTE system_sid[SECURITY_MAX_SID_SIZE] = {};
   DWORD sid_size = sizeof(system_sid);
@@ -391,18 +439,20 @@ common::LocalIndicatorLocale DetectWindowsIndicatorLocale() {
     session_id = WTSGetActiveConsoleSessionId();
   }
   if (session_id != 0xFFFFFFFF) {
-    HANDLE user_token = nullptr;
-    if (WTSQueryUserToken(session_id, &user_token) != FALSE &&
-        user_token != nullptr) {
+    ScopedHandle user_token;
+    if (WTSQueryUserToken(session_id, user_token.out_ptr()) != FALSE &&
+        user_token) {
       std::optional<std::wstring> tag;
-      if (ImpersonateLoggedOnUser(user_token) != FALSE) {
-        tag = QueryUserPreferredLanguageTag();
-        if (!tag.has_value()) {
-          tag = LocaleTagFromLangId(GetUserDefaultUILanguage());
+      {
+        ScopedImpersonation impersonation(user_token.get());
+        if (impersonation.active()) {
+          tag = QueryUserPreferredLanguageTag();
+          if (!tag.has_value()) {
+            tag = LocaleTagFromLangId(GetUserDefaultUILanguage());
+          }
+          impersonation.Revert();
         }
-        RevertToSelf();
       }
-      CloseHandle(user_token);
       if (tag.has_value()) {
         return common::ParseLocalIndicatorLocale(WideToUtf8(*tag));
       }

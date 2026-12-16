@@ -41,6 +41,7 @@ void OnDisclosureActivitySignal(int) noexcept {
 }
 
 constexpr char kProbeArgument[] = "--imcodes-remote-desktop-probe";
+constexpr char kAccessPausedArgument[] = "--access-paused";
 constexpr char kViewersArgument[] = "--viewers";
 constexpr char kControllersArgument[] = "--controllers";
 constexpr char kGenerationArgument[] = "--generation";
@@ -89,7 +90,8 @@ bool EmitEvent(macos::DisclosureEvent event, std::uint64_t generation) {
 int RunDisclosure(std::uint32_t viewers,
                   std::uint32_t controllers,
                   std::uint64_t generation,
-                  bool probe_only) {
+                  bool probe_only,
+                  bool access_paused) {
   const macos::MacosLocalDisclosureOptions options;
   if (viewers > options.max_viewers || controllers > options.max_controllers) {
     std::fprintf(stderr,
@@ -147,6 +149,7 @@ int RunDisclosure(std::uint32_t viewers,
 
   macos::MacosLocalDisclosureAdapter adapter(
       [&](std::uint64_t) noexcept { stop_requested = true; }, options);
+  adapter.SetAccessPaused(access_paused);
 
   const macos::DisclosureStartupOutcome startup =
       macos::RunDisclosureStartup(adapter, generation, viewers, controllers);
@@ -246,6 +249,7 @@ int main(int argc, const char* argv[]) {
   }
 
   bool probe_only = false;
+  bool access_paused = false;
   std::uint64_t viewers = 1;
   std::uint64_t controllers = 0;
   std::uint64_t generation = 0;
@@ -255,6 +259,10 @@ int main(int argc, const char* argv[]) {
       continue;
     if (std::strcmp(argv[index], kProbeArgument) == 0) {
       probe_only = true;
+      continue;
+    }
+    if (std::strcmp(argv[index], kAccessPausedArgument) == 0) {
+      access_paused = true;
       continue;
     }
     if (std::strcmp(argv[index], kViewersArgument) == 0) {
@@ -302,5 +310,5 @@ int main(int argc, const char* argv[]) {
       probe_only && generation == 0 ? 1 : generation;
   return RunDisclosure(static_cast<std::uint32_t>(viewers),
                        static_cast<std::uint32_t>(controllers),
-                       effective_generation, probe_only);
+                       effective_generation, probe_only, access_paused);
 }

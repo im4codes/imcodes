@@ -147,6 +147,7 @@ IMCodesDetectMacosIndicatorLocale() {
 - (void)removeScreenParametersObserver;
 - (void)screenParametersDidChange:(NSNotification *)notification;
 - (void)hideWithoutEvent;
+- (void)refreshLocalizedDisclosureStrings;
 - (void)scheduleAutoCollapse;
 - (void)recordInputActivity;
 
@@ -549,6 +550,39 @@ IMCodesAllScreenBounds() {
     }
   }
   [_indicatorView setNeedsDisplay:YES];
+}
+
+- (void)refreshLocalizedDisclosureStrings {
+  const auto locale = IMCodesDetectMacosIndicatorLocale();
+  const BOOL paused = _indicatorView != nil && _indicatorView.accessPaused;
+  const std::uint32_t viewers =
+      _indicatorView != nil ? _indicatorView.viewers : 0;
+  const std::uint32_t controllers =
+      _indicatorView != nil ? _indicatorView.controllers : 0;
+  if (_indicatorView != nil) {
+    const std::string tip =
+        imcodes::remote_desktop::common::FormatLocalIndicatorTooltip(
+            locale, paused != NO, viewers, controllers);
+    const std::string a11y =
+        imcodes::remote_desktop::common::FormatLocalIndicatorAccessibilityLabel(
+            locale, paused != NO, viewers, controllers);
+    _indicatorView.toolTip = [NSString stringWithUTF8String:tip.c_str()];
+    _indicatorView.accessibilityLabel =
+        [NSString stringWithUTF8String:a11y.c_str()];
+  }
+  if (_viewerLabel != nil) {
+    const std::string viewerText =
+        imcodes::remote_desktop::common::FormatLocalIndicatorViewerCountLabel(
+            locale, viewers);
+    _viewerLabel.stringValue =
+        [NSString stringWithUTF8String:viewerText.c_str()];
+  }
+  if (_controllerLabel != nil) {
+    const std::string controllerText = imcodes::remote_desktop::common::
+        FormatLocalIndicatorControllerCountLabel(locale, controllers);
+    _controllerLabel.stringValue =
+        [NSString stringWithUTF8String:controllerText.c_str()];
+  }
 }
 
 - (void)hideWithoutEvent {
@@ -1194,17 +1228,13 @@ public:
               [[IMCodesIndicatorView alloc] initWithFrame:window.contentView.bounds];
           indicator.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
           indicator.owner = controller_;
-          indicator.toolTip = @"aiDesk.to remote desktop is active";
-          // Accessibility carries the full disclosure regardless of layout.
-          indicator.accessibilityLabel =
-              @"aiDesk.to remote desktop is active. This Mac is being viewed or controlled.";
           window.contentView = indicator;
 
           // Kept for accessibility/state queries; the view draws the counts.
           NSTextField *viewer =
-              CreateFixedLabel(@"Viewers: 0", [NSFont systemFontOfSize:12.0]);
-          NSTextField *controller = CreateFixedLabel(
-              @"Controllers: 0", [NSFont systemFontOfSize:12.0]);
+              CreateFixedLabel(@"", [NSFont systemFontOfSize:12.0]);
+          NSTextField *controller =
+              CreateFixedLabel(@"", [NSFont systemFontOfSize:12.0]);
 
           controller_.window = window;
           controller_.viewerLabel = viewer;
@@ -1221,13 +1251,11 @@ public:
         const std::uint32_t previousViewers = controller_.indicatorView.viewers;
         const std::uint32_t previousControllers =
             controller_.indicatorView.controllers;
-        controller_.viewerLabel.stringValue =
-            [NSString stringWithFormat:@"Viewers: %u", viewers];
-        controller_.controllerLabel.stringValue =
-            [NSString stringWithFormat:@"Controllers: %u", controllers];
+        controller_.indicatorView.accessPaused = access_paused_ ? YES : NO;
         controller_.indicatorView.viewers = viewers;
         controller_.indicatorView.controllers = controllers;
         controller_.indicatorView.stopping = NO;
+        [controller_ refreshLocalizedDisclosureStrings];
         if (viewers == 0 && (previousViewers > 0 || previousControllers > 0)) {
           [controller_ applyCollapsed:YES persist:NO];
         }
@@ -1257,6 +1285,17 @@ public:
     });
   }
 
+  void SetAccessPaused(bool paused) noexcept override {
+    RunVoidOnMainThreadSync([this, paused]() noexcept {
+      access_paused_ = paused;
+      if (controller_ != nil && controller_.indicatorView != nil) {
+        controller_.indicatorView.accessPaused = paused ? YES : NO;
+        [controller_ refreshLocalizedDisclosureStrings];
+        [controller_.indicatorView setNeedsDisplay:YES];
+      }
+    });
+  }
+
   void Hide() noexcept override {
     RunVoidOnMainThreadSync([this]() noexcept {
       box_->controller = nil;
@@ -1271,6 +1310,7 @@ private:
   struct ControllerBox {
     __strong IMCodesLocalDisclosureController *controller = nil;
   };
+  bool access_paused_ = false;
   __strong IMCodesLocalDisclosureController *controller_ = nil;
   std::shared_ptr<ControllerBox> box_ = std::make_shared<ControllerBox>();
 };
@@ -1452,6 +1492,18 @@ public:
     }
   }
 
+  void SetAccessPaused(bool paused) noexcept {
+    {
+      std::lock_guard lock(state_->mutex);
+      if (!state_->alive) {
+        return;
+      }
+    }
+    if (backend_ != nullptr) {
+      backend_->SetAccessPaused(paused);
+    }
+  }
+
   void ReportProcessCrash(std::uint64_t generation) noexcept {
     if (FailClosed(state_, generation) && backend_ != nullptr) {
       backend_->Hide();
@@ -1532,6 +1584,10 @@ void MacosLocalDisclosureAdapter::Hide() noexcept { impl_->Hide(); }
 
 void MacosLocalDisclosureAdapter::NotifyInputActivity() noexcept {
   impl_->NotifyInputActivity();
+}
+
+void MacosLocalDisclosureAdapter::SetAccessPaused(bool paused) noexcept {
+  impl_->SetAccessPaused(paused);
 }
 
 DisclosureStartupOutcome RunDisclosureStartup(

@@ -45,12 +45,26 @@ describe("macOS non-requester-controlled local disclosure", () => {
     expect(commonI18n).toContain('"STOP ALL REMOTE SESSIONS"');
     expect(commonI18n).toContain('"VIEWING"');
     expect(commonI18n).toContain('"CONTROLLING"');
+    expect(commonI18n).toContain('"aiDesk.to remote desktop is active"');
+    expect(commonI18n).toContain("FormatLocalIndicatorTooltip(");
+    expect(commonI18n).toContain("FormatLocalIndicatorAccessibilityLabel(");
+    expect(commonI18n).toContain("FormatLocalIndicatorViewerCountLabel(");
+    expect(commonI18n).toContain("FormatLocalIndicatorControllerCountLabel(");
     expect(implementation).toContain('#include "../remote-desktop-common/local_indicator_i18n.h"');
     expect(implementation).toContain('FormatLocalIndicatorHeading(');
     expect(implementation).toContain('FormatLocalIndicatorDetail(');
     expect(implementation).toContain('FormatLocalIndicatorStopLabel(');
+    expect(implementation).toContain('FormatLocalIndicatorTooltip(');
+    expect(implementation).toContain('FormatLocalIndicatorAccessibilityLabel(');
+    expect(implementation).toContain('FormatLocalIndicatorViewerCountLabel(');
+    expect(implementation).toContain('FormatLocalIndicatorControllerCountLabel(');
+    expect(implementation).toContain('refreshLocalizedDisclosureStrings');
+    expect(implementation).toContain('SetAccessPaused(');
+    expect(implementation).toContain('controller_.indicatorView.accessPaused =');
     expect(implementation).toContain('preferredLanguages');
-    expect(implementation).toContain('@"aiDesk.to remote desktop is active"');
+    expect(implementation).not.toContain('@"aiDesk.to remote desktop is active"');
+    expect(implementation).not.toContain('@"Viewers:');
+    expect(implementation).not.toContain('@"Controllers:');
     // Windows parity: a corner indicator that folds to a badge and remembers it.
     expect(implementation).toContain('RemoteDesktopIndicatorCollapsed');
     expect(implementation).toContain('acceptsFirstMouse');
