@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
   BindCoordinator,
@@ -43,7 +44,13 @@ import {
 } from './server-prompt.js';
 import type { LocaleDefaultServerRule } from './build-config.js';
 import { normalizeAddedHttpsServerOrigin, normalizeServerOrigin, ServerStore } from './servers.js';
-import { WIN32_GPU_MIN_VRAM_MB } from './speech-models.js';
+import {
+  formatRamGbLabel,
+  PcAppHighAccuracyPromptStore,
+  shouldOfferHighAccuracyAsrUpgrade,
+  WIN32_GPU_MIN_VRAM_MB,
+  type PcAppSpeechModelStatus,
+} from './speech-models.js';
 import { TrustedOriginController, type TrustedWindowLike } from './trust.js';
 import type { PcAppAutoUpdaterController } from './auto-updater.js';
 import {
@@ -327,6 +334,7 @@ export interface PcAppShellDeps {
   >;
   webBundleDeps?: Partial<Pick<PcAppWebBundleControllerDeps, 'fetchImpl' | 'cooldownMs' | 'now'>>;
   externalDocsHosts?: readonly string[];
+  getTotalMemoryBytes?: () => number;
 }
 
 export interface PcAppShellInstance {
@@ -365,6 +373,7 @@ export interface PcAppShellInstance {
 export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const store = new ServerStore(deps.userDataDir);
   const localeStore = new PcAppLocaleStore(deps.userDataDir);
+  const highAccuracyPromptStore = new PcAppHighAccuracyPromptStore(deps.userDataDir);
   let lastPersistedLocale: PcAppLocale | null = localeStore.load();
   let activeLocale: PcAppLocale =
     lastPersistedLocale ?? normalizePcAppLocale(deps.welcomeLocale ?? Intl.DateTimeFormat().resolvedOptions().locale);
@@ -1166,11 +1175,79 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       },
     );
   }
+  let initialSpeechModelStatusPromise: Promise<PcAppSpeechModelStatus> | null = null;
   if (deps.platform === 'darwin' || deps.platform === 'win32') {
-    void voice.getSpeechModelStatus().then(() => rebuildMenu());
+    initialSpeechModelStatusPromise = voice.getSpeechModelStatus().then((status) => {
+      rebuildMenu();
+      return status;
+    });
+    void initialSpeechModelStatusPromise;
     void voice.warmSelectedSpeechModel();
     void voice.getInputDevices();
   }
+
+  let highAccuracyPromptChecked = false;
+  let highAccuracyPromptInFlight: Promise<void> | null = null;
+  const maybePromptHighAccuracyAsrUpgrade = async (): Promise<void> => {
+    if (disposePromise || highAccuracyPromptChecked) return;
+    if (highAccuracyPromptInFlight) return highAccuracyPromptInFlight;
+    if (deps.platform !== 'darwin' && deps.platform !== 'win32') {
+      highAccuracyPromptChecked = true;
+      return;
+    }
+    if (highAccuracyPromptStore.load() !== null) {
+      highAccuracyPromptChecked = true;
+      return;
+    }
+
+    highAccuracyPromptInFlight = (async () => {
+      try {
+        const initPromise = initialSpeechModelStatusPromise ?? voice.getSpeechModelStatus();
+        await initPromise.catch(() => {});
+        if (disposePromise || !mainWindow || mainWindow.isDestroyed()) return;
+        const status = voice.getSpeechModelStatusSync();
+        const totalMemoryBytes = (deps.getTotalMemoryBytes ?? os.totalmem)();
+        const decision = highAccuracyPromptStore.load();
+        if (!shouldOfferHighAccuracyAsrUpgrade({
+          platform: deps.platform,
+          totalMemoryBytes,
+          status,
+          persistedDecision: decision,
+        })) {
+          highAccuracyPromptChecked = true;
+          return;
+        }
+        highAccuracyPromptChecked = true;
+        const { response } = await deps.showMessageBox(mainWindow, {
+          type: 'info',
+          title: tPcApp(activeLocale, 'menu.voice.highAccuracyPrompt.title'),
+          message: tPcApp(activeLocale, 'menu.voice.highAccuracyPrompt.message', {
+            ram: formatRamGbLabel(totalMemoryBytes),
+          }),
+          buttons: [
+            tPcApp(activeLocale, 'menu.voice.highAccuracyPrompt.dismiss'),
+            tPcApp(activeLocale, 'menu.voice.highAccuracyPrompt.confirm'),
+          ],
+          defaultId: 1,
+          cancelId: 0,
+        });
+        if (disposePromise) return;
+        if (response === 1) {
+          highAccuracyPromptStore.save('accepted');
+          await voice.setSpeechModel('qwen3-1.7b');
+          rebuildMenu();
+        } else {
+          highAccuracyPromptStore.save('dismissed');
+        }
+      } catch {
+        // Non-fatal: startup prompt must never crash or block window lifecycle.
+        highAccuracyPromptChecked = true;
+      } finally {
+        highAccuracyPromptInFlight = null;
+      }
+    })();
+    return highAccuracyPromptInFlight;
+  };
 
   const ensureWindow = async (): Promise<ShellWindowLike> => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1581,6 +1658,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     rebuildMenu();
     await loadWelcomeOrLastServer(win);
     rebuildMenu();
+    void maybePromptHighAccuracyAsrUpgrade();
     return win;
   };
 

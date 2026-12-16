@@ -3222,4 +3222,219 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     await shell.dispose();
     rmSync(userDataDir, { recursive: true, force: true });
   });
+
+  it('prompts once when RAM > 16 GiB on capable PC, switches to qwen3-1.7b on accept, respects dismiss, and skips <=16 GiB or low-VRAM win32', async () => {
+    const { PcAppHighAccuracyPromptStore, PC_HIGH_ACCURACY_MIN_RAM_BYTES } = await import('../src/speech-models.js');
+    const mlxBin = path.join(tempDir, 'imcodes-speech-mlx');
+    writeFileSync(mlxBin, '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    const winBin = path.join(tempDir, 'imcodes-speech-win.exe');
+    writeFileSync(winBin, 'exe');
+
+    const weights06 = Buffer.from('weights-06b-test');
+    const sha06 = createHash('sha256').update(weights06).digest('hex');
+    const weights17 = Buffer.from('weights-17b-test');
+    const sha17 = createHash('sha256').update(weights17).digest('hex');
+    const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+      '0.6b': {
+        choice: 'qwen3-0.6b',
+        variant: '0.6b',
+        repoId: 'mock/0.6b',
+        revision: 'rev06',
+        files: [{ filename: 'model.safetensors', expectedSize: weights06.length, expectedSha256: sha06 }],
+      },
+      '1.7b': {
+        choice: 'qwen3-1.7b',
+        variant: '1.7b',
+        repoId: 'mock/1.7b',
+        revision: 'rev17',
+        files: [{ filename: 'model.safetensors', expectedSize: weights17.length, expectedSha256: sha17 }],
+      },
+    };
+    const modelsDir = path.join(tempDir, 'models');
+    mkdirSync(path.join(modelsDir, '1.7b'), { recursive: true });
+    writeFileSync(path.join(modelsDir, '1.7b', 'model.safetensors'), weights17);
+    writeFileSync(path.join(modelsDir, '1.7b', '.verified-rev17'), 'ok');
+    const stubSpawnHelper = () => {
+      const em = new EventEmitter();
+      return Object.assign(em, {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        stdin: { write: vi.fn(), end: vi.fn() },
+        kill: vi.fn(() => { em.emit('exit', 0, null); }),
+      }) as unknown as import('node:child_process').ChildProcess;
+    };
+
+    // Case 1: <= 16 GiB on darwin -> never prompts
+    const dirUnder = mkdtempSync(path.join(tempDir, 'under16-'));
+    const underBox = vi.fn(async () => ({ response: 1 }));
+    const shellUnder = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: dirUnder,
+      getTotalMemoryBytes: () => PC_HIGH_ACCURACY_MIN_RAM_BYTES,
+      voiceDeps: { arch: 'arm64', mlxHelperPath: mlxBin, isMlxSupported: true, spawnHelper: stubSpawnHelper, speechModelsDir: modelsDir, manifests },
+      createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences }),
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: underBox,
+    });
+    await shellUnder.ensureWindow();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(underBox).not.toHaveBeenCalled();
+    await shellUnder.dispose();
+
+    // Case 2: Win32 with 32 GiB RAM but low VRAM (2048 MB) -> never prompts
+    const dirLowVram = mkdtempSync(path.join(tempDir, 'lowvram-'));
+    const lowVramBox = vi.fn(async () => ({ response: 1 }));
+    const shellLowVram = createPcAppShell({
+      platform: 'win32',
+      appName: 'IM.codes',
+      userDataDir: dirLowVram,
+      getTotalMemoryBytes: () => 32 * 1024 ** 3,
+      voiceDeps: {
+        speechHelperPath: winBin,
+        runHelperAsync: async () => JSON.stringify({ ok: true, localAsrSupported: true, provider: 'cpu', vramMb: 2048 }),
+        speechModelsDir: modelsDir,
+        manifests,
+      },
+      createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences }),
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: lowVramBox,
+    });
+    await shellLowVram.ensureWindow();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(lowVramBox).not.toHaveBeenCalled();
+    await shellLowVram.dispose();
+
+    // Case 3: Win32 with 32 GiB RAM + 8192 MB VRAM -> prompts once, switching on confirm
+    const dirWinOk = mkdtempSync(path.join(tempDir, 'winok-'));
+    const winOkBox = vi.fn(async () => ({ response: 1 }));
+    const shellWinOk = createPcAppShell({
+      platform: 'win32',
+      appName: 'IM.codes',
+      userDataDir: dirWinOk,
+      getTotalMemoryBytes: () => 32 * 1024 ** 3,
+      voiceDeps: {
+        speechHelperPath: winBin,
+        runHelperAsync: async () => JSON.stringify({ ok: true, localAsrSupported: true, provider: 'directml', vramMb: 8192 }),
+        spawnHelper: stubSpawnHelper,
+        speechModelsDir: modelsDir,
+        manifests,
+      },
+      createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences }),
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: winOkBox,
+    });
+    await shellWinOk.ensureWindow();
+    await vi.waitFor(() => expect(winOkBox).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(shellWinOk.voice.getSpeechModelStatusSync().selectedModel).toBe('qwen3-1.7b'));
+    expect(new PcAppHighAccuracyPromptStore(dirWinOk).load()).toBe('accepted');
+    await shellWinOk.dispose();
+
+    // Case 4: Darwin >16 GiB RAM, non-blocking startup, confirm -> qwen3-1.7b + persists; second launch does NOT re-prompt
+    const dirAccept = mkdtempSync(path.join(tempDir, 'accept-'));
+    let releaseDialog!: (res: { response: number }) => void;
+    const acceptBox = vi.fn(
+      () => new Promise<{ response: number }>((resolve) => {
+        releaseDialog = resolve;
+      }),
+    );
+    const shellAccept = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: dirAccept,
+      welcomeLocale: 'zh-CN',
+      getTotalMemoryBytes: () => 32 * 1024 ** 3,
+      voiceDeps: { arch: 'arm64', mlxHelperPath: mlxBin, isMlxSupported: true, spawnHelper: stubSpawnHelper, speechModelsDir: modelsDir, manifests },
+      createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences }),
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: acceptBox,
+    });
+    // Must resolve non-blockingly before user answers dialog
+    await shellAccept.ensureWindow();
+    await vi.waitFor(() => expect(acceptBox).toHaveBeenCalledTimes(1));
+    expect(acceptBox.mock.calls[0]?.[1]).toMatchObject({
+      title: tPcApp('zh-CN', 'menu.voice.highAccuracyPrompt.title'),
+      buttons: [
+        tPcApp('zh-CN', 'menu.voice.highAccuracyPrompt.dismiss'),
+        tPcApp('zh-CN', 'menu.voice.highAccuracyPrompt.confirm'),
+      ],
+    });
+    releaseDialog({ response: 1 });
+    await vi.waitFor(() => expect(shellAccept.voice.getSpeechModelStatusSync().selectedModel).toBe('qwen3-1.7b'));
+    expect(new PcAppHighAccuracyPromptStore(dirAccept).load()).toBe('accepted');
+    await shellAccept.dispose();
+
+    // Relaunch with same userDataDir must NOT re-prompt
+    const relaunchBox = vi.fn(async () => ({ response: 1 }));
+    const shellAccept2 = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: dirAccept,
+      getTotalMemoryBytes: () => 32 * 1024 ** 3,
+      voiceDeps: { arch: 'arm64', mlxHelperPath: mlxBin, isMlxSupported: true, spawnHelper: stubSpawnHelper, speechModelsDir: modelsDir, manifests },
+      createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences }),
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: relaunchBox,
+    });
+    await shellAccept2.ensureWindow();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(relaunchBox).not.toHaveBeenCalled();
+    await shellAccept2.dispose();
+
+    // Case 5: User dismisses -> keeps 'system', persists 'dismissed', does not re-prompt on relaunch
+    const dirDismiss = mkdtempSync(path.join(tempDir, 'dismiss-'));
+    const dismissBox = vi.fn(async () => ({ response: 0 }));
+    const shellDismiss = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: dirDismiss,
+      getTotalMemoryBytes: () => 24 * 1024 ** 3,
+      voiceDeps: { arch: 'arm64', mlxHelperPath: mlxBin, isMlxSupported: true, spawnHelper: stubSpawnHelper, speechModelsDir: modelsDir, manifests },
+      createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences }),
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: dismissBox,
+    });
+    await shellDismiss.ensureWindow();
+    await vi.waitFor(() => expect(dismissBox).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(new PcAppHighAccuracyPromptStore(dirDismiss).load()).toBe('dismissed'));
+    expect(shellDismiss.voice.getSpeechModelStatusSync().selectedModel).toBe('system');
+    await shellDismiss.dispose();
+
+    const relaunchDismissBox = vi.fn(async () => ({ response: 1 }));
+    const shellDismiss2 = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: dirDismiss,
+      getTotalMemoryBytes: () => 24 * 1024 ** 3,
+      voiceDeps: { arch: 'arm64', mlxHelperPath: mlxBin, isMlxSupported: true, spawnHelper: stubSpawnHelper, speechModelsDir: modelsDir, manifests },
+      createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences }),
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: relaunchDismissBox,
+    });
+    await shellDismiss2.ensureWindow();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(relaunchDismissBox).not.toHaveBeenCalled();
+    await shellDismiss2.dispose();
+  });
 });

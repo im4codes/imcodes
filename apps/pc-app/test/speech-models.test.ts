@@ -315,4 +315,101 @@ describe('PC App Qwen3-ASR region-aware mirrors, sticky promotion, persistence, 
     expect(defaultLinuxSpeechModelsDir('/tmp/xdg-data')).toBe(path.join('/tmp/xdg-data', 'imcodes-pc-app', 'speech-models'));
     expect(defaultSpeechModelsDir('linux')).toContain(path.join('imcodes-pc-app', 'speech-models'));
   });
+
+  it('persists high-accuracy prompt decision atomically and enforces >16 GiB RAM + backend/VRAM boundaries', async () => {
+    const {
+      PC_HIGH_ACCURACY_MIN_RAM_BYTES,
+      PcAppHighAccuracyPromptStore,
+      formatRamGbLabel,
+      shouldOfferHighAccuracyAsrUpgrade,
+    } = await import('../src/speech-models.js');
+
+    expect(PC_HIGH_ACCURACY_MIN_RAM_BYTES).toBe(16 * 1024 * 1024 * 1024);
+    expect(formatRamGbLabel(32 * 1024 * 1024 * 1024)).toBe('32 GB');
+
+    const store = new PcAppHighAccuracyPromptStore(tempDir);
+    expect(store.load()).toBeNull();
+    store.save('accepted');
+    expect(store.load()).toBe('accepted');
+    store.save('dismissed');
+    expect(store.load()).toBe('dismissed');
+
+    writeFileSync(store.filePath, '{"decision":"invalid"}\n', 'utf8');
+    expect(store.load()).toBeNull();
+    writeFileSync(store.filePath, '{not json', 'utf8');
+    expect(store.load()).toBeNull();
+
+    const baseStatus = {
+      selectedModel: 'system' as const,
+      activeBackend: 'system' as const,
+      state: 'idle' as const,
+      progress: 0,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      mlxSupported: true,
+      localAsrSupported: true,
+    };
+
+    // Exactly 16 GiB must NOT prompt; 16 GiB + 1 byte prompts
+    expect(shouldOfferHighAccuracyAsrUpgrade({
+      platform: 'darwin',
+      totalMemoryBytes: PC_HIGH_ACCURACY_MIN_RAM_BYTES,
+      status: baseStatus,
+      persistedDecision: null,
+    })).toBe(false);
+    expect(shouldOfferHighAccuracyAsrUpgrade({
+      platform: 'darwin',
+      totalMemoryBytes: PC_HIGH_ACCURACY_MIN_RAM_BYTES + 1,
+      status: baseStatus,
+      persistedDecision: null,
+    })).toBe(true);
+
+    // Already selected or downloading 1.7B or already decided must NOT prompt
+    expect(shouldOfferHighAccuracyAsrUpgrade({
+      platform: 'darwin',
+      totalMemoryBytes: 32 * 1024 ** 3,
+      status: { ...baseStatus, selectedModel: 'qwen3-1.7b' },
+      persistedDecision: null,
+    })).toBe(false);
+    expect(shouldOfferHighAccuracyAsrUpgrade({
+      platform: 'darwin',
+      totalMemoryBytes: 32 * 1024 ** 3,
+      status: { ...baseStatus, downloadingModel: 'qwen3-1.7b' },
+      persistedDecision: null,
+    })).toBe(false);
+    expect(shouldOfferHighAccuracyAsrUpgrade({
+      platform: 'darwin',
+      totalMemoryBytes: 32 * 1024 ** 3,
+      status: baseStatus,
+      persistedDecision: 'dismissed',
+    })).toBe(false);
+
+    // Unsupported local backend must NOT prompt
+    expect(shouldOfferHighAccuracyAsrUpgrade({
+      platform: 'darwin',
+      totalMemoryBytes: 32 * 1024 ** 3,
+      status: { ...baseStatus, mlxSupported: false, localAsrSupported: false },
+      persistedDecision: null,
+    })).toBe(false);
+
+    // Win32: requires GPU acceleration or >= 4096 MB VRAM
+    expect(shouldOfferHighAccuracyAsrUpgrade({
+      platform: 'win32',
+      totalMemoryBytes: 32 * 1024 ** 3,
+      status: { ...baseStatus, mlxSupported: false, localAsrSupported: true, executionProvider: 'cpu', vramMb: 2048 },
+      persistedDecision: null,
+    })).toBe(false);
+    expect(shouldOfferHighAccuracyAsrUpgrade({
+      platform: 'win32',
+      totalMemoryBytes: 32 * 1024 ** 3,
+      status: { ...baseStatus, mlxSupported: false, localAsrSupported: true, executionProvider: 'system', vramMb: 8192 },
+      persistedDecision: null,
+    })).toBe(true);
+    expect(shouldOfferHighAccuracyAsrUpgrade({
+      platform: 'win32',
+      totalMemoryBytes: 32 * 1024 ** 3,
+      status: { ...baseStatus, mlxSupported: false, localAsrSupported: true, executionProvider: 'directml', vramMb: null },
+      persistedDecision: null,
+    })).toBe(true);
+  });
 });

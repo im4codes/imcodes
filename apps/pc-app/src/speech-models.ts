@@ -806,3 +806,76 @@ export class PcAppSpeechModelDownloader {
     renameSync(partPath, destPath);
   }
 }
+
+export const PC_HIGH_ACCURACY_MIN_RAM_BYTES = 16 * 1024 * 1024 * 1024;
+export type PcAppHighAccuracyPromptDecision = 'accepted' | 'dismissed';
+
+export class PcAppHighAccuracyPromptStore {
+  readonly filePath: string;
+
+  constructor(userDataDir: string, fileName = 'speech-high-accuracy-prompt.json') {
+    this.filePath = path.join(userDataDir, fileName);
+  }
+
+  load(): PcAppHighAccuracyPromptDecision | null {
+    try {
+      const raw = readFileSync(this.filePath, 'utf8');
+      const parsed = JSON.parse(raw) as { decision?: unknown };
+      if (parsed?.decision === 'accepted' || parsed?.decision === 'dismissed') {
+        return parsed.decision;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  save(decision: PcAppHighAccuracyPromptDecision): void {
+    const tmpPath = `${this.filePath}.${randomUUID()}.tmp`;
+    try {
+      mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
+      writeFileSync(
+        tmpPath,
+        JSON.stringify({ decision, updatedAt: Date.now() }, null, 2) + '\n',
+        { encoding: 'utf8', mode: 0o600 },
+      );
+      renameSync(tmpPath, this.filePath);
+    } catch {
+      rmSync(tmpPath, { force: true });
+      // Fail soft when userDataDir is unwritable.
+    }
+  }
+}
+
+export function formatRamGbLabel(totalMemoryBytes: number): string {
+  const gb = Math.round(totalMemoryBytes / (1024 * 1024 * 1024));
+  return `${gb} GB`;
+}
+
+export function shouldOfferHighAccuracyAsrUpgrade(input: {
+  platform: NodeJS.Platform;
+  totalMemoryBytes: number;
+  status: PcAppSpeechModelStatus;
+  persistedDecision: PcAppHighAccuracyPromptDecision | null;
+}): boolean {
+  const { platform, totalMemoryBytes, status, persistedDecision } = input;
+  if (persistedDecision !== null) return false;
+  if (typeof totalMemoryBytes !== 'number' || !Number.isFinite(totalMemoryBytes) || totalMemoryBytes <= PC_HIGH_ACCURACY_MIN_RAM_BYTES) {
+    return false;
+  }
+  if (
+    status.selectedModel === 'qwen3-1.7b'
+    || status.downloadingModel === 'qwen3-1.7b'
+    || status.models?.['qwen3-1.7b']?.state === 'downloading'
+  ) {
+    return false;
+  }
+  const backendSupported = Boolean(status.mlxSupported || status.localAsrSupported);
+  if (!backendSupported) return false;
+  if (platform === 'win32') {
+    const vramOk = typeof status.vramMb === 'number' && status.vramMb >= WIN32_GPU_MIN_VRAM_MB;
+    const gpuAccelerated = status.executionProvider === 'directml' || status.executionProvider === 'cuda';
+    if (!vramOk && !gpuAccelerated) return false;
+  }
+  return true;
+}

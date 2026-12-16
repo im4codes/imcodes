@@ -94,7 +94,11 @@ import { LanguageSwitcher } from './components/LanguageSwitcher.js';
 import { CcPresetManagerDialog } from './components/CcPresetManager.js';
 import { VoiceLanguageSwitcher } from './components/VoiceLanguageSwitcher.js';
 import { remoteVoiceProvider } from './remote-voice-provider.js';
-import { installRemoteVoiceAutoRefresh, resetRemoteVoiceClientForTesting } from './remote-voice-client.js';
+import {
+  installRemoteVoiceAutoRefresh,
+  refreshRemoteVoiceProviders,
+  resetRemoteVoiceClientForTesting,
+} from './remote-voice-client.js';
 import { LoginPage, type NativeLoginSubmission } from './pages/LoginPage.js';
 import { isActiveTurnFinishedError, resolveTimelineSessionStatePatch } from './session-live-status.js';
 import { SessionTabs, type WorkspaceAggregateTabsProps } from './components/SessionTabs.js';
@@ -255,6 +259,7 @@ import {
 } from './unified-server-projection.js';
 import { applyGlobalFontPrefs, DEFAULT_CHAT_FONT, useFontPrefs } from './components/FontPrefsDropdown.js';
 import { UiScaleOnboardingCard } from './components/UiScaleOnboardingCard.js';
+import { SharedVoiceUpgradePrompt } from './components/SharedVoiceUpgradePrompt.js';
 import { applyGlobalFontDelta, useGlobalFontDelta } from './global-font.js';
 import { resolveAppTheme } from '@shared/theme.js';
 import {
@@ -3898,11 +3903,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     void setNativeProLiveActivityPreferences(mainSessionsOnly);
   }, [auth, pushPreferences, pushPrefsHydrated]);
 
+  const nonPcVoiceRefreshLastAtRef = useRef(0);
+
   // PC App auto-registration as a shared remote ASR provider + client provider freshness sync.
   useEffect(() => {
     if (!auth) {
+      nonPcVoiceRefreshLastAtRef.current = 0;
       remoteVoiceProvider.stop();
       resetRemoteVoiceClientForTesting();
+      return;
+    }
+    if (!isPcAppDesktop()) {
       return;
     }
     void remoteVoiceProvider.start();
@@ -6600,6 +6611,41 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   // Fetch current user info on auth
   const [isDocCollaborator, setIsDocCollaborator] = useState(false);
+
+  // Non-PC clients (mobile native / browsers): unified, throttled background provider refresh
+  // after splash & non-collaborator gates, on main entry and foreground/online resume.
+  useEffect(() => {
+    if (!auth || isPcAppDesktop() || !splashDone || isDocCollaborator) {
+      return;
+    }
+    const triggerRefresh = () => {
+      const now = Date.now();
+      if (now - nonPcVoiceRefreshLastAtRef.current < 15_000) return;
+      nonPcVoiceRefreshLastAtRef.current = now;
+      void refreshRemoteVoiceProviders({ timeoutMs: 4_000 });
+    };
+    const onOnline = () => triggerRefresh();
+    const onVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        triggerRefresh();
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnline);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisible);
+    }
+    triggerRefresh();
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisible);
+      }
+    };
+  }, [auth?.userId, splashDone, isDocCollaborator]);
   const [currentUserMe, setCurrentUserMe] = useState<ClientUserMeResponse | null>(null);
   const [savedAccounts, setSavedAccounts] = useState<SavedAccountInfo[]>([]);
   const [maxSavedAccounts, setMaxSavedAccounts] = useState<number>(MAX_MULTI_ACCOUNTS);
@@ -24592,6 +24638,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       {/* First-install native UI scale onboarding card */}
       <UiScaleOnboardingCard />
+
+      {/* Non-PC prompt when an account-shared high-accuracy PC voice provider is ready */}
+      {auth && !isPcAppDesktop() && !isDocCollaborator && (
+        <SharedVoiceUpgradePrompt userId={auth.userId} />
+      )}
 
       <QrScannerDialog
         open={showQrScanner}
