@@ -22,7 +22,19 @@ export interface ChatLocalImagePreviewResult {
   onLoadFailed?: () => void;
 }
 
-export type ChatLocalImagePreviewLoader = (path: string) => Promise<ChatLocalImagePreviewResult | string>;
+export type ChatLocalImagePreviewPeek = (path: string) => {
+  result: ChatLocalImagePreviewResult;
+  isMaterialized: boolean;
+  loaded: boolean;
+} | undefined;
+
+export type ChatLocalImagePreviewMarkLoaded = (path: string) => void;
+
+export type ChatLocalImagePreviewLoader = ((path: string) => Promise<ChatLocalImagePreviewResult | string>) & {
+  peek?: ChatLocalImagePreviewPeek;
+  markLoaded?: ChatLocalImagePreviewMarkLoaded;
+  scopeKey?: string;
+};
 export type ChatLocalImagePreviewDownloadHandler = (path: string) => void | Promise<void>;
 
 interface Props {
@@ -46,9 +58,40 @@ function basename(path: string): string {
   return path.split(/[/\\]/).pop() || path;
 }
 
+function resolvePeekPreview(
+  loader: ChatLocalImagePreviewLoader,
+  path: string,
+): { state: Exclude<PreviewState, { status: 'loading' | 'error' }>; onLoadFailed?: () => void } | null {
+  const peeked = loader.peek?.(path);
+  if (!peeked || !peeked.result.dataUrl) return null;
+  const alt = peeked.result.alt || basename(path);
+  const ready = peeked.isMaterialized || peeked.loaded;
+  return {
+    state: ready
+      ? { status: 'ok', dataUrl: peeked.result.dataUrl, alt }
+      : { status: 'pending', dataUrl: peeked.result.dataUrl, alt },
+    onLoadFailed: peeked.result.onLoadFailed,
+  };
+}
+
+function samePreviewState(a: PreviewState, b: PreviewState): boolean {
+  if (a.status !== b.status) return false;
+  if ('dataUrl' in a && 'dataUrl' in b) {
+    return a.dataUrl === b.dataUrl && a.alt === b.alt;
+  }
+  return true;
+}
+
 export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, caption }: Props) {
   const { t } = useTranslation();
-  const [preview, setPreview] = useState<PreviewState>({ status: 'loading' });
+  const loadImagePreviewRef = useRef(loadImagePreview);
+  loadImagePreviewRef.current = loadImagePreview;
+  const effectScopeOrLoader = loadImagePreview.scopeKey ?? loadImagePreview;
+  const initialPeekRef = useRef<ReturnType<typeof resolvePeekPreview> | undefined>(undefined);
+  if (initialPeekRef.current === undefined) {
+    initialPeekRef.current = resolvePeekPreview(loadImagePreview, path);
+  }
+  const [preview, setPreview] = useState<PreviewState>(() => initialPeekRef.current?.state ?? { status: 'loading' });
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const thumbRef = useRef<HTMLImageElement>(null);
   // Gallery snapshot taken when the lightbox opens. Sampling once keeps paging
@@ -60,15 +103,30 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
   const [shownPath, setShownPath] = useState(path);
   const [shown, setShown] = useState<PreviewState>({ status: 'loading' });
   const [retryTick, setRetryTick] = useState(0);
-  const onLoadFailedRef = useRef<(() => void) | undefined>(undefined);
+  const lastRetryTickRef = useRef(0);
+  const onLoadFailedRef = useRef<(() => void) | undefined>(initialPeekRef.current?.onLoadFailed);
 
   useEffect(() => {
     let cancelled = false;
-    setPreview({ status: 'loading' });
+    const isRetry = retryTick !== lastRetryTickRef.current;
+    lastRetryTickRef.current = retryTick;
     setLightboxOpen(false);
+    setShownPath(path);
+    if (!isRetry) {
+      const peeked = resolvePeekPreview(loadImagePreviewRef.current, path);
+      if (peeked) {
+        onLoadFailedRef.current = peeked.onLoadFailed;
+        setPreview((current) => (samePreviewState(current, peeked.state) ? current : peeked.state));
+        return () => {
+          cancelled = true;
+        };
+      }
+    }
+
+    setPreview({ status: 'loading' });
     onLoadFailedRef.current = undefined;
 
-    loadImagePreview(path)
+    loadImagePreviewRef.current(path)
       .then((result) => {
         if (cancelled) return;
         const dataUrl = typeof result === 'string' ? result : result.dataUrl;
@@ -90,7 +148,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
     return () => {
       cancelled = true;
     };
-  }, [loadImagePreview, path, retryTick]);
+  }, [path, effectScopeOrLoader, retryTick]);
 
   // Loads whatever the viewer is currently paged to. When that is this
   // thumbnail's own path the already-resolved preview is reused, so opening
@@ -102,9 +160,14 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
       setShown(preview);
       return;
     }
+    const peeked = resolvePeekPreview(loadImagePreviewRef.current, shownPath);
+    if (peeked) {
+      setShown({ status: 'ok', dataUrl: peeked.state.dataUrl, alt: peeked.state.alt });
+      return;
+    }
     let cancelled = false;
     setShown({ status: 'loading' });
-    loadImagePreview(shownPath)
+    loadImagePreviewRef.current(shownPath)
       .then((result) => {
         if (cancelled) return;
         const dataUrl = typeof result === 'string' ? result : result.dataUrl;
@@ -124,7 +187,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
     return () => {
       cancelled = true;
     };
-  }, [lightboxOpen, shownPath, path, preview, loadImagePreview]);
+  }, [lightboxOpen, shownPath, path, preview, effectScopeOrLoader]);
 
   const openLightbox = useCallback(() => {
     setGallery(collectChatImagePaths(thumbRef.current));
@@ -201,6 +264,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
           title={path}
           {...{ [CHAT_IMAGE_PATH_ATTR]: path }}
           onLoad={() => {
+            loadImagePreviewRef.current.markLoaded?.(path);
             setPreview((current) => (current.status === 'pending'
               ? { status: 'ok', dataUrl: current.dataUrl, alt: current.alt }
               : current));

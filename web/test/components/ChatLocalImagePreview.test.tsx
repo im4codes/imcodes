@@ -141,4 +141,50 @@ describe('ChatLocalImagePreview streamed load lifecycle (tsk_5rf R2)', () => {
     expect(onLoadFailed).toHaveBeenCalledTimes(1);
     expect(container.querySelector('.chat-local-image-preview-caption [data-testid="img-cap"]')).toBeTruthy();
   });
+
+  it('does not flash loading or re-call loadImagePreview when callback identity changes under stable scopeKey or on remount (tsk_103f0d801c)', async () => {
+    const cache = new Map<string, { dataUrl: string; alt: string }>();
+    const loadCount = vi.fn();
+
+    const makeScopedLoader = (sessionLabel: string) => {
+      const fn = (async (targetPath: string) => {
+        loadCount(sessionLabel, targetPath);
+        const entry = { dataUrl: 'blob:cached-shot', alt: 'shot.png' };
+        cache.set(targetPath, entry);
+        return entry;
+      }) as import('../../src/components/ChatLocalImagePreview.js').ChatLocalImagePreviewLoader;
+      fn.scopeKey = 'server:srv-1:cwd:/repo';
+      fn.peek = (targetPath: string) => {
+        const hit = cache.get(targetPath);
+        return hit ? { result: hit, isMaterialized: true, loaded: true } : undefined;
+      };
+      return fn;
+    };
+
+    const loaderTab1 = makeScopedLoader('tab-1');
+    const { container, rerender, unmount } = render(
+      <ChatLocalImagePreview path="/repo/shot.png" loadImagePreview={loaderTab1} />,
+    );
+    await waitFor(() => expect(container.querySelector('img')?.getAttribute('src')).toBe('blob:cached-shot'));
+    fireEvent.load(container.querySelector('img') as HTMLImageElement);
+    await waitFor(() => expect(container.querySelector('.chat-local-image-preview-loading')).toBeNull());
+    expect(loadCount).toHaveBeenCalledTimes(1);
+
+    // Switch tab while mounted -> new loader function identity, same scopeKey -> zero loading flash & zero reload
+    const loaderTab2 = makeScopedLoader('tab-2');
+    rerender(<ChatLocalImagePreview path="/repo/shot.png" loadImagePreview={loaderTab2} />);
+    expect(container.querySelector('.chat-local-image-preview-loading')).toBeNull();
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('blob:cached-shot');
+    expect(loadCount).toHaveBeenCalledTimes(1);
+
+    // Unmount and remount (tab switch that unmounts ChatView and switches back) -> immediate 'ok' render with zero loading flash
+    unmount();
+    const loaderTab1Again = makeScopedLoader('tab-1-again');
+    const remounted = render(
+      <ChatLocalImagePreview path="/repo/shot.png" loadImagePreview={loaderTab1Again} />,
+    );
+    expect(remounted.container.querySelector('.chat-local-image-preview-loading')).toBeNull();
+    expect(remounted.container.querySelector('img')?.getAttribute('src')).toBe('blob:cached-shot');
+    expect(loadCount).toHaveBeenCalledTimes(1);
+  });
 });

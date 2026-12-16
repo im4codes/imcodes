@@ -161,10 +161,19 @@ import {
   CHAT_USER_SCROLL_UP_HOLD_MS,
   computeFollowThresholds,
 } from './chat-follow-thresholds.js';
+import { isIncognitoSession } from '@shared/session-incognito-types.js';
+import {
+  __chatLocalImagePreviewCacheInternals,
+  __clearChatLocalImagePreviewCacheForTests,
+  buildChatImageCacheKey,
+  getCachedChatLocalImagePreview,
+  invalidateChatLocalImagePreview,
+  markChatLocalImagePreviewLoaded,
+  peekCachedChatLocalImagePreview,
+} from '../chat-image-preview-cache.js';
 import {
   ChatLocalImagePreview,
   type ChatLocalImagePreviewLoader,
-  type ChatLocalImagePreviewResult,
 } from './ChatLocalImagePreview.js';
 import { HtmlFullscreenPreview, openHtmlPreviewInNewWindow, type HtmlFullscreenPreviewState } from './HtmlFullscreenPreview.js';
 import {
@@ -437,61 +446,10 @@ interface AssistantBlockProps {
 
 const USER_MESSAGE_COLLAPSE_LINE_LIMIT = 10;
 const AGENT_MESSAGE_COLLAPSE_LINE_LIMIT = 7;
-const CHAT_LOCAL_IMAGE_PREVIEW_CACHE_LIMIT = 256;
-/**
- * tsk_5rf R2: a streamed preview caches a download-handle URL, and that handle
- * expires server-side (4h). An LRU with no TTL therefore served dead URLs
- * indefinitely. This bound is deliberately well under the handle lifetime so a
- * cached entry can never outlive the handle it points at.
- */
-const CHAT_LOCAL_IMAGE_PREVIEW_CACHE_TTL_MS = 30 * 60 * 1000;
-interface ChatLocalImagePreviewCacheEntry {
-  promise: Promise<ChatLocalImagePreviewResult>;
-  createdAt: number;
-}
-const chatLocalImagePreviewCache = new Map<string, ChatLocalImagePreviewCacheEntry>();
 
-function invalidateChatLocalImagePreview(cacheKey: string): void {
-  chatLocalImagePreviewCache.delete(cacheKey);
-}
-
-function getCachedChatLocalImagePreview(
-  cacheKey: string,
-  load: () => Promise<ChatLocalImagePreviewResult>,
-  now: number = Date.now(),
-): Promise<ChatLocalImagePreviewResult> {
-  const existing = chatLocalImagePreviewCache.get(cacheKey);
-  if (existing && now - existing.createdAt <= CHAT_LOCAL_IMAGE_PREVIEW_CACHE_TTL_MS) {
-    chatLocalImagePreviewCache.delete(cacheKey);
-    chatLocalImagePreviewCache.set(cacheKey, existing);
-    return existing.promise;
-  }
-  if (existing) chatLocalImagePreviewCache.delete(cacheKey);
-
-  const pending = load().catch((err) => {
-    if (chatLocalImagePreviewCache.get(cacheKey)?.promise === pending) {
-      chatLocalImagePreviewCache.delete(cacheKey);
-    }
-    throw err;
-  });
-  chatLocalImagePreviewCache.set(cacheKey, { promise: pending, createdAt: now });
-  while (chatLocalImagePreviewCache.size > CHAT_LOCAL_IMAGE_PREVIEW_CACHE_LIMIT) {
-    const oldestKey = chatLocalImagePreviewCache.keys().next().value;
-    if (typeof oldestKey !== 'string') break;
-    chatLocalImagePreviewCache.delete(oldestKey);
-  }
-  return pending;
-}
-
-export function __clearChatLocalImagePreviewCacheForTests() {
-  chatLocalImagePreviewCache.clear();
-}
-
-/** Test seam for the streamed-URL cache boundary (tsk_5rf R2). */
-export const __chatLocalImagePreviewCacheInternals = {
-  get: getCachedChatLocalImagePreview,
-  invalidate: invalidateChatLocalImagePreview,
-  ttlMs: CHAT_LOCAL_IMAGE_PREVIEW_CACHE_TTL_MS,
+export {
+  __chatLocalImagePreviewCacheInternals,
+  __clearChatLocalImagePreviewCacheForTests,
 };
 
 /** Extract a chat event's visible text while preserving block/list/code
@@ -4517,43 +4475,87 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     })
   ), [fileScopeSessionName, mapDownloadError, t, ws]);
 
+  const isIncognitoChat = useMemo(
+    () => isIncognitoSession(sessions?.find((s) => s.name === sessionId))
+      || events.some((ev) => isIncognitoSession(ev.payload)),
+    [events, sessionId, sessions],
+  );
+
   // tsk_5rf: this used to carry its own copy of the fs.read_response loader and
   // accepted ONLY base64. After 6a169ad3c the daemon answers image previews with
   // metadata plus a download handle, so that copy rejected every streamed image
   // and the chat thumbnail vanished while FileBrowser (the other copy) kept
   // working. There is now one shared loader, so a contract change cannot fix one
   // surface and silently break the other.
-  const handleImagePreview = useCallback<ChatLocalImagePreviewLoader>((path: string) => {
+  const handleImagePreview = useMemo<ChatLocalImagePreviewLoader>(() => {
     const cacheScope = serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`;
-    const cacheKey = `${cacheScope}\0${path}`;
-    const localPreviewUrl = getAttachmentPreview(path);
-    if (localPreviewUrl) {
-      return Promise.resolve({
-        dataUrl: localPreviewUrl,
-        alt: path.split(/[/\\]/).pop() || path,
-        onLoadFailed: () => {
-          forgetAttachmentPreview(path);
-          invalidateChatLocalImagePreview(cacheKey);
+    const scopeKey = serverId ? `${cacheScope}:cwd:${workdir ?? ''}` : cacheScope;
+    const resolveKey = (path: string) => buildChatImageCacheKey(cacheScope, path, workdir);
+    const loader: ChatLocalImagePreviewLoader = (path: string) => {
+      const cacheKey = resolveKey(path);
+      const localPreviewUrl = getAttachmentPreview(path);
+      if (localPreviewUrl) {
+        return Promise.resolve({
+          dataUrl: localPreviewUrl,
+          alt: path.split(/[/\\]/).pop() || path,
+          onLoadFailed: () => {
+            forgetAttachmentPreview(path);
+            invalidateChatLocalImagePreview(cacheKey);
+          },
+        });
+      }
+      return getCachedChatLocalImagePreview(
+        cacheKey,
+        () => {
+          if (!ws || typeof ws.fsReadFile !== 'function' || typeof ws.onMessage !== 'function') {
+            return Promise.reject(new Error(t('file_browser.preview_error')));
+          }
+          return loadFsLocalImagePreview(ws, path, {
+            sessionName: fileScopeSessionName,
+            serverId: serverId ?? undefined,
+            chatFileReference: true,
+            timeoutMs: 30_000,
+            errorMessage: t('file_browser.preview_error'),
+            timeoutMessage: t('upload.download_timeout'),
+          }).then((result) => ({
+            ...result,
+            // Evict on a real <img> failure so the retry calls fsReadFile again for a
+            // fresh handle instead of replaying a dead URL.
+            onLoadFailed: () => invalidateChatLocalImagePreview(cacheKey),
+          }));
         },
-      });
-    }
-    if (!ws || typeof ws.fsReadFile !== 'function' || typeof ws.onMessage !== 'function') {
-      return Promise.reject(new Error(t('file_browser.preview_error')));
-    }
-    return getCachedChatLocalImagePreview(cacheKey, () => loadFsLocalImagePreview(ws, path, {
-      sessionName: fileScopeSessionName,
-      serverId: serverId ?? undefined,
-      chatFileReference: true,
-      timeoutMs: 30_000,
-      errorMessage: t('file_browser.preview_error'),
-      timeoutMessage: t('upload.download_timeout'),
-    }).then((result) => ({
-      ...result,
-      // Evict on a real <img> failure so the retry calls fsReadFile again for a
-      // fresh handle instead of replaying a dead URL.
-      onLoadFailed: () => invalidateChatLocalImagePreview(cacheKey),
-    })));
-  }, [fileScopeSessionName, serverId, sessionId, t, ws]);
+        Date.now(),
+        {
+          persist: !isIncognitoChat,
+          materializeStream: true,
+        },
+      );
+    };
+    loader.scopeKey = scopeKey;
+    loader.peek = (path: string) => {
+      const localPreviewUrl = getAttachmentPreview(path);
+      if (localPreviewUrl) {
+        const cacheKey = resolveKey(path);
+        return {
+          result: {
+            dataUrl: localPreviewUrl,
+            alt: path.split(/[/\\]/).pop() || path,
+            onLoadFailed: () => {
+              forgetAttachmentPreview(path);
+              invalidateChatLocalImagePreview(cacheKey);
+            },
+          },
+          isMaterialized: true,
+          loaded: true,
+        };
+      }
+      return peekCachedChatLocalImagePreview(resolveKey(path));
+    };
+    loader.markLoaded = (path: string) => {
+      markChatLocalImagePreviewLoaded(resolveKey(path));
+    };
+    return loader;
+  }, [fileScopeSessionName, isIncognitoChat, serverId, sessionId, t, workdir, ws]);
 
   const handleDownload = useCallback<ChatPathDownloadHandler>(async (path: string) => {
     if (!serverId || !ws) throw new Error(t('upload.daemon_offline'));
