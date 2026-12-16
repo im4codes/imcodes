@@ -65,6 +65,7 @@ $ExpectedCommonSources = @(
   'audio_loopback_buffer.h',
   'local_management_types.h',
   'local_management_open_window.h',
+  'local_indicator_i18n.h',
   'local_indicator_visuals.h',
   'loopback_audio_device_module.h',
   'BUILD.gn',

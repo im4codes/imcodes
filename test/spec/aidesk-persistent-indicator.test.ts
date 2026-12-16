@@ -1148,4 +1148,101 @@ describe('aiDesk persistent local affordance', () => {
     },
     NATIVE_COMPILE_TEST_TIMEOUT_MS,
   );
+
+  it('compiles and validates 7-locale local_indicator_i18n.h formatting and locale tag parsing', async () => {
+    const compiler = process.platform === 'darwin' ? 'clang++' : 'g++';
+    const dir = mkdtempSync(resolve(tmpdir(), 'imcodes-indicator-i18n-'));
+    try {
+      const cppPath = resolve(dir, 'i18n_test.cc');
+      const binPath = resolve(dir, 'i18n_test');
+      const headerPath = resolve(__dirname, '..', '..', 'native', 'remote-desktop-common', 'local_indicator_i18n.h');
+      writeFileSync(
+        cppPath,
+        [
+          '#include <cassert>',
+          '#include <string>',
+          `#include "${headerPath}"`,
+          'using namespace imcodes::remote_desktop::common;',
+          'int main() {',
+          '  assert(ParseLocalIndicatorLocale("zh-CN") == LocalIndicatorLocale::kZhCn);',
+          '  assert(ParseLocalIndicatorLocale("zh_CN.UTF-8") == LocalIndicatorLocale::kZhCn);',
+          '  assert(ParseLocalIndicatorLocale("zh-Hans") == LocalIndicatorLocale::kZhCn);',
+          '  assert(ParseLocalIndicatorLocale("zh-Hans-CN") == LocalIndicatorLocale::kZhCn);',
+          '  assert(ParseLocalIndicatorLocale("zh-SG") == LocalIndicatorLocale::kZhCn);',
+          '  assert(ParseLocalIndicatorLocale("zh") == LocalIndicatorLocale::kZhCn);',
+          '  assert(ParseLocalIndicatorLocale("ZH-cn") == LocalIndicatorLocale::kZhCn);',
+          '  assert(ParseLocalIndicatorLocale("zh-TW") == LocalIndicatorLocale::kZhTw);',
+          '  assert(ParseLocalIndicatorLocale("zh_TW.UTF-8") == LocalIndicatorLocale::kZhTw);',
+          '  assert(ParseLocalIndicatorLocale("zh-Hant") == LocalIndicatorLocale::kZhTw);',
+          '  assert(ParseLocalIndicatorLocale("zh-Hant-HK") == LocalIndicatorLocale::kZhTw);',
+          '  assert(ParseLocalIndicatorLocale("zh-HK") == LocalIndicatorLocale::kZhTw);',
+          '  assert(ParseLocalIndicatorLocale("zh-MO") == LocalIndicatorLocale::kZhTw);',
+          '  assert(ParseLocalIndicatorLocale("es-419") == LocalIndicatorLocale::kEs);',
+          '  assert(ParseLocalIndicatorLocale("es_MX.UTF-8") == LocalIndicatorLocale::kEs);',
+          '  assert(ParseLocalIndicatorLocale("ru-RU") == LocalIndicatorLocale::kRu);',
+          '  assert(ParseLocalIndicatorLocale("ja-JP") == LocalIndicatorLocale::kJa);',
+          '  assert(ParseLocalIndicatorLocale("ko-KR") == LocalIndicatorLocale::kKo);',
+          '  assert(ParseLocalIndicatorLocale("en-US") == LocalIndicatorLocale::kEn);',
+          '  assert(ParseLocalIndicatorLocale("") == LocalIndicatorLocale::kEn);',
+          '  assert(ParseLocalIndicatorLocale("  ") == LocalIndicatorLocale::kEn);',
+          '  assert(ParseLocalIndicatorLocale("C.UTF-8") == LocalIndicatorLocale::kEn);',
+          '  assert(ParseLocalIndicatorLocale("est") == LocalIndicatorLocale::kEn);',
+          '  assert(ParseLocalIndicatorLocale("fr-FR") == LocalIndicatorLocale::kEn);',
+          '',
+          '  for (int i = 0; i < 7; ++i) {',
+          '    const auto loc = static_cast<LocalIndicatorLocale>(i);',
+          '    const auto& s = GetLocalIndicatorStrings(loc);',
+          '    assert(std::string(s.surface_name).size() > 0);',
+          '    assert(std::string(s.access_paused).size() > 0);',
+          '    assert(std::string(s.viewing).size() > 0);',
+          '    assert(std::string(s.controlling).size() > 0);',
+          '    assert(std::string(s.stop_all).size() > 0);',
+          '    assert(std::string(s.confirm_stop_all).size() > 0);',
+          '    assert(std::string(s.stopping).size() > 0);',
+          '    const std::string heading = FormatLocalIndicatorHeading(loc);',
+          '    assert(heading.find(kAiDeskProductName) == 0);',
+          '    assert(heading.find(s.surface_name) != std::string::npos);',
+          '    const std::string active = FormatLocalIndicatorDetail(loc, false, 2, 1);',
+          '    assert(active.find("2 ") == 0);',
+          '    assert(active.find(s.viewing) != std::string::npos);',
+          '    assert(active.find("1 ") != std::string::npos);',
+          '    assert(active.find(s.controlling) != std::string::npos);',
+          '    assert(FormatLocalIndicatorDetail(loc, true, 2, 1) == s.access_paused);',
+          '    assert(FormatLocalIndicatorStopLabel(loc, false, false) == s.stop_all);',
+          '    assert(FormatLocalIndicatorStopLabel(loc, false, true) == s.confirm_stop_all);',
+          '    assert(FormatLocalIndicatorStopLabel(loc, true, false) == s.stopping);',
+          '    assert(FormatLocalIndicatorStopLabel(loc, true, true) == s.stopping);',
+          '  }',
+          '  assert(FormatLocalIndicatorHeading(LocalIndicatorLocale::kEn) == "aiDesk.to by IM.codes  \\xC2\\xB7  Remote Desktop");',
+          '  assert(FormatLocalIndicatorDetail(LocalIndicatorLocale::kEn, false, 2, 1) == "2 VIEWING  \\xC2\\xB7  1 CONTROLLING");',
+          '  assert(FormatLocalIndicatorDetail(LocalIndicatorLocale::kZhCn, false, 3, 2).find("\\xE6\\x9F\\xA5\\xE7\\x9C\\x8B") != std::string::npos);',
+          '  return 0;',
+          '}',
+        ].join('\n'),
+      );
+      const compile = await runNative(
+        compiler,
+        ['-std=c++20', '-Wall', '-Wextra', '-Werror', cppPath, '-o', binPath],
+        { encoding: 'utf8' },
+      );
+      expect(compile.status, `${compile.stdout}\n${compile.stderr}`).toBe(0);
+      const run = await runNative(binPath, [], { encoding: 'utf8' });
+      expect(run.status, `${run.stdout}\n${run.stderr}`).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const winSource = await readSourceAsync('native/windows-remote-desktop/local_indicator.cc');
+    expect(winSource).toContain('WTSQueryUserToken(');
+    expect(winSource).toContain('ImpersonateLoggedOnUser(');
+    expect(winSource).toContain('RevertToSelf()');
+    expect(winSource).toContain('GetUserPreferredUILanguages(');
+    expect(winSource).toContain('GetSystemDefaultUILanguage()');
+    expect(winSource).toContain('case WM_SETTINGCHANGE:');
+    expect(winSource).toContain('WTS_SESSION_UNLOCK');
+    expect(winSource).toContain('Microsoft YaHei UI');
+    expect(winSource).toContain('Microsoft JhengHei UI');
+    expect(winSource).toContain('Yu Gothic UI');
+    expect(winSource).toContain('Malgun Gothic');
+  }, NATIVE_COMPILE_TEST_TIMEOUT_MS);
 });

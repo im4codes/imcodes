@@ -12,6 +12,7 @@
 #include <string>
 #include <thread>
 
+#include "third_party/imcodes_remote_desktop/common/local_indicator_i18n.h"
 #include "third_party/imcodes_remote_desktop/common/local_indicator_visuals.h"
 #include "third_party/imcodes_remote_desktop/worker_policy.h"
 
@@ -109,6 +110,8 @@ class LocalIndicator {
   std::atomic<bool> stopping_{false};
   std::atomic<bool> confirming_stop_{false};
   std::atomic<bool> stop_requested_{false};
+  std::atomic<imcodes::remote_desktop::common::LocalIndicatorLocale> locale_{
+      imcodes::remote_desktop::common::LocalIndicatorLocale::kEn};
 };
 
 }  // namespace imcodes::rd

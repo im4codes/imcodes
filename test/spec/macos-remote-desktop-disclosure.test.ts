@@ -40,10 +40,17 @@ describe("macOS non-requester-controlled local disclosure", () => {
   });
 
   it("renders only stable aiDesk.to by IM.codes copy plus bounded participant counts", async () => {
-    expect(implementation).toContain('common::kAiDeskProductName');
+    const commonI18n = read("native/remote-desktop-common/local_indicator_i18n.h");
+    expect(commonI18n).toContain("kAiDeskProductName");
+    expect(commonI18n).toContain('"STOP ALL REMOTE SESSIONS"');
+    expect(commonI18n).toContain('"VIEWING"');
+    expect(commonI18n).toContain('"CONTROLLING"');
+    expect(implementation).toContain('#include "../remote-desktop-common/local_indicator_i18n.h"');
+    expect(implementation).toContain('FormatLocalIndicatorHeading(');
+    expect(implementation).toContain('FormatLocalIndicatorDetail(');
+    expect(implementation).toContain('FormatLocalIndicatorStopLabel(');
+    expect(implementation).toContain('preferredLanguages');
     expect(implementation).toContain('@"aiDesk.to remote desktop is active"');
-    expect(implementation).toContain('@"%u VIEWING  ·  %u CONTROLLING"');
-    expect(implementation).toContain('@"STOP ALL REMOTE SESSIONS"');
     // Windows parity: a corner indicator that folds to a badge and remembers it.
     expect(implementation).toContain('RemoteDesktopIndicatorCollapsed');
     expect(implementation).toContain('acceptsFirstMouse');

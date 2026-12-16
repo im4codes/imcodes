@@ -6,14 +6,18 @@
 #include "third_party/imcodes_remote_desktop/common/data_channel_constants.h"
 #include "third_party/imcodes_remote_desktop/common/platform_interfaces.h"
 #include "third_party/imcodes_remote_desktop/common/aidesk_product_name.h"
+#include "third_party/imcodes_remote_desktop/common/local_indicator_i18n.h"
 #include "third_party/imcodes_remote_desktop/common/local_indicator_visuals.h"
 #include "third_party/imcodes_remote_desktop/common/local_management_open_window.h"
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <windowsx.h>
 #include <shellapi.h>
@@ -53,9 +57,6 @@ constexpr int kLogoLogicalSize = 20;
 std::int64_t MonotonicNowMs() {
   return static_cast<std::int64_t>(GetTickCount64());
 }
-// The product name is a compile-time constant on purpose. Nothing a remote
-// requester sends may ever reach this window -- see the note on Update().
-constexpr wchar_t kSurfaceName[] = L"Remote Desktop";
 
 /**
  * Asks the node to open (or focus) the local management panel as an independent window -- the one place that decides how (native
@@ -317,6 +318,131 @@ std::wstring Utf8ToWide(const std::string& utf8) {
   return wide;
 }
 
+std::optional<std::wstring> QueryUserPreferredLanguageTag() {
+  ULONG num_languages = 0;
+  ULONG buffer_chars = 0;
+  if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &num_languages, nullptr,
+                                  &buffer_chars) == FALSE ||
+      buffer_chars <= 1) {
+    return std::nullopt;
+  }
+  std::wstring buffer(buffer_chars, L'\0');
+  if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &num_languages,
+                                  buffer.data(), &buffer_chars) == FALSE ||
+      num_languages == 0) {
+    return std::nullopt;
+  }
+  const std::wstring first(buffer.c_str());
+  if (first.empty()) return std::nullopt;
+  return first;
+}
+
+std::optional<std::wstring> LocaleTagFromLangId(LANGID lang_id) {
+  wchar_t locale_name[LOCALE_NAME_MAX_LENGTH] = {};
+  const int chars = LCIDToLocaleName(MAKELCID(lang_id, SORT_DEFAULT),
+                                     locale_name, LOCALE_NAME_MAX_LENGTH, 0);
+  if (chars <= 1) return std::nullopt;
+  return std::wstring(locale_name, static_cast<std::size_t>(chars - 1));
+}
+
+bool IsCurrentProcessLocalSystem() {
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE ||
+      token == nullptr) {
+    return false;
+  }
+  DWORD required = 0;
+  GetTokenInformation(token, TokenUser, nullptr, 0, &required);
+  if (required == 0) {
+    CloseHandle(token);
+    return false;
+  }
+  std::vector<BYTE> token_buf(required);
+  if (GetTokenInformation(token, TokenUser, token_buf.data(), required,
+                          &required) == FALSE) {
+    CloseHandle(token);
+    return false;
+  }
+  CloseHandle(token);
+
+  BYTE system_sid[SECURITY_MAX_SID_SIZE] = {};
+  DWORD sid_size = sizeof(system_sid);
+  if (CreateWellKnownSid(WinLocalSystemSid, nullptr, system_sid, &sid_size) ==
+      FALSE) {
+    return false;
+  }
+  const auto* user = reinterpret_cast<const TOKEN_USER*>(token_buf.data());
+  return EqualSid(user->User.Sid, system_sid) != FALSE;
+}
+
+common::LocalIndicatorLocale DetectWindowsIndicatorLocale() {
+  wchar_t env_lang[64] = {};
+  const DWORD env_len = GetEnvironmentVariableW(
+      L"IMCODES_UI_LANG", env_lang, static_cast<DWORD>(std::size(env_lang)));
+  if (env_len > 0 && env_len < std::size(env_lang)) {
+    return common::ParseLocalIndicatorLocale(
+        WideToUtf8(std::wstring(env_lang, env_len)));
+  }
+
+  // Prefer the active interactive user token because LocalSystem services
+  // read HKEY_USERS\.DEFAULT for GetUserDefaultUILanguage().
+  DWORD session_id = 0;
+  if (ProcessIdToSessionId(GetCurrentProcessId(), &session_id) == FALSE) {
+    session_id = WTSGetActiveConsoleSessionId();
+  }
+  if (session_id != 0xFFFFFFFF) {
+    HANDLE user_token = nullptr;
+    if (WTSQueryUserToken(session_id, &user_token) != FALSE &&
+        user_token != nullptr) {
+      std::optional<std::wstring> tag;
+      if (ImpersonateLoggedOnUser(user_token) != FALSE) {
+        tag = QueryUserPreferredLanguageTag();
+        if (!tag.has_value()) {
+          tag = LocaleTagFromLangId(GetUserDefaultUILanguage());
+        }
+        RevertToSelf();
+      }
+      CloseHandle(user_token);
+      if (tag.has_value()) {
+        return common::ParseLocalIndicatorLocale(WideToUtf8(*tag));
+      }
+    }
+  }
+
+  if (!IsCurrentProcessLocalSystem()) {
+    if (const auto tag = QueryUserPreferredLanguageTag(); tag.has_value()) {
+      return common::ParseLocalIndicatorLocale(WideToUtf8(*tag));
+    }
+  }
+  if (const auto sys_tag = LocaleTagFromLangId(GetSystemDefaultUILanguage());
+      sys_tag.has_value()) {
+    return common::ParseLocalIndicatorLocale(WideToUtf8(*sys_tag));
+  }
+  if (const auto user_tag = LocaleTagFromLangId(GetUserDefaultUILanguage());
+      user_tag.has_value()) {
+    return common::ParseLocalIndicatorLocale(WideToUtf8(*user_tag));
+  }
+  return common::LocalIndicatorLocale::kEn;
+}
+
+const wchar_t* UiFontFamilyForLocale(common::LocalIndicatorLocale locale) {
+  switch (locale) {
+    case common::LocalIndicatorLocale::kZhCn:
+      return L"Microsoft YaHei UI";
+    case common::LocalIndicatorLocale::kZhTw:
+      return L"Microsoft JhengHei UI";
+    case common::LocalIndicatorLocale::kJa:
+      return L"Yu Gothic UI";
+    case common::LocalIndicatorLocale::kKo:
+      return L"Malgun Gothic";
+    case common::LocalIndicatorLocale::kEn:
+    case common::LocalIndicatorLocale::kEs:
+    case common::LocalIndicatorLocale::kRu:
+      return L"Segoe UI";
+  }
+  return L"Segoe UI";
+}
+
 common::LocalIndicatorPersistedState ReadPlacementFile(
     const std::wstring& path) {
   const HANDLE handle =
@@ -465,13 +591,14 @@ HMONITOR MonitorForAnchor(const common::LocalIndicatorAnchorState& anchor) {
   return ActiveMonitor();
 }
 
-HFONT CreateUiFont(HWND window, int points, int weight) {
+HFONT CreateUiFont(HWND window, int points, int weight,
+                   common::LocalIndicatorLocale locale) {
   const UINT dpi = GetDpiForWindow(window);
   const int height = -MulDiv(points, dpi > 0 ? static_cast<int>(dpi) : 96, 72);
   return CreateFontW(height, 0, 0, 0, weight, FALSE, FALSE, FALSE,
                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-                     L"Segoe UI Variable Text");
+                     UiFontFamilyForLocale(locale));
 }
 
 void DrawRoundedFill(HDC dc, const RECT& rect, int radius, COLORREF fill,
@@ -829,6 +956,10 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
         environment_changed_(kEnvironmentCompositionChanged);
       return 0;
     case WM_SETTINGCHANGE:
+      locale_.store(DetectWindowsIndicatorLocale());
+      InvalidateRect(window, nullptr, FALSE);
+      AnchorToCorner(window);
+      return 0;
     case WM_DPICHANGED:
       AnchorToCorner(window);
       return 0;
@@ -843,6 +974,11 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
       }
       return TRUE;
     case WM_WTSSESSION_CHANGE:
+      if (wparam == WTS_SESSION_UNLOCK || wparam == WTS_SESSION_LOGON ||
+          wparam == WTS_CONSOLE_CONNECT) {
+        locale_.store(DetectWindowsIndicatorLocale());
+        InvalidateRect(window, nullptr, FALSE);
+      }
       if (environment_changed_) {
         if (wparam == WTS_SESSION_LOCK) {
           // Locking moves the desktops; it does not end the session. Reporting
@@ -1031,6 +1167,7 @@ void LocalIndicator::ThreadMain() {
     anchor_ = common::LocalIndicatorAnchorState{};
     anchor_.edge = persisted.edge;
   }
+  locale_.store(DetectWindowsIndicatorLocale());
   // Creation size is logical only; the window does not exist yet so its DPI is
   // unknown. AnchorToCorner() re-sizes with the real monitor DPI right after.
   const int width = collapsed_ ? kCollapsedWidth : kExpandedWidth;
@@ -1289,7 +1426,8 @@ void LocalIndicator::PaintWindow(HWND window) {
                   palette.surface, palette.border);
 
   if (tucked_) {
-    const HFONT tab_font = CreateUiFont(window, 8, FW_BOLD);
+    const HFONT tab_font =
+        CreateUiFont(window, 8, FW_BOLD, common::LocalIndicatorLocale::kEn);
     const HGDIOBJ old_font = SelectObject(dc, tab_font);
     SetTextColor(dc, palette.border);
     RECT chevron_rect = client;
@@ -1301,7 +1439,8 @@ void LocalIndicator::PaintWindow(HWND window) {
   }
 
   if (collapsed_) {
-    const HFONT arrow_font = CreateUiFont(window, 13, FW_BOLD);
+    const HFONT arrow_font =
+        CreateUiFont(window, 13, FW_BOLD, common::LocalIndicatorLocale::kEn);
     const HGDIOBJ old_font = SelectObject(dc, arrow_font);
     SetTextColor(dc, palette.border);
     RECT arrow{Scaled(dpi, 3), Scaled(dpi, 5), Scaled(dpi, 19),
@@ -1366,15 +1505,16 @@ void LocalIndicator::PaintWindow(HWND window) {
     DeleteObject(live);
   }
 
-  const HFONT title_font = CreateUiFont(window, 11, FW_SEMIBOLD);
-  const HFONT detail_font = CreateUiFont(window, 9, FW_NORMAL);
-  const HFONT button_font = CreateUiFont(window, 9, FW_SEMIBOLD);
+  const common::LocalIndicatorLocale locale = locale_.load();
+  const HFONT title_font = CreateUiFont(window, 11, FW_SEMIBOLD, locale);
+  const HFONT detail_font = CreateUiFont(window, 9, FW_NORMAL, locale);
+  const HFONT button_font = CreateUiFont(window, 9, FW_SEMIBOLD, locale);
   const HGDIOBJ old_font = SelectObject(dc, title_font);
   SetTextColor(dc, palette.title);
   // The product name is spelled out next to the mark so the disclosure is
   // attributable even when the logo cannot render or the user cannot see it.
   const std::wstring heading =
-      std::wstring(common::kAiDeskProductNameWide) + L"  ·  " + kSurfaceName;
+      Utf8ToWide(common::FormatLocalIndicatorHeading(locale));
   RECT title{logo_x + logo_edge + Scaled(dpi, 10), Scaled(dpi, 9),
              client.right - Scaled(dpi, 88), Scaled(dpi, 39)};
   DrawTextW(dc, heading.c_str(), -1, &title,
@@ -1383,10 +1523,12 @@ void LocalIndicator::PaintWindow(HWND window) {
   SelectObject(dc, detail_font);
   SetTextColor(dc, palette.detail);
   // Counts only. See the isolation note on LocalIndicator::Update().
-  const std::wstring detail = access_paused_.load()
-      ? L"REMOTE ACCESS PAUSED"
-      : std::to_wstring(viewers_.load()) + L" VIEWING  ·  " +
-            std::to_wstring(controllers_.load()) + L" CONTROLLING";
+  const std::uint32_t viewer_count =
+      static_cast<std::uint32_t>(std::max(0, viewers_.load()));
+  const std::uint32_t controller_count =
+      static_cast<std::uint32_t>(std::max(0, controllers_.load()));
+  const std::wstring detail = Utf8ToWide(common::FormatLocalIndicatorDetail(
+      locale, access_paused_.load(), viewer_count, controller_count));
   RECT detail_rect{Scaled(dpi, 18), Scaled(dpi, 42),
                    client.right - Scaled(dpi, 18), Scaled(dpi, 75)};
   DrawTextW(dc, detail.c_str(), -1, &detail_rect,
@@ -1415,10 +1557,9 @@ void LocalIndicator::PaintWindow(HWND window) {
   SelectObject(dc, button_font);
   SetTextColor(dc, palette.stop_text);
   RECT stop_text = stop;
-  DrawTextW(dc, stopping ? L"STOPPING…"
-                         : confirming_stop_.load() ? L"CONFIRM STOP ALL"
-                                                   : L"STOP ALL REMOTE SESSIONS", -1,
-            &stop_text,
+  const std::wstring stop_label = Utf8ToWide(common::FormatLocalIndicatorStopLabel(
+      locale, stopping, confirming_stop_.load()));
+  DrawTextW(dc, stop_label.c_str(), -1, &stop_text,
             DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS |
                 DT_NOPREFIX);
 

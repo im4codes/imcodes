@@ -1,5 +1,6 @@
 #include "macos_local_disclosure.h"
 #include "../remote-desktop-common/aidesk_product_name.h"
+#include "../remote-desktop-common/local_indicator_i18n.h"
 #include "../remote-desktop-common/local_indicator_visuals.h"
 #include "../posix-shared/local_management_open_window_posix.h"
 
@@ -12,6 +13,7 @@
 
 #include <cmath>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <utility>
@@ -68,6 +70,22 @@ static NSImage *IMCodesIndicatorLogo() {
   return logo;
 }
 
+static imcodes::remote_desktop::common::LocalIndicatorLocale
+IMCodesDetectMacosIndicatorLocale() {
+  const char *overrideLang = std::getenv("IMCODES_UI_LANG");
+  if (overrideLang != nullptr && *overrideLang != '\0') {
+    return imcodes::remote_desktop::common::ParseLocalIndicatorLocale(
+        overrideLang);
+  }
+  NSArray<NSString *> *preferred = [NSLocale preferredLanguages];
+  NSString *primary = preferred.firstObject;
+  if (primary != nil && primary.UTF8String != nullptr) {
+    return imcodes::remote_desktop::common::ParseLocalIndicatorLocale(
+        primary.UTF8String);
+  }
+  return imcodes::remote_desktop::common::LocalIndicatorLocale::kEn;
+}
+
 @class IMCodesLocalDisclosureController;
 
 @interface IMCodesIndicatorView : NSView {
@@ -79,6 +97,7 @@ static NSImage *IMCodesIndicatorLogo() {
 @property(nonatomic) imcodes::remote_desktop::common::LocalIndicatorEdge edge;
 @property(nonatomic) BOOL confirmingStop;
 @property(nonatomic) BOOL stopping;
+@property(nonatomic) BOOL accessPaused;
 @property(nonatomic) std::uint32_t viewers;
 @property(nonatomic) std::uint32_t controllers;
 @property(nonatomic) std::int64_t burstStartMs;
@@ -680,7 +699,8 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
   (void)dirty;
   const NSRect client = self.bounds;
   NSColor *surface = IMCodesRgb(5, 16, 29);
-  NSColor *border = self.controllers > 0 ? IMCodesRgb(244, 80, 112)
+  NSColor *border = self.accessPaused ? IMCodesRgb(129, 139, 151)
+      : self.controllers > 0 ? IMCodesRgb(244, 80, 112)
       : self.viewers > 0 ? IMCodesRgb(242, 169, 59)
                          : IMCodesRgb(50, 196, 255);
   [[NSColor clearColor] setFill];
@@ -760,12 +780,13 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
     [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(logo, 5.0, 5.0)] fill];
   }
 
+  const auto locale = IMCodesDetectMacosIndicatorLocale();
   NSMutableParagraphStyle *truncating = [[NSMutableParagraphStyle alloc] init];
   truncating.lineBreakMode = NSLineBreakByTruncatingTail;
   // Product name spelled out beside the mark, as on Windows.
-  NSString *product = [NSString stringWithUTF8String:
-      imcodes::remote_desktop::common::kAiDeskProductName];
-  NSString *heading = [product stringByAppendingString:@"  ·  Remote Desktop"];
+  const std::string headingUtf8 =
+      imcodes::remote_desktop::common::FormatLocalIndicatorHeading(locale);
+  NSString *heading = [NSString stringWithUTF8String:headingUtf8.c_str()];
   [heading drawInRect:NSMakeRect(NSMaxX(logo) + 10.0, 13.0,
                                  NSWidth(client) - NSMaxX(logo) - 10.0 - 88.0,
                                  20.0)
@@ -777,9 +798,10 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
        }];
 
   // Counts only: nothing a requester sends can reach this surface.
-  NSString *detail = [NSString
-      stringWithFormat:@"%u VIEWING  ·  %u CONTROLLING", self.viewers,
-                       self.controllers];
+  const std::string detailUtf8 =
+      imcodes::remote_desktop::common::FormatLocalIndicatorDetail(
+          locale, self.accessPaused != NO, self.viewers, self.controllers);
+  NSString *detail = [NSString stringWithUTF8String:detailUtf8.c_str()];
   [detail drawInRect:NSMakeRect(18.0, 50.0, NSWidth(client) - 36.0, 18.0)
       withAttributes:@{
         NSFontAttributeName : [NSFont systemFontOfSize:12.0],
@@ -836,9 +858,10 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
         (stopping ? IMCodesRgb(165, 179, 190) : IMCodesRgb(255, 236, 241)),
     NSParagraphStyleAttributeName : centered,
   };
-  NSString *label = stopping ? @"STOPPING…"
-      : confirming ? @"CONFIRM STOP ALL"
-                   : @"STOP ALL REMOTE SESSIONS";
+  const std::string labelUtf8 =
+      imcodes::remote_desktop::common::FormatLocalIndicatorStopLabel(
+          locale, stopping != NO, confirming != NO);
+  NSString *label = [NSString stringWithUTF8String:labelUtf8.c_str()];
   const CGFloat textHeight = [label sizeWithAttributes:buttonText].height;
   [label drawInRect:NSMakeRect(NSMinX(stop), NSMidY(stop) - textHeight / 2.0,
                                NSWidth(stop), textHeight)

@@ -422,8 +422,13 @@ describe('windows remote-desktop indicator branding', () => {
   it('shows the product name in text, not only as a mark', () => {
     // A logo alone is unreadable to a screen magnifier user and disappears
     // entirely when the bitmap cannot be composited.
-    expect(indicator).toContain('common::kAiDeskProductNameWide');
-    expect(indicator).toContain('kSurfaceName[] = L"Remote Desktop"');
+    const commonI18n = readCommon('local_indicator_i18n.h');
+    expect(commonI18n).toContain('kAiDeskProductName');
+    expect(commonI18n).toContain('FormatLocalIndicatorHeading(');
+    expect(indicator).toContain('local_indicator_i18n.h');
+    expect(indicator).toContain('FormatLocalIndicatorHeading(');
+    expect(indicator).toContain('FormatLocalIndicatorDetail(');
+    expect(indicator).toContain('FormatLocalIndicatorStopLabel(');
   });
 
   it('keeps a text-only fallback when the bitmap cannot be composited', () => {
@@ -457,7 +462,7 @@ describe('windows remote-desktop indicator branding', () => {
     // atomic counters; a std::wstring built from anything else is a red flag.
     for (const [, argument] of indicator.matchAll(/DrawTextW\(dc,\s*([^,]+),/g)) {
       expect(
-        /^(L"|stopping \?|heading\.c_str\(\)|detail\.c_str\(\)|value\.c_str\(\))/.test(argument.trim()),
+        /^(L"|heading\.c_str\(\)|detail\.c_str\(\)|stop_label\.c_str\(\)|value\.c_str\(\))/.test(argument.trim()),
         `DrawTextW renders a constant or a counter-derived string, got: ${argument.trim()}`,
       ).toBe(true);
     }
