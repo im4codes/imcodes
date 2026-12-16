@@ -299,6 +299,7 @@ struct BridgeInner {
     override_exe: Option<PathBuf>,
     capabilities: StdMutex<Vec<String>>,
     installed_version: Mutex<Option<String>>,
+    worker_telemetry: StdMutex<(Option<String>, Option<String>)>,
     installable: StdMutex<bool>,
     has_runnable_worker: AtomicBool,
     launcher: Arc<dyn WorkerLauncher>,
@@ -390,6 +391,7 @@ impl EdgeRemoteDesktopBridge {
             override_exe,
             state.capabilities,
             state.installed_version,
+            state.artifact_sha256,
             state.installable,
             has_worker,
             platform_launcher,
@@ -428,6 +430,7 @@ impl EdgeRemoteDesktopBridge {
             None,
             initial_caps,
             None,
+            None,
             false,
             has_runnable_worker,
             launcher,
@@ -447,6 +450,7 @@ impl EdgeRemoteDesktopBridge {
         override_exe: Option<PathBuf>,
         initial_caps: Vec<String>,
         installed_version: Option<String>,
+        artifact_sha256: Option<String>,
         installable: bool,
         has_runnable_worker: bool,
         launcher: Arc<dyn WorkerLauncher>,
@@ -467,6 +471,7 @@ impl EdgeRemoteDesktopBridge {
             },
             ..Default::default()
         };
+        let initial_telemetry = (installed_version.clone(), artifact_sha256);
         let bridge = Self {
             inner: Arc::new(BridgeInner {
                 cfg,
@@ -475,6 +480,7 @@ impl EdgeRemoteDesktopBridge {
                 override_exe,
                 capabilities: StdMutex::new(initial_caps),
                 installed_version: Mutex::new(installed_version),
+                worker_telemetry: StdMutex::new(initial_telemetry),
                 installable: StdMutex::new(installable),
                 has_runnable_worker: AtomicBool::new(has_runnable_worker),
                 launcher,
@@ -3561,6 +3567,7 @@ fn refresh_local_worker_state_inner(inner: &BridgeInner) {
         .has_runnable_worker
         .store(state.executable_path.is_some(), Ordering::Release);
     *inner.installable.lock().unwrap() = state.installable;
+    *inner.worker_telemetry.lock().unwrap() = (state.installed_version, state.artifact_sha256);
     let mut cur = inner.capabilities.lock().unwrap();
     if *cur != state.capabilities {
         *cur = state.capabilities;
@@ -5131,6 +5138,10 @@ where
         && is_origin_active(inner, origin_epoch, origin_auth_rx)
     {
         *inner.installed_version.lock().await = outcome.installed_version.clone();
+        *inner.worker_telemetry.lock().unwrap() = (
+            outcome.installed_version.clone(),
+            outcome.artifact_sha256.clone(),
+        );
         refresh_local_worker_state_inner(inner);
     }
 
@@ -5203,6 +5214,10 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
 
     fn is_upgrade_blocked(&self) -> bool {
         self.inner.fence.lock().unwrap().is_upgrade_blocked()
+    }
+
+    fn installed_worker_telemetry(&self) -> (Option<String>, Option<String>) {
+        self.inner.worker_telemetry.lock().unwrap().clone()
     }
 
     fn try_begin_node_upgrade_commit(&self) -> bool {
@@ -12986,6 +13001,94 @@ mod tests {
                 .dirty_recycle_candidate_gen
                 .load(Ordering::Acquire),
             0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn installed_worker_telemetry_updates_after_successful_refresh() {
+        let dir = std::env::temp_dir().join(format!("bridge_tel_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = test_cfg(&dir);
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            cfg,
+            cred,
+            true,
+            false,
+            Arc::new(DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            )),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        assert_eq!(bridge.installed_worker_telemetry(), (None, None));
+
+        bridge.on_authenticated(out_tx, auth_rx.clone());
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+        let expected_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let outcome = run_install_or_refresh_locked_with_diag(
+            &bridge.inner,
+            epoch,
+            &auth_rx,
+            false,
+            move |_, _, _| async move {
+                WorkerInstallOutcome {
+                    updated: true,
+                    installed_version: Some("2026.12.9-dev.42".to_string()),
+                    target_version: Some("2026.12.9-dev.42".to_string()),
+                    artifact_sha256: Some(expected_sha.to_string()),
+                    reason: "updated".to_string(),
+                    install_error_code: None,
+                }
+            },
+            |_, _| async { None },
+            || None,
+            |_| {},
+        )
+        .await;
+        assert!(outcome.updated);
+        assert_eq!(
+            bridge.installed_worker_telemetry(),
+            (
+                Some("2026.12.9-dev.42".to_string()),
+                Some(expected_sha.to_string()),
+            )
+        );
+
+        let failed = run_install_or_refresh_locked_with_diag(
+            &bridge.inner,
+            epoch,
+            &auth_rx,
+            false,
+            move |_, _, _| async move {
+                WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: Some("2026.12.9-dev.42".to_string()),
+                    target_version: Some("2026.12.10-dev.1".to_string()),
+                    artifact_sha256: None,
+                    reason: "download_failed".to_string(),
+                    install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+                }
+            },
+            |_, _| async { None },
+            || None,
+            |_| {},
+        )
+        .await;
+        assert!(!failed.updated);
+        assert_eq!(
+            bridge.installed_worker_telemetry(),
+            (
+                Some("2026.12.9-dev.42".to_string()),
+                Some(expected_sha.to_string()),
+            )
         );
 
         let _ = fs::remove_dir_all(&dir);

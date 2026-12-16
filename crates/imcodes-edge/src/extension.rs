@@ -55,6 +55,11 @@ pub trait RemoteDesktopBridge: Send + Sync {
         false
     }
 
+    /// Currently installed remote-desktop worker `(version, artifact_sha256)`, if known.
+    fn installed_worker_telemetry(&self) -> (Option<String>, Option<String>) {
+        (None, None)
+    }
+
     /// Dispatches reserved `remote_desktop.*` / interactive host messages if supported.
     /// Returns `Some(reply)` if a response should be sent back over WSS.
     fn handle_command(&self, _msg_type: &str, _payload: &Value) -> Option<Value> {

@@ -16,7 +16,7 @@ import { allowedServerOrigins, isAllowedServerUrl, isCanonicalServerOrigin } fro
 import { controlledNodeInstallCommand, renderControlledNodeInstallScript } from '../services/controlled-node-install-command.js';
 import { compress } from 'hono/compress';
 import { z } from 'zod';
-import { lstat, open, readdir, type FileHandle } from 'node:fs/promises';
+import { lstat, open, type FileHandle } from 'node:fs/promises';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 import type { Env, EnvConfig } from '../env.js';
@@ -136,14 +136,7 @@ import {
 import {
   REMOTE_DESKTOP_MACOS_ARCHITECTURES,
   REMOTE_DESKTOP_MACOS_COMPONENT_ORDER,
-  REMOTE_DESKTOP_MACOS_COMPONENT_SET_MANIFEST_MAX_BYTES,
-  REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME,
-  encodeRemoteDesktopMacosComponentSetPrefix,
-  remoteDesktopMacosComponentSetFilename,
-  remoteDesktopMacosComponentSetSize,
-  validateRemoteDesktopWorkerReleaseManifest,
   type RemoteDesktopMacosArchitecture,
-  type RemoteDesktopMacosWorkerManifest,
 } from '../../../shared/remote-desktop-worker.js';
 import {
   createArtifactCatalog,
@@ -151,12 +144,14 @@ import {
   openDaemonRuntimeArtifact,
   openDesktopReleaseManifestArtifact,
   openLinuxRemoteDesktopWorkerArtifact,
+  openMacosRemoteDesktopComponentSet,
   openRemoteDesktopWorkerArtifact,
   resolveControlledNodeArtifactBridge,
   verifyControlledNodeWorkerCompatibilityForUpgrade,
   verifyDesktopReleaseManifestForNodeArtifact,
   type ArtifactCatalog,
   type ArtifactDescriptor,
+  type OpenedMacosRemoteDesktopComponentSet,
 } from '../services/controlled-node-artifact-catalog.js';
 import {
   insertControlledServerWithNodeId,
@@ -2087,126 +2082,6 @@ async function openAideskLocalUiArtifact(dir: string, asset: AideskLocalUiArtifa
       ? AIDESK_LOCAL_UI_MANIFEST_MAX_BYTES
       : AIDESK_LOCAL_UI_NOTICES_MAX_BYTES;
   return await openPinnedArtifactFile(join(dir, aideskLocalUiArtifactRelativeDirectory(os, arch), filename), filename, maxBytes);
-}
-
-interface OpenedMacosRemoteDesktopComponentSet {
-  prefix: Buffer;
-  manifestBytes: Buffer;
-  handles: Readonly<Record<typeof REMOTE_DESKTOP_MACOS_COMPONENT_ORDER[number], FileHandle>>;
-  manifest: RemoteDesktopMacosWorkerManifest;
-  filename: string;
-  sizeBytes: number;
-  sha256: string;
-  close: () => Promise<void>;
-}
-
-async function openMacosRemoteDesktopComponentSet(
-  dir: string,
-  arch: RemoteDesktopMacosArchitecture,
-): Promise<OpenedMacosRemoteDesktopComponentSet | null> {
-  const componentDirectory = join(dir, 'remote-desktop-worker', `darwin-${arch}`);
-  const manifestPath = join(componentDirectory, REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME);
-  const handles = new Map<typeof REMOTE_DESKTOP_MACOS_COMPONENT_ORDER[number], FileHandle>();
-  let manifestHandle: FileHandle | null = null;
-  let closed = false;
-  let completed = false;
-  const close = async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
-    await Promise.all([
-      manifestHandle?.close().catch(() => {}),
-      ...[...handles.values()].map((handle) => handle.close().catch(() => {})),
-    ]);
-    handles.clear();
-    manifestHandle = null;
-  };
-  try {
-    const manifestPathStat = await lstat(manifestPath);
-    if (!manifestPathStat.isFile() || manifestPathStat.isSymbolicLink()
-      || manifestPathStat.size <= 0
-      || manifestPathStat.size > REMOTE_DESKTOP_MACOS_COMPONENT_SET_MANIFEST_MAX_BYTES) return null;
-    manifestHandle = await open(manifestPath, 'r');
-    const manifestStat = await manifestHandle.stat();
-    if (!manifestStat.isFile()
-      || manifestStat.size !== manifestPathStat.size
-      || manifestStat.mtimeMs !== manifestPathStat.mtimeMs
-      || manifestStat.ctimeMs !== manifestPathStat.ctimeMs) return null;
-    const manifestBytes = await manifestHandle.readFile();
-    await manifestHandle.close();
-    manifestHandle = null;
-    const manifest = validateRemoteDesktopWorkerReleaseManifest(
-      JSON.parse(manifestBytes.toString('utf8')),
-      { os: 'darwin', arch },
-    );
-    if (!manifest || manifest.os !== 'darwin' || manifest.arch !== arch) return null;
-
-    // The validated manifest is the single component-name authority. Keep the
-    // directory admission set mechanically tied to the same canonical order
-    // used for hashing and streaming, so a newly shipped component cannot be
-    // silently rejected by a stale hand-maintained three-file list.
-    const componentNames = REMOTE_DESKTOP_MACOS_COMPONENT_ORDER.map(
-      (kind) => manifest.components[kind].fileName,
-    );
-    const expectedNames = new Set<string>([
-      REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME,
-      ...componentNames,
-    ]);
-    if (expectedNames.size !== REMOTE_DESKTOP_MACOS_COMPONENT_ORDER.length + 1) return null;
-    const entries = await readdir(componentDirectory, { withFileTypes: true });
-    if (entries.length !== expectedNames.size
-      || entries.some((entry) => !entry.isFile() || !expectedNames.has(entry.name))) return null;
-
-    const prefix = Buffer.from(encodeRemoteDesktopMacosComponentSetPrefix(manifestBytes.length));
-    const archiveHash = createHash('sha256').update(prefix).update(manifestBytes);
-    for (const kind of REMOTE_DESKTOP_MACOS_COMPONENT_ORDER) {
-      const descriptor = manifest.components[kind];
-      const path = join(componentDirectory, descriptor.fileName);
-      const pathStat = await lstat(path);
-      if (!pathStat.isFile() || pathStat.isSymbolicLink() || pathStat.size !== descriptor.size) return null;
-      const handle = await open(path, 'r');
-      handles.set(kind, handle);
-      const handleStat = await handle.stat();
-      if (!handleStat.isFile()
-        || handleStat.size !== pathStat.size
-        || handleStat.mtimeMs !== pathStat.mtimeMs
-        || handleStat.ctimeMs !== pathStat.ctimeMs) return null;
-      const componentHash = createHash('sha256');
-      const buffer = Buffer.alloc(64 * 1024);
-      let position = 0;
-      while (position < descriptor.size) {
-        const { bytesRead } = await handle.read(
-          buffer,
-          0,
-          Math.min(buffer.length, descriptor.size - position),
-          position,
-        );
-        if (bytesRead <= 0) return null;
-        const bytes = buffer.subarray(0, bytesRead);
-        componentHash.update(bytes);
-        archiveHash.update(bytes);
-        position += bytesRead;
-      }
-      if (componentHash.digest('hex') !== descriptor.sha256) return null;
-    }
-    completed = true;
-    return {
-      prefix,
-      manifestBytes,
-      handles: Object.freeze(Object.fromEntries(handles) as Record<
-        typeof REMOTE_DESKTOP_MACOS_COMPONENT_ORDER[number],
-        FileHandle
-      >),
-      manifest,
-      filename: remoteDesktopMacosComponentSetFilename(arch),
-      sizeBytes: remoteDesktopMacosComponentSetSize(manifest, manifestBytes.length),
-      sha256: archiveHash.digest('hex'),
-      close,
-    };
-  } catch {
-    return null;
-  } finally {
-    if (!completed) await close();
-  }
 }
 
 function buildMacosRemoteDesktopComponentSetStream(

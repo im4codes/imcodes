@@ -667,6 +667,12 @@ import {
 } from '../../../shared/daemon-upgrade.js';
 import {
   CONTROLLED_NODE_WORKER_REFRESH_MSG,
+  CONTROLLED_NODE_WORKER_REFRESH_PHASE,
+  CONTROLLED_NODE_WORKER_REFRESH_REASONS,
+  CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS,
+  CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS,
+  parseControlledNodeWorkerSha256,
+  parseControlledNodeWorkerVersion,
   validateControlledNodeWorkerRefreshStatusMessage,
   type ControlledNodeWorkerRefreshStatusMessage,
 } from '../../../shared/controlled-node-worker-refresh.js';
@@ -686,6 +692,7 @@ import {
 } from '../../../shared/p2p-workflow-constants.js';
 import { DaemonUpgradeCoordinator, type RequestDaemonUpgradeResult } from './daemon-upgrade-coordinator.js';
 import {
+  resolveControlledNodeRemoteDesktopWorkerTarget,
   resolveControlledNodeUpgradeArtifactAvailability,
   type ControlledNodeResolvedUpgradeArtifactAvailability,
 } from '../services/controlled-node-artifact-catalog.js';
@@ -2825,6 +2832,13 @@ export class WsBridge {
   private controlledNodeArtifactUnavailableReason: string | null = null;
   private controlledNodeArtifactTargetVersion: string | null = null;
   private controlledNodeBridgedToEdge = false;
+  private reportedControlledWorkerVersion: string | null = null;
+  private reportedControlledWorkerSha256: string | null = null;
+  private controlledNodeWorkerArtifactAvailable = false;
+  private controlledNodeWorkerTargetVersion: string | null = null;
+  private controlledNodeWorkerTargetSha256: string | null = null;
+  private controlledNodeWorkerTargetPackageSha256: string | null = null;
+  private controlledNodeWorkerTargetCheckedAt = 0;
   private controlledNodeTransitionDbWritePendingGeneration: number | null = null;
   private controlledNodeTransitionVersionSyncUnproven = false;
   private controlledNodeTransitionAuthGenToken: string | null = null;
@@ -3523,6 +3537,7 @@ export class WsBridge {
             this.syncControlledNodeArtifactAvailability(availability);
             if (this.authPromise === null) {
               this.maybeAutoUpgradeDaemon();
+              this.maybeAutoRefreshControlledNodeRemoteDesktopWorker();
               this.flushPendingDaemonUpgrade(ws);
             }
           }
@@ -3557,6 +3572,27 @@ export class WsBridge {
           this.flushPendingDaemonUpgrade(ws);
         });
       }
+    }
+    const hasHbWorkerVer = typeof msg[CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.VERSION] !== 'undefined';
+    const hasHbWorkerSha = typeof msg[CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.SHA256] !== 'undefined';
+    if (hasHbWorkerVer || hasHbWorkerSha) {
+      const nextWorkerVer = hasHbWorkerVer
+        ? parseControlledNodeWorkerVersion(msg[CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.VERSION])
+        : this.reportedControlledWorkerVersion;
+      const nextWorkerSha = hasHbWorkerSha
+        ? parseControlledNodeWorkerSha256(msg[CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.SHA256])
+        : this.reportedControlledWorkerSha256;
+      if (nextWorkerVer !== this.reportedControlledWorkerVersion || nextWorkerSha !== this.reportedControlledWorkerSha256) {
+        this.reportedControlledWorkerVersion = nextWorkerVer;
+        this.reportedControlledWorkerSha256 = nextWorkerSha;
+        this.autoWorkerRefreshConvergedTargetKey = null;
+        if (this.authenticated && this.authPromise === null) {
+          this.maybeAutoRefreshControlledNodeRemoteDesktopWorker();
+        }
+      }
+    }
+    if (this.authenticated && this.authPromise === null) {
+      void this.refreshControlledNodeWorkerTarget(ws, connectionGeneration, { triggerAutoRefresh: true });
     }
     void this.sendRemoteDesktopNodeContext(db, ws, connectionGeneration);
   }
@@ -3708,6 +3744,14 @@ export class WsBridge {
   private autoUpgradePersistence: Promise<void> = Promise.resolve();
   private controlledNodeWorkerRefreshStatus: ControlledNodeWorkerRefreshStatusMessage | null = null;
   private controlledNodeWorkerRefreshPersistence: Promise<void> = Promise.resolve();
+  private autoWorkerRefreshAttemptTargetKey: string | null = null;
+  private autoWorkerRefreshAttempts = 0;
+  private autoWorkerRefreshLastAttemptAt: number | null = null;
+  private autoWorkerRefreshRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private autoWorkerRefreshDeferredForBusy = false;
+  private autoWorkerRefreshActiveOnGeneration: number | null = null;
+  private autoWorkerRefreshPendingAckGeneration: number | null = null;
+  private autoWorkerRefreshConvergedTargetKey: string | null = null;
   private browserSockets = new Set<WebSocket>();
   private batchCreatedBrowsers = new WeakSet<WebSocket>();
   /**
@@ -8262,6 +8306,22 @@ export class WsBridge {
         this.daemonSupportsCloudDocSummaryAck = this.daemonNodeRole === NODE_ROLE.FULL
           && msg.supportsCloudDocSummaryAck === true;
         this.controlledNodeCapabilities = new Set(validatedControlledCapabilities);
+        this.clearAutoWorkerRefreshRetryTimer();
+        this.autoWorkerRefreshActiveOnGeneration = null;
+        this.autoWorkerRefreshPendingAckGeneration = null;
+        this.autoWorkerRefreshDeferredForBusy = false;
+        this.autoWorkerRefreshConvergedTargetKey = null;
+        this.controlledNodeWorkerArtifactAvailable = false;
+        this.controlledNodeWorkerTargetVersion = null;
+        this.controlledNodeWorkerTargetSha256 = null;
+        this.controlledNodeWorkerTargetPackageSha256 = null;
+        this.controlledNodeWorkerTargetCheckedAt = 0;
+        this.reportedControlledWorkerVersion = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+          ? parseControlledNodeWorkerVersion(msg[CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.VERSION])
+          : null;
+        this.reportedControlledWorkerSha256 = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+          ? parseControlledNodeWorkerSha256(msg[CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.SHA256])
+          : null;
         if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
           const persistedStatus = typeof server.controlled_upgrade_status === 'string'
             && Object.values(CONTROLLED_NODE_UPGRADE_STATUS).includes(
@@ -8515,6 +8575,14 @@ export class WsBridge {
               this.syncControlledNodeArtifactAvailability({ configured: false, available: true });
             }
           }
+        }
+        if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+          postAuthTasks.push(
+            this.refreshControlledNodeWorkerTarget(ws, connectionGeneration, {
+              force: true,
+              triggerAutoRefresh: false,
+            }).then(() => {}),
+          );
         }
         // Full-daemon-only traffic (memory feature config + user identity) is NOT pushed to a
         // controlled node or an unclaimed anonymous node (10.2).
@@ -8909,7 +8977,10 @@ export class WsBridge {
               || this.daemonGeneration !== connectionGeneration
               || !this.authenticated
             ) return;
-            if (autoTrigger) this.maybeAutoUpgradeDaemon();
+            if (autoTrigger) {
+              this.maybeAutoUpgradeDaemon();
+              this.maybeAutoRefreshControlledNodeRemoteDesktopWorker();
+            }
             this.flushPendingDaemonUpgrade(ws);
           };
           // A new connection restarts the daemon's own opt-out evaluation and
@@ -9115,7 +9186,7 @@ export class WsBridge {
             WsBridge.controlledInboundDropped++;
             return;
           }
-          this.setControlledNodeWorkerRefreshStatus(status.value);
+          this.handleControlledNodeWorkerRefreshStatus(status.value);
           return;
         }
         if (msg.type === DAEMON_MSG.MACHINE_EXEC_CHUNK) {
@@ -9598,6 +9669,18 @@ export class WsBridge {
         this.controlledNodeArtifactUnavailableReason = null;
         this.controlledNodeArtifactTargetVersion = null;
         this.controlledNodeBridgedToEdge = false;
+        this.clearAutoWorkerRefreshRetryTimer();
+        this.reportedControlledWorkerVersion = null;
+        this.reportedControlledWorkerSha256 = null;
+        this.controlledNodeWorkerArtifactAvailable = false;
+        this.controlledNodeWorkerTargetVersion = null;
+        this.controlledNodeWorkerTargetSha256 = null;
+        this.controlledNodeWorkerTargetPackageSha256 = null;
+        this.controlledNodeWorkerTargetCheckedAt = 0;
+        this.autoWorkerRefreshDeferredForBusy = false;
+        this.autoWorkerRefreshActiveOnGeneration = null;
+        this.autoWorkerRefreshPendingAckGeneration = null;
+        this.autoWorkerRefreshConvergedTargetKey = null;
         this.controlledNodeTransitionConfirmedSync = null;
         this.controlledNodeTransitionDbWritePendingGeneration = null;
         this.controlledNodeTransitionAuthGenToken = null;
@@ -12562,6 +12645,9 @@ export class WsBridge {
         this.ensureLegacyWindowsUpgradeRestart(ws);
       }
       this.flushPendingDaemonUpgrade(ws);
+      if (this.autoWorkerRefreshDeferredForBusy) {
+        this.maybeAutoRefreshControlledNodeRemoteDesktopWorker();
+      }
     });
   }
 
@@ -18601,6 +18687,273 @@ export class WsBridge {
       logger.error({ serverId: this.serverId, err }, 'Failed to request remote desktop worker refresh');
       return 'send_failed';
     }
+  }
+
+  private clearAutoWorkerRefreshRetryTimer(): void {
+    if (!this.autoWorkerRefreshRetryTimer) return;
+    clearTimeout(this.autoWorkerRefreshRetryTimer);
+    this.autoWorkerRefreshRetryTimer = null;
+  }
+
+  private scheduleAutoWorkerRefreshRetry(delayMs: number): void {
+    if (this.autoWorkerRefreshRetryTimer || !this.daemonWs) return;
+    const ws = this.daemonWs;
+    const generation = this.daemonGeneration;
+    const waitMs = Math.max(1_000, delayMs);
+    this.autoWorkerRefreshRetryTimer = setTimeout(() => {
+      this.autoWorkerRefreshRetryTimer = null;
+      if (this.daemonWs !== ws || this.daemonGeneration !== generation || !this.authenticated) return;
+      this.maybeAutoRefreshControlledNodeRemoteDesktopWorker();
+    }, waitMs);
+    (this.autoWorkerRefreshRetryTimer as { unref?: () => void }).unref?.();
+  }
+
+  private resetAutoWorkerRefreshAttempts(targetKey: string | null): void {
+    this.autoWorkerRefreshAttemptTargetKey = targetKey;
+    this.autoWorkerRefreshAttempts = 0;
+    this.autoWorkerRefreshLastAttemptAt = null;
+    if (targetKey === null) this.clearAutoWorkerRefreshRetryTimer();
+  }
+
+  private currentControlledNodeWorkerTargetKey(): string | null {
+    if (!this.controlledNodeWorkerArtifactAvailable
+      || !this.controlledNodeWorkerTargetVersion
+      || !this.controlledNodeWorkerTargetSha256) {
+      return null;
+    }
+    return `${this.controlledNodeWorkerTargetVersion}:${this.controlledNodeWorkerTargetSha256}`;
+  }
+
+  private isControlledNodeDaemonUpgradePendingOrActive(): boolean {
+    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return false;
+    if (this.autoUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING) return true;
+    const snap = this.daemonUpgradeCoordinator.snapshot();
+    if (snap && (snap.status === 'sent' || snap.status === 'pending_offline' || snap.status === 'pending_publication')) {
+      return true;
+    }
+    if (this.controlledNodeTransitionDbWritePendingGeneration === this.daemonGeneration) return true;
+    const transitionRequired = evaluateWindowsControlledNodeTransition({
+      nodeRole: this.daemonNodeRole,
+      os: this.daemonControlledOs,
+      daemonVersion: this.daemonVersion,
+    }).required;
+    if (transitionRequired) return true;
+    if (
+      this.controlledNodeArtifactAvailable
+      && this.controlledNodeArtifactTargetVersion
+      && isControlledNodeUpgradeOrBridgeAvailable(
+        this.daemonVersion,
+        this.controlledNodeArtifactTargetVersion,
+        this.isLegacyControlledBridgeMigrationPending(),
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private isControlledNodeWorkerConverged(
+    targetVersion: string,
+    targetSha256: string,
+    targetPackageSha256: string,
+  ): boolean {
+    const targetKey = `${targetVersion}:${targetSha256}`;
+    if (this.autoWorkerRefreshConvergedTargetKey === targetKey) return true;
+    if (this.reportedControlledWorkerVersion !== null || this.reportedControlledWorkerSha256 !== null) {
+      return this.reportedControlledWorkerVersion === targetVersion
+        && this.reportedControlledWorkerSha256 === targetSha256;
+    }
+    // Backward compatibility for older imcodes-edge binaries that omit worker telemetry in auth/heartbeat:
+    // rely on persisted/live worker refresh status when version and (if present) sha match.
+    const status = this.controlledNodeWorkerRefreshStatus;
+    if (status?.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED) {
+      const versionMatches = status.installedVersion === targetVersion
+        || (!status.installedVersion && status.targetVersion === targetVersion);
+      const shaMatches = !status.artifactSha256
+        || status.artifactSha256 === targetSha256
+        || status.artifactSha256 === targetPackageSha256;
+      return versionMatches && shaMatches;
+    }
+    return false;
+  }
+
+  private async refreshControlledNodeWorkerTarget(
+    ws: WebSocket,
+    connectionGeneration: number,
+    options: { force?: boolean; triggerAutoRefresh?: boolean; now?: number } = {},
+  ): Promise<boolean> {
+    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED || !this.daemonControlledOs) return false;
+    const now = options.now ?? Date.now();
+    if (
+      !options.force
+      && this.controlledNodeWorkerTargetCheckedAt > 0
+      && now - this.controlledNodeWorkerTargetCheckedAt < CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS
+    ) {
+      return false;
+    }
+    this.controlledNodeWorkerTargetCheckedAt = now;
+    const resolved = await resolveControlledNodeRemoteDesktopWorkerTarget({
+      os: this.daemonControlledOs,
+      arch: this.daemonControlledArch,
+    });
+    if (this.daemonWs !== ws || this.daemonGeneration !== connectionGeneration || !this.authenticated) {
+      return false;
+    }
+    const prevKey = this.currentControlledNodeWorkerTargetKey();
+    this.controlledNodeWorkerArtifactAvailable = resolved.available;
+    this.controlledNodeWorkerTargetVersion = resolved.available ? resolved.version : null;
+    this.controlledNodeWorkerTargetSha256 = resolved.available ? resolved.sha256 : null;
+    this.controlledNodeWorkerTargetPackageSha256 = resolved.available ? resolved.packageSha256 : null;
+    const nextKey = this.currentControlledNodeWorkerTargetKey();
+    const changed = prevKey !== nextKey;
+    if (changed) {
+      this.autoWorkerRefreshConvergedTargetKey = null;
+      this.autoWorkerRefreshDeferredForBusy = false;
+      this.clearAutoWorkerRefreshRetryTimer();
+      this.resetAutoWorkerRefreshAttempts(nextKey);
+    }
+    if (options.triggerAutoRefresh && changed && resolved.available && this.authPromise === null) {
+      this.maybeAutoRefreshControlledNodeRemoteDesktopWorker(now);
+    }
+    return changed;
+  }
+
+  private handleControlledNodeWorkerRefreshStatus(status: ControlledNodeWorkerRefreshStatusMessage): void {
+    this.setControlledNodeWorkerRefreshStatus(status);
+    this.autoWorkerRefreshPendingAckGeneration = null;
+    if (status.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED) {
+      this.autoWorkerRefreshActiveOnGeneration = this.daemonGeneration;
+      this.clearAutoWorkerRefreshRetryTimer();
+      return;
+    }
+    this.autoWorkerRefreshActiveOnGeneration = null;
+    if (status.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED) {
+      if (status.installedVersion) {
+        this.reportedControlledWorkerVersion = status.installedVersion;
+      }
+      if (status.artifactSha256 && status.artifactSha256 === this.controlledNodeWorkerTargetSha256) {
+        this.reportedControlledWorkerSha256 = status.artifactSha256;
+      }
+      const targetKey = this.currentControlledNodeWorkerTargetKey();
+      const targetVersion = this.controlledNodeWorkerTargetVersion;
+      const targetSha256 = this.controlledNodeWorkerTargetSha256;
+      const targetPkgSha = this.controlledNodeWorkerTargetPackageSha256;
+      const converged = Boolean(
+        targetKey
+        && targetVersion
+        && targetSha256
+        && targetPkgSha
+        && (
+          (status.reason === CONTROLLED_NODE_WORKER_REFRESH_REASONS.CURRENT
+            && this.autoWorkerRefreshAttemptTargetKey === targetKey)
+          || this.isControlledNodeWorkerConverged(targetVersion, targetSha256, targetPkgSha)
+        ),
+      );
+      if (converged && targetKey) {
+        this.autoWorkerRefreshConvergedTargetKey = targetKey;
+        this.resetAutoWorkerRefreshAttempts(targetKey);
+        this.autoWorkerRefreshDeferredForBusy = false;
+        this.clearAutoWorkerRefreshRetryTimer();
+      }
+      return;
+    }
+    if (
+      status.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.DEFERRED
+      && status.reason === CONTROLLED_NODE_WORKER_REFRESH_REASONS.BUSY
+    ) {
+      this.autoWorkerRefreshDeferredForBusy = true;
+      if (status.installedVersion) {
+        this.reportedControlledWorkerVersion = status.installedVersion;
+      }
+      if (!this.hasActiveRemoteDesktopSessions()) {
+        this.scheduleAutoWorkerRefreshRetry(DAEMON_UPGRADE_IDLE_EDGE_MIN_INTERVAL_MS);
+      }
+      return;
+    }
+    // Failed (or non-busy deferral): keep bounded per-target backoff without blocking manual refresh.
+    const targetKey = this.currentControlledNodeWorkerTargetKey();
+    if (targetKey && this.autoWorkerRefreshAttemptTargetKey !== targetKey) {
+      this.resetAutoWorkerRefreshAttempts(targetKey);
+    }
+    if (this.autoWorkerRefreshAttempts === 0) {
+      this.autoWorkerRefreshAttempts = 1;
+      this.autoWorkerRefreshLastAttemptAt = Date.now();
+    }
+    const retryInMs = controlledNodeUpgradeRetryDelayMs(Math.max(this.autoWorkerRefreshAttempts, 1));
+    this.scheduleAutoWorkerRefreshRetry(retryInMs);
+  }
+
+  private maybeAutoRefreshControlledNodeRemoteDesktopWorker(now = Date.now()): boolean {
+    if (!this.authenticated || !this.daemonWs || this.daemonWs.readyState !== WebSocket.OPEN) return false;
+    if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return false;
+    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return false;
+    if (isDaemonAutoUpgradeDisabledByEnv()) return false;
+    if (
+      !this.hasDaemonCapability(REMOTE_DESKTOP_CAPABILITY)
+      || !this.hasDaemonCapability(CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY)
+    ) {
+      return false;
+    }
+    if (this.isControlledNodeDaemonUpgradePendingOrActive()) return false;
+    if (
+      !this.controlledNodeWorkerArtifactAvailable
+      || !this.controlledNodeWorkerTargetVersion
+      || !this.controlledNodeWorkerTargetSha256
+      || !this.controlledNodeWorkerTargetPackageSha256
+    ) {
+      return false;
+    }
+    const targetVersion = this.controlledNodeWorkerTargetVersion;
+    const targetSha256 = this.controlledNodeWorkerTargetSha256;
+    const targetPackageSha256 = this.controlledNodeWorkerTargetPackageSha256;
+    const targetKey = `${targetVersion}:${targetSha256}`;
+
+    if (this.isControlledNodeWorkerConverged(targetVersion, targetSha256, targetPackageSha256)) {
+      this.clearAutoWorkerRefreshRetryTimer();
+      this.autoWorkerRefreshDeferredForBusy = false;
+      this.resetAutoWorkerRefreshAttempts(targetKey);
+      return false;
+    }
+
+    if (this.hasActiveRemoteDesktopSessions()) {
+      this.autoWorkerRefreshDeferredForBusy = true;
+      return false;
+    }
+
+    if (this.autoWorkerRefreshPendingAckGeneration === this.daemonGeneration) return false;
+    if (
+      this.controlledNodeWorkerRefreshStatus?.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED
+      && this.autoWorkerRefreshActiveOnGeneration === this.daemonGeneration
+    ) {
+      return false;
+    }
+
+    if (this.autoWorkerRefreshAttemptTargetKey !== targetKey) {
+      this.resetAutoWorkerRefreshAttempts(targetKey);
+    }
+
+    if (
+      this.controlledNodeWorkerRefreshStatus?.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.FAILED
+      && this.autoWorkerRefreshAttempts > 0
+      && this.autoWorkerRefreshLastAttemptAt !== null
+    ) {
+      const retryAfterMs = controlledNodeUpgradeRetryDelayMs(this.autoWorkerRefreshAttempts);
+      const remainingMs = this.autoWorkerRefreshLastAttemptAt + retryAfterMs - now;
+      if (remainingMs > 0) {
+        this.scheduleAutoWorkerRefreshRetry(remainingMs);
+        return false;
+      }
+    }
+
+    const delivery = this.tryRefreshControlledNodeRemoteDesktopWorker(this.daemonGeneration);
+    if (delivery !== 'sent') return false;
+
+    this.clearAutoWorkerRefreshRetryTimer();
+    this.autoWorkerRefreshDeferredForBusy = false;
+    this.autoWorkerRefreshAttempts += 1;
+    this.autoWorkerRefreshLastAttemptAt = now;
+    this.autoWorkerRefreshPendingAckGeneration = this.daemonGeneration;
+    return true;
   }
 
   /**

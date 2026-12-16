@@ -8,6 +8,21 @@ export const CONTROLLED_NODE_WORKER_REFRESH_MSG = {
   REQUEST: 'controlled_node.worker_refresh_request',
 } as const;
 
+/** Optional installed worker identity fields carried on controlled-node auth & heartbeat frames. */
+export const CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS = {
+  VERSION: 'remoteDesktopWorkerVersion',
+  SHA256: 'remoteDesktopWorkerSha256',
+} as const;
+
+/** Known node-reported worker refresh reasons referenced by server convergence/backoff logic. */
+export const CONTROLLED_NODE_WORKER_REFRESH_REASONS = {
+  CURRENT: 'worker_current',
+  BUSY: 'worker_busy',
+} as const;
+
+/** Minimum interval between per-node periodic worker target metadata checks on heartbeats. */
+export const CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS = 60_000;
+
 export const CONTROLLED_NODE_WORKER_REFRESH_PHASE = {
   STARTED: 'started',
   DEFERRED: 'deferred',
@@ -61,7 +76,22 @@ export function pickLatestControlledNodeWorkerRefresh<T extends ControlledNodeWo
 const ATTEMPT_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const VERSION_RE = /^[0-9]+(?:\.[0-9]+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const SHA256_ANY_CASE_RE = /^[0-9a-f]{64}$/i;
 const PHASES = new Set<string>(Object.values(CONTROLLED_NODE_WORKER_REFRESH_PHASE));
+
+/** Parse a validated worker version reported on auth/heartbeat frames, or null if absent/invalid. */
+export function parseControlledNodeWorkerVersion(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return VERSION_RE.test(trimmed) ? trimmed : null;
+}
+
+/** Parse a validated worker SHA-256 hex digest reported on auth/heartbeat frames, or null if absent/invalid. */
+export function parseControlledNodeWorkerSha256(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return SHA256_ANY_CASE_RE.test(trimmed) ? trimmed.toLowerCase() : null;
+}
 
 export function validateControlledNodeWorkerRefreshStatusMessage(
   value: unknown,

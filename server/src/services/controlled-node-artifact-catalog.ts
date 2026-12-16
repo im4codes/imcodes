@@ -10,7 +10,7 @@
  */
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, open, type FileHandle } from 'node:fs/promises';
+import { lstat, open, readdir, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   CONTROLLED_NODE_ARCH_ARM64,
@@ -39,12 +39,25 @@ import {
   REMOTE_DESKTOP_LEGACY_UPGRADE_PROTOCOL_VERSION,
   REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
   REMOTE_DESKTOP_LINUX_WORKER_PLATFORM_DIR,
+  REMOTE_DESKTOP_MACOS_COMPONENT_ORDER,
+  REMOTE_DESKTOP_MACOS_COMPONENT_SET_MANIFEST_MAX_BYTES,
+  REMOTE_DESKTOP_MACOS_DISCLOSURE_FILENAME,
+  REMOTE_DESKTOP_MACOS_LAUNCH_AGENT_FILENAME,
+  REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME,
+  REMOTE_DESKTOP_MACOS_VIRTUAL_DISPLAY_HELPER_FILENAME,
+  REMOTE_DESKTOP_MACOS_WORKER_FILENAME,
   REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
   REMOTE_DESKTOP_WORKER_FILENAME,
   REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX,
   REMOTE_DESKTOP_WORKER_SIDECAR_DIR,
+  encodeRemoteDesktopMacosComponentSetPrefix,
+  remoteDesktopMacosComponentSetFilename,
+  remoteDesktopMacosComponentSetSize,
   validateRemoteDesktopLinuxWorkerManifest,
   validateRemoteDesktopWorkerManifest,
+  validateRemoteDesktopWorkerReleaseManifest,
+  type RemoteDesktopMacosArchitecture,
+  type RemoteDesktopMacosWorkerManifest,
 } from '../../../shared/remote-desktop-worker.js';
 import {
   DESKTOP_RELEASE_MANIFEST_FILENAME,
@@ -126,6 +139,24 @@ interface ArtifactProbe {
 interface CacheEntry {
   fingerprint: string;
   promise: Promise<ArtifactVerification>;
+}
+
+type WorkerTargetVerification =
+  | { ok: true; version: string; sha256: string; packageSha256: string }
+  | { ok: false; reason: string; until: number };
+
+interface WorkerTargetCacheEntry {
+  fingerprint: string;
+  promise: Promise<WorkerTargetVerification>;
+}
+
+export interface ControlledNodeRemoteDesktopWorkerTarget {
+  configured: boolean;
+  available: boolean;
+  version: string | null;
+  sha256: string | null;
+  packageSha256: string | null;
+  reason?: string;
 }
 
 const NEGATIVE_TTL_MS = 30_000;
@@ -326,6 +357,7 @@ export interface ArtifactCatalogDiagnostics {
  */
 export class ArtifactCatalog {
   private readonly cache = new Map<string, CacheEntry>();
+  private readonly workerTargetCache = new Map<string, WorkerTargetCacheEntry>();
   private fullHashCount = 0;
   private activePinnedHandles = 0;
 
@@ -411,6 +443,27 @@ export class ArtifactCatalog {
 
   invalidate(dir: string, os: SupportedOs, arch: SupportedArch, abiProfile: ControlledNodeAbiProfile = CONTROLLED_NODE_ABI_MODERN): void {
     this.cache.delete(cacheKey(dir, os, arch, abiProfile));
+  }
+
+  async resolveRemoteDesktopWorkerTarget(
+    dir: string,
+    os: SupportedOs,
+    arch: ControlledNodeArch,
+  ): Promise<WorkerTargetVerification> {
+    const key = `${dir}::rd-worker::${os}:${arch}`;
+    const fingerprint = await probeRemoteDesktopWorkerFingerprint(dir, os, arch);
+    if (!fingerprint) {
+      this.workerTargetCache.delete(key);
+      return { ok: false, reason: 'remote_desktop_worker_not_built', until: Date.now() + NEGATIVE_TTL_MS };
+    }
+    const cached = this.workerTargetCache.get(key);
+    if (cached?.fingerprint === fingerprint) {
+      const result = await cached.promise;
+      if (result.ok || result.until > Date.now()) return result;
+    }
+    const promise = verifyRemoteDesktopWorkerTarget(dir, os, arch);
+    this.workerTargetCache.set(key, { fingerprint, promise });
+    return promise;
   }
 
   async persistDescriptor(db: Database, descriptor: ArtifactDescriptor): Promise<void> {
@@ -778,6 +831,232 @@ export async function openDaemonRuntimeArtifact(
       ...(archiveSigner ? { authenticodeSignerSha256: archiveSigner } : {}),
     };
   }
+}
+
+export interface OpenedMacosRemoteDesktopComponentSet {
+  prefix: Buffer;
+  manifestBytes: Buffer;
+  handles: Readonly<Record<typeof REMOTE_DESKTOP_MACOS_COMPONENT_ORDER[number], FileHandle>>;
+  manifest: RemoteDesktopMacosWorkerManifest;
+  filename: string;
+  sizeBytes: number;
+  sha256: string;
+  close: () => Promise<void>;
+}
+
+export async function openMacosRemoteDesktopComponentSet(
+  dir: string,
+  arch: RemoteDesktopMacosArchitecture,
+): Promise<OpenedMacosRemoteDesktopComponentSet | null> {
+  const componentDirectory = join(dir, REMOTE_DESKTOP_WORKER_SIDECAR_DIR, `darwin-${arch}`);
+  const manifestPath = join(componentDirectory, REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME);
+  const handles = new Map<typeof REMOTE_DESKTOP_MACOS_COMPONENT_ORDER[number], FileHandle>();
+  let manifestHandle: FileHandle | null = null;
+  let closed = false;
+  let completed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    await Promise.all([
+      manifestHandle?.close().catch(() => {}),
+      ...[...handles.values()].map((handle) => handle.close().catch(() => {})),
+    ]);
+    handles.clear();
+    manifestHandle = null;
+  };
+  try {
+    const manifestPathStat = await lstat(manifestPath);
+    if (!manifestPathStat.isFile() || manifestPathStat.isSymbolicLink()
+      || manifestPathStat.size <= 0
+      || manifestPathStat.size > REMOTE_DESKTOP_MACOS_COMPONENT_SET_MANIFEST_MAX_BYTES) return null;
+    manifestHandle = await open(manifestPath, 'r');
+    const manifestStat = await manifestHandle.stat();
+    if (!manifestStat.isFile()
+      || manifestStat.size !== manifestPathStat.size
+      || manifestStat.mtimeMs !== manifestPathStat.mtimeMs
+      || manifestStat.ctimeMs !== manifestPathStat.ctimeMs) return null;
+    const manifestBytes = await manifestHandle.readFile();
+    await manifestHandle.close();
+    manifestHandle = null;
+    const manifest = validateRemoteDesktopWorkerReleaseManifest(
+      JSON.parse(manifestBytes.toString('utf8')),
+      { os: 'darwin', arch },
+    );
+    if (!manifest || manifest.os !== 'darwin' || manifest.arch !== arch) return null;
+
+    // The validated manifest is the single component-name authority. Keep the
+    // directory admission set mechanically tied to the same canonical order
+    // used for hashing and streaming, so a newly shipped component cannot be
+    // silently rejected by a stale hand-maintained three-file list.
+    const componentNames = REMOTE_DESKTOP_MACOS_COMPONENT_ORDER.map(
+      (kind) => manifest.components[kind].fileName,
+    );
+    const expectedNames = new Set<string>([
+      REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME,
+      ...componentNames,
+    ]);
+    if (expectedNames.size !== REMOTE_DESKTOP_MACOS_COMPONENT_ORDER.length + 1) return null;
+    const entries = await readdir(componentDirectory, { withFileTypes: true });
+    if (entries.length !== expectedNames.size
+      || entries.some((entry) => !entry.isFile() || !expectedNames.has(entry.name))) return null;
+
+    const prefix = Buffer.from(encodeRemoteDesktopMacosComponentSetPrefix(manifestBytes.length));
+    const archiveHash = createHash('sha256').update(prefix).update(manifestBytes);
+    for (const kind of REMOTE_DESKTOP_MACOS_COMPONENT_ORDER) {
+      const descriptor = manifest.components[kind];
+      const path = join(componentDirectory, descriptor.fileName);
+      const pathStat = await lstat(path);
+      if (!pathStat.isFile() || pathStat.isSymbolicLink() || pathStat.size !== descriptor.size) return null;
+      const handle = await open(path, 'r');
+      handles.set(kind, handle);
+      const handleStat = await handle.stat();
+      if (!handleStat.isFile()
+        || handleStat.size !== pathStat.size
+        || handleStat.mtimeMs !== pathStat.mtimeMs
+        || handleStat.ctimeMs !== pathStat.ctimeMs) return null;
+      const componentHash = createHash('sha256');
+      const buffer = Buffer.alloc(64 * 1024);
+      let position = 0;
+      while (position < descriptor.size) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          0,
+          Math.min(buffer.length, descriptor.size - position),
+          position,
+        );
+        if (bytesRead <= 0) return null;
+        const bytes = buffer.subarray(0, bytesRead);
+        componentHash.update(bytes);
+        archiveHash.update(bytes);
+        position += bytesRead;
+      }
+      if (componentHash.digest('hex') !== descriptor.sha256) return null;
+    }
+    completed = true;
+    return {
+      prefix,
+      manifestBytes,
+      handles: Object.freeze(Object.fromEntries(handles) as Record<
+        typeof REMOTE_DESKTOP_MACOS_COMPONENT_ORDER[number],
+        FileHandle
+      >),
+      manifest,
+      filename: remoteDesktopMacosComponentSetFilename(arch),
+      sizeBytes: remoteDesktopMacosComponentSetSize(manifest, manifestBytes.length),
+      sha256: archiveHash.digest('hex'),
+      close,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (!completed) await close();
+  }
+}
+
+async function statIdentityKey(path: string): Promise<string | null> {
+  try {
+    const st = await lstat(path);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    const id = fileIdentity(st);
+    return `${id.dev ?? ''}:${id.ino ?? ''}:${id.size}:${id.mtimeMs}:${id.ctimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+async function probeRemoteDesktopWorkerFingerprint(
+  dir: string,
+  os: SupportedOs,
+  arch: ControlledNodeArch,
+): Promise<string | null> {
+  if (os === CONTROLLED_NODE_OS_MAC && (arch === CONTROLLED_NODE_ARCH_ARM64 || arch === CONTROLLED_NODE_ARCH_X64)) {
+    const base = join(dir, REMOTE_DESKTOP_WORKER_SIDECAR_DIR, `darwin-${arch}`);
+    const parts = await Promise.all([
+      statIdentityKey(join(base, REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME)),
+      statIdentityKey(join(base, REMOTE_DESKTOP_MACOS_WORKER_FILENAME)),
+      statIdentityKey(join(base, REMOTE_DESKTOP_MACOS_LAUNCH_AGENT_FILENAME)),
+      statIdentityKey(join(base, REMOTE_DESKTOP_MACOS_DISCLOSURE_FILENAME)),
+      statIdentityKey(join(base, REMOTE_DESKTOP_MACOS_VIRTUAL_DISPLAY_HELPER_FILENAME)),
+    ]);
+    if (parts.some((p) => !p)) return null;
+    return `mac:${arch}:${parts.join('|')}`;
+  }
+  if (os === CONTROLLED_NODE_OS_WIN && arch === CONTROLLED_NODE_ARCH_X64) {
+    const base = join(dir, REMOTE_DESKTOP_WORKER_SIDECAR_DIR, 'win32-x64');
+    const parts = await Promise.all([
+      statIdentityKey(join(base, `${REMOTE_DESKTOP_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`)),
+      statIdentityKey(join(base, REMOTE_DESKTOP_WORKER_FILENAME)),
+      statIdentityKey(join(base, REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME)),
+    ]);
+    if (parts.some((p) => !p)) return null;
+    return `win:${arch}:${parts.join('|')}`;
+  }
+  if (os === CONTROLLED_NODE_OS_LINUX && arch === CONTROLLED_NODE_ARCH_X64) {
+    const base = join(dir, REMOTE_DESKTOP_WORKER_SIDECAR_DIR, REMOTE_DESKTOP_LINUX_WORKER_PLATFORM_DIR);
+    const parts = await Promise.all([
+      statIdentityKey(join(base, `${REMOTE_DESKTOP_LINUX_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`)),
+      statIdentityKey(join(base, REMOTE_DESKTOP_LINUX_WORKER_FILENAME)),
+    ]);
+    if (parts.some((p) => !p)) return null;
+    return `linux:${arch}:${parts.join('|')}`;
+  }
+  return null;
+}
+
+async function verifyRemoteDesktopWorkerTarget(
+  dir: string,
+  os: SupportedOs,
+  arch: ControlledNodeArch,
+): Promise<WorkerTargetVerification> {
+  if (os === CONTROLLED_NODE_OS_MAC && (arch === CONTROLLED_NODE_ARCH_ARM64 || arch === CONTROLLED_NODE_ARCH_X64)) {
+    const opened = await openMacosRemoteDesktopComponentSet(dir, arch);
+    if (!opened) {
+      return { ok: false, reason: 'remote_desktop_worker_not_built', until: Date.now() + NEGATIVE_TTL_MS };
+    }
+    try {
+      return {
+        ok: true,
+        version: opened.manifest.workerVersion,
+        sha256: opened.manifest.components.worker.sha256,
+        packageSha256: opened.sha256,
+      };
+    } finally {
+      await opened.close();
+    }
+  }
+  if (os === CONTROLLED_NODE_OS_WIN && arch === CONTROLLED_NODE_ARCH_X64) {
+    const opened = await openRemoteDesktopWorkerArtifact(dir, CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER, false);
+    if (!opened) {
+      return { ok: false, reason: 'remote_desktop_worker_not_built', until: Date.now() + NEGATIVE_TTL_MS };
+    }
+    try {
+      return {
+        ok: true,
+        version: opened.version,
+        sha256: opened.sha256,
+        packageSha256: opened.sha256,
+      };
+    } finally {
+      await opened.close();
+    }
+  }
+  if (os === CONTROLLED_NODE_OS_LINUX && arch === CONTROLLED_NODE_ARCH_X64) {
+    const opened = await openLinuxRemoteDesktopWorkerArtifact(dir, CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER);
+    if (!opened) {
+      return { ok: false, reason: 'remote_desktop_worker_not_built', until: Date.now() + NEGATIVE_TTL_MS };
+    }
+    try {
+      return {
+        ok: true,
+        version: opened.version,
+        sha256: opened.sha256,
+        packageSha256: opened.sha256,
+      };
+    } finally {
+      await opened.close();
+    }
+  }
+  return { ok: false, reason: 'remote_desktop_worker_unsupported', until: Date.now() + NEGATIVE_TTL_MS };
 }
 
 export async function openRemoteDesktopWorkerArtifact(
@@ -1418,6 +1697,69 @@ export async function resolveControlledNodeUpgradeArtifactAvailability(input: {
     available: true,
     targetVersion: descriptor.version,
     bridgedToEdge,
+  };
+}
+
+export async function resolveControlledNodeRemoteDesktopWorkerTarget(input: {
+  os?: string | null;
+  arch?: string | null;
+  artifactDir?: string | null;
+  artifactCatalog?: ArtifactCatalog;
+}): Promise<ControlledNodeRemoteDesktopWorkerTarget> {
+  const dir = (input.artifactDir ?? process.env.IMCODES_NODE_EXE_DIR)?.trim();
+  if (!dir) {
+    return {
+      configured: false,
+      available: false,
+      version: null,
+      sha256: null,
+      packageSha256: null,
+      reason: 'executable_not_built',
+    };
+  }
+  const os = normalizeControlledNodeOsAlias(input.os);
+  if (!os) {
+    return {
+      configured: true,
+      available: false,
+      version: null,
+      sha256: null,
+      packageSha256: null,
+      reason: 'remote_desktop_worker_unsupported',
+    };
+  }
+  const rawArch = typeof input.arch === 'string' && input.arch.trim() ? input.arch.trim().toLowerCase() : null;
+  const targetArch: ControlledNodeArch | null = os === CONTROLLED_NODE_OS_MAC
+    ? (rawArch === CONTROLLED_NODE_ARCH_ARM64 || rawArch === CONTROLLED_NODE_ARCH_X64 ? rawArch : null)
+    : ((rawArch ?? CONTROLLED_NODE_ARCH_X64) === CONTROLLED_NODE_ARCH_X64 ? CONTROLLED_NODE_ARCH_X64 : null);
+  if (!targetArch) {
+    return {
+      configured: true,
+      available: false,
+      version: null,
+      sha256: null,
+      packageSha256: null,
+      reason: 'remote_desktop_worker_unsupported',
+    };
+  }
+  const catalog = input.artifactCatalog ?? defaultArtifactCatalog;
+  const resolved = await catalog.resolveRemoteDesktopWorkerTarget(dir, os, targetArch);
+  if (!resolved.ok) {
+    return {
+      configured: true,
+      available: false,
+      version: null,
+      sha256: null,
+      packageSha256: null,
+      reason: resolved.reason,
+    };
+  }
+  return {
+    configured: true,
+    available: true,
+    version: resolved.version,
+    sha256: resolved.sha256,
+    packageSha256: resolved.packageSha256,
   };
 }
 

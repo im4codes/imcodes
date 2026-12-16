@@ -1,7 +1,12 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import {
   CONTROLLED_NODE_WORKER_REFRESH_PHASE,
+  CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS,
+  parseControlledNodeWorkerSha256,
+  parseControlledNodeWorkerVersion,
   validateControlledNodeWorkerRefreshStatusMessage,
 } from '../../shared/controlled-node-worker-refresh.js';
 
@@ -28,5 +33,22 @@ describe('controlled worker refresh status wire contract', () => {
       recordedAt: 123,
       secret: 'must-not-pass',
     }).ok).toBe(false);
+  });
+
+  it('validates worker telemetry fields and stays in parity with imcodes-edge constants', () => {
+    expect(parseControlledNodeWorkerVersion(' 2026.12.1-dev.2 ')).toBe('2026.12.1-dev.2');
+    expect(parseControlledNodeWorkerVersion('latest')).toBeNull();
+    expect(parseControlledNodeWorkerVersion(123)).toBeNull();
+
+    expect(parseControlledNodeWorkerSha256(` ${'A'.repeat(64)} `)).toBe('a'.repeat(64));
+    expect(parseControlledNodeWorkerSha256('xyz')).toBeNull();
+    expect(parseControlledNodeWorkerSha256(null)).toBeNull();
+
+    const rustMod = readFileSync(
+      join(process.cwd(), 'crates/imcodes-edge/src/remote_desktop/mod.rs'),
+      'utf8',
+    );
+    expect(rustMod).toContain(`"${CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.VERSION}"`);
+    expect(rustMod).toContain(`"${CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.SHA256}"`);
   });
 });

@@ -9,6 +9,9 @@ use crate::extension::RemoteDesktopBridge;
 use crate::file_transfer::{handle_file_message, FileTransferState};
 use crate::local_panel::ServerConnectionWarning;
 use crate::port_forward::manager::{ManagerOptions, PortForwardManager};
+use crate::remote_desktop::{
+    CONTROLLED_NODE_WORKER_SHA256_FIELD, CONTROLLED_NODE_WORKER_VERSION_FIELD,
+};
 use crate::service::{write_health_lease, write_liveness_lease};
 use crate::terminal::{
     MachineTerminalManager, MeteredTerminalFrame, MACHINE_TERMINAL_CAPABILITY,
@@ -826,8 +829,20 @@ pub fn build_advertised_capabilities(bridge: &dyn RemoteDesktopBridge) -> Vec<St
     )
 }
 
+fn insert_worker_telemetry(frame: &mut Value, bridge: &dyn RemoteDesktopBridge) {
+    let (version, sha256) = bridge.installed_worker_telemetry();
+    if let Some(obj) = frame.as_object_mut() {
+        if let Some(ver) = version.filter(|v| !v.is_empty()) {
+            obj.insert(CONTROLLED_NODE_WORKER_VERSION_FIELD.to_string(), json!(ver));
+        }
+        if let Some(sha) = sha256.filter(|s| !s.is_empty()) {
+            obj.insert(CONTROLLED_NODE_WORKER_SHA256_FIELD.to_string(), json!(sha));
+        }
+    }
+}
+
 pub fn build_auth_frame(cred: &ControlledNodeCredential, bridge: &dyn RemoteDesktopBridge) -> Value {
-    json!({
+    let mut frame = json!({
         "type": "auth",
         "serverId": cred.server_id,
         "token": cred.token,
@@ -835,7 +850,9 @@ pub fn build_auth_frame(cred: &ControlledNodeCredential, bridge: &dyn RemoteDesk
         "abiProfile": ABI_PROFILE_EDGE,
         "runtimeArch": runtime_arch(),
         "capabilities": build_advertised_capabilities(bridge),
-    })
+    });
+    insert_worker_telemetry(&mut frame, bridge);
+    frame
 }
 
 pub fn build_heartbeat_frame() -> Value {
@@ -844,6 +861,12 @@ pub fn build_heartbeat_frame() -> Value {
         "daemonVersion": DAEMON_VERSION,
         "sentAt": now_epoch_ms(),
     })
+}
+
+pub fn build_heartbeat_frame_for(bridge: &dyn RemoteDesktopBridge) -> Value {
+    let mut frame = build_heartbeat_frame();
+    insert_worker_telemetry(&mut frame, bridge);
+    frame
 }
 
 pub async fn run_ws_loop(
@@ -1267,7 +1290,7 @@ where
                     let _ = auth_tx.send(false);
                     break;
                 }
-                let hb = build_heartbeat_frame();
+                let hb = build_heartbeat_frame_for(bridge.as_ref());
                 let _ = ctrl_ws_tx.try_send(Message::Text(hb.to_string().into()));
             }
             inbound = ws_read.next() => {
@@ -1588,7 +1611,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                 // heartbeat_ack without a 5-second unauthenticated startup window.
                 let _ = write_liveness_lease(&cfg);
                 let hb_send_res = tokio::select! {
-                    res = ws_sink.send(Message::Text(build_heartbeat_frame().to_string().into())) => Some(res),
+                    res = ws_sink.send(Message::Text(build_heartbeat_frame_for(bridge.as_ref()).to_string().into())) => Some(res),
                     _ = wait_for_shutdown(&mut shutdown_rx) => None,
                 };
                 match hb_send_res {
@@ -1878,6 +1901,64 @@ mod tests {
         assert!(posix_caps.contains(&"file.transfer.machine_direct.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.machine_direct_fetch.v1".to_string()));
         assert_eq!(posix_caps.len(), 10);
+
+        let noop_obj = auth.as_object().unwrap();
+        assert!(!noop_obj.contains_key(CONTROLLED_NODE_WORKER_VERSION_FIELD));
+        assert!(!noop_obj.contains_key(CONTROLLED_NODE_WORKER_SHA256_FIELD));
+        let noop_hb = build_heartbeat_frame_for(&NoopRemoteDesktopBridge);
+        let noop_hb_obj = noop_hb.as_object().unwrap();
+        assert!(!noop_hb_obj.contains_key(CONTROLLED_NODE_WORKER_VERSION_FIELD));
+        assert!(!noop_hb_obj.contains_key(CONTROLLED_NODE_WORKER_SHA256_FIELD));
+    }
+
+    struct WorkerTelemetryBridge {
+        telemetry: std::sync::Mutex<(Option<String>, Option<String>)>,
+    }
+
+    impl RemoteDesktopBridge for WorkerTelemetryBridge {
+        fn installed_worker_telemetry(&self) -> (Option<String>, Option<String>) {
+            self.telemetry.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn auth_and_heartbeat_frames_include_live_worker_telemetry() {
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_tel".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+            claim_state: None,
+        };
+        let sha_v1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha_v2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let bridge = WorkerTelemetryBridge {
+            telemetry: std::sync::Mutex::new((
+                Some("2026.12.1-dev.1".into()),
+                Some(sha_v1.into()),
+            )),
+        };
+
+        let auth = build_auth_frame(&cred, &bridge);
+        assert_eq!(auth[CONTROLLED_NODE_WORKER_VERSION_FIELD], "2026.12.1-dev.1");
+        assert_eq!(auth[CONTROLLED_NODE_WORKER_SHA256_FIELD], sha_v1);
+
+        let hb1 = build_heartbeat_frame_for(&bridge);
+        assert_eq!(hb1[CONTROLLED_NODE_WORKER_VERSION_FIELD], "2026.12.1-dev.1");
+        assert_eq!(hb1[CONTROLLED_NODE_WORKER_SHA256_FIELD], sha_v1);
+
+        *bridge.telemetry.lock().unwrap() = (Some("2026.12.2-dev.2".into()), Some(sha_v2.into()));
+        let hb2 = build_heartbeat_frame_for(&bridge);
+        assert_eq!(hb2[CONTROLLED_NODE_WORKER_VERSION_FIELD], "2026.12.2-dev.2");
+        assert_eq!(hb2[CONTROLLED_NODE_WORKER_SHA256_FIELD], sha_v2);
     }
 
     #[tokio::test]

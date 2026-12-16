@@ -96,6 +96,8 @@ pub const CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST: &str =
     "controlled_node.worker_refresh_request";
 pub const CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS: &str =
     "controlled_node.worker_refresh_status";
+pub const CONTROLLED_NODE_WORKER_VERSION_FIELD: &str = "remoteDesktopWorkerVersion";
+pub const CONTROLLED_NODE_WORKER_SHA256_FIELD: &str = "remoteDesktopWorkerSha256";
 pub const CONTROLLED_NODE_AUTO_UNLOCK_MSG: &str = "controlled_node.auto_unlock";
 pub const CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG: &str = "controlled_node.auto_unlock_result";
 pub const CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED: &str = "unsupported_platform";
