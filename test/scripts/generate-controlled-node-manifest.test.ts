@@ -358,7 +358,7 @@ describe('generate-controlled-node-manifest script', () => {
       .toThrow('desktop_release_manifest_git_sha_mismatch:linux-x64');
   });
 
-  it('includes edge artifacts for win:x64, mac:universal, linux:x64, and linux:arm64 while skipping mislabeled edge manifests', () => {
+  it('includes edge artifacts for win:x64, mac:universal, linux:x64, linux:arm64, and linux:armv7 while skipping mislabeled edge manifests', () => {
     const root = mkdtempSync(join(tmpdir(), 'imcodes-release-manifest-edge-'));
     tempDirs.push(root);
     const artifactsDir = join(root, 'artifacts');
@@ -370,6 +370,7 @@ describe('generate-controlled-node-manifest script', () => {
       { filename: 'imcodes-edge-macos', os: 'darwin', arch: 'universal', key: 'node:mac:universal:edge' },
       { filename: 'imcodes-edge-linux', os: 'linux', arch: 'x64', key: 'node:linux:x64:edge' },
       { filename: 'imcodes-edge-linux-arm64', os: 'linux', arch: 'arm64', key: 'node:linux:arm64:edge' },
+      { filename: 'imcodes-edge-linux-armv7', os: 'linux', arch: 'armv7', key: 'node:linux:armv7:edge' },
     ];
     for (const spec of edgeSpecs) {
       const bytes = Buffer.from(`bytes-${spec.filename}`);
@@ -410,6 +411,11 @@ describe('generate-controlled-node-manifest script', () => {
       assetFilename: 'imcodes-edge-linux-arm64',
       abiProfile: 'edge',
     });
+    expect(manifest.artifacts['node:linux:armv7:edge']).toMatchObject({
+      assetFilename: 'imcodes-edge-linux-armv7',
+      abiProfile: 'edge',
+    });
     expect(existsSync(join(stageDir, 'imcodes-edge-linux-arm64'))).toBe(true);
+    expect(existsSync(join(stageDir, 'imcodes-edge-linux-armv7'))).toBe(true);
   });
 });

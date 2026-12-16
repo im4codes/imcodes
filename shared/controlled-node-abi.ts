@@ -21,7 +21,7 @@ export function isControlledNodeAbiTarget(os: string, arch: string, profile: unk
   if (normalized === null) return false;
   if (normalized === CONTROLLED_NODE_ABI_MODERN) return true;
   if (normalized === CONTROLLED_NODE_ABI_GLIBC217) return os === 'linux' && arch === 'x64';
-  return (os === 'linux' && (arch === 'x64' || arch === 'arm64'))
+  return (os === 'linux' && (arch === 'x64' || arch === 'arm64' || arch === 'armv7'))
     || (os === 'mac' && (arch === 'universal' || arch === 'x64' || arch === 'arm64'))
     || (os === 'win' && arch === 'x64');
 }

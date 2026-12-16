@@ -68,7 +68,7 @@ jobs:
         run: |
           ./scripts/ci-apt-hardening.sh
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y musl-tools gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust-toolchain
         with:
@@ -114,6 +114,10 @@ jobs:
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-musl
             artifact: imcodes-edge-linux-arm64
+          - target: linux-armv7
+            runner: ubuntu-latest
+            rust_target: armv7-unknown-linux-musleabihf
+            artifact: imcodes-edge-linux-armv7
           - target: macos
             runner: macos-15-intel
             rust_target: aarch64-apple-darwin,x86_64-apple-darwin
@@ -133,7 +137,7 @@ jobs:
         run: |
           ./scripts/ci-apt-hardening.sh
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y musl-tools gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
       - name: Setup Azure Artifact Signing
         if: runner.os == 'Windows'
         uses: ./.github/actions/setup-azure-artifact-signing
@@ -195,6 +199,9 @@ jobs:
           IMCODES_BUILD_VERSION: ${{ steps.ver.outputs.version }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
+          CC_armv7_unknown_linux_musleabihf: arm-linux-gnueabihf-gcc
+          AR_armv7_unknown_linux_musleabihf: arm-linux-gnueabihf-ar
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER: arm-linux-gnueabihf-gcc
         run: node scripts/build-edge-node.mjs --target "${{ matrix.target }}" --out-dir dist-node-exe
       - name: Verify and notarize macOS edge executable
         if: runner.os == 'macOS'
@@ -223,6 +230,9 @@ jobs:
           elif [ "${{ matrix.target }}" = "linux-x64" ] || [ "${{ matrix.target }}" = "linux-arm64" ]; then
             file "dist-node-exe/${{ matrix.artifact }}"
             "dist-node-exe/${{ matrix.artifact }}" --version
+          elif [ "${{ matrix.target }}" = "linux-armv7" ]; then
+            file "dist-node-exe/${{ matrix.artifact }}"
+            readelf -d "dist-node-exe/${{ matrix.artifact }}" 2>&1 || true
           else
             "dist-node-exe/${{ matrix.artifact }}" --version
           fi

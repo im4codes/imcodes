@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  EDGE_TARGETS,
   assertWindowsBinaryHasNoDynamicCrtImports,
   buildEncodedRustflagsForTriple,
   listPeImportDlls,
@@ -119,6 +120,15 @@ describe('build-edge-node Windows static CRT + PE import guard', () => {
     const cargoConfig = readFileSync(join(REPO_ROOT, '.cargo', 'config.toml'), 'utf8');
     expect(cargoConfig).toContain('[target.x86_64-pc-windows-msvc]');
     expect(cargoConfig).toContain('target-feature=+crt-static');
+    expect(cargoConfig).toContain('[target.armv7-unknown-linux-musleabihf]');
+    expect(cargoConfig).toContain('linker = "arm-linux-gnueabihf-gcc"');
+    expect(EDGE_TARGETS['linux-armv7']).toEqual({
+      fileName: 'imcodes-edge-linux-armv7',
+      os: 'linux',
+      arch: 'armv7',
+      rustTriples: ['armv7-unknown-linux-musleabihf'],
+      binName: 'imcodes-edge',
+    });
 
     const winFlags = buildEncodedRustflagsForTriple('x86_64-pc-windows-msvc', {
       repoRoot: '/repo',
@@ -142,6 +152,7 @@ describe('build-edge-node Windows static CRT + PE import guard', () => {
     for (const triple of [
       'x86_64-unknown-linux-musl',
       'aarch64-unknown-linux-musl',
+      'armv7-unknown-linux-musleabihf',
       'aarch64-apple-darwin',
       'x86_64-apple-darwin',
     ]) {

@@ -178,6 +178,7 @@ export function generateControlledNodeReleaseManifest({
     { filename: 'imcodes-edge-macos', os: 'mac', arch: 'universal', abiProfile: 'edge' },
     { filename: 'imcodes-edge-linux', os: 'linux', arch: 'x64', abiProfile: 'edge' },
     { filename: 'imcodes-edge-linux-arm64', os: 'linux', arch: 'arm64', abiProfile: 'edge' },
+    { filename: 'imcodes-edge-linux-armv7', os: 'linux', arch: 'armv7', abiProfile: 'edge' },
   ];
 
   for (const spec of nodeSpecs) {

@@ -783,6 +783,7 @@ describe('controlled-node upgrade artifact availability', () => {
     const edgeSpecs = [
       { fileName: 'imcodes-edge-linux', os: 'linux', arch: 'x64' },
       { fileName: 'imcodes-edge-linux-arm64', os: 'linux', arch: 'arm64' },
+      { fileName: 'imcodes-edge-linux-armv7', os: 'linux', arch: 'armv7' },
       { fileName: 'imcodes-edge-macos', os: 'mac', arch: 'universal' },
       { fileName: 'imcodes-edge.exe', os: 'win', arch: 'x64', signer: 'a'.repeat(64) },
     ] as const;
@@ -805,7 +806,7 @@ describe('controlled-node upgrade artifact availability', () => {
       }));
     }
 
-    // Native edge nodes need only their edge artifact across all 4 platforms.
+    // Native edge nodes need only their edge artifact across all 5 targets.
     expect(await checkControlledNodeUpgradeArtifactAvailability({
       os: CONTROLLED_NODE_OS_LINUX, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
     })).toEqual({ configured: true, available: true });
@@ -813,11 +814,20 @@ describe('controlled-node upgrade artifact availability', () => {
       os: CONTROLLED_NODE_OS_LINUX, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
     })).toEqual({ configured: true, available: true });
     expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'armv7', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
       os: CONTROLLED_NODE_OS_MAC, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
     })).toEqual({ configured: true, available: true });
     expect(await checkControlledNodeUpgradeArtifactAvailability({
       os: CONTROLLED_NODE_OS_WIN, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
     })).toEqual({ configured: true, available: true });
+
+    // Removing linux:armv7 fails closed instead of falling back to linux:x64.
+    rmSync(join(dir, 'imcodes-edge-linux-armv7'));
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'armv7', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: 'executable_not_built' });
 
     // Legacy macOS modern & Linux glibc217 skip remote-desktop-worker in deployed TS self-upgrade.
     expect(await resolveControlledNodeUpgradeArtifactAvailability({
@@ -931,6 +941,7 @@ describe('controlled-node upgrade artifact availability', () => {
     const edgeSpecs = [
       { fileName: 'imcodes-edge-linux', os: 'linux', arch: 'x64' },
       { fileName: 'imcodes-edge-linux-arm64', os: 'linux', arch: 'arm64' },
+      { fileName: 'imcodes-edge-linux-armv7', os: 'linux', arch: 'armv7' },
       { fileName: 'imcodes-edge-macos', os: 'mac', arch: 'universal' },
       { fileName: 'imcodes-edge.exe', os: 'win', arch: 'x64', signer: 'a'.repeat(64) },
     ] as const;

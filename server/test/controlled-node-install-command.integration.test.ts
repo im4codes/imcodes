@@ -880,10 +880,11 @@ describe('generated installer runs against a loopback HTTP origin', () => {
     }
   }, 40_000);
 
-  it('executes edge installer on linux x86_64 and aarch64 without glibc checks and rejects mismatched arch', async () => {
+  it('executes edge installer on linux x86_64, aarch64, and armv7l without glibc checks and rejects mismatched arch', async () => {
     for (const { targetArch, hostUnameM, mismatchUnameM } of [
       { targetArch: 'x64', hostUnameM: 'x86_64', mismatchUnameM: 'aarch64' },
       { targetArch: 'arm64', hostUnameM: 'aarch64', mismatchUnameM: 'x86_64' },
+      { targetArch: 'armv7', hostUnameM: 'armv7l', mismatchUnameM: 'x86_64' },
     ] as const) {
       const { body } = renderControlledNodeInstallScript({
         serverUrl: origin,

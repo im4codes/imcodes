@@ -34,6 +34,7 @@ export const CONTROLLED_NODE_OS_LINUX = 'linux' as const;
 
 export const CONTROLLED_NODE_ARCH_X64 = 'x64' as const;
 export const CONTROLLED_NODE_ARCH_ARM64 = 'arm64' as const;
+export const CONTROLLED_NODE_ARCH_ARMV7 = 'armv7' as const;
 export const CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL = 'universal' as const;
 
 export type ControlledNodeOs =
@@ -43,7 +44,8 @@ export type ControlledNodeOs =
 
 export type ControlledNodeArch =
   | typeof CONTROLLED_NODE_ARCH_X64
-  | typeof CONTROLLED_NODE_ARCH_ARM64;
+  | typeof CONTROLLED_NODE_ARCH_ARM64
+  | typeof CONTROLLED_NODE_ARCH_ARMV7;
 
 export type ControlledNodeArtifactArch =
   | ControlledNodeArch
@@ -70,6 +72,7 @@ export const CONTROLLED_NODE_ARTIFACT_VARIANTS: readonly ControlledNodeArtifactP
   { os: CONTROLLED_NODE_OS_MAC, arch: CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL, abiProfile: CONTROLLED_NODE_ABI_EDGE },
   { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: CONTROLLED_NODE_ABI_EDGE },
   { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_ARM64, abiProfile: CONTROLLED_NODE_ABI_EDGE },
+  { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_ARMV7, abiProfile: CONTROLLED_NODE_ABI_EDGE },
 ];
 
 export const CONTROLLED_NODE_MODERN_FILENAMES = {
@@ -83,6 +86,7 @@ export const CONTROLLED_NODE_EDGE_FILENAMES = {
   [`${CONTROLLED_NODE_OS_MAC}:${CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL}`]: 'imcodes-edge-macos',
   [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_X64}`]: 'imcodes-edge-linux',
   [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_ARM64}`]: 'imcodes-edge-linux-arm64',
+  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_ARMV7}`]: 'imcodes-edge-linux-armv7',
 } as const;
 
 /** Resolve the exact packaged executable filename for a canonical artifact target, or null if unsupported. */
@@ -108,7 +112,7 @@ export function controlledNodeArtifactFilename(
 /**
  * Derive the user-visible download filename for a selected edition.
  * Only Linux x64 Remote Desktop Edition adds a `-desktop` suffix (`imcodes-edge-linux`
- * -> `imcodes-edge-linux-desktop`); headless, Windows, macOS, and arm64 stay unchanged.
+ * -> `imcodes-edge-linux-desktop`); headless, Windows, macOS, arm64, and armv7 stay unchanged.
  */
 export function controlledNodeArtifactFilenameForEdition(
   filename: string,
@@ -131,6 +135,7 @@ export const CONTROLLED_NODE_OS_ORDER: readonly ControlledNodeOs[] = [
 export const CONTROLLED_NODE_ARCH_ORDER: readonly ControlledNodeArtifactArch[] = [
   CONTROLLED_NODE_ARCH_X64,
   CONTROLLED_NODE_ARCH_ARM64,
+  CONTROLLED_NODE_ARCH_ARMV7,
   CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL,
 ] as const;
 
@@ -141,6 +146,7 @@ export const CONTROLLED_NODE_OS_VALUES: readonly ControlledNodeOs[] = CONTROLLED
 export const CONTROLLED_NODE_ARCH_VALUES: readonly ControlledNodeArch[] = [
   CONTROLLED_NODE_ARCH_X64,
   CONTROLLED_NODE_ARCH_ARM64,
+  CONTROLLED_NODE_ARCH_ARMV7,
 ] as const;
 
 /** Architectures exposed by downloadable artifacts. */
@@ -278,7 +284,7 @@ export const CONTROLLED_NODE_ARTIFACT_HEADERS = {
 } as const;
 
 /**
- * Resolve a controlled node's concrete runtime architecture (`'x64'` | `'arm64'`),
+ * Resolve a controlled node's concrete runtime architecture (`'x64'` | `'arm64'` | `'armv7'`),
  * preferring a valid caller-declared header over the enrolled DB row while
  * safely ignoring unrecognized values such as `'universal'`.
  */
@@ -345,7 +351,11 @@ export function normalizeControlledNodeArtifactPair(os: string, arch: string, ab
     if (os === CONTROLLED_NODE_OS_WIN && arch === CONTROLLED_NODE_ARCH_X64) {
       return { os: CONTROLLED_NODE_OS_WIN, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: profile };
     }
-    if (os === CONTROLLED_NODE_OS_LINUX && (arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64)) {
+    if (os === CONTROLLED_NODE_OS_LINUX && (
+      arch === CONTROLLED_NODE_ARCH_X64
+      || arch === CONTROLLED_NODE_ARCH_ARM64
+      || arch === CONTROLLED_NODE_ARCH_ARMV7
+    )) {
       return { os: CONTROLLED_NODE_OS_LINUX, arch, abiProfile: profile };
     }
     return null;
@@ -367,7 +377,9 @@ export function isControlledNodeRuntimePair(os: string, arch: string, abiProfile
       || (os === CONTROLLED_NODE_OS_MAC
         && (arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64))
       || (os === CONTROLLED_NODE_OS_LINUX
-        && (arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64));
+        && (arch === CONTROLLED_NODE_ARCH_X64
+          || arch === CONTROLLED_NODE_ARCH_ARM64
+          || arch === CONTROLLED_NODE_ARCH_ARMV7));
   }
   if (profile === CONTROLLED_NODE_ABI_GLIBC217) {
     return os === CONTROLLED_NODE_OS_LINUX && arch === CONTROLLED_NODE_ARCH_X64;

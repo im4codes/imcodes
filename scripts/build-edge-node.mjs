@@ -38,6 +38,13 @@ export const EDGE_TARGETS = {
     rustTriples: ['aarch64-unknown-linux-musl'],
     binName: 'imcodes-edge',
   },
+  'linux-armv7': {
+    fileName: 'imcodes-edge-linux-armv7',
+    os: 'linux',
+    arch: 'armv7',
+    rustTriples: ['armv7-unknown-linux-musleabihf'],
+    binName: 'imcodes-edge',
+  },
   macos: {
     fileName: 'imcodes-edge-macos',
     os: 'mac',
@@ -58,6 +65,7 @@ export function detectHostTargetKey() {
   if (process.platform === 'darwin') return 'macos';
   if (process.platform === 'win32') return 'win-x64';
   if (process.arch === 'arm64') return 'linux-arm64';
+  if (process.arch === 'arm') return 'linux-armv7';
   return 'linux-x64';
 }
 
@@ -236,6 +244,14 @@ export function runCargoBuild(
     ...process.env,
     IMCODES_BUILD_VERSION: buildVersion,
     CARGO_ENCODED_RUSTFLAGS: rustflagsEnv,
+    ...(triple === 'armv7-unknown-linux-musleabihf'
+      ? {
+          CC_armv7_unknown_linux_musleabihf: process.env.CC_armv7_unknown_linux_musleabihf || 'arm-linux-gnueabihf-gcc',
+          AR_armv7_unknown_linux_musleabihf: process.env.AR_armv7_unknown_linux_musleabihf || 'arm-linux-gnueabihf-ar',
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER:
+            process.env.CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER || 'arm-linux-gnueabihf-gcc',
+        }
+      : {}),
   };
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
@@ -618,6 +634,7 @@ export async function buildEdgeArtifact({
     || (spec.os === 'linux' && process.platform === 'linux' && (
       (spec.arch === 'x64' && process.arch === 'x64')
       || (spec.arch === 'arm64' && process.arch === 'arm64')
+      || (spec.arch === 'armv7' && process.arch === 'arm')
     ));
   if (hostCanExec) {
     const reportedVersion = execFileSync(destPath, ['--version'], { encoding: 'utf8' }).trim();
@@ -703,7 +720,7 @@ function parseCliArgs(argv) {
     } else if (arg === '--refresh-macos-app-archive') {
       opts.refreshMacosAppArchive = true;
     } else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node scripts/build-edge-node.mjs [--target linux-x64|linux-arm64|macos|win-x64] [--out-dir DIR] [--version VER] [--smoke] [--refresh-macos-app-archive]');
+      console.log('Usage: node scripts/build-edge-node.mjs [--target linux-x64|linux-arm64|linux-armv7|macos|win-x64] [--out-dir DIR] [--version VER] [--smoke] [--refresh-macos-app-archive]');
       process.exit(0);
     } else {
       throw new Error(`Unknown option: ${arg}`);

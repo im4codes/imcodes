@@ -2556,19 +2556,21 @@ it('distinguishes Linux Headless Edition vs Remote Desktop Edition on x64 and sh
       { os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-macos', sizeBytes: 4 * 1024 * 1024, sha256: '5'.repeat(64) },
       { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 3_700_000, sha256: '6'.repeat(64) },
       { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-arm64', sizeBytes: 3_500_000, sha256: '7'.repeat(64) },
+      { os: 'linux', arch: 'armv7', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-armv7', sizeBytes: 3_200_000, sha256: '8'.repeat(64) },
     ],
   });
 
   const view = renderInstallTab();
   const { container } = view;
   await waitFor(() => {
-    expect(container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(4);
+    expect(container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(5);
   });
 
-  // Win & macOS advertise RD included; Linux arm64 advertises headless only; only Linux x64 shows the edition toggle.
+  // Win & macOS advertise RD included; Linux arm64/armv7 advertise headless only; only Linux x64 shows the edition toggle.
   expect(view.getByTestId('controlled-nodes-edition-badge-win-x64').textContent).toBe('controlled_nodes.edition_rd_included');
   expect(view.getByTestId('controlled-nodes-edition-badge-mac-universal').textContent).toBe('controlled_nodes.edition_rd_included');
   expect(view.getByTestId('controlled-nodes-edition-badge-linux-arm64').textContent).toBe('controlled_nodes.edition_headless_only');
+  expect(view.getByTestId('controlled-nodes-edition-badge-linux-armv7').textContent).toBe('controlled_nodes.edition_headless_only');
   expect(container.querySelectorAll('[data-testid="controlled-nodes-linux-edition-toggle"]')).toHaveLength(1);
 
   const headlessBtn = view.getByTestId('controlled-nodes-linux-edition-headless');

@@ -5,7 +5,12 @@ import {
   CONTROLLED_NODE_ABI_PROFILES,
   type ControlledNodeAbiProfile,
 } from '../../../shared/controlled-node-abi.js';
-import type { ControlledNodeArtifactArch } from '../../../shared/controlled-node-artifacts.js';
+import {
+  CONTROLLED_NODE_ARCH_ARM64,
+  CONTROLLED_NODE_ARCH_ARMV7,
+  CONTROLLED_NODE_ARCH_X64,
+  type ControlledNodeArtifactArch,
+} from '../../../shared/controlled-node-artifacts.js';
 import { replaceLiteralPlaceholders } from '../../../shared/template-replace.js';
 
 /** Runs before any executable download. Linux only; macOS/Windows keep their original paths. */
@@ -14,7 +19,9 @@ export function linuxControlledNodeAbiDetectionScript(
   expectedArch?: ControlledNodeArtifactArch,
 ): string {
   if (forcedProfile === CONTROLLED_NODE_ABI_EDGE) {
-    const linuxArchGuard = expectedArch === 'x64' || expectedArch === 'arm64'
+    const linuxArchGuard = expectedArch === CONTROLLED_NODE_ARCH_X64
+      || expectedArch === CONTROLLED_NODE_ARCH_ARM64
+      || expectedArch === CONTROLLED_NODE_ARCH_ARMV7
       ? String.raw`
     [ "$imcodes_host_arch" = '${expectedArch}' ] || {
       echo "IM.codes: this command installs the Linux ${expectedArch} build, but this machine is $imcodes_host_arch." >&2
@@ -25,8 +32,9 @@ export function linuxControlledNodeAbiDetectionScript(
   imcodes_abi='${CONTROLLED_NODE_ABI_EDGE}'
   if [ "$imcodes_host_os" = linux ]; then
     case "$(uname -m)" in
-      x86_64|amd64) imcodes_host_arch=x64 ;;
-      aarch64|arm64) imcodes_host_arch=arm64 ;;
+      x86_64|amd64) imcodes_host_arch=${CONTROLLED_NODE_ARCH_X64} ;;
+      aarch64|arm64) imcodes_host_arch=${CONTROLLED_NODE_ARCH_ARM64} ;;
+      armv7*|armv8l|armhf|arm) imcodes_host_arch=${CONTROLLED_NODE_ARCH_ARMV7} ;;
       *) echo "IM.codes: unsupported Linux architecture $(uname -m)." >&2; exit 1 ;;
     esac${linuxArchGuard}
   fi

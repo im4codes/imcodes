@@ -542,6 +542,7 @@ describe('controlled-node real catalog-to-mint ABI selection flow', () => {
         { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 4, sha256: VALID_SHA256 },
         { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217, filename: 'imcodes-node-linux-glibc217', sizeBytes: 11, sha256: VALID_SHA256 },
         { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-arm64', sizeBytes: 4, sha256: VALID_SHA256 },
+        { os: 'linux', arch: 'armv7', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-armv7', sizeBytes: 4, sha256: VALID_SHA256 },
       ],
     });
     const availability = await listAvailableExecutables();
@@ -550,6 +551,7 @@ describe('controlled-node real catalog-to-mint ABI selection flow', () => {
       { os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_EDGE },
       { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
       { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      { os: 'linux', arch: 'armv7', abiProfile: CONTROLLED_NODE_ABI_EDGE },
     ]);
 
     apiFetch.mockResolvedValueOnce({

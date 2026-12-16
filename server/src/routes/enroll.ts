@@ -80,6 +80,8 @@ import {
   CONTROLLED_NODE_ARTIFACT_HEADERS,
   CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
   CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL,
+  CONTROLLED_NODE_ARCH_ARM64,
+  CONTROLLED_NODE_ARCH_ARMV7,
   CONTROLLED_NODE_ENROLL_AUDIT_ACTION,
   CONTROLLED_NODE_OS_LINUX,
   CONTROLLED_NODE_OS_MAC,
@@ -540,7 +542,7 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
     // Always record the selected ABI digest on stable remote links so conflict
     // reuse works in any artifact release order without overwriting primary abi_profile.
     abiVariants[abiProfile] = requestedDescriptor.sha256;
-    if (abiProfile === CONTROLLED_NODE_ABI_GLIBC217 && !(os === CONTROLLED_NODE_OS_LINUX && arch === 'arm64')) {
+    if (abiProfile === CONTROLLED_NODE_ABI_GLIBC217 && !(os === CONTROLLED_NODE_OS_LINUX && (arch === CONTROLLED_NODE_ARCH_ARM64 || arch === CONTROLLED_NODE_ARCH_ARMV7))) {
       const modernCandidate = await artifactCatalog.ensureVerified(dir, os, arch, CONTROLLED_NODE_ABI_MODERN);
       if (modernCandidate.ok) {
         ticketProfile = CONTROLLED_NODE_ABI_MODERN;

@@ -96,8 +96,10 @@ pub fn expected_edge_artifact(os: &str, arch: &str) -> Result<(&'static str, &'s
         "win" => Ok(("imcodes-edge.exe", "x64")),
         "mac" => Ok(("imcodes-edge-macos", "universal")),
         "linux" => match arch {
-            "arm64" => Ok(("imcodes-edge-linux-arm64", "arm64")),
-            _ => Ok(("imcodes-edge-linux", "x64")),
+            "arm64" | "aarch64" => Ok(("imcodes-edge-linux-arm64", "arm64")),
+            "armv7" | "arm" => Ok(("imcodes-edge-linux-armv7", "armv7")),
+            "x64" | "x86_64" => Ok(("imcodes-edge-linux", "x64")),
+            _ => Err("unsupported_platform"),
         },
         _ => Err("unsupported_platform"),
     }
@@ -5184,8 +5186,28 @@ mod tests {
     #[test]
     fn unknown_os_fails_closed_on_expected_edge_artifact() {
         assert_eq!(expected_edge_artifact("solaris", "sparc"), Err("unsupported_platform"));
+        assert_eq!(expected_edge_artifact("linux", "mips64"), Err("unsupported_platform"));
         assert_eq!(expected_edge_artifact("win", "x64"), Ok(("imcodes-edge.exe", "x64")));
         assert_eq!(expected_edge_artifact("mac", "arm64"), Ok(("imcodes-edge-macos", "universal")));
+        assert_eq!(expected_edge_artifact("linux", "x64"), Ok(("imcodes-edge-linux", "x64")));
+        assert_eq!(expected_edge_artifact("linux", "arm64"), Ok(("imcodes-edge-linux-arm64", "arm64")));
+        assert_eq!(expected_edge_artifact("linux", "armv7"), Ok(("imcodes-edge-linux-armv7", "armv7")));
+        assert_eq!(expected_edge_artifact("linux", "arm"), Ok(("imcodes-edge-linux-armv7", "armv7")));
+    }
+
+    #[test]
+    fn armv7_upgrade_header_rejects_x64_filename_fallback() {
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert("x-imcodes-node-artifact-abi-profile", "edge".parse().unwrap());
+        hdrs.insert("x-imcodes-node-artifact-sha256", "a".repeat(64).parse().unwrap());
+        hdrs.insert("x-imcodes-node-artifact-filename", "imcodes-edge-linux".parse().unwrap());
+        hdrs.insert("x-imcodes-node-artifact-version", "0.1.2".parse().unwrap());
+        let err = parse_and_validate_artifact_headers(&hdrs, "linux", "imcodes-edge-linux-armv7", Some("0.1.2")).unwrap_err();
+        assert_eq!(err, "artifact_filename_mismatch:imcodes-edge-linux");
+
+        hdrs.insert("x-imcodes-node-artifact-filename", "imcodes-edge-linux-armv7".parse().unwrap());
+        let ok = parse_and_validate_artifact_headers(&hdrs, "linux", "imcodes-edge-linux-armv7", Some("0.1.2")).unwrap();
+        assert_eq!(ok.filename.as_deref(), Some("imcodes-edge-linux-armv7"));
     }
 
     #[tokio::test]

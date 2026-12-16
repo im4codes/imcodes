@@ -23,6 +23,7 @@ const requireHelper = process.env.IMCODES_REQUIRE_EDGE_HELPER === '1'
 const TARGETS = [
   { platformKey: 'linux-x64', artifactName: 'imcodes-edge-linux', binName: 'imcodes-edge' },
   { platformKey: 'linux-arm64', artifactName: 'imcodes-edge-linux-arm64', binName: 'imcodes-edge' },
+  { platformKey: 'linux-armv7', artifactName: 'imcodes-edge-linux-armv7', binName: 'imcodes-edge' },
   { platformKey: 'darwin-universal', artifactName: 'imcodes-edge-macos', binName: 'imcodes-edge' },
   { platformKey: 'win32-x64', artifactName: 'imcodes-edge.exe', binName: 'imcodes-edge.exe' },
 ];
@@ -31,6 +32,7 @@ function hostPlatformKey() {
   if (process.platform === 'darwin') return 'darwin-universal';
   if (process.platform === 'win32') return 'win32-x64';
   if (process.arch === 'arm64') return 'linux-arm64';
+  if (process.arch === 'arm') return 'linux-armv7';
   return 'linux-x64';
 }
 

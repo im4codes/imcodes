@@ -310,11 +310,15 @@ pub fn runtime_arch() -> &'static str {
     {
         "arm64"
     }
+    #[cfg(target_arch = "arm")]
+    {
+        "armv7"
+    }
     #[cfg(target_arch = "x86_64")]
     {
         "x64"
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "x86_64")))]
     {
         std::env::consts::ARCH
     }
@@ -520,5 +524,17 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn runtime_arch_matches_expected_canonical_name() {
+        let arch = runtime_arch();
+        #[cfg(target_arch = "arm")]
+        assert_eq!(arch, "armv7");
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(arch, "arm64");
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(arch, "x64");
+        assert!(!arch.is_empty());
     }
 }

@@ -121,6 +121,7 @@ export function getEdgeHelperPlatformKey(
   if (platform === 'linux') {
     if (arch === 'x64') return 'linux-x64';
     if (arch === 'arm64') return 'linux-arm64';
+    if (arch === 'arm' || arch === 'armv7') return 'linux-armv7';
     return null;
   }
   if (platform === 'darwin') {

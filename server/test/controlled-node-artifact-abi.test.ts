@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ArtifactCatalog } from '../src/services/controlled-node-artifact-catalog.js';
+import { linuxControlledNodeAbiDetectionScript } from '../src/services/controlled-node-abi-detection.js';
 import {
   CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_GLIBC217,
@@ -74,7 +75,7 @@ describe('ABI-partitioned artifact catalog', () => {
     expect(await catalog.ensureVerified(dir, 'linux', 'x64', CONTROLLED_NODE_ABI_GLIBC217)).toMatchObject({ ok: false, reason: 'mismatch' });
   });
 
-  it('verifies all four edge targets without Node glibc217 toolchain fields while requiring Windows Authenticode signer', async () => {
+  it('verifies all five edge targets without Node glibc217 toolchain fields while requiring Windows Authenticode signer', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'imcodes-test-artifact-edge-'));
     dirs.push(dir);
     const catalog = new ArtifactCatalog();
@@ -82,6 +83,7 @@ describe('ABI-partitioned artifact catalog', () => {
     const targets = [
       { os: 'linux', arch: 'x64', manifestOs: 'linux', fileName: 'imcodes-edge-linux' },
       { os: 'linux', arch: 'arm64', manifestOs: 'linux', fileName: 'imcodes-edge-linux-arm64' },
+      { os: 'linux', arch: 'armv7', manifestOs: 'linux', fileName: 'imcodes-edge-linux-armv7' },
       { os: 'mac', arch: 'universal', manifestOs: 'darwin', fileName: 'imcodes-edge-macos' },
       { os: 'win', arch: 'x64', manifestOs: 'win32', fileName: 'imcodes-edge.exe', signer: 'a'.repeat(64) },
     ] as const;
@@ -105,7 +107,7 @@ describe('ABI-partitioned artifact catalog', () => {
     }
 
     const available = await catalog.listAvailable(dir);
-    expect(available).toHaveLength(4);
+    expect(available).toHaveLength(5);
     for (const target of targets) {
       expect(await catalog.ensureVerified(dir, target.os, target.arch, CONTROLLED_NODE_ABI_EDGE)).toMatchObject({
         ok: true,
@@ -118,9 +120,11 @@ describe('ABI-partitioned artifact catalog', () => {
       });
     }
 
-    // linux:arm64 stays rejected for modern and glibc217.
+    // linux:arm64 and linux:armv7 stay rejected for modern and glibc217.
     expect(await catalog.ensureVerified(dir, 'linux', 'arm64', CONTROLLED_NODE_ABI_MODERN)).toMatchObject({ ok: false });
     expect(await catalog.ensureVerified(dir, 'linux', 'arm64', CONTROLLED_NODE_ABI_GLIBC217)).toMatchObject({ ok: false });
+    expect(await catalog.ensureVerified(dir, 'linux', 'armv7', CONTROLLED_NODE_ABI_MODERN)).toMatchObject({ ok: false });
+    expect(await catalog.ensureVerified(dir, 'linux', 'armv7', CONTROLLED_NODE_ABI_GLIBC217)).toMatchObject({ ok: false });
 
     // Windows edge fails closed without a valid authenticodeSignerSha256.
     const winBytes = 'edge-imcodes-edge.exe';
@@ -154,5 +158,10 @@ describe('ABI-partitioned artifact catalog', () => {
     }));
     expect(await catalog.ensureVerified(dir, 'linux', 'x64', CONTROLLED_NODE_ABI_EDGE)).toMatchObject({ ok: false });
     expect(await catalog.ensureVerified(dir, 'linux', 'arm64', CONTROLLED_NODE_ABI_EDGE)).toMatchObject({ ok: true });
+    expect(await catalog.ensureVerified(dir, 'linux', 'armv7', CONTROLLED_NODE_ABI_EDGE)).toMatchObject({ ok: true });
+
+    const armv7Script = linuxControlledNodeAbiDetectionScript(CONTROLLED_NODE_ABI_EDGE, 'armv7');
+    expect(armv7Script).toContain('armv7*|armv8l|armhf|arm) imcodes_host_arch=armv7 ;;');
+    expect(armv7Script).toContain(`[ "$imcodes_host_arch" = 'armv7' ]`);
   });
 });

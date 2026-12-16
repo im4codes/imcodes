@@ -2386,13 +2386,13 @@ process.stdout.write(res);
     expect(restoreStep?.run).toContain('controlled-node-image-bundle.mjs restore');
     expect(restoreStep?.run).toContain('--artifacts-dir dist-edge-helpers');
 
-    // Verify scripts/copy-edge-helper.mjs stages all 4 targets when present and fails closed if incomplete
+    // Verify scripts/copy-edge-helper.mjs stages all 5 targets when present and fails closed if incomplete
     const tmpRoot = mkdtempSync(join(tmpdir(), 'imcodes-copy-edge-helper-'));
     try {
       const stageDir = join(tmpRoot, 'dist-edge-helpers');
       const outDir = join(tmpRoot, 'out-edge-helper');
       mkdirSync(stageDir, { recursive: true });
-      for (const name of ['imcodes-edge-linux', 'imcodes-edge-linux-arm64', 'imcodes-edge-macos', 'imcodes-edge.exe']) {
+      for (const name of ['imcodes-edge-linux', 'imcodes-edge-linux-arm64', 'imcodes-edge-linux-armv7', 'imcodes-edge-macos', 'imcodes-edge.exe']) {
         writeFileSync(join(stageDir, name), `#!/bin/sh\necho "--pty-host ${name}"\n`, 'utf8');
       }
       execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
@@ -2406,6 +2406,7 @@ process.stdout.write(res);
       });
       expect(existsSync(join(outDir, 'linux-x64', 'imcodes-edge'))).toBe(true);
       expect(existsSync(join(outDir, 'linux-arm64', 'imcodes-edge'))).toBe(true);
+      expect(existsSync(join(outDir, 'linux-armv7', 'imcodes-edge'))).toBe(true);
       expect(existsSync(join(outDir, 'darwin-universal', 'imcodes-edge'))).toBe(true);
       expect(existsSync(join(outDir, 'win32-x64', 'imcodes-edge.exe'))).toBe(true);
 

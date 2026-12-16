@@ -170,6 +170,8 @@ describe('resolveBindControlledNodeTarget', () => {
   it('maps supported Linux, macOS, and Windows platforms to canonical edge targets', () => {
     expect(resolveBindControlledNodeTarget('linux', 'x64')).toEqual({ os: 'linux', arch: 'x64' });
     expect(resolveBindControlledNodeTarget('linux', 'arm64')).toEqual({ os: 'linux', arch: 'arm64' });
+    expect(resolveBindControlledNodeTarget('linux', 'arm')).toEqual({ os: 'linux', arch: 'armv7' });
+    expect(resolveBindControlledNodeTarget('linux', 'armv7')).toEqual({ os: 'linux', arch: 'armv7' });
     expect(resolveBindControlledNodeTarget('darwin', 'arm64')).toEqual({ os: 'mac', arch: 'universal' });
     expect(resolveBindControlledNodeTarget('darwin', 'x64')).toEqual({ os: 'mac', arch: 'universal' });
     expect(resolveBindControlledNodeTarget('win32', 'x64')).toEqual({ os: 'win', arch: 'x64' });

@@ -10,6 +10,7 @@ import {
 } from '../../shared/controlled-node-abi.js';
 import {
   CONTROLLED_NODE_ARCH_ARM64,
+  CONTROLLED_NODE_ARCH_ARMV7,
   CONTROLLED_NODE_ARCH_X64,
   CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL,
   CONTROLLED_NODE_ARTIFACT_VARIANTS,
@@ -46,6 +47,7 @@ describe('controlled-node edge ABI profile and artifact helpers', () => {
     for (const [os, arch] of [
       ['linux', 'x64'],
       ['linux', 'arm64'],
+      ['linux', 'armv7'],
       ['mac', 'universal'],
       ['mac', 'x64'],
       ['mac', 'arm64'],
@@ -65,6 +67,7 @@ describe('controlled-node edge ABI profile and artifact helpers', () => {
 
     expect(isControlledNodeAbiTarget('linux', 'x64', CONTROLLED_NODE_ABI_GLIBC217)).toBe(true);
     expect(isControlledNodeAbiTarget('linux', 'arm64', CONTROLLED_NODE_ABI_GLIBC217)).toBe(false);
+    expect(isControlledNodeAbiTarget('linux', 'armv7', CONTROLLED_NODE_ABI_GLIBC217)).toBe(false);
     expect(isControlledNodeAbiTarget('mac', 'universal', CONTROLLED_NODE_ABI_GLIBC217)).toBe(false);
     expect(isControlledNodeAbiTarget('win', 'x64', CONTROLLED_NODE_ABI_GLIBC217)).toBe(false);
     expect(isControlledNodeAbiTarget('linux', 'x64', 'unknown')).toBe(false);
@@ -81,6 +84,9 @@ describe('controlled-node edge ABI profile and artifact helpers', () => {
       os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_ARM64, abiProfile: CONTROLLED_NODE_ABI_EDGE,
     });
     expect(CONTROLLED_NODE_ARTIFACT_VARIANTS).toContainEqual({
+      os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_ARMV7, abiProfile: CONTROLLED_NODE_ABI_EDGE,
+    });
+    expect(CONTROLLED_NODE_ARTIFACT_VARIANTS).toContainEqual({
       os: CONTROLLED_NODE_OS_WIN, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: CONTROLLED_NODE_ABI_EDGE,
     });
     expect(CONTROLLED_NODE_ARTIFACT_VARIANTS).toContainEqual({
@@ -94,13 +100,17 @@ describe('controlled-node edge ABI profile and artifact helpers', () => {
     expect(controlledNodeArtifactFilename('mac', 'universal', 'edge')).toBe('imcodes-edge-macos');
     expect(controlledNodeArtifactFilename('linux', 'x64', 'edge')).toBe('imcodes-edge-linux');
     expect(controlledNodeArtifactFilename('linux', 'arm64', 'edge')).toBe('imcodes-edge-linux-arm64');
+    expect(controlledNodeArtifactFilename('linux', 'armv7', 'edge')).toBe('imcodes-edge-linux-armv7');
     expect(controlledNodeArtifactFilename('mac', 'arm64', 'edge')).toBeNull();
     expect(controlledNodeArtifactFilename('linux', 'arm64', 'modern')).toBeNull();
     expect(controlledNodeArtifactFilename('linux', 'arm64', 'linux-glibc217')).toBeNull();
+    expect(controlledNodeArtifactFilename('linux', 'armv7', 'modern')).toBeNull();
+    expect(controlledNodeArtifactFilename('linux', 'armv7', 'linux-glibc217')).toBeNull();
     expect(controlledNodeArtifactFilename('linux', 'x64', 'modern')).toBe('imcodes-node-linux');
     expect(controlledNodeArtifactFilename('linux', 'x64', 'linux-glibc217')).toBe('imcodes-node-linux-glibc217');
 
     expect(isCanonicalControlledNodePair('linux', 'arm64', 'edge')).toBe(true);
+    expect(isCanonicalControlledNodePair('linux', 'armv7', 'edge')).toBe(true);
     expect(isCanonicalControlledNodePair('win', 'x64', 'edge')).toBe(true);
     expect(isCanonicalControlledNodePair('mac', 'universal', 'edge')).toBe(true);
     expect(isCanonicalControlledNodePair('linux', 'x64', 'edge')).toBe(true);
@@ -109,13 +119,19 @@ describe('controlled-node edge ABI profile and artifact helpers', () => {
     expect(isCanonicalControlledNodePair('linux', 'arm64')).toBe(false);
     expect(isCanonicalControlledNodePair('linux', 'arm64', 'modern')).toBe(false);
     expect(isCanonicalControlledNodePair('linux', 'arm64', 'linux-glibc217')).toBe(false);
+    expect(isCanonicalControlledNodePair('linux', 'armv7')).toBe(false);
+    expect(isCanonicalControlledNodePair('linux', 'armv7', 'modern')).toBe(false);
+    expect(isCanonicalControlledNodePair('linux', 'armv7', 'linux-glibc217')).toBe(false);
 
     expect(controlledNodeArtifactKey('linux', 'arm64', 'edge')).toBe('linux:arm64:edge');
+    expect(controlledNodeArtifactKey('linux', 'armv7', 'edge')).toBe('linux:armv7:edge');
     expect(controlledNodeReleaseArtifactEntryKey({ asset: 'node', os: 'linux', arch: 'arm64', abiProfile: 'edge' }))
       .toBe('node:linux:arm64:edge');
+    expect(controlledNodeReleaseArtifactEntryKey({ asset: 'node', os: 'linux', arch: 'armv7', abiProfile: 'edge' }))
+      .toBe('node:linux:armv7:edge');
   });
 
-  it('normalizes edge macOS/Linux runtime targets while keeping modern/glibc217 linux arm64 rejected', () => {
+  it('normalizes edge macOS/Linux runtime targets while keeping modern/glibc217 linux arm64/armv7 rejected', () => {
     expect(normalizeControlledNodeArtifactPair('mac', 'arm64', 'edge')).toEqual({
       os: 'mac', arch: 'universal', abiProfile: 'edge',
     });
@@ -125,19 +141,30 @@ describe('controlled-node edge ABI profile and artifact helpers', () => {
     expect(normalizeControlledNodeArtifactPair('linux', 'arm64', 'edge')).toEqual({
       os: 'linux', arch: 'arm64', abiProfile: 'edge',
     });
+    expect(normalizeControlledNodeArtifactPair('linux', 'armv7', 'edge')).toEqual({
+      os: 'linux', arch: 'armv7', abiProfile: 'edge',
+    });
     expect(normalizeControlledNodeArtifactPair('win', 'x64', 'edge')).toEqual({
       os: 'win', arch: 'x64', abiProfile: 'edge',
     });
     expect(normalizeControlledNodeArtifactPair('linux', 'arm64', 'modern')).toBeNull();
     expect(normalizeControlledNodeArtifactPair('linux', 'arm64', 'linux-glibc217')).toBeNull();
+    expect(normalizeControlledNodeArtifactPair('linux', 'armv7', 'modern')).toBeNull();
+    expect(normalizeControlledNodeArtifactPair('linux', 'armv7', 'linux-glibc217')).toBeNull();
 
     expect(isControlledNodeRuntimePair('linux', 'arm64')).toBe(false);
     expect(isControlledNodeRuntimePair('linux', 'arm64', 'modern')).toBe(false);
     expect(isControlledNodeRuntimePair('linux', 'arm64', 'linux-glibc217')).toBe(false);
     expect(isControlledNodeRuntimePair('linux', 'arm64', 'edge')).toBe(true);
+    expect(isControlledNodeRuntimePair('linux', 'armv7')).toBe(false);
+    expect(isControlledNodeRuntimePair('linux', 'armv7', 'modern')).toBe(false);
+    expect(isControlledNodeRuntimePair('linux', 'armv7', 'linux-glibc217')).toBe(false);
+    expect(isControlledNodeRuntimePair('linux', 'armv7', 'edge')).toBe(true);
 
     expect(isControlledNodeArtifactCompatibleWithRuntime('linux', 'arm64', 'linux', 'arm64')).toBe(false);
     expect(isControlledNodeArtifactCompatibleWithRuntime('linux', 'arm64', 'linux', 'arm64', 'edge')).toBe(true);
+    expect(isControlledNodeArtifactCompatibleWithRuntime('linux', 'armv7', 'linux', 'armv7')).toBe(false);
+    expect(isControlledNodeArtifactCompatibleWithRuntime('linux', 'armv7', 'linux', 'armv7', 'edge')).toBe(true);
     expect(isControlledNodeArtifactCompatibleWithRuntime('mac', 'universal', 'mac', 'arm64', 'edge')).toBe(true);
     expect(isControlledNodeArtifactCompatibleWithRuntime('mac', 'universal', 'mac', 'x64', 'edge')).toBe(true);
   });
@@ -153,11 +180,14 @@ describe('controlled-node edge ABI profile and artifact helpers', () => {
       { os: 'linux', arch: 'x64', abiProfile: 'linux-glibc217' },
       { os: 'linux', arch: 'x64', abiProfile: 'edge' },
       { os: 'linux', arch: 'arm64', abiProfile: 'edge' },
+      { os: 'linux', arch: 'armv7', abiProfile: 'edge' },
     ]);
 
     const sha = 'd'.repeat(64);
     expect(enrollmentAbiDigest({ os: 'linux', arch: 'arm64', abiProfile: 'edge', sha256: sha, allowVariants: false }, 'edge')).toBe(sha);
+    expect(enrollmentAbiDigest({ os: 'linux', arch: 'armv7', abiProfile: 'edge', sha256: sha, allowVariants: false }, 'edge')).toBe(sha);
     expect(enrollmentAbiDigest({ os: 'linux', arch: 'arm64', abiProfile: 'edge', sha256: sha, allowVariants: true }, 'modern')).toBeNull();
+    expect(enrollmentAbiDigest({ os: 'linux', arch: 'armv7', abiProfile: 'edge', sha256: sha, allowVariants: true }, 'modern')).toBeNull();
     expect(enrollmentAbiDigest({ os: 'linux', arch: 'x64', abiProfile: 'modern', sha256: sha, variants: { edge: 'e'.repeat(64) }, allowVariants: true }, 'edge')).toBe('e'.repeat(64));
   });
 });

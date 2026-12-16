@@ -7,6 +7,9 @@ import {
   type ControlledNodeAbiProfile,
 } from '@shared/controlled-node-abi.js';
 import {
+  CONTROLLED_NODE_ARCH_ARM64,
+  CONTROLLED_NODE_ARCH_ARMV7,
+  CONTROLLED_NODE_OS_LINUX,
   CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS,
   controlledNodeArtifactFilename,
   controlledNodeArtifactFilenameForEdition,
@@ -2829,7 +2832,8 @@ export function ControlledNodesPanel({
             const linkExpiry = linkExpiryByKey[key];
             const rowBusy = isDownloading || isLinking || isRevokingLink || isCommanding;
             const platform = PLATFORM_PRESENTATION[target.os];
-            const isLinuxArm64 = target.os === 'linux' && target.arch === 'arm64';
+            const isLinuxArmHeadless = target.os === CONTROLLED_NODE_OS_LINUX
+              && (target.arch === CONTROLLED_NODE_ARCH_ARM64 || target.arch === CONTROLLED_NODE_ARCH_ARMV7);
             const includesRemoteDesktop = target.os === 'win' || target.os === 'mac';
             return (
               <div key={artifactSelectionKey(target)} class={`controlled-nodes-download-item is-${target.os}`}>
@@ -2846,7 +2850,7 @@ export function ControlledNodesPanel({
                         {t('controlled_nodes.edition_rd_included')}
                       </span>
                     )}
-                    {isLinuxArm64 && (
+                    {isLinuxArmHeadless && (
                       <span
                         class="controlled-nodes-edition-badge is-headless"
                         data-testid={`controlled-nodes-edition-badge-${target.os}-${target.arch}`}
