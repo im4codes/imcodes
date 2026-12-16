@@ -8425,8 +8425,8 @@ mod tests {
         assert_eq!(large_mod["total"], total_large);
         assert_eq!(large_mod["entries"].as_array().unwrap().len(), DIRECTORY_MAX_ENTRIES);
 
-        // 5. Real non-UTF8 filename on Unix returns full metadata under sort.key = "name"
-        #[cfg(unix)]
+        // 5. Real non-UTF8 filename on non-macOS Unix (macOS APFS enforces valid UTF-8 filenames at the kernel VFS layer with EILSEQ)
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             use std::os::unix::ffi::OsStrExt;
             let non_utf8_name = std::ffi::OsStr::from_bytes(b"00_nonutf8_\xff.txt");
