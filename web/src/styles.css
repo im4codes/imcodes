@@ -37458,7 +37458,12 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   flex: 0 1 auto;
   min-width: 0;
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
+}
+
+.machine-terminal-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .machine-terminal-tab {
