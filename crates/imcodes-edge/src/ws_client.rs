@@ -4499,6 +4499,7 @@ Connection: close\r\n\r\n"
         spawn_pausable_ws_loop_with_kvm(ws_write_timeout, kvm).await
     }
 
+    #[cfg(unix)]
     async fn spawn_pausable_ws_loop_with_kvm(
         ws_write_timeout: Duration,
         kvm_for_task: Arc<KvmPlugin>,
