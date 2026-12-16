@@ -32,9 +32,11 @@ interface MemoryCacheEntry {
   expiresAt: number;
   lastIdbTouchAt: number;
   persist: boolean;
-  loadEpoch: number;
   clearEpoch: number;
+  inFlight: boolean;
+  pendingWrite: boolean;
   invalidated?: boolean;
+  superseded?: boolean;
 }
 
 interface StoredChatImageRecord {
@@ -72,11 +74,10 @@ export interface GetChatLocalImagePreviewOptions {
 }
 
 const memoryCache = new Map<string, MemoryCacheEntry>();
+const activeLoadByKey = new Map<string, MemoryCacheEntry>();
 const pendingDeletes = new Map<string, Promise<void>>();
 const pendingWrites = new Map<string, Promise<void>>();
 const objectUrlRefCounts = new Map<string, ObjectUrlRefEntry>();
-const keyLoadEpochs = new Map<string, number>();
-const keyInvalidatedEpochs = new Map<string, number>();
 
 let idbInstance: IDBDatabase | null = null;
 let idbOpenPromise: Promise<IDBDatabase | null> | null = null;
@@ -84,21 +85,18 @@ let idbDisabledUntilMs = 0;
 let idbMutationChain: Promise<void> = Promise.resolve();
 let globalClearEpoch = 0;
 
-function allocateKeyLoadEpoch(cacheKey: string): number {
-  const next = (keyLoadEpochs.get(cacheKey) ?? 0) + 1;
-  keyLoadEpochs.set(cacheKey, next);
-  return next;
+function pruneActiveLoadIfDone(cacheKey: string, entry: MemoryCacheEntry): void {
+  if (!entry.inFlight && !entry.pendingWrite && activeLoadByKey.get(cacheKey) === entry) {
+    activeLoadByKey.delete(cacheKey);
+  }
 }
 
-function isEntryInvalidated(cacheKey: string, entry: MemoryCacheEntry): boolean {
-  return Boolean(entry.invalidated)
-    || entry.clearEpoch !== globalClearEpoch
-    || (keyInvalidatedEpochs.get(cacheKey) ?? 0) >= entry.loadEpoch;
+function isEntryInvalidated(entry: MemoryCacheEntry): boolean {
+  return Boolean(entry.invalidated) || entry.clearEpoch !== globalClearEpoch;
 }
 
-function isEntrySuperseded(cacheKey: string, entry: MemoryCacheEntry): boolean {
-  return entry.clearEpoch !== globalClearEpoch
-    || (keyLoadEpochs.get(cacheKey) ?? 0) !== entry.loadEpoch;
+function isEntrySuperseded(entry: MemoryCacheEntry): boolean {
+  return Boolean(entry.superseded) || entry.clearEpoch !== globalClearEpoch;
 }
 
 function enqueueIdbMutation<T>(fn: () => Promise<T>): Promise<T> {
@@ -605,7 +603,7 @@ export function peekCachedChatLocalImagePreview(
 ): PeekedChatLocalImagePreview | undefined {
   const existing = memoryCache.get(cacheKey);
   if (!existing) return undefined;
-  if (isEntryInvalidated(cacheKey, existing)) {
+  if (isEntryInvalidated(existing)) {
     evictMemoryEntry(cacheKey, existing);
     return undefined;
   }
@@ -627,7 +625,7 @@ export function peekCachedChatLocalImagePreview(
     void touchIdbAccess(
       cacheKey,
       now,
-      () => isEntryInvalidated(cacheKey, existing) || isEntrySuperseded(cacheKey, existing),
+      () => isEntryInvalidated(existing) || isEntrySuperseded(existing),
     );
   }
 
@@ -640,7 +638,7 @@ export function peekCachedChatLocalImagePreview(
 
 export function markChatLocalImagePreviewLoaded(cacheKey: string): void {
   const existing = memoryCache.get(cacheKey);
-  if (existing && !isEntryInvalidated(cacheKey, existing)) {
+  if (existing && !isEntryInvalidated(existing)) {
     existing.loaded = true;
   }
 }
@@ -650,9 +648,10 @@ export function invalidateChatLocalImagePreview(cacheKey: string): void {
   if (existing) {
     existing.invalidated = true;
   }
-  const currentEpoch = keyLoadEpochs.get(cacheKey) ?? 0;
-  if (currentEpoch > (keyInvalidatedEpochs.get(cacheKey) ?? 0)) {
-    keyInvalidatedEpochs.set(cacheKey, currentEpoch);
+  const active = activeLoadByKey.get(cacheKey);
+  if (active) {
+    active.invalidated = true;
+    activeLoadByKey.delete(cacheKey);
   }
   evictMemoryEntry(cacheKey, existing);
   const inflightWrite = pendingWrites.get(cacheKey);
@@ -674,13 +673,21 @@ export function getCachedChatLocalImagePreview(
 ): Promise<ChatLocalImagePreviewResult> {
   const persist = options.persist !== false;
   const existing = memoryCache.get(cacheKey);
-  if (existing && !isEntryInvalidated(cacheKey, existing) && existing.persist === persist && now <= existing.expiresAt) {
+  if (existing && !isEntryInvalidated(existing) && existing.persist === persist && now <= existing.expiresAt) {
     memoryCache.delete(cacheKey);
     memoryCache.set(cacheKey, existing);
     return existing.promise;
   }
-  if (existing && (isEntryInvalidated(cacheKey, existing) || now > existing.expiresAt)) {
-    evictMemoryEntry(cacheKey, existing);
+  if (existing) {
+    existing.superseded = true;
+    if (isEntryInvalidated(existing) || now > existing.expiresAt) {
+      evictMemoryEntry(cacheKey, existing);
+    }
+  }
+
+  const prevActive = activeLoadByKey.get(cacheKey);
+  if (prevActive) {
+    prevActive.superseded = true;
   }
 
   const entry: MemoryCacheEntry = {
@@ -691,159 +698,180 @@ export function getCachedChatLocalImagePreview(
     expiresAt: now + CHAT_IMAGE_CACHE_TTL_MS,
     lastIdbTouchAt: now,
     persist,
-    loadEpoch: allocateKeyLoadEpoch(cacheKey),
     clearEpoch: globalClearEpoch,
+    inFlight: true,
+    pendingWrite: false,
+  };
+  activeLoadByKey.set(cacheKey, entry);
+
+  const canInvalidateEntry = (): boolean => {
+    const liveMem = memoryCache.get(cacheKey);
+    const liveActive = activeLoadByKey.get(cacheKey);
+    return (
+      !isEntryInvalidated(entry)
+      && !isEntrySuperseded(entry)
+      && (!liveMem || liveMem === entry)
+      && (!liveActive || liveActive === entry)
+    );
   };
 
   const pending = (async (): Promise<ChatLocalImagePreviewResult> => {
-    const inflightWrite = pendingWrites.get(cacheKey);
-    if (inflightWrite) {
-      await inflightWrite.catch(() => {});
-    }
-    const inflightDelete = pendingDeletes.get(cacheKey);
-    if (inflightDelete) {
-      await inflightDelete.catch(() => {});
-    }
+    try {
+      const inflightWrite = pendingWrites.get(cacheKey);
+      if (inflightWrite) {
+        await inflightWrite.catch(() => {});
+      }
+      const inflightDelete = pendingDeletes.get(cacheKey);
+      if (inflightDelete) {
+        await inflightDelete.catch(() => {});
+      }
 
-    if (persist && !isEntryInvalidated(cacheKey, entry) && !isEntrySuperseded(cacheKey, entry)) {
-      const stored = await readRecordFromIdb(cacheKey, now);
-      if (stored && !isEntryInvalidated(cacheKey, entry) && !isEntrySuperseded(cacheKey, entry)) {
-        let restoredDataUrl: string | undefined;
-        let restoredObjectUrl: string | undefined;
-        if (stored.blob) {
-          restoredObjectUrl = safeCreateObjectUrl(stored.blob);
-          restoredDataUrl = restoredObjectUrl;
-        } else if (stored.bytes && typeof Blob === 'function') {
-          const restoredBlob = new Blob([stored.bytes.slice()], { type: stored.mimeType || 'image/png' });
-          restoredObjectUrl = safeCreateObjectUrl(restoredBlob);
-          restoredDataUrl = restoredObjectUrl;
-        } else if (typeof stored.dataUrl === 'string' && stored.dataUrl.length > 0) {
-          restoredDataUrl = stored.dataUrl;
-        }
-
-        if (restoredDataUrl) {
-          const evictedDuringRead = memoryCache.get(cacheKey) !== entry;
-          trackObjectUrl(restoredObjectUrl, evictedDuringRead);
-
-          const result: ChatLocalImagePreviewResult = {
-            dataUrl: restoredDataUrl,
-            alt: stored.alt || undefined,
-            onLoadFailed: () => {
-              if (!isEntrySuperseded(cacheKey, entry)) {
-                invalidateChatLocalImagePreview(cacheKey);
-              }
-            },
-          };
-          entry.resolved = result;
-          entry.objectUrl = restoredObjectUrl;
-          entry.isMaterialized = true;
-          entry.loaded = true;
-          entry.createdAt = stored.createdAt;
-          entry.expiresAt = stored.expiresAt;
-          entry.lastIdbTouchAt = now;
-          if (!evictedDuringRead && now - stored.lastAccessedAt >= IDB_ACCESS_TOUCH_MIN_INTERVAL_MS) {
-            void touchIdbAccess(
-              cacheKey,
-              now,
-              () => isEntryInvalidated(cacheKey, entry) || isEntrySuperseded(cacheKey, entry),
-            );
+      if (persist && !isEntryInvalidated(entry) && !isEntrySuperseded(entry)) {
+        const stored = await readRecordFromIdb(cacheKey, now);
+        if (stored && !isEntryInvalidated(entry) && !isEntrySuperseded(entry)) {
+          let restoredDataUrl: string | undefined;
+          let restoredObjectUrl: string | undefined;
+          if (stored.blob) {
+            restoredObjectUrl = safeCreateObjectUrl(stored.blob);
+            restoredDataUrl = restoredObjectUrl;
+          } else if (stored.bytes && typeof Blob === 'function') {
+            const restoredBlob = new Blob([stored.bytes.slice()], { type: stored.mimeType || 'image/png' });
+            restoredObjectUrl = safeCreateObjectUrl(restoredBlob);
+            restoredDataUrl = restoredObjectUrl;
+          } else if (typeof stored.dataUrl === 'string' && stored.dataUrl.length > 0) {
+            restoredDataUrl = stored.dataUrl;
           }
-          return result;
+
+          if (restoredDataUrl) {
+            const evictedDuringRead = memoryCache.get(cacheKey) !== entry;
+            trackObjectUrl(restoredObjectUrl, evictedDuringRead);
+
+            const result: ChatLocalImagePreviewResult = {
+              dataUrl: restoredDataUrl,
+              alt: stored.alt || undefined,
+              onLoadFailed: () => {
+                if (canInvalidateEntry()) {
+                  invalidateChatLocalImagePreview(cacheKey);
+                }
+              },
+            };
+            entry.resolved = result;
+            entry.objectUrl = restoredObjectUrl;
+            entry.isMaterialized = true;
+            entry.loaded = true;
+            entry.createdAt = stored.createdAt;
+            entry.expiresAt = stored.expiresAt;
+            entry.lastIdbTouchAt = now;
+            if (!evictedDuringRead && now - stored.lastAccessedAt >= IDB_ACCESS_TOUCH_MIN_INTERVAL_MS) {
+              void touchIdbAccess(
+                cacheKey,
+                now,
+                () => isEntryInvalidated(entry) || isEntrySuperseded(entry),
+              );
+            }
+            return result;
+          }
         }
       }
-    }
 
-    const rawResult = await load();
-    const rawOnLoadFailed = rawResult.onLoadFailed;
-    const alt = rawResult.alt ?? '';
+      const rawResult = await load();
+      const rawOnLoadFailed = rawResult.onLoadFailed;
+      const alt = rawResult.alt ?? '';
 
-    let finalDataUrl = rawResult.dataUrl;
-    let objectUrl: string | undefined;
-    let isMaterialized = isMaterializedImageUrl(finalDataUrl);
-    let storedBlob: Blob | undefined;
-    let storedDataUrl: string | undefined;
-    let mimeType = isMaterialized && finalDataUrl.startsWith('data:')
-      ? extractMimeTypeFromDataUrl(finalDataUrl)
-      : 'image/png';
-    let byteSize = isMaterialized && finalDataUrl.startsWith('data:')
-      ? estimateDataUrlBytes(finalDataUrl)
-      : 0;
+      let finalDataUrl = rawResult.dataUrl;
+      let objectUrl: string | undefined;
+      let isMaterialized = isMaterializedImageUrl(finalDataUrl);
+      let storedBlob: Blob | undefined;
+      let storedDataUrl: string | undefined;
+      let mimeType = isMaterialized && finalDataUrl.startsWith('data:')
+        ? extractMimeTypeFromDataUrl(finalDataUrl)
+        : 'image/png';
+      let byteSize = isMaterialized && finalDataUrl.startsWith('data:')
+        ? estimateDataUrlBytes(finalDataUrl)
+        : 0;
 
-    if (!isMaterialized && options.materializeStream) {
-      const materialized = await tryMaterializeStreamUrl(finalDataUrl, options.fetchImpl);
-      if (materialized.isMaterialized && materialized.blob && materialized.objectUrl) {
-        finalDataUrl = materialized.objectUrl;
-        objectUrl = materialized.objectUrl;
-        storedBlob = materialized.blob;
-        mimeType = materialized.mimeType;
-        byteSize = materialized.byteSize;
-        isMaterialized = true;
+      if (!isMaterialized && options.materializeStream) {
+        const materialized = await tryMaterializeStreamUrl(finalDataUrl, options.fetchImpl);
+        if (materialized.isMaterialized && materialized.blob && materialized.objectUrl) {
+          finalDataUrl = materialized.objectUrl;
+          objectUrl = materialized.objectUrl;
+          storedBlob = materialized.blob;
+          mimeType = materialized.mimeType;
+          byteSize = materialized.byteSize;
+          isMaterialized = true;
+        }
+      } else if (isMaterialized && finalDataUrl.startsWith('data:')) {
+        storedDataUrl = finalDataUrl;
       }
-    } else if (isMaterialized && finalDataUrl.startsWith('data:')) {
-      storedDataUrl = finalDataUrl;
-    }
 
-    const ttlMs = isMaterialized ? CHAT_IMAGE_CACHE_TTL_MS : CHAT_IMAGE_UNMATERIALIZED_TTL_MS;
-    const expiresAt = now + ttlMs;
-    const wrappedResult: ChatLocalImagePreviewResult = {
-      ...rawResult,
-      dataUrl: finalDataUrl,
-      alt: alt || undefined,
-      onLoadFailed: () => {
-        rawOnLoadFailed?.();
-        if (objectUrl) {
-          markObjectUrlCacheEvicted(objectUrl);
-        }
-        if (!isEntrySuperseded(cacheKey, entry)) {
-          invalidateChatLocalImagePreview(cacheKey);
-        }
-      },
-    };
-
-    entry.resolved = wrappedResult;
-    entry.objectUrl = objectUrl;
-    entry.isMaterialized = isMaterialized;
-    entry.loaded = isMaterialized;
-    entry.expiresAt = expiresAt;
-    entry.lastIdbTouchAt = now;
-
-    if (isEntryInvalidated(cacheKey, entry)) {
-      // Explicitly invalidated while in-flight (including after LRU eviction): do not keep alive or persist
-      safeRevokeObjectUrl(objectUrl);
-      return wrappedResult;
-    }
-
-    const supersededDuringLoad = isEntrySuperseded(cacheKey, entry);
-    const evictedDuringLoad = memoryCache.get(cacheKey) !== entry;
-    // If LRU-evicted or superseded while in-flight, keep objectUrl valid until mounted consumer
-    // retains/releases it or the unretained grace timer expires (no premature revoke).
-    trackObjectUrl(objectUrl, evictedDuringLoad || supersededDuringLoad);
-
-    // Only the latest non-invalidated load epoch for this key may write to IndexedDB.
-    if (!supersededDuringLoad && persist && isMaterialized && (storedBlob || storedDataUrl)) {
-      const writePromise = writeRecordToIdb(
-        {
-          key: cacheKey,
-          blob: storedBlob,
-          dataUrl: storedDataUrl,
-          mimeType,
-          alt,
-          byteSize,
-          createdAt: now,
-          expiresAt,
-          lastAccessedAt: now,
+      const ttlMs = isMaterialized ? CHAT_IMAGE_CACHE_TTL_MS : CHAT_IMAGE_UNMATERIALIZED_TTL_MS;
+      const expiresAt = now + ttlMs;
+      const wrappedResult: ChatLocalImagePreviewResult = {
+        ...rawResult,
+        dataUrl: finalDataUrl,
+        alt: alt || undefined,
+        onLoadFailed: () => {
+          rawOnLoadFailed?.();
+          if (objectUrl) {
+            markObjectUrlCacheEvicted(objectUrl);
+          }
+          if (canInvalidateEntry()) {
+            invalidateChatLocalImagePreview(cacheKey);
+          }
         },
-        now,
-        () => isEntryInvalidated(cacheKey, entry),
-      ).finally(() => {
-        if (pendingWrites.get(cacheKey) === writePromise) {
-          pendingWrites.delete(cacheKey);
-        }
-      });
-      pendingWrites.set(cacheKey, writePromise);
-    }
+      };
 
-    return wrappedResult;
+      entry.resolved = wrappedResult;
+      entry.objectUrl = objectUrl;
+      entry.isMaterialized = isMaterialized;
+      entry.loaded = isMaterialized;
+      entry.expiresAt = expiresAt;
+      entry.lastIdbTouchAt = now;
+
+      if (isEntryInvalidated(entry)) {
+        // Explicitly invalidated while in-flight (including after LRU eviction): do not keep alive or persist
+        safeRevokeObjectUrl(objectUrl);
+        return wrappedResult;
+      }
+
+      const supersededDuringLoad = isEntrySuperseded(entry);
+      const evictedDuringLoad = memoryCache.get(cacheKey) !== entry;
+      // If LRU-evicted or superseded while in-flight, keep objectUrl valid until mounted consumer
+      // retains/releases it or the unretained grace timer expires (no premature revoke).
+      trackObjectUrl(objectUrl, evictedDuringLoad || supersededDuringLoad);
+
+      // Only the latest non-invalidated active load token for this key may write to IndexedDB.
+      if (!supersededDuringLoad && persist && isMaterialized && (storedBlob || storedDataUrl)) {
+        entry.pendingWrite = true;
+        const writePromise = writeRecordToIdb(
+          {
+            key: cacheKey,
+            blob: storedBlob,
+            dataUrl: storedDataUrl,
+            mimeType,
+            alt,
+            byteSize,
+            createdAt: now,
+            expiresAt,
+            lastAccessedAt: now,
+          },
+          now,
+          () => isEntryInvalidated(entry),
+        ).finally(() => {
+          entry.pendingWrite = false;
+          pruneActiveLoadIfDone(cacheKey, entry);
+          if (pendingWrites.get(cacheKey) === writePromise) {
+            pendingWrites.delete(cacheKey);
+          }
+        });
+        pendingWrites.set(cacheKey, writePromise);
+      }
+
+      return wrappedResult;
+    } finally {
+      entry.inFlight = false;
+      pruneActiveLoadIfDone(cacheKey, entry);
+    }
   })().catch((err) => {
     if (memoryCache.get(cacheKey) === entry) {
       evictMemoryEntry(cacheKey, entry);
@@ -871,8 +899,7 @@ export function __clearChatLocalImagePreviewMemoryForTests(): void {
 
 export async function __clearChatLocalImagePreviewCacheForTests(): Promise<void> {
   globalClearEpoch += 1;
-  keyLoadEpochs.clear();
-  keyInvalidatedEpochs.clear();
+  activeLoadByKey.clear();
   __clearChatLocalImagePreviewMemoryForTests();
   await Promise.allSettled([...pendingWrites.values(), ...pendingDeletes.values()]);
   await idbMutationChain;
@@ -922,6 +949,16 @@ export async function __clearChatLocalImagePreviewCacheForTests(): Promise<void>
   idbDisabledUntilMs = 0;
 }
 
+export function __getChatLocalImagePreviewCacheStatsForTests() {
+  return {
+    memoryCacheSize: memoryCache.size,
+    activeLoadCount: activeLoadByKey.size,
+    pendingWritesCount: pendingWrites.size,
+    pendingDeletesCount: pendingDeletes.size,
+    objectUrlRefCount: objectUrlRefCounts.size,
+  };
+}
+
 export const __chatLocalImagePreviewCacheInternals = {
   get: getCachedChatLocalImagePreview,
   peek: peekCachedChatLocalImagePreview,
@@ -930,6 +967,7 @@ export const __chatLocalImagePreviewCacheInternals = {
   retainUrl: retainChatImagePreviewUrl,
   releaseUrl: releaseChatImagePreviewUrl,
   flushWrites: __flushChatImageCacheWritesForTests,
+  getStats: __getChatLocalImagePreviewCacheStatsForTests,
   ttlMs: CHAT_IMAGE_UNMATERIALIZED_TTL_MS,
   persistentTtlMs: CHAT_IMAGE_CACHE_TTL_MS,
   clearMemory: __clearChatLocalImagePreviewMemoryForTests,

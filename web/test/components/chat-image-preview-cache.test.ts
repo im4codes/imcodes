@@ -750,4 +750,47 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
     expect(reloaded3.dataUrl).toBe(dataE);
     expect(loadReload3).not.toHaveBeenCalled();
   });
+
+  it('bounds all in-memory metadata across 4096 distinct paths, invalidations, load failures, and expiry (Round 3 P0)', async () => {
+    const t0 = 60_000_000;
+    const total = 4096;
+
+    // 1. Sequential 4096 distinct incognito paths with alternating invalidate() and periodic load failures
+    for (let i = 0; i < total; i += 1) {
+      const k = `inc:s1:sub\0/repo/unbounded-${i}.png`;
+      if (i % 10 === 9) {
+        await expect(
+          cache.get(k, async () => { throw new Error('network_fail'); }, t0 + i, { persist: false }),
+        ).rejects.toThrow('network_fail');
+      } else {
+        await cache.get(k, async () => ({ dataUrl: `data:image/png;base64,QQ==` }), t0 + i, { persist: false });
+        if (i % 2 === 0) {
+          cache.invalidate(k);
+        }
+      }
+    }
+
+    // 2. Also load an expired persisted entry with objectUrl, expire it via peek, and flush all async work
+    const { revoked } = installObjectUrlMock();
+    const fetchMock = vi.fn(async () => new Response(new Uint8Array([1, 2, 3]), {
+      status: 200,
+      headers: { 'content-type': 'image/png' },
+    }));
+    await cache.get(
+      'srv:s1\0/repo/expire-bound.png',
+      async () => ({ dataUrl: 'https://host/dl/expire-bound' }),
+      t0 + total,
+      { materializeStream: true, fetchImpl: fetchMock as unknown as typeof fetch },
+    );
+    expect(cache.peek('srv:s1\0/repo/expire-bound.png', t0 + total + CHAT_IMAGE_CACHE_TTL_MS + 1)).toBeUndefined();
+    expect(revoked).toContain('blob:mock-1');
+
+    await cache.flushWrites();
+    const stats = cache.getStats();
+    expect(stats.memoryCacheSize).toBeLessThanOrEqual(CHAT_IMAGE_MEMORY_CACHE_LIMIT);
+    expect(stats.activeLoadCount).toBe(0);
+    expect(stats.pendingWritesCount).toBe(0);
+    expect(stats.pendingDeletesCount).toBe(0);
+    expect(stats.objectUrlRefCount).toBe(0);
+  });
 });
