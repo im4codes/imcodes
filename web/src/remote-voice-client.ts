@@ -575,6 +575,14 @@ export async function selectPrimaryRemoteVoiceProvider(deviceId: string | null):
   }
 }
 
+export function applyConfirmedPrimaryRemoteVoiceProvider(deviceId: string | null): void {
+  if (_state.primaryDeviceId === deviceId && _state.fallbackNotice === null) {
+    return;
+  }
+  _state = { ..._state, primaryDeviceId: deviceId, fallbackNotice: null };
+  emitState();
+}
+
 export async function updateRemoteVoiceNickname(
   deviceId: string,
   nickname: string | null,

@@ -9,6 +9,7 @@ import { REMOTE_VOICE_MODEL_LABELS, type RemoteVoiceProviderInfo } from '@shared
 import { isPcAppDesktop } from '../native-platform.js';
 import { getLocalPcAppRemoteDeviceId } from '../remote-voice-provider.js';
 import {
+  applyConfirmedPrimaryRemoteVoiceProvider,
   getRemoteVoiceState,
   refreshRemoteVoiceProviders,
   resetRemoteVoiceClientForTesting,
@@ -27,18 +28,76 @@ export function resetSharedVoiceUpgradeSessionDismissedForTesting(): void {
   _sessionDismissedKeys.clear();
 }
 
-// Shared coordination between app.tsx non-PC background refreshes and SharedVoiceUpgradePrompt primary switch.
-let _activeAppIdentityKey: string | null = null;
-let _appIdentityEpoch = 0;
-let _activeRefreshController: AbortController | null = null;
-let _switchInFlightCount = 0;
-let _deferredRefresh: { identityKey: string; fn: () => void } | null = null;
-let _activeAppRefreshFn: ((forceBypassThrottle?: boolean) => void) | null = null;
-let _nonPcLastRefreshAt = 0;
-let _nonPcLastRefreshEpoch = -1;
-
 export const NON_PC_VOICE_REFRESH_THROTTLE_MS = 15_000;
 export const NON_PC_VOICE_REFRESH_TIMEOUT_MS = 4_000;
+export const SHARED_VOICE_POST_SAVE_SYNC_RETRY_DELAYS_MS = [1_500, 4_000] as const;
+
+interface VoiceIdentityGeneration {
+  epoch: number;
+  identityKey: string | null;
+  active: boolean;
+  activeRefreshController: AbortController | null;
+  switchInFlightCount: number;
+  deferredRefresh: (() => void) | null;
+  refreshFn: ((opts?: { forceBypassThrottle?: boolean; preserveInFlight?: boolean }) => void) | null;
+  lastRefreshAt: number;
+  hasResolvedSnapshot: boolean;
+  lastKnownPrimaryDeviceId: string | null;
+  confirmedPrimaryDeviceId: string | null;
+  protectConfirmedPrimaryUntilSync: boolean;
+  retryTimer: ReturnType<typeof setTimeout> | null;
+  retryAttempt: number;
+  scheduleRetryFn: (() => void) | null;
+}
+
+function createVoiceIdentityGeneration(
+  epoch: number,
+  identityKey: string | null,
+): VoiceIdentityGeneration {
+  return {
+    epoch,
+    identityKey,
+    active: true,
+    activeRefreshController: null,
+    switchInFlightCount: 0,
+    deferredRefresh: null,
+    refreshFn: null,
+    lastRefreshAt: 0,
+    hasResolvedSnapshot: false,
+    lastKnownPrimaryDeviceId: null,
+    confirmedPrimaryDeviceId: null,
+    protectConfirmedPrimaryUntilSync: false,
+    retryTimer: null,
+    retryAttempt: 0,
+    scheduleRetryFn: null,
+  };
+}
+
+let _nextAppEpoch = 0;
+let _currentGen: VoiceIdentityGeneration = createVoiceIdentityGeneration(0, null);
+
+function clearGenRetryTimer(gen: VoiceIdentityGeneration): void {
+  if (gen.retryTimer !== null) {
+    clearTimeout(gen.retryTimer);
+    gen.retryTimer = null;
+  }
+}
+
+function abortGenRefreshController(gen: VoiceIdentityGeneration): void {
+  if (gen.activeRefreshController) {
+    gen.activeRefreshController.abort();
+    gen.activeRefreshController = null;
+  }
+}
+
+function deactivateVoiceIdentityGeneration(gen: VoiceIdentityGeneration): void {
+  gen.active = false;
+  abortGenRefreshController(gen);
+  gen.deferredRefresh = null;
+  gen.refreshFn = null;
+  gen.scheduleRetryFn = null;
+  clearGenRetryTimer(gen);
+}
 
 export function buildVoiceClientIdentityKey(
   baseUrl?: string | null,
@@ -50,65 +109,28 @@ export function buildVoiceClientIdentityKey(
   return `${base}\0${uid}`;
 }
 
-export function abortNonPcRemoteVoiceRefresh(): void {
-  if (_activeRefreshController) {
-    _activeRefreshController.abort();
-    _activeRefreshController = null;
-  }
-}
-
-export function registerNonPcRemoteVoiceRefreshController(controller: AbortController | null): void {
-  if (_activeRefreshController && _activeRefreshController !== controller) {
-    _activeRefreshController.abort();
-  }
-  _activeRefreshController = controller;
-}
-
-export function clearNonPcRemoteVoiceRefreshController(controller: AbortController): void {
-  if (_activeRefreshController === controller) {
-    _activeRefreshController = null;
-  }
-}
-
-export function registerAppVoiceRefreshHandler(
-  identityKey: string | null,
-  fn: ((forceBypassThrottle?: boolean) => void) | null,
-): void {
-  if (identityKey === null || _activeAppIdentityKey === identityKey) {
-    _activeAppRefreshFn = fn;
-  }
-}
-
-export function isSharedVoicePrimarySwitchInFlight(): boolean {
-  return _switchInFlightCount > 0;
-}
-
-export function deferNonPcRemoteVoiceRefresh(identityKey: string, fn: () => void): void {
-  _deferredRefresh = { identityKey, fn };
-}
-
 export function syncAppVoiceClientIdentity(nextIdentityKey: string | null): void {
   if (nextIdentityKey === null) {
-    if (_activeAppIdentityKey !== null || _activeRefreshController !== null || _deferredRefresh !== null) {
-      _appIdentityEpoch += 1;
+    const hadState =
+      _currentGen.identityKey !== null
+      || _currentGen.activeRefreshController !== null
+      || _currentGen.deferredRefresh !== null
+      || _currentGen.switchInFlightCount > 0
+      || _currentGen.confirmedPrimaryDeviceId !== null
+      || _currentGen.retryTimer !== null
+      || _currentGen.hasResolvedSnapshot;
+    if (hadState) {
+      deactivateVoiceIdentityGeneration(_currentGen);
+      _nextAppEpoch += 1;
+      _currentGen = createVoiceIdentityGeneration(_nextAppEpoch, null);
     }
-    abortNonPcRemoteVoiceRefresh();
-    _deferredRefresh = null;
-    _activeAppRefreshFn = null;
-    _activeAppIdentityKey = null;
-    _nonPcLastRefreshAt = 0;
-    _nonPcLastRefreshEpoch = _appIdentityEpoch;
     resetRemoteVoiceClientForTesting();
     return;
   }
-  if (_activeAppIdentityKey !== nextIdentityKey) {
-    _appIdentityEpoch += 1;
-    abortNonPcRemoteVoiceRefresh();
-    _deferredRefresh = null;
-    _activeAppRefreshFn = null;
-    _activeAppIdentityKey = nextIdentityKey;
-    _nonPcLastRefreshAt = 0;
-    _nonPcLastRefreshEpoch = _appIdentityEpoch;
+  if (_currentGen.identityKey !== nextIdentityKey) {
+    deactivateVoiceIdentityGeneration(_currentGen);
+    _nextAppEpoch += 1;
+    _currentGen = createVoiceIdentityGeneration(_nextAppEpoch, nextIdentityKey);
     resetRemoteVoiceClientForTesting();
   }
 }
@@ -122,36 +144,73 @@ export function useNonPcSharedVoiceRefresh(input: {
     if (!enabled || !identityKey || isPcAppDesktop()) {
       return;
     }
-    const identityAtSetup = identityKey;
-    const setupEpoch = _appIdentityEpoch;
-    const triggerRefresh = (forceBypassThrottle = false) => {
-      if (_activeAppIdentityKey !== identityAtSetup || _appIdentityEpoch !== setupEpoch) {
+    const gen = _currentGen;
+    if (!gen.active || gen.identityKey !== identityKey) {
+      return;
+    }
+    const triggerRefresh = (opts?: { forceBypassThrottle?: boolean; preserveInFlight?: boolean }) => {
+      if (!gen.active || _currentGen !== gen) {
         return;
       }
+      const forceBypassThrottle = opts?.forceBypassThrottle === true;
+      const preserveInFlight = opts?.preserveInFlight === true;
       const now = Date.now();
       if (
         !forceBypassThrottle
-        && _nonPcLastRefreshEpoch === setupEpoch
-        && now - _nonPcLastRefreshAt < NON_PC_VOICE_REFRESH_THROTTLE_MS
+        && gen.lastRefreshAt > 0
+        && now - gen.lastRefreshAt < NON_PC_VOICE_REFRESH_THROTTLE_MS
       ) {
         return;
       }
-      if (isSharedVoicePrimarySwitchInFlight()) {
-        deferNonPcRemoteVoiceRefresh(identityAtSetup, () => triggerRefresh(forceBypassThrottle));
+      if (gen.switchInFlightCount > 0) {
+        gen.deferredRefresh = () => triggerRefresh(opts);
         return;
       }
-      _nonPcLastRefreshEpoch = setupEpoch;
-      _nonPcLastRefreshAt = now;
+      if (preserveInFlight && gen.activeRefreshController) {
+        return;
+      }
+      abortGenRefreshController(gen);
+      gen.lastRefreshAt = now;
       const controller = new AbortController();
-      registerNonPcRemoteVoiceRefreshController(controller);
+      gen.activeRefreshController = controller;
+      const preFetchedAt = typeof getRemoteVoiceState === 'function' ? getRemoteVoiceState().fetchedAt : 0;
       void refreshRemoteVoiceProviders({
         timeoutMs: NON_PC_VOICE_REFRESH_TIMEOUT_MS,
         signal: controller.signal,
+      }).then((after) => {
+        if (!gen.active || _currentGen !== gen || controller.signal.aborted) {
+          return;
+        }
+        const receivedSnapshot = after.fetchedAt > preFetchedAt || after.providers.length > 0;
+        if (receivedSnapshot) {
+          gen.hasResolvedSnapshot = true;
+          if (gen.protectConfirmedPrimaryUntilSync) {
+            if (after.primaryDeviceId === gen.confirmedPrimaryDeviceId) {
+              gen.protectConfirmedPrimaryUntilSync = false;
+              clearGenRetryTimer(gen);
+              gen.lastKnownPrimaryDeviceId = after.primaryDeviceId;
+            } else if (gen.confirmedPrimaryDeviceId !== null) {
+              if (gen.retryTimer !== null) {
+                applyConfirmedPrimaryRemoteVoiceProvider(gen.confirmedPrimaryDeviceId);
+              } else {
+                // Bounded readback retries already finished and a fresh foreground/online refresh
+                // succeeded from server later; accept the latest authoritative primary.
+                gen.protectConfirmedPrimaryUntilSync = false;
+                gen.confirmedPrimaryDeviceId = null;
+                gen.lastKnownPrimaryDeviceId = after.primaryDeviceId;
+              }
+            }
+          } else {
+            gen.lastKnownPrimaryDeviceId = after.primaryDeviceId;
+          }
+        }
       }).finally(() => {
-        clearNonPcRemoteVoiceRefreshController(controller);
+        if (gen.activeRefreshController === controller) {
+          gen.activeRefreshController = null;
+        }
       });
     };
-    registerAppVoiceRefreshHandler(identityAtSetup, triggerRefresh);
+    gen.refreshFn = triggerRefresh;
     const onOnline = () => triggerRefresh();
     const onVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
@@ -166,8 +225,10 @@ export function useNonPcSharedVoiceRefresh(input: {
     }
     triggerRefresh();
     return () => {
-      registerAppVoiceRefreshHandler(identityAtSetup, null);
-      abortNonPcRemoteVoiceRefresh();
+      if (gen.refreshFn === triggerRefresh) {
+        gen.refreshFn = null;
+      }
+      abortGenRefreshController(gen);
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', onOnline);
       }
@@ -178,25 +239,16 @@ export function useNonPcSharedVoiceRefresh(input: {
   }, [enabled, identityKey]);
 }
 
-function beginSharedVoicePrimarySwitch(): void {
-  _switchInFlightCount += 1;
-}
-
-function endSharedVoicePrimarySwitch(opts: {
-  flushDeferred: boolean;
-  expectedIdentityKey: string | null;
-}): void {
-  _switchInFlightCount = Math.max(0, _switchInFlightCount - 1);
-  if (_switchInFlightCount === 0 && _deferredRefresh) {
-    const deferred = _deferredRefresh;
-    _deferredRefresh = null;
-    if (
-      opts.flushDeferred
-      && opts.expectedIdentityKey !== null
-      && _activeAppIdentityKey === opts.expectedIdentityKey
-      && deferred.identityKey === opts.expectedIdentityKey
-    ) {
-      deferred.fn();
+function endGenerationSwitch(
+  gen: VoiceIdentityGeneration,
+  opts: { flushDeferred: boolean },
+): void {
+  gen.switchInFlightCount = Math.max(0, gen.switchInFlightCount - 1);
+  if (gen.switchInFlightCount === 0 && gen.deferredRefresh) {
+    const deferred = gen.deferredRefresh;
+    gen.deferredRefresh = null;
+    if (opts.flushDeferred && gen.active && _currentGen === gen) {
+      deferred();
     }
   }
 }
@@ -302,6 +354,7 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
   activeUserRef.current = userId;
   const identityEpochRef = useRef(0);
   const syncAbortRef = useRef<AbortController | null>(null);
+  const [confirmedPrimaryDeviceId, setConfirmedPrimaryDeviceId] = useState<string | null>(null);
 
   useEffect(() => {
     identityEpochRef.current += 1;
@@ -309,6 +362,7 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
     syncAbortRef.current = null;
     setSwitching(false);
     setPendingTarget(null);
+    setConfirmedPrimaryDeviceId(null);
     setErrorText(null);
     setDismissRevision((n) => n + 1);
   }, [identityKey]);
@@ -316,11 +370,31 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
   useEffect(() => () => {
     syncAbortRef.current?.abort();
     syncAbortRef.current = null;
+    clearGenRetryTimer(_currentGen);
   }, []);
 
   useEffect(() => {
     if (typeof subscribeRemoteVoiceState !== 'function') return;
-    const unsub = subscribeRemoteVoiceState(setRemoteState);
+    const unsub = subscribeRemoteVoiceState((nextState) => {
+      const gen = _currentGen;
+      if (
+        gen.active
+        && gen.protectConfirmedPrimaryUntilSync
+        && gen.confirmedPrimaryDeviceId !== null
+      ) {
+        if (nextState.primaryDeviceId !== gen.confirmedPrimaryDeviceId) {
+          applyConfirmedPrimaryRemoteVoiceProvider(gen.confirmedPrimaryDeviceId);
+          if (gen.retryTimer === null && gen.retryAttempt === 0) {
+            gen.scheduleRetryFn?.();
+          }
+          return;
+        }
+        if (!nextState.loading && gen.retryTimer === null) {
+          gen.protectConfirmedPrimaryUntilSync = false;
+        }
+      }
+      setRemoteState(nextState);
+    });
     const onStorage = (e: StorageEvent) => {
       if (e.key === null || e.key.startsWith(`${SHARED_VOICE_UPGRADE_DISMISSED_PREFIX}:`)) {
         setDismissRevision((n) => n + 1);
@@ -341,7 +415,11 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
   const localPcDeviceId = typeof getLocalPcAppRemoteDeviceId === 'function'
     ? getLocalPcAppRemoteDeviceId()
     : null;
-  const candidate = selectUpgradeableOwnHighAccuracyProvider(remoteState, userId, localPcDeviceId);
+  const effectiveRemoteState: RemoteVoiceClientState =
+    confirmedPrimaryDeviceId !== null && remoteState.primaryDeviceId !== confirmedPrimaryDeviceId
+      ? { ...remoteState, primaryDeviceId: confirmedPrimaryDeviceId }
+      : remoteState;
+  const candidate = selectUpgradeableOwnHighAccuracyProvider(effectiveRemoteState, userId, localPcDeviceId);
   const displayProvider = switching && pendingTarget ? pendingTarget : candidate;
 
   if (!displayProvider) {
@@ -356,42 +434,115 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
     if (switching || remoteState.loading) return;
     const latestState = typeof getRemoteVoiceState === 'function' ? getRemoteVoiceState() : remoteState;
     if (latestState.loading) return;
-    const latestCandidate = selectUpgradeableOwnHighAccuracyProvider(latestState, userId, localPcDeviceId);
+    const latestCandidate = selectUpgradeableOwnHighAccuracyProvider(
+      confirmedPrimaryDeviceId !== null && latestState.primaryDeviceId !== confirmedPrimaryDeviceId
+        ? { ...latestState, primaryDeviceId: confirmedPrimaryDeviceId }
+        : latestState,
+      userId,
+      localPcDeviceId,
+    );
     if (!latestCandidate) return;
 
     const switchIdentity = identityKey;
     const switchUser = userId;
     const localEpoch = identityEpochRef.current;
-    const appEpoch = _appIdentityEpoch;
+    const gen = _currentGen;
     const target = latestCandidate;
     const isSameSwitchContext = () =>
-      activeIdentityRef.current === switchIdentity
+      gen.active
+      && _currentGen === gen
+      && activeIdentityRef.current === switchIdentity
       && activeUserRef.current === switchUser
-      && identityEpochRef.current === localEpoch
-      && _appIdentityEpoch === appEpoch;
+      && identityEpochRef.current === localEpoch;
 
     setPendingTarget(target);
     setSwitching(true);
     setErrorText(null);
 
-    abortNonPcRemoteVoiceRefresh();
-    beginSharedVoicePrimarySwitch();
+    abortGenRefreshController(gen);
+    clearGenRetryTimer(gen);
+    gen.switchInFlightCount += 1;
     let ranPostSaveSync = false;
     let postSaveSyncCtrl: AbortController | null = null;
+
+    const scheduleBoundedPostSaveRetry = () => {
+      if (!isSameSwitchContext()) return;
+      if (gen.retryTimer !== null) return;
+      if (gen.retryAttempt >= SHARED_VOICE_POST_SAVE_SYNC_RETRY_DELAYS_MS.length) {
+        return;
+      }
+      const delayMs = SHARED_VOICE_POST_SAVE_SYNC_RETRY_DELAYS_MS[gen.retryAttempt]!;
+      gen.retryAttempt += 1;
+      clearGenRetryTimer(gen);
+      gen.retryTimer = setTimeout(() => {
+        gen.retryTimer = null;
+        if (!isSameSwitchContext()) return;
+        const retryCtrl = new AbortController();
+        syncAbortRef.current = retryCtrl;
+        void refreshRemoteVoiceProviders({
+          timeoutMs: NON_PC_VOICE_REFRESH_TIMEOUT_MS,
+          signal: retryCtrl.signal,
+        }).then((afterRetry) => {
+          if (syncAbortRef.current === retryCtrl) {
+            syncAbortRef.current = null;
+          }
+          if (!isSameSwitchContext() || retryCtrl.signal.aborted) return;
+          if (afterRetry.primaryDeviceId === target.deviceId) {
+            if (!afterRetry.loading) {
+              gen.protectConfirmedPrimaryUntilSync = false;
+            }
+            gen.lastKnownPrimaryDeviceId = target.deviceId;
+            gen.hasResolvedSnapshot = true;
+            return;
+          }
+          applyConfirmedPrimaryRemoteVoiceProvider(target.deviceId);
+          scheduleBoundedPostSaveRetry();
+        });
+      }, delayMs);
+    };
+    gen.scheduleRetryFn = scheduleBoundedPostSaveRetry;
+
     try {
       await selectPrimaryRemoteVoiceProvider(target.deviceId);
       if (!isSameSwitchContext()) {
         return;
       }
+
+      // PUT succeeded for this generation: persist confirmed primary before reconciling any overlapping GET.
+      gen.confirmedPrimaryDeviceId = target.deviceId;
+      gen.lastKnownPrimaryDeviceId = target.deviceId;
+      gen.hasResolvedSnapshot = true;
+      gen.retryAttempt = 0;
+      setConfirmedPrimaryDeviceId(target.deviceId);
+
       const afterSave = typeof getRemoteVoiceState === 'function' ? getRemoteVoiceState() : null;
       if (afterSave && (afterSave.primaryDeviceId !== target.deviceId || afterSave.loading)) {
         ranPostSaveSync = true;
+        gen.protectConfirmedPrimaryUntilSync = true;
         postSaveSyncCtrl = new AbortController();
         syncAbortRef.current = postSaveSyncCtrl;
-        await refreshRemoteVoiceProviders({
-          timeoutMs: 4_000,
+        const syncPreFetchedAt = afterSave.fetchedAt;
+        const afterSync = await refreshRemoteVoiceProviders({
+          timeoutMs: NON_PC_VOICE_REFRESH_TIMEOUT_MS,
           signal: postSaveSyncCtrl.signal,
         });
+        if (!isSameSwitchContext()) {
+          return;
+        }
+        if (
+          afterSync.primaryDeviceId === target.deviceId
+          && (!afterSync.loading || afterSync.fetchedAt > syncPreFetchedAt)
+        ) {
+          if (!afterSync.loading) {
+            gen.protectConfirmedPrimaryUntilSync = false;
+          }
+          gen.lastKnownPrimaryDeviceId = target.deviceId;
+        } else {
+          // Post-save readback failed/timed out or returned a stale primary; restore confirmed primary
+          // locally without resetting active capture or repeating PUT, and schedule bounded readback retries.
+          applyConfirmedPrimaryRemoteVoiceProvider(target.deviceId);
+          scheduleBoundedPostSaveRetry();
+        }
       }
       if (isSameSwitchContext()) {
         setPendingTarget(null);
@@ -400,24 +551,27 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
       if (isSameSwitchContext()) {
         setPendingTarget(null);
         setErrorText(t('settings.shared_voice_upgrade_error'));
-      } else if (_appIdentityEpoch !== appEpoch) {
-        // Account/server changed while A's PUT rejected and remote-voice-client rolled back primaryDeviceId.
-        if (_activeAppIdentityKey === null) {
+      } else if (_currentGen !== gen) {
+        // Account/server changed while old generation PUT rejected and remote-voice-client rolled back primaryDeviceId.
+        // Restore or refresh ONLY on the active generation without cancelling any live in-flight GET on it.
+        const activeGen = _currentGen;
+        if (!activeGen.active || activeGen.identityKey === null) {
           resetRemoteVoiceClientForTesting();
-        } else if (typeof getRemoteVoiceState === 'function' && getRemoteVoiceState().providers.length === 0) {
-          resetRemoteVoiceClientForTesting();
-          _activeAppRefreshFn?.(true);
+        } else if (activeGen.hasResolvedSnapshot) {
+          applyConfirmedPrimaryRemoteVoiceProvider(
+            activeGen.confirmedPrimaryDeviceId ?? activeGen.lastKnownPrimaryDeviceId,
+          );
         } else {
-          _activeAppRefreshFn?.(true);
+          applyConfirmedPrimaryRemoteVoiceProvider(null);
+          activeGen.refreshFn?.({ forceBypassThrottle: true, preserveInFlight: true });
         }
       }
     } finally {
       if (syncAbortRef.current === postSaveSyncCtrl) {
         syncAbortRef.current = null;
       }
-      endSharedVoicePrimarySwitch({
+      endGenerationSwitch(gen, {
         flushDeferred: isSameSwitchContext() && !ranPostSaveSync,
-        expectedIdentityKey: switchIdentity,
       });
       if (isSameSwitchContext()) {
         setSwitching(false);
