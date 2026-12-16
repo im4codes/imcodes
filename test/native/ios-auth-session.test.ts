@@ -52,7 +52,11 @@ public protocol CAPBridgedPlugin {
 public class CAPPluginCall: NSObject {
     public func getString(_ key: String) -> String? { nil }
     public func getBool(_ key: String) -> Bool? { nil }
+    public func getInt(_ key: String) -> Int? { nil }
+    public func getInt(_ key: String, _ defaultValue: Int) -> Int { defaultValue }
     public func getDouble(_ key: String) -> Double? { nil }
+    public func getArray(_ key: String) -> [Any]? { nil }
+    public func getArray(_ key: String, _ defaultValue: [Any]) -> [Any] { defaultValue }
     public func resolve(_ data: [String: Any] = [:]) {}
     public func reject(_ message: String) {}
 }

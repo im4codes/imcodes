@@ -141,9 +141,10 @@ describe('codex-responses-proxy', () => {
     const reader = hangRes.body!.getReader();
     await reader.read();
     abortController.abort();
-    await new Promise((r) => setTimeout(r, 80));
+    await vi.waitFor(() => {
+      expect(upstreamAborted).toBe(true);
+    }, { timeout: 2000, interval: 10 });
     expect(upstreamHit).toBe(2);
-    expect(upstreamAborted).toBe(true);
 
     unregisterSessionCodexProxyRoute('deck_test_proxy');
     expect(getCodexResponsesProxyRouteCount()).toBe(0);

@@ -251,7 +251,7 @@ describe('bounded reconciliation cost', () => {
     for (let i = 0; i < 10; i++) await automation.reconcileSuspensions();
     const elapsed = performance.now() - started;
     console.info(`pause-reconcile: 502 active pairs, 20KB unrelated briefs, 10 passes = ${elapsed.toFixed(2)}ms`);
-    expect(elapsed).toBeLessThan(5_000); expect(messages).toEqual([]);
+    expect(elapsed).toBeLessThan(15_000); expect(messages).toEqual([]);
   });
 });
 

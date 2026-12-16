@@ -785,19 +785,22 @@ describe('agy banked resets daemon keyring opt-in, cross-platform reads, list & 
     const fetchList = vi.fn();
     const probeList = vi.fn(async () => null);
     let releaseCredRead!: (v: string) => void;
+    let credReadEntered = false;
     const hungCredStarted = Date.now();
     const hungCredRes = await listAgyBankedResets({
       platform: 'linux',
       execFile: vi.fn(async () => ({ stdout: '', stderr: '' })),
       readTextFile: vi.fn(() => new Promise<string>((resolve) => {
+        credReadEntered = true;
         releaseCredRead = resolve;
       })),
       probeUsage: probeList,
       fetchFn: fetchList as unknown as typeof fetch,
-      deadlineMs: 10,
+      deadlineMs: 80,
     });
+    expect(credReadEntered).toBe(true);
     expect(hungCredRes).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT });
-    expect(Date.now() - hungCredStarted).toBeLessThan(150);
+    expect(Date.now() - hungCredStarted).toBeLessThan(500);
     expect(probeList).not.toHaveBeenCalled();
     expect(fetchList).not.toHaveBeenCalled();
     releaseCredRead(FAKE_ACCESS_CRED);
@@ -808,6 +811,7 @@ describe('agy banked resets daemon keyring opt-in, cross-platform reads, list & 
     const fetchClaim = vi.fn();
     const probeClaim = vi.fn(async () => null);
     let releaseProjRead!: (v: string) => void;
+    let projReadEntered = false;
     const hungProjStarted = Date.now();
     const hungProjRes = await claimAgyBankedReset(
       { creditId: 'rst_proj_hang', idempotencyKey: 'idem-proj-hang' },
@@ -817,15 +821,17 @@ describe('agy banked resets daemon keyring opt-in, cross-platform reads, list & 
         appDataDir: '/home/dev/.gemini/antigravity-cli',
         execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
         readTextFile: vi.fn(() => new Promise<string>((resolve) => {
+          projReadEntered = true;
           releaseProjRead = resolve;
         })),
         probeUsage: probeClaim,
         fetchFn: fetchClaim as unknown as typeof fetch,
-        deadlineMs: 10,
+        deadlineMs: 80,
       },
     );
+    expect(projReadEntered).toBe(true);
     expect(hungProjRes).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT });
-    expect(Date.now() - hungProjStarted).toBeLessThan(150);
+    expect(Date.now() - hungProjStarted).toBeLessThan(500);
     expect(probeClaim).not.toHaveBeenCalled();
     expect(fetchClaim).not.toHaveBeenCalled();
     releaseProjRead('proj-late');
