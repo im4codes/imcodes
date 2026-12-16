@@ -486,7 +486,6 @@ export const MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE = [
   'test/node/edge-local-panel-template.test.ts',
   'test/node/legacy-upgrade-rescue.test.ts',
   'test/node/local-panel-page-bundle.test.ts',
-  'test/node/machine-exec-worker.test.ts',
   'test/node/remote-desktop-display-enumeration.test.ts',
   'test/node/remote-desktop-shell-launch.test.ts',
   'test/node/remote-desktop-worker-bootstrap-order.test.ts',
@@ -532,7 +531,6 @@ export const MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE = [
  * `test/ci-unit-sharding.test.ts`.
  */
 export const MACOS_CORE_CROSS_PLATFORM_LINUX_COVERED_EXCLUDE = [
-  'src/agent/claude-usage-quota.test.ts',
   'src/agent/grok-usage-quota.test.ts',
   'src/agent/muse-usage-quota.test.ts',
   'src/daemon/ack-outbox.test.ts',
@@ -555,7 +553,6 @@ export const MACOS_CORE_CROSS_PLATFORM_LINUX_COVERED_EXCLUDE = [
   'test/daemon/cc-presets.test.ts',
   'test/daemon/core-lane-inbox-faults.test.ts',
   'test/daemon/core-lane-inbox.test.ts',
-  'test/daemon/direct-file-transfer-stall-proof.test.ts',
   'test/daemon/file-transfer-upload-registry-recovery.test.ts',
   'test/daemon/p2p-artifact-identity-persistence.test.ts',
   'test/daemon/p2p-config-store.test.ts',
