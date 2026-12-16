@@ -1,7 +1,8 @@
 /** @vitest-environment jsdom */
 import { createRequire } from 'node:module';
-import { readFileSync, existsSync, mkdirSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SharedStateIndicator } from '../src/components/SharedStateIndicator.js';
@@ -303,10 +304,16 @@ describe('Chromium responsive layout and interaction verification', () => {
       return null;
     }
 
-    const artifactDir = process.env.ARTIFACT_DIR || resolve(__dirname, '../artifacts/screenshots');
-    if (!existsSync(artifactDir)) {
+    const explicitArtifactDir = process.env.ARTIFACT_DIR?.trim();
+    const artifactDir = explicitArtifactDir || mkdtempSync(join(tmpdir(), 'imcodes-nav-screenshots-'));
+    if (explicitArtifactDir && !existsSync(artifactDir)) {
       mkdirSync(artifactDir, { recursive: true });
     }
+    const cleanup = () => {
+      if (!explicitArtifactDir) {
+        rmSync(artifactDir, { recursive: true, force: true });
+      }
+    };
 
     const similarNames = ['vm-101', 'vm-102', 'vm-103', 'vm-104'];
     const mediumName = 'Worker-lab17';
@@ -555,6 +562,7 @@ describe('Chromium responsive layout and interaction verification', () => {
     return {
       playwright,
       artifactDir,
+      cleanup,
       similarNames,
       mediumName,
       longName,
@@ -841,6 +849,7 @@ describe('Chromium responsive layout and interaction verification', () => {
       }
     } finally {
       await browser.close();
+      harness.cleanup();
     }
   }, 45_000);
 
@@ -1086,6 +1095,7 @@ describe('Chromium responsive layout and interaction verification', () => {
           expect(await page.locator('.server-icon-upgrade').count()).toBe(3);
     } finally {
       await browser.close();
+      harness.cleanup();
     }
   }, 45_000);
 });
