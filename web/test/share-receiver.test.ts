@@ -662,10 +662,25 @@ describe('share-receiver service', () => {
       const httpRes = await uploadFile('srv-1', staged, undefined, 'cid-staged-http', undefined, undefined, undefined, { skipR2Fallback: true });
       expect(httpRes.attachment.daemonPath).toBe('/tmp/staged-doc.txt');
       expect(sentBodies[0]).toBeInstanceOf(FormData);
+      const readBlobText = async (blob: Blob): Promise<string> => {
+        if (typeof blob.text === 'function') {
+          return blob.text();
+        }
+        if (typeof FileReader !== 'undefined') {
+          return new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+            reader.onerror = () => reject(reader.error ?? new Error('FileReader failed'));
+            reader.readAsText(blob);
+          });
+        }
+        return new Response(blob).text();
+      };
+
       const sentForm = sentBodies[0] as FormData;
       const uploadedBlob = sentForm.get('file');
       expect(uploadedBlob).toBeInstanceOf(Blob);
-      expect(await (uploadedBlob as Blob).text()).toBe(content.toString('utf8'));
+      expect(await readBlobText(uploadedBlob as Blob)).toBe(content.toString('utf8'));
 
       // 2. Test R2 XHR upload path (multipart/single-part share uploadBlobViaXhr)
       sentBodies.length = 0;
@@ -706,7 +721,7 @@ describe('share-receiver service', () => {
       });
       expect(r2Res?.attachment.daemonPath).toBe('/tmp/staged-doc.txt');
       expect(sentBodies[0]).toBeInstanceOf(Blob);
-      expect(await (sentBodies[0] as Blob).text()).toBe(content.toString('utf8'));
+      expect(await readBlobText(sentBodies[0] as Blob)).toBe(content.toString('utf8'));
     } finally {
       vi.stubGlobal('XMLHttpRequest', OriginalXhr);
     }
