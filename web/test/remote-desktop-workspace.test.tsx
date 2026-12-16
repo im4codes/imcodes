@@ -1876,4 +1876,34 @@ describe('RemoteDesktopWorkspace', () => {
     expect(standaloneView.container.querySelector('.remote-desktop-workspace-tabbar')?.hasAttribute('hidden')).toBe(false);
     standaloneView.unmount();
   });
+
+  it('prevents vertical scrollbar stepper in workspace tablist while preserving horizontal scroll and active bottom seam', () => {
+    const workspaceCss = readFileSync(
+      resolve(__dirname, '../src/components/remote-desktop-workspace.css'),
+      'utf8',
+    ).replace(/\/\*[\s\S]*?\*\//g, '');
+
+    const desktopCss = workspaceCss.slice(0, workspaceCss.indexOf('@media (max-width: 700px)'));
+    const mobileCss = workspaceCss.slice(workspaceCss.indexOf('@media (max-width: 700px)'));
+
+    const desktopTablistRule = desktopCss.match(/\.remote-desktop-workspace-tabbar\s*>\s*\[role="tablist"\]\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(desktopTablistRule).toContain('overflow-x: auto');
+    expect(desktopTablistRule).toContain('overflow-y: hidden');
+    expect(desktopTablistRule).toContain('scrollbar-width: none');
+    expect(desktopTablistRule).toContain('margin-bottom: -1px');
+
+    const webkitScrollbarRule = desktopCss.match(/\.remote-desktop-workspace-tabbar\s*>\s*\[role="tablist"\]::-webkit-scrollbar\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(webkitScrollbarRule).toContain('display: none');
+
+    const hostTabRules = Array.from(
+      desktopCss.matchAll(/^\.remote-desktop-workspace-host-tab\s*\{[^}]*\}/gm),
+    ).map((m) => m[0]).join('\n');
+    expect(hostTabRules).toContain('margin-bottom: 0');
+    expect(hostTabRules).not.toContain('margin-bottom: -1px');
+
+    const mobileTablistRule = mobileCss.match(/\.remote-desktop-workspace-tabbar\s*>\s*\[role="tablist"\]\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(mobileTablistRule).toContain('overflow-x: auto');
+    expect(mobileTablistRule).toContain('overflow-y: hidden');
+    expect(mobileTablistRule).toContain('scrollbar-width: none');
+  });
 });
