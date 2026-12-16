@@ -18496,7 +18496,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [closeControlledNodes, scheduleMainChatScrollToBottom]);
   const returnToMainWindowRef = useRef(returnToMainWindow);
   returnToMainWindowRef.current = returnToMainWindow;
-  const handleOpenApiKeys = useCallback(() => {
+  const openDashboardTab = useCallback((tab: DashboardTab) => {
+    setShowWorkspacePicker(false);
     setShowDownloadsModal(false);
     setShowSettingsPage(false);
     setShowUsageSummaryPage(false);
@@ -18515,8 +18516,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     handleBackToDashboard();
     closeSidebar();
     requestedDashboardTabNonceRef.current += 1;
-    setRequestedDashboardTab({ tab: 'keys', nonce: requestedDashboardTabNonceRef.current });
+    setRequestedDashboardTab({ tab, nonce: requestedDashboardTabNonceRef.current });
   }, [closeControlledNodes, closeSidebar, handleBackToDashboard]);
+  const handleOpenApiKeys = useCallback(() => {
+    openDashboardTab('keys');
+  }, [openDashboardTab]);
+  const handleOpenBindServer = useCallback(() => {
+    openDashboardTab('devices');
+  }, [openDashboardTab]);
   const jumpToAskQuestionSession = useCallback((sessionName: string) => {
     setManualDashboard(false);
     setShowTaskMode(false);
@@ -19056,9 +19063,33 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     selectAggregateTabRef.current(aggTab);
   }, [isWorkspaceSharedServer]);
 
+  const hasSelectableSharedEntry = useMemo(
+    () => sharedEntries.some((entry) => entry.status === 'active' && !deniedSharedEntryIds.has(entry.id)),
+    [sharedEntries, deniedSharedEntryIds],
+  );
+  const hasActiveOwnedOrCompanionServer = useMemo(
+    () => unifiedServers.some((srv) => !srv.isSharedIn),
+    [unifiedServers],
+  );
+  const hasNoAvailableServers = serversLoaded
+    && sharedEntriesLoaded
+    && !hasActiveOwnedOrCompanionServer
+    && !hasSelectableSharedEntry;
+
   const handleOpenWorkspacePicker = useCallback(() => {
+    if (hasNoAvailableServers) {
+      setShowWorkspacePicker(false);
+      handleOpenBindServer();
+      return;
+    }
     setShowWorkspacePicker(true);
-  }, []);
+  }, [handleOpenBindServer, hasNoAvailableServers]);
+
+  useEffect(() => {
+    if (!showWorkspacePicker || !hasNoAvailableServers) return;
+    setShowWorkspacePicker(false);
+    handleOpenBindServer();
+  }, [showWorkspacePicker, hasNoAvailableServers, handleOpenBindServer]);
 
   const handleCloseWorkspacePicker = useCallback(() => {
     setShowWorkspacePicker(false);

@@ -325,6 +325,9 @@ describe('App Workspace Aggregate integration', () => {
       if (url.endsWith('/api/auth/user/me')) {
         return makeJsonResponse({ id: 'user-ws-1', username: 'k1' });
       }
+      if (url.endsWith('/api/auth/user/me/keys')) {
+        return makeJsonResponse({ keys: [] });
+      }
       if (url.endsWith('/api/server')) {
         return makeJsonResponse({
           servers: [
@@ -3144,5 +3147,218 @@ describe('App Workspace Aggregate integration', () => {
     expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
     expect(screen.getByTestId('workspace-tab-server-srv-1::deck_alpha_brain')).toBeTruthy();
     expect(openedShareTargets).toHaveLength(1);
+  }, 20_000);
+
+  it('redirects directly to Dashboard devices (bind server) page when clicking Workspace add with 0 owned servers and 0 shared entries', async () => {
+    const now = Date.now();
+    localStorage.removeItem('rcc_server');
+    localStorage.removeItem('rcc_session');
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: { version: 1, items: [] },
+      t: now,
+    }));
+    const baseFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/server')) {
+        return makeJsonResponse({ servers: [] });
+      }
+      return baseFetch(input, init);
+    });
+
+    const { App } = await import('../src/app.js');
+    const { container } = render(<App />);
+
+    // Initially lands on Dashboard devices tab with GettingStarted bind-server guide.
+    const keysTab = await screen.findByRole('tab', { id: 'dashboard-tab-keys' }).catch(() => null)
+      ?? await waitFor(() => {
+        const el = container.querySelector('#dashboard-tab-keys') as HTMLElement | null;
+        expect(el).toBeTruthy();
+        return el!;
+      });
+    expect(container.querySelector('.getting-started-card')).toBeTruthy();
+
+    // Switch Dashboard to API Keys tab first to verify add-redirect forces switch back to devices tab.
+    fireEvent.click(keysTab);
+    await waitFor(() => {
+      expect(container.querySelector('#dashboard-tab-keys')?.getAttribute('aria-selected')).toBe('true');
+    });
+
+    // Enter Aggregated Workbench (empty state).
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('workspace-empty-state')).toBeTruthy();
+    });
+
+    // Click empty-state "+ Add sessions" CTA -> exits Workspace, skips empty picker modal, lands on Dashboard devices tab (<GettingStarted />).
+    fireEvent.click(screen.getByTestId('workspace-empty-add-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(container.querySelector('#dashboard-tab-devices')?.getAttribute('aria-selected')).toBe('true');
+      expect(container.querySelector('.getting-started-card')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('workspace-picker-overlay')).toBeNull();
+
+    // Switch back to keys, re-enter Workspace, and click top bar "+ Add sessions" button -> also redirects to devices tab.
+    fireEvent.click(container.querySelector('#dashboard-tab-keys')!);
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    const topAddBtn = await screen.findByTestId('workspace-add-session-btn');
+    fireEvent.click(topAddBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(container.querySelector('#dashboard-tab-devices')?.getAttribute('aria-selected')).toBe('true');
+      expect(container.querySelector('.getting-started-card')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('workspace-picker-overlay')).toBeNull();
+  }, 20_000);
+
+  it('still opens WorkspaceSessionPickerModal when 0 owned servers exist but an active non-denied shared entry is available', async () => {
+    const now = Date.now();
+    localStorage.removeItem('rcc_server');
+    localStorage.removeItem('rcc_session');
+    sharedEntriesState.push({
+      id: 'entry-only-share',
+      shareId: 'sh-only',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      target: { kind: 'main', sessionName: 'deck_shared_a' },
+      targetLabel: 'Shared A',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: { version: 1, items: [] },
+      t: now,
+    }));
+    const baseFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/server')) {
+        return makeJsonResponse({ servers: [] });
+      }
+      return baseFetch(input, init);
+    });
+
+    const { App } = await import('../src/app.js');
+    const { container } = render(<App />);
+
+    await waitFor(() => {
+      expect(container.querySelector('#dashboard-tab-devices')).toBeTruthy();
+    });
+
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-empty-add-btn')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId('workspace-empty-add-btn'));
+    expect(await screen.findByTestId('workspace-picker-overlay')).toBeTruthy();
+    expect(screen.getByTestId('workspace-picker-item-srv-shared-deck_shared_a')).toBeTruthy();
+    expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+  }, 20_000);
+
+  it('redirects to bind-server page when 0 owned servers exist and the only shared entry is denied, and avoids premature redirect while /api/shares is loading', async () => {
+    const now = Date.now();
+    localStorage.removeItem('rcc_server');
+    localStorage.removeItem('rcc_session');
+
+    // Case A: Only shared entry fails with 403 -> deniedSharedEntryIds contains it -> clicking add redirects to Dashboard devices tab.
+    sharedEntriesState.push({
+      id: 'entry-denied',
+      shareId: 'sh-denied',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      target: { kind: 'main', sessionName: 'deck_shared_denied' },
+      targetLabel: 'Denied Share',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    sharedOpenOverrides.set('deck_shared_denied', async () => makeJsonResponse({ error: 'Share access denied' }, 403));
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-shared', sessionName: 'deck_shared_denied', serverName: 'Partner Box', label: 'Denied Share', project: 'denied', agentType: 'claude-code', addedAt: 1 },
+        ],
+      },
+      t: now,
+    }));
+    const baseFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/server')) {
+        return makeJsonResponse({ servers: [] });
+      }
+      return baseFetch(input, init);
+    });
+
+    const { App } = await import('../src/app.js');
+    const firstRender = render(<App />);
+
+    // Enter Workspace -> auto-opens denied share -> 403 puts entry-denied into deniedSharedEntryIds
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(openedShareTargets.length).toBeGreaterThanOrEqual(1);
+    });
+    // Click top bar + Add sessions -> all shared entries are denied and 0 owned servers -> redirects to Dashboard devices tab
+    fireEvent.click(await screen.findByTestId('workspace-add-session-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(firstRender.container.querySelector('#dashboard-tab-devices')?.getAttribute('aria-selected')).toBe('true');
+    });
+    expect(screen.queryByTestId('workspace-picker-overlay')).toBeNull();
+    firstRender.unmount();
+    cleanup();
+
+    // Case B: While /api/shares is still pending (sharedEntriesLoaded=false), clicking add does not jump prematurely;
+    // once /api/shares resolves empty, the empty picker closes and redirects to bind-server page.
+    vi.resetModules();
+    wsInstances.length = 0;
+    sharedEntriesState.length = 0;
+    let resolveShares!: (res: Response) => void;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/server')) {
+        return makeJsonResponse({ servers: [] });
+      }
+      if (url.endsWith('/api/shares')) {
+        return await new Promise<Response>((resolve) => {
+          resolveShares = resolve;
+        });
+      }
+      return baseFetch(input, init);
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: { version: 1, items: [] },
+      t: now,
+    }));
+
+    const { App: App2 } = await import('../src/app.js');
+    const secondRender = render(<App2 />);
+    await waitFor(() => {
+      expect(secondRender.container.querySelector('#dashboard-tab-devices')).toBeTruthy();
+    });
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    fireEvent.click(await screen.findByTestId('workspace-empty-add-btn'));
+
+    // Still loading /api/shares -> stays in Workspace with picker open (no premature redirect)
+    expect(await screen.findByTestId('workspace-picker-overlay')).toBeTruthy();
+    expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+
+    // Finish /api/shares with empty list -> closes empty picker and jumps to Dashboard devices (<GettingStarted />)
+    act(() => {
+      resolveShares(makeJsonResponse({ entries: [] }));
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('workspace-picker-overlay')).toBeNull();
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(secondRender.container.querySelector('#dashboard-tab-devices')?.getAttribute('aria-selected')).toBe('true');
+      expect(secondRender.container.querySelector('.getting-started-card')).toBeTruthy();
+    });
   }, 20_000);
 });
