@@ -7967,7 +7967,7 @@ mod tests {
             .unwrap();
         assert_eq!(term1["type"], REMOTE_DESKTOP_MSG_TERMINAL);
         assert_eq!(term1["reason"], "protected_desktop");
-        wait_for_worker_handle_cleared(&bridge.inner, false, "protected_desktop disconnect").await;
+        wait_for_worker_handle_cleared(&bridge.inner, true, "protected_desktop disconnect").await;
         assert!(bridge.inner.worker_handle.lock().await.is_none());
         assert_eq!(spawn_count.load(Ordering::Acquire), 1);
 
@@ -14851,7 +14851,7 @@ mod tests {
         assert_eq!(term_c["detail"], "initial_negotiation_budget_exceeded");
 
         // Wait past offer_timeout (120ms) so watchdog escalates the wedged STOP to gen 2 cleanup.
-        wait_for_worker_handle_cleared(&bridge.inner, false, "wedged STOP gen 2 recycle").await;
+        wait_for_worker_handle_cleared(&bridge.inner, true, "wedged STOP gen 2 recycle").await;
         assert!(
             out_rx.try_recv().is_err(),
             "watchdog backstop on wedged STOP must not double-emit terminal"
@@ -15637,25 +15637,56 @@ mod tests {
         eprintln!("--- RD_LOG ---\n{rd_log}--- OCU_LOG ---\n{ocu_log}");
     }
 
+    async fn wait_for_worker_handle_cleared_with_timeout(
+        inner: &BridgeInner,
+        require_fence_idle: bool,
+        context: &str,
+        timeout: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let waited = tokio::time::timeout_at(deadline, async {
+            loop {
+                let worker_none = inner.worker_handle.lock().await.is_none();
+                let fence_idle = !require_fence_idle
+                    || inner.fence.lock().unwrap().is_completely_idle();
+                if worker_none && fence_idle && tokio::time::Instant::now() <= deadline {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if waited.is_err() {
+            panic!("timed out waiting for worker cleanup ({context}) within {timeout:?}");
+        }
+    }
+
     async fn wait_for_worker_handle_cleared(
         inner: &BridgeInner,
         require_fence_idle: bool,
         context: &str,
     ) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let worker_none = inner.worker_handle.lock().await.is_none();
-            let fence_idle = !require_fence_idle
-                || inner.fence.lock().unwrap().is_completely_idle();
-            if worker_none && fence_idle {
-                return;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                panic!(
-                    "timed out waiting for worker cleanup ({context}): worker_none={worker_none}, fence_idle={fence_idle}"
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_worker_handle_cleared_with_timeout(
+            inner,
+            require_fence_idle,
+            context,
+            Duration::from_secs(2),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "timed out waiting for worker cleanup (counterexample_pending_cleanup)")]
+    async fn wait_for_worker_handle_cleared_panics_at_deadline_when_fence_still_pending() {
+        let dir = std::env::temp_dir().join(format!("imcodes_rd_wait_timeout_{}", Uuid::new_v4()));
+        let bridge = EdgeRemoteDesktopBridge::new(test_cfg(&dir), Arc::new(Mutex::new(test_cred())));
+        bridge.inner.fence.lock().unwrap().pending_cleanups.insert(99);
+        wait_for_worker_handle_cleared_with_timeout(
+            &bridge.inner,
+            true,
+            "counterexample_pending_cleanup",
+            Duration::from_millis(60),
+        )
+        .await;
     }
 }
