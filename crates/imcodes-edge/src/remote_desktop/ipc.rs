@@ -6537,7 +6537,8 @@ mod tests {
             "sessionId": "sess_offer",
             "capability": prep_offer["capability"],
             "mode": "control",
-            "inputEpoch": 1
+            "inputEpoch": 1,
+            "reason": "initial"
         })
         .to_string();
         assert!(matches!(
