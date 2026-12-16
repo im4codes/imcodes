@@ -5728,37 +5728,178 @@ async fn real_ffmpeg_two_frame_gop_and_backpressure_chain_protection_heal_to_acc
         );
         let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
 
-        // Wait until [IDR(red), P1(green)] sit unconsumed in queue (len == 2), then push P2(blue)
-        // under backpressure WITHOUT popping first!
+        // Subcase 1A (pre-repair drain): [IDR(red), P1(green)] sit unconsumed in queue (len == 2),
+        // P2(blue) is rejected under backpressure (dropped >= 1), consumer drains [IDR(red), P1(green)]
+        // BEFORE repair IDR(blue) arrives, then receives standalone IDR(blue) -> 3 clean frames.
         let d = tokio::time::Instant::now() + Duration::from_secs(4);
         while q.len() < 2 && tokio::time::Instant::now() < d {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(q.len(), 2, "expected [IDR, P1] buffered in 2-slot queue");
+        tokio::time::sleep(Duration::from_millis(220)).await;
 
         trigger_tx.send(f_blue.clone()).unwrap();
-        // Wait long enough for FFmpeg to produce P2 (rejected without evicting P1) + repair IDR(blue) after min_interval!
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        let drop1_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while plugin.video.dropped_frames_count() < 1 && tokio::time::Instant::now() < drop1_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(plugin.video.dropped_frames_count() >= 1, "P2 must be dropped before evicting P1");
 
-        let mut collected = Vec::new();
+        let mut pre_repair = Vec::new();
         while q.len() > 0 {
-            collected.push(q.pop().await.unwrap());
+            pre_repair.push(q.pop().await.unwrap());
         }
-        if collected.len() == 2 {
-            // If repair IDR fired slightly after initial sleep, await the repair IDR explicitly.
-            collected.push(timeout(Duration::from_secs(3), q.pop()).await.unwrap().unwrap());
+        if pre_repair.len() == 2 {
+            // Repair IDR arrives once min_interval expires.
+            let repair = timeout(Duration::from_secs(3), q.pop()).await.unwrap().unwrap();
+            pre_repair.push(repair);
+            assert_eq!(pre_repair[0].keyframe, Some(true));
+            assert_eq!(pre_repair[1].keyframe, Some(false));
+            assert_eq!(pre_repair[2].keyframe, Some(true));
+            assert!(pre_repair[2].seq > pre_repair[1].seq);
+            let samples = decode_rgb_samples(&pre_repair);
+            assert_eq!(samples.len(), 3);
+            assert!(samples[0].0 > 180 && samples[0].1 < 60 && samples[0].2 < 60, "frame 0 red: {:?}", samples[0]);
+            // FFmpeg lavfi color=c=green is #008000 (G~128), NOT #00FF00 (and NOT (16,235,16) corruption).
+            assert!((105..=160).contains(&samples[1].1) && samples[1].0 < 40 && samples[1].2 < 40, "frame 1 green: {:?}", samples[1]);
+            assert!(samples[2].2 > 180 && samples[2].0 < 60 && samples[2].1 < 60, "frame 2 blue: {:?}", samples[2]);
+        } else {
+            // If repair already purged [IDR, P1] under extreme scheduler jitter, must hold only valid IDR(blue).
+            assert_eq!(pre_repair.len(), 1);
+            assert_eq!(pre_repair[0].keyframe, Some(true));
+            let samples = decode_rgb_samples(&pre_repair);
+            assert!(samples[0].2 > 180 && samples[0].0 < 60 && samples[0].1 < 60, "repair IDR blue: {:?}", samples[0]);
         }
-        assert!(collected.len() >= 2);
-        // Any non-broken chain + repair IDR must end with a standalone keyframe=true decoding to blue,
-        // and the initial frames must decode cleanly to red/green with zero green-channel corruption.
-        let samples = decode_rgb_samples(&collected);
-        assert!(samples[0].0 > 180 && samples[0].1 < 60 && samples[0].2 < 60, "frame 0 must be red: {:?}", samples[0]);
-        let last = *samples.last().unwrap();
-        assert!(last.2 > 180 && last.0 < 60 && last.1 < 60, "final repair frame must decode accurate blue (no broken-P1 corruption): {samples:?}");
-        assert!(
-            collected.iter().any(|f| f.keyframe == Some(true) && f.seq > collected[0].seq),
-            "P2 backpressure eviction rejection must heal with standalone repair IDR"
+        plugin.shutdown().await;
+    }
+
+    // Subcase 1B (post-repair zero-consumption): consumer pops ZERO frames until AFTER repair IDR(blue)
+    // arrives into the still-full [IDR(red), P1(green)] queue. Queue MUST purge both IDR(red) AND
+    // orphan P1(green), leaving ONLY standalone [IDR(blue)] (never [P1(green), IDR(blue)]).
+    {
+        let (trigger_tx, trigger_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        struct ZeroConsumeBackpressureDriver {
+            initial: Vec<Vec<u8>>,
+            latest: Vec<u8>,
+            rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
+        }
+        impl driver::KvmDriver for ZeroConsumeBackpressureDriver {
+            fn driver_id(&self) -> &'static str { "bp0-mock" }
+            fn backend_id(&self) -> String { "onekvm".to_string() }
+            fn has_explicit_configuration(&self) -> bool { true }
+            fn probe(&self) -> futures_util::future::BoxFuture<'_, driver::KvmProbeResult> {
+                Box::pin(async {
+                    driver::KvmProbeResult {
+                        available: true,
+                        backend: Some("onekvm".to_string()),
+                        video_mjpeg: true,
+                        hid: true,
+                        ..Default::default()
+                    }
+                })
+            }
+            fn snapshot(&self) -> futures_util::future::BoxFuture<'_, Result<driver::KvmCapturedFrame, KvmError>> {
+                let jpg = self.latest.clone();
+                Box::pin(async move {
+                    Ok(driver::KvmCapturedFrame { jpeg_bytes: jpg, width: Some(640), height: Some(480) })
+                })
+            }
+            fn start_stream(
+                &self,
+                frame_tx: mpsc::Sender<Result<driver::KvmCapturedFrame, KvmError>>,
+                mut stop_rx: watch::Receiver<bool>,
+            ) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
+                let initial = self.initial.clone();
+                Box::pin(async move {
+                    for f in initial {
+                        if *stop_rx.borrow() { return Ok(()); }
+                        let _ = frame_tx.send(Ok(driver::KvmCapturedFrame { jpeg_bytes: f, width: Some(640), height: Some(480) })).await;
+                        tokio::time::sleep(Duration::from_millis(240)).await;
+                    }
+                    let mut rx = self.rx.lock().await.take().unwrap();
+                    loop {
+                        tokio::select! {
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow() { break; }
+                            }
+                            maybe = rx.recv() => {
+                                let Some(next) = maybe else { break; };
+                                let _ = frame_tx.send(Ok(driver::KvmCapturedFrame { jpeg_bytes: next, width: Some(640), height: Some(480) })).await;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            }
+            fn send_hid(&self, _: driver::KvmHidCommand) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn msd(&self, _: driver::KvmMsdRequest) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+            fn atx(&self, _: String) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+        }
+
+        let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+            Arc::new(ZeroConsumeBackpressureDriver {
+                initial: vec![f_red.clone(), f_green.clone()],
+                latest: f_blue.clone(),
+                rx: tokio::sync::Mutex::new(Some(trigger_rx)),
+            }),
+            encoder::KvmEncoderOptions {
+                ffmpeg_path: Some(ffmpeg_bin.clone()),
+                allow_constrained_1080p: false,
+            },
+        ));
+        let _ = plugin.probe_capabilities().await;
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let q = plugin.frame_queue();
+
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "v1", "requestId": "bp0", "codec": "h264", "fps": 5 }),
+            &out_tx,
+            &auth_rx,
         );
+        let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+
+        let d = tokio::time::Instant::now() + Duration::from_secs(4);
+        while q.len() < 2 && tokio::time::Instant::now() < d {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(q.len(), 2);
+        assert_eq!(plugin.video.dropped_frames_count(), 0);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+
+        trigger_tx.send(f_blue.clone()).unwrap();
+        // Wait WITHOUT popping until P2 rejected (+1) AND repair IDR(blue) purged [IDR(red), P1(green)] (+2) -> >= 3 drops!
+        let repair_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while plugin.video.dropped_frames_count() < 3 && tokio::time::Instant::now() < repair_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            plugin.video.dropped_frames_count() >= 3,
+            "expected >=3 total drops (rejected P2 + evicted IDR(red) + purged orphan P1(green)), got {}",
+            plugin.video.dropped_frames_count()
+        );
+        assert_eq!(
+            q.len(),
+            1,
+            "full queue after repair IDR enqueue must leave ONLY standalone [IDR(blue)] (no orphan P1(green))"
+        );
+
+        let only = timeout(Duration::from_secs(1), q.pop()).await.unwrap().unwrap();
+        assert_eq!(only.mime_type.as_str(), KVM_FRAME_MIME_H264);
+        assert_eq!(only.keyframe, Some(true));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(q.len(), 0, "static screen after repair IDR must emit no extra frames");
+
+        let samples = decode_rgb_samples(&[only]);
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0].2 > 180 && samples[0].0 < 60 && samples[0].1 < 60, "decoded post-repair IDR must be pure blue: {:?}", samples[0]);
         plugin.shutdown().await;
     }
 
@@ -6077,4 +6218,81 @@ fn f_red_again(ffmpeg_bin: &str) -> Vec<u8> {
         .unwrap();
     assert!(out.status.success());
     out.stdout
+}
+
+#[test]
+fn queue_eviction_and_chain_break_protect_complete_gop_with_zero_consumption() {
+    use super::encoder::{KvmFrameMimeType, KvmVideoCodec};
+    use super::video::{BoundedDropOldestFrameQueue, PendingVideoFrame, QueuePushOutcome};
+
+    let make_h264 = |seq: u64, kf: bool| PendingVideoFrame {
+        payload_bytes: vec![seq as u8],
+        mime_type: KvmFrameMimeType::H264,
+        codec: Some(KvmVideoCodec::H264),
+        keyframe: Some(kf),
+        width: Some(640),
+        height: Some(480),
+        seq,
+        timestamp_ms: 1000 + seq,
+        heartbeat: false,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+
+    // 1. Cap=2, zero consumption: [IDR1, P2] -> reject P3 (chain_broken=true) -> reject P4 even after
+    // draining -> repair IDR5 restores queue cleanly; and with ZERO consumption repair IDR5 purges
+    // BOTH IDR1 and orphan P2 leaving ONLY [IDR5].
+    let q = BoundedDropOldestFrameQueue::new(2);
+    q.reset_for_generation(1);
+    assert_eq!(q.push_drop_oldest_for_gen(1, make_h264(1, true)), QueuePushOutcome { dropped: 0, h264_chain_broken: false });
+    assert_eq!(q.push_drop_oldest_for_gen(1, make_h264(2, false)), QueuePushOutcome { dropped: 0, h264_chain_broken: false });
+    assert_eq!(q.push_drop_oldest_for_gen(1, make_h264(3, false)), QueuePushOutcome { dropped: 1, h264_chain_broken: true });
+    assert_eq!(q.len(), 2, "P3 rejection must keep [IDR1, P2] intact");
+
+    // Push repair IDR5 with ZERO prior consumption: MUST purge IDR1 AND orphan P2 -> only [IDR5]!
+    assert_eq!(q.push_drop_oldest_for_gen(1, make_h264(5, true)), QueuePushOutcome { dropped: 2, h264_chain_broken: false });
+    assert_eq!(q.len(), 1, "must purge orphan P2 when evicting IDR1");
+    let f5 = rt.block_on(q.pop()).unwrap();
+    assert_eq!(f5.seq, 5);
+    assert_eq!(f5.keyframe, Some(true));
+
+    // 2. Broken chain flag MUST reject trailing in-flight P-frames (P4) even after consumer drains [IDR1, P2],
+    // until a fresh IDR arrives.
+    q.reset_for_generation(2);
+    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(10, true)), QueuePushOutcome { dropped: 0, h264_chain_broken: false });
+    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(11, false)), QueuePushOutcome { dropped: 0, h264_chain_broken: false });
+    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(12, false)), QueuePushOutcome { dropped: 1, h264_chain_broken: true });
+    let d1 = rt.block_on(q.pop()).unwrap();
+    let d2 = rt.block_on(q.pop()).unwrap();
+    assert_eq!((d1.seq, d2.seq), (10, 11));
+    assert_eq!(q.len(), 0);
+    // In-flight P13 depends on dropped P12 -> MUST be rejected even though queue is empty!
+    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(13, false)), QueuePushOutcome { dropped: 1, h264_chain_broken: true });
+    assert_eq!(q.len(), 0);
+    // Fresh IDR14 heals the chain, then P15 is accepted!
+    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(14, true)), QueuePushOutcome { dropped: 0, h264_chain_broken: false });
+    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(15, false)), QueuePushOutcome { dropped: 0, h264_chain_broken: false });
+    assert_eq!(q.len(), 2);
+
+    // 3. Multi-GOP cap=3 eviction ([IDR1, P2, IDR3] + P4 -> purges [IDR1, P2], leaves [IDR3, P4]) and
+    // cap=2 multi-IDR eviction ([IDR1, IDR2] + IDR3 -> evicts only IDR1, leaves [IDR2, IDR3]).
+    let q3 = BoundedDropOldestFrameQueue::new(3);
+    q3.reset_for_generation(1);
+    assert_eq!(q3.push_drop_oldest_for_gen(1, make_h264(1, true)).dropped, 0);
+    assert_eq!(q3.push_drop_oldest_for_gen(1, make_h264(2, false)).dropped, 0);
+    assert_eq!(q3.push_drop_oldest_for_gen(1, make_h264(3, true)).dropped, 0);
+    assert_eq!(q3.push_drop_oldest_for_gen(1, make_h264(4, false)), QueuePushOutcome { dropped: 2, h264_chain_broken: false });
+    assert_eq!(q3.len(), 2);
+    let r1 = rt.block_on(q3.pop()).unwrap();
+    let r2 = rt.block_on(q3.pop()).unwrap();
+    assert_eq!((r1.seq, r1.keyframe, r2.seq, r2.keyframe), (3, Some(true), 4, Some(false)));
+
+    q.reset_for_generation(3);
+    assert_eq!(q.push_drop_oldest_for_gen(3, make_h264(20, true)).dropped, 0);
+    assert_eq!(q.push_drop_oldest_for_gen(3, make_h264(21, true)).dropped, 0);
+    assert_eq!(q.push_drop_oldest_for_gen(3, make_h264(22, true)), QueuePushOutcome { dropped: 1, h264_chain_broken: false });
+    assert_eq!(q.len(), 2);
+    let i1 = rt.block_on(q.pop()).unwrap();
+    let i2 = rt.block_on(q.pop()).unwrap();
+    assert_eq!((i1.seq, i1.keyframe, i2.seq, i2.keyframe), (21, Some(true), 22, Some(true)));
 }

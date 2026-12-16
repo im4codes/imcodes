@@ -243,10 +243,15 @@ pub struct QueuePushOutcome {
     pub h264_chain_broken: bool,
 }
 
+struct FrameQueueState {
+    frames: VecDeque<PendingVideoFrame>,
+    h264_chain_broken: bool,
+}
+
 /// Bounded drop-oldest outbound frame queue so slow WS links never accumulate frames in RAM.
 pub struct BoundedDropOldestFrameQueue {
     capacity: usize,
-    items: StdMutex<VecDeque<PendingVideoFrame>>,
+    items: StdMutex<FrameQueueState>,
     notify: Notify,
     closed: AtomicBool,
     active_generation: AtomicU64,
@@ -256,7 +261,10 @@ impl BoundedDropOldestFrameQueue {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
-            items: StdMutex::new(VecDeque::with_capacity(capacity.max(1))),
+            items: StdMutex::new(FrameQueueState {
+                frames: VecDeque::with_capacity(capacity.max(1)),
+                h264_chain_broken: false,
+            }),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
             active_generation: AtomicU64::new(0),
@@ -271,7 +279,8 @@ impl BoundedDropOldestFrameQueue {
     pub fn reset_for_generation(&self, gen: u64) {
         if let Ok(mut guard) = self.items.lock() {
             self.active_generation.store(gen, Ordering::Release);
-            guard.clear();
+            guard.frames.clear();
+            guard.h264_chain_broken = false;
         } else {
             self.active_generation.store(gen, Ordering::Release);
         }
@@ -312,49 +321,91 @@ impl BoundedDropOldestFrameQueue {
                     return QueuePushOutcome::default();
                 }
             }
+            let is_h264 = frame.mime_type == KvmFrameMimeType::H264;
             let incoming_is_kf = frame.keyframe == Some(true);
-            let protect_gop_chain = expected_gen.is_some()
-                && frame.mime_type == KvmFrameMimeType::H264
-                && !incoming_is_kf;
-            while guard.len() >= self.capacity {
-                if incoming_is_kf {
-                    guard.pop_front();
+            let protect_gop_chain = expected_gen.is_some() && is_h264 && !incoming_is_kf;
+
+            if protect_gop_chain && guard.h264_chain_broken {
+                // Once a delta chain has been broken under backpressure, reject all subsequent
+                // in-flight P-frames that depend on missing references until a fresh IDR arrives.
+                return QueuePushOutcome {
+                    dropped: 1,
+                    h264_chain_broken: true,
+                };
+            }
+
+            if incoming_is_kf {
+                if is_h264 {
+                    guard.h264_chain_broken = false;
+                }
+                while guard.frames.len() >= self.capacity {
+                    guard.frames.pop_front();
                     dropped += 1;
-                } else if protect_gop_chain {
-                    let last_kf_idx = guard.iter().rposition(|f| f.keyframe == Some(true));
-                    let safe_evict_idx = guard.iter().enumerate().position(|(idx, f)| {
-                        f.mime_type != KvmFrameMimeType::H264
-                            || last_kf_idx.is_some_and(|kf_idx| idx < kf_idx)
-                    });
-                    if let Some(idx) = safe_evict_idx {
-                        guard.remove(idx);
+                }
+                // Evicting the front IDR from a full queue (e.g. [IDR, P1] -> [P1]) leaves
+                // orphan delta frames whose reference was dropped; purge them too so slow
+                // consumers never decode broken P-frames before the new IDR.
+                if is_h264 && expected_gen.is_some() && dropped > 0 {
+                    while guard.frames.front().is_some_and(|f| {
+                        f.mime_type == KvmFrameMimeType::H264 && f.keyframe != Some(true)
+                    }) {
+                        guard.frames.pop_front();
+                        dropped += 1;
+                    }
+                }
+            } else {
+                while guard.frames.len() >= self.capacity {
+                    if protect_gop_chain {
+                        if let Some(idx) = guard
+                            .frames
+                            .iter()
+                            .position(|f| f.mime_type != KvmFrameMimeType::H264)
+                        {
+                            guard.frames.remove(idx);
+                            dropped += 1;
+                            continue;
+                        }
+                        let last_kf_idx =
+                            guard.frames.iter().rposition(|f| f.keyframe == Some(true));
+                        if last_kf_idx.is_some_and(|kf_idx| kf_idx > 0) {
+                            guard.frames.pop_front();
+                            dropped += 1;
+                            while guard.frames.front().is_some_and(|f| {
+                                f.mime_type == KvmFrameMimeType::H264
+                                    && f.keyframe != Some(true)
+                            }) {
+                                guard.frames.pop_front();
+                                dropped += 1;
+                            }
+                        } else {
+                            // Queue holds only intact active-GOP frames ([IDR, P1] or [P0, P1]);
+                            // drop incoming P-frame and mark chain broken until a fresh IDR arrives.
+                            guard.h264_chain_broken = true;
+                            return QueuePushOutcome {
+                                dropped: dropped + 1,
+                                h264_chain_broken: true,
+                            };
+                        }
+                    } else if let Some(non_kf_idx) = guard
+                        .frames
+                        .iter()
+                        .position(|f| f.keyframe != Some(true))
+                    {
+                        guard.frames.remove(non_kf_idx);
+                        dropped += 1;
+                    } else if guard.frames.len() > 1 {
+                        guard.frames.pop_front();
                         dropped += 1;
                     } else {
-                        // Queue holds intact GOP frames (e.g. [IDR, P1] or [P0, P1]); evicting
-                        // any queued delta frame before pushing P2 would corrupt decoder pixels.
-                        // Drop incoming P2 and signal chain break so caller repairs with IDR.
+                        // Queue capacity is 1 and holds the sole keyframe; drop incoming P-frame.
                         return QueuePushOutcome {
                             dropped: dropped + 1,
-                            h264_chain_broken: true,
+                            h264_chain_broken: false,
                         };
                     }
-                } else if let Some(non_kf_idx) =
-                    guard.iter().position(|f| f.keyframe != Some(true))
-                {
-                    guard.remove(non_kf_idx);
-                    dropped += 1;
-                } else if guard.len() > 1 {
-                    guard.pop_front();
-                    dropped += 1;
-                } else {
-                    // Queue capacity is 1 and holds the sole keyframe; drop incoming P-frame.
-                    return QueuePushOutcome {
-                        dropped: dropped + 1,
-                        h264_chain_broken: false,
-                    };
                 }
             }
-            guard.push_back(frame);
+            guard.frames.push_back(frame);
         } else {
             return QueuePushOutcome::default();
         }
@@ -368,7 +419,7 @@ impl BoundedDropOldestFrameQueue {
     pub async fn pop(&self) -> Option<PendingVideoFrame> {
         loop {
             if let Ok(mut guard) = self.items.lock() {
-                if let Some(item) = guard.pop_front() {
+                if let Some(item) = guard.frames.pop_front() {
                     return Some(item);
                 }
             }
@@ -380,19 +431,21 @@ impl BoundedDropOldestFrameQueue {
     }
 
     pub fn len(&self) -> usize {
-        self.items.lock().map(|g| g.len()).unwrap_or(0)
+        self.items.lock().map(|g| g.frames.len()).unwrap_or(0)
     }
 
     pub fn clear(&self) {
         if let Ok(mut guard) = self.items.lock() {
-            guard.clear();
+            guard.frames.clear();
+            guard.h264_chain_broken = false;
         }
     }
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         if let Ok(mut guard) = self.items.lock() {
-            guard.clear();
+            guard.frames.clear();
+            guard.h264_chain_broken = false;
         }
         self.notify.notify_waiters();
     }
@@ -1421,14 +1474,19 @@ impl FrameEmitter {
             if !is_current {
                 return false;
             }
-            if let Some(ref mut rt) = st.runtime {
-                rt.record_gop_au(au, dims);
-            }
-            if let Some(q) = queue_ref {
+            let outcome = if let Some(q) = queue_ref {
                 q.push_drop_oldest_for_gen(self.queue_gen, pending)
             } else {
                 QueuePushOutcome::default()
+            };
+            if let Some(ref mut rt) = st.runtime {
+                if !outcome.h264_chain_broken {
+                    rt.record_gop_au(au, dims);
+                } else {
+                    rt.gop_incomplete = true;
+                }
             }
+            outcome
         };
         if outcome.dropped > 0 {
             self.dropped_total
