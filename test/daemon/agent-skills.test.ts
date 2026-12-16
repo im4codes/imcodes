@@ -1136,8 +1136,8 @@ describe('composer skill references', () => {
 });
 
 describe('AGENT_SKILLS_FEATURED_CATALOG & groupAgentSkillSelectionsBySource', () => {
-  it('validates all 13 curated open-source skills as pure metadata with zero bundled source code', () => {
-    expect(AGENT_SKILLS_FEATURED_CATALOG).toHaveLength(13);
+  it('validates all 14 curated open-source skills as pure metadata with zero bundled source code', () => {
+    expect(AGENT_SKILLS_FEATURED_CATALOG).toHaveLength(14);
     expect(Object.values(AGENT_SKILLS_FEATURED_CATEGORY)).toEqual([
       'office',
       'automation',
@@ -1155,14 +1155,15 @@ describe('AGENT_SKILLS_FEATURED_CATALOG & groupAgentSkillSelectionsBySource', ()
       summaryKeys.add(entry.summaryKey);
       pairs.add(`${entry.source}/${entry.name}`);
     }
-    expect(summaryKeys.size).toBe(13);
-    expect(pairs.size).toBe(13);
+    expect(summaryKeys.size).toBe(14);
+    expect(pairs.size).toBe(14);
     expect(pairs.has('anthropics/skills/docx')).toBe(true);
     expect(pairs.has('anthropics/skills/xlsx')).toBe(true);
     expect(pairs.has('anthropics/skills/pptx')).toBe(true);
     expect(pairs.has('anthropics/skills/pdf')).toBe(true);
     expect(pairs.has('vercel-labs/agent-browser/agent-browser')).toBe(true);
     expect(pairs.has('microsoft/playwright-cli/playwright-cli')).toBe(true);
+    expect(pairs.has('citrolabs/ego-lite/ego-browser')).toBe(true);
     expect(pairs.has('mattpocock/skills/research')).toBe(true);
     expect(pairs.has('obra/superpowers/brainstorming')).toBe(true);
     expect(pairs.has('obra/superpowers/writing-plans')).toBe(true);

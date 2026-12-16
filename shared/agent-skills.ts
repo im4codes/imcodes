@@ -402,6 +402,12 @@ export const AGENT_SKILLS_FEATURED_CATALOG: readonly AgentSkillFeaturedEntry[] =
     summaryKey: 'sharedContext.management.agentSkills.featured.summaries.playwrightCli',
   },
   {
+    name: 'ego-browser',
+    source: 'citrolabs/ego-lite',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.AUTOMATION,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.egoBrowser',
+  },
+  {
     name: 'research',
     source: 'mattpocock/skills',
     category: AGENT_SKILLS_FEATURED_CATEGORY.ENGINEERING,

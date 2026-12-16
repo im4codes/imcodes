@@ -4503,6 +4503,7 @@
             "pdf": "Extrae texto y tablas, une, divide y rellena documentos PDF con fiabilidad.",
             "agentBrowser": "CLI de navegador sin interfaz para navegar, hacer clic, rellenar formularios y capturar pantalla.",
             "playwrightCli": "Controla navegadores Chromium/WebKit con Playwright CLI para tareas web completas.",
+            "egoBrowser": "Controla un navegador de escritorio real con sesión iniciada de forma local o remota mediante ego-lite y bindings de Node.js.",
             "research": "Flujo estructurado de investigación técnica con hallazgos citados y comparativas.",
             "brainstorming": "Convierte ideas iniciales en especificaciones claras y decisiones de arquitectura antes de programar.",
             "writingPlans": "Divide tareas de ingeniería en planes de implementación verificables paso a paso.",

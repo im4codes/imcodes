@@ -322,7 +322,7 @@ describe('AgentSkillsPanel', () => {
     render(h(AgentSkillsPanel, { serverId: 'mac' }));
     const featured = await screen.findByTestId('agent-skills-featured');
     expect(featured).toBeDefined();
-    expect(featured.querySelectorAll('.agent-skills-featured-card')).toHaveLength(13);
+    expect(featured.querySelectorAll('.agent-skills-featured-card')).toHaveLength(14);
 
     // Installed badge honors both name and non-conflicting source.
     expect(screen.getByTestId('agent-skill-featured-installed-docx')).toBeDefined();
@@ -331,9 +331,10 @@ describe('AgentSkillsPanel', () => {
 
     // Category tabs filter rendered cards.
     fireEvent.click(screen.getByTestId('agent-skills-featured-tab-automation'));
-    expect(featured.querySelectorAll('.agent-skills-featured-card')).toHaveLength(2);
+    expect(featured.querySelectorAll('.agent-skills-featured-card')).toHaveLength(3);
     expect(screen.getByTestId('agent-skill-featured-agent-browser')).toBeDefined();
     expect(screen.getByTestId('agent-skill-featured-playwright-cli')).toBeDefined();
+    expect(screen.getByTestId('agent-skill-featured-ego-browser')).toBeDefined();
 
     fireEvent.click(screen.getByTestId('agent-skills-featured-tab-engineering'));
     expect(featured.querySelectorAll('.agent-skills-featured-card')).toHaveLength(4);
@@ -342,7 +343,7 @@ describe('AgentSkillsPanel', () => {
     expect(featured.querySelectorAll('.agent-skills-featured-card')).toHaveLength(3);
 
     fireEvent.click(screen.getByTestId('agent-skills-featured-tab-all'));
-    expect(featured.querySelectorAll('.agent-skills-featured-card')).toHaveLength(13);
+    expect(featured.querySelectorAll('.agent-skills-featured-card')).toHaveLength(14);
 
     // Tick second machine and one-click install a single featured skill.
     fireEvent.click(await screen.findByRole('checkbox', { name: 'vm-124' }));

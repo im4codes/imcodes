@@ -158,6 +158,8 @@ import { createCapabilitySyncRuntime } from '../capability/capability-sync-runti
 import { CapabilitySyncFrameHandler } from '../capability/capability-sync-handler.js';
 import { CapabilitySourceConvergenceStore } from '../capability/capability-source-convergence.js';
 import { cleanupAbandonedCapabilityQuarantine } from '../capability/skill-acquisition.js';
+import { ensureDefaultBuiltinSkills } from './builtin-skills.js';
+import { publishRuntimeMemoryCacheInvalidation } from '../context/runtime-memory-cache-bus.js';
 import { clearResend, onTransportQueueSpaceAvailable } from './transport-resend-queue.js';
 import { releaseSessionResources } from './session-resource-service.js';
 import {
@@ -1006,6 +1008,18 @@ export async function startup(): Promise<DaemonContext> {
 
   await initOnStartup();
   logger.info('Startup cleanup done');
+  try {
+    const builtinSkillSeedResult = ensureDefaultBuiltinSkills();
+    if (builtinSkillSeedResult.seeded.length > 0 || builtinSkillSeedResult.updated.length > 0) {
+      publishRuntimeMemoryCacheInvalidation({ kind: 'skill_registry' });
+      logger.info(
+        { seeded: builtinSkillSeedResult.seeded, updated: builtinSkillSeedResult.updated },
+        'Default built-in agent skills seeded',
+      );
+    }
+  } catch (err) {
+    logger.warn({ err }, 'Default built-in agent skills seed failed — daemon continues');
+  }
 
   // Initialize file transfer: create upload dir + clean expired files
   await initFileTransfer();

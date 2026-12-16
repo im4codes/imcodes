@@ -4503,6 +4503,7 @@
             "pdf": "穩定擷取 PDF 文字與表格，支援合併、拆分與填表。",
             "agentBrowser": "專為 Agent 設計的瀏覽器自動化 CLI，支援導覽、填表與截圖。",
             "playwrightCli": "透過 Playwright CLI 驅動瀏覽器執行端對端網頁操作與擷取。",
+            "egoBrowser": "透過 ego-lite 與 Node.js 繫結，在本地或遠端控制已登入狀態的桌面瀏覽器。",
             "research": "結構化深度技術調研工作流，輸出附來源依據的比較結論。",
             "brainstorming": "編碼前將模糊構想整理為清晰規格與架構權衡。",
             "writingPlans": "將工程任務拆解為可逐步執行與驗證的實作計畫。",

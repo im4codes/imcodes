@@ -1,0 +1,287 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  BUILTIN_SKILL_MARKER_KEY,
+  BUILTIN_SKILL_NAMES,
+  BUILTIN_SKILL_VERSION_KEY,
+  IMCODES_DISABLE_DEFAULT_SKILLS_ENV,
+  SEEDED_DEFAULT_SKILLS_FILENAME,
+  ensureDefaultBuiltinSkills,
+} from '../../src/daemon/builtin-skills.js';
+import { parseExternalAgentSkillMarkdown } from '../../src/context/agent-skill-markdown.js';
+import { AGENT_SKILL_FILE_NAME, AGENT_SKILLS_DIRECTORY_SEGMENTS } from '../../shared/agent-skills.js';
+import { EMPTY_BUILTIN_SKILL_MANIFEST, validateBuiltinSkillManifest } from '../../shared/builtin-skill-manifest.js';
+
+const tempDirs: string[] = [];
+
+function createTempSandbox(): { root: string; homeDir: string; stateDir: string } {
+  const root = mkdtempSync(join(tmpdir(), 'imcodes-builtin-skills-'));
+  tempDirs.push(root);
+  const homeDir = join(root, 'home');
+  const stateDir = join(root, 'state');
+  mkdirSync(homeDir, { recursive: true });
+  return { root, homeDir, stateDir };
+}
+
+function skillPath(homeDir: string, name: string): string {
+  return join(homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS, name, AGENT_SKILL_FILE_NAME);
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    try {
+      chmodSync(join(dir, 'home', '.agents', 'skills'), 0o755);
+    } catch {
+      // ignore if absent
+    }
+    try {
+      chmodSync(join(dir, 'state'), 0o755);
+    } catch {
+      // ignore if absent
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('ensureDefaultBuiltinSkills', () => {
+  it.each(['win32', 'darwin'] as const)('seeds both remote-host-tools and ego-browser on %s', (platform) => {
+    const { homeDir, stateDir } = createTempSandbox();
+
+    const result = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform });
+    expect(result.errors).toEqual([]);
+    expect(result.seeded).toEqual([
+      BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS,
+      BUILTIN_SKILL_NAMES.EGO_BROWSER,
+    ]);
+    expect(result.updated).toEqual([]);
+
+    const remoteFile = skillPath(homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS);
+    const egoFile = skillPath(homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER);
+    expect(existsSync(remoteFile)).toBe(true);
+    expect(existsSync(egoFile)).toBe(true);
+
+    const state = JSON.parse(readFileSync(join(stateDir, SEEDED_DEFAULT_SKILLS_FILENAME), 'utf8')) as {
+      version: number;
+      skills: Record<string, { version: number; seededAt: string }>;
+    };
+    expect(state.version).toBe(1);
+    expect(state.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(1);
+    expect(state.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]?.version).toBe(1);
+  });
+
+  it('seeds only remote-host-tools on linux (not ego-browser)', () => {
+    const { homeDir, stateDir } = createTempSandbox();
+
+    const result = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'linux' });
+    expect(result.errors).toEqual([]);
+    expect(result.seeded).toEqual([BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]);
+    expect(existsSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS))).toBe(true);
+    expect(existsSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER))).toBe(false);
+  });
+
+  it('is idempotent, preserves user deletion, and never overwrites upstream/user SKILL.md', () => {
+    const { homeDir, stateDir } = createTempSandbox();
+
+    const first = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'darwin' });
+    expect(first.seeded).toEqual([
+      BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS,
+      BUILTIN_SKILL_NAMES.EGO_BROWSER,
+    ]);
+
+    // Second run: nothing changes.
+    const second = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'darwin' });
+    expect(second.seeded).toEqual([]);
+    expect(second.updated).toEqual([]);
+    expect(second.skipped).toEqual([
+      BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS,
+      BUILTIN_SKILL_NAMES.EGO_BROWSER,
+    ]);
+
+    // User removes remote-host-tools; restart must NOT bring it back.
+    rmSync(join(homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS), {
+      recursive: true,
+      force: true,
+    });
+    // User installs upstream citrolabs/ego-lite (no x-imcodes-builtin marker).
+    const upstreamContent = '---\nname: ego-browser\ndescription: Upstream skill\n---\n# Upstream\n';
+    writeFileSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), upstreamContent, 'utf8');
+
+    const third = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'darwin' });
+    expect(third.seeded).toEqual([]);
+    expect(third.updated).toEqual([]);
+    expect(third.skipped).toEqual([
+      BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS,
+      BUILTIN_SKILL_NAMES.EGO_BROWSER,
+    ]);
+    expect(existsSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS))).toBe(false);
+    expect(readFileSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), 'utf8')).toBe(upstreamContent);
+  });
+
+  it('upgrades an older IM.codes-marked SKILL.md without touching an un-marked custom skill', () => {
+    const { homeDir, stateDir } = createTempSandbox();
+    const egoDir = join(homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS, BUILTIN_SKILL_NAMES.EGO_BROWSER);
+    const remoteDir = join(homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS);
+    mkdirSync(egoDir, { recursive: true });
+    mkdirSync(remoteDir, { recursive: true });
+
+    writeFileSync(
+      join(egoDir, AGENT_SKILL_FILE_NAME),
+      `---\nname: ego-browser\ndescription: Old builtin\n${BUILTIN_SKILL_MARKER_KEY}: ${BUILTIN_SKILL_NAMES.EGO_BROWSER}\n${BUILTIN_SKILL_VERSION_KEY}: "0"\n---\nold\n`,
+      'utf8',
+    );
+    const customRemote = '---\nname: remote-host-tools\ndescription: User custom\n---\ncustom\n';
+    writeFileSync(join(remoteDir, AGENT_SKILL_FILE_NAME), customRemote, 'utf8');
+
+    const res = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'win32' });
+    expect(res.errors).toEqual([]);
+    expect(res.updated).toEqual([BUILTIN_SKILL_NAMES.EGO_BROWSER]);
+    expect(res.skipped).toEqual([BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]);
+    expect(readFileSync(join(egoDir, AGENT_SKILL_FILE_NAME), 'utf8')).toContain(`${BUILTIN_SKILL_VERSION_KEY}: "1"`);
+    expect(readFileSync(join(remoteDir, AGENT_SKILL_FILE_NAME), 'utf8')).toBe(customRemote);
+  });
+
+  it('skips symlinks pointing outside homeDir and dangling symlinks safely', () => {
+    const { root, homeDir, stateDir } = createTempSandbox();
+    const outsideDir = join(root, 'outside-secret');
+    mkdirSync(outsideDir, { recursive: true });
+    const outsideSkillFile = join(outsideDir, AGENT_SKILL_FILE_NAME);
+    writeFileSync(outsideSkillFile, 'SECRET_OUTSIDE_CONTENT', 'utf8');
+
+    const skillsRoot = join(homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS);
+    mkdirSync(skillsRoot, { recursive: true });
+    symlinkSync(outsideDir, join(skillsRoot, BUILTIN_SKILL_NAMES.EGO_BROWSER));
+    symlinkSync(join(root, 'missing-target'), join(skillsRoot, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS));
+
+    const res = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'darwin' });
+    expect(res.seeded).toEqual([]);
+    expect(res.updated).toEqual([]);
+    expect(res.skipped).toEqual([
+      BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS,
+      BUILTIN_SKILL_NAMES.EGO_BROWSER,
+    ]);
+    expect(readFileSync(outsideSkillFile, 'utf8')).toBe('SECRET_OUTSIDE_CONTENT');
+
+    // Also reject a symlinked ~/.agents/skills root pointing outside homeDir.
+    const rootLinkSandbox = createTempSandbox();
+    const outsideRoot = join(rootLinkSandbox.root, 'outside-skills-root');
+    mkdirSync(outsideRoot, { recursive: true });
+    mkdirSync(join(rootLinkSandbox.homeDir, '.agents'), { recursive: true });
+    symlinkSync(outsideRoot, join(rootLinkSandbox.homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS));
+
+    const rootRes = ensureDefaultBuiltinSkills({
+      homeDir: rootLinkSandbox.homeDir,
+      stateDir: rootLinkSandbox.stateDir,
+      platform: 'win32',
+    });
+    expect(rootRes.seeded).toEqual([]);
+    expect(rootRes.errors.length).toBeGreaterThan(0);
+    expect(existsSync(join(outsideRoot, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS))).toBe(false);
+  });
+
+  it('handles missing homeDir, read-only directories, IMCODES_DISABLE_DEFAULT_SKILLS, and Vitest real-home guard', () => {
+    // Missing homeDir -> safe no-op.
+    const missing = ensureDefaultBuiltinSkills({
+      homeDir: join(tmpdir(), `imcodes-nonexistent-home-${Date.now()}`),
+      stateDir: join(tmpdir(), `imcodes-nonexistent-state-${Date.now()}`),
+      platform: 'darwin',
+    });
+    expect(missing).toEqual({ seeded: [], updated: [], skipped: [], errors: [] });
+
+    // Disabled by env.
+    const disabledSandbox = createTempSandbox();
+    const disabled = ensureDefaultBuiltinSkills({
+      homeDir: disabledSandbox.homeDir,
+      stateDir: disabledSandbox.stateDir,
+      platform: 'darwin',
+      env: { ...process.env, [IMCODES_DISABLE_DEFAULT_SKILLS_ENV]: '1' },
+    });
+    expect(disabled).toEqual({ seeded: [], updated: [], skipped: [], errors: [] });
+    expect(existsSync(skillPath(disabledSandbox.homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS))).toBe(false);
+
+    // Vitest real-home guard when called without explicit homeDir/allowInTest.
+    const guarded = ensureDefaultBuiltinSkills();
+    expect(guarded).toEqual({ seeded: [], updated: [], skipped: [], errors: [] });
+
+    // Read-only ~/.agents/skills -> non-fatal errors, never throws.
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      const roSandbox = createTempSandbox();
+      const skillsRoot = join(roSandbox.homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS);
+      mkdirSync(skillsRoot, { recursive: true });
+      chmodSync(skillsRoot, 0o555);
+      const roRes = ensureDefaultBuiltinSkills({
+        homeDir: roSandbox.homeDir,
+        stateDir: roSandbox.stateDir,
+        platform: 'linux',
+      });
+      expect(roRes.seeded).toEqual([]);
+      expect(roRes.errors.length).toBe(1);
+    }
+  });
+
+  it('produces valid SKILL.md documents parseable by parseExternalAgentSkillMarkdown with required safety/channel specs', () => {
+    const { homeDir, stateDir } = createTempSandbox();
+    ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'darwin' });
+
+    const remoteRaw = readFileSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS), 'utf8');
+    const remoteParsed = parseExternalAgentSkillMarkdown(remoteRaw, { name: 'fallback', category: 'general' });
+    expect(remoteParsed.metadata.name).toBe('remote-host-tools');
+    expect(remoteParsed.metadata.category).toBe('automation');
+    expect(remoteParsed.metadata.description?.length).toBeGreaterThan(20);
+    for (const token of [
+      'ego-browser',
+      'agent-browser',
+      'playwright-cli',
+      'xcodebuild',
+      'xcrun',
+      'list_machines',
+      'computer_use_call',
+      'shell_session1',
+      'computer_use_docs',
+      'exec_remote',
+      'collab_send',
+      'send_im_message',
+      'fetch_file_from_machine',
+    ]) {
+      expect(remoteRaw).toContain(token);
+    }
+    expect(remoteRaw).toMatch(/never.*silently download/i);
+    expect(remoteRaw).toContain('UAC');
+    expect(remoteRaw).toContain('Gatekeeper');
+
+    const egoRaw = readFileSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), 'utf8');
+    const egoParsed = parseExternalAgentSkillMarkdown(egoRaw, { name: 'fallback', category: 'general' });
+    expect(egoParsed.metadata.name).toBe('ego-browser');
+    expect(egoParsed.metadata.category).toBe('automation');
+    expect(egoParsed.metadata.description?.length).toBeGreaterThan(20);
+    for (const token of [
+      'ego-browser skill',
+      'ego-browser nodejs',
+      'shell_session1',
+      'fetch_file_from_machine',
+      'https://lite.ego.app/',
+    ]) {
+      expect(egoRaw).toContain(token);
+    }
+    expect(egoRaw).toMatch(/never.*silently download/i);
+
+    // Confirm dist/builtin-skills/manifest.json contract stays untouched.
+    expect(validateBuiltinSkillManifest(EMPTY_BUILTIN_SKILL_MANIFEST)).toEqual({ version: 1, skills: [] });
+  });
+
+  it('wires ensureDefaultBuiltinSkills non-fatally in daemon lifecycle startup', () => {
+    const lifecycleSrc = readFileSync(join(process.cwd(), 'src/daemon/lifecycle.ts'), 'utf8');
+    expect(lifecycleSrc).toContain("from './builtin-skills.js'");
+    expect(lifecycleSrc).toContain('ensureDefaultBuiltinSkills()');
+  });
+});
