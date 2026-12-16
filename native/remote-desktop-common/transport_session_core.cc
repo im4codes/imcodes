@@ -435,13 +435,14 @@ bool TransportSessionCore::OnTransportPath(
   }
   const bool changed = path_ != path;
   path_ = path;
-  // The relay and non-direct ceilings bind only while not direct: a route that
-  // turns out direct (or falls back to TURN) re-selects under the right caps.
+  // The relay and non-direct bitrate ceilings bind only while not direct: a
+  // route that turns out direct (or falls back to TURN) re-selects under
+  // the right caps.
   if (changed && last_quality_target_ &&
       (authority_.relay_bitrate_cap_bps > 0 ||
-       viewer_preference_.max_fps == 0 ||
        viewer_preference_.max_bitrate_bps == 0 ||
-       viewer_preference_.max_fps > imcodes::rd::kRelayedMaxVideoFps)) {
+       viewer_preference_.max_bitrate_bps >
+           imcodes::rd::kLegacyMaxViewerVideoBitrateBps)) {
     return ApplyQualityTarget(*last_quality_target_);
   }
   PublishDiagnostics();
@@ -485,8 +486,8 @@ bool TransportSessionCore::ApplyQualityTarget(const QualityTarget& target,
       effective.preference.minimum_bitrate_bps > effective.bitrate_bps) {
     effective.bitrate_bps = effective.preference.minimum_bitrate_bps;
   }
-  // Until ICE proves the route direct, treat it as relayed: both the
-  // operator's relay ceiling and non-direct uncapped bounds apply.
+  // Until ICE proves the route direct, treat it as relayed: the relay and
+  // non-direct bitrate ceilings apply.
   const bool direct = path_ == TransportPath::kDirect;
   effective.preference.max_fps =
       imcodes::rd::EffectiveMaxFps(viewer_preference_.max_fps, direct);
@@ -495,7 +496,7 @@ bool TransportSessionCore::ApplyQualityTarget(const QualityTarget& target,
       direct);
   QualitySelection selection = quality_ladder_.Select(effective);
   // The transport's bound: the viewer's ceiling, held to the relay / non-direct
-  // ceiling until ICE proves the route direct.
+  // bitrate ceiling until ICE proves the route direct.
   selection.maximum_bitrate_bps =
       imcodes::rd::SelectTransportBitratePolicy(
           direct, authority_.relay_bitrate_cap_bps,

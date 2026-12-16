@@ -16,10 +16,9 @@ struct Preset {
   uint32_t threshold_bps;
 };
 
-// Ordered by descending threshold. Higher-FPS rungs (60/120/240) are only
-// eligible when the viewer's preference allows them (or max_fps == 0 on a
-// direct connection). Mirrored in shared/remote-desktop.ts
-// (REMOTE_DESKTOP_QUALITY_LADDER).
+// Ordered by descending threshold. Higher-FPS rungs (60/120/240) are eligible
+// whenever the viewer's preference allows them (`max_fps == 0` or `>= fps`).
+// Mirrored in shared/remote-desktop.ts (REMOTE_DESKTOP_QUALITY_LADDER).
 constexpr std::array<Preset, 25> kLadder = {{
     {"2160p240", 3840, 2160, 240, 80'000'000},
     {"2160p120", 3840, 2160, 120, 45'000'000},
@@ -101,10 +100,8 @@ uint32_t ViewerVideoBitrateCeiling(const QualityPreference& preference,
   return std::clamp(preference.max_bitrate_bps, kPerPeerVideoBitrateBps, cap);
 }
 
-int EffectiveMaxFps(int viewer_max_fps, bool direct) {
-  if (direct) return viewer_max_fps;
-  if (viewer_max_fps <= 0) return kNonDirectUnlimitedMaxFps;
-  return std::min(viewer_max_fps, kRelayedMaxVideoFps);
+int EffectiveMaxFps(int viewer_max_fps, bool /*direct*/) {
+  return viewer_max_fps > 0 ? viewer_max_fps : 0;
 }
 
 uint32_t EffectiveBitrateCap(uint32_t viewer_cap_bps,

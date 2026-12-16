@@ -321,7 +321,7 @@ TEST(PeerSessionTest,
   ASSERT_EQ(sent_frames.size(), 1u);
   EXPECT_EQ(sent_frames.back()["type"].asString(), kQualityType);
 
-  // Unlimited preference stays capped on non-direct routes and unlocks only on direct.
+  // Unlimited preference stays bitrate-capped on non-direct routes and unlocks only on direct.
   Json::Value unlimited = BaseControlFrame(2, "set_quality_preference");
   unlimited["maxHeight"] = 0;
   unlimited["maxFps"] = 0;

@@ -401,7 +401,7 @@ export const REMOTE_DESKTOP_QUALITY_MAX_FPS = [0, 15, 30, 60, 120, 240] as const
 /** Per-viewer quality preference sent with `set_quality_preference`. */
 export interface RemoteDesktopQualityPreference {
   maxHeight: typeof REMOTE_DESKTOP_QUALITY_MAX_HEIGHTS[number];
-  /** 0 = unlimited on P2P direct links (capped for relayed/non-direct links). */
+  /** 0 = uncapped FPS (frame rate adapts within available bitrate and source limits). */
   maxFps: typeof REMOTE_DESKTOP_QUALITY_MAX_FPS[number];
   /**
    * 0 = uncapped on P2P direct links (capped at `MAX_BPS` or relay cap for
@@ -419,7 +419,7 @@ export const REMOTE_DESKTOP_QUALITY_MODE = {
   SHARP: 'sharp',
   /** 4K: 2160p with a raised bitrate ceiling. */
   ULTRA: 'ultra',
-  /** Direct P2P only: uncapped FPS and video bitrate governed by live BWE. */
+  /** Direct P2P only: uncapped video bitrate governed by live BWE (bandwidth capped when relayed). */
   UNLIMITED: 'unlimited',
   SAVER: 'saver',
   CUSTOM: 'custom',
@@ -450,7 +450,7 @@ export const REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES: Readonly<Record<
   balanced: { maxHeight: 1440, maxFps: 30, maxBitrateBps: REMOTE_DESKTOP_QUALITY_MODE_FLOORS.balanced.targetBitrateBps, priority: 'balanced' },
   sharp: { maxHeight: 0, maxFps: 30, maxBitrateBps: REMOTE_DESKTOP_QUALITY_MODE_FLOORS.sharp.targetBitrateBps, priority: 'resolution' },
   ultra: { maxHeight: REMOTE_DESKTOP_QUALITY_MODE_FLOORS.ultra.minHeight, maxFps: 30, maxBitrateBps: REMOTE_DESKTOP_QUALITY_MODE_FLOORS.ultra.targetBitrateBps, priority: 'resolution' },
-  // Direct P2P only: no resolution/FPS/bitrate ceiling; non-direct routes cap in native core.
+  // Uncapped preference; relayed/non-direct routes still cap video bitrate in native core.
   unlimited: { maxHeight: 0, maxFps: 0, maxBitrateBps: 0, priority: 'balanced' },
   // Saver lowers bitrate and frame rate, never the 1080p resolution floor.
   saver: { maxHeight: REMOTE_DESKTOP_QUALITY_MODE_FLOORS.saver.minHeight, maxFps: 15, maxBitrateBps: REMOTE_DESKTOP_QUALITY_MODE_FLOORS.saver.targetBitrateBps, priority: 'balanced' },

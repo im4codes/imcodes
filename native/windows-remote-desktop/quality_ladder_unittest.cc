@@ -201,16 +201,19 @@ TEST(QualityLadderTest, UltraRaisesTheViewerCeilingAndNothingElseDoes) {
             15'000'000u);
 }
 
-TEST(QualityLadderTest, UnlimitedUnlocksFpsAndBitrateOnlyWhenDirect) {
+TEST(QualityLadderTest, UnlimitedPreservesFpsOnAllRoutesAndCapsBitrateWhenRelayed) {
   QualityPreference unlimited;
   unlimited.max_height = 0;
   unlimited.max_fps = 0;
   unlimited.max_bitrate_bps = 0;
   unlimited.priority = QualityPriority::kBalanced;
 
-  // Non-direct / relayed connections stay bounded even with `unlimited`.
-  EXPECT_EQ(EffectiveMaxFps(unlimited.max_fps, false), 30);
-  EXPECT_EQ(EffectiveMaxFps(120, false), 60);
+  // Relayed routes preserve the viewer's FPS ceiling (`0`, `120`, `240`, negative -> `0`)
+  // while keeping bandwidth governed by EffectiveBitrateCap / relay_cap_bps.
+  EXPECT_EQ(EffectiveMaxFps(unlimited.max_fps, false), 0);
+  EXPECT_EQ(EffectiveMaxFps(120, false), 120);
+  EXPECT_EQ(EffectiveMaxFps(240, false), 240);
+  EXPECT_EQ(EffectiveMaxFps(-1, false), 0);
   EXPECT_EQ(EffectiveBitrateCap(unlimited.max_bitrate_bps, 0, false),
             15'000'000u);
   EXPECT_EQ(EffectiveBitrateCap(unlimited.max_bitrate_bps, 500'000, false),
@@ -223,7 +226,41 @@ TEST(QualityLadderTest, UnlimitedUnlocksFpsAndBitrateOnlyWhenDirect) {
                 .max_bps,
             30'000'000u);
 
-  // Direct P2P unlocks both FPS and bitrate.
+  // With the relay FPS hard lock removed, available relay bandwidth governs FPS:
+  // - 15 Mbps relay on 1080p selects 1080p120
+  // - 30 Mbps relay unlocks 1080p240 and 1440p120
+  // - 350k / 500k relay keeps the 1080p30 floor (<= 30 fps) on >= 1080p sources
+  //   and drops naturally to 360p5 / 720p10 (<= 10 fps) on sub-1080p sources.
+  QualityPreference relayed_15m = unlimited;
+  relayed_15m.max_fps = EffectiveMaxFps(unlimited.max_fps, false);
+  relayed_15m.max_bitrate_bps = EffectiveBitrateCap(0, 15'000'000, false);
+  EXPECT_STREQ(SelectQuality(15'000'000, 1920, 1080, relayed_15m).id, "1080p120");
+
+  QualityPreference relayed_30m = unlimited;
+  relayed_30m.max_fps = EffectiveMaxFps(unlimited.max_fps, false);
+  relayed_30m.max_bitrate_bps = EffectiveBitrateCap(30'000'000, 0, false);
+  EXPECT_STREQ(SelectQuality(30'000'000, 1920, 1080, relayed_30m).id, "1080p240");
+  EXPECT_STREQ(SelectQuality(30'000'000, 2560, 1440, relayed_30m).id, "1440p120");
+
+  for (const uint32_t low_cap : {350'000u, 500'000u}) {
+    QualityPreference low_relay = unlimited;
+    low_relay.max_fps = EffectiveMaxFps(unlimited.max_fps, false);
+    low_relay.max_bitrate_bps = EffectiveBitrateCap(0, low_cap, false);
+    const QualitySelection hd_low =
+        SelectQuality(15'000'000, 1920, 1080, low_relay);
+    EXPECT_STREQ(hd_low.id, "1080p30");
+    EXPECT_LE(hd_low.fps, 30);
+    const QualitySelection uhd_low =
+        SelectQuality(15'000'000, 3840, 2160, low_relay);
+    EXPECT_STREQ(uhd_low.id, "1080p30");
+    EXPECT_LE(uhd_low.fps, 30);
+    const QualitySelection small_low =
+        SelectQuality(15'000'000, 1366, 768, low_relay);
+    EXPECT_LE(small_low.fps, 10);
+    EXPECT_STREQ(small_low.id, low_cap == 350'000u ? "360p5" : "720p10");
+  }
+
+  // Direct P2P unlocks full viewer bitrate headroom as well as FPS.
   EXPECT_EQ(EffectiveMaxFps(unlimited.max_fps, true), 0);
   EXPECT_EQ(EffectiveMaxFps(120, true), 120);
   EXPECT_EQ(EffectiveBitrateCap(unlimited.max_bitrate_bps, 500'000, true), 0u);
@@ -341,7 +378,7 @@ TEST(QualityLadderTest, UncappedPreferenceTightenedForRelayDoesNotRequireRelayCe
   preference.max_fps = EffectiveMaxFps(preference.max_fps, /*direct=*/false);
   preference.max_bitrate_bps =
       EffectiveBitrateCap(preference.max_bitrate_bps, 0, /*direct=*/false);
-  EXPECT_EQ(preference.max_fps, 30);
+  EXPECT_EQ(preference.max_fps, 0);
   EXPECT_EQ(preference.max_bitrate_bps, kPerPeerVideoBitrateBps);
 
   const QualitySelection low_bw =

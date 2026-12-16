@@ -1170,7 +1170,7 @@ export function RemoteDesktopPanel({
   const relayCapped = !!relayCapBps;
   const wantsDirectUncapped = qualityChoice.mode === REMOTE_DESKTOP_QUALITY_MODE.UNLIMITED
     || (qualityChoice.mode === REMOTE_DESKTOP_QUALITY_MODE.CUSTOM
-      && (qualityChoice.custom.maxFps === 0 || qualityChoice.custom.maxBitrateBps === 0));
+      && qualityChoice.custom.maxBitrateBps === 0);
   const nonDirectUncappedNotice = wantsDirectUncapped
     && snapshot.route !== REMOTE_DESKTOP_ROUTE.DIRECT
     && !relayCapped;

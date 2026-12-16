@@ -835,35 +835,109 @@ int main() {
   }
 
   {
-    FakeTransportAdapter adapter;
-    common::TransportSessionCore core(adapter, ladder, Limits());
-    Require(core.Start(Authority(), At(0, 0)),
-            "direct-only unlimited route-transition fixture starts");
-    imcodes::rd::QualityPreference unlimited;
-    unlimited.max_height = 0;
-    unlimited.max_fps = 0;
-    unlimited.max_bitrate_bps = 0;
-    Require(core.SetQualityPreference(unlimited),
-            "accepts unlimited preference before target/path");
-    Require(core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
-                core.UpdateQualityTarget(
-                    Stamp(), common::QualityTarget{80'000'000, {3840, 2160}}) &&
-                !adapter.qualities.empty() &&
-                adapter.qualities.back().maximum_bitrate_bps ==
-                    imcodes::rd::kPerPeerVideoBitrateBps &&
-                adapter.qualities.back().frame_rate == 30,
-            "relayed path keeps unlimited preference capped");
-    Require(core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
-                adapter.qualities.size() >= 2 &&
-                adapter.qualities.back().maximum_bitrate_bps ==
-                    imcodes::rd::kMaxViewerVideoBitrateBps &&
-                adapter.qualities.back().frame_rate == 240,
-            "upgrading ICE path to direct unlocks unlimited FPS and bitrate");
-    Require(core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
-                adapter.qualities.back().maximum_bitrate_bps ==
-                    imcodes::rd::kPerPeerVideoBitrateBps &&
-                adapter.qualities.back().frame_rate == 30,
-            "falling back to relay re-applies FPS and bitrate caps immediately");
+    {
+      class RelayLadderAdapter final : public common::QualityLadder {
+       public:
+        common::QualitySelection Select(
+            const common::QualityTarget& target) const noexcept override {
+          const imcodes::rd::QualitySelection selected =
+              imcodes::rd::SelectQuality(
+                  target.bitrate_bps, static_cast<int>(target.source_pixels.width),
+                  static_cast<int>(target.source_pixels.height),
+                  target.preference);
+          return common::QualitySelection{
+              selected.id,
+              common::PixelSize{static_cast<std::uint32_t>(selected.width),
+                                static_cast<std::uint32_t>(selected.height)},
+              static_cast<std::uint32_t>(selected.fps),
+              selected.bitrate_bps,
+              0,
+              selected.meets_preference_floor,
+          };
+        }
+      };
+      RelayLadderAdapter relay_ladder;
+      FakeTransportAdapter relay_adapter;
+      common::TransportSessionCore core(relay_adapter, relay_ladder, Limits());
+      Require(core.Start(Authority(), At(0, 0)),
+              "unlimited route-transition fixture starts");
+      imcodes::rd::QualityPreference unlimited;
+      unlimited.max_height = 0;
+      unlimited.max_fps = 0;
+      unlimited.max_bitrate_bps = 0;
+      Require(core.SetQualityPreference(unlimited),
+              "accepts unlimited preference before target/path");
+      // 1920x1080 on relay (15 Mbps ceiling) unlocks 1080p120 without an artificial 30/60 FPS lock.
+      Require(core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
+                  core.UpdateQualityTarget(
+                      Stamp(), common::QualityTarget{80'000'000, {1920, 1080}}) &&
+                  !relay_adapter.qualities.empty() &&
+                  relay_adapter.qualities.back().maximum_bitrate_bps ==
+                      imcodes::rd::kPerPeerVideoBitrateBps &&
+                  relay_adapter.qualities.back().frame_rate == 120,
+              "relayed 1080p at 15 Mbps unlocks 120 fps while keeping bitrate ceiling");
+      // On 3840x2160, direct unlocks 2160p240 @ 80 Mbps, and relay fallback re-applies the
+      // 15 Mbps ceiling cleanly (2160p30 @ 15 Mbps, not 2160p60 @ 24 Mbps).
+      Require(core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
+                  core.UpdateQualityTarget(
+                      Stamp(), common::QualityTarget{80'000'000, {3840, 2160}}) &&
+                  relay_adapter.qualities.back().maximum_bitrate_bps ==
+                      imcodes::rd::kMaxViewerVideoBitrateBps &&
+                  relay_adapter.qualities.back().frame_rate == 240,
+              "upgrading ICE path to direct unlocks unlimited FPS and 80 Mbps bitrate");
+      Require(core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
+                  relay_adapter.qualities.back().maximum_bitrate_bps ==
+                      imcodes::rd::kPerPeerVideoBitrateBps &&
+                  relay_adapter.qualities.back().frame_rate == 30 &&
+                  relay_adapter.qualities.back().bitrate_bps <=
+                      imcodes::rd::kPerPeerVideoBitrateBps,
+              "falling back to relay on 4K clamps bitrate to 15 Mbps immediately");
+
+      // Explicit custom 50 Mbps @ 60 fps ceiling (enforce_bitrate_floor = false) without
+      // operator relay_cap re-selects on direct -> relay fallback and clamps bitrate to
+      // <= kLegacyMaxViewerVideoBitrateBps (30 Mbps), while enforced >30 Mbps floors reject.
+      imcodes::rd::QualityPreference explicit_50m;
+      explicit_50m.max_height = 2160;
+      explicit_50m.max_fps = 60;
+      explicit_50m.max_bitrate_bps = 50'000'000;
+      explicit_50m.enforce_bitrate_floor = false;
+      Require(core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
+                  core.SetQualityPreference(explicit_50m) &&
+                  relay_adapter.qualities.back().maximum_bitrate_bps ==
+                      50'000'000u &&
+                  relay_adapter.qualities.back().frame_rate == 60,
+              "direct allows explicit 50 Mbps preference");
+      Require(core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
+                  relay_adapter.qualities.back().maximum_bitrate_bps ==
+                      imcodes::rd::kLegacyMaxViewerVideoBitrateBps &&
+                  relay_adapter.qualities.back().bitrate_bps <=
+                      imcodes::rd::kLegacyMaxViewerVideoBitrateBps,
+              "relay fallback clamps explicit >30 Mbps preference cleanly");
+
+      // Hard low-bitrate relay caps (350 kbps / 500 kbps): >=1080p keeps the 1080p30 floor (<= 30 fps),
+      // while sub-1080p sources select 360p5 / 720p10 (<= 10 fps).
+      for (const std::uint32_t low_cap : {350'000u, 500'000u}) {
+        common::RouteAuthority low_auth = Authority();
+        low_auth.relay_bitrate_cap_bps = low_cap;
+        FakeTransportAdapter low_adapter;
+        common::TransportSessionCore low_core(low_adapter, relay_ladder, Limits());
+        Require(low_core.Start(low_auth, At(0, 0)) &&
+                    low_core.SetQualityPreference(unlimited) &&
+                    low_core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
+                    low_core.UpdateQualityTarget(
+                        Stamp(), common::QualityTarget{15'000'000, {1920, 1080}}) &&
+                    !low_adapter.qualities.empty() &&
+                    low_adapter.qualities.back().maximum_bitrate_bps == low_cap &&
+                    low_adapter.qualities.back().frame_rate == 30 &&
+                    low_adapter.qualities.back().encoded_pixels.height == 1080,
+                "350k/500k relay on 1080p preserves 1080p30 floor (<= 30 fps)");
+        Require(low_core.UpdateQualityTarget(
+                    Stamp(), common::QualityTarget{15'000'000, {1366, 768}}) &&
+                    low_adapter.qualities.back().frame_rate ==
+                        (low_cap == 350'000u ? 5u : 10u),
+                "350k/500k relay on sub-1080p selects 360p5/720p10 (<= 10 fps)");
+      }
+    }
 
     // Version skew: older viewers sending > 80 Mbps (e.g. 80M+1, 90M, 200M) with
     // derived bitrate floor must clamp to 80 Mbps cleanly and satisfy direct floor,
@@ -1003,18 +1077,18 @@ int main() {
     common::TransportSessionCore core(adapter, real_ladder, Limits());
     Require(core.Start(Authority(), At(0, 0)), "capture sync fixture starts");
 
-    // Before any quality selection exists, ResolveCaptureTargetFps follows the
-    // route-constrained preference ceiling (30 while not direct, 240 on direct).
+    // Before any quality selection exists, ResolveCaptureTargetFps preserves the
+    // requested unlimited preference ceiling (240) across both non-direct and direct routes.
     imcodes::rd::QualityPreference unlimited;
     unlimited.max_height = 0;
     unlimited.max_fps = 0;
     unlimited.max_bitrate_bps = 0;
     Require(core.SetQualityPreference(unlimited), "accepts unlimited before selection");
-    Require(core.ResolveCaptureTargetFps() == 30,
-            "unselected capture stays capped at 30 fps before ICE proves direct");
+    Require(core.ResolveCaptureTargetFps() == 240,
+            "unselected unlimited capture no longer pins to 30 fps on non-direct route");
     Require(core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
                 core.ResolveCaptureTargetFps() == 240,
-            "unselected capture unlocks 240 fps once ICE proves direct");
+            "unselected capture keeps 240 fps once ICE proves direct");
 
     // Low bandwidth (4 Mbps on 1080p) selects 1080p15 -> capture FPS becomes 15.
     Require(core.UpdateQualityTarget(
@@ -1049,7 +1123,8 @@ int main() {
             "route upgrade to direct at 4 Mbps keeps bandwidth-selected 15 fps");
 
     // When bandwidth actually rises to 24 Mbps on 4K direct, capture climbs to 60 fps,
-    // and drops to 30 fps if routed back through a relay.
+    // and drops to 30 fps if routed back through a relay (because 2160p30 is the highest
+    // 4K rung within the 15 Mbps relay cap). Meanwhile 1080p at 15 Mbps relay runs at 120 fps.
     Require(core.UpdateQualityTarget(
                 Stamp(), common::QualityTarget{24'000'000, {3840, 2160}}) &&
                 adapter.last_capture_fps == 60 &&
@@ -1058,7 +1133,12 @@ int main() {
     Require(core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
                 adapter.last_capture_fps == 30 &&
                 core.ResolveCaptureTargetFps() == 30,
-            "relay fallback caps 2160p60 down to 30 fps");
+            "relay fallback on 4K caps bitrate to 15 Mbps (2160p30)");
+    Require(core.UpdateQualityTarget(
+                Stamp(), common::QualityTarget{15'000'000, {1920, 1080}}) &&
+                adapter.last_capture_fps == 120 &&
+                core.ResolveCaptureTargetFps() == 120,
+            "1080p on 15 Mbps relay unlocks 120 fps without artificial FPS lock");
   }
 
   {

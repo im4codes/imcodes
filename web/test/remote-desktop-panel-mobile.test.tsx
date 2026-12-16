@@ -852,6 +852,32 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     expect(fpsOptionValues).toContain('60');
     expect(fpsOptionValues).toContain('120');
     expect(fpsOptionValues).toContain('240');
+
+    // On a relay route, Custom mode with uncapped FPS (`0`) and an explicit bitrate cap
+    // must NOT show the direct-only uncapped notice; only uncapped bitrate (`0`) triggers it.
+    const getCustomSelects = () =>
+      Array.from(document.querySelectorAll('.remote-desktop-quality-custom select')) as HTMLSelectElement[];
+    expect(getCustomSelects().length).toBeGreaterThanOrEqual(3);
+    const selectOption = async (index: number, value: string) => {
+      await act(async () => {
+        const el = getCustomSelects()[index]!;
+        el.value = value;
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        await Promise.resolve();
+      });
+    };
+    await selectOption(1, '0');
+    await selectOption(2, '12000000');
+    expect(getCustomSelects()[1]!.value).toBe('0');
+    expect(getCustomSelects()[2]!.value).toBe('12000000');
+    expect(setQualityPreference).toHaveBeenLastCalledWith(
+      { maxHeight: 1080, maxFps: 0, maxBitrateBps: 12_000_000, priority: 'balanced' },
+      { latencyGuard: false },
+    );
+    expect(document.body.textContent).not.toContain('remote_desktop.quality_direct_only_capped_hint');
+    await selectOption(1, '60');
+    await selectOption(2, '0');
+    expect(document.body.textContent).toContain('remote_desktop.quality_direct_only_capped_hint');
   });
 
   it('rebinds the directory picker adapter when a canonical host changes execution endpoint', async () => {

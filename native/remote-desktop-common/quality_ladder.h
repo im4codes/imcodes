@@ -90,8 +90,6 @@ inline constexpr uint32_t kMaxViewerVideoBitrateBps = 80'000'000;
 // ViewerVideoBitrateCeiling() / SelectQuality() clamp it to kMaxViewerVideoBitrateBps.
 inline constexpr uint32_t kMaxProtocolVideoBitrateBps = 200'000'000;
 inline constexpr uint32_t kAggregateVideoBitrateBps = 800'000'000;
-inline constexpr int kNonDirectUnlimitedMaxFps = 30;
-inline constexpr int kRelayedMaxVideoFps = 60;
 
 // Keep relay startup conservative so video cannot starve the input-channel
 // handshake on a shared ordered TURN/TCP path. Once ICE proves the session is
@@ -115,8 +113,10 @@ TransportBitratePolicy SelectTransportBitratePolicy(
 uint32_t ViewerVideoBitrateCeiling(const QualityPreference& preference,
                                      bool direct = false);
 
-// Effective capture/encoder FPS ceiling for the active route: `0` stays `0`
-// (unlimited) only when `direct` is true; non-direct routes keep FPS bounded.
+// Effective capture/encoder FPS ceiling for the active route: preserves the
+// viewer's requested FPS ceiling on both direct and relayed routes (`0` =
+// uncapped, negative clamps to `0`), letting EffectiveBitrateCap and
+// SelectQuality bound actual FPS within the route's bandwidth cap.
 int EffectiveMaxFps(int viewer_max_fps, bool direct);
 
 // The encoder bitrate ceiling to apply: when `direct` is true, returns the
