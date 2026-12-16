@@ -4,6 +4,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -14,6 +15,7 @@ import {
   AGENT_SKILL_FILE_NAME,
   AGENT_SKILLS_DIRECTORY_SEGMENTS,
 } from '../../shared/agent-skills.js';
+import { ENROLLMENT_OSES, enrollmentOsFromNodePlatform } from '../../shared/remote-exec.js';
 import { imcodesStateDirForHome } from '../util/imcodes-state-dir.js';
 import logger from '../util/logger.js';
 
@@ -26,6 +28,11 @@ export const BUILTIN_SKILL_MARKER_KEY = 'x-imcodes-builtin' as const;
 export const BUILTIN_SKILL_VERSION_KEY = 'x-imcodes-builtin-version' as const;
 export const SEEDED_DEFAULT_SKILLS_FILENAME = 'seeded-default-skills.json' as const;
 export const IMCODES_DISABLE_DEFAULT_SKILLS_ENV = 'IMCODES_DISABLE_DEFAULT_SKILLS' as const;
+
+const WIN_ENROLLMENT_OS = enrollmentOsFromNodePlatform('win32');
+const MAC_ENROLLMENT_OS = enrollmentOsFromNodePlatform('darwin');
+const LINUX_ENROLLMENT_OS = enrollmentOsFromNodePlatform('linux');
+const LIST_MACHINES_OS_VALUES = ENROLLMENT_OSES.join(', ');
 
 export interface BuiltinSkillDefinition {
   readonly name: string;
@@ -59,6 +66,19 @@ interface SeededDefaultSkillsState {
   skills: Record<string, SeededSkillRecord>;
 }
 
+type ReadSeededStateResult =
+  | { status: 'missing'; state: SeededDefaultSkillsState }
+  | { status: 'ok'; state: SeededDefaultSkillsState }
+  | { status: 'error'; error: string };
+
+interface CreatedSkillRollbackEntry {
+  name: string;
+  skillDir: string;
+  dirCreated: boolean;
+  skillFile: string;
+  content: string;
+}
+
 const REMOTE_HOST_TOOLS_MARKDOWN = `---
 name: remote-host-tools
 description: Run local or remote host-bound CLIs and desktop/GUI browser tools (ego-browser, agent-browser, playwright-cli, xcodebuild/xcrun, Windows/macOS tools) across managed IM.codes machines.
@@ -79,22 +99,22 @@ Use this specification whenever a task depends on a host-bound CLI, OS-specific 
 ## 1. Detect Local vs. Remote Target
 
 1. Check locally first (\`command -v <tool>\` on POSIX, \`Get-Command <tool>\` on Windows PowerShell) when the current machine already matches the required OS and session context.
-2. When the current environment lacks the tool or OS (for example, a headless Linux agent needing macOS/Windows desktop or Xcode tooling), call \`list_machines\` to select an online target machine with the matching \`os\`.
+2. When the current environment lacks the tool or OS (for example, a headless Linux agent needing macOS/Windows desktop or Xcode tooling), call \`list_machines\` and pick an \`online: true\` node whose \`os\` matches the target (\`os="${WIN_ENROLLMENT_OS}"\` for Windows, \`os="${MAC_ENROLLMENT_OS}"\` for macOS, \`os="${LINUX_ENROLLMENT_OS}"\` for Linux; valid \`os\` values are \`${LIST_MACHINES_OS_VALUES}\`). Use the entry's \`name\` field as the canonical \`nodeId\` (\`machine\` argument).
 
 ## 2. Choose the Right Execution Channel
 
 - **Logged-in desktop, GUI, or interactive browser tools** (such as \`ego-browser\`, tools needing the active user's desktop window session, Keychain/DPAPI, or signed-in browser profile):
-  - Use \`computer_use_call\` with \`tool: "shell_session1"\` so the command executes in the logged-in desktop session.
+  - Use \`computer_use_call\` with \`machine: "<nodeId from name>"\` and \`tool: "shell_session1"\` so the command executes in the logged-in desktop session.
   - If \`computer_use_call\` or \`computer_use_docs\` is not yet loaded in your callable schema, inspect \`computer_use_docs\` first per MCP instructions.
   - Do **not** use \`exec_remote\` for interactive desktop/GUI commands—\`exec_remote\` runs in Session 0 / SYSTEM without access to the user's active desktop session.
 - **Headless or system-level CLIs** (such as \`playwright-cli\`, \`agent-browser\`, \`xcodebuild\`, \`xcrun\`, build/test/diagnostic CLIs):
-  - Use \`exec_remote\` with the target machine's canonical \`nodeId\`.
+  - Use \`exec_remote\` with \`machine: "<nodeId from name>"\` (the target machine's canonical \`nodeId\`).
 - **Live agent session on the target host**:
   - When an active IM.codes session on that machine already owns the workspace or service, coordinate with \`collab_send\` (cross-server) or \`send_im_message\` (same server) instead of issuing conflicting host commands.
 
 ## 3. Retrieve Remote Outputs
 
-- Use \`fetch_file_from_machine\` to pull screenshots, logs, traces, or generated artifacts from the remote machine back to the local workspace.
+- Use \`fetch_file_from_machine\` (passing the canonical \`nodeId\` from \`name\`) to pull screenshots, logs, traces, or generated artifacts from the remote machine back to the local workspace.
 
 ## 4. Safety, Authorization & Post-Approval Automation
 
@@ -120,14 +140,14 @@ First-party IM.codes bridge for driving a real, logged-in desktop browser via \`
 
 - **Local Windows/macOS session**: verify \`command -v ego-browser\` (macOS) or \`Get-Command ego-browser\` (Windows PowerShell).
 - **Remote or headless Linux/container agent**:
-  1. Call \`list_machines\` to find an online \`win32\` or \`darwin\` controlled node.
-  2. Run commands via \`computer_use_call\` with \`tool: "shell_session1"\` (reading \`computer_use_docs\` first if the schema is lazy/unloaded) so \`ego-browser\` executes inside the active logged-in desktop session—never via \`exec_remote\` Session 0.
+  1. Call \`list_machines\` to find an \`online: true\` controlled node with \`os\` equal to \`${WIN_ENROLLMENT_OS}\` (Windows) or \`${MAC_ENROLLMENT_OS}\` (macOS)—\`list_machines\` returns \`os\` from \`${LIST_MACHINES_OS_VALUES}\` and returns each node's canonical \`nodeId\` in \`name\`.
+  2. Pass that canonical \`nodeId\` (from \`name\`) as \`machine\` to \`computer_use_call\` with \`tool: "shell_session1"\` (reading \`computer_use_docs\` first if the schema is lazy/unloaded) so \`ego-browser\` executes inside the active logged-in desktop session—never via \`exec_remote\` Session 0.
 
 ## 2. Inspect Live Guide & Run Automation
 
 1. Always run \`ego-browser skill\` first to read the installed CLI's current command reference and API examples.
 2. Execute browser automation scripts via \`ego-browser nodejs\`, which runs against the active \`ego lite\` desktop browser session.
-3. For screenshots or exported artifacts created on a remote node, use \`fetch_file_from_machine\` to retrieve them locally.
+3. For screenshots or exported artifacts created on a remote node, use \`fetch_file_from_machine\` (passing the canonical \`nodeId\` from \`name\`) to retrieve them locally.
 
 ## 3. When \`ego-browser\` or \`ego lite\` Is Missing
 
@@ -229,20 +249,26 @@ function checkPathContainment(
   return 'ok';
 }
 
-function readSeededState(stateFilePath: string, realStateDir: string): SeededDefaultSkillsState {
+function readSeededState(stateFilePath: string, realStateDir: string): ReadSeededStateResult {
   const status = checkPathContainment(stateFilePath, realStateDir, 'file');
-  if (status !== 'ok') {
-    return { version: 1, skills: {} };
+  if (status === 'missing') {
+    return { status: 'missing', state: { version: 1, skills: {} } };
+  }
+  if (status === 'unsafe') {
+    return { status: 'error', error: 'State file is unsafe or points outside stateDir' };
   }
   try {
     const raw = JSON.parse(readFileSync(stateFilePath, 'utf8')) as unknown;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      return { version: 1, skills: {} };
+      return { status: 'error', error: 'Invalid seeded-default-skills.json structure' };
     }
     const obj = raw as Record<string, unknown>;
     const rawSkills = obj.skills;
+    if (rawSkills !== undefined && (!rawSkills || typeof rawSkills !== 'object' || Array.isArray(rawSkills))) {
+      return { status: 'error', error: 'Invalid seeded-default-skills.json skills map' };
+    }
     const skills: Record<string, SeededSkillRecord> = {};
-    if (rawSkills && typeof rawSkills === 'object' && !Array.isArray(rawSkills)) {
+    if (rawSkills && typeof rawSkills === 'object') {
       for (const [key, val] of Object.entries(rawSkills as Record<string, unknown>)) {
         if (
           val
@@ -258,9 +284,9 @@ function readSeededState(stateFilePath: string, realStateDir: string): SeededDef
         }
       }
     }
-    return { version: 1, skills };
-  } catch {
-    return { version: 1, skills: {} };
+    return { status: 'ok', state: { version: 1, skills } };
+  } catch (err) {
+    return { status: 'error', error: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -279,13 +305,39 @@ function writeFileAtomically(targetPath: string, content: string): void {
   }
 }
 
+function rollbackCreatedSkills(created: readonly CreatedSkillRollbackEntry[], result: EnsureDefaultBuiltinSkillsResult): void {
+  const rolledBackNames = new Set<string>();
+  for (const entry of created) {
+    try {
+      const current = readFileSync(entry.skillFile, 'utf8');
+      if (current === entry.content) {
+        unlinkSync(entry.skillFile);
+        rolledBackNames.add(entry.name);
+        if (entry.dirCreated) {
+          try {
+            rmdirSync(entry.skillDir);
+          } catch {
+            // Leave directory if non-empty or concurrently modified.
+          }
+        }
+      }
+    } catch {
+      // Best-effort rollback only; never throw.
+    }
+  }
+  if (rolledBackNames.size > 0) {
+    result.seeded = result.seeded.filter((name) => !rolledBackNames.has(name));
+  }
+}
+
 /**
  * Idempotently seed first-party default user Agent Skills into `~/.agents/skills/<name>/SKILL.md`
  * with first-seed tracking in `<stateDir>/seeded-default-skills.json`.
  *
- * - Preserves user removal (if previously seeded at the current/newer version and now deleted, it stays deleted).
- * - Preserves user-authored or upstream `npx skills add` files (only updates files carrying `x-imcodes-builtin: <name>`).
- * - Rejects symlinks pointing outside `homeDir` without crashing daemon startup.
+ * - Distinguishes a missing state file from an unreadable/corrupt state file (logging and skipping new seeding on read error).
+ * - Rolls back newly created unchanged skill files if persisting `seeded-default-skills.json` fails.
+ * - Backfills missing state records for existing IM.codes-marked skills without overwriting custom or upstream files.
+ * - Preserves user removal and rejects symlinks pointing outside `homeDir`.
  */
 export function ensureDefaultBuiltinSkills(
   options?: EnsureDefaultBuiltinSkillsOptions,
@@ -349,16 +401,17 @@ export function ensureDefaultBuiltinSkills(
   }
 
   const stateFilePath = join(stateDir, SEEDED_DEFAULT_SKILLS_FILENAME);
-  const stateFileCheck = checkPathContainment(stateFilePath, realStateDir, 'file');
-  if (stateFileCheck === 'unsafe') {
-    const msg = 'Skipped seeding built-in skills: state file is unsafe or points outside stateDir';
-    logger.warn({ stateFilePath }, msg);
-    for (const s of skills) result.errors.push({ name: s.name, error: msg });
+  const stateRead = readSeededState(stateFilePath, realStateDir);
+  if (stateRead.status === 'error') {
+    logger.warn({ stateFilePath, error: stateRead.error }, 'Skipped seeding built-in skills: failed to read state file');
+    result.errors.push({ name: SEEDED_DEFAULT_SKILLS_FILENAME, error: stateRead.error });
+    for (const s of skills) result.skipped.push(s.name);
     return result;
   }
 
-  const state = readSeededState(stateFilePath, realStateDir);
+  const state = stateRead.state;
   let stateDirty = false;
+  const createdForRollback: CreatedSkillRollbackEntry[] = [];
 
   for (const spec of skills) {
     const skillDir = join(skillsRoot, spec.name);
@@ -387,6 +440,15 @@ export function ensureDefaultBuiltinSkills(
           continue;
         }
         if (marker.version !== undefined && marker.version >= spec.version) {
+          // Backfill missing or lower state record for an existing valid IM.codes-marked file.
+          const recorded = state.skills[spec.name]?.version;
+          if (typeof recorded !== 'number' || recorded < marker.version) {
+            state.skills[spec.name] = {
+              version: marker.version,
+              seededAt: state.skills[spec.name]?.seededAt || new Date().toISOString(),
+            };
+            stateDirty = true;
+          }
           result.skipped.push(spec.name);
           continue;
         }
@@ -407,8 +469,16 @@ export function ensureDefaultBuiltinSkills(
         continue;
       }
 
+      const dirCreated = dirCheck === 'missing';
       mkdirSync(skillDir, { recursive: true });
       writeFileAtomically(skillFile, spec.markdown);
+      createdForRollback.push({
+        name: spec.name,
+        skillDir,
+        dirCreated,
+        skillFile,
+        content: spec.markdown,
+      });
       state.skills[spec.name] = {
         version: spec.version,
         seededAt: new Date().toISOString(),
@@ -429,6 +499,7 @@ export function ensureDefaultBuiltinSkills(
       const msg = err instanceof Error ? err.message : String(err);
       logger.warn({ err, stateFilePath }, 'Failed to persist built-in skills state file');
       result.errors.push({ name: SEEDED_DEFAULT_SKILLS_FILENAME, error: msg });
+      rollbackCreatedSkills(createdForRollback, result);
     }
   }
 

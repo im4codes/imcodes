@@ -21,6 +21,7 @@ import {
 } from '../../src/daemon/builtin-skills.js';
 import { parseExternalAgentSkillMarkdown } from '../../src/context/agent-skill-markdown.js';
 import { AGENT_SKILL_FILE_NAME, AGENT_SKILLS_DIRECTORY_SEGMENTS } from '../../shared/agent-skills.js';
+import { ENROLLMENT_OSES, enrollmentOsFromNodePlatform } from '../../shared/remote-exec.js';
 import { EMPTY_BUILTIN_SKILL_MANIFEST, validateBuiltinSkillManifest } from '../../shared/builtin-skill-manifest.js';
 
 const tempDirs: string[] = [];
@@ -42,6 +43,11 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     try {
       chmodSync(join(dir, 'home', '.agents', 'skills'), 0o755);
+    } catch {
+      // ignore if absent
+    }
+    try {
+      chmodSync(join(dir, 'state', SEEDED_DEFAULT_SKILLS_FILENAME), 0o644);
     } catch {
       // ignore if absent
     }
@@ -245,6 +251,12 @@ describe('ensureDefaultBuiltinSkills', () => {
       'xcodebuild',
       'xcrun',
       'list_machines',
+      `os="${enrollmentOsFromNodePlatform('win32')}"`,
+      `os="${enrollmentOsFromNodePlatform('darwin')}"`,
+      `os="${enrollmentOsFromNodePlatform('linux')}"`,
+      ENROLLMENT_OSES.join(', '),
+      'canonical `nodeId`',
+      '`name`',
       'computer_use_call',
       'shell_session1',
       'computer_use_docs',
@@ -255,6 +267,8 @@ describe('ensureDefaultBuiltinSkills', () => {
     ]) {
       expect(remoteRaw).toContain(token);
     }
+    expect(remoteRaw).not.toContain('win32');
+    expect(remoteRaw).not.toContain('darwin');
     expect(remoteRaw).toMatch(/never.*silently download/i);
     expect(remoteRaw).toContain('UAC');
     expect(remoteRaw).toContain('Gatekeeper');
@@ -269,6 +283,11 @@ describe('ensureDefaultBuiltinSkills', () => {
     expect(egoParsed.metadata.category).toBe('automation');
     expect(egoParsed.metadata.description?.length).toBeGreaterThan(20);
     for (const token of [
+      'list_machines',
+      `\`${enrollmentOsFromNodePlatform('win32')}\``,
+      `\`${enrollmentOsFromNodePlatform('darwin')}\``,
+      ENROLLMENT_OSES.join(', '),
+      'canonical `nodeId` in `name`',
       'ego-browser skill',
       'ego-browser nodejs',
       'shell_session1',
@@ -282,11 +301,95 @@ describe('ensureDefaultBuiltinSkills', () => {
     ]) {
       expect(egoRaw).toContain(token);
     }
+    expect(egoRaw).not.toContain('win32');
+    expect(egoRaw).not.toContain('darwin');
     expect(egoRaw).toMatch(/never.*silently download/i);
     expect(egoRaw).toMatch(/after user approval/i);
 
     // Confirm dist/builtin-skills/manifest.json contract stays untouched.
     expect(validateBuiltinSkillManifest(EMPTY_BUILTIN_SKILL_MANIFEST)).toEqual({ version: 1, skills: [] });
+  });
+
+  it('rolls back newly created skills on state write failure, recovers when writable, backfills valid marked skills without state, and skips seeding when existing state is unreadable', () => {
+    if (process.platform === 'win32' || process.getuid?.() === 0) return;
+
+    // 1. State write failure -> newly created skill is rolled back; recovery -> seeds + persists; user delete -> stays deleted.
+    const { homeDir, stateDir } = createTempSandbox();
+    mkdirSync(stateDir, { recursive: true });
+    chmodSync(stateDir, 0o555);
+
+    const failedStateWrite = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'linux' });
+    expect(failedStateWrite.seeded).toEqual([]);
+    expect(failedStateWrite.errors.some((e) => e.name === SEEDED_DEFAULT_SKILLS_FILENAME)).toBe(true);
+    expect(existsSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS))).toBe(false);
+
+    // Recover permissions: now it seeds and persists cleanly.
+    chmodSync(stateDir, 0o755);
+    const recovered = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'linux' });
+    expect(recovered.errors).toEqual([]);
+    expect(recovered.seeded).toEqual([BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]);
+    expect(existsSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS))).toBe(true);
+
+    // User removes skill; restart keeps it removed.
+    rmSync(join(homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS), {
+      recursive: true,
+      force: true,
+    });
+    const afterDelete = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'linux' });
+    expect(afterDelete.seeded).toEqual([]);
+    expect(afterDelete.skipped).toEqual([BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]);
+    expect(existsSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS))).toBe(false);
+
+    // 2. Existing readable state temporarily unreadable (0o000) -> warns & skips seeding rather than resurrecting deleted skills, and preserves existing state file.
+    const stateFile = join(stateDir, SEEDED_DEFAULT_SKILLS_FILENAME);
+    chmodSync(stateFile, 0o000);
+    const unreadable = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'linux' });
+    expect(unreadable.seeded).toEqual([]);
+    expect(unreadable.errors.some((e) => e.name === SEEDED_DEFAULT_SKILLS_FILENAME)).toBe(true);
+    expect(existsSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS))).toBe(false);
+    chmodSync(stateFile, 0o644);
+    const afterUnreadableRecovered = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'linux' });
+    expect(afterUnreadableRecovered.seeded).toEqual([]);
+    expect(existsSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS))).toBe(false);
+
+    // 3. Existing valid IM.codes-marked skill missing its state record -> backfills state without overwriting file, while leaving unmarked custom file untouched and unrecorded.
+    const backfillBox = createTempSandbox();
+    ensureDefaultBuiltinSkills({ homeDir: backfillBox.homeDir, stateDir: backfillBox.stateDir, platform: 'darwin' });
+    const customEgo = '---\nname: ego-browser\ndescription: Upstream\n---\n# Upstream\n';
+    writeFileSync(skillPath(backfillBox.homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), customEgo, 'utf8');
+    rmSync(join(backfillBox.stateDir, SEEDED_DEFAULT_SKILLS_FILENAME));
+
+    const backfilled = ensureDefaultBuiltinSkills({
+      homeDir: backfillBox.homeDir,
+      stateDir: backfillBox.stateDir,
+      platform: 'darwin',
+    });
+    expect(backfilled.errors).toEqual([]);
+    expect(backfilled.seeded).toEqual([]);
+    expect(backfilled.updated).toEqual([]);
+    expect(backfilled.skipped).toEqual([
+      BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS,
+      BUILTIN_SKILL_NAMES.EGO_BROWSER,
+    ]);
+    const backfilledState = JSON.parse(readFileSync(join(backfillBox.stateDir, SEEDED_DEFAULT_SKILLS_FILENAME), 'utf8')) as {
+      skills: Record<string, { version: number }>;
+    };
+    expect(backfilledState.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(1);
+    expect(backfilledState.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]).toBeUndefined();
+    expect(readFileSync(skillPath(backfillBox.homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), 'utf8')).toBe(customEgo);
+
+    // Deleting remote-host-tools now keeps it deleted because its record was backfilled.
+    rmSync(join(backfillBox.homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS), {
+      recursive: true,
+      force: true,
+    });
+    const afterBackfillDelete = ensureDefaultBuiltinSkills({
+      homeDir: backfillBox.homeDir,
+      stateDir: backfillBox.stateDir,
+      platform: 'darwin',
+    });
+    expect(afterBackfillDelete.seeded).toEqual([]);
+    expect(existsSync(skillPath(backfillBox.homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS))).toBe(false);
   });
 
   it('wires ensureDefaultBuiltinSkills non-fatally in daemon lifecycle startup', () => {
