@@ -124,78 +124,208 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       .filter((f) => daemonSet.has(f));
     const crossPlatformExcludedFiles = [...MACOS_CORE_CROSS_PLATFORM_LINUX_COVERED_EXCLUDE].sort();
 
-    expect(nonMacExcludedFiles.length).toBeGreaterThanOrEqual(38);
-    expect(agnosticExcludedFiles.length).toBeGreaterThanOrEqual(460);
-    expect(crossPlatformExcludedFiles.length).toBeGreaterThanOrEqual(130);
+    expect(nonMacExcludedFiles.length).toBeGreaterThanOrEqual(18);
+    expect(agnosticExcludedFiles.length).toBeGreaterThanOrEqual(440);
+    expect(crossPlatformExcludedFiles.length).toBeGreaterThanOrEqual(50);
     const nonMacSet = new Set(nonMacExcludedFiles);
     const agnosticSet = new Set(agnosticExcludedFiles);
     expect(agnosticExcludedFiles.filter((f) => nonMacSet.has(f))).toEqual([]);
     expect(crossPlatformExcludedFiles.filter((f) => nonMacSet.has(f) || agnosticSet.has(f))).toEqual([]);
 
     const excludedFiles = [...new Set([...nonMacExcludedFiles, ...agnosticExcludedFiles, ...crossPlatformExcludedFiles])].sort();
-    expect(excludedFiles.length).toBeGreaterThanOrEqual(630);
+    expect(excludedFiles.length).toBeGreaterThanOrEqual(505);
     expect(excludedFiles.filter((f) => coreSet.has(f) || rdSet.has(f))).toEqual([]);
     expect([...coreFiles, ...rdFiles, ...excludedFiles].sort()).toEqual(daemonFiles);
 
     // Safety guard: never exclude real macOS / Darwin / POSIX / SQLite / symlink / git /
     // chmod / iOS / codesign / StdioClientTransport / fs.watch / Unix-socket / OS / process /
     // worker-thread / network server tests.
-    for (const file of [...agnosticExcludedFiles, ...crossPlatformExcludedFiles]) {
+    for (const file of excludedFiles) {
       expect(file).not.toMatch(/(macos|darwin|posix|\bios\b|aidesk|tmux|sqlite|worktree|launchd|codesign|\bgit\b)/i);
     }
-    for (const file of nonMacExcludedFiles) {
-      expect(file).not.toMatch(/(macos|darwin|posix|\bios\b|tmux|sqlite|worktree|launchd|codesign|\bgit\b)/i);
+    const sqliteStoreEntrypointGuard = /(?:from\s+|import\s*\()['"][^'"]*(?:session-store(?:-db)?|context-store(?:-worker-client)?|transport-queue-store|transport-resend-queue|supervision-state-store|supervision-store-migrations|supervision-console-binding|supervisor-defaults-cache|task-pairs\/store|shared-context-acl-state|skill-resolver|managed-skill-path|memory-short-ref|jsonl-watcher|codex-watcher|model-tier-knowledge|agy-persisted-system-prompt|agy-native-history|delegation-reply-store|callback-task-store|session-identity-local-store|timeline-projection(?:-worker)?|timeline-history-(?:worker|pool)|worktrees-migration|collab-inbound|sqlite-secure-scrub|memory-mcp-server(?:\.[cm]?[jt]s)?['"])|node:sqlite|DatabaseSync|\b(?:getSupervisionTaskRegistry|enqueueResend|getTransportQueueStore|resetTransportQueueStoreForTests|reloadSupervisorDefaults)\b|createIsolatedSharedContextDb|createSharedContextDb/;
+    const agnosticBodyGuard = /(?:from\s+|import\s*\()['"](?:node:)?(?:os|child_process|net|dgram|tls|http|https|sqlite|worker_threads)['"]|process\.platform|process\.arch|WebSocketServer|\bmkdtemp|\btmpdir|\bhomedir|StdioClientTransport|fs\.watch\b|\bwatch\s*\(|lstatSync|chmodSync|\bchmod\b|symlink|realpath|net\.createServer|http\.createServer|\bspawnSync\b|\bexecSync\b|\bspawn\s*\(|\bexecFile\b/;
+    const darwinPosixNativeGuard = /(?:^|[^A-Za-z0-9_])(?:darwin|launchd|launchctl|osascript|codesign|notarytool|xcrun|xcodebuild|plutil|swiftc|clang\+\+|g\+\+|security\s+find|keychain|caffeinate|screencapture|CoreGraphics|AppKit|tmux|EILSEQ|E2BIG|apfs|sqlite|DatabaseSync|worktree)(?=$|[^A-Za-z0-9_])|process\.platform|process\.arch/i;
+    const indirectOsWatcherGuard = /(?:from\s+|import\s*\()['"][^'"]*(?:history-retention-watcher|agy-transcript-bridge|transport-session-runtime|session-manager|session-identity-backups|bind-controlled-node|config\.js|computer-use-ipc|imcodes-cli-wrapper|aidesk-local-ipc-server|enrollment|desktop-installer-probe|self-upgrade|remote-desktop-access-state|agent-skills-native|supervision-integration-bundle|memory-guard|installer|task-pairs\/non-git|local-daemon-control|port-forward-crypto|setup-flow|agent\/signal|agy-incognito-isolation|process-start|daemon-status|managed-skill-store|remote-desktop-worker-host|staged-package-install|child-process-worker|direct-file-transfer-worker|instance-lock|agent\/providers\/(?:codex-sdk|kimi-v2|hermes-acp|opencode-sdk|opencode-cli|opencode-v1-compat|agy-acp|agy-sdk))|fs\.watch\b|fs\.promises\.watch\b|\bwatch\s*\(|watchFile|StdioClientTransport|lstatSync|chmodSync|\bchmod\b|chownSync|\bchown\b|symlink|realpath|runNative|worker_threads|\bmode\s*&|\b0o[0-7]{3,4}\b/;
+    const hasUnmockedChildProcOrNet = (body: string) => {
+      const noTypeImports = body
+        .replace(/import\s+type\s+[^;]+;/g, '')
+        .replace(/typeof\s+import\(['"]node:child_process['"]\)/g, '');
+      const hasNet = /(?:from\s+|import\s*\()['"](?:node:)?(?:net|dgram|tls|http|https)['"]|(?:net|http|https|dgram|tls)\.createServer|WebSocketServer/.test(noTypeImports);
+      if (hasNet) return true;
+      const hasChildProc = /\b(?:spawnSync|execFileSync|execSync|fork)\s*\(|(?:from\s+|import\s*\()['"](?:node:)?child_process['"]/.test(noTypeImports)
+        || /vi\.mock\(['"](?:node:)?child_process['"][\s\S]*?importOriginal/.test(noTypeImports);
+      if (!hasChildProc) return false;
+      return !(/vi\.mock\(['"](?:node:)?child_process['"]/.test(noTypeImports) && !/importOriginal/.test(noTypeImports));
+    };
+
+    // Counterexample guards: positive catches for SQLite entrypoints, Darwin/ternary/native-compiler, watcher, chmod, and negative pure mock/static cases.
+    expect("const { DatabaseSync } = require('node:sqlite');").toMatch(sqliteStoreEntrypointGuard);
+    expect("getSupervisionTaskRegistry();").toMatch(sqliteStoreEntrypointGuard);
+    expect("enqueueResend('s1', payload);").toMatch(sqliteStoreEntrypointGuard);
+    expect("import { getTransportQueueStore } from '../../src/daemon/transport-queue-store.js';").toMatch(sqliteStoreEntrypointGuard);
+    expect("import { startWatchingSpecificFile } from '../../src/daemon/codex-watcher.js';").toMatch(sqliteStoreEntrypointGuard);
+    expect("import { reloadSupervisorDefaults } from '../../src/daemon/supervisor-defaults-cache.js';").toMatch(sqliteStoreEntrypointGuard);
+    expect("vi.mock('../../src/store/session-store.js', () => ({ getSession: vi.fn() }));").not.toMatch(sqliteStoreEntrypointGuard);
+
+    expect("execFileSync('/usr/bin/codesign', ['--verify', bundlePath]);").toMatch(darwinPosixNativeGuard);
+    expect("execFileSync('clang++', ['main.cc']);").toMatch(darwinPosixNativeGuard);
+    expect("await runNativeOrThrow('xcrun', ['--sdk', 'macosx', 'swiftc']);").toMatch(darwinPosixNativeGuard);
+    expect("const dir = join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'x');").toMatch(darwinPosixNativeGuard);
+    expect("if (process.platform === 'darwin') { launchctl('kickstart'); }").toMatch(darwinPosixNativeGuard);
+    expect("await fs.promises.watch(dir);").toMatch(indirectOsWatcherGuard);
+    expect("chmodSync(configPath, 0o600);").toMatch(indirectOsWatcherGuard);
+    expect("import { spawnChildProcessWorker } from '../../src/util/child-process-worker.js';").toMatch(indirectOsWatcherGuard);
+    const pureMockExample = "const spec = readFileSync('shared/example.ts', 'utf8'); vi.mock('node:child_process', () => ({ spawn: vi.fn() }));";
+    expect(pureMockExample).not.toMatch(sqliteStoreEntrypointGuard);
+    expect(pureMockExample).not.toMatch(darwinPosixNativeGuard);
+    expect(pureMockExample).not.toMatch(indirectOsWatcherGuard);
+    expect(hasUnmockedChildProcOrNet(pureMockExample)).toBe(false);
+
+    // Apply shared SQLite entrypoint guard across ALL excluded lists.
+    for (const file of excludedFiles) {
+      const body = readFileSync(join(REPO_ROOT, file), 'utf8');
+      expect(body, `${file} must not touch real SQLite/store entrypoints`).not.toMatch(sqliteStoreEntrypointGuard);
     }
-    const agnosticBodyGuard = /(?:from\s+|import\s*\()['"](?:node:)?(?:os|child_process|net|dgram|tls|http|https|sqlite|worker_threads)['"]|(?:from\s+|import\s*\()['"][^'"]*(?:session-store|context-store|transport-queue-store|transport-resend-queue|supervision-state-store|supervisor-defaults-cache|task-pairs\/store|shared-context-acl-state|skill-resolver|managed-skill-path|memory-short-ref|jsonl-watcher|memory-mcp-server)|node:sqlite|DatabaseSync|\b(?:getSupervisionTaskRegistry|enqueueResend|reloadSupervisorDefaults)\b|process\.platform|process\.arch|WebSocketServer|\bmkdtemp|\btmpdir|\bhomedir|StdioClientTransport|createIsolatedSharedContextDb|createSharedContextDb|fs\.watch\b|\bwatch\s*\(|lstatSync|chmodSync|\bchmod\b|symlink|realpath|net\.createServer|http\.createServer|\bspawnSync\b|\bexecSync\b|\bspawn\s*\(|\bexecFile\b/;
-    const darwinSensitiveGuard = /\b(?:darwin|launchd|launchctl|osascript|codesign|notarytool|xcrun|xcodebuild|plutil|swiftc|clang\+\+|security\s+find|keychain|caffeinate|screencapture|CoreGraphics|AppKit|tmux|EILSEQ|apfs|sqlite|DatabaseSync|worktree)\b/i;
-    const crossPlatformStoreFsGuard = /(?:from\s+|import\s*\()['"][^'"]*(?:session-store|context-store|supervision-state-store|supervisor-defaults-cache|task-pairs\/store|shared-context-acl-state|skill-resolver|managed-skill-path|memory-short-ref|jsonl-watcher|memory-mcp-server\.js)|StdioClientTransport|createIsolatedSharedContextDb|createSharedContextDb|fs\.watch\b|\bwatch\s*\(|lstatSync|symlink|realpath|runNative|worker_threads/;
-    // Counterexample guard: confirm safety checks catch real SQLite, Darwin native tools, and negative safe mock bodies.
-    expect("const { DatabaseSync } = require('node:sqlite');").toMatch(agnosticBodyGuard);
-    expect("getSupervisionTaskRegistry();").toMatch(agnosticBodyGuard);
-    expect("enqueueResend('s1', payload);").toMatch(agnosticBodyGuard);
-    expect("import { reloadSupervisorDefaults } from '../../src/daemon/supervisor-defaults-cache.js';").toMatch(agnosticBodyGuard);
-    expect("execFileSync('/usr/bin/codesign', ['--verify', bundlePath]);").toMatch(darwinSensitiveGuard);
-    expect("await runNativeOrThrow('xcrun', ['--sdk', 'macosx', 'swiftc']);").toMatch(darwinSensitiveGuard);
-    expect("const db = new DatabaseSync(dbPath);").toMatch(darwinSensitiveGuard);
-    expect("if (process.platform === 'darwin') { launchctl('kickstart'); }").toMatch(darwinSensitiveGuard);
-    expect("import { upsertSession } from '../../src/store/session-store.js';").toMatch(crossPlatformStoreFsGuard);
-    expect("const pureMock = vi.mock('node:child_process', () => ({ spawn: vi.fn() }));").not.toMatch(darwinSensitiveGuard);
-    expect("const pureMock = vi.mock('node:child_process', () => ({ spawn: vi.fn() }));").not.toMatch(crossPlatformStoreFsGuard);
     for (const file of agnosticExcludedFiles) {
       const body = readFileSync(join(REPO_ROOT, file), 'utf8');
       expect(body).not.toMatch(agnosticBodyGuard);
     }
+    // Apply shared Darwin/POSIX/watcher/chmod/unmocked-exec guards across ALL newly added exclusions.
+    const newlyAddedNonMac = ['test/node/windows-artifact-trust.test.ts'];
+    const newlyAddedAgnostic = [
+      'test/agent/detect.test.ts',
+      'test/agent/env-isolation.test.ts',
+      'test/agent/grok-sdk-provider.test.ts',
+      'test/agent/restored-session-agent-lease.test.ts',
+      'test/android-fcm-build-contract.test.ts',
+      'test/cli/index.test.ts',
+      'test/context/embedding-real.test.ts',
+      'test/context/embedding-worker-real.test.ts',
+      'test/context/tokenizer.test.ts',
+      'test/daemon/command-handler-bad-input.test.ts',
+      'test/daemon/file-change-normalizer.test.ts',
+      'test/daemon/file-preview-read-coordinator.test.ts',
+      'test/daemon/file-preview-read-shutdown.test.ts',
+      'test/daemon/jsonl-parse-pool.test.ts',
+      'test/daemon/lifecycle-context-store-startup-order.test.ts',
+      'test/daemon/oc-streaming-integration.test.ts',
+      'test/daemon/p2p-behavioral.test.ts',
+      'test/daemon/p2p-script-runner-sandbox.test.ts',
+      'test/daemon/p2p-workflow-launch-wiring.test.ts',
+      'test/daemon/remote-desktop-consent-ipc.test.ts',
+      'test/daemon/remote-desktop-consent-provider.test.ts',
+      'test/daemon/remote-desktop-privacy-barrier.test.ts',
+      'test/daemon/session-bootstrap.test.ts',
+      'test/daemon/systemd-unit-template.test.ts',
+      'test/daemon/upgrade-readiness.test.ts',
+      'test/integration/resume.test.ts',
+      'test/native/mobile-app-display-name.test.ts',
+      'test/node/edge-local-panel-template.test.ts',
+      'test/node/legacy-upgrade-rescue.test.ts',
+      'test/node/local-panel-page-bundle.test.ts',
+      'test/node/machine-exec-worker.test.ts',
+      'test/node/remote-desktop-display-enumeration.test.ts',
+      'test/node/remote-desktop-shell-launch.test.ts',
+      'test/node/remote-desktop-worker-bootstrap-order.test.ts',
+      'test/node/remote-desktop-worker-test-endpoint.test.ts',
+      'test/node/resolve-libwebrtc-sdk-release.test.ts',
+      'test/node/upgrade-health-script.test.ts',
+      'test/node/user-session-launcher.test.ts',
+      'test/qualification/remote-desktop-wall-qualification.test.ts',
+      'test/repo/github-provider-multi-account.test.ts',
+      'test/scripts/docker-auto-upgrade-gate.test.ts',
+      'test/security/remote-desktop-lifecycle-mutation-gates.test.ts',
+      'test/security/remote-desktop-secret-gate.test.ts',
+      'test/shared-client-downloads.test.ts',
+      'test/shared/fs-read-error-codes.test.ts',
+      'test/shared/remote-desktop-platform-adapters.test.ts',
+      'test/shared/remote-desktop-platform.test.ts',
+      'test/shared/remote-desktop.test.ts',
+      'test/shared/supervision-integration-finalization.test.ts',
+      'test/shared/timeline-protocol-magic-string.test.ts',
+      'test/spec/design-defaults-coverage.test.ts',
+      'test/spec/edge-remote-desktop-contract-parity.test.ts',
+      'test/spec/native-session-core-visibility.test.ts',
+      'test/spec/post11-traceability-coverage.test.ts',
+      'test/spec/remote-desktop-account-shell-policy.test.ts',
+      'test/spec/remote-desktop-app-icons.test.ts',
+      'test/spec/remote-desktop-clipboard-watchdog.test.ts',
+      'test/spec/remote-desktop-local-management-launchers.test.ts',
+      'test/spec/remote-desktop-mutation-guards.test.ts',
+      'test/util/redact-secrets.test.ts',
+      'test/util/sharp-repair-script.test.ts',
+      'test/util/systemd-cgroup-validation.test.ts',
+      'test/util/systemd-killmode-contract.test.ts',
+      'test/util/systemd-linger-contract.test.ts',
+      'test/util/systemd-linger.test.ts',
+      'test/util/systemd-recovery-install.test.ts',
+    ];
+    expect(nonMacExcludedFiles).toEqual(expect.arrayContaining(newlyAddedNonMac));
+    expect(agnosticExcludedFiles).toEqual(expect.arrayContaining(newlyAddedAgnostic));
+    for (const file of [...newlyAddedNonMac, ...newlyAddedAgnostic, ...crossPlatformExcludedFiles]) {
+      const body = readFileSync(join(REPO_ROOT, file), 'utf8');
+      expect(body, `${file} must not match Darwin/POSIX/native guard`).not.toMatch(darwinPosixNativeGuard);
+      expect(body, `${file} must not match indirect OS/watcher/chmod guard`).not.toMatch(indirectOsWatcherGuard);
+      expect(hasUnmockedChildProcOrNet(body), `${file} must not invoke real child_process or net/http`).toBe(false);
+    }
     for (const file of crossPlatformExcludedFiles) {
       expect(file).not.toMatch(/(?:windows|linux|win)-|-windows(?:-|\.)|\/linux-remote-desktop\//i);
-      const body = readFileSync(join(REPO_ROOT, file), 'utf8');
-      expect(body, `${file} must not match Darwin/SQLite guard`).not.toMatch(darwinSensitiveGuard);
-      expect(body, `${file} must not match real store/fs/native guard`).not.toMatch(crossPlatformStoreFsGuard);
     }
     for (const file of nonMacExcludedFiles) {
-      expect(file).toMatch(/(?:^|\/)(?:windows|linux|win)-|-windows(?:-|\.)|\/linux-remote-desktop\//i);
+      expect(file).toMatch(/(?:^|\/)(?:windows|linux)-|\/linux-remote-desktop\//i);
       const body = readFileSync(join(REPO_ROOT, file), 'utf8');
-      expect(body).not.toMatch(/\b(?:launchd|launchctl|osascript|codesign|notarytool|xcrun|xcodebuild|plutil|swiftc|CoreGraphics|AppKit|tmux|EILSEQ|apfs|node:sqlite|DatabaseSync|worktree)\b/i);
-      expect(body).not.toMatch(/(?:runIf|skipIf)\s*\(\s*process\.platform\s*===?\s*['"]darwin['"]|if\s*\(\s*process\.platform\s*===?\s*['"]darwin['"]/);
+      expect(body).not.toMatch(/node:sqlite|DatabaseSync|StdioClientTransport|chmodSync|\bchmod\b|symlink|realpath|net\.createServer|\bcreateServer\b|\bbash\b/);
+      if (/\b(?:spawnSync|execFileSync|execSync)\b/.test(body)) {
+        expect(body).toMatch(/vi\.mock\(['"](?:node:)?child_process['"]|skipIf\s*\(\s*!pwsh|process\.platform\s*!==\s*['"]linux['"]/);
+      }
     }
     for (const mustKeep of [
+      'test/setup/office-setup.test.ts',
       'test/daemon/openspec-auto-deliver-orchestrator.test.ts',
       'test/daemon/jsonl-watcher.test.ts',
       'test/daemon/jsonl-watcher.worker.test.ts',
+      'test/daemon/codex-watcher-retrack.test.ts',
       'test/daemon/memory-mcp-server.test.ts',
       'test/daemon/mcp-extensions-proxy.test.ts',
       'test/daemon/legacy-supervision-off.test.ts',
       'test/daemon/transport-history.test.ts',
+      'test/daemon/transport-drain-awaited.test.ts',
+      'test/daemon/transport-message-queue-integration.test.ts',
+      'test/daemon/session-resource-process-start-batch.test.ts',
       'test/daemon/task-pairs/pair-create-runs-in-daemon.test.ts',
+      'test/agent/cursor-acp-provider.test.ts',
+      'test/agent/codex-sdk-capacity-retry.test.ts',
       'test/agent/agy-acp-provider.test.ts',
       'test/agent/agy-sdk-provider.test.ts',
       'test/agent/agy-manager-start.test.ts',
       'test/agent/opencode-cli-transport.test.ts',
       'test/agent/opencode-sdk-provider.test.ts',
+      'test/agent/qwen-provider.test.ts',
+      'test/agent/pi-provider.test.ts',
+      'test/config.test.ts',
       'test/context/memory-short-ref.test.ts',
       'test/context/backend-fetch-timeout.test.ts',
       'test/daemon/context-store-panel-performance.test.ts',
       'test/daemon/hook-port.test.ts',
+      'test/daemon/hook-authority-endpoint.test.ts',
       'test/daemon/memory-mcp-bootstrap.test.ts',
+      'test/spec/linux-remote-desktop-capability.test.ts',
+      'test/node/linux-desktop-environment.test.ts',
+      'test/node/linux-desktop-session.test.ts',
+      'test/node/linux-remote-desktop-worker-host.test.ts',
+      'test/node/linux-x11-display.test.ts',
+      'test/node/upgrade-result.test.ts',
+      'test/util/child-process-worker.test.ts',
+      'test/util/windows-launch-artifacts.cmd-parse.test.ts',
+      'test/util/windows-launch-preflight.test.ts',
+      'test/util/windows-stale-watchdog-cleanup.test.ts',
+      'test/util/windows-upgrade-runner-staging.test.ts',
+      'test/util/windows-upgrade-runner-swap.test.ts',
+      'test/util/windows-upgrade-runner.e2e.test.ts',
+      'test/util/windows-upgrade-runner.test.ts',
+      'test/util/windows-upgrade-script.test.ts',
+      'test/util/windows-watchdog-self-heal.test.ts',
       'test/capability/capability-service.test.ts',
       'test/capability/managed-skill-package.test.ts',
       'test/capability/managed-skill-provider-lifecycle.test.ts',
@@ -565,8 +695,23 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(waitsForMacUnit(rd)).toBe(true);
     expect(waitsForMacUnit(edgeExecutablesJob)).toBe(true);
 
+    const hasParallelWave1Start = (wfJobs: Record<string, { needs?: string | string[] }>) => {
+      const unitNeeds = asNeeds(wfJobs['macos-unit-tests']?.needs);
+      const rdNeeds = asNeeds(wfJobs['macos-remote-desktop-tests']?.needs);
+      return unitNeeds.length === 0 && rdNeeds.length === 0;
+    };
+    expect(hasParallelWave1Start(jobs)).toBe(true);
+    expect(asNeeds(macUnit.needs)).toEqual([]);
+    expect(asNeeds(macRdTests.needs)).toEqual([]);
+    // Counterexample: serializing macos-unit-tests behind macos-remote-desktop-tests still yields an acyclic graph,
+    // so only an explicit Wave-1 needs check catches the lost simultaneous 3-VM start.
+    expect(hasParallelWave1Start({
+      ...jobs,
+      'macos-unit-tests': { ...macUnit, needs: ['macos-remote-desktop-tests'] },
+    })).toBe(false);
+
     const macUnitMaxParallel = macUnit.strategy?.['max-parallel'] ?? macUnit.strategy!.matrix.shard.length;
-    const ciWave1MacCount = macUnitMaxParallel + 1; // 2 concurrent core shards (max-parallel: 2) + 1 remote-desktop spec job = 3 Wave 1 macos-15 runners
+    const ciWave1MacCount = hasParallelWave1Start(jobs) ? macUnitMaxParallel + 1 : 1; // 2 concurrent core shards (max-parallel: 2) + 1 remote-desktop spec job = 3 Wave 1 macos-15 runners
     expect(ciWave1MacCount).toBe(3);
     const isArm64MacRunner = (label?: string) => Boolean(label && label.startsWith('macos-') && !label.endsWith('-intel'));
     const edgeTestMacCount = edgeTestMac ? 1 : 0;
