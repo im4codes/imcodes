@@ -13,6 +13,7 @@ import {
   KVM_CAPABILITY,
   KVM_ERROR,
   KVM_MSG,
+  hasKvmMessageCapability,
   validateKvmAtxPayload,
   validateKvmMsdPayload,
   type KvmAtxRequestMessage,
@@ -150,10 +151,13 @@ export function createKvmRoutes(deps: KvmRoutesDeps = {}) {
     const capabilities = state?.capabilities
       ?? bridge.getDaemonControlledCapabilities?.()
       ?? [];
+    const supported = capabilities.length > 0
+      ? capabilities.includes(KVM_CAPABILITY.AIKVM)
+      : bridge.hasDaemonCapability(KVM_CAPABILITY.AIKVM);
     return c.json({
       serverId: targetId,
       online: bridge.isDaemonConnected(),
-      supported: bridge.hasDaemonCapability(KVM_CAPABILITY.AIKVM),
+      supported,
       capabilities,
       state,
     });
@@ -245,7 +249,13 @@ export function createKvmRoutes(deps: KvmRoutesDeps = {}) {
       return c.json({ ok: false, error: KVM_ERROR.OFFLINE }, 503);
     }
     const generation = bridge.daemonConnectionGeneration();
-    if (!bridge.hasDaemonCapability(KVM_CAPABILITY.AIKVM)) {
+    const liveCapabilities = bridge.getKvmStateSnapshot()?.capabilities
+      ?? bridge.getDaemonControlledCapabilities?.();
+    const requiredSubCap = msgType === KVM_MSG.MSD ? KVM_CAPABILITY.MSD : KVM_CAPABILITY.ATX;
+    const capabilityAllowed = liveCapabilities
+      ? hasKvmMessageCapability(liveCapabilities, validated.value)
+      : (bridge.hasDaemonCapability(KVM_CAPABILITY.AIKVM) && bridge.hasDaemonCapability(requiredSubCap));
+    if (!capabilityAllowed) {
       await updateMachineExecAuditResult(c.env.DB, correlationId, {
         outcome: 'not_dispatched',
         exitCode: null,
@@ -277,6 +287,12 @@ export function createKvmRoutes(deps: KvmRoutesDeps = {}) {
       now: Date.now(),
     }).catch(() => {});
 
+    if (!reply.ok && reply.error === KVM_ERROR.KVM_UNAVAILABLE) {
+      return c.json(reply, 503);
+    }
+    if (!reply.ok && reply.error === KVM_ERROR.RATE_LIMITED) {
+      return c.json(reply, 429);
+    }
     return c.json(reply);
   };
 

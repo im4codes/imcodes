@@ -13330,8 +13330,10 @@ html[data-theme="light"] .kvm-atx-trigger.is-active {
 }
 
 html[data-theme="light"] .kvm-atx-popover,
-html[data-theme="light"] .kvm-msd-drawer {
+html[data-theme="light"] .remote-desktop-file-drawer.kvm-msd-drawer,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile.kvm-msd-drawer {
   background: rgba(255, 255, 255, 0.96);
+  background-image: none;
   border-color: rgba(15, 23, 42, 0.14);
   color: #0f172a;
   box-shadow: 0 18px 40px rgba(15, 23, 42, 0.14);

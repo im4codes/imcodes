@@ -22400,21 +22400,39 @@ button.quick-agent-delegation-preset.active {
   gap: 8px;
 }
 
-.kvm-msd-drawer {
-  position: relative;
+.remote-desktop-file-drawer.kvm-msd-drawer,
+.remote-desktop-file-drawer.is-mobile.kvm-msd-drawer {
+  position: absolute;
+  inset: 0;
   z-index: 35;
-  max-height: 46vh;
-  overflow-y: auto;
+  max-height: none;
+  min-height: 0;
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 10px;
   border-top: 1px solid rgba(148, 163, 184, 0.22);
-  background: rgba(15, 23, 42, 0.96);
+  background: rgba(15, 23, 42, 0.97);
   color: #f8fafc;
   padding: 12px 14px;
 }
 
-.kvm-msd-body {
+.remote-desktop-file-drawer.kvm-msd-drawer .remote-desktop-file-control {
+  width: auto;
+  min-width: 60px;
+  height: auto;
+  min-height: 30px;
+  padding: 4px 10px;
+}
+
+.remote-desktop-file-drawer.kvm-msd-drawer .kvm-msd-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  padding-right: 2px;
 }
 
 .kvm-msd-status-card,
@@ -23987,6 +24005,13 @@ button.quick-agent-delegation-preset.active {
     max-height: none;
     overflow: auto;
     display: block;
+  }
+
+  .remote-desktop-file-drawer.kvm-msd-drawer,
+  .remote-desktop-file-drawer.is-mobile.kvm-msd-drawer {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    overflow: hidden;
   }
 
   .remote-desktop-file-explorer {

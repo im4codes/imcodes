@@ -104,7 +104,16 @@ export function parseKvmMsdState(raw: unknown): ParsedMsdState {
     : (typeof root.connected === 'boolean' ? root.connected : false);
 
   const rawImage = drive?.image ?? root.image;
-  const activeImage = typeof rawImage === 'string' && rawImage.trim() ? rawImage.trim() : null;
+  let activeImage: string | null = null;
+  if (typeof rawImage === 'string' && rawImage.trim()) {
+    activeImage = rawImage.trim();
+  } else if (rawImage && typeof rawImage === 'object') {
+    const imgObj = rawImage as Record<string, unknown>;
+    const candidate = typeof imgObj.name === 'string'
+      ? imgObj.name
+      : (typeof imgObj.image === 'string' ? imgObj.image : '');
+    if (candidate.trim()) activeImage = candidate.trim();
+  }
 
   const cdromFlag = drive?.cdrom ?? root.cdrom;
   const rawMode = root.mode ?? drive?.mode;
@@ -192,6 +201,7 @@ export function KvmRemoteDesktopView({
   visible,
   inputActive = true,
   onClose,
+  onAuthorityLost,
   zIndex,
   onFocus,
   quickData,
@@ -206,6 +216,7 @@ export function KvmRemoteDesktopView({
     connectionState: 'connecting',
     streamState: KVM_STREAM_STATE.IDLE,
     capabilities: (machine.capabilities ?? []).filter((c): c is typeof c & string => typeof c === 'string') as never[],
+    hasLiveCapabilities: false,
     requestedCodec: KVM_VIDEO_CODEC.AUTO,
     width: 0,
     height: 0,
@@ -253,7 +264,6 @@ export function KvmRemoteDesktopView({
   const [msdErrorCode, setMsdErrorCode] = useState<string | null>(null);
   const [msdUrlInput, setMsdUrlInput] = useState('');
   const [msdImageNameInput, setMsdImageNameInput] = useState('');
-  const [msdDriveMode, setMsdDriveMode] = useState<KvmMsdDriveMode>(KVM_MSD_DRIVE_MODE.CDROM);
 
   const [atxState, setAtxState] = useState<ParsedAtxState | null>(null);
   const [atxBusy, setAtxBusy] = useState(false);
@@ -277,17 +287,25 @@ export function KvmRemoteDesktopView({
   const panStartRef = useRef<{ clientX: number; clientY: number; vpX: number; vpY: number } | null>(null);
   const ringDragRef = useRef<{ pointerId: number; startX: number; startY: number; moved: boolean; longPressTimer: ReturnType<typeof setTimeout> | null; firedRight: boolean } | null>(null);
   const virtualMouseDragRef = useRef<{ pointerId: number; lastX: number; lastY: number } | null>(null);
+  const activeMousePointersRef = useRef(new Map<number, KvmMouseButton>());
 
   const fullscreen = useFullscreen(panelRef);
   const liveCaps = useMemo(
-    () => resolveAikvmCapabilities(snapshot.capabilities.length > 0 ? snapshot.capabilities : machine.capabilities),
-    [machine.capabilities, snapshot.capabilities],
+    () => resolveAikvmCapabilities(snapshot.capabilities),
+    [snapshot.capabilities],
   );
+  const effectiveCaps = snapshot.hasLiveCapabilities ? liveCaps : caps;
+  const surfaceOperable = Boolean(isSurfaceVisible && inputActive && snapshot.connectionState === 'connected');
+  const h264AllowedByDevice = effectiveCaps.aikvm && effectiveCaps.videoH264;
+  const mjpegAllowedByDevice = effectiveCaps.aikvm && effectiveCaps.videoMjpeg;
+  const autoCodecSelectable = effectiveCaps.aikvm && (effectiveCaps.videoMjpeg || effectiveCaps.videoH264);
+  const msdAllowedByDevice = effectiveCaps.aikvm && effectiveCaps.msd;
+  const atxAllowedByDevice = effectiveCaps.aikvm && effectiveCaps.atx;
   const inputEnabled = Boolean(
-    inputActive
+    surfaceOperable
     && controlMode === 'control'
-    && snapshot.connectionState === 'connected'
-    && (liveCaps.hid || caps.hid || liveCaps.aikvm),
+    && effectiveCaps.aikvm
+    && effectiveCaps.hid,
   );
   const effectiveMenuBarHidden = menuBarHidden ?? false;
 
@@ -313,9 +331,13 @@ export function KvmRemoteDesktopView({
       ...(accountScope?.accountUserId !== undefined ? { accountUserId: accountScope.accountUserId } : {}),
       initialCapabilities: (machine.capabilities ?? []).filter((c): c is typeof c & string => typeof c === 'string') as never[],
       onSnapshot: (next) => setSnapshot(next),
+      onAuthorityLost: () => onAuthorityLost?.(),
       onMsdEvent: (msg) => {
         if (msg.ok && msg.result) {
-          setMsdState(parseKvmMsdState(msg.result));
+          const parsed = parseKvmMsdState(msg.result);
+          if (msg.action === KVM_MSD_ACTION.LIST || msg.action === KVM_MSD_ACTION.STATUS || parsed.images.length > 0 || parsed.connected) {
+            setMsdState(parsed);
+          }
           setMsdError(null);
           setMsdErrorCode(null);
         } else if (!msg.ok) {
@@ -337,6 +359,7 @@ export function KvmRemoteDesktopView({
     client.attachCanvas(canvasRef.current);
     client.start();
     return () => {
+      activeMousePointersRef.current.clear();
       client.dispose();
       if (clientRef.current === client) clientRef.current = null;
     };
@@ -348,9 +371,30 @@ export function KvmRemoteDesktopView({
 
   useEffect(() => {
     if (!inputEnabled) {
+      activeMousePointersRef.current.clear();
       clientRef.current?.sendReleaseAll();
     }
   }, [inputEnabled]);
+
+  useEffect(() => {
+    if (!surfaceOperable) {
+      setAtxMenuOpen(false);
+      setAtxConfirmAction(null);
+      setQuickInputOpen(false);
+    }
+  }, [surfaceOperable]);
+
+  useEffect(() => {
+    if (!isSurfaceVisible || !inputActive) {
+      setMsdDrawerOpen(false);
+    }
+  }, [isSurfaceVisible, inputActive]);
+
+  useEffect(() => {
+    if (!atxAllowedByDevice) {
+      setAtxConfirmAction(null);
+    }
+  }, [atxAllowedByDevice]);
 
   useEffect(() => {
     if (!toastText) return;
@@ -401,12 +445,17 @@ export function KvmRemoteDesktopView({
 
   const refreshMsd = useCallback(async () => {
     const client = clientRef.current;
-    if (!client) return;
+    if (!client || !msdAllowedByDevice) return;
+    const expectedServerId = machine.serverId;
+    const expectedConnGen = client.connectionGeneration?.() ?? 0;
     setMsdBusy(true);
     setMsdError(null);
     setMsdErrorCode(null);
     try {
       const res = await client.sendMsdAction({ action: KVM_MSD_ACTION.LIST });
+      if (clientRef.current !== client || machine.serverId !== expectedServerId || (client.connectionGeneration?.() ?? 0) !== expectedConnGen) {
+        return;
+      }
       if (res.ok) {
         setMsdState(parseKvmMsdState(res.result));
       } else {
@@ -416,11 +465,15 @@ export function KvmRemoteDesktopView({
           : (res.message ?? res.error ?? t('kvm.msd_failed')));
       }
     } catch (err) {
-      setMsdError(err instanceof Error ? err.message : t('kvm.msd_failed'));
+      if (clientRef.current === client && machine.serverId === expectedServerId) {
+        setMsdError(err instanceof Error ? err.message : t('kvm.msd_failed'));
+      }
     } finally {
-      setMsdBusy(false);
+      if (clientRef.current === client && machine.serverId === expectedServerId) {
+        setMsdBusy(false);
+      }
     }
-  }, [t]);
+  }, [machine.serverId, msdAllowedByDevice, t]);
 
   const runMsdAction = useCallback(async (params: {
     action: typeof KVM_MSD_ACTION[keyof typeof KVM_MSD_ACTION];
@@ -429,14 +482,22 @@ export function KvmRemoteDesktopView({
     mode?: KvmMsdDriveMode;
   }) => {
     const client = clientRef.current;
-    if (!client) return;
+    if (!client || !msdAllowedByDevice) return;
+    const expectedServerId = machine.serverId;
+    const expectedConnGen = client.connectionGeneration?.() ?? 0;
     setMsdBusy(true);
     setMsdError(null);
     setMsdErrorCode(null);
     try {
       const res = await client.sendMsdAction(params);
+      if (clientRef.current !== client || machine.serverId !== expectedServerId || (client.connectionGeneration?.() ?? 0) !== expectedConnGen) {
+        return;
+      }
       if (res.ok) {
-        setMsdState(parseKvmMsdState(res.result));
+        const parsed = parseKvmMsdState(res.result);
+        if (params.action === KVM_MSD_ACTION.LIST || params.action === KVM_MSD_ACTION.STATUS || parsed.images.length > 0 || parsed.connected) {
+          setMsdState(parsed);
+        }
         if (params.action === KVM_MSD_ACTION.UPLOAD_URL || params.action === KVM_MSD_ACTION.BIND) {
           setMsdUrlInput('');
           setMsdImageNameInput('');
@@ -449,36 +510,55 @@ export function KvmRemoteDesktopView({
           : (res.message ?? res.error ?? t('kvm.msd_failed')));
       }
     } catch (err) {
-      setMsdError(err instanceof Error ? err.message : t('kvm.msd_failed'));
+      if (clientRef.current === client && machine.serverId === expectedServerId) {
+        setMsdError(err instanceof Error ? err.message : t('kvm.msd_failed'));
+      }
     } finally {
-      setMsdBusy(false);
+      if (clientRef.current === client && machine.serverId === expectedServerId) {
+        setMsdBusy(false);
+      }
     }
-  }, [refreshMsd, t]);
+  }, [machine.serverId, msdAllowedByDevice, refreshMsd, t]);
 
   const refreshAtx = useCallback(async () => {
     const client = clientRef.current;
-    if (!client) return;
+    if (!client || !surfaceOperable || !atxAllowedByDevice) return;
+    const expectedServerId = machine.serverId;
+    const expectedConnGen = client.connectionGeneration?.() ?? 0;
     setAtxBusy(true);
     setAtxError(null);
     try {
       const res = await client.sendAtxAction(KVM_ATX_ACTION.STATUS);
+      if (clientRef.current !== client || machine.serverId !== expectedServerId || (client.connectionGeneration?.() ?? 0) !== expectedConnGen) {
+        return;
+      }
       if (res.ok) setAtxState(parseKvmAtxState(res.result));
       else setAtxError(res.message ?? res.error ?? t('kvm.atx_failed'));
     } catch (err) {
-      setAtxError(err instanceof Error ? err.message : t('kvm.atx_failed'));
+      if (clientRef.current === client && machine.serverId === expectedServerId) {
+        setAtxError(err instanceof Error ? err.message : t('kvm.atx_failed'));
+      }
     } finally {
-      setAtxBusy(false);
+      if (clientRef.current === client && machine.serverId === expectedServerId) {
+        setAtxBusy(false);
+      }
     }
-  }, [t]);
+  }, [atxAllowedByDevice, machine.serverId, surfaceOperable, t]);
 
   const runAtxAction = useCallback(async (action: KvmAtxAction) => {
     const client = clientRef.current;
-    if (!client) return;
+    if (!client || !surfaceOperable || !atxAllowedByDevice) return;
+    if (client.current().connectionState !== 'connected') return;
+    const expectedServerId = machine.serverId;
+    const expectedConnGen = client.connectionGeneration?.() ?? 0;
     setAtxBusy(true);
     setAtxError(null);
     setAtxConfirmAction(null);
     try {
       const res = await client.sendAtxAction(action);
+      if (clientRef.current !== client || machine.serverId !== expectedServerId || (client.connectionGeneration?.() ?? 0) !== expectedConnGen) {
+        return;
+      }
       if (res.ok) {
         setToastText(t(`kvm.atx_done_${action}`));
         await refreshAtx();
@@ -486,11 +566,15 @@ export function KvmRemoteDesktopView({
         setAtxError(res.message ?? res.error ?? t('kvm.atx_failed'));
       }
     } catch (err) {
-      setAtxError(err instanceof Error ? err.message : t('kvm.atx_failed'));
+      if (clientRef.current === client && machine.serverId === expectedServerId) {
+        setAtxError(err instanceof Error ? err.message : t('kvm.atx_failed'));
+      }
     } finally {
-      setAtxBusy(false);
+      if (clientRef.current === client && machine.serverId === expectedServerId) {
+        setAtxBusy(false);
+      }
     }
-  }, [refreshAtx, t]);
+  }, [atxAllowedByDevice, machine.serverId, refreshAtx, surfaceOperable, t]);
 
   const pasteLocalClipboard = useCallback(async () => {
     if (!inputEnabled) return;
@@ -572,8 +656,15 @@ export function KvmRemoteDesktopView({
     if (!inputEnabled) return;
     const pt = mapClientToNormalized(event.clientX, event.clientY);
     if (!pt) return;
+    const btn = mouseButtonFromDom(event.button);
+    try {
+      (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
+    } catch {
+      // Ignore pointer capture errors on synthetic events.
+    }
+    activeMousePointersRef.current.set(event.pointerId, btn);
     clientRef.current?.sendMouseButton(
-      mouseButtonFromDom(event.button),
+      btn,
       KVM_INPUT_STATE.PRESSED,
       pt.x,
       pt.y,
@@ -581,7 +672,8 @@ export function KvmRemoteDesktopView({
   };
 
   const handleStagePointerMove = (event: PointerEvent) => {
-    if (isPointOverRemoteDesktopOverlay(event.clientX, event.clientY)) return;
+    const hasCapturedPointer = activeMousePointersRef.current.has(event.pointerId);
+    if (!hasCapturedPointer && isPointOverRemoteDesktopOverlay(event.clientX, event.clientY)) return;
 
     if (event.pointerType === 'touch') {
       if (!touchPointsRef.current.has(event.pointerId)) return;
@@ -632,6 +724,27 @@ export function KvmRemoteDesktopView({
       touchPointsRef.current.delete(event.pointerId);
       if (touchPointsRef.current.size < 2) pinchStartRef.current = null;
       if (touchPointsRef.current.size === 0) panStartRef.current = null;
+      return;
+    }
+    const trackedBtn = activeMousePointersRef.current.get(event.pointerId);
+    activeMousePointersRef.current.delete(event.pointerId);
+    try {
+      const targetEl = event.currentTarget as HTMLElement;
+      if (targetEl?.hasPointerCapture?.(event.pointerId)) {
+        targetEl.releasePointerCapture?.(event.pointerId);
+      }
+    } catch {
+      // Ignore pointer capture release errors.
+    }
+    if (trackedBtn) {
+      if (snapshot.connectionState !== 'connected' || !surfaceOperable) return;
+      const pt = mapClientToNormalized(event.clientX, event.clientY);
+      clientRef.current?.sendMouseButton(
+        trackedBtn,
+        KVM_INPUT_STATE.RELEASED,
+        pt?.x,
+        pt?.y,
+      );
       return;
     }
     if (!inputEnabled || cancel) return;
@@ -763,7 +876,6 @@ export function KvmRemoteDesktopView({
   };
 
   const webCodecsSupported = isWebCodecsH264Supported();
-  const h264AllowedByDevice = liveCaps.videoH264 || caps.videoH264;
   const h264Selectable = h264AllowedByDevice && webCodecsSupported;
 
   const backendLabel = snapshot.backend
@@ -807,11 +919,13 @@ export function KvmRemoteDesktopView({
             <div class="remote-desktop-quality-switch kvm-codec-switch" role="group" aria-label={t('kvm.codec_label')}>
               <button
                 type="button"
+                disabled={!autoCodecSelectable}
                 aria-pressed={snapshot.requestedCodec === KVM_VIDEO_CODEC.AUTO}
                 onClick={() => clientRef.current?.setRequestedCodec(KVM_VIDEO_CODEC.AUTO)}
               >{t('kvm.codec_auto')}</button>
               <button
                 type="button"
+                disabled={!mjpegAllowedByDevice}
                 aria-pressed={snapshot.requestedCodec === KVM_VIDEO_CODEC.MJPEG}
                 onClick={() => clientRef.current?.setRequestedCodec(KVM_VIDEO_CODEC.MJPEG)}
               >{t('kvm.codec_mjpeg')}</button>
@@ -919,9 +1033,10 @@ export function KvmRemoteDesktopView({
               aria-expanded={msdDrawerOpen}
               onClick={() => {
                 setAtxMenuOpen(false);
+                setAtxConfirmAction(null);
                 const next = !msdDrawerOpen;
                 setMsdDrawerOpen(next);
-                if (next && (liveCaps.msd || caps.msd)) {
+                if (next && msdAllowedByDevice && surfaceOperable) {
                   void refreshMsd();
                 }
               }}
@@ -931,13 +1046,14 @@ export function KvmRemoteDesktopView({
               ref={atxTriggerRef}
               type="button"
               class="remote-desktop-files-trigger kvm-atx-trigger"
-              aria-expanded={atxMenuOpen}
+              disabled={!surfaceOperable}
+              aria-expanded={atxMenuOpen && surfaceOperable}
               onClick={() => {
                 setMsdDrawerOpen(false);
                 const next = !atxMenuOpen;
                 setAtxMenuOpen(next);
                 setAtxConfirmAction(null);
-                if (next && (liveCaps.atx || caps.atx)) {
+                if (next && atxAllowedByDevice && surfaceOperable) {
                   void refreshAtx();
                 }
               }}
@@ -983,7 +1099,7 @@ export function KvmRemoteDesktopView({
         )}
       </div>
 
-      {atxMenuOpen && createPortal((
+      {atxMenuOpen && surfaceOperable && createPortal((
         <div
           class={`kvm-atx-popover ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`}
           role="dialog"
@@ -997,9 +1113,9 @@ export function KvmRemoteDesktopView({
         >
           <div class="kvm-atx-head">
             <strong>{t('kvm.atx_title')}</strong>
-            <button type="button" onClick={() => setAtxMenuOpen(false)}>✕</button>
+            <button type="button" onClick={() => { setAtxMenuOpen(false); setAtxConfirmAction(null); }}>✕</button>
           </div>
-          {!(liveCaps.atx || caps.atx) ? (
+          {!atxAllowedByDevice ? (
             <p class="kvm-unavailable-note">{t('kvm.atx_unavailable_hint')}</p>
           ) : (
             <>
@@ -1051,10 +1167,14 @@ export function KvmRemoteDesktopView({
         onPointerMove={handleStagePointerMove}
         onPointerUp={(e) => handleStagePointerUp(e, false)}
         onPointerCancel={(e) => handleStagePointerUp(e, true)}
+        onLostPointerCapture={(e) => handleStagePointerUp(e, true)}
         onWheel={handleStageWheel}
         onKeyDown={(e) => handleStageKey(e, true)}
         onKeyUp={(e) => handleStageKey(e, false)}
-        onBlur={() => clientRef.current?.sendReleaseAll()}
+        onBlur={() => {
+          activeMousePointersRef.current.clear();
+          clientRef.current?.sendReleaseAll();
+        }}
         onContextMenu={(e) => e.preventDefault()}
         onPaste={(e) => {
           if (!inputEnabled) return;
@@ -1082,11 +1202,16 @@ export function KvmRemoteDesktopView({
         {!snapshot.firstFramePresented && (
           <div class="remote-desktop-stage-placeholder" role="status">
             <span>
-              {snapshot.error
-                ? `${snapshot.message ?? snapshot.error}`
-                : t(snapshot.connectionState === 'reconnecting' ? 'common.reconnecting' : 'kvm.connecting')}
+              {snapshot.connectionState === 'reconnecting'
+                ? t('common.reconnecting')
+                : (snapshot.error
+                    ? `${snapshot.message ?? snapshot.error}`
+                    : t('kvm.connecting'))}
             </span>
-            {(snapshot.connectionState === 'error' || snapshot.streamState === KVM_STREAM_STATE.ERROR || snapshot.streamState === KVM_STREAM_STATE.UNAVAILABLE) && (
+            {(snapshot.connectionState === 'error'
+              || snapshot.connectionState === 'reconnecting'
+              || snapshot.streamState === KVM_STREAM_STATE.ERROR
+              || snapshot.streamState === KVM_STREAM_STATE.UNAVAILABLE) && (
               <button type="button" onClick={() => clientRef.current?.reconnect()}>
                 {t('kvm.reconnect')}
               </button>
@@ -1192,9 +1317,9 @@ export function KvmRemoteDesktopView({
         />
       )}
 
-      {msdDrawerOpen && (
+      {msdDrawerOpen && isSurfaceVisible && inputActive && (
         <aside
-          class={`remote-desktop-file-drawer kvm-msd-drawer ${REMOTE_DESKTOP_OVERLAY_CLASS}`}
+          class={`remote-desktop-file-drawer kvm-msd-drawer ${mobileDevice ? 'is-mobile ' : ''}${REMOTE_DESKTOP_OVERLAY_CLASS}`}
           aria-label={t('kvm.msd_title')}
         >
           <div class="remote-desktop-file-drawer-head">
@@ -1206,7 +1331,7 @@ export function KvmRemoteDesktopView({
               <button
                 type="button"
                 class="remote-desktop-file-control"
-                disabled={msdBusy || !(liveCaps.msd || caps.msd)}
+                disabled={msdBusy || !msdAllowedByDevice || !surfaceOperable}
                 onClick={() => { void refreshMsd(); }}
               >{t('common.refresh')}</button>
               <button
@@ -1218,7 +1343,7 @@ export function KvmRemoteDesktopView({
           </div>
 
           <div class="kvm-msd-body">
-            {(!(liveCaps.msd || caps.msd) || msdErrorCode === KVM_ERROR.MSD_UNAVAILABLE_NON_OTG || msdState?.enabled === false) ? (
+            {(!msdAllowedByDevice || msdErrorCode === KVM_ERROR.MSD_UNAVAILABLE_NON_OTG || msdState?.enabled === false) ? (
               <div class="kvm-msd-non-otg" role="status">
                 <strong>{t('kvm.msd_unavailable_title')}</strong>
                 <p>{t('kvm.msd_non_otg_hint')}</p>
@@ -1243,7 +1368,7 @@ export function KvmRemoteDesktopView({
                     <button
                       type="button"
                       class="remote-desktop-file-control"
-                      disabled={msdBusy}
+                      disabled={msdBusy || !surfaceOperable}
                       onClick={() => { void runMsdAction({ action: KVM_MSD_ACTION.UNMOUNT }); }}
                     >{t('kvm.msd_unmount')}</button>
                   )}
@@ -1281,15 +1406,7 @@ export function KvmRemoteDesktopView({
                       placeholder={t('kvm.msd_image_name_placeholder')}
                       onInput={(e) => setMsdImageNameInput((e.target as HTMLInputElement).value)}
                     />
-                    <select
-                      aria-label={t('kvm.msd_drive_mode_label')}
-                      value={msdDriveMode}
-                      onChange={(e) => setMsdDriveMode((e.target as HTMLSelectElement).value as KvmMsdDriveMode)}
-                    >
-                      <option value={KVM_MSD_DRIVE_MODE.CDROM}>{t('kvm.msd_mode_cdrom')}</option>
-                      <option value={KVM_MSD_DRIVE_MODE.FLASH}>{t('kvm.msd_mode_flash')}</option>
-                    </select>
-                    <button type="submit" disabled={msdBusy || !msdUrlInput.trim()}>
+                    <button type="submit" disabled={msdBusy || !surfaceOperable || !msdUrlInput.trim()}>
                       {t('kvm.msd_pull_url')}
                     </button>
                   </div>
@@ -1317,7 +1434,7 @@ export function KvmRemoteDesktopView({
                             <div class="kvm-msd-image-actions">
                               <button
                                 type="button"
-                                disabled={msdBusy}
+                                disabled={msdBusy || !surfaceOperable}
                                 onClick={() => {
                                   void runMsdAction({
                                     action: KVM_MSD_ACTION.MOUNT,
@@ -1328,7 +1445,7 @@ export function KvmRemoteDesktopView({
                               >{t('kvm.msd_mount_cdrom')}</button>
                               <button
                                 type="button"
-                                disabled={msdBusy}
+                                disabled={msdBusy || !surfaceOperable}
                                 onClick={() => {
                                   void runMsdAction({
                                     action: KVM_MSD_ACTION.MOUNT,
@@ -1340,7 +1457,7 @@ export function KvmRemoteDesktopView({
                               <button
                                 type="button"
                                 class="is-danger"
-                                disabled={msdBusy || isMounted}
+                                disabled={msdBusy || !surfaceOperable || isMounted}
                                 onClick={() => {
                                   void runMsdAction({
                                     action: KVM_MSD_ACTION.REMOVE,

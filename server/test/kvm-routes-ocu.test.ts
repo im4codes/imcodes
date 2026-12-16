@@ -193,6 +193,30 @@ describe('HTTP /api/kvm and headless AIKVM OCU routing', () => {
     });
     expect(deniedRes.status).toBe(403);
     expect(await deniedRes.json()).toMatchObject({ ok: false, error: KVM_ERROR.TARGET_FORBIDDEN });
+
+    // Dynamic capability removal in live state rejects MSD/ATX with 503 KVM_UNAVAILABLE
+    bridge.getKvmStateSnapshot = () => ({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.IDLE,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG],
+      backend: KVM_BACKEND.KVMD,
+      performanceTier: KVM_PERFORMANCE_TIER.STANDARD,
+    });
+    const noMsdRes = await app.request('/api/kvm/msd?serverId=srv-kvm-1', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: KVM_MSD_ACTION.LIST }),
+    });
+    expect(noMsdRes.status).toBe(503);
+    expect(await noMsdRes.json()).toMatchObject({ ok: false, error: KVM_ERROR.KVM_UNAVAILABLE });
+
+    const noAtxRes = await app.request('/api/kvm/atx?serverId=srv-kvm-1', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: KVM_ATX_ACTION.POWER }),
+    });
+    expect(noAtxRes.status).toBe(503);
+    expect(await noAtxRes.json()).toMatchObject({ ok: false, error: KVM_ERROR.KVM_UNAVAILABLE });
   });
 
   it('routes OCU screenshot, HID actions, kvm_msd, and kvm_atx to headless kvm.aikvm.v1 nodes without desktop helper', async () => {

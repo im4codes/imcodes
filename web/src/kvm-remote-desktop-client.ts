@@ -7,6 +7,8 @@ import {
   KVM_MSG,
   KVM_STREAM_STATE,
   KVM_VIDEO_CODEC,
+  hasKvmCapability,
+  isLongRunningKvmMessage,
   validateKvmOutboundMessage,
   type KvmAtxAction,
   type KvmAtxResponseMessage,
@@ -33,6 +35,7 @@ export interface KvmSnapshot {
   streamState: KvmStreamState;
   backend?: KvmBackend;
   capabilities: KvmCapability[];
+  hasLiveCapabilities: boolean;
   requestedCodec: KvmVideoCodec;
   activeCodec?: KvmVideoCodec;
   encoder?: KvmEncoderBackend;
@@ -59,6 +62,7 @@ export interface KvmClientDeps {
   onSnapshot?: (snapshot: KvmSnapshot) => void;
   onMsdEvent?: (msg: KvmMsdResponseMessage) => void;
   onAtxEvent?: (msg: KvmAtxResponseMessage) => void;
+  onAuthorityLost?: (reason: KvmErrorCode | string) => void;
 }
 
 export function isWebCodecsH264Supported(): boolean {
@@ -161,6 +165,15 @@ interface PendingRpc {
 }
 
 const UTF8_TEXT_DECODER = typeof TextDecoder === 'function' ? new TextDecoder() : null;
+const TERMINAL_AUTH_ERRORS = new Set<string>([
+  KVM_ERROR.AUTHORITY_REVOKED,
+  KVM_ERROR.TARGET_FORBIDDEN,
+  KVM_ERROR.EXEC_DISABLED,
+]);
+const NON_RETRYABLE_REQUEST_ERRORS = new Set<string>([
+  KVM_ERROR.RATE_LIMITED,
+  KVM_ERROR.INVALID_REQUEST,
+]);
 
 export class KvmRemoteDesktopClient {
   private readonly viewerId = `kvm_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
@@ -170,14 +183,18 @@ export class KvmRemoteDesktopClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private manualDisconnected = false;
+  private socketGeneration = 0;
+  private startReqSeq = 0;
+  private activeStartRequestId: string | null = null;
 
   private decoder: VideoDecoder | null = null;
   private decoderCodec: string | null = null;
-  private decoderConfiguring = false;
+  private playbackGeneration = 0;
+  private h264Draining = false;
   private awaitingKeyframe = true;
-  private pendingDecodeQueue: Array<{ bytes: Uint8Array; keyframe: boolean; timestampMs: number }> = [];
+  private pendingDecodeQueue: Array<{ bytes: Uint8Array; keyframe: boolean; timestampMs: number; gen: number }> = [];
   private jpegRenderBusy = false;
-  private pendingJpegFrame: KvmFrameMessage | null = null;
+  private pendingJpegFrame: { msg: KvmFrameMessage; gen: number } | null = null;
 
   private frameTimestamps: number[] = [];
   private pendingMoveCoords: { x: number; y: number } | null = null;
@@ -197,6 +214,7 @@ export class KvmRemoteDesktopClient {
       connectionState: 'connecting',
       streamState: KVM_STREAM_STATE.IDLE,
       capabilities: [...(deps.initialCapabilities ?? [KVM_CAPABILITY.AIKVM])],
+      hasLiveCapabilities: false,
       requestedCodec: fallbackNotice ? KVM_VIDEO_CODEC.MJPEG : initialCodec,
       width: 0,
       height: 0,
@@ -214,6 +232,10 @@ export class KvmRemoteDesktopClient {
     return this.snapshot;
   }
 
+  connectionGeneration(): number {
+    return this.socketGeneration;
+  }
+
   attachCanvas(canvas: HTMLCanvasElement | null): void {
     this.canvas = canvas;
   }
@@ -229,10 +251,12 @@ export class KvmRemoteDesktopClient {
     if (this.disposed) return;
     this.manualDisconnected = false;
     this.clearReconnectTimer();
+    this.activeStartRequestId = null;
     this.teardownSocket(false);
     this.resetDecoder();
     this.updateSnapshot({
       connectionState: 'connecting',
+      firstFramePresented: false,
       error: null,
       message: null,
       reconnectAttempt: 0,
@@ -255,7 +279,7 @@ export class KvmRemoteDesktopClient {
       requestedCodec: effective,
       codecFallbackReason: fallbackReason,
     });
-    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN && this.snapshot.connectionState === 'connected') {
       this.sendStartFrame();
     }
   }
@@ -310,6 +334,20 @@ export class KvmRemoteDesktopClient {
     });
   }
 
+  private flushMouseMoveSync(x: number, y: number): void {
+    if (this.moveRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.moveRafId);
+      this.moveRafId = null;
+    }
+    this.pendingMoveCoords = null;
+    this.sendRaw({
+      type: KVM_MSG.HID,
+      event: KVM_HID_EVENT.MOUSE_MOVE_ABS,
+      x: Math.max(0, Math.min(1, x)),
+      y: Math.max(0, Math.min(1, y)),
+    });
+  }
+
   sendMouseButton(
     button: KvmMouseButton,
     state: KvmInputState,
@@ -317,13 +355,7 @@ export class KvmRemoteDesktopClient {
     y?: number,
   ): boolean {
     if (x !== undefined && y !== undefined) {
-      this.pendingMoveCoords = null;
-      this.sendRaw({
-        type: KVM_MSG.HID,
-        event: KVM_HID_EVENT.MOUSE_MOVE_ABS,
-        x: Math.max(0, Math.min(1, x)),
-        y: Math.max(0, Math.min(1, y)),
-      });
+      this.flushMouseMoveSync(x, y);
     }
     return this.sendRaw({
       type: KVM_MSG.HID,
@@ -334,12 +366,12 @@ export class KvmRemoteDesktopClient {
   }
 
   sendMouseWheel(deltaX: number, deltaY: number, x?: number, y?: number): boolean {
-    if (x !== undefined && y !== undefined) {
-      this.sendMouseMoveAbs(x, y);
-    }
     const clampedX = Math.max(KVM_LIMITS.HID_WHEEL_MIN, Math.min(KVM_LIMITS.HID_WHEEL_MAX, Math.trunc(deltaX)));
     const clampedY = Math.max(KVM_LIMITS.HID_WHEEL_MIN, Math.min(KVM_LIMITS.HID_WHEEL_MAX, Math.trunc(deltaY)));
     if (clampedX === 0 && clampedY === 0) return true;
+    if (x !== undefined && y !== undefined) {
+      this.flushMouseMoveSync(x, y);
+    }
     return this.sendRaw({
       type: KVM_MSG.HID,
       event: KVM_HID_EVENT.MOUSE_WHEEL,
@@ -402,13 +434,16 @@ export class KvmRemoteDesktopClient {
     mode?: KvmMsdDriveMode;
     timeoutMs?: number;
   }): Promise<KvmMsdResponseMessage> {
+    const defaultTimeout = isLongRunningKvmMessage({ type: KVM_MSG.MSD, action: params.action })
+      ? KVM_LIMITS.MSD_REMOTE_PULL_TIMEOUT_MS
+      : KVM_LIMITS.WS_RPC_TIMEOUT_MS;
     return this.sendCorrelatedRpc<KvmMsdResponseMessage>({
       type: KVM_MSG.MSD,
       action: params.action,
       ...(params.image ? { image: params.image } : {}),
       ...(params.url ? { url: params.url } : {}),
       ...(params.mode ? { mode: params.mode } : {}),
-    }, params.timeoutMs ?? 60_000);
+    }, params.timeoutMs ?? defaultTimeout);
   }
 
   sendAtxAction(action: KvmAtxAction, timeoutMs = 15_000): Promise<KvmAtxResponseMessage> {
@@ -457,6 +492,7 @@ export class KvmRemoteDesktopClient {
       const wsUrl = defaultWsUrl(this.deps.serverId, ticket);
       const ws = (this.deps.createSocket ?? ((url) => new WebSocket(url)))(wsUrl);
       this.socket = ws;
+      this.socketGeneration += 1;
       ws.binaryType = 'arraybuffer';
 
       ws.addEventListener('open', () => {
@@ -493,8 +529,13 @@ export class KvmRemoteDesktopClient {
       ws.addEventListener('close', () => {
         if (this.socket !== ws) return;
         this.socket = null;
+        this.resetDecoder();
         this.rejectAllPendingRpcs(new Error(KVM_ERROR.OFFLINE));
         if (this.disposed || this.manualDisconnected) return;
+        this.updateSnapshot({
+          firstFramePresented: false,
+          error: KVM_ERROR.OFFLINE,
+        });
         this.scheduleReconnect();
       });
 
@@ -523,9 +564,13 @@ export class KvmRemoteDesktopClient {
     });
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.disposed && !this.manualDisconnected) {
-        void this.connect();
+      if (this.disposed || this.manualDisconnected) return;
+      if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+        this.awaitingKeyframe = true;
+        this.sendStartFrame();
+        return;
       }
+      void this.connect();
     }, delayMs);
   }
 
@@ -553,13 +598,15 @@ export class KvmRemoteDesktopClient {
   }
 
   private sendStartFrame(): void {
+    const requestId = `start_${++this.startReqSeq}_${Date.now().toString(36)}`;
+    this.activeStartRequestId = requestId;
     this.sendRaw({
       type: KVM_MSG.START,
       viewerId: this.viewerId,
       codec: this.snapshot.requestedCodec,
       fps: KVM_LIMITS.ACTIVE_DEFAULT_FPS,
       idleFps: KVM_LIMITS.IDLE_MAX_FPS,
-      requestId: `start_${Date.now().toString(36)}`,
+      requestId,
     });
   }
 
@@ -602,15 +649,93 @@ export class KvmRemoteDesktopClient {
   }
 
   private handleStateMessage(msg: KvmStateMessage): void {
-    const resetSync = msg.state === KVM_STREAM_STATE.STOPPED
-      || msg.state === KVM_STREAM_STATE.UNAVAILABLE
-      || msg.state === KVM_STREAM_STATE.ERROR;
-    if (resetSync) {
+    if (
+      msg.requestId
+      && msg.requestId.startsWith('start_')
+      && this.activeStartRequestId !== null
+      && msg.requestId !== this.activeStartRequestId
+    ) {
+      return;
+    }
+
+    const errCode = msg.error ?? null;
+    if (errCode && TERMINAL_AUTH_ERRORS.has(errCode)) {
+      this.manualDisconnected = true;
+      this.clearReconnectTimer();
+      this.resetDecoder();
+      this.awaitingKeyframe = true;
+      this.rejectAllPendingRpcs(new Error(errCode));
+      this.teardownSocket(true);
+      this.updateSnapshot({
+        connectionState: 'error',
+        streamState: msg.state,
+        hasLiveCapabilities: true,
+        capabilities: [...msg.capabilities],
+        firstFramePresented: false,
+        error: errCode,
+        message: msg.message ?? null,
+      });
+      this.deps.onAuthorityLost?.(errCode);
+      return;
+    }
+
+    if (errCode && NON_RETRYABLE_REQUEST_ERRORS.has(errCode)) {
+      this.clearReconnectTimer();
+      this.resetDecoder();
+      this.awaitingKeyframe = true;
+      this.updateSnapshot({
+        connectionState: 'error',
+        streamState: msg.state,
+        ...(msg.capabilities.length > 0 ? { capabilities: [...msg.capabilities], hasLiveCapabilities: true } : {}),
+        firstFramePresented: false,
+        error: errCode,
+        message: msg.message ?? null,
+      });
+      return;
+    }
+
+    const isTransientUnavailable = msg.state === KVM_STREAM_STATE.UNAVAILABLE
+      || errCode === KVM_ERROR.OFFLINE
+      || (msg.state === KVM_STREAM_STATE.ERROR && errCode === KVM_ERROR.KVM_UNAVAILABLE);
+
+    if (isTransientUnavailable) {
+      this.resetDecoder();
+      this.awaitingKeyframe = true;
+      this.rejectAllPendingRpcs(new Error(errCode ?? KVM_ERROR.OFFLINE));
+      this.updateSnapshot({
+        streamState: msg.state,
+        ...(msg.capabilities.length > 0 ? { capabilities: [...msg.capabilities] } : {}),
+        firstFramePresented: false,
+        error: errCode ?? KVM_ERROR.OFFLINE,
+        message: msg.message ?? null,
+      });
+      if (!this.disposed && !this.manualDisconnected) {
+        this.scheduleReconnect();
+      }
+      return;
+    }
+
+    this.clearReconnectTimer();
+    const nextCaps = [...msg.capabilities];
+    const h264Removed = (
+      this.snapshot.requestedCodec === KVM_VIDEO_CODEC.H264
+      && !hasKvmCapability(nextCaps, KVM_CAPABILITY.VIDEO_H264)
+    );
+    const nextRequestedCodec = h264Removed
+      ? (hasKvmCapability(nextCaps, KVM_CAPABILITY.VIDEO_MJPEG) ? KVM_VIDEO_CODEC.MJPEG : KVM_VIDEO_CODEC.AUTO)
+      : this.snapshot.requestedCodec;
+
+    if (msg.state === KVM_STREAM_STATE.STOPPED || msg.state === KVM_STREAM_STATE.ERROR) {
+      this.resetDecoder();
       this.awaitingKeyframe = true;
     }
+
     this.updateSnapshot({
+      connectionState: 'connected',
       streamState: msg.state,
-      capabilities: msg.capabilities.length > 0 ? msg.capabilities : this.snapshot.capabilities,
+      hasLiveCapabilities: true,
+      capabilities: nextCaps,
+      requestedCodec: nextRequestedCodec,
       ...(msg.backend ? { backend: msg.backend } : {}),
       ...(msg.codec ? { activeCodec: msg.codec } : {}),
       ...(msg.encoder ? { encoder: msg.encoder } : {}),
@@ -619,28 +744,53 @@ export class KvmRemoteDesktopClient {
       ...(typeof msg.height === 'number' && msg.height > 0 ? { height: msg.height } : {}),
       ...(typeof msg.fps === 'number' ? { fps: msg.fps } : {}),
       ...(typeof msg.viewerCount === 'number' ? { viewerCount: msg.viewerCount } : {}),
-      error: msg.error ?? null,
+      error: errCode,
       message: msg.message ?? null,
+      reconnectAttempt: 0,
     });
+
+    if (h264Removed && this.socket && this.socket.readyState === WebSocket.OPEN) {
+      this.sendStartFrame();
+    }
   }
 
   private handleFrameMessage(msg: KvmFrameMessage): void {
+    if (this.disposed || this.manualDisconnected || this.snapshot.connectionState === 'error') {
+      return;
+    }
+    if (this.snapshot.connectionState === 'reconnecting') {
+      this.clearReconnectTimer();
+      this.updateSnapshot({
+        connectionState: 'connected',
+        error: null,
+        message: null,
+        reconnectAttempt: 0,
+      });
+    }
     if (msg.mimeType === KVM_FRAME_MIME_TYPE.JPEG) {
-      if (this.jpegRenderBusy) {
-        this.pendingJpegFrame = msg;
+      if (this.snapshot.requestedCodec === KVM_VIDEO_CODEC.H264) {
         return;
       }
-      void this.renderJpegFrame(msg);
+      const gen = this.playbackGeneration;
+      if (this.jpegRenderBusy) {
+        this.pendingJpegFrame = { msg, gen };
+        return;
+      }
+      void this.renderJpegFrame(msg, gen);
       return;
     }
     if (msg.mimeType === KVM_FRAME_MIME_TYPE.H264) {
+      if (this.snapshot.requestedCodec === KVM_VIDEO_CODEC.MJPEG) {
+        return;
+      }
       void this.handleH264Frame(msg);
     }
   }
 
-  private async renderJpegFrame(msg: KvmFrameMessage): Promise<void> {
+  private async renderJpegFrame(msg: KvmFrameMessage, gen: number): Promise<void> {
     this.jpegRenderBusy = true;
     try {
+      if (this.disposed || gen !== this.playbackGeneration || this.manualDisconnected) return;
       const bytes = decodeBase64Bytes(msg.data);
       const blob = new Blob([bytes.buffer as ArrayBuffer], { type: KVM_FRAME_MIME_TYPE.JPEG });
       let drawnWidth = msg.width ?? 0;
@@ -649,6 +799,9 @@ export class KvmRemoteDesktopClient {
       if (typeof createImageBitmap === 'function') {
         const bitmap = await createImageBitmap(blob);
         try {
+          if (this.disposed || gen !== this.playbackGeneration || this.manualDisconnected || this.snapshot.connectionState === 'error') {
+            return;
+          }
           drawnWidth = bitmap.width || drawnWidth;
           drawnHeight = bitmap.height || drawnHeight;
           this.drawDrawableToCanvas(bitmap, drawnWidth, drawnHeight);
@@ -664,6 +817,9 @@ export class KvmRemoteDesktopClient {
             el.onerror = () => reject(new Error('jpeg_decode_failed'));
             el.src = url;
           });
+          if (this.disposed || gen !== this.playbackGeneration || this.manualDisconnected || this.snapshot.connectionState === 'error') {
+            return;
+          }
           drawnWidth = img.naturalWidth || drawnWidth;
           drawnHeight = img.naturalHeight || drawnHeight;
           this.drawDrawableToCanvas(img, drawnWidth, drawnHeight);
@@ -672,6 +828,9 @@ export class KvmRemoteDesktopClient {
         }
       }
 
+      if (this.disposed || gen !== this.playbackGeneration || this.manualDisconnected || this.snapshot.connectionState === 'error') {
+        return;
+      }
       this.notePresentedFrame(
         drawnWidth,
         drawnHeight,
@@ -684,8 +843,8 @@ export class KvmRemoteDesktopClient {
       this.jpegRenderBusy = false;
       const queued = this.pendingJpegFrame;
       this.pendingJpegFrame = null;
-      if (queued && !this.disposed) {
-        void this.renderJpegFrame(queued);
+      if (queued && queued.gen === this.playbackGeneration && !this.disposed && !this.manualDisconnected) {
+        void this.renderJpegFrame(queued.msg, queued.gen);
       }
     }
   }
@@ -701,35 +860,65 @@ export class KvmRemoteDesktopClient {
     if (this.awaitingKeyframe && !keyframe) {
       return;
     }
+    const gen = this.playbackGeneration;
     if (keyframe) {
       this.awaitingKeyframe = false;
-    }
-
-    if (this.decoderConfiguring) {
-      if (keyframe) {
-        this.pendingDecodeQueue = [{ bytes, keyframe, timestampMs: msg.timestampMs }];
-      } else if (this.pendingDecodeQueue.length < 16) {
-        this.pendingDecodeQueue.push({ bytes, keyframe, timestampMs: msg.timestampMs });
+      this.pendingDecodeQueue = [{ bytes, keyframe: true, timestampMs: msg.timestampMs, gen }];
+    } else {
+      if (this.pendingDecodeQueue.length >= 16) {
+        this.pendingDecodeQueue = [];
+        this.awaitingKeyframe = true;
+        return;
       }
-      return;
+      this.pendingDecodeQueue.push({ bytes, keyframe: false, timestampMs: msg.timestampMs, gen });
     }
 
-    const detectedCodec = keyframe ? (parseH264AvcCodecString(bytes) ?? this.decoderCodec ?? 'avc1.42E01F') : (this.decoderCodec ?? 'avc1.42E01F');
-    if (!this.decoder || this.decoder.state === 'closed' || (keyframe && detectedCodec !== this.decoderCodec)) {
-      const ok = await this.configureH264Decoder(detectedCodec);
-      if (!ok || this.disposed) return;
-    }
-
-    this.decodeH264Chunk(bytes, keyframe, msg.timestampMs);
+    await this.drainH264Queue();
   }
 
-  private async configureH264Decoder(codec: string): Promise<boolean> {
-    this.decoderConfiguring = true;
+  private async drainH264Queue(): Promise<void> {
+    if (this.h264Draining) return;
+    this.h264Draining = true;
+    try {
+      while (this.pendingDecodeQueue.length > 0 && !this.disposed && !this.manualDisconnected) {
+        const item = this.pendingDecodeQueue[0]!;
+        if (item.gen !== this.playbackGeneration) {
+          this.pendingDecodeQueue.shift();
+          continue;
+        }
+        if (item.keyframe) {
+          const detectedCodec = parseH264AvcCodecString(item.bytes) ?? this.decoderCodec ?? 'avc1.42E01F';
+          if (!this.decoder || this.decoder.state === 'closed' || detectedCodec !== this.decoderCodec) {
+            const ok = await this.configureH264Decoder(detectedCodec, item.gen);
+            if (!ok || this.disposed || item.gen !== this.playbackGeneration) {
+              break;
+            }
+            if (this.pendingDecodeQueue[0] !== item) {
+              continue;
+            }
+          }
+        } else if (!this.decoder || this.decoder.state !== 'configured') {
+          this.pendingDecodeQueue.shift();
+          this.awaitingKeyframe = true;
+          continue;
+        }
+        this.pendingDecodeQueue.shift();
+        this.decodeH264Chunk(item.bytes, item.keyframe, item.timestampMs, item.gen);
+      }
+    } finally {
+      this.h264Draining = false;
+    }
+  }
+
+  private async configureH264Decoder(codec: string, gen: number): Promise<boolean> {
     try {
       const support = await VideoDecoder.isConfigSupported({
         codec,
         optimizeForLatency: true,
       });
+      if (this.disposed || gen !== this.playbackGeneration || this.manualDisconnected) {
+        return false;
+      }
       if (!support.supported) {
         this.triggerH264Fallback('webcodecs_unsupported');
         return false;
@@ -744,6 +933,9 @@ export class KvmRemoteDesktopClient {
       const nextDecoder = new VideoDecoder({
         output: (videoFrame) => {
           try {
+            if (this.disposed || gen !== this.playbackGeneration || this.manualDisconnected || this.snapshot.connectionState === 'error') {
+              return;
+            }
             const w = videoFrame.displayWidth || videoFrame.codedWidth || this.snapshot.width;
             const h = videoFrame.displayHeight || videoFrame.codedHeight || this.snapshot.height;
             this.drawDrawableToCanvas(videoFrame, w, h);
@@ -753,6 +945,7 @@ export class KvmRemoteDesktopClient {
           }
         },
         error: () => {
+          if (this.disposed || gen !== this.playbackGeneration) return;
           this.resetDecoder();
           this.triggerH264Fallback('decoder_failed');
         },
@@ -763,22 +956,17 @@ export class KvmRemoteDesktopClient {
       });
       this.decoder = nextDecoder;
       this.decoderCodec = codec;
-      const queued = this.pendingDecodeQueue.splice(0);
-      for (const item of queued) {
-        this.decodeH264Chunk(item.bytes, item.keyframe, item.timestampMs);
-      }
       return true;
     } catch {
+      if (this.disposed || gen !== this.playbackGeneration) return false;
       this.resetDecoder();
       this.triggerH264Fallback('decoder_failed');
       return false;
-    } finally {
-      this.decoderConfiguring = false;
     }
   }
 
-  private decodeH264Chunk(bytes: Uint8Array, keyframe: boolean, timestampMs: number): void {
-    if (!this.decoder || this.decoder.state !== 'configured') return;
+  private decodeH264Chunk(bytes: Uint8Array, keyframe: boolean, timestampMs: number, gen: number): void {
+    if (gen !== this.playbackGeneration || !this.decoder || this.decoder.state !== 'configured') return;
     try {
       const chunk = new EncodedVideoChunk({
         type: keyframe ? 'key' : 'delta',
@@ -787,6 +975,7 @@ export class KvmRemoteDesktopClient {
       });
       this.decoder.decode(chunk);
     } catch {
+      if (gen !== this.playbackGeneration) return;
       this.awaitingKeyframe = true;
       this.resetDecoder();
       this.triggerH264Fallback('decoder_failed');
@@ -801,13 +990,15 @@ export class KvmRemoteDesktopClient {
       requestedCodec: KVM_VIDEO_CODEC.MJPEG,
       codecFallbackReason: reason,
     });
-    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN && this.snapshot.connectionState === 'connected') {
       this.sendStartFrame();
     }
   }
 
   private resetDecoder(): void {
+    this.playbackGeneration += 1;
     this.pendingDecodeQueue = [];
+    this.pendingJpegFrame = null;
     if (this.decoder) {
       try {
         if (this.decoder.state !== 'closed') this.decoder.close();

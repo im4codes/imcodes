@@ -95,6 +95,10 @@ export const KVM_LIMITS = {
   SERVER_BROWSER_SEVERE_BACKPRESSURE_BYTES: 4 * 1024 * 1024,
   SERVER_DAEMON_BACKPRESSURE_HIGH_WATER_BYTES: 512 * 1024,
   HTTP_RPC_TIMEOUT_MS: 30_000,
+  WS_RPC_TIMEOUT_MS: 60_000,
+  MSD_REMOTE_PULL_TIMEOUT_MS: 1_800_000,
+  MAX_PENDING_WS_REQUESTS: 256,
+  MAX_PENDING_HTTP_REQUESTS: 64,
   HID_ABS_MIN: -32_768,
   HID_ABS_MAX: 32_767,
   HID_REL_MIN: -127,
@@ -296,6 +300,40 @@ export function hasKvmCapability(
   capability: KvmCapability = KVM_CAPABILITY.AIKVM,
 ): boolean {
   return Array.isArray(capabilities) && capabilities.includes(capability);
+}
+
+export function hasKvmMessageCapability(
+  capabilities: readonly unknown[] | undefined,
+  message: { type?: unknown; codec?: unknown },
+): boolean {
+  if (!hasKvmCapability(capabilities, KVM_CAPABILITY.AIKVM)) return false;
+  switch (message.type) {
+    case KVM_MSG.STOP:
+      return true;
+    case KVM_MSG.START: {
+      if (message.codec === KVM_VIDEO_CODEC.H264) {
+        return hasKvmCapability(capabilities, KVM_CAPABILITY.VIDEO_H264);
+      }
+      if (message.codec === KVM_VIDEO_CODEC.MJPEG) {
+        return hasKvmCapability(capabilities, KVM_CAPABILITY.VIDEO_MJPEG);
+      }
+      return hasKvmCapability(capabilities, KVM_CAPABILITY.VIDEO_MJPEG)
+        || hasKvmCapability(capabilities, KVM_CAPABILITY.VIDEO_H264);
+    }
+    case KVM_MSG.HID:
+      return hasKvmCapability(capabilities, KVM_CAPABILITY.HID);
+    case KVM_MSG.MSD:
+      return hasKvmCapability(capabilities, KVM_CAPABILITY.MSD);
+    case KVM_MSG.ATX:
+      return hasKvmCapability(capabilities, KVM_CAPABILITY.ATX);
+    default:
+      return false;
+  }
+}
+
+export function isLongRunningKvmMessage(message: { type?: unknown; action?: unknown }): boolean {
+  return message.type === KVM_MSG.MSD
+    && (message.action === KVM_MSD_ACTION.UPLOAD_URL || message.action === KVM_MSD_ACTION.BIND);
 }
 
 export const KVM_OCU_TOOL = {

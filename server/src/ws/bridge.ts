@@ -223,6 +223,7 @@ import {
   KVM_ERROR,
   KVM_LIMITS,
   KVM_MSG,
+  hasKvmMessageCapability,
   isKvmNamespaceType,
   type KvmAtxRequestMessage,
   type KvmAtxResponseMessage,
@@ -19183,10 +19184,11 @@ export class WsBridge {
       this.remoteDesktopRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED);
       if (close.code === 1001) {
         this.machineTerminalRouter.suspendDaemonGeneration(closingGeneration);
+        this.kvmRouter.suspendDaemonGeneration(closingGeneration);
       } else {
         this.machineTerminalRouter.stopAll(MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED);
+        this.kvmRouter.stopAll(KVM_ERROR.AUTHORITY_REVOKED);
       }
-      this.kvmRouter.stopAll(KVM_ERROR.OFFLINE);
     }
   }
 
@@ -20002,7 +20004,7 @@ export class WsBridge {
     if (this.daemonGeneration !== expectedGeneration
       || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
       || this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED
-      || !this.hasDaemonCapability(KVM_CAPABILITY.AIKVM)) {
+      || !hasKvmMessageCapability(this.kvmRouter.effectiveCapabilities(), message)) {
       return false;
     }
     if (message.type === KVM_MSG.HID

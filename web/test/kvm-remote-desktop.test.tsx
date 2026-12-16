@@ -14,7 +14,9 @@ import {
   KVM_FRAME_MIME_TYPE,
   KVM_HID_EVENT,
   KVM_INPUT_STATE,
+  KVM_MOUSE_BUTTON,
   KVM_MSD_ACTION,
+  KVM_MSD_DRIVE_MODE,
   KVM_MSG,
   KVM_PERFORMANCE_TIER,
   KVM_STREAM_STATE,
@@ -28,7 +30,7 @@ import {
   type KvmClientDeps,
   type KvmSnapshot,
 } from '../src/kvm-remote-desktop-client.js';
-import { KvmRemoteDesktopView } from '../src/components/KvmRemoteDesktopView.js';
+import { KvmRemoteDesktopView, parseKvmMsdState } from '../src/components/KvmRemoteDesktopView.js';
 import { RemoteDesktopPanel } from '../src/components/RemoteDesktopPanel.js';
 import type { ControlledMachineRecord } from '../src/controlled-node-remote-desktop.js';
 import type { RemoteDesktopConnectionManager } from '../src/remote-desktop-connection-manager.js';
@@ -341,6 +343,7 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       connectionState: 'connected',
       streamState: KVM_STREAM_STATE.STREAMING,
       capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264, KVM_CAPABILITY.HID, KVM_CAPABILITY.MSD, KVM_CAPABILITY.ATX],
+      hasLiveCapabilities: true,
       backend: KVM_BACKEND.KVMD,
       requestedCodec: KVM_VIDEO_CODEC.AUTO,
       activeCodec: KVM_VIDEO_CODEC.H264,
@@ -545,5 +548,537 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
         expect(typeof cur, `missing ${fullKey} in ${loc}`).toBe('string');
       }
     }
+  });
+
+  it('queues H.264 IDR + P-frames in strict decode order during async isConfigSupported and isolates playback generations', async () => {
+    const decodeCalls: Array<{ type: string; timestamp: number }> = [];
+    let releaseConfig!: (val: { supported: boolean }) => void;
+    let decoderInit: {
+      output: (frame: { close: () => void; displayWidth?: number; displayHeight?: number }) => void;
+      error: (err: Error) => void;
+    } | null = null;
+
+    class MockVideoDecoder {
+      static isConfigSupported = vi.fn().mockImplementation(
+        () => new Promise<{ supported: boolean }>((resolve) => { releaseConfig = resolve; }),
+      );
+      state = 'configured';
+      constructor(init: typeof decoderInit) { decoderInit = init; }
+      configure() {}
+      decode(chunk: { type: string; timestamp: number }) { decodeCalls.push({ type: chunk.type, timestamp: chunk.timestamp }); }
+      close() { this.state = 'closed'; }
+    }
+    class MockEncodedVideoChunk {
+      constructor(public init: { type: string; timestamp: number; data: Uint8Array }) {}
+      get type() { return this.init.type; }
+      get timestamp() { return this.init.timestamp; }
+    }
+    (globalThis as { VideoDecoder?: unknown }).VideoDecoder = MockVideoDecoder;
+    (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = MockEncodedVideoChunk;
+
+    let sock: FakeWebSocket | null = null;
+    const client = new KvmRemoteDesktopClient({
+      serverId: 'srv_kvm_h264_order',
+      initialCapabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264],
+      fetchTicket: async () => 'ticket-h264-order',
+      createSocket: (url) => { sock = new FakeWebSocket(url); return sock as unknown as WebSocket; },
+    });
+    client.start();
+    await waitFor(() => expect(sock).not.toBeNull());
+    sock!.triggerOpen();
+
+    // Submit IDR followed immediately by delta frame BEFORE isConfigSupported resolves
+    sock!.triggerJson({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.H264,
+      codec: KVM_VIDEO_CODEC.H264,
+      seq: 1,
+      width: 1280,
+      height: 720,
+      keyframe: true,
+      timestampMs: 100,
+      data: toBase64(new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88])),
+    });
+    sock!.triggerJson({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.H264,
+      codec: KVM_VIDEO_CODEC.H264,
+      seq: 2,
+      width: 1280,
+      height: 720,
+      keyframe: false,
+      timestampMs: 133,
+      data: toBase64(new Uint8Array([0, 0, 0, 1, 0x41, 0x9a])),
+    });
+
+    await waitFor(() => expect(MockVideoDecoder.isConfigSupported).toHaveBeenCalledTimes(1));
+    releaseConfig({ supported: true });
+    await waitFor(() => expect(decodeCalls).toHaveLength(2));
+    expect(decodeCalls.map((c) => c.type)).toEqual(['key', 'delta']);
+
+    // Switching codec mid-configuration cancels stale isConfigSupported result
+    MockVideoDecoder.isConfigSupported.mockImplementationOnce(
+      () => new Promise<{ supported: boolean }>((resolve) => { releaseConfig = resolve; }),
+    );
+    sock!.triggerJson({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.H264,
+      codec: KVM_VIDEO_CODEC.H264,
+      seq: 3,
+      width: 1280,
+      height: 720,
+      keyframe: true,
+      timestampMs: 200,
+      data: toBase64(new Uint8Array([0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x65, 0x88])),
+    });
+    await waitFor(() => expect(MockVideoDecoder.isConfigSupported).toHaveBeenCalledTimes(2));
+    client.setRequestedCodec(KVM_VIDEO_CODEC.MJPEG);
+    releaseConfig({ supported: true });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(decodeCalls).toHaveLength(2);
+    client.dispose();
+  });
+
+  it('recovers via backed-off resubscribe on Edge UNAVAILABLE without closing WS and stops cleanly on authority_revoked', async () => {
+    vi.useFakeTimers();
+    const mockBitmap = { width: 800, height: 600, close: vi.fn() };
+    (globalThis as { createImageBitmap?: unknown }).createImageBitmap = vi.fn().mockResolvedValue(mockBitmap);
+
+    try {
+      let sock: FakeWebSocket | null = null;
+      const onAuthorityLost = vi.fn();
+      const client = new KvmRemoteDesktopClient({
+        serverId: 'srv_kvm_recover',
+        initialCapabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+        initialCodec: KVM_VIDEO_CODEC.MJPEG,
+        fetchTicket: async () => 'ticket-rec',
+        createSocket: (url) => { sock = new FakeWebSocket(url); return sock as unknown as WebSocket; },
+        onAuthorityLost,
+      });
+      const canvas = document.createElement('canvas');
+      vi.spyOn(canvas, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+      client.attachCanvas(canvas);
+      client.start();
+      await vi.waitFor(() => expect(sock).not.toBeNull());
+      sock!.triggerOpen();
+
+      // Deliver initial frame
+      sock!.triggerJson({
+        type: KVM_MSG.FRAME,
+        mimeType: KVM_FRAME_MIME_TYPE.JPEG,
+        codec: KVM_VIDEO_CODEC.MJPEG,
+        seq: 1,
+        width: 800,
+        height: 600,
+        timestampMs: 100,
+        data: toBase64(new Uint8Array([0xff, 0xd8, 0xff, 0xd9])),
+      });
+      await vi.waitFor(() => expect(client.current().firstFramePresented).toBe(true));
+
+      // Edge disconnects: WS stays open, server sends UNAVAILABLE/OFFLINE
+      sock!.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.UNAVAILABLE,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+        error: KVM_ERROR.OFFLINE,
+        message: 'controlled node disconnected',
+      });
+      expect(client.current().connectionState).toBe('reconnecting');
+      expect(client.current().firstFramePresented).toBe(false);
+      expect(onAuthorityLost).not.toHaveBeenCalled();
+
+      // Backoff timer sends fresh kvm.start over the still-open WS
+      const startsBefore = sock!.sent.filter((s) => JSON.parse(s).type === KVM_MSG.START).length;
+      await vi.advanceTimersByTimeAsync(1_100);
+      const startsAfter = sock!.sent.filter((s) => JSON.parse(s).type === KVM_MSG.START);
+      expect(startsAfter.length).toBe(startsBefore + 1);
+      const latestReqId = JSON.parse(startsAfter[startsAfter.length - 1]!).requestId;
+
+      // Stale start_* reply is ignored
+      sock!.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.ERROR,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG],
+        error: KVM_ERROR.OFFLINE,
+        requestId: 'start_0_stale',
+      });
+      expect(client.current().connectionState).toBe('reconnecting');
+
+      // Matching recovery state brings client back to connected
+      sock!.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.STREAMING,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+        requestId: latestReqId,
+      });
+      expect(client.current().connectionState).toBe('connected');
+
+      // Authority revoked stops retrying and notifies upper layer
+      sock!.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.STOPPED,
+        capabilities: [],
+        error: KVM_ERROR.AUTHORITY_REVOKED,
+      });
+      expect(client.current().connectionState).toBe('error');
+      expect(onAuthorityLost).toHaveBeenCalledWith(KVM_ERROR.AUTHORITY_REVOKED);
+      const countAtRevoke = sock!.sent.length;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(sock!.sent.length).toBe(countAtRevoke);
+      client.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('supports long-running (90s+) MSD remote URL pull without premature timeout while keeping normal actions at 60s', async () => {
+    vi.useFakeTimers();
+    try {
+      let sock: FakeWebSocket | null = null;
+      const client = new KvmRemoteDesktopClient({
+        serverId: 'srv_kvm_pull',
+        initialCapabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.MSD],
+        initialCodec: KVM_VIDEO_CODEC.MJPEG,
+        fetchTicket: async () => 'ticket-pull',
+        createSocket: (url) => { sock = new FakeWebSocket(url); return sock as unknown as WebSocket; },
+      });
+      client.start();
+      await vi.waitFor(() => expect(sock).not.toBeNull());
+      sock!.triggerOpen();
+
+      const pullPromise = client.sendMsdAction({
+        action: KVM_MSD_ACTION.UPLOAD_URL,
+        url: 'https://example.com/distro.iso',
+      });
+      const pullReq = sock!.sent.map((r) => JSON.parse(r)).find((m) => m.type === KVM_MSG.MSD)!;
+
+      // Parallel LIST request times out at 60s, while UPLOAD_URL survives past 90s and resolves
+      const listPromise = client.sendMsdAction({ action: KVM_MSD_ACTION.LIST });
+      const listCheck = expect(listPromise).rejects.toThrow(KVM_ERROR.TIMEOUT);
+      await vi.advanceTimersByTimeAsync(60_500);
+      await listCheck;
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      sock!.triggerJson({
+        type: KVM_MSG.MSD,
+        action: KVM_MSD_ACTION.UPLOAD_URL,
+        ok: true,
+        requestId: pullReq.requestId,
+        result: { written: true },
+      });
+      await expect(pullPromise).resolves.toMatchObject({ ok: true, result: { written: true } });
+      client.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('enforces live sub-capabilities (video-only & dynamic removal), closes ATX popover on tab switch/minimize, handles pointer capture/outside release/wheel sync, and parses MSD drive.image objects + scrollable drawer', async () => {
+    let snapListener: ((s: KvmSnapshot) => void) | undefined;
+    const snapA: KvmSnapshot = {
+      connectionState: 'connected',
+      streamState: KVM_STREAM_STATE.STREAMING,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG], // Video-only! No HID/MSD/ATX/H264
+      hasLiveCapabilities: true,
+      backend: KVM_BACKEND.KVMD,
+      requestedCodec: KVM_VIDEO_CODEC.MJPEG,
+      activeCodec: KVM_VIDEO_CODEC.MJPEG,
+      width: 1000,
+      height: 500,
+      fps: 15,
+      measuredFps: 15,
+      firstFramePresented: true,
+      codecFallbackReason: null,
+      error: null,
+      message: null,
+      reconnectAttempt: 0,
+    };
+
+    const sentRaw: Array<Record<string, unknown>> = [];
+    const sendMsdMock = vi.fn().mockResolvedValue({
+      type: KVM_MSG.MSD,
+      ok: true,
+      result: {
+        drive: { image: { name: 'ubuntu.iso' }, cdrom: false, connected: true },
+        storage: {
+          images: Array.from({ length: 24 }, (_, i) => ({
+            name: i === 0 ? 'ubuntu.iso' : `disk-${i}.iso`,
+            size: 1024 * (i + 1),
+          })),
+          free: 8192,
+        },
+      },
+    });
+    const sockByServer = new Map<string, FakeWebSocket>();
+    const makeClientForView = (deps: KvmClientDeps) => {
+      if (deps.serverId === 'srv_video_only') {
+        snapListener = deps.onSnapshot;
+        const c = new KvmRemoteDesktopClient({
+          ...deps,
+          fetchTicket: async () => 't-vo',
+          createSocket: (url) => {
+            const s = new FakeWebSocket(url);
+            sockByServer.set(deps.serverId, s);
+            return s as unknown as WebSocket;
+          },
+        });
+        return c;
+      }
+      const connectedSnap: KvmSnapshot = {
+        ...snapA,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID, KVM_CAPABILITY.MSD, KVM_CAPABILITY.ATX],
+      };
+      deps.onSnapshot?.(connectedSnap);
+      return {
+        current: () => connectedSnap,
+        connectionGeneration: () => 1,
+        start: vi.fn(),
+        dispose: vi.fn(),
+        attachCanvas: vi.fn(),
+        reconnect: vi.fn(),
+        setRequestedCodec: vi.fn(),
+        sendMouseMoveAbs: vi.fn((x, y) => sentRaw.push({ event: KVM_HID_EVENT.MOUSE_MOVE_ABS, x, y })),
+        sendMouseButton: vi.fn((button, state, x, y) => {
+          if (x !== undefined && y !== undefined) sentRaw.push({ event: KVM_HID_EVENT.MOUSE_MOVE_ABS, x, y });
+          sentRaw.push({ event: KVM_HID_EVENT.MOUSE_BUTTON, button, state });
+          return true;
+        }),
+        sendMouseWheel: vi.fn((deltaX, deltaY, x, y) => {
+          if (x !== undefined && y !== undefined) sentRaw.push({ event: KVM_HID_EVENT.MOUSE_MOVE_ABS, x, y });
+          sentRaw.push({ event: KVM_HID_EVENT.MOUSE_WHEEL, deltaX, deltaY });
+          return true;
+        }),
+        sendKey: vi.fn(),
+        sendKeyCombo: vi.fn(),
+        sendTypeText: vi.fn().mockReturnValue(true),
+        sendReleaseAll: vi.fn(),
+        sendMsdAction: sendMsdMock,
+        sendAtxAction: vi.fn().mockResolvedValue({
+          type: KVM_MSG.ATX,
+          ok: true,
+          result: { leds: { power: true, hdd: false } },
+        }),
+      } as unknown as KvmRemoteDesktopClient;
+    };
+
+    // 1) Dynamic capability removal via live kvm.state: initial machine claims all 6 caps, then live state strips to video-only
+    const { rerender, getByText, queryByText } = render(
+      h(KvmRemoteDesktopView, {
+        machine: makeKvmMachine({ serverId: 'srv_video_only' }),
+        standalone: true,
+        clientFactory: makeClientForView,
+      }),
+    );
+    await waitFor(() => expect(sockByServer.has('srv_video_only')).toBe(true));
+    const voSock = sockByServer.get('srv_video_only')!;
+    voSock.triggerOpen();
+    voSock.triggerJson({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264, KVM_CAPABILITY.HID, KVM_CAPABILITY.MSD, KVM_CAPABILITY.ATX],
+    });
+    await waitFor(() => {
+      const stage = document.querySelector('.remote-desktop-stage')!;
+      expect(stage.className).toContain('is-controlling');
+    });
+
+    // Live state removes HID, MSD, ATX, and VIDEO_H264 -> UI must drop all of them (no union with initial machine.capabilities)
+    voSock.triggerJson({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG],
+    });
+    await waitFor(() => {
+      const stage = document.querySelector('.remote-desktop-stage')!;
+      expect(stage.className).toContain('is-viewing');
+    });
+    expect((getByText('kvm.codec_h264') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(getByText('kvm.msd_title'));
+    expect(getByText('kvm.msd_non_otg_hint')).toBeTruthy();
+    fireEvent.click(getByText('kvm.atx_title'));
+    expect(getByText('kvm.atx_unavailable_hint')).toBeTruthy();
+    void snapListener;
+
+    // 2) Full-capability multi-host ATX isolation on tab switch & minimize
+    cleanup();
+    const { rerender: rerenderHosts, getAllByText, getByText: getText2, queryByRole } = render(
+      h('div', null, [
+        h(KvmRemoteDesktopView, {
+          key: 'a',
+          machine: makeKvmMachine({ serverId: 'host_a', displayName: 'Host A' }),
+          embedded: true,
+          active: true,
+          visible: true,
+          inputActive: true,
+          clientFactory: makeClientForView,
+        }),
+        h(KvmRemoteDesktopView, {
+          key: 'b',
+          machine: makeKvmMachine({ serverId: 'host_b', displayName: 'Host B' }),
+          embedded: true,
+          active: false,
+          visible: false,
+          inputActive: false,
+          clientFactory: makeClientForView,
+        }),
+      ]),
+    );
+
+    const atxTriggers = getAllByText('kvm.atx_title');
+    fireEvent.click(atxTriggers[0]!);
+    fireEvent.click(getText2('kvm.atx_action_reset'));
+    expect(getText2(/kvm.atx_confirm_prompt/)).toBeTruthy();
+
+    // Switch tab from Host A to Host B -> Host A's ATX popover and confirmation disappear
+    rerenderHosts(
+      h('div', null, [
+        h(KvmRemoteDesktopView, {
+          key: 'a',
+          machine: makeKvmMachine({ serverId: 'host_a', displayName: 'Host A' }),
+          embedded: true,
+          active: false,
+          visible: false,
+          inputActive: false,
+          clientFactory: makeClientForView,
+        }),
+        h(KvmRemoteDesktopView, {
+          key: 'b',
+          machine: makeKvmMachine({ serverId: 'host_b', displayName: 'Host B' }),
+          embedded: true,
+          active: true,
+          visible: true,
+          inputActive: true,
+          clientFactory: makeClientForView,
+        }),
+      ]),
+    );
+    expect(queryByRole('dialog', { name: 'kvm.atx_title' })).toBeNull();
+
+    // Open ATX on Host B then minimize (active=true, visible=false, inputActive=false) -> closes ATX too
+    fireEvent.click(atxTriggers[1]!);
+    fireEvent.click(getText2('kvm.atx_action_reset'));
+    expect(getText2(/kvm.atx_confirm_prompt/)).toBeTruthy();
+    rerenderHosts(
+      h('div', null, [
+        h(KvmRemoteDesktopView, {
+          key: 'a',
+          machine: makeKvmMachine({ serverId: 'host_a', displayName: 'Host A' }),
+          embedded: true,
+          active: false,
+          visible: false,
+          inputActive: false,
+          clientFactory: makeClientForView,
+        }),
+        h(KvmRemoteDesktopView, {
+          key: 'b',
+          machine: makeKvmMachine({ serverId: 'host_b', displayName: 'Host B' }),
+          embedded: true,
+          active: true,
+          visible: false,
+          inputActive: false,
+          clientFactory: makeClientForView,
+        }),
+      ]),
+    );
+    expect(queryByRole('dialog', { name: 'kvm.atx_title' })).toBeNull();
+
+    // Restore Host B visible
+    rerenderHosts(
+      h('div', null, [
+        h(KvmRemoteDesktopView, {
+          key: 'a',
+          machine: makeKvmMachine({ serverId: 'host_a', displayName: 'Host A' }),
+          embedded: true,
+          active: false,
+          visible: false,
+          inputActive: false,
+          clientFactory: makeClientForView,
+        }),
+        h(KvmRemoteDesktopView, {
+          key: 'b',
+          machine: makeKvmMachine({ serverId: 'host_b', displayName: 'Host B' }),
+          embedded: true,
+          active: true,
+          visible: true,
+          inputActive: true,
+          clientFactory: makeClientForView,
+        }),
+      ]),
+    );
+
+    // 3) MSD object drive.image parsing, long image list scrollability, mount CD-ROM/Flash/unmount, and no dead mode select
+    const msdTriggers = getAllByText('kvm.msd_title');
+    fireEvent.click(msdTriggers[1]!);
+    await waitFor(() => expect(getText2(/kvm\.msd_mounted_detail.*ubuntu\.iso/)).toBeTruthy());
+    expect(getText2('ubuntu.iso').closest('li')?.className).toContain('is-mounted');
+    expect(getText2('disk-23.iso')).toBeTruthy();
+    expect(document.querySelector('select[aria-label="kvm.msd_drive_mode_label"]')).toBeNull();
+
+    // Verify Mount CD-ROM, Mount Flash, and Unmount on long-list items
+    const lastItem = getText2('disk-23.iso').closest('li')!;
+    fireEvent.click(lastItem.querySelectorAll('button')[0]!);
+    await waitFor(() => expect(sendMsdMock).toHaveBeenCalledWith({
+      action: KVM_MSD_ACTION.MOUNT,
+      image: 'disk-23.iso',
+      mode: KVM_MSD_DRIVE_MODE.CDROM,
+    }));
+    fireEvent.click(lastItem.querySelectorAll('button')[1]!);
+    await waitFor(() => expect(sendMsdMock).toHaveBeenCalledWith({
+      action: KVM_MSD_ACTION.MOUNT,
+      image: 'disk-23.iso',
+      mode: KVM_MSD_DRIVE_MODE.FLASH,
+    }));
+    fireEvent.click(getText2('kvm.msd_unmount'));
+    await waitFor(() => expect(sendMsdMock).toHaveBeenCalledWith({
+      action: KVM_MSD_ACTION.UNMOUNT,
+    }));
+
+    // 4) Pointer drag release outside letterboxed canvas + sync move before wheel
+    const stageB = document.querySelectorAll('.remote-desktop-stage')[1] as HTMLElement;
+    const canvasB = document.querySelectorAll('.kvm-video-canvas')[1] as HTMLCanvasElement;
+    vi.spyOn(stageB, 'getBoundingClientRect').mockReturnValue({
+      left: 0, top: 0, width: 1000, height: 600, right: 1000, bottom: 600, x: 0, y: 0, toJSON: () => {},
+    } as DOMRect);
+    vi.spyOn(canvasB, 'getBoundingClientRect').mockReturnValue({
+      left: 0, top: 50, width: 1000, height: 500, right: 1000, bottom: 550, x: 0, y: 50, toJSON: () => {},
+    } as DOMRect);
+
+    sentRaw.length = 0;
+    fireEvent.pointerDown(stageB, { pointerId: 7, pointerType: 'mouse', button: 0, clientX: 500, clientY: 300 });
+    // Release outside canvas (top black bar y=10 -> mapRemoteDesktopVideoPoint returns null)
+    fireEvent.pointerUp(stageB, { pointerId: 7, pointerType: 'mouse', button: 0, clientX: 500, clientY: 10 });
+    // Also test pointercancel releasing held button
+    fireEvent.pointerDown(stageB, { pointerId: 8, pointerType: 'mouse', button: 0, clientX: 250, clientY: 300 });
+    fireEvent.pointerCancel(stageB, { pointerId: 8, pointerType: 'mouse', button: 0, clientX: 250, clientY: 300 });
+    // Wheel after move sends move then wheel in order
+    fireEvent.wheel(stageB, { clientX: 600, clientY: 300, deltaX: 0, deltaY: -120, deltaMode: 0 });
+
+    const btnEvents = sentRaw.filter((e) => e.event === KVM_HID_EVENT.MOUSE_BUTTON);
+    expect(btnEvents).toEqual([
+      { event: KVM_HID_EVENT.MOUSE_BUTTON, button: KVM_MOUSE_BUTTON.LEFT, state: KVM_INPUT_STATE.PRESSED },
+      { event: KVM_HID_EVENT.MOUSE_BUTTON, button: KVM_MOUSE_BUTTON.LEFT, state: KVM_INPUT_STATE.RELEASED },
+      { event: KVM_HID_EVENT.MOUSE_BUTTON, button: KVM_MOUSE_BUTTON.LEFT, state: KVM_INPUT_STATE.PRESSED },
+      { event: KVM_HID_EVENT.MOUSE_BUTTON, button: KVM_MOUSE_BUTTON.LEFT, state: KVM_INPUT_STATE.RELEASED },
+    ]);
+    const tail = sentRaw.slice(-2);
+    expect(tail.map((e) => e.event)).toEqual([KVM_HID_EVENT.MOUSE_MOVE_ABS, KVM_HID_EVENT.MOUSE_WHEEL]);
+
+    // Direct parseKvmMsdState object image check
+    expect(parseKvmMsdState({ drive: { image: { name: 'debian.iso' }, cdrom: true, connected: true } })).toMatchObject({
+      connected: true,
+      activeImage: 'debian.iso',
+      mode: KVM_MSD_DRIVE_MODE.CDROM,
+    });
+
+    // CSS contract: .remote-desktop-file-drawer.kvm-msd-drawer has z-index: 35 and scrollable body in dark & light themes
+    const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+    const darkCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const lightCss = readFileSync(resolve(webRoot, 'src/styles-light.css'), 'utf8');
+    expect(darkCss).toMatch(/\.remote-desktop-file-drawer\.kvm-msd-drawer[\s\S]*?z-index:\s*35/);
+    expect(darkCss).toMatch(/\.remote-desktop-file-drawer\.kvm-msd-drawer \.kvm-msd-body[\s\S]*?overflow-y:\s*auto/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\] \.remote-desktop-file-drawer\.kvm-msd-drawer/);
+
+    void rerender;
+    void queryByText;
   });
 });

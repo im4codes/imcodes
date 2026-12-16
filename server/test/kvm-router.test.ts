@@ -490,6 +490,207 @@ describe('KvmRouter unit behavior', () => {
     expect(router.activeViewerCount()).toBe(0);
     expect(daemonSent.some((m) => m.type === KVM_MSG.STOP && m.viewerId === serverViewerId)).toBe(true);
   });
+
+  it('serializes per-socket control messages, prevents cancelled START leaks, enforces 8-viewer cap under concurrency, and preserves HID order', async () => {
+    const serverId = 'srv-kvm-conc-1';
+    const { db } = makeControlledDb(serverId, { ownerId: 'owner-1', execEnabled: true, shares: {} });
+    const daemonSent: Array<Record<string, unknown>> = [];
+    const browserSent = new Map<MockWs, Array<Record<string, unknown>>>();
+    let releaseGate!: () => void;
+    let gatePromise = new Promise<void>((r) => { releaseGate = r; });
+
+    const router = new KvmRouter({
+      serverId: () => serverId,
+      database: () => db,
+      daemonAvailable: () => true,
+      daemonSupportsKvm: () => true,
+      daemonCapabilities: () => [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+      daemonGeneration: () => 1,
+      sendDaemon: (msg) => { daemonSent.push(msg); return true; },
+      sendBrowser: (ws, msg) => {
+        const sock = ws as unknown as MockWs;
+        const list = browserSent.get(sock) ?? [];
+        list.push(msg);
+        browserSent.set(sock, list);
+      },
+      authorizeKvmAction: async () => {
+        await gatePromise;
+        return { allowed: true };
+      },
+    });
+    router.setDaemonGeneration(1);
+
+    // 1) START followed immediately by STOP while gate is pending -> START must not leak a route
+    const ws1 = new MockWs();
+    const pStart1 = router.handleBrowser(ws1 as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v1', requestId: 'r1' });
+    const pStop1 = router.handleBrowser(ws1 as never, 'owner-1', { type: KVM_MSG.STOP, viewerId: 'v1', requestId: 'r2' });
+    releaseGate();
+    await Promise.all([pStart1, pStop1]);
+    expect(router.activeViewerCount()).toBe(0);
+    expect(daemonSent.some((m) => m.type === KVM_MSG.START)).toBe(false);
+
+    // 2) START followed by dropSocket while gate is pending -> aborted on resume
+    gatePromise = new Promise<void>((r) => { releaseGate = r; });
+    const wsDrop = new MockWs();
+    const pDropStart = router.handleBrowser(wsDrop as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v-drop', requestId: 'r-drop' });
+    router.dropSocket(wsDrop as never);
+    releaseGate();
+    await pDropStart;
+    expect(router.activeViewerCount()).toBe(0);
+    expect(daemonSent.some((m) => m.type === KVM_MSG.START)).toBe(false);
+
+    // 3) 7 active viewers + 2 concurrent STARTs -> only 8th admitted, 9th rejected
+    gatePromise = Promise.resolve();
+    const sockets: MockWs[] = [];
+    for (let i = 0; i < 7; i += 1) {
+      const s = new MockWs();
+      sockets.push(s);
+      await router.handleBrowser(s as never, 'owner-1', { type: KVM_MSG.START, viewerId: `v-${i}`, requestId: `r-${i}` });
+    }
+    expect(router.activeViewerCount()).toBe(7);
+
+    gatePromise = new Promise<void>((r) => { releaseGate = r; });
+    const ws8 = new MockWs();
+    const ws9 = new MockWs();
+    const p8 = router.handleBrowser(ws8 as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v-8', requestId: 'r-8' });
+    const p9 = router.handleBrowser(ws9 as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v-9', requestId: 'r-9' });
+    releaseGate();
+    await Promise.all([p8, p9]);
+    expect(router.activeViewerCount()).toBe(8);
+    expect(browserSent.get(ws9)?.[0]).toMatchObject({ type: KVM_MSG.STATE, error: KVM_ERROR.KVM_UNAVAILABLE, requestId: 'r-9' });
+
+    // 4) HID move -> press -> release preserves arrival order even under delayed auth
+    daemonSent.length = 0;
+    const hidWs = sockets[0]!;
+    gatePromise = new Promise<void>((r) => { releaseGate = r; });
+    const pMove = router.handleBrowser(hidWs as never, 'owner-1', { type: KVM_MSG.HID, event: KVM_HID_EVENT.MOUSE_MOVE_ABS, x: 0.2, y: 0.3 });
+    const pDown = router.handleBrowser(hidWs as never, 'owner-1', { type: KVM_MSG.HID, event: KVM_HID_EVENT.MOUSE_BUTTON, button: 'left', state: 'pressed' });
+    const pUp = router.handleBrowser(hidWs as never, 'owner-1', { type: KVM_MSG.HID, event: KVM_HID_EVENT.MOUSE_BUTTON, button: 'left', state: 'released' });
+    releaseGate();
+    await Promise.all([pMove, pDown, pUp]);
+    const hidEvents = daemonSent.filter((m) => m.type === KVM_MSG.HID).map((m) => `${m.event}:${m.state ?? ''}`);
+    expect(hidEvents).toEqual([
+      `${KVM_HID_EVENT.MOUSE_MOVE_ABS}:`,
+      `${KVM_HID_EVENT.MOUSE_BUTTON}:pressed`,
+      `${KVM_HID_EVENT.MOUSE_BUTTON}:released`,
+    ]);
+  });
+
+  it('enforces sub-capabilities on WS/HTTP dispatch and follows dynamic capability removal in kvm.state', async () => {
+    const { router, daemonSent, browserSent } = setupRouter({ ownerId: 'owner-1', execEnabled: true, shares: {} });
+
+    // Dynamically remove HID, MSD, ATX, and VIDEO_H264 via live kvm.state
+    router.handleDaemon({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.IDLE,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG],
+    }, 1);
+
+    const ws = new MockWs();
+    await router.handleBrowser(ws as never, 'owner-1', {
+      type: KVM_MSG.START,
+      viewerId: 'v-h264',
+      codec: KVM_VIDEO_CODEC.H264,
+      requestId: 'req-h264',
+    });
+    await router.handleBrowser(ws as never, 'owner-1', {
+      type: KVM_MSG.HID,
+      event: KVM_HID_EVENT.RELEASE_ALL,
+      requestId: 'req-hid',
+    });
+    await router.handleBrowser(ws as never, 'owner-1', {
+      type: KVM_MSG.MSD,
+      action: KVM_MSD_ACTION.LIST,
+      requestId: 'req-msd',
+    });
+    await router.handleBrowser(ws as never, 'owner-1', {
+      type: KVM_MSG.ATX,
+      action: KVM_ATX_ACTION.STATUS,
+      requestId: 'req-atx',
+    });
+    expect(daemonSent).toHaveLength(0);
+    expect(browserSent.get(ws)?.map((m) => [m.type, m.error])).toEqual([
+      [KVM_MSG.STATE, KVM_ERROR.KVM_UNAVAILABLE],
+      [KVM_MSG.HID, KVM_ERROR.KVM_UNAVAILABLE],
+      [KVM_MSG.MSD, KVM_ERROR.KVM_UNAVAILABLE],
+      [KVM_MSG.ATX, KVM_ERROR.KVM_UNAVAILABLE],
+    ]);
+
+    // AUTO and MJPEG still allowed
+    await router.handleBrowser(ws as never, 'owner-1', {
+      type: KVM_MSG.START,
+      viewerId: 'v-auto',
+      codec: KVM_VIDEO_CODEC.AUTO,
+      requestId: 'req-auto',
+    });
+    expect(daemonSent).toHaveLength(1);
+
+    // HTTP dispatch also enforces sub-capability
+    const httpMsd = await router.dispatchHttpRequest({ type: KVM_MSG.MSD, action: KVM_MSD_ACTION.LIST }, 1);
+    expect(httpMsd).toMatchObject({ ok: false, error: KVM_ERROR.KVM_UNAVAILABLE });
+  });
+
+  it('keeps long-running MSD upload_url/bind WS and HTTP requests alive past 60s and clears pending RPCs on disconnect', async () => {
+    vi.useFakeTimers();
+    try {
+      const { router, daemonSent, browserSent, setGeneration } = setupRouter({ ownerId: 'owner-1', execEnabled: true, shares: {} });
+      const ws = new MockWs();
+
+      await router.handleBrowser(ws as never, 'owner-1', {
+        type: KVM_MSG.MSD,
+        action: KVM_MSD_ACTION.UPLOAD_URL,
+        url: 'https://example.com/large.iso',
+        requestId: 'req-pull-ws',
+      });
+      const wsFrame = daemonSent.find((m) => m.type === KVM_MSG.MSD)!;
+
+      const httpPromise = router.dispatchHttpRequest({
+        type: KVM_MSG.MSD,
+        action: KVM_MSD_ACTION.BIND,
+        url: 'https://example.com/bind.iso',
+      }, 1);
+      const httpFrame = daemonSent.filter((m) => m.type === KVM_MSG.MSD)[1]!;
+
+      // Advance 90s and fire an ordinary HID/ATX request that triggers pending-map pruning
+      await vi.advanceTimersByTimeAsync(90_000);
+      await router.handleBrowser(ws as never, 'owner-1', {
+        type: KVM_MSG.ATX,
+        action: KVM_ATX_ACTION.STATUS,
+        requestId: 'req-atx-90s',
+      });
+
+      // Resolve both 90s remote pulls cleanly
+      router.handleDaemon({
+        type: KVM_MSG.MSD,
+        action: KVM_MSD_ACTION.UPLOAD_URL,
+        ok: true,
+        result: { written: true },
+        requestId: wsFrame.requestId,
+      }, 1);
+      router.handleDaemon({
+        type: KVM_MSG.MSD,
+        action: KVM_MSD_ACTION.BIND,
+        ok: true,
+        result: { bound: true },
+        requestId: httpFrame.requestId,
+      }, 1);
+
+      expect(browserSent.get(ws)?.some((m) => m.requestId === 'req-pull-ws' && m.ok === true)).toBe(true);
+      await expect(httpPromise).resolves.toMatchObject({ ok: true, result: { bound: true } });
+
+      // Disconnect / generation replacement notifies pending WS RPCs with OFFLINE
+      await router.handleBrowser(ws as never, 'owner-1', {
+        type: KVM_MSG.MSD,
+        action: KVM_MSD_ACTION.UPLOAD_URL,
+        url: 'https://example.com/second.iso',
+        requestId: 'req-pull-offline',
+      });
+      setGeneration(2);
+      expect(browserSent.get(ws)?.some((m) => m.requestId === 'req-pull-offline' && m.ok === false && m.error === KVM_ERROR.OFFLINE)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('WsBridge AIKVM integration', () => {
@@ -572,7 +773,7 @@ describe('WsBridge AIKVM integration', () => {
     daemonWs.emit('message', Buffer.from(JSON.stringify({
       type: KVM_MSG.STATE,
       state: KVM_STREAM_STATE.STREAMING,
-      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_H264],
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_H264, KVM_CAPABILITY.HID],
       backend: KVM_BACKEND.KVMD,
       codec: KVM_VIDEO_CODEC.H264,
       encoder: KVM_ENCODER_BACKEND.FFMPEG_LIBX264,
@@ -598,6 +799,36 @@ describe('WsBridge AIKVM integration', () => {
     })));
     await vi.waitFor(() => {
       expect(daemonWs.parsed().some((m) => m.type === KVM_MSG.HID && m.event === KVM_HID_EVENT.TYPE_TEXT)).toBe(true);
+    });
+
+    // Hot replacement of daemon WS evicts stale viewer routes and notifies browser
+    const replacementDaemonWs = new MockWs();
+    createdSockets.push(replacementDaemonWs);
+    bridge.handleDaemonConnection(replacementDaemonWs as never, db, { JWT_SIGNING_KEY: 'test-key' } as never);
+    await vi.waitFor(() => {
+      expect(ownerBrowser.parsed().some((m) => m.type === KVM_MSG.STATE && m.state === KVM_STREAM_STATE.UNAVAILABLE && m.error === KVM_ERROR.OFFLINE)).toBe(true);
+    });
+    // Old daemon WS closing late must not disturb new generation auth
+    daemonWs.close();
+    replacementDaemonWs.emit('message', Buffer.from(JSON.stringify({
+      type: 'auth',
+      serverId,
+      token: 'valid-token',
+      abiProfile: 'edge',
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+    })));
+    await vi.waitFor(() => {
+      expect(bridge.isDaemonConnected()).toBe(true);
+    });
+    // Owner can immediately re-subscribe on the new generation
+    ownerBrowser.emit('message', Buffer.from(JSON.stringify({
+      type: KVM_MSG.START,
+      viewerId: 'owner-v1',
+      codec: KVM_VIDEO_CODEC.MJPEG,
+      requestId: 'start-after-replace',
+    })));
+    await vi.waitFor(() => {
+      expect(replacementDaemonWs.parsed().some((m) => m.type === KVM_MSG.START)).toBe(true);
     });
   });
 });
