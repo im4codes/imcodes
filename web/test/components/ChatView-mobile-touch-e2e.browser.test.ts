@@ -409,4 +409,251 @@ describe('ChatView — mobile touch (390x844) real Chromium end-to-end verificat
       await browser.close();
     }
   });
+
+  it('keeps reader anchor pinned with zero bounce, constant 40px top loader slot, and uninterrupted touch/inertia across revealHiddenOlderItems and async onLoadOlder with streaming', { timeout: 60000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium } = require('playwright') as typeof import('playwright');
+    if (!existsSync(chromium.executablePath())) {
+      return;
+    }
+    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const webDir = resolve(here, '../..');
+    const chatViewPath = resolve(webDir, 'src/components/ChatView.tsx');
+    const i18nPath = resolve(webDir, 'src/i18n/index.ts');
+    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+
+    const compiled = buildSync({
+      absWorkingDir: webDir,
+      stdin: {
+        contents: `
+          import { render } from 'preact';
+          import i18n from ${JSON.stringify(i18nPath)};
+          import { ChatView } from ${JSON.stringify(chatViewPath)};
+          window.__mountPagedChat = async (opts) => {
+            await i18n.changeLanguage('en');
+            render(
+              <ChatView
+                events={opts.events}
+                loading={false}
+                loadingOlder={Boolean(opts.loadingOlder)}
+                hasOlderHistory={opts.hasOlderHistory ?? true}
+                onLoadOlder={window.__handleLoadOlder}
+                sessionId="deck_mobile_history_e2e_brain"
+                visible={true}
+              />,
+              document.getElementById('root'),
+            );
+          };
+        `,
+        resolveDir: webDir,
+        loader: 'tsx',
+      },
+      bundle: true,
+      write: false,
+      jsx: 'automatic',
+      jsxImportSource: 'preact',
+      platform: 'browser',
+      alias: {
+        react: 'preact/compat',
+        'react-dom': 'preact/compat',
+      },
+    });
+    const bundleCode = compiled.outputFiles[0].text;
+
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const context = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+        colorScheme: 'dark',
+      });
+      const page = await context.newPage();
+      await page.route('https://imcodes.test/**', async (route) => {
+        const url = route.request().url();
+        if (url === 'https://imcodes.test/history.html') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><style>${css}
+              html, body, #root { margin: 0; padding: 0; width: 390px; height: 844px !important; max-height: 844px !important; overflow: hidden !important; }
+              .chat-main { height: 844px !important; max-height: 844px !important; min-height: 0 !important; display: flex !important; flex-direction: column !important; overflow: hidden !important; }
+              .chat-view { flex: 1 1 0% !important; height: 0 !important; min-height: 0 !important; overflow-y: auto !important; }
+              .chat-user, .chat-assistant, .chat-event { min-height: 92px; box-sizing: border-box !important; }
+              [data-event-id^="old-tall-"] { min-height: 220px !important; }
+            </style></head><body><div id="root"></div></body></html>`,
+          });
+          return;
+        }
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+      });
+      await page.goto('https://imcodes.test/history.html');
+      await page.addScriptTag({ content: bundleCode });
+
+      const mkEvt = (id: string, idx: number, text: string) => ({
+        eventId: id,
+        type: idx % 2 === 0 ? 'user.message' : 'assistant.text',
+        ts: 1_700_000_000_000 + idx * 10,
+        epoch: 1,
+        seq: idx,
+        sessionId: 'deck_mobile_history_e2e_brain',
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text, streaming: false },
+      });
+
+      const initialEvents = Array.from({ length: 120 }, (_, i) => mkEvt(`m-${i}`, i, `Initial message ${i}`));
+      const olderBatch = Array.from({ length: 30 }, (_, i) => mkEvt(`old-tall-${i}`, i - 30, `Older tall history block ${i}`));
+
+      await page.evaluate(async (ev) => {
+        (window as unknown as { __loadOlderCalls: number }).__loadOlderCalls = 0;
+        (window as unknown as { __handleLoadOlder: () => void }).__handleLoadOlder = () => {
+          (window as unknown as { __loadOlderCalls: number }).__loadOlderCalls += 1;
+        };
+        await (window as unknown as { __mountPagedChat: (o: unknown) => Promise<void> }).__mountPagedChat({
+          events: ev,
+          loadingOlder: false,
+          hasOlderHistory: true,
+        });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      }, initialEvents);
+
+      const cdp = await context.newCDPSession(page);
+      const sendTouch = async (type: 'touchStart' | 'touchMove' | 'touchEnd', y: number) => {
+        await cdp.send('Input.dispatchTouchEvent', {
+          type,
+          touchPoints: type === 'touchEnd' ? [] : [{ x: 195, y, id: 0 }],
+        });
+      };
+
+      // Disengage with upward touch drag, wait to settle, then scroll close to the rendered tail head (m-40)
+      await sendTouch('touchStart', 500);
+      await page.waitForTimeout(16);
+      for (const y of [560, 620, 680]) {
+        await sendTouch('touchMove', y);
+        await page.waitForTimeout(16);
+      }
+      await sendTouch('touchEnd', 680);
+      await page.waitForTimeout(250);
+
+      // Jump scrollTop to 240 (inside the < 320px pre-bounce threshold), wait for revealHiddenOlderItems to mount m-0..m-39
+      const anchorCheckReveal = await page.evaluate(async () => {
+        const el = document.querySelector('.chat-view') as HTMLElement;
+        el.scrollTop = 240;
+        el.dispatchEvent(new Event('scroll'));
+        await new Promise((r) => requestAnimationFrame(r));
+        const slot = el.querySelector('.chat-load-older-slot') as HTMLElement | null;
+        const rows = Array.from(el.querySelectorAll<HTMLElement>('[data-event-id]'));
+        const rootTop = el.getBoundingClientRect().top;
+        const firstVisible = rows.find((n) => n.getBoundingClientRect().bottom - rootTop > 1);
+        const anchorId = firstVisible?.getAttribute('data-event-id') ?? null;
+        const beforeTop = firstVisible ? firstVisible.getBoundingClientRect().top - rootTop : -999;
+        // Wait briefly for reveal render + 160ms idle settle
+        await new Promise((r) => setTimeout(r, 260));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const slotAfter = el.querySelector('.chat-load-older-slot') as HTMLElement | null;
+        const afterEl = anchorId ? el.querySelector(`[data-event-id="${anchorId}"]`) as HTMLElement | null : null;
+        const afterTop = afterEl ? afterEl.getBoundingClientRect().top - rootTop : -999;
+        return {
+          anchorId,
+          beforeTop,
+          afterTop,
+          revealedHeadMounted: Boolean(el.querySelector('[data-event-id="m-0"]')) || el.scrollTop > 500,
+          slotHeightDuring: slot ? Math.round(slot.getBoundingClientRect().height) : 0,
+          slotHeightAfter: slotAfter ? Math.round(slotAfter.getBoundingClientRect().height) : 0,
+          loadOlderCalls: (window as unknown as { __loadOlderCalls: number }).__loadOlderCalls,
+          hasScrollBtn: Boolean(document.querySelector('.chat-scroll-btn')),
+        };
+      });
+      expect(anchorCheckReveal.anchorId).not.toBeNull();
+      expect(Math.abs(anchorCheckReveal.afterTop - anchorCheckReveal.beforeTop)).toBeLessThanOrEqual(2);
+      expect(anchorCheckReveal.slotHeightDuring).toBe(40);
+      expect(anchorCheckReveal.slotHeightAfter).toBe(40);
+      expect(anchorCheckReveal.hasScrollBtn).toBe(true);
+
+      // Now scroll near top (< 320px) to trigger async onLoadOlder while touching & streaming tail
+      await page.waitForTimeout(1050);
+      const beforeAsyncLoad = await page.evaluate(async () => {
+        const el = document.querySelector('.chat-view') as HTMLElement;
+        el.scrollTop = 180;
+        el.dispatchEvent(new Event('scroll'));
+        await new Promise((r) => requestAnimationFrame(r));
+        const rootTop = el.getBoundingClientRect().top;
+        const rows = Array.from(el.querySelectorAll<HTMLElement>('[data-event-id]'));
+        const firstVisible = rows.find((n) => n.getBoundingClientRect().bottom - rootTop > 1);
+        return {
+          anchorId: firstVisible?.getAttribute('data-event-id') ?? null,
+          beforeTop: firstVisible ? firstVisible.getBoundingClientRect().top - rootTop : -999,
+          calls: (window as unknown as { __loadOlderCalls: number }).__loadOlderCalls,
+        };
+      });
+      expect(beforeAsyncLoad.calls).toBeGreaterThanOrEqual(1);
+      expect(beforeAsyncLoad.anchorId).not.toBeNull();
+
+      // Enter loadingOlder=true + intervening tail streaming chunk while finger is touching
+      await sendTouch('touchStart', 420);
+      await page.waitForTimeout(16);
+      await page.evaluate(async (ev) => {
+        await (window as unknown as { __mountPagedChat: (o: unknown) => Promise<void> }).__mountPagedChat({
+          events: ev,
+          loadingOlder: true,
+          hasOlderHistory: true,
+        });
+        await new Promise((r) => requestAnimationFrame(r));
+      }, [...initialEvents, mkEvt('stream-tail-1', 200, 'Live chunk during loadOlder')]);
+
+      const midFlightState = await page.evaluate(() => {
+        const slot = document.querySelector('.chat-load-older-slot') as HTMLElement | null;
+        return {
+          slotHeight: slot ? Math.round(slot.getBoundingClientRect().height) : 0,
+          hasSpinner: Boolean(document.querySelector('.chat-load-older-status .chat-refreshing-spinner')),
+        };
+      });
+      expect(midFlightState.slotHeight).toBe(40);
+      expect(midFlightState.hasSpinner).toBe(true);
+
+      // Prepend tall older batch (220px rows vs 72px estimate) while finger is still down -> anchor stays pinned!
+      await page.evaluate(async (ev) => {
+        await (window as unknown as { __mountPagedChat: (o: unknown) => Promise<void> }).__mountPagedChat({
+          events: ev,
+          loadingOlder: false,
+          hasOlderHistory: false,
+        });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      }, [...olderBatch, ...initialEvents, mkEvt('stream-tail-1', 200, 'Live chunk during loadOlder')]);
+
+      const duringTouchPrepend = await page.evaluate((anchorId) => {
+        const el = document.querySelector('.chat-view') as HTMLElement;
+        const rootTop = el.getBoundingClientRect().top;
+        const node = el.querySelector(`[data-event-id="${anchorId}"]`) as HTMLElement | null;
+        return {
+          found: Boolean(node),
+          top: node ? node.getBoundingClientRect().top - rootTop : -999,
+          scrollTop: el.scrollTop,
+        };
+      }, beforeAsyncLoad.anchorId!);
+      expect(duringTouchPrepend.found).toBe(true);
+      expect(Math.abs(duringTouchPrepend.top - beforeAsyncLoad.beforeTop)).toBeLessThanOrEqual(2);
+
+      // Release touch, let idle reconcile materialize bias into scrollTop, then verify anchor didn't jump and 0 -> 1s no loop
+      await sendTouch('touchEnd', 420);
+      await page.waitForTimeout(300);
+      const afterIdlePrepend = await page.evaluate((anchorId) => {
+        const el = document.querySelector('.chat-view') as HTMLElement;
+        const rootTop = el.getBoundingClientRect().top;
+        const node = el.querySelector(`[data-event-id="${anchorId}"]`) as HTMLElement | null;
+        return {
+          top: node ? node.getBoundingClientRect().top - rootTop : -999,
+          scrollTop: el.scrollTop,
+          hasScrollBtn: Boolean(document.querySelector('.chat-scroll-btn')),
+        };
+      }, beforeAsyncLoad.anchorId!);
+      expect(Math.abs(afterIdlePrepend.top - beforeAsyncLoad.beforeTop)).toBeLessThanOrEqual(2);
+      expect(afterIdlePrepend.scrollTop).toBeGreaterThan(2000);
+      expect(afterIdlePrepend.hasScrollBtn).toBe(true);
+    } finally {
+      await browser.close();
+    }
+  });
 });

@@ -2817,7 +2817,13 @@ interface VirtualizedViewItemsProps {
   /** False while active touch or explicit user scroll intent forbids passive auto-pinning. */
   canPassivePin?: () => boolean;
   /** Notify parent before writing scrollTop so handleScroll treats it as programmatic. */
-  onProgrammaticScroll?: () => void;
+  onProgrammaticScroll?: (kind?: 'pin' | 'reader', expectedTop?: number) => void;
+  /** Optional check to defer scrollTop writes while active touch or touch-scroll intent owns the scroller. */
+  isTouchInteracting?: () => boolean;
+  /** Optional fallback anchor lookup when prepending older items before viewportAnchorRef is populated. */
+  onResolveReaderAnchor?: () => { id: string; visualTop: number } | null;
+  /** Optional handle filled to materialize negative top bias when an upward wheel/scroll approaches scrollTop=0. */
+  flushNegativeBiasRef?: { current: (() => void) | null };
   /** Called after virtual rows commit so observers can re-bind replaced DOM nodes. */
   onRowsRendered?: () => void;
   /** Optional ref filled with a fast scroll-position sync trigger when ChatView updates scrollTop programmatically. */
@@ -2845,7 +2851,7 @@ const VIRTUAL_ESTIMATE_MIN_SAMPLES = 6;
  * remains the owner of follow/anchor policy and therefore streaming and history
  * prepend semantics stay unchanged.
  */
-function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, onRowsRendered, syncScrollPositionRef, onBeforeViewportAnchorCapture, renderItem }: VirtualizedViewItemsProps) {
+function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, isTouchInteracting, onResolveReaderAnchor, flushNegativeBiasRef, onRowsRendered, syncScrollPositionRef, onBeforeViewportAnchorCapture, renderItem }: VirtualizedViewItemsProps) {
   const heightsRef = useRef(new Map<string, number>());
   const [layoutVersion, setLayoutVersion] = useState(0);
   const [scrollRenderVersion, setScrollRenderVersion] = useState(0);
@@ -2909,6 +2915,10 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   onRowsRenderedRef.current = onRowsRendered;
   const onBeforeViewportAnchorCaptureRef = useRef(onBeforeViewportAnchorCapture);
   onBeforeViewportAnchorCaptureRef.current = onBeforeViewportAnchorCapture;
+  const isTouchInteractingRef = useRef(isTouchInteracting);
+  isTouchInteractingRef.current = isTouchInteracting;
+  const onResolveReaderAnchorRef = useRef(onResolveReaderAnchor);
+  onResolveReaderAnchorRef.current = onResolveReaderAnchor;
 
   const resetVirtualizerStateForScope = (resetScrollTop: boolean) => {
     resetKeyRef.current = resetKey;
@@ -2968,6 +2978,15 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         viewportAnchorDirtyRef.current = false;
       } else {
         viewportAnchorDirtyRef.current = true;
+        if (
+          !touchingRef.current
+          && !isTouchInteractingRef.current?.()
+          && root.scrollTop <= 16
+          && biasRef.current < 0
+          && topSpacerBaseRef.current > 0
+        ) {
+          flushNegativeTopBias(root);
+        }
       }
       scheduleIdleReconcile();
       if (rafRef.current !== null) return;
@@ -3045,6 +3064,21 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     el.style.height = `${style.height}px`;
     el.style.marginTop = `${style.marginTop}px`;
   };
+  const flushNegativeTopBias = (root: HTMLDivElement): boolean => {
+    if (biasRef.current >= 0) return false;
+    const scrollTopDelta = -biasRef.current;
+    const nextX = topSpacerBaseRef.current;
+    const expectedTop = root.scrollTop + scrollTopDelta;
+    biasRef.current = 0;
+    patchTopSpacer(nextX);
+    onProgrammaticScrollRef.current?.('reader', expectedTop);
+    root.scrollTop = expectedTop;
+    scrollTopRef.current = root.scrollTop;
+    captureViewportAnchor();
+    setLayoutVersion((v) => v + 1);
+    onTopOffsetReconciledRef.current?.();
+    return true;
+  };
   // A shift the top offset absorbed can leave content above the scroll origin (or a
   // gap above the first row). Once the viewport is idle - no finger, no scroll event
   // for a moment, so there is no momentum to cancel - move it back with ONE write
@@ -3053,7 +3087,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     idleTimerRef.current = null;
     const root = scrollRef.current;
     if (!root) return;
-    if (touchingRef.current) { scheduleIdleReconcile(); return; }
+    if (touchingRef.current || isTouchInteractingRef.current?.()) { scheduleIdleReconcile(); return; }
     // A follower's scrollTop belongs to the pin (rows keep growing at the tail); clear
     // any leftover reader bias so following never renders with a stale offset.
     if (isFollowingRef.current?.()) {
@@ -3062,6 +3096,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         patchTopSpacer(topSpacerBaseRef.current);
         setLayoutVersion((v) => v + 1);
       }
+      return;
+    }
+    if (flushNegativeTopBias(root)) {
       return;
     }
     const x = topSpacerBaseRef.current + biasRef.current;
@@ -3075,7 +3112,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     biasRef.current += result.x - x;
     patchTopSpacer(result.x);
     if (result.scrollTopDelta !== 0) {
-      onProgrammaticScrollRef.current?.();
+      onProgrammaticScrollRef.current?.('reader', root.scrollTop + result.scrollTopDelta);
       root.scrollTop += result.scrollTopDelta;
     }
     scrollTopRef.current = root.scrollTop;
@@ -3087,6 +3124,19 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     if (idleTimerRef.current !== null) clearTimeout(idleTimerRef.current);
     idleTimerRef.current = setTimeout(reconcileIdle, VIRTUAL_IDLE_RECONCILE_MS);
   };
+
+  useEffect(() => {
+    if (!flushNegativeBiasRef || !enabled) return undefined;
+    flushNegativeBiasRef.current = () => {
+      const root = scrollRef.current;
+      if (!root || touchingRef.current || isTouchInteractingRef.current?.()) return;
+      if (isFollowingRef.current?.()) return;
+      if (root.scrollTop <= 16 && biasRef.current < 0 && topSpacerBaseRef.current > 0) {
+        flushNegativeTopBias(root);
+      }
+    };
+    return () => { flushNegativeBiasRef.current = null; };
+  }, [enabled, flushNegativeBiasRef, scrollRef]);
 
   useEffect(() => {
     if (!syncScrollPositionRef || !enabled) return undefined;
@@ -3552,8 +3602,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         const actualTop = (targetNode.getBoundingClientRect().top - rootTop) / rectScale;
         const adjust = actualTop - pendingScaleAnchor.top;
         if (Math.abs(adjust) > 0.5) {
-          onProgrammaticScrollRef.current?.();
-          root.scrollTop = Math.max(0, root.scrollTop + adjust);
+          const nextTop = Math.max(0, root.scrollTop + adjust);
+          onProgrammaticScrollRef.current?.('reader', nextTop);
+          root.scrollTop = nextTop;
         }
       }
       scrollTopRef.current = root.scrollTop;
@@ -3737,6 +3788,17 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     // Follow mode belongs to the bottom pin; never retain stale reader shift bias.
     biasRef.current = 0;
   }
+  const prevFirstKey = itemKeysRef.current?.keys[0];
+  const itemsPrepended = Boolean(
+    !followingNow
+    && prevFirstKey
+    && items[0]?.key !== prevFirstKey
+    && items.some((item) => item.key === prevFirstKey),
+  );
+  const resolvedReaderAnchorForPrepends = itemsPrepended && !viewportAnchorRef.current
+    ? onResolveReaderAnchorRef.current?.()
+    : null;
+  const hasAnchoredPrepend = itemsPrepended && Boolean(viewportAnchorRef.current || resolvedReaderAnchorForPrepends);
   const canProjectBottomAtZero = (
     readEffectiveFollowing()
     && canPinNow
@@ -3748,7 +3810,11 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       scrollTopRef.current = domScrollTop;
       if (followingNow) viewportAnchorRef.current = null;
     } else if (domScrollTop === 0 && (!followingNow || !canProjectBottomAtZero)) {
-      if (scrollTopRef.current > 0 || viewportAnchorRef.current !== null || biasRef.current !== 0) {
+      if (
+        !hasAnchoredPrepend
+        && (followingNow || biasRef.current === 0)
+        && (scrollTopRef.current > 0 || viewportAnchorRef.current !== null || biasRef.current !== 0)
+      ) {
         scrollTopRef.current = 0;
         viewportAnchorRef.current = null;
         biasRef.current = 0;
@@ -3778,6 +3844,17 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       let offset = 0;
       for (let i = 0; i < anchorIndex; i += 1) offset += Math.max(1, heights[i] || 0);
       viewportTop = offset - viewportAnchor.top;
+    }
+  } else if (resolvedReaderAnchorForPrepends) {
+    const resolvedIndex = items.findIndex((item) => (
+      item.key === resolvedReaderAnchorForPrepends.id
+      || item.event?.eventId === resolvedReaderAnchorForPrepends.id
+      || item.eventIds?.includes(resolvedReaderAnchorForPrepends.id)
+    ));
+    if (resolvedIndex >= 0) {
+      let offset = 0;
+      for (let i = 0; i < resolvedIndex; i += 1) offset += Math.max(1, heights[i] || 0);
+      viewportTop = Math.max(0, offset - resolvedReaderAnchorForPrepends.visualTop);
     }
   } else if (
     followingNow
@@ -3944,10 +4021,19 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const [pinnedLocateError, setPinnedLocateError] = useState(false);
   const [revealingOlder, setRevealingOlder] = useState(false);
   const revealingOlderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Scroll anchor preservation: pre-prepend scrollHeight, restored after the
-  // taller list commits. Declared with the reveal state it serves (both the
-  // local render-limit reveal and the HTTP load-older prepend set it).
-  const scrollAnchorRef = useRef<{ scrollHeight: number } | null>(null);
+  // Scroll anchor preservation: pre-prepend scrollHeight + boundary keys, restored
+  // only when older items actually reveal/prepend (never cleared by intermediate tail
+  // streaming while an async loadOlder request is still in flight).
+  const scrollAnchorRef = useRef<{
+    scrollHeight: number;
+    firstEventId: string | null;
+    firstDisplayKey: string | null;
+    prevLimit: number;
+    wasVirtualized: boolean;
+    sawLoadingOlder: boolean;
+    createdAt: number;
+  } | null>(null);
+  const lastLoadOlderAttemptRef = useRef<{ frontierKey: string; at: number } | null>(null);
   // Timestamp when ctx menu was opened — clicks within 400ms are synthetic (from long-press release)
   const menuOpenedAtRef = useRef(0);
   // Zoomed text modal — opened by double-tap on a chat bubble on touch devices.
@@ -4033,6 +4119,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // 200 ms watchdog so a missed/throttled event never swallows real input.
   const programmaticIgnoreCountRef = useRef(0);
   const programmaticIgnoreUntilRef = useRef(0);
+  const programmaticReaderTargetRef = useRef<{ expectedTop: number; until: number } | null>(null);
   // ── New-message counter while paused ──────────────────────────────────────
   // When the user has scrolled up and follow is paused, the floating "↓"
   // button surfaces an unread count so the paused state stays observable.
@@ -5261,6 +5348,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     setRevealingOlder(false);
     setRenderItemLimit(CHAT_INITIAL_RENDER_ITEM_LIMIT);
     pendingPinnedLocateIdRef.current = null;
+    scrollAnchorRef.current = null;
+    lastLoadOlderAttemptRef.current = null;
     setPendingPinnedLocate(null);
     setPinnedLocateError(false);
   }, [scrollScopeKey]);
@@ -5271,27 +5360,23 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     clearActiveLocateSmooth();
   }, []);
 
-  const markProgrammaticScroll = () => {
+  const markProgrammaticScroll = (kind: 'pin' | 'reader' = 'pin', expectedTop?: number) => {
+    const now = Date.now();
+    if (kind === 'reader' && typeof expectedTop === 'number') {
+      programmaticReaderTargetRef.current = { expectedTop, until: now + 200 };
+      return;
+    }
     // Bounded one-shot: skip exactly one upcoming synthetic scroll event.
     programmaticIgnoreCountRef.current = 1;
     // Watchdog: if the synthetic event is throttled or never fires, release
     // the guard after 200ms so legitimate user input never gets swallowed.
-    programmaticIgnoreUntilRef.current = Date.now() + 200;
+    programmaticIgnoreUntilRef.current = now + 200;
   };
 
   const revealHiddenOlderItems = () => {
-    // Raising the render limit mounts CHAT_RENDER_ITEM_INCREMENT more items
-    // ABOVE the viewport. Without an anchor the browser keeps `scrollTop`, so
-    // the same offset now points that much higher in the list and the reading
-    // position lurches toward older history — the "scrolled to the end and it
-    // jumps up a section" report. Worse, it lands the view back inside the
-    // `scrollTop < 100` trigger zone, so the next cooldown tick reveals again
-    // and jumps again. Capture the pre-reveal height here (not at the call
-    // sites) so every caller — the scroll auto-trigger and the manual
-    // "load older" button — is anchored identically; the restore effect below
-    // re-adds the delta.
-    const scrollEl = scrollRef.current;
-    if (scrollEl) scrollAnchorRef.current = { scrollHeight: scrollEl.scrollHeight };
+    // Capture reader anchor + head boundary so virtualized stabilization handles
+    // prepend smoothly without double scrollTop compensation or clearing on tail chunks.
+    captureHistoryLoadAnchor(scrollRef.current);
     if (revealingOlderTimerRef.current) clearTimeout(revealingOlderTimerRef.current);
     setRevealingOlder(true);
     setRenderItemLimit((limit) => limit + CHAT_RENDER_ITEM_INCREMENT);
@@ -5359,10 +5444,20 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     || Date.now() < userPointerOrKeyScrollUntilRef.current
     || pointerScrollActiveRef.current
   );
+  const hasPendingPrependAnchor = () => {
+    const anchor = scrollAnchorRef.current;
+    if (!anchor) return false;
+    if (loadingOlderRef.current) {
+      anchor.sawLoadingOlder = true;
+      return true;
+    }
+    if (anchor.sawLoadingOlder) return false;
+    return Date.now() - anchor.createdAt < 10_000;
+  };
   const hasActiveScrollAnchorLock = () => Boolean(
     pendingPinnedLocateIdRef.current
     || loadingOlderRef.current
-    || scrollAnchorRef.current,
+    || hasPendingPrependAnchor(),
   );
   const canPassiveBottomFollow = () => (
     autoScrollRef.current
@@ -5507,6 +5602,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const readerAnchorRef = useRef<ReaderAnchor | null>(null);
   const absorbTopShiftRef = useRef<((delta: number) => number) | null>(null);
   const syncVirtualScrollPositionRef = useRef<(() => void) | null>(null);
+  const flushNegativeBiasRef = useRef<(() => void) | null>(null);
   const isVirtualizedChatRef = useRef(false);
   isVirtualizedChatRef.current = !preview && displayViewItems.length > 24;
   useEffect(() => {
@@ -5538,20 +5634,45 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
     readerAnchorRef.current = pickReaderAnchor(rows, 0, root.scrollTop);
   };
-  const restoreReaderAnchor = () => {
+  const resolveReaderAnchorForVirtualizer = () => {
+    const anchor = readerAnchorRef.current;
+    const root = scrollRef.current;
+    if (!anchor || !root) return null;
+    return {
+      id: anchor.id,
+      visualTop: anchor.contentTop - root.scrollTop,
+    };
+  };
+  const captureHistoryLoadAnchor = (el: HTMLDivElement | null) => {
+    if (!autoScrollRef.current && !hasActiveLocateSmooth()) {
+      captureReaderAnchor();
+    }
+    if (el) {
+      scrollAnchorRef.current = {
+        scrollHeight: el.scrollHeight,
+        firstEventId: rawSourceEvents[0]?.eventId ?? null,
+        firstDisplayKey: displayViewItems[0]?.key ?? null,
+        prevLimit: renderItemLimit,
+        wasVirtualized: isVirtualizedChatRef.current && el.clientHeight > 0,
+        sawLoadingOlder: Boolean(loadingOlderRef.current),
+        createdAt: Date.now(),
+      };
+    }
+  };
+  const restoreReaderAnchor = (): boolean => {
     const activeLocate = activeLocateSmoothRef.current;
     const root = scrollRef.current;
-    if (!root) return;
+    if (!root) return false;
     if (activeLocate) {
       // Never write scrollTop mid-smooth-scroll (browsers abort native smooth
       // animations on programmatic scrollTop assignment); finishActiveLocateSmooth
       // reconciles directly around the located target by eventId once settled.
-      if (Date.now() < activeLocate.until) return;
+      if (Date.now() < activeLocate.until) return true;
       finishActiveLocateSmooth(root);
-      return;
+      return true;
     }
     const anchor = readerAnchorRef.current;
-    if (!anchor) return;
+    if (!anchor) return false;
     // Attribute lookup by iteration: ids are opaque strings, and this avoids
     // building a selector from them (no escaping rules to get wrong).
     let node: HTMLElement | null = null;
@@ -5561,18 +5682,22 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     // The anchor row left the DOM (virtualized out): pick the row now in view.
     if (!node) {
       captureReaderAnchor();
-      return;
+      return false;
     }
     const rectScale = getDomRectToLayoutScale(root);
     const contentTop = ((node.getBoundingClientRect().top - root.getBoundingClientRect().top) / rectScale) + root.scrollTop;
     const delta = computeReaderAnchorDelta(anchor.contentTop, contentTop);
-    if (delta === 0) return;
+    if (delta === 0) return true;
     const remainder = absorbTopShiftRef.current ? absorbTopShiftRef.current(delta) : delta;
-    if (remainder === 0) return; // absorbed: the row is back where it was, nothing was written
-    if (isTouchInteracting()) return;
-    markProgrammaticScroll();
+    if (remainder === 0) return true; // absorbed: the row is back where it was, nothing was written
+    if (isTouchInteracting()) return true;
     const prevScrollTop = root.scrollTop;
-    root.scrollTop += remainder;
+    const targetTop = prevScrollTop + remainder;
+    markProgrammaticScroll('reader', targetTop);
+    root.scrollTop = targetTop;
+    if (programmaticReaderTargetRef.current) {
+      programmaticReaderTargetRef.current.expectedTop = root.scrollTop;
+    }
     const appliedDelta = root.scrollTop - prevScrollTop;
     // Content moved by `appliedDelta`, the viewport followed it: re-record the row.
     // Sync to actual contentTop when scrollTop clamped so a clamped container cannot oscillate.
@@ -5580,6 +5705,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       ...anchor,
       contentTop: Math.abs(appliedDelta - remainder) > 0.5 ? contentTop : anchor.contentTop + appliedDelta,
     };
+    return true;
   };
 
   // Virtualized row measurements are the only layout correction that may
@@ -6269,16 +6395,65 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     layoutHandledVisibleTsRef.current = lastVisibleTs;
   }, [preview, renderedRevision, loading, loadingOlder, lastVisibleTs, finalVisibleEventIds, dockedAskKey]);
 
-  // Restore scroll position after Load Older prepends events
+  // Restore scroll position after Load Older / revealHiddenOlderItems prepends events
   useLayoutEffect(() => {
     const anchor = scrollAnchorRef.current;
     if (!anchor) return;
+    if (loadingOlder) {
+      anchor.sawLoadingOlder = true;
+    }
+    const currentFirstEventId = rawSourceEvents[0]?.eventId ?? null;
+    const currentFirstDisplayKey = displayViewItems[0]?.key ?? null;
+    const didRevealOrPrepend = (
+      currentFirstEventId !== anchor.firstEventId
+      || currentFirstDisplayKey !== anchor.firstDisplayKey
+      || renderItemLimit > anchor.prevLimit
+    );
+    if (!didRevealOrPrepend) {
+      // Async onLoadOlder() is still pending and tail updates/loading switches occurred:
+      // do not wipe scrollAnchorRef.current before older events actually prepend.
+      if (loadingOlder) return;
+      if (!anchor.sawLoadingOlder && Date.now() - anchor.createdAt < 10_000) return;
+      scrollAnchorRef.current = null;
+      return;
+    }
     const el = scrollRef.current;
-    if (!el) return;
+    if (!el) {
+      scrollAnchorRef.current = null;
+      return;
+    }
+    const virtualActive = isVirtualizedChatRef.current && el.clientHeight > 0 && absorbTopShiftRef.current !== null;
+    if (virtualActive) {
+      // VirtualizedViewItems owns prepend viewport stability via readerAnchorRef + absorbTopShiftRef
+      // (zero synchronous scrollTop jump, zero touch-inertia interruption).
+      // Only fall back to scrollHeight delta when no measurable DOM reader anchor existed (e.g. JSDOM 0px rects).
+      const handled = !autoScrollRef.current && !hasActiveLocateSmooth() ? restoreReaderAnchor() : false;
+      if (handled || autoScrollRef.current || hasActiveLocateSmooth()) {
+        scrollAnchorRef.current = null;
+        return;
+      }
+    }
+    if (isTouchInteracting()) {
+      // Do not fight active touch/inertia in non-virtualized lists; finish on touch end.
+      return;
+    }
     const delta = el.scrollHeight - anchor.scrollHeight;
-    if (delta > 0) el.scrollTop += delta;
+    if (delta > 0) {
+      const targetTop = el.scrollTop + delta;
+      markProgrammaticScroll('reader', targetTop);
+      el.scrollTop = targetTop;
+      if (programmaticReaderTargetRef.current) {
+        programmaticReaderTargetRef.current.expectedTop = el.scrollTop;
+      }
+      lastScrollTopRef.current = el.scrollTop;
+      lastScrollHeightRef.current = el.scrollHeight;
+      lastClientHeightRef.current = el.clientHeight;
+      if (!autoScrollRef.current && !hasActiveLocateSmooth()) {
+        captureReaderAnchor();
+      }
+    }
     scrollAnchorRef.current = null;
-  }, [events, renderItemLimit]);
+  }, [events, renderItemLimit, loadingOlder]);
 
   // Fallback for timestamp-based message additions. The layout effect above handles
   // streaming edits and other view changes that do not advance timestamps.
@@ -6308,6 +6483,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // Scroll auto-trigger for Load Older
   const lastLoadOlderAtRef = useRef(0);
   const LOAD_OLDER_COOLDOWN_MS = 1000;
+  const LOAD_OLDER_SCROLL_THRESHOLD = 320;
 
   // Pause "stick to bottom" follow mode. Shared by handleScroll's distance
   // threshold and the explicit wheel/touch up-gesture handlers below.
@@ -6417,6 +6593,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     clearActiveLocateSmooth();
     if (e.deltaY < 0) {
       handleUserScrollUpIntent();
+      const el = scrollRef.current;
+      if (el && el.scrollTop <= 16 && !autoScrollRef.current && !isTouchInteracting()) {
+        flushNegativeBiasRef.current?.();
+      }
     } else if (e.deltaY > 0) {
       invalidateKeyboardTransition();
       userScrollUpUntilRef.current = 0;
@@ -6490,6 +6670,35 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           scrollToBottom(false);
         }
       }
+      if (!isVirtualizedChatRef.current && scrollAnchorRef.current && !loadingOlderRef.current) {
+        const el = scrollRef.current;
+        const anchor = scrollAnchorRef.current;
+        const currentFirstEventId = rawSourceEvents[0]?.eventId ?? null;
+        const currentFirstDisplayKey = displayViewItems[0]?.key ?? null;
+        const didRevealOrPrepend = (
+          currentFirstEventId !== anchor.firstEventId
+          || currentFirstDisplayKey !== anchor.firstDisplayKey
+          || renderItemLimit > anchor.prevLimit
+        );
+        if (el && didRevealOrPrepend) {
+          const delta = el.scrollHeight - anchor.scrollHeight;
+          if (delta > 0) {
+            const targetTop = el.scrollTop + delta;
+            markProgrammaticScroll('reader', targetTop);
+            el.scrollTop = targetTop;
+            if (programmaticReaderTargetRef.current) {
+              programmaticReaderTargetRef.current.expectedTop = el.scrollTop;
+            }
+            lastScrollTopRef.current = el.scrollTop;
+            lastScrollHeightRef.current = el.scrollHeight;
+            lastClientHeightRef.current = el.clientHeight;
+            if (!autoScrollRef.current && !hasActiveLocateSmooth()) {
+              captureReaderAnchor();
+            }
+          }
+          scrollAnchorRef.current = null;
+        }
+      }
     }
   };
 
@@ -6538,6 +6747,20 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     // actually at the bottom (i.e. our write succeeded), swallow exactly
     // one event. Position-aware so iOS layout shifts that reset scrollTop
     // to 0 still reach the transient-top-jump recovery branch below.
+    const readerProgrammatic = programmaticReaderTargetRef.current;
+    if (readerProgrammatic) {
+      if (Date.now() < readerProgrammatic.until && Math.abs(el.scrollTop - readerProgrammatic.expectedTop) <= 1) {
+        programmaticReaderTargetRef.current = null;
+        lastScrollTopRef.current = el.scrollTop;
+        lastScrollHeightRef.current = el.scrollHeight;
+        lastClientHeightRef.current = el.clientHeight;
+        if (!autoScrollRef.current && !hasActiveLocateSmooth()) {
+          captureReaderAnchor();
+        }
+        return;
+      }
+      programmaticReaderTargetRef.current = null;
+    }
     if (
       programmaticIgnoreCountRef.current > 0
       && Date.now() < programmaticIgnoreUntilRef.current
@@ -6677,20 +6900,29 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         captureReaderAnchor();
       }
     }
+    const prevRecordedScrollTop = lastScrollTopRef.current;
     lastScrollTopRef.current = scrollTop;
     lastScrollHeightRef.current = scrollHeight;
     lastClientHeightRef.current = clientHeight;
-    // Auto-trigger load older when scrolled near top. Skip in preview mode —
-    // preview cards have a fixed render tail (PREVIEW_RENDER_ITEM_LIMIT) and
-    // should never expand their event budget from a tiny thumbnail scroll.
-    if (!preview && !autoScrollRef.current && scrollTop < 100 && (hiddenRenderedItemCount > 0 || (onLoadOlder && hasOlderHistory)) && !loadingOlder && !loading) {
+    if (scrollTop > LOAD_OLDER_SCROLL_THRESHOLD + 80) {
+      lastLoadOlderAttemptRef.current = null;
+    }
+    // Auto-trigger load older smoothly when approaching top (pre-bounce threshold).
+    // Skip in preview mode — preview cards have a fixed render tail and should
+    // never expand their event budget from a tiny thumbnail scroll. Also prevent
+    // 1s-interval jitter while stationary at top for the same unloaded frontier.
+    if (!preview && !autoScrollRef.current && scrollTop < LOAD_OLDER_SCROLL_THRESHOLD && (hiddenRenderedItemCount > 0 || (onLoadOlder && hasOlderHistory)) && !loadingOlder && !loading) {
+      const frontierKey = `${rawSourceEvents[0]?.eventId ?? ''}:${displayViewItems[0]?.key ?? ''}:${hiddenRenderedItemCount > 0 ? 'hidden' : 'remote'}:${effectiveRenderLimit}`;
+      const movedUp = scrollTop <= prevRecordedScrollTop;
+      const sameFrontier = lastLoadOlderAttemptRef.current?.frontierKey === frontierKey;
       const now = Date.now();
-      if (now - lastLoadOlderAtRef.current >= LOAD_OLDER_COOLDOWN_MS) {
+      if (movedUp && !sameFrontier && now - lastLoadOlderAtRef.current >= LOAD_OLDER_COOLDOWN_MS) {
         lastLoadOlderAtRef.current = now;
+        lastLoadOlderAttemptRef.current = { frontierKey, at: now };
         if (hiddenRenderedItemCount > 0) {
           revealHiddenOlderItems();
         } else {
-          scrollAnchorRef.current = { scrollHeight };
+          captureHistoryLoadAnchor(el);
           onLoadOlder?.();
         }
       }
@@ -7781,31 +8013,54 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               <span>{t('chat.history_gap_loading')}</span>
             </div>
           )}
-          {!loading && !preview && viewItems.length > 0 && (loadingOlder || revealingOlder) && (
-            <div class="chat-load-older-status" role="status" aria-live="polite">
-              <span class="chat-refreshing-spinner" aria-hidden="true" />
-              <span>{t('chat.loading_older')}</span>
-            </div>
-          )}
-          {!loading && !preview && viewItems.length > 0 && (hiddenRenderedItemCount > 0 || (!loadingOlder && onLoadOlder && hasOlderHistory)) && (
-            <div style={{ textAlign: 'center', padding: '8px 0' }}>
-              <button
-                class="btn btn-sm"
-                style={{ fontSize: 11, opacity: 0.7 }}
-                onClick={() => {
-                  const el = scrollRef.current;
-                  if (hiddenRenderedItemCount > 0) {
-                    revealHiddenOlderItems();
-                  } else {
-                    if (el) scrollAnchorRef.current = { scrollHeight: el.scrollHeight };
-                    onLoadOlder?.();
-                  }
+          {(() => {
+            const canLoadOlder = !loading && !preview && viewItems.length > 0 && (hiddenRenderedItemCount > 0 || (onLoadOlder && hasOlderHistory));
+            const showOlderStatus = !loading && !preview && viewItems.length > 0 && (loadingOlder || revealingOlder);
+            if (!canLoadOlder && !showOlderStatus) return null;
+            return (
+              <div
+                class="chat-load-older-slot"
+                style={{
+                  height: '40px',
+                  minHeight: '40px',
+                  maxHeight: '40px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                  overflow: 'hidden',
                 }}
               >
-                {t('chat.load_older')}
-              </button>
-            </div>
-          )}
+                {showOlderStatus ? (
+                  <div
+                    class="chat-load-older-status"
+                    role="status"
+                    aria-live="polite"
+                    style={{ margin: 0 }}
+                  >
+                    <span class="chat-refreshing-spinner" aria-hidden="true" />
+                    <span>{t('chat.loading_older')}</span>
+                  </div>
+                ) : (
+                  <button
+                    class="btn btn-sm"
+                    style={{ fontSize: 11, opacity: 0.7 }}
+                    onClick={() => {
+                      const el = scrollRef.current;
+                      if (hiddenRenderedItemCount > 0) {
+                        revealHiddenOlderItems();
+                      } else {
+                        captureHistoryLoadAnchor(el);
+                        onLoadOlder?.();
+                      }
+                    }}
+                  >
+                    {t('chat.load_older')}
+                  </button>
+                )}
+              </div>
+            );
+          })()}
           {/* No `loading` guard: whatever is already restored renders now. */}
           <VirtualizedViewItems
             items={displayViewItems}
@@ -7816,9 +8071,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             onMeasuredLayout={applyMeasuredLayoutScroll}
             absorbTopShiftRef={absorbTopShiftRef}
             syncScrollPositionRef={syncVirtualScrollPositionRef}
+            flushNegativeBiasRef={flushNegativeBiasRef}
             resetKey={scrollScopeKey || undefined}
             isFollowing={() => autoScrollRef.current}
             canPassivePin={() => !isTouchInteracting() && !hasActiveUserScrollIntent() && !hasActiveScrollAnchorLock()}
+            isTouchInteracting={isTouchInteracting}
+            onResolveReaderAnchor={resolveReaderAnchorForVirtualizer}
             onProgrammaticScroll={markProgrammaticScroll}
             onRowsRendered={() => { syncPinnedTargetRef.current?.(); }}
             onBeforeViewportAnchorCapture={() => { flushPendingMutationAdjustmentRef.current?.(); }}

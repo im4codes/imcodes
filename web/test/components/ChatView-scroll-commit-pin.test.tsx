@@ -2624,4 +2624,267 @@ describe('ChatView — scroll ownership across commits', () => {
     expect(geometry.scrollTop).toBe(3800);
     expect(scrollEl.querySelector('[data-event-id="evt-39"]')).not.toBeNull();
   });
+
+  it('keeps non-virtualized (<=24) scrollAnchor intact across intervening tail streaming updates during async onLoadOlder and marks scrollTop write as programmatic', async () => {
+    const base = events(14);
+    const onLoadOlder = vi.fn();
+    let currentEvents = base.slice(6); // 8 events (<= 24)
+    geometry.clientHeight = 200;
+    geometry.scrollHeight = 800;
+    const view = render(
+      <ChatView
+        events={currentEvents as never}
+        loading={false}
+        loadingOlder={false}
+        hasOlderHistory={true}
+        onLoadOlder={onLoadOlder}
+        sessionId={`${SESSION}-nonvirtual-prepend`}
+      />,
+    );
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+    flushFrames();
+    const scrollEl = view.container.querySelector('.chat-view') as HTMLDivElement;
+
+    // Disengage and scroll into pre-bounce threshold (< 320, e.g. 220) to trigger async onLoadOlder
+    fireEvent.wheel(scrollEl, { deltaY: -120 });
+    geometry.scrollTop = 220;
+    fireEvent.scroll(scrollEl);
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+
+    // Parent enters loadingOlder=true while a tail streaming update arrives BEFORE older history returns
+    act(() => {
+      view.rerender(
+        <ChatView
+          events={[...currentEvents, message(20)] as never}
+          loading={false}
+          loadingOlder={true}
+          hasOlderHistory={true}
+          onLoadOlder={onLoadOlder}
+          sessionId={`${SESSION}-nonvirtual-prepend`}
+        />,
+      );
+    });
+    expect(geometry.scrollTop).toBe(220);
+
+    // Older 6 events finally prepend (+600px scrollHeight); anchor must NOT have been wiped by tail chunk
+    geometry.scrollHeight = 1400;
+    act(() => {
+      view.rerender(
+        <ChatView
+          events={[...base.slice(0, 6), ...currentEvents, message(20)] as never}
+          loading={false}
+          loadingOlder={false}
+          hasOlderHistory={false}
+          onLoadOlder={onLoadOlder}
+          sessionId={`${SESSION}-nonvirtual-prepend`}
+        />,
+      );
+    });
+    // Preserved 220 + (1400 - 800) = 820, and never snapped back to bottom (autoScroll stays false)
+    expect(geometry.scrollTop).toBe(820);
+    expect(view.container.querySelector('.chat-scroll-btn')).not.toBeNull();
+  });
+
+  it('absorbs virtualized prepend via topSpacer bias with zero scrollTop write during active touch/inertia and materializes bias smoothly on idle without wiping at 0', async () => {
+    vi.useFakeTimers();
+    try {
+      const fullEvents = events(70); // 0..69
+      // Initially render tail 35..69 (35 items, >24 virtualized); later prepend 0..34 with varied taller heights (180px vs 72px estimate)
+      let activeList = fullEvents.slice(35);
+      const heightForId = (id: string) => {
+        const idx = Number(id.replace('evt-', ''));
+        return idx < 35 ? 180 : 100;
+      };
+      geometry.clientHeight = 200;
+      geometry.scrollHeight = 3500;
+      geometry.scrollTop = 3300;
+      vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+        const el = this as HTMLElement;
+        if (!el.isConnected) return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) } as DOMRect;
+        if (isChatView(el)) return { x: 0, y: 0, top: 0, left: 0, right: 360, bottom: 200, width: 360, height: 200, toJSON: () => ({}) } as DOMRect;
+        const eventId = el.getAttribute?.('data-event-id');
+        if (eventId) {
+          const pos = activeList.findIndex((e) => e.eventId === eventId);
+          let y = 0;
+          for (let i = 0; i < pos; i += 1) y += heightForId(activeList[i]!.eventId);
+          const h = heightForId(eventId);
+          const top = y + topOffsetDelta(el) - geometry.scrollTop;
+          return { x: 0, y: top, top, left: 0, right: 360, bottom: top + h, width: 360, height: h, toJSON: () => ({}) } as DOMRect;
+        }
+        return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) } as DOMRect;
+      });
+
+      const onLoadOlder = vi.fn();
+      const view = render(
+        <ChatView
+          events={activeList as never}
+          loading={false}
+          loadingOlder={false}
+          hasOlderHistory={true}
+          onLoadOlder={onLoadOlder}
+          sessionId={`${SESSION}-virtual-prepend`}
+          visible={true}
+        />,
+      );
+      await act(async () => { vi.advanceTimersByTime(40); });
+      flushFrames();
+      const scrollEl = view.container.querySelector('.chat-view') as HTMLDivElement;
+
+      const scrollTopSetterSpy = vi.fn();
+      const rawDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTop')!;
+      Object.defineProperty(scrollEl, 'scrollTop', {
+        configurable: true,
+        get: () => geometry.scrollTop,
+        set: (v: number) => {
+          scrollTopSetterSpy(v);
+          rawDesc.set?.call(scrollEl, v);
+        },
+      });
+
+      // Touch upward near top -> disengages follow and triggers onLoadOlder inside pre-bounce band (< 320)
+      fireEvent.touchStart(scrollEl, { touches: [{ clientY: 100 }] });
+      fireEvent.touchMove(scrollEl, { touches: [{ clientY: 220 }] });
+      geometry.scrollTop = 200; // viewing evt-37 at visual y = 0
+      fireEvent.scroll(scrollEl);
+      flushFrames();
+      recordTopOffsetBaseline(scrollEl);
+      expect(onLoadOlder).toHaveBeenCalledTimes(1);
+
+      const anchorBefore = scrollEl.querySelector('[data-event-id="evt-37"]')?.getBoundingClientRect().top ?? -999;
+
+      // Tail streaming arrives while async loadOlder is still pending
+      scrollTopSetterSpy.mockClear();
+      activeList = [...activeList, message(70)];
+      act(() => {
+        view.rerender(
+          <ChatView
+            events={activeList as never}
+            loading={false}
+            loadingOlder={true}
+            hasOlderHistory={true}
+            onLoadOlder={onLoadOlder}
+            sessionId={`${SESSION}-virtual-prepend`}
+            visible={true}
+          />,
+        );
+      });
+      flushFrames();
+      expect(scrollTopSetterSpy).not.toHaveBeenCalled();
+
+      // Top loader status slot keeps fixed 40px height between loading and idle
+      const slotDuringLoad = scrollEl.querySelector('.chat-load-older-slot') as HTMLElement;
+      expect(slotDuringLoad).not.toBeNull();
+      expect(slotDuringLoad.style.height).toBe('40px');
+      expect(scrollEl.querySelector('.chat-load-older-status')).not.toBeNull();
+
+      // Prepend 0..34 while finger is STILL touching: absorbTopShiftRef absorbs into spacer bias, ZERO scrollTop writes!
+      scrollTopSetterSpy.mockClear();
+      activeList = [...fullEvents.slice(0, 35), ...activeList];
+      geometry.scrollHeight = 9900;
+      act(() => {
+        view.rerender(
+          <ChatView
+            events={activeList as never}
+            loading={false}
+            loadingOlder={false}
+            hasOlderHistory={true}
+            onLoadOlder={onLoadOlder}
+            sessionId={`${SESSION}-virtual-prepend`}
+            visible={true}
+          />,
+        );
+      });
+      flushFrames();
+      expect(scrollTopSetterSpy).not.toHaveBeenCalled();
+      const anchorAfterPrepend = scrollEl.querySelector('[data-event-id="evt-37"]')?.getBoundingClientRect().top ?? -1;
+      expect(Math.abs(anchorAfterPrepend - anchorBefore)).toBeLessThanOrEqual(2);
+      // After load finishes, slot keeps exact same 40px height
+      const slotAfterLoad = scrollEl.querySelector('.chat-load-older-slot') as HTMLElement;
+      expect(slotAfterLoad.style.height).toBe('40px');
+
+      // Release touch & wait idle (160ms+): reconcileIdle materializes negative bias into scrollTop in ONE shot with 0px anchor shift
+      fireEvent.touchEnd(scrollEl, { touches: [] });
+      await act(async () => { vi.advanceTimersByTime(220); });
+      flushFrames();
+      const anchorAfterIdle = scrollEl.querySelector('[data-event-id="evt-37"]')?.getBoundingClientRect().top ?? -1;
+      expect(Math.abs(anchorAfterIdle - anchorBefore)).toBeLessThanOrEqual(2);
+      expect(geometry.scrollTop).toBeGreaterThan(200);
+      expect(view.container.querySelector('.chat-scroll-btn')).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not loop onLoadOlder every 1s when stationary near top on the same unloaded frontier, and recovers if loading fails empty', async () => {
+    vi.useFakeTimers();
+    try {
+      const onLoadOlder = vi.fn();
+      geometry.clientHeight = 200;
+      geometry.scrollHeight = 1000;
+      geometry.scrollTop = 800;
+      const view = render(
+        <ChatView
+          events={events(10) as never}
+          loading={false}
+          loadingOlder={false}
+          hasOlderHistory={true}
+          onLoadOlder={onLoadOlder}
+          sessionId={`${SESSION}-no-loop`}
+        />,
+      );
+      await act(async () => { vi.advanceTimersByTime(40); });
+      flushFrames();
+      const scrollEl = view.container.querySelector('.chat-view') as HTMLDivElement;
+
+      // Wheel up to scrollTop = 20 -> triggers once
+      fireEvent.wheel(scrollEl, { deltaY: -120 });
+      geometry.scrollTop = 20;
+      fireEvent.scroll(scrollEl);
+      expect(onLoadOlder).toHaveBeenCalledTimes(1);
+
+      // Suppose load started and failed/returned empty (loadingOlder true -> false, no prepend)
+      act(() => {
+        view.rerender(
+          <ChatView
+            events={events(10) as never}
+            loading={false}
+            loadingOlder={true}
+            hasOlderHistory={true}
+            onLoadOlder={onLoadOlder}
+            sessionId={`${SESSION}-no-loop`}
+          />,
+        );
+      });
+      act(() => {
+        view.rerender(
+          <ChatView
+            events={events(10) as never}
+            loading={false}
+            loadingOlder={false}
+            hasOlderHistory={true}
+            onLoadOlder={onLoadOlder}
+            sessionId={`${SESSION}-no-loop`}
+          />,
+        );
+      });
+
+      // Stationary scroll events > 1100ms later at scrollTop = 20 must NOT spam onLoadOlder every 1s
+      await act(async () => { vi.advanceTimersByTime(1200); });
+      fireEvent.scroll(scrollEl);
+      await act(async () => { vi.advanceTimersByTime(1200); });
+      fireEvent.scroll(scrollEl);
+      expect(onLoadOlder).toHaveBeenCalledTimes(1);
+
+      // Leaving the top zone (> 400) and returning resets the frontier guard for an intentional retry
+      geometry.scrollTop = 450;
+      fireEvent.scroll(scrollEl);
+      await act(async () => { vi.advanceTimersByTime(1100); });
+      fireEvent.wheel(scrollEl, { deltaY: -120 });
+      geometry.scrollTop = 100;
+      fireEvent.scroll(scrollEl);
+      expect(onLoadOlder).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
