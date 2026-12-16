@@ -504,23 +504,14 @@ export async function switchActiveAccount(
 
   const entriesRes = await readAccountEntriesV3Status(normalized);
   const entries = entriesRes.status === 'ok' ? entriesRes.entries : [];
-  const maxEntrySeq = entries.reduce((max, entry) => Math.max(max, entry.commitSeq ?? 0), 0);
-  const maxEntryUpdatedAt = entries.reduce((max, entry) => Math.max(max, entry.updatedAt ?? 0), 0);
   const existing = entries.find((entry) => entry.userId === cleanUserId);
-  const commitSeq = await allocateAuthCommitSeq(normalized, maxEntrySeq);
-  const monotonicUpdatedAt = nextMonotonicAuthTimestamp(Math.max(existing?.updatedAt ?? 0, maxEntryUpdatedAt));
-  await markUserPreservedInPendingCleanup(normalized, cleanUserId, {
-    commitSeq,
-    updatedAt: monotonicUpdatedAt,
-    keyFingerprint: fingerprintAuthSecret(apiKey),
-  });
   const updated: StoredAccountEntryV3 = {
     userId: cleanUserId,
     username: existing?.username ?? null,
     displayName: existing?.displayName ?? null,
     enterprise: existing?.enterprise ?? null,
-    updatedAt: monotonicUpdatedAt,
-    commitSeq,
+    updatedAt: nextMonotonicAuthTimestamp(existing?.updatedAt ?? 0),
+    ...(existing?.commitSeq !== undefined ? { commitSeq: existing.commitSeq } : {}),
   };
   if (entriesRes.status === 'ok') {
     const reordered = [updated, ...entries.filter((entry) => entry.userId !== cleanUserId)].slice(0, MAX_MULTI_ACCOUNTS);
@@ -568,25 +559,24 @@ export async function captureSavedAccountSnapshots(
   for (const uid of explicitUserIds ?? []) {
     if (typeof uid === 'string' && uid.trim()) userIds.add(uid.trim());
   }
-  const snapshots = await Promise.all(
-    Array.from(userIds).map(async (userId): Promise<SavedAccountSlotSnapshot> => {
-      const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, userId);
-      const keyRes = keySlot ? await readStoredValueWithStatus(keySlot) : { status: 'ok' as const, value: null };
-      const apiKeyStatus: 'present' | 'missing' | 'unavailable' = keyRes.status === 'unavailable'
-        ? 'unavailable'
-        : keyRes.value
-          ? 'present'
-          : 'missing';
-      return {
-        userId,
-        apiKey: keyRes.status === 'ok' ? keyRes.value : null,
-        apiKeyStatus,
-        keyFingerprint: keyRes.status === 'ok' && keyRes.value ? fingerprintAuthSecret(keyRes.value) : null,
-        updatedAt: entryMap.get(userId)?.updatedAt ?? null,
-        commitSeq: entryMap.get(userId)?.commitSeq ?? null,
-      };
-    }),
-  );
+  const snapshots: SavedAccountSlotSnapshot[] = [];
+  for (const userId of userIds) {
+    const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, userId);
+    const keyRes = keySlot ? await readStoredValueWithStatus(keySlot) : { status: 'ok' as const, value: null };
+    const apiKeyStatus: 'present' | 'missing' | 'unavailable' = keyRes.status === 'unavailable'
+      ? 'unavailable'
+      : keyRes.value
+        ? 'present'
+        : 'missing';
+    snapshots.push({
+      userId,
+      apiKey: keyRes.status === 'ok' ? keyRes.value : null,
+      apiKeyStatus,
+      keyFingerprint: keyRes.status === 'ok' && keyRes.value ? fingerprintAuthSecret(keyRes.value) : null,
+      updatedAt: entryMap.get(userId)?.updatedAt ?? null,
+      commitSeq: entryMap.get(userId)?.commitSeq ?? null,
+    });
+  }
   return snapshots;
 }
 
@@ -1249,12 +1239,12 @@ export async function executePendingAccountCleanup(
 
   if (
     (activeId && removedUsers.has(activeId))
-    || (options?.clearActiveSession && preservedUsers.size === 0 && !activeId)
+    || (options?.clearActiveSession && !preservedUsers.has(activeRecord.targetUserId ?? '') && !activeId)
     || (activeRecord.mode === 'all' && preservedUsers.size === 0 && options?.clearActiveSession !== false)
   ) {
     if (activeKey) await removeStoredValue(activeKey);
     await syncV2ActiveSlot(normalized, null, null);
-  } else if (options?.clearActiveSession && activeRecord.mode === 'single' && preservedUsers.size === 0) {
+  } else if (options?.clearActiveSession && activeRecord.mode === 'single' && !preservedUsers.has(activeRecord.targetUserId ?? '')) {
     if (activeKey) await removeStoredValue(activeKey);
     await syncV2ActiveSlot(normalized, null, null);
   }
