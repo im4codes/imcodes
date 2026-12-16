@@ -423,6 +423,113 @@ pub fn plan_effective_upload_root_windows(
     (service_upload_root.to_path_buf(), None, None, true)
 }
 
+pub(crate) fn win_filetime_parts_to_unix_ms(high: u32, low: u32) -> u64 {
+    const WINDOWS_TICK_OFFSET: u64 = 116_444_736_000_000_000;
+    let ticks = ((high as u64) << 32) | (low as u64);
+    ticks.saturating_sub(WINDOWS_TICK_OFFSET) / 10_000
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WinFindEntryInput {
+    pub(crate) name: String,
+    pub(crate) dw_file_attributes: u32,
+    pub(crate) file_size_high: u32,
+    pub(crate) file_size_low: u32,
+    pub(crate) write_time_high: u32,
+    pub(crate) write_time_low: u32,
+    pub(crate) creation_time_high: u32,
+    pub(crate) creation_time_low: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_single_win_find_entry(
+    name: String,
+    dw_file_attributes: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    write_time_high: u32,
+    write_time_low: u32,
+    creation_time_high: u32,
+    creation_time_low: u32,
+    meta_mode: crate::file_transfer::DirectoryMetadataMode,
+    stat_count: &mut usize,
+    partial: &mut bool,
+) -> Option<crate::file_transfer::RawFdDirEntry> {
+    if name == "." || name == ".." {
+        return None;
+    }
+    if (dw_file_attributes & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return None;
+    }
+    let is_dir = (dw_file_attributes & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) != 0;
+    let mut size = None;
+    let mut mtime_ms = None;
+    let mut birthtime_ms = None;
+
+    let collect_meta = match meta_mode {
+        crate::file_transfer::DirectoryMetadataMode::None => false,
+        crate::file_transfer::DirectoryMetadataMode::PostTruncateOrAll => true,
+        crate::file_transfer::DirectoryMetadataMode::PreSortCapped => {
+            if *stat_count < crate::file_transfer::DIRECTORY_QUERY_MAX_STAT_ENTRIES {
+                *stat_count += 1;
+                true
+            } else {
+                *partial = true;
+                false
+            }
+        }
+    };
+
+    if collect_meta {
+        if !is_dir {
+            size = Some(((file_size_high as u64) << 32) | (file_size_low as u64));
+        }
+        mtime_ms = Some(win_filetime_parts_to_unix_ms(write_time_high, write_time_low));
+        let birth_ticks = ((creation_time_high as u64) << 32) | (creation_time_low as u64);
+        if birth_ticks > 0 {
+            let birth = win_filetime_parts_to_unix_ms(creation_time_high, creation_time_low);
+            if birth > 0 {
+                birthtime_ms = Some(birth);
+            }
+        }
+    }
+
+    Some(crate::file_transfer::RawFdDirEntry {
+        name,
+        is_dir,
+        size,
+        mtime_ms,
+        birthtime_ms,
+    })
+}
+
+pub(crate) fn build_win_dir_entries_from_find_data(
+    records: impl IntoIterator<Item = WinFindEntryInput>,
+    meta_mode: crate::file_transfer::DirectoryMetadataMode,
+) -> (Vec<crate::file_transfer::RawFdDirEntry>, bool) {
+    let mut entries = Vec::new();
+    let mut partial = false;
+    let mut stat_count = 0usize;
+    for rec in records {
+        if let Some(entry) = collect_single_win_find_entry(
+            rec.name,
+            rec.dw_file_attributes,
+            rec.file_size_high,
+            rec.file_size_low,
+            rec.write_time_high,
+            rec.write_time_low,
+            rec.creation_time_high,
+            rec.creation_time_low,
+            meta_mode,
+            &mut stat_count,
+            &mut partial,
+        ) {
+            entries.push(entry);
+        }
+    }
+    (entries, partial)
+}
+
 #[cfg(windows)]
 pub mod win32 {
     use super::*;
@@ -707,9 +814,7 @@ pub mod win32 {
     }
 
     fn filetime_to_unix_ms(ft: FILETIME) -> u64 {
-        const WINDOWS_TICK_OFFSET: u64 = 116_444_736_000_000_000;
-        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
-        ticks.saturating_sub(WINDOWS_TICK_OFFSET) / 10_000
+        win_filetime_parts_to_unix_ms(ft.dwHighDateTime, ft.dwLowDateTime)
     }
 
     unsafe fn sid_ptr_to_string(sid: *const c_void) -> Option<String> {
@@ -1029,7 +1134,7 @@ pub mod win32 {
 
     pub fn read_authorized_dir_entries_win(
         dir_handle: &fs::File,
-        need_stat: bool,
+        meta_mode: crate::file_transfer::DirectoryMetadataMode,
     ) -> Result<(Vec<RawFdDirEntry>, bool), DirOpenError> {
         let real_dir = resolve_open_handle_real_path(dir_handle).map_err(|code| DirOpenError {
             wire_code: code,
@@ -1091,36 +1196,21 @@ pub mod win32 {
                 .position(|&c| c == 0)
                 .unwrap_or(data.cFileName.len());
             let name = String::from_utf16_lossy(&data.cFileName[..name_len]);
-            if name != "." && name != ".." {
-                if (data.dwFileAttributes & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                    let is_dir = (data.dwFileAttributes & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) != 0;
-                    let _hidden = is_windows_hidden_entry(&name, data.dwFileAttributes);
-                    let mut size = None;
-                    let mut mtime_ms = None;
-                    let mut birthtime_ms = None;
-                    if need_stat {
-                        if stat_count < crate::file_transfer::DIRECTORY_QUERY_MAX_STAT_ENTRIES {
-                            stat_count += 1;
-                            if !is_dir {
-                                size = Some(
-                                    ((data.nFileSizeHigh as u64) << 32)
-                                        | (data.nFileSizeLow as u64),
-                                );
-                            }
-                            mtime_ms = Some(filetime_to_unix_ms(data.ftLastWriteTime));
-                            birthtime_ms = Some(filetime_to_unix_ms(data.ftCreationTime));
-                        } else {
-                            partial = true;
-                        }
-                    }
-                    entries.push(RawFdDirEntry {
-                        name,
-                        is_dir,
-                        size,
-                        mtime_ms,
-                        birthtime_ms,
-                    });
-                }
+            let _hidden = is_windows_hidden_entry(&name, data.dwFileAttributes);
+            if let Some(entry) = collect_single_win_find_entry(
+                name,
+                data.dwFileAttributes,
+                data.nFileSizeHigh,
+                data.nFileSizeLow,
+                data.ftLastWriteTime.dwHighDateTime,
+                data.ftLastWriteTime.dwLowDateTime,
+                data.ftCreationTime.dwHighDateTime,
+                data.ftCreationTime.dwLowDateTime,
+                meta_mode,
+                &mut stat_count,
+                &mut partial,
+            ) {
+                entries.push(entry);
             }
             if unsafe { FindNextFileW(find_handle, &mut data) } == 0 {
                 let err = unsafe { GetLastError() };
@@ -2355,5 +2445,135 @@ mod tests {
         assert!(is_windows_hidden_entry("desktop.ini", WINDOWS_FILE_ATTRIBUTE_HIDDEN));
         assert!(is_windows_hidden_entry(".env", 0));
         assert!(!is_windows_hidden_entry("notes.txt", 0));
+    }
+
+    #[test]
+    fn extracts_windows_find_metadata_for_name_kind_and_respects_stat_caps_without_false_partial() {
+        use crate::file_transfer::{DirectoryMetadataMode, DIRECTORY_QUERY_MAX_STAT_ENTRIES};
+
+        // 2024-01-01T00:00:00Z = 1704067200000 ms => Windows ticks = 116444736000000000 + 1704067200000*10000
+        let sample_ticks: u64 = 116_444_736_000_000_000 + 1_704_067_200_000 * 10_000;
+        let sample_hi = (sample_ticks >> 32) as u32;
+        let sample_lo = (sample_ticks & 0xFFFF_FFFF) as u32;
+
+        let birth_ticks: u64 = 116_444_736_000_000_000 + 1_700_000_000_123 * 10_000;
+        let birth_hi = (birth_ticks >> 32) as u32;
+        let birth_lo = (birth_ticks & 0xFFFF_FFFF) as u32;
+
+        // UNIX epoch 0 (mtime_ms = 0 boundary)
+        let epoch_ticks: u64 = 116_444_736_000_000_000;
+        let epoch_hi = (epoch_ticks >> 32) as u32;
+        let epoch_lo = (epoch_ticks & 0xFFFF_FFFF) as u32;
+
+        let sample_records = vec![
+            WinFindEntryInput {
+                name: ".".into(),
+                dw_file_attributes: WINDOWS_FILE_ATTRIBUTE_DIRECTORY,
+                file_size_high: 0,
+                file_size_low: 0,
+                write_time_high: sample_hi,
+                write_time_low: sample_lo,
+                creation_time_high: birth_hi,
+                creation_time_low: birth_lo,
+            },
+            WinFindEntryInput {
+                name: "..".into(),
+                dw_file_attributes: WINDOWS_FILE_ATTRIBUTE_DIRECTORY,
+                file_size_high: 0,
+                file_size_low: 0,
+                write_time_high: sample_hi,
+                write_time_low: sample_lo,
+                creation_time_high: birth_hi,
+                creation_time_low: birth_lo,
+            },
+            WinFindEntryInput {
+                name: "symlink_skip".into(),
+                dw_file_attributes: WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT,
+                file_size_high: 0,
+                file_size_low: 12,
+                write_time_high: sample_hi,
+                write_time_low: sample_lo,
+                creation_time_high: birth_hi,
+                creation_time_low: birth_lo,
+            },
+            WinFindEntryInput {
+                name: "folder".into(),
+                dw_file_attributes: WINDOWS_FILE_ATTRIBUTE_DIRECTORY,
+                file_size_high: 0,
+                file_size_low: 99, // folder size must stay None
+                write_time_high: sample_hi,
+                write_time_low: sample_lo,
+                creation_time_high: birth_hi,
+                creation_time_low: birth_lo,
+            },
+            WinFindEntryInput {
+                name: "video.mp4".into(),
+                dw_file_attributes: 0,
+                file_size_high: 1,
+                file_size_low: 42,
+                write_time_high: epoch_hi,
+                write_time_low: epoch_lo,
+                creation_time_high: 0, // unavailable creation time -> None
+                creation_time_low: 0,
+            },
+        ];
+
+        // 1. Legacy None mode omits all metadata and filters ., .., and reparse points
+        let (none_entries, none_partial) =
+            build_win_dir_entries_from_find_data(sample_records.clone(), DirectoryMetadataMode::None);
+        assert!(!none_partial);
+        assert_eq!(none_entries.len(), 2);
+        assert!(none_entries.iter().all(|e| e.size.is_none() && e.mtime_ms.is_none() && e.birthtime_ms.is_none()));
+
+        // 2. PostTruncateOrAll mode (name/kind query) returns full Win32 metadata
+        let (all_entries, all_partial) = build_win_dir_entries_from_find_data(
+            sample_records,
+            DirectoryMetadataMode::PostTruncateOrAll,
+        );
+        assert!(!all_partial);
+        assert_eq!(all_entries.len(), 2);
+        assert_eq!(all_entries[0].name, "folder");
+        assert!(all_entries[0].is_dir);
+        assert!(all_entries[0].size.is_none());
+        assert_eq!(all_entries[0].mtime_ms, Some(1_704_067_200_000));
+        assert_eq!(all_entries[0].birthtime_ms, Some(1_700_000_000_123));
+
+        assert_eq!(all_entries[1].name, "video.mp4");
+        assert!(!all_entries[1].is_dir);
+        assert_eq!(all_entries[1].size, Some((1u64 << 32) | 42u64));
+        assert_eq!(all_entries[1].mtime_ms, Some(0));
+        assert!(all_entries[1].birthtime_ms.is_none());
+
+        // 3. Large > 5000 directory: PostTruncateOrAll populates all without partial=true,
+        //    whereas PreSortCapped caps at DIRECTORY_QUERY_MAX_STAT_ENTRIES and sets partial=true.
+        let large_count = DIRECTORY_QUERY_MAX_STAT_ENTRIES + 50;
+        let large_records: Vec<WinFindEntryInput> = (0..large_count)
+            .map(|i| WinFindEntryInput {
+                name: format!("file_{i:04}.dat"),
+                dw_file_attributes: 0,
+                file_size_high: 0,
+                file_size_low: i as u32,
+                write_time_high: sample_hi,
+                write_time_low: sample_lo,
+                creation_time_high: birth_hi,
+                creation_time_low: birth_lo,
+            })
+            .collect();
+
+        let (win_all, win_all_partial) = build_win_dir_entries_from_find_data(
+            large_records.clone(),
+            DirectoryMetadataMode::PostTruncateOrAll,
+        );
+        assert!(!win_all_partial);
+        assert_eq!(win_all.len(), large_count);
+        assert_eq!(win_all[large_count - 1].mtime_ms, Some(1_704_067_200_000));
+        assert_eq!(win_all[large_count - 1].birthtime_ms, Some(1_700_000_000_123));
+
+        let (win_capped, win_capped_partial) =
+            build_win_dir_entries_from_find_data(large_records, DirectoryMetadataMode::PreSortCapped);
+        assert!(win_capped_partial);
+        assert_eq!(win_capped.len(), large_count);
+        assert!(win_capped[DIRECTORY_QUERY_MAX_STAT_ENTRIES - 1].mtime_ms.is_some());
+        assert!(win_capped[DIRECTORY_QUERY_MAX_STAT_ENTRIES].mtime_ms.is_none());
     }
 }

@@ -1939,31 +1939,107 @@ pub(crate) struct RawFdDirEntry {
     pub(crate) birthtime_ms: Option<u64>,
 }
 
-#[cfg(target_os = "macos")]
-unsafe fn clear_errno() {
-    *libc::__error() = 0;
+/// Controls how directory enumeration collects entry metadata across platforms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectoryMetadataMode {
+    /// Legacy listing (`query` omitted): return names/types only and omit metadata.
+    None,
+    /// Query ordered by `name` or `kind`: avoid O(N) `fstatat` during POSIX enumeration
+    /// and stat only surviving (<= 512) entries after filtering/sorting/truncation;
+    /// on Windows, read metadata directly from `WIN32_FIND_DATAW` without marking `partial`.
+    PostTruncateOrAll,
+    /// Query ordered by `modified`, `created`, or `size`: stat up to
+    /// `DIRECTORY_QUERY_MAX_STAT_ENTRIES` upfront before sorting and mark `partial`
+    /// if the cap is exceeded.
+    PreSortCapped,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 unsafe fn clear_errno() {
-    *libc::__errno_location() = 0;
+    #[cfg(target_os = "macos")]
+    {
+        *libc::__error() = 0;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        *libc::__errno_location() = 0;
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn extract_posix_entry_metadata(
+    st: &libc::stat,
+    is_dir: bool,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let size = if is_dir {
+        None
+    } else {
+        u64::try_from(st.st_size).ok()
+    };
+    let mtime_ms = u64::try_from(st.st_mtime).ok().map(|secs| {
+        let nsec = u64::try_from(st.st_mtime_nsec).unwrap_or(0);
+        secs.saturating_mul(1000).saturating_add(nsec / 1_000_000)
+    });
+    #[cfg(target_os = "macos")]
+    let birthtime_ms = u64::try_from(st.st_birthtime).ok().and_then(|secs| {
+        let nsec = u64::try_from(st.st_birthtime_nsec).unwrap_or(0);
+        let ms = secs.saturating_mul(1000).saturating_add(nsec / 1_000_000);
+        (ms > 0).then_some(ms)
+    });
+    #[cfg(not(target_os = "macos"))]
+    let birthtime_ms = None;
+    (size, mtime_ms, birthtime_ms)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn stat_dir_entry_nofollow(raw_fd: libc::c_int, c_name: &std::ffi::CStr) -> Option<(bool, libc::stat)> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(raw_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return None;
+    }
+    let kind = st.st_mode & libc::S_IFMT;
+    if kind == libc::S_IFLNK || (kind != libc::S_IFDIR && kind != libc::S_IFREG) {
+        return None;
+    }
+    Some((kind == libc::S_IFDIR, st))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn populate_surviving_posix_metadata(dir_fd: &fs::File, entries: &mut [DirEntrySortable]) {
+    use std::os::unix::io::AsRawFd;
+    let raw_fd = dir_fd.as_raw_fd();
+    for entry in entries {
+        if entry.mtime_ms.is_some() {
+            continue;
+        }
+        let Ok(c_name) = std::ffi::CString::new(entry.name.as_str()) else {
+            continue;
+        };
+        let Some((is_dir, st)) = stat_dir_entry_nofollow(raw_fd, &c_name) else {
+            continue;
+        };
+        let (size, mtime_ms, birthtime_ms) = extract_posix_entry_metadata(&st, is_dir);
+        entry.size = size;
+        entry.mtime_ms = mtime_ms;
+        entry.birthtime_ms = birthtime_ms;
+    }
 }
 
 fn read_authorized_dir_entries_from_fd_detailed(
     dir_handle: &fs::File,
-    need_stat: bool,
+    meta_mode: DirectoryMetadataMode,
 ) -> Result<(Vec<RawFdDirEntry>, bool), DirOpenError> {
     #[cfg(target_os = "windows")]
     {
         return crate::windows_file_transfer::win32::read_authorized_dir_entries_win(
             dir_handle,
-            need_stat,
+            meta_mode,
         );
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        let _ = (dir_handle, need_stat);
+        let _ = (dir_handle, meta_mode);
         return Err(DirOpenError {
             wire_code: "unsupported_platform",
             permission_denied: false,
@@ -2034,46 +2110,69 @@ fn read_authorized_dir_entries_from_fd_detailed(
             if name_bytes == b"." || name_bytes == b".." {
                 continue;
             }
+            let d_type = unsafe { (*dent).d_type };
             let name = c_name.to_string_lossy().to_string();
 
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe {
-                libc::fstatat(raw_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
-            } != 0
-            {
-                continue;
-            }
-            let kind = st.st_mode & libc::S_IFMT;
-            if kind == libc::S_IFLNK || (kind != libc::S_IFDIR && kind != libc::S_IFREG) {
-                continue;
-            }
-            let is_dir = kind == libc::S_IFDIR;
             let mut size = None;
             let mut mtime_ms = None;
             let mut birthtime_ms = None;
-            if need_stat {
-                if stat_count < DIRECTORY_QUERY_MAX_STAT_ENTRIES {
-                    stat_count += 1;
-                    if !is_dir {
-                        size = Some(st.st_size as u64);
+
+            let is_dir = match meta_mode {
+                DirectoryMetadataMode::PreSortCapped => {
+                    if !matches!(d_type, libc::DT_DIR | libc::DT_REG | libc::DT_UNKNOWN) {
+                        continue;
                     }
-                    mtime_ms = Some(
-                        (st.st_mtime as u64)
-                            .saturating_mul(1000)
-                            .saturating_add((st.st_mtime_nsec as u64) / 1_000_000),
-                    );
-                    #[cfg(target_os = "macos")]
-                    {
-                        birthtime_ms = Some(
-                            (st.st_birthtime as u64)
-                                .saturating_mul(1000)
-                                .saturating_add((st.st_birthtime_nsec as u64) / 1_000_000),
-                        );
+                    if stat_count < DIRECTORY_QUERY_MAX_STAT_ENTRIES {
+                        let Some((is_dir, st)) = stat_dir_entry_nofollow(raw_fd, c_name) else {
+                            continue;
+                        };
+                        stat_count += 1;
+                        (size, mtime_ms, birthtime_ms) = extract_posix_entry_metadata(&st, is_dir);
+                        is_dir
+                    } else {
+                        partial = true;
+                        match d_type {
+                            libc::DT_DIR => true,
+                            libc::DT_REG => false,
+                            libc::DT_UNKNOWN => {
+                                let Some((is_dir, _)) = stat_dir_entry_nofollow(raw_fd, c_name) else {
+                                    continue;
+                                };
+                                is_dir
+                            }
+                            _ => continue,
+                        }
                     }
-                } else {
-                    partial = true;
                 }
-            }
+                DirectoryMetadataMode::None | DirectoryMetadataMode::PostTruncateOrAll => {
+                    let (is_dir, st_opt) = match d_type {
+                        libc::DT_DIR => (true, None),
+                        libc::DT_REG => (false, None),
+                        libc::DT_UNKNOWN => {
+                            let Some((is_dir, st)) = stat_dir_entry_nofollow(raw_fd, c_name) else {
+                                continue;
+                            };
+                            (is_dir, Some(st))
+                        }
+                        _ => continue,
+                    };
+                    if meta_mode == DirectoryMetadataMode::PostTruncateOrAll {
+                        if let Some(st) = st_opt {
+                            (size, mtime_ms, birthtime_ms) =
+                                extract_posix_entry_metadata(&st, is_dir);
+                        } else if c_name.to_str().is_err() {
+                            // Non-UTF8 filenames lose raw bytes via to_string_lossy(); stat via raw CStr.
+                            if let Some((verified_is_dir, st)) =
+                                stat_dir_entry_nofollow(raw_fd, c_name)
+                            {
+                                (size, mtime_ms, birthtime_ms) =
+                                    extract_posix_entry_metadata(&st, verified_is_dir);
+                            }
+                        }
+                    }
+                    is_dir
+                }
+            };
 
             entries.push(RawFdDirEntry {
                 name,
@@ -3465,6 +3564,30 @@ fn build_and_send_directory_list_done(
     tx: &mpsc::UnboundedSender<Value>,
     auth_rx: &watch::Receiver<bool>,
 ) {
+    build_and_send_directory_list_done_with_fd(
+        request_id,
+        requested_path,
+        real_path,
+        entries,
+        partial,
+        query,
+        None,
+        tx,
+        auth_rx,
+    );
+}
+
+fn build_and_send_directory_list_done_with_fd(
+    request_id: &str,
+    requested_path: &str,
+    real_path: &Path,
+    entries: Vec<RawFdDirEntry>,
+    partial: bool,
+    query: Option<&serde_json::Map<String, Value>>,
+    dir_fd: Option<&fs::File>,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+) {
     let filter_terms = query
         .and_then(|q| q.get("nameFilter").or_else(|| q.get("filter")))
         .and_then(|v| v.as_str())
@@ -3510,6 +3633,14 @@ fn build_and_send_directory_list_done(
     }
 
     let has_query = query.is_some();
+    if has_query && !matches!(sort_key, "modified" | "created" | "size") {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(fd) = dir_fd {
+            populate_surviving_posix_metadata(fd, &mut collected);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = dir_fd;
     let entries_json: Vec<Value> = collected
         .into_iter()
         .map(|e| {
@@ -3876,9 +4007,16 @@ async fn handle_directory_list_with_policy_and_delegate(
         .and_then(|s| s.get("key"))
         .and_then(|v| v.as_str())
         .unwrap_or("name");
-    let need_stat = query.is_some() && matches!(sort_key, "modified" | "created" | "size");
+    let sort_needs_stat = query.is_some() && matches!(sort_key, "modified" | "created" | "size");
+    let meta_mode = if query.is_none() {
+        DirectoryMetadataMode::None
+    } else if sort_needs_stat {
+        DirectoryMetadataMode::PreSortCapped
+    } else {
+        DirectoryMetadataMode::PostTruncateOrAll
+    };
 
-    let read_result: Result<(PathBuf, Vec<RawFdDirEntry>, bool), DirOpenError> =
+    let read_result: Result<(fs::File, PathBuf, Vec<RawFdDirEntry>, bool), DirOpenError> =
         match open_authorized_directory_detailed_with_policy(
             &candidate_path,
             None,
@@ -3886,11 +4024,8 @@ async fn handle_directory_list_with_policy_and_delegate(
             extra_denied_home,
         ) {
             Ok((dir_fd, real_path, _dir_identity)) => {
-                match read_authorized_dir_entries_from_fd_detailed(&dir_fd, need_stat) {
-                    Ok((fd_entries, partial)) => {
-                        drop(dir_fd);
-                        Ok((real_path, fd_entries, partial))
-                    }
+                match read_authorized_dir_entries_from_fd_detailed(&dir_fd, meta_mode) {
+                    Ok((fd_entries, partial)) => Ok((dir_fd, real_path, fd_entries, partial)),
                     Err(err) => Err(err),
                 }
             }
@@ -3898,17 +4033,19 @@ async fn handle_directory_list_with_policy_and_delegate(
         };
 
     match read_result {
-        Ok((real_path, fd_entries, partial)) => {
-            build_and_send_directory_list_done(
+        Ok((dir_fd, real_path, fd_entries, partial)) => {
+            build_and_send_directory_list_done_with_fd(
                 request_id,
                 requested_path,
                 &real_path,
                 fd_entries,
                 partial,
                 query,
+                Some(&dir_fd),
                 tx,
                 auth_rx,
             );
+            drop(dir_fd);
         }
         Err(err) => {
             let final_err = if allow_macos_delegate && err.permission_denied {
@@ -3920,7 +4057,7 @@ async fn handle_directory_list_with_policy_and_delegate(
                     resolve_home,
                     extra_denied_home,
                     query,
-                    need_stat,
+                    sort_needs_stat,
                     tx,
                     auth_rx,
                     request_id,
@@ -7893,6 +8030,213 @@ mod tests {
         assert_eq!(compare_file_browser_names("fullwidth\u{ff21}", "fullwidthb"), std::cmp::Ordering::Less);
         assert_eq!(compare_file_browser_names("a\u{00b2}", "a10"), std::cmp::Ordering::Greater);
         assert_eq!(compare_file_browser_names("a\u{00b2}", "aa"), std::cmp::Ordering::Less);
+    }
+
+    #[tokio::test]
+    async fn directory_list_with_name_kind_or_default_query_returns_metadata_without_false_partial() {
+        let root = std::env::temp_dir().join(format!("imcodes_dir_meta_{}", Uuid::new_v4()));
+        let work = root.join("work");
+        let outside = root.join("outside");
+        let fake_home = root.join("home_dir");
+        fs::create_dir_all(work.join("alpha_dir")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::write(work.join("beta.txt"), b"hello world").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, work.join("link_out")).unwrap();
+
+        let state = FileTransferState::new(
+            "srv-meta".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&root),
+                state_dir: root.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let home_clone = fake_home.clone();
+        let resolve_home = move || Some(home_clone.clone());
+
+        // 1. Query with name, kind, empty object {}, and omitted sort must return size (files), mtimeMs,
+        //    and birthtimeMs on Windows/macOS (never fabricated on Linux), while excluding symlinks.
+        for (req_id, query_val) in [
+            ("q-name", json!({ "sort": { "key": "name", "direction": "asc", "dirsFirst": true } })),
+            ("q-kind", json!({ "sort": { "key": "kind", "direction": "asc", "dirsFirst": true } })),
+            ("q-empty", json!({})),
+            ("q-omitted-sort", json!({ "nameFilter": "beta" })),
+        ] {
+            handle_directory_list_with_home(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": req_id,
+                    "path": work.to_string_lossy(),
+                    "query": query_val,
+                }),
+                &tx,
+                &auth_rx,
+                &resolve_home,
+            )
+            .await;
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(reply["type"], "file.directory_list_done", "{req_id}: {reply}");
+            assert!(reply.get("partial").is_none(), "{req_id} unexpected partial");
+            let entries = reply["entries"].as_array().unwrap();
+            assert!(
+                entries.iter().all(|e| e["name"] != "link_out"),
+                "{req_id} must exclude symlink"
+            );
+
+            let beta = entries.iter().find(|e| e["name"] == "beta.txt").unwrap();
+            assert_eq!(beta["size"], 11, "{req_id} beta size");
+            assert!(beta["mtimeMs"].as_u64().is_some(), "{req_id} beta mtimeMs");
+            if cfg!(any(target_os = "windows", target_os = "macos")) {
+                assert!(beta["birthtimeMs"].as_u64().is_some(), "{req_id} beta birthtimeMs");
+            } else {
+                assert!(beta.get("birthtimeMs").is_none(), "{req_id} linux must not emit birthtimeMs");
+            }
+
+            if req_id != "q-omitted-sort" {
+                assert_eq!(entries.len(), 2, "{req_id} entries");
+                let alpha = entries.iter().find(|e| e["name"] == "alpha_dir").unwrap();
+                assert_eq!(alpha["isDir"], true);
+                assert!(alpha.get("size").is_none(), "{req_id} dir must not emit size");
+                assert!(alpha["mtimeMs"].as_u64().is_some(), "{req_id} alpha mtimeMs");
+            }
+        }
+
+        // 2. Legacy call WITHOUT query stays lightweight (no size / mtimeMs / birthtimeMs).
+        handle_directory_list_with_home(
+            &state,
+            &json!({
+                "type": "file.directory_list",
+                "requestId": "q-legacy",
+                "path": work.to_string_lossy(),
+            }),
+            &tx,
+            &auth_rx,
+            &resolve_home,
+        )
+        .await;
+        let legacy = rx.recv().await.unwrap();
+        assert_eq!(legacy["type"], "file.directory_list_done");
+        for entry in legacy["entries"].as_array().unwrap() {
+            assert!(entry.get("size").is_none());
+            assert!(entry.get("mtimeMs").is_none());
+            assert!(entry.get("birthtimeMs").is_none());
+        }
+
+        // 3. Epoch mtimeMs = 0 must serialize cleanly on query listings.
+        build_and_send_directory_list_done(
+            "req-epoch-0",
+            &work.to_string_lossy(),
+            &work,
+            vec![RawFdDirEntry {
+                name: "epoch.txt".to_string(),
+                is_dir: false,
+                size: Some(0),
+                mtime_ms: Some(0),
+                birthtime_ms: None,
+            }],
+            false,
+            json!({ "sort": { "key": "name", "direction": "asc", "dirsFirst": true } }).as_object(),
+            &tx,
+            &auth_rx,
+        );
+        let epoch_reply = rx.recv().await.unwrap();
+        assert_eq!(epoch_reply["entries"][0]["mtimeMs"], 0);
+        assert_eq!(epoch_reply["entries"][0]["size"], 0);
+
+        // 4. Large directory (> DIRECTORY_QUERY_MAX_STAT_ENTRIES = 5000):
+        //    - Under sort.key = "name", all 512 returned entries (including "0000_first.txt" created last)
+        //      receive mtimeMs & size, truncated = true, total = 5060, and partial MUST NOT be set.
+        //    - Under nameFilter = "0000_", returns the 1 matching entry with metadata and no partial.
+        //    - Under sort.key = "modified", partial = true MUST still be set when > DIRECTORY_QUERY_MAX_STAT_ENTRIES.
+        let large_dir = root.join("large_dir");
+        fs::create_dir_all(&large_dir).unwrap();
+        let total_large = DIRECTORY_QUERY_MAX_STAT_ENTRIES + 60;
+        for i in 1..total_large {
+            fs::write(large_dir.join(format!("z_{i:04}.txt")), b"x").unwrap();
+        }
+        fs::write(large_dir.join("0000_first.txt"), b"first!").unwrap();
+
+        handle_directory_list_with_home(
+            &state,
+            &json!({
+                "type": "file.directory_list",
+                "requestId": "q-large-name",
+                "path": large_dir.to_string_lossy(),
+                "query": { "sort": { "key": "name", "direction": "asc", "dirsFirst": true } },
+            }),
+            &tx,
+            &auth_rx,
+            &resolve_home,
+        )
+        .await;
+        let large_name = rx.recv().await.unwrap();
+        assert_eq!(large_name["type"], "file.directory_list_done");
+        assert_eq!(large_name["truncated"], true);
+        assert_eq!(large_name["total"], total_large);
+        assert!(
+            large_name.get("partial").is_none(),
+            "name sort on >5000 dir must never mark partial: {large_name}"
+        );
+        let large_entries = large_name["entries"].as_array().unwrap();
+        assert_eq!(large_entries.len(), DIRECTORY_MAX_ENTRIES);
+        assert_eq!(large_entries[0]["name"], "0000_first.txt");
+        assert_eq!(large_entries[0]["size"], 6);
+        assert!(large_entries[0]["mtimeMs"].as_u64().is_some());
+        for (idx, item) in large_entries.iter().enumerate() {
+            assert!(item["mtimeMs"].as_u64().is_some(), "missing mtimeMs at {idx}");
+            assert!(item["size"].as_u64().is_some(), "missing size at {idx}");
+        }
+
+        handle_directory_list_with_home(
+            &state,
+            &json!({
+                "type": "file.directory_list",
+                "requestId": "q-large-filter",
+                "path": large_dir.to_string_lossy(),
+                "query": { "nameFilter": "0000_", "sort": { "key": "name", "direction": "asc", "dirsFirst": true } },
+            }),
+            &tx,
+            &auth_rx,
+            &resolve_home,
+        )
+        .await;
+        let large_filter = rx.recv().await.unwrap();
+        assert!(large_filter.get("truncated").is_none());
+        assert!(large_filter.get("partial").is_none());
+        assert_eq!(large_filter["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(large_filter["entries"][0]["name"], "0000_first.txt");
+        assert_eq!(large_filter["entries"][0]["size"], 6);
+        assert!(large_filter["entries"][0]["mtimeMs"].as_u64().is_some());
+
+        handle_directory_list_with_home(
+            &state,
+            &json!({
+                "type": "file.directory_list",
+                "requestId": "q-large-modified",
+                "path": large_dir.to_string_lossy(),
+                "query": { "sort": { "key": "modified", "direction": "desc", "dirsFirst": true } },
+            }),
+            &tx,
+            &auth_rx,
+            &resolve_home,
+        )
+        .await;
+        let large_mod = rx.recv().await.unwrap();
+        assert_eq!(large_mod["partial"], true);
+        assert_eq!(large_mod["truncated"], true);
+        assert_eq!(large_mod["total"], total_large);
+        assert_eq!(large_mod["entries"].as_array().unwrap().len(), DIRECTORY_MAX_ENTRIES);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
