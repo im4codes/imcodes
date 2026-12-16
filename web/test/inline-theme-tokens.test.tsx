@@ -19,6 +19,8 @@ import { AuditFindings } from '../src/components/AuditFindings.js';
 import { IssueQueue } from '../src/components/IssueQueue.js';
 import { GettingStarted } from '../src/components/GettingStarted.js';
 import { LinuxDesktopManualInstallDialog } from '../src/components/LinuxDesktopManualInstallDialog.js';
+import { TaskCard } from '../src/components/TaskCard.js';
+import { P2pChainStatus } from '../src/components/P2pChainStatus.js';
 
 const WEB_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -191,5 +193,102 @@ describe('inline theme tokens and dark-mode fallback preservation', () => {
     expect(dlgHtml).not.toContain('--text-secondary');
     expect(dlgHtml).not.toContain('--border-color');
     expect(dlgHtml).not.toContain('--text-muted');
+  });
+
+  it('preserves exact #RRGGBBAA alpha bytes for status badges in TaskCard and P2pChainStatus and across RepoPage/AdminPage/CronManager/SessionControls', () => {
+    const cases: Array<[string, string, string]> = [
+      ['planning', 'rgba(148, 163, 184, 0.133)', '#94a3b8'],
+      ['design_review', 'rgba(59, 130, 246, 0.133)', '#3b82f6'],
+      ['approved', 'rgba(34, 197, 94, 0.133)', '#22c55e'],
+      ['failed', 'rgba(239, 68, 68, 0.133)', '#ef4444'],
+      ['unknown_state', 'rgba(51, 65, 85, 0.133)', '#334155'],
+    ];
+    for (const [state, _rgbaPrefix, hex] of cases) {
+      const { container, unmount } = render(
+        <TaskCard
+          task={{
+            id: `t-${state}`,
+            title: 'Check alpha',
+            state: state as never,
+            priority: 1,
+            startedAt: 1700000000000,
+          } as never}
+        />,
+      );
+      const badge = container.querySelector('.badge');
+      const style = badge?.getAttribute('style') ?? '';
+      // jsdom normalizes #RRGGBBAA to rgba(r, g, b, a) where 0x22/255 ≈ 0.1333 and 0x44/255 ≈ 0.2667, never 0.13 or 0.27
+      const r = parseInt(hex.slice(1, 3), 16);
+      const g = parseInt(hex.slice(3, 5), 16);
+      const b = parseInt(hex.slice(5, 7), 16);
+      expect(style).toContain(`rgba(${r}, ${g}, ${b}, 0.133)`);
+      expect(style).toContain(`rgba(${r}, ${g}, ${b}, 0.267)`);
+      unmount();
+    }
+
+    const p2p = render(
+      <P2pChainStatus
+        run={{
+          id: 'r1',
+          initiator_session: 'deck_app_brain',
+          remaining_targets: JSON.stringify([{ session: 'deck_app_w1', mode: 'audit' }]),
+          current_target_session: 'deck_app_w2',
+          status: 'running',
+          result_summary: null,
+          error: null,
+          mode_key: 'review',
+        }}
+        onCancel={() => {}}
+      />,
+    );
+    const p2pHtml = p2p.container.innerHTML;
+    expect(p2pHtml).toContain('rgba(250, 204, 21, 0.2)');
+    expect(p2pHtml).toContain('rgba(96, 165, 250, 0.4)');
+    expect(p2pHtml).toContain('rgba(250, 204, 21, 0.4)');
+    expect(p2pHtml).toContain('rgba(100, 116, 139, 0.4)');
+
+    const adminSrc = fs.readFileSync(path.join(WEB_ROOT, 'src/pages/AdminPage.tsx'), 'utf8');
+    expect(adminSrc).toContain('`${rawHex}22`');
+    expect(adminSrc).toContain("background: '#3b82f622'");
+    expect(adminSrc).not.toContain('rgba(74, 222, 128, 0.13)');
+    expect(adminSrc).not.toContain('rgba(59, 130, 246, 0.13)');
+
+    const repoSrc = fs.readFileSync(path.join(WEB_ROOT, 'src/pages/RepoPage.tsx'), 'utf8');
+    expect(repoSrc).toContain("bg: '#3b82f620', border: '#3b82f644'");
+    expect(repoSrc).toContain("bg: '#64748b20', border: '#64748b44'");
+    expect(repoSrc).toContain('`${actionStatusRawHex(status, conclusion)}${alpha}`');
+    expect(repoSrc).not.toContain('rgba(59, 130, 246, 0.13)');
+
+    const cronSrc = fs.readFileSync(path.join(WEB_ROOT, 'src/pages/CronManager.tsx'), 'utf8');
+    expect(cronSrc).toContain('borderColor: `${rawHex}44`');
+    expect(cronSrc).toContain('background: `${rawHex}14`');
+    expect(cronSrc).toContain('borderColor: `${rawHex}55`');
+    expect(cronSrc).toContain('background: `${rawHex}12`');
+    expect(cronSrc).not.toContain('rgba(74, 222, 128, 0.27)');
+    expect(cronSrc).not.toContain('rgba(74, 222, 128, 0.33)');
+
+    const controlsSrc = fs.readFileSync(path.join(WEB_ROOT, 'src/components/SessionControls.tsx'), 'utf8');
+    expect(controlsSrc).toContain('return `${P2P_SINGLE_HEX[mode]}40`;');
+    expect(controlsSrc).toContain("return '#94a3b840';");
+  });
+
+  it('pairs light-mode surfaces and foreground tokens on feedback, toggle rows, and share badges without dark-mode drift', () => {
+    const scSrc = fs.readFileSync(path.join(WEB_ROOT, 'src/components/SharedContextManagementPanel.tsx'), 'utf8');
+    expect(scSrc).toContain("background: 'var(--light-bg-muted, rgba(13,20,35,0.72))'");
+    expect(scSrc).not.toMatch(/background:\s*'rgba\(13,\s*20,\s*35,\s*0\.72\)'/);
+
+    const cbSrc = fs.readFileSync(path.join(WEB_ROOT, 'src/components/RepoCallbackModal.tsx'), 'utf8');
+    expect(cbSrc).toContain("? 'var(--light-danger-bg, rgba(127, 29, 29, 0.28))'");
+    expect(cbSrc).toContain(": 'var(--light-bg-subtle, rgba(20, 83, 45, 0.28))'");
+    expect(cbSrc).toContain("? 'var(--light-danger, #fecaca)'");
+    expect(cbSrc).toContain(": 'var(--light-success, #bbf7d0)'");
+    expect(cbSrc).toContain("background: isCi ? 'var(--light-danger-bg, rgba(127, 29, 29, 0.12))' : 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))'");
+
+    const shareSrc = fs.readFileSync(path.join(WEB_ROOT, 'src/components/DocShareDialog.tsx'), 'utf8');
+    expect(shareSrc).toContain("color: 'var(--light-success, #6ee7b7)'");
+    expect(shareSrc).not.toMatch(/color:\s*'#6ee7b7'/);
+
+    const p2pCfgSrc = fs.readFileSync(path.join(WEB_ROOT, 'src/components/P2pConfigPanel.tsx'), 'utf8');
+    expect(p2pCfgSrc).toContain("background: 'var(--light-danger-bg, rgba(127, 29, 29, 0.22))'");
   });
 });

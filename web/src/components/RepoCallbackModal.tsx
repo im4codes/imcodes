@@ -674,9 +674,13 @@ export function RepoCallbackModal({
                 fontSize: 12,
                 padding: '8px 10px',
                 borderRadius: 6,
-                background: feedback.kind === 'error' ? 'rgba(127, 29, 29, 0.28)' : 'rgba(20, 83, 45, 0.28)',
+                background: feedback.kind === 'error'
+                  ? 'var(--light-danger-bg, rgba(127, 29, 29, 0.28))'
+                  : 'var(--light-bg-subtle, rgba(20, 83, 45, 0.28))',
                 border: `1px solid ${feedback.kind === 'error' ? 'rgba(239, 68, 68, 0.4)' : 'rgba(34, 197, 94, 0.4)'}`,
-                color: feedback.kind === 'error' ? '#fecaca' : '#bbf7d0',
+                color: feedback.kind === 'error'
+                  ? 'var(--light-danger, #fecaca)'
+                  : 'var(--light-success, #bbf7d0)',
                 minWidth: 0,
                 overflowWrap: 'anywhere',
               }}
@@ -798,9 +802,9 @@ export function RepoCallbackModal({
                   class={`repo-cb-event ${isCi ? 'is-ci' : 'is-standard'}`}
                   style={{
                     borderRadius: 8,
-                    border: isCi ? '1px solid rgba(239, 68, 68, 0.45)' : '1px solid rgba(255, 255, 255, 0.10)',
+                    border: isCi ? '1px solid rgba(239, 68, 68, 0.45)' : '1px solid var(--light-border, rgba(255, 255, 255, 0.10))',
                     borderLeft: isCi ? '3px solid #ef4444' : undefined,
-                    background: isCi ? 'rgba(127, 29, 29, 0.12)' : 'rgba(255, 255, 255, 0.04)',
+                    background: isCi ? 'var(--light-danger-bg, rgba(127, 29, 29, 0.12))' : 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
                     padding: 10,
                     display: 'flex',
                     flexDirection: 'column',
@@ -852,7 +856,7 @@ export function RepoCallbackModal({
                   </div>
 
                   {isExpanded && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 6, borderTop: '1px solid rgba(51,65,85,0.45)', minWidth: 0 }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 6, borderTop: '1px solid var(--light-border, rgba(51,65,85,0.45))', minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
                         <label style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>
                           {t('repo.callback_template_label')}

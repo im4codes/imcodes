@@ -259,18 +259,18 @@ function formatDateTimeLocalInput(ts: number | null | undefined): string {
   ].join('-') + `T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+const statusRawHex: Record<string, string> = {
+  [CRON_STATUS.ACTIVE]: '#4ade80',
+  [CRON_STATUS.PAUSED]: '#94a3b8',
+  [CRON_STATUS.EXPIRED]: '#fbbf24',
+  [CRON_STATUS.ERROR]: '#f87171',
+};
+
 const statusColors: Record<string, string> = {
   [CRON_STATUS.ACTIVE]: 'var(--light-success, #4ade80)',
   [CRON_STATUS.PAUSED]: 'var(--light-text-muted, #94a3b8)',
   [CRON_STATUS.EXPIRED]: 'var(--light-warn, #fbbf24)',
   [CRON_STATUS.ERROR]: 'var(--light-danger, #f87171)',
-};
-
-const statusPillRgba: Record<string, { borderColor: string; background: string }> = {
-  [CRON_STATUS.ACTIVE]: { borderColor: 'rgba(74, 222, 128, 0.27)', background: 'rgba(74, 222, 128, 0.08)' },
-  [CRON_STATUS.PAUSED]: { borderColor: 'rgba(148, 163, 184, 0.27)', background: 'rgba(148, 163, 184, 0.08)' },
-  [CRON_STATUS.EXPIRED]: { borderColor: 'rgba(251, 191, 36, 0.27)', background: 'rgba(251, 191, 36, 0.08)' },
-  [CRON_STATUS.ERROR]: { borderColor: 'rgba(248, 113, 113, 0.27)', background: 'rgba(248, 113, 113, 0.08)' },
 };
 
 function jobStatusDisplay(job: CronJob, t: (key: string) => string): { label: string; color: string; borderColor: string; background: string; variant: string } {
@@ -279,8 +279,8 @@ function jobStatusDisplay(job: CronJob, t: (key: string) => string): { label: st
     return {
       label: t('cron.pending_retry'),
       color: 'var(--light-info, #38bdf8)',
-      borderColor: 'rgba(56, 189, 248, 0.27)',
-      background: 'rgba(56, 189, 248, 0.08)',
+      borderColor: '#38bdf844',
+      background: '#38bdf814',
       variant: 'retrying',
     };
   }
@@ -288,17 +288,17 @@ function jobStatusDisplay(job: CronJob, t: (key: string) => string): { label: st
     return {
       label: t('cron.pending_delivery'),
       color: 'var(--light-info, #38bdf8)',
-      borderColor: 'rgba(56, 189, 248, 0.27)',
-      background: 'rgba(56, 189, 248, 0.08)',
+      borderColor: '#38bdf844',
+      background: '#38bdf814',
       variant: 'pending',
     };
   }
-  const rgba = statusPillRgba[job.status] ?? { borderColor: 'rgba(148, 163, 184, 0.27)', background: 'rgba(148, 163, 184, 0.08)' };
+  const rawHex = statusRawHex[job.status] ?? '#94a3b8';
   return {
     label: t(`cron.${job.status}`),
     color: statusColors[job.status] ?? 'var(--light-text-muted, #94a3b8)',
-    borderColor: rgba.borderColor,
-    background: rgba.background,
+    borderColor: `${rawHex}44`,
+    background: `${rawHex}14`,
     variant: job.status,
   };
 }
@@ -939,24 +939,23 @@ const execStatusColor = (status: string, receiptState?: string | null): string =
   return 'var(--light-warn, #fbbf24)';
 };
 
+const execStatusRawHex = (status: string, receiptState?: string | null): string => {
+  if (status === 'dispatched') {
+    if (receiptState === 'awaiting_receipt' || receiptState === 'accepted') return '#38bdf8';
+    return '#4ade80';
+  }
+  if (status === 'manual_trigger') return '#60a5fa';
+  if (status === 'awaiting_retry' || status === 'pending_dispatch' || status === 'dispatching' || status === 'sending') {
+    return '#38bdf8';
+  }
+  if (status === 'error') return '#f87171';
+  return '#fbbf24';
+};
+
 const execStatusPillStyle = (status: string, receiptState?: string | null): { color: string; borderColor: string; background: string } => {
   const color = execStatusColor(status, receiptState);
-  if (status === 'dispatched') {
-    if (receiptState === 'awaiting_receipt' || receiptState === 'accepted') {
-      return { color, borderColor: 'rgba(56, 189, 248, 0.33)', background: 'rgba(56, 189, 248, 0.07)' };
-    }
-    return { color, borderColor: 'rgba(74, 222, 128, 0.33)', background: 'rgba(74, 222, 128, 0.07)' };
-  }
-  if (status === 'manual_trigger') {
-    return { color, borderColor: 'rgba(96, 165, 250, 0.33)', background: 'rgba(96, 165, 250, 0.07)' };
-  }
-  if (status === 'awaiting_retry' || status === 'pending_dispatch' || status === 'dispatching' || status === 'sending') {
-    return { color, borderColor: 'rgba(56, 189, 248, 0.33)', background: 'rgba(56, 189, 248, 0.07)' };
-  }
-  if (status === 'error') {
-    return { color, borderColor: 'rgba(248, 113, 113, 0.33)', background: 'rgba(248, 113, 113, 0.07)' };
-  }
-  return { color, borderColor: 'rgba(251, 191, 36, 0.33)', background: 'rgba(251, 191, 36, 0.07)' };
+  const rawHex = execStatusRawHex(status, receiptState);
+  return { color, borderColor: `${rawHex}55`, background: `${rawHex}12` };
 };
 
 function CronHistoryPanel({ executions, job, onViewDiscussion, onNavigateSession, t, subPanelZIndex, onWindowFocus, portalSubPanels }: {

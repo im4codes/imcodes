@@ -1947,6 +1947,15 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
     return renderIssueDetail(detail);
   };
 
+  const actionStatusRawHex = (status: string, conclusion: string | null | undefined) => {
+    if (status === 'in_progress' || status === 'running') return '#f59e0b';
+    if (status === 'queued' || status === 'waiting' || status === 'pending') return '#94a3b8';
+    if (conclusion === 'success') return '#4ade80';
+    if (conclusion === 'failure') return '#ef4444';
+    if (conclusion === 'cancelled') return '#6b7280';
+    return '#94a3b8';
+  };
+
   const actionStatusColor = (status: string, conclusion: string | null | undefined) => {
     if (status === 'in_progress' || status === 'running') return 'var(--light-warn, #f59e0b)';
     if (status === 'queued' || status === 'waiting' || status === 'pending') return 'var(--light-text-muted, #94a3b8)';
@@ -1956,15 +1965,8 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
     return 'var(--light-text-muted, #94a3b8)';
   };
 
-  const actionStatusBorder = (status: string, conclusion: string | null | undefined, alpha: '33' | '44') => {
-    const a = alpha === '33' ? '0.2' : '0.27';
-    if (status === 'in_progress' || status === 'running') return `rgba(245, 158, 11, ${a})`;
-    if (status === 'queued' || status === 'waiting' || status === 'pending') return `rgba(148, 163, 184, ${a})`;
-    if (conclusion === 'success') return `rgba(74, 222, 128, ${a})`;
-    if (conclusion === 'failure') return `rgba(239, 68, 68, ${a})`;
-    if (conclusion === 'cancelled') return `rgba(107, 114, 128, ${a})`;
-    return `rgba(148, 163, 184, ${a})`;
-  };
+  const actionStatusBorder = (status: string, conclusion: string | null | undefined, alpha: '33' | '44') =>
+    `${actionStatusRawHex(status, conclusion)}${alpha}`;
 
   const actionStatusLabel = (status: unknown, conclusion: unknown) => {
     if (status === 'in_progress' || status === 'running') return 'RUNNING';
@@ -2003,12 +2005,12 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
   };
 
   const EVENT_CHIP_STYLES: Record<string, { color: string; bg: string; border: string }> = {
-    push: { color: 'var(--light-info, #3b82f6)', bg: 'rgba(59, 130, 246, 0.13)', border: 'rgba(59, 130, 246, 0.27)' },
-    pull_request: { color: 'var(--light-info, #a78bfa)', bg: 'rgba(167, 139, 250, 0.13)', border: 'rgba(167, 139, 250, 0.27)' },
-    schedule: { color: 'var(--light-warn, #f59e0b)', bg: 'rgba(245, 158, 11, 0.13)', border: 'rgba(245, 158, 11, 0.27)' },
-    workflow_dispatch: { color: 'var(--light-success, #14b8a6)', bg: 'rgba(20, 184, 166, 0.13)', border: 'rgba(20, 184, 166, 0.27)' },
+    push: { color: 'var(--light-info, #3b82f6)', bg: '#3b82f620', border: '#3b82f644' },
+    pull_request: { color: 'var(--light-info, #a78bfa)', bg: '#a78bfa20', border: '#a78bfa44' },
+    schedule: { color: 'var(--light-warn, #f59e0b)', bg: '#f59e0b20', border: '#f59e0b44' },
+    workflow_dispatch: { color: 'var(--light-success, #14b8a6)', bg: '#14b8a620', border: '#14b8a644' },
   };
-  const FALLBACK_EVENT_CHIP_STYLE = { color: 'var(--light-text-muted, #64748b)', bg: 'rgba(100, 116, 139, 0.13)', border: 'rgba(100, 116, 139, 0.27)' };
+  const FALLBACK_EVENT_CHIP_STYLE = { color: 'var(--light-text-muted, #64748b)', bg: '#64748b20', border: '#64748b44' };
 
   const renderActionItem = (item: any) => {
     const color = actionStatusColor(item.status, item.conclusion);

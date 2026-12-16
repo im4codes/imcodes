@@ -120,7 +120,7 @@ export function IssueQueue({ issues, currentIssueId, completedIssues }: IssueQue
             <div
               key={issue.id}
               class="issue-card issue-card--upcoming"
-              style={{ border: `1px solid ${PRIORITY_BORDER[issue.priority] ?? 'var(--light-border, rgba(255, 255, 255, 0.14))'}`, borderRadius: '6px', padding: '8px 12px', background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))', marginBottom: '6px' }}
+              style={{ border: `1px solid ${PRIORITY_BORDER[issue.priority] ?? 'var(--light-border, #94a3b840)'}`, borderRadius: '6px', padding: '8px 12px', background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))', marginBottom: '6px' }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '2px' }}>
                 <PriorityBadge priority={issue.priority} />

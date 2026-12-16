@@ -54,10 +54,10 @@ const STATUS_COLORS: Record<StatusCategory, string> = {
 };
 
 const STATUS_BORDER_COLORS: Record<StatusCategory, string> = {
-  completed: 'rgba(74, 222, 128, 0.2)',
-  failed: 'rgba(248, 113, 113, 0.2)',
-  active: 'rgba(250, 204, 21, 0.2)',
-  queued: 'rgba(100, 116, 139, 0.2)',
+  completed: '#4ade8033',
+  failed: '#f8717133',
+  active: '#facc1533',
+  queued: '#64748b33',
 };
 
 const STATUS_ICON: Record<StatusCategory, string> = {
@@ -190,7 +190,7 @@ export function P2pChainStatus({ run, onCancel }: P2pChainStatusProps) {
       label: initiatorDisplay,
       icon: '',
       color: 'var(--light-info, #60a5fa)',
-      borderColor: 'rgba(96, 165, 250, 0.4)',
+      borderColor: '#60a5fa66',
     });
 
     // Current target (if any)
@@ -201,7 +201,7 @@ export function P2pChainStatus({ run, onCancel }: P2pChainStatusProps) {
         mode: run.mode_key,
         icon: isCurrent ? STATUS_ICON.active : STATUS_ICON.completed,
         color: isCurrent ? STATUS_COLORS.active : STATUS_COLORS.completed,
-        borderColor: isCurrent ? 'rgba(250, 204, 21, 0.4)' : 'rgba(74, 222, 128, 0.4)',
+        borderColor: isCurrent ? '#facc1566' : '#4ade8066',
       });
     }
 
@@ -212,7 +212,7 @@ export function P2pChainStatus({ run, onCancel }: P2pChainStatusProps) {
         mode: tgt.mode,
         icon: STATUS_ICON.queued,
         color: STATUS_COLORS.queued,
-        borderColor: 'rgba(100, 116, 139, 0.4)',
+        borderColor: '#64748b66',
       });
     }
 
@@ -221,7 +221,7 @@ export function P2pChainStatus({ run, onCancel }: P2pChainStatusProps) {
       label: initiatorDisplay,
       icon: cat === 'completed' ? STATUS_ICON.completed : STATUS_ICON.queued,
       color: cat === 'completed' ? STATUS_COLORS.completed : STATUS_COLORS.queued,
-      borderColor: cat === 'completed' ? 'rgba(74, 222, 128, 0.4)' : 'rgba(100, 116, 139, 0.4)',
+      borderColor: cat === 'completed' ? '#4ade8066' : '#64748b66',
     });
 
     return nodes;
@@ -268,7 +268,7 @@ export function P2pChainStatus({ run, onCancel }: P2pChainStatusProps) {
             confirmLabel={t('p2p.confirm_cancel')}
             onConfirm={() => onCancel(run.id)}
             style={cancelBtnStyle}
-            confirmStyle={{ ...cancelBtnStyle, background: 'rgba(239, 68, 68, 0.3)', borderColor: 'var(--light-danger, #ef4444)' }}
+            confirmStyle={{ ...cancelBtnStyle, background: 'var(--light-danger-bg, rgba(239, 68, 68, 0.3))', borderColor: 'var(--light-danger, #ef4444)' }}
           />
         )}
       </div>

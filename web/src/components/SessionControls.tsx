@@ -3379,7 +3379,7 @@ const P2P_BASE_MODES = ['solo', 'audit', 'review', 'plan', 'brainstorm', 'discus
 const P2P_DROPDOWN_ROUND_OPTIONS = [1, 2, 3, 5] as const;
 const P2P_MODE_I18N: Record<string, string> = { solo: 'p2p.mode_solo', audit: 'p2p.mode_audit', review: 'p2p.mode_review', plan: 'p2p.mode_plan', brainstorm: 'p2p.mode_brainstorm', discuss: 'p2p.mode_discuss', [P2P_CONFIG_MODE]: 'p2p.mode_config' };
 const P2P_SINGLE_COLORS: Record<string, string> = { solo: 'var(--light-text, #dbe7f5)', audit: 'var(--light-warn, #f59e0b)', review: 'var(--light-info, #3b82f6)', plan: 'var(--light-info, #06b6d4)', brainstorm: 'var(--light-info, #a78bfa)', discuss: 'var(--light-success, #22c55e)', [P2P_CONFIG_MODE]: 'var(--light-text-muted, #94a3b8)' };
-const P2P_SINGLE_GLOW_COLORS: Record<string, string> = { solo: 'rgba(219, 231, 245, 0.25)', audit: 'rgba(245, 158, 11, 0.25)', review: 'rgba(59, 130, 246, 0.25)', plan: 'rgba(6, 182, 212, 0.25)', brainstorm: 'rgba(167, 139, 250, 0.25)', discuss: 'rgba(34, 197, 94, 0.25)', [P2P_CONFIG_MODE]: 'rgba(148, 163, 184, 0.25)' };
+const P2P_SINGLE_HEX: Record<string, string> = { solo: '#dbe7f5', audit: '#f59e0b', review: '#3b82f6', plan: '#06b6d4', brainstorm: '#a78bfa', discuss: '#22c55e', [P2P_CONFIG_MODE]: '#94a3b8' };
 
 function getP2pSoloDisplayLabel(): string {
   return 'Team';
@@ -3396,12 +3396,13 @@ function getP2pModeColor(mode: string): string {
 }
 
 function getP2pModeGlowColor(mode: string): string {
-  if (P2P_SINGLE_GLOW_COLORS[mode]) return P2P_SINGLE_GLOW_COLORS[mode];
+  if (P2P_SINGLE_HEX[mode]) return `${P2P_SINGLE_HEX[mode]}40`;
   if (mode.includes(COMBO_SEPARATOR)) {
     const last = mode.split(COMBO_SEPARATOR).pop()?.trim();
-    return last ? (P2P_SINGLE_GLOW_COLORS[last] ?? 'rgba(148, 163, 184, 0.25)') : 'rgba(148, 163, 184, 0.25)';
+    const hex = last ? (P2P_SINGLE_HEX[last] ?? '#94a3b8') : '#94a3b8';
+    return `${hex}40`;
   }
-  return 'rgba(148, 163, 184, 0.25)';
+  return '#94a3b840';
 }
 
 function getP2pModeLabel(mode: string, t: (key: string) => string): string {

@@ -246,10 +246,10 @@ export function SharedVoiceSection() {
             gap: 10,
             padding: '10px 12px',
             borderRadius: 8,
-            background: 'rgba(255, 255, 255, 0.045)',
+            background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))',
             border: primaryId === null
               ? '1px solid rgba(56, 189, 248, 0.45)'
-              : '1px solid rgba(255, 255, 255, 0.12)',
+              : '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
           }}
         >
           <div style={{ minWidth: 0 }}>
@@ -303,10 +303,10 @@ export function SharedVoiceSection() {
                   gap: 8,
                   padding: '10px 12px',
                   borderRadius: 8,
-                  background: 'rgba(255, 255, 255, 0.045)',
+                  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))',
                   border: isPrimary
                     ? '1px solid rgba(56, 189, 248, 0.45)'
-                    : '1px solid rgba(255, 255, 255, 0.12)',
+                    : '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
@@ -551,7 +551,7 @@ export function SharedVoiceSection() {
                 padding: '10px 12px',
                 marginBottom: 10,
                 borderRadius: 8,
-                background: 'rgba(255, 255, 255, 0.045)',
+                background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))',
                 border: '1px solid rgba(56, 189, 248, 0.28)',
               }}
             >

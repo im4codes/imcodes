@@ -10,6 +10,16 @@ interface TaskCardProps {
   onRetry?: () => void;
 }
 
+const STATE_HEX: Record<string, string> = {
+  planning: '#94a3b8',
+  design_review: '#3b82f6',
+  implementing: '#a855f7',
+  code_review: '#f97316',
+  approved: '#22c55e',
+  done: '#22c55e',
+  failed: '#ef4444',
+};
+
 const STATE_BORDER_COLORS: Record<string, string> = {
   planning: 'var(--light-text-muted, #94a3b8)',
   design_review: 'var(--light-info, #3b82f6)',
@@ -18,26 +28,6 @@ const STATE_BORDER_COLORS: Record<string, string> = {
   approved: 'var(--light-success, #22c55e)',
   done: 'var(--light-success, #22c55e)',
   failed: 'var(--light-danger, #ef4444)',
-};
-
-const STATE_BADGE_BG: Record<string, string> = {
-  planning: 'rgba(148, 163, 184, 0.13)',
-  design_review: 'rgba(59, 130, 246, 0.13)',
-  implementing: 'rgba(168, 85, 247, 0.13)',
-  code_review: 'rgba(249, 115, 22, 0.13)',
-  approved: 'rgba(34, 197, 94, 0.13)',
-  done: 'rgba(34, 197, 94, 0.13)',
-  failed: 'rgba(239, 68, 68, 0.13)',
-};
-
-const STATE_BADGE_BORDER: Record<string, string> = {
-  planning: 'rgba(148, 163, 184, 0.27)',
-  design_review: 'rgba(59, 130, 246, 0.27)',
-  implementing: 'rgba(168, 85, 247, 0.27)',
-  code_review: 'rgba(249, 115, 22, 0.27)',
-  approved: 'rgba(34, 197, 94, 0.27)',
-  done: 'rgba(34, 197, 94, 0.27)',
-  failed: 'rgba(239, 68, 68, 0.27)',
 };
 
 const STATE_LABELS: Record<string, string> = {
@@ -80,8 +70,9 @@ export function TaskCard({ task, priority, onAbort, onRetry }: TaskCardProps) {
     terminal: isTerminal,
   }, { day: 'd', hour: 'h', minute: 'm', second: 's' });
   const borderColor = STATE_BORDER_COLORS[task.state] ?? 'var(--light-border, #334155)';
-  const badgeBg = STATE_BADGE_BG[task.state] ?? 'rgba(51, 65, 85, 0.13)';
-  const badgeBorder = STATE_BADGE_BORDER[task.state] ?? 'rgba(51, 65, 85, 0.27)';
+  const rawStateHex = STATE_HEX[task.state] ?? '#334155';
+  const badgeBg = `${rawStateHex}22`;
+  const badgeBorder = `${rawStateHex}44`;
 
   return (
     <div

@@ -315,7 +315,7 @@ export function DocShareDialog({
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden',
-          boxShadow: '0 20px 50px rgba(0,0,0,0.56)',
+          boxShadow: 'var(--light-shadow-lg, 0 20px 50px rgba(0,0,0,0.56))',
         }}
       >
         {/* Header */}
@@ -998,7 +998,7 @@ export function DocShareDialog({
                   }}
                 >
                   <div style={{ flex: 1, minWidth: 200 }}>
-                    <div style={{ fontSize: 12, fontWeight: 600, color: '#6ee7b7' }}>
+                    <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-success, #6ee7b7)' }}>
                       {generatedLink.label} —{' '}
                       {generatedLink.mode === 'magic_invite'
                         ? t('doc_share.mode_magic_invite')

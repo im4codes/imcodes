@@ -217,20 +217,25 @@ export function AdminPage({ onBack }: Props) {
   });
 
   const statusBadge = (status: string): Record<string, string> => {
-    const badgeStyles: Record<string, { color: string; bg: string }> = {
-      active: { color: 'var(--light-success, #4ade80)', bg: 'rgba(74, 222, 128, 0.13)' },
-      pending: { color: 'var(--light-warn, #fbbf24)', bg: 'rgba(251, 191, 36, 0.13)' },
-      disabled: { color: 'var(--light-danger, #f87171)', bg: 'rgba(248, 113, 113, 0.13)' },
+    const rawHexColors: Record<string, string> = {
+      active: '#4ade80',
+      pending: '#fbbf24',
+      disabled: '#f87171',
     };
-    const style = badgeStyles[status];
+    const lightColors: Record<string, string> = {
+      active: 'var(--light-success, #4ade80)',
+      pending: 'var(--light-warn, #fbbf24)',
+      disabled: 'var(--light-danger, #f87171)',
+    };
+    const rawHex = rawHexColors[status] ?? '#64748b';
     return {
       display: 'inline-block',
       padding: '2px 8px',
       borderRadius: '9999px',
       fontSize: '11px',
       fontWeight: '600',
-      background: style?.bg ?? 'rgba(100, 116, 139, 0.13)',
-      color: style?.color ?? 'var(--light-text-muted, #64748b)',
+      background: `${rawHex}22`,
+      color: lightColors[status] ?? 'var(--light-text-muted, #64748b)',
     };
   };
 
@@ -387,7 +392,7 @@ export function AdminPage({ onBack }: Props) {
                         </td>
                         <td style={{ padding: '10px 8px' }}>
                           {user.isAdmin && (
-                            <span style={{ ...statusBadge('active'), background: 'rgba(59, 130, 246, 0.13)', color: 'var(--light-info, #60a5fa)' }}>
+                            <span style={{ ...statusBadge('active'), background: '#3b82f622', color: 'var(--light-info, #60a5fa)' }}>
                               Admin
                             </span>
                           )}

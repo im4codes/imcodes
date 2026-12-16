@@ -491,7 +491,7 @@ const memoryToggleRowStyle = {
   padding: `${DT.space.xs}px ${DT.space.sm}px`,
   borderRadius: DT.radius.pill,
   border: `1px solid ${DT.border.subtle}`,
-  background: 'rgba(13,20,35,0.72)',
+  background: 'var(--light-bg-muted, rgba(13,20,35,0.72))',
 } as const;
 
 const memoryContentCollapsedStyle = {

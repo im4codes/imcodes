@@ -1614,7 +1614,7 @@ export function P2pConfigPanel({
                           data-testid="p2p-workflow-library-delete"
                           style={{
                             padding: '4px 10px', borderRadius: 5, border: '1px solid rgba(248, 113, 113, 0.35)',
-                            background: 'rgba(127, 29, 29, 0.22)', color: 'var(--light-danger, #fca5a5)', fontSize: 11,
+                            background: 'var(--light-danger-bg, rgba(127, 29, 29, 0.22))', color: 'var(--light-danger, #fca5a5)', fontSize: 11,
                             cursor: readOnlyMode || !activeWorkflowId || workflowLibrary.length <= 1 ? 'not-allowed' : 'pointer',
                           }}
                           onClick={() => {
