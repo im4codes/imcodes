@@ -5273,7 +5273,7 @@ TEST_F(MfH264EncoderTest,
   Microsoft::WRL::ComPtr<ID3D11Device> device;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
-  if (!CreateTestD3D11DeviceAndTexture(1920, 1080, &device, &ctx, &tex)) {
+  if (!CreateTestD3D11DeviceAndTexture(2560, 1440, &device, &ctx, &tex)) {
     GTEST_SKIP() << "no D3D11 device available";
   }
 
@@ -5473,7 +5473,7 @@ TEST_F(MfH264EncoderTest,
       };
 
   QualityPreference pref;
-  pref.max_height = 0;
+  pref.max_height = 1080;
   pref.max_fps = 0;
   pref.max_bitrate_bps = 0;
   SetMfH264QualityPreferenceForSession("same-res-dynamic-fps", pref);
