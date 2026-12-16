@@ -249,7 +249,11 @@ export interface PcAppShellDeps {
       PcAppVoiceControllerDeps,
       | 'resourcesPath'
       | 'speechHelperPath'
+      | 'winSpeechHelperPath'
+      | 'linuxSpeechHelperPath'
       | 'mlxHelperPath'
+      | 'winProvider'
+      | 'linuxProvider'
       | 'speechModelsDir'
       | 'arch'
       | 'getMediaAccessStatus'
@@ -1176,14 +1180,18 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     );
   }
   let initialSpeechModelStatusPromise: Promise<PcAppSpeechModelStatus> | null = null;
-  if (deps.platform === 'darwin' || deps.platform === 'win32') {
+  if (deps.platform === 'darwin' || deps.platform === 'win32' || deps.platform === 'linux') {
     initialSpeechModelStatusPromise = voice.getSpeechModelStatus().then((status) => {
-      rebuildMenu();
+      if (deps.platform === 'darwin' || deps.platform === 'win32') {
+        rebuildMenu();
+      }
       return status;
     });
     void initialSpeechModelStatusPromise;
-    void voice.warmSelectedSpeechModel();
-    void voice.getInputDevices();
+    if (deps.platform === 'darwin' || deps.platform === 'win32') {
+      void voice.warmSelectedSpeechModel();
+      void voice.getInputDevices();
+    }
   }
 
   let highAccuracyPromptChecked = false;
@@ -1191,7 +1199,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const maybePromptHighAccuracyAsrUpgrade = async (): Promise<void> => {
     if (disposePromise || highAccuracyPromptChecked) return;
     if (highAccuracyPromptInFlight) return highAccuracyPromptInFlight;
-    if (deps.platform !== 'darwin' && deps.platform !== 'win32') {
+    if (deps.platform !== 'darwin' && deps.platform !== 'win32' && deps.platform !== 'linux') {
       highAccuracyPromptChecked = true;
       return;
     }

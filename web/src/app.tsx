@@ -96,8 +96,6 @@ import { VoiceLanguageSwitcher } from './components/VoiceLanguageSwitcher.js';
 import { remoteVoiceProvider } from './remote-voice-provider.js';
 import {
   installRemoteVoiceAutoRefresh,
-  refreshRemoteVoiceProviders,
-  resetRemoteVoiceClientForTesting,
 } from './remote-voice-client.js';
 import { LoginPage, type NativeLoginSubmission } from './pages/LoginPage.js';
 import { isActiveTurnFinishedError, resolveTimelineSessionStatePatch } from './session-live-status.js';
@@ -259,7 +257,12 @@ import {
 } from './unified-server-projection.js';
 import { applyGlobalFontPrefs, DEFAULT_CHAT_FONT, useFontPrefs } from './components/FontPrefsDropdown.js';
 import { UiScaleOnboardingCard } from './components/UiScaleOnboardingCard.js';
-import { SharedVoiceUpgradePrompt } from './components/SharedVoiceUpgradePrompt.js';
+import {
+  SharedVoiceUpgradePrompt,
+  buildVoiceClientIdentityKey,
+  syncAppVoiceClientIdentity,
+  useNonPcSharedVoiceRefresh,
+} from './components/SharedVoiceUpgradePrompt.js';
 import { applyGlobalFontDelta, useGlobalFontDelta } from './global-font.js';
 import { resolveAppTheme } from '@shared/theme.js';
 import {
@@ -3903,14 +3906,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     void setNativeProLiveActivityPreferences(mainSessionsOnly);
   }, [auth, pushPreferences, pushPrefsHydrated]);
 
-  const nonPcVoiceRefreshLastAtRef = useRef(0);
+  const voiceAuthIdentityKey = buildVoiceClientIdentityKey(auth?.baseUrl, auth?.userId);
+  const [voiceIdentityReadyKey, setVoiceIdentityReadyKey] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    syncAppVoiceClientIdentity(voiceAuthIdentityKey);
+    setVoiceIdentityReadyKey(voiceAuthIdentityKey);
+    return () => {
+      syncAppVoiceClientIdentity(null);
+    };
+  }, [voiceAuthIdentityKey]);
 
   // PC App auto-registration as a shared remote ASR provider + client provider freshness sync.
   useEffect(() => {
     if (!auth) {
-      nonPcVoiceRefreshLastAtRef.current = 0;
       remoteVoiceProvider.stop();
-      resetRemoteVoiceClientForTesting();
       return;
     }
     if (!isPcAppDesktop()) {
@@ -3922,7 +3932,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       stopRefresh();
       remoteVoiceProvider.stop();
     };
-  }, [auth?.userId]);
+  }, [voiceAuthIdentityKey]);
 
   // Desktop / pc-app: keep GlobalTaskHub notification stream active when OS notifications
   // are permitted & enabled, and dispatch native Notification banners across all servers.
@@ -6614,38 +6624,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   // Non-PC clients (mobile native / browsers): unified, throttled background provider refresh
   // after splash & non-collaborator gates, on main entry and foreground/online resume.
-  useEffect(() => {
-    if (!auth || isPcAppDesktop() || !splashDone || isDocCollaborator) {
-      return;
-    }
-    const triggerRefresh = () => {
-      const now = Date.now();
-      if (now - nonPcVoiceRefreshLastAtRef.current < 15_000) return;
-      nonPcVoiceRefreshLastAtRef.current = now;
-      void refreshRemoteVoiceProviders({ timeoutMs: 4_000 });
-    };
-    const onOnline = () => triggerRefresh();
-    const onVisible = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        triggerRefresh();
-      }
-    };
-    if (typeof window !== 'undefined') {
-      window.addEventListener('online', onOnline);
-    }
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisible);
-    }
-    triggerRefresh();
-    return () => {
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('online', onOnline);
-      }
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisible);
-      }
-    };
-  }, [auth?.userId, splashDone, isDocCollaborator]);
+  useNonPcSharedVoiceRefresh({
+    enabled: Boolean(
+      auth
+      && !isPcAppDesktop()
+      && splashDone
+      && !isDocCollaborator
+      && voiceAuthIdentityKey
+      && voiceIdentityReadyKey === voiceAuthIdentityKey
+    ),
+    identityKey: voiceAuthIdentityKey,
+  });
   const [currentUserMe, setCurrentUserMe] = useState<ClientUserMeResponse | null>(null);
   const [savedAccounts, setSavedAccounts] = useState<SavedAccountInfo[]>([]);
   const [maxSavedAccounts, setMaxSavedAccounts] = useState<number>(MAX_MULTI_ACCOUNTS);
@@ -14428,6 +14417,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const resetVolatileSessionState = useCallback(() => {
     authMutationGenerationRef.current += 1;
+    syncAppVoiceClientIdentity(null);
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
     lastAccountSyncMetaRef.current = null;
@@ -24640,8 +24630,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       <UiScaleOnboardingCard />
 
       {/* Non-PC prompt when an account-shared high-accuracy PC voice provider is ready */}
-      {auth && !isPcAppDesktop() && !isDocCollaborator && (
-        <SharedVoiceUpgradePrompt userId={auth.userId} />
+      {auth && !isPcAppDesktop() && !isDocCollaborator && voiceIdentityReadyKey === voiceAuthIdentityKey && (
+        <SharedVoiceUpgradePrompt userId={auth.userId} baseUrl={auth.baseUrl} />
       )}
 
       <QrScannerDialog

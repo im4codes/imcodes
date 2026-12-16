@@ -1,10 +1,11 @@
 /**
  * @vitest-environment jsdom
  */
+import { useLayoutEffect, useState } from 'preact/hooks';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import type { RemoteVoiceProviderInfo, RemoteVoiceProvidersSnapshot } from '@shared/remote-voice.js';
 
 const { apiMocks, platformState } = vi.hoisted(() => ({
@@ -54,9 +55,56 @@ vi.mock('../src/remote-voice-provider.js', async (importOriginal) => {
   };
 });
 
-import { SharedVoiceUpgradePrompt } from '../src/components/SharedVoiceUpgradePrompt.js';
-import { resetRemoteVoiceClientForTesting, getRemoteVoiceState } from '../src/remote-voice-client.js';
+import {
+  NON_PC_VOICE_REFRESH_THROTTLE_MS,
+  NON_PC_VOICE_REFRESH_TIMEOUT_MS,
+  SharedVoiceUpgradePrompt,
+  buildVoiceClientIdentityKey,
+  resetSharedVoiceUpgradeSessionDismissedForTesting,
+  syncAppVoiceClientIdentity,
+  useNonPcSharedVoiceRefresh,
+} from '../src/components/SharedVoiceUpgradePrompt.js';
+import {
+  getRemoteVoiceState,
+  refreshRemoteVoiceProviders,
+  resetRemoteVoiceClientForTesting,
+} from '../src/remote-voice-client.js';
 import { SUPPORTED_LOCALES } from '../src/i18n/locales/index.js';
+
+function TestAppVoiceHost(props: {
+  auth: { userId: string; baseUrl: string } | null;
+  splashDone?: boolean;
+  isDocCollaborator?: boolean;
+}) {
+  const { auth, splashDone = true, isDocCollaborator = false } = props;
+  const identityKey = buildVoiceClientIdentityKey(auth?.baseUrl, auth?.userId);
+  const [readyKey, setReadyKey] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    syncAppVoiceClientIdentity(identityKey);
+    setReadyKey(identityKey);
+    return () => {
+      syncAppVoiceClientIdentity(null);
+    };
+  }, [identityKey]);
+
+  useNonPcSharedVoiceRefresh({
+    enabled: Boolean(
+      auth
+      && !platformState.isPcApp
+      && splashDone
+      && !isDocCollaborator
+      && identityKey
+      && readyKey === identityKey
+    ),
+    identityKey,
+  });
+
+  if (!auth || platformState.isPcApp || isDocCollaborator || readyKey !== identityKey) {
+    return null;
+  }
+  return <SharedVoiceUpgradePrompt userId={auth.userId} baseUrl={auth.baseUrl} />;
+}
 
 function makeProvider(overrides: Partial<RemoteVoiceProviderInfo> = {}): RemoteVoiceProviderInfo {
   return {
@@ -77,6 +125,8 @@ function makeProvider(overrides: Partial<RemoteVoiceProviderInfo> = {}): RemoteV
 describe('SharedVoiceUpgradePrompt — mobile/web high-accuracy shared voice prompt', () => {
   beforeEach(() => {
     localStorage.clear();
+    resetSharedVoiceUpgradeSessionDismissedForTesting();
+    syncAppVoiceClientIdentity(null);
     platformState.isPcApp = false;
     platformState.localDeviceId = null;
     apiMocks.fetchRemoteVoiceProviders.mockReset();
@@ -86,7 +136,11 @@ describe('SharedVoiceUpgradePrompt — mobile/web high-accuracy shared voice pro
 
   afterEach(() => {
     cleanup();
+    syncAppVoiceClientIdentity(null);
+    resetSharedVoiceUpgradeSessionDismissedForTesting();
     resetRemoteVoiceClientForTesting();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('does not render when only 0.6b, unready, non-own, local PC self, or already-selected 1.7b providers exist, or on PC App', async () => {
@@ -207,16 +261,296 @@ describe('SharedVoiceUpgradePrompt — mobile/web high-accuracy shared voice pro
     void rerender;
   });
 
-  it('unifies non-PC throttled refresh in app.tsx without concurrent installRemoteVoiceAutoRefresh, and keeps 7-locale parity', async () => {
+  it('isolates account and server switches across unmount, direct auth swap, and stale offline/late responses', async () => {
+    // 1. Account A loads Only_A -> unmount -> mount Account B while offline (fetch fails) -> Only_A must NEVER leak
+    apiMocks.fetchRemoteVoiceProviders.mockResolvedValueOnce({
+      primaryDeviceId: null,
+      providers: [makeProvider({ deviceId: 'only-a', displayName: 'Only A PC' })],
+    });
+    const hostA = render(<TestAppVoiceHost auth={{ userId: 'user-A', baseUrl: 'https://srv1.example' }} />);
+    await waitFor(() => {
+      expect(hostA.getByText('settings.shared_voice_upgrade_desc:Only A PC:Qwen3-ASR 1.7B')).toBeTruthy();
+    });
+    hostA.unmount();
+
+    apiMocks.fetchRemoteVoiceProviders.mockRejectedValueOnce(new Error('offline'));
+    const hostB = render(<TestAppVoiceHost auth={{ userId: 'user-B', baseUrl: 'https://srv1.example' }} />);
+    await waitFor(() => expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(2));
+    expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull();
+    expect(getRemoteVoiceState().providers).toEqual([]);
+
+    // 2. Direct in-place auth switch B -> C (no !auth) while B still had an in-flight GET -> stale B response ignored
+    let resolveInFlightB!: (snap: RemoteVoiceProvidersSnapshot) => void;
+    apiMocks.fetchRemoteVoiceProviders.mockImplementationOnce(
+      () => new Promise<RemoteVoiceProvidersSnapshot>((res) => {
+        resolveInFlightB = res;
+      }),
+    );
+    // Trigger B's refresh via online event after 15s throttle window
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + NON_PC_VOICE_REFRESH_THROTTLE_MS + 100);
+    window.dispatchEvent(new Event('online'));
+    nowSpy.mockRestore();
+    await waitFor(() => expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(3));
+
+    // Switch directly to user-C whose refresh fails/is offline
+    apiMocks.fetchRemoteVoiceProviders.mockRejectedValueOnce(new Error('c_offline'));
+    hostB.rerender(<TestAppVoiceHost auth={{ userId: 'user-C', baseUrl: 'https://srv1.example' }} />);
+    await waitFor(() => expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(4));
+
+    // Delayed B snapshot finally arrives -> must NOT populate user-C
+    resolveInFlightB({
+      primaryDeviceId: null,
+      providers: [makeProvider({ deviceId: 'only-b', displayName: 'Only B PC' })],
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull();
+    expect(getRemoteVoiceState().providers).toEqual([]);
+
+    // 3. Server baseUrl change for same userId resets previous server's provider snapshot
+    apiMocks.fetchRemoteVoiceProviders.mockResolvedValueOnce({
+      primaryDeviceId: null,
+      providers: [makeProvider({ deviceId: 'srv1-pc', displayName: 'Srv1 PC' })],
+    });
+    hostB.rerender(<TestAppVoiceHost auth={{ userId: 'user-D', baseUrl: 'https://srv1.example' }} />);
+    await waitFor(() => {
+      expect(screen.getByText('settings.shared_voice_upgrade_desc:Srv1 PC:Qwen3-ASR 1.7B')).toBeTruthy();
+    });
+    apiMocks.fetchRemoteVoiceProviders.mockRejectedValueOnce(new Error('srv2_offline'));
+    hostB.rerender(<TestAppVoiceHost auth={{ userId: 'user-D', baseUrl: 'https://srv2.example' }} />);
+    await waitFor(() => expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull());
+    expect(getRemoteVoiceState().providers).toEqual([]);
+  });
+
+  it('prevents concurrent GET/PUT race in both completion orders, defers resume refresh during PUT, and drops late rollback after account switch', async () => {
+    // Loading disables submit button
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: null,
+      providers: [makeProvider({ deviceId: 'pc-17b', displayName: 'Office PC' })],
+      loading: true,
+    });
+    const standalone = render(<SharedVoiceUpgradePrompt userId="u-race" baseUrl="https://srv.example" />);
+    expect((screen.getByTestId('shared-voice-upgrade-switch') as HTMLButtonElement).disabled).toBe(true);
+    standalone.unmount();
+
+    // Order A: Overlapping external GET settles with stale primaryDeviceId=null BEFORE PUT resolves -> post-save sync restores pc-17b
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: null,
+      providers: [makeProvider({ deviceId: 'pc-17b', displayName: 'Office PC' })],
+    });
+    let serverPrimary: string | null = null;
+    let resolveDelayedGet!: (snap: RemoteVoiceProvidersSnapshot) => void;
+    apiMocks.fetchRemoteVoiceProviders
+      .mockImplementationOnce(
+        () => new Promise<RemoteVoiceProvidersSnapshot>((res) => {
+          resolveDelayedGet = res;
+        }),
+      )
+      .mockImplementation(async () => ({
+        primaryDeviceId: serverPrimary,
+        providers: [makeProvider({ deviceId: 'pc-17b', displayName: 'Office PC' })],
+      }));
+    let resolvePutOrderA!: (res: { ok: boolean; primaryDeviceId: string | null }) => void;
+    apiMocks.savePrimaryRemoteVoiceProvider.mockImplementationOnce(
+      (id) => new Promise((res) => {
+        resolvePutOrderA = (out) => {
+          serverPrimary = id;
+          res(out);
+        };
+      }),
+    );
+
+    const viewA = render(<SharedVoiceUpgradePrompt userId="u-order-a" baseUrl="https://srv.example" />);
+    fireEvent.click(screen.getByTestId('shared-voice-upgrade-switch'));
+    await waitFor(() => expect(apiMocks.savePrimaryRemoteVoiceProvider).toHaveBeenCalledTimes(1));
+    expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-17b');
+
+    // Concurrent external GET starts and resolves stale primary: null while PUT is still pending
+    const concurrentGetA = refreshRemoteVoiceProviders();
+    resolveDelayedGet({
+      primaryDeviceId: null,
+      providers: [makeProvider({ deviceId: 'pc-17b', displayName: 'Office PC' })],
+    });
+    await concurrentGetA;
+    expect(getRemoteVoiceState().primaryDeviceId).toBeNull();
+
+    // PUT now succeeds -> post-save bounded sync runs and restores primaryDeviceId: 'pc-17b'
+    resolvePutOrderA({ ok: true, primaryDeviceId: 'pc-17b' });
+    await waitFor(() => expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-17b'));
+    await waitFor(() => expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull());
+    viewA.unmount();
+
+    // Order B: Overlapping external GET resolves AFTER PUT succeeds -> post-save sync holds higher refreshSeq so stale GET cannot revert
+    apiMocks.fetchRemoteVoiceProviders.mockReset();
+    apiMocks.savePrimaryRemoteVoiceProvider.mockReset();
+    serverPrimary = null;
+    let resolveSlowGetOrderB!: (snap: RemoteVoiceProvidersSnapshot) => void;
+    let resolvePutOrderB!: (res: { ok: boolean; primaryDeviceId: string | null }) => void;
+    apiMocks.fetchRemoteVoiceProviders
+      .mockResolvedValueOnce({
+        primaryDeviceId: null,
+        providers: [makeProvider({ deviceId: 'pc-17b', displayName: 'Office PC' })],
+      })
+      .mockImplementationOnce(
+        () => new Promise<RemoteVoiceProvidersSnapshot>((res) => {
+          resolveSlowGetOrderB = res;
+        }),
+      )
+      .mockImplementation(async () => ({
+        primaryDeviceId: serverPrimary,
+        providers: [makeProvider({ deviceId: 'pc-17b', displayName: 'Office PC' })],
+      }));
+    apiMocks.savePrimaryRemoteVoiceProvider.mockImplementationOnce(
+      (id) => new Promise((res) => {
+        resolvePutOrderB = (out) => {
+          serverPrimary = id;
+          res(out);
+        };
+      }),
+    );
+
+    const viewB = render(<TestAppVoiceHost auth={{ userId: 'u-order-b', baseUrl: 'https://srv.example' }} />);
+    await waitFor(() => expect(screen.getByTestId('shared-voice-upgrade-prompt')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('shared-voice-upgrade-switch'));
+    await waitFor(() => expect(apiMocks.savePrimaryRemoteVoiceProvider).toHaveBeenCalledTimes(1));
+
+    // Uncoordinated external refresh is still in-flight when PUT finishes (loading=true)
+    const slowExternalGet = refreshRemoteVoiceProviders();
+    // Resume online event while switching must be deferred, not issued concurrently
+    window.dispatchEvent(new Event('online'));
+
+    resolvePutOrderB({ ok: true, primaryDeviceId: 'pc-17b' });
+    await waitFor(() => expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-17b'));
+    await waitFor(() => expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull());
+
+    // Now the older slow GET finishes with stale primary=null -> ignored because post-save sync had higher seq
+    resolveSlowGetOrderB({
+      primaryDeviceId: null,
+      providers: [makeProvider({ deviceId: 'pc-17b', displayName: 'Office PC' })],
+    });
+    await slowExternalGet;
+    expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-17b');
+    expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull();
+    viewB.unmount();
+
+    // Account switch while PUT rejects -> stale rollback must NOT poison new account B
+    apiMocks.fetchRemoteVoiceProviders.mockReset();
+    apiMocks.savePrimaryRemoteVoiceProvider.mockReset();
+    apiMocks.fetchRemoteVoiceProviders
+      .mockResolvedValueOnce({
+        primaryDeviceId: 'old-a-pc',
+        providers: [
+          makeProvider({ deviceId: 'old-a-pc', model: 'qwen3-0.6b', modelLabel: 'Qwen3-ASR 0.6B' }),
+          makeProvider({ deviceId: 'pc-a-17b', displayName: 'A 1.7B' }),
+        ],
+      })
+      .mockRejectedValueOnce(new Error('b_offline'));
+    let rejectPutSwitched!: (err: Error) => void;
+    apiMocks.savePrimaryRemoteVoiceProvider.mockImplementationOnce(
+      () => new Promise((_, rej) => {
+        rejectPutSwitched = rej;
+      }),
+    );
+
+    const switchHost = render(<TestAppVoiceHost auth={{ userId: 'acct-A', baseUrl: 'https://srv.example' }} />);
+    await waitFor(() => expect(screen.getByTestId('shared-voice-upgrade-prompt')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('shared-voice-upgrade-switch'));
+    await waitFor(() => expect(apiMocks.savePrimaryRemoteVoiceProvider).toHaveBeenCalledTimes(1));
+
+    // Switch directly to acct-B before acct-A's PUT settles
+    switchHost.rerender(<TestAppVoiceHost auth={{ userId: 'acct-B', baseUrl: 'https://srv.example' }} />);
+    await waitFor(() => expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull());
+
+    // Now acct-A's PUT rejects -> remote-voice-client rolls back 'old-a-pc', coordinator must immediately reconcile/clear it
+    rejectPutSwitched(new Error('network_lost'));
+    await waitFor(() => expect(getRemoteVoiceState().primaryDeviceId).toBeNull());
+    expect(screen.queryByTestId('shared-voice-upgrade-error')).toBeNull();
+    expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull();
+    switchHost.unmount();
+  });
+
+  it('dismisses and closes reliably in-memory even when localStorage.setItem throws QuotaExceededError', async () => {
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+    });
+
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: null,
+      providers: [makeProvider({ deviceId: 'pc-q1', displayName: 'Quota PC 1' })],
+    });
+    const view1 = render(<SharedVoiceUpgradePrompt userId="u-quota" />);
+    fireEvent.click(screen.getByTestId('shared-voice-upgrade-dismiss'));
+    expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull();
+
+    // Unmount and remount same account + device in session -> stays dismissed despite localStorage throw
+    view1.unmount();
+    const view2 = render(<SharedVoiceUpgradePrompt userId="u-quota" />);
+    expect(view2.queryByTestId('shared-voice-upgrade-prompt')).toBeNull();
+
+    // Switching to another device still prompts, and clicking Close (×) also dismisses cleanly in-memory
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: null,
+      providers: [
+        makeProvider({ deviceId: 'pc-q1', displayName: 'Quota PC 1' }),
+        makeProvider({ deviceId: 'pc-q2', displayName: 'Quota PC 2' }),
+      ],
+    });
+    await waitFor(() => {
+      expect(view2.getByText('settings.shared_voice_upgrade_desc:Quota PC 2:Qwen3-ASR 1.7B')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('shared-voice-upgrade-close'));
+    expect(view2.queryByTestId('shared-voice-upgrade-prompt')).toBeNull();
+
+    view2.unmount();
+    const view3 = render(<SharedVoiceUpgradePrompt userId="u-quota" />);
+    expect(view3.queryByTestId('shared-voice-upgrade-prompt')).toBeNull();
+
+    // Different account with same deviceIds still sees prompt
+    view3.rerender(<SharedVoiceUpgradePrompt userId="u-other" />);
+    expect(view3.getByTestId('shared-voice-upgrade-prompt')).toBeTruthy();
+  });
+
+  it('throttles non-PC foreground/online resume refreshes cleanly in app hook and keeps 7-locale parity', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(100_000);
+    apiMocks.fetchRemoteVoiceProviders.mockResolvedValue({ primaryDeviceId: null, providers: [] });
+
+    const host = render(<TestAppVoiceHost auth={{ userId: 'u-throttle', baseUrl: 'https://srv.example' }} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(1);
+    expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenLastCalledWith({
+      signal: expect.any(AbortSignal),
+    });
+
+    // Immediate resume events within 15s are throttled
+    vi.setSystemTime(100_000 + NON_PC_VOICE_REFRESH_THROTTLE_MS - 1);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(1);
+
+    // After 15s window expires, visibilitychange refreshes once
+    vi.setSystemTime(100_000 + NON_PC_VOICE_REFRESH_THROTTLE_MS + 1);
+    document.dispatchEvent(new Event('visibilitychange'));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(NON_PC_VOICE_REFRESH_TIMEOUT_MS).toBe(4_000);
+    expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(2);
+    host.unmount();
+
     const webRoot = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
     const appSource = readFileSync(join(webRoot, 'src/app.tsx'), 'utf8');
 
-    expect(appSource).toContain('nonPcVoiceRefreshLastAtRef');
+    expect(appSource).toContain('syncAppVoiceClientIdentity');
+    expect(appSource).toContain('useNonPcSharedVoiceRefresh');
     expect(appSource).toContain('if (!isPcAppDesktop()) {\n      return;\n    }\n    void remoteVoiceProvider.start();\n    const stopRefresh = installRemoteVoiceAutoRefresh();');
-    expect(appSource).toContain('if (!auth || isPcAppDesktop() || !splashDone || isDocCollaborator)');
-    expect(appSource).toContain('refreshRemoteVoiceProviders({ timeoutMs: 4_000 })');
-    expect(appSource).toContain('15_000');
-    expect(appSource).toContain('<SharedVoiceUpgradePrompt userId={auth.userId} />');
+    expect(appSource).toContain('<SharedVoiceUpgradePrompt userId={auth.userId} baseUrl={auth.baseUrl} />');
 
     const keys = [
       'shared_voice_upgrade_title',
