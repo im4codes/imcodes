@@ -1180,6 +1180,8 @@ describe('multi-machine 7d quota, identity guidance contracts, and collab topolo
     expect(contract).toContain('save_observation');
     expect(contract).toContain('search_memory');
     expect(contract).toContain('identityScope="pair"');
+    expect(contract).toContain('per-step progress log');
+    expect(contract).toContain('prompt prefix cache');
     expect(contract).toContain('pair_reassign');
     expect(contract).toMatch(/Prefer `project` or `user` scope/);
     expect(contract).toMatch(/reserve `session`/);
