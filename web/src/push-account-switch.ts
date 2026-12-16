@@ -1,18 +1,21 @@
 import { getAuthKey } from './biometric-auth.js';
-import { getSavedAccountCredentials } from './biometric-auth-v3.js';
+import { getSavedAccountCredentialsStatus } from './biometric-auth-v3.js';
 import {
   clearNativePushReplyAuth,
   performLiveActivityUnregisterWithFence,
   stopAndroidBackgroundPushOnLogout,
 } from './push-notifications.js';
 import {
+  clearPendingPushUnregister,
   clearRegisteredLiveActivityTarget,
   clearRegisteredPushTarget,
-  getRegisteredLiveActivityTargets,
-  getRegisteredPushTargets,
+  getRegisteredLiveActivityTargetsWithStatus,
+  getRegisteredPushTargetsWithStatus,
+  isHistoryTargetSuperseded,
   markPendingKeyRevoked,
   markPendingPushUnregistered,
   recordPendingPushUnregister,
+  runWithPushTargetLock,
   waitForInFlightPushRegistrations,
 } from './push-token-registry.js';
 import { raceWithTimeout } from './util/async-timeout.js';
@@ -130,6 +133,33 @@ async function performPushUnregisterWithCredentials(params: {
   return lastRes;
 }
 
+async function resolveCandidateBearersWithStatus(
+  serverUrl: string,
+  userId: string | null | undefined,
+  extraBearers: Array<string | null | undefined>,
+): Promise<{ candidateBearers: string[]; storageUnavailable: boolean }> {
+  const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+  let savedApiKey: string | null = null;
+  let storageUnavailable = false;
+  if (cleanUserId) {
+    try {
+      const savedRes = await getSavedAccountCredentialsStatus(serverUrl, cleanUserId);
+      if (savedRes.status === 'unavailable') {
+        storageUnavailable = true;
+      } else {
+        savedApiKey = savedRes.credentials?.apiKey ?? null;
+      }
+    } catch {
+      storageUnavailable = true;
+    }
+  }
+  const unknownKey = !cleanUserId ? (await getAuthKey(serverUrl).catch(() => null)) : null;
+  return {
+    candidateBearers: collectCandidateBearers([...extraBearers, savedApiKey, unknownKey]),
+    storageUnavailable,
+  };
+}
+
 function scheduleBackgroundHistoryRetry(serverUrl: string, attempt = 0): void {
   if (!serverUrl || historyRetryTimers.has(serverUrl)) return;
   const delay = Math.min(HISTORY_RETRY_DELAY_MS * Math.max(1, attempt + 1), HISTORY_RETRY_MAX_DELAY_MS);
@@ -144,90 +174,130 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
   const timeoutMs = BEST_EFFORT_UNREGISTER_FETCH_TIMEOUT_MS;
   let hasRemainingTransient = false;
 
-  const laTargets = (await getRegisteredLiveActivityTargets(serverUrl).catch(() => []))
-    .filter((t) => t.cleanupKind === 'history');
+  const laStatus = await getRegisteredLiveActivityTargetsWithStatus(serverUrl).catch(() => ({
+    targets: [],
+    storageUnavailable: true,
+  }));
+  if (laStatus.storageUnavailable) hasRemainingTransient = true;
+  const laTargets = laStatus.targets.filter((t) => t.cleanupKind === 'history');
   for (const laTarget of laTargets) {
-    const scopeUserId = laTarget.userId ?? null;
-    const saved = scopeUserId
-      ? await getSavedAccountCredentials(laTarget.serverUrl, scopeUserId).catch(() => null)
-      : null;
-    const unknownKey = !scopeUserId ? (await getAuthKey(laTarget.serverUrl).catch(() => null)) : null;
-    const candidateBearers = collectCandidateBearers([laTarget.apiKey, saved?.apiKey, unknownKey]);
-    if (candidateBearers.length === 0) {
-      await clearRegisteredLiveActivityTarget(laTarget.serverUrl, scopeUserId, laTarget.token, {
-        maxGeneration: laTarget.registrationGeneration ?? laTarget.generation,
-        recordedBeforeAt: laTarget.updatedAt,
-      }).catch(() => {});
-      continue;
-    }
-    let settled = false;
-    let unrecoverable = false;
-    for (const bearerKey of candidateBearers) {
-      const outcome = await performLiveActivityUnregisterWithFence({
-        serverUrl: laTarget.serverUrl,
-        userId: scopeUserId,
-        token: laTarget.token,
-        tokenKind: laTarget.tokenKind,
-        bearerKey,
-      });
-      if (outcome.ok) {
-        settled = true;
+    await runWithPushTargetLock(laTarget.serverUrl, laTarget.token, async () => {
+      if (await isHistoryTargetSuperseded('live_activity', laTarget)) {
+        await clearPendingPushUnregister(laTarget.serverUrl, laTarget.userId ?? null, laTarget.token, 'live_activity', {
+          cleanupKind: 'history',
+          maxGeneration: laTarget.registrationGeneration ?? laTarget.generation,
+          recordedBeforeAt: laTarget.updatedAt,
+        }).catch(() => {});
+        return;
+      }
+      const scopeUserId = laTarget.userId ?? null;
+      const { candidateBearers, storageUnavailable } = await resolveCandidateBearersWithStatus(
+        laTarget.serverUrl,
+        scopeUserId,
+        [laTarget.apiKey],
+      );
+      if (candidateBearers.length === 0) {
+        if (storageUnavailable) {
+          hasRemainingTransient = true;
+          return;
+        }
+        await clearRegisteredLiveActivityTarget(laTarget.serverUrl, scopeUserId, laTarget.token, {
+          maxGeneration: laTarget.registrationGeneration ?? laTarget.generation,
+          recordedBeforeAt: laTarget.updatedAt,
+        }).catch(() => {});
+        return;
+      }
+      let settled = false;
+      let unrecoverable = false;
+      for (const bearerKey of candidateBearers) {
+        const outcome = await performLiveActivityUnregisterWithFence({
+          serverUrl: laTarget.serverUrl,
+          userId: scopeUserId,
+          token: laTarget.token,
+          tokenKind: laTarget.tokenKind,
+          bearerKey,
+        });
+        if (outcome.ok) {
+          settled = true;
+          break;
+        }
+        if (outcome.status === 401 || outcome.status === 403 || outcome.status === 404) {
+          unrecoverable = true;
+          continue;
+        }
+        unrecoverable = false;
         break;
       }
-      if (outcome.status === 401 || outcome.status === 403 || outcome.status === 404) {
-        unrecoverable = true;
-        continue;
+      if (settled || unrecoverable) {
+        await clearRegisteredLiveActivityTarget(laTarget.serverUrl, scopeUserId, laTarget.token, {
+          maxGeneration: laTarget.registrationGeneration ?? laTarget.generation,
+          recordedBeforeAt: laTarget.updatedAt,
+        }).catch(() => {});
+      } else {
+        hasRemainingTransient = true;
       }
-      unrecoverable = false;
-      break;
-    }
-    if (settled || unrecoverable) {
-      await clearRegisteredLiveActivityTarget(laTarget.serverUrl, scopeUserId, laTarget.token, {
-        maxGeneration: laTarget.registrationGeneration ?? laTarget.generation,
-        recordedBeforeAt: laTarget.updatedAt,
-      }).catch(() => {});
-    } else {
-      hasRemainingTransient = true;
-    }
+    });
   }
 
-  const pushTargets = (await getRegisteredPushTargets(serverUrl).catch(() => []))
-    .filter((t) => t.cleanupKind === 'history' && !t.pushUnregistered && t.token);
+  const pushStatus = await getRegisteredPushTargetsWithStatus(serverUrl).catch(() => ({
+    targets: [],
+    storageUnavailable: true,
+  }));
+  if (pushStatus.storageUnavailable) hasRemainingTransient = true;
+  const pushTargets = pushStatus.targets.filter((t) => t.cleanupKind === 'history' && !t.pushUnregistered && t.token);
   for (const target of pushTargets) {
-    const scopeUserId = target.userId ?? null;
-    const saved = scopeUserId
-      ? await getSavedAccountCredentials(target.serverUrl, scopeUserId).catch(() => null)
-      : null;
-    const unknownKey = !scopeUserId ? (await getAuthKey(target.serverUrl).catch(() => null)) : null;
-    const candidateBearers = collectCandidateBearers([target.apiKey, saved?.apiKey, unknownKey]);
-    const unregisterToken = target.unregisterToken?.trim() || null;
-    if (!unregisterToken && candidateBearers.length === 0) {
-      await clearRegisteredPushTarget(target.serverUrl, scopeUserId, target.token, {
-        maxGeneration: target.registrationGeneration ?? target.generation,
-        recordedBeforeAt: target.updatedAt,
-      }).catch(() => {});
-      continue;
-    }
-    const res = await performPushUnregisterWithCredentials({
-      serverUrl: target.serverUrl,
-      token: target.token,
-      unregisterToken,
-      candidateBearers,
-      timeoutMs,
+    await runWithPushTargetLock(target.serverUrl, target.token, async () => {
+      if (await isHistoryTargetSuperseded('push', target)) {
+        await clearPendingPushUnregister(target.serverUrl, target.userId ?? null, target.token, 'push', {
+          cleanupKind: 'history',
+          maxGeneration: target.registrationGeneration ?? target.generation,
+          recordedBeforeAt: target.updatedAt,
+        }).catch(() => {});
+        return;
+      }
+      const scopeUserId = target.userId ?? null;
+      const { candidateBearers, storageUnavailable } = await resolveCandidateBearersWithStatus(
+        target.serverUrl,
+        scopeUserId,
+        [target.apiKey],
+      );
+      const unregisterToken = target.unregisterToken?.trim() || null;
+      if (!unregisterToken && candidateBearers.length === 0) {
+        if (storageUnavailable) {
+          hasRemainingTransient = true;
+          return;
+        }
+        await clearRegisteredPushTarget(target.serverUrl, scopeUserId, target.token, {
+          maxGeneration: target.registrationGeneration ?? target.generation,
+          recordedBeforeAt: target.updatedAt,
+        }).catch(() => {});
+        return;
+      }
+      const res = await performPushUnregisterWithCredentials({
+        serverUrl: target.serverUrl,
+        token: target.token,
+        unregisterToken,
+        candidateBearers,
+        timeoutMs,
+      });
+      if (res && res.ok) {
+        await markPendingPushUnregistered(target.serverUrl, scopeUserId, target.token, {
+          maxGeneration: target.registrationGeneration ?? target.generation,
+          recordedBeforeAt: target.updatedAt,
+        }).catch(() => {});
+      } else if (res && (res.status === 401 || res.status === 403 || res.status === 404)) {
+        if (storageUnavailable && candidateBearers.length === 0) {
+          hasRemainingTransient = true;
+          return;
+        }
+        await clearRegisteredPushTarget(target.serverUrl, scopeUserId, target.token, {
+          maxGeneration: target.registrationGeneration ?? target.generation,
+          recordedBeforeAt: target.updatedAt,
+        }).catch(() => {});
+      } else {
+        hasRemainingTransient = true;
+      }
     });
-    if (res && res.ok) {
-      await markPendingPushUnregistered(target.serverUrl, scopeUserId, target.token, {
-        maxGeneration: target.registrationGeneration ?? target.generation,
-        recordedBeforeAt: target.updatedAt,
-      }).catch(() => {});
-    } else if (res && (res.status === 401 || res.status === 403 || res.status === 404)) {
-      await clearRegisteredPushTarget(target.serverUrl, scopeUserId, target.token, {
-        maxGeneration: target.registrationGeneration ?? target.generation,
-        recordedBeforeAt: target.updatedAt,
-      }).catch(() => {});
-    } else {
-      hasRemainingTransient = true;
-    }
   }
 
   if (hasRemainingTransient && attempt < 4) {
@@ -240,6 +310,10 @@ export function resetHistoryPushRetryTimersForTests(): void {
     clearTimeout(timer);
   }
   historyRetryTimers.clear();
+}
+
+export async function drainPendingHistoryTargetsForTests(serverUrl: string): Promise<void> {
+  await drainPendingHistoryTargets(serverUrl, 0);
 }
 
 /**
@@ -292,8 +366,19 @@ export async function preparePushNotificationsForAccountSwitch(
   };
 
   // Pass 1: Unregister all Live Activity tokens first.
-  const liveActivityTargets = await getRegisteredLiveActivityTargets(options?.serverUrl, options?.fromUserId);
-  for (const laTarget of liveActivityTargets) {
+  const laStatus = await getRegisteredLiveActivityTargetsWithStatus(options?.serverUrl, options?.fromUserId);
+  if (laStatus.storageUnavailable) {
+    if (allowBestEffortHistory && options?.serverUrl) {
+      serversNeedingHistoryRetry.add(options.serverUrl);
+    } else if (!bestEffortCleanup) {
+      markFailedForScope(options?.serverUrl ?? '', options?.fromUserId, {
+        ok: false,
+        status: 503,
+        error: 'account_storage_unavailable',
+      });
+    }
+  }
+  for (const laTarget of laStatus.targets) {
     const scopeUserId = laTarget.userId ?? options?.fromUserId ?? null;
     const isMandatoryLogoutPending = laTarget.cleanupKind === 'logout_revoke';
     const targetBestEffort = bestEffortCleanup || (allowBestEffortHistory && !isMandatoryLogoutPending);
@@ -302,22 +387,29 @@ export async function preparePushNotificationsForAccountSwitch(
       recordedBeforeAt: laTarget.updatedAt,
     };
 
-    const saved = laTarget.userId
-      ? await getSavedAccountCredentials(laTarget.serverUrl, laTarget.userId).catch(() => null)
-      : null;
     const sameUserFromKey = (!laTarget.userId || laTarget.userId === options?.fromUserId)
       ? options?.fromApiKey
       : null;
-    const unknownKey = !laTarget.userId ? (await getAuthKey(laTarget.serverUrl).catch(() => null)) : null;
-    const candidateBearers = collectCandidateBearers([
-      sameUserFromKey,
-      laTarget.apiKey,
-      saved?.apiKey,
-      unknownKey,
-    ]);
+    const { candidateBearers, storageUnavailable: credsUnavailable } = await resolveCandidateBearersWithStatus(
+      laTarget.serverUrl,
+      laTarget.userId,
+      [sameUserFromKey, laTarget.apiKey],
+    );
     const bearerKey = candidateBearers[0] ?? null;
 
     if (!bearerKey) {
+      if (credsUnavailable) {
+        if (targetBestEffort && allowBestEffortHistory && !isMandatoryLogoutPending) {
+          serversNeedingHistoryRetry.add(laTarget.serverUrl);
+          continue;
+        }
+        markFailedForScope(laTarget.serverUrl, scopeUserId, {
+          ok: false,
+          status: 503,
+          error: 'account_storage_unavailable',
+        });
+        continue;
+      }
       if (pruneUnrecoverable || targetBestEffort) {
         await clearRegisteredLiveActivityTarget(laTarget.serverUrl, laTarget.userId ?? null, laTarget.token, guard).catch(() => {});
         continue;
@@ -326,59 +418,79 @@ export async function preparePushNotificationsForAccountSwitch(
       continue;
     }
 
-    let lastOutcome: { ok: boolean; status?: number; error?: string } = { ok: false };
-    for (const candidateBearer of candidateBearers) {
-      lastOutcome = await performLiveActivityUnregisterWithFence({
-        serverUrl: laTarget.serverUrl,
-        userId: scopeUserId,
-        token: laTarget.token,
-        tokenKind: laTarget.tokenKind,
-        bearerKey: candidateBearer,
-      });
-      if (lastOutcome.ok) break;
-      if (lastOutcome.status !== 401 && lastOutcome.status !== 403 && lastOutcome.status !== 404) {
-        break;
-      }
-    }
-
-    if (!lastOutcome.ok) {
-      if ((pruneUnrecoverable || targetBestEffort) && (lastOutcome.status === 401 || lastOutcome.status === 403 || lastOutcome.status === 404)) {
-        await clearRegisteredLiveActivityTarget(laTarget.serverUrl, laTarget.userId ?? null, laTarget.token, guard).catch(() => {});
-        continue;
-      }
-      if (targetBestEffort) {
-        await recordPendingPushUnregister({
-          targetKind: 'live_activity',
-          cleanupKind: bestEffortCleanup && !allowBestEffortHistory ? 'logout_revoke' : 'history',
-          registrationGeneration: guard.maxGeneration,
-          liveActivityTokenKind: laTarget.tokenKind,
-          bundleId: laTarget.bundleId ?? null,
+    await runWithPushTargetLock(laTarget.serverUrl, laTarget.token, async () => {
+      let lastOutcome: { ok: boolean; status?: number; error?: string } = { ok: false };
+      for (const candidateBearer of candidateBearers) {
+        lastOutcome = await performLiveActivityUnregisterWithFence({
           serverUrl: laTarget.serverUrl,
           userId: scopeUserId,
           token: laTarget.token,
-          platform: 'ios',
-          apiKey: bearerKey,
-          revokeKeyId: null,
-          pushUnregistered: false,
-          keyRevoked: true,
-        }).catch(() => {});
-        if (allowBestEffortHistory && !isMandatoryLogoutPending) {
-          serversNeedingHistoryRetry.add(laTarget.serverUrl);
-          continue;
+          tokenKind: laTarget.tokenKind,
+          bearerKey: candidateBearer,
+        });
+        if (lastOutcome.ok) break;
+        if (lastOutcome.status !== 401 && lastOutcome.status !== 403 && lastOutcome.status !== 404) {
+          break;
         }
       }
-      markFailedForScope(laTarget.serverUrl, scopeUserId, lastOutcome);
-    } else if (laTarget.cleanupKind === 'history') {
-      await clearRegisteredLiveActivityTarget(laTarget.serverUrl, scopeUserId, laTarget.token, guard).catch(() => {});
-    }
+
+      if (!lastOutcome.ok) {
+        if ((pruneUnrecoverable || targetBestEffort) && (lastOutcome.status === 401 || lastOutcome.status === 403 || lastOutcome.status === 404)) {
+          if (credsUnavailable) {
+            if (allowBestEffortHistory && !isMandatoryLogoutPending) serversNeedingHistoryRetry.add(laTarget.serverUrl);
+            else markFailedForScope(laTarget.serverUrl, scopeUserId, { ok: false, status: 503, error: 'account_storage_unavailable' });
+            return;
+          }
+          await clearRegisteredLiveActivityTarget(laTarget.serverUrl, laTarget.userId ?? null, laTarget.token, guard).catch(() => {});
+          return;
+        }
+        if (targetBestEffort) {
+          await recordPendingPushUnregister({
+            targetKind: 'live_activity',
+            cleanupKind: bestEffortCleanup && !allowBestEffortHistory ? 'logout_revoke' : 'history',
+            registrationGeneration: guard.maxGeneration,
+            liveActivityTokenKind: laTarget.tokenKind,
+            bundleId: laTarget.bundleId ?? null,
+            serverUrl: laTarget.serverUrl,
+            userId: scopeUserId,
+            token: laTarget.token,
+            platform: 'ios',
+            apiKey: bearerKey,
+            revokeKeyId: null,
+            pushUnregistered: false,
+            keyRevoked: true,
+          }).catch(() => {});
+          if (allowBestEffortHistory && !isMandatoryLogoutPending) {
+            serversNeedingHistoryRetry.add(laTarget.serverUrl);
+            return;
+          }
+        }
+        markFailedForScope(laTarget.serverUrl, scopeUserId, lastOutcome);
+      } else if (laTarget.cleanupKind === 'history') {
+        await clearRegisteredLiveActivityTarget(laTarget.serverUrl, scopeUserId, laTarget.token, guard).catch(() => {});
+      }
+    });
   }
 
   // Pass 2: Unregister all standard APNs/FCM/JPush device tokens before revoking keys.
-  const targets = await getRegisteredPushTargets(options?.serverUrl, options?.fromUserId);
+  const pushStatus = await getRegisteredPushTargetsWithStatus(options?.serverUrl, options?.fromUserId);
+  if (pushStatus.storageUnavailable) {
+    if (allowBestEffortHistory && options?.serverUrl) {
+      serversNeedingHistoryRetry.add(options.serverUrl);
+    } else if (!bestEffortCleanup) {
+      markFailedForScope(options?.serverUrl ?? '', options?.fromUserId, {
+        ok: false,
+        status: 503,
+        error: 'account_storage_unavailable',
+      });
+    }
+  }
+  const targets = pushStatus.targets;
   const resolvedKeysByTarget: Array<{
     target: (typeof targets)[number];
     bearerKey: string | null;
     candidateBearers: string[];
+    credentialsUnavailable: boolean;
     pushDone: boolean;
   }> = [];
 
@@ -391,25 +503,21 @@ export async function preparePushNotificationsForAccountSwitch(
       recordedBeforeAt: target.updatedAt,
     };
 
-    const saved = target.userId
-      ? await getSavedAccountCredentials(target.serverUrl, target.userId).catch(() => null)
-      : null;
     const sameUserFromKey = (!target.userId || target.userId === options?.fromUserId)
       ? options?.fromApiKey
       : null;
-    const unknownKey = !target.userId ? (await getAuthKey(target.serverUrl).catch(() => null)) : null;
-    const candidateBearers = collectCandidateBearers([
-      sameUserFromKey,
-      target.apiKey,
-      saved?.apiKey,
-      unknownKey,
-    ]);
+    const { candidateBearers, storageUnavailable: credsUnavailable } = await resolveCandidateBearersWithStatus(
+      target.serverUrl,
+      target.userId,
+      [sameUserFromKey, target.apiKey],
+    );
     const bearerKey = candidateBearers[0] ?? null;
 
     const keyEntry = {
       target,
       bearerKey,
       candidateBearers,
+      credentialsUnavailable: credsUnavailable,
       pushDone: target.pushUnregistered === true || !target.token,
     };
     resolvedKeysByTarget.push(keyEntry);
@@ -417,6 +525,18 @@ export async function preparePushNotificationsForAccountSwitch(
     const unregisterToken = target.unregisterToken?.trim() || null;
     if (!target.pushUnregistered && target.token) {
       if (!unregisterToken && candidateBearers.length === 0) {
+        if (credsUnavailable) {
+          if (targetBestEffort && allowBestEffortHistory && !isMandatoryLogoutPending) {
+            serversNeedingHistoryRetry.add(target.serverUrl);
+            continue;
+          }
+          markFailedForScope(target.serverUrl, scopeUserId, {
+            ok: false,
+            status: 503,
+            error: 'account_storage_unavailable',
+          });
+          continue;
+        }
         if (pruneUnrecoverable || targetBestEffort) {
           await clearRegisteredPushTarget(target.serverUrl, target.userId ?? null, target.token, guard).catch(() => {});
           continue;
@@ -425,48 +545,75 @@ export async function preparePushNotificationsForAccountSwitch(
         continue;
       }
 
-      const res = await performPushUnregisterWithCredentials({
-        serverUrl: target.serverUrl,
-        token: target.token,
-        unregisterToken,
-        candidateBearers,
-        timeoutMs: fetchTimeoutMs,
-      });
-
-      if (!res || !res.ok) {
-        if ((pruneUnrecoverable || targetBestEffort) && res && (res.status === 401 || res.status === 403 || res.status === 404)) {
-          await clearRegisteredPushTarget(target.serverUrl, target.userId ?? null, target.token, guard).catch(() => {});
-          continue;
-        }
-        if (targetBestEffort && (bearerKey || unregisterToken)) {
-          await recordPendingPushUnregister({
-            cleanupKind: allowBestEffortHistory && !isMandatoryLogoutPending ? 'history' : 'logout_revoke',
-            registrationGeneration: guard.maxGeneration,
-            serverUrl: target.serverUrl,
-            userId: scopeUserId,
-            token: target.token,
-            platform: target.platform,
-            unregisterToken,
-            apiKey: bearerKey,
-            revokeKeyId: isMandatoryLogoutPending ? (target.revokeKeyId ?? null) : null,
-            pushUnregistered: false,
-            keyRevoked: isMandatoryLogoutPending ? (!target.revokeKeyId || target.keyRevoked === true) : true,
-          }).catch(() => {});
-          if (allowBestEffortHistory && !isMandatoryLogoutPending) {
-            serversNeedingHistoryRetry.add(target.serverUrl);
-            continue;
-          }
-        }
-        markFailedForScope(target.serverUrl, scopeUserId, {
-          ok: false,
-          status: res?.status ?? 0,
-          error: 'push_unregister_failed',
+      await runWithPushTargetLock(target.serverUrl, target.token, async () => {
+        const res = await performPushUnregisterWithCredentials({
+          serverUrl: target.serverUrl,
+          token: target.token,
+          unregisterToken,
+          candidateBearers,
+          timeoutMs: fetchTimeoutMs,
         });
-        continue;
-      }
 
-      await markPendingPushUnregistered(target.serverUrl, scopeUserId, target.token, guard);
-      keyEntry.pushDone = true;
+        if (!res || !res.ok) {
+          if ((pruneUnrecoverable || targetBestEffort) && res && (res.status === 401 || res.status === 403 || res.status === 404)) {
+            if (credsUnavailable && candidateBearers.length === 0) {
+              if (allowBestEffortHistory && !isMandatoryLogoutPending) {
+                await recordPendingPushUnregister({
+                  cleanupKind: 'history',
+                  registrationGeneration: guard.maxGeneration,
+                  serverUrl: target.serverUrl,
+                  userId: scopeUserId,
+                  token: target.token,
+                  platform: target.platform,
+                  unregisterToken,
+                  apiKey: bearerKey,
+                  revokeKeyId: null,
+                  pushUnregistered: false,
+                  keyRevoked: true,
+                }).catch(() => {});
+                serversNeedingHistoryRetry.add(target.serverUrl);
+              } else {
+                markFailedForScope(target.serverUrl, scopeUserId, {
+                  ok: false,
+                  status: 503,
+                  error: 'account_storage_unavailable',
+                });
+              }
+              return;
+            }
+            await clearRegisteredPushTarget(target.serverUrl, target.userId ?? null, target.token, guard).catch(() => {});
+            return;
+          }
+          if (targetBestEffort && (bearerKey || unregisterToken)) {
+            await recordPendingPushUnregister({
+              cleanupKind: allowBestEffortHistory && !isMandatoryLogoutPending ? 'history' : 'logout_revoke',
+              registrationGeneration: guard.maxGeneration,
+              serverUrl: target.serverUrl,
+              userId: scopeUserId,
+              token: target.token,
+              platform: target.platform,
+              unregisterToken,
+              apiKey: bearerKey,
+              revokeKeyId: isMandatoryLogoutPending ? (target.revokeKeyId ?? null) : null,
+              pushUnregistered: false,
+              keyRevoked: isMandatoryLogoutPending ? (!target.revokeKeyId || target.keyRevoked === true) : true,
+            }).catch(() => {});
+            if (allowBestEffortHistory && !isMandatoryLogoutPending) {
+              serversNeedingHistoryRetry.add(target.serverUrl);
+              return;
+            }
+          }
+          markFailedForScope(target.serverUrl, scopeUserId, {
+            ok: false,
+            status: res?.status ?? 0,
+            error: 'push_unregister_failed',
+          });
+          return;
+        }
+
+        await markPendingPushUnregistered(target.serverUrl, scopeUserId, target.token, guard);
+        keyEntry.pushDone = true;
+      });
     }
   }
 
@@ -491,7 +638,7 @@ export async function preparePushNotificationsForAccountSwitch(
       keyRevoked: false,
     });
   };
-  for (const { target, bearerKey, candidateBearers, pushDone } of resolvedKeysByTarget) {
+  for (const { target, bearerKey, candidateBearers, credentialsUnavailable, pushDone } of resolvedKeysByTarget) {
     const scopeUserId = target.userId ?? options?.fromUserId ?? null;
     if (!target.revokeKeyId || target.keyRevoked) continue;
     if (hasScopeFailure(target.serverUrl, scopeUserId)) {
@@ -499,6 +646,11 @@ export async function preparePushNotificationsForAccountSwitch(
       continue;
     }
     if (candidateBearers.length === 0) {
+      if (credentialsUnavailable) {
+        await persistDeferredKeyRevoke(target, scopeUserId, null, pushDone);
+        markFailedForScope(target.serverUrl, scopeUserId, { ok: false, status: 503, error: 'account_storage_unavailable' });
+        continue;
+      }
       if (pruneUnrecoverable) {
         await markPendingKeyRevoked(
           target.serverUrl,

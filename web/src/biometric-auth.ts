@@ -13,15 +13,21 @@ import {
 import { getActiveV3AuthKey, getActiveV3AuthKeyId } from './biometric-auth-v3.js';
 
 export {
+  captureSavedAccountSnapshots,
   clearActiveAccountSession,
   clearAllSavedAccounts,
   getActiveAccountId,
+  getSavedAccountCredentials,
+  getSavedAccountCredentialsStatus,
   listSavedAccounts,
   removeSavedAccount,
+  removeSavedAccountIfSnapshotMatches,
   runWithServerAuthStorageLock,
   storeAccountCredentials,
   switchActiveAccount,
   syncSavedAccountProfile,
+  type SavedAccountCredentialsStatus,
+  type SavedAccountSlotSnapshot,
 } from './biometric-auth-v3.js';
 
 const AUTH_SCOPE_MIGRATION_OWNER = 'deck_auth_scope_migration_owner_v1';

@@ -148,6 +148,7 @@ import {
   markLiveActivityRegisterAttemptStarted,
   recordRegisteredPushTarget,
   resetPushTokenRegistryForTests,
+  runWithPushTargetLock,
   trackInFlightPushRegistration,
   waitForInFlightPushRegistrations,
 } from './push-token-registry.js';
@@ -1052,7 +1053,8 @@ async function registerDeviceToken(
   cfWorkerUrl: string,
   generation?: number,
 ): Promise<void> {
-  const run = async (): Promise<void> => {
+  const normalizedUrl = cfWorkerUrl.replace(/\/+$/, '');
+  const run = async (): Promise<void> => runWithPushTargetLock(normalizedUrl, token, async () => {
     try {
       if (generation !== undefined && generation !== nativePushGeneration) return;
       const includeNotificationTypes = hasUnsyncedPushNotificationEdits();
@@ -1064,11 +1066,11 @@ async function registerDeviceToken(
       if (includeNotificationTypes) {
         body.notificationTypes = getLocalPushNotificationPreferences();
       }
-      const normalizedUrl = cfWorkerUrl.replace(/\/+$/, '');
       const activeUserId = await getActiveAccountId(normalizedUrl).catch(() => null);
       if (generation !== undefined && generation !== nativePushGeneration) return;
       const existingTargets = await getRegisteredPushTargets(normalizedUrl, activeUserId).catch(() => []);
-      const wasConfirmed = existingTargets.some((t) => t.token === token && t.confirmed !== false);
+      if (generation !== undefined && generation !== nativePushGeneration) return;
+      const wasConfirmed = existingTargets.some((t) => t.token === token && t.confirmed !== false && t.cleanupKind !== 'history');
       await recordRegisteredPushTarget({
         token,
         platform,
@@ -1097,7 +1099,9 @@ async function registerDeviceToken(
           && res.status !== 429
           && !wasConfirmed
         ) {
-          await clearRegisteredPushTarget(normalizedUrl, activeUserId, token);
+          await clearRegisteredPushTarget(normalizedUrl, activeUserId, token, {
+            maxGeneration: generation ?? nativePushGeneration,
+          });
         }
         return;
       }
@@ -1125,7 +1129,7 @@ async function registerDeviceToken(
     } catch (err) {
       console.warn('Failed to register push token:', err);
     }
-  };
+  });
   return trackInFlightPushRegistration(run());
 }
 
@@ -1328,8 +1332,8 @@ async function registerSingleLiveActivityToken(
   explicitUserId?: string | null,
 ): Promise<void> {
   if (!isValidLiveActivityToken(token)) return;
-  const run = async (): Promise<void> => {
-    const normalizedUrl = serverUrl.replace(/\/+$/, '');
+  const normalizedUrl = serverUrl.replace(/\/+$/, '');
+  const run = async (): Promise<void> => runWithPushTargetLock(normalizedUrl, token, async () => {
     let activeUserId: string | null = null;
     let wasConfirmed = false;
     try {
@@ -1339,7 +1343,8 @@ async function registerSingleLiveActivityToken(
       const existingTargets = await getRegisteredLiveActivityTargets(normalizedUrl, activeUserId).catch(() => []);
       if (generation !== nativePushGeneration) return;
       const lowerTok = token.toLowerCase();
-      wasConfirmed = existingTargets.some((t) => t.token.toLowerCase() === lowerTok && t.confirmed === true);
+      wasConfirmed = existingTargets.some((t) =>
+        t.token.toLowerCase() === lowerTok && t.confirmed === true && t.cleanupKind !== 'history');
 
       const opId = createLiveActivityOpId();
       const started = await markLiveActivityRegisterAttemptStarted(
@@ -1420,7 +1425,7 @@ async function registerSingleLiveActivityToken(
     } catch {
       // opId remains in unsettledRegisterOpIds until server-fenced DELETE or confirmed register.
     }
-  };
+  });
   return trackInFlightPushRegistration(run());
 }
 

@@ -71,11 +71,6 @@ async function readAccountEntriesV3Status(
   return { status: 'ok', entries: parseAccountEntriesV3(res.value) };
 }
 
-async function readAccountEntriesV3(serverUrl: string | null | undefined): Promise<StoredAccountEntryV3[]> {
-  const res = await readAccountEntriesV3Status(serverUrl);
-  return res.status === 'ok' ? res.entries : [];
-}
-
 async function writeAccountEntriesV3(
   serverUrl: string | null | undefined,
   entries: StoredAccountEntryV3[],
@@ -198,12 +193,13 @@ export async function storeAccountCredentials(input: {
   if (entriesRes.status === 'ok') {
     const existing = entriesRes.entries;
     const prev = existing.find((entry) => entry.userId === userId);
+    const prevUpdatedAt = prev?.updatedAt ?? 0;
     const updatedEntry: StoredAccountEntryV3 = {
       userId,
       username: input.username !== undefined ? input.username : (prev?.username ?? null),
       displayName: input.displayName !== undefined ? input.displayName : (prev?.displayName ?? null),
       enterprise: input.enterprise !== undefined ? input.enterprise : (prev?.enterprise ?? null),
-      updatedAt: Date.now(),
+      updatedAt: Math.max(Date.now(), prevUpdatedAt + 1),
     };
     const nextAll = [updatedEntry, ...existing.filter((entry) => entry.userId !== userId)];
     const kept = nextAll.slice(0, MAX_MULTI_ACCOUNTS);
@@ -285,37 +281,61 @@ export async function syncSavedAccountProfile(
   await writeAccountEntriesV3(normalized, next);
 }
 
+export type SavedAccountCredentialsStatus =
+  | { status: 'ok'; credentials: { apiKey: string; keyId: string | null; account: SavedAccountInfo; updatedAt: number | null } | null }
+  | { status: 'unavailable' };
+
+/** Read saved v3 credentials with explicit storage-unavailable distinction. */
+export async function getSavedAccountCredentialsStatus(
+  serverUrl: string | null | undefined,
+  userId: string,
+): Promise<SavedAccountCredentialsStatus> {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  const cleanUserId = userId.trim();
+  if (!normalized || !cleanUserId) return { status: 'ok', credentials: null };
+
+  const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, cleanUserId);
+  const keyIdSlot = scopedAccountCredentialKey(AUTH_KEY_ID_V3_PREFIX, normalized, cleanUserId);
+  if (!keySlot || !keyIdSlot) return { status: 'ok', credentials: null };
+
+  const apiKeyRes = await readStoredValueWithStatus(keySlot);
+  if (apiKeyRes.status === 'unavailable') return { status: 'unavailable' };
+  const apiKey = apiKeyRes.value;
+  if (!apiKey) return { status: 'ok', credentials: null };
+
+  const keyId = await readStoredValue(keyIdSlot);
+  const entriesRes = await readAccountEntriesV3Status(normalized);
+  const existing = entriesRes.status === 'ok'
+    ? entriesRes.entries.find((entry) => entry.userId === cleanUserId)
+    : undefined;
+  const activeId = await getActiveAccountId(normalized);
+
+  return {
+    status: 'ok',
+    credentials: {
+      apiKey,
+      keyId,
+      updatedAt: existing?.updatedAt ?? null,
+      account: {
+        userId: cleanUserId,
+        username: existing?.username ?? null,
+        displayName: existing?.displayName ?? null,
+        isActive: cleanUserId === activeId,
+        enterprise: existing?.enterprise ?? null,
+      },
+    },
+  };
+}
+
 /** Read saved v3 credentials for a user on a server WITHOUT changing active state or v2 mirrors. */
 export async function getSavedAccountCredentials(
   serverUrl: string | null | undefined,
   userId: string,
 ): Promise<{ apiKey: string; keyId: string | null; account: SavedAccountInfo } | null> {
-  const normalized = normalizeCredentialServerUrl(serverUrl);
-  const cleanUserId = userId.trim();
-  if (!normalized || !cleanUserId) return null;
-
-  const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, cleanUserId);
-  const keyIdSlot = scopedAccountCredentialKey(AUTH_KEY_ID_V3_PREFIX, normalized, cleanUserId);
-  if (!keySlot || !keyIdSlot) return null;
-
-  const apiKey = await readStoredValue(keySlot);
-  if (!apiKey) return null;
-  const keyId = await readStoredValue(keyIdSlot);
-  const entries = await readAccountEntriesV3(normalized);
-  const existing = entries.find((entry) => entry.userId === cleanUserId);
-  const activeId = await getActiveAccountId(normalized);
-
-  return {
-    apiKey,
-    keyId,
-    account: {
-      userId: cleanUserId,
-      username: existing?.username ?? null,
-      displayName: existing?.displayName ?? null,
-      isActive: cleanUserId === activeId,
-      enterprise: existing?.enterprise ?? null,
-    },
-  };
+  const res = await getSavedAccountCredentialsStatus(serverUrl, userId);
+  if (res.status !== 'ok' || !res.credentials) return null;
+  const { apiKey, keyId, account } = res.credentials;
+  return { apiKey, keyId, account };
 }
 
 /** Switch active v3 account on the specified server URL and synchronize v2 active keys. */
@@ -374,6 +394,91 @@ export async function switchActiveAccount(
   };
 }
 
+export interface SavedAccountSlotSnapshot {
+  userId: string;
+  apiKey: string | null;
+  updatedAt: number | null;
+}
+
+/** Capture point-in-time snapshots for one or more accounts before slow async cleanup begins. */
+export async function captureSavedAccountSnapshots(
+  serverUrl: string | null | undefined,
+  explicitUserIds?: ReadonlyArray<string | null | undefined>,
+): Promise<SavedAccountSlotSnapshot[]> {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (!normalized) return [];
+  const entriesRes = await readAccountEntriesV3Status(normalized);
+  const entryMap = new Map<string, StoredAccountEntryV3>();
+  if (entriesRes.status === 'ok') {
+    for (const e of entriesRes.entries) entryMap.set(e.userId, e);
+  }
+  const activeKey = scopedCredentialKey(AUTH_ACTIVE_ACCOUNT_V3_PREFIX, normalized);
+  const activeRes = activeKey ? await readStoredValueWithStatus(activeKey) : { status: 'ok' as const, value: null };
+  const userIds = new Set<string>(entryMap.keys());
+  if (activeRes.status === 'ok' && activeRes.value?.trim()) userIds.add(activeRes.value.trim());
+  for (const uid of explicitUserIds ?? []) {
+    if (typeof uid === 'string' && uid.trim()) userIds.add(uid.trim());
+  }
+  const snapshots: SavedAccountSlotSnapshot[] = [];
+  for (const userId of userIds) {
+    const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, userId);
+    const keyRes = keySlot ? await readStoredValueWithStatus(keySlot) : { status: 'ok' as const, value: null };
+    snapshots.push({
+      userId,
+      apiKey: keyRes.status === 'ok' ? keyRes.value : null,
+      updatedAt: entryMap.get(userId)?.updatedAt ?? null,
+    });
+  }
+  return snapshots;
+}
+
+/**
+ * Remove a departing user's saved slot ONLY if its stored credentials/updatedAt still
+ * match the captured snapshot (never deleting a fresh re-login or different active user).
+ */
+export async function removeSavedAccountIfSnapshotMatches(
+  serverUrl: string | null | undefined,
+  snapshot: SavedAccountSlotSnapshot,
+): Promise<'removed' | 'changed' | 'unavailable'> {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  const cleanUserId = snapshot.userId.trim();
+  if (!normalized || !cleanUserId) return 'removed';
+
+  const entriesRes = await readAccountEntriesV3Status(normalized);
+  if (entriesRes.status === 'unavailable') return 'unavailable';
+
+  const activeKey = scopedCredentialKey(AUTH_ACTIVE_ACCOUNT_V3_PREFIX, normalized);
+  const activeRes = activeKey ? await readStoredValueWithStatus(activeKey) : { status: 'ok' as const, value: null };
+  if (activeRes.status === 'unavailable') return 'unavailable';
+
+  const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, cleanUserId);
+  const keyIdSlot = scopedAccountCredentialKey(AUTH_KEY_ID_V3_PREFIX, normalized, cleanUserId);
+  const keyRes = keySlot ? await readStoredValueWithStatus(keySlot) : { status: 'ok' as const, value: null };
+  if (keyRes.status === 'unavailable') return 'unavailable';
+
+  const currentEntry = entriesRes.entries.find((e) => e.userId === cleanUserId);
+  const keyChanged = keyRes.value !== null && (
+    snapshot.apiKey === null || keyRes.value !== snapshot.apiKey
+  );
+  const updatedChanged = currentEntry !== undefined && (
+    snapshot.updatedAt === null || currentEntry.updatedAt > snapshot.updatedAt
+  );
+  if (keyChanged || updatedChanged) {
+    return 'changed';
+  }
+
+  if (keySlot) await removeStoredValue(keySlot);
+  if (keyIdSlot) await removeStoredValue(keyIdSlot);
+  const remaining = entriesRes.entries.filter((entry) => entry.userId !== cleanUserId);
+  await writeAccountEntriesV3(normalized, remaining);
+
+  if (activeRes.value?.trim() === cleanUserId && activeKey) {
+    await removeStoredValue(activeKey);
+    await syncV2ActiveSlot(normalized, null, null);
+  }
+  return 'removed';
+}
+
 /** Remove one saved account from a server URL; preserves other saved accounts on that server. */
 export async function removeSavedAccount(
   serverUrl: string | null | undefined,
@@ -383,18 +488,26 @@ export async function removeSavedAccount(
   const cleanUserId = userId.trim();
   if (!normalized || !cleanUserId) return [];
 
+  const entriesRes = await readAccountEntriesV3Status(normalized);
+  if (entriesRes.status === 'unavailable') {
+    throw new Error('account_storage_unavailable');
+  }
+  const activeKey = scopedCredentialKey(AUTH_ACTIVE_ACCOUNT_V3_PREFIX, normalized);
+  const activeRes = activeKey ? await readStoredValueWithStatus(activeKey) : { status: 'ok' as const, value: null };
+  if (activeRes.status === 'unavailable') {
+    throw new Error('account_storage_unavailable');
+  }
+
   const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, cleanUserId);
   const keyIdSlot = scopedAccountCredentialKey(AUTH_KEY_ID_V3_PREFIX, normalized, cleanUserId);
   if (keySlot) await removeStoredValue(keySlot);
   if (keyIdSlot) await removeStoredValue(keyIdSlot);
 
-  const entries = await readAccountEntriesV3(normalized);
-  const remaining = entries.filter((entry) => entry.userId !== cleanUserId);
+  const remaining = entriesRes.entries.filter((entry) => entry.userId !== cleanUserId);
   await writeAccountEntriesV3(normalized, remaining);
 
-  const activeUserId = await getActiveAccountId(normalized);
-  if (activeUserId === cleanUserId) {
-    const activeKey = scopedCredentialKey(AUTH_ACTIVE_ACCOUNT_V3_PREFIX, normalized)!;
+  const activeUserId = activeRes.value?.trim() || null;
+  if (activeUserId === cleanUserId && activeKey) {
     await removeStoredValue(activeKey);
     await syncV2ActiveSlot(normalized, null, null);
   }
@@ -447,21 +560,27 @@ export async function clearActiveAccountSession(serverUrl?: string | null): Prom
 /** Remove all saved accounts and v2 credentials for a single server URL. */
 export async function clearAllSavedAccounts(serverUrl?: string | null): Promise<void> {
   const normalized = normalizeCredentialServerUrl(serverUrl);
-  if (normalized) {
-    const entries = await readAccountEntriesV3(normalized);
-    const activeId = await getActiveAccountId(normalized);
-    const userIds = new Set<string>(entries.map((entry) => entry.userId));
-    if (activeId) userIds.add(activeId);
-    for (const uid of userIds) {
-      const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, uid);
-      const keyIdSlot = scopedAccountCredentialKey(AUTH_KEY_ID_V3_PREFIX, normalized, uid);
-      if (keySlot) await removeStoredValue(keySlot);
-      if (keyIdSlot) await removeStoredValue(keyIdSlot);
-    }
-    const indexKey = scopedCredentialKey(AUTH_ACCOUNTS_V3_PREFIX, normalized);
-    const activeKey = scopedCredentialKey(AUTH_ACTIVE_ACCOUNT_V3_PREFIX, normalized);
-    if (indexKey) await removeStoredValue(indexKey);
-    if (activeKey) await removeStoredValue(activeKey);
-    await syncV2ActiveSlot(normalized, null, null);
+  if (!normalized) return;
+  const entriesRes = await readAccountEntriesV3Status(normalized);
+  if (entriesRes.status === 'unavailable') {
+    throw new Error('account_storage_unavailable');
   }
+  const activeKey = scopedCredentialKey(AUTH_ACTIVE_ACCOUNT_V3_PREFIX, normalized);
+  const activeRes = activeKey ? await readStoredValueWithStatus(activeKey) : { status: 'ok' as const, value: null };
+  if (activeRes.status === 'unavailable') {
+    throw new Error('account_storage_unavailable');
+  }
+  const activeId = activeRes.value?.trim() || null;
+  const userIds = new Set<string>(entriesRes.entries.map((entry) => entry.userId));
+  if (activeId) userIds.add(activeId);
+  for (const uid of userIds) {
+    const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, uid);
+    const keyIdSlot = scopedAccountCredentialKey(AUTH_KEY_ID_V3_PREFIX, normalized, uid);
+    if (keySlot) await removeStoredValue(keySlot);
+    if (keyIdSlot) await removeStoredValue(keyIdSlot);
+  }
+  const indexKey = scopedCredentialKey(AUTH_ACCOUNTS_V3_PREFIX, normalized);
+  if (indexKey) await removeStoredValue(indexKey);
+  if (activeKey) await removeStoredValue(activeKey);
+  await syncV2ActiveSlot(normalized, null, null);
 }

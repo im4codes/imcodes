@@ -426,11 +426,30 @@ async function readBundleProvenanceStatus(
   }
 }
 
+async function readOtaPrefValueStatus(
+  Preferences: { get: (opts: { key: string }) => Promise<{ value: string | null }> },
+  key: string,
+  timeoutMs = OTA_IPC_TIMEOUT_MS,
+): Promise<{ status: 'ok'; value: string | null } | { status: 'unknown' }> {
+  try {
+    const res = await raceWithTimeout<{ value: string | null } | typeof OTA_IPC_TIMED_OUT>(
+      Preferences.get({ key }),
+      timeoutMs,
+      () => OTA_IPC_TIMED_OUT,
+    );
+    if (res === OTA_IPC_TIMED_OUT) return { status: 'unknown' };
+    return { status: 'ok', value: res?.value ?? null };
+  } catch {
+    return { status: 'unknown' };
+  }
+}
+
 async function readBundleProvenance(
   bundleId: string,
   Preferences: { get: (opts: { key: string }) => Promise<{ value: string | null }> },
+  timeoutMs = OTA_IPC_TIMEOUT_MS,
 ): Promise<OtaBundleProvenance | null> {
-  const res = await readBundleProvenanceStatus(bundleId, Preferences);
+  const res = await readBundleProvenanceStatus(bundleId, Preferences, timeoutMs);
   return res.status === 'valid' ? res.meta : null;
 }
 
@@ -860,6 +879,7 @@ async function resolveActiveBundleAttribution(
 type PendingNextValidationResult =
   | { status: 'origin_mismatch'; origin: string; edition: EnterpriseEdition; versionSource: OtaVersionSource }
   | { status: 'invalid_rejected' }
+  | { status: 'degraded_unknown' }
   | {
       status: 'invalid_corrupt';
       poison: { origin: string; edition: EnterpriseEdition; versionSource: OtaVersionSource; version: number } | null;
@@ -881,6 +901,7 @@ async function evaluatePendingNextBundle(
     currentOrigin: string;
     candidateId: string;
     nextOwner: ActiveOtaOwner | null;
+    deadlineAt?: number;
   },
 ): Promise<PendingNextValidationResult> {
   const {
@@ -893,13 +914,18 @@ async function evaluatePendingNextBundle(
     currentOrigin,
     candidateId,
     nextOwner,
+    deadlineAt,
   } = params;
 
   if (failedRollbackBundleIds.has(candidateId)) {
     return { status: 'invalid_rejected' };
   }
 
-  const nextProvenanceStatus = await readBundleProvenanceStatus(candidateId, Preferences);
+  const nextProvenanceStatus = await readBundleProvenanceStatus(
+    candidateId,
+    Preferences,
+    stepBudgetMs(deadlineAt),
+  );
   const nextMeta = nextProvenanceStatus.status === 'valid' ? nextProvenanceStatus.meta : null;
   const ownerOriginMismatch = Boolean(
     nextOwner && nextOwner.bundleId === candidateId && currentOrigin && nextOwner.origin !== currentOrigin,
@@ -913,6 +939,13 @@ async function evaluatePendingNextBundle(
       edition: nextMeta?.edition ?? nextOwner!.edition,
       versionSource: nextMeta?.versionSource ?? nextOwner?.versionSource ?? 'ci',
     };
+  }
+
+  if (nextProvenanceStatus.status === 'unknown') {
+    if (rejectedBundleIds.has(candidateId)) {
+      return { status: 'invalid_rejected' };
+    }
+    return { status: 'degraded_unknown' };
   }
 
   const nextVersion = typeof nextMeta?.version === 'number' && Number.isFinite(nextMeta.version) && nextMeta.version > 0
@@ -933,15 +966,15 @@ async function evaluatePendingNextBundle(
   }
 
   const nextVersionSource = nextMeta.versionSource ?? 'ci';
-  let rejectedVersion = 0;
-  try {
-    const { value: rejectedStr } = await Preferences.get({
-      key: otaRejectedVersionStorageKey(nextMeta.origin, nextMeta.edition, nextVersionSource),
-    });
-    rejectedVersion = parseRejectedOtaVersion(rejectedStr);
-  } catch {
-    rejectedVersion = 0;
+  const rejectedRes = await readOtaPrefValueStatus(
+    Preferences,
+    otaRejectedVersionStorageKey(nextMeta.origin, nextMeta.edition, nextVersionSource),
+    stepBudgetMs(deadlineAt),
+  );
+  if (rejectedRes.status === 'unknown') {
+    return { status: 'degraded_unknown' };
   }
+  const rejectedVersion = parseRejectedOtaVersion(rejectedRes.value);
 
   const nextBuildMs = nextMeta.buildTime ? Date.parse(nextMeta.buildTime) : Number.NaN;
   const activeEdition = resolveLocalEdition(activeBuild);
@@ -990,16 +1023,21 @@ async function syncPendingOtaReadyStateInsideLock(
     expectedEdition?: EnterpriseEdition;
   },
 ): Promise<void> {
-  const { expectedOrigin, expectedGeneration, expectedEdition } = params;
-  if (!expectedOrigin || !(await isCurrentSelectionAndGeneration(expectedOrigin, expectedGeneration))) {
+  const {
+    expectedOrigin,
+    expectedGeneration,
+    expectedEdition,
+    deadlineAt,
+  } = params as typeof params & { deadlineAt?: number };
+  if (!expectedOrigin || !(await isCurrentSelectionAndGeneration(expectedOrigin, expectedGeneration, deadlineAt))) {
     return;
   }
 
-  const activeId = await readCurrentBundleId(CapacitorUpdater);
-  const nextOwner = await readOtaOwner(NEXT_OWNER_SLOT, Preferences);
-  const nativeNextState = await readNativeNextState(CapacitorUpdater);
+  const activeId = await readCurrentBundleId(CapacitorUpdater, stepBudgetMs(deadlineAt));
+  const nextOwner = await readOtaOwner(NEXT_OWNER_SLOT, Preferences, stepBudgetMs(deadlineAt));
+  const nativeNextState = await readNativeNextState(CapacitorUpdater, stepBudgetMs(deadlineAt));
 
-  if (!(await isCurrentSelectionAndGeneration(expectedOrigin, expectedGeneration))) {
+  if (!(await isCurrentSelectionAndGeneration(expectedOrigin, expectedGeneration, deadlineAt))) {
     return;
   }
 
@@ -1033,9 +1071,10 @@ async function syncPendingOtaReadyStateInsideLock(
     currentOrigin: expectedOrigin,
     candidateId,
     nextOwner,
+    deadlineAt,
   });
 
-  if (!(await isCurrentSelectionAndGeneration(expectedOrigin, expectedGeneration))) {
+  if (!(await isCurrentSelectionAndGeneration(expectedOrigin, expectedGeneration, deadlineAt))) {
     return;
   }
 
@@ -1072,6 +1111,7 @@ async function promotePendingBundleInsideLock(
     nextVersion: number;
     nextVersionSource: OtaVersionSource;
     expectedGeneration?: number;
+    deadlineAt?: number;
   },
 ): Promise<boolean> {
   const {
@@ -1082,8 +1122,9 @@ async function promotePendingBundleInsideLock(
     nextVersion,
     nextVersionSource,
     expectedGeneration,
+    deadlineAt,
   } = params;
-  const latestOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
+  const latestOrigin = normalizeServerOrigin((await raceWithTimeout(getServerUrl().catch(() => ''), stepBudgetMs(deadlineAt), () => '')) || '');
   const generationMatchesBeforeOwner = expectedGeneration === undefined || expectedGeneration === updateCheckGeneration;
   if (!generationMatchesBeforeOwner || !latestOrigin || latestOrigin !== nextMeta.origin) {
     if (latestOrigin && latestOrigin !== nextMeta.origin) {
@@ -1093,7 +1134,7 @@ async function promotePendingBundleInsideLock(
     return false;
   }
 
-  const previousActiveOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences);
+  const previousActiveOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences, stepBudgetMs(deadlineAt));
   const ownerSaved = await writeOtaOwner(
     ACTIVE_OWNER_SLOT,
     {
@@ -1104,13 +1145,14 @@ async function promotePendingBundleInsideLock(
       bundleId: candidateId,
     },
     Preferences,
+    stepBudgetMs(deadlineAt),
   );
   if (!ownerSaved) {
     return false;
   }
 
   // Final origin + generation check immediately before CapacitorUpdater.set() (zero awaits after this check)
-  const originBeforeSet = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
+  const originBeforeSet = normalizeServerOrigin((await raceWithTimeout(getServerUrl().catch(() => ''), stepBudgetMs(deadlineAt), () => '')) || '');
   const generationMatchesBeforeSet = expectedGeneration === undefined || expectedGeneration === updateCheckGeneration;
   if (!generationMatchesBeforeSet || originBeforeSet !== nextMeta.origin) {
     if (previousActiveOwner && previousActiveOwner.bundleId !== candidateId) {
@@ -1166,8 +1208,9 @@ async function reconcilePendingNextBundleOnColdStart(
     currentOrigin: string;
     nativeNextId: string;
     nextOwner: ActiveOtaOwner | null;
+    deadlineAt?: number;
   },
-): Promise<boolean> {
+): Promise<ReconcileActiveOutcome> {
   const {
     activeId,
     isBuiltin,
@@ -1179,6 +1222,7 @@ async function reconcilePendingNextBundleOnColdStart(
     currentOrigin,
     nativeNextId,
     nextOwner,
+    deadlineAt,
   } = params;
   const fallbackNextId = isBuiltin ? 'builtin' : activeId;
 
@@ -1186,7 +1230,7 @@ async function reconcilePendingNextBundleOnColdStart(
     if (nextOwner) {
       await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, nextOwner.bundleId, Preferences);
     }
-    return true;
+    return 'compatible';
   }
 
   if (nativeNextId === activeId) {
@@ -1195,11 +1239,11 @@ async function reconcilePendingNextBundleOnColdStart(
       await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, nextOwner.bundleId, Preferences);
     }
     try {
-      await CapacitorUpdater.cancelDelay?.();
+      await raceWithTimeout(Promise.resolve(CapacitorUpdater.cancelDelay?.()), stepBudgetMs(deadlineAt), () => undefined);
     } catch {
       // Best-effort clear
     }
-    return true;
+    return 'compatible';
   }
 
   const evaluation = await evaluatePendingNextBundle(Preferences, {
@@ -1212,18 +1256,24 @@ async function reconcilePendingNextBundleOnColdStart(
     currentOrigin,
     candidateId: nativeNextId,
     nextOwner,
+    deadlineAt,
   });
+
+  if (evaluation.status === 'degraded_unknown') {
+    await armKillDelayBestEffort(CapacitorUpdater, stepBudgetMs(deadlineAt));
+    return 'degraded';
+  }
 
   if (evaluation.status === 'origin_mismatch') {
     await clearInstalledOtaVersion(evaluation.origin, evaluation.edition, Preferences, evaluation.versionSource);
     await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, nativeNextId, nextOwner);
-    return true;
+    return 'compatible';
   }
 
   if (evaluation.status === 'invalid_rejected') {
     rejectedBundleIds.add(nativeNextId);
     await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, nativeNextId, nextOwner);
-    return true;
+    return 'compatible';
   }
 
   if (evaluation.status === 'invalid_corrupt') {
@@ -1232,12 +1282,12 @@ async function reconcilePendingNextBundleOnColdStart(
       await persistOtaPoison(evaluation.poison);
     }
     await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, nativeNextId, nextOwner);
-    return true;
+    return 'compatible';
   }
 
   if (evaluation.status === 'invalid_stale') {
     await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, nativeNextId, nextOwner);
-    return true;
+    return 'compatible';
   }
 
   // Valid queued bundle for currentOrigin: apply immediately via set() inside commit lock on this cold start.
@@ -1254,28 +1304,30 @@ async function reconcilePendingNextBundleOnColdStart(
         nextVersion: evaluation.version,
         nextVersionSource: evaluation.versionSource,
         expectedGeneration: reconcileGeneration,
+        deadlineAt,
       });
     });
   } finally {
     if (!promoted) {
-      const remaining = await readNativeNextState(CapacitorUpdater);
+      const remaining = await readNativeNextState(CapacitorUpdater, stepBudgetMs(deadlineAt));
       if (
         remaining.status === 'unknown'
         || (hasPendingNativeOtaBundle(remaining.bundleId) && remaining.bundleId !== activeId)
       ) {
-        await armKillDelayBestEffort(CapacitorUpdater);
+        await armKillDelayBestEffort(CapacitorUpdater, stepBudgetMs(deadlineAt));
         if (reconcileGeneration === updateCheckGeneration && currentOrigin) {
           await withOtaCommitLock(() => syncPendingOtaReadyStateInsideLock(CapacitorUpdater, Preferences, {
             expectedOrigin: currentOrigin,
             expectedGeneration: reconcileGeneration,
-          }));
+            deadlineAt,
+          } as Parameters<typeof syncPendingOtaReadyStateInsideLock>[2]));
         }
       }
     }
   }
 
   // When set() succeeds, native reloads WKWebView into nativeNextId; skip continuing startup on old JS context.
-  return !promoted;
+  return promoted ? 'incompatible' : 'compatible';
 }
 
 /**
@@ -1388,6 +1440,11 @@ export async function applyPendingOtaUpdate(): Promise<boolean> {
     if (evaluation.status === 'invalid_stale') {
       await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, candidateId, nextOwner);
       setPendingOtaUpdateReady(null);
+      return false;
+    }
+
+    if (evaluation.status === 'degraded_unknown') {
+      await armKillDelayBestEffort(CapacitorUpdater);
       return false;
     }
 
@@ -1642,7 +1699,7 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any, deadlineAt?: numb
       const builtinMs = parseBuildTimeMs(storedBuiltin);
       const builtinEdition = normalizeEnterpriseEdition(storedBuiltin?.edition) ?? 'public';
       const currentOrigin = normalizeServerOrigin((await raceWithTimeout(getServerUrl().catch(() => ''), stepBudgetMs(deadlineAt), () => '')) || '');
-      const promotedOk = await reconcilePendingNextBundleOnColdStart(CapacitorUpdater, Preferences, {
+      const nextOutcome = await reconcilePendingNextBundleOnColdStart(CapacitorUpdater, Preferences, {
         activeId: activeId || 'builtin',
         isBuiltin: true,
         activeMeta: null,
@@ -1654,8 +1711,10 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any, deadlineAt?: numb
         currentOrigin,
         nativeNextId: nativeNextState.bundleId,
         nextOwner: nextOwnerAtStart,
+        deadlineAt,
       });
-      if (!promotedOk) return 'incompatible';
+      if (nextOutcome === 'incompatible') return 'incompatible';
+      if (nextOutcome === 'degraded') degraded = true;
       return degraded ? 'degraded' : 'compatible';
     } catch {
       return degraded ? 'degraded' : 'compatible';
@@ -1814,7 +1873,7 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any, deadlineAt?: numb
     return 'degraded';
   }
 
-  const nextOk = await reconcilePendingNextBundleOnColdStart(CapacitorUpdater, Preferences, {
+  const nextOutcome = await reconcilePendingNextBundleOnColdStart(CapacitorUpdater, Preferences, {
     activeId,
     isBuiltin: false,
     activeMeta: effectiveActiveMeta,
@@ -1826,8 +1885,10 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any, deadlineAt?: numb
     currentOrigin,
     nativeNextId: nativeNextState.bundleId,
     nextOwner: nextOwnerAtStart,
+    deadlineAt,
   });
-  if (!nextOk) return 'incompatible';
+  if (nextOutcome === 'incompatible') return 'incompatible';
+  if (nextOutcome === 'degraded') degraded = true;
   return degraded ? 'degraded' : 'compatible';
 }
 
@@ -1876,16 +1937,21 @@ export async function initUpdateManager(): Promise<void> {
 async function isCurrentSelectionAndGeneration(
   expectedOrigin: string,
   expectedGeneration: number,
+  deadlineAt?: number,
 ): Promise<boolean> {
   if (expectedGeneration !== updateCheckGeneration) return false;
-  const currentOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
+  const currentOrigin = normalizeServerOrigin((await raceWithTimeout(getServerUrl().catch(() => ''), stepBudgetMs(deadlineAt), () => '')) || '');
   return expectedGeneration === updateCheckGeneration && currentOrigin === expectedOrigin;
 }
 
-async function readCurrentBundleId(CapacitorUpdater: any): Promise<string> {
+async function readCurrentBundleId(CapacitorUpdater: any, timeoutMs = OTA_IPC_TIMEOUT_MS): Promise<string> {
   if (typeof CapacitorUpdater?.current !== 'function') return '';
   try {
-    const current = await CapacitorUpdater.current();
+    const current = await raceWithTimeout<any>(
+      Promise.resolve(CapacitorUpdater.current()),
+      timeoutMs,
+      () => null,
+    );
     return typeof current?.bundle?.id === 'string' ? current.bundle.id.trim() : '';
   } catch {
     return '';

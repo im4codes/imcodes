@@ -13,6 +13,114 @@ export type StoredReadResult =
 
 const slotMutationSeq = new Map<string, number>();
 const verifiedSessionValues = new Map<string, { seq: number; value: string | null }>();
+type IntendedSlotOp = { seq: number; kind: 'set'; value: string } | { seq: number; kind: 'remove' };
+const latestIntendedOp = new Map<string, IntendedSlotOp>();
+const inFlightNativeOps = new Map<string, Set<number>>();
+let nextNativeOpId = 0;
+
+function trackNativeOp(key: string): number {
+  const opId = ++nextNativeOpId;
+  let set = inFlightNativeOps.get(key);
+  if (!set) {
+    set = new Set<number>();
+    inFlightNativeOps.set(key, set);
+  }
+  set.add(opId);
+  return opId;
+}
+
+function untrackNativeOp(key: string, opId: number): number {
+  const set = inFlightNativeOps.get(key);
+  if (!set) return 0;
+  set.delete(opId);
+  if (set.size === 0) {
+    inFlightNativeOps.delete(key);
+    return 0;
+  }
+  return set.size;
+}
+
+function persistLocalFallbackForIntent(key: string, intended: IntendedSlotOp): void {
+  if (intended.kind === 'set') {
+    safeSetLocal(key, intended.value);
+    writeSlotFallbackState(key, 'set');
+  } else {
+    safeRemoveLocal(key);
+    writeSlotFallbackState(key, 'remove');
+  }
+}
+
+function finalizeNativeWriteSuccess(key: string, seq: number, intendedKind: 'set' | 'remove'): void {
+  const intended = latestIntendedOp.get(key);
+  const remainingInFlight = inFlightNativeOps.get(key)?.size ?? 0;
+  if (!intended || intended.seq !== seq || remainingInFlight > 0) {
+    if (intended) persistLocalFallbackForIntent(key, intended);
+    return;
+  }
+  writeSlotFallbackState(key, null);
+  if (intendedKind === 'set') {
+    safeRemoveLocal(key);
+  }
+}
+
+const reconcilingForSeq = new Map<string, number>();
+
+async function reconcileLatestToNative(key: string): Promise<void> {
+  const target = latestIntendedOp.get(key);
+  if (!target) return;
+  if (reconcilingForSeq.get(key) === target.seq) return;
+  reconcilingForSeq.set(key, target.seq);
+  persistLocalFallbackForIntent(key, target);
+  const opId = trackNativeOp(key);
+  let settledOk = false;
+  let timedOut = false;
+  try {
+    const { Preferences } = await import('@capacitor/preferences');
+    const nativePromise = (target.kind === 'set'
+      ? Promise.resolve(Preferences.set({ key, value: target.value }))
+      : Promise.resolve(Preferences.remove({ key })))
+      .then(() => { settledOk = true; return true; }, () => false);
+    const completed = await raceWithTimeout(
+      nativePromise,
+      NATIVE_PREFS_TIMEOUT_MS,
+      () => { timedOut = true; return false; },
+    );
+    if (completed && settledOk) {
+      if (reconcilingForSeq.get(key) === target.seq) reconcilingForSeq.delete(key);
+      const remaining = untrackNativeOp(key, opId);
+      const latestAfter = latestIntendedOp.get(key);
+      if (latestAfter && latestAfter.seq === target.seq && remaining === 0) {
+        finalizeNativeWriteSuccess(key, target.seq, target.kind);
+      } else if (latestAfter && latestAfter.seq !== target.seq) {
+        void reconcileLatestToNative(key);
+      }
+      return;
+    }
+    const latestAfter = latestIntendedOp.get(key);
+    if (latestAfter) persistLocalFallbackForIntent(key, latestAfter);
+    if (timedOut) {
+      void nativePromise.then((ok) => {
+        if (reconcilingForSeq.get(key) === target.seq) reconcilingForSeq.delete(key);
+        const remaining = untrackNativeOp(key, opId);
+        const currentIntended = latestIntendedOp.get(key);
+        if (!currentIntended) return;
+        if (currentIntended.seq !== target.seq) {
+          void reconcileLatestToNative(key);
+        } else if (ok && remaining === 0) {
+          finalizeNativeWriteSuccess(key, target.seq, target.kind);
+        }
+      });
+    } else {
+      if (reconcilingForSeq.get(key) === target.seq) reconcilingForSeq.delete(key);
+      untrackNativeOp(key, opId);
+    }
+  } catch {
+    if (reconcilingForSeq.get(key) === target.seq) reconcilingForSeq.delete(key);
+    untrackNativeOp(key, opId);
+    const latestAfter = latestIntendedOp.get(key);
+    if (latestAfter) persistLocalFallbackForIntent(key, latestAfter);
+  }
+}
 
 function currentSeq(key: string): number {
   return slotMutationSeq.get(key) ?? 0;
@@ -189,37 +297,64 @@ export async function writeStoredValue(key: string, value: string): Promise<void
     return;
   }
   const mySeq = nextSeq(key);
+  const intended: IntendedSlotOp = { seq: mySeq, kind: 'set', value };
+  latestIntendedOp.set(key, intended);
   verifiedSessionValues.set(key, { seq: mySeq, value });
+  // Keep local fallback armed while earlier stalled native ops may still settle onto Preferences.
+  const hadPriorInFlight = (inFlightNativeOps.get(key)?.size ?? 0) > 0;
+  if (hadPriorInFlight) {
+    persistLocalFallbackForIntent(key, intended);
+  }
+  const opId = trackNativeOp(key);
+  let settledOk = false;
+  let timedOut = false;
   try {
     const { Preferences } = await import('@capacitor/preferences');
-    const nativePromise = Promise.resolve(Preferences.set({ key, value }));
-    const completed = await raceWithTimeout(
-      nativePromise.then(() => true),
-      NATIVE_PREFS_TIMEOUT_MS,
+    const nativePromise = Promise.resolve(Preferences.set({ key, value })).then(
+      () => { settledOk = true; return true; },
       () => false,
     );
-    if (currentSeq(key) !== mySeq) return;
-    if (completed) {
-      writeSlotFallbackState(key, null);
-      safeRemoveLocal(key);
+    const completed = await raceWithTimeout(
+      nativePromise,
+      NATIVE_PREFS_TIMEOUT_MS,
+      () => { timedOut = true; return false; },
+    );
+    if (completed && settledOk) {
+      const remaining = untrackNativeOp(key, opId);
+      const latestAfter = latestIntendedOp.get(key);
+      if (latestAfter && latestAfter.seq === mySeq && remaining === 0) {
+        finalizeNativeWriteSuccess(key, mySeq, 'set');
+      } else if (latestAfter) {
+        persistLocalFallbackForIntent(key, latestAfter);
+        if (latestAfter.seq !== mySeq) {
+          void reconcileLatestToNative(key);
+        }
+      }
+      return;
+    }
+    const latestAfter = latestIntendedOp.get(key);
+    if (latestAfter) persistLocalFallbackForIntent(key, latestAfter);
+    if (timedOut) {
+      void nativePromise.then((ok) => {
+        const remaining = untrackNativeOp(key, opId);
+        const currentIntended = latestIntendedOp.get(key);
+        if (!currentIntended) return;
+        if (currentIntended.seq !== mySeq) {
+          // Late-completed write may have overwritten a newer set/remove — re-apply latest intent cleanly.
+          void reconcileLatestToNative(key);
+          return;
+        }
+        if (ok && remaining === 0) {
+          finalizeNativeWriteSuccess(key, mySeq, 'set');
+        }
+      });
     } else {
-      safeSetLocal(key, value);
-      writeSlotFallbackState(key, 'set');
-      void nativePromise.then(
-        () => {
-          if (currentSeq(key) !== mySeq) return;
-          writeSlotFallbackState(key, null);
-          safeRemoveLocal(key);
-        },
-        () => {
-          // Keep local fallback when late native write fails
-        },
-      );
+      untrackNativeOp(key, opId);
     }
   } catch {
-    if (currentSeq(key) !== mySeq) return;
-    safeSetLocal(key, value);
-    writeSlotFallbackState(key, 'set');
+    untrackNativeOp(key, opId);
+    const latestAfter = latestIntendedOp.get(key);
+    if (latestAfter) persistLocalFallbackForIntent(key, latestAfter);
   }
 }
 
@@ -229,33 +364,63 @@ export async function removeStoredValue(key: string): Promise<void> {
     return;
   }
   const mySeq = nextSeq(key);
+  const intended: IntendedSlotOp = { seq: mySeq, kind: 'remove' };
+  latestIntendedOp.set(key, intended);
   verifiedSessionValues.set(key, { seq: mySeq, value: null });
   safeRemoveLocal(key);
+  const hadPriorInFlight = (inFlightNativeOps.get(key)?.size ?? 0) > 0;
+  if (hadPriorInFlight) {
+    persistLocalFallbackForIntent(key, intended);
+  }
+  const opId = trackNativeOp(key);
+  let settledOk = false;
+  let timedOut = false;
   try {
     const { Preferences } = await import('@capacitor/preferences');
-    const nativePromise = Promise.resolve(Preferences.remove({ key }));
-    const completed = await raceWithTimeout(
-      nativePromise.then(() => true),
-      NATIVE_PREFS_TIMEOUT_MS,
+    const nativePromise = Promise.resolve(Preferences.remove({ key })).then(
+      () => { settledOk = true; return true; },
       () => false,
     );
-    if (currentSeq(key) !== mySeq) return;
-    if (completed) {
-      writeSlotFallbackState(key, null);
+    const completed = await raceWithTimeout(
+      nativePromise,
+      NATIVE_PREFS_TIMEOUT_MS,
+      () => { timedOut = true; return false; },
+    );
+    if (completed && settledOk) {
+      const remaining = untrackNativeOp(key, opId);
+      const latestAfter = latestIntendedOp.get(key);
+      if (latestAfter && latestAfter.seq === mySeq && remaining === 0) {
+        finalizeNativeWriteSuccess(key, mySeq, 'remove');
+      } else if (latestAfter) {
+        persistLocalFallbackForIntent(key, latestAfter);
+        if (latestAfter.seq !== mySeq) {
+          void reconcileLatestToNative(key);
+        }
+      }
+      return;
+    }
+    const latestAfter = latestIntendedOp.get(key);
+    if (latestAfter) persistLocalFallbackForIntent(key, latestAfter);
+    if (timedOut) {
+      void nativePromise.then((ok) => {
+        const remaining = untrackNativeOp(key, opId);
+        const currentIntended = latestIntendedOp.get(key);
+        if (!currentIntended) return;
+        if (currentIntended.seq !== mySeq) {
+          // Late-completed remove may have erased a newer set — re-apply latest intent cleanly.
+          void reconcileLatestToNative(key);
+          return;
+        }
+        if (ok && remaining === 0) {
+          finalizeNativeWriteSuccess(key, mySeq, 'remove');
+        }
+      });
     } else {
-      writeSlotFallbackState(key, 'remove');
-      void nativePromise.then(
-        () => {
-          if (currentSeq(key) !== mySeq) return;
-          writeSlotFallbackState(key, null);
-        },
-        () => {
-          // Keep tombstone when late native remove fails
-        },
-      );
+      untrackNativeOp(key, opId);
     }
   } catch {
-    if (currentSeq(key) !== mySeq) return;
-    writeSlotFallbackState(key, 'remove');
+    untrackNativeOp(key, opId);
+    const latestAfter = latestIntendedOp.get(key);
+    if (latestAfter) persistLocalFallbackForIntent(key, latestAfter);
   }
 }

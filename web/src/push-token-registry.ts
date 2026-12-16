@@ -5,7 +5,6 @@ import {
 } from '@shared/push-notifications.js';
 import {
   normalizeCredentialServerUrl,
-  readStoredValue,
   readStoredValueWithStatus,
   removeStoredValue,
   scopedAccountCredentialKey,
@@ -87,6 +86,25 @@ const inMemoryLiveActivityTargets = new Map<string, RegisteredLiveActivityTarget
 const inMemoryPendingUnregisters = new Map<string, PendingPushUnregister[]>();
 const inFlightPushRegisters = new Set<Promise<void>>();
 const storageQueues = new Map<string, Promise<unknown>>();
+const targetOperationQueues = new Map<string, Promise<unknown>>();
+
+export function runWithPushTargetLock<T>(
+  serverUrl: string,
+  token: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
+  const lockKey = `${normalized}|${token}`;
+  const prev = targetOperationQueues.get(lockKey) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  const cleanup = next.finally(() => {
+    if (targetOperationQueues.get(lockKey) === cleanup) {
+      targetOperationQueues.delete(lockKey);
+    }
+  });
+  targetOperationQueues.set(lockKey, cleanup);
+  return next;
+}
 
 function enqueueStorageOp<T>(queueKey: string, fn: () => Promise<T>): Promise<T> {
   const prev = storageQueues.get(queueKey) ?? Promise.resolve();
@@ -112,18 +130,24 @@ function pendingUnregisterKey(serverUrl: string): string | null {
   return scopedCredentialKey(PENDING_PUSH_UNREGISTER_PREFIX, normalized);
 }
 
-async function readKnownPushUsers(serverUrl: string): Promise<string[]> {
+async function readKnownPushUsersStatus(
+  serverUrl: string,
+): Promise<{ status: 'ok'; users: string[] } | { status: 'unavailable' }> {
   const key = pushUsersIndexKey(serverUrl);
-  if (!key) return [];
+  if (!key) return { status: 'ok', users: [] };
   try {
-    const raw = await readStoredValue(key);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed)
-      ? parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-      : [];
+    const res = await readStoredValueWithStatus(key);
+    if (res.status === 'unavailable') return { status: 'unavailable' };
+    if (!res.value) return { status: 'ok', users: [] };
+    const parsed = JSON.parse(res.value) as unknown;
+    return {
+      status: 'ok',
+      users: Array.isArray(parsed)
+        ? parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        : [],
+    };
   } catch {
-    return [];
+    return { status: 'ok', users: [] };
   }
 }
 
@@ -132,10 +156,10 @@ async function addKnownPushUser(serverUrl: string, userId: string | null): Promi
   const key = pushUsersIndexKey(serverUrl);
   if (!key) return;
   await enqueueStorageOp(`known:${key}`, async () => {
-    const current = await readKnownPushUsers(serverUrl);
-    if (current.includes(userId)) return;
+    const currentRes = await readKnownPushUsersStatus(serverUrl);
+    if (currentRes.status === 'unavailable' || currentRes.users.includes(userId)) return;
     try {
-      await writeStoredValue(key, JSON.stringify([...current, userId]));
+      await writeStoredValue(key, JSON.stringify([...currentRes.users, userId]));
     } catch {
       // Best-effort durable persistence
     }
@@ -155,9 +179,9 @@ async function removeKnownPushUser(serverUrl: string, userId: string | null): Pr
       laBucket ? readStoredValueWithStatus(laBucket).catch(() => ({ status: 'unavailable' as const })) : Promise.resolve({ status: 'ok' as const, value: null }),
     ]);
     if (pushRes.status === 'unavailable' || laRes.status === 'unavailable' || pushRes.value || laRes.value) return;
-    const current = await readKnownPushUsers(serverUrl);
-    if (!current.includes(userId)) return;
-    const next = current.filter((id) => id !== userId);
+    const currentRes = await readKnownPushUsersStatus(serverUrl);
+    if (currentRes.status === 'unavailable' || !currentRes.users.includes(userId)) return;
+    const next = currentRes.users.filter((id) => id !== userId);
     try {
       if (next.length === 0) {
         await removeStoredValue(key);
@@ -242,24 +266,38 @@ export async function recordPendingPushUnregister(input: {
   if (entry.pushUnregistered && entry.keyRevoked) return;
 
   await enqueueStorageOp(`pending:${normalized}`, async () => {
-    const existing = await getPendingPushUnregisters(normalized);
+    const existingRes = await getPendingPushUnregistersStatus(normalized);
     const entryIdentity = pendingEntryIdentity(entry);
+    if (existingRes.status === 'unavailable') {
+      const mem = inMemoryPendingUnregisters.get(normalized) ?? [];
+      inMemoryPendingUnregisters.set(normalized, [
+        entry,
+        ...mem.filter((item) => pendingEntryIdentity(item) !== entryIdentity),
+      ]);
+      return;
+    }
     const next = [
       entry,
-      ...existing.filter((item) => pendingEntryIdentity(item) !== entryIdentity),
+      ...existingRes.items.filter((item) => pendingEntryIdentity(item) !== entryIdentity),
     ];
     await writePendingPushUnregisters(normalized, next);
   });
 }
 
-export async function getPendingPushUnregisters(serverUrl: string): Promise<PendingPushUnregister[]> {
+async function getPendingPushUnregistersStatus(
+  serverUrl: string,
+): Promise<{ status: 'ok'; items: PendingPushUnregister[] } | { status: 'unavailable' }> {
   const normalized = normalizeCredentialServerUrl(serverUrl);
-  if (!normalized) return [];
+  if (!normalized) return { status: 'ok', items: [] };
   const key = pendingUnregisterKey(normalized);
   const fromStorage: PendingPushUnregister[] = [];
   if (key) {
     try {
-      const raw = await readStoredValue(key);
+      const rawRes = await readStoredValueWithStatus(key);
+      if (rawRes.status === 'unavailable') {
+        return { status: 'unavailable' };
+      }
+      const raw = rawRes.value;
       if (raw) {
         const parsed = JSON.parse(raw) as unknown;
         if (Array.isArray(parsed)) {
@@ -301,7 +339,19 @@ export async function getPendingPushUnregisters(serverUrl: string): Promise<Pend
   for (const item of [...fromStorage, ...(inMemoryPendingUnregisters.get(normalized) ?? [])]) {
     merged.set(pendingEntryIdentity(item), item);
   }
-  return [...merged.values()].filter((item) => !(item.pushUnregistered && item.keyRevoked));
+  return {
+    status: 'ok',
+    items: [...merged.values()].filter((item) => !(item.pushUnregistered && item.keyRevoked)),
+  };
+}
+
+export async function getPendingPushUnregisters(serverUrl: string): Promise<PendingPushUnregister[]> {
+  const res = await getPendingPushUnregistersStatus(serverUrl);
+  if (res.status === 'ok') return res.items;
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  return normalized
+    ? [...(inMemoryPendingUnregisters.get(normalized) ?? [])].filter((item) => !(item.pushUnregistered && item.keyRevoked))
+    : [];
 }
 
 export async function markPendingPushUnregistered(
@@ -318,31 +368,40 @@ export async function markPendingPushUnregistered(
     await removeRegisteredTargetBuckets(normalized, cleanUserId, token, options);
   }
   await enqueueStorageOp(`pending:${normalized}`, async () => {
-    const existing = await getPendingPushUnregisters(normalized);
-    const remaining: PendingPushUnregister[] = [];
-    for (const item of existing) {
-      const itemKind = item.targetKind ?? 'push';
-      const targetKindMatch = options?.targetKind ? itemKind === options.targetKind : itemKind === 'push';
-      if (!targetKindMatch) {
-        remaining.push(item);
-        continue;
+    const existingRes = await getPendingPushUnregistersStatus(normalized);
+    const updateList = (items: PendingPushUnregister[]): PendingPushUnregister[] => {
+      const remaining: PendingPushUnregister[] = [];
+      for (const item of items) {
+        const itemKind = item.targetKind ?? 'push';
+        const targetKindMatch = options?.targetKind ? itemKind === options.targetKind : itemKind === 'push';
+        if (!targetKindMatch) {
+          remaining.push(item);
+          continue;
+        }
+        const userMatch = !cleanUserId || item.userId === cleanUserId;
+        const tokenMatch = token === undefined || item.token === token;
+        if (!userMatch || !tokenMatch) {
+          remaining.push(item);
+          continue;
+        }
+        const nextItem: PendingPushUnregister = {
+          ...item,
+          pushUnregistered: true,
+          updatedAt: Date.now(),
+        };
+        if (!nextItem.keyRevoked) {
+          remaining.push(nextItem);
+        }
       }
-      const userMatch = !cleanUserId || item.userId === cleanUserId;
-      const tokenMatch = token === undefined || item.token === token;
-      if (!userMatch || !tokenMatch) {
-        remaining.push(item);
-        continue;
-      }
-      const nextItem: PendingPushUnregister = {
-        ...item,
-        pushUnregistered: true,
-        updatedAt: Date.now(),
-      };
-      if (!nextItem.keyRevoked) {
-        remaining.push(nextItem);
-      }
+      return remaining;
+    };
+    if (existingRes.status === 'unavailable') {
+      const nextMem = updateList(inMemoryPendingUnregisters.get(normalized) ?? []);
+      if (nextMem.length === 0) inMemoryPendingUnregisters.delete(normalized);
+      else inMemoryPendingUnregisters.set(normalized, nextMem);
+      return;
     }
-    await writePendingPushUnregisters(normalized, remaining);
+    await writePendingPushUnregisters(normalized, updateList(existingRes.items));
   });
 }
 
@@ -356,26 +415,35 @@ export async function markPendingKeyRevoked(
   const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
   const cleanKeyId = typeof keyId === 'string' && keyId.trim() ? keyId.trim() : null;
   await enqueueStorageOp(`pending:${normalized}`, async () => {
-    const existing = await getPendingPushUnregisters(normalized);
-    const remaining: PendingPushUnregister[] = [];
-    for (const item of existing) {
-      const userMatch = !cleanUserId || item.userId === cleanUserId;
-      const tokenMatch = token === undefined || item.token === token;
-      const keyMatch = !cleanKeyId || item.revokeKeyId === cleanKeyId;
-      if (!userMatch || !tokenMatch || !keyMatch) {
-        remaining.push(item);
-        continue;
+    const existingRes = await getPendingPushUnregistersStatus(normalized);
+    const updateList = (items: PendingPushUnregister[]): PendingPushUnregister[] => {
+      const remaining: PendingPushUnregister[] = [];
+      for (const item of items) {
+        const userMatch = !cleanUserId || item.userId === cleanUserId;
+        const tokenMatch = token === undefined || item.token === token;
+        const keyMatch = !cleanKeyId || item.revokeKeyId === cleanKeyId;
+        if (!userMatch || !tokenMatch || !keyMatch) {
+          remaining.push(item);
+          continue;
+        }
+        const nextItem: PendingPushUnregister = {
+          ...item,
+          keyRevoked: true,
+          updatedAt: Date.now(),
+        };
+        if (!nextItem.pushUnregistered) {
+          remaining.push(nextItem);
+        }
       }
-      const nextItem: PendingPushUnregister = {
-        ...item,
-        keyRevoked: true,
-        updatedAt: Date.now(),
-      };
-      if (!nextItem.pushUnregistered) {
-        remaining.push(nextItem);
-      }
+      return remaining;
+    };
+    if (existingRes.status === 'unavailable') {
+      const nextMem = updateList(inMemoryPendingUnregisters.get(normalized) ?? []);
+      if (nextMem.length === 0) inMemoryPendingUnregisters.delete(normalized);
+      else inMemoryPendingUnregisters.set(normalized, nextMem);
+      return;
     }
-    await writePendingPushUnregisters(normalized, remaining);
+    await writePendingPushUnregisters(normalized, updateList(existingRes.items));
   });
 }
 
@@ -384,19 +452,39 @@ export async function clearPendingPushUnregister(
   userId?: string | null,
   token?: string,
   targetKind: 'push' | 'live_activity' = 'push',
+  options?: { cleanupKind?: 'history' | 'logout_revoke'; maxGeneration?: number; recordedBeforeAt?: number },
 ): Promise<void> {
   const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
   await enqueueStorageOp(`pending:${normalized}`, async () => {
-    const existing = await getPendingPushUnregisters(normalized);
-    const remaining = existing.filter((item) => {
-      const itemKind = item.targetKind ?? 'push';
-      if (itemKind !== targetKind) return true;
-      const userMatch = !cleanUserId || item.userId === cleanUserId;
-      const tokenMatch = !token || item.token === token;
-      return !(userMatch && tokenMatch);
-    });
-    await writePendingPushUnregisters(normalized, remaining);
+    const existingRes = await getPendingPushUnregistersStatus(normalized);
+    const filterList = (items: PendingPushUnregister[]): PendingPushUnregister[] =>
+      items.filter((item) => {
+        const itemKind = item.targetKind ?? 'push';
+        if (itemKind !== targetKind) return true;
+        if (options?.cleanupKind && (item.cleanupKind ?? 'logout_revoke') !== options.cleanupKind) return true;
+        const userMatch = !cleanUserId || item.userId === cleanUserId;
+        const tokenMatch = !token || item.token === token;
+        if (!(userMatch && tokenMatch)) return true;
+        if (
+          options?.maxGeneration !== undefined
+          && typeof item.registrationGeneration === 'number'
+          && item.registrationGeneration > options.maxGeneration
+        ) {
+          return true;
+        }
+        if (options?.recordedBeforeAt !== undefined && item.updatedAt > options.recordedBeforeAt) {
+          return true;
+        }
+        return false;
+      });
+    if (existingRes.status === 'unavailable') {
+      const nextMem = filterList(inMemoryPendingUnregisters.get(normalized) ?? []);
+      if (nextMem.length === 0) inMemoryPendingUnregisters.delete(normalized);
+      else inMemoryPendingUnregisters.set(normalized, nextMem);
+      return;
+    }
+    await writePendingPushUnregisters(normalized, filterList(existingRes.items));
   });
 }
 
@@ -431,12 +519,14 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
   const cleanUserId = typeof target.userId === 'string' && target.userId.trim() ? target.userId.trim() : null;
   const bucketKey = targetBucketKey(normalized, cleanUserId);
   let confirmed = target.confirmed !== false;
+  let prevUpdatedAt = 0;
   let preservedUnregisterToken = typeof target.unregisterToken === 'string' && target.unregisterToken.trim()
     ? target.unregisterToken.trim()
     : null;
   if (bucketKey) {
     const existingMem = inMemoryTargets.get(bucketKey);
     if (existingMem && existingMem.token === target.token) {
+      prevUpdatedAt = Math.max(prevUpdatedAt, existingMem.updatedAt ?? 0);
       if (target.confirmed !== true && existingMem.confirmed !== false) {
         confirmed = true;
       }
@@ -445,10 +535,11 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
       }
     } else if (!existingMem) {
       try {
-        const raw = await readStoredValue(bucketKey);
-        if (raw) {
-          const parsed = JSON.parse(raw) as Partial<PersistedPushTarget> | null;
+        const rawRes = await readStoredValueWithStatus(bucketKey);
+        if (rawRes.status === 'ok' && rawRes.value) {
+          const parsed = JSON.parse(rawRes.value) as Partial<PersistedPushTarget> | null;
           if (parsed?.token === target.token) {
+            prevUpdatedAt = Math.max(prevUpdatedAt, typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0);
             if (target.confirmed !== true && parsed.confirmed !== false) {
               confirmed = true;
             }
@@ -462,12 +553,14 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
       }
     }
   }
+  const monotonicUpdatedAt = Math.max(Date.now(), prevUpdatedAt + 1);
   const entry: RegisteredPushTarget = {
     ...target,
     serverUrl: normalized,
     userId: cleanUserId,
     confirmed,
     unregisterToken: preservedUnregisterToken,
+    updatedAt: monotonicUpdatedAt,
   };
   if (bucketKey) {
     inMemoryTargets.set(bucketKey, entry);
@@ -477,7 +570,7 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
       serverUrl: normalized,
       userId: cleanUserId,
       generation: entry.generation,
-      updatedAt: Date.now(),
+      updatedAt: monotonicUpdatedAt,
       confirmed,
       ...(preservedUnregisterToken ? { unregisterToken: preservedUnregisterToken } : {}),
     };
@@ -488,15 +581,22 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
     }
     await addKnownPushUser(normalized, cleanUserId);
   }
+  if (entry.pushUnregistered !== true) {
+    // Active re-registration supersedes any earlier retryable history cleanup for the exact same (server, user, token).
+    await clearPendingPushUnregister(normalized, cleanUserId, entry.token, 'push', {
+      cleanupKind: 'history',
+    }).catch(() => {});
+  }
 }
 
-export async function getRegisteredPushTargets(
+export async function getRegisteredPushTargetsWithStatus(
   serverUrl?: string | null,
   userId?: string | null,
-): Promise<RegisteredPushTarget[]> {
+): Promise<{ targets: RegisteredPushTarget[]; storageUnavailable: boolean }> {
   const normalized = serverUrl ? normalizeCredentialServerUrl(serverUrl) : null;
   const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
   const results = new Map<string, RegisteredPushTarget>();
+  let storageUnavailable = false;
 
   for (const [key, item] of inMemoryTargets.entries()) {
     if (normalized && item.serverUrl !== normalized) continue;
@@ -513,10 +613,14 @@ export async function getRegisteredPushTargets(
     } else {
       // Logged-out / cold-restart path: include every persisted user bucket on this server
       // so a previous account's uncleaned token is never skipped when another account signs in.
-      const knownUsers = await readKnownPushUsers(normalized);
-      for (const uid of knownUsers) {
-        const k = targetBucketKey(normalized, uid);
-        if (k) candidateKeys.add(k);
+      const knownUsersRes = await readKnownPushUsersStatus(normalized);
+      if (knownUsersRes.status === 'unavailable') {
+        storageUnavailable = true;
+      } else {
+        for (const uid of knownUsersRes.users) {
+          const k = targetBucketKey(normalized, uid);
+          if (k) candidateKeys.add(k);
+        }
       }
     }
     const fallbackKey = targetBucketKey(normalized, UNKNOWN_USER_BUCKET);
@@ -524,7 +628,12 @@ export async function getRegisteredPushTargets(
 
     for (const storageKey of candidateKeys) {
       try {
-        const raw = await readStoredValue(storageKey);
+        const rawRes = await readStoredValueWithStatus(storageKey);
+        if (rawRes.status === 'unavailable') {
+          storageUnavailable = true;
+          continue;
+        }
+        const raw = rawRes.value;
         if (!raw) continue;
         const parsed = JSON.parse(raw) as Partial<PersistedPushTarget> | null;
         if (!parsed || typeof parsed.token !== 'string' || !parsed.token || typeof parsed.serverUrl !== 'string') {
@@ -553,12 +662,30 @@ export async function getRegisteredPushTargets(
       }
     }
 
-    for (const pending of await getPendingPushUnregisters(normalized)) {
+    const pendingRes = await getPendingPushUnregistersStatus(normalized);
+    if (pendingRes.status === 'unavailable') storageUnavailable = true;
+    const pendingList = pendingRes.status === 'ok'
+      ? pendingRes.items
+      : (inMemoryPendingUnregisters.get(normalized) ?? []);
+    for (const pending of pendingList) {
       if (pending.targetKind === 'live_activity') continue;
       if (cleanUserId && pending.userId && pending.userId !== cleanUserId) continue;
-      // Preserve in-memory credentials/unregisterToken when a matching bucket record also exists.
       const bucketDedup = `${pending.serverUrl}|${pending.userId ?? ''}|${pending.token}|`;
       const bucketEntry = results.get(bucketDedup);
+      if (
+        pending.cleanupKind === 'history'
+        && bucketEntry
+        && bucketEntry.cleanupKind !== 'history'
+        && bucketEntry.pushUnregistered !== true
+        && (
+          bucketEntry.generation > (pending.registrationGeneration ?? 0)
+          || (bucketEntry.updatedAt ?? 0) > pending.updatedAt
+        )
+      ) {
+        // A newer registration on this same (server, user, token) superseded the stale history retry.
+        continue;
+      }
+      // Preserve in-memory credentials/unregisterToken when a matching bucket record also exists.
       if (bucketEntry) results.delete(bucketDedup);
       const pendingDedup = `${pending.serverUrl}|${pending.userId ?? ''}|${pending.token}|${pending.revokeKeyId ?? ''}`;
       results.set(pendingDedup, {
@@ -580,7 +707,14 @@ export async function getRegisteredPushTargets(
     }
   }
 
-  return [...results.values()];
+  return { targets: [...results.values()], storageUnavailable };
+}
+
+export async function getRegisteredPushTargets(
+  serverUrl?: string | null,
+  userId?: string | null,
+): Promise<RegisteredPushTarget[]> {
+  return (await getRegisteredPushTargetsWithStatus(serverUrl, userId)).targets;
 }
 
 async function removeRegisteredTargetBuckets(
@@ -600,17 +734,18 @@ async function removeRegisteredTargetBuckets(
   const keysToClear = new Set<string>();
   const specific = targetBucketKey(normalized, cleanUserId);
   if (specific) {
-    if (guard?.recordedBeforeAt !== undefined || token) {
+    if (guard?.recordedBeforeAt !== undefined || guard?.maxGeneration !== undefined || token) {
       try {
-        const raw = await readStoredValue(specific);
-        if (raw) {
-          const parsed = JSON.parse(raw) as Partial<PersistedPushTarget> | null;
+        const rawRes = await readStoredValueWithStatus(specific);
+        if (rawRes.status === 'ok' && rawRes.value) {
+          const parsed = JSON.parse(rawRes.value) as Partial<PersistedPushTarget> | null;
           const tokenMatches = !token || parsed?.token === token;
-          const notNewer = guard?.recordedBeforeAt === undefined || typeof parsed?.updatedAt !== 'number' || parsed.updatedAt <= guard.recordedBeforeAt;
-          if (tokenMatches && notNewer) keysToClear.add(specific);
+          const notNewerTime = guard?.recordedBeforeAt === undefined || typeof parsed?.updatedAt !== 'number' || parsed.updatedAt <= guard.recordedBeforeAt;
+          const notNewerGen = guard?.maxGeneration === undefined || typeof parsed?.generation !== 'number' || parsed.generation <= guard.maxGeneration;
+          if (tokenMatches && notNewerTime && notNewerGen) keysToClear.add(specific);
         }
       } catch {
-        keysToClear.add(specific);
+        // Ignore parse error; do not remove unreadable storage blindly
       }
     } else {
       keysToClear.add(specific);
@@ -619,17 +754,18 @@ async function removeRegisteredTargetBuckets(
   const unknownBucket = targetBucketKey(normalized, UNKNOWN_USER_BUCKET);
   if (unknownBucket) {
     try {
-      const raw = await readStoredValue(unknownBucket);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<PersistedPushTarget> | null;
+      const rawRes = await readStoredValueWithStatus(unknownBucket);
+      if (rawRes.status === 'ok' && rawRes.value) {
+        const parsed = JSON.parse(rawRes.value) as Partial<PersistedPushTarget> | null;
         const matchesUser = !cleanUserId || !parsed?.userId || parsed.userId === cleanUserId;
-        const notNewer = guard?.recordedBeforeAt === undefined || typeof parsed?.updatedAt !== 'number' || parsed.updatedAt <= guard.recordedBeforeAt;
-        if (matchesUser && (!token || parsed?.token === token) && notNewer) {
+        const notNewerTime = guard?.recordedBeforeAt === undefined || typeof parsed?.updatedAt !== 'number' || parsed.updatedAt <= guard.recordedBeforeAt;
+        const notNewerGen = guard?.maxGeneration === undefined || typeof parsed?.generation !== 'number' || parsed.generation <= guard.maxGeneration;
+        if (matchesUser && (!token || parsed?.token === token) && notNewerTime && notNewerGen) {
           keysToClear.add(unknownBucket);
         }
       }
     } catch {
-      if (!cleanUserId) keysToClear.add(unknownBucket);
+      // Ignore parse error
     }
   }
   for (const key of keysToClear) {
@@ -700,20 +836,25 @@ async function mutateLiveActivityTarget(
     let prevStored: Partial<RegisteredLiveActivityTarget> | undefined;
     let otherStored: RegisteredLiveActivityTarget[] = [];
 
+    let storageUnavailableOnRead = false;
     if (storageKey) {
       try {
-        const existingRaw = await readStoredValue(storageKey);
-        const parsed = existingRaw ? (JSON.parse(existingRaw) as unknown) : [];
-        if (Array.isArray(parsed)) {
-          otherStored = parsed.filter((item): item is RegisteredLiveActivityTarget => {
-            if (!item || typeof item !== 'object') return false;
-            const rec = item as Partial<RegisteredLiveActivityTarget>;
-            if (rec.token === target.token) {
-              prevStored = rec;
-              return false;
-            }
-            return true;
-          });
+        const existingRes = await readStoredValueWithStatus(storageKey);
+        if (existingRes.status === 'unavailable') {
+          storageUnavailableOnRead = true;
+        } else if (existingRes.value) {
+          const parsed = JSON.parse(existingRes.value) as unknown;
+          if (Array.isArray(parsed)) {
+            otherStored = parsed.filter((item): item is RegisteredLiveActivityTarget => {
+              if (!item || typeof item !== 'object') return false;
+              const rec = item as Partial<RegisteredLiveActivityTarget>;
+              if (rec.token === target.token) {
+                prevStored = rec;
+                return false;
+              }
+              return true;
+            });
+          }
         }
       } catch {
         // Best-effort storage read; preserve prevMem in merged union below
@@ -762,10 +903,16 @@ async function mutateLiveActivityTarget(
       || (mutation?.addOpId ? true : (target.registerUnsettled === true || legacyUnsettled));
     const resolvedApiKey = target.apiKey !== undefined ? target.apiKey : prevMem?.apiKey;
 
+    const monotonicUpdatedAt = Math.max(
+      Date.now(),
+      (prevMem?.updatedAt ?? 0) + 1,
+      (prevStored?.updatedAt ?? 0) + 1,
+    );
     const mergedMem: RegisteredLiveActivityTarget = {
       ...target,
       serverUrl: normalized,
       userId: cleanUserId,
+      updatedAt: monotonicUpdatedAt,
       ...(resolvedApiKey !== undefined ? { apiKey: resolvedApiKey } : {}),
       ...(resolvedConfirmed !== undefined ? { confirmed: resolvedConfirmed } : {}),
       ...(resolvedUnsettled ? { registerUnsettled: true } : { registerUnsettled: false }),
@@ -773,7 +920,7 @@ async function mutateLiveActivityTarget(
     };
     inMemoryLiveActivityTargets.set(memKey, mergedMem);
 
-    if (storageKey) {
+    if (storageKey && !storageUnavailableOnRead) {
       try {
         otherStored.push({
           token: target.token,
@@ -782,6 +929,7 @@ async function mutateLiveActivityTarget(
           serverUrl: normalized,
           userId: cleanUserId,
           generation: target.generation,
+          updatedAt: monotonicUpdatedAt,
           ...(resolvedConfirmed !== undefined ? { confirmed: resolvedConfirmed } : {}),
           ...(resolvedUnsettled ? { registerUnsettled: true } : {}),
           ...(mergedOpIds.length > 0 ? { unsettledRegisterOpIds: mergedOpIds } : {}),
@@ -794,6 +942,9 @@ async function mutateLiveActivityTarget(
 
     resultState = { started: true, atCapacity: false, remainingUnsettled: mergedOpIds.length };
   });
+  await clearPendingPushUnregister(normalized, cleanUserId, target.token, 'live_activity', {
+    cleanupKind: 'history',
+  }).catch(() => {});
   return resultState;
 }
 
@@ -827,20 +978,25 @@ export async function markLiveActivityRegisterAttemptSettled(options: {
     let prevStored: Partial<RegisteredLiveActivityTarget> | undefined;
     let otherStored: RegisteredLiveActivityTarget[] = [];
 
+    let storageUnavailable = false;
     if (storageKey) {
       try {
-        const existingRaw = await readStoredValue(storageKey);
-        const parsed = existingRaw ? (JSON.parse(existingRaw) as unknown) : [];
-        if (Array.isArray(parsed)) {
-          otherStored = parsed.filter((item): item is RegisteredLiveActivityTarget => {
-            if (!item || typeof item !== 'object') return false;
-            const rec = item as Partial<RegisteredLiveActivityTarget>;
-            if (rec.token === options.token) {
-              prevStored = rec;
-              return false;
-            }
-            return true;
-          });
+        const existingRes = await readStoredValueWithStatus(storageKey);
+        if (existingRes.status === 'unavailable') {
+          storageUnavailable = true;
+        } else if (existingRes.value) {
+          const parsed = JSON.parse(existingRes.value) as unknown;
+          if (Array.isArray(parsed)) {
+            otherStored = parsed.filter((item): item is RegisteredLiveActivityTarget => {
+              if (!item || typeof item !== 'object') return false;
+              const rec = item as Partial<RegisteredLiveActivityTarget>;
+              if (rec.token === options.token) {
+                prevStored = rec;
+                return false;
+              }
+              return true;
+            });
+          }
         }
       } catch {
         // Best-effort storage read
@@ -864,6 +1020,11 @@ export async function markLiveActivityRegisterAttemptSettled(options: {
     const nextUnsettled = nextOpIds.length > 0;
     const baseRec = prevMem ?? (prevStored as RegisteredLiveActivityTarget);
 
+    const monotonicUpdatedAt = Math.max(
+      Date.now(),
+      (prevMem?.updatedAt ?? 0) + 1,
+      (prevStored?.updatedAt ?? 0) + 1,
+    );
     if (prevMem || baseRec) {
       inMemoryLiveActivityTargets.set(memKey, {
         token: options.token,
@@ -873,13 +1034,14 @@ export async function markLiveActivityRegisterAttemptSettled(options: {
         serverUrl: normalized,
         userId: cleanUserId,
         generation: baseRec.generation ?? 0,
+        updatedAt: monotonicUpdatedAt,
         ...(nextConfirmed !== undefined ? { confirmed: nextConfirmed } : {}),
         ...(nextUnsettled ? { registerUnsettled: true } : { registerUnsettled: false }),
         ...(nextOpIds.length > 0 ? { unsettledRegisterOpIds: nextOpIds } : { unsettledRegisterOpIds: undefined }),
       });
     }
 
-    if (storageKey) {
+    if (storageKey && !storageUnavailable) {
       try {
         otherStored.push({
           token: options.token,
@@ -888,6 +1050,7 @@ export async function markLiveActivityRegisterAttemptSettled(options: {
           serverUrl: normalized,
           userId: cleanUserId,
           generation: prevStored?.generation ?? prevMem?.generation ?? 0,
+          updatedAt: monotonicUpdatedAt,
           ...(nextConfirmed !== undefined ? { confirmed: nextConfirmed } : {}),
           ...(nextUnsettled ? { registerUnsettled: true } : {}),
           ...(nextOpIds.length > 0 ? { unsettledRegisterOpIds: nextOpIds } : {}),
@@ -898,6 +1061,11 @@ export async function markLiveActivityRegisterAttemptSettled(options: {
       }
     }
   });
+  if (options.confirmed === true) {
+    await clearPendingPushUnregister(normalized, cleanUserId, options.token, 'live_activity', {
+      cleanupKind: 'history',
+    }).catch(() => {});
+  }
   return { remainingUnsettled };
 }
 
@@ -937,9 +1105,9 @@ export async function clearLiveActivityFencedTargets(options: {
   for (const storageKey of keysToCheck) {
     await enqueueStorageOp(`la:${storageKey}`, async () => {
       try {
-        const raw = await readStoredValue(storageKey);
-        if (!raw) return;
-        const parsed = JSON.parse(raw) as unknown;
+        const rawRes = await readStoredValueWithStatus(storageKey);
+        if (rawRes.status === 'unavailable' || !rawRes.value) return;
+        const parsed = JSON.parse(rawRes.value) as unknown;
         if (!Array.isArray(parsed)) {
           await removeStoredValue(storageKey);
           return;
@@ -990,14 +1158,15 @@ export async function clearLiveActivityFencedTargets(options: {
   return !hasRemainingUnsettled;
 }
 
-export async function getRegisteredLiveActivityTargets(
+export async function getRegisteredLiveActivityTargetsWithStatus(
   serverUrl?: string | null,
   userId?: string | null,
-): Promise<RegisteredLiveActivityTarget[]> {
+): Promise<{ targets: RegisteredLiveActivityTarget[]; storageUnavailable: boolean }> {
   const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
   const normalizedFilter = serverUrl ? (normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '')) : null;
   const results = new Map<string, RegisteredLiveActivityTarget>();
   const serversToCheck = new Set<string>();
+  let storageUnavailable = false;
   if (normalizedFilter) serversToCheck.add(normalizedFilter);
 
   for (const item of inMemoryLiveActivityTargets.values()) {
@@ -1013,9 +1182,14 @@ export async function getRegisteredLiveActivityTargets(
       const k = liveActivityBucketKey(srv, cleanUserId);
       if (k) candidateKeys.add(k);
     } else {
-      for (const uid of await readKnownPushUsers(srv)) {
-        const k = liveActivityBucketKey(srv, uid);
-        if (k) candidateKeys.add(k);
+      const knownUsersRes = await readKnownPushUsersStatus(srv);
+      if (knownUsersRes.status === 'unavailable') {
+        storageUnavailable = true;
+      } else {
+        for (const uid of knownUsersRes.users) {
+          const k = liveActivityBucketKey(srv, uid);
+          if (k) candidateKeys.add(k);
+        }
       }
     }
     const fallbackKey = liveActivityBucketKey(srv, UNKNOWN_USER_BUCKET);
@@ -1023,7 +1197,12 @@ export async function getRegisteredLiveActivityTargets(
 
     for (const storageKey of candidateKeys) {
       try {
-        const raw = await readStoredValue(storageKey);
+        const rawRes = await readStoredValueWithStatus(storageKey);
+        if (rawRes.status === 'unavailable') {
+          storageUnavailable = true;
+          continue;
+        }
+        const raw = rawRes.value;
         if (!raw) continue;
         const parsed = JSON.parse(raw) as unknown;
         if (!Array.isArray(parsed)) continue;
@@ -1041,6 +1220,10 @@ export async function getRegisteredLiveActivityTargets(
           const mergedOpIds = mergeUnsettledOpIds(restoredOpIds, existing?.unsettledRegisterOpIds);
           const mergedConfirmed = existing?.confirmed ?? (typeof rec.confirmed === 'boolean' ? rec.confirmed : undefined);
           const mergedUnsettled = mergedOpIds.length > 0 || existing?.registerUnsettled === true || rec.registerUnsettled === true;
+          const mergedUpdatedAt = Math.max(
+            existing?.updatedAt ?? 0,
+            typeof rec.updatedAt === 'number' ? rec.updatedAt : 0,
+          );
           results.set(dedup, {
             token: rec.token,
             tokenKind: existing?.tokenKind ?? rec.tokenKind,
@@ -1049,6 +1232,7 @@ export async function getRegisteredLiveActivityTargets(
             serverUrl: srv,
             userId: entryUserId,
             generation: existing?.generation ?? (typeof rec.generation === 'number' ? rec.generation : 0),
+            ...(mergedUpdatedAt > 0 ? { updatedAt: mergedUpdatedAt } : {}),
             ...(mergedConfirmed !== undefined ? { confirmed: mergedConfirmed } : {}),
             ...(mergedUnsettled ? { registerUnsettled: true } : {}),
             ...(mergedOpIds.length > 0 ? { unsettledRegisterOpIds: mergedOpIds } : {}),
@@ -1059,11 +1243,27 @@ export async function getRegisteredLiveActivityTargets(
       }
     }
 
-    for (const pending of await getPendingPushUnregisters(srv)) {
+    const pendingRes = await getPendingPushUnregistersStatus(srv);
+    if (pendingRes.status === 'unavailable') storageUnavailable = true;
+    const pendingList = pendingRes.status === 'ok'
+      ? pendingRes.items
+      : (inMemoryPendingUnregisters.get(srv) ?? []);
+    for (const pending of pendingList) {
       if (pending.targetKind !== 'live_activity' || pending.pushUnregistered) continue;
       if (cleanUserId && pending.userId && pending.userId !== cleanUserId) continue;
       const dedup = `${pending.serverUrl}|${pending.userId ?? ''}|${pending.token}`;
       const existing = results.get(dedup);
+      if (
+        pending.cleanupKind === 'history'
+        && existing
+        && existing.cleanupKind !== 'history'
+        && (
+          existing.generation > (pending.registrationGeneration ?? 0)
+          || (existing.updatedAt ?? 0) > pending.updatedAt
+        )
+      ) {
+        continue;
+      }
       results.set(dedup, {
         token: pending.token,
         tokenKind: pending.liveActivityTokenKind ?? existing?.tokenKind ?? 'update',
@@ -1082,7 +1282,49 @@ export async function getRegisteredLiveActivityTargets(
     }
   }
 
-  return [...results.values()];
+  return { targets: [...results.values()], storageUnavailable };
+}
+
+export async function getRegisteredLiveActivityTargets(
+  serverUrl?: string | null,
+  userId?: string | null,
+): Promise<RegisteredLiveActivityTarget[]> {
+  return (await getRegisteredLiveActivityTargetsWithStatus(serverUrl, userId)).targets;
+}
+
+export async function isHistoryTargetSuperseded(
+  targetKind: 'push' | 'live_activity',
+  snapshot: {
+    serverUrl: string;
+    userId?: string | null;
+    token: string;
+    registrationGeneration?: number;
+    generation?: number;
+    updatedAt?: number;
+  },
+): Promise<boolean> {
+  const normalized = normalizeCredentialServerUrl(snapshot.serverUrl) ?? snapshot.serverUrl.replace(/\/+$/, '');
+  const cleanUserId = typeof snapshot.userId === 'string' && snapshot.userId.trim() ? snapshot.userId.trim() : null;
+  const snapGen = snapshot.registrationGeneration ?? snapshot.generation ?? 0;
+  const snapAt = snapshot.updatedAt ?? 0;
+
+  if (targetKind === 'push') {
+    const { targets } = await getRegisteredPushTargetsWithStatus(normalized, cleanUserId);
+    return targets.some((t) =>
+      t.token === snapshot.token
+      && t.userId === cleanUserId
+      && t.cleanupKind !== 'history'
+      && t.pushUnregistered !== true
+      && (t.generation > snapGen || (t.updatedAt ?? 0) > snapAt),
+    );
+  }
+  const { targets } = await getRegisteredLiveActivityTargetsWithStatus(normalized, cleanUserId);
+  return targets.some((t) =>
+    t.token === snapshot.token
+    && (t.userId ?? null) === cleanUserId
+    && t.cleanupKind !== 'history'
+    && (t.generation > snapGen || (t.updatedAt ?? 0) > snapAt),
+  );
 }
 
 export async function clearRegisteredLiveActivityTarget(
@@ -1098,6 +1340,7 @@ export async function clearRegisteredLiveActivityTarget(
     if (cleanUserId && item.userId && item.userId !== cleanUserId) continue;
     if (token && item.token !== token) continue;
     if (guard?.maxGeneration !== undefined && item.generation > guard.maxGeneration) continue;
+    if (guard?.recordedBeforeAt !== undefined && (item.updatedAt ?? 0) > guard.recordedBeforeAt) continue;
     inMemoryLiveActivityTargets.delete(key);
   }
 
@@ -1108,9 +1351,9 @@ export async function clearRegisteredLiveActivityTarget(
   for (const storageKey of keysToCheck) {
     await enqueueStorageOp(`la:${storageKey}`, async () => {
       try {
-        const raw = await readStoredValue(storageKey);
-        if (!raw) return;
-        const parsed = JSON.parse(raw) as unknown;
+        const rawRes = await readStoredValueWithStatus(storageKey);
+        if (rawRes.status === 'unavailable' || !rawRes.value) return;
+        const parsed = JSON.parse(rawRes.value) as unknown;
         if (!Array.isArray(parsed)) {
           await removeStoredValue(storageKey);
           return;
@@ -1120,8 +1363,9 @@ export async function clearRegisteredLiveActivityTarget(
               if (!item || typeof item !== 'object') return false;
               const rec = item as Partial<RegisteredLiveActivityTarget>;
               const matchesUser = !cleanUserId || !rec.userId || rec.userId === cleanUserId;
-              const notNewer = guard?.maxGeneration === undefined || typeof rec.generation !== 'number' || rec.generation <= guard.maxGeneration;
-              return !(matchesUser && rec.token === token && notNewer);
+              const notNewerGen = guard?.maxGeneration === undefined || typeof rec.generation !== 'number' || rec.generation <= guard.maxGeneration;
+              const notNewerTime = guard?.recordedBeforeAt === undefined || typeof rec.updatedAt !== 'number' || rec.updatedAt <= guard.recordedBeforeAt;
+              return !(matchesUser && rec.token === token && notNewerGen && notNewerTime);
             })
           : [];
         if (remaining.length === 0) {
@@ -1134,7 +1378,10 @@ export async function clearRegisteredLiveActivityTarget(
       }
     });
   }
-  await clearPendingPushUnregister(normalized, cleanUserId, token, 'live_activity');
+  await clearPendingPushUnregister(normalized, cleanUserId, token, 'live_activity', {
+    maxGeneration: guard?.maxGeneration,
+    recordedBeforeAt: guard?.recordedBeforeAt,
+  });
   if (cleanUserId) {
     await removeKnownPushUser(normalized, cleanUserId);
   }
@@ -1145,4 +1392,5 @@ export function resetPushTokenRegistryForTests(): void {
   inMemoryLiveActivityTargets.clear();
   inMemoryPendingUnregisters.clear();
   storageQueues.clear();
+  targetOperationQueues.clear();
 }

@@ -636,16 +636,20 @@ import {
   initializeServerScopedAuth,
 } from './biometric-auth.js';
 import {
+  captureSavedAccountSnapshots,
   clearActiveAccountSession,
   getActiveAccountId,
   getSavedAccountCredentials,
+  getSavedAccountCredentialsStatus,
   listSavedAccounts,
   removeSavedAccount,
+  removeSavedAccountIfSnapshotMatches,
   clearAllSavedAccounts,
   runWithServerAuthStorageLock,
   storeAccountCredentials,
   switchActiveAccount,
   syncSavedAccountProfile,
+  type SavedAccountSlotSnapshot,
 } from './biometric-auth-v3.js';
 import { preparePushNotificationsForAccountSwitch } from './push-account-switch.js';
 import {
@@ -1988,6 +1992,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       clearPendingWebDeepLink();
     }
     const activeAuthUserId = authRef.current?.userId ?? null;
+    const clearSnapshotsPromise: Promise<SavedAccountSlotSnapshot[]> = (
+      isNative() && !options?.preserveCredentials && options?.credentialServerUrl && activeAuthUserId
+    )
+      ? captureSavedAccountSnapshots(options.credentialServerUrl, [activeAuthUserId])
+        .then((snaps) => snaps.filter((s) => s.userId === activeAuthUserId))
+        .catch(() => [])
+      : Promise.resolve([]);
     // A shared hash is only a navigation intent. Everything learned under the
     // expired identity is discarded before asynchronous credential cleanup.
     setAuth(null);
@@ -2076,14 +2087,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     try {
       // If an invalidated login was already inside a native credential write,
       // let it settle first so this cleanup is guaranteed to be the last writer.
-      await Promise.allSettled([...staleAuthAttempts, stopPushPromise]);
+      const [clearSnapshots] = await Promise.all([
+        clearSnapshotsPromise,
+        Promise.allSettled([...staleAuthAttempts, stopPushPromise]),
+      ]);
       if (loginCommitGenerationRef.current !== clearLoginGen) {
+        if (!options?.preserveCredentials && isNative() && options?.credentialServerUrl && clearSnapshots.length > 0) {
+          await runWithServerAuthStorageLock(options.credentialServerUrl, async () => {
+            for (const snap of clearSnapshots) {
+              await removeSavedAccountIfSnapshotMatches(options.credentialServerUrl, snap).catch(() => {});
+            }
+          });
+        }
         return;
       }
       if (!options?.preserveCredentials) {
         if (isNative()) {
           await runWithServerAuthStorageLock(options?.credentialServerUrl, async () => {
-            if (loginCommitGenerationRef.current !== clearLoginGen) return;
+            if (loginCommitGenerationRef.current !== clearLoginGen) {
+              for (const snap of clearSnapshots) {
+                await removeSavedAccountIfSnapshotMatches(options?.credentialServerUrl, snap).catch(() => {});
+              }
+              return;
+            }
             await clearStoredAuthForServer(options?.credentialServerUrl, activeAuthUserId, { clearActiveSession: true });
           });
         } else {
@@ -14826,6 +14852,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     authRef.current = null;
     try {
       if (isNative()) {
+        const departingSnapshots = (credentialServerUrl && activeUserId)
+          ? await captureSavedAccountSnapshots(credentialServerUrl, [activeUserId])
+            .then((snaps) => snaps.filter((s) => s.userId === activeUserId))
+            .catch(() => [])
+          : [];
         const logoutPrep = await prepareNativeLogoutPushAndKeyRevocation({
           serverUrl: credentialServerUrl,
           activeUserId,
@@ -14835,15 +14866,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           setAccountSwitchError(trans('account.switch_error_generic'));
         }
         // Wait for any already-started auth attempt on this server to finish or abort,
-        // then record any pending push unregister and clear active session inside the per-server lock.
+        // then record any pending push unregister and clear departed account inside the per-server lock.
         await Promise.allSettled(staleAuthAttempts);
         await runWithServerAuthStorageLock(credentialServerUrl, async () => {
           for (const item of logoutPrep.pendingItems) {
             await recordPendingPushUnregister(item);
           }
-          if (loginCommitGenerationRef.current !== logoutLoginGen) return;
+          if (loginCommitGenerationRef.current !== logoutLoginGen) {
+            for (const snap of departingSnapshots) {
+              await removeSavedAccountIfSnapshotMatches(credentialServerUrl, snap).catch(() => {});
+            }
+            return;
+          }
           await clearStoredAuthForServer(credentialServerUrl, activeUserId, { clearActiveSession: true });
         });
+        if (loginCommitGenerationRef.current !== logoutLoginGen) {
+          await refreshSavedAccounts().catch(() => {});
+        }
       } else {
         await Promise.allSettled(staleAuthAttempts);
         if (loginCommitGenerationRef.current === logoutLoginGen) {
@@ -14895,8 +14934,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && (authRef.current?.baseUrl ?? nativeServerUrlRef.current) === targetServerUrl;
 
       // Read target credentials WITHOUT mutating active state or global API key before verification succeeds.
-      const creds = await getSavedAccountCredentials(targetServerUrl, targetUserId);
+      const credsRes = await getSavedAccountCredentialsStatus(targetServerUrl, targetUserId);
       if (!isCurrentNativeContext()) return;
+      if (credsRes.status === 'unavailable') {
+        setAccountSwitchError(trans('account.switch_error_generic'));
+        return;
+      }
+      const creds = credsRes.credentials;
       if (!creds) {
         await runWithServerAuthStorageLock(targetServerUrl, async () => {
           if (!isCurrentNativeContext()) return;
@@ -15035,6 +15079,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     authRef.current = null;
     try {
       if (isNative() && targetServerUrl) {
+        const departingSnapshots = await captureSavedAccountSnapshots(targetServerUrl, [activeUserId]).catch(() => []);
         const logoutPrep = await prepareNativeLogoutPushAndKeyRevocation({
           serverUrl: targetServerUrl,
           activeUserId,
@@ -15048,9 +15093,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           for (const item of logoutPrep.pendingItems) {
             await recordPendingPushUnregister(item);
           }
-          if (loginCommitGenerationRef.current !== signOutLoginGen) return;
+          if (loginCommitGenerationRef.current !== signOutLoginGen) {
+            for (const snap of departingSnapshots) {
+              await removeSavedAccountIfSnapshotMatches(targetServerUrl, snap).catch(() => {});
+            }
+            return;
+          }
           await clearAllSavedAccounts(targetServerUrl).catch(() => {});
         });
+        if (loginCommitGenerationRef.current !== signOutLoginGen) {
+          await refreshSavedAccounts().catch(() => {});
+        }
       } else {
         await Promise.allSettled(staleAuthAttempts);
         if (loginCommitGenerationRef.current === signOutLoginGen) {
