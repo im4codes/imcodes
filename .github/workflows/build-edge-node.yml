@@ -43,6 +43,9 @@ jobs:
   test-edge:
     name: edge test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: "${{ (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/master') && matrix.os == 'macos-15') && format('macos-lane-edge-smoke-{0}-{1}', github.ref, github.sha) || format('build-edge-node-test-{0}-{1}', github.run_id, matrix.os) }}"
+      cancel-in-progress: false
     timeout-minutes: 30
     strategy:
       fail-fast: false

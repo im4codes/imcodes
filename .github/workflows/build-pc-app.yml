@@ -106,6 +106,9 @@ jobs:
     needs: check-shell
     if: needs.check-shell.outputs.should_build == 'true'
     runs-on: macos-26
+    concurrency:
+      group: "${{ (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/master')) && format('macos-lane-app-speech-{0}-{1}', github.ref, github.sha) || format('build-pc-app-macos-{0}', github.run_id) }}"
+      cancel-in-progress: false
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

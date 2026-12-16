@@ -20,11 +20,16 @@ import { computeAndroidInputsHash } from '../scripts/android-inputs-hash.mjs';
 const execFile = promisify(execFileCb);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
+type JobConcurrency = {
+  group?: string;
+  'cancel-in-progress'?: boolean;
+};
 type Job = {
   name?: string;
   if?: string;
   'runs-on'?: string;
   needs?: string | string[];
+  concurrency?: JobConcurrency;
   'timeout-minutes'?: number;
   'continue-on-error'?: boolean;
   strategy?: {
@@ -633,7 +638,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
     // Sibling mobile-speech workflow triggers on speech paths for both push and pull_request.
     const mobileSpeech = parse(readFileSync('.github/workflows/mobile-speech.yml', 'utf8')) as {
-      on?: { push?: { paths?: string[] }; pull_request?: { paths?: string[] } };
+      on?: { push?: { branches?: string[]; paths?: string[] }; pull_request?: { paths?: string[] } };
       jobs: Record<string, Job>;
     };
     const mobileMacJobs = Object.values(mobileSpeech.jobs).filter((job) => (job['runs-on'] ?? '').startsWith('macos-'));
@@ -645,10 +650,12 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
     // Sibling edge workflow also triggers on edge paths across push, pull_request, workflow_dispatch, and tags.
     const buildEdgeNode = parse(readFileSync('.github/workflows/build-edge-node.yml', 'utf8')) as {
+      on?: { push?: { branches?: string[]; paths?: string[] }; pull_request?: { paths?: string[] } };
       concurrency?: { group?: string; 'cancel-in-progress'?: unknown };
       jobs: Record<string, {
         if?: string;
         needs?: string | string[];
+        concurrency?: JobConcurrency;
         strategy?: { matrix?: { include?: Array<{ os?: string; runner?: string; target?: string; rust_targets?: string; rust_target?: string }> } };
       }>;
     };
@@ -735,30 +742,27 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     const ciWave1MacCount = hasParallelWave1Start(jobs) ? macUnitMaxParallel + 1 : 1; // 2 concurrent core shards (max-parallel: 2) + 1 remote-desktop spec job = 3 Wave 1 macos-15 runners
     expect(ciWave1MacCount).toBe(3);
     const isArm64MacRunner = (label?: string) => Boolean(label && label.startsWith('macos-') && !label.endsWith('-intel'));
-    const edgeTestMacCount = edgeTestMac ? 1 : 0;
-    const wave1PushWithEdgeAndSpeech = ciWave1MacCount + edgeTestMacCount + mobileMacJobs.length;
-    expect(wave1PushWithEdgeAndSpeech).toBeLessThanOrEqual(5);
-
-    const wave2PushWithEdgeAndSpeech =
-      (waitsForMacUnit(cneJob) ? 1 : 0) +
-      (waitsForMacUnit(edgeExecutablesJob) ? 1 : 0) +
-      edgeTestMacCount +
-      mobileMacJobs.length;
-    const wave2PrWithEdgeAndSpeech =
-      (isRdEnabledForRef('refs/pull/42/merge') && waitsForMacUnit(rd) ? 1 : 0) +
-      edgeTestMacCount +
-      mobileMacJobs.length;
-    expect(wave2PushWithEdgeAndSpeech).toBeLessThanOrEqual(5);
-    expect(wave2PrWithEdgeAndSpeech).toBeLessThanOrEqual(5);
 
     const installSmoke = parse(readFileSync('.github/workflows/install-smoke.yml', 'utf8')) as {
-      jobs: Record<string, { strategy?: { matrix?: { os?: string[] } }; steps?: Array<{ if?: string; run?: string }> }>;
+      on?: { push?: { branches?: string[]; paths?: string[] }; pull_request?: { paths?: string[] } };
+      jobs: Record<string, {
+        concurrency?: JobConcurrency;
+        strategy?: { matrix?: { os?: string[] } };
+        steps?: Array<{ if?: string; run?: string }>;
+      }>;
     };
     const smokeOs = installSmoke.jobs['install-smoke']!.strategy?.matrix?.os ?? [];
     expect(smokeOs).toContain('macos-15');
     expect(smokeOs).not.toContain('macos-latest');
     expect(smokeOs).not.toContain('macos-15-intel');
     expect(installSmoke.jobs['install-smoke']!.steps?.some((s) => s.if === "runner.os == 'macOS'")).toBe(true);
+
+    const buildPcApp = parse(readFileSync('.github/workflows/build-pc-app.yml', 'utf8')) as {
+      on?: { push?: { branches?: string[]; paths?: string[] }; pull_request?: { paths?: string[] } };
+      jobs: Record<string, Job>;
+    };
+    const pcAppMacJob = buildPcApp.jobs['build-macos']!;
+    expect(pcAppMacJob['runs-on']).toBe('macos-26');
 
     // Zero macos-15-intel jobs remain across .github/workflows/.
     for (const wfPath of globSync('.github/workflows/*.{yml,yaml}', { cwd: REPO_ROOT })) {
@@ -774,32 +778,224 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(releaseVersionScript).not.toContain('"runner":"macos-15-intel"');
     expect(releaseVersionScript).not.toContain('"runner":"macos-26"');
 
-    // Wave-isolated peak simultaneous macOS ARM64 jobs across ci.yml, build-edge-node.yml, and mobile-speech.yml:
-    // Wave 1 runs macos-unit-tests (2 shards on macos-15) + macos-remote-desktop-tests (1 job on macos-15) = 3 arm64;
-    // worst-case concurrent edge (1) + mobile-speech (1) reaches 5 <= 5.
-    // Wave 2 (strictly separated by needs: [macos-unit-tests, macos-remote-desktop-tests]) runs at most
-    // controlled-node-executables (1) + controlled-node-edge-executables (1) + overlapping edge (1) + speech (1) = 4 <= 5 on pushes,
-    // and macos-remote-desktop-components (1) + overlapping edge (1) + speech (1) = 3 <= 5 on PRs.
+    // Evaluate cross-workflow job-level concurrency groups on side macOS jobs:
+    // On dev/master push ONLY, test-edge (macos-15) & install-smoke (macos-15) share Lane A,
+    // and mobile-speech (macos-26) & build-pc-app build-macos (macos-26) share Lane B,
+    // both with cancel-in-progress: false and ref+sha scoping so concurrent pushes/non-macOS matrix legs never block.
+    const evalJobConcurrencyGroup = (
+      concurrency: JobConcurrency | undefined,
+      ctx: { eventName: string; ref: string; sha: string; runId: string; matrixOs?: string },
+    ): string | null => {
+      if (!concurrency?.group || concurrency['cancel-in-progress'] !== false) return null;
+      const exprMatch = concurrency.group.trim().match(/^\$\{\{\s*(.+?)\s*\}\}$/u);
+      if (!exprMatch) return concurrency.group;
+      const parts = exprMatch[1]!.trim().match(/^(.+?)\s*&&\s*format\(([^)]+)\)\s*\|\|\s*format\(([^)]+)\)$/u);
+      if (!parts) {
+        throw new Error(`Unsupported concurrency expression format: ${concurrency.group}`);
+      }
+      const [, condRaw, whenTrueRaw, whenFalseRaw] = parts;
+      const vars: Record<string, string> = {
+        'github.event_name': ctx.eventName,
+        'github.ref': ctx.ref,
+        'github.sha': ctx.sha,
+        'github.run_id': ctx.runId,
+        'matrix.os': ctx.matrixOs ?? '',
+      };
+      const stripOuterParens = (input: string): string => {
+        let s = input.trim();
+        while (s.startsWith('(') && s.endsWith(')')) {
+          let depth = 0;
+          let wrapsAll = true;
+          for (let i = 0; i < s.length; i++) {
+            if (s[i] === '(') depth++;
+            else if (s[i] === ')') depth--;
+            if (depth === 0 && i < s.length - 1) {
+              wrapsAll = false;
+              break;
+            }
+          }
+          if (!wrapsAll || depth !== 0) break;
+          s = s.slice(1, -1).trim();
+        }
+        return s;
+      };
+      const evalCond = (raw: string): boolean => {
+        const s = stripOuterParens(raw);
+        let depth = 0;
+        for (let i = 0; i < s.length - 1; i++) {
+          if (s[i] === '(') depth++;
+          else if (s[i] === ')') depth--;
+          else if (depth === 0 && s.slice(i, i + 2) === '||') {
+            return evalCond(s.slice(0, i)) || evalCond(s.slice(i + 2));
+          }
+        }
+        depth = 0;
+        for (let i = 0; i < s.length - 1; i++) {
+          if (s[i] === '(') depth++;
+          else if (s[i] === ')') depth--;
+          else if (depth === 0 && s.slice(i, i + 2) === '&&') {
+            return evalCond(s.slice(0, i)) && evalCond(s.slice(i + 2));
+          }
+        }
+        const eqMatch = s.match(/^([a-z0-9_.]+)\s*==\s*'([^']*)'$/u);
+        if (eqMatch) return vars[eqMatch[1]!] === eqMatch[2]!;
+        throw new Error(`Unsupported condition clause: ${s}`);
+      };
+      const evalFormat = (raw: string): string => {
+        const args = raw.split(',').map((a) => a.trim());
+        const template = args[0]!.replace(/^'|'$/gu, '');
+        return template.replace(/\{(\d+)\}/gu, (_, idx: string) => vars[args[Number(idx) + 1]!] ?? '');
+      };
+      return evalCond(condRaw!) ? evalFormat(whenTrueRaw!) : evalFormat(whenFalseRaw!);
+    };
+
+    const edgeTestJob = buildEdgeNode.jobs['test-edge']!;
+    const installSmokeJob = installSmoke.jobs['install-smoke']!;
+    const mobileSpeechJob = mobileMacJobs[0]!;
+
+    for (const [label, job] of [
+      ['build-edge-node.test-edge', edgeTestJob],
+      ['install-smoke.install-smoke', installSmokeJob],
+      ['mobile-speech.ios-simulator', mobileSpeechJob],
+      ['build-pc-app.build-macos', pcAppMacJob],
+    ] as const) {
+      expect(job.concurrency?.['cancel-in-progress'], `${label} cancel-in-progress`).toBe(false);
+    }
+
+    for (const ref of ['refs/heads/dev', 'refs/heads/master']) {
+      const sha1 = '11111111';
+      const sha2 = '22222222';
+      const edgeGroup = evalJobConcurrencyGroup(edgeTestJob.concurrency, {
+        eventName: 'push', ref, sha: sha1, runId: 'r1', matrixOs: 'macos-15',
+      });
+      const smokeGroup = evalJobConcurrencyGroup(installSmokeJob.concurrency, {
+        eventName: 'push', ref, sha: sha1, runId: 'r2', matrixOs: 'macos-15',
+      });
+      const speechGroup = evalJobConcurrencyGroup(mobileSpeechJob.concurrency, {
+        eventName: 'push', ref, sha: sha1, runId: 'r3',
+      });
+      const pcAppGroup = evalJobConcurrencyGroup(pcAppMacJob.concurrency, {
+        eventName: 'push', ref, sha: sha1, runId: 'r4',
+      });
+      expect(edgeGroup).toBe(`macos-lane-edge-smoke-${ref}-${sha1}`);
+      expect(smokeGroup).toBe(edgeGroup);
+      expect(speechGroup).toBe(`macos-lane-app-speech-${ref}-${sha1}`);
+      expect(pcAppGroup).toBe(speechGroup);
+      expect(edgeGroup).not.toBe(speechGroup);
+
+      // Different commits isolate cleanly, and non-macOS matrix legs stay independent.
+      expect(evalJobConcurrencyGroup(edgeTestJob.concurrency, {
+        eventName: 'push', ref, sha: sha2, runId: 'r5', matrixOs: 'macos-15',
+      })).not.toBe(edgeGroup);
+      expect(evalJobConcurrencyGroup(edgeTestJob.concurrency, {
+        eventName: 'push', ref, sha: sha1, runId: 'r1', matrixOs: 'ubuntu-latest',
+      })).not.toBe(edgeGroup);
+      expect(evalJobConcurrencyGroup(installSmokeJob.concurrency, {
+        eventName: 'push', ref, sha: sha1, runId: 'r2', matrixOs: 'windows-latest',
+      })).not.toBe(smokeGroup);
+    }
+
+    // PR, main push, tags, and workflow_dispatch keep distinct per-run groups.
+    expect(evalJobConcurrencyGroup(edgeTestJob.concurrency, {
+      eventName: 'pull_request', ref: 'refs/pull/42/merge', sha: '11111111', runId: 'r10', matrixOs: 'macos-15',
+    })).toBe('build-edge-node-test-r10-macos-15');
+    expect(evalJobConcurrencyGroup(mobileSpeechJob.concurrency, {
+      eventName: 'pull_request', ref: 'refs/pull/42/merge', sha: '11111111', runId: 'r11',
+    })).toBe('mobile-speech-job-r11');
+    expect(evalJobConcurrencyGroup(pcAppMacJob.concurrency, {
+      eventName: 'push', ref: 'refs/tags/pc-app-v1.0.0', sha: '11111111', runId: 'r12',
+    })).toBe('build-pc-app-macos-r12');
+    expect(evalJobConcurrencyGroup(installSmokeJob.concurrency, {
+      eventName: 'workflow_dispatch', ref: 'refs/heads/dev', sha: '11111111', runId: 'r13', matrixOs: 'macos-15',
+    })).toBe('install-smoke-job-r13-macos-15');
+
     const cneMacMatch = releaseVersionScript.match(/\{"key":"macos","runner":"([^"]+)","artifact":"imcodes-node-macos"\}/u);
     const cneMacRunner = cneMacMatch?.[1];
     expect(cneMacRunner).toBe('macos-15');
-    const wave1Arm64Concurrency =
-      (isArm64MacRunner(macUnit['runs-on']) ? macUnitMaxParallel : 0) +
-      (isArm64MacRunner(macRdTests['runs-on']) ? 1 : 0) +
-      (isArm64MacRunner(edgeTestMac?.os) ? 1 : 0) +
-      mobileMacJobs.filter((job) => isArm64MacRunner(job['runs-on'])).length;
-    const wave2PushArm64Concurrency =
-      (waitsForMacUnit(cneJob) && isArm64MacRunner(cneMacRunner) ? 1 : 0) +
-      (waitsForMacUnit(edgeExecutablesJob) && isArm64MacRunner(edgeExecMac?.runner) ? 1 : 0) +
-      (isArm64MacRunner(edgeTestMac?.os) ? 1 : 0) +
-      mobileMacJobs.filter((job) => isArm64MacRunner(job['runs-on'])).length;
-    const wave2PrArm64Concurrency =
-      (isRdEnabledForRef('refs/pull/42/merge') && waitsForMacUnit(rd) && isArm64MacRunner(rd['runs-on']) ? 1 : 0) +
-      (isArm64MacRunner(edgeTestMac?.os) ? 1 : 0) +
-      mobileMacJobs.filter((job) => isArm64MacRunner(job['runs-on'])).length;
-    expect(wave1Arm64Concurrency).toBeLessThanOrEqual(5);
-    expect(wave2PushArm64Concurrency).toBeLessThanOrEqual(5);
-    expect(wave2PrArm64Concurrency).toBeLessThanOrEqual(5);
+
+    type OverlapDrop = Partial<Record<'edgeTest' | 'installSmoke' | 'mobileSpeech' | 'buildPcApp', boolean>>;
+    const countWorstCaseConcurrentMacosRunners = (
+      wave: 'wave1' | 'wave2',
+      trigger: { eventName: 'push'; branch: 'dev' | 'master' | 'main' } | { eventName: 'pull_request' },
+      dropConcurrency: OverlapDrop = {},
+    ) => {
+      const ref = trigger.eventName === 'push' ? `refs/heads/${trigger.branch}` : 'refs/pull/42/merge';
+      const matchesTrigger = (wfOn?: { push?: { branches?: string[] }; pull_request?: unknown }) => (
+        trigger.eventName === 'push'
+          ? Boolean(wfOn?.push?.branches?.includes(trigger.branch))
+          : Boolean(wfOn?.pull_request)
+      );
+
+      let ciCount = 0;
+      if (wave === 'wave1') {
+        ciCount = (isArm64MacRunner(macUnit['runs-on']) ? macUnitMaxParallel : 0) + (isArm64MacRunner(macRdTests['runs-on']) ? 1 : 0);
+      } else if (trigger.eventName === 'push') {
+        ciCount =
+          (waitsForMacUnit(cneJob) && isArm64MacRunner(cneMacRunner) ? 1 : 0) +
+          (waitsForMacUnit(edgeExecutablesJob) && isArm64MacRunner(edgeExecMac?.runner) ? 1 : 0);
+      } else {
+        ciCount = isRdEnabledForRef(ref) && waitsForMacUnit(rd) && isArm64MacRunner(rd['runs-on']) ? 1 : 0;
+      }
+
+      const sideJobs: Array<{ key: keyof OverlapDrop; active: boolean; concurrency?: JobConcurrency; matrixOs?: string }> = [
+        {
+          key: 'edgeTest',
+          active: matchesTrigger(buildEdgeNode.on) && isArm64MacRunner(edgeTestMac?.os),
+          concurrency: dropConcurrency.edgeTest ? undefined : edgeTestJob.concurrency,
+          matrixOs: edgeTestMac?.os,
+        },
+        {
+          key: 'installSmoke',
+          active: matchesTrigger(installSmoke.on) && smokeOs.some((os) => isArm64MacRunner(os)),
+          concurrency: dropConcurrency.installSmoke ? undefined : installSmokeJob.concurrency,
+          matrixOs: smokeOs.find((os) => isArm64MacRunner(os)),
+        },
+        {
+          key: 'mobileSpeech',
+          active: matchesTrigger(mobileSpeech.on) && isArm64MacRunner(mobileSpeechJob['runs-on']),
+          concurrency: dropConcurrency.mobileSpeech ? undefined : mobileSpeechJob.concurrency,
+        },
+        {
+          key: 'buildPcApp',
+          active: matchesTrigger(buildPcApp.on) && isArm64MacRunner(pcAppMacJob['runs-on']),
+          concurrency: dropConcurrency.buildPcApp ? undefined : pcAppMacJob.concurrency,
+        },
+      ];
+
+      const activeGroups = new Set<string>();
+      let ungroupedCount = 0;
+      for (const [idx, job] of sideJobs.entries()) {
+        if (!job.active) continue;
+        const group = evalJobConcurrencyGroup(job.concurrency, {
+          eventName: trigger.eventName,
+          ref,
+          sha: 'deadbeef',
+          runId: `run-${idx}`,
+          matrixOs: job.matrixOs,
+        });
+        if (group) activeGroups.add(group);
+        else ungroupedCount += 1;
+      }
+      return ciCount + activeGroups.size + ungroupedCount;
+    };
+
+    // Wave-isolated peak simultaneous macOS runners across all workflows (ci + edge + install-smoke + mobile-speech + build-pc-app):
+    expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'dev' })).toBe(5);
+    expect(countWorstCaseConcurrentMacosRunners('wave2', { eventName: 'push', branch: 'dev' })).toBe(4);
+    expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'master' })).toBe(5);
+    expect(countWorstCaseConcurrentMacosRunners('wave2', { eventName: 'push', branch: 'master' })).toBe(4);
+    expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'main' })).toBe(4);
+    expect(countWorstCaseConcurrentMacosRunners('wave2', { eventName: 'push', branch: 'main' })).toBe(3);
+    expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'pull_request' })).toBe(5);
+    expect(countWorstCaseConcurrentMacosRunners('wave2', { eventName: 'pull_request' })).toBe(3);
+
+    // Counterexamples: removing cross-workflow mutual exclusion from any single dev/master job exceeds the 5-runner cap.
+    expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'dev' }, { installSmoke: true })).toBe(6);
+    expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'dev' }, { edgeTest: true })).toBe(6);
+    expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'dev' }, { buildPcApp: true })).toBe(6);
+    expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'dev' }, { mobileSpeech: true })).toBe(6);
+    expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'dev' }, { installSmoke: true, buildPcApp: true })).toBe(7);
+    expect(countWorstCaseConcurrentMacosRunners('wave2', { eventName: 'push', branch: 'dev' }, { installSmoke: true, buildPcApp: true })).toBe(6);
 
     const cneRestoreLlvm = cneJob.steps.find((s) => s.name === 'Restore the pinned Chromium LLVM Intel host toolchain');
     const cneInstallLlvm = cneJob.steps.find((s) => s.name === 'Install the pinned Chromium LLVM Intel host toolchain');

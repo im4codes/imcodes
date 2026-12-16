@@ -59,6 +59,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: "${{ (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/master') && matrix.os == 'macos-15') && format('macos-lane-edge-smoke-{0}-{1}', github.ref, github.sha) || format('install-smoke-job-{0}-{1}', github.run_id, matrix.os) }}"
+      cancel-in-progress: false
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2-10 min, Windows max 13.9).
     timeout-minutes: 30
     steps:
