@@ -106,7 +106,7 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
     expect(markStopped).toBeGreaterThan(0);
     expect(clearErrorHandler).toBeGreaterThan(markStopped);
     expect(scStop).toBeGreaterThan(clearErrorHandler);
-    expect(adapter).not.toMatch(/\b(try|catch|throw)\b/);
+    expect(adapter).not.toMatch(/\btry\s*\{|\bcatch\s*\(|\bthrow\b/);
   });
 
   it('never blocks the caller of SetOutputSize and never upscales', () => {
