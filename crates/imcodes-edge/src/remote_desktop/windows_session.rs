@@ -929,7 +929,7 @@ pub fn build_worker_command_line(
 mod win32 {
     use super::{
         build_pipe_security_sddl, build_windows_command_line, build_worker_command_line,
-        quote_windows_arg, select_console_session_plan, validate_user_sid_for_sddl,
+        select_console_session_plan, validate_user_sid_for_sddl,
         ConsoleSessionPlan, CuSessionProxySpec, WtsSessionCandidate, WtsSessionState,
         CU_SESSION_NONCE_ENV, CU_SESSION_PROXY_FLAG, LOCAL_SYSTEM_SID, SYSTEM_PIPE_SECURITY_SDDL,
     };
@@ -986,9 +986,9 @@ mod win32 {
     const OPEN_EXISTING: DWORD = 3;
     const CREATE_NEW: DWORD = 1;
     const FILE_ATTRIBUTE_NORMAL: DWORD = 0x0000_0080;
-    #[cfg(test)]
+    const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
     const SYNCHRONIZE: DWORD = 0x0010_0000;
-    #[cfg(test)]
+    const PROCESS_TERMINATE: DWORD = 0x0001;
     const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
     const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
@@ -1116,6 +1116,21 @@ mod win32 {
         PeakJobMemoryUsed: usize,
     }
 
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct PROCESSENTRY32W {
+        dwSize: DWORD,
+        cntUsage: DWORD,
+        th32ProcessID: DWORD,
+        th32DefaultHeapID: usize,
+        th32ModuleID: DWORD,
+        cntThreads: DWORD,
+        th32ParentProcessID: DWORD,
+        pcPriClassBase: i32,
+        dwFlags: DWORD,
+        szExeFile: [u16; 260],
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> HANDLE;
@@ -1171,12 +1186,20 @@ mod win32 {
             lp_return_size: *mut usize,
         ) -> BOOL;
         fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
-        #[cfg(test)]
         fn OpenProcess(
             dwDesiredAccess: DWORD,
             bInheritHandle: BOOL,
             dwProcessId: DWORD,
         ) -> HANDLE;
+        fn CreateToolhelp32Snapshot(dwFlags: DWORD, th32ProcessID: DWORD) -> HANDLE;
+        fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+        fn Process32NextW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+        fn QueryFullProcessImageNameW(
+            hProcess: HANDLE,
+            dwFlags: DWORD,
+            lpExeName: LPWSTR,
+            lpdwSize: *mut DWORD,
+        ) -> BOOL;
         fn CreateProcessW(
             lpApplicationName: LPCWSTR,
             lpCommandLine: LPWSTR,
@@ -3079,8 +3102,18 @@ mod win32 {
         watch_ms: u64,
         exit_runtime_missing: i32,
     ) -> Result<WindowsHostLaunchOutcome, String> {
+        launch_windows_user_host_with_args(exe_path, &[], watch_ms, exit_runtime_missing)
+    }
+
+    pub fn launch_windows_user_host_with_args(
+        exe_path: &Path,
+        args: &[&str],
+        watch_ms: u64,
+        exit_runtime_missing: i32,
+    ) -> Result<WindowsHostLaunchOutcome, String> {
         if is_service_process() {
-            let cmd_line = quote_windows_arg(&exe_path.to_string_lossy());
+            let arg_strings: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let cmd_line = build_windows_command_line(exe_path, &arg_strings);
             let (proc_guard, _) = spawn_in_active_user_session_raw(exe_path, &cmd_line, false)?;
             let wait_rc = unsafe { WaitForSingleObject(proc_guard.as_raw(), watch_ms as DWORD) };
             if wait_rc == WAIT_TIMEOUT {
@@ -3099,6 +3132,7 @@ mod win32 {
         }
 
         let mut child = std::process::Command::new(exe_path)
+            .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -3126,6 +3160,116 @@ mod win32 {
                 Err(e) => return Err(format!("wait_host_failed:{e}")),
             }
         }
+    }
+
+    fn normalize_windows_cmp_path(path: &Path) -> String {
+        let s = path.to_string_lossy();
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        stripped.replace('/', "\\").to_ascii_lowercase()
+    }
+
+    fn query_process_image_path(proc_handle: HANDLE) -> Option<String> {
+        let mut buf = vec![0u16; 1024];
+        let mut len: DWORD = buf.len() as DWORD;
+        let ok = unsafe { QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len) };
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..len as usize]);
+        Some(normalize_windows_cmp_path(Path::new(&s)))
+    }
+
+    fn find_pids_in_dir(dir_prefix_norm: &str) -> Vec<DWORD> {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let _snap_guard = OwnedHandle::from_raw(snap);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as DWORD,
+            cntUsage: 0,
+            th32ProcessID: 0,
+            th32DefaultHeapID: 0,
+            th32ModuleID: 0,
+            cntThreads: 0,
+            th32ParentProcessID: 0,
+            pcPriClassBase: 0,
+            dwFlags: 0,
+            szExeFile: [0; 260],
+        };
+        let mut pids = Vec::new();
+        let self_pid = unsafe { GetCurrentProcessId() };
+        if unsafe { Process32FirstW(snap, &mut entry) } == 0 {
+            return pids;
+        }
+        loop {
+            if entry.th32ProcessID > 0 && entry.th32ProcessID != self_pid {
+                let h = unsafe {
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID)
+                };
+                if !h.is_null() {
+                    let _h_guard = OwnedHandle::from_raw(h);
+                    if let Some(img) = query_process_image_path(h) {
+                        if img.starts_with(dir_prefix_norm) {
+                            pids.push(entry.th32ProcessID);
+                        }
+                    }
+                }
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+        pids
+    }
+
+    /// Stops any running executable whose full path resides inside `dir` (such as `aidesk-local-ui.exe`).
+    /// Attempts graceful `--quit` in the active desktop session first so tray icons are removed via `NIM_DELETE`,
+    /// then terminates any remaining process locks under `dir`.
+    pub fn stop_windows_host_processes_in_dir(
+        dir: &Path,
+        exe_path: &Path,
+        quit_flag: &str,
+        exit_runtime_missing: i32,
+    ) -> usize {
+        let mut dir_prefix = normalize_windows_cmp_path(dir);
+        if !dir_prefix.ends_with('\\') {
+            dir_prefix.push('\\');
+        }
+        let mut pids = find_pids_in_dir(&dir_prefix);
+        if pids.is_empty() {
+            return 0;
+        }
+        if exe_path.is_file() && has_active_desktop_user_session() {
+            let _ = launch_windows_user_host_with_args(
+                exe_path,
+                &[quit_flag],
+                800,
+                exit_runtime_missing,
+            );
+            let wait_deadline = Instant::now() + Duration::from_millis(1200);
+            while Instant::now() < wait_deadline {
+                pids = find_pids_in_dir(&dir_prefix);
+                if pids.is_empty() {
+                    return 0;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let mut terminated = 0usize;
+        for pid in pids {
+            let h = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
+            if !h.is_null() {
+                let _h_guard = OwnedHandle::from_raw(h);
+                if unsafe { TerminateProcess(h, 0) } != 0 {
+                    unsafe {
+                        let _ = WaitForSingleObject(h, 1500);
+                    }
+                    terminated += 1;
+                }
+            }
+        }
+        terminated
     }
 
     pub fn create_restricted_temp_file(path: &Path) -> Result<std::fs::File, String> {
@@ -3336,11 +3480,12 @@ mod win32 {
 pub(crate) use win32::{
     active_desktop_user_sid, create_process_as_user_raw, create_restricted_temp_file,
     grant_path_access_to_user_sid, has_active_desktop_user_session, is_service_process,
-    launch_windows_user_host, prepare_system_session_launch, query_console_session_locked,
-    resolve_active_desktop_user_session_id, run_cu_session_proxy_cli,
+    launch_windows_user_host, launch_windows_user_host_with_args, prepare_system_session_launch,
+    query_console_session_locked, resolve_active_desktop_user_session_id, run_cu_session_proxy_cli,
     run_windows_unlock_worker_flag, spawn_in_active_user_session,
-    spawn_piped_in_active_user_session, spawn_piped_in_current_session, ActiveUserPipedProcess,
-    ActiveUserProcessGuard, OwnedHandle, WindowsHostLaunchOutcome,
+    spawn_piped_in_active_user_session, spawn_piped_in_current_session,
+    stop_windows_host_processes_in_dir, ActiveUserPipedProcess, ActiveUserProcessGuard, OwnedHandle,
+    WindowsHostLaunchOutcome,
 };
 #[cfg(all(windows, test))]
 pub(crate) use win32::is_pid_alive;

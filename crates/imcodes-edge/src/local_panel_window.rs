@@ -54,6 +54,10 @@ pub const LOCAL_PANEL_PENDING_LAUNCH_MS: u64 = 20_000;
 pub const LOCAL_PANEL_WINDOW_RECORD_TOLERANCE_MS: u64 = 5_000;
 
 #[allow(dead_code)]
+pub const LOCAL_PANEL_WINDOWS_TRAY_FLAG: &str = "--tray";
+#[allow(dead_code)]
+pub const LOCAL_PANEL_WINDOWS_QUIT_FLAG: &str = "--quit";
+#[allow(dead_code)]
 pub const LOCAL_PANEL_WINDOWS_EXIT_RUNTIME_MISSING: i32 = 3;
 #[allow(dead_code)]
 pub const LOCAL_PANEL_WINDOWS_LAUNCH_WAIT_MS: u64 = 2_000;
@@ -61,6 +65,10 @@ pub const LOCAL_PANEL_WINDOWS_LAUNCH_WAIT_MS: u64 = 2_000;
 pub const LOCAL_PANEL_WINDOWS_DIRECT_WATCH_MS: u64 = 1_500;
 #[allow(dead_code)]
 pub const LOCAL_PANEL_WINDOWS_RUNTIME_MISSING_REMEMBER_MS: u64 = 5 * 60_000;
+#[allow(dead_code)]
+pub const WINDOWS_TRAY_SESSION_POLL_INTERVAL_MS: u64 = 15_000;
+#[allow(dead_code)]
+pub const WINDOWS_TRAY_TRANSIENT_RETRY_MS: u64 = 60_000;
 
 pub const AIDESK_LOCAL_UI_ARTIFACT_DIRECTORY: &str = "aidesk-local-ui";
 pub const AIDESK_LOCAL_UI_MANIFEST_FILENAME: &str = "aidesk-local-ui.manifest.json";
@@ -1963,9 +1971,297 @@ where
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowsTrayLaunchState {
+    pub last_launched: Option<(u32, String)>,
+    pub runtime_missing_until_ms: u64,
+    pub transient_retry_after_ms: Option<(u32, String, u64)>,
+}
+
+impl WindowsTrayLaunchState {
+    pub fn invalidate_for_sidecar_update(&mut self) {
+        self.last_launched = None;
+        self.transient_retry_after_ms = None;
+        self.runtime_missing_until_ms = 0;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsTrayLaunchDecision<'a> {
+    NoActiveSession,
+    RuntimeMissingBackoff,
+    AlreadyLaunched,
+    TransientRetryBackoff,
+    Launch { session_id: u32, exe_sha256: &'a str },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsTrayLaunchResult {
+    Started,
+    RuntimeMissing,
+    TransientFailure,
+}
+
+/// Fast pre-check before touching disk or Authenticode verification: skips unnecessary polls when
+/// no desktop session is active, runtime-missing backoff is active, or the active session already launched.
+pub fn needs_tray_check_for_session(
+    state: &WindowsTrayLaunchState,
+    active_session_id: Option<u32>,
+    now_ms: u64,
+) -> bool {
+    let Some(sid) = active_session_id else {
+        return false;
+    };
+    if now_ms < state.runtime_missing_until_ms {
+        return false;
+    }
+    if state
+        .last_launched
+        .as_ref()
+        .is_some_and(|(launched_sid, _)| *launched_sid == sid)
+    {
+        return false;
+    }
+    if state
+        .transient_retry_after_ms
+        .as_ref()
+        .is_some_and(|(failed_sid, _, retry_at)| *failed_sid == sid && now_ms < *retry_at)
+    {
+        return false;
+    }
+    true
+}
+
+pub fn decide_windows_tray_launch<'a>(
+    state: &WindowsTrayLaunchState,
+    active_session_id: Option<u32>,
+    verified_sha256: &'a str,
+    now_ms: u64,
+) -> WindowsTrayLaunchDecision<'a> {
+    let Some(session_id) = active_session_id else {
+        return WindowsTrayLaunchDecision::NoActiveSession;
+    };
+    if now_ms < state.runtime_missing_until_ms {
+        return WindowsTrayLaunchDecision::RuntimeMissingBackoff;
+    }
+    if state
+        .last_launched
+        .as_ref()
+        .is_some_and(|(sid, sha)| *sid == session_id && sha == verified_sha256)
+    {
+        return WindowsTrayLaunchDecision::AlreadyLaunched;
+    }
+    if state
+        .transient_retry_after_ms
+        .as_ref()
+        .is_some_and(|(sid, sha, retry_at)| {
+            *sid == session_id && sha == verified_sha256 && now_ms < *retry_at
+        })
+    {
+        return WindowsTrayLaunchDecision::TransientRetryBackoff;
+    }
+    WindowsTrayLaunchDecision::Launch {
+        session_id,
+        exe_sha256: verified_sha256,
+    }
+}
+
+pub fn record_windows_tray_launch_result(
+    state: &mut WindowsTrayLaunchState,
+    session_id: u32,
+    verified_sha256: String,
+    result: WindowsTrayLaunchResult,
+    now_ms: u64,
+) {
+    match result {
+        WindowsTrayLaunchResult::Started => {
+            state.last_launched = Some((session_id, verified_sha256));
+            state.runtime_missing_until_ms = 0;
+            state.transient_retry_after_ms = None;
+        }
+        WindowsTrayLaunchResult::RuntimeMissing => {
+            state.runtime_missing_until_ms =
+                now_ms.saturating_add(LOCAL_PANEL_WINDOWS_RUNTIME_MISSING_REMEMBER_MS);
+            state.transient_retry_after_ms = None;
+        }
+        WindowsTrayLaunchResult::TransientFailure => {
+            state.transient_retry_after_ms = Some((
+                session_id,
+                verified_sha256,
+                now_ms.saturating_add(WINDOWS_TRAY_TRANSIENT_RETRY_MS),
+            ));
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ensure_windows_tray_for_verified_blocking(
+    state: &mut WindowsTrayLaunchState,
+    state_dir: Option<&Path>,
+    verified: &VerifiedAideskLocalUi,
+) {
+    use crate::remote_desktop::windows_session::{
+        is_service_process, launch_windows_user_host_with_args,
+        resolve_active_desktop_user_session_id, WindowsHostLaunchOutcome,
+    };
+    let now = now_epoch_ms();
+    if let Some(sd) = state_dir {
+        if let Some(until) = read_native_runtime_missing_until(
+            sd,
+            &verified.path,
+            verified.size,
+            verified.mtime_ms,
+            now,
+        ) {
+            state.runtime_missing_until_ms = until;
+        }
+    }
+    let active_sid = resolve_active_desktop_user_session_id();
+    let WindowsTrayLaunchDecision::Launch { session_id, .. } =
+        decide_windows_tray_launch(state, active_sid, &verified.sha256, now)
+    else {
+        return;
+    };
+    let watch_ms = if is_service_process() {
+        LOCAL_PANEL_WINDOWS_LAUNCH_WAIT_MS
+    } else {
+        LOCAL_PANEL_WINDOWS_DIRECT_WATCH_MS
+    };
+    match launch_windows_user_host_with_args(
+        &verified.path,
+        &[LOCAL_PANEL_WINDOWS_TRAY_FLAG],
+        watch_ms,
+        LOCAL_PANEL_WINDOWS_EXIT_RUNTIME_MISSING,
+    ) {
+        Ok(WindowsHostLaunchOutcome::Started) => {
+            record_windows_tray_launch_result(
+                state,
+                session_id,
+                verified.sha256.clone(),
+                WindowsTrayLaunchResult::Started,
+                now,
+            );
+            if let Some(sd) = state_dir {
+                clear_native_runtime_missing(sd);
+            }
+            eprintln!(
+                "imcodes-edge: aidesk-local-ui --tray started (session={session_id})"
+            );
+        }
+        Ok(WindowsHostLaunchOutcome::RuntimeMissing) => {
+            record_windows_tray_launch_result(
+                state,
+                session_id,
+                verified.sha256.clone(),
+                WindowsTrayLaunchResult::RuntimeMissing,
+                now,
+            );
+            if let Some(sd) = state_dir {
+                write_native_runtime_missing_until(
+                    sd,
+                    &verified.path,
+                    verified.size,
+                    verified.mtime_ms,
+                    state.runtime_missing_until_ms,
+                );
+            }
+            eprintln!("imcodes-edge: aidesk-local-ui --tray skipped (webview2 runtime missing)");
+        }
+        Ok(WindowsHostLaunchOutcome::Exited(code)) => {
+            record_windows_tray_launch_result(
+                state,
+                session_id,
+                verified.sha256.clone(),
+                WindowsTrayLaunchResult::TransientFailure,
+                now,
+            );
+            eprintln!("imcodes-edge: aidesk-local-ui --tray exited early code={code}");
+        }
+        Err(err) => {
+            record_windows_tray_launch_result(
+                state,
+                session_id,
+                verified.sha256.clone(),
+                WindowsTrayLaunchResult::TransientFailure,
+                now,
+            );
+            eprintln!("imcodes-edge: aidesk-local-ui --tray launch failed: {err}");
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn maybe_ensure_windows_tray(
+    tray_state: &mut WindowsTrayLaunchState,
+    exec_path: &Path,
+    state_dir: Option<&Path>,
+    verified_override: Option<VerifiedAideskLocalUi>,
+) {
+    use crate::remote_desktop::windows_session::resolve_active_desktop_user_session_id;
+    let now = now_epoch_ms();
+    let active_sid = tokio::task::spawn_blocking(resolve_active_desktop_user_session_id)
+        .await
+        .ok()
+        .flatten();
+    if verified_override.is_none() && !needs_tray_check_for_session(tray_state, active_sid, now) {
+        return;
+    }
+    let mut state_clone = tray_state.clone();
+    let exec_clone = exec_path.to_path_buf();
+    let state_dir_clone = state_dir.map(Path::to_path_buf);
+    let updated_state = tokio::task::spawn_blocking(move || {
+        let verified = match verified_override {
+            Some(v) => v,
+            None => match verify_installed_aidesk_local_ui_for_exe(&exec_clone) {
+                Ok(v) => v,
+                Err(_) => return state_clone,
+            },
+        };
+        ensure_windows_tray_for_verified_blocking(
+            &mut state_clone,
+            state_dir_clone.as_deref(),
+            &verified,
+        );
+        state_clone
+    })
+    .await;
+    if let Ok(next) = updated_state {
+        *tray_state = next;
+    }
+}
+
+#[cfg(not(windows))]
+async fn maybe_ensure_windows_tray(
+    _tray_state: &mut WindowsTrayLaunchState,
+    _exec_path: &Path,
+    _state_dir: Option<&Path>,
+    _verified_override: Option<VerifiedAideskLocalUi>,
+) {
+}
+
+#[cfg(windows)]
+async fn stop_running_windows_aidesk_local_ui(exec_dir: &Path) {
+    use crate::remote_desktop::windows_session::stop_windows_host_processes_in_dir;
+    let dir = aidesk_local_ui_dir(exec_dir, "win32", "x64");
+    let exe = dir.join(aidesk_local_ui_executable_filename("win32"));
+    let _ = tokio::task::spawn_blocking(move || {
+        stop_windows_host_processes_in_dir(
+            &dir,
+            &exe,
+            LOCAL_PANEL_WINDOWS_QUIT_FLAG,
+            LOCAL_PANEL_WINDOWS_EXIT_RUNTIME_MISSING,
+        );
+    })
+    .await;
+}
+
+#[cfg(not(windows))]
+async fn stop_running_windows_aidesk_local_ui(_exec_dir: &Path) {}
+
 pub fn spawn_aidesk_local_ui_background_tasks(
     cred_rx: watch::Receiver<ControlledNodeCredential>,
     exec_path: PathBuf,
+    state_dir: Option<PathBuf>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
     if runtime_os() != "win" || runtime_arch() != "x64" {
@@ -1978,10 +2274,12 @@ pub fn spawn_aidesk_local_ui_background_tasks(
 
     Some(tokio::spawn(async move {
         let mut warm_done = false;
+        let mut tray_state = WindowsTrayLaunchState::default();
         let jitter = (rand::random::<f64>() * 2.0 - 1.0) * (SIDECAR_REFRESH_INITIAL_JITTER_MS as f64);
         let initial_ms = (SIDECAR_REFRESH_INITIAL_DELAY_MS as i64 + jitter.round() as i64).max(1_000) as u64;
         let mut next_refresh_at = tokio::time::Instant::now() + Duration::from_millis(initial_ms);
         let warm_at = tokio::time::Instant::now() + Duration::from_millis(SIDECAR_WARM_VERIFY_DELAY_MS);
+        let mut next_tray_poll_at = warm_at + Duration::from_millis(WINDOWS_TRAY_SESSION_POLL_INTERVAL_MS);
         let mut failures: u32 = 0;
 
         loop {
@@ -1990,6 +2288,8 @@ pub fn spawn_aidesk_local_ui_background_tasks(
             }
             let next_wakeup = if !warm_done && warm_at < next_refresh_at {
                 warm_at
+            } else if warm_done && next_tray_poll_at < next_refresh_at {
+                next_tray_poll_at
             } else {
                 next_refresh_at
             };
@@ -2000,18 +2300,30 @@ pub fn spawn_aidesk_local_ui_background_tasks(
                     }
                 }
                 _ = tokio::time::sleep_until(next_wakeup) => {
-                    if !warm_done && tokio::time::Instant::now() >= warm_at {
+                    let now_tick = tokio::time::Instant::now();
+                    if !warm_done && now_tick >= warm_at {
                         warm_done = true;
+                        next_tray_poll_at =
+                            now_tick + Duration::from_millis(WINDOWS_TRAY_SESSION_POLL_INTERVAL_MS);
                         let exe_clone = exec_path.clone();
                         let res = tokio::task::spawn_blocking(move || {
                             verify_installed_aidesk_local_ui_for_exe(&exe_clone)
                         }).await;
                         match res {
-                            Ok(Ok(v)) => eprintln!("imcodes-edge: aidesk-local-ui verification warmed ({:?})", v.source),
+                            Ok(Ok(v)) => {
+                                eprintln!("imcodes-edge: aidesk-local-ui verification warmed ({:?})", v.source);
+                                maybe_ensure_windows_tray(
+                                    &mut tray_state,
+                                    &exec_path,
+                                    state_dir.as_deref(),
+                                    Some(v),
+                                )
+                                .await;
+                            }
                             Ok(Err(_)) => {}
                             Err(_) => {}
                         }
-                    } else {
+                    } else if now_tick >= next_refresh_at {
                         let cred = cred_rx.borrow().clone();
                         let client = match reqwest::Client::builder()
                             .timeout(Duration::from_secs(120))
@@ -2029,7 +2341,7 @@ pub fn spawn_aidesk_local_ui_background_tasks(
                                 continue;
                             }
                         };
-                        let outcome = refresh_aidesk_local_ui_sidecar_with(
+                        let mut outcome = refresh_aidesk_local_ui_sidecar_with(
                             &client,
                             &cred,
                             &exec_dir,
@@ -2041,12 +2353,39 @@ pub fn spawn_aidesk_local_ui_background_tasks(
                             false,
                         )
                         .await;
+                        if outcome.reason == AideskLocalUiRefreshReason::HostInUse {
+                            // Resident --tray process may lock final_dir on Windows; close it cleanly and retry once.
+                            stop_running_windows_aidesk_local_ui(&exec_dir).await;
+                            tray_state.invalidate_for_sidecar_update();
+                            outcome = refresh_aidesk_local_ui_sidecar_with(
+                                &client,
+                                &cred,
+                                &exec_dir,
+                                "win32",
+                                "x64",
+                                compiled_windows_signer_pin(),
+                                &RealWindowsAuthenticodeVerifier,
+                                lockdown_windows_sidecar_dir,
+                                false,
+                            )
+                            .await;
+                        }
                         eprintln!(
                             "imcodes-edge: aidesk-local-ui sidecar refresh reason={} installed={:?} target={:?}",
                             outcome.reason.as_str(),
                             outcome.installed_version,
                             outcome.target_version,
                         );
+                        if outcome.updated {
+                            tray_state.invalidate_for_sidecar_update();
+                            maybe_ensure_windows_tray(
+                                &mut tray_state,
+                                &exec_path,
+                                state_dir.as_deref(),
+                                None,
+                            )
+                            .await;
+                        }
                         failures = if outcome.reason.is_settled() {
                             0
                         } else {
@@ -2057,6 +2396,16 @@ pub fn spawn_aidesk_local_ui_background_tasks(
                                 outcome.reason,
                                 failures,
                             ));
+                    } else if warm_done && now_tick >= next_tray_poll_at {
+                        next_tray_poll_at =
+                            now_tick + Duration::from_millis(WINDOWS_TRAY_SESSION_POLL_INTERVAL_MS);
+                        maybe_ensure_windows_tray(
+                            &mut tray_state,
+                            &exec_path,
+                            state_dir.as_deref(),
+                            None,
+                        )
+                        .await;
                     }
                 }
             }
@@ -7284,5 +7633,110 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_tray_launch_state_handles_sessions_dedup_backoff_and_sidecar_updates() {
+        let mut state = WindowsTrayLaunchState::default();
+        let sha_v1 = "a".repeat(64);
+        let sha_v2 = "b".repeat(64);
+
+        // No logged-in desktop session yet -> do not launch or verify.
+        assert!(!needs_tray_check_for_session(&state, None, 1_000));
+        assert_eq!(
+            decide_windows_tray_launch(&state, None, &sha_v1, 1_000),
+            WindowsTrayLaunchDecision::NoActiveSession
+        );
+
+        // Session 1 becomes active -> verify and launch --tray.
+        assert!(needs_tray_check_for_session(&state, Some(1), 2_000));
+        assert_eq!(
+            decide_windows_tray_launch(&state, Some(1), &sha_v1, 2_000),
+            WindowsTrayLaunchDecision::Launch {
+                session_id: 1,
+                exe_sha256: &sha_v1,
+            }
+        );
+
+        // Record successful start -> same session + same SHA must NOT re-launch (respects user Exit).
+        record_windows_tray_launch_result(
+            &mut state,
+            1,
+            sha_v1.clone(),
+            WindowsTrayLaunchResult::Started,
+            2_500,
+        );
+        assert!(!needs_tray_check_for_session(&state, Some(1), 20_000));
+        assert_eq!(
+            decide_windows_tray_launch(&state, Some(1), &sha_v1, 20_000),
+            WindowsTrayLaunchDecision::AlreadyLaunched
+        );
+
+        // User switches desktop session (session 1 -> session 2) -> launch again for session 2.
+        assert!(needs_tray_check_for_session(&state, Some(2), 21_000));
+        assert_eq!(
+            decide_windows_tray_launch(&state, Some(2), &sha_v1, 21_000),
+            WindowsTrayLaunchDecision::Launch {
+                session_id: 2,
+                exe_sha256: &sha_v1,
+            }
+        );
+
+        // RuntimeMissing (exit 3) -> suppress repeated launches during remember window.
+        record_windows_tray_launch_result(
+            &mut state,
+            2,
+            sha_v1.clone(),
+            WindowsTrayLaunchResult::RuntimeMissing,
+            21_000,
+        );
+        assert!(!needs_tray_check_for_session(&state, Some(2), 22_000));
+        assert_eq!(
+            decide_windows_tray_launch(&state, Some(2), &sha_v1, 22_000),
+            WindowsTrayLaunchDecision::RuntimeMissingBackoff
+        );
+        let after_missing = 21_000 + LOCAL_PANEL_WINDOWS_RUNTIME_MISSING_REMEMBER_MS + 1;
+        assert!(needs_tray_check_for_session(&state, Some(2), after_missing));
+
+        // Sidecar update invalidates prior session/SHA state so the new binary re-launches immediately.
+        record_windows_tray_launch_result(
+            &mut state,
+            2,
+            sha_v1.clone(),
+            WindowsTrayLaunchResult::Started,
+            after_missing,
+        );
+        state.invalidate_for_sidecar_update();
+        assert!(needs_tray_check_for_session(&state, Some(2), after_missing + 10));
+        assert_eq!(
+            decide_windows_tray_launch(&state, Some(2), &sha_v2, after_missing + 10),
+            WindowsTrayLaunchDecision::Launch {
+                session_id: 2,
+                exe_sha256: &sha_v2,
+            }
+        );
+
+        // Transient failure applies bounded cooldown before retrying same session/SHA.
+        record_windows_tray_launch_result(
+            &mut state,
+            2,
+            sha_v2.clone(),
+            WindowsTrayLaunchResult::TransientFailure,
+            after_missing + 10,
+        );
+        assert!(!needs_tray_check_for_session(&state, Some(2), after_missing + 1_000));
+        assert_eq!(
+            decide_windows_tray_launch(&state, Some(2), &sha_v2, after_missing + 1_000),
+            WindowsTrayLaunchDecision::TransientRetryBackoff
+        );
+        let after_retry = after_missing + 10 + WINDOWS_TRAY_TRANSIENT_RETRY_MS;
+        assert!(needs_tray_check_for_session(&state, Some(2), after_retry));
+        assert_eq!(
+            decide_windows_tray_launch(&state, Some(2), &sha_v2, after_retry),
+            WindowsTrayLaunchDecision::Launch {
+                session_id: 2,
+                exe_sha256: &sha_v2,
+            }
+        );
     }
 }

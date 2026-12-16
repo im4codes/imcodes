@@ -118,6 +118,16 @@ export const LOCAL_PANEL_WINDOWS_HOST = Object.freeze({
   singleInstanceMutex: 'Local\\to.aidesk.localpanel',
   windowClass: 'AideskLocalPanelWindow',
   appUserModelId: 'to.aidesk.localpanel',
+  /** CLI flag that starts the Windows host silently in the system tray notification area. */
+  trayFlag: '--tray',
+  /** CLI flag that asks a running instance in the active desktop session to exit cleanly. */
+  quitFlag: '--quit',
+  /** WM_APP offset posted to wake and raise an existing panel window. */
+  activateMessageOffset: 1,
+  /** WM_APP offset posted to cleanly shut down a running tray/panel instance (NIM_DELETE + DestroyWindow). */
+  quitMessageOffset: 2,
+  /** WM_APP offset used as Shell_NotifyIconW uCallbackMessage. */
+  trayCallbackMessageOffset: 3,
   /** Exit code of the host when the WebView2 runtime is not installed. */
   exitRuntimeMissing: 3,
   retryMilliseconds: 2000,

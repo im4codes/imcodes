@@ -23,9 +23,12 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <winnls.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cwchar>
+#include <cwctype>
 #include <functional>
 #include <string>
 
@@ -39,7 +42,12 @@ namespace common = imcodes::remote_desktop::common;
 
 namespace {
 
-constexpr UINT kActivateMessage = WM_APP + 1;
+constexpr UINT kActivateMessage = WM_APP + ids::kActivateMessageOffset;
+constexpr UINT kQuitMessage = WM_APP + ids::kQuitMessageOffset;
+constexpr UINT kTrayCallbackMessage = WM_APP + ids::kTrayCallbackMessageOffset;
+constexpr UINT kTrayIconId = 1;
+constexpr UINT kMenuOpenPanel = 1001;
+constexpr UINT kMenuExit = 1002;
 constexpr UINT_PTR kRetryTimer = 1;
 
 std::wstring Widen(const char* text) {
@@ -152,11 +160,214 @@ SkeletonColors SkeletonColorsForSystemTheme() {
 SkeletonColors g_skeleton = {RGB(0xf4, 0xf6, 0xfa), RGB(0x56, 0x63, 0x77)};
 
 struct HostState {
+  HINSTANCE instance = nullptr;
   HWND window = nullptr;
   ICoreWebView2Controller* controller = nullptr;
   ICoreWebView2* view = nullptr;
+  HICON tray_icon = nullptr;
+  UINT taskbar_created_message = 0;
+  bool tray_mode = false;
+  bool tray_added = false;
+  bool webview_started = false;
+  bool force_close = false;
 };
 HostState g_host;
+
+struct TrayStrings {
+  const wchar_t* tooltip;
+  const wchar_t* open_panel;
+  const wchar_t* exit_tray;
+};
+
+enum class UiLocale { kEn, kZhCn, kZhTw, kEs, kRu, kJa, kKo };
+
+std::wstring LowerAscii(std::wstring value) {
+  for (wchar_t& ch : value) {
+    if (ch == L'_') ch = L'-';
+    else ch = static_cast<wchar_t>(std::towlower(ch));
+  }
+  return value;
+}
+
+bool StartsWithTag(const std::wstring& tag, const wchar_t* prefix) {
+  const size_t len = std::wcslen(prefix);
+  if (tag.size() < len || tag.compare(0, len, prefix) != 0) return false;
+  return tag.size() == len || tag[len] == L'-';
+}
+
+UiLocale ResolveTrayLocale() {
+  ULONG lang_count = 0;
+  ULONG buf_len = 0;
+  if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &lang_count, nullptr, &buf_len) && buf_len > 1) {
+    std::wstring buffer(buf_len, L'\0');
+    if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &lang_count, buffer.data(), &buf_len)) {
+      const std::wstring primary = LowerAscii(std::wstring(buffer.c_str()));
+      if (!primary.empty()) {
+        if (StartsWithTag(primary, L"zh")) {
+          if (primary.find(L"-hant") != std::wstring::npos || primary.find(L"-tw") != std::wstring::npos ||
+              primary.find(L"-hk") != std::wstring::npos || primary.find(L"-mo") != std::wstring::npos) {
+            return UiLocale::kZhTw;
+          }
+          return UiLocale::kZhCn;
+        }
+        if (StartsWithTag(primary, L"es")) return UiLocale::kEs;
+        if (StartsWithTag(primary, L"ru")) return UiLocale::kRu;
+        if (StartsWithTag(primary, L"ja")) return UiLocale::kJa;
+        if (StartsWithTag(primary, L"ko")) return UiLocale::kKo;
+        if (StartsWithTag(primary, L"en")) return UiLocale::kEn;
+      }
+    }
+  }
+  const LANGID lang_id = GetUserDefaultUILanguage();
+  switch (PRIMARYLANGID(lang_id)) {
+    case LANG_CHINESE: {
+      const WORD sub = SUBLANGID(lang_id);
+      if (sub == SUBLANG_CHINESE_TRADITIONAL || sub == SUBLANG_CHINESE_HONGKONG || sub == SUBLANG_CHINESE_MACAU) {
+        return UiLocale::kZhTw;
+      }
+      return UiLocale::kZhCn;
+    }
+    case LANG_SPANISH:
+      return UiLocale::kEs;
+    case LANG_RUSSIAN:
+      return UiLocale::kRu;
+    case LANG_JAPANESE:
+      return UiLocale::kJa;
+    case LANG_KOREAN:
+      return UiLocale::kKo;
+    default:
+      return UiLocale::kEn;
+  }
+}
+
+const TrayStrings& GetTrayStrings() {
+  static const TrayStrings kEn = {
+      L"aiDesk.to by IM.codes \u2014 Remote Desktop",
+      L"Open Remote Desktop Panel",
+      L"Exit",
+  };
+  static const TrayStrings kZhCn = {
+      L"aiDesk.to by IM.codes \u2014 \u8fdc\u7a0b\u684c\u9762",       // aiDesk.to by IM.codes — 远程桌面
+      L"\u6253\u5f00\u8fdc\u7a0b\u684c\u9762\u9762\u677f",           // 打开远程桌面面板
+      L"\u9000\u51fa",                                               // 退出
+  };
+  static const TrayStrings kZhTw = {
+      L"aiDesk.to by IM.codes \u2014 \u9060\u7aef\u684c\u9762",       // aiDesk.to by IM.codes — 遠端桌面
+      L"\u958b\u555f\u9060\u7aef\u684c\u9762\u9762\u677f",           // 開啟遠端桌面面板
+      L"\u7d50\u675f",                                               // 結束
+  };
+  static const TrayStrings kEs = {
+      L"aiDesk.to by IM.codes \u2014 Escritorio remoto",
+      L"Abrir panel de escritorio remoto",
+      L"Salir",
+  };
+  static const TrayStrings kRu = {
+      L"aiDesk.to by IM.codes \u2014 \u0423\u0434\u0430\u043b\u0451\u043d\u043d\u044b\u0439 \u0440\u0430\u0431\u043e\u0447\u0438\u0439 \u0441\u0442\u043e\u043b",
+      L"\u041e\u0442\u043a\u0440\u044b\u0442\u044c \u043f\u0430\u043d\u0435\u043b\u044c \u0443\u0434\u0430\u043b\u0451\u043d\u043d\u043e\u0433\u043e \u0440\u0430\u0431\u043e\u0447\u0435\u0433\u043e \u0441\u0442\u043e\u043b\u0430",
+      L"\u0412\u044b\u0445\u043e\u0434",
+  };
+  static const TrayStrings kJa = {
+      L"aiDesk.to by IM.codes \u2014 \u30ea\u30e2\u30fc\u30c8\u30c7\u30b9\u30af\u30c8\u30c3\u30d7",
+      L"\u30ea\u30e2\u30fc\u30c8\u30c7\u30b9\u30af\u30c8\u30c3\u30d7\u30d1\u30cd\u30eb\u3092\u958b\u304f",
+      L"\u7d42\u4e86",
+  };
+  static const TrayStrings kKo = {
+      L"aiDesk.to by IM.codes \u2014 \uc6d0\uaca9 \ub370\uc2a4\ud06c\ud1b1",
+      L"\uc6d0\uaca9 \ub370\uc2a4\ud06c\ud1b1 \ud328\ub110 \uc5f4\uae30",
+      L"\uc885\ub8cc",
+  };
+  switch (ResolveTrayLocale()) {
+    case UiLocale::kZhCn:
+      return kZhCn;
+    case UiLocale::kZhTw:
+      return kZhTw;
+    case UiLocale::kEs:
+      return kEs;
+    case UiLocale::kRu:
+      return kRu;
+    case UiLocale::kJa:
+      return kJa;
+    case UiLocale::kKo:
+      return kKo;
+    case UiLocale::kEn:
+    default:
+      return kEn;
+  }
+}
+
+void EnsureWebViewStarted();
+void ShowAndRaisePanel();
+
+void AddTrayIcon() {
+  if (g_host.window == nullptr) return;
+  if (g_host.tray_icon == nullptr && g_host.instance != nullptr) {
+    g_host.tray_icon = static_cast<HICON>(LoadImageW(
+        g_host.instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+    if (g_host.tray_icon == nullptr) {
+      g_host.tray_icon = LoadIconW(g_host.instance, MAKEINTRESOURCEW(1));
+    }
+  }
+  NOTIFYICONDATAW nid = {};
+  nid.cbSize = sizeof(nid);
+  nid.hWnd = g_host.window;
+  nid.uID = kTrayIconId;
+  nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+  nid.uCallbackMessage = kTrayCallbackMessage;
+  nid.hIcon = g_host.tray_icon;
+  const TrayStrings& strings = GetTrayStrings();
+  const size_t max_tip = (sizeof(nid.szTip) / sizeof(nid.szTip[0])) - 1;
+  const size_t tip_len = (std::min)(std::wcslen(strings.tooltip), max_tip);
+  std::wmemcpy(nid.szTip, strings.tooltip, tip_len);
+  nid.szTip[tip_len] = L'\0';
+  if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+    g_host.tray_added = true;
+    Log("tray_icon_added");
+  } else {
+    Log("tray_icon_add_failed");
+  }
+}
+
+void RemoveTrayIcon() {
+  if (g_host.tray_added && g_host.window != nullptr) {
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_host.window;
+    nid.uID = kTrayIconId;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    g_host.tray_added = false;
+  }
+  if (g_host.tray_icon != nullptr) {
+    DestroyIcon(g_host.tray_icon);
+    g_host.tray_icon = nullptr;
+  }
+}
+
+void ShowTrayContextMenu(HWND window) {
+  HMENU menu = CreatePopupMenu();
+  if (menu == nullptr) return;
+  const TrayStrings& strings = GetTrayStrings();
+  AppendMenuW(menu, MF_STRING, kMenuOpenPanel, strings.open_panel);
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kMenuExit, strings.exit_tray);
+  SetMenuDefaultItem(menu, kMenuOpenPanel, FALSE);
+
+  POINT cursor = {};
+  GetCursorPos(&cursor);
+  SetForegroundWindow(window);
+  const UINT cmd = static_cast<UINT>(TrackPopupMenu(
+      menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+      cursor.x, cursor.y, 0, window, nullptr));
+  PostMessageW(window, WM_NULL, 0, 0);
+  DestroyMenu(menu);
+
+  if (cmd == kMenuOpenPanel) {
+    ShowAndRaisePanel();
+  } else if (cmd == kMenuExit) {
+    g_host.force_close = true;
+    DestroyWindow(window);
+  }
+}
 
 UINT DpiOf(HWND window) {
   using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
@@ -256,7 +467,8 @@ void ConfigureView(ICoreWebView2* view) {
 HRESULT OnControllerCreated(HRESULT result, ICoreWebView2Controller* controller) {
   Log("controller_created", result);
   if (FAILED(result) || controller == nullptr) {
-    // Nothing to show: close, the node falls back to the browser window the next time.
+    // Nothing to show: hide back to tray when active, or close so the node falls back to the browser.
+    g_host.webview_started = false;
     if (g_host.window != nullptr) PostMessageW(g_host.window, WM_CLOSE, 0, 0);
     return result;
   }
@@ -280,6 +492,7 @@ HRESULT OnControllerCreated(HRESULT result, ICoreWebView2Controller* controller)
 HRESULT OnEnvironmentCreated(HRESULT result, ICoreWebView2Environment* environment) {
   Log("environment_created", result);
   if (FAILED(result) || environment == nullptr) {
+    g_host.webview_started = false;
     if (g_host.window != nullptr) PostMessageW(g_host.window, WM_CLOSE, 0, 0);
     return result;
   }
@@ -331,13 +544,38 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       }
       return 0;
     case kActivateMessage:
-      Raise(window);
+      ShowAndRaisePanel();
       return 0;
-    case WM_CLOSE:
+    case kQuitMessage:
+      g_host.force_close = true;
       DestroyWindow(window);
+      return 0;
+    case kTrayCallbackMessage: {
+      const UINT tray_event = LOWORD(lparam);
+      if (tray_event == WM_LBUTTONUP || tray_event == WM_LBUTTONDBLCLK) {
+        ShowAndRaisePanel();
+      } else if (tray_event == WM_RBUTTONUP || tray_event == WM_CONTEXTMENU) {
+        ShowTrayContextMenu(window);
+      }
+      return 0;
+    }
+    case WM_CLOSE:
+      if (g_host.tray_added && !g_host.force_close) {
+        ShowWindow(window, SW_HIDE);
+        return 0;
+      }
+      DestroyWindow(window);
+      return 0;
+    case WM_ENDSESSION:
+      if (wparam != FALSE) {
+        RemoveTrayIcon();
+        g_host.force_close = true;
+        DestroyWindow(window);
+      }
       return 0;
     case WM_DESTROY:
       Log("window_closed");
+      RemoveTrayIcon();
       KillTimer(window, kRetryTimer);
       if (g_host.controller != nullptr) { g_host.controller->Close(); g_host.controller->Release(); g_host.controller = nullptr; }
       if (g_host.view != nullptr) { g_host.view->Release(); g_host.view = nullptr; }
@@ -345,6 +583,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       PostQuitMessage(0);
       return 0;
     default:
+      if (g_host.taskbar_created_message != 0 && message == g_host.taskbar_created_message) {
+        AddTrayIcon();
+        return 0;
+      }
       return DefWindowProcW(window, message, wparam, lparam);
   }
 }
@@ -376,19 +618,29 @@ void ActivateRunningInstance() {
   PostMessageW(existing, kActivateMessage, 0, 0);
 }
 
-bool HasSelfCheckFlag() {
+bool HasFlag(const wchar_t* flag) {
   int argc = 0;
   wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   if (argv == nullptr) return false;
   bool found = false;
   for (int i = 1; i < argc; ++i) {
-    if (std::wcscmp(argv[i], L"--self-check") == 0) {
+    if (std::wcscmp(argv[i], flag) == 0) {
       found = true;
       break;
     }
   }
   LocalFree(argv);
   return found;
+}
+
+bool HasSelfCheckFlag() {
+  return HasFlag(L"--self-check");
+}
+
+void RequestRunningInstanceQuit() {
+  HWND existing = FindWindowW(ids::kWindowClass, nullptr);
+  if (existing == nullptr) return;
+  PostMessageW(existing, kQuitMessage, 0, 0);
 }
 
 // Headless startup verification for packaged smoke checks: exercises binary/CRT
@@ -403,16 +655,60 @@ int RunSelfCheck() {
   return 0;
 }
 
+void ShowInitialWindowAndStartWebView() {
+  ShowWindow(g_host.window, SW_SHOW);
+  UpdateWindow(g_host.window);
+  Raise(g_host.window);
+  const ULONGLONG shown_ms = ElapsedMs();
+
+  UserDataFolder();
+  Log("window_shown", S_OK, shown_ms != 0 ? shown_ms : 1);
+  EnsureWebViewStarted();
+}
+
+void EnsureWebViewStarted() {
+  if (g_host.webview_started || g_host.window == nullptr) return;
+  g_host.webview_started = true;
+  const std::wstring user_data = UserDataFolder();
+  Log("starting");
+  const HRESULT started = CreateCoreWebView2EnvironmentWithOptions(
+      nullptr, user_data.empty() ? nullptr : user_data.c_str(), nullptr,
+      MakeHandler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, HRESULT, ICoreWebView2Environment*>(OnEnvironmentCreated));
+  if (FAILED(started)) {
+    Log("environment_start_failed", started);
+    g_host.webview_started = false;
+    if (!g_host.tray_added) {
+      g_host.force_close = true;
+      DestroyWindow(g_host.window);
+    } else {
+      ShowWindow(g_host.window, SW_HIDE);
+    }
+  }
+}
+
+void ShowAndRaisePanel() {
+  if (g_host.window == nullptr) return;
+  EnsureWebViewStarted();
+  Raise(g_host.window);
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   if (HasSelfCheckFlag()) return RunSelfCheck();
+  if (HasFlag(ids::kQuitFlag)) {
+    RequestRunningInstanceQuit();
+    return 0;
+  }
   g_started_tick = GetTickCount64();
   SetCurrentProcessExplicitAppUserModelID(ids::kAppUserModelId);
 
+  const bool tray_mode = HasFlag(ids::kTrayFlag);
   HANDLE single_instance = CreateMutexW(nullptr, FALSE, ids::kSingleInstanceMutex);
   if (single_instance != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
-    ActivateRunningInstance();
+    if (!tray_mode) {
+      ActivateRunningInstance();
+    }
     CloseHandle(single_instance);
     return 0;
   }
@@ -422,11 +718,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   if (FAILED(GetAvailableCoreWebView2BrowserVersionString(nullptr, &runtime_version)) || runtime_version == nullptr) {
     UserDataFolder();
     Log("runtime_missing");
+    if (single_instance != nullptr) CloseHandle(single_instance);
     return ids::kExitRuntimeMissing;
   }
   CoTaskMemFree(runtime_version);
 
   if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+
+  g_host.instance = instance;
+  g_host.tray_mode = tray_mode;
+  g_host.taskbar_created_message = RegisterWindowMessageW(L"TaskbarCreated");
 
   WNDCLASSEXW window_class = {};
   window_class.cbSize = sizeof(window_class);
@@ -450,21 +751,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   // The size above was computed at 96 DPI; now the window knows its monitor, give it the same client size at that DPI.
   const SIZE sized = OuterSize(g_host.window, common::kLocalPanelWindowWidth, common::kLocalPanelWindowHeight, style, 0);
   SetWindowPos(g_host.window, nullptr, 0, 0, sized.cx, sized.cy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-  ShowWindow(g_host.window, SW_SHOW);
-  UpdateWindow(g_host.window);
-  Raise(g_host.window);
-  const ULONGLONG shown_ms = ElapsedMs();
 
-  const std::wstring user_data = UserDataFolder();
-  Log("window_shown", S_OK, shown_ms != 0 ? shown_ms : 1);
-  Log("starting");
-  const HRESULT started = CreateCoreWebView2EnvironmentWithOptions(
-      nullptr, user_data.empty() ? nullptr : user_data.c_str(), nullptr,
-      MakeHandler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, HRESULT, ICoreWebView2Environment*>(OnEnvironmentCreated));
-  if (FAILED(started)) {
-    Log("environment_start_failed", started);
-    DestroyWindow(g_host.window);
-    return 1;
+  UserDataFolder();
+  AddTrayIcon();
+
+  if (tray_mode) {
+    Log("tray_started");
+  } else {
+    ShowInitialWindowAndStartWebView();
   }
 
   MSG message;

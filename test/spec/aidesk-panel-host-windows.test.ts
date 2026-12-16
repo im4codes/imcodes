@@ -27,14 +27,52 @@ describe('Windows panel window host source', () => {
   const host = read('native/aidesk-panel-host-windows/panel_host.cc');
   const ids = read('native/aidesk-panel-host-windows/panel_host_ids.h');
 
-  it('shares its names with the node (mutex, window class, AppUserModelID, exit code, retry) through one authored list', () => {
+  it('shares its names with the node (mutex, window class, AppUserModelID, tray/quit flags, message offsets, exit code, retry) through one authored list', () => {
     const wide = (name: string): string => new RegExp(`${name}\\[\\] = L"((?:[^"\\\\]|\\\\.)*)"`, 'u').exec(ids)?.[1] ?? '';
+    const rustStr = (name: string): string => new RegExp(`${name}: &str = "([^"]+)"`, 'u').exec(read('crates/imcodes-edge/src/local_panel_window.rs'))?.[1] ?? '';
     expect(wide('kSingleInstanceMutex').replaceAll('\\\\', '\\')).toBe(LOCAL_PANEL_WINDOWS_HOST.singleInstanceMutex);
     expect(wide('kWindowClass')).toBe(LOCAL_PANEL_WINDOWS_HOST.windowClass);
     expect(wide('kAppUserModelId')).toBe(LOCAL_PANEL_WINDOWS_HOST.appUserModelId);
+    expect(wide('kTrayFlag')).toBe(LOCAL_PANEL_WINDOWS_HOST.trayFlag);
+    expect(wide('kQuitFlag')).toBe(LOCAL_PANEL_WINDOWS_HOST.quitFlag);
+    expect(rustStr('LOCAL_PANEL_WINDOWS_TRAY_FLAG')).toBe(LOCAL_PANEL_WINDOWS_HOST.trayFlag);
+    expect(rustStr('LOCAL_PANEL_WINDOWS_QUIT_FLAG')).toBe(LOCAL_PANEL_WINDOWS_HOST.quitFlag);
+    expect(Number(/kActivateMessageOffset = (\d+);/u.exec(ids)?.[1])).toBe(LOCAL_PANEL_WINDOWS_HOST.activateMessageOffset);
+    expect(Number(/kQuitMessageOffset = (\d+);/u.exec(ids)?.[1])).toBe(LOCAL_PANEL_WINDOWS_HOST.quitMessageOffset);
+    expect(Number(/kTrayCallbackMessageOffset = (\d+);/u.exec(ids)?.[1])).toBe(LOCAL_PANEL_WINDOWS_HOST.trayCallbackMessageOffset);
     expect(Number(/kExitRuntimeMissing = (\d+);/u.exec(ids)?.[1])).toBe(LOCAL_PANEL_WINDOWS_HOST.exitRuntimeMissing);
     expect(Number(/kRetryMilliseconds = (\d+);/u.exec(ids)?.[1])).toBe(LOCAL_PANEL_WINDOWS_HOST.retryMilliseconds);
     expect(LOCAL_PANEL_WINDOWS_HOST.singleInstanceMutex.startsWith('Local\\')).toBe(true);
+  });
+
+  it('registers a localized 7-language native Windows system tray icon with TaskbarCreated recovery, lazy WebView2 in --tray mode, and ghost-free cleanup', () => {
+    expect(host).toContain('Shell_NotifyIconW(NIM_ADD, &nid)');
+    expect(host).toContain('Shell_NotifyIconW(NIM_DELETE, &nid)');
+    expect(host).toContain('DestroyIcon(g_host.tray_icon)');
+    expect(host).toContain('RegisterWindowMessageW(L"TaskbarCreated")');
+    expect(host).toContain('g_host.taskbar_created_message');
+    expect(host).toContain('GetUserPreferredUILanguages');
+    expect(host).toContain('GetUserDefaultUILanguage');
+    for (const localeStruct of ['kEn', 'kZhCn', 'kZhTw', 'kEs', 'kRu', 'kJa', 'kKo']) {
+      expect(host).toContain(`TrayStrings ${localeStruct}`);
+    }
+    expect(host).toContain('CreatePopupMenu()');
+    expect(host).toContain('TrackPopupMenu(');
+    expect(host).toContain('DestroyMenu(menu)');
+    expect(host).toContain('WM_LBUTTONUP');
+    expect(host).toContain('WM_LBUTTONDBLCLK');
+    expect(host).toContain('WM_RBUTTONUP');
+    expect(host).toContain('WM_CONTEXTMENU');
+    expect(host).toContain('ShowAndRaisePanel()');
+    expect(host).toContain('ShowWindow(window, SW_HIDE)');
+    expect(host).toContain('case WM_ENDSESSION:');
+    expect(host).toContain('RemoveTrayIcon();');
+
+    // --tray silent second-start & lazy WebView2 guarantees
+    expect(host).toContain('HasFlag(ids::kTrayFlag)');
+    expect(host).toContain('HasFlag(ids::kQuitFlag)');
+    expect(host).toContain('if (!tray_mode) {\n      ActivateRunningInstance();');
+    expect(host).toContain('if (tray_mode) {\n    Log("tray_started");\n  } else {\n    ShowInitialWindowAndStartWebView();');
   });
 
   it('opens at the shared size, may shrink to the shared minimum, and is titled with the product name (the panel and the find script use the same title)', () => {

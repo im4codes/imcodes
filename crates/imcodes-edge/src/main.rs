@@ -2336,6 +2336,7 @@ async fn async_main(args: Vec<String>) {
     let sidecar_task = local_panel_window::spawn_aidesk_local_ui_background_tasks(
         cred_watch_rx.clone(),
         current_exe.clone(),
+        Some(cfg.state_dir.clone()),
         shutdown_rx.clone(),
     );
     let linux_a11y_coord = Arc::new(
