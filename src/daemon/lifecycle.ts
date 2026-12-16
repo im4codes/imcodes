@@ -94,7 +94,7 @@ import { augmentEnvWithBundledNodeToolchain } from '../util/bundled-npm.js';
 import { registerMemoryProbe } from './memory-probes.js';
 import { DAEMON_MEMORY_GUARD_EXIT_CODE, DAEMON_MEMORY_GUARD_HARD_EXIT_MS } from '../../shared/daemon-memory-guard.js';
 import { recordDaemonStart } from '../util/daemon-status.js';
-import { repairInstalledSystemdServiceUnit } from '../util/systemd-unit.js';
+import { repairInstalledSystemdServiceUnit } from '../util/systemd-unit-repair.js';
 import { installDaemonRuntimeDiagnosticsProvider } from './runtime-diagnostics.js';
 import { P2P_TERMINAL_RUN_STATUSES } from '../../shared/p2p-status.js';
 import { pickReadableSessionDisplay } from '../../shared/session-display.js';

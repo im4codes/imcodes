@@ -109,7 +109,7 @@ import {
 import { markNonDaemonProcess } from './daemon/process-role.js';
 import { resolveImcodesHome } from './util/windows-daemon-lock.js';
 import { resolvePosixDaemonServicePaths } from './util/posix-daemon-service.js';
-import { repairInstalledSystemdServiceUnit } from './util/systemd-unit.js';
+import { repairInstalledSystemdServiceUnit } from './util/systemd-unit-repair.js';
 import { imcodesStateDir } from './util/imcodes-state-dir.js';
 
 const { version } = JSON.parse(readFileSync(join(PROJECT_ROOT, 'package.json'), 'utf8')) as { version: string };

@@ -895,32 +895,72 @@ function escapeXml(value) {
     .replaceAll("'", '&apos;');
 }
 
-const SYSTEMD_MANAGED_EXEC_START_RE = /^ExecStart=(?:"[^"]*[/\\]imcodes-launch\.sh"|[^\s]*[/\\]imcodes-launch\.sh|(?:"[^"]*[/\\]node[^"]*"|[^\s]*[/\\]?node[^\s]*)\s+(?:"[^"]*[/\\](?:imcodes|index\.js)"|[^\s]*[/\\](?:imcodes|index\.js))|(?:"[^"]*[/\\]imcodes"|[^\s]*[/\\]imcodes|imcodes))\s+start(?:\s+--foreground)?\s*$/u;
+const TRUSTED_DESCRIPTION_RE = /^(?:IM\.codes(?:\s+Coding)?\s+Daemon(?:\s+\([^)]+\))?|imcodes)$/iu;
+const LAUNCHER_OR_CLI_EXEC_RE = /^("([^"]+)"|(\S+))\s+start(?:\s+--foreground)?$/u;
+const NODE_EXEC_RE = /^("([^"]+)"|(\S+))\s+("([^"]+)"|(\S+))\s+start(?:\s+--foreground)?$/u;
+
+function parseSystemdKeyValue(trimmedLine) {
+  if (!trimmedLine || trimmedLine.startsWith('#') || trimmedLine.startsWith(';')) return null;
+  const m = trimmedLine.match(/^([A-Za-z][A-Za-z0-9]*)\s*=\s*(.*)$/u);
+  if (!m) return null;
+  return { key: m[1], value: m[2].trim() };
+}
+
+function isManagedImcodesExecStartValue(value, trustedDescription) {
+  if (!value) return false;
+  const twoToken = value.match(LAUNCHER_OR_CLI_EXEC_RE);
+  if (twoToken) {
+    const prog = twoToken[2] ?? twoToken[3];
+    return /(?:^|[/\\])imcodes-launch\.sh$/iu.test(prog) || /(?:^|[/\\])imcodes$/iu.test(prog);
+  }
+  const threeToken = value.match(NODE_EXEC_RE);
+  if (!threeToken) return false;
+  const bin = threeToken[2] ?? threeToken[3];
+  const script = threeToken[5] ?? threeToken[6];
+  if (!/(?:^|[/\\])node[^/\\]*$/iu.test(bin)) return false;
+  if (/(?:^|[/\\])(?:\.imcodes|imcodes(?:-[^/\\]+)?)[/\\].*(?:index\.js|imcodes(?:\.js)?)$|(?:^|[/\\])imcodes(?:\.js)?$/iu.test(script)) {
+    return true;
+  }
+  return trustedDescription && /(?:^|[/\\])dist[/\\]src[/\\]index\.js$/iu.test(script);
+}
 
 function isManagedSystemdUnitContent(content) {
-  const lines = content.split(/\r?\n/u);
-  let inService = false;
-  for (const rawLine of lines) {
+  let section = '';
+  let hasServiceSection = false;
+  let lastDescription;
+  let lastExecStart;
+  for (const rawLine of content.split(/\r?\n/u)) {
     const trimmed = rawLine.trim();
-    if (/^\[.+\]$/u.test(trimmed)) {
-      inService = trimmed === '[Service]';
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+    const secMatch = trimmed.match(/^\[([^\]]+)\]$/u);
+    if (secMatch) {
+      section = secMatch[1];
+      if (section === 'Service') hasServiceSection = true;
       continue;
     }
-    if (inService && SYSTEMD_MANAGED_EXEC_START_RE.test(trimmed)) {
-      return true;
+    const kv = parseSystemdKeyValue(trimmed);
+    if (!kv) continue;
+    if (section === 'Unit' && kv.key === 'Description') {
+      lastDescription = kv.value;
+    } else if (section === 'Service' && kv.key === 'ExecStart') {
+      lastExecStart = kv.value;
     }
   }
-  return false;
+  if (!hasServiceSection || lastExecStart === undefined) return false;
+  const trustedDescription = lastDescription !== undefined && TRUSTED_DESCRIPTION_RE.test(lastDescription);
+  if (lastDescription !== undefined && !trustedDescription) return false;
+  return isManagedImcodesExecStartValue(lastExecStart, trustedDescription);
 }
 
 export function updateSystemdExecStartContent(existingContent, newExecStart) {
   const eol = existingContent.includes('\r\n') ? '\r\n' : '\n';
   const lines = existingContent.split(/\r?\n/u);
-  const hasServiceSection = lines.some((line) => /^\[Service\]\s*$/u.test(line.trim()));
+  const hasServiceSection = lines.some((line) => line.trim() === '[Service]');
   if (!hasServiceSection) {
     let replaced = false;
     const nextLines = lines.map((line) => {
-      if (!replaced && /^ExecStart=/u.test(line)) {
+      const kv = parseSystemdKeyValue(line.trim());
+      if (!replaced && kv?.key === 'ExecStart') {
         replaced = true;
         return `ExecStart=${newExecStart}`;
       }
@@ -957,7 +997,7 @@ export function updateSystemdExecStartContent(existingContent, newExecStart) {
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
-    if (/^\[.+\]$/u.test(trimmed)) {
+    if (/^\[[^\]]+\]$/u.test(trimmed)) {
       if (inService) {
         flushServiceAdditions();
       }
@@ -969,16 +1009,19 @@ export function updateSystemdExecStartContent(existingContent, newExecStart) {
       output.push(rawLine);
       continue;
     }
-    if (/^ExecStart=/u.test(trimmed)) {
+    const kv = parseSystemdKeyValue(trimmed);
+    if (!kv) {
+      output.push(rawLine);
+      continue;
+    }
+    if (kv.key === 'ExecStart') {
       if (!replacedExec) {
         replacedExec = true;
         output.push(`ExecStart=${newExecStart}`);
-      } else {
-        output.push(rawLine);
       }
       continue;
     }
-    if (/^OOMPolicy=/u.test(trimmed)) {
+    if (kv.key === 'OOMPolicy') {
       if (!seenOomPolicy) {
         seenOomPolicy = true;
         output.push('OOMPolicy=continue');

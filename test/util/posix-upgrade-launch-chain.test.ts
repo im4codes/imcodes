@@ -64,7 +64,7 @@ function runChain(options: { os: 'Darwin' | 'Linux'; withCli: boolean; withLaunc
   mkdirSync(join(home, 'Library', 'LaunchAgents'), { recursive: true });
   mkdirSync(join(home, '.config', 'systemd', 'user'), { recursive: true });
   writeFileSync(plist, 'PLIST-ORIGINAL');
-  writeFileSync(unit, '[Service]\nExecStart=/old/node /old/index.js start\n');
+  writeFileSync(unit, '[Unit]\nDescription=IM.codes Daemon\n[Service]\nExecStart=/old/node /old/imcodes/dist/src/index.js start\n');
   const shims = join(base, 'shims');
   mkdirSync(shims, { recursive: true });
   const shim = (name: string, body: string): void => { writeFileSync(join(shims, name), `#!/bin/sh\n${body}\n`); chmodSync(join(shims, name), 0o755); };

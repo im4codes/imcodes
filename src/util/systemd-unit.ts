@@ -1,7 +1,3 @@
-import { execFileSync } from 'node:child_process';
-import { lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { resolvePosixDaemonServicePaths } from './posix-daemon-service.js';
-
 /**
  * Single source of truth for the restart-authority fragments shared by the two
  * Linux unit templates (`bind-flow` and `setup-flow`). Keeping them here means a
@@ -23,40 +19,75 @@ export const SYSTEMD_DAEMON_KILL_MODE = 'KillMode=control-group';
 export const SYSTEMD_DAEMON_TIMEOUT_STOP_SEC = 'TimeoutStopSec=45s';
 export const SYSTEMD_DAEMON_SEND_SIGKILL = 'SendSIGKILL=yes';
 
-const MANAGED_EXEC_START_RE = /^ExecStart=(?:"[^"]*[/\\]imcodes-launch\.sh"|[^\s]*[/\\]imcodes-launch\.sh|(?:"[^"]*[/\\]node[^"]*"|[^\s]*[/\\]?node[^\s]*)\s+(?:"[^"]*[/\\](?:imcodes|index\.js)"|[^\s]*[/\\](?:imcodes|index\.js))|(?:"[^"]*[/\\]imcodes"|[^\s]*[/\\]imcodes|imcodes))\s+start(?:\s+--foreground)?\s*$/;
+const TRUSTED_DESCRIPTION_RE = /^(?:IM\.codes(?:\s+Coding)?\s+Daemon(?:\s+\([^)]+\))?|imcodes)$/i;
+const LAUNCHER_OR_CLI_EXEC_RE = /^("([^"]+)"|(\S+))\s+start(?:\s+--foreground)?$/;
+const NODE_EXEC_RE = /^("([^"]+)"|(\S+))\s+("([^"]+)"|(\S+))\s+start(?:\s+--foreground)?$/;
 
 const SERVICE_DIRECTIVE_RULES = [
-  { prefix: 'KillMode=', line: SYSTEMD_DAEMON_KILL_MODE },
-  { prefix: 'OOMPolicy=', line: SYSTEMD_DAEMON_OOM_POLICY },
-  { prefix: 'TimeoutStopSec=', line: SYSTEMD_DAEMON_TIMEOUT_STOP_SEC },
-  { prefix: 'SendSIGKILL=', line: SYSTEMD_DAEMON_SEND_SIGKILL },
+  { key: 'KillMode', line: SYSTEMD_DAEMON_KILL_MODE },
+  { key: 'OOMPolicy', line: SYSTEMD_DAEMON_OOM_POLICY },
+  { key: 'TimeoutStopSec', line: SYSTEMD_DAEMON_TIMEOUT_STOP_SEC },
+  { key: 'SendSIGKILL', line: SYSTEMD_DAEMON_SEND_SIGKILL },
 ] as const;
 
-/** Extract raw lines belonging to the `[Service]` section (excluding the header). */
-function getServiceSectionLines(lines: readonly string[]): string[] {
-  const result: string[] = [];
-  let inService = false;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (/^\[.+\]$/.test(trimmed)) {
-      inService = trimmed === '[Service]';
-      continue;
-    }
-    if (inService) {
-      result.push(line);
-    }
+function parseSystemdKeyValue(trimmedLine: string): { key: string; value: string } | null {
+  if (!trimmedLine || trimmedLine.startsWith('#') || trimmedLine.startsWith(';')) return null;
+  const m = trimmedLine.match(/^([A-Za-z][A-Za-z0-9]*)\s*=\s*(.*)$/);
+  if (!m) return null;
+  return { key: m[1], value: m[2].trim() };
+}
+
+function isManagedImcodesExecStartValue(value: string, trustedDescription: boolean): boolean {
+  if (!value) return false;
+  const twoToken = value.match(LAUNCHER_OR_CLI_EXEC_RE);
+  if (twoToken) {
+    const prog = twoToken[2] ?? twoToken[3];
+    return /(?:^|[/\\])imcodes-launch\.sh$/i.test(prog) || /(?:^|[/\\])imcodes$/i.test(prog);
   }
-  return result;
+  const threeToken = value.match(NODE_EXEC_RE);
+  if (!threeToken) return false;
+  const bin = threeToken[2] ?? threeToken[3];
+  const script = threeToken[5] ?? threeToken[6];
+  if (!/(?:^|[/\\])node[^/\\]*$/i.test(bin)) return false;
+  if (/(?:^|[/\\])(?:\.imcodes|imcodes(?:-[^/\\]+)?)[/\\].*(?:index\.js|imcodes(?:\.js)?)$|(?:^|[/\\])imcodes(?:\.js)?$/i.test(script)) {
+    return true;
+  }
+  return trustedDescription && /(?:^|[/\\])dist[/\\]src[/\\]index\.js$/i.test(script);
 }
 
 /**
- * Return true only when the unit defines a `[Service]` section whose `ExecStart=`
- * points to an IM.codes daemon launcher (never touching custom user launchers).
+ * Return true only when the unit defines a `[Service]` section whose active `ExecStart`
+ * points to an IM.codes daemon launcher (and any `[Unit]` `Description` is trusted).
+ * Rejects generic custom Node entrypoints such as `node /srv/custom/index.js start`.
  */
 export function isManagedImcodesSystemdUnit(content: string): boolean {
-  const serviceLines = getServiceSectionLines(content.split(/\r?\n/));
-  if (serviceLines.length === 0) return false;
-  return serviceLines.some((line) => MANAGED_EXEC_START_RE.test(line.trim()));
+  let section = '';
+  let hasServiceSection = false;
+  let lastDescription: string | undefined;
+  let lastExecStart: string | undefined;
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+    const secMatch = trimmed.match(/^\[([^\]]+)\]$/);
+    if (secMatch) {
+      section = secMatch[1];
+      if (section === 'Service') hasServiceSection = true;
+      continue;
+    }
+    const kv = parseSystemdKeyValue(trimmed);
+    if (!kv) continue;
+    if (section === 'Unit' && kv.key === 'Description') {
+      lastDescription = kv.value;
+    } else if (section === 'Service' && kv.key === 'ExecStart') {
+      lastExecStart = kv.value;
+    }
+  }
+
+  if (!hasServiceSection || lastExecStart === undefined) return false;
+  const trustedDescription = lastDescription !== undefined && TRUSTED_DESCRIPTION_RE.test(lastDescription);
+  if (lastDescription !== undefined && !trustedDescription) return false;
+  return isManagedImcodesExecStartValue(lastExecStart, trustedDescription);
 }
 
 export interface PatchSystemdServiceUnitOptions {
@@ -67,8 +98,9 @@ export interface PatchSystemdServiceUnitOptions {
 /**
  * Idempotently patch `[Service]` in a systemd unit file to enforce
  * `OOMPolicy=continue` and bounded shutdown directives (plus `--foreground`
- * when requested). Returns `content` unchanged if there is no `[Service]`
- * section, and preserves existing LF/CRLF line endings and non-`[Service]` sections.
+ * when requested). Recognizes optional INI whitespace around `=`, drops shadowed
+ * duplicate assignments inside `[Service]` so a later `OOMPolicy = stop` cannot
+ * win, preserves LF/CRLF line endings, and never modifies non-`[Service]` sections.
  */
 export function patchSystemdServiceUnit(
   content: string,
@@ -76,8 +108,8 @@ export function patchSystemdServiceUnit(
 ): string {
   const eol = content.includes('\r\n') ? '\r\n' : '\n';
   const lines = content.split(/\r?\n/);
-  const serviceHeaderIdx = lines.findIndex((line) => line.trim() === '[Service]');
-  if (serviceHeaderIdx < 0) return content;
+  const hasServiceSection = lines.some((line) => line.trim() === '[Service]');
+  if (!hasServiceSection) return content;
 
   const seen = new Set<string>();
   const output: string[] = [];
@@ -85,7 +117,7 @@ export function patchSystemdServiceUnit(
 
   const flushMissingIntoService = (): void => {
     const missing = SERVICE_DIRECTIVE_RULES
-      .filter((rule) => !seen.has(rule.prefix))
+      .filter((rule) => !seen.has(rule.key))
       .map((rule) => rule.line);
     if (missing.length === 0) return;
 
@@ -99,7 +131,7 @@ export function patchSystemdServiceUnit(
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
-    if (/^\[.+\]$/.test(trimmed)) {
+    if (/^\[[^\]]+\]$/.test(trimmed)) {
       if (inService) {
         flushMissingIntoService();
       }
@@ -113,23 +145,33 @@ export function patchSystemdServiceUnit(
       continue;
     }
 
-    let line = rawLine;
-    if (options.ensureForeground && /^ExecStart=.*\bstart\s*$/.test(line) && !/\s--foreground\s*$/.test(line)) {
-      line = line.replace(/\s*$/, '') + ' --foreground';
+    const kv = parseSystemdKeyValue(trimmed);
+    if (!kv) {
+      output.push(rawLine);
+      continue;
     }
 
-    const matchedRule = SERVICE_DIRECTIVE_RULES.find((rule) => trimmed.startsWith(rule.prefix));
+    if (kv.key === 'ExecStart') {
+      if (options.ensureForeground && /\bstart$/.test(kv.value) && !/\s--foreground$/.test(kv.value)) {
+        output.push(`ExecStart=${kv.value} --foreground`);
+      } else {
+        output.push(rawLine);
+      }
+      continue;
+    }
+
+    const matchedRule = SERVICE_DIRECTIVE_RULES.find((rule) => rule.key === kv.key);
     if (matchedRule) {
-      if (seen.has(matchedRule.prefix)) {
-        // Drop duplicate directive entries inside `[Service]`.
+      if (seen.has(matchedRule.key)) {
+        // Drop duplicate/shadowing directive entries inside `[Service]`.
         continue;
       }
-      seen.add(matchedRule.prefix);
+      seen.add(matchedRule.key);
       output.push(matchedRule.line);
       continue;
     }
 
-    output.push(line);
+    output.push(rawLine);
   }
 
   if (inService) {
@@ -137,83 +179,6 @@ export function patchSystemdServiceUnit(
   }
 
   return output.join(eol);
-}
-
-export interface RepairSystemdServiceUnitOptions {
-  unitPath?: string;
-  ensureForeground?: boolean;
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-  execDaemonReload?: () => void;
-}
-
-export interface RepairSystemdServiceUnitResult {
-  changed: boolean;
-  reason: 'non-linux' | 'missing' | 'symlink' | 'not-file' | 'unmanaged' | 'unchanged' | 'patched';
-  unitPath?: string;
-}
-
-/**
- * Safely repair an installed IM.codes Linux systemd user unit on disk.
- * Skips non-Linux platforms, missing files, symlinks, and unmanaged custom units.
- * Writes atomically and runs `systemctl --user daemon-reload` only when content changes;
- * never calls `systemctl restart`.
- */
-export function repairInstalledSystemdServiceUnit(
-  options: RepairSystemdServiceUnitOptions = {},
-): RepairSystemdServiceUnitResult {
-  const platform = options.platform ?? process.platform;
-  if (platform !== 'linux') {
-    return { changed: false, reason: 'non-linux' };
-  }
-
-  const unitPath = options.unitPath ?? resolvePosixDaemonServicePaths(options.env).systemdUnitPath;
-  let stat: ReturnType<typeof lstatSync>;
-  try {
-    stat = lstatSync(unitPath);
-  } catch {
-    return { changed: false, reason: 'missing', unitPath };
-  }
-
-  if (stat.isSymbolicLink()) {
-    return { changed: false, reason: 'symlink', unitPath };
-  }
-  if (!stat.isFile()) {
-    return { changed: false, reason: 'not-file', unitPath };
-  }
-
-  const existing = readFileSync(unitPath, 'utf8');
-  if (!isManagedImcodesSystemdUnit(existing)) {
-    return { changed: false, reason: 'unmanaged', unitPath };
-  }
-
-  const patched = patchSystemdServiceUnit(existing, {
-    ensureForeground: options.ensureForeground,
-  });
-  if (patched === existing) {
-    return { changed: false, reason: 'unchanged', unitPath };
-  }
-
-  const tmpPath = `${unitPath}.tmp.${process.pid}.${Date.now()}`;
-  try {
-    writeFileSync(tmpPath, patched, { encoding: 'utf8', mode: stat.mode & 0o777 });
-    renameSync(tmpPath, unitPath);
-  } catch (err) {
-    try { unlinkSync(tmpPath); } catch { /* ignore cleanup error */ }
-    throw err;
-  }
-
-  try {
-    if (options.execDaemonReload) {
-      options.execDaemonReload();
-    } else {
-      execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore', timeout: 5000 });
-    }
-  } catch {
-    // Non-fatal when systemd user bus is unavailable (e.g. containers / chroot).
-  }
-
-  return { changed: true, reason: 'patched', unitPath };
 }
 
 /**

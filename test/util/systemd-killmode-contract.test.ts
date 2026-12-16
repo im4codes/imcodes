@@ -19,9 +19,10 @@ describe('daemon systemd cgroup shutdown contract', () => {
   it('restart migration repairs legacy KillMode=process and missing OOMPolicy=continue units', () => {
     const source = readFileSync(resolve(ROOT, 'scripts/restart-daemon.sh'), 'utf8');
     expect(source).toContain('KillMode=control-group');
-    expect(source).toMatch(/\^KillMode=/);
+    expect(source).toContain('key == "KillMode"');
     expect(source).toContain('OOMPolicy=continue');
-    expect(source).toMatch(/\^OOMPolicy=/);
+    expect(source).toContain('key == "OOMPolicy"');
+    expect(source).toContain('is_managed_imcodes_unit');
     expect(source).toContain('! -L "$USER_SERVICE"');
     expect(source).toContain('TimeoutStopSec=45s');
     expect(source).toContain('SendSIGKILL=yes');

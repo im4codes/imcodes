@@ -102,41 +102,151 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   fi
 
   USER_SERVICE="$HOME/.config/systemd/user/imcodes.service"
+  is_managed_imcodes_unit() {
+    awk '
+      BEGIN { sec=""; desc=""; has_desc=0; exec=""; has_exec=0; has_service=0 }
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        sub(/^[[:space:]]+/, "", line)
+        sub(/[[:space:]]+$/, "", line)
+        if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") next
+        if (line ~ /^\[[^]]+\]$/) {
+          sec = substr(line, 2, length(line) - 2)
+          if (sec == "Service") has_service = 1
+          next
+        }
+        eq = index(line, "=")
+        if (eq <= 1) next
+        key = substr(line, 1, eq - 1)
+        sub(/[[:space:]]+$/, "", key)
+        val = substr(line, eq + 1)
+        sub(/^[[:space:]]+/, "", val)
+        if (sec == "Unit" && key == "Description") {
+          has_desc = 1
+          desc = val
+        } else if (sec == "Service" && key == "ExecStart") {
+          has_exec = 1
+          exec = val
+        }
+      }
+      END {
+        if (!has_service || !has_exec || exec == "") exit 1
+        trusted_desc = 0
+        if (has_desc) {
+          d = tolower(desc)
+          if (d ~ /^(im[.]codes([[:space:]]+coding)?[[:space:]]+daemon([[:space:]]+[(][^)]+[)])?|imcodes)$/) {
+            trusted_desc = 1
+          } else {
+            exit 1
+          }
+        }
+        if (exec !~ /[[:space:]]start([[:space:]]+--foreground)?$/) exit 1
+        rest = exec
+        sub(/[[:space:]]+start([[:space:]]+--foreground)?$/, "", rest)
+        if (rest ~ /^"[^"]+"$/ || rest !~ /[[:space:]]/) {
+          prog = rest
+          if (prog ~ /^"[^"]+"$/) prog = substr(prog, 2, length(prog) - 2)
+          if (tolower(prog) ~ /(^|[/])(imcodes-launch[.]sh|imcodes)$/) exit 0
+          exit 1
+        }
+        if (rest ~ /^"[^"]+"[[:space:]]+/) {
+          endq = index(substr(rest, 2), "\"")
+          if (endq <= 0) exit 1
+          bin = substr(rest, 2, endq - 1)
+          script = substr(rest, endq + 3)
+          sub(/^[[:space:]]+/, "", script)
+        } else {
+          sp = match(rest, /[[:space:]]+/)
+          if (sp <= 0) exit 1
+          bin = substr(rest, 1, sp - 1)
+          script = substr(rest, sp + RLENGTH)
+        }
+        if (script ~ /^"[^"]+"$/) script = substr(script, 2, length(script) - 2)
+        if (script == "" || (script ~ /[[:space:]]/ && rest !~ /"$/)) exit 1
+        if (tolower(bin) !~ /(^|[/])node[^/]*$/) exit 1
+        ls = tolower(script)
+        if (ls ~ /(^|[/])([.]imcodes|imcodes(-[^/]+)?)[/].*(index[.]js|imcodes([.]js)?)$/ || ls ~ /(^|[/])imcodes([.]js)?$/) exit 0
+        if (trusted_desc && ls ~ /(^|[/])dist[/]src[/]index[.]js$/) exit 0
+        exit 1
+      }
+    ' "$1"
+  }
+
   if [[ -f "$USER_SERVICE" && ! -L "$USER_SERVICE" ]]; then
-    LOCAL_EXEC="ExecStart=$PROJECT_ROOT/bin/imcodes-launch.sh start --foreground"
-    if ! grep -Fxq "$LOCAL_EXEC" "$USER_SERVICE" \
-      || ! grep -Fxq "KillMode=control-group" "$USER_SERVICE" \
-      || ! grep -Fxq "OOMPolicy=continue" "$USER_SERVICE" \
-      || ! grep -Fxq "TimeoutStopSec=45s" "$USER_SERVICE" \
-      || ! grep -Fxq "SendSIGKILL=yes" "$USER_SERVICE"; then
-      backup="$USER_SERVICE.bak.$(date +%Y%m%d%H%M%S)"
-      cp -p -- "$USER_SERVICE" "$backup"
+    if ! is_managed_imcodes_unit "$USER_SERVICE"; then
+      echo "Skipping unmanaged custom systemd unit: $USER_SERVICE"
+    else
+      LOCAL_EXEC="ExecStart=$PROJECT_ROOT/bin/imcodes-launch.sh start --foreground"
       tmp="$(mktemp)"
       awk -v exec_line="$LOCAL_EXEC" '
-        function emit_missing() {
-          if (!replaced) { print exec_line; replaced=1 }
-          if (!kill_mode) { print "KillMode=control-group"; kill_mode=1 }
-          if (!oom_policy) { print "OOMPolicy=continue"; oom_policy=1 }
-          if (!timeout_stop) { print "TimeoutStopSec=45s"; timeout_stop=1 }
-          if (!send_sigkill) { print "SendSIGKILL=yes"; send_sigkill=1 }
+        BEGIN { replaced=0; kill_mode=0; oom_policy=0; timeout_stop=0; send_sigkill=0; in_service=0; blank_n=0; eol_cr="" }
+        function flush_blanks(    bi) {
+          for (bi = 1; bi <= blank_n; bi++) print blank_buf[bi]
+          blank_n = 0
         }
-        /^\[Service\]$/ { in_service=1; print; next }
-        /^\[/ { if (in_service) emit_missing(); in_service=0; print; next }
-        in_service && /^ExecStart=/ { print exec_line; replaced=1; next }
-        in_service && /^KillMode=/ { print "KillMode=control-group"; kill_mode=1; next }
-        in_service && /^OOMPolicy=/ { if (!oom_policy) { print "OOMPolicy=continue"; oom_policy=1 } next }
-        in_service && /^TimeoutStopSec=/ { print "TimeoutStopSec=45s"; timeout_stop=1; next }
-        in_service && /^SendSIGKILL=/ { print "SendSIGKILL=yes"; send_sigkill=1; next }
-        { print }
+        function emit_missing() {
+          if (!replaced) { print exec_line eol_cr; replaced=1 }
+          if (!kill_mode) { print "KillMode=control-group" eol_cr; kill_mode=1 }
+          if (!oom_policy) { print "OOMPolicy=continue" eol_cr; oom_policy=1 }
+          if (!timeout_stop) { print "TimeoutStopSec=45s" eol_cr; timeout_stop=1 }
+          if (!send_sigkill) { print "SendSIGKILL=yes" eol_cr; send_sigkill=1 }
+          flush_blanks()
+        }
+        {
+          raw = $0
+          if (eol_cr == "" && raw ~ /\r$/) eol_cr = "\r"
+          trimmed = raw
+          sub(/\r$/, "", trimmed)
+          sub(/^[[:space:]]+/, "", trimmed)
+          sub(/[[:space:]]+$/, "", trimmed)
+          if (trimmed ~ /^\[[^]]+\]$/) {
+            if (in_service) emit_missing()
+            in_service = (trimmed == "[Service]") ? 1 : 0
+            print raw
+            next
+          }
+          if (!in_service) {
+            print raw
+            next
+          }
+          if (trimmed == "") {
+            blank_n++
+            blank_buf[blank_n] = raw
+            next
+          }
+          flush_blanks()
+          if (substr(trimmed, 1, 1) == "#" || substr(trimmed, 1, 1) == ";") {
+            print raw
+            next
+          }
+          eq = index(trimmed, "=")
+          if (eq > 1) {
+            key = substr(trimmed, 1, eq - 1)
+            sub(/[[:space:]]+$/, "", key)
+            if (key == "ExecStart") { if (!replaced) { print exec_line eol_cr; replaced=1 } next }
+            if (key == "KillMode") { if (!kill_mode) { print "KillMode=control-group" eol_cr; kill_mode=1 } next }
+            if (key == "OOMPolicy") { if (!oom_policy) { print "OOMPolicy=continue" eol_cr; oom_policy=1 } next }
+            if (key == "TimeoutStopSec") { if (!timeout_stop) { print "TimeoutStopSec=45s" eol_cr; timeout_stop=1 } next }
+            if (key == "SendSIGKILL") { if (!send_sigkill) { print "SendSIGKILL=yes" eol_cr; send_sigkill=1 } next }
+          }
+          print raw
+        }
         END { if (in_service) emit_missing() }
       ' "$USER_SERVICE" >"$tmp"
-      mv "$tmp" "$USER_SERVICE"
-      if command -v systemd-analyze >/dev/null 2>&1 && ! systemd-analyze --user verify "$USER_SERVICE" >/dev/null 2>&1; then
-        mv "$backup" "$USER_SERVICE"
-        echo "Patched systemd unit failed verification; restored $backup" >&2
-        exit 1
+      if cmp -s "$USER_SERVICE" "$tmp"; then
+        rm -f "$tmp"
+      else
+        backup="$USER_SERVICE.bak.$(date +%Y%m%d%H%M%S)"
+        cp -p -- "$USER_SERVICE" "$backup"
+        mv "$tmp" "$USER_SERVICE"
+        if command -v systemd-analyze >/dev/null 2>&1 && ! systemd-analyze --user verify "$USER_SERVICE" >/dev/null 2>&1; then
+          mv "$backup" "$USER_SERVICE"
+          echo "Patched systemd unit failed verification; restored $backup" >&2
+          exit 1
+        fi
+        echo "Patched systemd ExecStart, OOMPolicy=continue and bounded cgroup shutdown authority: $PROJECT_ROOT"
       fi
-      echo "Patched systemd ExecStart, OOMPolicy=continue and bounded cgroup shutdown authority: $PROJECT_ROOT"
     fi
   fi
 fi

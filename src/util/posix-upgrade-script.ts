@@ -657,9 +657,76 @@ NEW_LAUNCHER="$GLOBAL_ROOT/imcodes/bin/imcodes-launch.sh"
 NEW_LAUNCH_AGENT_CLI="$GLOBAL_ROOT/imcodes/dist/src/util/macos-launch-agent-cli.js"
 
 # The shipped systemd launch shapes, including pre-supervisor npm installs.
-# A same-named service with a custom command is not ours to rewrite.
+# A same-named service with a custom command or generic node entrypoint is not ours to rewrite.
 owned_systemd_launch_chain() {
-  grep -Eq '^ExecStart=(.*[/]imcodes-launch[.]sh"?|.*[/]node[^[:space:]]*[[:space:]]+.*[/](imcodes|index[.]js)"?) start( --foreground)?[[:space:]]*$' "$1"
+  awk '
+    BEGIN { sec=""; desc=""; has_desc=0; exec=""; has_exec=0; has_service=0 }
+    {
+      line = $0
+      sub(/\\r$/, "", line)
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") next
+      if (line ~ /^\\[[^]]+\\]$/) {
+        sec = substr(line, 2, length(line) - 2)
+        if (sec == "Service") has_service = 1
+        next
+      }
+      eq = index(line, "=")
+      if (eq <= 1) next
+      key = substr(line, 1, eq - 1)
+      sub(/[[:space:]]+$/, "", key)
+      val = substr(line, eq + 1)
+      sub(/^[[:space:]]+/, "", val)
+      if (sec == "Unit" && key == "Description") {
+        has_desc = 1
+        desc = val
+      } else if (sec == "Service" && key == "ExecStart") {
+        has_exec = 1
+        exec = val
+      }
+    }
+    END {
+      if (!has_service || !has_exec || exec == "") exit 1
+      trusted_desc = 0
+      if (has_desc) {
+        d = tolower(desc)
+        if (d ~ /^(im[.]codes([[:space:]]+coding)?[[:space:]]+daemon([[:space:]]+[(][^)]+[)])?|imcodes)$/) {
+          trusted_desc = 1
+        } else {
+          exit 1
+        }
+      }
+      if (exec !~ /[[:space:]]start([[:space:]]+--foreground)?$/) exit 1
+      rest = exec
+      sub(/[[:space:]]+start([[:space:]]+--foreground)?$/, "", rest)
+      if (rest ~ /^"[^"]+"$/ || rest !~ /[[:space:]]/) {
+        prog = rest
+        if (prog ~ /^"[^"]+"$/) prog = substr(prog, 2, length(prog) - 2)
+        if (tolower(prog) ~ /(^|[/])(imcodes-launch[.]sh|imcodes)$/) exit 0
+        exit 1
+      }
+      if (rest ~ /^"[^"]+"[[:space:]]+/) {
+        endq = index(substr(rest, 2), "\\"")
+        if (endq <= 0) exit 1
+        bin = substr(rest, 2, endq - 1)
+        script = substr(rest, endq + 3)
+        sub(/^[[:space:]]+/, "", script)
+      } else {
+        sp = match(rest, /[[:space:]]+/)
+        if (sp <= 0) exit 1
+        bin = substr(rest, 1, sp - 1)
+        script = substr(rest, sp + RLENGTH)
+      }
+      if (script ~ /^"[^"]+"$/) script = substr(script, 2, length(script) - 2)
+      if (script == "" || (script ~ /[[:space:]]/ && rest !~ /"$/)) exit 1
+      if (tolower(bin) !~ /(^|[/])node[^/]*$/) exit 1
+      ls = tolower(script)
+      if (ls ~ /(^|[/])([.]imcodes|imcodes(-[^/]+)?)[/].*(index[.]js|imcodes([.]js)?)$/ || ls ~ /(^|[/])imcodes([.]js)?$/) exit 0
+      if (trusted_desc && ls ~ /(^|[/])dist[/]src[/]index[.]js$/) exit 0
+      exit 1
+    }
+  ' "$1"
 }
 
 # Only repair recovery for the default Linux service. Use the *live* package's
@@ -961,47 +1028,79 @@ regenerate_launch_chain() {
       log "[step 3.5] custom service launcher — preserving it"
     elif [ -f "$SVC" ]; then
       NEW_EXEC="$LINUX_EXEC"
-      OLD_EXEC=$(grep -m1 '^ExecStart=' "$SVC" || echo '(none)')
-      HAS_OOM_CONTINUE=$(awk '
-        BEGIN { in_s=0; ok=0; bad=0 }
-        /^\\[Service\\][[:space:]]*$/ { in_s=1; next }
-        /^\\[/ { in_s=0; next }
-        in_s && /^OOMPolicy=continue[[:space:]]*$/ { ok=1; next }
-        in_s && /^OOMPolicy=/ { bad=1; next }
-        END { print (ok && !bad) ? 1 : 0 }
-      ' "$SVC")
-      if [ "$OLD_EXEC" = "$NEW_EXEC" ] && [ "$HAS_OOM_CONTINUE" = "1" ]; then
-        log "[step 3.5] systemd ExecStart and OOMPolicy=continue already current"
-      else
-        if [ "$OLD_EXEC" != "$NEW_EXEC" ]; then
-          log "[step 3.5] rewriting ExecStart"
-          log "[step 3.5]   from: $OLD_EXEC"
-          log "[step 3.5]   to:   $NEW_EXEC"
-        else
-          log "[step 3.5] patching OOMPolicy=continue in systemd unit"
-        fi
-        # Use awk for portability — sed -i's in-place behavior differs
-        # between BSD (mac) and GNU (linux), and quoting the replacement
-        # gets thorny with paths that may contain '/'. awk on a temp
-        # file is unambiguous on every Unix.
-        if awk -v new="$NEW_EXEC" '
-          BEGIN { done=0; oom=0; in_s=0 }
-          function emit_missing() {
-            if (!done) { print new; done=1 }
-            if (!oom) { print "OOMPolicy=continue"; oom=1 }
+      OLD_EXEC=$(grep -m1 '^ExecStart[[:space:]]*=' "$SVC" || echo '(none)')
+      # Use awk for portability — sed -i's in-place behavior differs
+      # between BSD (mac) and GNU (linux), and quoting the replacement
+      # gets thorny with paths that may contain '/'. awk on a temp
+      # file followed by cmp -s guarantees check and rewrite never diverge.
+      if awk -v new="$NEW_EXEC" '
+        BEGIN { done=0; oom=0; in_s=0; blank_n=0; eol_cr="" }
+        function flush_blanks(    bi) {
+          for (bi = 1; bi <= blank_n; bi++) print blank_buf[bi]
+          blank_n = 0
+        }
+        function emit_missing() {
+          if (!done) { print new eol_cr; done=1 }
+          if (!oom) { print "OOMPolicy=continue" eol_cr; oom=1 }
+          flush_blanks()
+        }
+        {
+          raw = $0
+          if (eol_cr == "" && raw ~ /\\r$/) eol_cr = "\\r"
+          trimmed = raw
+          sub(/\\r$/, "", trimmed)
+          sub(/^[[:space:]]+/, "", trimmed)
+          sub(/[[:space:]]+$/, "", trimmed)
+          if (trimmed ~ /^\\[[^]]+\\]$/) {
+            if (in_s) emit_missing()
+            in_s = (trimmed == "[Service]") ? 1 : 0
+            print raw
+            next
           }
-          /^\\[Service\\][[:space:]]*$/ { in_s=1; print; next }
-          /^\\[/ { if (in_s) emit_missing(); in_s=0; print; next }
-          in_s && /^ExecStart=/ { if (!done) { print new; done=1 } else { print } next }
-          in_s && /^OOMPolicy=/ { if (!oom) { print "OOMPolicy=continue"; oom=1 } next }
-          { print }
-          END { if (in_s) emit_missing() }
-        ' "$SVC" > "$SVC.new" && mv "$SVC.new" "$SVC"; then
+          if (!in_s) {
+            print raw
+            next
+          }
+          if (trimmed == "") {
+            blank_n++
+            blank_buf[blank_n] = raw
+            next
+          }
+          flush_blanks()
+          if (substr(trimmed, 1, 1) == "#" || substr(trimmed, 1, 1) == ";") {
+            print raw
+            next
+          }
+          eq = index(trimmed, "=")
+          if (eq > 1) {
+            key = substr(trimmed, 1, eq - 1)
+            sub(/[[:space:]]+$/, "", key)
+            if (key == "ExecStart") {
+              if (!done) { print new eol_cr; done=1 }
+              next
+            }
+            if (key == "OOMPolicy") {
+              if (!oom) { print "OOMPolicy=continue" eol_cr; oom=1 }
+              next
+            }
+          }
+          print raw
+        }
+        END { if (in_s) emit_missing() }
+      ' "$SVC" > "$SVC.new"; then
+        if cmp -s "$SVC" "$SVC.new"; then
+          rm -f "$SVC.new"
+          log "[step 3.5] systemd ExecStart and OOMPolicy=continue already current"
+        elif mv "$SVC.new" "$SVC"; then
+          log "[step 3.5] updated systemd unit ($OLD_EXEC -> $NEW_EXEC, OOMPolicy=continue)"
           systemctl --user daemon-reload >> "$LOG" 2>&1 && log "[step 3.5] systemd daemon-reload OK" || log "[step 3.5] systemd daemon-reload FAILED (non-fatal)"
         else
-          log "[step 3.5] awk rewrite FAILED — keeping old unit (non-fatal)"
+          log "[step 3.5] mv unit rewrite FAILED — keeping old unit (non-fatal)"
           rm -f "$SVC.new"
         fi
+      else
+        log "[step 3.5] awk rewrite FAILED — keeping old unit (non-fatal)"
+        rm -f "$SVC.new"
       fi
     else
       log "[step 3.5] $SVC absent — nothing to rewrite"
