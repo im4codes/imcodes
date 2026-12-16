@@ -168,9 +168,14 @@ TEST(QualityLadderTest, UltraRaisesTheViewerCeilingAndNothingElseDoes) {
   ultra.max_bitrate_bps = 30'000'000;
   ultra.priority = QualityPriority::kResolution;
   EXPECT_EQ(ViewerVideoBitrateCeiling(ultra), 30'000'000u);
-  ultra.max_bitrate_bps = 90'000'000;
+  ultra.max_bitrate_bps = 50'000'000;
   EXPECT_EQ(ViewerVideoBitrateCeiling(ultra, false), 30'000'000u);
-  EXPECT_EQ(ViewerVideoBitrateCeiling(ultra, true), 90'000'000u);
+  EXPECT_EQ(ViewerVideoBitrateCeiling(ultra, true), 50'000'000u);
+  // Older viewers sending > 80 Mbps clamp cleanly to kMaxViewerVideoBitrateBps.
+  ultra.max_bitrate_bps = 200'000'000;
+  EXPECT_EQ(ViewerVideoBitrateCeiling(ultra, false), 30'000'000u);
+  EXPECT_EQ(ViewerVideoBitrateCeiling(ultra, true), kMaxViewerVideoBitrateBps);
+  EXPECT_EQ(kMaxViewerVideoBitrateBps, 80'000'000u);
   ultra.max_bitrate_bps = 30'000'000;
 
   const TransportBitratePolicy direct =

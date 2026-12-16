@@ -53,7 +53,7 @@ constexpr std::uint32_t kMaximumPendingFrames = 8;
 constexpr std::uint32_t kMaximumDimension = 16'384;
 constexpr std::uint32_t kMaximumFrameRate = 240;
 constexpr std::uint32_t kMinimumBitrateBps = 100'000;
-constexpr std::uint32_t kMaximumBitrateBps = 200'000'000;
+constexpr std::uint32_t kMaximumBitrateBps = imcodes::rd::kMaxViewerVideoBitrateBps;
 // ApplyEncodeBacklogPressure's own internal cap (quality_ladder.cc) makes
 // anything above it equivalent, so this just needs to be at least that high
 // to avoid clamping the counter's climb before the pressure function would
@@ -196,6 +196,33 @@ CFStringRef PlainProfileForRejectedConstrained(CFStringRef requested) {
   return nullptr;
 }
 
+bool ApplyBitrateProperties(VTCompressionSessionRef session,
+                            std::uint32_t bitrate_bps,
+                            VideoToolboxEncoderError* error) {
+  CFNumberRef bitrate = Number(bitrate_bps);
+  const std::uint64_t bytes_per_second =
+      std::max<std::uint64_t>(1, bitrate_bps / 8);
+  CFNumberRef data_limit = Number(bytes_per_second);
+  const double one_second_value = 1.0;
+  CFNumberRef one_second = CFNumberCreate(
+      kCFAllocatorDefault, kCFNumberDoubleType, &one_second_value);
+  const void* data_rate_values[] = {data_limit, one_second};
+  CFArrayRef data_rate_limits = CFArrayCreate(
+      kCFAllocatorDefault, data_rate_values, 2, &kCFTypeArrayCallBacks);
+
+  const bool ok =
+      SetProperty(session, kVTCompressionPropertyKey_AverageBitRate, bitrate,
+                  error) &&
+      SetProperty(session, kVTCompressionPropertyKey_DataRateLimits,
+                  data_rate_limits, error);
+
+  CFRelease(bitrate);
+  CFRelease(data_limit);
+  CFRelease(one_second);
+  CFRelease(data_rate_limits);
+  return ok;
+}
+
 bool ConfigureLowLatencyProperties(
     VTCompressionSessionRef session,
     const common::EncoderConfiguration& configuration,
@@ -255,30 +282,17 @@ bool ConfigureLowLatencyProperties(
   }
 
   CFNumberRef frame_rate = Number(configuration.frame_rate);
-  CFNumberRef bitrate = Number(configuration.bitrate_bps);
   const std::uint32_t keyframe_interval =
       std::min<std::uint32_t>(configuration.frame_rate * 2, 240);
   CFNumberRef keyframe_count = Number(keyframe_interval);
   const double keyframe_seconds_value = 2.0;
   CFNumberRef keyframe_seconds = CFNumberCreate(
       kCFAllocatorDefault, kCFNumberDoubleType, &keyframe_seconds_value);
-  const std::uint64_t bytes_per_second =
-      std::max<std::uint64_t>(1, configuration.bitrate_bps / 8);
-  CFNumberRef data_limit = Number(bytes_per_second);
-  const double one_second_value = 1.0;
-  CFNumberRef one_second = CFNumberCreate(
-      kCFAllocatorDefault, kCFNumberDoubleType, &one_second_value);
-  const void* data_rate_values[] = {data_limit, one_second};
-  CFArrayRef data_rate_limits = CFArrayCreate(
-      kCFAllocatorDefault, data_rate_values, 2, &kCFTypeArrayCallBacks);
 
   const bool ok =
       SetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate,
                   frame_rate, error) &&
-      SetProperty(session, kVTCompressionPropertyKey_AverageBitRate, bitrate,
-                  error) &&
-      SetProperty(session, kVTCompressionPropertyKey_DataRateLimits,
-                  data_rate_limits, error) &&
+      ApplyBitrateProperties(session, configuration.bitrate_bps, error) &&
       SetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval,
                   keyframe_count, error) &&
       SetProperty(session,
@@ -286,12 +300,8 @@ bool ConfigureLowLatencyProperties(
                   keyframe_seconds, error);
 
   CFRelease(frame_rate);
-  CFRelease(bitrate);
   CFRelease(keyframe_count);
   CFRelease(keyframe_seconds);
-  CFRelease(data_limit);
-  CFRelease(one_second);
-  CFRelease(data_rate_limits);
   return ok;
 }
 
@@ -946,6 +956,26 @@ class AppleVideoToolboxEncoderBackend final
 
     return EncodeViaCopyStaging(submission_id, frame, request_keyframe, scaling,
                                 error);
+  }
+
+  bool UpdateBitrate(std::uint32_t bitrate_bps,
+                     VideoToolboxEncoderError* error) override {
+    std::lock_guard lock(mutex_);
+    if (session_ == nullptr) {
+      if (error != nullptr) {
+        *error = {VideoToolboxEncoderErrorCode::kStopped,
+                  "VideoToolbox session is not configured"};
+      }
+      return false;
+    }
+    if (configuration_.bitrate_bps == bitrate_bps) {
+      return true;
+    }
+    if (!ApplyBitrateProperties(session_, bitrate_bps, error)) {
+      return false;
+    }
+    configuration_.bitrate_bps = bitrate_bps;
+    return true;
   }
 
   void Stop() noexcept override {
@@ -1863,11 +1893,12 @@ class VideoToolboxH264Encoder::Impl {
         .latency_first = latency_first,
     };
     bool bitrate_only = false;
+    bool same_bitrate = false;
     {
       std::lock_guard lock(mutex_);
       // Rebuilding the compression session costs a keyframe. A target that
-      // changes only the bitrate keeps the running session; upstream's pacer
-      // already holds the send rate to the estimate.
+      // changes only the bitrate keeps the running session and updates the live
+      // VideoToolbox rate properties in place.
       if (configuration_.has_value() &&
           configuration_->encoded_pixels.width == next.encoded_pixels.width &&
           configuration_->encoded_pixels.height == next.encoded_pixels.height &&
@@ -1877,6 +1908,7 @@ class VideoToolboxH264Encoder::Impl {
         // start steering it.
         if (latency_first) speed_->armed.store(true, std::memory_order_relaxed);
         bitrate_only = true;
+        same_bitrate = configuration_->bitrate_bps == next.bitrate_bps;
       } else if (!IsValidConfiguration(next, limits_)) {
         // Validate before Configure(): it stops the running session first, and
         // a refused configuration would leave the stream with no encoder at all.
@@ -1886,7 +1918,23 @@ class VideoToolboxH264Encoder::Impl {
       }
     }
     if (bitrate_only) {
-      // The session keeps running, but the current target is what the static
+      if (!same_bitrate && backend_ != nullptr) {
+        VideoToolboxEncoderError rate_error;
+        if (backend_->UpdateBitrate(next.bitrate_bps, &rate_error)) {
+          std::lock_guard lock(mutex_);
+          if (configuration_.has_value()) {
+            configuration_->bitrate_bps = next.bitrate_bps;
+          }
+        } else {
+          // A live VTSessionSetProperty failure is non-fatal: keep the active
+          // session running at its previous bitrate and surface last_error_.
+          std::lock_guard lock(mutex_);
+          if (rate_error.IsError()) {
+            last_error_ = std::move(rate_error);
+          }
+        }
+      }
+      // The session keeps running, and the current target is what the static
       // refresh weighs ("can the link carry a sharper keyframe?"). Taken after
       // `mutex_` is released: LastError() nests the two the other way round.
       std::lock_guard lock(state_->mutex);

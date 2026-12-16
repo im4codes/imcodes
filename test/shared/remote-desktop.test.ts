@@ -21,6 +21,7 @@ import {
   REMOTE_DESKTOP_MODE_REASON,
   REMOTE_DESKTOP_POINTER_KIND,
   REMOTE_DESKTOP_PROTOCOL_VERSION,
+  REMOTE_DESKTOP_QUALITY_BITRATE_CAP,
   REMOTE_DESKTOP_QUALITY_MAX_FPS,
   REMOTE_DESKTOP_QUALITY_MODE,
   REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES,
@@ -32,6 +33,7 @@ import {
   isRemoteDesktopSequenceAccepted,
   hasRemoteDesktopIndependentRouteGeneration,
   isRemoteDesktopQualityPreference,
+  normalizeRemoteDesktopQualityPreference,
   isRemoteDesktopDaemonMessageType,
   isRemoteDesktopPresentedFrameCompatible,
   mapRemoteDesktopPointToPhysicalPixels,
@@ -536,10 +538,24 @@ describe('remote desktop production contract', () => {
     // Ultra: 4K and a ceiling raised above the default 15 Mbps.
     expect(validateRemoteDesktopDataMessage({ ...request, maxHeight: 2160, maxBitrateBps: 30_000_000 }))
       .toMatchObject({ ok: true });
-    // Unlimited / high-FPS options (0 = unlimited, 120/240 fps, up to 200 Mbps).
+    // Unlimited / high-FPS options (0 = unlimited, 120/240 fps; 80 Mbps viewer ceiling,
+    // with 200 Mbps wire acceptance for older peers normalized down to 80 Mbps).
+    expect(REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS).toBe(80_000_000);
+    expect(REMOTE_DESKTOP_LIMITS.MAX_VIDEO_BITRATE_BPS).toBe(200_000_000);
+    expect(normalizeRemoteDesktopQualityPreference({
+      maxHeight: 2160, maxFps: 120, maxBitrateBps: 200_000_000, priority: 'framerate',
+    })).toEqual({
+      maxHeight: 2160, maxFps: 120, maxBitrateBps: 80_000_000, priority: 'framerate',
+    });
+    expect(normalizeRemoteDesktopQualityPreference({
+      maxHeight: 0, maxFps: 0, maxBitrateBps: 0, priority: 'balanced',
+    })).toEqual({
+      maxHeight: 0, maxFps: 0, maxBitrateBps: 0, priority: 'balanced',
+    });
     expect(REMOTE_DESKTOP_QUALITY_MAX_FPS).toEqual([0, 15, 30, 60, 120, 240]);
     for (const valid of [
       { maxHeight: 0, maxFps: 0, maxBitrateBps: 0, priority: 'balanced' as const },
+      { maxHeight: 2160, maxFps: 120, maxBitrateBps: 80_000_000, priority: 'framerate' as const },
       { maxHeight: 2160, maxFps: 120, maxBitrateBps: 200_000_000, priority: 'framerate' as const },
       { maxHeight: 1080, maxFps: 240, maxBitrateBps: 0, priority: 'resolution' as const },
     ]) {

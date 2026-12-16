@@ -26,6 +26,7 @@ import {
   REMOTE_DESKTOP_MSG,
   REMOTE_DESKTOP_POINTER_KIND,
   REMOTE_DESKTOP_PROTOCOL_VERSION,
+  REMOTE_DESKTOP_QUALITY_BITRATE_CAP,
   REMOTE_DESKTOP_ROUTE,
   REMOTE_DESKTOP_SERVER_ID_QUERY,
   REMOTE_DESKTOP_SIGNALING_PATH,
@@ -133,6 +134,12 @@ const LATENCY_GUARD = {
   STEP_UP_FACTOR: 1.5,
   MIN_BPS: 350_000,
   MAX_BPS: 15_000_000,
+  DIRECT_MIN_BPS: 15_000_000,
+  DIRECT_MAX_BPS: REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS,
+  MIN_DROPPED_FRAMES_PER_SAMPLE: 3,
+  DROPPED_RATIO_THRESHOLD: 0.1,
+  MIN_DECODE_BUDGET_MS: 12,
+  MIN_DECODED_FRAMES_PER_SAMPLE: 3,
 } as const;
 
 const CLIPBOARD_REQUEST_TIMEOUT_MS = 2_000;
@@ -809,6 +816,12 @@ export class RemoteDesktopClient {
   private latencyBaselineRttMs: number | null = null;
   private latencyGoodStreak = 0;
   private previousJitterBuffer: { delay: number; emitted: number } | null = null;
+  private previousPlaybackStats: {
+    freezeCount?: number;
+    framesDropped?: number;
+    framesDecoded?: number;
+    totalDecodeTimeSeconds?: number;
+  } | null = null;
   private renegotiating = false;
   /** Keep the last decoded frame visible while a new Windows session takes over. */
   private seamlessHandover = false;
@@ -1151,9 +1164,6 @@ export class RemoteDesktopClient {
     if (preference.maxBitrateBps > 0) {
       return preference;
     }
-    if (preference.maxFps === 0 && this.snapshot.route === REMOTE_DESKTOP_ROUTE.DIRECT) {
-      return preference;
-    }
     const guard = this.latencyGuardCapBps;
     if (guard === null) return preference;
     const own = preference.maxBitrateBps;
@@ -1170,31 +1180,91 @@ export class RemoteDesktopClient {
   }
 
   /**
-   * One stats sample: step the guard ceiling down after sustained lateness,
-   * back up after a sustained healthy stretch.
+   * One stats sample: step the guard ceiling down after sustained lateness or
+   * playback distress, and back up after a sustained healthy stretch.
    */
-  private observeLatency(
-    rttMs: number | undefined,
-    jitterBufferMs: number | undefined,
-    bitrateBps: number,
-    fps: number,
-  ): void {
+  private observeLatency(sample: {
+    rttMs?: number;
+    jitterBufferMs?: number;
+    bitrateBps: number;
+    fps: number;
+    freezeDelta?: number;
+    droppedDelta?: number;
+    decodeMsPerFrame?: number;
+  }): void {
     if (!this.latencyGuardEnabled || !this.desiredQualityPreference) return;
     if (this.desiredQualityPreference.maxBitrateBps > 0) return;
-    if (this.desiredQualityPreference.maxFps === 0
-      && this.snapshot.route === REMOTE_DESKTOP_ROUTE.DIRECT) {
-      return;
-    }
+    const {
+      rttMs,
+      jitterBufferMs,
+      bitrateBps,
+      fps,
+      freezeDelta,
+      droppedDelta,
+      decodeMsPerFrame,
+    } = sample;
     if (rttMs !== undefined) {
       this.latencyBaselineRttMs = this.latencyBaselineRttMs === null
         ? rttMs
         : Math.min(this.latencyBaselineRttMs, rttMs);
     }
-    // An idle picture is neither late nor healthy evidence.
-    if (fps < LATENCY_GUARD.MIN_ACTIVE_FPS) return;
+    const isDirectUnlimited = this.desiredQualityPreference.maxFps === 0
+      && this.snapshot.route === REMOTE_DESKTOP_ROUTE.DIRECT;
     const rise = rttMs !== undefined && this.latencyBaselineRttMs !== null
       ? rttMs - this.latencyBaselineRttMs
       : undefined;
+    if (isDirectUnlimited) {
+      const highBitrate = bitrateBps > LATENCY_GUARD.DIRECT_MIN_BPS;
+      const dropThreshold = Math.max(
+        LATENCY_GUARD.MIN_DROPPED_FRAMES_PER_SAMPLE,
+        Math.round(fps * LATENCY_GUARD.DROPPED_RATIO_THRESHOLD),
+      );
+      const freezeDistress = freezeDelta !== undefined && freezeDelta > 0;
+      const dropDistress = droppedDelta !== undefined && droppedDelta >= dropThreshold;
+      const decodeBudgetMs = Math.max(
+        LATENCY_GUARD.MIN_DECODE_BUDGET_MS,
+        Math.round(1_000 / Math.max(fps, 1)),
+      );
+      const decodeDistress = decodeMsPerFrame !== undefined && decodeMsPerFrame >= decodeBudgetMs;
+      // Only let real freezes/frame drops override an idle-looking FPS (since
+      // an active browser freeze drives reported framesPerSecond toward 0).
+      if (fps < LATENCY_GUARD.MIN_ACTIVE_FPS && !freezeDistress && !dropDistress) return;
+      const bufferDistress = highBitrate
+        && jitterBufferMs !== undefined
+        && jitterBufferMs >= LATENCY_GUARD.LATE_BUFFER_MS;
+      const rttDistress = highBitrate
+        && rise !== undefined
+        && rise >= LATENCY_GUARD.LATE_RTT_RISE_MS;
+      const distressed = bufferDistress || rttDistress || freezeDistress || dropDistress || decodeDistress;
+      const healthy = fps >= LATENCY_GUARD.MIN_ACTIVE_FPS
+        && !freezeDistress
+        && !dropDistress
+        && !decodeDistress
+        && (jitterBufferMs === undefined || jitterBufferMs < LATENCY_GUARD.HEALTHY_BUFFER_MS)
+        && (rise === undefined || rise < LATENCY_GUARD.HEALTHY_RTT_RISE_MS);
+      this.latencyBadStreak = distressed ? this.latencyBadStreak + 1 : 0;
+      this.latencyGoodStreak = healthy ? this.latencyGoodStreak + 1 : 0;
+      let next = this.latencyGuardCapBps;
+      if (this.latencyBadStreak >= LATENCY_GUARD.STEP_DOWN_SAMPLES) {
+        const observedCap = bitrateBps > 0
+          ? Math.min(LATENCY_GUARD.DIRECT_MAX_BPS, bitrateBps)
+          : LATENCY_GUARD.DIRECT_MAX_BPS;
+        const base = next === null ? observedCap : Math.min(next, observedCap);
+        next = Math.max(LATENCY_GUARD.DIRECT_MIN_BPS, Math.round(base * LATENCY_GUARD.STEP_DOWN_FACTOR));
+        this.latencyBadStreak = 0;
+      } else if (next !== null && this.latencyGoodStreak >= LATENCY_GUARD.STEP_UP_SAMPLES) {
+        const raised = Math.round(next * LATENCY_GUARD.STEP_UP_FACTOR);
+        next = raised >= LATENCY_GUARD.DIRECT_MAX_BPS ? null : raised;
+        this.latencyGoodStreak = 0;
+      }
+      if (next !== this.latencyGuardCapBps) {
+        this.latencyGuardCapBps = next;
+        this.flushQualityPreference();
+      }
+      return;
+    }
+    // An idle picture is neither late nor healthy evidence.
+    if (fps < LATENCY_GUARD.MIN_ACTIVE_FPS) return;
     const late = (rise !== undefined && rise >= LATENCY_GUARD.LATE_RTT_RISE_MS)
       || (jitterBufferMs !== undefined && jitterBufferMs >= LATENCY_GUARD.LATE_BUFFER_MS);
     const healthy = (rise === undefined || rise < LATENCY_GUARD.HEALTHY_RTT_RISE_MS)
@@ -1797,6 +1867,7 @@ export class RemoteDesktopClient {
       this.lastStatsPollAt = Number.NEGATIVE_INFINITY;
       this.previousInboundStats = null;
       this.previousJitterBuffer = null;
+      this.previousPlaybackStats = null;
       this.latencyBaselineRttMs = null;
       this.lastMediaBytesReceived = null;
       this.lastMediaProgressAt = null;
@@ -2121,6 +2192,7 @@ export class RemoteDesktopClient {
         && this.presentedDisplayId === message.selectedDisplayId;
       this.workerInputEnabled = message.inputEnabled && statusMatchesPresentedFrame;
       if (message.inputEnabled && !statusMatchesPresentedFrame) this.releaseAll();
+      const previousRoute = this.snapshot.route;
       this.publish({
         state: message.state,
         route: message.route,
@@ -2142,7 +2214,7 @@ export class RemoteDesktopClient {
         unlockAvailable: message.unlockAvailable === true,
         inputBlocked: message.inputBlocked,
       });
-      if (message.route === REMOTE_DESKTOP_ROUTE.DIRECT
+      if (previousRoute !== message.route
         && this.desiredQualityPreference?.maxFps === 0
         && this.desiredQualityPreference?.maxBitrateBps === 0
         && this.latencyGuardCapBps !== null) {
@@ -2885,7 +2957,48 @@ export class RemoteDesktopClient {
           }
           this.previousJitterBuffer = { delay: inbound.jitterBufferDelay, emitted: inbound.jitterBufferEmittedCount };
         }
-        if (visible && this.mediaStarted) this.observeLatency(rttMs, jitterBufferMs, bitrateBps, fps);
+        const prevPlayback = this.previousPlaybackStats;
+        const currFreezeCount = typeof inbound.freezeCount === 'number' && Number.isFinite(inbound.freezeCount)
+          ? Math.max(0, Math.floor(inbound.freezeCount)) : undefined;
+        const currFramesDropped = typeof inbound.framesDropped === 'number' && Number.isFinite(inbound.framesDropped)
+          ? Math.max(0, Math.floor(inbound.framesDropped)) : undefined;
+        const currFramesDecoded = typeof inbound.framesDecoded === 'number' && Number.isFinite(inbound.framesDecoded)
+          ? Math.max(0, Math.floor(inbound.framesDecoded)) : undefined;
+        const currDecodeSeconds = typeof inbound.totalDecodeTime === 'number' && Number.isFinite(inbound.totalDecodeTime)
+          ? Math.max(0, inbound.totalDecodeTime) : undefined;
+        const freezeDelta = prevPlayback?.freezeCount !== undefined && currFreezeCount !== undefined
+          && currFreezeCount >= prevPlayback.freezeCount
+          ? currFreezeCount - prevPlayback.freezeCount
+          : undefined;
+        const droppedDelta = prevPlayback?.framesDropped !== undefined && currFramesDropped !== undefined
+          && currFramesDropped >= prevPlayback.framesDropped
+          ? currFramesDropped - prevPlayback.framesDropped
+          : undefined;
+        let decodeMsPerFrame: number | undefined;
+        if (prevPlayback?.framesDecoded !== undefined && prevPlayback?.totalDecodeTimeSeconds !== undefined
+          && currFramesDecoded !== undefined && currDecodeSeconds !== undefined
+          && currFramesDecoded - prevPlayback.framesDecoded >= LATENCY_GUARD.MIN_DECODED_FRAMES_PER_SAMPLE
+          && currDecodeSeconds >= prevPlayback.totalDecodeTimeSeconds) {
+          decodeMsPerFrame = ((currDecodeSeconds - prevPlayback.totalDecodeTimeSeconds)
+            / (currFramesDecoded - prevPlayback.framesDecoded)) * 1_000;
+        }
+        this.previousPlaybackStats = {
+          freezeCount: currFreezeCount,
+          framesDropped: currFramesDropped,
+          framesDecoded: currFramesDecoded,
+          totalDecodeTimeSeconds: currDecodeSeconds,
+        };
+        if (visible && this.mediaStarted) {
+          this.observeLatency({
+            rttMs,
+            jitterBufferMs,
+            bitrateBps,
+            fps,
+            freezeDelta,
+            droppedDelta,
+            decodeMsPerFrame,
+          });
+        }
       }
       this.publish({
         ...traffic,
@@ -3562,6 +3675,7 @@ export class RemoteDesktopClient {
     this.clearDisconnectTimer();
     this.previousInboundStats = null;
     this.previousJitterBuffer = null;
+    this.previousPlaybackStats = null;
     this.latencyBaselineRttMs = null;
     this.lastMediaBytesReceived = null;
     this.lastMediaProgressAt = null;

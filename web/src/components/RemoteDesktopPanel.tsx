@@ -1238,9 +1238,8 @@ export function RemoteDesktopPanel({
   useEffect(() => {
     clientRef.current?.setQualityPreference?.(
       resolveRemoteDesktopQualityPreference(qualityChoice),
-      // Presets get the latency guard; a hand-tuned custom cap is respected as is.
-      { latencyGuard: qualityChoice.mode !== REMOTE_DESKTOP_QUALITY_MODE.CUSTOM
-        && qualityChoice.mode !== REMOTE_DESKTOP_QUALITY_MODE.UNLIMITED },
+      // Presets (including Unlimited's direct-distress guard) use the guard; hand-tuned custom caps are respected as is.
+      { latencyGuard: qualityChoice.mode !== REMOTE_DESKTOP_QUALITY_MODE.CUSTOM },
     );
   }, [qualityChoice, hostKey, inputActive, machine.serverId, manager]);
 

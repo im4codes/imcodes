@@ -85,7 +85,10 @@ inline constexpr uint32_t kInitialTransportBitrateBps = 1'500'000;
 inline constexpr uint32_t kPerPeerVideoBitrateBps = 15'000'000;
 // Explicit non-direct ceiling (Ultra = 30 Mbps) vs uncapped direct P2P headroom.
 inline constexpr uint32_t kLegacyMaxViewerVideoBitrateBps = 30'000'000;
-inline constexpr uint32_t kMaxViewerVideoBitrateBps = 200'000'000;
+inline constexpr uint32_t kMaxViewerVideoBitrateBps = 80'000'000;
+// Wire protocol ceiling accepted from older peers on set_quality_preference;
+// ViewerVideoBitrateCeiling() / SelectQuality() clamp it to kMaxViewerVideoBitrateBps.
+inline constexpr uint32_t kMaxProtocolVideoBitrateBps = 200'000'000;
 inline constexpr uint32_t kAggregateVideoBitrateBps = 800'000'000;
 inline constexpr int kNonDirectUnlimitedMaxFps = 30;
 inline constexpr int kRelayedMaxVideoFps = 60;

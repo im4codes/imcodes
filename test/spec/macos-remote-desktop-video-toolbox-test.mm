@@ -97,9 +97,11 @@ class FakeBackend final : public encoder::VideoToolboxEncoderBackend {
   bool hardware_configure_succeeds = true;
   bool software_configure_succeeds = true;
   bool accept_encode = true;
+  bool update_bitrate_succeeds = true;
   bool stopped = false;
   std::vector<encoder::VideoToolboxEncoderKind> configured_kinds;
   std::vector<common::EncoderConfiguration> configurations;
+  std::vector<std::uint32_t> updated_bitrates;
   std::vector<Pending> pending;
   encoder::VideoToolboxBackendOutputSink output_sink;
   encoder::VideoToolboxBackendErrorSink error_sink;
@@ -146,6 +148,19 @@ class FakeBackend final : public encoder::VideoToolboxEncoderBackend {
     }
     pending.push_back({submission_id, frame.capture_time_us, request_keyframe,
                        frame.row_bytes});
+    return true;
+  }
+
+  bool UpdateBitrate(std::uint32_t bitrate_bps,
+                     encoder::VideoToolboxEncoderError* error) override {
+    if (!update_bitrate_succeeds) {
+      if (error != nullptr) {
+        *error = {encoder::VideoToolboxEncoderErrorCode::kEncoderPropertyRejected,
+                  "fake UpdateBitrate rejection"};
+      }
+      return false;
+    }
+    updated_bitrates.push_back(bitrate_bps);
     return true;
   }
 
@@ -1194,6 +1209,158 @@ bool TestAsyncZeroCopyNativePinLifetimeFailureAndStop() {
                "subsequent zero-copy frame after Stop/recovery must encode cleanly");
 }
 
+bool TestBitrateOnlyReconfigureUpdatesLiveRateAndRecovers() {
+  auto backend = std::make_unique<FakeBackend>();
+  FakeBackend* fake = backend.get();
+  encoder::VideoToolboxH264Encoder adapter(std::move(backend));
+  if (!Check(adapter.Configure(Configuration(1920, 1080),
+                               [](common::H264AccessUnit) {}),
+             "bitrate-only configure should succeed")) {
+    return false;
+  }
+
+  // Same dimensions + fps triggers live UpdateBitrate without rebuilding or keyframe.
+  if (!Check(adapter.ReconfigureFromQualitySelection({.id = "qhd120",
+                                                      .width = 1920,
+                                                      .height = 1080,
+                                                      .fps = 30,
+                                                      .bitrate_bps = 45'000'000}),
+             "bitrate-only reconfigure to 45 Mbps should succeed") ||
+      !Check(fake->configurations.size() == 1,
+             "bitrate-only reconfigure must not rebuild VTCompressionSession") ||
+      !Check(fake->updated_bitrates.size() == 1 &&
+                 fake->updated_bitrates[0] == 45'000'000,
+             "bitrate-only reconfigure must invoke UpdateBitrate") ||
+      !Check(adapter.Configuration().has_value() &&
+                 adapter.Configuration()->bitrate_bps == 45'000'000,
+             "Configuration() must reflect dynamically updated bitrate")) {
+    return false;
+  }
+
+  // Complete initial keyframe and verify next frame is NOT forced to an IDR.
+  if (!Check(adapter.Encode(Frame(1920, 1080, 7680, 10), false) &&
+                 fake->pending.back().keyframe,
+             "initial frame produces keyframe")) {
+    return false;
+  }
+  fake->CompleteFirst();
+  if (!Check(adapter.Encode(Frame(1920, 1080, 7680, 20), false) &&
+                 !fake->pending.back().keyframe,
+             "bitrate-only update must not force an IDR keyframe")) {
+    return false;
+  }
+  fake->CompleteFirst();
+
+  // Identical bitrate is coalesced (no redundant VTSessionSetProperty churn).
+  if (!Check(adapter.ReconfigureFromQualitySelection({.id = "qhd120",
+                                                      .width = 1920,
+                                                      .height = 1080,
+                                                      .fps = 30,
+                                                      .bitrate_bps = 45'000'000}),
+             "coalesced bitrate update returns true") ||
+      !Check(fake->updated_bitrates.size() == 1,
+             "identical bitrate must not re-invoke UpdateBitrate")) {
+    return false;
+  }
+
+  // Ceiling > 80 Mbps clamps gracefully to 80 Mbps (kMaxViewerVideoBitrateBps).
+  if (!Check(adapter.ReconfigureFromQualitySelection({.id = "overshoot",
+                                                      .width = 1920,
+                                                      .height = 1080,
+                                                      .fps = 30,
+                                                      .bitrate_bps = 200'000'000}),
+             "overshoot bitrate clamps cleanly") ||
+      !Check(fake->updated_bitrates.size() == 2 &&
+                 fake->updated_bitrates.back() == 80'000'000 &&
+                 adapter.Configuration()->bitrate_bps == 80'000'000,
+             "bitrate-only clamps to 80 Mbps ceiling")) {
+    return false;
+  }
+
+  // Non-fatal UpdateBitrate rejection preserves running session and recovers.
+  fake->update_bitrate_succeeds = false;
+  if (!Check(adapter.ReconfigureFromQualitySelection({.id = "fallback",
+                                                      .width = 1920,
+                                                      .height = 1080,
+                                                      .fps = 30,
+                                                      .bitrate_bps = 25'000'000}),
+             "non-fatal UpdateBitrate rejection keeps session running") ||
+      !Check(fake->configurations.size() == 1 &&
+                 adapter.Configuration()->bitrate_bps == 80'000'000 &&
+                 adapter.LastError().code ==
+                     encoder::VideoToolboxEncoderErrorCode::
+                         kEncoderPropertyRejected,
+             "rejection surfaces last_error without clobbering active bitrate") ||
+      !Check(adapter.Encode(Frame(1920, 1080, 7680, 30), false),
+             "encoder keeps encoding after UpdateBitrate error")) {
+    return false;
+  }
+  fake->CompleteFirst();
+
+  fake->update_bitrate_succeeds = true;
+  if (!Check(adapter.ReconfigureFromQualitySelection({.id = "recover",
+                                                      .width = 1920,
+                                                      .height = 1080,
+                                                      .fps = 30,
+                                                      .bitrate_bps = 25'000'000}),
+             "encoder recovers UpdateBitrate cleanly") ||
+      !Check(fake->updated_bitrates.back() == 25'000'000 &&
+                 adapter.Configuration()->bitrate_bps == 25'000'000,
+             "recovered UpdateBitrate updates live configuration")) {
+    return false;
+  }
+
+  // Also prove a real Apple VideoToolbox compression session survives live bitrate update.
+  encoder::VideoToolboxH264Encoder live_encoder;
+  std::mutex out_mutex;
+  std::condition_variable out_cv;
+  std::vector<common::H264AccessUnit> units;
+  auto sink = [&](common::H264AccessUnit au) {
+    {
+      std::lock_guard lock(out_mutex);
+      units.push_back(std::move(au));
+    }
+    out_cv.notify_all();
+  };
+  auto wait_units = [&](std::size_t count) {
+    std::unique_lock lock(out_mutex);
+    return out_cv.wait_for(lock, std::chrono::seconds(5),
+                           [&]() { return units.size() >= count; });
+  };
+  if (!Check(live_encoder.Configure(Configuration(128, 128), sink),
+             "live VideoToolbox session should configure for bitrate update")) {
+    return false;
+  }
+  common::CapturedFrame f1 =
+      MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/false,
+                               /*attach_display_p3=*/false, 10'000);
+  if (!Check(live_encoder.Encode(f1, false) && wait_units(1),
+             "live VideoToolbox frame 1 encodes")) {
+    live_encoder.Stop();
+    return false;
+  }
+  if (!Check(live_encoder.ReconfigureFromQualitySelection({.id = "live15m",
+                                                           .width = 128,
+                                                           .height = 128,
+                                                           .fps = 30,
+                                                           .bitrate_bps = 15'000'000}),
+             "live VideoToolbox bitrate update applies") ||
+      !Check(live_encoder.Configuration().has_value() &&
+                 live_encoder.Configuration()->bitrate_bps == 15'000'000,
+             "live VideoToolbox Configuration() reflects 15 Mbps")) {
+    live_encoder.Stop();
+    return false;
+  }
+  common::CapturedFrame f2 =
+      MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/false,
+                               /*attach_display_p3=*/false, 50'000);
+  const bool f2_ok = live_encoder.Encode(f2, false) && wait_units(2);
+  live_encoder.Stop();
+  return Check(f2_ok && live_encoder.Statistics().failed_frames == 0 &&
+                   !units[1].keyframe,
+               "live VideoToolbox continues non-keyframe encoding cleanly after bitrate update");
+}
+
 }  // namespace
 
 int main() {
@@ -1210,7 +1377,8 @@ int main() {
                    TestStopIgnoresLateOutput() &&
                    TestCopyFallbackFailureCleansPendingAndRecovers() &&
                    TestZeroCopyAndFallbackEncodeContract() &&
-                   TestAsyncZeroCopyNativePinLifetimeFailureAndStop()
+                   TestAsyncZeroCopyNativePinLifetimeFailureAndStop() &&
+                   TestBitrateOnlyReconfigureUpdatesLiveRateAndRecovers()
                ? 0
                : 1;
   }

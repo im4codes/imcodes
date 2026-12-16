@@ -165,6 +165,15 @@ class VideoToolboxEncoderBackend {
     }
     return Encode(submission_id, frame, request_keyframe, error);
   }
+  // Dynamically updates the running session bitrate without rebuilding or
+  // forcing a keyframe. Backends that only implement Configure()/Encode() may
+  // inherit the no-op default.
+  virtual bool UpdateBitrate(std::uint32_t bitrate_bps,
+                             VideoToolboxEncoderError* error) {
+    (void)bitrate_bps;
+    (void)error;
+    return true;
+  }
   virtual void Stop() noexcept = 0;
 };
 

@@ -820,7 +820,7 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     expect(trigger(reopened).getAttribute('aria-label')).toContain('quality_short_unlimited');
     expect(setQualityPreference).toHaveBeenLastCalledWith(
       { maxHeight: 0, maxFps: 0, maxBitrateBps: 0, priority: 'balanced' },
-      { latencyGuard: false },
+      { latencyGuard: true },
     );
     await act(async () => { fireEvent.click(trigger(reopened)); await Promise.resolve(); });
     // Direct connection: no non-direct cap notice is shown.

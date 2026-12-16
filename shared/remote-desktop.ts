@@ -462,7 +462,7 @@ export const REMOTE_DESKTOP_QUALITY_BITRATE_CAP = {
   /** The default per-viewer / relay ceiling (kPerPeerVideoBitrateBps); relay caps stay within it. */
   MAX_BPS: 15_000_000,
   /** The uncapped direct headroom ceiling (kMaxViewerVideoBitrateBps). */
-  MAX_VIEWER_BPS: 200_000_000,
+  MAX_VIEWER_BPS: 80_000_000,
 } as const;
 
 export const REMOTE_DESKTOP_ENCODER_CLASS = {
@@ -1698,7 +1698,7 @@ export function isRemoteDesktopQualityPreference(value: unknown): value is Remot
     && typeof value.maxBitrateBps === 'number' && Number.isSafeInteger(value.maxBitrateBps)
     && (value.maxBitrateBps === 0 || (
       value.maxBitrateBps >= REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MIN_BPS
-      && value.maxBitrateBps <= REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS))
+      && value.maxBitrateBps <= REMOTE_DESKTOP_LIMITS.MAX_VIDEO_BITRATE_BPS))
     && typeof value.priority === 'string'
     && (Object.values(REMOTE_DESKTOP_QUALITY_PRIORITY) as string[]).includes(value.priority);
 }
@@ -1706,15 +1706,23 @@ export function isRemoteDesktopQualityPreference(value: unknown): value is Remot
 /**
  * Normalize a viewer preference before it reaches a worker. A 720p cap was
  * accepted by older clients, but a capable source must not be instructed to
- * send below the 1080p floor. Keeping 720 in the wire union preserves decode
- * compatibility while making new sends safe.
+ * send below the 1080p floor; similarly, legacy bitrate ceilings above
+ * `MAX_VIEWER_BPS` (80 Mbps) are clamped down to `MAX_VIEWER_BPS` while
+ * preserving `0` (unlimited). Keeping wire decode bounds at `MAX_VIDEO_BITRATE_BPS`
+ * maintains backward compatibility while making new sends safe.
  */
 export function normalizeRemoteDesktopQualityPreference(
   preference: RemoteDesktopQualityPreference,
 ): RemoteDesktopQualityPreference {
-  return preference.maxHeight > 0 && preference.maxHeight < REMOTE_DESKTOP_QUALITY_MIN_HEIGHT
-    ? { ...preference, maxHeight: REMOTE_DESKTOP_QUALITY_MIN_HEIGHT }
-    : { ...preference };
+  const maxHeight = preference.maxHeight > 0 && preference.maxHeight < REMOTE_DESKTOP_QUALITY_MIN_HEIGHT
+    ? REMOTE_DESKTOP_QUALITY_MIN_HEIGHT
+    : preference.maxHeight;
+  const maxBitrateBps = preference.maxBitrateBps > REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS
+    ? REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS
+    : preference.maxBitrateBps;
+  return maxHeight === preference.maxHeight && maxBitrateBps === preference.maxBitrateBps
+    ? { ...preference }
+    : { ...preference, maxHeight, maxBitrateBps };
 }
 
 /**

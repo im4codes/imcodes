@@ -2037,7 +2037,7 @@ void PeerSession::HandleControl(const std::string& channel,
         !(fps == 0 || fps == 15 || fps == 30 || fps == 60 || fps == 120 ||
           fps == 240) ||
         !(bitrate == 0 || (bitrate >= kMinVideoBitrateBps &&
-                           bitrate <= kMaxViewerVideoBitrateBps)) ||
+                           bitrate <= kMaxProtocolVideoBitrateBps)) ||
         !(priority == "framerate" || priority == "balanced" ||
           priority == "resolution")) {
       return;

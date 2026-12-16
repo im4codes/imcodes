@@ -660,7 +660,7 @@ void SkipWhitespace(std::string_view text, std::size_t* index) {
             fps == 240) &&
            (bitrate == 0 ||
             (bitrate >= imcodes::rd::kMinVideoBitrateBps &&
-             bitrate <= imcodes::rd::kMaxViewerVideoBitrateBps)) &&
+             bitrate <= imcodes::rd::kMaxProtocolVideoBitrateBps)) &&
            (prio == "framerate" || prio == "balanced" ||
             prio == "resolution");
   }
