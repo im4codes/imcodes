@@ -2,6 +2,7 @@
 #include <cassert>
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -576,19 +577,40 @@ class CountingH264Adapter final : public ReconfigurableEncoder {
 class ForwardingVideoSink final
     : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
  public:
+  explicit ForwardingVideoSink(std::thread::id submit_thread_id)
+      : submit_thread_id_(submit_thread_id) {}
+
   void SetActiveEncoder(webrtc::VideoEncoder* enc,
                         const std::shared_ptr<RawVideoPath>& raw) {
+    std::lock_guard lock(mutex_);
     encoder_ = enc;
     raw_ = raw;
   }
   void OnFrame(const webrtc::VideoFrame& frame) override {
-    if (encoder_ == nullptr || raw_ == nullptr || !raw_->raw_active()) return;
-    ++delivered_frames;
-    encoder_->Encode(frame, nullptr);
+    // ImcodesVideoTrackSource's background pump emits placeholder frames on a
+    // worker thread; only count/encode captured frames pushed on the test's
+    // submit thread so background placeholder frames never leak across a switch.
+    if (std::this_thread::get_id() != submit_thread_id_) {
+      ignored_background_frames.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    webrtc::VideoEncoder* encoder = nullptr;
+    std::shared_ptr<RawVideoPath> raw;
+    {
+      std::lock_guard lock(mutex_);
+      encoder = encoder_;
+      raw = raw_;
+    }
+    if (encoder == nullptr || raw == nullptr || !raw->raw_active()) return;
+    delivered_frames.fetch_add(1, std::memory_order_relaxed);
+    encoder->Encode(frame, nullptr);
   }
   std::atomic<int> delivered_frames{0};
+  std::atomic<int> ignored_background_frames{0};
 
  private:
+  const std::thread::id submit_thread_id_;
+  std::mutex mutex_;
   webrtc::VideoEncoder* encoder_ = nullptr;
   std::shared_ptr<RawVideoPath> raw_;
 };
@@ -680,7 +702,7 @@ void TestRenegotiationPreservesActiveEncoderAndSwitchesWhenReplaced() {
   assert(!raw->raw_active());
   assert(imcodes::test_stubs::Control().last_source != nullptr);
 
-  ForwardingVideoSink video_sink;
+  ForwardingVideoSink video_sink(std::this_thread::get_id());
   imcodes::test_stubs::Control().last_source->AddOrUpdateSink(
       &video_sink, webrtc::VideoSinkWants{});
 
@@ -725,6 +747,19 @@ void TestRenegotiationPreservesActiveEncoderAndSwitchesWhenReplaced() {
 
   assert(raw->negotiated_codec() == NegotiatedVideoCodec::kVp8);
   assert(raw->raw_active());
+
+  // Counterexample: a late placeholder frame arriving from another thread after
+  // VP8 is active must not increment delivered_frames or encoded_image_count.
+  std::thread late_pump_frame([&] {
+    auto buf = webrtc::I420Buffer::Create(640, 360);
+    webrtc::I420Buffer::SetBlack(buf.get());
+    video_sink.OnFrame(webrtc::VideoFrame(buf, 0));
+  });
+  late_pump_frame.join();
+  assert(video_sink.ignored_background_frames.load() >= 1);
+  assert(video_sink.delivered_frames.load() == 0);
+  assert(imcodes::test_stubs::Control().encoded_image_count.load() == 2);
+
   assert(switcher.Encode(MakeBgraFrame(1920, 1080), false));
   assert(h264_adapter.encode_count == 2);
   assert(video_sink.delivered_frames.load() == 1);
