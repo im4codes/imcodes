@@ -537,19 +537,27 @@ describe('ChatView — mobile touch (390x844) real Chromium end-to-end verificat
       await sendTouch('touchEnd', 680);
       await page.waitForTimeout(250);
 
-      // Jump scrollTop to 240 (inside the < 320px pre-bounce threshold), wait for revealHiddenOlderItems to mount m-0..m-39
+      // Scroll just above trigger band (340px) so m-40.. range settles, record anchor position,
+      // then cross into < 320px (240px) to trigger revealHiddenOlderItems cleanly and measure true delta.
       const anchorCheckReveal = await page.evaluate(async () => {
         const el = document.querySelector('.chat-view') as HTMLElement;
+        el.scrollTop = 340;
+        el.dispatchEvent(new Event('scroll'));
+        await new Promise((r) => setTimeout(r, 220));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const rootTop = el.getBoundingClientRect().top;
+        const rowsBefore = Array.from(el.querySelectorAll<HTMLElement>('[data-event-id]'));
+        const firstVisible = rowsBefore.find((n) => n.getBoundingClientRect().bottom - rootTop > 1);
+        const anchorId = firstVisible?.getAttribute('data-event-id') ?? null;
+        const beforeTopAt340 = firstVisible ? firstVisible.getBoundingClientRect().top - rootTop : -999;
+
+        // Cross into < 320px band by scrolling 100px higher (340 -> 240); visual top shifts +100px
         el.scrollTop = 240;
         el.dispatchEvent(new Event('scroll'));
         await new Promise((r) => requestAnimationFrame(r));
         const slot = el.querySelector('.chat-load-older-slot') as HTMLElement | null;
-        const rows = Array.from(el.querySelectorAll<HTMLElement>('[data-event-id]'));
-        const rootTop = el.getBoundingClientRect().top;
-        const firstVisible = rows.find((n) => n.getBoundingClientRect().bottom - rootTop > 1);
-        const anchorId = firstVisible?.getAttribute('data-event-id') ?? null;
-        const beforeTop = firstVisible ? firstVisible.getBoundingClientRect().top - rootTop : -999;
-        // Wait briefly for reveal render + 160ms idle settle
+        const expectedTop = beforeTopAt340 + 100;
+        // Wait for reveal render + 160ms idle settle
         await new Promise((r) => setTimeout(r, 260));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const slotAfter = el.querySelector('.chat-load-older-slot') as HTMLElement | null;
@@ -557,9 +565,8 @@ describe('ChatView — mobile touch (390x844) real Chromium end-to-end verificat
         const afterTop = afterEl ? afterEl.getBoundingClientRect().top - rootTop : -999;
         return {
           anchorId,
-          beforeTop,
+          beforeTop: expectedTop,
           afterTop,
-          revealedHeadMounted: Boolean(el.querySelector('[data-event-id="m-0"]')) || el.scrollTop > 500,
           slotHeightDuring: slot ? Math.round(slot.getBoundingClientRect().height) : 0,
           slotHeightAfter: slotAfter ? Math.round(slotAfter.getBoundingClientRect().height) : 0,
           loadOlderCalls: (window as unknown as { __loadOlderCalls: number }).__loadOlderCalls,

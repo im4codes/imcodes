@@ -2919,6 +2919,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   isTouchInteractingRef.current = isTouchInteracting;
   const onResolveReaderAnchorRef = useRef(onResolveReaderAnchor);
   onResolveReaderAnchorRef.current = onResolveReaderAnchor;
+  const pendingPrependBiasRef = useRef(false);
 
   const resetVirtualizerStateForScope = (resetScrollTop: boolean) => {
     resetKeyRef.current = resetKey;
@@ -2927,6 +2928,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     estimateRef.current = VIRTUAL_ESTIMATE_FLOOR;
     nextEstimateAtRef.current = VIRTUAL_ESTIMATE_MIN_SAMPLES;
     biasRef.current = 0;
+    pendingPrependBiasRef.current = false;
     viewportAnchorRef.current = null;
     viewportAnchorDirtyRef.current = false;
     lastRenderedWindowRef.current = null;
@@ -3065,11 +3067,15 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     el.style.marginTop = `${style.marginTop}px`;
   };
   const flushNegativeTopBias = (root: HTMLDivElement): boolean => {
-    if (biasRef.current >= 0) return false;
+    if (biasRef.current >= 0) {
+      pendingPrependBiasRef.current = false;
+      return false;
+    }
     const scrollTopDelta = -biasRef.current;
     const nextX = topSpacerBaseRef.current;
     const expectedTop = root.scrollTop + scrollTopDelta;
     biasRef.current = 0;
+    pendingPrependBiasRef.current = false;
     patchTopSpacer(nextX);
     onProgrammaticScrollRef.current?.('reader', expectedTop);
     root.scrollTop = expectedTop;
@@ -3091,6 +3097,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     // A follower's scrollTop belongs to the pin (rows keep growing at the tail); clear
     // any leftover reader bias so following never renders with a stale offset.
     if (isFollowingRef.current?.()) {
+      pendingPrependBiasRef.current = false;
       if (biasRef.current !== 0) {
         biasRef.current = 0;
         patchTopSpacer(topSpacerBaseRef.current);
@@ -3098,7 +3105,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       }
       return;
     }
-    if (flushNegativeTopBias(root)) {
+    if (pendingPrependBiasRef.current && flushNegativeTopBias(root)) {
       return;
     }
     const x = topSpacerBaseRef.current + biasRef.current;
@@ -3787,6 +3794,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   if (followingNow) {
     // Follow mode belongs to the bottom pin; never retain stale reader shift bias.
     biasRef.current = 0;
+    pendingPrependBiasRef.current = false;
   }
   const prevFirstKey = itemKeysRef.current?.keys[0];
   const itemsPrepended = Boolean(
@@ -3799,6 +3807,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     ? onResolveReaderAnchorRef.current?.()
     : null;
   const hasAnchoredPrepend = itemsPrepended && Boolean(viewportAnchorRef.current || resolvedReaderAnchorForPrepends);
+  if (hasAnchoredPrepend) {
+    pendingPrependBiasRef.current = true;
+  }
   const canProjectBottomAtZero = (
     readEffectiveFollowing()
     && canPinNow
@@ -3812,7 +3823,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     } else if (domScrollTop === 0 && (!followingNow || !canProjectBottomAtZero)) {
       if (
         !hasAnchoredPrepend
-        && (followingNow || biasRef.current === 0)
+        && (followingNow || !pendingPrependBiasRef.current)
         && (scrollTopRef.current > 0 || viewportAnchorRef.current !== null || biasRef.current !== 0)
       ) {
         scrollTopRef.current = 0;
