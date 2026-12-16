@@ -345,7 +345,7 @@ LONG WINAPI ReportCrashToDaemon(EXCEPTION_POINTERS* pointers) {
     CrashModuleForAddress(pointers->ExceptionRecord->ExceptionAddress, module,
                           &offset);
     snprintf(g_crash_line, sizeof(g_crash_line),
-             "\n{\"type\":\"%s\",\"ipcVersion\":%d,\"nonce\":\"%s\","
+             "{\"type\":\"%s\",\"ipcVersion\":%d,\"nonce\":\"%s\","
              "\"pid\":%lu,\"exceptionCode\":%lu,\"module\":\"%s\","
              "\"moduleOffset\":%llu}\n",
              kWorkerCrashType, kIpcVersion, g_crash_nonce,
@@ -412,9 +412,23 @@ class PipeWriter {
  public:
   explicit PipeWriter(PipeChannel* pipe) : pipe_(pipe) {}
 
+  void SetNonce(std::string nonce) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    nonce_ = std::move(nonce);
+  }
+
   bool Emit(const Json::Value& value) {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::string line = WriteJson(value);
+    std::string line;
+    if (!nonce_.empty() && value.isObject() &&
+        value.get("type", "").asString() == kWorkerDiagType &&
+        !value.isMember("nonce")) {
+      Json::Value stamped = value;
+      stamped["nonce"] = nonce_;
+      line = WriteJson(stamped);
+    } else {
+      line = WriteJson(value);
+    }
     line.push_back('\n');
     if (line.size() > kMaxIpcLineBytes) return false;
     return pipe_->Write(line);
@@ -422,6 +436,7 @@ class PipeWriter {
 
  private:
   PipeChannel* const pipe_;
+  std::string nonce_;
   std::mutex mutex_;
 };
 
@@ -716,13 +731,20 @@ class WorkerRuntime {
     signaling_thread_->BlockingCall(
         [this, compositor_restarted, current_cohort, recovery_accepted] {
           if (local_stop_requested_.exchange(false))
-            StopAllOnSignaling("stopped_by_local_user", true);
+            StopAllOnSignaling("stopped_by_local_user", true,
+                               "indicator.local_stop");
           uint32_t environment_mask = environment_events_.exchange(0);
           if (ShouldApplyCompositorRestartToCohort(
                   compositor_restarted, cohort_state_.has_active_sessions,
                   cohort_state_.epoch, current_cohort)) {
             recovery_accepted->store(true, std::memory_order_release);
             environment_mask |= kEnvironmentCompositionChanged;
+            if (!sessions_.empty()) {
+              Json::Value extra(Json::objectValue);
+              extra["cohortEpoch"] = static_cast<Json::UInt64>(current_cohort);
+              EmitRuntimeDiag(sessions_.begin()->second->authority(),
+                              "compositor_restart", "dwm_respawned", extra);
+            }
           }
           const WorkerEnvironmentAction environment_action =
               SelectWorkerEnvironmentAction(environment_mask);
@@ -740,11 +762,13 @@ class WorkerRuntime {
         ReleaseAllInputOnSignaling();
         desktop_follow_candidate_.clear();
       } else if (environment_action == WorkerEnvironmentAction::kStopProtected) {
-        StopAllOnSignaling("protected_desktop", true);
+        StopAllOnSignaling("protected_desktop", true,
+                           "worker.env_stop_protected");
         ResetCaptureSourcesOnSignaling();
       } else if (environment_action ==
                  WorkerEnvironmentAction::kStopAndReinitialize) {
-        StopAllOnSignaling("media_unavailable", true);
+        StopAllOnSignaling("media_unavailable", true,
+                           "worker.env_stop_and_reinitialize");
         ResetCaptureSourcesOnSignaling();
       } else if (environment_action ==
                  WorkerEnvironmentAction::kRefreshTopology) {
@@ -782,7 +806,8 @@ class WorkerRuntime {
           // The input desktop stayed unreadable for long enough that this
           // worker cannot know where it is. Hand the session back rather than
           // streaming a desktop nobody asked for.
-          StopAllOnSignaling("protected_desktop", true);
+          StopAllOnSignaling("protected_desktop", true,
+                             "worker.desktop_follow_unavailable");
         }
         if (session_transition_pending_ && settled &&
             !input_desktop.empty()) {
@@ -803,14 +828,16 @@ class WorkerRuntime {
             std::vector<DisplayInfo> displays = EnumerateDisplays();
             if (displays.empty()) {
               if (AdvanceEmptyTopologyConsecutive(&empty_topology_ticks_)) {
-                StopAllOnSignaling("media_unavailable", true);
+                StopAllOnSignaling("media_unavailable", true,
+                                   "worker.maintenance_empty_topology");
                 ResetCaptureSourcesOnSignaling();
               }
             } else {
               empty_topology_ticks_ = 0;
               for (auto& [id, session] : sessions_) {
                 if (!session->closed() && !session->RefreshDisplays(displays))
-                  session->Close("media_unavailable");
+                  session->Close("media_unavailable", true,
+                                 "worker.maintenance_refresh_displays");
               }
             }
           }
@@ -827,7 +854,8 @@ class WorkerRuntime {
           session->CheckMediaProgress();
         }
         if (!session->closed() && session->protected_content_masked()) {
-          session->Close("protected_desktop");
+          session->Close("protected_desktop", true,
+                         "worker.protected_content_masked");
         } else if (!session->closed()) {
           session->Tick(now_ms);
         }
@@ -965,7 +993,7 @@ class WorkerRuntime {
   void Shutdown() {
     CloseDwmBaselineHandle();
     signaling_thread_->BlockingCall([this] {
-      StopAllOnSignaling("worker_failed", false);
+      StopAllOnSignaling("worker_failed", false, "worker.shutdown");
       for (int attempt = 0; attempt < 4 && !input_.RetryPendingReleases();
            ++attempt) {
         Sleep(10);
@@ -976,6 +1004,13 @@ class WorkerRuntime {
   }
 
  private:
+  void EmitRuntimeDiag(const Authority& authority,
+                       std::string_view event,
+                       std::string_view detail,
+                       const Json::Value& extra = Json::nullValue) const {
+    if (!writer_) return;
+    writer_->Emit(WorkerDiagEnvelope(authority, event, detail, extra));
+  }
   struct SourceEntry {
     webrtc::scoped_refptr<DxgiDesktopSource> source;
     size_t references = 0;
@@ -993,7 +1028,9 @@ class WorkerRuntime {
       RemoveClosedOnSignaling();
       if (sessions_.contains(signal.authority.session_id)) return false;
       if (sessions_.size() >= kMaxSessions) {
-        writer_->Emit(TerminalEnvelope(signal.authority, "session_limit"));
+        const std::string detail = "subReason=session_limit;src=worker.prepare";
+        EmitRuntimeDiag(signal.authority, "prepare_rejected", detail);
+        writer_->Emit(TerminalEnvelope(signal.authority, "session_limit", detail));
         return true;
       }
       const bool was_empty = sessions_.empty();
@@ -1008,7 +1045,11 @@ class WorkerRuntime {
       if (!valid_initial_mode ||
           signal.authority.expires_at_ms <
               signal.authority.lease_expires_at_ms) {
-        writer_->Emit(TerminalEnvelope(signal.authority, "protocol_error"));
+        const std::string detail =
+            "subReason=protocol_error;src=worker.prepare_authority";
+        EmitRuntimeDiag(signal.authority, "prepare_rejected", detail);
+        writer_->Emit(
+            TerminalEnvelope(signal.authority, "protocol_error", detail));
         return true;
       }
       if (signal.authority.reconnect_attempt > 0) {
@@ -1023,7 +1064,11 @@ class WorkerRuntime {
       // this worker cannot read at all is reported back.
       const std::wstring prepare_desktop = CurrentInputDesktopName();
       if (prepare_desktop.empty()) {
-        writer_->Emit(TerminalEnvelope(signal.authority, "protected_desktop"));
+        const std::string detail =
+            "subReason=protected_desktop;src=worker.prepare_input_desktop_empty";
+        EmitRuntimeDiag(signal.authority, "prepare_rejected", detail);
+        writer_->Emit(
+            TerminalEnvelope(signal.authority, "protected_desktop", detail));
         return true;
       }
       FollowDesktopsOnSignaling();
@@ -1037,8 +1082,11 @@ class WorkerRuntime {
       input_.ReleaseLatchedModifiers();
       std::vector<DisplayInfo> displays = EnumerateDisplays();
       if (displays.empty()) {
+        const std::string detail =
+            "subReason=headless_no_display;src=worker.prepare_displays_empty";
+        EmitRuntimeDiag(signal.authority, "prepare_rejected", detail);
         writer_->Emit(TerminalEnvelope(signal.authority,
-                                       kHeadlessDisplayReason));
+                                       kHeadlessDisplayReason, detail));
         return true;
       }
       const ActiveSessionCounts active = CountActiveSessionsOnSignaling();
@@ -1048,18 +1096,29 @@ class WorkerRuntime {
       // Show the native disclosure synchronously before AcquireSource starts
       // DXGI.  A failed initialization immediately restores the actual count.
       if (!presentation_adapter_.Show(pending_viewers, pending_controllers)) {
+        const std::string detail =
+            "subReason=protected_desktop;src=worker.prepare_indicator_show";
+        EmitRuntimeDiag(signal.authority, "prepare_rejected", detail);
         writer_->Emit(TerminalEnvelope(signal.authority,
-                                       "protected_desktop"));
+                                       "protected_desktop", detail));
         return true;
       }
       auto session_factory = session_factory_;
       if (!session_factory) {
-        writer_->Emit(TerminalEnvelope(signal.authority, "media_unavailable"));
+        const std::string detail =
+            "subReason=media_unavailable;src=worker.prepare_no_factory";
+        EmitRuntimeDiag(signal.authority, "prepare_rejected", detail);
+        writer_->Emit(
+            TerminalEnvelope(signal.authority, "media_unavailable", detail));
         return true;
       }
       auto factory = session_factory(signal.authority.session_id);
       if (!factory) {
-        writer_->Emit(TerminalEnvelope(signal.authority, "media_unavailable"));
+        const std::string detail =
+            "subReason=media_unavailable;src=worker.prepare_factory_null";
+        EmitRuntimeDiag(signal.authority, "prepare_rejected", detail);
+        writer_->Emit(
+            TerminalEnvelope(signal.authority, "media_unavailable", detail));
         return true;
       }
       auto session = PeerSession::Create(
@@ -1092,13 +1151,16 @@ class WorkerRuntime {
             }
           });
       if (!session->Initialize()) {
-        session->Close("media_unavailable", false);
+        const std::string detail =
+            "subReason=media_unavailable;src=worker.session_initialize";
+        session->Close("media_unavailable", false, "worker.session_initialize");
         if (audio_router_) {
           audio_router_->UnregisterSession(signal.authority.session_id);
         }
         UpdateIndicatorOnSignaling();
+        EmitRuntimeDiag(signal.authority, "prepare_rejected", detail);
         writer_->Emit(TerminalEnvelope(signal.authority,
-                                       "media_unavailable"));
+                                       "media_unavailable", detail));
         return true;
       }
       sessions_.emplace(signal.authority.session_id, std::move(session));
@@ -1156,7 +1218,7 @@ class WorkerRuntime {
             pending_manual_unlock_.session_id == signal.authority.session_id) {
           pending_manual_unlock_.clear();
         }
-        session->Close("stopped_by_controller");
+        session->Close("stopped_by_controller", true, "worker.signal_stop");
         accepted = true;
         RemoveClosedOnSignaling();
         break;
@@ -1167,7 +1229,7 @@ class WorkerRuntime {
         (signal.kind == Signal::Kind::kOffer ||
          signal.kind == Signal::Kind::kLease ||
          signal.kind == Signal::Kind::kMode)) {
-      session->Close("protocol_error");
+      session->Close("protocol_error", true, "worker.signal_rejected");
       RemoveClosedOnSignaling();
     }
     return accepted;
@@ -1245,10 +1307,12 @@ class WorkerRuntime {
     }
   }
 
-  void StopAllOnSignaling(const char* reason, bool emit_terminal) {
+  void StopAllOnSignaling(const char* reason,
+                          bool emit_terminal,
+                          const char* close_source = "worker.stop_all") {
     pending_manual_unlock_.clear();
     for (auto& [id, session] : sessions_) {
-      session->Close(reason, emit_terminal);
+      session->Close(reason, emit_terminal, close_source);
       if (audio_router_) audio_router_->UnregisterSession(id);
     }
     sessions_.clear();
@@ -1267,13 +1331,20 @@ class WorkerRuntime {
   void FollowDesktopsOnSignaling() {
     const std::wstring input_desktop = CurrentInputDesktopName();
     if (input_desktop != indicator_->BoundDesktop()) {
+      if (!sessions_.empty()) {
+        Json::Value extra(Json::objectValue);
+        extra["desktop"] = input_desktop.empty() ? "empty" : "switched";
+        EmitRuntimeDiag(sessions_.begin()->second->authority(),
+                        "desktop_follow", "indicator_rebind", extra);
+      }
       g_input_desktop_ready.store(false);
       ReleaseAllInputOnSignaling();
       presentation_adapter_.Stop();
       if (!StartPlatformAdapters()) {
         // Without the disclosure indicator there is no visible sign that the
         // desktop is being streamed, so stop rather than capture silently.
-        StopAllOnSignaling("protected_desktop", true);
+        StopAllOnSignaling("protected_desktop", true,
+                           "worker.follow_indicator_start_failed");
         return;
       }
       UpdateIndicatorOnSignaling();
@@ -1487,7 +1558,8 @@ class WorkerRuntime {
       // Maintenance() empty-scan. Reuse the same bounded grace counter so a
       // single transient DXGI / DWM dip does not terminate every peer.
       if (AdvanceEmptyTopologyConsecutive(&empty_topology_ticks_)) {
-        StopAllOnSignaling("media_unavailable", true);
+        StopAllOnSignaling("media_unavailable", true,
+                           "worker.refresh_empty_topology");
         ResetCaptureSourcesOnSignaling();
       }
       return;
@@ -1495,7 +1567,8 @@ class WorkerRuntime {
     empty_topology_ticks_ = 0;
     for (auto& [id, session] : sessions_) {
       if (!session->closed() && !session->RefreshDisplays(displays))
-        session->Close("media_unavailable");
+        session->Close("media_unavailable", true,
+                       "worker.refresh_displays_failed");
     }
     RemoveClosedOnSignaling();
   }
@@ -1901,6 +1974,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     return 6;
   }
   PipeWriter writer(&pipe_channel);
+  writer.SetNonce(arguments->nonce);
   lstrcpynA(g_crash_nonce, arguments->nonce.c_str(),
             static_cast<int>(sizeof(g_crash_nonce)));
   g_crash_pipe.store(&pipe_channel);

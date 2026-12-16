@@ -4025,19 +4025,28 @@ fn classify_worker_error_reason(err: &str) -> &'static str {
 fn classify_terminal_reason(reason: &str) -> &'static str {
     match reason {
         "stopped_by_controller" => "stopped_by_controller",
+        "stopped_by_local_user" => "stopped_by_local_user",
         "session_stopped" => "session_stopped",
         "worker_failed" => "worker_failed",
         "capability_unavailable" => "capability_unavailable",
         "protected_desktop" => "protected_desktop",
         "daemon_replaced" => "daemon_replaced",
         "authority_revoked" => "authority_revoked",
+        "authority_expired" => "authority_expired",
+        "lease_expired" => "lease_expired",
         "offer_answer_timeout" => "offer_answer_timeout",
         "prepare_ready_timeout" => "prepare_ready_timeout",
         "disconnect_grace_expired" => "disconnect_grace_expired",
+        "media_unavailable" => "media_unavailable",
+        "media_stalled" => "media_stalled",
         "peer_failed" => "peer_failed",
+        "channel_failed" => "channel_failed",
+        "adapter_failure" => "adapter_failure",
         "protocol_error" => "protocol_error",
         "user_cancelled" => "user_cancelled",
         "idle_timeout" => "idle_timeout",
+        "session_limit" => "session_limit",
+        "headless_no_display" => "headless_no_display",
         _ => "terminal_other",
     }
 }
@@ -4067,11 +4076,12 @@ fn diag_worker_answer(conn_gen: u64, session_id: &str) -> Value {
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn diag_terminal(
+fn diag_terminal_with_detail(
     conn_gen: Option<u64>,
     session_id: Option<&str>,
     terminal_reason: &str,
     reason: Option<&str>,
+    detail: Option<&str>,
 ) -> Value {
     let mut obj = serde_json::Map::new();
     if let Some(g) = conn_gen {
@@ -4089,7 +4099,32 @@ fn diag_terminal(
     if let Some(r) = reason {
         obj.insert("reason".to_string(), json!(classify_worker_error_reason(r)));
     }
+    if let Some(raw_detail) = detail {
+        let sanitized = crate::remote_desktop::sanitize_diag_text(
+            raw_detail,
+            crate::remote_desktop::REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES,
+        );
+        if !sanitized.is_empty() {
+            if let Some(sub) = crate::remote_desktop::extract_diag_kv(&sanitized, "subReason") {
+                obj.insert("subReason".to_string(), json!(classify_terminal_reason(&sub)));
+            }
+            if let Some(src) = crate::remote_desktop::extract_diag_kv(&sanitized, "src") {
+                obj.insert("source".to_string(), json!(src));
+            }
+            obj.insert("detail".to_string(), json!(sanitized));
+        }
+    }
     Value::Object(obj)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn diag_terminal(
+    conn_gen: Option<u64>,
+    session_id: Option<&str>,
+    terminal_reason: &str,
+    reason: Option<&str>,
+) -> Value {
+    diag_terminal_with_detail(conn_gen, session_id, terminal_reason, reason, None)
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -4125,6 +4160,9 @@ fn log_windows_worker_diag(inner: &BridgeInner, event: &str, details: Value) {
 
 #[cfg(target_os = "windows")]
 fn log_windows_ignored_worker_line(inner: &BridgeInner, gen_id: u64, line: &str) {
+    if line.trim().is_empty() {
+        return;
+    }
     match serde_json::from_str::<Value>(line) {
         Err(_) => {
             log_windows_worker_diag(
@@ -4572,10 +4610,17 @@ async fn prepare_or_start_worker_locked(
                                 } else if ftype == REMOTE_DESKTOP_MSG_TERMINAL {
                                     let freason =
                                         msg.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                                    let fdetail = msg.get("detail").and_then(|v| v.as_str());
                                     log_windows_worker_diag(
                                         &inner_ev,
                                         "terminal",
-                                        diag_terminal(Some(gen_id), Some(fsid), freason, None),
+                                        diag_terminal_with_detail(
+                                            Some(gen_id),
+                                            Some(fsid),
+                                            freason,
+                                            None,
+                                            fdetail,
+                                        ),
                                     );
                                 }
                             }
@@ -4603,6 +4648,37 @@ async fn prepare_or_start_worker_locked(
                             )
                             .await;
                             break;
+                        }
+                        crate::remote_desktop::ipc::WorkerInboundOutcome::Diag(diag) => {
+                            #[cfg(target_os = "windows")]
+                            {
+                                let mut obj = serde_json::Map::new();
+                                obj.insert("connectionGeneration".to_string(), json!(gen_id));
+                                obj.insert("workerEvent".to_string(), json!(diag.event));
+                                if let Some(sid) = diag.session_id.as_deref() {
+                                    obj.insert("sessionId".to_string(), json!(truncate_diag_token(sid)));
+                                }
+                                if let Some(detail) = diag.detail.as_deref() {
+                                    obj.insert("detail".to_string(), json!(detail));
+                                }
+                                if let Value::Object(extra) = diag.fields {
+                                    for (k, v) in extra {
+                                        if !matches!(
+                                            k.as_str(),
+                                            "connectionGeneration" | "workerEvent" | "sessionId" | "detail"
+                                        ) {
+                                            obj.insert(k, v);
+                                        }
+                                    }
+                                }
+                                log_windows_worker_diag(
+                                    &inner_ev,
+                                    "worker_diag",
+                                    Value::Object(obj),
+                                );
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            let _ = diag;
                         }
                         crate::remote_desktop::ipc::WorkerInboundOutcome::SilentCleanup => {}
                         crate::remote_desktop::ipc::WorkerInboundOutcome::Ignore => {
@@ -10200,6 +10276,24 @@ mod tests {
 
         let term_rejected_str = samples[4].to_string();
         assert!(!term_rejected_str.contains("sessionId"));
+
+        // Split subReason + detail sanitization preserves diagnostics while scrubbing secrets.
+        let detailed = diag_terminal_with_detail(
+            Some(4),
+            Some("sid_detail"),
+            "media_unavailable",
+            None,
+            Some("subReason=media_stalled;src=transport.media_stall;peer=connected;Bearer secret_xyz_123;a=fingerprint:sha-256 DEADBEEF"),
+        );
+        assert_eq!(detailed["terminalReason"], "media_unavailable");
+        assert_eq!(detailed["subReason"], "media_stalled");
+        assert_eq!(detailed["source"], "transport.media_stall");
+        let detailed_str = detailed["detail"].as_str().unwrap();
+        assert!(!detailed_str.contains("secret_xyz_123"));
+        assert!(!detailed_str.contains("DEADBEEF"));
+        assert_eq!(classify_terminal_reason("channel_failed"), "channel_failed");
+        assert_eq!(classify_terminal_reason("adapter_failure"), "adapter_failure");
+        assert_eq!(classify_terminal_reason("authority_expired"), "authority_expired");
     }
 
     #[cfg(target_os = "windows")]

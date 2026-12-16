@@ -21,10 +21,10 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 pub const ACTIVE_USER_DESKTOP: &str = r"winsta0\default";
 pub const WINLOGON_DESKTOP: &str = r"winsta0\Winlogon";
@@ -34,8 +34,7 @@ pub const WINDOWS_RD_FIREWALL_RULE_NAME: &str = "imcodes-remote-desktop-worker";
 pub const WINDOWS_RD_FIREWALL_RULE_DESCRIPTION: &str = "IM.codes Remote Desktop Worker";
 pub const WINDOWS_RD_FIREWALL_TIMEOUT: Duration = Duration::from_secs(8);
 pub const WORKER_LOG_FILENAME: &str = "remote-desktop-worker.log";
-pub const WORKER_LOG_MAX_BYTES: u64 = 1024 * 1024;
-const WORKER_LOG_MAX_BACKUPS: usize = 2;
+pub const WORKER_LOG_MAX_BYTES: u64 = super::EDGE_DIAG_LOG_MAX_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WtsSessionState {
@@ -194,45 +193,11 @@ pub fn worker_log_path(state_dir: &Path) -> PathBuf {
     state_dir.join("logs").join(WORKER_LOG_FILENAME)
 }
 
-fn rotate_worker_log_if_oversized(log_path: &Path) {
-    let Ok(meta) = fs::metadata(log_path) else {
-        return;
-    };
-    if meta.len() < WORKER_LOG_MAX_BYTES {
-        return;
-    }
-    for idx in (1..=WORKER_LOG_MAX_BACKUPS).rev() {
-        let dst = log_path.with_extension(format!("log.{idx}"));
-        let src = if idx == 1 {
-            log_path.to_path_buf()
-        } else {
-            log_path.with_extension(format!("log.{}", idx - 1))
-        };
-        if src.exists() {
-            let _ = fs::remove_file(&dst);
-            let _ = fs::rename(&src, &dst);
-        }
-    }
-}
-
 /// Opens `<state_dir>\logs\remote-desktop-worker.log` for append with Windows
 /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (`0x7`) so log
 /// rotation and self-upgrade file operations are never blocked.
 pub fn open_worker_log_file_for_stdio(log_path: &Path) -> Result<File, String> {
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("worker_log_mkdir:{e}"))?;
-    }
-    rotate_worker_log_if_oversized(log_path);
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
-        opts.share_mode(FILE_SHARE_ALL);
-    }
-    opts.open(log_path)
-        .map_err(|e| format!("worker_log_open:{e}"))
+    super::open_rotated_log_file(log_path)
 }
 
 /// Appends one bounded JSONL diagnostic event from the host daemon directly into
@@ -240,27 +205,7 @@ pub fn open_worker_log_file_for_stdio(log_path: &Path) -> Result<File, String> {
 /// file handles into the child worker process.
 pub fn append_worker_diagnostic_event(state_dir: &Path, event: &str, details: serde_json::Value) {
     let log_path = worker_log_path(state_dir);
-    let Ok(mut file) = open_worker_log_file_for_stdio(&log_path) else {
-        return;
-    };
-    let ts_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let mut obj = serde_json::Map::new();
-    obj.insert("version".to_string(), serde_json::json!(1));
-    obj.insert("timestampMs".to_string(), serde_json::json!(ts_ms));
-    obj.insert("event".to_string(), serde_json::json!(event));
-    if let serde_json::Value::Object(extra) = details {
-        for (k, v) in extra {
-            if !matches!(k.as_str(), "version" | "timestampMs" | "event") {
-                obj.insert(k, v);
-            }
-        }
-    }
-    if let Ok(line) = serde_json::to_string(&serde_json::Value::Object(obj)) {
-        let _ = writeln!(file, "{line}");
-    }
+    super::append_rotated_jsonl_event(&log_path, event, details);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1622,7 +1567,7 @@ mod win32 {
                 hStdError: ptr::null_mut(),
             };
 
-            let mut creation_flags = CREATE_NO_WINDOW;
+            let mut creation_flags = crate::remote_desktop::WINDOWS_RD_WORKER_CREATION_FLAGS;
             if !env_guard.0.is_null() {
                 creation_flags |= CREATE_UNICODE_ENVIRONMENT;
             }

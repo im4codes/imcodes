@@ -6,7 +6,10 @@ pub(crate) mod windows_session;
 
 use serde_json::Value;
 use std::collections::HashSet;
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const REMOTE_DESKTOP_PROTOCOL_VERSION: u64 = 2;
 pub const REMOTE_DESKTOP_WORKER_IPC_VERSION: u64 = 1;
@@ -108,6 +111,16 @@ pub const CONTROLLED_NODE_AUTO_UNLOCK_MAX_REQUEST_ID_CHARS: usize = 128;
 
 pub const REMOTE_DESKTOP_WORKER_HELLO_TYPE: &str = "remote_desktop.worker_hello";
 pub const REMOTE_DESKTOP_WORKER_CRASH_TYPE: &str = "remote_desktop.worker_crash";
+pub const REMOTE_DESKTOP_WORKER_DIAG_TYPE: &str = "remote_desktop.worker_diag";
+
+#[allow(dead_code)]
+pub const WINDOWS_RD_WORKER_CREATION_FLAGS: u32 = 0x0800_8000;
+#[allow(dead_code)]
+pub const WINDOWS_CU_COMPRESS_CREATION_FLAGS: u32 = 0x0800_4000;
+#[allow(dead_code)]
+pub const COMPUTER_USE_LOG_FILENAME: &str = "computer-use.log";
+pub const EDGE_DIAG_LOG_MAX_BYTES: u64 = 1024 * 1024;
+pub const EDGE_DIAG_LOG_MAX_BACKUPS: usize = 2;
 
 #[allow(dead_code)]
 pub const REMOTE_DESKTOP_TERMINAL_STOPPED_BY_CONTROLLER: &str = "stopped_by_controller";
@@ -203,6 +216,219 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+pub fn computer_use_log_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("logs").join(COMPUTER_USE_LOG_FILENAME)
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn redact_token_after_marker(text: &str, marker: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let marker_bytes = marker.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if idx + marker_bytes.len() <= bytes.len()
+            && bytes[idx..idx + marker_bytes.len()].eq_ignore_ascii_case(marker_bytes)
+        {
+            out.push_str(&text[idx..idx + marker_bytes.len()]);
+            idx += marker_bytes.len();
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                out.push(bytes[idx] as char);
+                idx += 1;
+            }
+            out.push_str("[REDACTED]");
+            let consume_token = |pos: &mut usize| {
+                while *pos < bytes.len() {
+                    let b = bytes[*pos];
+                    if b.is_ascii_whitespace()
+                        || matches!(b, b';' | b',' | b'"' | b'\'' | b')' | b']' | b'}')
+                    {
+                        break;
+                    }
+                    *pos += 1;
+                }
+            };
+            consume_token(&mut idx);
+            // SDP `a=fingerprint:<alg> <hex>` carries a two-token hash + hex pair.
+            if marker.eq_ignore_ascii_case("a=fingerprint:")
+                && idx < bytes.len()
+                && bytes[idx] == b' '
+            {
+                idx += 1;
+                consume_token(&mut idx);
+            }
+        } else if let Some(ch) = text[idx..].chars().next() {
+            out.push(ch);
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Scrubs control characters, newlines, bearer tokens, SDP fingerprints/ICE secrets,
+/// and credential/token values, then bounds the UTF-8 byte length cleanly.
+pub fn sanitize_diag_text(raw: &str, max_bytes: usize) -> String {
+    if raw.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    let mut cleaned = String::with_capacity(raw.len().min(max_bytes * 2));
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' || ch == '\t' {
+            if !cleaned.ends_with(' ') {
+                cleaned.push(' ');
+            }
+        } else if !ch.is_control() {
+            cleaned.push(ch);
+        }
+    }
+    for marker in [
+        "Bearer ",
+        "a=fingerprint:",
+        "a=ice-pwd:",
+        "a=ice-ufrag:",
+        "capability=",
+        "credential=",
+        "password=",
+        "secret=",
+        "token=",
+        "nonce=",
+    ] {
+        if contains_ignore_ascii_case(&cleaned, marker) {
+            cleaned = redact_token_after_marker(&cleaned, marker);
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
+}
+
+/// Extracts a safe `key=value` entry from semicolon-delimited diagnostic detail strings.
+pub fn extract_diag_kv(detail: &str, key: &str) -> Option<String> {
+    let sanitized = sanitize_diag_text(detail, REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES);
+    for segment in sanitized.split(';') {
+        let seg = segment.trim();
+        if let Some((k, v)) = seg.split_once('=') {
+            if k.trim() == key {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn rotate_log_if_oversized(log_path: &Path) {
+    let Ok(meta) = fs::metadata(log_path) else {
+        return;
+    };
+    if meta.len() < EDGE_DIAG_LOG_MAX_BYTES {
+        return;
+    }
+    for idx in (1..=EDGE_DIAG_LOG_MAX_BACKUPS).rev() {
+        let dst = log_path.with_extension(format!("log.{idx}"));
+        let src = if idx == 1 {
+            log_path.to_path_buf()
+        } else {
+            log_path.with_extension(format!("log.{}", idx - 1))
+        };
+        if src.exists() {
+            let _ = fs::remove_file(&dst);
+            let _ = fs::rename(&src, &dst);
+        }
+    }
+}
+
+pub fn open_rotated_log_file(log_path: &Path) -> Result<File, String> {
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("diag_log_mkdir:{e}"))?;
+    }
+    rotate_log_if_oversized(log_path);
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+        opts.share_mode(FILE_SHARE_ALL);
+    }
+    opts.open(log_path)
+        .map_err(|e| format!("diag_log_open:{e}"))
+}
+
+pub fn append_rotated_jsonl_event(log_path: &Path, event: &str, details: Value) {
+    let Ok(mut file) = open_rotated_log_file(log_path) else {
+        return;
+    };
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut obj = serde_json::Map::new();
+    obj.insert("version".to_string(), serde_json::json!(1));
+    obj.insert("timestampMs".to_string(), serde_json::json!(ts_ms));
+    obj.insert(
+        "event".to_string(),
+        serde_json::json!(sanitize_diag_text(event, 128)),
+    );
+    if let Value::Object(extra) = details {
+        for (k, v) in extra {
+            if matches!(
+                k.as_str(),
+                "version"
+                    | "timestampMs"
+                    | "event"
+                    | "capability"
+                    | "sdp"
+                    | "iceServers"
+                    | "username"
+                    | "credential"
+                    | "password"
+                    | "nonce"
+                    | "token"
+                    | "secret"
+            ) {
+                continue;
+            }
+            let sanitized_val = match v {
+                Value::String(s) => Value::String(sanitize_diag_text(&s, REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES)),
+                other if other.is_number() || other.is_boolean() || other.is_null() => other,
+                other => Value::String(sanitize_diag_text(
+                    &other.to_string(),
+                    REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES,
+                )),
+            };
+            obj.insert(k, sanitized_val);
+        }
+    }
+    if let Ok(line) = serde_json::to_string(&Value::Object(obj)) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+pub fn append_computer_use_diagnostic_event(state_dir: &Path, event: &str, details: Value) {
+    let log_path = computer_use_log_path(state_dir);
+    append_rotated_jsonl_event(&log_path, event, details);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

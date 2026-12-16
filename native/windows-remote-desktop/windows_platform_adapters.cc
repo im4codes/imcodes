@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <thread>
 #include <utility>
@@ -76,6 +77,19 @@ class WindowsDxgiCaptureSourceLease final
 
   void RequestImmediateFrame() noexcept override {
     if (source_) source_->RequestImmediateFrame();
+  }
+
+  std::string diagnostics_summary() const override {
+    if (!source_) return {};
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "%s(resets=%llu,fail=%llu,gdiErr=%lu,hr=0x%08lx)",
+             source_->gdi_active() ? "gdi" : "dxgi",
+             static_cast<unsigned long long>(source_->duplication_resets()),
+             static_cast<unsigned long long>(source_->capture_failures()),
+             static_cast<unsigned long>(source_->gdi_last_error()),
+             static_cast<unsigned long>(source_->last_dxgi_hr()));
+    return std::string(buf);
   }
 
  private:

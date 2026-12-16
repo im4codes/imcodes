@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -52,6 +53,18 @@ class PeerDataObserver final : public webrtc::DataChannelObserver {
   const std::string label_;
 };
 
+inline constexpr std::int64_t kWindowsMediaStallTimeoutMs = 20'000;
+inline constexpr std::int64_t kWindowsMediaStallWarningMs = 8'000;
+inline constexpr std::int64_t kWindowsMediaStallEncoderFallbackMs = 14'000;
+
+inline common::TransportSessionLimits WindowsDefaultTransportLimits() noexcept {
+  common::TransportSessionLimits limits;
+  limits.media_stall_timeout_ms = kWindowsMediaStallTimeoutMs;
+  return limits;
+}
+
+const char* TerminalReasonName(common::TransportTerminalReason reason) noexcept;
+
 class PeerSession final : public webrtc::PeerConnectionObserver,
                           private common::TransportSessionAdapter,
                           public std::enable_shared_from_this<PeerSession> {
@@ -68,7 +81,8 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
       RequestUnlock request_unlock,
       webrtc::Thread* signaling_thread,
       EmitJson emit,
-      AudioEnabledCallback on_audio_enabled_changed = {});
+      AudioEnabledCallback on_audio_enabled_changed = {},
+      common::TransportSessionLimits limits = WindowsDefaultTransportLimits());
   ~PeerSession() override;
 
   bool Initialize();
@@ -78,7 +92,9 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   bool SetMode(const Authority& update, const std::string& reason);
   bool RefreshDisplays(std::vector<DisplayInfo> displays);
   bool Tick(int64_t now_unix_ms);
-  void Close(const char* terminal_reason, bool emit_terminal = true);
+  void Close(const char* terminal_reason,
+             bool emit_terminal = true,
+             const char* close_source = nullptr);
   const Authority& authority() const { return authority_; }
   bool controlling() const;
   /**
@@ -118,7 +134,7 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   void CreateAnswer();
   void SendAnswer(std::unique_ptr<webrtc::SessionDescriptionInterface> answer,
                   const std::string& sdp);
-  void OnRemoteDescriptionSet(bool success);
+  void OnRemoteDescriptionSet(bool success, std::string error_detail = {});
 
   // PeerConnectionObserver.
   void OnSignalingChange(
@@ -126,7 +142,7 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   void OnDataChannel(
       webrtc::scoped_refptr<webrtc::DataChannelInterface> channel) override;
   void OnIceGatheringChange(
-      webrtc::PeerConnectionInterface::IceGatheringState) override {}
+      webrtc::PeerConnectionInterface::IceGatheringState state) override;
   void OnIceCandidate(const webrtc::IceCandidate* candidate) override;
   void OnConnectionChange(
       webrtc::PeerConnectionInterface::PeerConnectionState state) override;
@@ -146,7 +162,8 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
               RequestUnlock request_unlock,
               webrtc::Thread* signaling_thread,
               EmitJson emit,
-              AudioEnabledCallback on_audio_enabled_changed);
+              AudioEnabledCallback on_audio_enabled_changed,
+              common::TransportSessionLimits limits);
 
   bool Matches(const Authority& authority) const;
   bool ValidateInputBase(const Json::Value& root,
@@ -216,6 +233,12 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   common::TransportCallbackStamp CallbackStamp() const;
   common::TransportTime NowTransportTime() const noexcept;
   bool IsRelayed() const noexcept;
+  void EmitDiag(std::string_view event,
+                std::string_view detail = {},
+                const Json::Value& extra = Json::nullValue) const;
+  std::string BuildTerminalDetail(common::TransportTerminalReason reason,
+                                  const char* wire_reason) const;
+  std::string BuildChannelStatesSummary() const;
 
   Authority authority_;
   const webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory_;
@@ -285,6 +308,14 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   common::TransportSessionCore transport_core_;
   std::optional<common::TransportDiagnostics> transport_diagnostics_;
   std::string pending_terminal_reason_;
+  std::string pending_terminal_source_;
+  std::string last_failure_source_;
+  std::string last_failure_detail_;
+  std::string last_capture_diag_;
+  std::string last_reported_peer_state_ = "new";
+  std::string last_ice_gathering_state_ = "new";
+  int64_t stall_recovery_episode_progress_ms_ = -1;
+  bool stall_hw_fallback_attempted_for_episode_ = false;
   bool emit_transport_terminal_ = false;
   uint64_t media_stats_generation_ = 0;
   int64_t media_stats_requested_at_ms_ = 0;

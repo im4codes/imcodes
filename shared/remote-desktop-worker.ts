@@ -86,6 +86,9 @@ export const REMOTE_DESKTOP_WORKER_HELLO_TYPE = 'remote_desktop.worker_hello' as
 // native fault is diagnosable without a debugger and never looks like a plain
 // disconnect. It carries no session, capability, media, or input data.
 export const REMOTE_DESKTOP_WORKER_CRASH_TYPE = 'remote_desktop.worker_crash' as const;
+// Worker -> host daemon: bounded internal diagnostic lifecycle/transport event
+// persisted to remote-desktop-worker.log and never forwarded over Server WS.
+export const REMOTE_DESKTOP_WORKER_DIAG_TYPE = 'remote_desktop.worker_diag' as const;
 
 export interface RemoteDesktopWindowsWorkerManifest {
   manifestVersion: 2;

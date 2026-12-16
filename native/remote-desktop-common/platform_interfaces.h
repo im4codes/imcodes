@@ -168,6 +168,7 @@ class NativeVideoSourceLease {
   // Re-emits the most recently captured frame immediately so static desktops
   // satisfy keyframe requests without waiting for the periodic static refresh.
   virtual void RequestImmediateFrame() noexcept {}
+  [[nodiscard]] virtual std::string diagnostics_summary() const { return {}; }
 };
 
 class NativeCaptureAdapter {

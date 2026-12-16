@@ -43,6 +43,8 @@ inline constexpr uint32_t kMaxAggregateVideoBitrateBps = 800'000'000;
 
 inline constexpr char kWorkerHelloType[] = "remote_desktop.worker_hello";
 inline constexpr char kWorkerCrashType[] = "remote_desktop.worker_crash";
+inline constexpr char kWorkerDiagType[] = "remote_desktop.worker_diag";
+inline constexpr size_t kMaxErrorDetailBytes = 512;
 // Worker → service: the node answered its own sign-in screen with the stored
 // secret. Content-free by design; it records that it happened, never what.
 inline constexpr char kAutoUnlockAttemptType[] =
@@ -122,8 +124,22 @@ inline Json::Value TrafficEnvelope(const Authority& authority,
   return value;
 }
 
+std::string SanitizeDiagText(std::string_view value,
+                             size_t max_bytes = kMaxErrorDetailBytes);
+
 Json::Value TerminalEnvelope(const Authority& authority,
-                             const char* reason);
+                             const char* reason,
+                             std::string_view detail = {});
+
+Json::Value WorkerDiagEnvelope(std::string_view event,
+                               std::string_view session_id = {},
+                               std::string_view detail = {},
+                               const Json::Value& extra = Json::nullValue);
+
+Json::Value WorkerDiagEnvelope(const Authority& authority,
+                               std::string_view event,
+                               std::string_view detail = {},
+                               const Json::Value& extra = Json::nullValue);
 
 }  // namespace imcodes::rd
 

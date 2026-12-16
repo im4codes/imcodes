@@ -265,10 +265,146 @@ Json::Value BaseEnvelope(const char* type, const Authority& authority) {
   return root;
 }
 
-Json::Value TerminalEnvelope(const Authority& authority, const char* reason) {
+namespace {
+
+bool AsciiCaseInsensitiveEqualAt(std::string_view haystack,
+                                 size_t pos,
+                                 std::string_view needle) {
+  if (pos + needle.size() > haystack.size()) return false;
+  for (size_t i = 0; i < needle.size(); ++i) {
+    unsigned char a = static_cast<unsigned char>(haystack[pos + i]);
+    unsigned char b = static_cast<unsigned char>(needle[i]);
+    if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+    if (a != b) return false;
+  }
+  return true;
+}
+
+std::string RedactSensitiveMarkers(std::string_view input) {
+  static constexpr std::string_view kMarkers[] = {
+      "Bearer ",      "a=fingerprint:", "a=ice-pwd:",  "a=ice-ufrag:",
+      "capability=",  "credential=",    "password=",   "secret=",
+      "token=",       "nonce=",
+  };
+  std::string current(input);
+  for (std::string_view marker : kMarkers) {
+    std::string next;
+    next.reserve(current.size());
+    size_t i = 0;
+    while (i < current.size()) {
+      if (AsciiCaseInsensitiveEqualAt(current, i, marker)) {
+        next.append(current, i, marker.size());
+        i += marker.size();
+        while (i < current.size() && current[i] == ' ') {
+          next.push_back(' ');
+          ++i;
+        }
+        next.append("[REDACTED]");
+        auto consume_token = [&]() {
+          while (i < current.size()) {
+            const char ch = current[i];
+            if (ch == ' ' || ch == '\t' || ch == ';' || ch == ',' ||
+                ch == '"' || ch == '\'' || ch == ')' || ch == ']' ||
+                ch == '}') {
+              break;
+            }
+            ++i;
+          }
+        };
+        consume_token();
+        // SDP `a=fingerprint:<alg> <hex>` carries a two-token hash + hex pair.
+        if (marker == "a=fingerprint:" && i < current.size() &&
+            current[i] == ' ') {
+          ++i;
+          consume_token();
+        }
+      } else {
+        next.push_back(current[i]);
+        ++i;
+      }
+    }
+    current = std::move(next);
+  }
+  return current;
+}
+
+}  // namespace
+
+std::string SanitizeDiagText(std::string_view value, size_t max_bytes) {
+  if (value.empty() || max_bytes == 0) return {};
+  std::string cleaned;
+  cleaned.reserve(value.size());
+  for (size_t i = 0; i < value.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(value[i]);
+    if (c >= 0x20 && c <= 0x7e) {
+      cleaned.push_back(static_cast<char>(c));
+    } else if (c == '\r' || c == '\n' || c == '\t') {
+      if (!cleaned.empty() && cleaned.back() != ' ') cleaned.push_back(' ');
+    }
+  }
+  while (!cleaned.empty() && cleaned.back() == ' ') cleaned.pop_back();
+  std::string redacted = RedactSensitiveMarkers(cleaned);
+  if (redacted.size() <= max_bytes) return redacted;
+  if (max_bytes <= 3) return redacted.substr(0, max_bytes);
+  return redacted.substr(0, max_bytes - 3) + "...";
+}
+
+Json::Value TerminalEnvelope(const Authority& authority,
+                             const char* reason,
+                             std::string_view detail) {
   Json::Value root = BaseEnvelope(kTerminalType, authority);
   root["reason"] = reason;
+  const std::string sanitized = SanitizeDiagText(detail, kMaxErrorDetailBytes);
+  if (!sanitized.empty()) {
+    root["detail"] = sanitized;
+  }
   return root;
+}
+
+Json::Value WorkerDiagEnvelope(std::string_view event,
+                               std::string_view session_id,
+                               std::string_view detail,
+                               const Json::Value& extra) {
+  Json::Value root(Json::objectValue);
+  root["type"] = kWorkerDiagType;
+  root["ipcVersion"] = kIpcVersion;
+  const std::string safe_event = SanitizeDiagText(event, 64);
+  root["event"] = safe_event.empty() ? "diag" : safe_event;
+  if (!session_id.empty()) {
+    const std::string safe_sid = SanitizeDiagText(session_id, 128);
+    if (!safe_sid.empty()) root["sessionId"] = safe_sid;
+  }
+  const std::string safe_detail = SanitizeDiagText(detail, kMaxErrorDetailBytes);
+  if (!safe_detail.empty()) {
+    root["detail"] = safe_detail;
+  }
+  if (extra.isObject()) {
+    for (const std::string& key : extra.getMemberNames()) {
+      if (key == "type" || key == "ipcVersion" || key == "nonce" ||
+          key == "event" || key == "sessionId" || key == "detail" ||
+          key == "capability" || key == "sdp" || key == "credential" ||
+          key == "username" || key == "password" || key == "token") {
+        continue;
+      }
+      const Json::Value& val = extra[key];
+      if (val.isBool() || val.isInt() || val.isInt64() || val.isUInt() ||
+          val.isUInt64() || val.isDouble()) {
+        root[key] = val;
+      } else if (val.isString()) {
+        const std::string safe_val = SanitizeDiagText(val.asString(), 256);
+        if (!safe_val.empty()) root[key] = safe_val;
+      }
+    }
+  }
+  return root;
+}
+
+Json::Value WorkerDiagEnvelope(const Authority& authority,
+                               std::string_view event,
+                               std::string_view detail,
+                               const Json::Value& extra) {
+  return WorkerDiagEnvelope(event, authority.session_id, detail, extra);
 }
 
 }  // namespace imcodes::rd

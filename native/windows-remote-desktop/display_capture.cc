@@ -640,21 +640,36 @@ bool DxgiDesktopSource::InitializeDuplication() {
                                  D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
                                  levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
                                  &device_, &selected_level, &context_);
-  if (FAILED(hr)) return false;
+  if (FAILED(hr)) {
+    last_dxgi_hr_.store(static_cast<int32_t>(hr));
+    return false;
+  }
   duplication_multithread_protected_ =
       EnsureD3D11MultithreadProtected(context_.Get());
   Microsoft::WRL::ComPtr<IDXGIOutput> output;
-  if (FAILED(selected_adapter->EnumOutputs(display_.output_index, &output)))
+  hr = selected_adapter->EnumOutputs(display_.output_index, &output);
+  if (FAILED(hr)) {
+    last_dxgi_hr_.store(static_cast<int32_t>(hr));
     return false;
+  }
   Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
-  if (FAILED(output.As(&output1)) ||
-      FAILED(output1->DuplicateOutput(device_.Get(), &duplication_))) {
+  hr = output.As(&output1);
+  if (FAILED(hr)) {
+    last_dxgi_hr_.store(static_cast<int32_t>(hr));
+    return false;
+  }
+  hr = output1->DuplicateOutput(device_.Get(), &duplication_);
+  last_dxgi_hr_.store(static_cast<int32_t>(hr));
+  if (FAILED(hr)) {
     return false;
   }
   return true;
 }
 
 void DxgiDesktopSource::ResetDuplication() {
+  if (duplication_ || device_) {
+    ++duplication_resets_;
+  }
   texture_pool_.reset();
   duplication_.Reset();
   context_.Reset();
@@ -715,6 +730,7 @@ bool DxgiDesktopSource::BindCaptureThreadToRequestedDesktop() {
   // The duplication and any GDI fallback belong to the desktop left behind.
   ResetDuplication();
   gdi_active_ = false;
+  gdi_active_diag_.store(false);
   gdi_dxgi_probe_ticks_remaining_ = 0;
   first_frame_waits_ = 0;
   return true;
@@ -752,6 +768,7 @@ void DxgiDesktopSource::CaptureLoop() {
         if (duplication_ && gdi_dxgi_probe_ticks_remaining_ > 0) {
           if (CaptureOne(CaptureWaitPolicy::kRequireFreshFrame)) {
             gdi_active_ = false;
+            gdi_active_diag_.store(false);
             gdi_dxgi_probe_ticks_remaining_ = 0;
             captured = true;
           } else if (!duplication_ ||
@@ -778,6 +795,7 @@ void DxgiDesktopSource::CaptureLoop() {
                                   fallback_ == CaptureFallback::kDesktopGdi,
                                   &first_frame_waits_)) {
         gdi_active_ = true;
+        gdi_active_diag_.store(true);
         gdi_dxgi_retry_ticks_ = 0;
         gdi_dxgi_probe_ticks_remaining_ = 0;
         ResetDuplication();
@@ -792,6 +810,7 @@ void DxgiDesktopSource::CaptureLoop() {
         // Preserve the duplication in both cases; only real errors drive reset.
         if (!last_capture_waited_ && !last_capture_saturated_) {
           ++consecutive_failures_;
+          ++capture_failures_;
         }
         ++dropped_frames_;
       }
@@ -879,6 +898,7 @@ bool DxgiDesktopSource::CaptureOne(CaptureWaitPolicy wait_policy) {
     DXGI_OUTDUPL_FRAME_INFO frame_info{};
     const HRESULT acquired =
         duplication_->AcquireNextFrame(16, &frame_info, &resource);
+    last_dxgi_hr_.store(static_cast<int32_t>(acquired));
     const CaptureAcquireAction acquire_action =
         ClassifyCaptureAcquireResult(acquired);
     if (acquire_action == CaptureAcquireAction::kWait) {

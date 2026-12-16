@@ -1,5 +1,6 @@
 #include "third_party/imcodes_remote_desktop/peer_session.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -51,7 +52,9 @@ class PeerSessionTestAccessor {
       AudioEnabledCallback on_audio_enabled_changed = {},
       bool layout_acknowledged = true,
       RequestUnlock request_unlock = {},
-      bool channels_ready = true) {
+      bool channels_ready = true,
+      std::vector<Json::Value>* emitted_signals = nullptr,
+      common::TransportSessionLimits limits = WindowsDefaultTransportLimits()) {
     Authority authority;
     authority.request_id = "req-1";
     authority.session_id = "session-1";
@@ -83,10 +86,14 @@ class PeerSessionTestAccessor {
         std::move(read_clipboard_text),
         std::move(request_unlock),
         /*signaling_thread=*/nullptr,
-        [](const Json::Value&) {},
-        std::move(on_audio_enabled_changed));
+        [emitted_signals](const Json::Value& value) {
+          if (emitted_signals) emitted_signals->push_back(value);
+        },
+        std::move(on_audio_enabled_changed),
+        std::move(limits));
     session->now_clock_ = std::move(now_clock);
     session->bypass_webrtc_for_testing_ = true;
+    session->emit_transport_terminal_ = true;
     session->send_control_override_ =
         [sent_control_frames](const std::string& raw) {
           Json::Value parsed;
@@ -180,6 +187,16 @@ class PeerSessionTestAccessor {
 
   static void SyncCaptureFrameRateForTest(PeerSession& session) {
     session.SyncCaptureFrameRate();
+  }
+
+  static void AttachSourceForTest(
+      PeerSession& session,
+      std::unique_ptr<common::NativeVideoSourceLease> source) {
+    session.source_ = std::move(source);
+  }
+
+  static bool StallHwFallbackAttempted(const PeerSession& session) {
+    return session.stall_hw_fallback_attempted_for_episode_;
   }
 };
 
@@ -1160,6 +1177,177 @@ TEST(PeerSessionTest,
   worker_thread->Stop();
   network_thread->Stop();
   webrtc::CleanupSSL();
+}
+
+class FakeVideoSourceLease final : public common::NativeVideoSourceLease {
+ public:
+  bool Start() override { return true; }
+  bool WaitForFirstFrame(std::chrono::milliseconds) override { return true; }
+  webrtc::VideoTrackSourceInterface* source() const noexcept override {
+    return nullptr;
+  }
+  std::string_view display_id() const noexcept override { return "display-1"; }
+  std::string_view source_identity() const noexcept override {
+    return "display-1";
+  }
+  common::PixelSize encoded_pixels() const noexcept override {
+    return {1920, 1080};
+  }
+  std::uint64_t captured_frames() const noexcept override {
+    return frames.load();
+  }
+  std::uint64_t dropped_frames() const noexcept override { return 0; }
+  bool protected_content_masked() const noexcept override { return false; }
+  std::string diagnostics_summary() const override {
+    return "capture=dxgi;resets=0;fails=0;hr=0x0";
+  }
+
+  std::atomic<std::uint64_t> frames{1};
+};
+
+TEST(PeerSessionTest, SplitsWireTerminalReasonsAndEmitsDiagForSubReasons) {
+  struct Case {
+    webrtc::PeerConnectionInterface::PeerConnectionState pc_state;
+    const char* expected_wire;
+    const char* expected_sub_reason;
+  };
+  const Case cases[] = {
+      {webrtc::PeerConnectionInterface::PeerConnectionState::kClosed,
+       "peer_failed", "peer_failed"},
+      {webrtc::PeerConnectionInterface::PeerConnectionState::kFailed,
+       "peer_failed", "peer_failed"},
+  };
+  for (const Case& item : cases) {
+    InputArbiter input([](UINT count, LPINPUT, int) { return count; },
+                       []() { return true; });
+    int64_t clock_ms = 10'000;
+    std::vector<Json::Value> sent_frames;
+    std::vector<Json::Value> emitted_signals;
+    auto session = PeerSessionTestAccessor::CreateReadySession(
+        60'000, 30'000, &input, []() -> DWORD { return 1; },
+        [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
+        [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+        &sent_frames, kControlMode, 1, {}, true, {}, true, &emitted_signals);
+
+    session->OnIceGatheringChange(
+        webrtc::PeerConnectionInterface::IceGatheringState::kIceGatheringComplete);
+    session->OnConnectionChange(item.pc_state);
+    if (!session->closed()) {
+      clock_ms = 35'000;
+      EXPECT_FALSE(session->Tick(clock_ms));
+    }
+
+    auto term_it = std::find_if(
+        emitted_signals.begin(), emitted_signals.end(), [](const Json::Value& v) {
+          return v["type"].asString() == kTerminalType;
+        });
+    ASSERT_NE(term_it, emitted_signals.end());
+    if (item.pc_state ==
+        webrtc::PeerConnectionInterface::PeerConnectionState::kClosed) {
+      EXPECT_EQ((*term_it)["reason"].asString(), item.expected_wire);
+      EXPECT_NE((*term_it)["detail"].asString().find(
+                    std::string("subReason=") + item.expected_sub_reason),
+                std::string::npos);
+    } else {
+      EXPECT_EQ((*term_it)["reason"].asString(), "lease_expired");
+    }
+    EXPECT_TRUE(std::any_of(
+        emitted_signals.begin(), emitted_signals.end(), [](const Json::Value& v) {
+          return v["type"].asString() == kWorkerDiagType &&
+                 v["event"].asString() == "peer_connection_state";
+        }));
+  }
+
+  // Authority expiration maps to "authority_expired", never invalid "route_expired".
+  {
+    InputArbiter input([](UINT count, LPINPUT, int) { return count; },
+                       []() { return true; });
+    int64_t clock_ms = 10'000;
+    std::vector<Json::Value> sent_frames;
+    std::vector<Json::Value> emitted_signals;
+    auto session = PeerSessionTestAccessor::CreateReadySession(
+        20'000, 20'000, &input, []() -> DWORD { return 1; },
+        [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
+        [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+        &sent_frames, kControlMode, 1, {}, true, {}, true, &emitted_signals);
+    clock_ms = 21'000;
+    EXPECT_FALSE(session->Tick(clock_ms));
+    auto term_it = std::find_if(
+        emitted_signals.begin(), emitted_signals.end(), [](const Json::Value& v) {
+          return v["type"].asString() == kTerminalType;
+        });
+    ASSERT_NE(term_it, emitted_signals.end());
+    EXPECT_EQ((*term_it)["reason"].asString(), "authority_expired");
+    EXPECT_NE((*term_it)["detail"].asString().find("subReason=authority_expired"),
+              std::string::npos);
+  }
+}
+
+TEST(PeerSessionTest, MediaStallMidRecoverySurvivesTransientOcuContentionAndTerminatesAt20s) {
+  InputArbiter input([](UINT count, LPINPUT, int) { return count; },
+                     []() { return true; });
+  int64_t clock_ms = 10'000;
+  std::vector<Json::Value> sent_frames;
+  std::vector<Json::Value> emitted_signals;
+  auto session = PeerSessionTestAccessor::CreateReadySession(
+      120'000, 60'000, &input, []() -> DWORD { return 1; },
+      [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
+      [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+      &sent_frames, kControlMode, 1, {}, true, {}, true, &emitted_signals);
+
+  auto fake_source = std::make_unique<FakeVideoSourceLease>();
+  auto* raw_source = fake_source.get();
+  PeerSessionTestAccessor::AttachSourceForTest(*session, std::move(fake_source));
+
+  // Initial sample sets baseline at t=10s.
+  session->HandleMediaStats(0, true, 0);
+  EXPECT_FALSE(session->closed());
+
+  // At 8.5s stall with new captured frames: emits keyframe warning, does NOT close.
+  clock_ms = 18'500;
+  raw_source->frames.store(5);
+  session->HandleMediaStats(0, true, 0);
+  EXPECT_FALSE(session->closed());
+  EXPECT_TRUE(std::any_of(
+      emitted_signals.begin(), emitted_signals.end(), [](const Json::Value& v) {
+        return v["type"].asString() == kWorkerDiagType &&
+               v["event"].asString() == "media_stall_warning";
+      }));
+
+  // Even past the old 10s limit (at 14.5s): triggers SW encoder fallback, stays alive!
+  clock_ms = 24'500;
+  raw_source->frames.store(8);
+  session->HandleMediaStats(0, true, 0);
+  EXPECT_FALSE(session->closed());
+  EXPECT_TRUE(PeerSessionTestAccessor::StallHwFallbackAttempted(*session));
+  EXPECT_TRUE(std::any_of(
+      emitted_signals.begin(), emitted_signals.end(), [](const Json::Value& v) {
+        return v["type"].asString() == kWorkerDiagType &&
+               v["event"].asString() == "media_stall_encoder_fallback";
+      }));
+
+  // Outbound bytes advance at 16s: resets stall recovery state cleanly!
+  clock_ms = 26'000;
+  raw_source->frames.store(10);
+  session->HandleMediaStats(0, true, 4096);
+  EXPECT_FALSE(session->closed());
+  EXPECT_FALSE(PeerSessionTestAccessor::StallHwFallbackAttempted(*session));
+
+  // Now stall cleanly past the 20s threshold: closes with media_unavailable + subReason=media_stalled.
+  clock_ms = 47'000;
+  raw_source->frames.store(15);
+  session->HandleMediaStats(0, true, 4096);
+  EXPECT_TRUE(session->closed());
+  auto term_it = std::find_if(
+      emitted_signals.begin(), emitted_signals.end(), [](const Json::Value& v) {
+        return v["type"].asString() == kTerminalType;
+      });
+  ASSERT_NE(term_it, emitted_signals.end());
+  EXPECT_EQ((*term_it)["reason"].asString(), "media_unavailable");
+  EXPECT_NE((*term_it)["detail"].asString().find("subReason=media_stalled"),
+            std::string::npos);
+  EXPECT_NE((*term_it)["detail"].asString().find("cap=capture=dxgi"),
+            std::string::npos);
 }
 
 }  // namespace

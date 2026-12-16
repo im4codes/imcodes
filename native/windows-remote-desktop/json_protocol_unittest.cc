@@ -185,5 +185,46 @@ TEST(JsonProtocolTest, WorkerMemoryCapSupports4kUmaIntegratedGpus) {
   EXPECT_EQ(kMaxWorkerMemoryBytes, 2ULL * 1024ULL * 1024ULL * 1024ULL);
 }
 
+TEST(JsonProtocolTest, SanitizeDiagTextRedactsSecretsAndBoundsLength) {
+  const std::string raw =
+      "Bearer secret-jwt-token-123\r\na=fingerprint:sha-256 DEADBEEF\n"
+      "capability=abc123456789 credential=pw123 " +
+      std::string(600, 'x');
+  const std::string sanitized = SanitizeDiagText(raw, kMaxErrorDetailBytes);
+  EXPECT_LE(sanitized.size(), kMaxErrorDetailBytes);
+  EXPECT_EQ(sanitized.find('\n'), std::string::npos);
+  EXPECT_EQ(sanitized.find('\r'), std::string::npos);
+  EXPECT_EQ(sanitized.find("secret-jwt-token-123"), std::string::npos);
+  EXPECT_EQ(sanitized.find("DEADBEEF"), std::string::npos);
+  EXPECT_EQ(sanitized.find("abc123456789"), std::string::npos);
+  EXPECT_EQ(sanitized.find("pw123"), std::string::npos);
+}
+
+TEST(JsonProtocolTest, TerminalEnvelopeIncludesSanitizedDetailAndWorkerDiagEnvelopeFormats) {
+  Authority authority;
+  authority.request_id = "req-diag";
+  authority.session_id = "sess-diag";
+  authority.daemon_generation = 3;
+  authority.route_generation = 9;
+  const Json::Value terminal = TerminalEnvelope(
+      authority, "media_unavailable",
+      "subReason=media_stalled;Bearer secret-abc\nnext");
+  EXPECT_EQ(terminal["type"].asString(), kTerminalType);
+  EXPECT_EQ(terminal["reason"].asString(), "media_unavailable");
+  ASSERT_TRUE(terminal.isMember("detail"));
+  EXPECT_EQ(terminal["detail"].asString().find("secret-abc"), std::string::npos);
+  EXPECT_EQ(terminal["detail"].asString().find('\n'), std::string::npos);
+
+  Json::Value extra(Json::objectValue);
+  extra["state"] = "failed";
+  extra["capability"] = "should-not-leak";
+  const Json::Value diag =
+      WorkerDiagEnvelope(authority, "peer_connection_state", "failed", extra);
+  EXPECT_EQ(diag["type"].asString(), kWorkerDiagType);
+  EXPECT_EQ(diag["event"].asString(), "peer_connection_state");
+  EXPECT_EQ(diag["state"].asString(), "failed");
+  EXPECT_FALSE(diag.isMember("capability"));
+}
+
 }  // namespace
 }  // namespace imcodes::rd

@@ -1,13 +1,14 @@
 use crate::remote_desktop::{
     add_traffic_bytes, constant_time_eq, is_valid_rd_capability, is_valid_rd_id,
-    validate_daemon_command, validate_daemon_message, validate_worker_traffic,
+    sanitize_diag_text, validate_daemon_command, validate_daemon_message, validate_worker_traffic,
     LocalPanelConnection, LocalTrafficBytes, LocalTrafficHistory, LocalTrafficRecord,
-    REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_CANCEL, REMOTE_DESKTOP_MSG_LEASE,
-    REMOTE_DESKTOP_MSG_MODE_STATE, REMOTE_DESKTOP_MSG_OFFER, REMOTE_DESKTOP_MSG_PREPARE,
-    REMOTE_DESKTOP_MSG_STATUS, REMOTE_DESKTOP_MSG_STOP, REMOTE_DESKTOP_MSG_TERMINAL,
-    REMOTE_DESKTOP_TERMINAL_PROTOCOL_ERROR, REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
-    REMOTE_DESKTOP_TRAFFIC_HISTORY_LIMIT, REMOTE_DESKTOP_TRAFFIC_WORKER_MSG,
-    REMOTE_DESKTOP_WORKER_CRASH_TYPE, REMOTE_DESKTOP_WORKER_HELLO_TYPE,
+    REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES, REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_CANCEL,
+    REMOTE_DESKTOP_MSG_LEASE, REMOTE_DESKTOP_MSG_MODE_STATE, REMOTE_DESKTOP_MSG_OFFER,
+    REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_STATUS, REMOTE_DESKTOP_MSG_STOP,
+    REMOTE_DESKTOP_MSG_TERMINAL, REMOTE_DESKTOP_TERMINAL_PROTOCOL_ERROR,
+    REMOTE_DESKTOP_TERMINAL_WORKER_FAILED, REMOTE_DESKTOP_TRAFFIC_HISTORY_LIMIT,
+    REMOTE_DESKTOP_TRAFFIC_WORKER_MSG, REMOTE_DESKTOP_WORKER_CRASH_TYPE,
+    REMOTE_DESKTOP_WORKER_DIAG_TYPE, REMOTE_DESKTOP_WORKER_HELLO_TYPE,
     REMOTE_DESKTOP_WORKER_IPC_VERSION,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -2337,11 +2338,21 @@ pub struct WorkerCrashInfo {
     pub module_offset: u64,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct WorkerDiagInfo {
+    pub event: String,
+    pub session_id: Option<String>,
+    pub detail: Option<String>,
+    pub fields: Value,
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkerInboundOutcome {
     Forward(Value),
     SilentCleanup,
     Crash(WorkerCrashInfo),
+    Diag(WorkerDiagInfo),
     Ignore,
 }
 
@@ -2942,6 +2953,64 @@ impl RemoteDesktopWorkerCore {
                 exception_code: exc,
                 module,
                 module_offset: offset,
+            });
+        }
+
+        if msg_type == REMOTE_DESKTOP_WORKER_DIAG_TYPE {
+            if let Some(expected) = expected_nonce {
+                let Some(actual) = val.get("nonce").and_then(|v| v.as_str()) else {
+                    return WorkerInboundOutcome::Ignore;
+                };
+                if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+                    return WorkerInboundOutcome::Ignore;
+                }
+            }
+            let event = val
+                .get("event")
+                .and_then(|v| v.as_str())
+                .map(|s| sanitize_diag_text(s, 64))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            let session_id = val
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .filter(|s| is_valid_rd_id(s))
+                .map(str::to_string);
+            let detail = val
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .map(|s| sanitize_diag_text(s, REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES))
+                .filter(|s| !s.is_empty());
+            let mut safe_fields = serde_json::Map::new();
+            for key in [
+                "subReason",
+                "wireReason",
+                "source",
+                "peerState",
+                "iceState",
+                "channel",
+                "state",
+                "path",
+                "preset",
+                "desktop",
+            ] {
+                if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+                    let clean = sanitize_diag_text(s, 128);
+                    if !clean.is_empty() {
+                        safe_fields.insert(key.to_string(), Value::String(clean));
+                    }
+                }
+            }
+            for key in ["stallMs", "sourceFrames", "outboundBytes", "cohortEpoch"] {
+                if let Some(n) = val.get(key).and_then(|v| v.as_u64()) {
+                    safe_fields.insert(key.to_string(), json!(n));
+                }
+            }
+            return WorkerInboundOutcome::Diag(WorkerDiagInfo {
+                event,
+                session_id,
+                detail,
+                fields: Value::Object(safe_fields),
             });
         }
 
@@ -5712,7 +5781,7 @@ pub async fn spawn_windows_named_pipe_worker(
                 .stdin(Stdio::null())
                 .stdout(stdout_cfg)
                 .stderr(stderr_cfg)
-                .creation_flags(0x0800_0000);
+                .creation_flags(crate::remote_desktop::WINDOWS_RD_WORKER_CREATION_FLAGS);
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(e) => {
@@ -6751,6 +6820,46 @@ mod tests {
             core.push_inbound_line(&crash_line, Some(&nonce)),
             WorkerInboundOutcome::Crash(c) if c.pid == 4242 && c.module == "worker.exe"
         ));
+
+        // Internal worker_diag event validates nonce and never forwards over server WS
+        let diag_bad_nonce = json!({
+            "type": REMOTE_DESKTOP_WORKER_DIAG_TYPE,
+            "ipcVersion": 1,
+            "nonce": "wrong-nonce",
+            "sessionId": "sid-1",
+            "event": "peer_connection_state",
+            "detail": "failed"
+        })
+        .to_string();
+        assert!(matches!(
+            core.push_inbound_line(&diag_bad_nonce, Some(&nonce)),
+            WorkerInboundOutcome::Ignore
+        ));
+
+        let diag_ok = json!({
+            "type": REMOTE_DESKTOP_WORKER_DIAG_TYPE,
+            "ipcVersion": 1,
+            "nonce": nonce,
+            "sessionId": "sid-1",
+            "event": "media_stall_warning",
+            "detail": "stallMs=8500;Bearer secret_tok_999\nline2",
+            "capability": "0123456789abcdef0123456789abcdef0123456789a",
+            "stallMs": 8500u64,
+            "source": "transport.media_stall"
+        })
+        .to_string();
+        match core.push_inbound_line(&diag_ok, Some(&nonce)) {
+            WorkerInboundOutcome::Diag(d) => {
+                assert_eq!(d.event, "media_stall_warning");
+                assert_eq!(d.session_id.as_deref(), Some("sid-1"));
+                let detail = d.detail.expect("detail");
+                assert!(!detail.contains("secret_tok_999"));
+                assert!(!detail.contains('\n'));
+                assert_eq!(d.fields["stallMs"], 8500);
+                assert!(d.fields.get("capability").is_none());
+            }
+            other => panic!("expected Diag, got {other:?}"),
+        }
     }
 
     #[test]

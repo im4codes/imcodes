@@ -251,6 +251,10 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   uint64_t gdi_attempts() const { return gdi_attempts_.load(); }
   uint64_t native_dxgi_frames() const { return native_dxgi_frames_.load(); }
   DWORD gdi_last_error() const { return gdi_last_error_.load(); }
+  bool gdi_active() const { return gdi_active_diag_.load(); }
+  uint64_t duplication_resets() const { return duplication_resets_.load(); }
+  uint64_t capture_failures() const { return capture_failures_.load(); }
+  int32_t last_dxgi_hr() const { return last_dxgi_hr_.load(); }
   bool protected_content_masked() const {
     return protected_content_masked_.load();
   }
@@ -389,6 +393,10 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   std::atomic<uint64_t> gdi_attempts_{0};
   std::atomic<uint64_t> native_dxgi_frames_{0};
   std::atomic<DWORD> gdi_last_error_{ERROR_SUCCESS};
+  std::atomic<bool> gdi_active_diag_{false};
+  std::atomic<uint64_t> duplication_resets_{0};
+  std::atomic<uint64_t> capture_failures_{0};
+  std::atomic<int32_t> last_dxgi_hr_{S_OK};
   std::atomic<bool> protected_content_masked_{false};
   int consecutive_failures_ = 0;
   int first_frame_waits_ = 0;
