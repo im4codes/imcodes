@@ -13724,6 +13724,12 @@ mod tests {
             Some(REMOTE_DESKTOP_TERMINAL_BROWSER_DISCONNECTED)
         );
         assert!(out_rx.try_recv().is_err(), "each session must emit terminal once");
+        for _ in 0..30 {
+            if gen2_term_count.load(Ordering::Acquire) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         assert_eq!(gen2_term_count.load(Ordering::Acquire), 1, "gen 2 cleaned up once");
 
         // Newly installed gen 3 after gen 2 simultaneous expiry stays untouched.
@@ -14054,19 +14060,8 @@ mod tests {
             &out_tx,
             &auth_rx,
         ));
-        // Wait briefly for the queued OFFER to be tracked on the worker.
-        for _ in 0..20 {
-            let dead = {
-                let core = bridge.inner.core.lock().await;
-                core.active_session_ids().is_empty()
-            };
-            if !dead {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            if !bridge.inner.session_queues.lock().unwrap().contains_key("sid_budget_hang") {
-                break;
-            }
-        }
+        // Wait briefly for the queued OFFER to be processed into OfferPending on the worker.
+        tokio::time::sleep(Duration::from_millis(20)).await;
         // Injected tick at t_recv + 320ms must keep OFFER alive; tick at t_recv + 350ms
         // (< 120ms + 260ms = 380ms!) must expire sid_budget_hang cleanly under initial budget.
         run_watchdog_tick(&bridge.inner, t_recv + Duration::from_millis(320)).await;
@@ -14082,6 +14077,13 @@ mod tests {
         assert_eq!(expired["type"], REMOTE_DESKTOP_MSG_TERMINAL);
         assert_eq!(expired["sessionId"], "sid_budget_hang");
         assert_eq!(expired["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        for _ in 0..40 {
+            if bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty());
 
         // 2. Normal cold start succeeds inside budget, then post-connected ICE restart receives full
         //    260ms OfferPending window (NOT bounded by initial budget).
@@ -14148,6 +14150,12 @@ mod tests {
         assert_eq!(ice_expired["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
 
         // 3. Stalled start_worker exceeding initial budget (80ms) cancels launch cleanly.
+        for _ in 0..40 {
+            if bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         {
             let mut wh = bridge.inner.worker_handle.lock().await;
             *wh = None;
