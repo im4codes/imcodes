@@ -3875,7 +3875,8 @@ describe('styles.css regression contracts', () => {
 
     expect(lightCss).toContain('--light-canvas: #f4f6f9;');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-floating-shell::before');
-    expect(lightCss).toContain('html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .chat-titlebar::before,\nhtml[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .floating-panel:not(.remote-desktop-floating-shell)::before,\nhtml[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .remote-desktop-floating-shell::before');
+    expect(lightCss).toContain('html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .chat-titlebar::before,\nhtml[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .floating-panel:not(.remote-desktop-floating-shell)::before,\nhtml[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .remote-desktop-floating-shell::before');
+    expect(lightCss).toContain('html[data-theme="light"][data-native-platform="ios"] .remote-desktop-floating-shell::before');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-floating-shell .floating-panel-safe-area');
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.remote-desktop-stage video,\s*html\[data-theme="light"\]\s+\.remote-desktop-wall-picture video[\s\S]*?background:\s*transparent;/);
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-stage-placeholder {\n  background-color: #eef3f9;');
