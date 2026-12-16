@@ -6535,7 +6535,7 @@ mod tests {
             "type": REMOTE_DESKTOP_MSG_MODE_STATE,
             "requestId": "req_1",
             "sessionId": "sess_offer",
-            "capability": sample_cap(),
+            "capability": prep_offer["capability"],
             "mode": "control",
             "inputEpoch": 1
         })
@@ -6549,7 +6549,7 @@ mod tests {
             "type": REMOTE_DESKTOP_MSG_OFFER,
             "requestId": "req_offer",
             "sessionId": "sess_offer",
-            "capability": sample_cap(),
+            "capability": prep_offer["capability"],
             "sdp": "v=0"
         });
         core.track_command(&offer, 2, Some(1002), t_offer).unwrap();
@@ -6564,7 +6564,7 @@ mod tests {
             "type": REMOTE_DESKTOP_MSG_ANSWER,
             "requestId": "req_offer",
             "sessionId": "sess_offer",
-            "capability": sample_cap(),
+            "capability": prep_offer["capability"],
             "sdp": "v=0"
         })
         .to_string();
@@ -6584,7 +6584,7 @@ mod tests {
             "type": REMOTE_DESKTOP_MSG_OFFER,
             "requestId": "req_offer_dead",
             "sessionId": "sess_offer_dead",
-            "capability": sample_cap(),
+            "capability": prep_dead["capability"],
             "sdp": "v=0"
         });
         core.track_command(&offer_dead, 3, Some(1003), t_offer_dead).unwrap();
