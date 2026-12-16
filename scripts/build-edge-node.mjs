@@ -6,6 +6,8 @@ import { chmod, copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/p
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import abiProfiles from '../shared/controlled-node-abi-profiles.json' with { type: 'json' };
+import edgeTargets from '../shared/controlled-node-edge-targets.json' with { type: 'json' };
 import macosNodeAppConfig from '../shared/controlled-node-macos-app.json' with { type: 'json' };
 import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 import {
@@ -23,50 +25,23 @@ const BUILD_VERSION_RE = /^[0-9]+(?:\.[0-9]+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-
 const SHA1_RE = /^[a-f0-9]{40}$/i;
 const SHA256_RE = /^[a-f0-9]{64}$/;
 
-export const EDGE_TARGETS = {
-  'linux-x64': {
-    fileName: 'imcodes-edge-linux',
-    os: 'linux',
-    arch: 'x64',
-    rustTriples: ['x86_64-unknown-linux-musl'],
-    binName: 'imcodes-edge',
-  },
-  'linux-arm64': {
-    fileName: 'imcodes-edge-linux-arm64',
-    os: 'linux',
-    arch: 'arm64',
-    rustTriples: ['aarch64-unknown-linux-musl'],
-    binName: 'imcodes-edge',
-  },
-  'linux-armv7': {
-    fileName: 'imcodes-edge-linux-armv7',
-    os: 'linux',
-    arch: 'armv7',
-    rustTriples: ['armv7-unknown-linux-musleabihf'],
-    binName: 'imcodes-edge',
-  },
-  macos: {
-    fileName: 'imcodes-edge-macos',
-    os: 'mac',
-    arch: 'universal',
-    rustTriples: ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
-    binName: 'imcodes-edge',
-  },
-  'win-x64': {
-    fileName: 'imcodes-edge.exe',
-    os: 'win',
-    arch: 'x64',
-    rustTriples: ['x86_64-pc-windows-msvc'],
-    binName: 'imcodes-edge.exe',
-  },
-};
+export const EDGE_TARGETS = Object.fromEntries(
+  Object.values(edgeTargets).map((entry) => [
+    entry.buildTargetKey,
+    {
+      fileName: entry.fileName,
+      os: entry.os,
+      arch: entry.arch,
+      rustTriples: entry.rustTriples,
+      binName: entry.binName,
+    },
+  ]),
+);
 
 export function detectHostTargetKey() {
-  if (process.platform === 'darwin') return 'macos';
-  if (process.platform === 'win32') return 'win-x64';
-  if (process.arch === 'arm64') return 'linux-arm64';
-  if (process.arch === 'arm') return 'linux-armv7';
-  return 'linux-x64';
+  return Object.values(edgeTargets).find(
+    (entry) => entry.nodePlatform === process.platform && entry.nodeArches.includes(process.arch),
+  )?.buildTargetKey ?? edgeTargets.LINUX_X64.buildTargetKey;
 }
 
 function installedRustTargets() {
@@ -244,7 +219,7 @@ export function runCargoBuild(
     ...process.env,
     IMCODES_BUILD_VERSION: buildVersion,
     CARGO_ENCODED_RUSTFLAGS: rustflagsEnv,
-    ...(triple === 'armv7-unknown-linux-musleabihf'
+    ...(triple === edgeTargets.LINUX_ARMV7.rustTriples[0]
       ? {
           CC_armv7_unknown_linux_musleabihf: process.env.CC_armv7_unknown_linux_musleabihf || 'arm-linux-gnueabihf-gcc',
           AR_armv7_unknown_linux_musleabihf: process.env.AR_armv7_unknown_linux_musleabihf || 'arm-linux-gnueabihf-ar',
@@ -628,14 +603,12 @@ export async function buildEdgeArtifact({
   }
 
   // Verify embedded `--version` matches buildVersion whenever executable can run on this host OS
-  const hostCanExec =
-    (spec.os === 'mac' && process.platform === 'darwin')
-    || (spec.os === 'win' && process.platform === 'win32')
-    || (spec.os === 'linux' && process.platform === 'linux' && (
-      (spec.arch === 'x64' && process.arch === 'x64')
-      || (spec.arch === 'arm64' && process.arch === 'arm64')
-      || (spec.arch === 'armv7' && process.arch === 'arm')
-    ));
+  const hostSpec = EDGE_TARGETS[detectHostTargetKey()];
+  const hostCanExec = Boolean(
+    hostSpec
+    && ((spec.os === edgeTargets.MACOS.os && process.platform === edgeTargets.MACOS.nodePlatform)
+      || (spec.os === hostSpec.os && spec.arch === hostSpec.arch)),
+  );
   if (hostCanExec) {
     const reportedVersion = execFileSync(destPath, ['--version'], { encoding: 'utf8' }).trim();
     if (reportedVersion !== buildVersion) {
@@ -655,7 +628,7 @@ export async function buildEdgeArtifact({
       version: buildVersion,
       os: spec.os,
       arch: spec.arch,
-      abiProfile: 'edge',
+      abiProfile: abiProfiles.EDGE.id,
       size: st.size,
       sha256,
     };
@@ -682,7 +655,7 @@ export async function buildEdgeArtifact({
       fileName: spec.fileName,
       os: spec.os,
       arch: spec.arch,
-      abiProfile: 'edge',
+      abiProfile: abiProfiles.EDGE.id,
       size: st.size,
       sha256,
       ...(winSignResult ? winSignResult : {}),
@@ -720,7 +693,7 @@ function parseCliArgs(argv) {
     } else if (arg === '--refresh-macos-app-archive') {
       opts.refreshMacosAppArchive = true;
     } else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node scripts/build-edge-node.mjs [--target linux-x64|linux-arm64|linux-armv7|macos|win-x64] [--out-dir DIR] [--version VER] [--smoke] [--refresh-macos-app-archive]');
+      console.log(`Usage: node scripts/build-edge-node.mjs [--target ${Object.keys(EDGE_TARGETS).join('|')}] [--out-dir DIR] [--version VER] [--smoke] [--refresh-macos-app-archive]`);
       process.exit(0);
     } else {
       throw new Error(`Unknown option: ${arg}`);

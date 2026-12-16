@@ -1,0 +1,57 @@
+{
+  "LINUX_X64": {
+    "platformKey": "linux-x64",
+    "buildTargetKey": "linux-x64",
+    "os": "linux",
+    "arch": "x64",
+    "nodePlatform": "linux",
+    "nodeArches": ["x64"],
+    "fileName": "imcodes-edge-linux",
+    "binName": "imcodes-edge",
+    "rustTriples": ["x86_64-unknown-linux-musl"]
+  },
+  "LINUX_ARM64": {
+    "platformKey": "linux-arm64",
+    "buildTargetKey": "linux-arm64",
+    "os": "linux",
+    "arch": "arm64",
+    "nodePlatform": "linux",
+    "nodeArches": ["arm64"],
+    "fileName": "imcodes-edge-linux-arm64",
+    "binName": "imcodes-edge",
+    "rustTriples": ["aarch64-unknown-linux-musl"]
+  },
+  "LINUX_ARMV7": {
+    "platformKey": "linux-armv7",
+    "buildTargetKey": "linux-armv7",
+    "os": "linux",
+    "arch": "armv7",
+    "nodePlatform": "linux",
+    "nodeArches": ["arm", "armv7"],
+    "fileName": "imcodes-edge-linux-armv7",
+    "binName": "imcodes-edge",
+    "rustTriples": ["armv7-unknown-linux-musleabihf"]
+  },
+  "MACOS": {
+    "platformKey": "darwin-universal",
+    "buildTargetKey": "macos",
+    "os": "mac",
+    "arch": "universal",
+    "nodePlatform": "darwin",
+    "nodeArches": ["arm64", "x64"],
+    "fileName": "imcodes-edge-macos",
+    "binName": "imcodes-edge",
+    "rustTriples": ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+  },
+  "WIN_X64": {
+    "platformKey": "win32-x64",
+    "buildTargetKey": "win-x64",
+    "os": "win",
+    "arch": "x64",
+    "nodePlatform": "win32",
+    "nodeArches": ["x64"],
+    "fileName": "imcodes-edge.exe",
+    "binName": "imcodes-edge.exe",
+    "rustTriples": ["x86_64-pc-windows-msvc"]
+  }
+}

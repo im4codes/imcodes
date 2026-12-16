@@ -1,4 +1,5 @@
 import profiles from './controlled-node-abi-profiles.json' with { type: 'json' };
+import edgeTargets from './controlled-node-edge-targets.json' with { type: 'json' };
 
 export type ControlledNodeAbiProfile = 'modern' | 'linux-glibc217' | 'edge';
 export const CONTROLLED_NODE_ABI_MODERN: ControlledNodeAbiProfile = profiles.MODERN.id as ControlledNodeAbiProfile;
@@ -16,12 +17,18 @@ export function normalizeControlledNodeAbiProfile(value: unknown): ControlledNod
   return null;
 }
 
+const CONTROLLED_NODE_EDGE_LINUX_ARCHES = new Set<string>(
+  Object.values(edgeTargets)
+    .filter((entry) => entry.os === 'linux')
+    .map((entry) => entry.arch),
+);
+
 export function isControlledNodeAbiTarget(os: string, arch: string, profile: unknown): boolean {
   const normalized = normalizeControlledNodeAbiProfile(profile);
   if (normalized === null) return false;
   if (normalized === CONTROLLED_NODE_ABI_MODERN) return true;
   if (normalized === CONTROLLED_NODE_ABI_GLIBC217) return os === 'linux' && arch === 'x64';
-  return (os === 'linux' && (arch === 'x64' || arch === 'arm64' || arch === 'armv7'))
+  return (os === 'linux' && CONTROLLED_NODE_EDGE_LINUX_ARCHES.has(arch))
     || (os === 'mac' && (arch === 'universal' || arch === 'x64' || arch === 'arm64'))
     || (os === 'win' && arch === 'x64');
 }

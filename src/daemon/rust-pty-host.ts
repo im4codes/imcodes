@@ -7,6 +7,7 @@ import {
   isShellLikeAgentType,
   resolveShellBin,
 } from '../agent/shell-history.js';
+import { resolveControlledNodeEdgeTargetByHost } from '../../shared/controlled-node-artifacts.js';
 import type { SessionRecord } from '../store/session-store.js';
 import { execFileOffMainIdempotent } from '../util/exec-helper.js';
 import { imcodesStatePath } from '../util/imcodes-state-dir.js';
@@ -118,21 +119,7 @@ export function getEdgeHelperPlatformKey(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
 ): string | null {
-  if (platform === 'linux') {
-    if (arch === 'x64') return 'linux-x64';
-    if (arch === 'arm64') return 'linux-arm64';
-    if (arch === 'arm' || arch === 'armv7') return 'linux-armv7';
-    return null;
-  }
-  if (platform === 'darwin') {
-    if (arch === 'arm64' || arch === 'x64') return 'darwin-universal';
-    return null;
-  }
-  if (platform === 'win32') {
-    if (arch === 'x64') return 'win32-x64';
-    return null;
-  }
-  return null;
+  return resolveControlledNodeEdgeTargetByHost(platform, arch)?.platformKey ?? null;
 }
 
 /**

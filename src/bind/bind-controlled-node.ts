@@ -8,15 +8,15 @@ import { openOrQueueMacosPermissionOnboarding } from '../node/macos-privacy-sett
 import { CONTROLLED_NODE_ABI_EDGE } from '../../shared/controlled-node-abi.js';
 import { CONTROLLED_NODE_SKIP_POST_INSTALL_ONBOARDING_ENV } from '../../shared/controlled-node-install.js';
 import {
-  CONTROLLED_NODE_ARCH_ARM64,
-  CONTROLLED_NODE_ARCH_ARMV7,
   CONTROLLED_NODE_ARCH_X64,
-  CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL,
   CONTROLLED_NODE_INSTALL_COMMAND_PATH,
   CONTROLLED_NODE_OS_LINUX,
   CONTROLLED_NODE_OS_MAC,
   CONTROLLED_NODE_OS_WIN,
+  resolveControlledNodeEdgeTargetByHost,
+  type ControlledNodeArtifactArch,
   type ControlledNodeArtifactPair,
+  type ControlledNodeOs,
 } from '../../shared/controlled-node-artifacts.js';
 import {
   CONTROLLED_NODE_PUBLIC_IDENTITY_FILE,
@@ -109,22 +109,12 @@ export function resolveBindControlledNodeTarget(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
 ): ControlledNodeArtifactPair | null {
-  if (platform === 'linux' && arch === 'x64') {
-    return { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_X64 };
-  }
-  if (platform === 'linux' && arch === 'arm64') {
-    return { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_ARM64 };
-  }
-  if (platform === 'linux' && (arch === 'arm' || arch === 'armv7')) {
-    return { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_ARMV7 };
-  }
-  if (platform === 'darwin' && (arch === 'arm64' || arch === 'x64')) {
-    return { os: CONTROLLED_NODE_OS_MAC, arch: CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL };
-  }
-  if (platform === 'win32' && arch === 'x64') {
-    return { os: CONTROLLED_NODE_OS_WIN, arch: CONTROLLED_NODE_ARCH_X64 };
-  }
-  return null;
+  const target = resolveControlledNodeEdgeTargetByHost(platform, arch);
+  if (!target) return null;
+  return {
+    os: target.os as ControlledNodeOs,
+    arch: target.arch as ControlledNodeArtifactArch,
+  };
 }
 
 /** Default machine-wide public-identity candidate paths written by imcodes-edge. */

@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import abiProfiles from '../shared/controlled-node-abi-profiles.json' with { type: 'json' };
+import edgeTargets from '../shared/controlled-node-edge-targets.json' with { type: 'json' };
 import macosNodeAppConfig from '../shared/controlled-node-macos-app.json' with { type: 'json' };
 
 export const RELEASE_ARTIFACTS_MANIFEST_FILENAME = 'release-artifacts-manifest.json';
@@ -174,11 +176,12 @@ export function generateControlledNodeReleaseManifest({
     { filename: 'imcodes-node-macos', os: 'mac', arch: 'universal', abiProfile: 'modern' },
     { filename: 'imcodes-node-linux', os: 'linux', arch: 'x64', abiProfile: 'modern' },
     { filename: 'imcodes-node-linux-glibc217', os: 'linux', arch: 'x64', abiProfile: 'glibc217' },
-    { filename: 'imcodes-edge.exe', os: 'win', arch: 'x64', abiProfile: 'edge' },
-    { filename: 'imcodes-edge-macos', os: 'mac', arch: 'universal', abiProfile: 'edge' },
-    { filename: 'imcodes-edge-linux', os: 'linux', arch: 'x64', abiProfile: 'edge' },
-    { filename: 'imcodes-edge-linux-arm64', os: 'linux', arch: 'arm64', abiProfile: 'edge' },
-    { filename: 'imcodes-edge-linux-armv7', os: 'linux', arch: 'armv7', abiProfile: 'edge' },
+    ...Object.values(edgeTargets).map((entry) => ({
+      filename: entry.fileName,
+      os: entry.os,
+      arch: entry.arch,
+      abiProfile: abiProfiles.EDGE.id,
+    })),
   ];
 
   for (const spec of nodeSpecs) {
@@ -186,7 +189,7 @@ export function generateControlledNodeReleaseManifest({
     if (!manifestJson || manifestJson.schemaVersion !== 1 || !manifestJson.artifact) continue;
     const art = manifestJson.artifact;
     if (art.fileName !== spec.filename || normalizeNodeOs(art.os) !== spec.os || art.arch !== spec.arch) continue;
-    if (spec.abiProfile === 'edge' && art.abiProfile !== 'edge') continue;
+    if (spec.abiProfile === abiProfiles.EDGE.id && art.abiProfile !== abiProfiles.EDGE.id) continue;
     const binPath = join(absDir, spec.filename);
     if (!existsSync(binPath)) continue;
     const st = lstatSync(binPath);

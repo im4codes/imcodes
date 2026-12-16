@@ -12,6 +12,7 @@ import {
   normalizeControlledNodeAbiProfile,
   type ControlledNodeAbiProfile,
 } from './controlled-node-abi.js';
+import edgeTargets from './controlled-node-edge-targets.json' with { type: 'json' };
 import { AUTH_IDENTITY_ERRORS } from './auth-identity.js';
 import type { DesktopReleaseTarget } from './desktop-release-manifest.js';
 import {
@@ -28,14 +29,14 @@ export {
   controlledNodeReleaseArtifactEntryKey,
 };
 
-export const CONTROLLED_NODE_OS_WIN = 'win' as const;
-export const CONTROLLED_NODE_OS_MAC = 'mac' as const;
-export const CONTROLLED_NODE_OS_LINUX = 'linux' as const;
+export const CONTROLLED_NODE_OS_WIN = edgeTargets.WIN_X64.os as 'win';
+export const CONTROLLED_NODE_OS_MAC = edgeTargets.MACOS.os as 'mac';
+export const CONTROLLED_NODE_OS_LINUX = edgeTargets.LINUX_X64.os as 'linux';
 
-export const CONTROLLED_NODE_ARCH_X64 = 'x64' as const;
-export const CONTROLLED_NODE_ARCH_ARM64 = 'arm64' as const;
-export const CONTROLLED_NODE_ARCH_ARMV7 = 'armv7' as const;
-export const CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL = 'universal' as const;
+export const CONTROLLED_NODE_ARCH_X64 = edgeTargets.LINUX_X64.arch as 'x64';
+export const CONTROLLED_NODE_ARCH_ARM64 = edgeTargets.LINUX_ARM64.arch as 'arm64';
+export const CONTROLLED_NODE_ARCH_ARMV7 = edgeTargets.LINUX_ARMV7.arch as 'armv7';
+export const CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL = edgeTargets.MACOS.arch as 'universal';
 
 export type ControlledNodeOs =
   | typeof CONTROLLED_NODE_OS_WIN
@@ -82,12 +83,24 @@ export const CONTROLLED_NODE_MODERN_FILENAMES = {
 } as const;
 
 export const CONTROLLED_NODE_EDGE_FILENAMES = {
-  [`${CONTROLLED_NODE_OS_WIN}:${CONTROLLED_NODE_ARCH_X64}`]: 'imcodes-edge.exe',
-  [`${CONTROLLED_NODE_OS_MAC}:${CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL}`]: 'imcodes-edge-macos',
-  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_X64}`]: 'imcodes-edge-linux',
-  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_ARM64}`]: 'imcodes-edge-linux-arm64',
-  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_ARMV7}`]: 'imcodes-edge-linux-armv7',
+  [`${CONTROLLED_NODE_OS_WIN}:${CONTROLLED_NODE_ARCH_X64}`]: edgeTargets.WIN_X64.fileName,
+  [`${CONTROLLED_NODE_OS_MAC}:${CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL}`]: edgeTargets.MACOS.fileName,
+  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_X64}`]: edgeTargets.LINUX_X64.fileName,
+  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_ARM64}`]: edgeTargets.LINUX_ARM64.fileName,
+  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_ARMV7}`]: edgeTargets.LINUX_ARMV7.fileName,
 } as const;
+
+export type ControlledNodeEdgeTarget = (typeof edgeTargets)[keyof typeof edgeTargets];
+
+/** Resolve canonical edge target metadata (platformKey, os, arch, fileName, binName) for a Node platform + arch. */
+export function resolveControlledNodeEdgeTargetByHost(
+  platform: string,
+  arch: string,
+): ControlledNodeEdgeTarget | null {
+  return Object.values(edgeTargets).find(
+    (entry) => entry.nodePlatform === platform && entry.nodeArches.includes(arch),
+  ) ?? null;
+}
 
 /** Resolve the exact packaged executable filename for a canonical artifact target, or null if unsupported. */
 export function controlledNodeArtifactFilename(

@@ -1,4 +1,13 @@
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import edgeTargets from '../../shared/controlled-node-edge-targets.json' with { type: 'json' };
+import { collectControlledNodeInputFiles } from '../../scripts/controlled-node-inputs-hash.mjs';
+import { EDGE_TARGETS } from '../../scripts/build-edge-node.mjs';
+import { TARGETS as COPY_HELPER_TARGETS } from '../../scripts/copy-edge-helper.mjs';
+import { resolveBindControlledNodeTarget } from '../../src/bind/bind-controlled-node.js';
+import { getEdgeHelperPlatformKey } from '../../src/daemon/rust-pty-host.js';
 import {
   CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_GLIBC217,
@@ -189,5 +198,50 @@ describe('controlled-node edge ABI profile and artifact helpers', () => {
     expect(enrollmentAbiDigest({ os: 'linux', arch: 'arm64', abiProfile: 'edge', sha256: sha, allowVariants: true }, 'modern')).toBeNull();
     expect(enrollmentAbiDigest({ os: 'linux', arch: 'armv7', abiProfile: 'edge', sha256: sha, allowVariants: true }, 'modern')).toBeNull();
     expect(enrollmentAbiDigest({ os: 'linux', arch: 'x64', abiProfile: 'modern', sha256: sha, variants: { edge: 'e'.repeat(64) }, allowVariants: true }, 'edge')).toBe('e'.repeat(64));
+  });
+
+  it('keeps shared/controlled-node-edge-targets.json as single source across TS, scripts, inputs hash, Rust, and workflows', () => {
+    const repoRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+    const armv7 = edgeTargets.LINUX_ARMV7;
+    expect(CONTROLLED_NODE_ARCH_ARMV7).toBe(armv7.arch);
+    expect(controlledNodeArtifactFilename(armv7.os, armv7.arch, CONTROLLED_NODE_ABI_EDGE)).toBe(armv7.fileName);
+
+    // Input hash coverage
+    expect(collectControlledNodeInputFiles(repoRoot)).toContain('shared/controlled-node-edge-targets.json');
+
+    // Shared host resolvers + scripts stay aligned with JSON source of truth
+    expect(resolveBindControlledNodeTarget('linux', 'arm')).toEqual({ os: armv7.os, arch: armv7.arch });
+    expect(resolveBindControlledNodeTarget('linux', armv7.arch)).toEqual({ os: armv7.os, arch: armv7.arch });
+    expect(getEdgeHelperPlatformKey('linux', 'arm')).toBe(armv7.platformKey);
+    expect(getEdgeHelperPlatformKey('linux', armv7.arch)).toBe(armv7.platformKey);
+    expect(EDGE_TARGETS[armv7.buildTargetKey]).toEqual({
+      fileName: armv7.fileName,
+      os: armv7.os,
+      arch: armv7.arch,
+      rustTriples: armv7.rustTriples,
+      binName: armv7.binName,
+    });
+    expect(COPY_HELPER_TARGETS).toContainEqual({
+      platformKey: armv7.platformKey,
+      artifactName: armv7.fileName,
+      binName: armv7.binName,
+    });
+
+    // Cross-language Rust + Cargo + workflow alignment
+    const configRs = readFileSync(join(repoRoot, 'crates', 'imcodes-edge', 'src', 'config.rs'), 'utf8');
+    const upgradeRs = readFileSync(join(repoRoot, 'crates', 'imcodes-edge', 'src', 'upgrade.rs'), 'utf8');
+    const cargoConfig = readFileSync(join(repoRoot, '.cargo', 'config.toml'), 'utf8');
+    const buildEdgeWorkflow = readFileSync(join(repoRoot, '.github', 'workflows', 'build-edge-node.yml'), 'utf8');
+    const ciWorkflow = readFileSync(join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
+
+    expect(configRs).toContain('#[cfg(target_arch = "arm")]');
+    expect(configRs).toContain(`"${armv7.arch}"`);
+    expect(upgradeRs).toContain(`("${armv7.fileName}", "${armv7.arch}")`);
+    expect(cargoConfig).toContain(`[target.${armv7.rustTriples[0]}]`);
+    for (const wf of [buildEdgeWorkflow, ciWorkflow]) {
+      expect(wf).toContain(`target: ${armv7.buildTargetKey}`);
+      expect(wf).toContain(`rust_target: ${armv7.rustTriples[0]}`);
+      expect(wf).toContain(`artifact: ${armv7.fileName}`);
+    }
   });
 });

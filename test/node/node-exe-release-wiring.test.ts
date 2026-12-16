@@ -2293,7 +2293,7 @@ process.stdout.write(res);
     }
   });
 
-  it('gates publish job safely across changed, unchanged (skipped controlled-node-edge-executables), failure, and cancelled states and bundles edge helpers via both paths', () => {
+  it('gates publish job safely across changed, unchanged (skipped controlled-node-edge-executables), failure, and cancelled states and bundles edge helpers via both paths', async () => {
     const workflowText = readFileSync('.github/workflows/ci.yml', 'utf8');
     const parsed = parseYaml(workflowText) as {
       jobs: {
@@ -2386,15 +2386,23 @@ process.stdout.write(res);
     expect(restoreStep?.run).toContain('controlled-node-image-bundle.mjs restore');
     expect(restoreStep?.run).toContain('--artifacts-dir dist-edge-helpers');
 
-    // Verify scripts/copy-edge-helper.mjs stages all 5 targets when present and fails closed if incomplete
+    // Verify scripts/copy-edge-helper.mjs stages all 5 targets byte-for-byte, never aliases bare host binary across arches, and fails closed if incomplete
+    const { findArtifactForTarget } = await import('../../scripts/copy-edge-helper.mjs');
     const tmpRoot = mkdtempSync(join(tmpdir(), 'imcodes-copy-edge-helper-'));
     try {
       const stageDir = join(tmpRoot, 'dist-edge-helpers');
+      const altStageDir = join(tmpRoot, 'alt-edge-helpers');
       const outDir = join(tmpRoot, 'out-edge-helper');
       mkdirSync(stageDir, { recursive: true });
-      for (const name of ['imcodes-edge-linux', 'imcodes-edge-linux-arm64', 'imcodes-edge-linux-armv7', 'imcodes-edge-macos', 'imcodes-edge.exe']) {
+      mkdirSync(altStageDir, { recursive: true });
+
+      const formalNames = ['imcodes-edge-linux', 'imcodes-edge-linux-arm64', 'imcodes-edge-linux-armv7', 'imcodes-edge-macos', 'imcodes-edge.exe'];
+      for (const name of formalNames) {
         writeFileSync(join(stageDir, name), `#!/bin/sh\necho "--pty-host ${name}"\n`, 'utf8');
       }
+      // Also plant a bare host binary in stageDir: must NEVER satisfy non-host targets or override formal artifacts
+      writeFileSync(join(stageDir, 'imcodes-edge'), '#!/bin/sh\necho "--pty-host x64-only"\n', 'utf8');
+
       execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
         env: {
           ...process.env,
@@ -2404,14 +2412,14 @@ process.stdout.write(res);
         },
         stdio: 'pipe',
       });
-      expect(existsSync(join(outDir, 'linux-x64', 'imcodes-edge'))).toBe(true);
-      expect(existsSync(join(outDir, 'linux-arm64', 'imcodes-edge'))).toBe(true);
-      expect(existsSync(join(outDir, 'linux-armv7', 'imcodes-edge'))).toBe(true);
-      expect(existsSync(join(outDir, 'darwin-universal', 'imcodes-edge'))).toBe(true);
-      expect(existsSync(join(outDir, 'win32-x64', 'imcodes-edge.exe'))).toBe(true);
+      expect(readFileSync(join(outDir, 'linux-x64', 'imcodes-edge'), 'utf8')).toBe('#!/bin/sh\necho "--pty-host imcodes-edge-linux"\n');
+      expect(readFileSync(join(outDir, 'linux-arm64', 'imcodes-edge'), 'utf8')).toBe('#!/bin/sh\necho "--pty-host imcodes-edge-linux-arm64"\n');
+      expect(readFileSync(join(outDir, 'linux-armv7', 'imcodes-edge'), 'utf8')).toBe('#!/bin/sh\necho "--pty-host imcodes-edge-linux-armv7"\n');
+      expect(readFileSync(join(outDir, 'darwin-universal', 'imcodes-edge'), 'utf8')).toBe('#!/bin/sh\necho "--pty-host imcodes-edge-macos"\n');
+      expect(readFileSync(join(outDir, 'win32-x64', 'imcodes-edge.exe'), 'utf8')).toBe('#!/bin/sh\necho "--pty-host imcodes-edge.exe"\n');
 
-      // Missing target fails closed when IMCODES_REQUIRE_EDGE_HELPER=1
-      rmSync(join(stageDir, 'imcodes-edge-linux-arm64'));
+      // Counterexample: removing imcodes-edge-linux-armv7 while bare `imcodes-edge` (`x64-only`) remains MUST fail closed when IMCODES_REQUIRE_EDGE_HELPER=1
+      rmSync(join(stageDir, 'imcodes-edge-linux-armv7'));
       expect(() => execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
         env: {
           ...process.env,
@@ -2421,6 +2429,45 @@ process.stdout.write(res);
         },
         stdio: 'pipe',
       })).toThrow();
+
+      // Re-adding imcodes-edge-linux-armv7 with distinct bytes passes and copies byte-for-byte
+      writeFileSync(join(stageDir, 'imcodes-edge-linux-armv7'), 'armv7-unique-binary-bytes', 'utf8');
+      execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
+        env: {
+          ...process.env,
+          IMCODES_EDGE_HELPER_SOURCE: stageDir,
+          IMCODES_EDGE_HELPER_DEST: outDir,
+          IMCODES_REQUIRE_EDGE_HELPER: '1',
+        },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(join(outDir, 'linux-armv7', 'imcodes-edge'), 'utf8')).toBe('armv7-unique-binary-bytes');
+
+      // Non-required run with ONLY bare `imcodes-edge` + `imcodes-edge.exe` must NOT populate linux-armv7 or linux-arm64
+      const hostOnlyDir = join(tmpRoot, 'host-only');
+      const hostOnlyOut = join(tmpRoot, 'host-only-out');
+      mkdirSync(hostOnlyDir, { recursive: true });
+      writeFileSync(join(hostOnlyDir, 'imcodes-edge'), 'x64-only', 'utf8');
+      writeFileSync(join(hostOnlyDir, 'imcodes-edge.exe'), 'win-only', 'utf8');
+      execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
+        env: {
+          ...process.env,
+          IMCODES_EDGE_HELPER_SOURCE: hostOnlyDir,
+          IMCODES_EDGE_HELPER_DEST: hostOnlyOut,
+          IMCODES_REQUIRE_EDGE_HELPER: '0',
+        },
+        stdio: 'pipe',
+      });
+      expect(existsSync(join(hostOnlyOut, 'linux-armv7', 'imcodes-edge'))).toBe(false);
+      expect(existsSync(join(hostOnlyOut, 'linux-arm64', 'imcodes-edge'))).toBe(false);
+
+      // Precedence check: bare host `imcodes-edge` in earlier root must NOT shadow `imcodes-edge-linux-armv7` in later root
+      writeFileSync(join(altStageDir, 'imcodes-edge-linux-armv7'), 'alt-armv7-bytes', 'utf8');
+      expect(findArtifactForTarget(
+        { platformKey: 'linux-armv7', artifactName: 'imcodes-edge-linux-armv7', binName: 'imcodes-edge' },
+        [hostOnlyDir, altStageDir],
+        'linux-x64',
+      )).toBe(join(altStageDir, 'imcodes-edge-linux-armv7'));
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
