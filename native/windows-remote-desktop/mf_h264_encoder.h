@@ -177,6 +177,11 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   bool RecoverFromD3D11FailureLocked(bool device_lost,
                                        const char* reason,
                                        bool permanently_disable_d3d11);
+  bool RecoverAfterDrainFailureLocked(bool async_pumped,
+                                      bool force_d3d11_recovery,
+                                      const char* d3d11_reason,
+                                      const char* hw_reason);
+  int PumpAndDrainAsyncLocked(size_t attempts, bool* pumped_out);
   bool ConvertD3D11FrameLocked(const D3D11TextureBufferInterface& frame,
                                int64_t sample_time_100ns,
                                int64_t sample_duration_100ns,

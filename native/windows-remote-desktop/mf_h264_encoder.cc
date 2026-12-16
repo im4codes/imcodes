@@ -712,8 +712,21 @@ int32_t MfH264Encoder::Encode(
     return WEBRTC_VIDEO_CODEC_ERROR;
   const int64_t frame_timestamp_us = frame.timestamp_us();
   if (ShouldThrottleEncodedFrameInterval(
-          frame_timestamp_us, last_encoded_timestamp_us_, fps_))
+          frame_timestamp_us, last_encoded_timestamp_us_, fps_)) {
+    if (async_ && !pending_.empty()) {
+      bool pumped = true;
+      const int drained = PumpAndDrainAsyncLocked(1, &pumped);
+      if (!pumped || drained != WEBRTC_VIDEO_CODEC_OK) {
+        return RecoverAfterDrainFailureLocked(
+                   pumped, /*force_d3d11_recovery=*/false,
+                   "async/drain error while D3D11 bound",
+                   "async/drain failed")
+                   ? WEBRTC_VIDEO_CODEC_OK
+                   : WEBRTC_VIDEO_CODEC_ERROR;
+      }
+    }
     return WEBRTC_VIDEO_CODEC_OK;
+  }
   if (hardware_ &&
       HardwareEncoderThroughputShouldFallback(
           consecutive_slow_hardware_frames_) &&
@@ -723,27 +736,13 @@ int32_t MfH264Encoder::Encode(
   const int64_t encode_start_us = SteadyNowUs();
   ++performance_.encode_calls;
   if (async_) {
-    const int64_t output_start_us = SteadyNowUs();
-    const bool pumped = PumpAsyncEvents(1, false);
-    const int drained = pumped ? DrainOutput() : WEBRTC_VIDEO_CODEC_ERROR;
-    performance_.output_pump_us += SteadyNowUs() - output_start_us;
+    bool pumped = true;
+    const int drained = PumpAndDrainAsyncLocked(1, &pumped);
     if (!pumped || drained != WEBRTC_VIDEO_CODEC_OK) {
-      if (d3d11_zero_copy_active_) {
-        const HRESULT err_hr =
-            !pumped ? last_async_error_hr_ : last_output_error_hr_;
-        const bool device_lost =
-            IsDeviceRemovedError(err_hr) ||
-            (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason()));
-        if (!RecoverFromD3D11FailureLocked(
-                device_lost, "async/drain error while D3D11 bound",
-                /*permanently_disable_d3d11=*/!device_lost)) {
-          return WEBRTC_VIDEO_CODEC_ERROR;
-        }
-      } else if (hardware_) {
-        if (!FallbackToSoftware("async/drain failed")) {
-          return WEBRTC_VIDEO_CODEC_ERROR;
-        }
-      } else {
+      if (!RecoverAfterDrainFailureLocked(
+              pumped, /*force_d3d11_recovery=*/false,
+              "async/drain error while D3D11 bound",
+              "async/drain failed")) {
         return WEBRTC_VIDEO_CODEC_ERROR;
       }
     }
@@ -752,16 +751,10 @@ int32_t MfH264Encoder::Encode(
               IsHardwareFirstOutputOverdue(first_hardware_input_at_ms_,
                                            NowMs()))) {
     if (DrainOutput() != WEBRTC_VIDEO_CODEC_OK) {
-      if (d3d11_zero_copy_active_) {
-        const bool device_lost =
-            IsDeviceRemovedError(last_output_error_hr_) ||
-            (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason()));
-        if (!RecoverFromD3D11FailureLocked(
-                device_lost, "sync drain error while D3D11 bound",
-                /*permanently_disable_d3d11=*/!device_lost)) {
-          return WEBRTC_VIDEO_CODEC_ERROR;
-        }
-      } else if (!FallbackToSoftware("sync drain failed")) {
+      if (!RecoverAfterDrainFailureLocked(
+              /*async_pumped=*/true, /*force_d3d11_recovery=*/false,
+              "sync drain error while D3D11 bound",
+              "sync drain failed")) {
         return WEBRTC_VIDEO_CODEC_ERROR;
       }
     }
@@ -1030,30 +1023,25 @@ int32_t MfH264Encoder::Encode(
   pending_.push_back(PendingFrame{frame.rtp_timestamp(), frame.ntp_time_ms(),
                                   sample_time, requested_keyframe});
   force_keyframe_ = false;
-  const int64_t output_start_us = SteadyNowUs();
-  const bool pumped = !async_ || PumpAsyncEvents(5, false);
-  const int drained = pumped ? DrainOutput() : WEBRTC_VIDEO_CODEC_ERROR;
-  performance_.output_pump_us += SteadyNowUs() - output_start_us;
-  if ((!pumped || drained != WEBRTC_VIDEO_CODEC_OK) &&
-      (used_d3d11_zero_copy || d3d11_zero_copy_active_)) {
-    const HRESULT err_hr =
-        !pumped ? last_async_error_hr_ : last_output_error_hr_;
-    const bool device_lost =
-        IsDeviceRemovedError(err_hr) ||
-        (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason()));
-    if (!RecoverFromD3D11FailureLocked(
-            device_lost, "D3D11 post-input output/async error",
-            /*permanently_disable_d3d11=*/!device_lost)) {
-      return WEBRTC_VIDEO_CODEC_ERROR;
+  bool pumped = true;
+  const int drained = PumpAndDrainAsyncLocked(5, &pumped);
+  if (!pumped || drained != WEBRTC_VIDEO_CODEC_OK) {
+    if (used_d3d11_zero_copy || d3d11_zero_copy_active_ || hardware_) {
+      return RecoverAfterDrainFailureLocked(
+                 pumped, /*force_d3d11_recovery=*/used_d3d11_zero_copy,
+                 "D3D11 post-input output/async error",
+                 "hardware post-input output/async error")
+                 ? WEBRTC_VIDEO_CODEC_OK
+                 : WEBRTC_VIDEO_CODEC_ERROR;
     }
-    return WEBRTC_VIDEO_CODEC_OK;
+    return pumped ? drained : WEBRTC_VIDEO_CODEC_ERROR;
   }
-  if (hardware_ && pumped && drained == WEBRTC_VIDEO_CODEC_OK) {
+  if (hardware_) {
     const int64_t elapsed_us = SteadyNowUs() - encode_start_us;
     consecutive_slow_hardware_frames_ = UpdateHardwareSlowFrameCount(
         elapsed_us, fps_, consecutive_slow_hardware_frames_);
   }
-  return pumped ? drained : WEBRTC_VIDEO_CODEC_ERROR;
+  return WEBRTC_VIDEO_CODEC_OK;
 }
 
 MfH264PerformanceDiagnostics MfH264Encoder::GetPerformanceDiagnostics() const {
@@ -1507,6 +1495,36 @@ bool MfH264Encoder::RecoverFromD3D11FailureLocked(
   SyncHighResolutionTimerLocked();
   PublishDiagnostics();
   return recovered;
+}
+
+bool MfH264Encoder::RecoverAfterDrainFailureLocked(
+    bool async_pumped,
+    bool force_d3d11_recovery,
+    const char* d3d11_reason,
+    const char* hw_reason) {
+  if (force_d3d11_recovery || d3d11_zero_copy_active_) {
+    const HRESULT err_hr =
+        !async_pumped ? last_async_error_hr_ : last_output_error_hr_;
+    const bool device_lost =
+        IsDeviceRemovedError(err_hr) ||
+        (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason()));
+    return RecoverFromD3D11FailureLocked(
+        device_lost, d3d11_reason,
+        /*permanently_disable_d3d11=*/!device_lost);
+  }
+  if (hardware_) {
+    return FallbackToSoftware(hw_reason);
+  }
+  return false;
+}
+
+int MfH264Encoder::PumpAndDrainAsyncLocked(size_t attempts, bool* pumped_out) {
+  const int64_t output_start_us = SteadyNowUs();
+  const bool pumped = !async_ || PumpAsyncEvents(attempts, false);
+  const int drained = pumped ? DrainOutput() : WEBRTC_VIDEO_CODEC_ERROR;
+  performance_.output_pump_us += SteadyNowUs() - output_start_us;
+  if (pumped_out) *pumped_out = pumped;
+  return drained;
 }
 
 bool MfH264Encoder::EnsureD3D11PipelineForFrameLocked(

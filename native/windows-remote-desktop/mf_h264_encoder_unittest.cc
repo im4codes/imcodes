@@ -3624,9 +3624,10 @@ TEST_F(MfH264EncoderTest, Runtime4kHardwareFailureStepsDownTo1080pThenClampsSoft
 
 TEST_F(MfH264EncoderTest,
        HardwareFirstOutputTimeoutWaits1500MsBeforeFallbackAndSurvivesOutput) {
-  // Subcase A: cold-start async hardware accepts up to 3 inputs with delayed
-  // first output across 68ms, 250ms, and 1499ms; excess inputs are dropped
-  // without premature fallback, and emitting output at 1499ms keeps HW alive.
+  // Subcase A1 (15fps throttled drain): default 2500 kbps selects 1080p15, so
+  // alternating 33.3ms frames throttle at input. Even on a throttled frame,
+  // pending async output granted at 1499ms must still be pumped & drained
+  // without inflating encode_calls or tripping premature SW fallback.
   {
     int64_t fake_now_ms = 1'000;
     MockH264Transform::Config hw_cfg{};
@@ -3684,7 +3685,149 @@ TEST_F(MfH264EncoderTest,
       EXPECT_FALSE(enc.hardware_disqualified());
     }
     EXPECT_GT(cb.frames.load(), 0);
+    EXPECT_EQ(hw_mft->cpu_inputs(), 3);
+    EXPECT_EQ(enc.GetPerformanceDiagnostics().encode_calls, 3u);
     EXPECT_EQ(sw_mft->cpu_inputs(), 0);
+    EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
+
+  // Subcase A2 (30fps bounded queue): at 6000 kbps (1080p30), cold-start async
+  // hardware accepts up to 3 inputs with delayed first output across 68ms,
+  // 250ms, and 1499ms; excess inputs hit kDropInputWaitForOutput without
+  // premature fallback, and emitting output at 1499ms keeps HW alive.
+  {
+    int64_t fake_now_ms = 1'000;
+    MockH264Transform::Config hw_cfg{};
+    hw_cfg.async = true;
+    hw_cfg.d3d11_aware = false;
+    hw_cfg.withhold_have_output = true;
+    hw_cfg.width = 1920;
+    hw_cfg.height = 1080;
+    Microsoft::WRL::ComPtr<MockH264Transform> hw_mft;
+    hw_mft.Attach(new MockH264Transform(hw_cfg));
+
+    MockH264Transform::Config sw_cfg{};
+    sw_cfg.async = false;
+    sw_cfg.d3d11_aware = false;
+    sw_cfg.width = 1920;
+    sw_cfg.height = 1080;
+    Microsoft::WRL::ComPtr<MockH264Transform> sw_mft;
+    sw_mft.Attach(new MockH264Transform(sw_cfg));
+
+    auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->now_ms = [&]() { return fake_now_ms; };
+    hooks->activate_transform =
+        [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+          *out = hardware ? hw_mft : sw_mft;
+          return true;
+        };
+
+    MfH264Encoder enc(/*prefer_hardware=*/true, "hw-1500ms-survives-30fps");
+    enc.SetTestHooksForTest(hooks);
+    RecordingCallback cb;
+    ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    webrtc::VideoCodec codec = MakeTestH264Codec(1920, 1080);
+    codec.startBitrate = 6'000;
+    codec.maxBitrate = 8'000;
+    ASSERT_EQ(enc.InitEncode(
+                  &codec,
+                  webrtc::VideoEncoder::Settings(
+                      webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+              WEBRTC_VIDEO_CODEC_OK);
+
+    auto frame_buf = webrtc::I420Buffer::Create(1920, 1080);
+    webrtc::I420Buffer::SetBlack(frame_buf.get());
+    const int64_t times_ms[] = {1'000, 1'033, 1'068, 1'100, 1'250, 2'499};
+    for (size_t i = 0; i < std::size(times_ms); ++i) {
+      fake_now_ms = times_ms[i];
+      if (i == 5) {
+        hw_mft->GrantHaveOutput();
+      }
+      webrtc::VideoFrame f =
+          webrtc::VideoFrame::Builder()
+              .set_video_frame_buffer(frame_buf)
+              .set_timestamp_us(100'000 + static_cast<int64_t>(i) * 33'333)
+              .set_rtp_timestamp(static_cast<uint32_t>(i * 3000))
+              .build();
+      ASSERT_EQ(enc.Encode(f, nullptr), WEBRTC_VIDEO_CODEC_OK);
+      EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+      EXPECT_FALSE(enc.hardware_disqualified());
+      if (i == 2 || i == 3 || i == 4) {
+        EXPECT_EQ(hw_mft->cpu_inputs(), 3);
+      }
+    }
+    EXPECT_GT(cb.frames.load(), 0);
+    EXPECT_EQ(hw_mft->cpu_inputs(), 4);
+    EXPECT_EQ(sw_mft->cpu_inputs(), 0);
+    EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
+
+  // Subcase A3: async MEError observed while draining a throttled frame must
+  // still trigger hardware fallback rather than swallowing or sticking in HW.
+  {
+    MockH264Transform::Config hw_cfg{};
+    hw_cfg.async = true;
+    hw_cfg.d3d11_aware = false;
+    hw_cfg.withhold_have_output = true;
+    hw_cfg.width = 1920;
+    hw_cfg.height = 1080;
+    Microsoft::WRL::ComPtr<MockH264Transform> hw_mft;
+    hw_mft.Attach(new MockH264Transform(hw_cfg));
+
+    MockH264Transform::Config sw_cfg{};
+    sw_cfg.async = false;
+    sw_cfg.d3d11_aware = false;
+    sw_cfg.width = 1920;
+    sw_cfg.height = 1080;
+    Microsoft::WRL::ComPtr<MockH264Transform> sw_mft;
+    sw_mft.Attach(new MockH264Transform(sw_cfg));
+
+    auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->activate_transform =
+        [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+          *out = hardware ? hw_mft : sw_mft;
+          return true;
+        };
+
+    MfH264Encoder enc(/*prefer_hardware=*/true, "hw-throttled-me-error");
+    enc.SetTestHooksForTest(hooks);
+    RecordingCallback cb;
+    ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    webrtc::VideoCodec codec = MakeTestH264Codec(1920, 1080);
+    ASSERT_EQ(enc.InitEncode(
+                  &codec,
+                  webrtc::VideoEncoder::Settings(
+                      webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+              WEBRTC_VIDEO_CODEC_OK);
+
+    auto frame_buf = webrtc::I420Buffer::Create(1920, 1080);
+    webrtc::I420Buffer::SetBlack(frame_buf.get());
+    webrtc::VideoFrame f0 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(frame_buf)
+                                .set_timestamp_us(100'000)
+                                .set_rtp_timestamp(0)
+                                .build();
+    ASSERT_EQ(enc.Encode(f0, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+
+    hw_mft->QueueEvent(MEError, GUID_NULL, E_FAIL, nullptr);
+    webrtc::VideoFrame f1 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(frame_buf)
+                                .set_timestamp_us(133'333)
+                                .set_rtp_timestamp(3'000)
+                                .build();
+    ASSERT_EQ(enc.Encode(f1, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_FALSE(enc.GetRuntimeDiagnostics().hardware);
+    EXPECT_TRUE(enc.hardware_disqualified());
+
+    webrtc::VideoFrame f2 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(frame_buf)
+                                .set_timestamp_us(166'666)
+                                .set_rtp_timestamp(6'000)
+                                .build();
+    ASSERT_EQ(enc.Encode(f2, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_GT(cb.frames.load(), 0);
+    EXPECT_GT(sw_mft->cpu_inputs(), 0);
     EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
   }
 
