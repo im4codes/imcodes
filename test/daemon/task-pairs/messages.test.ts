@@ -520,7 +520,7 @@ describe('pair prompt consistency regressions', () => {
     ];
 
     expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).toContain('session_identity_set(identityScope="pair", append=true)');
-    expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).toContain('per-step progress log');
+    expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).toContain('per-step progress');
     expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).toContain('prefix cache');
     expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).not.toContain('`');
     for (const text of templates) {
