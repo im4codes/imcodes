@@ -50,6 +50,7 @@ export interface PushSwitchTeardownResult {
 }
 
 const historyRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const activeHistoryDrainPromises = new Set<Promise<void>>();
 
 function userFailureKey(serverUrl: string, userId?: string | null): string {
   return `${serverUrl}|${userId ?? ''}`;
@@ -171,7 +172,11 @@ function scheduleBackgroundHistoryRetry(serverUrl: string, attempt = 0): void {
   const delay = Math.min(HISTORY_RETRY_DELAY_MS * Math.max(1, attempt + 1), HISTORY_RETRY_MAX_DELAY_MS);
   const timer = setTimeout(() => {
     historyRetryTimers.delete(serverUrl);
-    void drainPendingHistoryTargets(serverUrl, attempt);
+    const p = drainPendingHistoryTargets(serverUrl, attempt);
+    activeHistoryDrainPromises.add(p);
+    void p.finally(() => {
+      activeHistoryDrainPromises.delete(p);
+    });
   }, delay);
   historyRetryTimers.set(serverUrl, timer);
 }
@@ -411,6 +416,12 @@ export function resetHistoryPushRetryTimersForTests(): void {
 
 export async function drainPendingHistoryTargetsForTests(serverUrl: string): Promise<void> {
   await drainPendingHistoryTargets(serverUrl, 0);
+}
+
+export async function waitForInFlightHistoryPushRetriesForTests(): Promise<void> {
+  while (activeHistoryDrainPromises.size > 0) {
+    await Promise.allSettled([...activeHistoryDrainPromises]);
+  }
 }
 
 export async function schedulePendingHistoryPushRecoveryIfNeeded(serverUrl: string | null | undefined): Promise<void> {

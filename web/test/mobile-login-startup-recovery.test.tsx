@@ -2217,9 +2217,8 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
 
     // Recover storage and trigger scheduled retry -> unregisters Alice Push + LA cleanly!
     prefsBehavior.hangGetPredicate = null;
-    for (let i = 0; i < 6; i += 1) {
-      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
-    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_500); });
+    await act(async () => { await coldSwitch.waitForInFlightHistoryPushRetriesForTests(); });
     expect(unregCalls).toEqual(expect.arrayContaining([
       { path: '/api/push/unregister', token: 'alice-rescan-push', auth: 'Bearer alice-secret-r4' },
       { path: '/api/push/live-activity/unregister', token: 'alice-rescan-la', auth: 'Bearer alice-secret-r4' },
