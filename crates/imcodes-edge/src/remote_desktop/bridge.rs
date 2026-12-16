@@ -17,7 +17,8 @@ use crate::remote_desktop::ipc::{
 use crate::remote_desktop::ipc::{
     make_terminal_message, protocol_error_terminal, PlatformWorkerLauncher,
     RemoteDesktopWorkerCore, WorkerEvent, WorkerLauncher, WorkerSessionHandle,
-    DEFAULT_DISCONNECT_GRACE_MS, DEFAULT_OFFER_ANSWER_TIMEOUT_MS, DEFAULT_PREPARE_READY_TIMEOUT_MS,
+    DEFAULT_DISCONNECT_GRACE_MS, DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS,
+    DEFAULT_OFFER_ANSWER_TIMEOUT_MS, DEFAULT_PREPARE_READY_TIMEOUT_MS,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::remote_desktop::CONTROLLED_NODE_AUTO_UNLOCK_ERROR_STORE_FAILED;
@@ -50,8 +51,9 @@ use crate::remote_desktop::{
     REMOTE_DESKTOP_MSG_CANCEL, REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_STOP,
     REMOTE_DESKTOP_MSG_TERMINAL, REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
     REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE, REMOTE_DESKTOP_PERMISSION_MSG_REQUEST,
-    REMOTE_DESKTOP_TERMINAL_AUTHORITY_REVOKED, REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
-    REMOTE_DESKTOP_TERMINAL_DAEMON_REPLACED, REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+    REMOTE_DESKTOP_TERMINAL_AUTHORITY_REVOKED, REMOTE_DESKTOP_TERMINAL_BROWSER_DISCONNECTED,
+    REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE, REMOTE_DESKTOP_TERMINAL_DAEMON_REPLACED,
+    REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
     WORKER_REFRESH_PHASE_DEFERRED, WORKER_REFRESH_PHASE_FAILED, WORKER_REFRESH_PHASE_STARTED,
     WORKER_REFRESH_PHASE_SUCCEEDED,
 };
@@ -69,6 +71,7 @@ use uuid::Uuid;
 struct QueuedSessionItem {
     cmd: Value,
     has_prepare_reservation: bool,
+    received_at: Instant,
     origin_epoch: u64,
     origin_auth_rx: watch::Receiver<bool>,
     origin_out_tx: mpsc::UnboundedSender<Value>,
@@ -315,6 +318,7 @@ struct BridgeInner {
     shutting_down: AtomicBool,
     upgrade_grace_timeout: Duration,
     upgrade_force_timeout: Duration,
+    initial_negotiation_budget: StdMutex<Duration>,
     fence: StdMutex<FenceState>,
     install_in_flight: AtomicBool,
     session_queues: StdMutex<HashMap<String, mpsc::UnboundedSender<QueuedSessionItem>>>,
@@ -500,6 +504,15 @@ impl EdgeRemoteDesktopBridge {
                 shutting_down: AtomicBool::new(false),
                 upgrade_grace_timeout: Duration::from_millis(250),
                 upgrade_force_timeout: Duration::from_millis(1500),
+                initial_negotiation_budget: StdMutex::new(
+                    if prepare_timeout == Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS)
+                        && offer_timeout == Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS)
+                    {
+                        Duration::from_millis(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS)
+                    } else {
+                        prepare_timeout.saturating_add(offer_timeout)
+                    },
+                ),
                 fence: StdMutex::new(FenceState::default()),
                 install_in_flight: AtomicBool::new(false),
                 session_queues: StdMutex::new(HashMap::new()),
@@ -533,71 +546,19 @@ impl EdgeRemoteDesktopBridge {
                 if inner.shutting_down.load(Ordering::Acquire) {
                     break;
                 }
-                let now = Instant::now();
-                let (expired_watchdogs, expired_grace) = {
-                    let mut core = inner.core.lock().await;
-                    let w = core.collect_expired_watchdogs(now);
-                    let g = core.check_disconnect_grace_expired(now);
-                    (w, g)
-                };
-                if expired_watchdogs.is_empty() && expired_grace.is_empty() {
-                    continue;
-                }
-                if !expired_watchdogs.is_empty() {
-                    let mut expired_gens = Vec::new();
-                    for item in &expired_watchdogs {
-                        if !expired_gens.contains(&item.connection_generation) {
-                            expired_gens.push(item.connection_generation);
-                        }
-                        #[cfg(target_os = "windows")]
-                        log_windows_worker_diag(
-                            &inner,
-                            "terminal",
-                            diag_terminal(
-                                Some(item.connection_generation),
-                                Some(&item.session_id),
-                                REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
-                                Some("watchdog_timeout"),
-                            ),
-                        );
-                        send_current_outbound(&inner, item.terminal.clone());
-                    }
-                    for gen_id in expired_gens {
-                        cleanup_worker_generation_and_fail_sessions(
-                            &inner,
-                            Some(gen_id),
-                            REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
-                        )
-                        .await;
-                    }
-                }
-                if !expired_grace.is_empty() {
-                    for t in expired_grace {
-                        #[cfg(target_os = "windows")]
-                        {
-                            let sid = t.get("sessionId").and_then(|v| v.as_str());
-                            log_windows_worker_diag(
-                                &inner,
-                                "terminal",
-                                diag_terminal(
-                                    None,
-                                    sid,
-                                    REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
-                                    Some("disconnect_grace_expired"),
-                                ),
-                            );
-                        }
-                        send_current_outbound(&inner, t);
-                    }
-                    cleanup_worker_generation_and_fail_sessions(
-                        &inner,
-                        None,
-                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
-                    )
-                    .await;
-                }
+                run_watchdog_tick(&inner, Instant::now()).await;
             }
         });
+    }
+
+    #[cfg(test)]
+    pub async fn set_initial_negotiation_budget_for_test(&self, budget: Duration) {
+        *self.inner.initial_negotiation_budget.lock().unwrap() = budget;
+        self.inner
+            .core
+            .lock()
+            .await
+            .set_initial_negotiation_budget_for_test(budget);
     }
 
     #[cfg(test)]
@@ -3405,57 +3366,297 @@ async fn recycle_idle_dirty_worker(inner: Arc<BridgeInner>, expected_dirty_gen: 
     }
 }
 
-async fn finalize_taken_worker_cleanup(
+async fn run_watchdog_tick(inner: &Arc<BridgeInner>, now: Instant) {
+    let (expired_watchdogs, expired_grace) = {
+        let mut core = inner.core.lock().await;
+        let w = core.collect_expired_watchdogs(now);
+        let g = core.collect_expired_disconnect_grace(now);
+        (w, g)
+    };
+    if expired_watchdogs.is_empty() && expired_grace.is_empty() {
+        return;
+    }
+    let mut expired_gens = Vec::new();
+    for item in &expired_watchdogs {
+        if !expired_gens.contains(&item.connection_generation) {
+            expired_gens.push(item.connection_generation);
+        }
+        #[cfg(target_os = "windows")]
+        log_windows_worker_diag(
+            inner,
+            "terminal",
+            diag_terminal(
+                Some(item.connection_generation),
+                Some(&item.session_id),
+                REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                Some("watchdog_timeout"),
+            ),
+        );
+        send_current_outbound(inner, item.terminal.clone());
+    }
+    for item in &expired_grace {
+        if !expired_gens.contains(&item.connection_generation) {
+            expired_gens.push(item.connection_generation);
+        }
+        #[cfg(target_os = "windows")]
+        log_windows_worker_diag(
+            inner,
+            "terminal",
+            diag_terminal(
+                Some(item.connection_generation),
+                Some(&item.session_id),
+                REMOTE_DESKTOP_TERMINAL_BROWSER_DISCONNECTED,
+                Some("disconnect_grace_expired"),
+            ),
+        );
+        send_current_outbound(inner, item.terminal.clone());
+    }
+    for gen_id in expired_gens {
+        cleanup_worker_generation_nonblocking(
+            inner,
+            gen_id,
+            REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+        )
+        .await;
+    }
+}
+
+fn spawn_tracked_worker_cleanup(
     inner: &Arc<BridgeInner>,
     mut handle: WorkerSessionHandle,
     upgrade_teardown: bool,
-) -> bool {
+) -> tokio::sync::oneshot::Receiver<bool> {
     let gen_id = handle.connection_generation;
-    handle.close_outbound();
-    terminate_worker_handle_nonblocking(&handle).await;
-    let grace = if upgrade_teardown {
-        inner.upgrade_grace_timeout
-    } else {
-        Duration::from_millis(250)
-    };
-    if handle.wait_fully_closed(grace).await {
-        let mut state = inner.fence.lock().unwrap();
-        state.pending_cleanups.remove(&gen_id);
-        notify_fence_if_idle(inner, &state);
-        return true;
-    }
-
-    if upgrade_teardown || inner.shutting_down.load(Ordering::Acquire) {
-        force_terminate_worker_handle_nonblocking(&handle).await;
-        if handle.wait_fully_closed(inner.upgrade_force_timeout).await {
-            let mut state = inner.fence.lock().unwrap();
-            state.pending_cleanups.remove(&gen_id);
-            notify_fence_if_idle(inner, &state);
-            return true;
-        }
-        // Keep `gen_id` inside `pending_cleanups` so upgrade fencing stays dirty until
-        // the stubborn worker actually confirms closed & exited; if senders drop unconfirmed,
-        // keep `pending_cleanups` dirty instead of assuming exit!
-        let inner_wait = Arc::clone(inner);
-        tokio::spawn(async move {
-            if handle.wait_fully_closed_unbounded().await {
-                let mut state = inner_wait.fence.lock().unwrap();
-                state.pending_cleanups.remove(&gen_id);
-                notify_fence_if_idle(&inner_wait, &state);
-            }
-        });
-        return false;
-    }
-
-    let inner_wait = Arc::clone(inner);
+    let inner_task = Arc::clone(inner);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        if handle.wait_fully_closed_unbounded().await {
-            let mut state = inner_wait.fence.lock().unwrap();
+        let mut done_tx = Some(done_tx);
+        let grace = if upgrade_teardown {
+            inner_task.upgrade_grace_timeout
+        } else {
+            Duration::from_millis(250)
+        };
+        let force_timeout = inner_task.upgrade_force_timeout;
+        let shutting_down_now = inner_task.shutting_down.load(Ordering::Acquire);
+        let exit_cancelled = Arc::new(AtomicBool::new(false));
+        let mut in_flight_blocking: Option<tokio::task::JoinHandle<()>> = None;
+
+        handle.close_outbound();
+
+        let mut closed = handle.is_fully_closed();
+        if closed {
+            exit_cancelled.store(true, Ordering::Release);
+        } else {
+            let mut soft_done = false;
+            #[cfg(test)]
+            let async_soft = handle.async_terminate_action().map(|f| f(false));
+            #[cfg(not(test))]
+            let async_soft: Option<crate::remote_desktop::ipc::BoxFuture<'static, ()>> = None;
+
+            if async_soft.is_none() {
+                if let Some(action) = handle.terminate_action() {
+                    action(false);
+                    soft_done = true;
+                } else {
+                    #[cfg(unix)]
+                    {
+                        terminate_worker_handle(&handle);
+                        soft_done = true;
+                    }
+                    #[cfg(windows)]
+                    {
+                        if let Some(pid) = handle.worker_pid.filter(|&p| p > 0) {
+                            let cancelled = Arc::clone(&exit_cancelled);
+                            in_flight_blocking = Some(tokio::task::spawn_blocking(move || {
+                                if !cancelled.load(Ordering::Acquire) {
+                                    terminate_pid(pid);
+                                }
+                            }));
+                        } else {
+                            soft_done = true;
+                        }
+                    }
+                    #[cfg(not(any(unix, windows)))]
+                    {
+                        soft_done = true;
+                    }
+                }
+            }
+
+            let async_soft_fut = async move {
+                if let Some(fut) = async_soft {
+                    fut.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(async_soft_fut);
+
+            let grace_sleep = tokio::time::sleep(grace);
+            tokio::pin!(grace_sleep);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    c = handle.wait_fully_closed_unbounded() => {
+                        exit_cancelled.store(true, Ordering::Release);
+                        closed = c;
+                        break;
+                    }
+                    _ = &mut async_soft_fut, if !soft_done => {
+                        soft_done = true;
+                    }
+                    res = async {
+                        if let Some(jh) = in_flight_blocking.as_mut() {
+                            let _ = jh.await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if in_flight_blocking.is_some() => {
+                        let _ = res;
+                        in_flight_blocking = None;
+                        soft_done = true;
+                    }
+                    _ = &mut grace_sleep => {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !closed {
+            if !upgrade_teardown && !shutting_down_now {
+                if let Some(tx) = done_tx.take() {
+                    let _ = tx.send(true);
+                }
+            }
+            let should_force = upgrade_teardown
+                || shutting_down_now
+                || handle.terminate_action().is_some();
+            if should_force && !exit_cancelled.load(Ordering::Acquire) && in_flight_blocking.is_none()
+            {
+                #[cfg(test)]
+                let async_force = handle.async_terminate_action().map(|f| f(true));
+                #[cfg(not(test))]
+                let async_force: Option<crate::remote_desktop::ipc::BoxFuture<'static, ()>> = None;
+
+                if let Some(fut) = async_force {
+                    let force_sleep = tokio::time::sleep(force_timeout);
+                    tokio::pin!(force_sleep);
+                    tokio::pin!(fut);
+                    let mut force_done = false;
+                    let mut force_timed_out = false;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            c = handle.wait_fully_closed_unbounded() => {
+                                exit_cancelled.store(true, Ordering::Release);
+                                closed = c;
+                                break;
+                            }
+                            _ = &mut fut, if !force_done => {
+                                force_done = true;
+                            }
+                            _ = &mut force_sleep, if !force_timed_out => {
+                                force_timed_out = true;
+                                if let Some(tx) = done_tx.take() {
+                                    let _ = tx.send(false);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(action) = handle.terminate_action() {
+                        action(true);
+                    } else {
+                        #[cfg(unix)]
+                        {
+                            force_terminate_worker_handle(&handle);
+                        }
+                        #[cfg(windows)]
+                        {
+                            if let Some(pid) = handle.worker_pid.filter(|&p| p > 0) {
+                                let cancelled = Arc::clone(&exit_cancelled);
+                                in_flight_blocking = Some(tokio::task::spawn_blocking(move || {
+                                    if !cancelled.load(Ordering::Acquire) {
+                                        force_terminate_pid(pid);
+                                    }
+                                }));
+                            }
+                        }
+                    }
+                    if upgrade_teardown || shutting_down_now {
+                        let force_sleep = tokio::time::sleep(force_timeout);
+                        tokio::pin!(force_sleep);
+                        tokio::select! {
+                            biased;
+                            c = handle.wait_fully_closed_unbounded() => {
+                                exit_cancelled.store(true, Ordering::Release);
+                                closed = c;
+                            }
+                            _ = &mut force_sleep => {
+                                if let Some(tx) = done_tx.take() {
+                                    let _ = tx.send(false);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if upgrade_teardown || shutting_down_now {
+                let force_sleep = tokio::time::sleep(force_timeout);
+                tokio::pin!(force_sleep);
+                tokio::select! {
+                    biased;
+                    c = handle.wait_fully_closed_unbounded() => {
+                        exit_cancelled.store(true, Ordering::Release);
+                        closed = c;
+                    }
+                    _ = &mut force_sleep => {
+                        if let Some(tx) = done_tx.take() {
+                            let _ = tx.send(false);
+                        }
+                    }
+                }
+            }
+        }
+
+        let fully_exited = if closed {
+            true
+        } else {
+            handle.wait_fully_closed_unbounded().await
+        };
+        exit_cancelled.store(true, Ordering::Release);
+        if let Some(jh) = in_flight_blocking.take() {
+            let _ = jh.await;
+        }
+        if fully_exited {
+            let mut state = inner_task.fence.lock().unwrap();
             state.pending_cleanups.remove(&gen_id);
-            notify_fence_if_idle(&inner_wait, &state);
+            notify_fence_if_idle(&inner_task, &state);
+        }
+        if let Some(tx) = done_tx.take() {
+            let _ = tx.send(fully_exited);
         }
     });
-    true
+    done_rx
+}
+
+async fn finalize_taken_worker_cleanup(
+    inner: &Arc<BridgeInner>,
+    handle: WorkerSessionHandle,
+    upgrade_teardown: bool,
+) -> bool {
+    spawn_tracked_worker_cleanup(inner, handle, upgrade_teardown)
+        .await
+        .unwrap_or(false)
+}
+
+async fn cleanup_worker_generation_nonblocking(
+    inner: &Arc<BridgeInner>,
+    expected_gen: u64,
+    reason: &str,
+) {
+    let _ = cleanup_worker_generation_inner(inner, Some(expected_gen), reason, false, false).await;
 }
 
 async fn cleanup_worker_generation_and_fail_sessions(
@@ -3472,6 +3673,16 @@ async fn cleanup_worker_generation_and_fail_sessions_checked(
     expected_gen: Option<u64>,
     reason: &str,
     upgrade_teardown: bool,
+) -> bool {
+    cleanup_worker_generation_inner(inner, expected_gen, reason, upgrade_teardown, true).await
+}
+
+async fn cleanup_worker_generation_inner(
+    inner: &Arc<BridgeInner>,
+    expected_gen: Option<u64>,
+    reason: &str,
+    upgrade_teardown: bool,
+    wait_for_cleanup: bool,
 ) -> bool {
     let taken_handle = {
         let mut wh = inner.worker_handle.lock().await;
@@ -3512,7 +3723,12 @@ async fn cleanup_worker_generation_and_fail_sessions_checked(
     emit_failed_generation_terminals(inner, term_gen, reason, terminals);
 
     if let Some(handle) = taken_handle {
-        finalize_taken_worker_cleanup(inner, handle, upgrade_teardown).await
+        let rx = spawn_tracked_worker_cleanup(inner, handle, upgrade_teardown);
+        if wait_for_cleanup {
+            rx.await.unwrap_or(false)
+        } else {
+            true
+        }
     } else {
         true
     }
@@ -3645,40 +3861,6 @@ fn enqueue_session_command_with_timeout(
     });
 }
 
-async fn terminate_worker_handle_nonblocking(handle: &WorkerSessionHandle) {
-    #[cfg(unix)]
-    {
-        terminate_worker_handle(handle);
-    }
-    #[cfg(windows)]
-    {
-        if let Some(pid) = handle.worker_pid.filter(|&p| p > 0) {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(250),
-                tokio::task::spawn_blocking(move || terminate_pid(pid)),
-            )
-            .await;
-        }
-    }
-}
-
-async fn force_terminate_worker_handle_nonblocking(handle: &WorkerSessionHandle) {
-    #[cfg(unix)]
-    {
-        force_terminate_worker_handle(handle);
-    }
-    #[cfg(windows)]
-    {
-        if let Some(pid) = handle.worker_pid.filter(|&p| p > 0) {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(250),
-                tokio::task::spawn_blocking(move || force_terminate_pid(pid)),
-            )
-            .await;
-        }
-    }
-}
-
 #[cfg(any(unix, test))]
 fn terminate_worker_handle(handle: &WorkerSessionHandle) {
     #[cfg(unix)]
@@ -3777,6 +3959,7 @@ fn classify_worker_error_reason(err: &str) -> &'static str {
         "commit_in_progress" => "commit_in_progress",
         "access_paused" => "access_paused",
         "watchdog_timeout" => "watchdog_timeout",
+        "initial_negotiation_budget_exceeded" => "initial_negotiation_budget_exceeded",
         "disconnect_grace_expired" => "disconnect_grace_expired",
         "idle_prepare" => "idle_prepare",
         "unknown_session" => "unknown_session",
@@ -3925,6 +4108,8 @@ struct PrepareSubmission<'a> {
     cmd: &'a Value,
     sid: &'a str,
     has_prepare_reservation: bool,
+    received_at: Instant,
+    initial_deadline: Instant,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3936,6 +4121,7 @@ fn send_command_under_locks(
     sid: &str,
     is_prepare: bool,
     has_prepare_reservation: bool,
+    prepare_received_at: Option<Instant>,
     is_teardown: bool,
     conn_gen: u64,
     worker_pid: Option<u32>,
@@ -3943,8 +4129,19 @@ fn send_command_under_locks(
     if !is_teardown && inner.access_paused.load(Ordering::SeqCst) {
         Err(Err("access_paused"))
     } else {
-        match core.track_command(cmd, conn_gen, worker_pid, Instant::now()) {
-            Err(reason) => Err(Err(reason)),
+        match core.track_command_with_received_at(
+            cmd,
+            conn_gen,
+            worker_pid,
+            Instant::now(),
+            prepare_received_at,
+        ) {
+            Err(reason) => {
+                if reason == "initial_negotiation_budget_exceeded" {
+                    sync_fence_active_sessions(inner, core);
+                }
+                Err(Err(reason))
+            }
             Ok(outbound_cmd) => match worker_handle.send(outbound_cmd) {
                 Ok(()) => {
                     if is_prepare {
@@ -3972,6 +4169,20 @@ fn send_command_under_locks(
     }
 }
 
+async fn abort_started_worker_before_use(
+    inner: &Arc<BridgeInner>,
+    handle: WorkerSessionHandle,
+    reason: &str,
+) -> String {
+    {
+        let mut state = inner.fence.lock().unwrap();
+        state.pending_cleanups.insert(handle.connection_generation);
+    }
+    let _ = finalize_taken_worker_cleanup(inner, handle, true).await;
+    refresh_local_worker_state_inner(inner);
+    reason.to_string()
+}
+
 #[cfg(test)]
 async fn ensure_worker_started(
     inner: &Arc<BridgeInner>,
@@ -3991,6 +4202,9 @@ async fn prepare_or_start_worker_locked(
 ) -> Result<Option<(u64, CommandSendOutcome)>, String> {
     if !is_origin_active(inner, origin_epoch, origin_auth_rx) {
         return Err("session_revoked".to_string());
+    }
+    if prepare.as_ref().is_some_and(|p| Instant::now() >= p.initial_deadline) {
+        return Err("initial_negotiation_budget_exceeded".to_string());
     }
     {
         // Fast path: reuse an active worker or an unused fresh worker atomically under
@@ -4015,6 +4229,7 @@ async fn prepare_or_start_worker_locked(
                             p.sid,
                             true,
                             p.has_prepare_reservation,
+                            Some(p.received_at),
                             false,
                             conn_gen,
                             worker_pid,
@@ -4030,6 +4245,9 @@ async fn prepare_or_start_worker_locked(
     let _guard = inner.start_lock.lock().await;
     if !is_origin_active(inner, origin_epoch, origin_auth_rx) {
         return Err("session_revoked".to_string());
+    }
+    if prepare.as_ref().is_some_and(|p| Instant::now() >= p.initial_deadline) {
+        return Err("initial_negotiation_budget_exceeded".to_string());
     }
     enum SlowPathHandleCleanup {
         None,
@@ -4061,6 +4279,7 @@ async fn prepare_or_start_worker_locked(
                             p.sid,
                             true,
                             p.has_prepare_reservation,
+                            Some(p.received_at),
                             false,
                             conn_gen,
                             worker_pid,
@@ -4144,13 +4363,26 @@ async fn prepare_or_start_worker_locked(
     if !inner.fence.lock().unwrap().pending_cleanups.is_empty() {
         return Err("worker_cleanup_pending".to_string());
     }
+    if prepare.as_ref().is_some_and(|p| Instant::now() >= p.initial_deadline) {
+        return Err("initial_negotiation_budget_exceeded".to_string());
+    }
 
     let gen_id = inner.conn_gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let mut auth_rx_watch = origin_auth_rx.clone();
+    let budget_sleep = async {
+        if let Some(ref p) = prepare {
+            tokio::time::sleep_until(p.initial_deadline).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     let started = tokio::select! {
         _ = wait_for_origin_revoked(inner, origin_epoch, &mut auth_rx_watch) => {
             Err("session_revoked".to_string())
+        }
+        _ = budget_sleep => {
+            Err("initial_negotiation_budget_exceeded".to_string())
         }
         res = inner.launcher.start_worker(gen_id, event_tx) => res,
     };
@@ -4158,13 +4390,15 @@ async fn prepare_or_start_worker_locked(
     let (handle, nonce) = match started {
         Ok(pair) => {
             if !is_origin_active(inner, origin_epoch, origin_auth_rx) {
-                {
-                    let mut state = inner.fence.lock().unwrap();
-                    state.pending_cleanups.insert(pair.0.connection_generation);
-                }
-                let _ = finalize_taken_worker_cleanup(inner, pair.0, true).await;
-                refresh_local_worker_state_inner(inner);
-                return Err("session_revoked".to_string());
+                return Err(abort_started_worker_before_use(inner, pair.0, "session_revoked").await);
+            }
+            if prepare.as_ref().is_some_and(|p| Instant::now() >= p.initial_deadline) {
+                return Err(abort_started_worker_before_use(
+                    inner,
+                    pair.0,
+                    "initial_negotiation_budget_exceeded",
+                )
+                .await);
             }
             pair
         }
@@ -4203,6 +4437,7 @@ async fn prepare_or_start_worker_locked(
                     p.sid,
                     true,
                     p.has_prepare_reservation,
+                    Some(p.received_at),
                     false,
                     conn_gen,
                     worker_pid,
@@ -4412,6 +4647,8 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
     }
 
     let (conn_gen, send_outcome) = if msg_type == REMOTE_DESKTOP_MSG_PREPARE {
+        let initial_budget = *inner.initial_negotiation_budget.lock().unwrap();
+        let initial_deadline = item.received_at + initial_budget;
         match prepare_or_start_worker_locked(
             inner,
             item.origin_epoch,
@@ -4420,6 +4657,8 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
                 cmd: &cmd,
                 sid: &sid,
                 has_prepare_reservation: item.has_prepare_reservation,
+                received_at: item.received_at,
+                initial_deadline,
             }),
         )
         .await
@@ -4505,6 +4744,7 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
             &sid,
             false,
             item.has_prepare_reservation,
+            None,
             is_teardown,
             conn_gen,
             worker_pid,
@@ -5587,6 +5827,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             QueuedSessionItem {
                 cmd: normalized_cmd,
                 has_prepare_reservation: is_prepare,
+                received_at: Instant::now(),
                 origin_epoch,
                 origin_auth_rx: auth_rx.clone(),
                 origin_out_tx: out_tx.clone(),
@@ -13394,37 +13635,522 @@ mod tests {
             .active_session_ids()
             .contains("sid_wd_gen2"));
 
-        // Verify simultaneous expired_watchdogs and expired_grace both emit terminals when
-        // processed in the same tick.
-        let mut core = crate::remote_desktop::ipc::RemoteDesktopWorkerCore::new(
-            Duration::from_millis(40),
-            Duration::from_millis(40),
-            Duration::from_millis(40),
-        );
-        let t0 = tokio::time::Instant::now();
-        core.track_command(&make_prepare("sid_both_grace"), 9, Some(10), t0)
+        // Verify simultaneous expired_watchdogs and expired_grace on the SAME generation inside
+        // production `run_watchdog_tick`:
+        // - Session A (`sid_both_prep`) is Preparing on gen 2
+        // - Session B (`sid_both_conn`) is Connected on gen 2
+        // Both expire on the exact same tick -> emit both distinct terminal reasons once,
+        // clean up gen 2 once, and leave a newly installed gen 3 completely intact.
+        let gen2_term_count = Arc::new(AtomicUsize::new(0));
+        let gen2_term_clone = Arc::clone(&gen2_term_count);
+        {
+            let mut core = bridge.inner.core.lock().await;
+            let _ = core.fail_all_sessions("test_reset");
+        }
+        {
+            let (tx2, _rx2) = mpsc::unbounded_channel();
+            let closed2 = Arc::new(StdMutex::new(false));
+            let (closed_tx2, closed_rx2) = watch::channel(false);
+            let (exit_tx2, exit_rx2) = watch::channel(false);
+            let mut h2 = WorkerSessionHandle::from_raw_with_close_for_test(
+                tx2,
+                20,
+                None,
+                closed2,
+                closed_rx2,
+                Some(exit_rx2),
+            );
+            h2.set_terminate_action_for_test(Arc::new(move |force: bool| {
+                if !force {
+                    gen2_term_clone.fetch_add(1, Ordering::AcqRel);
+                    let _ = closed_tx2.send(true);
+                    let _ = exit_tx2.send(true);
+                }
+            }));
+            *bridge.inner.worker_handle.lock().await = Some(h2);
+        }
+        let t_both = tokio::time::Instant::now();
+        {
+            let mut core = bridge.inner.core.lock().await;
+            core.track_command(&make_prepare("sid_both_conn"), 20, None, t_both)
+                .unwrap();
+            let mode_conn = json!({
+                "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+                "requestId": "req_1",
+                "sessionId": "sid_both_conn",
+                "capability": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "mode": "control",
+                "inputEpoch": 1,
+                "reason": "initial"
+            })
+            .to_string();
+            assert!(matches!(
+                core.push_inbound_line(&mode_conn, None),
+                crate::remote_desktop::ipc::WorkerInboundOutcome::Forward(_)
+            ));
+            core.arm_disconnect_grace(t_both);
+            core.track_command(&make_prepare("sid_both_prep"), 20, None, t_both)
+                .unwrap();
+        }
+        // Drain any leftover outbound messages before simultaneous tick.
+        while out_rx.try_recv().is_ok() {}
+        run_watchdog_tick(&bridge.inner, t_both + Duration::from_millis(85)).await;
+        let m1 = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
             .unwrap();
-        core.arm_disconnect_grace(t0);
-        let later = t0 + Duration::from_millis(50);
-        let w_expired = core.collect_expired_watchdogs(later);
-        let g_expired = core.check_disconnect_grace_expired(later);
-        assert_eq!(w_expired.len(), 1);
-        assert!(g_expired.is_empty());
+        let m2 = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut by_sid = std::collections::HashMap::new();
+        by_sid.insert(
+            m1["sessionId"].as_str().unwrap().to_string(),
+            m1["reason"].as_str().unwrap().to_string(),
+        );
+        by_sid.insert(
+            m2["sessionId"].as_str().unwrap().to_string(),
+            m2["reason"].as_str().unwrap().to_string(),
+        );
+        assert_eq!(
+            by_sid.get("sid_both_prep").map(String::as_str),
+            Some(REMOTE_DESKTOP_TERMINAL_WORKER_FAILED)
+        );
+        assert_eq!(
+            by_sid.get("sid_both_conn").map(String::as_str),
+            Some(REMOTE_DESKTOP_TERMINAL_BROWSER_DISCONNECTED)
+        );
+        assert!(out_rx.try_recv().is_err(), "each session must emit terminal once");
+        assert_eq!(gen2_term_count.load(Ordering::Acquire), 1, "gen 2 cleaned up once");
 
-        let mut core2 = crate::remote_desktop::ipc::RemoteDesktopWorkerCore::new(
-            Duration::from_millis(40),
-            Duration::from_millis(40),
-            Duration::from_millis(20),
+        // Newly installed gen 3 after gen 2 simultaneous expiry stays untouched.
+        {
+            let (tx3, _rx3) = mpsc::unbounded_channel();
+            let closed3 = Arc::new(StdMutex::new(false));
+            let (_closed_tx3, closed_rx3) = watch::channel(false);
+            *bridge.inner.worker_handle.lock().await =
+                Some(WorkerSessionHandle::from_raw_with_close_for_test(
+                    tx3,
+                    30,
+                    None,
+                    closed3,
+                    closed_rx3,
+                    None,
+                ));
+            let mut core = bridge.inner.core.lock().await;
+            core.track_command(&make_prepare("sid_gen3_alive"), 30, None, tokio::time::Instant::now())
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            bridge
+                .inner
+                .worker_handle
+                .lock()
+                .await
+                .as_ref()
+                .map(|h| h.connection_generation),
+            Some(30)
         );
-        core2
-            .track_command(&make_prepare("sid_wd_only"), 10, Some(11), t0)
+        assert!(bridge
+            .inner
+            .core
+            .lock()
+            .await
+            .active_session_ids()
+            .contains("sid_gen3_alive"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watchdog_tracked_cleanup_does_not_stall_ticks_or_run_after_early_exit() {
+        struct NoopLauncher;
+        impl WorkerLauncher for NoopLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                _event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                let closed = Arc::new(StdMutex::new(false));
+                let (_closed_tx, closed_rx) = watch::channel(false);
+                Box::pin(async move {
+                    Ok((
+                        WorkerSessionHandle::from_raw_with_close_for_test(
+                            tx,
+                            connection_generation,
+                            None,
+                            closed,
+                            closed_rx,
+                            None,
+                        ),
+                        None,
+                    ))
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                vec!["remote.desktop.session.v3".into()]
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_br_track_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            Arc::new(NoopLauncher),
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Gen 1 has an async termination action that starts >250ms (350ms) after cleanup begins.
+        let delayed_kill_ran = Arc::new(AtomicBool::new(false));
+        let delayed_kill_flag = Arc::clone(&delayed_kill_ran);
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let closed1 = Arc::new(StdMutex::new(false));
+        let (closed_tx1, closed_rx1) = watch::channel(false);
+        let (exit_tx1, exit_rx1) = watch::channel(false);
+        let mut h1 = WorkerSessionHandle::from_raw_with_close_for_test(
+            tx1,
+            1,
+            None,
+            closed1,
+            closed_rx1,
+            Some(exit_rx1),
+        );
+        h1.set_async_terminate_action_for_test(Arc::new(move |_force: bool| {
+            let flag = Arc::clone(&delayed_kill_flag);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                flag.store(true, Ordering::Release);
+            })
+        }));
+        *bridge.inner.worker_handle.lock().await = Some(h1);
+
+        let t0 = tokio::time::Instant::now();
+        {
+            let mut core = bridge.inner.core.lock().await;
+            core.track_command(&make_prepare("sid_slow_kill"), 1, None, t0)
+                .unwrap();
+            core.track_command(
+                &make_prepare("sid_next_tick"),
+                2,
+                None,
+                t0 + Duration::from_millis(60),
+            )
             .unwrap();
-        core2.arm_disconnect_grace(t0);
-        // Disconnect grace expires first (t0 + 20ms), watchdog expires at t0 + 40ms;
-        // if watchdog runs at t0 + 40ms for another session while grace already armed, both drain cleanly.
-        let g2 = core2.check_disconnect_grace_expired(t0 + Duration::from_millis(20));
-        assert_eq!(g2.len(), 1);
-        assert_eq!(g2[0]["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        }
+
+        // Tick at t0 + 80ms expires sid_slow_kill (gen 1) and MUST return immediately without
+        // blocking 250ms grace or 350ms termination delay.
+        let wall_start = std::time::Instant::now();
+        run_watchdog_tick(&bridge.inner, t0 + Duration::from_millis(80)).await;
+        assert!(
+            wall_start.elapsed() < Duration::from_millis(100),
+            "watchdog tick must not block on slow cleanup"
+        );
+        assert!(bridge
+            .inner
+            .fence
+            .lock()
+            .unwrap()
+            .pending_cleanups
+            .contains(&1));
+        let term1 = out_rx.recv().await.unwrap();
+        assert_eq!(term1["sessionId"], "sid_slow_kill");
+
+        // Subsequent tick at t0 + 140ms still processes sid_next_tick promptly while gen 1 cleanup
+        // is in progress.
+        run_watchdog_tick(&bridge.inner, t0 + Duration::from_millis(140)).await;
+        let term2 = out_rx.recv().await.unwrap();
+        assert_eq!(term2["sessionId"], "sid_next_tick");
+
+        // Early worker exit on gen 1 before 250ms/350ms releases pending_cleanups and cancels the
+        // delayed >250ms termination action so it never executes after release.
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let _ = closed_tx1.send(true);
+        let _ = exit_tx1.send(true);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !bridge
+                .inner
+                .fence
+                .lock()
+                .unwrap()
+                .pending_cleanups
+                .contains(&1),
+            "pending_cleanups must clear once early exit is confirmed"
+        );
+
+        // Advance well past 350ms to confirm the cancelled action never runs after release.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !delayed_kill_ran.load(Ordering::Acquire),
+            "delayed >250ms termination must not run after early exit & pending_cleanups release"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bridge_initial_negotiation_budget_caps_slow_launch_and_preserves_ice_restart() {
+        struct DropTracker(Arc<AtomicBool>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        struct ScriptedBudgetLauncher {
+            launch_delay: Mutex<Duration>,
+            dropped_on_cancel: Arc<AtomicBool>,
+        }
+
+        impl WorkerLauncher for ScriptedBudgetLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+                let closed = Arc::new(StdMutex::new(false));
+                let closed_clone = Arc::clone(&closed);
+                let (closed_tx, closed_rx) = watch::channel(false);
+                let dropped_flag = Arc::clone(&self.dropped_on_cancel);
+                tokio::spawn(async move {
+                    while let Some(cmd) = rx.recv().await {
+                        let t = cmd["type"].as_str().unwrap_or("");
+                        if t == REMOTE_DESKTOP_MSG_PREPARE {
+                            let msg = json!({
+                                "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+                                "requestId": cmd["requestId"],
+                                "sessionId": cmd["sessionId"],
+                                "capability": cmd["capability"],
+                                "mode": cmd["mode"],
+                                "inputEpoch": cmd["inputEpoch"],
+                                "reason": "initial"
+                            });
+                            let _ = event_tx.send(WorkerEvent::Line(msg.to_string()));
+                        } else if t == REMOTE_DESKTOP_MSG_OFFER
+                            && cmd["sessionId"].as_str() == Some("sid_budget_ok")
+                            && cmd["requestId"].as_str() == Some("req_initial_ok")
+                        {
+                            let msg = json!({
+                                "type": REMOTE_DESKTOP_MSG_ANSWER,
+                                "requestId": cmd["requestId"],
+                                "sessionId": cmd["sessionId"],
+                                "capability": cmd["capability"],
+                                "sdp": "v=0"
+                            });
+                            let _ = event_tx.send(WorkerEvent::Line(msg.to_string()));
+                        }
+                    }
+                    *closed_clone.lock().unwrap() = true;
+                    let _ = closed_tx.send(true);
+                });
+                Box::pin(async move {
+                    let _drop_guard = DropTracker(dropped_flag);
+                    let delay = *self.launch_delay.lock().await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    std::mem::forget(_drop_guard);
+                    Ok((
+                        WorkerSessionHandle::from_raw_with_close_for_test(
+                            tx,
+                            connection_generation,
+                            None,
+                            closed,
+                            closed_rx,
+                            None,
+                        ),
+                        None,
+                    ))
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                vec!["remote.desktop.session.v3".into()]
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_br_budget_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dropped_on_cancel = Arc::new(AtomicBool::new(false));
+        let launcher = Arc::new(ScriptedBudgetLauncher {
+            launch_delay: Mutex::new(Duration::from_secs(12)),
+            dropped_on_cancel: Arc::clone(&dropped_on_cancel),
+        });
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            Arc::clone(&launcher) as Arc<dyn WorkerLauncher>,
+            Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS),
+            Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS),
+            Duration::from_millis(DEFAULT_DISCONNECT_GRACE_MS),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // 1. 12s launch + stalled OFFER expires at 43s from PREPARE receipt (NOT 12s + 35s = 47s).
+        let t_start = tokio::time::Instant::now();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_budget_hang"),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::advance(Duration::from_secs(12)).await;
+        let ms = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ms["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        let offer_hang = json!({
+            "type": REMOTE_DESKTOP_MSG_OFFER,
+            "requestId": "req_hang",
+            "sessionId": "sid_budget_hang",
+            "capability": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sdp": "v=0"
+        });
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_OFFER,
+            &offer_hang,
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            out_rx.try_recv().is_err(),
+            "must still be alive at t0 + 42s (< 43s budget)"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let expired = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(expired["sessionId"], "sid_budget_hang");
+        assert_eq!(expired["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        assert!(
+            t_start.elapsed() < Duration::from_secs(45),
+            "must fail inside outer 45s negotiation timeout"
+        );
+
+        // 2. Normal cold start (12s launch) + ANSWER succeeds, then ICE restart gets full 35s.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_budget_ok"),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::advance(Duration::from_secs(12)).await;
+        let ms_ok = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ms_ok["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        let offer_ok = json!({
+            "type": REMOTE_DESKTOP_MSG_OFFER,
+            "requestId": "req_initial_ok",
+            "sessionId": "sid_budget_ok",
+            "capability": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sdp": "v=0"
+        });
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_OFFER,
+            &offer_ok,
+            &out_tx,
+            &auth_rx,
+        ));
+        let ans_ok = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ans_ok["type"], REMOTE_DESKTOP_MSG_ANSWER);
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(out_rx.try_recv().is_err(), "connected session stays alive past initial budget");
+
+        // Post-connected ICE restart receives full independent 35s OfferPending window.
+        let ice_offer = json!({
+            "type": REMOTE_DESKTOP_MSG_OFFER,
+            "requestId": "req_ice_restart",
+            "sessionId": "sid_budget_ok",
+            "capability": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sdp": "v=0"
+        });
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_OFFER,
+            &ice_offer,
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::advance(Duration::from_secs(34)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            out_rx.try_recv().is_err(),
+            "post-connected ICE restart must survive at +34s"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let ice_expired = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ice_expired["sessionId"], "sid_budget_ok");
+        assert_eq!(ice_expired["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+
+        // 3. Stalled start_worker >43s cancels launch cleanly and emits worker_failed.
+        {
+            let mut wh = bridge.inner.worker_handle.lock().await;
+            *wh = None;
+        }
+        *launcher.launch_delay.lock().await = Duration::from_secs(50);
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_launch_overrun"),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::advance(Duration::from_secs(44)).await;
+        let launch_fail = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(launch_fail["sessionId"], "sid_launch_overrun");
+        assert_eq!(launch_fail["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        assert_eq!(launch_fail["detail"], "initial_negotiation_budget_exceeded");
+        assert!(
+            dropped_on_cancel.load(Ordering::Acquire),
+            "in-flight start_worker must be dropped when initial budget expires"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

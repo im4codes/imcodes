@@ -30,6 +30,9 @@ pub const MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES: usize = (256 + 16) * 1024;
 pub const DEFAULT_PREPARE_READY_TIMEOUT_MS: u64 = 40_000;
 pub const DEFAULT_OFFER_ANSWER_TIMEOUT_MS: u64 = 35_000;
 pub const DEFAULT_DISCONNECT_GRACE_MS: u64 = 5 * 60_000;
+// Bounds initial cold-start (queue + launch/handshake + PREPARE + initial OFFER/ANSWER)
+// below server/browser NEGOTIATION_TIMEOUT_MS (45_000ms) with slack for 200ms ticks and WS round-trips.
+pub const DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS: u64 = 43_000;
 #[allow(dead_code)]
 pub const DEFAULT_HELLO_TIMEOUT_MS: u64 = 2_000;
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
@@ -2319,6 +2322,8 @@ pub struct TrackedSession {
     pub worker_pid: Option<u32>,
     pub connection_generation: u64,
     pub stopping: bool,
+    pub initial_negotiation_deadline: Option<Instant>,
+    pub initial_negotiation_completed: bool,
 }
 
 #[allow(dead_code)]
@@ -2342,6 +2347,13 @@ pub enum WorkerInboundOutcome {
 pub struct WatchdogExpired {
     pub session_id: String,
     pub worker_pid: Option<u32>,
+    pub connection_generation: u64,
+    pub terminal: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct GraceExpired {
+    pub session_id: String,
     pub connection_generation: u64,
     pub terminal: Value,
 }
@@ -2521,6 +2533,7 @@ pub struct RemoteDesktopWorkerCore {
     local_generation_seq: u64,
     prepare_ready_timeout: Duration,
     offer_answer_timeout: Duration,
+    initial_negotiation_budget: Duration,
     disconnect_grace_timeout: Duration,
     disconnect_grace_deadline: Option<Instant>,
 }
@@ -2531,15 +2544,43 @@ impl RemoteDesktopWorkerCore {
         offer_answer_timeout: Duration,
         disconnect_grace_timeout: Duration,
     ) -> Self {
+        let initial_negotiation_budget = if prepare_ready_timeout
+            == Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS)
+            && offer_answer_timeout == Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS)
+        {
+            Duration::from_millis(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS)
+        } else {
+            prepare_ready_timeout.saturating_add(offer_answer_timeout)
+        };
+        Self::new_with_initial_budget(
+            prepare_ready_timeout,
+            offer_answer_timeout,
+            disconnect_grace_timeout,
+            initial_negotiation_budget,
+        )
+    }
+
+    pub fn new_with_initial_budget(
+        prepare_ready_timeout: Duration,
+        offer_answer_timeout: Duration,
+        disconnect_grace_timeout: Duration,
+        initial_negotiation_budget: Duration,
+    ) -> Self {
         Self {
             sessions: HashMap::new(),
             local_tracker: LocalConnectionTracker::default(),
             local_generation_seq: 0,
             prepare_ready_timeout,
             offer_answer_timeout,
+            initial_negotiation_budget,
             disconnect_grace_timeout,
             disconnect_grace_deadline: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_initial_negotiation_budget_for_test(&mut self, budget: Duration) {
+        self.initial_negotiation_budget = budget;
     }
 
     pub fn active_connections_snapshot(&self) -> Vec<LocalPanelConnection> {
@@ -2615,6 +2656,17 @@ impl RemoteDesktopWorkerCore {
         worker_pid: Option<u32>,
         now: Instant,
     ) -> Result<Value, &'static str> {
+        self.track_command_with_received_at(cmd, connection_generation, worker_pid, now, None)
+    }
+
+    pub fn track_command_with_received_at(
+        &mut self,
+        cmd: &Value,
+        connection_generation: u64,
+        worker_pid: Option<u32>,
+        now: Instant,
+        prepare_received_at: Option<Instant>,
+    ) -> Result<Value, &'static str> {
         validate_daemon_command(cmd)?;
         let msg_type = cmd["type"].as_str().unwrap_or("");
         let session_id = cmd["sessionId"].as_str().unwrap_or("").to_string();
@@ -2623,6 +2675,12 @@ impl RemoteDesktopWorkerCore {
 
         match msg_type {
             REMOTE_DESKTOP_MSG_PREPARE => {
+                let recv_at = prepare_received_at.unwrap_or(now);
+                let initial_deadline = recv_at + self.initial_negotiation_budget;
+                if now >= initial_deadline {
+                    return Err("initial_negotiation_budget_exceeded");
+                }
+                let stage_deadline = (now + self.prepare_ready_timeout).min(initial_deadline);
                 self.local_generation_seq += 1;
                 let local_gen = self.local_generation_seq;
                 let daemon_gen = cmd["daemonGeneration"].as_u64().unwrap_or(1);
@@ -2633,10 +2691,12 @@ impl RemoteDesktopWorkerCore {
                     daemon_generation: daemon_gen,
                     local_generation: local_gen,
                     stage: WatchdogStage::Preparing,
-                    stage_deadline: Some(now + self.prepare_ready_timeout),
+                    stage_deadline: Some(stage_deadline),
                     worker_pid,
                     connection_generation,
                     stopping: false,
+                    initial_negotiation_deadline: Some(initial_deadline),
+                    initial_negotiation_completed: false,
                 };
                 self.sessions.insert(session_id, tracked);
                 let mut rewritten =
@@ -2668,19 +2728,52 @@ impl RemoteDesktopWorkerCore {
                 }
             }
             REMOTE_DESKTOP_MSG_OFFER => {
-                if let Some(tracked) = self.sessions.get_mut(&session_id) {
+                let cap_ok_and_not_stopping = if let Some(tracked) = self.sessions.get(&session_id) {
                     if !constant_time_eq(tracked.capability.as_bytes(), capability.as_bytes()) {
                         return Err("capability_mismatch");
                     }
                     if tracked.stopping {
                         return Err("session_stopping");
                     }
-                    tracked.stage = WatchdogStage::OfferPending;
-                    tracked.stage_deadline = Some(now + self.offer_answer_timeout);
-                    Ok(cmd.clone())
+                    true
                 } else {
-                    Err("unknown_session")
+                    false
+                };
+                if !cap_ok_and_not_stopping {
+                    return Err("unknown_session");
                 }
+                let budget_exhausted = {
+                    let tracked = self.sessions.get_mut(&session_id).expect("checked Some");
+                    if !tracked.initial_negotiation_completed {
+                        if let Some(initial_dl) = tracked.initial_negotiation_deadline {
+                            if now >= initial_dl {
+                                true
+                            } else {
+                                tracked.stage = WatchdogStage::OfferPending;
+                                tracked.stage_deadline =
+                                    Some((now + self.offer_answer_timeout).min(initial_dl));
+                                false
+                            }
+                        } else {
+                            tracked.stage = WatchdogStage::OfferPending;
+                            tracked.stage_deadline = Some(now + self.offer_answer_timeout);
+                            false
+                        }
+                    } else {
+                        tracked.stage = WatchdogStage::OfferPending;
+                        tracked.stage_deadline = Some(now + self.offer_answer_timeout);
+                        false
+                    }
+                };
+                if budget_exhausted {
+                    self.sessions.remove(&session_id);
+                    self.local_tracker.end_session(&session_id);
+                    if self.sessions.is_empty() {
+                        self.disconnect_grace_deadline = None;
+                    }
+                    return Err("initial_negotiation_budget_exceeded");
+                }
+                Ok(cmd.clone())
             }
             REMOTE_DESKTOP_MSG_STOP | REMOTE_DESKTOP_MSG_CANCEL => {
                 if let Some(tracked) = self.sessions.get_mut(&session_id) {
@@ -2853,6 +2946,8 @@ impl RemoteDesktopWorkerCore {
             REMOTE_DESKTOP_MSG_ANSWER => {
                 tracked.stage = WatchdogStage::Connected;
                 tracked.stage_deadline = None;
+                tracked.initial_negotiation_completed = true;
+                tracked.initial_negotiation_deadline = None;
             }
             REMOTE_DESKTOP_MSG_TERMINAL => {
                 self.sessions.remove(sid);
@@ -2903,7 +2998,7 @@ impl RemoteDesktopWorkerCore {
         self.disconnect_grace_deadline = None;
     }
 
-    pub fn check_disconnect_grace_expired(&mut self, now: Instant) -> Vec<Value> {
+    pub fn collect_expired_disconnect_grace(&mut self, now: Instant) -> Vec<GraceExpired> {
         let Some(dl) = self.disconnect_grace_deadline else {
             return Vec::new();
         };
@@ -2911,7 +3006,31 @@ impl RemoteDesktopWorkerCore {
             return Vec::new();
         }
         self.disconnect_grace_deadline = None;
-        self.fail_all_sessions(crate::remote_desktop::REMOTE_DESKTOP_TERMINAL_BROWSER_DISCONNECTED)
+        let drained: Vec<TrackedSession> = self.sessions.drain().map(|(_, v)| v).collect();
+        for t in &drained {
+            self.local_tracker.end_session(&t.session_id);
+        }
+        drained
+            .into_iter()
+            .map(|t| GraceExpired {
+                session_id: t.session_id.clone(),
+                connection_generation: t.connection_generation,
+                terminal: make_terminal_message(
+                    &t.request_id,
+                    &t.session_id,
+                    &t.capability,
+                    crate::remote_desktop::REMOTE_DESKTOP_TERMINAL_BROWSER_DISCONNECTED,
+                    None,
+                ),
+            })
+            .collect()
+    }
+
+    pub fn check_disconnect_grace_expired(&mut self, now: Instant) -> Vec<Value> {
+        self.collect_expired_disconnect_grace(now)
+            .into_iter()
+            .map(|g| g.terminal)
+            .collect()
     }
 
     pub fn fail_all_sessions(&mut self, reason: &str) -> Vec<Value> {
@@ -3389,6 +3508,10 @@ pub enum ProcessProbeState {
 }
 
 #[derive(Clone)]
+pub type WorkerTerminateFn = Arc<dyn Fn(bool) + Send + Sync>;
+#[cfg(test)]
+pub type WorkerAsyncTerminateFn = Arc<dyn Fn(bool) -> BoxFuture<'static, ()> + Send + Sync>;
+
 pub struct WorkerSessionHandle {
     outbound_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<Value>>>>,
     pub worker_pid: Option<u32>,
@@ -3400,6 +3523,9 @@ pub struct WorkerSessionHandle {
     exit_rx: Option<watch::Receiver<bool>>,
     session_check: Option<RuntimeSessionCheckFn>,
     revoke_action: Option<RuntimeRevokeFn>,
+    terminate_action: Option<WorkerTerminateFn>,
+    #[cfg(test)]
+    async_terminate_action: Option<WorkerAsyncTerminateFn>,
 }
 
 impl std::fmt::Debug for WorkerSessionHandle {
@@ -3485,6 +3611,25 @@ impl WorkerSessionHandle {
         )
     }
 
+    pub fn terminate_action(&self) -> Option<WorkerTerminateFn> {
+        self.terminate_action.clone()
+    }
+
+    #[cfg(test)]
+    pub fn async_terminate_action(&self) -> Option<WorkerAsyncTerminateFn> {
+        self.async_terminate_action.clone()
+    }
+
+    #[cfg(test)]
+    pub fn set_terminate_action_for_test(&mut self, action: WorkerTerminateFn) {
+        self.terminate_action = Some(action);
+    }
+
+    #[cfg(test)]
+    pub fn set_async_terminate_action_for_test(&mut self, action: WorkerAsyncTerminateFn) {
+        self.async_terminate_action = Some(action);
+    }
+
     #[cfg(test)]
     pub fn from_raw_with_close_for_test(
         outbound_tx: mpsc::UnboundedSender<Value>,
@@ -3505,6 +3650,8 @@ impl WorkerSessionHandle {
             exit_rx,
             session_check: None,
             revoke_action: None,
+            terminate_action: None,
+            async_terminate_action: None,
         }
     }
 }
@@ -4691,6 +4838,9 @@ pub(crate) async fn accept_uds_worker_with_verifier(
         exit_rx: None,
         session_check: None,
         revoke_action: None,
+        terminate_action: None,
+        #[cfg(test)]
+        async_terminate_action: None,
     })
 }
 
@@ -5275,6 +5425,9 @@ pub async fn spawn_linux_stdio_worker_with_env(
         exit_rx: Some(exit_rx),
         session_check: None,
         revoke_action: None,
+        terminate_action: None,
+        #[cfg(test)]
+        async_terminate_action: None,
     })
 }
 
@@ -5397,7 +5550,7 @@ pub async fn spawn_windows_named_pipe_worker(
 
     let (exit_tx, exit_rx) = watch::channel(false);
     let state_dir_exit = state_dir.to_path_buf();
-    let (child_pid, launch_guard) = match prepared {
+    let (child_pid, launch_guard, terminate_action): (Option<u32>, PendingWorkerLaunchGuard, Option<WorkerTerminateFn>) = match prepared {
         Some(system_launch) => {
             let plan = system_launch.plan();
             let proc_handle = match system_launch.spawn_worker(worker_exe, &pipe_path, &nonce) {
@@ -5433,6 +5586,7 @@ pub async fn spawn_windows_named_pipe_worker(
                 }),
             );
             let wait_handle = proc_handle.clone();
+            let proc_handle_session = proc_handle.clone();
             let exit_tx_wait = exit_tx.clone();
             let wait_task = tokio::task::spawn_blocking(move || {
                 wait_handle.wait_exit();
@@ -5453,7 +5607,12 @@ pub async fn spawn_windows_named_pipe_worker(
                 },
                 wait_task,
             );
-            (Some(pid), guard)
+            let term_fn: WorkerTerminateFn = Arc::new(move |force: bool| {
+                if force {
+                    proc_handle_session.terminate();
+                }
+            });
+            (Some(pid), guard, Some(term_fn))
         }
         None => {
             let (stdout_cfg, stderr_cfg) = worker_log_stdio_pair(&log_path);
@@ -5491,6 +5650,8 @@ pub async fn spawn_windows_named_pipe_worker(
                 }),
             );
             let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            let cancel_tx_shared = Arc::new(StdMutex::new(Some(cancel_tx)));
+            let cancel_tx_guard = Arc::clone(&cancel_tx_shared);
             let exit_tx_wait = exit_tx.clone();
             let wait_task = tokio::spawn(async move {
                 tokio::select! {
@@ -5528,11 +5689,20 @@ pub async fn spawn_windows_named_pipe_worker(
             });
             let guard = PendingWorkerLaunchGuard::new(
                 move || {
-                    let _ = cancel_tx.send(());
+                    if let Some(tx) = cancel_tx_guard.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
                 },
                 wait_task,
             );
-            (pid, guard)
+            let term_fn: WorkerTerminateFn = Arc::new(move |force: bool| {
+                if force {
+                    if let Some(tx) = cancel_tx_shared.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+            });
+            (pid, guard, Some(term_fn))
         }
     };
 
@@ -5619,6 +5789,9 @@ pub async fn spawn_windows_named_pipe_worker(
         exit_rx: Some(exit_rx),
         session_check: None,
         revoke_action: None,
+        terminate_action,
+        #[cfg(test)]
+        async_terminate_action: None,
     };
     Ok((handle, nonce))
 }
@@ -6493,24 +6666,28 @@ mod tests {
     fn default_watchdog_timeouts_accommodate_cold_start_within_negotiation_budget() {
         assert_eq!(DEFAULT_PREPARE_READY_TIMEOUT_MS, 40_000);
         assert_eq!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS, 35_000);
+        assert_eq!(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS, 43_000);
         assert_eq!(DEFAULT_MACOS_HELLO_TIMEOUT_MS, 15_000);
         assert!(DEFAULT_PREPARE_READY_TIMEOUT_MS >= 35_000);
         assert!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS >= 30_000);
-        assert!(DEFAULT_PREPARE_READY_TIMEOUT_MS < 45_000);
-        assert!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS < 45_000);
+        assert!(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS < 45_000);
+        assert!(DEFAULT_PREPARE_READY_TIMEOUT_MS <= DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS);
+        assert!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS <= DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS);
         assert!(DEFAULT_CONNECT_TIMEOUT_MS + DEFAULT_MACOS_HELLO_TIMEOUT_MS <= 45_000);
 
         let nonce = generate_nonce_b64url();
-        let mut core = RemoteDesktopWorkerCore::new(
+        let mut core = RemoteDesktopWorkerCore::new_with_initial_budget(
             Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS),
             Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS),
             Duration::from_millis(DEFAULT_DISCONNECT_GRACE_MS),
+            Duration::from_millis(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS),
         );
         let t0 = Instant::now();
 
         // 1. Cold Windows worker in Preparing survives past the legacy 15s bound up to 40s-1ms.
         let prep_cold = sample_prepare("sess_cold", "control", 1);
-        core.track_command(&prep_cold, 1, Some(1001), t0).unwrap();
+        core.track_command_with_received_at(&prep_cold, 1, Some(1001), t0, Some(t0))
+            .unwrap();
         assert!(core
             .collect_expired_watchdogs(t0 + Duration::from_millis(15_001))
             .is_empty());
@@ -6526,75 +6703,151 @@ mod tests {
         assert_eq!(expired_prep[0].terminal["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
         assert!(!core.has_active_sessions());
 
-        // 2. Cold MODE_STATE arrives at 22s, followed by OFFER; OfferPending survives >15s up to 35s-1ms,
-        //    and ANSWER clears the deadline cleanly.
-        let t_prep2 = t0 + Duration::from_secs(50);
-        let prep_offer = sample_prepare("sess_offer", "control", 2);
-        core.track_command(&prep_offer, 2, Some(1002), t_prep2).unwrap();
-        let mode_state = json!({
+        // 2. Cold start takes 12s to spawn/handshake, then OFFER stalls: initial OFFER deadline MUST be
+        //    capped at the 43s monotonic budget from PREPARE receipt (12s + 31s = 43s < 45s), NOT 12s + 35s = 47s.
+        let t_recv_12 = t0 + Duration::from_secs(50);
+        let t_start_12 = t_recv_12 + Duration::from_secs(12);
+        let prep_12 = sample_prepare("sess_12s", "control", 2);
+        core.track_command_with_received_at(&prep_12, 2, Some(1002), t_start_12, Some(t_recv_12))
+            .unwrap();
+        let mode_12 = json!({
             "type": REMOTE_DESKTOP_MSG_MODE_STATE,
             "requestId": "req_1",
-            "sessionId": "sess_offer",
-            "capability": prep_offer["capability"],
+            "sessionId": "sess_12s",
+            "capability": prep_12["capability"],
             "mode": "control",
             "inputEpoch": 1,
             "reason": "initial"
         })
         .to_string();
         assert!(matches!(
-            core.push_inbound_line(&mode_state, Some(&nonce)),
+            core.push_inbound_line(&mode_12, Some(&nonce)),
             WorkerInboundOutcome::Forward(_)
         ));
-        let t_offer = t_prep2 + Duration::from_secs(22);
-        let offer = json!({
+        let offer_12 = json!({
             "type": REMOTE_DESKTOP_MSG_OFFER,
-            "requestId": "req_offer",
-            "sessionId": "sess_offer",
-            "capability": prep_offer["capability"],
+            "requestId": "req_offer_12",
+            "sessionId": "sess_12s",
+            "capability": prep_12["capability"],
             "sdp": "v=0"
         });
-        core.track_command(&offer, 2, Some(1002), t_offer).unwrap();
+        core.track_command(&offer_12, 2, Some(1002), t_start_12)
+            .unwrap();
         assert!(core
-            .collect_expired_watchdogs(t_offer + Duration::from_millis(15_001))
+            .collect_expired_watchdogs(t_recv_12 + Duration::from_millis(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS - 1))
             .is_empty());
-        assert!(core
-            .collect_expired_watchdogs(t_offer + Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS - 1))
-            .is_empty());
+        let expired_12 = core.collect_expired_watchdogs(
+            t_recv_12 + Duration::from_millis(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS),
+        );
+        assert_eq!(expired_12.len(), 1);
+        assert_eq!(expired_12[0].session_id, "sess_12s");
 
-        let answer = json!({
+        // 3. Cold MODE_STATE arrives at 22s, followed by stalled OFFER at 22s: expires at 43s (22s+21s), NOT 57s.
+        let t_recv_22 = t0 + Duration::from_secs(150);
+        let prep_22 = sample_prepare("sess_22s", "control", 3);
+        core.track_command_with_received_at(&prep_22, 3, Some(1003), t_recv_22, Some(t_recv_22))
+            .unwrap();
+        let mode_22 = json!({
+            "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+            "requestId": "req_1",
+            "sessionId": "sess_22s",
+            "capability": prep_22["capability"],
+            "mode": "control",
+            "inputEpoch": 1,
+            "reason": "initial"
+        })
+        .to_string();
+        assert!(matches!(
+            core.push_inbound_line(&mode_22, Some(&nonce)),
+            WorkerInboundOutcome::Forward(_)
+        ));
+        let t_offer_22 = t_recv_22 + Duration::from_secs(22);
+        let offer_22 = json!({
+            "type": REMOTE_DESKTOP_MSG_OFFER,
+            "requestId": "req_offer_22",
+            "sessionId": "sess_22s",
+            "capability": prep_22["capability"],
+            "sdp": "v=0"
+        });
+        core.track_command(&offer_22, 3, Some(1003), t_offer_22)
+            .unwrap();
+        assert!(core
+            .collect_expired_watchdogs(t_recv_22 + Duration::from_millis(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS - 1))
+            .is_empty());
+        let expired_22 = core.collect_expired_watchdogs(
+            t_recv_22 + Duration::from_millis(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS),
+        );
+        assert_eq!(expired_22.len(), 1);
+        assert_eq!(expired_22[0].session_id, "sess_22s");
+
+        // 4. Normal cold start succeeds inside 43s, and subsequent post-connected ICE restart receives
+        //    its full independent DEFAULT_OFFER_ANSWER_TIMEOUT_MS (35s) window.
+        let t_recv_ok = t0 + Duration::from_secs(250);
+        let t_start_ok = t_recv_ok + Duration::from_secs(12);
+        let prep_ok = sample_prepare("sess_ok", "control", 4);
+        core.track_command_with_received_at(&prep_ok, 4, Some(1004), t_start_ok, Some(t_recv_ok))
+            .unwrap();
+        let mode_ok = json!({
+            "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+            "requestId": "req_1",
+            "sessionId": "sess_ok",
+            "capability": prep_ok["capability"],
+            "mode": "control",
+            "inputEpoch": 1,
+            "reason": "initial"
+        })
+        .to_string();
+        assert!(matches!(
+            core.push_inbound_line(&mode_ok, Some(&nonce)),
+            WorkerInboundOutcome::Forward(_)
+        ));
+        let t_offer_ok = t_recv_ok + Duration::from_secs(22);
+        let offer_ok = json!({
+            "type": REMOTE_DESKTOP_MSG_OFFER,
+            "requestId": "req_offer_ok",
+            "sessionId": "sess_ok",
+            "capability": prep_ok["capability"],
+            "sdp": "v=0"
+        });
+        core.track_command(&offer_ok, 4, Some(1004), t_offer_ok).unwrap();
+        let answer_ok = json!({
             "type": REMOTE_DESKTOP_MSG_ANSWER,
-            "requestId": "req_offer",
-            "sessionId": "sess_offer",
-            "capability": prep_offer["capability"],
+            "requestId": "req_offer_ok",
+            "sessionId": "sess_ok",
+            "capability": prep_ok["capability"],
             "sdp": "v=0"
         })
         .to_string();
         assert!(matches!(
-            core.push_inbound_line(&answer, Some(&nonce)),
+            core.push_inbound_line(&answer_ok, Some(&nonce)),
             WorkerInboundOutcome::Forward(_)
         ));
         assert!(core
-            .collect_expired_watchdogs(t_offer + Duration::from_secs(120))
+            .collect_expired_watchdogs(t_recv_ok + Duration::from_secs(100))
             .is_empty());
 
-        // 3. Wedged OfferPending expires cleanly at DEFAULT_OFFER_ANSWER_TIMEOUT_MS (35s).
-        let t_offer_dead = t0 + Duration::from_secs(200);
-        let prep_dead = sample_prepare("sess_offer_dead", "control", 3);
-        core.track_command(&prep_dead, 3, Some(1003), t_offer_dead).unwrap();
-        let offer_dead = json!({
+        // Post-connected ICE restart at +120s gets full 35s window (NOT clamped to initial 43s budget).
+        let t_ice_restart = t_recv_ok + Duration::from_secs(120);
+        let ice_offer = json!({
             "type": REMOTE_DESKTOP_MSG_OFFER,
-            "requestId": "req_offer_dead",
-            "sessionId": "sess_offer_dead",
-            "capability": prep_dead["capability"],
+            "requestId": "req_ice_restart",
+            "sessionId": "sess_ok",
+            "capability": prep_ok["capability"],
             "sdp": "v=0"
         });
-        core.track_command(&offer_dead, 3, Some(1003), t_offer_dead).unwrap();
-        let expired_offer = core.collect_expired_watchdogs(
-            t_offer_dead + Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS),
+        core.track_command(&ice_offer, 4, Some(1004), t_ice_restart)
+            .unwrap();
+        assert!(core
+            .collect_expired_watchdogs(
+                t_ice_restart + Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS - 1)
+            )
+            .is_empty());
+        let expired_ice = core.collect_expired_watchdogs(
+            t_ice_restart + Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS),
         );
-        assert_eq!(expired_offer.len(), 1);
-        assert_eq!(expired_offer[0].session_id, "sess_offer_dead");
-        assert_eq!(expired_offer[0].terminal["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        assert_eq!(expired_ice.len(), 1);
+        assert_eq!(expired_ice[0].session_id, "sess_ok");
+        assert_eq!(expired_ice[0].terminal["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
     }
 
     #[cfg(unix)]
