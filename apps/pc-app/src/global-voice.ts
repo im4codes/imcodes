@@ -5,6 +5,7 @@ import path, { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { normalizePcAppLocale, tPcApp, type PcAppLocale } from './i18n.js';
+import type { PcAppBeforeInputEventInput } from './menu.js';
 import type { PcAppVoiceEvent } from './voice-ipc.js';
 
 export const GLOBAL_VOICE_LEVEL_MIN_INTERVAL_MS = 66;
@@ -243,6 +244,7 @@ export interface PcAppGlobalVoiceController {
   setEnabled(enabled: boolean): Promise<boolean>;
   setActiveTarget(target: GlobalVoiceActiveTarget | null): void;
   getActiveTarget(): GlobalVoiceActiveTarget | null;
+  handleForegroundKeyInput(input: PcAppBeforeInputEventInput): boolean;
   toggleDictation(): Promise<void>;
   dispose(): Promise<void>;
 }
@@ -1026,6 +1028,20 @@ function clampLevel(raw: unknown): number {
   if (num >= 1) return 1;
   return num;
 }
+
+const DISALLOWED_FOREGROUND_VOICE_MODIFIERS = new Set([
+  'shift',
+  'control',
+  'ctrl',
+  'alt',
+  'option',
+  'meta',
+  'cmd',
+  'command',
+  'super',
+  'altgr',
+  'altgraph',
+]);
 
 type DictationPhase = 'idle' | 'starting' | 'listening' | 'draining' | 'pasting' | 'sending';
 type PendingStartCompletion =
@@ -1875,6 +1891,39 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     }
   };
 
+  const handleForegroundKeyInput = (input: PcAppBeforeInputEventInput): boolean => {
+    if (!isHotkeyCaptureActive()) return false;
+    if (input.type !== 'keyDown') return false;
+    if (input.isComposing || input.key === 'Process' || input.key === 'AltGraph') return false;
+    if (input.control || input.meta || input.alt || input.shift) return false;
+    let isRepeat = Boolean(input.isAutoRepeat);
+    if (Array.isArray(input.modifiers)) {
+      for (const mod of input.modifiers) {
+        if (typeof mod !== 'string') continue;
+        const norm = mod.trim().toLowerCase();
+        if (DISALLOWED_FOREGROUND_VOICE_MODIFIERS.has(norm)) return false;
+        if (norm === 'isautorepeat') isRepeat = true;
+      }
+    }
+
+    const key = typeof input.key === 'string' ? input.key : '';
+    const code = typeof input.code === 'string' ? input.code : '';
+    let hotkeyEvent: 'tab_press' | 'confirm_space' | 'cancel_esc' | null = null;
+    if (key === 'Tab' || code === 'Tab') {
+      hotkeyEvent = 'tab_press';
+    } else if (key === ' ' || key === 'Spacebar' || code === 'Space') {
+      hotkeyEvent = 'confirm_space';
+    } else if (key === 'Escape' || key === 'Esc' || code === 'Escape') {
+      hotkeyEvent = 'cancel_esc';
+    }
+    if (!hotkeyEvent) return false;
+
+    if (!isRepeat) {
+      void handleHotkeyEvent(hotkeyEvent);
+    }
+    return true;
+  };
+
   const processHotkeyStdoutText = (text: string): void => {
     if (!text) return;
     hotkeyStdoutBuffer += text;
@@ -2028,6 +2077,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     setEnabled,
     setActiveTarget,
     getActiveTarget: () => activeTarget,
+    handleForegroundKeyInput,
     toggleDictation,
     dispose,
   };

@@ -312,6 +312,7 @@ export interface PcAppShellDeps {
   getGlobalVoiceEnabled?: () => boolean;
   onToggleGlobalVoice?: (enabled: boolean) => void;
   onGlobalVoiceActiveTarget?: (target: GlobalVoiceActiveTarget | null) => void;
+  onGlobalVoiceKeyInput?: (input: PcAppBeforeInputEventInput) => boolean;
   getStatusTickerEnabled?: () => boolean;
   onToggleStatusTicker?: (enabled: boolean) => void;
   onDesktopStatusSnapshot?: (snapshot: PcAppDesktopStatusSnapshot) => void;
@@ -386,9 +387,39 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   let localNodeControllerRef: PcAppLocalNodeController | null = null;
   let deepLinkControllerRef: PcAppDeepLinkController | null = null;
   let bypassLocalBundleOnce = false;
+
+  const handleGlobalVoiceBeforeInput = (
+    event: { preventDefault?: () => void } | null | undefined,
+    input: PcAppBeforeInputEventInput,
+  ): boolean => {
+    if (!deps.onGlobalVoiceKeyInput?.(input)) return false;
+    event?.preventDefault?.();
+    return true;
+  };
+
+  const attachGlobalVoiceBeforeInputListener = (
+    wc: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown } | null | undefined,
+  ): void => {
+    if (!wc || typeof wc.on !== 'function') return;
+    wc.on('before-input-event', (event: unknown, input: unknown) => {
+      handleGlobalVoiceBeforeInput(
+        event as { preventDefault?: () => void } | null | undefined,
+        input as PcAppBeforeInputEventInput,
+      );
+    });
+  };
+
+  const createPromptWindowWithVoice: PromptWindowFactory = (opts) => {
+    const modal = deps.createPromptWindow(opts);
+    attachGlobalVoiceBeforeInputListener(
+      modal.webContents as { on?: (event: string, listener: (...args: unknown[]) => void) => unknown },
+    );
+    return modal;
+  };
+
   const bind = new BindCoordinator({
     keptBindingStorePath: path.join(deps.userDataDir, 'kept-bindings.json'),
-    createPromptWindow: deps.createPromptWindow,
+    createPromptWindow: createPromptWindowWithVoice,
     writeClipboardText: deps.writeClipboardText,
     readControlledNodeIdentity: () => {
       const candidatePaths = deps.localNodeDeps?.identityPaths
@@ -641,7 +672,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     const win = await ensureWindow();
     const promptFn =
       deps.promptAddServer ??
-      (() => openAddServerPrompt(deps.createPromptWindow, { locale: activeLocale }));
+      (() => openAddServerPrompt(createPromptWindowWithVoice, { locale: activeLocale }));
     const input = await promptFn();
     if (!input) return;
     const saved = store.addServer(input.origin, input.label);
@@ -1301,6 +1332,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
           shortcutWc.on?.('render-process-gone', () => {
             applyRemoteDesktopCaptureState(shortcutWc, false);
           });
+          attachGlobalVoiceBeforeInputListener(shortcutWc);
         }
       },
       onWebContentsRemoved: (wc) => {
@@ -1573,6 +1605,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         return;
       }
       if (shortcutRecordingActive) return;
+      if (handleGlobalVoiceBeforeInput(event, input)) return;
       const action = matchPcAppMenuShortcut(input, deps.platform, { altGraphActive: altGraphDown });
       if (!action) return;
       if (action === 'open-settings' && !controller.currentTrustedOrigin()) {

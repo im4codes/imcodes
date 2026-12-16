@@ -855,6 +855,14 @@ describe('createPcAppGlobalVoice', () => {
     expect(hotkeySection).toContain('cancel_esc');
     expect(hotkeySection).toContain('dictation_state');
     expect(hotkeySection).toContain('NSEvent.addGlobalMonitorForEvents');
+    const fallbackSection = swift.slice(swift.indexOf('Graceful read-only fallback when Accessibility is not yet granted'), swift.indexOf('signal(SIGTERM, SIG_IGN)'));
+    expect(fallbackSection).toContain('coordinator.isDictationActive()');
+    expect(fallbackSection).toContain('!event.isARepeat');
+    expect(fallbackSection).toContain('NSWorkspace.shared.frontmostApplication?.processIdentifier != parentPid');
+    expect(fallbackSection).toContain('getppid()');
+    expect(fallbackSection).toContain('tab_press');
+    expect(fallbackSection).toContain('confirm_space');
+    expect(fallbackSection).toContain('cancel_esc');
 
     const cppPath = resolve(testDir, '../native/win/imcodes-speech-win.cpp');
     const cpp = readFileSync(cppPath, 'utf8');
@@ -2147,5 +2155,138 @@ describe('createPcAppGlobalVoice', () => {
     expect(ruExpanded552.width).toBe(520);
     expect(ruExpanded552.height).toBeGreaterThanOrEqual(166);
     expect(ruExpanded552.textMaxHeight).toBeGreaterThanOrEqual(20);
+  });
+
+  it('handles foreground Tab/Space/Esc in IM.codes window across starting and listening while preserving modifiers, IME, auto-repeat, and idle pass-through', async () => {
+    const userDataDir = makeTempDir('imcodes-gv-fg-keys-');
+    const helpers: FakeHelperProcess[] = [];
+    const spawnHelper = vi.fn((_bin: string, _args: string[]) => {
+      const h = createFakeHelper();
+      helpers.push(h);
+      return h.proc;
+    });
+    const runPasteHelper = vi.fn(async () => '{"type":"ok"}\n');
+    const sendToActiveSession = vi.fn(async (req: { requestId: string; text: string; target: GlobalVoiceActiveTarget | null }) => ({
+      ok: true,
+      sessionLabel: req.target?.label ?? 'Brain',
+    }));
+
+    let capturedOnEvent: ((event: PcAppVoiceEvent) => void) | undefined;
+    let resolveStart: ((res: { ok: boolean }) => void) | undefined;
+    const stopListening = vi.fn(async () => {
+      capturedOnEvent?.({ type: 'end' });
+    });
+    const startListening = vi.fn((opts?: { onEvent?: (e: PcAppVoiceEvent) => void }) => {
+      capturedOnEvent = opts?.onEvent;
+      return new Promise<{ ok: boolean }>((resolve) => {
+        resolveStart = resolve;
+      });
+    });
+
+    let clock = 20_000;
+    const controller = createPcAppGlobalVoice({
+      platform: 'darwin',
+      userDataDir,
+      iconPath: null,
+      getLocale: () => 'zh-CN',
+      getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => true }),
+      getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+      voice: { startListening, stopListening },
+      spawnHelper,
+      runPasteHelper,
+      sendToActiveSession,
+      now: () => clock,
+    });
+
+    controller.setActiveTarget({
+      serverId: 'srv-1',
+      serverName: 'MainSrv',
+      sessionName: 'deck_app_brain',
+      label: 'Brain',
+      isSub: false,
+      state: 'running',
+      recentMessages: [{ role: 'assistant', text: 'Reply context' }],
+    });
+    controller.start();
+
+    // Idle -> Tab / Space / Escape must pass through untouched
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab' })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: ' ', code: 'Space' })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Escape', code: 'Escape' })).toBe(false);
+
+    // Start via toggleDictation (phase === 'starting', startListening still pending) -> Tab already captured!
+    const startPromise = controller.toggleDictation();
+    const overlay1 = helpers[1]!;
+
+    // Disallowed modifiers, IME composing, keyUp, and unrelated keys pass through
+    expect(controller.handleForegroundKeyInput({ type: 'keyUp', key: 'Tab', code: 'Tab' })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab', shift: true })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab', modifiers: ['control'] })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: ' ', code: 'Space', isComposing: true })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Process', code: 'Space' })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Escape', code: 'Escape', meta: true })).toBe(false);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'a', code: 'KeyA' })).toBe(false);
+
+    // Single Tab during starting toggles previewExpanded=true and updates hintItems
+    clock += 500;
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab' })).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+    let lastShow = JSON.parse(overlay1.stdinLines[overlay1.stdinLines.length - 1]!);
+    expect(lastShow.previewExpanded).toBe(true);
+    expect(lastShow.hintItems[2]?.label).toBe(tPcApp('zh-CN', 'voiceHud.keycap.collapse'));
+
+    // Auto-repeat Tab is swallowed (returns true) and NEVER turns single Tab into 2xTab send
+    clock += 50;
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab', isAutoRepeat: true })).toBe(true);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab', modifiers: ['isAutoRepeat'] })).toBe(true);
+    expect(sendToActiveSession).not.toHaveBeenCalled();
+
+    // Settle startListening -> listening phase
+    resolveStart?.({ ok: true });
+    await startPromise;
+    capturedOnEvent?.({ type: 'start' });
+    capturedOnEvent?.({ type: 'result', text: '在主窗口直接预览并发送', isFinal: true });
+
+    // Second Tab after >300ms toggles previewExpanded back to false
+    clock += 500;
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab' })).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+    lastShow = JSON.parse(overlay1.stdinLines[overlay1.stdinLines.length - 1]!);
+    expect(lastShow.previewExpanded).toBe(false);
+    expect(lastShow.hintItems[2]?.label).toBe(tPcApp('zh-CN', 'voiceHud.keycap.preview'));
+
+    // 2xTab within 300ms sends directly to active session
+    clock += 100;
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab' })).toBe(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stopListening).toHaveBeenCalledTimes(1);
+    expect(sendToActiveSession).toHaveBeenCalledTimes(1);
+    expect(sendToActiveSession.mock.calls[0]![0].text).toBe('在主窗口直接预览并发送');
+    expect(runPasteHelper).not.toHaveBeenCalled();
+
+    // Space confirms & pastes without Enter
+    const start2 = controller.toggleDictation();
+    resolveStart?.({ ok: true });
+    await start2;
+    capturedOnEvent?.({ type: 'start' });
+    capturedOnEvent?.({ type: 'result', text: '空格上屏内容', isFinal: true });
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: ' ', code: 'Space' })).toBe(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(runPasteHelper).toHaveBeenCalledWith('/usr/local/bin/imcodes-speech', ['paste', '--stdin'], '空格上屏内容');
+
+    // Escape cancels cleanly without pasting or sending
+    const start3 = controller.toggleDictation();
+    resolveStart?.({ ok: true });
+    await start3;
+    capturedOnEvent?.({ type: 'start' });
+    capturedOnEvent?.({ type: 'result', text: 'cancelled text', isFinal: false });
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Escape', code: 'Escape' })).toBe(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stopListening).toHaveBeenLastCalledWith({ abort: true });
+    expect(runPasteHelper).toHaveBeenCalledTimes(1);
+    expect(sendToActiveSession).toHaveBeenCalledTimes(1);
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Escape', code: 'Escape' })).toBe(false);
+
+    await controller.dispose();
   });
 });

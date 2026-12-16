@@ -539,6 +539,14 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       welcomeLocale: 'en',
       createMainWindow: (opts) => {
         createdWin = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        const topFrame = {
+          get url() {
+            return createdWin.webContents.getURL();
+          },
+          isDestroyed: () => false,
+          parent: null,
+        };
+        (createdWin.webContents as { mainFrame?: unknown }).mainFrame = topFrame;
         return createdWin;
       },
       createPromptWindow: () => {
@@ -1703,6 +1711,14 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       ],
       createMainWindow: (opts) => {
         createdWin = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        const topFrame = {
+          get url() {
+            return createdWin.webContents.getURL();
+          },
+          isDestroyed: () => false,
+          parent: null,
+        };
+        (createdWin.webContents as { mainFrame?: unknown }).mainFrame = topFrame;
         return createdWin;
       },
       createPromptWindow: () => {
@@ -2134,6 +2150,14 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       userDataDir: tempDir,
       createMainWindow: (opts) => {
         createdWin = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        const topFrame = {
+          get url() {
+            return createdWin.webContents.getURL();
+          },
+          isDestroyed: () => false,
+          parent: null,
+        };
+        (createdWin.webContents as { mainFrame?: unknown }).mainFrame = topFrame;
         return createdWin;
       },
       createPromptWindow: () => {
@@ -2256,6 +2280,106 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     });
 
     await shell.voice.dispose();
+  });
+
+  it('intercepts foreground global voice keys in before-input-event before menu shortcuts while respecting shortcut recording', async () => {
+    let createdWin!: ReturnType<typeof createFakeShellWindow>;
+    const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
+    const onGlobalVoiceKeyInput = vi.fn((input: { type: string; key: string; shift?: boolean }) =>
+      input.type === 'keyDown' && !input.shift && (input.key === 'Tab' || input.key === ' ' || input.key === 'Escape'));
+
+    const shell = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      ipcMain: {
+        handle: (channel, handler) => {
+          ipcHandlers.set(channel, handler);
+        },
+        removeHandler: (channel) => {
+          ipcHandlers.delete(channel);
+        },
+      },
+      createMainWindow: (opts) => {
+        createdWin = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        const topFrame = {
+          get url() {
+            return createdWin.webContents.getURL();
+          },
+          isDestroyed: () => false,
+          parent: null,
+        };
+        (createdWin.webContents as { mainFrame?: unknown }).mainFrame = topFrame;
+        return createdWin;
+      },
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+      onGlobalVoiceKeyInput,
+    });
+
+    await shell.ensureWindow();
+    await shell.addAndSelectServer('https://deck.example.com', 'Main Server');
+
+    // Global voice active keys (Tab / Space / Escape) preventDefault before renderer/menu handling
+    const tabEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', tabEvent, { type: 'keyDown', key: 'Tab', code: 'Tab' });
+    expect(onGlobalVoiceKeyInput).toHaveBeenCalledTimes(1);
+    expect(tabEvent.preventDefault).toHaveBeenCalledOnce();
+
+    const spaceEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', spaceEvent, { type: 'keyDown', key: ' ', code: 'Space' });
+    expect(spaceEvent.preventDefault).toHaveBeenCalledOnce();
+
+    const escEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', escEvent, { type: 'keyDown', key: 'Escape', code: 'Escape' });
+    expect(escEvent.preventDefault).toHaveBeenCalledOnce();
+
+    // Non-captured keys (Shift+Tab) pass through without preventDefault
+    const shiftTabEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', shiftTabEvent, {
+      type: 'keyDown',
+      key: 'Tab',
+      code: 'Tab',
+      shift: true,
+    });
+    expect(shiftTabEvent.preventDefault).not.toHaveBeenCalled();
+
+    // Menu shortcut Cmd+R still fires when global voice ignores it
+    const reloadEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', reloadEvent, {
+      type: 'keyDown',
+      key: 'r',
+      code: 'KeyR',
+      meta: true,
+    });
+    expect(reloadEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(createdWin.webContents.reload).toHaveBeenCalledOnce();
+
+    // Shortcut recording has higher priority than global voice key capture
+    const setRecording = ipcHandlers.get(PC_APP_SHORTCUTS_CHANNELS.setRecording)!;
+    const mainEvent = { sender: createdWin.webContents, senderFrame: (createdWin.webContents as { mainFrame?: unknown }).mainFrame };
+    expect(await setRecording(mainEvent, true)).toBe(true);
+    const recordingTabEvent = { preventDefault: vi.fn() };
+    const callCountBeforeRec = onGlobalVoiceKeyInput.mock.calls.length;
+    createdWin.webContentsEmitter.emit('before-input-event', recordingTabEvent, { type: 'keyDown', key: 'Tab', code: 'Tab' });
+    expect(onGlobalVoiceKeyInput.mock.calls.length).toBe(callCountBeforeRec);
+    expect(recordingTabEvent.preventDefault).not.toHaveBeenCalled();
+    expect(await setRecording(mainEvent, false)).toBe(true);
+
+    // Trusted child popout window also forwards before-input-event to onGlobalVoiceKeyInput
+    const childWin = createFakeShellWindow({ webPreferences: createdWin.opts?.webPreferences });
+    childWin.webContents.getURL = () => 'https://deck.example.com/popout';
+    createdWin.webContentsEmitter.emit('did-create-window', { webContents: childWin.webContents }, { url: 'https://deck.example.com/popout' });
+    const childTabEvent = { preventDefault: vi.fn() };
+    childWin.webContentsEmitter.emit('before-input-event', childTabEvent, { type: 'keyDown', key: 'Tab', code: 'Tab' });
+    expect(childTabEvent.preventDefault).toHaveBeenCalledOnce();
+
+    await shell.dispose();
   });
 
   it('completes mainWindow closed cleanup and reopens cleanly even when win.webContents throws after destruction', async () => {

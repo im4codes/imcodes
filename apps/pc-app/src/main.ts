@@ -165,6 +165,15 @@ export async function startPcApp(): Promise<void> {
     },
   });
 
+  const attachGlobalVoicePopoverKeyInput = (win: BrowserWindow): BrowserWindow => {
+    win.webContents.on('before-input-event', (event, input) => {
+      if (globalVoice?.handleForegroundKeyInput(input)) {
+        event.preventDefault();
+      }
+    });
+    return win;
+  };
+
   const pcShell = createPcAppShell({
     platform: process.platform,
     appName: 'IM.codes',
@@ -193,6 +202,7 @@ export async function startPcApp(): Promise<void> {
     onGlobalVoiceActiveTarget: (target) => {
       globalVoice?.setActiveTarget(target);
     },
+    onGlobalVoiceKeyInput: (input) => globalVoice?.handleForegroundKeyInput(input) ?? false,
     getStatusTickerEnabled: () => statusTicker?.isEnabled() ?? false,
     onToggleStatusTicker: (enabled) => {
       statusTicker?.setEnabled(enabled);
@@ -321,7 +331,7 @@ export async function startPcApp(): Promise<void> {
         const img = nativeImage.createFromBuffer(Buffer.from(base64, 'base64'), { scaleFactor: 2 });
         return img.isEmpty() ? null : img;
       },
-      createPopoverWindow: (opts) => new BrowserWindow(opts),
+      createPopoverWindow: (opts) => attachGlobalVoicePopoverKeyInput(new BrowserWindow(opts)),
       onFocusMainWindow: () => {
         void pcShell.focusWindow().catch((err) => {
           console.error('[pc-app status-ticker] focusWindow failed:', err);
@@ -338,7 +348,7 @@ export async function startPcApp(): Promise<void> {
       getLocale: () => pcShell.getLocale(),
       getWorkArea: getWorkAreaForAnchor,
       createWindow: (opts) => new BrowserWindow(opts),
-      createPopoverWindow: (opts) => new BrowserWindow(opts),
+      createPopoverWindow: (opts) => attachGlobalVoicePopoverKeyInput(new BrowserWindow(opts)),
       onFocusMainWindow: () => {
         void pcShell.focusWindow().catch((err) => {
           console.error('[pc-app status-pill] focusWindow failed:', err);

@@ -1149,12 +1149,33 @@ func runHotkeyCommand() -> Int32 {
     CGEvent.tapEnable(tap: tap, enable: true)
   } else {
     // Graceful read-only fallback when Accessibility is not yet granted.
+    let tabKeyCode: UInt16 = 48
+    let spaceKeyCode: UInt16 = 49
+    let escKeyCode: UInt16 = 53
+    let disallowedNsModifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
+    let parentPid = getppid()
+
     let processEvent: (NSEvent) -> Void = { event in
       switch event.type {
       case .flagsChanged:
         detector.handleFlagsChanged(flags: event.modifierFlags, keyCode: event.keyCode)
       case .keyDown:
         detector.handleKeyDown()
+        let keyCode = event.keyCode
+        let isTargetKey = (keyCode == spaceKeyCode || keyCode == tabKeyCode || keyCode == escKeyCode)
+        if isTargetKey,
+           coordinator.isDictationActive(),
+           !event.isARepeat,
+           event.modifierFlags.intersection(disallowedNsModifiers).isEmpty,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier != parentPid {
+          if keyCode == spaceKeyCode {
+            emitJson(["type": "confirm_space"])
+          } else if keyCode == tabKeyCode {
+            emitJson(["type": "tab_press"])
+          } else if keyCode == escKeyCode {
+            emitJson(["type": "cancel_esc"])
+          }
+        }
       default:
         break
       }
