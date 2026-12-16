@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { startAuthentication } from '@simplewebauthn/browser';
-import { ApiError, apiFetch, passwordChange, passkeyVerifyBegin, passwordSetupWithPasskey, updateDisplayName, type MeResponse } from '../api.js';
+import { ApiError, apiFetch, passwordChange, passkeyVerifyBegin, passwordSetupDirect, passwordSetupWithPasskey, updateDisplayName, type MeResponse } from '../api.js';
 import {
   bindUserEmail,
   extractAuthErrorDetails,
@@ -155,6 +155,7 @@ interface Props {
   displayName: string | null;
   username: string | null;
   hasPassword: boolean;
+  hasPasskey?: boolean | null;
   emailAuthEnabled?: boolean;
   userEmail?: string | null;
   emailVerified?: boolean;
@@ -176,6 +177,7 @@ interface Props {
   onBack: () => void;
   onDisplayNameChanged: (name: string) => void;
   onUserAuthUpdated: (next: { username: string | null; hasPassword: boolean }) => void;
+  onPasskeyStatusChanged?: (hasPasskey: boolean) => void;
   accounts?: SavedAccountInfo[];
   activeUserId?: string | null;
   maxAccounts?: number;
@@ -191,6 +193,7 @@ export function SettingsPage({
   displayName,
   username,
   hasPassword,
+  hasPasskey: hasPasskeyProp,
   emailAuthEnabled: emailAuthEnabledProp,
   userEmail: userEmailProp,
   emailVerified: emailVerifiedProp,
@@ -206,6 +209,7 @@ export function SettingsPage({
   onBack,
   onDisplayNameChanged,
   onUserAuthUpdated,
+  onPasskeyStatusChanged,
   accounts = [],
   activeUserId = null,
   maxAccounts,
@@ -369,6 +373,16 @@ export function SettingsPage({
   const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
   const [setupSaving, setSetupSaving] = useState(false);
   const [setupMsg, setSetupMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [knownHasPasskey, setKnownHasPasskey] = useState<boolean | null>(
+    typeof hasPasskeyProp === 'boolean' ? hasPasskeyProp : null,
+  );
+  useEffect(() => {
+    if (typeof hasPasskeyProp === 'boolean') {
+      setKnownHasPasskey(hasPasskeyProp);
+    } else if (hasPasskeyProp === null) {
+      setKnownHasPasskey(null);
+    }
+  }, [hasPasskeyProp]);
 
   const [oldPw, setOldPw] = useState('');
   const [newPw, setNewPw] = useState('');
@@ -774,7 +788,14 @@ export function SettingsPage({
     }
     setSetupSaving(true);
     try {
-      if (isNative()) {
+      if (knownHasPasskey === false) {
+        const result = await passwordSetupDirect(normalizedUsername, setupPassword);
+        onUserAuthUpdated({ username: result.user.username, hasPassword: result.user.has_password });
+        setSetupUsername(result.user.username ?? normalizedUsername);
+        setSetupPassword('');
+        setSetupConfirmPassword('');
+        setSetupMsg({ type: 'ok', text: t('settings.password_setup_success') });
+      } else if (isNative()) {
         await handleNativeSetupPassword(normalizedUsername);
       } else {
         const beginRes = await passkeyVerifyBegin();
@@ -810,12 +831,18 @@ export function SettingsPage({
         })
         .catch(() => {});
     }
-    if (userEmailProp === undefined) {
+    if (userEmailProp === undefined || hasPasskeyProp === undefined) {
       void apiFetch<MeResponse>('/api/auth/user/me')
         .then((me) => {
           if (!cancelled && me && typeof me.id === 'string') {
-            setBoundEmail(me.email ?? null);
-            setBoundEmailVerified(Boolean(me.email_verified));
+            if (userEmailProp === undefined) {
+              setBoundEmail(me.email ?? null);
+              setBoundEmailVerified(Boolean(me.email_verified));
+            }
+            if (typeof me.has_passkey === 'boolean') {
+              setKnownHasPasskey(me.has_passkey);
+              onPasskeyStatusChanged?.(me.has_passkey);
+            }
           }
         })
         .catch(() => {});
@@ -823,7 +850,7 @@ export function SettingsPage({
     return () => {
       cancelled = true;
     };
-  }, [activeTab, emailAuthEnabledProp, userEmailProp, emailVerifiedProp]);
+  }, [activeTab, emailAuthEnabledProp, userEmailProp, emailVerifiedProp, hasPasskeyProp]);
 
   useEffect(() => {
     if (bindEmailCooldown <= 0) return;
@@ -2309,7 +2336,9 @@ export function SettingsPage({
                     {t('settings.set_password_login')}
                   </h2>
                   <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '14px', lineHeight: 1.6, marginTop: 0, marginBottom: '14px' }}>
-                    {t('settings.set_password_hint')}
+                    {knownHasPasskey === false
+                      ? t('settings.set_password_direct_hint')
+                      : t('settings.set_password_hint')}
                   </p>
                   <input
                     type="text"
@@ -2342,7 +2371,9 @@ export function SettingsPage({
                     class="settings-btn-primary settings-submit-btn"
                     style={{ opacity: (!setupUsername || !setupPassword || !setupConfirmPassword) ? '0.5' : '1' }}
                   >
-                    {setupSaving ? t('common.loading') : t('settings.set_password_btn')}
+                    {setupSaving
+                      ? t('common.loading')
+                      : (knownHasPasskey === false ? t('settings.set_password_direct_btn') : t('settings.set_password_btn'))}
                   </button>
                   {setupMsg && (
                     <div style={{ marginTop: '8px', fontSize: '13px', color: messageColor(setupMsg.type) }}>
@@ -2516,7 +2547,13 @@ export function SettingsPage({
                 />
               )}
 
-              <PasskeyManager />
+              <PasskeyManager
+                serverUrl={serverUrl}
+                onPasskeyChanged={(hasAny) => {
+                  setKnownHasPasskey(hasAny);
+                  onPasskeyStatusChanged?.(hasAny);
+                }}
+              />
             </div>
           )}
 

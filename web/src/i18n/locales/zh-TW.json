@@ -2732,7 +2732,9 @@
     "username_taken": "此使用者名稱已被使用",
     "set_password_login": "設定密碼登入",
     "set_password_hint": "Passkey 帳號預設沒有使用者名稱與密碼。先驗證一次 Passkey，再設定使用者名稱與密碼，之後即可同時支援密碼登入。",
+    "set_password_direct_hint": "目前帳號尚未設定登入密碼。請在下方設定使用者名稱和密碼，設定後即可使用密碼登入。",
     "set_password_btn": "驗證 Passkey 並設定密碼",
+    "set_password_direct_btn": "設定密碼",
     "password_setup_success": "已啟用密碼登入",
     "password_setup_error": "設定密碼登入失敗，請驗證 Passkey 後再試。",
     "passkey_verify_browser_only": "目前僅支援在網頁端驗證 Passkey 後設定密碼登入。",
@@ -6864,5 +6866,15 @@
       "failed": "{{provider}} 登入失敗。",
       "cancelled": "已取消 {{provider}} 登入。"
     }
+  },
+  "initial_setup": {
+    "title": "設定登入憑證",
+    "subtitle": "為保障帳號安全並方便跨裝置登入，請先二選一完成設定：設定使用者名稱與密碼，或新增一個 Passkey。",
+    "option_password": "使用者名稱與密碼",
+    "option_passkey": "新增 Passkey",
+    "password_submit": "儲存並繼續",
+    "passkey_hint": "為目前帳號新增一個 Passkey，之後可直接免密快速登入。",
+    "passkey_submit": "新增 Passkey 並繼續",
+    "sign_out": "登出"
   }
 }

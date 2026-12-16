@@ -382,6 +382,7 @@ import { buildRepoCallbackTargetOptions, resolveFloatingRepoPanelScope } from '.
 import { ingestSessionRepoContext, clearSessionRepoContexts } from './session-repo-context-store.js';
 import { FloatingPanel } from './components/FloatingPanel.js';
 import { ClientDownloadsModal } from './components/ClientDownloadsModal.js';
+import { InitialCredentialSetupModal } from './components/InitialCredentialSetupModal.js';
 import { SettingsPage } from './pages/SettingsPage.js';
 import { AdminPage } from './pages/AdminPage.js';
 import { enterprisePlugin } from '@enterprise';
@@ -6393,6 +6394,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [userDisplayName, setUserDisplayName] = useState<string | null>(null);
   const [username, setUsername] = useState<string | null>(null);
   const [userHasPassword, setUserHasPassword] = useState(false);
+  const [userHasPasswordKnown, setUserHasPasswordKnown] = useState<boolean | null>(null);
+  const [userHasPasskey, setUserHasPasskey] = useState<boolean | null>(null);
 
   const openControlledNodesWithOptions = useCallback((options?: OpenControlledNodesOptions) => {
     setShowMobileFileBrowser(false);
@@ -6917,6 +6920,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setUserDisplayName(me.display_name ?? null);
     setUsername(me.username ?? null);
     setUserHasPassword(me.has_password === true);
+    setUserHasPasswordKnown(typeof me.has_password === 'boolean' ? me.has_password : null);
+    setUserHasPasskey(typeof me.has_passkey === 'boolean' ? me.has_passkey : null);
     setServerR2RelayEnabled(me.r2RelayEnabled === true);
     setServerHttpFileRelayEnabled(me.httpFileRelayEnabled !== false);
     if (options?.refreshAccounts !== true) {
@@ -7088,6 +7093,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setUserDisplayName(null);
       setUsername(null);
       setUserHasPassword(false);
+      setUserHasPasswordKnown(null);
+      setUserHasPasskey(null);
       if (nativeReady) {
         void refreshSavedAccounts();
       }
@@ -14668,6 +14675,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setUserDisplayName(null);
     setUsername(null);
     setUserHasPassword(false);
+    setUserHasPasswordKnown(null);
+    setUserHasPasskey(null);
     setShowSettingsPage(false);
     setShowAdminPage(false);
     setShowEnterpriseConsole(false);
@@ -18129,7 +18138,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ],
     },
   ], []);
+  const requiresInitialCredentialSetup = Boolean(
+    auth
+    && !isDocCollaborator
+    && userHasPasswordKnown === false
+    && userHasPasskey === false
+    && !addAccountMode
+    && !showSettingsPage,
+  );
   const hasBlockingNavigationOverlay = showNewUserGuidePrompt
+    || requiresInitialCredentialSetup
     || showNewUserGuide
     || showNewSession
     || showSubDialog
@@ -18152,6 +18170,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || pendingSharedPayload !== null
     || appUpdateNotice?.required === true;
   const featureAnnouncementBlocked = showNewUserGuidePrompt
+    || requiresInitialCredentialSetup
     || showNewUserGuide
     || showNewSession
     || showSubDialog
@@ -23410,6 +23429,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         />
       )}
 
+      <InitialCredentialSetupModal
+        open={requiresInitialCredentialSetup}
+        initialUsername={username}
+        serverUrl={auth?.baseUrl ?? nativeServerUrl}
+        onPasswordSetupSuccess={(next) => {
+          setUsername(next.username);
+          setUserHasPassword(next.hasPassword);
+          setUserHasPasswordKnown(next.hasPassword);
+        }}
+        onPasskeyAdded={() => {
+          setUserHasPasskey(true);
+        }}
+        onLogout={handleLogout}
+      />
+
       {showSettingsPage && (
         <div
           data-testid="settings-page-overlay"
@@ -23423,6 +23457,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             displayName={userDisplayName}
             username={username}
             hasPassword={userHasPassword}
+            hasPasskey={userHasPasskey}
             isAdmin={isAdmin}
             serverUrl={auth?.baseUrl ?? nativeServerUrl}
             activeProjectName={activeSessionProject}
@@ -23439,7 +23474,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onUserAuthUpdated={(next) => {
               setUsername(next.username);
               setUserHasPassword(next.hasPassword);
+              setUserHasPasswordKnown(next.hasPassword);
             }}
+            onPasskeyStatusChanged={(hasAny) => setUserHasPasskey(hasAny)}
             accounts={savedAccounts}
             activeUserId={auth?.userId ?? null}
             maxAccounts={maxSavedAccounts}

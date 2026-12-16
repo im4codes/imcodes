@@ -3654,6 +3654,7 @@ export interface MeResponse {
   is_admin: boolean;
   status: string;
   has_password: boolean;
+  has_passkey?: boolean;
   scope?: 'doc_collaborator' | null;
   r2RelayEnabled?: boolean;
   httpFileRelayEnabled?: boolean;
@@ -4006,6 +4007,16 @@ export async function passwordSetupWithPasskey(
   return apiFetch('/api/auth/passkey/password/setup', {
     method: 'POST',
     body: JSON.stringify({ username, newPassword, challengeId, response }),
+  });
+}
+
+export async function passwordSetupDirect(
+  username: string,
+  newPassword: string,
+): Promise<{ ok: boolean; user: MeResponse }> {
+  return apiFetch('/api/auth/passkey/password/setup', {
+    method: 'POST',
+    body: JSON.stringify({ username, newPassword }),
   });
 }
 

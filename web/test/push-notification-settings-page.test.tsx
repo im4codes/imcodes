@@ -24,6 +24,7 @@ vi.mock('../src/api.js', () => ({
   apiFetch: (...args: unknown[]) => apiFetchMock(...args),
   passwordChange: vi.fn(),
   passkeyVerifyBegin: vi.fn(),
+  passwordSetupDirect: vi.fn(),
   passwordSetupWithPasskey: vi.fn(),
   updateDisplayName: vi.fn(),
   listPasskeys: vi.fn().mockResolvedValue({ credentials: [] }),

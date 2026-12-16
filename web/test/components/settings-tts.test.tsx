@@ -51,6 +51,7 @@ vi.mock('../../src/api.js', () => ({
   synthesizeServerTtsSpeech: (...args: unknown[]) => mockApi.synthesizeServerTtsSpeech(...args),
   passwordChange: vi.fn(),
   passkeyVerifyBegin: vi.fn(),
+  passwordSetupDirect: vi.fn(),
   passwordSetupWithPasskey: vi.fn(),
   updateDisplayName: vi.fn(),
   listPasskeys: vi.fn().mockResolvedValue({ credentials: [] }),

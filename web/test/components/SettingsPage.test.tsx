@@ -13,13 +13,16 @@ vi.mock('react-i18next', () => ({
 }));
 
 const startAuthenticationMock = vi.fn();
+const startRegistrationMock = vi.fn();
 vi.mock('@simplewebauthn/browser', () => ({
   startAuthentication: (...args: unknown[]) => startAuthenticationMock(...args),
+  startRegistration: (...args: unknown[]) => startRegistrationMock(...args),
 }));
 
 const updateDisplayNameMock = vi.fn();
 const passwordChangeMock = vi.fn();
 const passkeyVerifyBeginMock = vi.fn();
+const passwordSetupDirectMock = vi.fn();
 const passwordSetupWithPasskeyMock = vi.fn();
 const listPasskeysMock = vi.fn();
 const deletePasskeyMock = vi.fn();
@@ -48,6 +51,7 @@ vi.mock('../../src/api.js', () => ({
   updateDisplayName: (...args: unknown[]) => updateDisplayNameMock(...args),
   passwordChange: (...args: unknown[]) => passwordChangeMock(...args),
   passkeyVerifyBegin: (...args: unknown[]) => passkeyVerifyBeginMock(...args),
+  passwordSetupDirect: (...args: unknown[]) => passwordSetupDirectMock(...args),
   passwordSetupWithPasskey: (...args: unknown[]) => passwordSetupWithPasskeyMock(...args),
   listPasskeys: (...args: unknown[]) => listPasskeysMock(...args),
   deletePasskey: (...args: unknown[]) => deletePasskeyMock(...args),
@@ -552,5 +556,169 @@ describe('SettingsPage', () => {
       vi.doUnmock('@enterprise');
       vi.resetModules();
     }
+  });
+
+  it('uses direct password setup on Web and Native when hasPasskey is explicitly false without invoking passkey verification', async () => {
+    passwordSetupDirectMock.mockResolvedValue({
+      ok: true,
+      user: { username: 'direct.alice', has_password: true, has_passkey: false },
+    });
+    const onUserAuthUpdated = vi.fn();
+
+    for (const isNativeRun of [false, true]) {
+      vi.clearAllMocks();
+      nativeState.value = isNativeRun;
+      listPasskeysMock.mockResolvedValue({ credentials: [] });
+      passwordSetupDirectMock.mockResolvedValue({
+        ok: true,
+        user: { username: 'direct.alice', has_password: true, has_passkey: false },
+      });
+
+      const view = render(
+        <SettingsPage
+          displayName="Alice"
+          username="u_1234"
+          hasPassword={false}
+          hasPasskey={false}
+          serverUrl="https://app.im.codes"
+          initialTab="security"
+          onBack={vi.fn()}
+          onDisplayNameChanged={vi.fn()}
+          onUserAuthUpdated={onUserAuthUpdated}
+        />,
+      );
+
+      expect(screen.getByText('settings.set_password_direct_hint')).toBeDefined();
+      fireEvent.input(screen.getByPlaceholderText('settings.username_placeholder'), { target: { value: 'Direct.Alice' } });
+      fireEvent.input(screen.getByPlaceholderText('settings.new_password'), { target: { value: 'Strong-Pass-123' } });
+      fireEvent.input(screen.getByPlaceholderText('settings.confirm_password'), { target: { value: 'Strong-Pass-123' } });
+      fireEvent.click(screen.getByRole('button', { name: 'settings.set_password_direct_btn' }));
+
+      await waitFor(() => {
+        expect(passwordSetupDirectMock).toHaveBeenCalledWith('direct.alice', 'Strong-Pass-123');
+        expect(onUserAuthUpdated).toHaveBeenCalledWith({ username: 'direct.alice', hasPassword: true });
+      });
+      expect(passkeyVerifyBeginMock).not.toHaveBeenCalled();
+      expect(authSessionStartMock).not.toHaveBeenCalled();
+      view.unmount();
+    }
+  });
+
+  it('preserves passkey-verify password setup when hasPasskey is omitted (old server) even if PasskeyManager initial load returns empty', async () => {
+    listPasskeysMock.mockResolvedValue({ credentials: [] });
+    passkeyVerifyBeginMock.mockResolvedValue({ challengeId: 'cid-old', foo: 'bar' });
+    startAuthenticationMock.mockResolvedValue({ id: 'cred-old' });
+    passwordSetupWithPasskeyMock.mockResolvedValue({
+      ok: true,
+      user: { username: 'legacy.user', has_password: true },
+    });
+
+    render(
+      <SettingsPage
+        displayName="Legacy"
+        username={null}
+        hasPassword={false}
+        serverUrl="https://app.im.codes"
+        initialTab="security"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+
+    // Wait for PasskeyManager initial load to settle
+    await screen.findByText('passkey.none');
+    expect(screen.getByRole('button', { name: 'settings.set_password_btn' })).toBeDefined();
+
+    fireEvent.input(screen.getByPlaceholderText('settings.username_placeholder'), { target: { value: 'legacy.user' } });
+    fireEvent.input(screen.getByPlaceholderText('settings.new_password'), { target: { value: 'Strong-Pass-123' } });
+    fireEvent.input(screen.getByPlaceholderText('settings.confirm_password'), { target: { value: 'Strong-Pass-123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'settings.set_password_btn' }));
+
+    await waitFor(() => {
+      expect(passkeyVerifyBeginMock).toHaveBeenCalledOnce();
+      expect(passwordSetupWithPasskeyMock).toHaveBeenCalled();
+    });
+    expect(passwordSetupDirectMock).not.toHaveBeenCalled();
+  });
+
+  it('switches to direct password setup when deleting the last passkey and supports native PasskeyManager registration', async () => {
+    listPasskeysMock.mockResolvedValue({
+      credentials: [{ id: 'cred-last', deviceName: 'My Phone', createdAt: 1700000000000, lastUsedAt: null }],
+    });
+    deletePasskeyMock.mockResolvedValue(undefined);
+    const onPasskeyStatusChanged = vi.fn();
+
+    const { unmount } = render(
+      <SettingsPage
+        displayName="Alice"
+        username="u_abc"
+        hasPassword={false}
+        hasPasskey={true}
+        serverUrl="https://app.im.codes"
+        initialTab="security"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+        onPasskeyStatusChanged={onPasskeyStatusChanged}
+      />,
+    );
+
+    expect(await screen.findByText('My Phone')).toBeDefined();
+    expect(screen.getByRole('button', { name: 'settings.set_password_btn' })).toBeDefined();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.delete' }));
+    fireEvent.click(screen.getByRole('button', { name: 'common.confirm' }));
+
+    await waitFor(() => {
+      expect(deletePasskeyMock).toHaveBeenCalledWith('cred-last');
+      expect(onPasskeyStatusChanged).toHaveBeenCalledWith(false);
+      expect(screen.getByRole('button', { name: 'settings.set_password_direct_btn' })).toBeDefined();
+    });
+    unmount();
+
+    // Native PasskeyManager add opens ASWebAuthenticationSession with action=passkey_add on serverUrl origin
+    nativeState.value = true;
+    listPasskeysMock
+      .mockResolvedValueOnce({ credentials: [] })
+      .mockResolvedValueOnce({ credentials: [{ id: 'cred-native-1', deviceName: 'iPhone 16 Pro', createdAt: 1700000001000, lastUsedAt: null }] });
+    getAuthKeyMock.mockResolvedValue('deck_native_key');
+    authSessionStartMock.mockResolvedValueOnce({ url: 'imcodes://passkey-add?ok=1' });
+
+    render(
+      <SettingsPage
+        displayName="Alice"
+        username="u_abc"
+        hasPassword={false}
+        hasPasskey={false}
+        serverUrl="https://app.im.codes"
+        initialTab="security"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+        onPasskeyStatusChanged={onPasskeyStatusChanged}
+      />,
+    );
+
+    await screen.findByText('passkey.none');
+    fireEvent.input(screen.getByPlaceholderText('passkey.device_name_placeholder'), { target: { value: 'iPhone 16 Pro' } });
+    fireEvent.click(screen.getByRole('button', { name: 'passkey.add' }));
+
+    await waitFor(() => {
+      expect(authSessionStartMock).toHaveBeenCalledOnce();
+      expect(onPasskeyStatusChanged).toHaveBeenCalledWith(true);
+    });
+    const launchedUrl = new URL(authSessionStartMock.mock.calls[0][0].url);
+    expect(launchedUrl.origin).toBe('https://app.im.codes');
+    expect(launchedUrl.searchParams.get('action')).toBe('passkey_add');
+    expect(launchedUrl.searchParams.get('native_callback')).toBe('imcodes://passkey-add');
+    const hashState = new URLSearchParams(launchedUrl.hash.slice(1)).get('state')!;
+    const decoded = JSON.parse(atob(hashState.replace(/-/g, '+').replace(/_/g, '/')));
+    expect(decoded).toEqual({ apiKey: 'deck_native_key', deviceName: 'iPhone 16 Pro' });
+
+    // Cancellation on Native PasskeyManager maps cleanly without error crash
+    authSessionStartMock.mockRejectedValueOnce(new Error('ASWebAuthenticationSession canceledLogin'));
+    fireEvent.click(screen.getByRole('button', { name: 'passkey.add' }));
+    expect(await screen.findByText('login.passkey_cancelled')).toBeDefined();
   });
 });

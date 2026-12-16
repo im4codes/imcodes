@@ -3,7 +3,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h } from 'preact';
-import { cleanup, render, screen, waitFor } from '@testing-library/preact';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -130,5 +130,60 @@ describe('NativeAuthBridge', () => {
       expect(withTemporaryApiKeyMock).toHaveBeenCalledWith('deck_key_123', expect.any(Function));
       expect(passwordSetupWithPasskeyMock).toHaveBeenCalledWith('alice.name', 'strong-password-123', 'cid-1', { id: 'cred-1' });
     });
+  });
+
+  it('adds a passkey to the currently signed-in account when opened via action=passkey_add with deviceName', async () => {
+    const state = btoa(JSON.stringify({
+      apiKey: 'deck_existing_user_key',
+      deviceName: 'Pixel 9',
+    })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+    window.history.replaceState(
+      {},
+      '',
+      `/?native_callback=${encodeURIComponent('imcodes://passkey-add')}&action=passkey_add#state=${state}`,
+    );
+
+    passkeyRegisterBeginMock.mockResolvedValue({ challengeId: 'cid-add-1', rp: { id: 'app.im.codes' } });
+    startRegistrationMock.mockResolvedValue({ id: 'new-cred-1' });
+    passkeyRegisterCompleteMock.mockResolvedValue(undefined);
+
+    render(<NativeAuthBridge callbackUrl="imcodes://passkey-add" />);
+
+    await waitFor(() => {
+      expect(withTemporaryApiKeyMock).toHaveBeenCalledWith('deck_existing_user_key', expect.any(Function));
+      expect(passkeyRegisterBeginMock).toHaveBeenCalledWith(undefined);
+      expect(startRegistrationMock).toHaveBeenCalledOnce();
+      expect(passkeyRegisterCompleteMock).toHaveBeenCalledWith('cid-add-1', { id: 'new-cred-1' }, 'Pixel 9');
+    });
+
+    const fallback = await screen.findByText('login.native_callback_fallback');
+    expect((fallback as HTMLAnchorElement).href).toBe('imcodes://passkey-add?ok=1');
+  });
+
+  it('redirects with error=cancelled when passkey_add ceremony is cancelled without creating an account', async () => {
+    const state = btoa(JSON.stringify({
+      apiKey: 'deck_existing_user_key',
+    })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+    window.history.replaceState(
+      {},
+      '',
+      `/?native_callback=${encodeURIComponent('imcodes://passkey-add')}&action=passkey_add#state=${state}`,
+    );
+
+    passkeyRegisterBeginMock.mockResolvedValue({ challengeId: 'cid-add-cancel', rp: { id: 'app.im.codes' } });
+    startRegistrationMock.mockImplementationOnce(() => new Promise(() => {}));
+
+    render(<NativeAuthBridge callbackUrl="imcodes://passkey-add" />);
+
+    await waitFor(() => {
+      expect(startRegistrationMock).toHaveBeenCalledOnce();
+    });
+
+    const cancelBtn = screen.getByRole('button', { name: 'common.cancel' });
+    fireEvent.click(cancelBtn);
+
+    const fallback = await screen.findByText('login.native_callback_fallback');
+    expect((fallback as HTMLAnchorElement).href).toBe('imcodes://passkey-add?error=cancelled');
+    expect(passkeyRegisterCompleteMock).not.toHaveBeenCalled();
   });
 });

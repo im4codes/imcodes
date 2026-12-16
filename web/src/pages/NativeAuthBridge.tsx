@@ -22,6 +22,11 @@ import {
   ApiError,
 } from '../api.js';
 
+import {
+  cancelWebAuthnCeremony,
+  classifyPasskeyError,
+} from '../passkey-errors.js';
+
 interface Props {
   callbackUrl: string;
 }
@@ -31,6 +36,13 @@ interface NativePasswordSetupState {
   nonce?: string;
   username: string;
   newPassword: string;
+}
+
+interface NativePasskeyAddState {
+  apiKey?: string;
+  nonce?: string;
+  deviceName?: string;
+  displayName?: string;
 }
 
 /**
@@ -67,7 +79,7 @@ export function NativeAuthBridge({ callbackUrl }: Props) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
-  const [mode, setMode] = useState<'buttons' | 'register'>('buttons');
+  const [mode, setMode] = useState<'buttons' | 'register' | 'action'>('buttons');
   const [displayName, setDisplayName] = useState('');
   const [deviceName, setDeviceName] = useState('');
   const [autoTriggered, setAutoTriggered] = useState(false);
@@ -81,7 +93,7 @@ export function NativeAuthBridge({ callbackUrl }: Props) {
     return url.toString();
   };
 
-  const decodePasswordSetupState = (): NativePasswordSetupState | null => {
+  const decodeHashState = <T,>(): T | null => {
     const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash;
     const params = new URLSearchParams(hash);
     const encoded = params.get('state');
@@ -91,18 +103,33 @@ export function NativeAuthBridge({ callbackUrl }: Props) {
       const binary = atob(padded);
       const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
       const json = new TextDecoder().decode(bytes);
-      const parsed = JSON.parse(json) as Partial<NativePasswordSetupState>;
-      if (!parsed.username || !parsed.newPassword) return null;
-      if (!parsed.apiKey && !parsed.nonce) return null;
-      return {
-        apiKey: parsed.apiKey,
-        nonce: parsed.nonce,
-        username: parsed.username,
-        newPassword: parsed.newPassword,
-      };
+      return JSON.parse(json) as T;
     } catch {
       return null;
     }
+  };
+
+  const decodePasswordSetupState = (): NativePasswordSetupState | null => {
+    const parsed = decodeHashState<Partial<NativePasswordSetupState>>();
+    if (!parsed || !parsed.username || !parsed.newPassword) return null;
+    if (!parsed.apiKey && !parsed.nonce) return null;
+    return {
+      apiKey: parsed.apiKey,
+      nonce: parsed.nonce,
+      username: parsed.username,
+      newPassword: parsed.newPassword,
+    };
+  };
+
+  const decodePasskeyAddState = (): NativePasskeyAddState | null => {
+    const parsed = decodeHashState<Partial<NativePasskeyAddState>>();
+    if (!parsed || (!parsed.apiKey && !parsed.nonce)) return null;
+    return {
+      apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : undefined,
+      nonce: typeof parsed.nonce === 'string' ? parsed.nonce : undefined,
+      deviceName: typeof parsed.deviceName === 'string' ? parsed.deviceName : undefined,
+      displayName: typeof parsed.displayName === 'string' ? parsed.displayName : undefined,
+    };
   };
 
   const finishWithResult = (params: Record<string, string>) => {
@@ -182,12 +209,67 @@ export function NativeAuthBridge({ callbackUrl }: Props) {
     }
   };
 
+  const handlePasskeyAdd = async () => {
+    const state = decodePasskeyAddState();
+    if (!state) {
+      finishWithResult({ error: 'passkey_add_error' });
+      setError(t('passkey.add_error'));
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    setStatus(t('login.native_status_creating_passkey'));
+    let nonceExchangeAttempted = false;
+    try {
+      let apiKey = state.apiKey;
+      if (!apiKey && state.nonce) {
+        nonceExchangeAttempted = true;
+        setStatus(t('login.native_status_getting_api_key'));
+        const exchanged = await exchangeNonceWithRetry(getApiBaseUrl(), state.nonce);
+        apiKey = exchanged.apiKey;
+      }
+      if (!apiKey) throw new Error('missing_auth_key');
+
+      await withTemporaryApiKey(apiKey, async () => {
+        const beginRes = await passkeyRegisterBegin(state.displayName?.trim() || undefined);
+        const { challengeId, ...options } = beginRes;
+        setStatus(t('login.native_status_registering'));
+        const regResponse = await startRegistration(options as never);
+        setStatus(t('login.native_status_saving'));
+        await passkeyRegisterComplete(challengeId, regResponse, state.deviceName?.trim() || undefined);
+        setStatus(t('login.native_status_redirecting'));
+        finishWithResult({ ok: '1' });
+      });
+    } catch (err: unknown) {
+      const classifiedKey = classifyPasskeyError(err, 'passkey.add_error');
+      const errorCode = err instanceof ApiError ? err.code : null;
+      if (nonceExchangeAttempted && (!errorCode || errorCode === 'invalid_or_expired_nonce' || errorCode === 'missing_nonce')) {
+        finishWithResult({ error: 'nonce_exchange_failed' });
+        setError(t('login.nonce_exchange_failed'));
+      } else if (classifiedKey === 'login.passkey_cancelled') {
+        finishWithResult({ error: 'cancelled' });
+        setError(t('login.passkey_cancelled'));
+      } else {
+        finishWithResult({ error: errorCode ?? classifiedKey });
+        setError(t(classifiedKey));
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (autoTriggered) return;
     setAutoTriggered(true);
     const params = new URLSearchParams(window.location.search);
     if (params.get('action') === 'password_setup') {
+      setMode('action');
       void handlePasswordSetup();
+      return;
+    }
+    if (params.get('action') === 'passkey_add') {
+      setMode('action');
+      void handlePasskeyAdd();
       return;
     }
     if (params.get('action') === 'register') {
@@ -329,6 +411,19 @@ export function NativeAuthBridge({ callbackUrl }: Props) {
               {t('common.cancel')}
             </button>
           </>
+        )}
+        {mode === 'action' && (
+          <button
+            type="button"
+            class="btn btn-ghost"
+            style={{ width: '100%' }}
+            onClick={() => {
+              cancelWebAuthnCeremony();
+              finishWithResult({ error: 'cancelled' });
+            }}
+          >
+            {t('common.cancel')}
+          </button>
         )}
       </div>
     </div>

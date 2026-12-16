@@ -59,6 +59,22 @@ passkeyRoutes.use('/*', async (c, next) => {
  * WebAuthn rpId MUST match the domain the user is actually on — SERVER_URL is
  * irrelevant here (it's for webhooks/callbacks, not for WebAuthn).
  */
+/**
+ * Encode a user ID into a WebAuthn `user.id` byte buffer (1..64 bytes).
+ * Preserves raw hex decoding for legacy 1..128-char even hex IDs, and falls
+ * back to UTF-8 (or SHA-256 32-byte digest if >64 bytes) for prefixed/UUID IDs.
+ */
+export function encodeWebAuthnUserId(userId: string): Uint8Array<ArrayBuffer> {
+  if (/^[0-9a-f]+$/i.test(userId) && userId.length > 0 && userId.length % 2 === 0 && userId.length <= 128) {
+    return Uint8Array.from(Buffer.from(userId, 'hex'));
+  }
+  const utf8 = Buffer.from(userId, 'utf8');
+  if (utf8.length >= 1 && utf8.length <= 64) {
+    return Uint8Array.from(utf8);
+  }
+  return Uint8Array.from(createHash('sha256').update(userId, 'utf8').digest());
+}
+
 function getRpInfo(c: Context<HonoEnv>): { rpId: string; origin: string } {
   return resolveWebAuthnRpInfo(c);
 }
@@ -428,7 +444,7 @@ passkeyRoutes.post('/register/begin', async (c) => {
     : [];
 
   const userIdBytes = existingUserId
-    ? Buffer.from(existingUserId, 'hex')
+    ? encodeWebAuthnUserId(existingUserId)
     : Buffer.from(randomHex(16), 'hex');
 
   const options = await generateRegistrationOptions({
@@ -854,12 +870,12 @@ passkeyRoutes.post('/desktop/exchange', async (c) => {
 const passwordSetupSchema = z.object({
   username: z.string().min(3).max(32),
   newPassword: z.string().min(8),
-  challengeId: z.string(),
-  response: z.any(),
+  challengeId: z.string().min(1).optional(),
+  response: z.any().optional(),
 });
 
 passkeyRoutes.post('/password/setup', async (c) => {
-  const authed = await resolveAuthedUser(c);
+  const authed = await resolveAuthedUser(c, { fresh: true });
   if (!authed.ok) return authed.response;
   const userId = authed.userId;
 
@@ -899,55 +915,103 @@ passkeyRoutes.post('/password/setup', async (c) => {
     return c.json({ error: AUTH_ERROR_CODES.USERNAME_TAKEN }, 409);
   }
 
-  const pending = await getChallenge(c.env.DB, challengeId);
-  if (!pending) return c.json({ error: 'challenge_expired' }, 400);
-  if (pending.userId !== userId) return c.json({ error: 'challenge_user_mismatch' }, 403);
+  const userPasskeyRows = await c.env.DB.query<{ id: string }>(
+    'SELECT id FROM passkey_credentials WHERE user_id = $1',
+    [userId],
+  );
+  const hasPasskey = Array.isArray(userPasskeyRows) && userPasskeyRows.length > 0;
 
-  const credentialId = response.id as string;
-  const storedCred = await getStoredPasskeyCredential(c.env.DB, credentialId);
-  if (!storedCred) return c.json({ error: 'wrong_passkey' }, 403);
-  if (storedCred.user_id !== userId) return c.json({ error: 'wrong_passkey' }, 403);
+  let verifiedCredId: string | null = null;
+  let verifiedCredCounter: number | null = null;
+  let verifiedNewCounter: number | null = null;
 
-  const { rpId, origin } = getRpInfo(c);
+  if (hasPasskey) {
+    if (!challengeId || !response || typeof response !== 'object') {
+      return c.json({ error: 'passkey_verification_required' }, 400);
+    }
+    const pending = await getChallenge(c.env.DB, challengeId);
+    if (!pending) return c.json({ error: 'challenge_expired' }, 400);
+    if (pending.userId !== userId) return c.json({ error: 'challenge_user_mismatch' }, 403);
 
-  let verification;
-  try {
-    verification = await verifyAuthenticationResponse({
-      response,
-      expectedChallenge: pending.challenge,
-      expectedOrigin: origin,
-      expectedRPID: rpId,
-      credential: toWebAuthnCredential(storedCred),
-    });
-  } catch (err) {
-    logger.warn({ err, rpId, origin }, '[passkey] password setup verification failed');
-    return c.json({ error: 'verification_failed' }, 400);
-  }
+    const credentialId = (response as { id?: unknown }).id;
+    if (typeof credentialId !== 'string' || !credentialId) {
+      return c.json({ error: 'wrong_passkey' }, 403);
+    }
+    const storedCred = await getStoredPasskeyCredential(c.env.DB, credentialId);
+    if (!storedCred) return c.json({ error: 'wrong_passkey' }, 403);
+    if (storedCred.user_id !== userId) return c.json({ error: 'wrong_passkey' }, 403);
 
-  if (!verification.verified) {
-    return c.json({ error: 'verification_failed' }, 400);
+    const { rpId, origin } = getRpInfo(c);
+
+    let verification;
+    try {
+      verification = await verifyAuthenticationResponse({
+        response,
+        expectedChallenge: pending.challenge,
+        expectedOrigin: origin,
+        expectedRPID: rpId,
+        credential: toWebAuthnCredential(storedCred),
+      });
+    } catch (err) {
+      logger.warn({ err, rpId, origin }, '[passkey] password setup verification failed');
+      return c.json({ error: 'verification_failed' }, 400);
+    }
+
+    if (!verification.verified) {
+      return c.json({ error: 'verification_failed' }, 400);
+    }
+    verifiedCredId = storedCred.id;
+    verifiedCredCounter = storedCred.counter;
+    verifiedNewCounter = verification.authenticationInfo.newCounter;
   }
 
   const newHash = await hashPassword(newPassword);
   const now = Date.now();
   try {
     await c.env.DB.transaction(async (tx) => {
-      const deleted = await tx.execute(
-        'DELETE FROM passkey_challenges WHERE id = $1 AND expires_at > $2 AND user_id = $3 AND id NOT LIKE $4',
-        [challengeId, Date.now(), userId, DOC_RELAY_TICKET_ID_LIKE],
+      const lockedUser = await tx.queryOne<{ password_hash: string | null }>(
+        'SELECT password_hash FROM users WHERE id = $1 FOR UPDATE',
+        [userId],
       );
-      if (deleted.changes === 0) throw new Error('challenge_expired');
-      const counterUpdate = await tx.execute(
-        'UPDATE passkey_credentials SET counter = $1, last_used_at = $2 WHERE id = $3 AND counter = $4',
-        [verification.authenticationInfo.newCounter, now, storedCred.id, storedCred.counter],
-      );
-      if (counterUpdate.changes === 0) throw new Error('verification_failed');
+      if (!lockedUser) throw new Error('user_not_found');
+      if (lockedUser.password_hash) throw new Error('password_already_set');
+
+      if (hasPasskey && challengeId && verifiedCredId && verifiedCredCounter !== null && verifiedNewCounter !== null) {
+        const deleted = await tx.execute(
+          'DELETE FROM passkey_challenges WHERE id = $1 AND expires_at > $2 AND user_id = $3 AND id NOT LIKE $4',
+          [challengeId, Date.now(), userId, DOC_RELAY_TICKET_ID_LIKE],
+        );
+        if (deleted.changes === 0) throw new Error('challenge_expired');
+        const counterUpdate = await tx.execute(
+          'UPDATE passkey_credentials SET counter = $1, last_used_at = $2 WHERE id = $3 AND counter = $4',
+          [verifiedNewCounter, now, verifiedCredId, verifiedCredCounter],
+        );
+        if (counterUpdate.changes === 0) throw new Error('verification_failed');
+      } else {
+        const txPasskeys = await tx.query<{ id: string }>(
+          'SELECT id FROM passkey_credentials WHERE user_id = $1',
+          [userId],
+        );
+        if (Array.isArray(txPasskeys) && txPasskeys.length > 0) {
+          throw new Error('passkey_verification_required');
+        }
+      }
+
       await tx.execute(
         'UPDATE users SET username = $1, password_hash = $2, password_must_change = false WHERE id = $3',
         [normalizedUsername, newHash, userId],
       );
     });
   } catch (err) {
+    if (err instanceof Error && err.message === 'user_not_found') {
+      return c.json({ error: 'user_not_found' }, 404);
+    }
+    if (err instanceof Error && err.message === 'password_already_set') {
+      return c.json({ error: 'password_already_set' }, 400);
+    }
+    if (err instanceof Error && err.message === 'passkey_verification_required') {
+      return c.json({ error: 'passkey_verification_required' }, 400);
+    }
     if (err instanceof Error && err.message === 'challenge_expired') {
       return c.json({ error: 'challenge_expired' }, 400);
     }
@@ -963,9 +1027,9 @@ passkeyRoutes.post('/password/setup', async (c) => {
   const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
   await logAuthAudit(c, {
     userId,
-    action: 'auth.password_setup_with_passkey',
+    action: hasPasskey ? 'auth.password_setup_with_passkey' : 'auth.password_setup_direct',
     ip,
-    details: { credentialId: storedCred.id },
+    ...(verifiedCredId ? { details: { credentialId: verifiedCredId } } : {}),
   }, c.env.DB);
 
   if (nativeCallback) {
@@ -988,6 +1052,7 @@ passkeyRoutes.post('/password/setup', async (c) => {
       is_admin: user.is_admin,
       status: user.status,
       has_password: true,
+      has_passkey: hasPasskey,
     },
   });
 });

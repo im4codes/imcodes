@@ -2732,7 +2732,9 @@
     "username_taken": "该用户名已被占用",
     "set_password_login": "设置密码登录",
     "set_password_hint": "Passkey 账号默认没有用户名和密码。先验证一次 Passkey，再设置用户名和密码，之后即可同时支持密码登录。",
+    "set_password_direct_hint": "当前账号尚未设置登录密码。请在下方设置用户名和密码，设置后即可使用密码登录。",
     "set_password_btn": "验证 Passkey 并设置密码",
+    "set_password_direct_btn": "设置密码",
     "password_setup_success": "已启用密码登录",
     "password_setup_error": "设置密码登录失败，请验证 Passkey 后重试。",
     "passkey_verify_browser_only": "当前仅支持在网页端验证 Passkey 后设置密码登录。",
@@ -6864,5 +6866,15 @@
       "failed": "{{provider}} 登录失败。",
       "cancelled": "已取消 {{provider}} 登录。"
     }
+  },
+  "initial_setup": {
+    "title": "设置登录凭据",
+    "subtitle": "为保障账号安全并方便跨设备登录，请先二选一完成设置：设置用户名和密码，或添加一个 Passkey。",
+    "option_password": "用户名和密码",
+    "option_passkey": "添加 Passkey",
+    "password_submit": "保存并进入",
+    "passkey_hint": "为当前账号添加一个 Passkey，之后可直接免密快速登录。",
+    "passkey_submit": "添加 Passkey 并进入",
+    "sign_out": "退出登录"
   }
 }

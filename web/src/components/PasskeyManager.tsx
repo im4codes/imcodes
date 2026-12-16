@@ -1,16 +1,19 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import { startRegistration } from '@simplewebauthn/browser';
-import { listPasskeys, deletePasskey, passkeyRegisterBegin, passkeyRegisterComplete } from '../api.js';
+import { listPasskeys, deletePasskey } from '../api.js';
 import type { PasskeyCredential } from '../api.js';
 import {
-  PASSKEY_SLOW_PROMPT_MS,
   cancelWebAuthnCeremony,
-  checkBrowserWebAuthnSupport,
   classifyPasskeyError,
 } from '../passkey-errors.js';
+import { registerPasskeyForCurrentAccount } from '../passkey-add.js';
 
-export function PasskeyManager() {
+interface Props {
+  serverUrl?: string | null;
+  onPasskeyChanged?: (hasPasskey: boolean) => void;
+}
+
+export function PasskeyManager({ serverUrl, onPasskeyChanged }: Props = {}) {
   const { t } = useTranslation();
   const [credentials, setCredentials] = useState<PasskeyCredential[]>([]);
   const [loading, setLoading] = useState(true);
@@ -20,7 +23,6 @@ export function PasskeyManager() {
   const [slowNotice, setSlowNotice] = useState<string | null>(null);
   const [promptPending, setPromptPending] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
-  const slowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const slowTimerOwnerIdRef = useRef<number | null>(null);
   const activeCeremonyIdRef = useRef(0);
   const mountedRef = useRef(true);
@@ -30,10 +32,6 @@ export function PasskeyManager() {
       return;
     }
     slowTimerOwnerIdRef.current = null;
-    if (slowTimerRef.current !== null) {
-      clearTimeout(slowTimerRef.current);
-      slowTimerRef.current = null;
-    }
     if (clearNotice && mountedRef.current) setSlowNotice(null);
   };
 
@@ -54,8 +52,10 @@ export function PasskeyManager() {
     try {
       const res = await listPasskeys();
       setCredentials(res.credentials);
+      return res.credentials;
     } catch {
       // user may not have any passkeys yet
+      return null;
     } finally {
       setLoading(false);
     }
@@ -70,35 +70,33 @@ export function PasskeyManager() {
   }, []);
 
   const handleAdd = async () => {
-    const supportError = checkBrowserWebAuthnSupport();
-    if (supportError) {
-      setError(t(supportError));
-      return;
-    }
     const ceremonyId = ++activeCeremonyIdRef.current;
     const isActive = () => mountedRef.current && activeCeremonyIdRef.current === ceremonyId;
     setAdding(true);
     setError(null);
     clearSlowWatchdog(true);
+    slowTimerOwnerIdRef.current = ceremonyId;
     try {
-      const beginRes = await passkeyRegisterBegin();
-      const { challengeId, ...options } = beginRes;
-      if (!isActive()) return;
-      setPromptPending(true);
-      slowTimerOwnerIdRef.current = ceremonyId;
-      slowTimerRef.current = setTimeout(() => {
-        if (slowTimerOwnerIdRef.current !== ceremonyId) return;
-        slowTimerRef.current = null;
-        if (isActive()) setSlowNotice(t('login.passkey_slow_prompt'));
-      }, PASSKEY_SLOW_PROMPT_MS);
-      const regResponse = await startRegistration(options as never);
-      if (!isActive()) return;
-      clearSlowWatchdog(true, ceremonyId);
-      setPromptPending(false);
-      await passkeyRegisterComplete(challengeId, regResponse, deviceName.trim() || undefined);
-      if (!isActive()) return;
+      const res = await registerPasskeyForCurrentAccount({
+        deviceName,
+        serverUrl,
+        onSlowPrompt: () => {
+          if (slowTimerOwnerIdRef.current === ceremonyId && isActive()) {
+            setSlowNotice(t('login.passkey_slow_prompt'));
+          }
+        },
+        onClearSlowPrompt: () => {
+          clearSlowWatchdog(true, ceremonyId);
+        },
+        onPromptPendingChange: (pending) => {
+          if (isActive()) setPromptPending(pending);
+        },
+        isActive,
+      });
+      if (!isActive() || res.aborted) return;
       setDeviceName('');
       await load();
+      onPasskeyChanged?.(true);
     } catch (err: unknown) {
       if (!isActive()) return;
       setError(t(classifyPasskeyError(err, 'passkey.add_error')));
@@ -114,7 +112,11 @@ export function PasskeyManager() {
   const handleDelete = async (credId: string) => {
     try {
       await deletePasskey(credId);
-      setCredentials((prev) => prev.filter((c) => c.id !== credId));
+      setCredentials((prev) => {
+        const next = prev.filter((c) => c.id !== credId);
+        onPasskeyChanged?.(next.length > 0);
+        return next;
+      });
     } catch {
       setError(t('passkey.delete_error'));
     } finally {

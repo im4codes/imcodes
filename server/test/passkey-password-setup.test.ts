@@ -34,6 +34,8 @@ import { buildApp } from '../src/index.js';
 import type { Env } from '../src/env.js';
 import type { Database } from '../src/db/client.js';
 import { hashPassword, signJwt } from '../src/security/crypto.js';
+import { encodeWebAuthnUserId } from '../src/routes/passkey-auth.js';
+import { COMPANION_ACCOUNT_SESSION_JWT_TYPE } from '../../shared/auth-token-types.js';
 
 interface MemUser {
   id: string;
@@ -907,5 +909,144 @@ describe('passkey password setup', () => {
     expect(tokenExchangeEntry?.[7]).toBe('1.2.3');
     expect(tokenExchangeEntry?.[8]).toBe('42');
     expect(tokenExchangeEntry?.[9]).toBe('success');
+  });
+
+  it('encodes legacy pure-hex, u_<hex>, UUID, and oversized >64-byte user IDs cleanly within WebAuthn 1..64 bytes', async () => {
+    const legacyHex = '00112233445566778899aabbccddeeff';
+    expect(Buffer.from(encodeWebAuthnUserId(legacyHex))).toEqual(Buffer.from(legacyHex, 'hex'));
+
+    const prefixedId = 'u_a1b2c3d4e5f60718293a4b5c';
+    const prefixedBytes = encodeWebAuthnUserId(prefixedId);
+    expect(Buffer.from(prefixedBytes)).toEqual(Buffer.from(prefixedId, 'utf8'));
+    expect(prefixedBytes.length).toBeGreaterThanOrEqual(1);
+    expect(prefixedBytes.length).toBeLessThanOrEqual(64);
+
+    const uuidId = '550e8400-e29b-41d4-a716-446655440000';
+    const uuidBytes = encodeWebAuthnUserId(uuidId);
+    expect(Buffer.from(uuidBytes)).toEqual(Buffer.from(uuidId, 'utf8'));
+    expect(uuidBytes.length).toBe(36);
+
+    const longId = `u_${'a'.repeat(100)}`;
+    const longBytes = encodeWebAuthnUserId(longId);
+    expect(longBytes.length).toBe(32);
+
+    // Full /register/begin -> /register/complete flow for a non-hex u_<24hex> account
+    await db.execute('INSERT INTO users (id, created_at) VALUES ($1, $2)', [prefixedId, Date.now()]);
+    const userRow = await db.queryOne<MemUser>('SELECT * FROM users WHERE id = $1', [prefixedId]);
+    if (!userRow) throw new Error('missing seeded u_ user');
+    userRow.username = prefixedId;
+    userRow.display_name = 'ThirdParty User';
+    const prefixedJwt = signJwt({ sub: prefixedId, role: 'member' }, env.JWT_SIGNING_KEY!);
+    const prefixedAuth = { Authorization: `Bearer ${prefixedJwt}` };
+
+    const meBeforeRes = await app.request('/api/auth/user/me', { headers: prefixedAuth });
+    expect(meBeforeRes.status).toBe(200);
+    const meBefore = await meBeforeRes.json() as { has_password: boolean; has_passkey: boolean };
+    expect(meBefore.has_password).toBe(false);
+    expect(meBefore.has_passkey).toBe(false);
+
+    const beginRes = await app.request('/api/auth/passkey/register/begin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...prefixedAuth },
+      body: JSON.stringify({}),
+    });
+    expect(beginRes.status).toBe(200);
+    const { challengeId } = await beginRes.json() as { challengeId: string };
+    expect(generateRegistrationOptionsMock).toHaveBeenCalled();
+    const lastCall = generateRegistrationOptionsMock.mock.calls.at(-1)?.[0] as { userID?: Uint8Array } | undefined;
+    expect(lastCall?.userID).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(lastCall!.userID!)).toEqual(Buffer.from(prefixedId, 'utf8'));
+
+    const completeRes = await app.request('/api/auth/passkey/register/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...prefixedAuth },
+      body: JSON.stringify({ challengeId, response: { id: 'cred-prefixed-1' }, deviceName: 'iPhone' }),
+    });
+    expect(completeRes.status).toBe(200);
+
+    const meAfterRes = await app.request('/api/auth/user/me', { headers: prefixedAuth });
+    expect(meAfterRes.status).toBe(200);
+    const meAfter = await meAfterRes.json() as { has_password: boolean; has_passkey: boolean };
+    expect(meAfter.has_password).toBe(false);
+    expect(meAfter.has_passkey).toBe(true);
+  });
+
+  it('allows direct password setup for 0-passkey passwordless accounts while strictly blocking bypass when a passkey exists', async () => {
+    const noCredId = 'u_112233445566778899aabbcc';
+    await db.execute('INSERT INTO users (id, created_at) VALUES ($1, $2)', [noCredId, Date.now()]);
+    const noCredUser = await db.queryOne<MemUser>('SELECT * FROM users WHERE id = $1', [noCredId]);
+    if (!noCredUser) throw new Error('missing seeded no-cred user');
+    noCredUser.username = noCredId;
+    noCredUser.display_name = 'NoCred User';
+    const noCredJwt = signJwt({ sub: noCredId, role: 'member' }, env.JWT_SIGNING_KEY!);
+    const noCredAuth = { Authorization: `Bearer ${noCredJwt}` };
+
+    // 1. User WITH an existing passkey (`user-passkey`) MUST NOT bypass passkey verification
+    const bypassRes = await app.request('/api/auth/passkey/password/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeader },
+      body: JSON.stringify({ username: 'bypass-attempt', newPassword: 'Strong-Pass-123' }),
+    });
+    expect(bypassRes.status).toBe(400);
+    expect(await bypassRes.json()).toEqual({ error: 'passkey_verification_required' });
+
+    // 2. Weak password / taken username still rejected on direct setup
+    const weakRes = await app.request('/api/auth/passkey/password/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...noCredAuth },
+      body: JSON.stringify({ username: 'valid.user', newPassword: 'weak' }),
+    });
+    expect(weakRes.status).toBe(400);
+
+    // 3. Companion credentials and non-active users are rejected by resolveAuthedUser(c, { fresh: true })
+    const companionJwt = signJwt({
+      sub: noCredId,
+      parentSub: 'parent-user',
+      type: COMPANION_ACCOUNT_SESSION_JWT_TYPE,
+      source: 'plugin',
+    }, env.JWT_SIGNING_KEY!);
+    const companionRes = await app.request('/api/auth/passkey/password/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${companionJwt}` },
+      body: JSON.stringify({ username: 'valid.user', newPassword: 'Strong-Pass-123' }),
+    });
+    expect([401, 403]).toContain(companionRes.status);
+
+    noCredUser.status = 'disabled';
+    const disabledRes = await app.request('/api/auth/passkey/password/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...noCredAuth },
+      body: JSON.stringify({ username: 'valid.user', newPassword: 'Strong-Pass-123' }),
+    });
+    expect(disabledRes.status).toBe(403);
+    noCredUser.status = 'active';
+
+    // 4. Direct password setup succeeds for 0-passkey passwordless account and writes audit entry
+    const directRes = await app.request('/api/auth/passkey/password/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...noCredAuth },
+      body: JSON.stringify({ username: 'Direct.User', newPassword: 'Strong-Pass-123' }),
+    });
+    expect(directRes.status).toBe(200);
+    const directBody = await directRes.json() as { ok: boolean; user: { username: string; has_password: boolean; has_passkey: boolean } };
+    expect(directBody.ok).toBe(true);
+    expect(directBody.user).toMatchObject({
+      username: 'direct.user',
+      has_password: true,
+      has_passkey: false,
+    });
+    const directAudit = db.getAuditLog().find(
+      (entry) => Array.isArray(entry) && entry[3] === 'auth.password_setup_direct',
+    );
+    expect(directAudit).toBeTruthy();
+
+    // 5. Re-running returns 400 password_already_set
+    const repeatRes = await app.request('/api/auth/passkey/password/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...noCredAuth },
+      body: JSON.stringify({ username: 'direct.user', newPassword: 'Strong-Pass-456' }),
+    });
+    expect(repeatRes.status).toBe(400);
+    expect(await repeatRes.json()).toEqual({ error: 'password_already_set' });
   });
 });

@@ -2732,7 +2732,9 @@
     "username_taken": "Ese nombre de usuario ya está en uso",
     "set_password_login": "Configurar inicio con contraseña",
     "set_password_hint": "Las cuentas con passkey no tienen nombre de usuario ni contraseña por defecto. Verifica tu passkey una vez y luego configura ambos para poder iniciar sesión también con contraseña.",
+    "set_password_direct_hint": "Esta cuenta aún no tiene contraseña de inicio de sesión. Configura un nombre de usuario y una contraseña abajo para poder iniciar sesión también con contraseña.",
     "set_password_btn": "Verificar passkey y configurar contraseña",
+    "set_password_direct_btn": "Configurar contraseña",
     "password_setup_success": "El acceso con contraseña ya está listo",
     "password_setup_error": "No se pudo configurar el acceso con contraseña. Verifica tu passkey y vuelve a intentarlo.",
     "passkey_verify_browser_only": "La verificación de passkey para configurar contraseña solo está disponible en el navegador web.",
@@ -6864,5 +6866,15 @@
       "failed": "Error al iniciar sesión en {{provider}}.",
       "cancelled": "Inicio de sesión en {{provider}} cancelado."
     }
+  },
+  "initial_setup": {
+    "title": "Configurar credenciales de acceso",
+    "subtitle": "Para proteger tu cuenta y permitir el acceso entre dispositivos, configura un nombre de usuario y contraseña o añade un passkey antes de continuar.",
+    "option_password": "Usuario y contraseña",
+    "option_passkey": "Añadir Passkey",
+    "password_submit": "Guardar y continuar",
+    "passkey_hint": "Añade un passkey a esta cuenta para iniciar sesión sin contraseña.",
+    "passkey_submit": "Añadir Passkey y continuar",
+    "sign_out": "Cerrar sesión"
   }
 }

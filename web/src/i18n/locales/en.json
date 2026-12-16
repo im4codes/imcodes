@@ -2732,7 +2732,9 @@
     "username_taken": "That username is already taken",
     "set_password_login": "Set Password Login",
     "set_password_hint": "Passkey accounts do not have a username or password by default. Verify your passkey once, then set both so you can also sign in with a password.",
+    "set_password_direct_hint": "This account does not have a login password yet. Set a username and password below so you can also sign in with a password.",
     "set_password_btn": "Verify Passkey and Set Password",
+    "set_password_direct_btn": "Set Password",
     "password_setup_success": "Password login is ready",
     "password_setup_error": "Failed to set password login. Verify your passkey and try again.",
     "passkey_verify_browser_only": "Passkey verification for password setup is currently only available in the web browser.",
@@ -6864,5 +6866,15 @@
       "failed": "{{provider}} sign-in failed.",
       "cancelled": "{{provider}} sign-in cancelled."
     }
+  },
+  "initial_setup": {
+    "title": "Set Up Login Credentials",
+    "subtitle": "To secure your account and enable sign-in across devices, set a username and password or add a passkey before continuing.",
+    "option_password": "Username & Password",
+    "option_passkey": "Add Passkey",
+    "password_submit": "Save and Continue",
+    "passkey_hint": "Add a passkey for passwordless sign-in on this account.",
+    "passkey_submit": "Add Passkey and Continue",
+    "sign_out": "Sign Out"
   }
 }

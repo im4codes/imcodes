@@ -18,6 +18,7 @@ vi.mock('../src/api.js', () => ({
   saveUserPref: (...args: unknown[]) => saveUserPrefMock(...args),
   passwordChange: vi.fn(),
   passkeyVerifyBegin: vi.fn(),
+  passwordSetupDirect: vi.fn(),
   passwordSetupWithPasskey: vi.fn(),
   updateDisplayName: vi.fn(),
 }));

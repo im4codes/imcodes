@@ -182,6 +182,7 @@ type AuthRequestMetadata = {
 function toClientUser(
   user: Awaited<ReturnType<typeof getUserById>>,
   enterprise: EnterpriseUserSummary | null = null,
+  hasPasskey?: boolean,
 ) {
   if (!user) return null;
   return {
@@ -193,9 +194,18 @@ function toClientUser(
     is_admin: user.is_admin,
     status: user.status,
     has_password: !!user.password_hash,
+    ...(hasPasskey !== undefined ? { has_passkey: hasPasskey } : {}),
     password_must_change: Boolean(user.password_must_change),
     enterprise,
   };
+}
+
+async function hasUserPasskey(db: Database, userId: string): Promise<boolean> {
+  const rows = await db.query<{ id: string }>(
+    'SELECT id FROM passkey_credentials WHERE user_id = $1',
+    [userId],
+  );
+  return Array.isArray(rows) && rows.length > 0;
 }
 
 export function mapPgUniqueConstraintError(err: unknown): (typeof AUTH_ERROR_CODES)[keyof typeof AUTH_ERROR_CODES] | null {
@@ -466,10 +476,11 @@ authRoutes.get('/user/me', async (c) => {
     logger.warn({ err, userId }, 'Failed to remember client timezone');
   });
   const plugin = getLoadedEnterpriseServerPlugin();
-  const enterprise = plugin?.getUserEnterpriseInfo
-    ? await plugin.getUserEnterpriseInfo(c.env.DB, userId)
-    : null;
-  const clientUser = toClientUser(user, enterprise);
+  const [enterprise, hasPasskey] = await Promise.all([
+    plugin?.getUserEnterpriseInfo ? plugin.getUserEnterpriseInfo(c.env.DB, userId) : Promise.resolve(null),
+    hasUserPasskey(c.env.DB, userId),
+  ]);
+  const clientUser = toClientUser(user, enterprise, hasPasskey);
   const r2RelayEnabled = r2RelayConfig(c.env) !== null;
   const httpFileRelayEnabled = isHttpFileRelayEnabled(c.env);
   return c.json(
@@ -490,7 +501,8 @@ authRoutes.get('/user/:id', async (c) => {
 
   const user = await getUserById(c.env.DB, requestedId);
   if (!user) return c.json({ error: 'not_found' }, 404);
-  return c.json(toClientUser(user));
+  const hasPasskey = await hasUserPasskey(c.env.DB, requestedId);
+  return c.json(toClientUser(user, null, hasPasskey));
 });
 
 // POST /api/user/:id/rotate-key — generate new API key, 24-hour grace for old key
@@ -1671,7 +1683,8 @@ authRoutes.patch('/user/me', async (c) => {
   }
 
   const user = await getUserById(c.env.DB, userId);
-  return c.json(toClientUser(user));
+  const hasPasskey = user ? await hasUserPasskey(c.env.DB, userId) : undefined;
+  return c.json(toClientUser(user, null, hasPasskey));
 });
 
 // POST /api/auth/password/reset — forgot-password reset with verified email OTP
