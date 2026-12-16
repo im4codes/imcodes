@@ -2322,6 +2322,7 @@ pub struct TrackedSession {
     pub worker_pid: Option<u32>,
     pub connection_generation: u64,
     pub stopping: bool,
+    pub terminal_emitted: bool,
     pub initial_negotiation_deadline: Option<Instant>,
     pub initial_negotiation_completed: bool,
 }
@@ -2338,6 +2339,7 @@ pub struct WorkerCrashInfo {
 #[derive(Debug, Clone)]
 pub enum WorkerInboundOutcome {
     Forward(Value),
+    SilentCleanup,
     Crash(WorkerCrashInfo),
     Ignore,
 }
@@ -2348,6 +2350,7 @@ pub struct WatchdogExpired {
     pub session_id: String,
     pub worker_pid: Option<u32>,
     pub connection_generation: u64,
+    pub suppress_terminal: bool,
     pub terminal: Value,
 }
 
@@ -2594,14 +2597,18 @@ impl RemoteDesktopWorkerCore {
 
     pub fn find_stop_command_for_public_id(&self, public_id: &str) -> Option<(String, Value)> {
         let sid = self.local_tracker.session_id_for_public_id(public_id)?;
-        let tracked = self.sessions.get(&sid)?;
-        let cmd = json!({
+        let cmd = self.build_stop_command_for_session(&sid)?;
+        Some((sid, cmd))
+    }
+
+    pub fn build_stop_command_for_session(&self, session_id: &str) -> Option<Value> {
+        let tracked = self.sessions.get(session_id)?;
+        Some(json!({
             "type": REMOTE_DESKTOP_MSG_STOP,
             "requestId": tracked.request_id,
             "sessionId": tracked.session_id,
             "capability": tracked.capability,
-        });
-        Some((sid, cmd))
+        }))
     }
 
     pub fn all_stop_commands(&self) -> Vec<(String, Value)> {
@@ -2696,6 +2703,7 @@ impl RemoteDesktopWorkerCore {
                     worker_pid,
                     connection_generation,
                     stopping: false,
+                    terminal_emitted: false,
                     initial_negotiation_deadline: Some(initial_deadline),
                     initial_negotiation_completed: false,
                 };
@@ -2744,10 +2752,17 @@ impl RemoteDesktopWorkerCore {
                     return Err("unknown_session");
                 }
                 let budget_exhausted = {
+                    let stop_ack_timeout = self.offer_answer_timeout.min(Duration::from_secs(2));
                     let tracked = self.sessions.get_mut(&session_id).expect("checked Some");
                     if !tracked.initial_negotiation_completed {
                         if let Some(initial_dl) = tracked.initial_negotiation_deadline {
                             if now >= initial_dl {
+                                // Keep tracking the prepared session as stopping with a bounded
+                                // stop-ack deadline so the bridge can send targeted STOP and the
+                                // watchdog can escalate to generation cleanup if the worker stalls.
+                                tracked.stopping = true;
+                                tracked.terminal_emitted = true;
+                                tracked.stage_deadline = Some(now + stop_ack_timeout);
                                 true
                             } else {
                                 tracked.stage = WatchdogStage::OfferPending;
@@ -2767,11 +2782,7 @@ impl RemoteDesktopWorkerCore {
                     }
                 };
                 if budget_exhausted {
-                    self.sessions.remove(&session_id);
                     self.local_tracker.end_session(&session_id);
-                    if self.sessions.is_empty() {
-                        self.disconnect_grace_deadline = None;
-                    }
                     return Err("initial_negotiation_budget_exceeded");
                 }
                 Ok(cmd.clone())
@@ -2951,8 +2962,14 @@ impl RemoteDesktopWorkerCore {
                 tracked.initial_negotiation_deadline = None;
             }
             REMOTE_DESKTOP_MSG_TERMINAL => {
-                self.sessions.remove(sid);
+                let removed = self.sessions.remove(sid);
                 self.local_tracker.end_session(sid);
+                if self.sessions.is_empty() {
+                    self.disconnect_grace_deadline = None;
+                }
+                if removed.is_some_and(|t| t.terminal_emitted) {
+                    return WorkerInboundOutcome::SilentCleanup;
+                }
             }
             _ => {}
         }
@@ -2976,6 +2993,7 @@ impl RemoteDesktopWorkerCore {
                     session_id: t.session_id.clone(),
                     worker_pid: t.worker_pid,
                     connection_generation: t.connection_generation,
+                    suppress_terminal: t.terminal_emitted,
                     terminal: make_terminal_message(
                         &t.request_id,
                         &t.session_id,
@@ -3013,6 +3031,7 @@ impl RemoteDesktopWorkerCore {
         }
         drained
             .into_iter()
+            .filter(|t| !t.terminal_emitted)
             .map(|t| GraceExpired {
                 session_id: t.session_id.clone(),
                 connection_generation: t.connection_generation,
@@ -3043,6 +3062,7 @@ impl RemoteDesktopWorkerCore {
         self.disconnect_grace_deadline = None;
         drained
             .into_iter()
+            .filter(|t| !t.terminal_emitted)
             .map(|t| {
                 make_terminal_message(&t.request_id, &t.session_id, &t.capability, reason, None)
             })
@@ -3059,13 +3079,15 @@ impl RemoteDesktopWorkerCore {
         for sid in matching_ids {
             if let Some(t) = self.sessions.remove(&sid) {
                 self.local_tracker.end_session(&sid);
-                out.push(make_terminal_message(
-                    &t.request_id,
-                    &t.session_id,
-                    &t.capability,
-                    reason,
-                    None,
-                ));
+                if !t.terminal_emitted {
+                    out.push(make_terminal_message(
+                        &t.request_id,
+                        &t.session_id,
+                        &t.capability,
+                        reason,
+                        None,
+                    ));
+                }
             }
         }
         if self.sessions.is_empty() {
@@ -6850,6 +6872,65 @@ mod tests {
         assert_eq!(expired_ice.len(), 1);
         assert_eq!(expired_ice[0].session_id, "sess_ok");
         assert_eq!(expired_ice[0].terminal["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+
+        // 5. Initial OFFER arriving after initial_negotiation_deadline retains stopping tracking
+        //    with a bounded stop-ack deadline and converts worker TERMINAL into SilentCleanup.
+        let t_late_recv = t0 + Duration::from_secs(500);
+        let prep_late = sample_prepare("sess_late_offer", "control", 5);
+        core.track_command_with_received_at(
+            &prep_late,
+            5,
+            Some(1005),
+            t_late_recv,
+            Some(t_late_recv),
+        )
+        .unwrap();
+        let mode_late = json!({
+            "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+            "requestId": "req_1",
+            "sessionId": "sess_late_offer",
+            "capability": prep_late["capability"],
+            "mode": "control",
+            "inputEpoch": 1,
+            "reason": "initial"
+        })
+        .to_string();
+        assert!(matches!(
+            core.push_inbound_line(&mode_late, Some(&nonce)),
+            WorkerInboundOutcome::Forward(_)
+        ));
+        let late_offer = json!({
+            "type": REMOTE_DESKTOP_MSG_OFFER,
+            "requestId": "req_late",
+            "sessionId": "sess_late_offer",
+            "capability": prep_late["capability"],
+            "sdp": "v=0"
+        });
+        assert_eq!(
+            core.track_command(
+                &late_offer,
+                5,
+                Some(1005),
+                t_late_recv + Duration::from_millis(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS),
+            )
+            .unwrap_err(),
+            "initial_negotiation_budget_exceeded"
+        );
+        assert!(core.has_active_sessions());
+        assert!(core.build_stop_command_for_session("sess_late_offer").is_some());
+        let term_late = json!({
+            "type": REMOTE_DESKTOP_MSG_TERMINAL,
+            "requestId": "req_1",
+            "sessionId": "sess_late_offer",
+            "capability": prep_late["capability"],
+            "reason": "stopped_by_controller"
+        })
+        .to_string();
+        assert!(matches!(
+            core.push_inbound_line(&term_late, Some(&nonce)),
+            WorkerInboundOutcome::SilentCleanup
+        ));
+        assert!(!core.has_active_sessions());
     }
 
     #[cfg(unix)]
