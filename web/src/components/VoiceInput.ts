@@ -3355,8 +3355,77 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       }
     };
 
+    const runFallbackStartWithRetries = async (
+      target: NativeSpeechRecognition,
+      opts: Record<string, unknown>,
+      speculativePermCheckPromise: Promise<boolean> | null,
+      initialPrimedListeners: Promise<boolean> | null,
+    ): Promise<void> => {
+      try {
+        await runStartWithAlreadyRunningRecovery(target, opts, speculativePermCheckPromise, initialPrimedListeners);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        if (
+          err instanceof SilentSpeculativeAbortError
+          || session.primed
+          || !session.isFallback
+          || !isSessionStarting()
+          || /permission|denied|not allowed/i.test(msg)
+        ) {
+          throw err;
+        }
+        let lastRetryErr: unknown = err;
+        for (const retryDelayMs of [60, 140]) {
+          listenersArmed = false;
+          await cleanupSessionListeners(session);
+          session.startInvoked = false;
+          session.captureStarted = false;
+          if (!isSessionStarting() || (session.owner.scope && !isVoiceHotwordsScopeValid(session.owner.scope))) {
+            throw new SilentSpeculativeAbortError();
+          }
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              if (session.abortPendingStart === finish) {
+                session.abortPendingStart = null;
+              }
+              resolve();
+            };
+            const timer = setTimeout(finish, retryDelayMs);
+            session.abortPendingStart = finish;
+            if (!isSessionStarting()) finish();
+          });
+          if (!isSessionStarting() || (session.owner.scope && !isVoiceHotwordsScopeValid(session.owner.scope))) {
+            throw new SilentSpeculativeAbortError();
+          }
+          listenersArmed = true;
+          const reattached = await attachSessionListeners(target, session, () => listenersArmed);
+          if (!reattached || !isSessionStarting() || _nativeSession !== session) {
+            throw new SilentSpeculativeAbortError();
+          }
+          try {
+            await runStartWithAlreadyRunningRecovery(target, opts, null, initialPrimedListeners);
+            return;
+          } catch (retryErr) {
+            if (retryErr instanceof SilentSpeculativeAbortError) {
+              throw retryErr;
+            }
+            const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr ?? '');
+            if (/permission|denied|not allowed/i.test(retryMsg)) {
+              throw retryErr;
+            }
+            lastRetryErr = retryErr;
+          }
+        }
+        throw lastRetryErr;
+      }
+    };
+
     try {
-      await runStartWithAlreadyRunningRecovery(recognition, initialStartOpts, initialPermCheckPromise, primedListeners);
+      await runFallbackStartWithRetries(recognition, initialStartOpts, initialPermCheckPromise, primedListeners);
     } catch (startErr) {
       if (startErr instanceof SilentSpeculativeAbortError) {
         throw startErr;
@@ -3420,7 +3489,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
             ...startOpts,
             ...(fallbackLocale ? { language: fallbackLocale } : {}),
           };
-          await runStartWithAlreadyRunningRecovery(recognition, fallbackOpts, fallbackPermCheckPromise, null);
+          await runFallbackStartWithRetries(recognition, fallbackOpts, fallbackPermCheckPromise, null);
         } else {
           if (session.primed) {
             await withTimeout(

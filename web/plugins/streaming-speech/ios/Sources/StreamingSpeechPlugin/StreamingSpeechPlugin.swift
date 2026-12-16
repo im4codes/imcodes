@@ -174,6 +174,18 @@ final class RawPcmChunkEncoder {
         buffer.removeAll(keepingCapacity: false)
     }
 
+    static func quantizeToInt16(_ sample: Float) -> Int16 {
+        let finite = sample.isFinite ? sample : 0
+        let clamped = max(-1.0, min(1.0, finite))
+        return clamped < 0
+            ? Int16(max(-32768, Int((clamped * 32768.0).rounded())))
+            : Int16(min(32767, Int((clamped * 32767.0).rounded())))
+    }
+
+    static func quantizesToNonZeroInt16(_ sample: Float) -> Bool {
+        quantizeToInt16(sample) != 0
+    }
+
     static func encode(_ samples: [Float]) -> RawPcmEncodedChunk {
         var bytes = Data(capacity: samples.count * 2)
         var sumSq: Float = 0
@@ -181,10 +193,7 @@ final class RawPcmChunkEncoder {
             let finite = sample.isFinite ? sample : 0
             let clamped = max(-1.0, min(1.0, finite))
             sumSq += clamped * clamped
-            let scaled: Int16 = clamped < 0
-                ? Int16(max(-32768, Int((clamped * 32768.0).rounded())))
-                : Int16(min(32767, Int((clamped * 32767.0).rounded())))
-            var le = scaled.littleEndian
+            var le = quantizeToInt16(sample).littleEndian
             withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
         }
         let rms = samples.isEmpty ? 0 : sqrtf(sumSq / Float(samples.count))
@@ -1529,6 +1538,7 @@ final class ZeroPcmTapWatchdog {
     private let zeroSampleThreshold: Int
     private let minimumZeroCallbacks: Int
     private let maxRebuilds: Int
+    private let requireNonZeroInt16Encoding: Bool
 
     private var activeOwner: UInt64 = 0
     private var hasObservedNonZero = false
@@ -1540,11 +1550,13 @@ final class ZeroPcmTapWatchdog {
     init(
         zeroSampleThreshold: Int = ZeroPcmTapWatchdog.defaultZeroSampleThreshold,
         minimumZeroCallbacks: Int = ZeroPcmTapWatchdog.defaultMinimumZeroCallbacks,
-        maxRebuilds: Int = ZeroPcmTapWatchdog.defaultMaxRebuilds
+        maxRebuilds: Int = ZeroPcmTapWatchdog.defaultMaxRebuilds,
+        requireNonZeroInt16Encoding: Bool = false
     ) {
         self.zeroSampleThreshold = max(1, zeroSampleThreshold)
         self.minimumZeroCallbacks = max(1, minimumZeroCallbacks)
         self.maxRebuilds = max(0, maxRebuilds)
+        self.requireNonZeroInt16Encoding = requireNonZeroInt16Encoding
     }
 
     func beginCapture(owner: UInt64) {
@@ -1584,7 +1596,9 @@ final class ZeroPcmTapWatchdog {
 
     func observe(samples: [Float], owner: UInt64) -> ZeroPcmWatchdogAction {
         guard !samples.isEmpty else { return .none }
-        let hasNonZeroSample = samples.contains { abs($0) >= Self.defaultNonSilentSampleFloor }
+        let hasNonZeroSample = requireNonZeroInt16Encoding
+            ? samples.contains { RawPcmChunkEncoder.quantizesToNonZeroInt16($0) }
+            : samples.contains { abs($0) >= Self.defaultNonSilentSampleFloor }
         lock.lock()
         defer { lock.unlock() }
         guard activeOwner == owner, owner != 0 else {
@@ -1634,6 +1648,112 @@ final class ZeroPcmTapWatchdog {
         consecutiveZeroSamples = 0
         consecutiveZeroCallbacks = 0
         return rebuildAttempts
+    }
+
+    func hasHealthySignal(owner: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeOwner == owner && owner != 0 && hasObservedNonZero
+    }
+
+    func triggerNoCallbackRebuild(owner: UInt64) -> ZeroPcmWatchdogAction {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeOwner == owner, owner != 0, !hasObservedNonZero, !rebuildPending else {
+            return .none
+        }
+        guard rebuildAttempts < maxRebuilds else {
+            return .none
+        }
+        rebuildAttempts += 1
+        rebuildPending = true
+        consecutiveZeroSamples = 0
+        consecutiveZeroCallbacks = 0
+        return .triggerRebuild(attempt: rebuildAttempts)
+    }
+
+    func isRebuildBudgetExhausted(owner: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeOwner == owner && owner != 0 && !hasObservedNonZero && !rebuildPending && rebuildAttempts >= maxRebuilds
+    }
+}
+
+/// Thread-safe owner+generation-isolated startup stall watchdog for tap callbacks that never arrive
+/// (e.g., silent RemoteIO startup with zero buffers delivered and zero AVAudioSession route events).
+final class RawPcmNoCallbackWatchdog {
+    static let defaultTimeoutSeconds: TimeInterval = 0.65
+
+    private let lock = NSLock()
+    private let queue: DispatchQueue
+    private let timeoutSeconds: TimeInterval
+    private var generation: UInt64 = 0
+    private var activeOwner: UInt64 = 0
+    private var observedValidTap = false
+    private var workItem: DispatchWorkItem?
+    private(set) var armedCountForTesting = 0
+
+    init(
+        queue: DispatchQueue,
+        timeoutSeconds: TimeInterval = RawPcmNoCallbackWatchdog.defaultTimeoutSeconds
+    ) {
+        self.queue = queue
+        self.timeoutSeconds = max(0.01, timeoutSeconds)
+    }
+
+    func arm(owner: UInt64, onStall: @escaping (_ owner: UInt64) -> Void) {
+        guard owner != 0 else { return }
+        lock.lock()
+        generation &+= 1
+        let token = generation
+        activeOwner = owner
+        observedValidTap = false
+        workItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            let shouldFire = self.generation == token && self.activeOwner == owner && !self.observedValidTap
+            if shouldFire {
+                self.workItem = nil
+            }
+            self.lock.unlock()
+            if shouldFire {
+                onStall(owner)
+            }
+        }
+        workItem = item
+        armedCountForTesting += 1
+        lock.unlock()
+        queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: item)
+    }
+
+    func noteValidTapCallback(owner: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeOwner == owner, owner != 0 else { return }
+        observedValidTap = true
+        generation &+= 1
+        workItem?.cancel()
+        workItem = nil
+    }
+
+    func cancel(owner: UInt64? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let owner, activeOwner != owner {
+            return
+        }
+        activeOwner = 0
+        observedValidTap = false
+        generation &+= 1
+        workItem?.cancel()
+        workItem = nil
+    }
+
+    var hasPendingTimerForTesting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return workItem != nil && !(workItem?.isCancelled ?? true)
     }
 }
 
@@ -2520,7 +2640,16 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     private var activeAsrTapOwner: UInt64? // audioQueue only
     private var activeRawPcmTapOwner: UInt64? // audioQueue only
     private let asrZeroWatchdog = ZeroPcmTapWatchdog()
-    private let rawPcmZeroWatchdog = ZeroPcmTapWatchdog()
+    private let rawPcmZeroWatchdog = ZeroPcmTapWatchdog(requireNonZeroInt16Encoding: true)
+    private var _rawPcmNoCallbackWatchdog: RawPcmNoCallbackWatchdog?
+    private var rawPcmNoCallbackWatchdog: RawPcmNoCallbackWatchdog {
+        if let existing = _rawPcmNoCallbackWatchdog {
+            return existing
+        }
+        let created = RawPcmNoCallbackWatchdog(queue: audioQueue)
+        _rawPcmNoCallbackWatchdog = created
+        return created
+    }
     private enum CaptureTapKind {
         case asr
         case rawPcm
@@ -2721,6 +2850,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
         rawPcmStream.beginStopAdmission(flush: false)
         _audioSessionCoordinator?.cancelAllOnDeinit()
+        _rawPcmNoCallbackWatchdog?.cancel()
+        _rawPcmNoCallbackWatchdog = nil
         ttsSessionReleaseWorkItem?.cancel()
         ttsSessionReleaseWorkItem = nil
         speechSynthesizer?.delegate = nil
@@ -2944,6 +3075,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
 
     private func invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: Bool = false) {
         dispatchPrecondition(condition: .onQueue(audioQueue))
+        _rawPcmNoCallbackWatchdog?.cancel()
         if tapInstalled {
             engine?.inputNode.removeTap(onBus: 0)
             tapInstalled = false
@@ -3040,7 +3172,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     cachedConv.reset()
                     return (existing, format, cachedMono, cachedConv)
                 }
-                if tapInstalled {
+                asrZeroWatchdog.clear()
+        rawPcmZeroWatchdog.clear()
+        _rawPcmNoCallbackWatchdog?.cancel()
+        if tapInstalled {
                     existing.inputNode.removeTap(onBus: 0)
                     tapInstalled = false
                 }
@@ -3100,6 +3235,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         if resetWatchdogBudget {
             asrZeroWatchdog.beginCapture(owner: owner)
             rawPcmZeroWatchdog.clear()
+            _rawPcmNoCallbackWatchdog?.cancel()
         }
         try installInputTapAndStartOnAudioQueue { [weak self] buffer, mono, converter in
             self?.consume(buffer, owner: owner, metricsEpoch: resolvedEpoch, converter: converter, mono: mono)
@@ -3123,6 +3259,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
         try installInputTapAndStartOnAudioQueue { [weak self] buffer, mono, converter in
             self?.consumeRawPcm(buffer, owner: owner, metricsEpoch: resolvedEpoch, converter: converter, mono: mono)
+        }
+        if !rawPcmZeroWatchdog.hasHealthySignal(owner: owner) {
+            rawPcmNoCallbackWatchdog.arm(owner: owner) { [weak self] stalledOwner in
+                self?.handleRawPcmNoCallbackStallOnAudioQueue(owner: stalledOwner)
+            }
         }
     }
 
@@ -3184,6 +3325,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             forceTeardown: forceTeardown,
             allowWarmHold: allowWarmHold,
             removeTapIfNeeded: {
+                _rawPcmNoCallbackWatchdog?.cancel()
                 if tapInstalled {
                     engine?.inputNode.removeTap(onBus: 0)
                     tapInstalled = false
@@ -4005,6 +4147,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             pending.reject("Raw PCM capture stopped before ready")
         }
         let capturedOwner = rawPcmStream.beginStopAdmission(flush: flush)
+        _rawPcmNoCallbackWatchdog?.cancel(owner: capturedOwner)
         logSpeechEvent("raw_pcm_stop owner=\(capturedOwner) epoch=\(capturedEpoch) deactivate=\(deactivateSession) flush=\(flush) force=\(forceTeardown)")
         if cancelledPendingStart != nil && capturedOwner == 0 {
             captureStartupMetrics.cancelAttempt(epoch: capturedEpoch)
@@ -4071,6 +4214,24 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             return nil
         }
         return Array(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength)))
+    }
+
+    private func handleRawPcmNoCallbackStallOnAudioQueue(owner: UInt64) {
+        dispatchPrecondition(condition: .onQueue(audioQueue))
+        guard !coordinator.isBackgroundedNow(),
+              rawPcmStream.isActiveSession(owner: owner),
+              activeRawPcmTapOwner == owner else {
+            return
+        }
+        if case .triggerRebuild(let attempt) = rawPcmZeroWatchdog.triggerNoCallbackRebuild(owner: owner) {
+            CAPLog.print("[StreamingSpeech] Raw PCM tap delivered zero callbacks; rebuilding AVAudioEngine (owner=\(owner), attempt=\(attempt))")
+            logSpeechEvent("raw_pcm_no_callback_rebuild owner=\(owner) attempt=\(attempt)")
+            scheduleZeroPcmRebuildOnAudioQueue(kind: .rawPcm, owner: owner, attempt: attempt)
+            return
+        }
+        if rawPcmZeroWatchdog.isRebuildBudgetExhausted(owner: owner) {
+            failActiveCaptureOnAudioQueue(kind: .rawPcm, owner: owner, detail: "Microphone produced no audio")
+        }
     }
 
     private func scheduleZeroPcmRebuildOnAudioQueue(kind: CaptureTapKind, owner: UInt64, attempt: Int) {
@@ -4330,8 +4491,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
         let samples = convertBufferTo16kHzMono(buffer, converter: converter, mono: mono)
         if let samples {
+            _rawPcmNoCallbackWatchdog?.noteValidTapCallback(owner: owner)
             audioConfigRecoveryTracker.noteHealthyPcm(for: .rawPcm(owner)) {
-                !samples.isEmpty && samples.contains { abs($0) >= ZeroPcmTapWatchdog.defaultNonSilentSampleFloor }
+                !samples.isEmpty && samples.contains { RawPcmChunkEncoder.quantizesToNonZeroInt16($0) }
             }
             if case .triggerRebuild(let attempt) = rawPcmZeroWatchdog.observe(samples: samples, owner: owner) {
                 scheduleZeroPcmRebuildOnAudioQueue(kind: .rawPcm, owner: owner, attempt: attempt)

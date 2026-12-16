@@ -2170,6 +2170,7 @@ export async function startRemoteVoiceSession(
   let readyReceived = false;
   let endReceived = false;
   let hasDeliveredTranscript = false;
+  let hasDeliveredFinalTranscript = false;
   let lastNonEmptyText = '';
   let sessionFilterHotwords:
     | Pick<CompiledVoiceHotwords, 'terms' | 'asrTerms' | 'replacements'>
@@ -3267,6 +3268,9 @@ export async function startRemoteVoiceSession(
         }
         if (resolved.text.trim()) {
           hasDeliveredTranscript = true;
+          if (frame.isFinal) {
+            hasDeliveredFinalTranscript = true;
+          }
         }
         opts.onResult(resolved.text, frame.isFinal);
         return;
@@ -3282,12 +3286,26 @@ export async function startRemoteVoiceSession(
           });
           return;
         }
-        if (!stoppedByCaller && !hasDeliveredTranscript && !cancelled && opts.onFallback) {
+        if (!stoppedByCaller && !hasDeliveredFinalTranscript && !cancelled && opts.onFallback) {
+          const endReason = hasDeliveredTranscript ? 'remote_session_ended_unexpected' : 'remote_session_ended_empty';
+          if (!beginTermination(endReason)) return;
+          runAfterDrain(false, () => {
+            cleanupWs();
+            resolveEnd?.();
+            dispatchPostReadyFailure(endReason);
+          });
+          return;
+        }
+        if (stoppedByCaller && !hasDeliveredTranscript && fallbackPcmQueue.length > 0 && !cancelled && opts.onFallback) {
           if (!beginTermination('remote_session_ended_empty')) return;
           runAfterDrain(false, () => {
             cleanupWs();
             resolveEnd?.();
-            dispatchPostReadyFailure('remote_session_ended_empty');
+            const bufferedPcm = consumeFallbackPcm();
+            const handled = opts.onFallback?.('remote_session_ended_empty', { bufferedPcm, stoppedByCaller: true });
+            if (handled === false) {
+              opts.onEnd?.();
+            }
           });
           return;
         }

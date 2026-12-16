@@ -563,6 +563,87 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         let subFloorNoise200ms: [Float] = Array(repeating: 0.0, count: 3198) + [1e-7, -5e-6]
         XCTAssertEqual(watchdog.observe(samples: subFloorNoise200ms, owner: 4), .none)
         XCTAssertEqual(watchdog.observe(samples: subFloorNoise200ms, owner: 4), .triggerRebuild(attempt: 1))
+
+        // Raw PCM quantized-Int16 watchdog: single residual 1e-5 sample quantizes to Int16(0) so subsequent zeros STILL trigger bounded rebuilds,
+        // while a genuine quantized-non-zero quiet-room sample (1e-4 -> Int16 3) latches healthy and ignores post-speech pauses.
+        XCTAssertFalse(RawPcmChunkEncoder.quantizesToNonZeroInt16(1e-5))
+        XCTAssertFalse(RawPcmChunkEncoder.quantizesToNonZeroInt16(-1e-5))
+        XCTAssertTrue(RawPcmChunkEncoder.quantizesToNonZeroInt16(1e-4))
+        let rawWatchdog = ZeroPcmTapWatchdog(requireNonZeroInt16Encoding: true)
+        rawWatchdog.beginCapture(owner: 10)
+        XCTAssertEqual(rawWatchdog.observe(samples: quietMicFloor, owner: 10), .none)
+        XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .triggerRebuild(attempt: 1))
+        rawWatchdog.finishRebuildAttempt(owner: 10, succeeded: true)
+        XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
+        XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .triggerRebuild(attempt: 2))
+        rawWatchdog.finishRebuildAttempt(owner: 10, succeeded: true)
+        XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
+
+        rawWatchdog.beginCapture(owner: 11)
+        let quietRealSamples: [Float] = Array(repeating: 0.0, count: 3199) + [1e-4]
+        XCTAssertEqual(rawWatchdog.observe(samples: quietRealSamples, owner: 11), .none)
+        for _ in 0..<10 {
+            XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 11), .none)
+        }
+    }
+
+    func testRawPcmNoCallbackStallWatchdogTriggersBoundedRebuildAndCancelsAcrossConsecutiveHolds() {
+        let queue = DispatchQueue(label: "StreamingSpeechPluginTests.noCallbackWatchdog")
+        let zeroWatchdog = ZeroPcmTapWatchdog(requireNonZeroInt16Encoding: true)
+        let noCallback = RawPcmNoCallbackWatchdog(queue: queue, timeoutSeconds: 0.03)
+
+        // 1. Complete silence (zero tap callbacks) triggers bounded rebuild attempts 1 -> 2, then marks budget exhausted.
+        var stalledOwners: [UInt64] = []
+        let stallExp1 = expectation(description: "first no-callback stall")
+        let stallExp2 = expectation(description: "second no-callback stall")
+        zeroWatchdog.beginCapture(owner: 1)
+        noCallback.arm(owner: 1) { stalledOwner in
+            stalledOwners.append(stalledOwner)
+            if case .triggerRebuild(let attempt) = zeroWatchdog.triggerNoCallbackRebuild(owner: stalledOwner), attempt == 1 {
+                zeroWatchdog.finishRebuildAttempt(owner: stalledOwner, succeeded: true)
+                noCallback.arm(owner: stalledOwner) { retryOwner in
+                    stalledOwners.append(retryOwner)
+                    if case .triggerRebuild(let secondAttempt) = zeroWatchdog.triggerNoCallbackRebuild(owner: retryOwner), secondAttempt == 2 {
+                        zeroWatchdog.finishRebuildAttempt(owner: retryOwner, succeeded: true)
+                    }
+                    stallExp2.fulfill()
+                }
+                stallExp1.fulfill()
+            }
+        }
+        wait(for: [stallExp1, stallExp2], timeout: 2.0)
+        XCTAssertEqual(stalledOwners, [1, 1])
+        XCTAssertEqual(zeroWatchdog.triggerNoCallbackRebuild(owner: 1), .none)
+        XCTAssertTrue(zeroWatchdog.isRebuildBudgetExhausted(owner: 1))
+
+        // 2. Receiving any valid tap callback cancels the timer with zero stall triggers.
+        var callbackCancelledFired = false
+        zeroWatchdog.beginCapture(owner: 2)
+        noCallback.arm(owner: 2) { _ in callbackCancelledFired = true }
+        noCallback.noteValidTapCallback(owner: 2)
+        let settleExp1 = expectation(description: "valid callback settled cleanly")
+        queue.asyncAfter(deadline: .now() + 0.08) { settleExp1.fulfill() }
+        wait(for: [settleExp1], timeout: 1.0)
+        XCTAssertFalse(callbackCancelledFired)
+
+        // 3. Rapid 6 consecutive hold/release cycles leave zero lingering timers from earlier owners.
+        var firedCycleOwners: [UInt64] = []
+        let finalCycleExp = expectation(description: "only cycle 6 stalls when left open")
+        for cycle in UInt64(10)...UInt64(15) {
+            zeroWatchdog.beginCapture(owner: cycle)
+            noCallback.arm(owner: cycle) { owner in
+                firedCycleOwners.append(owner)
+                if owner == 15 {
+                    finalCycleExp.fulfill()
+                }
+            }
+            if cycle < 15 {
+                noCallback.cancel(owner: cycle)
+            }
+        }
+        wait(for: [finalCycleExp], timeout: 2.0)
+        XCTAssertEqual(firedCycleOwners, [15])
+        noCallback.cancel()
     }
 
     func testRawPcmCaptureStreamIsActiveSessionStopsImmediatelyOnFlushStopAdmission() {
