@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { TASK_PAIR_STATUSES, TASK_PAIR_STATUS_FAILED } from '../../shared/task-pair.js';
+import { TASK_PAIR_WAIT_KINDS } from '../../shared/task-pair-suspension.js';
 
 function* cssStructuralBraces(source: string, start = 0): Generator<{ character: '{' | '}'; index: number }> {
   let quote: '"' | "'" | undefined;
@@ -3838,5 +3840,120 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).not.toContain('Remote Desktop Dark Stage & HUD Toolbar Preservation');
     expect(lightCss).not.toContain('background: #07101c !important;');
     expect(lightCss).not.toContain('background: rgba(15, 23, 42, 0.88) !important;');
+  });
+
+  it('gives .controls-task-pair-status-badge distinct semantic colors across all statuses, unknown fallback, and selected rows in dark and light themes', { timeout: 30000 }, async () => {
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+
+    const allStatuses = Array.from(new Set<string>([
+      ...TASK_PAIR_STATUSES,
+      ...TASK_PAIR_WAIT_KINDS,
+      TASK_PAIR_STATUS_FAILED,
+      'waiting_for_dependencies',
+    ]));
+
+    for (const status of allStatuses) {
+      expect(css).toContain(`.controls-task-pair-status-badge[data-task-pair-status="${status}"]`);
+    }
+    expect(lightCss).toContain('html[data-theme="light"] .controls-task-pair-status-badge');
+    expect(lightCss).toContain('html[data-theme="light"] .controls-task-pair-status-badge[data-task-pair-status="waiting_dependencies"]');
+    expect(lightCss).toContain('html[data-theme="light"] .controls-task-pair-status-badge[data-task-pair-status="waiting_for_dependencies"]');
+
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!existsSync(browserType.executablePath())) {
+      return;
+    }
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const renderStatuses = [...allStatuses, 'unknown_custom_status'];
+      const rowsHtml = renderStatuses
+        .map((st, idx) => `<button type="button" class="controls-task-pair-option" aria-selected="${idx === 0 ? 'true' : 'false'}"><span class="controls-task-pair-status-badge" data-task-pair-status="${st}">${st}</span><span class="controls-task-pair-title">Task ${st}</span></button>`)
+        .join('');
+      const selectedPausedHtml = `<button type="button" class="controls-task-pair-option" aria-selected="true"><span class="controls-task-pair-status-badge" data-task-pair-status="paused" data-selected-check="paused">paused</span><span class="controls-task-pair-title">Paused Selected</span></button>`;
+
+      for (const theme of ['dark', 'light'] as const) {
+        const page = await browser.newPage({ viewport: { width: 420, height: 800 } });
+        const themeAttr = theme === 'light' ? ' data-theme="light"' : '';
+        await page.setContent(`<!doctype html><html${themeAttr}><head><style>${css}\n${lightCss}</style></head><body><div class="controls-task-pair-picker">${rowsHtml}${selectedPausedHtml}</div></body></html>`);
+
+        const styles = await page.evaluate(() => {
+          const parseRgba = (raw: string): [number, number, number, number] => {
+            const m = raw.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+            if (!m) return [0, 0, 0, 1];
+            return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1];
+          };
+          const relLum = (r: number, g: number, b: number) => {
+            const ch = [r, g, b].map((v) => {
+              const s = v / 255;
+              return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+            });
+            return 0.2126 * ch[0]! + 0.7152 * ch[1]! + 0.0722 * ch[2]!;
+          };
+          const contrast = (fg: [number, number, number], bg: [number, number, number]) => {
+            const l1 = relLum(...fg);
+            const l2 = relLum(...bg);
+            return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          };
+
+          const out: Record<string, { color: string; bg: string; border: string; lightContrast: number }> = {};
+          for (const el of Array.from(document.querySelectorAll('.controls-task-pair-status-badge')) as HTMLElement[]) {
+            const key = el.dataset.selectedCheck ? `selected:${el.dataset.selectedCheck}` : (el.dataset.taskPairStatus ?? '');
+            const cs = getComputedStyle(el);
+            const fg = parseRgba(cs.color);
+            const bg = parseRgba(cs.backgroundColor);
+            // Composite against light surface (#f8fafc) for light-mode AA check
+            const effBg: [number, number, number] = [
+              Math.round(bg[0] * bg[3] + 248 * (1 - bg[3])),
+              Math.round(bg[1] * bg[3] + 250 * (1 - bg[3])),
+              Math.round(bg[2] * bg[3] + 252 * (1 - bg[3])),
+            ];
+            out[key] = {
+              color: cs.color,
+              bg: cs.backgroundColor,
+              border: cs.borderColor,
+              lightContrast: contrast([fg[0], fg[1], fg[2]], effBg),
+            };
+          }
+          return out;
+        });
+
+        // Distinct semantic colors across categories
+        const distinctColors = new Set([
+          styles.working!.color,
+          styles.in_audit!.color,
+          styles.awaiting_audit!.color,
+          styles.rework!.color,
+          styles.passed!.color,
+          styles.paused!.color,
+          styles.cancelled!.color,
+        ]);
+        expect(distinctColors.size, `[${theme}] expected >= 6 distinct semantic text colors`).toBeGreaterThanOrEqual(6);
+
+        // Waiting variants share the neutral slate group and differ from working
+        expect(styles.paused!.color).toBe(styles.queued!.color);
+        expect(styles.waiting_dependencies!.color).toBe(styles.paused!.color);
+        expect(styles.waiting_for_dependencies!.color).toBe(styles.paused!.color);
+        expect(styles.paused!.color).not.toBe(styles.working!.color);
+        expect(styles.resuming!.color).toBe(styles.working!.color);
+        expect(styles.failed!.color).toBe(styles.cancelled!.color);
+
+        // Unknown status falls back safely and selected row keeps badge styling intact
+        expect(styles.unknown_custom_status!.color).toBeTruthy();
+        expect(styles['selected:paused']!.color).toBe(styles.paused!.color);
+        expect(styles['selected:paused']!.bg).toBe(styles.paused!.bg);
+
+        if (theme === 'light') {
+          for (const st of renderStatuses) {
+            expect(styles[st]!.lightContrast, `light contrast for ${st}`).toBeGreaterThanOrEqual(4.5);
+          }
+        }
+
+        await page.close();
+      }
+    } finally {
+      await browser.close();
+    }
   });
 });

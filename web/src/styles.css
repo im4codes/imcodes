@@ -6860,7 +6860,21 @@ html.pro-unlocked .login-brand-logo {
 .mobile-server-menu-body { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-rows: max-content; align-content: start; flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.24) transparent; }
 .mobile-server-menu-language { flex: 0 0 auto; min-width: 0; padding: 10px 12px; border-top: 1px solid rgba(255, 255, 255, 0.10); background: #14181f; }
 .controls-task-pair-title { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: #e2e8f0; }
-.controls-task-pair-status-badge { box-sizing: border-box; flex: 0 0 auto; min-width: 64px; max-width: 148px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 7px; border: 1px solid rgb(125 211 252 / 28%); border-radius: 999px; background: rgb(15 23 42 / 64%); color: #bae6fd; font-size: 10px; line-height: 1.35; }
+.controls-task-pair-status-badge { box-sizing: border-box; flex: 0 0 auto; min-width: 64px; max-width: 148px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 7px; border: 1px solid var(--task-pair-status-border, rgba(148, 163, 184, 0.42)); border-radius: 999px; background: var(--task-pair-status-bg, rgba(71, 85, 105, 0.28)); color: var(--task-pair-status-text, #cbd5e1); font-size: 10px; font-weight: 600; line-height: 1.35; }
+.controls-task-pair-status-badge[data-task-pair-status="working"],
+.controls-task-pair-status-badge[data-task-pair-status="resuming"] { --task-pair-status-text: var(--status-active-text); --task-pair-status-border: var(--status-active-border); --task-pair-status-bg: var(--status-active-bg); }
+.controls-task-pair-status-badge[data-task-pair-status="in_audit"] { --task-pair-status-text: var(--status-audit-text); --task-pair-status-border: var(--status-audit-border); --task-pair-status-bg: var(--status-audit-bg); }
+.controls-task-pair-status-badge[data-task-pair-status="awaiting_audit"],
+.controls-task-pair-status-badge[data-task-pair-status="awaiting_brain_decision"] { --task-pair-status-text: var(--supervision-needs-input-text); --task-pair-status-border: var(--supervision-needs-input-border); --task-pair-status-bg: var(--supervision-needs-input-bg); }
+.controls-task-pair-status-badge[data-task-pair-status="rework"] { --task-pair-status-text: var(--status-rework-text); --task-pair-status-border: var(--status-rework-border); --task-pair-status-bg: rgba(146, 64, 14, 0.24); }
+.controls-task-pair-status-badge[data-task-pair-status="passed"] { --task-pair-status-text: var(--status-pass-text); --task-pair-status-border: var(--status-pass-border); --task-pair-status-bg: rgba(6, 95, 70, 0.24); }
+.controls-task-pair-status-badge[data-task-pair-status="done"] { --task-pair-status-text: var(--status-done-text); --task-pair-status-border: var(--status-done-border); --task-pair-status-bg: var(--status-done-bg); }
+.controls-task-pair-status-badge[data-task-pair-status="queued"],
+.controls-task-pair-status-badge[data-task-pair-status="paused"],
+.controls-task-pair-status-badge[data-task-pair-status="waiting_dependencies"],
+.controls-task-pair-status-badge[data-task-pair-status="waiting_for_dependencies"] { --task-pair-status-text: #cbd5e1; --task-pair-status-border: rgba(148, 163, 184, 0.48); --task-pair-status-bg: rgba(71, 85, 105, 0.26); }
+.controls-task-pair-status-badge[data-task-pair-status="cancelled"],
+.controls-task-pair-status-badge[data-task-pair-status="failed"] { --task-pair-status-text: var(--status-cancelled-text); --task-pair-status-border: var(--status-cancelled-border); --task-pair-status-bg: rgba(127, 29, 29, 0.26); }
 .layout-mobile .sidebar { display: none; }
 .layout-mobile .mobile-server-bar { display: flex; }
 .layout-mobile .mobile-sidebar-toggle { display: block; }

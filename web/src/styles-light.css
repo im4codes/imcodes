@@ -2043,9 +2043,33 @@ html[data-theme="light"] .task-pair-card-history-status.status-cancelled {
 }
 
 html[data-theme="light"] .controls-task-pair-status-badge {
-  background: #e0f2fe;
-  border-color: rgba(2, 132, 199, 0.34);
-  color: #0369a1;
+  background: var(--task-pair-status-bg, #eef2f6);
+  border-color: var(--task-pair-status-border, rgba(15, 23, 42, 0.22));
+  color: var(--task-pair-status-text, #334155);
+}
+
+html[data-theme="light"] .controls-task-pair-status-badge[data-task-pair-status="queued"],
+html[data-theme="light"] .controls-task-pair-status-badge[data-task-pair-status="paused"],
+html[data-theme="light"] .controls-task-pair-status-badge[data-task-pair-status="waiting_dependencies"],
+html[data-theme="light"] .controls-task-pair-status-badge[data-task-pair-status="waiting_for_dependencies"] {
+  --task-pair-status-text: #334155;
+  --task-pair-status-border: rgba(15, 23, 42, 0.22);
+  --task-pair-status-bg: #eef2f6;
+}
+
+html[data-theme="light"] .controls-task-pair-status-badge[data-task-pair-status="rework"] {
+  --task-pair-status-text: #9a3412;
+  --task-pair-status-border: rgba(194, 65, 12, 0.40);
+  --task-pair-status-bg: #ffedd5;
+}
+
+html[data-theme="light"] .controls-task-pair-status-badge[data-task-pair-status="passed"] {
+  --task-pair-status-bg: #d1fae5;
+}
+
+html[data-theme="light"] .controls-task-pair-status-badge[data-task-pair-status="cancelled"],
+html[data-theme="light"] .controls-task-pair-status-badge[data-task-pair-status="failed"] {
+  --task-pair-status-bg: #fee2e2;
 }
 
 /* Sticky agent todo card */
