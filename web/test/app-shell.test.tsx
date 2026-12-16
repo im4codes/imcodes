@@ -30653,4 +30653,191 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       view.unmount();
     }
   }, 20_000);
+
+  it('cancels deferred async navigation focus on pre-mount Tab, plain button click, or opening FileBrowser/Settings, while preserving pre-existing overlay recovery and re-enabling focus on next explicit switch', async () => {
+    syncedPrefs.enabled = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const now = Date.now();
+    let resolveSrv2Sessions: ((val: unknown) => void) | null = null;
+    const srv1Sessions = [
+      { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+      { name: 'deck_beta_brain', project_name: 'beta', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+    ];
+    const srv2Sessions = [
+      { name: 'deck_gamma_brain', project_name: 'gamma', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+    ];
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        const base = serverList().servers[0];
+        return {
+          servers: [
+            base,
+            { ...base, id: 'srv-2', name: 'Server Two' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') return { sessions: srv1Sessions };
+      if (path === '/api/server/srv-2/sessions') {
+        return await new Promise((resolve) => {
+          resolveSrv2Sessions = resolve;
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const aggPrefPayload = JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'Alpha Server', label: 'Alpha', project: 'alpha', agentType: 'codex-sdk', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_gamma_brain', serverName: 'Server Two', label: 'Gamma', project: 'gamma', agentType: 'codex-sdk', addedAt: 2 },
+        ],
+      },
+      t: now,
+    });
+    syncedPrefs.get.mockImplementation(async (key: string) => (
+      key === WORKSPACE_AGGREGATE_PREF_KEY ? { value: aggPrefPayload } : null
+    ));
+    localStorage.setItem(`rcc_sync_user-1:${WORKSPACE_AGGREGATE_PREF_KEY}`, aggPrefPayload);
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      const alphaComposer = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(alphaComposer));
+
+      // Enter Aggregate Workspace via Alt+i
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', code: 'KeyI', altKey: true, bubbles: true, cancelable: true }));
+      });
+      const workspaceAlpha = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(workspaceAlpha));
+
+      // 1. Pre-mount Tab + focusing plain sidebar button cancels deferred navigation focus across ref register, effect, and WS session_list
+      resolveSrv2Sessions = null;
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(resolveSrv2Sessions).toBeTypeOf('function'));
+      const sidebarBtn = screen.getByText('server-toggle-sidebar');
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true }));
+        sidebarBtn.focus();
+      });
+      expect(document.activeElement).toBe(sidebarBtn);
+
+      await act(async () => {
+        resolveSrv2Sessions!({ sessions: srv2Sessions });
+      });
+      await screen.findByTestId('pane-composer-deck_gamma_brain');
+      act(() => {
+        wsInstances[wsInstances.length - 1]?.emit({ type: 'session_list', sessions: srv2Sessions });
+      });
+      await new Promise((r) => setTimeout(r, 180));
+      expect(document.activeElement).toBe(sidebarBtn);
+
+      // Next explicit shortcut switch back to srv-1/alpha focuses normally
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      const backToAlpha1 = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(backToAlpha1));
+
+      // 2. Clicking a plain button before async mount cancels deferred focus; next switch still works
+      resolveSrv2Sessions = null;
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(resolveSrv2Sessions).toBeTypeOf('function'));
+      fireEvent.click(screen.getByText('server-toggle-sidebar'));
+      const toggleAfterClick = screen.getByText('server-toggle-sidebar');
+      toggleAfterClick.focus();
+      expect(document.activeElement).toBe(toggleAfterClick);
+
+      await act(async () => {
+        resolveSrv2Sessions!({ sessions: srv2Sessions });
+      });
+      await screen.findByTestId('pane-composer-deck_gamma_brain');
+      await new Promise((r) => setTimeout(r, 180));
+      expect(document.activeElement).toBe(toggleAfterClick);
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      const backToAlpha2 = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(backToAlpha2));
+
+      // 3. Opening FileBrowser after starting a tab switch cancels pending auto-focus even after FileBrowser closes
+      fireEvent.click(screen.getByText('server-select-srv-1'));
+      const alphaBeforeFb = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(alphaBeforeFb));
+
+      act(() => {
+        fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
+        fireEvent.click(screen.getByTitle('picker.files'));
+      });
+      expect(await screen.findByTestId('file-browser')).toBeTruthy();
+      expect(document.activeElement).not.toBe(screen.getByTestId('pane-composer-deck_beta_brain'));
+
+      const fbCloseBtn = screen.getByText('file-close');
+      fbCloseBtn.focus();
+      fireEvent.click(fbCloseBtn);
+      await waitFor(() => expect(screen.queryByTestId('file-browser')).toBeNull());
+      await new Promise((r) => setTimeout(r, 120));
+      expect(document.activeElement).not.toBe(screen.getByTestId('pane-composer-deck_beta_brain'));
+
+      // Re-enter Aggregate Workspace; next explicit switch focuses cleanly
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', code: 'KeyI', altKey: true, bubbles: true, cancelable: true }));
+      });
+      const backToAlpha3 = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(backToAlpha3));
+
+      // 4. Opening Settings after starting navigation cancels recovery even after Settings closes
+      resolveSrv2Sessions = null;
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(resolveSrv2Sessions).toBeTypeOf('function'));
+      act(() => {
+        window.dispatchEvent(new CustomEvent('imcodes:open-settings'));
+      });
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+
+      await act(async () => {
+        resolveSrv2Sessions!({ sessions: srv2Sessions });
+      });
+      const gammaAfterSettings = await screen.findByTestId('pane-composer-deck_gamma_brain');
+      const settingsBackBtn = screen.getByText('settings-back');
+      settingsBackBtn.focus();
+      fireEvent.click(settingsBackBtn);
+      await waitFor(() => expect(screen.queryByTestId('settings-page-overlay')).toBeNull());
+      await new Promise((r) => setTimeout(r, 120));
+      expect(document.activeElement).not.toBe(gammaAfterSettings);
+
+      // Next explicit switch out of Aggregate Workspace to same-server beta tab while FileBrowser was ALREADY open
+      // recovers focus once when that pre-existing FileBrowser closes
+      fireEvent.click(screen.getByText('server-select-srv-1'));
+      fireEvent.click(await screen.findByText('tabs-select-deck_alpha_brain'));
+      const alphaBeforePreFb = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(alphaBeforePreFb));
+      fireEvent.click(screen.getByTitle('picker.files'));
+      expect(await screen.findByTestId('file-browser')).toBeTruthy();
+      fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true'));
+      fireEvent.click(screen.getByText('file-close'));
+      await waitFor(() => expect(screen.queryByTestId('file-browser')).toBeNull());
+      const betaAfterPreExistingFb = screen.getByTestId('pane-composer-deck_beta_brain');
+      await waitFor(() => expect(document.activeElement).toBe(betaAfterPreExistingFb));
+    } finally {
+      syncedPrefs.enabled = false;
+      view.unmount();
+    }
+  }, 25_000);
 });

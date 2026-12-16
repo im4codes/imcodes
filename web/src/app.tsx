@@ -1932,7 +1932,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sessionName: string,
     options?: { isFallbackRecovery?: boolean; pendingNavSeq?: number },
   ) => void>(() => {});
-  const armServerSwitchFocusGuardRef = useRef<(options?: { exitingDashboard?: boolean }) => void>(() => {});
+  const armServerSwitchFocusGuardRef = useRef<(options?: {
+    exitingDashboard?: boolean;
+    serverId?: string | null;
+    sessionName?: string | null;
+    subId?: string | null;
+  }) => void>(() => {});
   const isWorkspaceSharedServerNavRef = useRef<(serverId: string) => boolean>(() => false);
   const sharedSubProbeSeqRef = useRef(0);
   const hasAnyKnownServerInventoryNavRef = useRef<() => boolean>(() => false);
@@ -5169,14 +5174,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           if (navigableMapped.some((session) => session.name === pendingAgg.sessionName)) {
             pendingAggregateTargetRef.current = null;
             if (activeSessionRef.current !== pendingAgg.sessionName) {
-              selectMainSessionTabNavRef.current(pendingAgg.sessionName);
+              selectMainSessionTabNavRef.current(pendingAgg.sessionName, { preserveAutoFocusState: true });
             }
           }
           // Otherwise keep pendingAgg until authoritative WS session_list settles.
         } else if (pendingCandidate && pendingCandidate.serverId === targetServerId) {
           if (!pendingCandidate.incognito && restConfirmedNormalNames.includes(pendingCandidate.sessionName)) {
             pendingDashboardTabCandidateRef.current = null;
-            selectMainSessionTabNavRef.current(pendingCandidate.sessionName);
+            selectMainSessionTabNavRef.current(pendingCandidate.sessionName, { preserveAutoFocusState: true });
           }
           // Otherwise keep pendingCandidate until authoritative WS session_list settles:
           // REST cannot confirm incognito rows or cached normal rows omitted from DB rows.
@@ -8215,6 +8220,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const wasPinned = isSubSessionPinnedPanel(id);
     const next = new Set(openSubIdsRef.current);
     if (next.has(id) && !wasPinned && focusedSubIdRef.current !== id) {
+      armServerSwitchFocusGuardRef.current({ subId: id });
       bringSubToFront(id);
       scheduleSubChatScrollToBottom(id);
       return;
@@ -8224,12 +8230,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const willOpen = !next.has(id) || wasPinned;
 
     if (willOpen) {
+      armServerSwitchFocusGuardRef.current({ subId: id });
       next.add(id);
       setOpenSubIds(next);
       if (wasPinned) unpinSubSessionPanel(id);
       bringSubToFront(id);
       scheduleSubChatScrollToBottom(id);
     } else {
+      armServerSwitchFocusGuardRef.current({ subId: null });
       next.delete(id);
       setOpenSubIds(next);
       removeDesktopWindow(DESKTOP_WINDOW_IDS.subSession(id));
@@ -9113,7 +9121,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     cancelInFlightSharedOpen({ preserveSharedRoute: keepsSharedRoute, sessionName: name });
   }, [cancelInFlightSharedOpen, selectedShareTarget]);
 
-  const selectMainSessionTab = useCallback((name: string) => {
+  const selectMainSessionTab = useCallback((
+    name: string,
+    options?: { preserveAutoFocusState?: boolean; focusGuardAlreadyArmed?: boolean },
+  ) => {
     pendingDashboardTabCandidateRef.current = null;
     const serverId = selectedServerIdRef.current;
     if (serverId && isActiveRestrictedSharedServer({
@@ -9152,7 +9163,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && selectedSharedEntryIdRef.current === targetEntry.id,
       );
       if (targetEntry && !alreadyOpenMain && !alreadyOpenSubParent) {
-        armServerSwitchFocusGuardRef.current();
+        if (!options?.preserveAutoFocusState && !options?.focusGuardAlreadyArmed) {
+          armServerSwitchFocusGuardRef.current({ serverId, sessionName: name });
+        }
         if (aggregateViewActiveRef.current) {
           openWorkspaceSharedTargetRef.current(targetEntry, serverId, name);
         } else {
@@ -9167,7 +9180,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (targetEntry && (alreadyOpenMain || alreadyOpenSubParent)) {
         // Explicit click back onto the already-active shared tab MUST cancel any
         // slower in-flight switch (e.g. A -> slow B -> A) while preserving route.
-        armServerSwitchFocusGuardRef.current();
+        if (!options?.preserveAutoFocusState && !options?.focusGuardAlreadyArmed) {
+          armServerSwitchFocusGuardRef.current({ serverId, sessionName: name });
+        }
         cancelInFlightSharedOpen({ preserveSharedRoute: true, sessionName: name });
         if (name === activeSessionRef.current) {
           closeAllSubSessionWindows();
@@ -9190,7 +9205,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
 
     claimExplicitSessionNavigation(name);
-    armServerSwitchFocusGuardRef.current();
+    if (!options?.preserveAutoFocusState && !options?.focusGuardAlreadyArmed) {
+      armServerSwitchFocusGuardRef.current({ serverId, sessionName: name });
+    }
     if (aggregateViewActiveRef.current) {
       if (serverId) explicitSelectionServerRef.current = serverId;
       if (name === activeSessionRef.current) {
@@ -9227,6 +9244,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ) {
         setActiveSession(sub.parentSession, { keepSubWindows: true, remember: false });
       }
+      armServerSwitchFocusGuardRef.current({ subId: sub.id });
       openSubSessionWindow(sub.id);
       return;
     }
@@ -9243,6 +9261,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ) {
       setActiveSession(sub.parentSession, { keepSubWindows: true });
     }
+    armServerSwitchFocusGuardRef.current({ subId: sub.id });
     openSubSessionWindow(sub.id);
   }, [claimExplicitSessionNavigation, openSubSessionWindow, routeSubSessionOpenIfRestricted, setActiveSession]);
 
@@ -10930,6 +10949,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   handleOpenSharedEntryLatestRef.current = handleOpenSharedEntry;
 
   const openSharedServerEntryPreferringLast = useCallback((entry: SharedEntrySummary) => {
+    armServerSwitchFocusGuardRef.current({
+      exitingDashboard: manualDashboardRef.current,
+      serverId: entry.serverId,
+    });
     const plan = resolvePreferredSharedEntryPlan(
       sharedEntriesRef.current,
       entry.serverId,
@@ -12490,11 +12513,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const updated = { ...prev, [activeSession]: next };
       localStorage.setItem('rcc_viewModes', JSON.stringify(updated));
       if (next === 'chat') {
+        armServerSwitchFocusGuardRef.current({ sessionName: activeSession });
         requestAnimationFrame(() => {
           chatScrollFnsRef.current.get(activeSession)?.();
           // Steal focus from xterm textarea so it stops capturing keystrokes in chat mode.
           // Only on desktop — on mobile we don't want to pop up the keyboard automatically.
-          if (!isMobileRef.current) {
+          if (!isMobileRef.current && !navAutoFocusEpochRef.current.cancelled) {
             focusComposerElement(inputRefsMap.current.get(activeSession));
           }
         });
@@ -13342,7 +13366,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           pendingAggregateTargetRef.current = null;
           if (postMergeNavigable.some((s) => s.name === pendingAgg.sessionName)) {
             if (activeSessionRef.current !== pendingAgg.sessionName) {
-              selectMainSessionTabNavRef.current(pendingAgg.sessionName);
+              selectMainSessionTabNavRef.current(pendingAgg.sessionName, { preserveAutoFocusState: true });
             }
           } else if (
             aggregateViewActiveRef.current
@@ -13366,7 +13390,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           pendingDashboardTabCandidateRef.current = null;
           if (postMergeNavigable.some((s) => s.name === pendingCandidate.sessionName)) {
             if (activeSessionRef.current !== pendingCandidate.sessionName) {
-              selectMainSessionTabNavRef.current(pendingCandidate.sessionName);
+              selectMainSessionTabNavRef.current(pendingCandidate.sessionName, { preserveAutoFocusState: true });
             }
           } else {
             const disappearedActive = Boolean(
@@ -16000,8 +16024,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       preserveDashboardTabCandidate?: boolean;
       preserveAggregateView?: boolean;
       skipLeavePersist?: boolean;
+      preserveAutoFocusState?: boolean;
+      focusGuardAlreadyArmed?: boolean;
     },
   ) => {
+    if (!options?.preserveAutoFocusState && !options?.focusGuardAlreadyArmed) {
+      armServerSwitchFocusGuardRef.current({
+        exitingDashboard: manualDashboard,
+        serverId,
+        sessionName: options?.targetSessionName ?? null,
+      });
+    }
     const wasAggregateView = aggregateViewActiveRef.current;
     if (!options?.preserveAggregateView) {
       pendingAggregateTargetRef.current = null;
@@ -16141,11 +16174,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (pendingSharedUpload.serverId !== selectedServerIdRef.current) {
       if (hasPendingSharedModal) return;
       handleSelectServerForShare(pendingSharedUpload.serverId);
-      selectMainSessionTab(pendingSharedUpload.sessionName);
+      selectMainSessionTab(pendingSharedUpload.sessionName, { preserveAutoFocusState: true });
       return;
     }
     if (pendingSharedUpload.sessionName !== activeSession) {
-      selectMainSessionTab(pendingSharedUpload.sessionName);
+      selectMainSessionTab(pendingSharedUpload.sessionName, { preserveAutoFocusState: true });
     }
   }, [activeSession, activeSharedUploadId, handleSelectServerForShare, hasPendingSharedModal, pendingSharedUpload, selectMainSessionTab]);
 
@@ -19165,6 +19198,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
     lastAutoFocusedRef.current = null;
+    armServerSwitchFocusGuardRef.current({ subId: null });
     setSubQuickFocusTick((prev) => prev + 1);
   }, []);
   const toggleCurrentServerRemoteDesktop = useCallback(async (eventTarget: EventTarget | null) => {
@@ -19250,6 +19284,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   toggleCurrentServerRemoteDesktopRef.current = toggleCurrentServerRemoteDesktop;
   const returnToMainWindow = useCallback(() => {
     if (isMobileRef.current) return;
+    armServerSwitchFocusGuardRef.current({ subId: null });
     if (typeof document !== 'undefined' && document.fullscreenElement && typeof document.exitFullscreen === 'function') {
       void document.exitFullscreen().catch(() => {});
     }
@@ -19626,7 +19661,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [clearFailedPendingSharedNav]);
   openWorkspaceSharedTargetRef.current = openWorkspaceSharedTarget;
 
-  const selectAggregateTab = useCallback((tab: ResolvedWorkspaceAggregateTab) => {
+  const selectAggregateTab = useCallback((
+    tab: ResolvedWorkspaceAggregateTab,
+    options?: { preserveAutoFocusState?: boolean },
+  ) => {
     if (tab.serverMissing) {
       showErrorToast(trans('workspace.server_missing'));
       return;
@@ -19661,7 +19699,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setManualDashboard(false);
     setAggregateViewActive(true);
     setWorkspaceFailedTarget(null);
-    armServerSwitchFocusGuardRef.current({ exitingDashboard: true });
+    if (!options?.preserveAutoFocusState) {
+      armServerSwitchFocusGuardRef.current({
+        exitingDashboard: true,
+        serverId: tab.serverId,
+        sessionName: tab.sessionName,
+      });
+    }
     if (isSharedServer && resolvedSharedEntry) {
       if (
         tab.serverId === selectedServerIdRef.current
@@ -19670,7 +19714,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ) {
         cancelMismatchedWorkspaceSharedOpen(resolvedSharedEntry.id, tab.sessionName);
         if (sessionsRef.current.some((s) => s.name === tab.sessionName)) {
-          selectMainSessionTabNavRef.current(tab.sessionName);
+          selectMainSessionTabNavRef.current(tab.sessionName, {
+            focusGuardAlreadyArmed: true,
+            ...(options?.preserveAutoFocusState ? { preserveAutoFocusState: true } : {}),
+          });
         } else {
           setActiveSession(tab.sessionName, { remember: false });
         }
@@ -19688,7 +19735,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setActiveSession(tab.sessionName, { remember: false });
       } else {
         pendingAggregateTargetRef.current = null;
-        selectMainSessionTabNavRef.current(tab.sessionName);
+        selectMainSessionTabNavRef.current(tab.sessionName, {
+          focusGuardAlreadyArmed: true,
+          ...(options?.preserveAutoFocusState ? { preserveAutoFocusState: true } : {}),
+        });
       }
       return;
     }
@@ -19696,6 +19746,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     void handleSelectServerNavRef.current(tab.serverId, tab.serverName, {
       targetSessionName: tab.sessionName,
       preserveAggregateView: true,
+      focusGuardAlreadyArmed: true,
+      ...(options?.preserveAutoFocusState ? { preserveAutoFocusState: true } : {}),
     });
   }, [cancelMismatchedWorkspaceSharedOpen, isWorkspaceSharedServer, openWorkspaceSharedTarget, setActiveSession, setAggregateViewActive, showErrorToast, trans]);
   const selectAggregateTabRef = useRef(selectAggregateTab);
@@ -20002,7 +20054,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ?? resolvedAggregateTabs.find((t) => isSelectableTarget(t) && !t.sessionMissing)
       ?? resolvedAggregateTabs.find((t) => isSelectableTarget(t));
     if (nextTarget) {
-      selectAggregateTab(nextTarget);
+      selectAggregateTab(nextTarget, { preserveAutoFocusState: true });
       return;
     }
     pendingAggregateTargetRef.current = null;
@@ -20062,7 +20114,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ?? resolvedAggregateTabs.find((t) => !t.serverMissing)
         ?? resolvedAggregateTabs[0];
       if (target && !target.serverMissing) {
-        selectAggregateTab(target);
+        selectAggregateTab(target, { preserveAutoFocusState: true });
       }
     }
   }, [
@@ -20114,23 +20166,54 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const serverSwitchFocusGuardRef = useRef<{ token: number; cleanup: () => void; markFocused?: () => void } | null>(null);
   const serverSwitchFocusTokenRef = useRef(0);
   const serverSwitchFocusReassertRef = useRef<(() => void) | null>(null);
+  const navAutoFocusEpochRef = useRef<{
+    id: number;
+    serverId: string | null;
+    sessionName: string | null;
+    subId: string | null;
+    cancelled: boolean;
+    wasBlockedOnStart: boolean;
+  }>({
+    id: 0,
+    serverId: null,
+    sessionName: null,
+    subId: null,
+    cancelled: false,
+    wasBlockedOnStart: false,
+  });
   const pendingAutoFocusTargetRef = useRef<{ key: string; sessionName: string; isSub: boolean } | null>(null);
   const attemptAutoFocusForTargetRef = useRef<(target: { key: string; sessionName: string; isSub: boolean } | null) => boolean>(() => false);
 
-  const cancelServerSwitchFocusGuard = useCallback(() => {
+  const cancelServerSwitchFocusGuard = useCallback((options?: { userCancelled?: boolean }) => {
     serverSwitchFocusTokenRef.current += 1;
     serverSwitchFocusReassertRef.current = null;
+    if (options?.userCancelled) {
+      navAutoFocusEpochRef.current.cancelled = true;
+    }
     const active = serverSwitchFocusGuardRef.current;
     serverSwitchFocusGuardRef.current = null;
     active?.cleanup();
   }, []);
 
-  const armServerSwitchFocusGuard = useCallback((options?: { exitingDashboard?: boolean }) => {
+  const armServerSwitchFocusGuard = useCallback((options?: {
+    exitingDashboard?: boolean;
+    serverId?: string | null;
+    sessionName?: string | null;
+    subId?: string | null;
+  }) => {
     cancelServerSwitchFocusGuard();
+    const blockedOnStart = hasBlockingComposerOverlayRef.current || hasDomBlockingOverlay();
+    navAutoFocusEpochRef.current = {
+      id: navAutoFocusEpochRef.current.id + 1,
+      serverId: options?.serverId !== undefined ? options.serverId : (selectedServerIdRef.current ?? null),
+      sessionName: options?.sessionName ?? null,
+      subId: options?.subId ?? null,
+      cancelled: false,
+      wasBlockedOnStart: blockedOnStart,
+    };
     if (
       isMobileRef.current
-      || hasBlockingComposerOverlayRef.current
-      || hasDomBlockingOverlay()
+      || blockedOnStart
       || (!options?.exitingDashboard && manualDashboardRef.current)
     ) {
       return;
@@ -20151,18 +20234,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     let hasFocusedExpected = false;
 
     const reassertIfEligible = () => {
-      if (disposed || serverSwitchFocusTokenRef.current !== token) return;
+      if (disposed || serverSwitchFocusTokenRef.current !== token || navAutoFocusEpochRef.current.cancelled) return;
       const curActive = document.activeElement;
       if (curActive && isProtectedFocusTarget(curActive)) {
-        cancelServerSwitchFocusGuard();
+        cancelServerSwitchFocusGuard({ userCancelled: true });
         return;
       }
-      if (
-        isMobileRef.current
-        || hasBlockingComposerOverlayRef.current
-        || hasDomBlockingOverlay()
-        || manualDashboardRef.current
-      ) {
+      if (hasBlockingComposerOverlayRef.current || hasDomBlockingOverlay()) {
+        if (!navAutoFocusEpochRef.current.wasBlockedOnStart) {
+          cancelServerSwitchFocusGuard({ userCancelled: true });
+        }
+        return;
+      }
+      if (isMobileRef.current || manualDashboardRef.current) {
         return;
       }
       const target = pendingAutoFocusTargetRef.current;
@@ -20174,7 +20258,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
 
     const scheduleCheck = () => {
-      if (disposed || serverSwitchFocusTokenRef.current !== token) return;
+      if (disposed || serverSwitchFocusTokenRef.current !== token || navAutoFocusEpochRef.current.cancelled) return;
       queueMicrotask(reassertIfEligible);
       if (typeof requestAnimationFrame === 'function') {
         if (rafId !== null && typeof cancelAnimationFrame === 'function') {
@@ -20187,19 +20271,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     };
 
-    const onPointerDown = (e: Event) => {
+    const onPointerDownOrClick = (e: Event) => {
       const targetEl = e.target as Element | null;
       if (
         targetEl?.closest?.('.floating-panel, [role="dialog"], [aria-modal="true"], [data-shortcut-recording="true"]')
         || !targetEl?.closest?.('[contenteditable="true"], .session-input')
       ) {
-        cancelServerSwitchFocusGuard();
+        cancelServerSwitchFocusGuard({ userCancelled: true });
       }
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Tab') {
-        cancelServerSwitchFocusGuard();
+        cancelServerSwitchFocusGuard({ userCancelled: true });
       }
     };
 
@@ -20213,11 +20297,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
       if (isProtectedFocusTarget(targetEl)) {
-        cancelServerSwitchFocusGuard();
+        cancelServerSwitchFocusGuard({ userCancelled: true });
         return;
       }
-      if (hasFocusedExpected && !targetEl.closest?.('.session-pane-inactive, [data-visible="false"]')) {
-        cancelServerSwitchFocusGuard();
+      if (
+        hasFocusedExpected
+          ? !targetEl.closest?.('.session-pane-inactive, [data-visible="false"]')
+          : !targetEl.closest?.('.session-pane-inactive, [data-visible="false"], .xterm-helper-textarea')
+      ) {
+        cancelServerSwitchFocusGuard({ userCancelled: true });
       }
     };
 
@@ -20229,7 +20317,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       scheduleCheck();
     };
 
-    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('pointerdown', onPointerDownOrClick, true);
+    document.addEventListener('click', onPointerDownOrClick, true);
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('focusin', onFocusIn, true);
     document.addEventListener('focusout', onFocusOut, true);
@@ -20246,7 +20335,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         cancelAnimationFrame(rafId);
         rafId = null;
       }
-      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('pointerdown', onPointerDownOrClick, true);
+      document.removeEventListener('click', onPointerDownOrClick, true);
       document.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('focusin', onFocusIn, true);
       document.removeEventListener('focusout', onFocusOut, true);
@@ -20304,16 +20394,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       nonce: (prev?.nonce ?? 0) + 1,
     }));
     if (targetSharedEntry) {
-      armServerSwitchFocusGuard();
+      armServerSwitchFocusGuard({ serverId: targetServer.id });
       pendingServerSwitchScrollRef.current = targetServer.id;
       void handleOpenSharedEntryNavRef.current(targetSharedEntry, {
         preferredSessionName: targetPlan?.preferredSessionName,
         fallbackEntry: targetPlan?.fallbackEntry,
       });
     } else {
-      armServerSwitchFocusGuard();
+      armServerSwitchFocusGuard({ serverId: targetServer.id });
       pendingServerSwitchScrollRef.current = targetServer.id;
-      void handleSelectServerNavRef.current(targetServer.id, targetServer.name);
+      void handleSelectServerNavRef.current(targetServer.id, targetServer.name, { focusGuardAlreadyArmed: true });
     }
   }, [armServerSwitchFocusGuard]);
 
@@ -20622,10 +20712,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (!targetSub) return;
         lastAutoFocusedRef.current = null;
         if (openSubIdsRef.current.has(targetSub.id)) {
+          armServerSwitchFocusGuard({ subId: null });
           minimizeSubSessionWindowRef.current(targetSub.id);
           setSubQuickFocusTick((prev) => prev + 1);
           return;
         }
+        armServerSwitchFocusGuard({ subId: targetSub.id });
         openSubSessionWindowRef.current(targetSub.id);
         setSubQuickFocusTick((prev) => prev + 1);
         if (targetSub.type === 'shell' || targetSub.type === 'script') {
@@ -20705,9 +20797,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             sessionName: candidate.name,
             incognito: candidate.incognito || isIncognitoMainSessionName(returnCtx.serverId, candidate.name),
           };
-          armServerSwitchFocusGuard({ exitingDashboard: true });
+          armServerSwitchFocusGuard({
+            exitingDashboard: true,
+            serverId: returnCtx.serverId,
+            sessionName: candidate.name,
+          });
           void handleSelectServerNavRef.current(returnCtx.serverId, liveOwnedServer.name, {
             preserveDashboardTabCandidate: true,
+            focusGuardAlreadyArmed: true,
           });
           return;
         }
@@ -21038,7 +21135,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   pendingAutoFocusTargetRef.current = autoFocusTarget;
 
   const attemptAutoFocusForTarget = useCallback((target: { key: string; sessionName: string; isSub: boolean } | null): boolean => {
-    if (!target || isMobileRef.current || hasBlockingComposerOverlayRef.current || hasDomBlockingOverlay()) {
+    if (!target || isMobileRef.current || navAutoFocusEpochRef.current.cancelled) {
+      return false;
+    }
+    if (hasBlockingComposerOverlayRef.current || hasDomBlockingOverlay()) {
+      if (!navAutoFocusEpochRef.current.wasBlockedOnStart) {
+        cancelServerSwitchFocusGuard({ userCancelled: true });
+      }
       return false;
     }
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
@@ -21070,8 +21173,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       serverSwitchFocusGuardRef.current?.markFocused?.();
     }
     return focused;
-  }, []);
+  }, [cancelServerSwitchFocusGuard]);
   attemptAutoFocusForTargetRef.current = attemptAutoFocusForTarget;
+
+  const wasBlockingComposerOverlayRef = useRef(hasBlockingComposerOverlay);
+  useEffect(() => {
+    const prevBlocked = wasBlockingComposerOverlayRef.current;
+    wasBlockingComposerOverlayRef.current = hasBlockingComposerOverlay;
+    if (hasBlockingComposerOverlay) {
+      if (!prevBlocked && !navAutoFocusEpochRef.current.wasBlockedOnStart) {
+        cancelServerSwitchFocusGuard({ userCancelled: true });
+      }
+      return;
+    }
+    navAutoFocusEpochRef.current.wasBlockedOnStart = false;
+  }, [cancelServerSwitchFocusGuard, hasBlockingComposerOverlay]);
 
   const registerComposerInputRef = useCallback((sessionName: string, el: HTMLDivElement | null, ownerKey?: string) => {
     if (el) {
@@ -21084,7 +21200,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         lastAutoFocusedRef.current = null;
       }
       const pending = pendingAutoFocusTargetRef.current;
-      if (pending && pending.sessionName === sessionName) {
+      if (pending && pending.sessionName === sessionName && !navAutoFocusEpochRef.current.cancelled) {
         attemptAutoFocusForTarget(pending);
       }
     } else {
@@ -21097,7 +21213,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [attemptAutoFocusForTarget]);
 
   useEffect(() => {
-    if (!serverSwitchFocusGuardRef.current || hasBlockingComposerOverlay) return;
+    if (!serverSwitchFocusGuardRef.current || hasBlockingComposerOverlay || navAutoFocusEpochRef.current.cancelled) return;
     serverSwitchFocusReassertRef.current?.();
   }, [
     activeSession,
@@ -21113,7 +21229,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   ]);
 
   useEffect(() => {
-    if (!autoFocusTarget || hasBlockingComposerOverlay) return;
+    if (!autoFocusTarget || navAutoFocusEpochRef.current.cancelled) return;
+    if (hasBlockingComposerOverlay) {
+      if (!navAutoFocusEpochRef.current.wasBlockedOnStart) {
+        cancelServerSwitchFocusGuard({ userCancelled: true });
+      }
+      return;
+    }
     const currentEl = inputRefsMap.current.get(autoFocusTarget.sessionName);
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
     const guardReassert = Boolean(
@@ -21145,26 +21267,39 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
 
     const attemptFocus = (): boolean => {
-      if (cancelled) return false;
+      if (cancelled || navAutoFocusEpochRef.current.cancelled) {
+        cleanupObservers();
+        return false;
+      }
       const focused = attemptAutoFocusForTarget(autoFocusTarget);
-      if (focused) {
+      if (focused || navAutoFocusEpochRef.current.cancelled) {
         cleanupObservers();
       }
       return focused;
     };
 
     const watchDomOverlayIfBlocked = () => {
-      if (cancelled || observer || typeof MutationObserver === 'undefined' || !document.body) return;
+      if (
+        cancelled
+        || observer
+        || typeof MutationObserver === 'undefined'
+        || !document.body
+        || navAutoFocusEpochRef.current.cancelled
+        || !navAutoFocusEpochRef.current.wasBlockedOnStart
+      ) {
+        return;
+      }
       if (!hasDomBlockingOverlay()) return;
       const runOverlayCheck = () => {
         overlayCheckRafId = null;
-        if (cancelled) return;
+        if (cancelled || navAutoFocusEpochRef.current.cancelled) return;
         if (!hasDomBlockingOverlay()) {
+          navAutoFocusEpochRef.current.wasBlockedOnStart = false;
           attemptFocus();
         }
       };
       observer = new MutationObserver(() => {
-        if (cancelled) return;
+        if (cancelled || navAutoFocusEpochRef.current.cancelled) return;
         if (typeof requestAnimationFrame === 'function') {
           if (overlayCheckRafId !== null) return;
           overlayCheckRafId = requestAnimationFrame(runOverlayCheck);
@@ -21182,7 +21317,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     if (!attemptFocus()) {
       watchDomOverlayIfBlocked();
-      if (typeof requestAnimationFrame === 'function') {
+      if (!navAutoFocusEpochRef.current.cancelled && typeof requestAnimationFrame === 'function') {
         rafId = requestAnimationFrame(() => {
           rafId = null;
           if (!attemptFocus()) {
@@ -21196,7 +21331,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       cancelled = true;
       cleanupObservers();
     };
-  }, [attemptAutoFocusForTarget, autoFocusTarget, hasBlockingComposerOverlay, subQuickFocusTick]);
+  }, [attemptAutoFocusForTarget, autoFocusTarget, cancelServerSwitchFocusGuard, hasBlockingComposerOverlay, subQuickFocusTick]);
 
   const showTeamDiscussionGuide = shouldShowTeamDiscussionGuide(
     teamDiscussionGuidePref,
@@ -22736,7 +22871,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               loading={sharedEntriesLoading}
               error={sharedEntriesError}
               openingEntryId={openingSharedEntryId}
-              onOpen={(entry) => void handleOpenSharedEntry(entry)}
+              onOpen={(entry) => {
+                armServerSwitchFocusGuardRef.current({ exitingDashboard: manualDashboardRef.current, serverId: entry.serverId });
+                void handleOpenSharedEntry(entry);
+              }}
               onRefresh={() => void refreshSharedEntries()}
               onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
             />
@@ -22966,7 +23104,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 sharedEntriesLoaded={sharedEntriesLoaded}
                 sharedEntriesError={sharedEntriesError}
                 openingSharedEntryId={openingSharedEntryId}
-                onOpenSharedEntry={(entry) => void handleOpenSharedEntry(entry)}
+                onOpenSharedEntry={(entry) => {
+                  armServerSwitchFocusGuardRef.current({ exitingDashboard: manualDashboardRef.current, serverId: entry.serverId });
+                  void handleOpenSharedEntry(entry);
+                }}
                 onRefreshSharedEntries={() => void refreshSharedEntries()}
                 onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
                 proUnlocked={nativeProUnlocked}
@@ -23049,6 +23190,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                         error={sharedEntriesError}
                         openingEntryId={openingSharedEntryId}
                         onOpen={(entry) => {
+                          armServerSwitchFocusGuardRef.current({ exitingDashboard: manualDashboardRef.current, serverId: entry.serverId });
                           void handleOpenSharedEntry(entry);
                           closeMobileServerMenu();
                         }}
@@ -23988,7 +24130,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     loading={sharedEntriesLoading}
                     error={sharedEntriesError}
                     openingEntryId={openingSharedEntryId}
-                    onOpen={(entry) => void handleOpenSharedEntry(entry)}
+                    onOpen={(entry) => {
+                      armServerSwitchFocusGuardRef.current({ exitingDashboard: manualDashboardRef.current, serverId: entry.serverId });
+                      void handleOpenSharedEntry(entry);
+                    }}
                     onRefresh={() => void refreshSharedEntries()}
                     onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
                   />
@@ -24925,7 +25070,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               idleFlashToken={idleFlashTokens.get(sub.sessionName) ?? 0}
               onDiff={registerDiffApplyer}
               onHistory={registerHistoryApplyer}
-              onMinimize={() => minimizeSubSessionWindow(sub.id)}
+              onMinimize={() => {
+                armServerSwitchFocusGuardRef.current({ subId: null });
+                minimizeSubSessionWindow(sub.id);
+              }}
               onClose={() => closeSubSessionAndClearMaximized(sub.id)}
               maximized={maximizedSubIds.has(sub.id)}
               onToggleMaximized={() => {
