@@ -63,6 +63,9 @@ export const ASK_ANSWER_ACK_WAIT_MS = 60_000;
 /** Bounded UTF-8 size limit for `ask.answer` REST/command payloads. */
 export const ASK_ANSWER_MAX_BYTES = 16 * 1024;
 
+/** Boolean ack flag indicating an existing claim is still in-flight (not yet settled accepted). */
+export const ASK_ANSWER_IN_PROGRESS_FIELD = 'askAnswerInProgress' as const;
+
 /** Cross-device server→browser broadcast when an interactive question is resolved. */
 export const ASK_ANSWER_RESOLVED_MSG = 'ask.answer.resolved' as const;
 

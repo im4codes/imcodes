@@ -10963,6 +10963,7 @@ describe('handleWebCommand transport queue behavior', () => {
       expect(ackCalls('cmd-evt-race-b')).toEqual([expect.objectContaining({
         status: 'error',
         error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+        askAnswerInProgress: true,
       })]);
 
       // Finish first failure ('failed') -> claim releases so a retry succeeds!
@@ -10981,6 +10982,103 @@ describe('handleWebCommand transport queue behavior', () => {
       }, serverLink as any);
       await flushAsync();
       expect(ackCalls('cmd-evt-race-retry')).toEqual([expect.objectContaining({ status: 'accepted' })]);
+
+      // Settled holder rejects later contention WITHOUT askAnswerInProgress!
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: '',
+        eventId: 'evt-only-race-1',
+        commandId: 'cmd-evt-race-after-settled',
+        answer: 'No',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-evt-race-after-settled')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+      })]);
+      expect(ackCalls('cmd-evt-race-after-settled')[0]).not.toHaveProperty('askAnswerInProgress');
+
+      // 3. Fallback session.send with askQuestionEventId (event-only "Send as message") forwards attribution on transport (direct & queued) AND process echoes
+      const sendMetaCalls: unknown[] = [];
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'deck_transport_brain',
+        send: vi.fn((_text: string, _cmdId?: string, _att?: unknown, _pre?: string, meta?: unknown) => {
+          sendMetaCalls.push(meta);
+          return 'sent';
+        }),
+        cancel: vi.fn(async () => {}),
+        pendingCount: 0,
+        pendingMessages: [],
+        pendingEntries: [],
+        pendingVersion: 1,
+        getStatus: () => 'idle',
+      });
+      const transportEmitBefore = emitMock.mock.calls.length;
+      handleWebCommand({
+        type: 'session.send',
+        sessionName: 'deck_transport_brain',
+        text: 'Fallback answer',
+        askQuestionEventId: 'evt-only-resend-1',
+        commandId: 'cmd-send-evt-only-1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendMetaCalls[0]).toMatchObject({ askQuestionEventId: 'evt-only-resend-1' });
+      expect(emitMock.mock.calls.slice(transportEmitBefore).some(([sid, type, payload]) => (
+        sid === 'deck_transport_brain'
+        && type === 'user.message'
+        && payload?.text === 'Fallback answer'
+        && payload?.askQuestionEventId === 'evt-only-resend-1'
+      ))).toBe(true);
+
+      // Transport queued send metadata also forwards askQuestionEventId
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'deck_transport_brain',
+        send: vi.fn((_text: string, _cmdId?: string, _att?: unknown, _pre?: string, meta?: unknown) => {
+          sendMetaCalls.push(meta);
+          return 'queued';
+        }),
+        cancel: vi.fn(async () => {}),
+        pendingCount: 1,
+        pendingMessages: [],
+        pendingEntries: [],
+        pendingVersion: 1,
+        getStatus: () => 'streaming',
+      });
+      handleWebCommand({
+        type: 'session.send',
+        sessionName: 'deck_transport_brain',
+        text: 'Queued fallback answer',
+        askQuestionEventId: 'evt-only-queued-1',
+        commandId: 'cmd-send-evt-queued-1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendMetaCalls[1]).toMatchObject({ askQuestionEventId: 'evt-only-queued-1' });
+
+      // Process session fallback session.send propagates askQuestionEventId onto process user.message echo
+      getTransportRuntimeMock.mockReturnValue(undefined as any);
+      getSessionMock.mockImplementation((name) => (
+        name === 'deck_proc_brain'
+          ? { name: 'deck_proc_brain', agentType: 'claude-code', runtimeType: 'process', state: 'idle' } as any
+          : { name: 'deck_transport_brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' } as any
+      ));
+      const procEmitBefore = emitMock.mock.calls.length;
+      handleWebCommand({
+        type: 'session.send',
+        sessionName: 'deck_proc_brain',
+        text: 'Process fallback answer',
+        askQuestionEventId: 'evt-only-proc-1',
+        commandId: 'cmd-send-proc-evt-1',
+      }, serverLink as any);
+      await flushAsync();
+      const procUserMsg = emitMock.mock.calls
+        .slice(procEmitBefore)
+        .find((c) => c[0] === 'deck_proc_brain' && c[1] === 'user.message');
+      expect(procUserMsg?.[2]).toMatchObject({
+        text: 'Process fallback answer',
+        askQuestionEventId: 'evt-only-proc-1',
+      });
+      getSessionMock.mockReturnValue({ name: 'deck_transport_brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' } as any);
 
       // 2. Non-text completed native tool.result ({ completed: true }) rejects both live and post-restart recovery
       const nonTextAsk = {

@@ -7507,6 +7507,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (isQuestionAuthoritative(targetServerId, failure.sessionName, failure.toolUseId, failure.eventId)) {
           return;
         }
+        if (failure.reason === 'already_answered' || failure.reason === 'in_progress') {
+          wsRef.current?.requestAskResolvedSnapshot?.();
+        }
         setAskAnswerFailure(failure);
         if (failure.reason !== 'already_answered') {
           rollbackAnsweredQuestionRef.current(failure);
@@ -24850,9 +24853,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           onSendAsMessage={(answer) => {
             const ws = wsRef.current;
             const trimmedToolUseId = askAnswerFailure.toolUseId.trim();
+            const trimmedEventId = askAnswerFailure.eventId?.trim() ?? '';
+            const sendOpts = trimmedToolUseId
+              ? { askToolUseId: trimmedToolUseId }
+              : (trimmedEventId ? { askQuestionEventId: trimmedEventId } : undefined);
             const sent = ws
-              ? (trimmedToolUseId
-                  ? ws.sendSessionMessage(askAnswerFailure.sessionName, answer, { askToolUseId: trimmedToolUseId })
+              ? (sendOpts
+                  ? ws.sendSessionMessage(askAnswerFailure.sessionName, answer, sendOpts)
                   : ws.sendSessionMessage(askAnswerFailure.sessionName, answer))
               : false;
             if (!ws || (sent as unknown) === false) {

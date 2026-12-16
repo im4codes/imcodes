@@ -6,8 +6,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { useContext } from 'preact/hooks';
 import {
   ASK_ANSWER_ACK_CAPABILITY_V1,
+  ASK_ANSWER_ACK_ERRORS,
   ASK_ANSWER_COMMAND,
   ASK_ANSWER_DELIVERY,
+  ASK_ANSWER_IN_PROGRESS_FIELD,
   ASK_ANSWER_RESOLVED_MSG,
   ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
   ASK_ANSWER_RESOLVED_SYNC_MSG,
@@ -913,6 +915,151 @@ describe('AskQuestion cross-device sync (App, timeline helpers, WsClient)', () =
       session: 'deck_b_brain',
       eventId: 'evt-empty-survive',
     }));
+  });
+
+  it('rolls back B optimistic state on askAnswerInProgress (A contention -> A fails leaves B retryable; A wins syncs Opt A) and sends askQuestionEventId on event-only fallback resend', async () => {
+    render(<App />);
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+    const wsB = wsInstances[wsInstances.length - 1]!;
+
+    act(() => {
+      wsB.emitMessage({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_a_brain', project: 'Alpha', role: 'brain', state: 'running', agentType: 'codex-sdk' },
+          { name: 'deck_b_brain', project: 'Beta', role: 'brain', state: 'running', agentType: 'codex-sdk' },
+        ],
+      });
+    });
+
+    // 1. Contention case: A holds in-flight claim -> B clicks -> receives ALREADY_ANSWERED + askAnswerInProgress: true -> B MUST roll back optimistic state!
+    wsB.askAnswer.mockReturnValueOnce({ ok: true, commandId: 'cmd-b-contend-1' });
+    act(() => {
+      wsB.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'ask.question',
+          eventId: 'evt-contend-1',
+          sessionId: 'deck_b_brain',
+          ts: Date.now(),
+          payload: {
+            toolUseId: '',
+            nonBlocking: true,
+            questions: [{ question: 'Contend?', options: [{ label: 'Opt A' }, { label: 'Opt B' }] }],
+          },
+        },
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('ask-card-evt-contend-1')).toBeTruthy());
+
+    act(() => {
+      fireEvent.click(screen.getByTestId('answer-btn-evt-contend-1'));
+    });
+    const contendKey = getPendingQuestionKey('deck_b_brain', '', 'evt-contend-1');
+    expect(dismissCtxRef.current?.closedQuestions?.get(contendKey)).toBe('answered');
+
+    wsB.requestAskResolvedSnapshot.mockClear();
+    act(() => {
+      wsB.emitMessage({
+        type: 'command.ack',
+        commandId: 'cmd-b-contend-1',
+        session: 'deck_b_brain',
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+        [ASK_ANSWER_IN_PROGRESS_FIELD]: true,
+      });
+    });
+    // Rolled back immediately on B (no permanent stale answered), AskAnswerFailedDialog offers Send as message, and snapshot was requested
+    await waitFor(() => expect(dismissCtxRef.current?.closedQuestions?.get(contendKey)).toBeUndefined());
+    expect(dismissCtxRef.current?.submittedAnswers?.get(contendKey)).toBeUndefined();
+    expect(wsB.requestAskResolvedSnapshot).toHaveBeenCalled();
+    expect(screen.getByTestId('ask-answer-failed')).toBeTruthy();
+
+    // 2. Event-only "Send as message" on failure (e.g. A also failed): disconnected stays open; connected forwards { askQuestionEventId } and keeps sibling intact!
+    act(() => {
+      wsB.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'ask.question',
+          eventId: 'evt-contend-sibling',
+          sessionId: 'deck_b_brain',
+          ts: Date.now(),
+          payload: {
+            toolUseId: '',
+            nonBlocking: true,
+            questions: [{ question: 'Sibling stays open?', options: [{ label: 'Stay' }] }],
+          },
+        },
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('ask-card-evt-contend-sibling')).toBeTruthy());
+
+    wsB.sendSessionMessage.mockReturnValueOnce(false);
+    act(() => {
+      fireEvent.click(screen.getByText('askQuestion.answerFailed.sendAsMessage'));
+    });
+    expect(wsB.sendSessionMessage).toHaveBeenCalledWith('deck_b_brain', 'Pick A', { askQuestionEventId: 'evt-contend-1' });
+    expect(screen.getByTestId('ask-answer-failed')).toBeTruthy();
+    expect(dismissCtxRef.current?.closedQuestions?.get(contendKey)).toBeUndefined();
+
+    wsB.sendSessionMessage.mockReturnValueOnce(true);
+    act(() => {
+      fireEvent.click(screen.getByText('askQuestion.answerFailed.sendAsMessage'));
+    });
+    await waitFor(() => expect(screen.queryByTestId('ask-answer-failed')).toBeNull());
+    expect(dismissCtxRef.current?.closedQuestions?.get(contendKey)).toBe('answered');
+    expect(dismissCtxRef.current?.submittedAnswers?.get(contendKey)).toBe('Pick A');
+    expect(screen.getByTestId('ask-card-evt-contend-sibling')).toBeTruthy();
+
+    // 3. When A wins after B contended -> ASK_ANSWER_RESOLVED_MSG auto-closes B's in_progress dialog and writes A's answer 'Opt A'
+    wsB.askAnswer.mockReturnValueOnce({ ok: true, commandId: 'cmd-b-contend-2' });
+    act(() => {
+      wsB.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'ask.question',
+          eventId: 'evt-contend-win',
+          sessionId: 'deck_b_brain',
+          ts: Date.now(),
+          payload: {
+            toolUseId: 'toolu_win_2',
+            nonBlocking: true,
+            questions: [{ question: 'A wins?', options: [{ label: 'Opt A' }, { label: 'Opt B' }] }],
+          },
+        },
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('ask-card-toolu_win_2')).toBeTruthy());
+    act(() => {
+      fireEvent.click(screen.getByTestId('answer-btn-toolu_win_2'));
+      wsB.emitMessage({
+        type: 'command.ack',
+        commandId: 'cmd-b-contend-2',
+        session: 'deck_b_brain',
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+        [ASK_ANSWER_IN_PROGRESS_FIELD]: true,
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('ask-answer-failed')).toBeTruthy());
+
+    act(() => {
+      wsB.emitMessage({
+        type: ASK_ANSWER_RESOLVED_MSG,
+        sessionName: 'deck_b_brain',
+        toolUseId: 'toolu_win_2',
+        eventId: 'evt-contend-win',
+        answer: 'Opt A',
+        disposition: 'answered',
+        resolvedAt: Date.now(),
+      });
+    });
+    const winKey = getPendingQuestionKey('deck_b_brain', 'toolu_win_2', 'evt-contend-win');
+    await waitFor(() => {
+      expect(screen.queryByTestId('ask-answer-failed')).toBeNull();
+      expect(dismissCtxRef.current?.closedQuestions?.get(winKey)).toBe('answered');
+      expect(dismissCtxRef.current?.submittedAnswers?.get(winKey)).toBe('Opt A');
+    });
   });
 });
 

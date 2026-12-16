@@ -213,6 +213,7 @@ import {
   ASK_ANSWER_ACK_ERRORS,
   ASK_ANSWER_COMMAND,
   ASK_ANSWER_DELIVERY,
+  ASK_ANSWER_IN_PROGRESS_FIELD,
   type AskAnswerDelivery,
 } from '../../shared/ask-answer.js';
 import { isCodexAsyncQuestionId } from '../../shared/codex-user-input.js';
@@ -6025,8 +6026,11 @@ async function handleSendBound(
   const rawCmdAskToolUseId = !isSharedParticipantActor(sharedActor) && typeof cmd.askToolUseId === 'string'
     ? cmd.askToolUseId.trim()
     : '';
+  const rawCmdAskQuestionEventId = !isSharedParticipantActor(sharedActor) && typeof cmd.askQuestionEventId === 'string'
+    ? cmd.askQuestionEventId.trim()
+    : '';
   const effectiveAskToolUseId = internalAskMetadata?.askToolUseId || rawCmdAskToolUseId || undefined;
-  const effectiveAskQuestionEventId = internalAskMetadata?.askQuestionEventId;
+  const effectiveAskQuestionEventId = internalAskMetadata?.askQuestionEventId || rawCmdAskQuestionEventId || undefined;
   const effectiveAskAnswerCommandId = internalAskMetadata?.askAnswerCommandId;
   const shareScope = cmd.shareScope && typeof cmd.shareScope === 'object'
     ? cmd.shareScope as SharedP2pRunScope
@@ -7514,10 +7518,11 @@ async function handleSendBound(
   }
 
   try {
-    const processUserMetadata = (sharedActor || effectiveAskToolUseId || effectiveAskAnswerCommandId)
+    const processUserMetadata = (sharedActor || effectiveAskToolUseId || effectiveAskQuestionEventId || effectiveAskAnswerCommandId)
       ? {
           ...(sharedActor ? { sharedActor } : {}),
           ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
+          ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
           ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
         }
       : undefined;
@@ -7632,6 +7637,8 @@ async function sendProcessSessionMessage(
       sharedActor?: SharedActorEnvelope;
       /** Question identity when this human message answers an interactive ask card. */
       askToolUseId?: string;
+      /** Timeline event identity when this human message answers an ask card without a toolUseId. */
+      askQuestionEventId?: string;
       /** Command identity of the original ask.answer attempt, when applicable. */
       askAnswerCommandId?: string;
     }>;
@@ -7937,6 +7944,8 @@ export async function sendProcessSessionMessageForAutomation(
       sharedActor?: SharedActorEnvelope;
       /** Question identity when this human message answers an interactive ask card. */
       askToolUseId?: string;
+      /** Timeline event identity when this human message answers an ask card without a toolUseId. */
+      askQuestionEventId?: string;
       /** Command identity of the original ask.answer attempt, when applicable. */
       askAnswerCommandId?: string;
     }>;
@@ -10674,7 +10683,8 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
       ...(outcome.extras ?? {}),
     });
   };
-  const fail = (error: string, opts?: { preserveClaim?: boolean }): void => settle({ status: 'error', error }, opts);
+  const fail = (error: string, opts?: { preserveClaim?: boolean; extras?: Record<string, unknown> }): void =>
+    settle({ status: 'error', error, ...(opts?.extras ? { extras: opts.extras } : {}) }, opts);
 
   if (!sessionName || answer === undefined) {
     logger.warn({ commandId }, 'ask.answer: missing sessionName or answer');
@@ -10762,9 +10772,18 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
           }
         }
       }
-      if (commandId && !askAnswerLedger.claimQuestion(sessionName, ledgerQuestionId, commandId)) {
-        fail(ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED);
-        return;
+      if (commandId) {
+        const claimStatus = askAnswerLedger.claimQuestionStatus(sessionName, ledgerQuestionId, commandId);
+        if (claimStatus === 'in_flight') {
+          fail(ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED, {
+            extras: { [ASK_ANSWER_IN_PROGRESS_FIELD]: true },
+          });
+          return;
+        }
+        if (claimStatus === 'already_answered') {
+          fail(ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED);
+          return;
+        }
       }
     }
 

@@ -4406,6 +4406,17 @@ describe('WsClient', () => {
       askToolUseId: 'tu-ws-1',
     });
 
+    lastWs!.send.mockClear();
+    expect(connected.sendSessionMessage('deck_alpha_brain', 'Event-only resend', { askQuestionEventId: 'evt-ws-only-1' })).toBe(true);
+    const evtFrame = JSON.parse(lastWs!.send.mock.calls[0]![0] as string) as Record<string, unknown>;
+    expect(evtFrame).toMatchObject({
+      type: 'session.send',
+      sessionName: 'deck_alpha_brain',
+      text: 'Event-only resend',
+      askQuestionEventId: 'evt-ws-only-1',
+    });
+    expect(evtFrame.askToolUseId).toBeUndefined();
+
     // Socket drop returns false rather than pretending it was sent
     lastWs!.emit('close', { code: 1006, reason: 'drop' });
     expect(connected.sendSessionMessage('deck_alpha_brain', 'dropped')).toBe(false);

@@ -14140,6 +14140,15 @@ export class WsBridge {
               resolvedAt: Date.now(),
             }, this.incognitoSessions.has(sessionName));
           }
+        } else if (status === 'error' && msg.error === ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED) {
+          const trackKey = this.askQuestionTrackingKey(
+            typeof msg.askToolUseId === 'string' && msg.askToolUseId.trim() ? msg.askToolUseId.trim() : askMeta?.toolUseId,
+            typeof msg.askQuestionEventId === 'string' && msg.askQuestionEventId.trim() ? msg.askQuestionEventId.trim() : askMeta?.eventId,
+          );
+          const resolvedEntry = trackKey ? this.resolvedAskQuestions.get(`${sessionName}\0${trackKey}`) : undefined;
+          if (resolvedEntry) {
+            this.recordAndBroadcastAskAnswerResolved(resolvedEntry.item, resolvedEntry.incognito);
+          }
         }
         if (restWaiter && restWaiter.generation === this.daemonGeneration && restWaiter.sessionName === sessionName) {
           if (this.pendingRestAskAnswers.get(commandId)?.token === restWaiter.token) {

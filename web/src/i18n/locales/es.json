@@ -357,6 +357,7 @@
       "failed": "No se pudo entregar tu respuesta al modelo. Tu texto se conserva abajo.",
       "unconfirmed": "No se confirmó la entrega de tu respuesta. Revisa la línea de tiempo antes de reenviar. Tu texto se conserva abajo.",
       "already_answered": "Esta pregunta ya se respondió desde otro dispositivo.",
+      "in_progress": "Otro dispositivo está enviando una respuesta en este momento. Se revirtió tu envío y tu texto se conserva abajo.",
       "sendAsMessage": "Enviar como mensaje"
     }
   },

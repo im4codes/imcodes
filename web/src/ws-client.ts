@@ -1583,18 +1583,20 @@ export class WsClient {
    * Send session.send command with an auto-generated commandId for dedup/ack.
    * Only session.send injects commandId — session.input does not.
    */
-  sendSessionMessage(sessionName: string, text: string, opts?: { askToolUseId?: string }): boolean {
+  sendSessionMessage(sessionName: string, text: string, opts?: { askToolUseId?: string; askQuestionEventId?: string }): boolean {
     if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return false;
     }
     const commandId = crypto.randomUUID();
     const askToolUseId = typeof opts?.askToolUseId === 'string' ? opts.askToolUseId.trim() : '';
+    const askQuestionEventId = typeof opts?.askQuestionEventId === 'string' ? opts.askQuestionEventId.trim() : '';
     const msg = {
       type: 'session.send',
       sessionName,
       text,
       commandId,
       ...(askToolUseId ? { askToolUseId } : {}),
+      ...(askQuestionEventId ? { askQuestionEventId } : {}),
     };
     try {
       const json = this.serializeOutboundMessage(msg);

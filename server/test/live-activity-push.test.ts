@@ -1364,6 +1364,100 @@ describe('Live Activity remote push & registration', () => {
       expect(last.waitingCount).toBe(0);
       expect(last.urgentPrompt).toBeUndefined();
     });
+
+    // 4. After waiting push runs buildContentStateForUser (recordPendingLiveActivityWait), explicit same-question confirmation clears wait and next projection does NOT resurrect it
+    const beforePushConfirmCount = relayedPayloads.length;
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-q3-wait',
+        sessionId: 'deck_clr_brain',
+        ts: Date.now(),
+        seq: 5,
+        epoch: 1,
+        type: 'ask.question',
+        payload: { toolUseId: 'tool-q3', questions: [{ question: 'Push identity preserved?' }] },
+      },
+    }));
+    await vi.waitFor(() => {
+      expect(relayedPayloads.length).toBeGreaterThan(beforePushConfirmCount);
+      const last = (relayedPayloads[relayedPayloads.length - 1]!.aps as Record<string, any>)['content-state'];
+      expect(last.waitingCount).toBe(1);
+      expect(last.urgentPrompt).toBe('Push identity preserved?');
+    });
+    const afterQ3Count = relayedPayloads.length;
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-u3-explicit',
+        sessionId: 'deck_clr_brain',
+        ts: Date.now(),
+        seq: 6,
+        epoch: 1,
+        type: 'user.message',
+        payload: { text: 'Yes', askToolUseId: 'tool-q3', askQuestionEventId: 'evt-q3-wait' },
+      },
+    }));
+    await vi.waitFor(() => {
+      expect(relayedPayloads.length).toBeGreaterThan(afterQ3Count);
+      const last = (relayedPayloads[relayedPayloads.length - 1]!.aps as Record<string, any>)['content-state'];
+      expect(last.waitingCount).toBe(0);
+    });
+    // Trigger an independent follow-up projection to verify unresolvedWaitByServerSession never resurrects Q3!
+    await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, { userId: 'user-bridge-clr' });
+    const afterFollowupState = (relayedPayloads[relayedPayloads.length - 1]!.aps as Record<string, any>)['content-state'];
+    expect(afterFollowupState.waitingCount).toBe(0);
+    expect(afterFollowupState.urgentPrompt).toBeUndefined();
+
+    // 5. Q-A push -> Q-B push -> delayed Q-A resolution leaves Q-B active across both immediate & follow-up projections
+    const beforeQaCount = relayedPayloads.length;
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-qA-live',
+        sessionId: 'deck_clr_brain',
+        ts: Date.now(),
+        seq: 7,
+        epoch: 1,
+        type: 'ask.question',
+        payload: { toolUseId: 'tool-qA-live', questions: [{ question: 'Old Q-A?' }] },
+      },
+    }));
+    await vi.waitFor(() => expect(relayedPayloads.length).toBeGreaterThan(beforeQaCount));
+    const beforeQbCount = relayedPayloads.length;
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-qB-live',
+        sessionId: 'deck_clr_brain',
+        ts: Date.now(),
+        seq: 8,
+        epoch: 1,
+        type: 'ask.question',
+        payload: { toolUseId: 'tool-qB-live', questions: [{ question: 'New Q-B?' }] },
+      },
+    }));
+    await vi.waitFor(() => {
+      expect(relayedPayloads.length).toBeGreaterThan(beforeQbCount);
+      expect((relayedPayloads[relayedPayloads.length - 1]!.aps as Record<string, any>)['content-state'].urgentPrompt).toBe('New Q-B?');
+    });
+    // Delayed Q-A echo must leave Q-B active!
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-uA-delayed',
+        sessionId: 'deck_clr_brain',
+        ts: Date.now(),
+        seq: 9,
+        epoch: 1,
+        type: 'user.message',
+        payload: { text: 'Old answer', askToolUseId: 'tool-qA-live', askQuestionEventId: 'evt-qA-live' },
+      },
+    }));
+    await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, { userId: 'user-bridge-clr' });
+    const qbSurvivingState = (relayedPayloads[relayedPayloads.length - 1]!.aps as Record<string, any>)['content-state'];
+    expect(qbSurvivingState.waitingCount).toBe(1);
+    expect(qbSurvivingState.urgentPrompt).toBe('New Q-B?');
   });
 
   it('schedules catch-up state sync when a Live Activity update token registers after snapshot changed while start was pending', async () => {

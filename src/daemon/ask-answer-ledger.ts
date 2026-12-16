@@ -106,17 +106,35 @@ export class AskAnswerLedger {
   }
 
   /**
+   * Claim the question for this command, distinguishing an active/unconfirmed
+   * in-flight holder from an already authoritatively answered question.
+   */
+  claimQuestionStatus(sessionName: string, toolUseId: string, commandId: string): 'claimed' | 'in_flight' | 'already_answered' {
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (this.asyncQuestions.get(key)?.answered || this.answeredByToolResult.has(key)) return 'already_answered';
+    const holder = this.answered.get(key);
+    if (holder !== undefined && holder !== commandId) {
+      const holderEntry = this.outcomes.get(holder);
+      if (
+        !holderEntry
+        || holderEntry.state === 'pending'
+        || holderEntry.outcome?.error === ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED
+      ) {
+        return 'in_flight';
+      }
+      return 'already_answered';
+    }
+    this.answered.set(key, commandId);
+    evictOldest(this.answered);
+    return 'claimed';
+  }
+
+  /**
    * Claim the question for this command. Returns false when a DIFFERENT command
    * already holds it (accepted, in-flight, or unconfirmed).
    */
   claimQuestion(sessionName: string, toolUseId: string, commandId: string): boolean {
-    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
-    if (this.asyncQuestions.get(key)?.answered || this.answeredByToolResult.has(key)) return false;
-    const holder = this.answered.get(key);
-    if (holder !== undefined && holder !== commandId) return false;
-    this.answered.set(key, commandId);
-    evictOldest(this.answered);
-    return true;
+    return this.claimQuestionStatus(sessionName, toolUseId, commandId) === 'claimed';
   }
 
   /** Release a held question claim after explicit confirmed delivery failure. */

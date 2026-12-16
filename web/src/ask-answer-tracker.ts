@@ -3,7 +3,7 @@
 // (with their text) instead of vanishing behind an already-dismissed card.
 
 import { MSG_COMMAND_ACK, MSG_COMMAND_FAILED } from '@shared/ack-protocol.js';
-import { ASK_ANSWER_ACK_ERRORS } from '@shared/ask-answer.js';
+import { ASK_ANSWER_ACK_ERRORS, ASK_ANSWER_IN_PROGRESS_FIELD } from '@shared/ask-answer.js';
 
 export interface PendingAskAnswer {
   commandId: string;
@@ -18,6 +18,8 @@ export interface PendingAskAnswer {
 export type AskAnswerFailureReason =
   /** Another command already answered this question; nothing to resend. */
   | 'already_answered'
+  /** Another command is currently submitting an answer (not yet confirmed). */
+  | 'in_progress'
   /** No confirmation arrived in time. */
   | 'unconfirmed'
   /** The daemon / bridge refused or could not deliver it. */
@@ -46,10 +48,13 @@ export function readAskAnswerSignal(msg: unknown): AskAnswerSignal | null {
   if (frame.type === MSG_COMMAND_ACK && typeof frame.commandId === 'string') {
     if (frame.status === 'accepted') return { commandId: frame.commandId, kind: 'confirmed' };
     if (frame.status === 'error') {
+      const reason: AskAnswerFailureReason = frame.error === ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED
+        ? (frame[ASK_ANSWER_IN_PROGRESS_FIELD] === true ? 'in_progress' : 'already_answered')
+        : 'failed';
       return {
         commandId: frame.commandId,
         kind: 'failed',
-        reason: frame.error === ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED ? 'already_answered' : 'failed',
+        reason,
       };
     }
     return null;

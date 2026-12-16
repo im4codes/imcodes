@@ -357,6 +357,7 @@
       "failed": "Your answer could not be delivered to the model. Your text is kept below.",
       "unconfirmed": "Delivery of your answer was not confirmed. Check the timeline before resending. Your text is kept below.",
       "already_answered": "This question was already answered from another device.",
+      "in_progress": "Another device is currently submitting an answer. Your submission was rolled back and your text is kept below.",
       "sendAsMessage": "Send as message"
     }
   },

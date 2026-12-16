@@ -841,9 +841,21 @@ async function buildContentStateForUser(
     const qServerId = pushEvent.serverId?.trim() || '';
     const key = `${qServerId}\u0000${pushEvent.data.session}`;
     if (qServerId && enabledServerSet.has(qServerId)) {
+      const waitToolUseId = typeof pushEvent.data.toolUseId === 'string' && pushEvent.data.toolUseId.trim()
+        ? pushEvent.data.toolUseId.trim()
+        : undefined;
+      const waitEventId = typeof pushEvent.data.eventId === 'string' && pushEvent.data.eventId.trim()
+        ? pushEvent.data.eventId.trim()
+        : undefined;
+      const waitToken = pushEvent.liveActivityWaitToken?.trim()
+        || (waitEventId ? `evt:${waitEventId}` : undefined)
+        || (waitToolUseId ? `tool:${waitToolUseId}` : undefined);
       recordPendingLiveActivityWait(qServerId, pushEvent.data.session, {
         header: pushEvent.title,
         question: pushEvent.body,
+        ...(waitToken ? { waitToken } : {}),
+        ...(waitToolUseId ? { toolUseId: waitToolUseId } : {}),
+        ...(waitEventId ? { eventId: waitEventId } : {}),
         nowMs,
       });
       rawPendingQuestionMap.set(key, {
