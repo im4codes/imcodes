@@ -113,20 +113,41 @@ describe('ChatView tool payload formatting', () => {
     fireEvent.click(output);
     expect(fold?.classList.contains('is-collapsed')).toBe(true);
 
-    const boolOutView = render(
-      <ChatView
-        events={[
-          makeEvent({
-            eventId: 'bool-out',
-            type: 'tool.result',
-            payload: { output: { ok: true } },
-          }),
-        ]}
-        loading={false}
-      />,
-    );
-    expect(boolOutView.container.querySelector('.chat-tool-result-row .chat-tool-output')?.textContent).toBe('true');
-    boolOutView.unmount();
+    const outputCases: Array<{ id: string; payload: Record<string, unknown>; expected: string }> = [
+      { id: 'bool-out', payload: { ok: true }, expected: 'true' },
+      { id: 'wrapped-null-out', payload: { result: { ok: false, error: null } }, expected: '{"ok":false,"error":null}' },
+      { id: 'wrapped-pattern-out', payload: { result: { pattern: 'needle', matches: ['a.ts', 'b.ts'] } }, expected: '{"pattern":"needle","matches":["a.ts","b.ts"]}' },
+    ];
+    for (const c of outputCases) {
+      const standaloneView = render(
+        <ChatView
+          events={[makeEvent({ eventId: c.id, type: 'tool.result', payload: { output: c.payload } })]}
+          loading={false}
+        />,
+      );
+      expect(standaloneView.container.querySelector('.chat-tool-result-row .chat-tool-output')?.textContent).toBe(c.expected);
+      standaloneView.unmount();
+
+      const mergedView = render(
+        <ChatView
+          events={[
+            makeEvent({
+              eventId: `${c.id}-call`,
+              type: 'tool.call',
+              payload: { tool: 'Custom', toolCallId: c.id, input: { path: '/src/a.ts' } },
+            }),
+            makeEvent({
+              eventId: `${c.id}-res`,
+              type: 'tool.result',
+              payload: { toolCallId: c.id, output: c.payload },
+            }),
+          ]}
+          loading={false}
+        />,
+      );
+      expect(mergedView.container.querySelector('.chat-tool-result-preview .chat-tool-output')?.textContent).toBe(c.expected);
+      mergedView.unmount();
+    }
   });
 
   it('shows the completed command when a standalone result has no output', () => {

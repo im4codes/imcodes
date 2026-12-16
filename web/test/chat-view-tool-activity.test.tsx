@@ -1247,6 +1247,10 @@ describe('ChatView compact tool activity', () => {
       { tool: 'Search', input: { queries: ['   ', 'alt-query'] }, expected: 'alt-query' },
       { tool: 'WebSearch', input: { query: '(other)', queries: ['alt'] }, expected: 'alt' },
       { tool: 'WebSearch', input: { query: '(other)', action: { type: 'other' } }, expected: null },
+      { tool: 'WebSearch', input: { query: '(other)', path: '/src' }, resultInput: { query: 'result-needle' }, expected: 'result-needle' },
+      { tool: 'WebSearch', input: { query: '(other)', url: 'https://example.com/docs' }, resultInput: { query: 'result-needle' }, expected: 'result-needle' },
+      { tool: 'WebSearch', input: { query: '(other)', url: 'https://example.com/docs' }, expected: 'https://example.com/docs' },
+      { tool: 'Grep', input: { search: true, path: '/src' }, resultInput: { pattern: 'result-pattern' }, expected: 'result-pattern' },
       { tool: 'CustomTool', input: { text: '(other)' }, expected: '(other)' },
     ];
 
@@ -1266,5 +1270,38 @@ describe('ChatView compact tool activity', () => {
       expect(container.querySelector('.chat-tool-activity-last-input')?.textContent ?? null).toBe(c.expected);
       unmount();
     }
+  });
+
+  it('visits deeply nested single-key tool inputs in linear single pass without exponential recursion', () => {
+    const measureLeafVisits = (depth: number) => {
+      let leafVisits = 0;
+      let nested: Record<string, unknown> = Object.defineProperty({}, 'leaf', {
+        enumerable: true,
+        get() {
+          leafVisits += 1;
+          return 'deep-leaf';
+        },
+      });
+      for (let i = 0; i < depth; i++) {
+        nested = { data: nested };
+      }
+      const unmergedCall = makeEvent(
+        `deep-call-${depth}`,
+        'tool.call',
+        { tool: 'CustomDeep', toolCallId: `tc-deep-${depth}`, input: nested },
+        1,
+      );
+      const { container, unmount } = render(<ChatView events={[unmergedCall]} loading={false} />);
+      expect(container.querySelector('.chat-tool-activity-last-name')?.textContent).toBe('CustomDeep');
+      expect(container.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('deep-leaf');
+      unmount();
+      return leafVisits;
+    };
+
+    const shallowVisits = measureLeafVisits(4);
+    const deepVisits = measureLeafVisits(20);
+    // Exponential O(2^D) would jump from ~16 to >1,000,000 at depth 20; linear single-pass stays constant across depths.
+    expect(deepVisits).toBe(shallowVisits);
+    expect(deepVisits).toBeLessThanOrEqual(4);
   });
 });

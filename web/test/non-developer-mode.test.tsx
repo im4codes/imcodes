@@ -1507,6 +1507,50 @@ describe('Global Non-Developer UI Mode', () => {
       expect(chip.textContent).not.toContain('false');
     });
     nonDevResultFallbackView.unmount();
+
+    const nonDevPathPlaceholderView = render(
+      <ChatView
+        events={[
+          makeEvent('ws-path-call', 'tool.call', { tool: 'WebSearch', toolCallId: 'ws-p', input: { query: '(other)', path: '/src' } }, 33_000),
+          makeEvent('ws-path-res', 'tool.result', { toolCallId: 'ws-p', detail: { input: { query: 'nondev-path-needle' } }, output: 'ok' }, 33_500),
+        ]}
+        loading={false}
+        sessionId="deck_app_brain"
+        workdir="/home/k/proj"
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      const chip = screen.getByTestId('chat-tool-nondev-summary');
+      expect(chip.querySelector('.chat-tool-activity-last-name')?.textContent).toBe('WebSearch');
+      expect(chip.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('nondev-path-needle');
+      expect(chip.textContent).not.toContain('(other)');
+      expect(chip.textContent).not.toContain('/src');
+    });
+    nonDevPathPlaceholderView.unmount();
+
+    const nonDevUrlPlaceholderView = render(
+      <ChatView
+        events={[
+          makeEvent('ws-url-call', 'tool.call', { tool: 'WebSearch', toolCallId: 'ws-u', input: { query: '(other)', url: 'https://example.com/q' } }, 34_000),
+          makeEvent('ws-url-res', 'tool.result', { toolCallId: 'ws-u', detail: { input: { query: 'nondev-url-needle' } }, output: 'ok' }, 34_500),
+        ]}
+        loading={false}
+        sessionId="deck_app_brain"
+        workdir="/home/k/proj"
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      const chip = screen.getByTestId('chat-tool-nondev-summary');
+      expect(chip.querySelector('.chat-tool-activity-last-name')?.textContent).toBe('WebSearch');
+      expect(chip.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('nondev-url-needle');
+      expect(chip.textContent).not.toContain('(other)');
+      expect(chip.textContent).not.toContain('https://example.com/q');
+    });
+    nonDevUrlPlaceholderView.unmount();
   });
 
   it('closes expanded details and hover peek when toggling from Developer Mode into Non-Developer Mode', async () => {
