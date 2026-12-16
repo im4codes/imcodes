@@ -2820,6 +2820,10 @@ interface VirtualizedViewItemsProps {
   onProgrammaticScroll?: (kind?: 'pin' | 'reader', expectedTop?: number) => void;
   /** Optional check to defer scrollTop writes while active touch or touch-scroll intent owns the scroller. */
   isTouchInteracting?: () => boolean;
+  /** Optional check returning true while post-touchend momentum is still active. */
+  isTouchMomentumActive?: () => boolean;
+  /** Optional callback invoked when idle reconcile or scrollend finishes touch momentum. */
+  onTouchMomentumEnd?: () => void;
   /** Optional fallback anchor lookup when prepending older items before viewportAnchorRef is populated. */
   onResolveReaderAnchor?: () => { id: string; visualTop: number } | null;
   /** Optional handle filled to materialize negative top bias when an upward wheel/scroll approaches scrollTop=0. */
@@ -2851,7 +2855,7 @@ const VIRTUAL_ESTIMATE_MIN_SAMPLES = 6;
  * remains the owner of follow/anchor policy and therefore streaming and history
  * prepend semantics stay unchanged.
  */
-function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, isTouchInteracting, onResolveReaderAnchor, flushNegativeBiasRef, onRowsRendered, syncScrollPositionRef, onBeforeViewportAnchorCapture, renderItem }: VirtualizedViewItemsProps) {
+function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, isTouchInteracting, isTouchMomentumActive, onTouchMomentumEnd, onResolveReaderAnchor, flushNegativeBiasRef, onRowsRendered, syncScrollPositionRef, onBeforeViewportAnchorCapture, renderItem }: VirtualizedViewItemsProps) {
   const heightsRef = useRef(new Map<string, number>());
   const [layoutVersion, setLayoutVersion] = useState(0);
   const [scrollRenderVersion, setScrollRenderVersion] = useState(0);
@@ -2902,6 +2906,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   } | null>(null);
   const resetKeyRef = useRef(resetKey);
   const touchingRef = useRef(false);
+  const touchMomentumRef = useRef(false);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onTopOffsetReconciledRef = useRef(onTopOffsetReconciled);
   onTopOffsetReconciledRef.current = onTopOffsetReconciled;
@@ -2917,6 +2922,10 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   onBeforeViewportAnchorCaptureRef.current = onBeforeViewportAnchorCapture;
   const isTouchInteractingRef = useRef(isTouchInteracting);
   isTouchInteractingRef.current = isTouchInteracting;
+  const isTouchMomentumActiveRef = useRef(isTouchMomentumActive);
+  isTouchMomentumActiveRef.current = isTouchMomentumActive;
+  const onTouchMomentumEndRef = useRef(onTouchMomentumEnd);
+  onTouchMomentumEndRef.current = onTouchMomentumEnd;
   const onResolveReaderAnchorRef = useRef(onResolveReaderAnchor);
   onResolveReaderAnchorRef.current = onResolveReaderAnchor;
   const pendingPrependBiasRef = useRef(false);
@@ -2982,7 +2991,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         viewportAnchorDirtyRef.current = true;
         if (
           !touchingRef.current
+          && !touchMomentumRef.current
           && !isTouchInteractingRef.current?.()
+          && !isTouchMomentumActiveRef.current?.()
           && root.scrollTop <= 16
           && biasRef.current < 0
           && topSpacerBaseRef.current > 0
@@ -2991,6 +3002,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         }
       }
       scheduleIdleReconcile();
+      if (itemsLengthRef.current <= 24 && viewportRef.current > 0 && topSpacerElRef.current) {
+        return;
+      }
       if (rafRef.current !== null) return;
       rafRef.current = requestAnimationFrame(() => {
         rafRef.current = null;
@@ -3024,22 +3038,50 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         setScrollRenderVersion((v) => v + 1);
       });
     };
-    const onTouchStart = () => { touchingRef.current = true; };
-    const onTouchEnd = () => { touchingRef.current = false; scheduleIdleReconcile(); };
+    const onTouchStart = () => {
+      touchingRef.current = true;
+      touchMomentumRef.current = true;
+    };
+    const onTouchEnd = () => {
+      touchingRef.current = false;
+      scheduleIdleReconcile();
+    };
+    const onWheel = () => {
+      if (!touchingRef.current) {
+        touchMomentumRef.current = false;
+      }
+    };
+    const onScrollEnd = () => {
+      if (touchingRef.current) return;
+      touchMomentumRef.current = false;
+      onTouchMomentumEndRef.current?.();
+      if (biasRef.current !== 0 && !isFollowingRef.current?.()) {
+        if (idleTimerRef.current !== null) {
+          clearTimeout(idleTimerRef.current);
+          idleTimerRef.current = null;
+        }
+        reconcileIdle();
+      }
+    };
     root.addEventListener('scroll', onScroll, { passive: true });
     root.addEventListener('touchstart', onTouchStart, { passive: true });
     root.addEventListener('touchend', onTouchEnd, { passive: true });
     root.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    root.addEventListener('wheel', onWheel, { passive: true });
+    root.addEventListener('scrollend', onScrollEnd, { passive: true });
     return () => {
       root.removeEventListener('scroll', onScroll);
       root.removeEventListener('touchstart', onTouchStart);
       root.removeEventListener('touchend', onTouchEnd);
       root.removeEventListener('touchcancel', onTouchEnd);
+      root.removeEventListener('wheel', onWheel);
+      root.removeEventListener('scrollend', onScrollEnd);
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
       if (idleTimerRef.current !== null) clearTimeout(idleTimerRef.current);
       idleTimerRef.current = null;
       touchingRef.current = false;
+      touchMomentumRef.current = false;
     };
   }, [enabled, scrollRef]);
 
@@ -3094,6 +3136,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     const root = scrollRef.current;
     if (!root) return;
     if (touchingRef.current || isTouchInteractingRef.current?.()) { scheduleIdleReconcile(); return; }
+    touchMomentumRef.current = false;
+    onTouchMomentumEndRef.current?.();
     // A follower's scrollTop belongs to the pin (rows keep growing at the tail); clear
     // any leftover reader bias so following never renders with a stale offset.
     if (isFollowingRef.current?.()) {
@@ -3136,7 +3180,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     if (!flushNegativeBiasRef || !enabled) return undefined;
     flushNegativeBiasRef.current = () => {
       const root = scrollRef.current;
-      if (!root || touchingRef.current || isTouchInteractingRef.current?.()) return;
+      if (!root || touchingRef.current || touchMomentumRef.current || isTouchInteractingRef.current?.() || isTouchMomentumActiveRef.current?.()) return;
       if (isFollowingRef.current?.()) return;
       if (root.scrollTop <= 16 && biasRef.current < 0 && topSpacerBaseRef.current > 0) {
         flushNegativeTopBias(root);
@@ -3167,8 +3211,18 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     if (!absorbTopShiftRef || !enabled) return undefined;
     absorbTopShiftRef.current = (delta: number) => {
       if (!topSpacerElRef.current) return delta;
+      const touchOrMomentumActive = (
+        touchingRef.current
+        || touchMomentumRef.current
+        || Boolean(isTouchInteractingRef.current?.())
+        || Boolean(isTouchMomentumActiveRef.current?.())
+      );
+      if (itemsLengthRef.current <= 24 && !touchOrMomentumActive) {
+        // On non-touch short lists, apply the single exact reader-anchor scrollTop write immediately.
+        return delta;
+      }
       if (absorbPassCountRef.current >= MAX_VIRTUAL_ABSORB_PASSES) return 0;
-      if (viewportAnchorDirtyRef.current && !isFollowingRef.current?.()) {
+      if (viewportAnchorDirtyRef.current && !isFollowingRef.current?.() && itemsLengthRef.current > 24) {
         captureViewportAnchor(delta);
       }
       absorbPassCountRef.current += 1;
@@ -3765,17 +3819,31 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     resetVirtualizerStateForScope(true);
   }
   if (!enabled || items.length <= 24 || viewportRef.current <= 0) {
-    // Not virtualized (short list, hidden pane): there is no spacer to carry an offset.
     wasVirtualizedRef.current = false;
     collapsedDuringRoRef.current = false;
     projectedBottomFromTopRef.current = false;
     forceBottomProjectionRef.current = false;
     lastDomMaxScrollTopRef.current = 0;
-    biasRef.current = 0;
+    topSpacerBaseRef.current = 0;
+    atTopRef.current = true;
     viewportAnchorRef.current = null;
     viewportAnchorDirtyRef.current = false;
     lastRenderedWindowRef.current = null;
-    return <>{items.map(renderItem)}</>;
+    if (!enabled) {
+      // Preview / disabled panes have no top-offset spacer.
+      biasRef.current = 0;
+      pendingPrependBiasRef.current = false;
+      return <>{items.map(renderItem)}</>;
+    }
+    if (viewportRef.current <= 0 || Boolean(isFollowingRef.current?.())) {
+      biasRef.current = 0;
+      pendingPrependBiasRef.current = false;
+    }
+    const shortTopStyle = topOffsetStyle(biasRef.current);
+    return <>
+      <div key="__virtual_top_spacer" aria-hidden="true" data-virtual-spacer="true" ref={topSpacerElRef} style={{ height: `${shortTopStyle.height}px`, marginTop: `${shortTopStyle.marginTop}px`, flexShrink: 0 }} />
+      {items.map(renderItem)}
+    </>;
   }
   // Keep the arithmetic local and deterministic; no O(n) DOM work occurs.
   const nonScrollKey = `${items.length}:${items[0]?.key ?? ''}:${items[items.length - 1]?.key ?? ''}:${viewportRef.current}:${layoutVersion}:${scaleGeneration}:${resetKey ?? ''}:${resumeGeneration}:${revealKey ?? ''}:${contentRevision ?? ''}`;
@@ -3823,7 +3891,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     } else if (domScrollTop === 0 && (!followingNow || !canProjectBottomAtZero)) {
       if (
         !hasAnchoredPrepend
-        && (followingNow || !pendingPrependBiasRef.current)
+        && (followingNow || (!pendingPrependBiasRef.current && !(biasRef.current < 0 && (touchMomentumRef.current || touchingRef.current))))
         && (scrollTopRef.current > 0 || viewportAnchorRef.current !== null || biasRef.current !== 0)
       ) {
         scrollTopRef.current = 0;
@@ -3898,7 +3966,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   };
   const topStyle = topOffsetStyle(range.topSpacer + biasRef.current);
   return <>
-    <div aria-hidden="true" data-virtual-spacer="true" ref={topSpacerElRef} style={{ height: `${topStyle.height}px`, marginTop: `${topStyle.marginTop}px`, flexShrink: 0 }} />
+    <div key="__virtual_top_spacer" aria-hidden="true" data-virtual-spacer="true" ref={topSpacerElRef} style={{ height: `${topStyle.height}px`, marginTop: `${topStyle.marginTop}px`, flexShrink: 0 }} />
     {items.slice(range.start, range.end).map((item) => (
       <div class="chat-virtual-item" data-virtual-key={item.key} key={item.key}>
         {renderItem(item)}
@@ -4037,6 +4105,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // streaming while an async loadOlder request is still in flight).
   const scrollAnchorRef = useRef<{
     scrollHeight: number;
+    scrollTop: number;
     firstEventId: string | null;
     firstDisplayKey: string | null;
     prevLimit: number;
@@ -4044,6 +4113,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     sawLoadingOlder: boolean;
     createdAt: number;
   } | null>(null);
+  const readerAnchorCompensatedRef = useRef(false);
   const lastLoadOlderAttemptRef = useRef<{ frontierKey: string; at: number } | null>(null);
   // Timestamp when ctx menu was opened — clicks within 400ms are synthetic (from long-press release)
   const menuOpenedAtRef = useRef(0);
@@ -5350,6 +5420,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }, [pendingPinnedLocate, revealEvent, renderedRevision]);
 
   const scrollScopeKey = sessionId ? `${serverId ?? ''}:${sessionId}` : (serverId ?? '');
+  const loadOlderSlotShownForScopeRef = useRef<{ scope: string; shown: boolean }>({ scope: scrollScopeKey, shown: false });
+  if (loadOlderSlotShownForScopeRef.current.scope !== scrollScopeKey) {
+    loadOlderSlotShownForScopeRef.current = { scope: scrollScopeKey, shown: false };
+  }
 
   useEffect(() => {
     if (revealingOlderTimerRef.current) {
@@ -5361,6 +5435,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     pendingPinnedLocateIdRef.current = null;
     scrollAnchorRef.current = null;
     lastLoadOlderAttemptRef.current = null;
+    touchMomentumActiveRef.current = false;
     setPendingPinnedLocate(null);
     setPinnedLocateError(false);
   }, [scrollScopeKey]);
@@ -5449,7 +5524,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const userScrollUpUntilRef = useRef(0);
   const userPointerOrKeyScrollUntilRef = useRef(0);
   const pointerScrollActiveRef = useRef(false);
+  const touchMomentumActiveRef = useRef(false);
   const isTouchInteracting = () => touchingChatRef.current || touchScrollUpActiveRef.current;
+  const isTouchOrMomentumActive = () => isTouchInteracting() || touchMomentumActiveRef.current;
   const hasActiveUserScrollIntent = () => (
     Date.now() < userScrollUpUntilRef.current
     || Date.now() < userPointerOrKeyScrollUntilRef.current
@@ -5655,12 +5732,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     };
   };
   const captureHistoryLoadAnchor = (el: HTMLDivElement | null) => {
+    readerAnchorCompensatedRef.current = false;
     if (!autoScrollRef.current && !hasActiveLocateSmooth()) {
       captureReaderAnchor();
     }
     if (el) {
       scrollAnchorRef.current = {
         scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
         firstEventId: rawSourceEvents[0]?.eventId ?? null,
         firstDisplayKey: displayViewItems[0]?.key ?? null,
         prevLimit: renderItemLimit,
@@ -5699,9 +5778,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const contentTop = ((node.getBoundingClientRect().top - root.getBoundingClientRect().top) / rectScale) + root.scrollTop;
     const delta = computeReaderAnchorDelta(anchor.contentTop, contentTop);
     if (delta === 0) return true;
+    readerAnchorCompensatedRef.current = true;
     const remainder = absorbTopShiftRef.current ? absorbTopShiftRef.current(delta) : delta;
     if (remainder === 0) return true; // absorbed: the row is back where it was, nothing was written
-    if (isTouchInteracting()) return true;
+    if (isTouchOrMomentumActive()) return true;
     const prevScrollTop = root.scrollTop;
     const targetTop = prevScrollTop + remainder;
     markProgrammaticScroll('reader', targetTop);
@@ -6433,19 +6513,29 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       scrollAnchorRef.current = null;
       return;
     }
-    const virtualActive = isVirtualizedChatRef.current && el.clientHeight > 0 && absorbTopShiftRef.current !== null;
-    if (virtualActive) {
-      // VirtualizedViewItems owns prepend viewport stability via readerAnchorRef + absorbTopShiftRef
-      // (zero synchronous scrollTop jump, zero touch-inertia interruption).
-      // Only fall back to scrollHeight delta when no measurable DOM reader anchor existed (e.g. JSDOM 0px rects).
-      const handled = !autoScrollRef.current && !hasActiveLocateSmooth() ? restoreReaderAnchor() : false;
-      if (handled || autoScrollRef.current || hasActiveLocateSmooth()) {
+    // Single source of truth for measurable lists (both >24 virtualized and <=24 short lists):
+    // use DOM position diff via restoreReaderAnchor() so tail streaming growth below the anchor
+    // is never counted and prepend compensation executes at most once.
+    if (!autoScrollRef.current && !hasActiveLocateSmooth() && el.clientHeight > 0) {
+      const handled = restoreReaderAnchor();
+      const domAnchorMoved = (
+        readerAnchorCompensatedRef.current
+        || Math.abs(el.scrollTop - anchor.scrollTop) > 1
+        || isVirtualizedChatRef.current
+      );
+      readerAnchorCompensatedRef.current = false;
+      if (handled && domAnchorMoved) {
         scrollAnchorRef.current = null;
         return;
       }
     }
-    if (isTouchInteracting()) {
-      // Do not fight active touch/inertia in non-virtualized lists; finish on touch end.
+    readerAnchorCompensatedRef.current = false;
+    if (autoScrollRef.current || hasActiveLocateSmooth()) {
+      scrollAnchorRef.current = null;
+      return;
+    }
+    if (isTouchOrMomentumActive()) {
+      // Do not write scrollTop while active touch/inertia owns the scroller (unmeasured JSDOM fallback).
       return;
     }
     const delta = el.scrollHeight - anchor.scrollHeight;
@@ -6602,10 +6692,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   };
   const handleWheel = (e: WheelEvent) => {
     clearActiveLocateSmooth();
+    if (!touchingChatRef.current) {
+      touchMomentumActiveRef.current = false;
+    }
     if (e.deltaY < 0) {
       handleUserScrollUpIntent();
       const el = scrollRef.current;
-      if (el && el.scrollTop <= 16 && !autoScrollRef.current && !isTouchInteracting()) {
+      if (el && el.scrollTop <= 16 && !autoScrollRef.current && !isTouchOrMomentumActive()) {
         flushNegativeBiasRef.current?.();
       }
     } else if (e.deltaY > 0) {
@@ -6616,6 +6709,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   };
   const handleTouchStart = (e: TouchEvent) => {
     const doc = scrollRef.current?.ownerDocument;
+    if (!preview) {
+      touchMomentumActiveRef.current = true;
+    }
     if (e.touches.length > 1 || isMobileNavigationGestureActive(doc)) {
       touchingChatRef.current = true;
       touchNavSuppressedRef.current = true;
@@ -6681,7 +6777,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           scrollToBottom(false);
         }
       }
-      if (!isVirtualizedChatRef.current && scrollAnchorRef.current && !loadingOlderRef.current) {
+      if (!touchMomentumActiveRef.current && !isVirtualizedChatRef.current && !readerAnchorRef.current && scrollAnchorRef.current && !loadingOlderRef.current) {
         const el = scrollRef.current;
         const anchor = scrollAnchorRef.current;
         const currentFirstEventId = rawSourceEvents[0]?.eventId ?? null;
@@ -6703,9 +6799,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             lastScrollTopRef.current = el.scrollTop;
             lastScrollHeightRef.current = el.scrollHeight;
             lastClientHeightRef.current = el.clientHeight;
-            if (!autoScrollRef.current && !hasActiveLocateSmooth()) {
-              captureReaderAnchor();
-            }
           }
           scrollAnchorRef.current = null;
         }
@@ -8027,10 +8120,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           {(() => {
             const canLoadOlder = !loading && !preview && viewItems.length > 0 && (hiddenRenderedItemCount > 0 || (onLoadOlder && hasOlderHistory));
             const showOlderStatus = !loading && !preview && viewItems.length > 0 && (loadingOlder || revealingOlder);
-            if (!canLoadOlder && !showOlderStatus) return null;
+            if (canLoadOlder || showOlderStatus) {
+              loadOlderSlotShownForScopeRef.current.shown = true;
+            }
+            const keepEmptySlot = !loading && !preview && viewItems.length > 0 && loadOlderSlotShownForScopeRef.current.shown;
+            if (!canLoadOlder && !showOlderStatus && !keepEmptySlot) return null;
+            const isEmptySlot = !canLoadOlder && !showOlderStatus;
             return (
               <div
                 class="chat-load-older-slot"
+                role={isEmptySlot ? 'presentation' : undefined}
                 style={{
                   height: '40px',
                   minHeight: '40px',
@@ -8040,6 +8139,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   justifyContent: 'center',
                   flexShrink: 0,
                   overflow: 'hidden',
+                  pointerEvents: isEmptySlot ? 'none' : undefined,
                 }}
               >
                 {showOlderStatus ? (
@@ -8052,7 +8152,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     <span class="chat-refreshing-spinner" aria-hidden="true" />
                     <span>{t('chat.loading_older')}</span>
                   </div>
-                ) : (
+                ) : canLoadOlder ? (
                   <button
                     class="btn btn-sm"
                     style={{ fontSize: 11, opacity: 0.7 }}
@@ -8068,7 +8168,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   >
                     {t('chat.load_older')}
                   </button>
-                )}
+                ) : null}
               </div>
             );
           })()}
@@ -8087,6 +8187,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             isFollowing={() => autoScrollRef.current}
             canPassivePin={() => !isTouchInteracting() && !hasActiveUserScrollIntent() && !hasActiveScrollAnchorLock()}
             isTouchInteracting={isTouchInteracting}
+            isTouchMomentumActive={() => touchMomentumActiveRef.current}
+            onTouchMomentumEnd={() => { touchMomentumActiveRef.current = false; }}
             onResolveReaderAnchor={resolveReaderAnchorForVirtualizer}
             onProgrammaticScroll={markProgrammaticScroll}
             onRowsRendered={() => { syncPinnedTargetRef.current?.(); }}

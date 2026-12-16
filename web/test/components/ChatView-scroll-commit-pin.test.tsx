@@ -2887,4 +2887,79 @@ describe('ChatView — scroll ownership across commits', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps .chat-load-older-slot mounted as inert 40px slot on empty end, resets across session scope change, and suppresses mid-momentum flush', async () => {
+    vi.useFakeTimers();
+    try {
+      const onLoadOlder = vi.fn();
+      geometry.clientHeight = 200;
+      geometry.scrollHeight = 1200;
+      geometry.scrollTop = 1000;
+      const view = render(
+        <ChatView
+          events={events(12) as never}
+          loading={false}
+          loadingOlder={false}
+          hasOlderHistory={true}
+          onLoadOlder={onLoadOlder}
+          sessionId={`${SESSION}-slot-scope-a`}
+        />,
+      );
+      await act(async () => { vi.advanceTimersByTime(40); });
+      flushFrames();
+      const scrollEl = view.container.querySelector('.chat-view') as HTMLDivElement;
+
+      const slotBefore = scrollEl.querySelector('.chat-load-older-slot') as HTMLElement | null;
+      expect(slotBefore).not.toBeNull();
+      expect(slotBefore?.style.height).toBe('40px');
+
+      // Touch + empty loadOlder end: slot remains 40px inert placeholder
+      fireEvent.touchStart(scrollEl, { touches: [{ clientX: 50, clientY: 300 }] });
+      geometry.scrollTop = 200;
+      fireEvent.scroll(scrollEl);
+      fireEvent.touchEnd(scrollEl);
+      // Crossing <= 16 right after touchend through 115 -> 68 -> 35 -> 14 -> 0 while momentum guard is active
+      // must produce 0 mid-momentum writes!
+      for (const frameTop of [115, 68, 35, 14, 0]) {
+        geometry.scrollTop = frameTop;
+        fireEvent.scroll(scrollEl);
+        await act(async () => { vi.advanceTimersByTime(16); });
+        expect(geometry.scrollTop).toBe(frameTop);
+      }
+
+      act(() => {
+        view.rerender(
+          <ChatView
+            events={events(12) as never}
+            loading={false}
+            loadingOlder={false}
+            hasOlderHistory={false}
+            onLoadOlder={onLoadOlder}
+            sessionId={`${SESSION}-slot-scope-a`}
+          />,
+        );
+      });
+      const slotAfterEmpty = scrollEl.querySelector('.chat-load-older-slot') as HTMLElement | null;
+      expect(slotAfterEmpty).not.toBeNull();
+      expect(slotAfterEmpty?.style.height).toBe('40px');
+      expect(slotAfterEmpty?.querySelector('button')).toBeNull();
+
+      // Switching sessionId with hasOlderHistory=false resets slotShown state -> slot unmounts cleanly
+      act(() => {
+        view.rerender(
+          <ChatView
+            events={events(12) as never}
+            loading={false}
+            loadingOlder={false}
+            hasOlderHistory={false}
+            onLoadOlder={onLoadOlder}
+            sessionId={`${SESSION}-slot-scope-b`}
+          />,
+        );
+      });
+      expect(scrollEl.querySelector('.chat-load-older-slot')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
