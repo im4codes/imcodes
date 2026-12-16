@@ -194,6 +194,7 @@ pub struct KvmVideoController {
     timings: Arc<RwLock<StreamTimings>>,
     conn_gen: Arc<AtomicU64>,
     hid_gen: Arc<AtomicU64>,
+    hid: Option<Arc<super::hid::KvmHidController>>,
 }
 
 impl KvmVideoController {
@@ -210,6 +211,15 @@ impl KvmVideoController {
         conn_gen: Arc<AtomicU64>,
         hid_gen: Arc<AtomicU64>,
     ) -> Self {
+        Self::new_with_controllers(driver, conn_gen, hid_gen, None)
+    }
+
+    pub fn new_with_controllers(
+        driver: Arc<dyn KvmDriver>,
+        conn_gen: Arc<AtomicU64>,
+        hid_gen: Arc<AtomicU64>,
+        hid: Option<Arc<super::hid::KvmHidController>>,
+    ) -> Self {
         Self {
             driver,
             state: Arc::new(Mutex::new(VideoSessionState::default())),
@@ -224,6 +234,7 @@ impl KvmVideoController {
             timings: Arc::new(RwLock::new(StreamTimings::default())),
             conn_gen,
             hid_gen,
+            hid,
         }
     }
 
@@ -491,7 +502,7 @@ impl KvmVideoController {
                 KvmError::new(KVM_ERROR_INVALID_REQUEST, "Missing or invalid viewerId")
             })?;
 
-        let (remaining, sess_to_stop) = {
+        let (remaining, sess_to_stop, release_rx) = {
             let mut st = self.state.lock().await;
             if let Some(expected_gen) = expected_conn_gen {
                 if self.conn_gen.load(Ordering::Acquire) != expected_gen {
@@ -504,17 +515,21 @@ impl KvmVideoController {
             st.viewers.remove(viewer_id);
             let remaining = st.viewers.len();
             self.viewer_count_atomic.store(remaining, Ordering::Release);
-            let sess = if remaining == 0 {
+            let (sess, rel_rx) = if remaining == 0 {
                 self.hid_gen.fetch_add(1, Ordering::AcqRel);
-                st.session.take()
+                let rx = self.hid.as_ref().map(|h| h.enqueue_release_all());
+                (st.session.take(), rx)
             } else {
-                None
+                (None, None)
             };
-            (remaining, sess)
+            (remaining, sess, rel_rx)
         };
         if remaining == 0 {
             self.frame_queue().clear();
             stop_taken_session(sess_to_stop).await;
+            if let Some(rx) = release_rx {
+                let _ = rx.await;
+            }
         }
         let mut msg = json!({
             "type": KVM_MSG_STATE,
@@ -532,15 +547,19 @@ impl KvmVideoController {
     }
 
     pub async fn stop_all(&self) {
-        let sess_to_stop = {
+        let (sess_to_stop, release_rx) = {
             let mut st = self.state.lock().await;
             st.viewers.clear();
             self.viewer_count_atomic.store(0, Ordering::Release);
             self.hid_gen.fetch_add(1, Ordering::AcqRel);
-            st.session.take()
+            let rx = self.hid.as_ref().map(|h| h.enqueue_release_all());
+            (st.session.take(), rx)
         };
         self.frame_queue().clear();
         stop_taken_session(sess_to_stop).await;
+        if let Some(rx) = release_rx {
+            let _ = rx.await;
+        }
     }
 }
 

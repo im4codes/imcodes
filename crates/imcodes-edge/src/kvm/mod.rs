@@ -210,15 +210,16 @@ impl KvmPlugin {
         let conn_gen = Arc::new(AtomicU64::new(0));
         let hid_gen = Arc::new(AtomicU64::new(0));
         let (conn_watch_tx, _) = watch::channel(0u64);
-        let video = Arc::new(KvmVideoController::new_with_gens(
-            Arc::clone(&driver),
-            Arc::clone(&conn_gen),
-            Arc::clone(&hid_gen),
-        ));
         let hid = Arc::new(KvmHidController::new_with_gens(
             Arc::clone(&driver),
             Arc::clone(&conn_gen),
             Arc::clone(&hid_gen),
+        ));
+        let video = Arc::new(KvmVideoController::new_with_controllers(
+            Arc::clone(&driver),
+            Arc::clone(&conn_gen),
+            Arc::clone(&hid_gen),
+            Some(Arc::clone(&hid)),
         ));
         let msd = Arc::new(KvmMsdController::new(Arc::clone(&driver)));
         let atx = Arc::new(KvmAtxController::new(Arc::clone(&driver)));
@@ -318,6 +319,12 @@ impl KvmPlugin {
         self.conn_watch_tx.subscribe()
     }
 
+    fn advance_conn_gen(&self) -> u64 {
+        let next_gen = self.conn_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.conn_watch_tx.send_replace(next_gen);
+        next_gen
+    }
+
     pub async fn probe_capabilities(&self) -> KvmProbeResult {
         let _guard = self.probe_lock.lock().await;
         let next = self.driver.probe().await;
@@ -368,7 +375,7 @@ impl KvmPlugin {
         mut auth_rx: watch::Receiver<bool>,
     ) {
         self.ws_bound.store(true, Ordering::Release);
-        let my_gen = self.conn_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let my_gen = self.advance_conn_gen();
         if let Some(q) = frame_queue {
             self.video.bind_frame_queue(q);
         }
@@ -447,15 +454,13 @@ impl KvmPlugin {
 
     pub async fn on_disconnected(&self) {
         self.ws_bound.store(false, Ordering::Release);
-        let next_gen = self.conn_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.advance_conn_gen();
         self.hid_gen.fetch_add(1, Ordering::AcqRel);
-        let _ = self.conn_watch_tx.send(next_gen);
         if let Some(handle) = self.probe_task.lock().await.take() {
             handle.abort();
             let _ = handle.await;
         }
         self.video.stop_all().await;
-        let _ = self.hid.release_all().await;
     }
 
     pub async fn shutdown(&self) {
@@ -630,10 +635,7 @@ impl KvmPlugin {
                     .stop_viewer_for_conn(Some(expected_gen), payload, caps)
                     .await
                 {
-                    Ok((msg, remaining)) => {
-                        if remaining == 0 && !self.video.has_active_viewers() {
-                            let _ = self.hid.release_all().await;
-                        }
+                    Ok((msg, _remaining)) => {
                         if is_current_conn() {
                             let _ = out_tx.send(msg);
                         }

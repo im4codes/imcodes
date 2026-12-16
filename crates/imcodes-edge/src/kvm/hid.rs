@@ -356,10 +356,14 @@ impl KvmHidController {
         .await
     }
 
-    pub async fn release_all(&self) -> Result<(), KvmError> {
+    pub fn enqueue_release_all(&self) -> oneshot::Receiver<Result<(), KvmError>> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.urgent_release_tx.send(reply_tx);
-        match reply_rx.await {
+        reply_rx
+    }
+
+    pub async fn release_all(&self) -> Result<(), KvmError> {
+        match self.enqueue_release_all().await {
             Ok(res) => res,
             Err(_) => Err(KvmError::new(
                 KVM_ERROR_KVM_UNAVAILABLE,
