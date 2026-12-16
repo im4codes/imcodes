@@ -451,6 +451,7 @@ pub(crate) fn collect_single_win_find_entry(
     write_time_low: u32,
     creation_time_high: u32,
     creation_time_low: u32,
+    filter_terms: &[String],
     meta_mode: crate::file_transfer::DirectoryMetadataMode,
     stat_count: &mut usize,
     partial: &mut bool,
@@ -459,6 +460,9 @@ pub(crate) fn collect_single_win_find_entry(
         return None;
     }
     if (dw_file_attributes & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return None;
+    }
+    if !crate::file_transfer::file_browser_name_matches(&name, filter_terms) {
         return None;
     }
     let is_dir = (dw_file_attributes & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -505,6 +509,7 @@ pub(crate) fn collect_single_win_find_entry(
 
 pub(crate) fn build_win_dir_entries_from_find_data(
     records: impl IntoIterator<Item = WinFindEntryInput>,
+    filter_terms: &[String],
     meta_mode: crate::file_transfer::DirectoryMetadataMode,
 ) -> (Vec<crate::file_transfer::RawFdDirEntry>, bool) {
     let mut entries = Vec::new();
@@ -520,6 +525,7 @@ pub(crate) fn build_win_dir_entries_from_find_data(
             rec.write_time_low,
             rec.creation_time_high,
             rec.creation_time_low,
+            filter_terms,
             meta_mode,
             &mut stat_count,
             &mut partial,
@@ -1134,6 +1140,7 @@ pub mod win32 {
 
     pub fn read_authorized_dir_entries_win(
         dir_handle: &fs::File,
+        filter_terms: &[String],
         meta_mode: crate::file_transfer::DirectoryMetadataMode,
     ) -> Result<(Vec<RawFdDirEntry>, bool), DirOpenError> {
         let real_dir = resolve_open_handle_real_path(dir_handle).map_err(|code| DirOpenError {
@@ -1206,6 +1213,7 @@ pub mod win32 {
                 data.ftLastWriteTime.dwLowDateTime,
                 data.ftCreationTime.dwHighDateTime,
                 data.ftCreationTime.dwLowDateTime,
+                filter_terms,
                 meta_mode,
                 &mut stat_count,
                 &mut partial,
@@ -2519,8 +2527,11 @@ mod tests {
         ];
 
         // 1. Legacy None mode omits all metadata and filters ., .., and reparse points
-        let (none_entries, none_partial) =
-            build_win_dir_entries_from_find_data(sample_records.clone(), DirectoryMetadataMode::None);
+        let (none_entries, none_partial) = build_win_dir_entries_from_find_data(
+            sample_records.clone(),
+            &[],
+            DirectoryMetadataMode::None,
+        );
         assert!(!none_partial);
         assert_eq!(none_entries.len(), 2);
         assert!(none_entries.iter().all(|e| e.size.is_none() && e.mtime_ms.is_none() && e.birthtime_ms.is_none()));
@@ -2528,6 +2539,7 @@ mod tests {
         // 2. PostTruncateOrAll mode (name/kind query) returns full Win32 metadata
         let (all_entries, all_partial) = build_win_dir_entries_from_find_data(
             sample_records,
+            &[],
             DirectoryMetadataMode::PostTruncateOrAll,
         );
         assert!(!all_partial);
@@ -2562,6 +2574,7 @@ mod tests {
 
         let (win_all, win_all_partial) = build_win_dir_entries_from_find_data(
             large_records.clone(),
+            &[],
             DirectoryMetadataMode::PostTruncateOrAll,
         );
         assert!(!win_all_partial);
@@ -2569,11 +2582,82 @@ mod tests {
         assert_eq!(win_all[large_count - 1].mtime_ms, Some(1_704_067_200_000));
         assert_eq!(win_all[large_count - 1].birthtime_ms, Some(1_700_000_000_123));
 
-        let (win_capped, win_capped_partial) =
-            build_win_dir_entries_from_find_data(large_records, DirectoryMetadataMode::PreSortCapped);
+        let (win_capped, win_capped_partial) = build_win_dir_entries_from_find_data(
+            large_records,
+            &[],
+            DirectoryMetadataMode::PreSortCapped,
+        );
         assert!(win_capped_partial);
         assert_eq!(win_capped.len(), large_count);
         assert!(win_capped[DIRECTORY_QUERY_MAX_STAT_ENTRIES - 1].mtime_ms.is_some());
         assert!(win_capped[DIRECTORY_QUERY_MAX_STAT_ENTRIES].mtime_ms.is_none());
+
+        // 4. Filter-before-quota PreSortCapped counterexamples on Windows FindFirstFileExW path:
+        //    5,000 non-matching "other_" before 513 (or 1) matching "keep_" must keep partial == false
+        //    and preserve metadata on every matching entry; only > 5,000 matching sets partial == true.
+        let keep_terms = crate::file_transfer::parse_file_browser_filter("keep_");
+        let make_win_other_and_keep = |keep_n: usize| -> Vec<WinFindEntryInput> {
+            let mut recs: Vec<WinFindEntryInput> = (0..DIRECTORY_QUERY_MAX_STAT_ENTRIES)
+                .map(|i| WinFindEntryInput {
+                    name: format!("other_{i:04}.dat"),
+                    dw_file_attributes: 0,
+                    file_size_high: 0,
+                    file_size_low: 10,
+                    write_time_high: sample_hi,
+                    write_time_low: sample_lo,
+                    creation_time_high: birth_hi,
+                    creation_time_low: birth_lo,
+                })
+                .collect();
+            for i in 0..keep_n {
+                recs.push(WinFindEntryInput {
+                    name: format!("keep_{i:04}.dat"),
+                    dw_file_attributes: 0,
+                    file_size_high: 0,
+                    file_size_low: (i + 1) as u32,
+                    write_time_high: sample_hi,
+                    write_time_low: sample_lo,
+                    creation_time_high: birth_hi,
+                    creation_time_low: birth_lo,
+                });
+            }
+            recs
+        };
+
+        let (win_k513, win_k513_partial) = build_win_dir_entries_from_find_data(
+            make_win_other_and_keep(513),
+            &keep_terms,
+            DirectoryMetadataMode::PreSortCapped,
+        );
+        assert!(!win_k513_partial);
+        assert_eq!(win_k513.len(), 513);
+        assert!(win_k513.iter().all(|e| {
+            e.name.starts_with("keep_")
+                && e.size.is_some()
+                && e.mtime_ms == Some(1_704_067_200_000)
+                && e.birthtime_ms == Some(1_700_000_000_123)
+        }));
+
+        let (win_k1, win_k1_partial) = build_win_dir_entries_from_find_data(
+            make_win_other_and_keep(1),
+            &keep_terms,
+            DirectoryMetadataMode::PreSortCapped,
+        );
+        assert!(!win_k1_partial);
+        assert_eq!(win_k1.len(), 1);
+        assert_eq!(win_k1[0].name, "keep_0000.dat");
+        assert_eq!(win_k1[0].size, Some(1));
+        assert_eq!(win_k1[0].mtime_ms, Some(1_704_067_200_000));
+        assert_eq!(win_k1[0].birthtime_ms, Some(1_700_000_000_123));
+
+        let (win_k_over, win_k_over_partial) = build_win_dir_entries_from_find_data(
+            make_win_other_and_keep(large_count),
+            &keep_terms,
+            DirectoryMetadataMode::PreSortCapped,
+        );
+        assert!(win_k_over_partial);
+        assert_eq!(win_k_over.len(), large_count);
+        assert!(win_k_over[DIRECTORY_QUERY_MAX_STAT_ENTRIES - 1].mtime_ms.is_some());
+        assert!(win_k_over[DIRECTORY_QUERY_MAX_STAT_ENTRIES].mtime_ms.is_none());
     }
 }
