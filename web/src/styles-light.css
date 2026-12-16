@@ -9689,7 +9689,7 @@ html[data-theme="light"] .remote-desktop-mobile-keyboard-tabs button:is(:active,
 html[data-theme="light"] .remote-desktop-mobile-keyboard-head button:is(:active, .is-key-pressed):not(:disabled),
 html[data-theme="light"] .remote-desktop-combo-quick-keys button:is(:active, .is-key-pressed):not(:disabled),
 html[data-theme="light"] .remote-desktop-combo-modifiers button:is(:active, .is-key-pressed):not(:disabled),
-html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad:active:not(:disabled),
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]),
 html[data-theme="light"] .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled),
 html[data-theme="light"] .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled),
 html[data-theme="light"] .remote-desktop-keyboard-trigger:active:not(:disabled),
@@ -9716,13 +9716,14 @@ html[data-theme="light"] .remote-desktop-virtual-mouse-handle:active span {
   html[data-theme="light"] .remote-desktop-mobile-keyboard-head button:is(:active, .is-key-pressed):not(:disabled),
   html[data-theme="light"] .remote-desktop-combo-quick-keys button:is(:active, .is-key-pressed):not(:disabled),
   html[data-theme="light"] .remote-desktop-combo-modifiers button:is(:active, .is-key-pressed):not(:disabled),
-  html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad:active:not(:disabled),
+  html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]),
   html[data-theme="light"] .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled),
   html[data-theme="light"] .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled),
   html[data-theme="light"] .remote-desktop-keyboard-trigger:active:not(:disabled),
   html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swiping,
   html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed {
     transform: none;
+    transition: none;
   }
 }
 
@@ -9752,7 +9753,7 @@ html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad.sh
   text-shadow: none;
 }
 
-html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad:active:not(:disabled) .dpad-arrow {
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]) .dpad-arrow {
   color: #ffffff;
 }
 

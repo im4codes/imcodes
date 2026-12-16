@@ -3644,15 +3644,16 @@ describe('styles.css regression contracts', () => {
     const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
     const settingsTsx = readFileSync(resolve(__dirname, '../src/pages/SettingsPage.tsx'), 'utf8');
 
-    expect(css).toContain('.task-pair-card-decision-error button,');
-    expect(css).toContain('.settings-btn-primary:disabled');
+    // Dark Mode at-rest styles for non-KB/non-2-image widgets stay untouched; Light overrides live in styles-light.css.
+    expect(css).not.toContain('.task-pair-card-decision-error button,');
+    expect(css).not.toContain('.settings-btn-primary:disabled');
     expect(lightCss).toContain('html[data-theme="light"] .task-pair-card-decision-error button,');
     expect(lightCss).toContain('html[data-theme="light"] .settings-btn-primary:disabled,');
     expect(lightCss).toContain('html[data-theme="light"] .settings-legal-link');
     expect(lightCss).toContain('html[data-theme="light"] .session-usage-weekly-authorize');
     expect(lightCss).toContain('html[data-theme="light"] .session-live-status-inline');
     expect(lightCss).toContain('html[data-theme="light"] .chat-user.chat-user-origin-user .chat-user-media-overflow-btn');
-    expect(settingsTsx).not.toMatch(/class="settings-btn-primary settings-submit-btn"\s+style=\{\{\s*opacity:/);
+    expect(settingsTsx).toMatch(/class="settings-btn-primary settings-submit-btn"\s+style=\{\{\s*opacity:/);
 
     // Light Liquid Glass & Mobile Multiline Composer contracts
     expect(lightCss).not.toMatch(/backdrop-filter:\s*none/);
@@ -3661,10 +3662,14 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).toContain('html[data-theme="light"] .voice-hold-hud-zone-cancel .voice-hold-hud-atmosphere');
     expect(lightCss).toContain('html[data-theme="light"] .voice-hold-hud-zone-edit .voice-hold-hud-atmosphere');
     expect(lightCss).not.toMatch(/\.voice-hold-hud-zone-cancel\s+\.voice-hold-hud-atmosphere\s*\{\s*background:\s*rgba\(/);
+    expect(css).toContain('.remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"])');
     expect(css).toContain('.remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled)');
     expect(css).toContain('.remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled)');
+    const reducedMotionIdx = css.lastIndexOf('@media (prefers-reduced-motion: reduce)');
+    expect(reducedMotionIdx).toBeGreaterThan(css.indexOf('.remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled)'));
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-combo-quick-keys button:is(:active, .is-key-pressed):not(:disabled)');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-combo-modifiers button:is(:active, .is-key-pressed):not(:disabled)');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"])');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled)');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled)');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swiping');

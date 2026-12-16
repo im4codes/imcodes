@@ -1,5 +1,5 @@
 import type { JSX } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   focusRemoteDesktopMobileInput,
@@ -46,12 +46,23 @@ export function clearKeyPressedTimers(
   timers.clear();
 }
 
+export function reapplyKeyPressedTimers(
+  timers: ReadonlyMap<HTMLElement, ReturnType<typeof setTimeout>>,
+): void {
+  for (const el of timers.keys()) {
+    if ((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') {
+      continue;
+    }
+    el.classList.add('is-key-pressed');
+  }
+}
+
 export function flashKeyPressedElement(
   el: HTMLElement | null | undefined,
   timers: Map<HTMLElement, ReturnType<typeof setTimeout>>,
   durationMs = MOBILE_KEY_TAP_FLASH_MS,
 ): void {
-  if (!el || (el as HTMLButtonElement).disabled) return;
+  if (!el || (el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') return;
   const existing = timers.get(el);
   if (existing !== undefined) {
     clearTimeout(existing);
@@ -216,6 +227,10 @@ export function MobileComputerKeyboard({
   const triggerKeyTapFlash = (el: HTMLElement | null | undefined) => {
     flashKeyPressedElement(el, tapFlashTimersRef.current);
   };
+
+  useLayoutEffect(() => {
+    reapplyKeyPressedTimers(tapFlashTimersRef.current);
+  });
 
   const internalImeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const mobileTextInputRef = externalImeInputRef ?? internalImeInputRef;

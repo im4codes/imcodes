@@ -18,6 +18,7 @@ import {
   MOBILE_KEY_TAP_FLASH_MS,
   MobileComputerKeyboard,
 } from '../../src/components/MobileComputerKeyboard.js';
+import { MobileDpad } from '../../src/components/MobileDpad.js';
 
 describe('MobileComputerKeyboard instant tap press feedback', () => {
   beforeEach(() => {
@@ -99,12 +100,78 @@ describe('MobileComputerKeyboard instant tap press feedback', () => {
     expect(keyCap.classList.contains('is-key-pressed')).toBe(false);
   });
 
-  it('does not add is-key-pressed to disabled buttons', () => {
+  it('does not add is-key-pressed to disabled buttons or aria-disabled dpad', () => {
     const timers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
     const btn = document.createElement('button');
     btn.disabled = true;
     flashKeyPressedElement(btn, timers);
     expect(btn.classList.contains('is-key-pressed')).toBe(false);
     expect(timers.size).toBe(0);
+
+    const dpadEl = document.createElement('div');
+    dpadEl.setAttribute('aria-disabled', 'true');
+    flashKeyPressedElement(dpadEl, timers);
+    expect(dpadEl.classList.contains('is-key-pressed')).toBe(false);
+    expect(timers.size).toBe(0);
+  });
+
+  it('flashes MobileDpad with is-key-pressed on pointerdown and release, respects disabled, and cleans up on unmount', () => {
+    const onDirection = vi.fn();
+    const { container, unmount, rerender } = render(
+      h(MobileDpad, {
+        className: 'remote-desktop-combo-dpad',
+        title: 'dpad',
+        ariaLabel: 'dpad',
+        onDirection,
+      }),
+    );
+
+    const dpad = container.querySelector('.shortcut-dpad') as HTMLElement;
+    expect(dpad).toBeTruthy();
+
+    fireEvent.pointerDown(dpad, { pointerId: 1, clientX: 50, clientY: 50 });
+    expect(dpad.classList.contains('is-key-pressed')).toBe(true);
+
+    // Drag up past deadzone and release after >180ms: release still refreshes tap flash cleanly.
+    vi.advanceTimersByTime(MOBILE_KEY_TAP_FLASH_MS + 20);
+    expect(dpad.classList.contains('is-key-pressed')).toBe(false);
+    fireEvent.pointerMove(dpad, { pointerId: 1, clientX: 50, clientY: 20 });
+    expect(onDirection).toHaveBeenCalledTimes(1);
+    fireEvent.pointerUp(dpad, { pointerId: 1, clientX: 50, clientY: 20 });
+    expect(dpad.classList.contains('is-key-pressed')).toBe(true);
+
+    vi.advanceTimersByTime(MOBILE_KEY_TAP_FLASH_MS + 10);
+    expect(dpad.classList.contains('is-key-pressed')).toBe(false);
+
+    // Disabled guard ignores pointerDown and clears any active flash when disabled becomes true.
+    fireEvent.pointerDown(dpad, { pointerId: 2, clientX: 50, clientY: 50 });
+    expect(dpad.classList.contains('is-key-pressed')).toBe(true);
+    rerender(
+      h(MobileDpad, {
+        className: 'remote-desktop-combo-dpad',
+        disabled: true,
+        title: 'dpad',
+        ariaLabel: 'dpad',
+        onDirection,
+      }),
+    );
+    expect(dpad.classList.contains('is-key-pressed')).toBe(false);
+    fireEvent.pointerDown(dpad, { pointerId: 3, clientX: 50, clientY: 50 });
+    expect(dpad.classList.contains('is-key-pressed')).toBe(false);
+
+    // Unmount clears active timers and class cleanly.
+    rerender(
+      h(MobileDpad, {
+        className: 'remote-desktop-combo-dpad',
+        disabled: false,
+        title: 'dpad',
+        ariaLabel: 'dpad',
+        onDirection,
+      }),
+    );
+    fireEvent.pointerDown(dpad, { pointerId: 4, clientX: 50, clientY: 50 });
+    expect(dpad.classList.contains('is-key-pressed')).toBe(true);
+    unmount();
+    expect(dpad.classList.contains('is-key-pressed')).toBe(false);
   });
 });

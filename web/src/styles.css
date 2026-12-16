@@ -22001,6 +22001,22 @@ button.quick-agent-delegation-preset.active {
   text-shadow: 0 0 6px rgb(107 217 255 / 80%);
 }
 
+.layout .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]),
+.remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]) {
+  transition: none;
+  color: #03131d;
+  background: linear-gradient(180deg, #a5f3fc, #38bdf8);
+  background-color: #38bdf8;
+  border-color: #e0f2fe;
+  transform: translateY(-1px) scale(0.94);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45), 0 0 16px rgba(56, 189, 248, 0.65);
+}
+
+.layout .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]) .dpad-arrow,
+.remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]) .dpad-arrow {
+  color: #03131d;
+}
+
 /* Swipeable pages (modifiers/F-keys/navigation, then the full alphanumeric
    layout): a fixed-width track holding every page side by side, panned by
    percentage of its own width so it works at any panel width, with the
@@ -22104,18 +22120,6 @@ button.quick-agent-delegation-preset.active {
   font-size: 10px;
   line-height: 1;
   color: #9fe7ff;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .remote-desktop-computer-keyboard-row button.has-upper.is-swiping,
-  .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed,
-  .remote-desktop-mobile-keyboard-head button:is(:active, .is-key-pressed):not(:disabled),
-  .remote-desktop-combo-quick-keys button:is(:active, .is-key-pressed):not(:disabled),
-  .remote-desktop-combo-modifiers button:is(:active, .is-key-pressed):not(:disabled),
-  .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled),
-  .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled) {
-    transform: none;
-  }
 }
 
 .remote-desktop-computer-key-upper {
@@ -22387,6 +22391,22 @@ button.quick-agent-delegation-preset.active {
   border-color: #e0f2fe;
   transform: translateY(-1px) scale(0.94);
   box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45), 0 0 16px rgba(56, 189, 248, 0.65);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remote-desktop-computer-keyboard-row button.has-upper.is-swiping,
+  .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed,
+  .remote-desktop-mobile-keyboard-tabs button:is(:active, .is-key-pressed):not(:disabled),
+  .remote-desktop-mobile-keyboard-head button:is(:active, .is-key-pressed):not(:disabled),
+  .remote-desktop-combo-quick-keys button:is(:active, .is-key-pressed):not(:disabled),
+  .remote-desktop-combo-modifiers button:is(:active, .is-key-pressed):not(:disabled),
+  .layout .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]),
+  .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]),
+  .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled),
+  .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled) {
+    transform: none;
+    transition: none;
+  }
 }
 
 .remote-desktop-virtual-mouse button:disabled {
@@ -26244,9 +26264,7 @@ button.quick-agent-delegation-preset.active {
 .task-pair-decision-records { margin: 0; padding-left: 22px; }
 .task-pair-decision textarea { display: block; width: 100%; min-height: 64px; max-height: 200px; margin: 7px 0; resize: vertical; box-sizing: border-box; border: 1px solid #475569; border-radius: 6px; padding: 7px; background: #0f172a; color: #e2e8f0; font: inherit; }
 .task-pair-decision-options { display: flex; flex-wrap: wrap; gap: 6px; }
-.task-pair-card-decision-error button,
 .task-pair-decision button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; border: 1px solid #475569; border-radius: 6px; padding: 6px 8px; color: #e0f2fe; background: #1e293b; cursor: pointer; font: inherit; }
-.task-pair-card-decision-error button:disabled,
 .task-pair-decision button:disabled { opacity: .5; cursor: default; }
 .task-pair-decision details { margin-top: 8px; }
 .task-pair-decision details > summary { cursor: pointer; color: #7dd3fc; }
@@ -26655,11 +26673,6 @@ button.quick-agent-delegation-preset.active {
   background: #3b82f6;
   color: #ffffff;
   font-weight: 600;
-}
-
-.settings-btn-primary:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
 }
 
 .settings-btn-secondary {
@@ -33173,7 +33186,6 @@ html[data-native-platform="android"] .subcard-bar-mobile-expanded .subcard {
 .chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision p,
 .chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-decision-error,
 .chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision textarea,
-.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-decision-error button,
 .chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision button {
   font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 1px));
 }

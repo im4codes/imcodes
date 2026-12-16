@@ -1,4 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import {
+  clearKeyPressedTimers,
+  flashKeyPressedElement,
+  reapplyKeyPressedTimers,
+} from './MobileComputerKeyboard.js';
 
 /**
  * Standard xterm arrow-key escape sequences. These are intentionally the
@@ -66,6 +71,7 @@ export function MobileDpad({ onDirection, disabled, title, ariaLabel, className 
   const pointerRef = useRef<number | null>(null);
   const dirRef = useRef<DpadDirection | null>(null);
   const repeatRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tapFlashTimersRef = useRef<Map<HTMLElement, ReturnType<typeof setTimeout>>>(new Map());
   const onDirectionRef = useRef(onDirection);
   onDirectionRef.current = onDirection;
   const disabledRef = useRef(Boolean(disabled));
@@ -110,6 +116,7 @@ export function MobileDpad({ onDirection, disabled, title, ariaLabel, className 
 
   const handlePointerDown = useCallback((e: PointerEvent) => {
     if (disabledRef.current) return;
+    flashKeyPressedElement(e.currentTarget as HTMLElement, tapFlashTimersRef.current);
     if (pointerRef.current !== null) return;
     pointerRef.current = e.pointerId;
     originRef.current = { x: e.clientX, y: e.clientY };
@@ -148,6 +155,9 @@ export function MobileDpad({ onDirection, disabled, title, ariaLabel, className 
     if (pointerRef.current !== e.pointerId) return;
     pointerRef.current = null;
     originRef.current = null;
+    if (!disabledRef.current && e.type !== 'pointercancel') {
+      flashKeyPressedElement(e.currentTarget as HTMLElement, tapFlashTimersRef.current);
+    }
     recenter();
   }, [recenter]);
 
@@ -155,12 +165,21 @@ export function MobileDpad({ onDirection, disabled, title, ariaLabel, className 
     if (!disabled) return;
     pointerRef.current = null;
     originRef.current = null;
+    clearKeyPressedTimers(tapFlashTimersRef.current);
     recenter();
   }, [disabled, recenter]);
 
-  // Stop the auto-repeat timer if the pad unmounts mid-drag (e.g. layout
-  // switch to desktop, or session change) so it can't fire after teardown.
-  useEffect(() => clearRepeat, [clearRepeat]);
+  // Stop auto-repeat and clear instant tap-flash timers on unmount.
+  useEffect(() => () => {
+    clearRepeat();
+    clearKeyPressedTimers(tapFlashTimersRef.current);
+  }, [clearRepeat]);
+
+  useLayoutEffect(() => {
+    if (!disabledRef.current) {
+      reapplyKeyPressedTimers(tapFlashTimersRef.current);
+    }
+  });
 
   return (
     <div
