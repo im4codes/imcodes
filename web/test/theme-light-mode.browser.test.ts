@@ -1,7 +1,7 @@
 /**
  * @vitest-environment node
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -788,660 +788,1224 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     }
   });
 
-  it('opens and verifies every major page, dialog, drawer, popover, and menu in Light Mode (desktop & mobile) and saves /tmp screenshots', async () => {
-    const { chromium } = await import('playwright');
+  it('mounts real Preact TSX pages, dialogs, drawers, menus, and dark stages across Desktop/Mobile & Regular/Pro in Light and Dark modes without regression', { timeout: 120000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
     if (!executablePath) return;
 
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webRoot = resolve(here, '..');
+    const sharedDir = resolve(webRoot, '../shared');
+
     const stylesCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
     const briefCss = readFileSync(resolve(webRoot, 'src/components/global-task-mode-brief.css'), 'utf8');
     const daemonRdCss = readFileSync(resolve(webRoot, 'src/components/daemon-remote-desktop-setup.css'), 'utf8');
     const rdAccessCss = readFileSync(resolve(webRoot, 'src/components/remote-desktop-access.css'), 'utf8');
     const rdWorkspaceCss = readFileSync(resolve(webRoot, 'src/components/remote-desktop-workspace.css'), 'utf8');
     const lightCss = readFileSync(resolve(webRoot, 'src/styles-light.css'), 'utf8');
+    const zhJson = JSON.parse(readFileSync(resolve(webRoot, 'src/i18n/locales/zh-CN.json'), 'utf8')) as Record<string, unknown>;
 
-    const fullStyleBlock = `${stylesCss}\n${lightCss}\n${briefCss}\n${daemonRdCss}\n${rdAccessCss}\n${rdWorkspaceCss}`;
+    const entrySource = `
+      import { h, render } from 'preact';
+      import { initAppTheme, applyAppTheme } from ${JSON.stringify(resolve(webRoot, 'src/theme.ts'))};
+      import { ServerList } from ${JSON.stringify(resolve(webRoot, 'src/components/ServerList.tsx'))};
+      import { DashboardPage } from ${JSON.stringify(resolve(webRoot, 'src/pages/DashboardPage.tsx'))};
+      import { SettingsPage } from ${JSON.stringify(resolve(webRoot, 'src/pages/SettingsPage.tsx'))};
+      import { RepoPage } from ${JSON.stringify(resolve(webRoot, 'src/pages/RepoPage.tsx'))};
+      import { ControlledNodesPanel } from ${JSON.stringify(resolve(webRoot, 'src/components/ControlledNodesPanel.tsx'))};
+      import { ControlledNodeMachineMenu } from ${JSON.stringify(resolve(webRoot, 'src/components/ControlledNodeMachineMenu.tsx'))};
+      import { GlobalTaskModeView } from ${JSON.stringify(resolve(webRoot, 'src/components/GlobalTaskModeView.tsx'))};
+      import { SupervisionTaskConsoleView } from ${JSON.stringify(resolve(webRoot, 'src/components/SupervisionTaskConsole.tsx'))};
+      import { CloudDocsPanel } from ${JSON.stringify(resolve(webRoot, 'src/components/CloudDocsPanel.tsx'))};
+      import { FileBrowser } from ${JSON.stringify(resolve(webRoot, 'src/components/FileBrowser.tsx'))};
+      import FilePreviewPane from ${JSON.stringify(resolve(webRoot, 'src/components/FilePreviewPane.tsx'))};
+      import { DocShareDialog } from ${JSON.stringify(resolve(webRoot, 'src/components/DocShareDialog.tsx'))};
+      import { ChatView } from ${JSON.stringify(resolve(webRoot, 'src/components/ChatView.tsx'))};
+      import { SubSessionBar } from ${JSON.stringify(resolve(webRoot, 'src/components/SubSessionBar.tsx'))};
+      import { MobileServerMenu } from ${JSON.stringify(resolve(webRoot, 'src/components/MobileServerMenu.tsx'))};
+      import { SessionSettingsDialog } from ${JSON.stringify(resolve(webRoot, 'src/components/SessionSettingsDialog.tsx'))};
+      import { VoiceOverlay } from ${JSON.stringify(resolve(webRoot, 'src/components/VoiceOverlay.tsx'))};
+      import { PeerAuditAuditorChooser } from ${JSON.stringify(resolve(webRoot, 'src/peerAudit/PeerAuditAuditorChooser.tsx'))};
+      import { AgentSkillsPanel } from ${JSON.stringify(resolve(webRoot, 'src/components/AgentSkillsPanel.tsx'))};
+      import { CronManager } from ${JSON.stringify(resolve(webRoot, 'src/pages/CronManager.tsx'))};
+      import { DiscussionsPage } from ${JSON.stringify(resolve(webRoot, 'src/pages/DiscussionsPage.tsx'))};
+      import { P2pComboManager } from ${JSON.stringify(resolve(webRoot, 'src/components/P2pComboManager.tsx'))};
+      import { AskQuestionDialog } from ${JSON.stringify(resolve(webRoot, 'src/components/AskQuestionDialog.tsx'))};
+      import { ClientDownloadsModal } from ${JSON.stringify(resolve(webRoot, 'src/components/ClientDownloadsModal.tsx'))};
+      import { UsageSummaryPage } from ${JSON.stringify(resolve(webRoot, 'src/pages/UsageSummaryPage.tsx'))};
+      import { FontPrefsDropdown, DEFAULT_CHAT_FONT } from ${JSON.stringify(resolve(webRoot, 'src/components/FontPrefsDropdown.tsx'))};
+      import { SdkModeRecommendation } from ${JSON.stringify(resolve(webRoot, 'src/components/SdkModeRecommendation.tsx'))};
+      import { QwenCodingPlanHint } from ${JSON.stringify(resolve(webRoot, 'src/components/QwenCodingPlanHint.tsx'))};
+      import { ProPrestigeButton } from ${JSON.stringify(resolve(webRoot, 'src/components/ProBadge.tsx'))};
+      import { globalTaskModeStore } from ${JSON.stringify(resolve(webRoot, 'src/global-task-mode-store.ts'))};
+      import { buildCollabInboundMessageText } from ${JSON.stringify(resolve(sharedDir, 'cross-server-collab.ts'))};
+
+      const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAADklEQVR4nGNg+M9AAAQAAQAA/wFhVwAAAABJRU5ErkJggg==';
+
+      function createMockWs() {
+        const listeners = new Set();
+        const ws = {
+          connected: true,
+          emit(msg) {
+            for (const fn of listeners) {
+              try { fn(msg); } catch {}
+            }
+          },
+          onMessage(fn) {
+            listeners.add(fn);
+            return () => listeners.delete(fn);
+          },
+          send(msg) {
+            const type = msg && msg.type;
+            const reqId = msg && msg.requestId;
+            setTimeout(() => {
+              if (type === 'repo.detect') {
+                ws.emit({
+                  type: 'repo.detect_response',
+                  requestId: reqId,
+                  projectDir: msg.projectDir || '/repo',
+                  context: {
+                    status: 'ok',
+                    provider: 'github',
+                    cliInstalled: true,
+                    cliVersion: '2.60.0',
+                    cliAuth: { authenticated: true, user: 'k1' },
+                    info: { status: 'ok', branch: 'dev', remoteUrl: 'https://github.com/im4codes/imcodes.git', provider: 'github', repoName: 'imcodes', commitCount: 42, dirtyCount: 2, ahead: 1, behind: 0 },
+                  },
+                });
+              } else if (type === 'repo.list_prs') {
+                ws.emit({ type: 'repo.prs_response', requestId: reqId, projectDir: msg.projectDir || '/repo', page: 1, items: [{ number: 184, title: 'Light Mode High-Craft UI Overhaul', state: 'open', author: 'k1', headBranch: 'feat/light-mode', baseBranch: 'dev', updatedAt: Date.now() - 120000, additions: 420, deletions: 18, url: 'https://github.com/im4codes/imcodes/pull/184' }], hasMore: false });
+              } else if (type === 'repo.list_issues') {
+                ws.emit({ type: 'repo.issues_response', requestId: reqId, projectDir: msg.projectDir || '/repo', page: 1, items: [{ number: 92, title: 'Verify dark-canvas isolation in light mode', state: 'open', author: 'k1', updatedAt: Date.now() - 300000, comments: 3 }], hasMore: false });
+              } else if (type === 'repo.list_actions') {
+                ws.emit({ type: 'repo.actions_response', requestId: reqId, projectDir: msg.projectDir || '/repo', page: 1, items: [{ id: 1, name: 'Web & Browser Suite', status: 'completed', conclusion: 'success', branch: 'dev', updatedAt: Date.now() - 60000 }], hasMore: false });
+              } else if (type === 'repo.list_commits') {
+                ws.emit({ type: 'repo.commits_response', requestId: reqId, projectDir: msg.projectDir || '/repo', page: 1, items: [{ sha: 'abc1234', message: 'fix(web): light theme contrast', author: 'k1', date: new Date().toISOString() }], hasMore: false });
+              } else if (type === 'repo.list_branches') {
+                ws.emit({ type: 'repo.branches_response', requestId: reqId, projectDir: msg.projectDir || '/repo', page: 1, items: [{ name: 'dev', current: true }, { name: 'main', current: false }] });
+              } else if (type === 'fs.ls') {
+                ws.emit({
+                  type: 'fs.ls_response',
+                  requestId: reqId,
+                  path: msg.path || '/repo',
+                  resolvedPath: '/repo',
+                  status: 'ok',
+                  entries: [
+                    { name: 'src', path: '/repo/src', isDir: true, size: 0, mtime: Date.now() },
+                    { name: 'styles-light.css', path: '/repo/styles-light.css', isDir: false, size: 18420, mtime: Date.now() },
+                    { name: 'README.md', path: '/repo/README.md', isDir: false, size: 2048, mtime: Date.now() },
+                  ],
+                });
+              } else if (type === 'fs.git_status') {
+                ws.emit({
+                  type: 'fs.git_status_response',
+                  requestId: reqId,
+                  status: 'ok',
+                  files: [{ path: '/repo/styles-light.css', code: 'M' }, { path: '/repo/README.md', code: 'A' }],
+                });
+              } else if (type === 'fs.read') {
+                const reqPath = String(msg.path || '/repo/styles-light.css');
+                if (reqPath.includes('missing-shot')) {
+                  ws.emit({ type: 'fs.read_response', requestId: reqId, path: reqPath, status: 'error', error: 'ENOENT: image missing' });
+                } else if (reqPath.endsWith('.png')) {
+                  ws.emit({
+                    type: 'fs.read_response',
+                    requestId: reqId,
+                    path: reqPath,
+                    status: 'ok',
+                    encoding: 'base64',
+                    mimeType: 'image/png',
+                    content: tinyPng.split(',')[1],
+                  });
+                } else {
+                  ws.emit({
+                    type: 'fs.read_response',
+                    requestId: reqId,
+                    path: reqPath,
+                    status: 'ok',
+                    content: '/* light mode rule */\\nhtml[data-theme="light"] .chat-collab-card { color: #0f172a; }',
+                  });
+                }
+              } else if (type === 'p2p.list_discussions') {
+                ws.emit({
+                  type: 'p2p.list_discussions_response',
+                  requestId: reqId,
+                  discussions: [{ id: 'disc-1', fileName: 'light-mode-audit.md', path: '/repo/.imcodes/discussions/light-mode-audit.md', preview: 'Contrast alignment across desktop & mobile cards.', mtime: Date.now() - 45000 }],
+                });
+              } else if (type === 'openspec.auto_deliver.list') {
+                ws.emit({ type: 'openspec.auto_deliver.list_response', requestId: reqId, items: [] });
+              }
+            }, 0);
+          },
+          onSessionMessage() { return () => {}; },
+          onDaemonCapabilitySnapshot(fn) {
+            try { fn({ daemonVersion: '0.1.56', platform: 'darwin', availableSdks: [] }); } catch {}
+            return () => {};
+          },
+          onTerminalRaw() { return () => {}; },
+          onTerminalRawReplay() { return () => {}; },
+          onMachineTerminalEvent() { return () => {}; },
+          onLatency() {},
+          onPongLiveness() {},
+          p2pListDiscussions() { const id = 'req-' + Math.random(); ws.send({ type: 'p2p.list_discussions', requestId: id }); return id; },
+          p2pReadDiscussion() { return 'req-' + Math.random(); },
+          p2pStatus() { return 'req-' + Math.random(); },
+          subSessionRebuild() {},
+          subSessionDetectShells() {},
+          fsListDir(path) { const id = 'req-' + Math.random(); ws.send({ type: 'fs.ls', path, requestId: id }); return id; },
+          fsReadFile(path) { const id = 'req-' + Math.random(); ws.send({ type: 'fs.read', path, requestId: id }); return id; },
+          fsGitStatus(path) { const id = 'req-' + Math.random(); ws.send({ type: 'fs.git_status', path, requestId: id }); return id; },
+          fsGitDiff(path) { return 'req-' + Math.random(); },
+          repoDetect(projectDir) { const id = 'req-' + Math.random(); ws.send({ type: 'repo.detect', projectDir, requestId: id }); return id; },
+          repoListIssues(projectDir) { const id = 'req-' + Math.random(); ws.send({ type: 'repo.list_issues', projectDir, requestId: id }); return id; },
+          repoListPRs(projectDir) { const id = 'req-' + Math.random(); ws.send({ type: 'repo.list_prs', projectDir, requestId: id }); return id; },
+          repoListBranches(projectDir) { const id = 'req-' + Math.random(); ws.send({ type: 'repo.list_branches', projectDir, requestId: id }); return id; },
+          repoListCommits(projectDir) { const id = 'req-' + Math.random(); ws.send({ type: 'repo.list_commits', projectDir, requestId: id }); return id; },
+          repoListActions(projectDir) { const id = 'req-' + Math.random(); ws.send({ type: 'repo.list_actions', projectDir, requestId: id }); return id; },
+          sendTimelineHistoryRequest() { return 'req-' + Math.random(); },
+          sendTimelinePageRequest() { return 'req-' + Math.random(); },
+          sendTimelineReplayRequest() { return 'req-' + Math.random(); },
+          sendSnapshotRequest() {},
+        };
+        return new Proxy(ws, {
+          get(target, prop) {
+            if (prop in target) return target[prop];
+            return () => {};
+          },
+        });
+      }
+
+      const servers = [
+        { id: 'srv-mini', name: 'mini', remark: 'Mac Studio Build Host', status: 'online', version: '0.1.56', createdAt: Date.now() - 86400000, updatedAt: Date.now(), lastHeartbeatAt: Date.now(), boundMachineId: 'adef966c', privateDeviceBlocked: false },
+        { id: 'srv-211', name: '211', remark: 'Linux CI Node', status: 'offline', version: '0.1.55', createdAt: Date.now() - 172800000, updatedAt: Date.now() - 3600000, lastHeartbeatAt: Date.now() - 3600000, boundMachineId: '52875714' },
+      ];
+      const cliControl = {
+        'srv-mini': {
+          enabled: true,
+          groups: [{ id: 'grp-1', name: 'Primary', description: 'Main dev sessions', enabled: true, members: ['deck_cd_brain', 'deck_sub_4y0g3g5t'] }],
+        },
+      };
+      const subSessions = [
+        { id: 'deck_sub_4y0g3g5t', sessionName: 'deck_sub_4y0g3g5t', type: 'agy-sdk', runtimeType: 'transport', label: 'Ag4', state: 'working', cwd: '/repo', parentSession: 'deck_cd_brain', activeModel: 'claude-sonnet-4-6', requestedModel: 'claude-sonnet-4-6', ccSessionId: null, geminiSessionId: null, transportConfig: null },
+        { id: 'deck_sub_35014e02', sessionName: 'deck_sub_35014e02', type: 'codex-sdk', runtimeType: 'transport', label: 'Cx4', state: 'idle', cwd: '/repo', parentSession: 'deck_cd_brain', activeModel: 'gpt-5.4', requestedModel: 'gpt-5.4', ccSessionId: null, geminiSessionId: null, transportConfig: null },
+      ];
+
+      window.__IM = {
+        initAppTheme,
+        applyAppTheme,
+        async mountScene(sceneId, opts = {}) {
+          const root = document.getElementById('scene-root');
+          render(null, root);
+          root.innerHTML = '';
+          const layout = document.getElementById('app-layout');
+          layout.className = opts.mobile ? 'layout layout-mobile' : 'layout';
+          const ws = createMockWs();
+
+          if (sceneId === '01-dashboard-servers') {
+            render(
+              h('div', { class: 'dashboard-page', style: 'min-height:100vh;' },
+                h(DashboardPage, {
+                  servers,
+                  onSelectServer: () => {},
+                  onDeleteServer: () => {},
+                  onUpdateServerRemark: async () => {},
+                  onLogout: () => {},
+                  onOpenUsageSummary: () => {},
+                  sharedEntries: [
+                    { id: 'sh-1', serverId: 'srv-mini', serverName: 'mini', target: { kind: 'main', sessionName: 'deck_cd_brain' }, targetLabel: 'Shared Brain', role: 'viewer', status: 'active' },
+                  ],
+                  sharedEntriesLoading: false,
+                  sharedEntriesLoaded: true,
+                  sharedEntriesError: null,
+                  openingSharedEntryId: null,
+                  onOpenSharedEntry: () => {},
+                  onRefreshSharedEntries: () => {},
+                  proUnlocked: true,
+                  nativeProSupported: true,
+                  onOpenPro: () => {},
+                }),
+                h('div', { style: 'padding:0 16px 24px;' },
+                  h(ServerList, {
+                    servers,
+                    onSelectServer: () => {},
+                    onDeleteServer: () => {},
+                    onUpdateRemark: async () => {},
+                    cliControlStateByServer: cliControl,
+                    onUpdateCliControl: async () => {},
+                  })
+                )
+              ),
+              root
+            );
+          } else if (sceneId === '02-settings-downloads') {
+            render(
+              h('div', { style: 'height:100vh;min-height:640px;display:flex;flex-direction:column;' },
+                h(SettingsPage, {
+                  displayName: 'k1',
+                  username: 'k1',
+                  hasPassword: true,
+                  emailAuthEnabled: true,
+                  userEmail: 'k1@im.codes',
+                  emailVerified: true,
+                  isAdmin: true,
+                  initialTab: 'notifications',
+                  onBack: () => {},
+                  onDisplayNameChanged: () => {},
+                  onUserAuthUpdated: () => {},
+                })
+              ),
+              root
+            );
+          } else if (sceneId === '03-repo-workspace') {
+            render(
+              h('div', { style: 'height:100vh;min-height:640px;display:flex;flex-direction:column;' },
+                h(RepoPage, { ws, sessionId: 'deck_cd_brain', projectDir: '/repo', serverId: 'srv-mini', initialTab: 'prs' })
+              ),
+              root
+            );
+          } else if (sceneId === '04-controlled-nodes-menu') {
+            const anchorRef = { current: null };
+            render(
+              h('div', { style: 'display:flex;flex-direction:column;gap:16px;padding:12px;' },
+                h('div', { ref: anchorRef, style: 'display:inline-flex;gap:8px;align-items:center;' },
+                  h('button', { class: 'btn btn-primary', type: 'button' }, 'Quick Switcher')
+                ),
+                h(ControlledNodesPanel, {
+                  isAdmin: true,
+                  onOpenRemoteDesktop: () => {},
+                  onOpenTerminal: () => {},
+                  onOpenRemoteDesktopWall: () => {},
+                  projectKey: 'imcodes',
+                }),
+                h(ControlledNodeMachineMenu, {
+                  anchorRef,
+                  open: true,
+                  onClose: () => {},
+                  onSelect: () => {},
+                  onOpenInWindow: () => {},
+                  onOpenTerminal: () => {},
+                  onCiteMachine: () => {},
+                  onCopyDirectLink: () => {},
+                })
+              ),
+              root
+            );
+          } else if (sceneId === '05-global-tasks-supervision') {
+            const taskId = 'tsk_79a8f086de';
+            const now = Date.now();
+            globalTaskModeStore.setState({
+              connected: true,
+              connecting: false,
+              loading: false,
+              error: null,
+              servers: [
+                { id: 'srv-mini', name: 'mini', online: true, lastSeenAt: now },
+              ],
+              brains: [
+                { serverId: 'srv-mini', serverName: 'mini', sessionName: 'deck_cd_brain', projectName: 'imcodes', label: 'Brain', state: 'working', activeModel: 'claude-opus-4-6' },
+              ],
+              tasks: [
+                {
+                  taskId,
+                  serverId: 'srv-mini',
+                  serverName: 'mini',
+                  brainSession: 'deck_cd_brain',
+                  projectName: 'imcodes',
+                  title: 'Light-Mode High-Craft Overhaul',
+                  status: 'in_audit',
+                  flags: [],
+                  round: 2,
+                  reworkCount: 1,
+                  p0Count: 0,
+                  isTerminal: false,
+                  updatedAt: now - 15000,
+                  createdAt: now - 600000,
+                  brief: '### Goal\\n- [x][ ] Audit contrast ratios across panels\\n- [x][x] Preserve dark remote desktop stages',
+                  liveSummary: 'Auditing all Desktop & Mobile light/dark component contrast.',
+                  checklist: { total: 5, implemented: 5, audited: 4 },
+                  executor: 'deck_sub_4y0g3g5t',
+                  executorLabel: 'Ag4',
+                  auditor: 'deck_sub_35014e02',
+                  auditorLabel: 'Cx4',
+                },
+              ],
+              stats: {
+                h24: { completedCount: 4, avgDurationMs: 185000 },
+                h48: { completedCount: 9, avgDurationMs: 210000 },
+                w1: { completedCount: 24, avgDurationMs: 240000 },
+                m1: { completedCount: 53, avgDurationMs: 260000 },
+              },
+            });
+            const supState = {
+              scope: { kind: 'main', serverId: 'srv-mini', sessionName: 'deck_cd_brain' },
+              subscriptionId: 'sub-1',
+              phase: 'ready',
+              hasAuthoritativeSnapshot: true,
+              syncing: false,
+              syncState: 'synced',
+              lastSyncedAt: now,
+              schemaVersion: 1,
+              statusContractVersion: 1,
+              projectionVersion: 1,
+              lastDurableEventId: 12,
+              projectionEpoch: 'ep-1',
+              pairRevision: 2,
+              pairProjection: true,
+              inertPairs: 0,
+              tasks: {
+                [taskId]: {
+                  taskId,
+                  title: 'Light-Mode High-Craft Overhaul',
+                  brief: '### Goal\\n- [x][ ] Audit contrast ratios across panels\\n- [x][x] Preserve dark remote desktop stages',
+                  status: 'in_audit',
+                  round: 2,
+                  reworkCount: 1,
+                  p0Count: 0,
+                  createdAt: now - 3600000,
+                  updatedAt: now - 30000,
+                  executorSessionName: 'deck_sub_4y0g3g5t',
+                  auditorSessionName: 'deck_sub_35014e02',
+                  workspacePath: '/repo',
+                  pair: {
+                    taskId,
+                    status: 'in_audit',
+                    round: 2,
+                    blocking: ['P0'],
+                    flags: [],
+                    executor: 'deck_sub_4y0g3g5t',
+                    auditor: 'deck_sub_35014e02',
+                    brief: '### Goal\\n- [x][ ] Audit contrast ratios across panels\\n- [x][x] Preserve dark remote desktop stages',
+                    briefRevision: 'rev-2',
+                    checklist: { total: 2, implemented: 2, audited: 1 },
+                  },
+                },
+              },
+              assignments: {
+                a1: { assignmentId: 'a1', taskId, role: 'executor', sessionName: 'deck_sub_4y0g3g5t', label: 'Ag4', status: 'committed', updatedAt: now - 40000, head: '6e593b49' },
+                a2: { assignmentId: 'a2', taskId, role: 'auditor', sessionName: 'deck_sub_35014e02', label: 'Cx4', status: 'rework', updatedAt: now - 20000 },
+              },
+              eventsByTask: {},
+              pools: [],
+              resyncReason: null,
+              resyncGeneration: 0,
+              error: null,
+            };
+            render(
+              h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '1fr 380px') + ';gap:14px;' },
+                h(GlobalTaskModeView, { onExit: () => {}, onJumpToSession: () => {}, proUnlocked: true }),
+                h('div', { style: 'position:relative;min-height:520px;' },
+                  h(SupervisionTaskConsoleView, {
+                    state: supState,
+                    mobile: Boolean(opts.mobile),
+                    width: opts.mobile ? 370 : 380,
+                    maxWidth: 420,
+                    onClose: () => {},
+                    onNavigateSession: () => {},
+                  })
+                )
+              ),
+              root
+            );
+          } else if (sceneId === '06-cloud-docs-files') {
+            render(
+              h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '1fr 1fr') + ';gap:14px;padding:12px;' },
+                h(CloudDocsPanel, { initialTab: 'recent', companionAccounts: [], primaryAccount: { id: 'u-1', name: 'k1' } }),
+                h('div', { class: 'fb-preview-panel', style: 'min-height:420px;border:1px solid var(--light-border,rgba(148,163,184,0.2));border-radius:10px;padding:8px;' },
+                  h(FilePreviewPane, { path: 'src/styles-light.css', content: 'html[data-theme="light"] .chat-collab-card {\\n  background: #ffffff;\\n  color: #0f172a;\\n}' })
+                )
+              ),
+              root
+            );
+          } else if (sceneId === '16-modals-file-browser') {
+            render(
+              h(FileBrowser, { ws, mode: 'file-single', initialPath: '/repo', serverId: 'srv-mini', layout: 'inline', hideFooter: true }),
+              root
+            );
+          } else if (sceneId === '07-chat-cards-ask') {
+            const longPrompt = Array.from({ length: 16 }, (_, i) => 'Line ' + (i + 1) + ': Verify folded gradient edge, contrast >= 4.5:1, and attachment error/retry row inside light user bubble.').join('\\n');
+            const events = [
+              {
+                eventId: 'ev-user-1',
+                type: 'user.message',
+                ts: Date.now() - 120000,
+                payload: {
+                  text: longPrompt + '\\n#1:(/repo/IMG_2374.png)\\n#2:(/repo/missing-shot.png)',
+                  origin: 'user',
+                },
+              },
+              {
+                eventId: 'ev-collab-1',
+                type: 'user.message',
+                ts: Date.now() - 95000,
+                payload: {
+                  text: buildCollabInboundMessageText({
+                    messageId: 'msg_demo1',
+                    correlationId: 'corr_demo1',
+                    replyToMessageId: null,
+                    fromServerId: 'srv-mini',
+                    fromServerName: 'mini',
+                    fromSession: 'deck_sub_35014e02',
+                    fromProject: 'imcodes',
+                    toServerId: 'srv-mini',
+                    toSession: 'deck_cd_brain',
+                    toProject: 'imcodes',
+                    body: 'Please inspect all Desktop and Mobile dual-theme screenshots under /tmp/.',
+                    createdAt: Date.now() - 95000,
+                    expiresAt: Date.now() + 3600000,
+                  }),
+                },
+              },
+              {
+                eventId: 'ev-tp-1',
+                type: 'task_pair.event',
+                ts: Date.now() - 85000,
+                payload: {
+                  taskId: 'tsk_79a8f086de',
+                  title: 'Light-Mode High-Craft CSS & Dual-Theme Audit',
+                  verb: 'DISPATCH',
+                  toStatus: 'working',
+                  round: 1,
+                  executor: 'deck_sub_4y0g3g5t',
+                  auditor: 'deck_sub_35014e02',
+                  writer: 'deck_cd_brain',
+                },
+              },
+              {
+                eventId: 'ev-tp-2',
+                type: 'task_pair.event',
+                ts: Date.now() - 80000,
+                payload: {
+                  taskId: 'tsk_79a8f086de',
+                  title: 'Light-Mode High-Craft CSS & Dual-Theme Audit',
+                  verb: 'READY_FOR_AUDIT',
+                  toStatus: 'in_audit',
+                  round: 2,
+                  executor: 'deck_sub_4y0g3g5t',
+                  auditor: 'deck_sub_35014e02',
+                  writer: 'deck_sub_4y0g3g5t',
+                },
+              },
+              {
+                eventId: 'ev-asst-1',
+                type: 'assistant.text',
+                ts: Date.now() - 40000,
+                payload: { text: 'Verified inline cards, folded user bubbles, and code blocks match regular chat typography.' },
+              },
+            ];
+            render(
+              h('div', { style: 'display:flex;flex-direction:column;gap:12px;' },
+                h('header', { class: 'session-header', style: 'display:flex;justify-content:space-between;align-items:center;padding:8px 12px;' },
+                  h('div', { style: 'display:flex;gap:8px;align-items:center;' },
+                    h('span', { class: 'session-title' }, 'deck_cd_brain'),
+                    h(ProPrestigeButton, { proUnlocked: true, onClick: () => {} })
+                  ),
+                  h(FontPrefsDropdown, { prefs: DEFAULT_CHAT_FONT, onChange: () => {} })
+                ),
+                h(ChatView, {
+                  events,
+                  loading: false,
+                  sessionState: 'idle',
+                  sessionId: 'deck_cd_brain',
+                  sessions: [{ name: 'deck_cd_brain', label: 'Brain', activeModel: 'claude-opus-4-6' }],
+                  ws,
+                  workdir: '/repo',
+                  serverId: 'srv-mini',
+                  onPreviewFile: () => {},
+                  onCloudDocClick: () => {},
+                  onRemoteDesktopClick: () => {},
+                  onCollabJump: () => {},
+                }),
+                h('div', { style: 'padding:0 12px 16px;display:flex;flex-direction:column;gap:10px;' },
+                  h(SdkModeRecommendation, { agentType: 'claude-code-sdk' }),
+                  h(QwenCodingPlanHint, { selected: true })
+                )
+              ),
+              root
+            );
+          } else if (sceneId === '11-modals-downloads') {
+            render(
+              h(ClientDownloadsModal, { open: true, onClose: () => {} }),
+              root
+            );
+          } else if (sceneId === '12-modals-ask') {
+            render(
+              h(AskQuestionDialog, {
+                pending: {
+                  sessionName: 'deck_cd_brain',
+                  toolUseId: 'ask-1',
+                  questions: [{
+                    header: 'Theme Audit',
+                    question: 'Confirm light/dark theme convergence?',
+                    options: [
+                      { label: 'Approve & proceed (Recommended)', description: 'Both themes meet contrast target.' },
+                      { label: 'Inspect details', description: 'Review screenshots manually first.' },
+                    ],
+                  }],
+                },
+                onSubmit: () => {},
+                onDismiss: () => {},
+              }),
+              root
+            );
+          } else if (sceneId === '08-subsession-daemon-settings') {
+            render(
+              h('div', { style: 'display:flex;flex-direction:column;gap:14px;padding:12px;' },
+                h(SubSessionBar, {
+                  subSessions,
+                  openIds: new Set(['deck_sub_4y0g3g5t']),
+                  maximizedIds: new Set(),
+                  desktopLayoutCapable: !opts.mobile,
+                  onOpen: () => {},
+                  onFocus: () => {},
+                  onClose: () => {},
+                  onRestart: () => {},
+                  ws,
+                  connected: true,
+                  onDiff: () => () => {},
+                  onHistory: () => {},
+                  serverId: 'srv-mini',
+                  daemonBadgeState: 'online',
+                }),
+                h(MobileServerMenu, { footer: h('span', null, 'zh-CN') },
+                  h('button', { class: 'mobile-server-menu-item active' }, 'mini (macOS)')
+                )
+              ),
+              root
+            );
+            // Emit real daemon.stats payload so .daemon-stats-trigger mounts and opens real DaemonStatsModal
+            setTimeout(() => {
+              ws.emit({
+                type: 'daemon.stats',
+                daemonVersion: '0.1.56',
+                buildTime: '2026-12-16T00:00:00Z',
+                cpuPercent: 18.4,
+                memoryUsedMb: 712,
+                memoryTotalMb: 16384,
+                loadAvg: [1.12, 0.98, 0.85],
+                uptimeSec: 172800,
+                diskUsedGb: 142,
+                diskTotalGb: 512,
+                healthChecks: [
+                  { name: 'tmux', ok: true, detail: '3.4' },
+                  { name: 'sqlite', ok: true, detail: 'WAL healthy' },
+                ],
+                directConnectivity: {
+                  state: 'ready',
+                  route: 'quic',
+                  latencyMs: 11,
+                  candidates: [{ type: 'host', address: '172.16.253.211:4433' }],
+                },
+              });
+            }, 25);
+          } else if (sceneId === '09-peer-skills-cron-discussions') {
+            render(
+              h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '1fr 1fr') + ';gap:14px;padding:12px;' },
+                h(PeerAuditAuditorChooser, {
+                  api: {
+                    state: {
+                      kind: 'chooser',
+                      reason: 'no_candidate',
+                      candidates: {
+                        revision: 'rev-1',
+                        candidates: [{
+                          sessionName: 'deck_sub_35014e02',
+                          sessionInstanceId: 'inst-1',
+                          runtimeEpoch: 'ep-1',
+                          label: 'Cx4',
+                          normalizedModelId: 'gpt-5.4',
+                          providerFamily: 'openai',
+                          eligible: true,
+                        }],
+                      },
+                    },
+                    start: () => {},
+                    confirmConsent: () => {},
+                    cancelConsent: () => {},
+                    selectCandidate: () => {},
+                    cancelChooser: () => {},
+                    acknowledgeResult: () => {},
+                    cancelPending: () => {},
+                  },
+                  onClose: () => {},
+                }),
+                h(AgentSkillsPanel, { serverId: 'srv-mini' })
+              ),
+              root
+            );
+          } else if (sceneId === '09b-cron-discussions-usage') {
+            render(
+              h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '1fr 1fr') + ';gap:14px;padding:12px;' },
+                h('div', { style: 'min-height:420px;height:460px;display:flex;flex-direction:column;' },
+                  h(CronManager, { serverId: 'srv-mini', projectName: 'imcodes', sessions: [{ name: 'deck_cd_brain', label: 'Brain', state: 'idle' }], activeSession: 'deck_cd_brain', ws })
+                ),
+                h('div', { style: 'min-height:420px;height:460px;display:flex;flex-direction:column;' },
+                  h(DiscussionsPage, {
+                    ws,
+                    initialSelectedId: 'disc-1',
+                    initialTab: 'team',
+                    serverId: 'srv-mini',
+                    liveDiscussions: [{ id: 'disc-1', topic: 'Light mode review', state: 'running', currentRound: 2, maxRounds: 3, participants: ['Ag4', 'Cx4'], updatedAt: Date.now() }],
+                  })
+                ),
+                h(P2pComboManager, { customCombos: ['Ag4+Cx4'], onCustomCombosChange: () => {}, compact: false }),
+                h('div', { style: 'min-height:420px;display:flex;flex-direction:column;' },
+                  h(UsageSummaryPage, { onBack: () => {} })
+                )
+              ),
+              root
+            );
+          } else if (sceneId === '13-modals-doc-share') {
+            render(
+              h(DocShareDialog, { serverId: 'srv-mini', targetPath: '/repo/README.md', targetKind: 'file', onClose: () => {} }),
+              root
+            );
+          } else if (sceneId === '14-modals-session-settings') {
+            render(
+              h(SessionSettingsDialog, {
+                serverId: 'srv-mini',
+                sessionName: 'deck_cd_brain',
+                label: 'Brain',
+                description: 'Coordinator',
+                cwd: '/repo',
+                type: 'claude-code-sdk',
+                surface: 'supervision',
+                peerAuditSessions: [],
+                onClose: () => {},
+                onSaved: () => {},
+              }),
+              root
+            );
+          } else if (sceneId === '15-modals-voice-overlay') {
+            render(
+              h(VoiceOverlay, { open: true, onClose: () => {}, onSend: () => {}, autoStartListening: false, sessionLabel: 'Brain' }),
+              root
+            );
+          } else if (sceneId === '10-dark-stages-preserved') {
+            root.innerHTML = \`
+              <div style="padding:16px;display:flex;flex-direction:column;gap:14px;">
+                <div class="remote-desktop-stage" style="height:260px;border-radius:12px;padding:14px;display:flex;flex-direction:column;justify-content:space-between;">
+                  <div class="remote-desktop-header" style="padding:8px 12px;border-radius:8px;display:flex;justify-content:space-between;align-items:center;">
+                    <span>mini (macOS) · Direct Video</span>
+                    <button type="button" class="remote-desktop-toolbar-btn">Reconnect</button>
+                  </div>
+                  <div class="remote-desktop-toolbar-shell" style="display:inline-flex;border-radius:8px;align-self:flex-start;">
+                    <div class="remote-desktop-toolbar" style="border-radius:8px;gap:8px;">
+                      <span>Stage Controls</span>
+                      <div class="remote-desktop-files"><button type="button">Keyboard</button></div>
+                    </div>
+                  </div>
+                  <div class="remote-desktop-footer" style="padding:6px 10px;border-radius:8px;">60 FPS · 11 ms</div>
+                </div>
+                <div class="remote-desktop-floating-shell" style="position:static;width:460px;max-width:100%;height:140px;border-radius:10px;padding:12px;">
+                  <div style="color:#f8fafc;">Floating Remote Stage Shell</div>
+                </div>
+                <div class="xterm" style="padding:12px;background:#090d14;color:#e2e8f0;border-radius:10px;font-family:monospace;">
+                  <div>$ npm run test:web</div>
+                  <div>PASS web/test/styles-contract.test.ts</div>
+                </div>
+              </div>
+            \`;
+          }
+        },
+      };
+    `;
+
+    const bundleResult = await build({
+      stdin: {
+        contents: entrySource,
+        resolveDir: webRoot,
+        loader: 'tsx',
+      },
+      bundle: true,
+      write: false,
+      format: 'iife',
+      globalName: 'IMThemesBundle',
+      jsx: 'automatic',
+      jsxImportSource: 'preact',
+      alias: {
+        '@shared': sharedDir,
+        'react': resolve(webRoot, 'node_modules/preact/compat'),
+        'react-dom': resolve(webRoot, 'node_modules/preact/compat'),
+      },
+      plugins: [{
+        name: 'stub-browser-test-runtime',
+        setup(b) {
+          b.onResolve({ filter: /\.css$/ }, () => ({ path: 'stub.css', namespace: 'css-stub' }));
+          b.onLoad({ filter: /.*/, namespace: 'css-stub' }, () => ({ contents: '', loader: 'js' }));
+          b.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'i18n', namespace: 'i18n-stub' }));
+          b.onLoad({ filter: /.*/, namespace: 'i18n-stub' }, () => ({
+            contents: `
+              const tr = ${JSON.stringify(zhJson)};
+              function lookup(key, opts) {
+                const parts = String(key).split('.');
+                let cur = tr;
+                for (const p of parts) cur = cur && typeof cur === 'object' ? cur[p] : undefined;
+                if (typeof cur === 'string') {
+                  if (opts && typeof opts === 'object') {
+                    return cur.replace(/\\{\\{(\\w+)\\}\\}/g, (_, k) => (opts[k] !== undefined ? String(opts[k]) : ''));
+                  }
+                  return cur;
+                }
+                return (opts && opts.defaultValue) || String(key);
+              }
+              export const useTranslation = () => ({ t: lookup, i18n: { language: 'zh-CN', resolvedLanguage: 'zh-CN', changeLanguage: async () => {} } });
+              export const Trans = ({ i18nKey, children }) => children || lookup(i18nKey || '');
+              export default { useTranslation, Trans };
+            `,
+            loader: 'js',
+          }));
+          b.onResolve({ filter: /^(@capacitor|@capgo|@imcodes\/streaming-speech|@xterm)/ }, (args) => ({ path: args.path, namespace: 'cap-stub' }));
+          b.onLoad({ filter: /.*/, namespace: 'cap-stub' }, () => ({
+            contents: `
+              const noopProxy = new Proxy({}, { get: () => async () => ({}) });
+              export const Capacitor = { isNativePlatform: () => false, getPlatform: () => 'web' };
+              export const registerPlugin = () => noopProxy;
+              export const KeepAwake = { keepAwake: async () => {}, allowSleep: async () => {} };
+              export const App = { addListener: () => ({ remove: () => {} }) };
+              export const SpeechRecognition = noopProxy;
+              export const Browser = { open: async () => {} };
+              export const Clipboard = { write: async () => {} };
+              export const Preferences = { get: async () => ({ value: null }), set: async () => {} };
+              export const SplashScreen = { hide: async () => {} };
+              export const StatusBar = { setStyle: async () => {}, setBackgroundColor: async () => {} };
+              export const Terminal = class { open(){} dispose(){} loadAddon(){} writeln(){} onData(){return{dispose(){}}} resize(){} focus(){} clear(){} };
+              export const FitAddon = class { fit(){} };
+              export const WebLinksAddon = class {};
+              export default {};
+            `,
+            loader: 'js',
+          }));
+        },
+      }],
+    });
+
+    const bundleJs = bundleResult.outputFiles[0].text;
+    const baseStyleBlock = `${stylesCss}\n${briefCss}\n${daemonRdCss}\n${rdAccessCss}\n${rdWorkspaceCss}`;
+    const hostHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style id="imcodes-base-css">${baseStyleBlock}</style><style id="imcodes-light-css">${lightCss}</style></head><body style="margin:0;"><div id="app-layout" class="layout"><div id="scene-root" style="flex:1;min-width:0;min-height:100vh;display:flex;flex-direction:column;"></div></div><script>${bundleJs}</script></body></html>`;
+
     const browser = await chromium.launch({ executablePath, headless: true });
+    const screenshotIndex: Array<{ scene: string; mode: string; path: string }> = [];
 
-    interface SceneSpec {
-      id: string;
-      viewport: { width: number; height: number };
-      proUnlocked?: boolean;
-      nativePlatform?: 'ios' | 'mac';
-      html: string;
-      lightSelectors: string[];
-      filledPrimarySelectors?: string[];
-      darkPreservedSelectors?: string[];
-    }
-
-    const scenes: SceneSpec[] = [
-      {
-        id: '01-desktop-chat-cards',
-        viewport: { width: 1440, height: 900 },
-        proUnlocked: true,
-        nativePlatform: 'mac',
-        html: `
-          <div class="layout" style="height:900px;display:flex;">
-            <aside class="sidebar" style="width:240px;display:flex;flex-direction:column;">
-              <div class="sidebar-header"><span>IM.codes</span><button class="btn desktop-pro-settings-btn is-pro-unlocked">Pro</button></div>
-              <div class="sidebar-stats">2 servers online</div>
-              <div class="sidebar-footer" style="margin-top:auto;">v0.1.56</div>
-            </aside>
-            <div style="flex:1;display:flex;flex-direction:column;min-width:0;">
-              <div class="tab-bar is-workspace-aggregate">
-                <div class="tab-wrap"><button class="tab active"><span class="tab-server-badge" data-server-color-slot="cobalt" style="--agg-server-rgb:48,138,250;--agg-server-badge-fg:#f0f7ff;--agg-server-active-fg:#ffffff;">m3</span><span class="tab-label-text">deck_brain</span></button></div>
-                <div class="tab-wrap"><button class="tab"><span class="tab-server-badge" data-server-color-slot="jade" style="--agg-server-rgb:42,184,122;--agg-server-badge-fg:#effcf5;--agg-server-active-fg:#ffffff;">k1</span><span class="tab-label-text">w1</span></button></div>
-              </div>
-              <div class="shortcuts-row" style="padding:6px 10px;gap:6px;">
-                <button class="shortcut-btn">Tools</button>
-                <button class="shortcut-btn shortcut-btn-stop is-running"><span class="shortcut-btn-stop-icon">■</span> Stop</button>
-                <button class="btn btn-primary">Send</button>
-                <div class="font-prefs-popover" style="position:static;display:inline-flex;gap:6px;padding:6px 10px;">
-                  <button class="font-prefs-tab">Dark</button>
-                  <button class="font-prefs-tab is-active">Light</button>
-                </div>
-              </div>
-              <div class="chat-view" style="flex:1;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:12px;">
-                <div class="agent-todos" style="position:static;">
-                  <button class="agent-todos-header"><span class="agent-todos-chevron">▾</span><span class="agent-todos-title">Active Tasks</span><span class="agent-todos-count">1/2</span></button>
-                  <div class="agent-todos-item agent-todos-item-in_progress"><span class="agent-todos-icon">●</span><span class="agent-todos-text">Audit light-mode contrast across views</span></div>
-                </div>
-                <div class="chat-user chat-user-origin-user" style="padding:12px;align-self:flex-end;max-width:72%;">
-                  <div class="chat-user-message-fold is-folded" style="padding-bottom:32px;">
-                    <div class="chat-user-message-fold-content is-folded">User prompt with folded fade gradient and IMG_2374 attachment cards.</div>
-                  </div>
-                  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
-                    <figure class="chat-local-image-preview" style="padding:0;">
-                      <div style="width:140px;height:60px;background:#dbeafe;display:flex;align-items:center;justify-content:center;color:#0f172a;">PNG</div>
-                      <figcaption class="chat-local-image-preview-caption"><span class="chat-path-link">IMG_2374.png</span></figcaption>
-                    </figure>
-                    <div class="chat-local-image-preview-fallback" style="padding:6px 8px;border:1px solid;border-radius:8px;">
-                      <span class="chat-local-image-preview-error-label">Preview unavailable</span>
-                      <button class="chat-local-image-preview-retry-btn">Retry</button>
-                    </div>
-                  </div>
-                  <div class="chat-attachment-row" style="margin-top:6px;">
-                    <button class="chat-attachment-dl">report.log (12 KB)</button>
-                    <button class="chat-user-media-overflow-btn" style="padding:3px 8px;border:1px solid;border-radius:6px;">+2 images</button>
-                  </div>
-                </div>
-                <div class="chat-collab-card" style="padding:10px 12px;border:1px solid;border-radius:10px;">
-                  <div class="chat-collab-card-header" style="display:flex;gap:8px;align-items:center;">
-                    <span class="chat-collab-card-badge">Collab · mini</span>
-                    <button class="chat-collab-card-jump">Jump</button>
-                    <button class="chat-collab-card-toggle">Details</button>
-                  </div>
-                  <div class="chat-collab-card-body">Cross-server handoff ready for light-mode verification.</div>
-                  <div class="chat-collab-card-details" style="padding:6px 8px;border:1px solid;border-radius:6px;margin-top:6px;">
-                    <div class="chat-collab-card-detail-row"><span class="chat-collab-card-detail-label">Target:</span> <span class="chat-collab-card-detail-text">deck_sub_35014e02</span> <code>HEAD</code></div>
-                  </div>
-                </div>
-                <div class="task-pair-event-card task-pair-card" style="padding:10px 12px;border:1px solid;border-radius:10px;">
-                  <div style="display:flex;gap:8px;align-items:center;">
-                    <span class="task-pair-chip-task"><strong>Unify Light Mode CSS</strong></span>
-                    <span class="task-pair-chip-status status-paused">In Audit</span>
-                    <span class="task-pair-card-time">07:20</span>
-                  </div>
-                  <div class="task-pair-brief">
-                    <div class="task-pair-brief-actions">
-                      <button class="task-pair-brief-checklist-toggle"><span class="task-pair-brief-checklist-label">Checklist</span><span class="task-pair-brief-checklist-summary">2/2</span></button>
-                      <button class="task-pair-brief-copy">Copy</button>
-                    </div>
-                    <div class="task-pair-brief-checklist-panel" style="padding:6px 8px;border:1px solid;border-radius:7px;margin-top:4px;">
-                      <div class="task-pair-brief-checklist">
-                        <div class="task-pair-brief-checklist-heading"><span>Impl</span><span>Audit</span><span>Item</span></div>
-                        <div class="task-pair-brief-checklist-row"><input type="checkbox" checked readonly /><input type="checkbox" checked readonly /><span>Light & Dark contrast >= 4.5:1</span></div>
-                      </div>
-                    </div>
-                    <div class="task-pair-brief-content"><div class="chat-rich-text"><p>Markdown brief preview inside expanded TaskPair card.</p></div></div>
-                    <div class="task-pair-brief-bottom-actions"><button class="task-pair-brief-collapse-bottom">Collapse</button></div>
-                  </div>
-                  <div class="task-pair-card-history" style="padding:8px;border-radius:6px;margin-top:6px;">
-                    <h4>Progression</h4>
-                    <div class="task-pair-card-history-item"><span class="task-pair-card-history-actor">Executor -> Auditor</span><p class="task-pair-card-history-note">Checks attached</p></div>
-                  </div>
-                </div>
-                <div class="chat-memory-context" style="padding:8px 10px;border:1px solid;border-radius:8px;">
-                  <div class="chat-memory-context-title">Recalled Memory</div>
-                  <div class="chat-memory-context-item-summary">Previous contrast check rule matched.</div>
-                </div>
-                <div class="chat-file-change" style="padding:8px 10px;border:1px solid;border-radius:8px;">
-                  <div class="chat-file-change-title">web/src/styles-light.css</div>
-                  <pre class="chat-file-change-diff-pre-added">+ html[data-theme="light"] .chat-collab-card</pre>
-                  <pre class="chat-file-change-diff-pre-removed">- dark surface leak</pre>
-                </div>
-                <div class="chat-tool-activity" style="padding:6px 10px;border:1px solid;border-radius:8px;">
-                  <span class="chat-tool-activity-label">Tool Activity</span>
-                  <span class="chat-tool-activity-collapse-label">Collapsed</span>
-                </div>
-              </div>
-              <div class="chat-tts-settings-popover" style="position:static;margin:6px 12px;">
-                <span class="chat-tts-settings-label">Read Aloud Speed</span>
-                <button class="chat-tts-settings-rate-btn">1.25x</button>
-              </div>
-            </div>
-          </div>
-        `,
-        lightSelectors: [
-          '.sidebar', '.sidebar-footer', '.desktop-pro-settings-btn.is-pro-unlocked',
-          '.font-prefs-tab', '.font-prefs-tab.is-active',
-          '.agent-todos', '.agent-todos-title',
-          '.chat-user.chat-user-origin-user', '.chat-local-image-preview', '.chat-local-image-preview-caption',
-          '.chat-local-image-preview-fallback', '.chat-local-image-preview-error-label', '.chat-local-image-preview-retry-btn',
-          '.chat-attachment-dl', '.chat-user-media-overflow-btn',
-          '.chat-collab-card', '.chat-collab-card-badge', '.chat-collab-card-details',
-          '.task-pair-event-card', '.task-pair-card-history', '.task-pair-brief-actions button', '.task-pair-brief-checklist-label', '.task-pair-brief-checklist-panel', '.task-pair-brief-content', '.task-pair-brief-collapse-bottom', '.chat-memory-context',
-          '.chat-file-change-diff-pre-added', '.chat-file-change-diff-pre-removed',
-          '.chat-tool-activity', '.chat-tts-settings-popover',
-        ],
-        filledPrimarySelectors: ['.btn.btn-primary'],
-      },
-      {
-        id: '02-desktop-session-settings-daemon',
-        viewport: { width: 1440, height: 900 },
-        proUnlocked: true,
-        nativePlatform: 'mac',
-        html: `
-          <div class="dashboard-page" style="display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:16px;min-height:900px;box-sizing:border-box;">
-            <div class="session-settings-dialog" style="display:flex;flex-direction:column;position:static;width:100%;">
-              <div class="session-settings-header" style="display:flex;justify-content:space-between;align-items:center;">
-                <span class="session-settings-title">Session Settings</span>
-                <button class="session-settings-close">×</button>
-              </div>
-              <div class="session-settings-body">
-                <div class="session-settings-card">
-                  <div class="session-settings-card-title">Execution Pool</div>
-                  <select class="input"><option>Primary Pool</option></select>
-                  <button class="session-settings-pool-add">+</button>
-                  <div class="session-settings-notice">Pool configured cleanly</div>
-                </div>
-                <div class="verification-machines-section" style="padding:10px;border:1px solid #cbd5e1;border-radius:8px;">
-                  <div class="verification-machines-purpose" style="padding:8px;border:1px solid;">Verification Target</div>
-                  <select><option>mini (macOS)</option></select>
-                  <button class="verification-machine-save">Save</button>
-                  <button class="verification-machine-delete">Delete</button>
-                </div>
-              </div>
-              <div class="session-settings-footer" style="padding:12px 18px;display:flex;justify-content:flex-end;gap:8px;border-top:1px solid;">
-                <button class="btn btn-secondary">Cancel</button>
-                <button class="btn btn-primary">Save</button>
-              </div>
-            </div>
-            <div class="daemon-details-panel" style="position:static;width:100%;padding:16px;border:1px solid;border-radius:12px;">
-              <div class="daemon-details-header" style="display:flex;justify-content:space-between;align-items:center;padding:10px;border:1px solid;border-radius:8px;">
-                <span class="daemon-details-kicker">DAEMON STATUS · v0.1.56</span>
-                <button class="daemon-details-close">×</button>
-              </div>
-              <div class="daemon-details-card" style="margin-top:10px;padding:12px;border:1px solid;border-radius:8px;">
-                <div>CPU 14% · Memory 620 MB</div>
-                <div class="daemon-details-disk-track" style="height:6px;border-radius:999px;margin-top:8px;"></div>
-              </div>
-              <div class="daemon-details-direct-diagnostics" style="margin-top:10px;padding:10px;border:1px solid;border-radius:8px;">
-                <div class="daemon-details-direct-result">Direct tunnel reachable (12ms)</div>
-                <button class="daemon-details-direct-refresh">Refresh</button>
-              </div>
-            </div>
-          </div>
-        `,
-        lightSelectors: [
-          '.session-settings-dialog', '.session-settings-header', '.session-settings-title', '.session-settings-close',
-          '.session-settings-card', '.session-settings-dialog select.input', '.session-settings-pool-add',
-          '.session-settings-notice', '.session-settings-footer',
-          '.verification-machines-purpose', '.verification-machines-section select', '.verification-machine-save', '.verification-machine-delete',
-          '.daemon-details-panel', '.daemon-details-header', '.daemon-details-card', '.daemon-details-direct-diagnostics', '.daemon-details-direct-refresh',
-        ],
-        filledPrimarySelectors: ['.session-settings-footer .btn-primary'],
-      },
-      {
-        id: '03-desktop-global-task-supervision',
-        viewport: { width: 1440, height: 900 },
-        proUnlocked: true,
-        nativePlatform: 'mac',
-        html: `
-          <div class="global-task-mode-overlay" style="position:static;min-height:900px;height:auto;padding:16px;display:grid;grid-template-columns:1fr 380px;gap:14px;box-sizing:border-box;overflow:visible;">
-            <div style="min-width:0;">
-              <div class="global-task-mode-topbar" style="display:flex;gap:8px;align-items:center;padding:10px 14px;border:1px solid;border-radius:10px;">
-                <button class="global-task-mode-entry-btn">Tasks</button>
-                <button class="global-task-mode-filter-pill is-active">Active <span class="global-task-mode-filter-count">3</span></button>
-                <button class="global-task-server-filter-btn">All Servers</button>
-              </div>
-              <div class="global-task-card" style="margin-top:12px;padding:14px;border:1px solid;border-radius:12px;">
-                <div class="global-task-card-title">Light-Mode High-Craft Overhaul</div>
-                <div class="global-task-card-timing">2m ago</div>
-                <div class="global-task-progress-track" style="height:6px;margin:8px 0;"><div class="global-task-progress-impl-bar" style="width:70%;height:100%;"></div></div>
-                <span class="global-task-progress-impl-label">Implemented 70%</span> · <span class="global-task-progress-audit-label">Audited 50%</span>
-              </div>
-              <div class="global-task-brief-hud-backdrop" style="position:static;margin-top:14px;padding:16px;border-radius:12px;height:auto;">
-                <div class="global-task-brief-hud" style="position:static;padding:14px;border:1px solid;border-radius:10px;width:auto;max-height:none;">
-                  <div class="global-task-brief-hud-header" style="padding:8px 10px;border-radius:8px;">
-                    <span class="global-task-brief-hud-kicker">BRIEF HUD</span>
-                    <div class="global-task-brief-hud-title">Verify WCAG AA Contrast</div>
-                  </div>
-                  <div style="display:flex;gap:8px;margin-top:10px;">
-                    <button class="global-task-brief-hud-tab is-active">Checklist</button>
-                    <button class="global-task-brief-hud-btn-primary">Approve</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <aside class="supervision-task-console" style="position:static;width:100%;height:auto;border:1px solid;border-radius:12px;display:flex;flex-direction:column;">
-              <div class="supervision-task-console-header" style="padding:10px 12px;border-bottom:1px solid;"><h2>Supervision Console</h2></div>
-              <div class="supervision-task-console-tabs">
-                <button aria-selected="true">Active <span>2</span></button>
-                <button>Completed <span>12</span></button>
-              </div>
-              <div class="supervision-task-console-body">
-                <div class="supervision-task-console-task" style="padding:10px;border:1px solid;border-radius:8px;">
-                  <div class="supervision-task-console-task-title"><strong>CSS Audit</strong> <small>Round 1</small></div>
-                  <div class="supervision-task-console-assignment" style="margin-top:8px;">
-                    <div class="supervision-task-console-role">Executor</div>
-                    <button class="supervision-task-console-owner">Ag4 <small>deck_sub_4y0g3g5t</small></button>
-                  </div>
-                  <span class="supervision-task-console-status status-rework">Rework</span>
-                  <span class="supervision-task-console-status status-committed">Committed</span>
-                </div>
-              </div>
-            </aside>
-          </div>
-        `,
-        lightSelectors: [
-          '.global-task-mode-overlay', '.global-task-mode-topbar', '.global-task-mode-entry-btn',
-          '.global-task-mode-filter-pill.is-active', '.global-task-server-filter-btn',
-          '.global-task-card', '.global-task-card-title', '.global-task-progress-impl-label', '.global-task-progress-audit-label',
-          '.global-task-brief-hud-backdrop', '.global-task-brief-hud', '.global-task-brief-hud-header', '.global-task-brief-hud-title',
-          '.supervision-task-console', '.supervision-task-console-header', '.supervision-task-console-tabs button[aria-selected="true"]',
-          '.supervision-task-console-task', '.supervision-task-console-assignment', '.supervision-task-console-owner',
-          '.supervision-task-console-status.status-rework', '.supervision-task-console-status.status-committed',
-        ],
-        filledPrimarySelectors: ['.global-task-brief-hud-tab.is-active', '.global-task-brief-hud-btn-primary'],
-      },
-      {
-        id: '04-desktop-controlled-nodes-rd',
-        viewport: { width: 1440, height: 900 },
-        proUnlocked: true,
-        html: `
-          <div class="controlled-nodes-panel" style="position:static;min-height:900px;padding:16px;display:flex;flex-direction:column;gap:12px;">
-            <div class="controlled-nodes-hero" style="padding:14px;border:1px solid;border-radius:12px;display:flex;justify-content:space-between;align-items:center;">
-              <div><span class="controlled-nodes-kicker">CONTROLLED NODES</span><h2>Fleet Manager</h2></div>
-              <div class="controlled-nodes-metrics" style="padding:6px 10px;">
-                <div class="controlled-nodes-metric is-online"><span>Online</span><strong>4</strong></div>
-                <div class="controlled-nodes-metric is-exec"><span>Exec</span><strong>2</strong></div>
-              </div>
-            </div>
-            <div class="controlled-nodes-machine-row" style="border:1px solid;border-radius:10px;">
-              <div>
-                <div class="controlled-nodes-machine-name">mini (macOS) <span class="controlled-nodes-edition-badge">Pro</span></div>
-                <div class="controlled-nodes-machine-meta">Connected · v0.1.56</div>
-              </div>
-              <div class="controlled-nodes-machine-actions" style="display:flex;gap:8px;">
-                <button>Desktop</button>
-                <button class="controlled-nodes-danger-action">Disconnect</button>
-              </div>
-            </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
-              <div class="remote-desktop-access-card" style="padding:12px;border:1px solid;border-radius:10px;">
-                <div>Remote Access Links</div>
-                <button class="daemon-rd-setup-primary" style="margin-top:8px;padding:6px 12px;border-radius:6px;border:1px solid;">Enable RD</button>
-              </div>
-              <div class="remote-desktop-file-drawer" style="position:static;padding:12px;border:1px solid;border-radius:10px;">
-                <div class="remote-desktop-file-drawer-head" style="padding:6px 8px;border:1px solid;border-radius:6px;">
-                  <span class="remote-desktop-file-drawer-copy">File Transfer</span>
-                  <button class="remote-desktop-file-control is-close">Close</button>
-                </div>
-                <div class="remote-desktop-file-empty" style="padding:8px;">Drop files to transfer</div>
-              </div>
-            </div>
-            <div class="remote-desktop-stage" style="height:140px;border-radius:10px;padding:10px;">
-              <div class="remote-desktop-toolbar-shell" style="display:inline-flex;border-radius:8px;">
-                <div class="remote-desktop-toolbar" style="border-radius:8px;gap:8px;">
-                  <span>Remote Stage</span>
-                  <div class="remote-desktop-files"><button type="button">Keyboard</button></div>
-                </div>
-              </div>
-              <div class="xterm" style="margin-top:8px;padding:6px 10px;background:#090d14;color:#e2e8f0;border-radius:6px;">$ uname -a</div>
-            </div>
-          </div>
-        `,
-        lightSelectors: [
-          '.controlled-nodes-panel', '.controlled-nodes-hero', '.controlled-nodes-metrics',
-          '.controlled-nodes-machine-row', '.controlled-nodes-machine-name', '.controlled-nodes-edition-badge',
-          '.controlled-nodes-machine-actions button', '.controlled-nodes-danger-action',
-          '.remote-desktop-access-card', '.remote-desktop-file-drawer', '.remote-desktop-file-drawer-head', '.remote-desktop-file-control.is-close',
-        ],
-        filledPrimarySelectors: ['.daemon-rd-setup-primary'],
-        darkPreservedSelectors: ['.remote-desktop-stage', '.remote-desktop-toolbar-shell', '.remote-desktop-toolbar-shell button', '.xterm'],
-      },
-      {
-        id: '05-desktop-cloud-docs-fb-repo',
-        viewport: { width: 1440, height: 900 },
-        html: `
-          <div class="dashboard-page" style="display:grid;grid-template-columns:1fr 1fr;gap:14px;padding:16px;min-height:900px;box-sizing:border-box;align-items:start;">
-            <div class="cloud-docs-standalone-root" style="width:100%;height:auto;min-height:0;overflow:visible;padding:12px;border:1px solid;border-radius:12px;display:flex;flex-direction:column;gap:10px;box-sizing:border-box;">
-              <div class="cloud-docs-header" style="padding:8px 10px;border:1px solid;border-radius:8px;display:flex;justify-content:space-between;align-items:center;">
-                <span class="cloud-docs-brand-title">Cloud Docs</span>
-                <button class="btn desktop-cloud-docs-marquee-btn"><span>AI Assist</span></button>
-              </div>
-              <div class="cloud-docs-list-head" style="padding:6px 10px;border:1px solid;border-radius:8px;">
-                <span class="cloud-docs-row-title">Architecture.md</span> · <span class="cloud-docs-time">Updated today</span>
-              </div>
-              <div class="cloud-docs-mini-chat" style="position:static;width:100%;height:auto;">
-                <div class="cloud-docs-mini-chat-header"><span class="cloud-docs-mini-chat-title">Doc Assistant</span><button class="cloud-docs-mini-chat-close">×</button></div>
-                <div style="padding:10px;" class="cloud-docs-meta">Ready to edit document.</div>
-              </div>
-            </div>
-            <div class="fb-modal" style="position:static;width:100%;max-width:none;height:auto;max-height:none;border:1px solid;border-radius:12px;display:flex;flex-direction:column;box-sizing:border-box;">
-              <div class="fb-header" style="padding:8px 12px;display:flex;justify-content:space-between;align-items:center;">
-                <span>Files & Diffs</span>
-                <button class="fb-diff-toggle">Inline Diff</button>
-              </div>
-              <div class="fb-list-toolbar" style="padding:6px 10px;border-bottom:1px solid;"><span class="fb-list-header-cell">styles-light.css</span></div>
-              <div class="fb-preview-md" style="padding:12px;">
-                <h1>Light Preview Heading</h1>
-                <p>Inline <code>code</code> and table cell readability check.</p>
-              </div>
-              <div class="fb-lightbox-actions" style="position:static;transform:none;margin:8px auto;">
-                <button class="fb-lightbox-action">Zoom +</button>
-                <button class="fb-lightbox-action">Download</button>
-              </div>
-            </div>
-          </div>
-        `,
-        lightSelectors: [
-          '.cloud-docs-standalone-root', '.cloud-docs-header', '.cloud-docs-brand-title', '.desktop-cloud-docs-marquee-btn',
-          '.cloud-docs-list-head', '.cloud-docs-mini-chat', '.cloud-docs-mini-chat-header', '.cloud-docs-mini-chat-title',
-          '.fb-modal', '.fb-diff-toggle', '.fb-list-toolbar', '.fb-preview-md', '.fb-preview-md code',
-          '.fb-lightbox-actions', '.fb-lightbox-action',
-        ],
-      },
-      {
-        id: '06-desktop-secondary-panels',
-        viewport: { width: 1440, height: 900 },
-        proUnlocked: true,
-        html: `
-          <div class="dashboard-page" style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;padding:14px;min-height:900px;box-sizing:border-box;align-items:start;">
-            <div class="discussions-layout" style="height:auto;min-height:0;overflow:visible;display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid;border-radius:10px;">
-              <div class="discussions-progress-strip" style="padding:8px;border:1px solid;border-radius:8px;">
-                <div class="discussions-progress-title">Team Discussion · Round 2</div>
-                <div class="discussions-progress-bar" style="height:6px;margin-top:6px;"><div class="discussions-progress-fill" style="width:60%;height:100%;"></div></div>
-              </div>
-              <div class="p2p-ring-status" style="padding:6px;border:1px solid;border-radius:6px;">P2P Ring Ready</div>
-            </div>
-            <div class="cron-execution-page" style="height:auto;min-height:0;overflow:visible;padding:10px;border:1px solid;border-radius:10px;">
-              <div class="cron-execution-hero" style="padding:8px;border:1px solid;border-radius:8px;">
-                <div class="cron-execution-card-title">Nightly Verification</div>
-                <button class="cron-btn--primary" style="margin-top:6px;padding:4px 10px;border-radius:6px;border:1px solid;">Run Now</button>
-              </div>
-            </div>
-            <div class="capabilities-panel" style="position:static;width:auto;height:auto;min-height:0;overflow:visible;padding:10px;border:1px solid;border-radius:10px;">
-              <div class="cc-preset-row" style="padding:8px;border:1px solid;border-radius:8px;">
-                <span class="cc-preset-row-name">Anthropic Preset</span>
-                <button class="capability-button-primary" style="margin-left:8px;padding:4px 10px;border-radius:6px;border:1px solid;">Apply</button>
-              </div>
-              <div class="quick-sdk-model-split" style="height:auto;margin-top:8px;border:1px solid;border-radius:8px;">
-                <div class="quick-sdk-model-sdks" style="padding:6px;"><div class="quick-sdk-model-item">Claude Code SDK</div></div>
-              </div>
-            </div>
-            <div class="openspec-auto-details-panel" style="position:static;width:auto;min-width:0;height:auto;min-height:0;overflow:visible;padding:10px;border:1px solid;border-radius:10px;">
-              <div class="openspec-auto-hero" style="padding:8px;border:1px solid;border-radius:8px;">
-                <span class="openspec-auto-kicker">OPENSPEC</span>
-                <div class="openspec-auto-hero-message">Spec check ready</div>
-              </div>
-            </div>
-            <div class="shared-context-shell" style="height:auto;min-height:0;overflow:visible;padding:10px;border:1px solid;border-radius:10px;">
-              <div class="message-pins-panel" style="position:static;width:auto;height:auto;padding:8px;border:1px solid;border-radius:8px;">
-                <span class="message-pins-count">2 pinned</span>
-                <div class="ask-question-timeline-card" style="padding:8px;border:1px solid;border-radius:8px;margin-top:6px;">
-                  <div class="ask-question-timeline-question">Confirm deployment target?</div>
-                  <button class="ask-btn-submit" style="margin-top:6px;padding:4px 10px;border-radius:6px;border:1px solid;">Confirm</button>
-                </div>
-              </div>
-            </div>
-            <div class="settings-page-root" style="position:static;height:auto;min-height:0;overflow:visible;padding:10px;border:1px solid;border-radius:10px;">
-              <div class="pc-app-update-banner" style="margin:0;border:1px solid;border-radius:8px;">
-                <div><div class="pc-app-update-title">Desktop v0.1.57 Ready</div><div class="pc-app-update-body">Click to restart</div></div>
-              </div>
-              <div class="client-downloads-header" style="margin-top:8px;padding:8px;border:1px solid;border-radius:8px;display:flex;align-items:center;gap:8px;">
-                <span class="client-downloads-os-logo client-downloads-os-apple">Apple</span>
-                <span>macOS Universal</span>
-              </div>
-            </div>
-          </div>
-        `,
-        lightSelectors: [
-          '.discussions-layout', '.discussions-progress-strip', '.discussions-progress-title', '.p2p-ring-status',
-          '.cron-execution-page', '.cron-execution-hero', '.cron-execution-card-title',
-          '.capabilities-panel', '.cc-preset-row', '.cc-preset-row-name', '.quick-sdk-model-sdks', '.quick-sdk-model-item',
-          '.openspec-auto-details-panel', '.openspec-auto-hero', '.openspec-auto-hero-message',
-          '.shared-context-shell', '.message-pins-panel', '.ask-question-timeline-card',
-          '.settings-page-root', '.pc-app-update-banner', '.pc-app-update-title', '.client-downloads-header', '.client-downloads-os-apple',
-        ],
-        filledPrimarySelectors: ['.cron-btn--primary', '.capability-button-primary', '.ask-btn-submit'],
-      },
-      {
-        id: '07-mobile-chat-menu-voice',
-        viewport: { width: 390, height: 844 },
-        proUnlocked: true,
-        nativePlatform: 'ios',
-        html: `
-          <div class="layout layout-mobile" style="min-height:844px;height:auto;display:flex;flex-direction:column;position:relative;overflow:visible;">
-            <header class="mobile-server-bar" style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-bottom:1px solid;flex-shrink:0;">
-              <button class="mobile-sidebar-toggle">☰</button>
-              <button class="mobile-server-btn"><span class="mobile-server-btn-name">m3</span></button>
-              <div class="mobile-server-actions"><button class="view-toggle mobile-cloud-docs-marquee-btn"><span>Docs</span></button></div>
-            </header>
-            <div class="mobile-server-menu" style="position:static;margin:8px;width:auto;max-height:none;flex-shrink:0;">
-              <div class="mobile-server-menu-top-row"><button class="mobile-server-menu-item mobile-server-menu-home">All Servers</button><button class="mobile-server-menu-item mobile-server-menu-change">Switch</button></div>
-              <div class="mobile-server-menu-desk-row"><span>Workbench</span><button class="mobile-server-menu-item mobile-server-menu-controlled-nodes">Nodes</button></div>
-              <div class="mobile-server-menu-server pinned active" style="padding:8px 10px;margin:4px;">m3 (mac) <span class="mobile-server-menu-remark">primary</span></div>
-            </div>
-            <div class="chat-view" style="flex:0 0 auto;overflow:visible;padding:10px;display:flex;flex-direction:column;gap:10px;">
-              <div class="chat-user chat-user-origin-user" style="padding:10px;">
-                <div class="chat-user-message-fold is-folded" style="padding-bottom:28px;">Mobile long message fold gradient check</div>
-                <figure class="chat-local-image-preview" style="margin-top:6px;"><figcaption class="chat-local-image-preview-caption">IMG_2374.png</figcaption></figure>
-              </div>
-              <div class="chat-collab-card" style="padding:8px 10px;border:1px solid;border-radius:8px;">
-                <span class="chat-collab-card-badge">Collab</span> <span class="chat-collab-card-body">Mobile collab card</span>
-              </div>
-              <div class="task-pair-event-card" style="padding:8px 10px;border:1px solid;border-radius:8px;">
-                <span class="task-pair-chip-task"><strong>Mobile Task Pair</strong></span>
-              </div>
-            </div>
-            <div class="voice-hold-hud-atmosphere" style="position:static;inset:auto;width:auto;height:auto;flex-shrink:0;margin:8px;border-radius:14px;padding:6px;">
-              <div class="voice-hold-hud-card" style="position:static;width:auto;max-width:none;flex-shrink:0;padding:12px;border:1px solid;border-radius:14px;display:flex;flex-direction:column;gap:6px;">
-                <div class="voice-hold-hud-service">Whisper Streaming</div>
-                <div class="voice-hold-hud-waveform" style="display:flex;gap:4px;align-items:center;height:28px;"><span class="voice-hold-hud-bar"></span><span class="voice-hold-hud-bar"></span></div>
-                <div class="voice-hold-hud-transcript" style="max-width:100%;">Listening in light mode...</div>
-                <div class="voice-hold-hud-active-hint" style="margin-top:4px;">Release to send</div>
-              </div>
-            </div>
-            <div class="mobile-controls" style="margin:6px 8px;flex-shrink:0;">
-              <textarea class="mobile-input" rows="1">Reply here...</textarea>
-              <div style="display:flex;gap:8px;"><button class="btn-mobile-send" style="flex:1;">Send</button><button class="btn-mobile-stop" style="flex:1;">Stop</button></div>
-            </div>
-          </div>
-        `,
-        lightSelectors: [
-          '.mobile-server-bar', '.mobile-server-btn', '.mobile-cloud-docs-marquee-btn',
-          '.mobile-server-menu', '.mobile-server-menu-home', '.mobile-server-menu-desk-row',
-          '.mobile-server-menu-server.pinned.active',
-          '.chat-user.chat-user-origin-user', '.chat-local-image-preview-caption',
-          '.chat-collab-card', '.task-pair-event-card',
-          '.voice-hold-hud-card', '.voice-hold-hud-service', '.voice-hold-hud-transcript', '.voice-hold-hud-active-hint',
-          '.mobile-controls', '.mobile-input', '.btn-mobile-send', '.btn-mobile-stop',
-        ],
-      },
-      {
-        id: '08-mobile-modals-global-cloud',
-        viewport: { width: 390, height: 844 },
-        proUnlocked: true,
-        nativePlatform: 'ios',
-        html: `
-          <div class="layout layout-mobile" style="min-height:844px;padding:10px;display:flex;flex-direction:column;gap:12px;box-sizing:border-box;">
-            <div class="session-settings-dialog" style="position:static;width:100%;max-width:100%;">
-              <div class="session-settings-header"><span class="session-settings-title">Mobile Session Settings</span></div>
-              <div class="session-settings-body" style="padding:12px;">
-                <select class="input"><option>Default Pool</option></select>
-              </div>
-              <div class="session-settings-footer" style="padding:10px 12px;display:flex;justify-content:flex-end;gap:8px;">
-                <button class="btn btn-primary">Done</button>
-              </div>
-            </div>
-            <div class="global-task-brief-hud-backdrop" style="position:static;padding:10px;border-radius:10px;">
-              <div class="global-task-brief-hud" style="position:static;padding:10px;border:1px solid;border-radius:10px;">
-                <div class="global-task-brief-hud-title">Mobile Brief HUD</div>
-              </div>
-            </div>
-            <div class="cloud-docs-preview-more-menu" style="position:static;">
-              <button class="cloud-docs-popover-item">Export DOCX</button>
-              <button class="cloud-docs-popover-item">Share Link</button>
-            </div>
-            <div class="controlled-nodes-card" style="padding:10px;border:1px solid;border-radius:10px;">
-              <div class="controlled-nodes-machine-name">office-win</div>
-            </div>
-          </div>
-        `,
-        lightSelectors: [
-          '.session-settings-dialog', '.session-settings-footer',
-          '.global-task-brief-hud-backdrop', '.global-task-brief-hud', '.global-task-brief-hud-title',
-          '.cloud-docs-preview-more-menu', '.cloud-docs-popover-item', '.controlled-nodes-card', '.controlled-nodes-machine-name',
-        ],
-        filledPrimarySelectors: ['.session-settings-footer .btn-primary'],
-      },
+    const sceneConfigs = [
+      { id: '01-dashboard-servers', pro: true, desktop: true, mobile: true },
+      { id: '02-settings-downloads', pro: false, desktop: true, mobile: true },
+      { id: '03-repo-workspace', pro: false, desktop: true, mobile: false },
+      { id: '04-controlled-nodes-menu', pro: true, desktop: true, mobile: true },
+      { id: '05-global-tasks-supervision', pro: true, desktop: true, mobile: true },
+      { id: '06-cloud-docs-files', pro: false, desktop: true, mobile: false },
+      { id: '07-chat-cards-ask', pro: true, desktop: true, mobile: true },
+      { id: '08-subsession-daemon-settings', pro: false, desktop: true, mobile: true },
+      { id: '09-peer-skills-cron-discussions', pro: true, desktop: true, mobile: false },
+      { id: '09b-cron-discussions-usage', pro: true, desktop: true, mobile: false },
+      { id: '10-dark-stages-preserved', pro: false, desktop: true, mobile: false, isDarkStageOnly: true },
+      { id: '11-modals-downloads', pro: false, desktop: true, mobile: true },
+      { id: '12-modals-ask', pro: false, desktop: true, mobile: true },
+      { id: '13-modals-doc-share', pro: false, desktop: true, mobile: true },
+      { id: '14-modals-session-settings', pro: false, desktop: true, mobile: true },
+      { id: '15-modals-voice-overlay', pro: false, desktop: true, mobile: true },
+      { id: '16-modals-file-browser', pro: false, desktop: true, mobile: true },
     ];
 
     try {
-      for (const scene of scenes) {
-        const page = await browser.newPage({ viewport: scene.viewport });
-        await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
-        await page.setContent(`<!doctype html><html data-theme="light"><head><meta charset="utf-8"><style>${fullStyleBlock}</style></head><body style="margin:0;">${scene.html}</body></html>`);
-        await page.evaluate(({ proUnlocked, nativePlatform }) => {
-          document.documentElement.dataset.theme = 'light';
-          if (proUnlocked) document.documentElement.classList.add('pro-unlocked');
-          if (nativePlatform === 'ios') {
-            document.documentElement.setAttribute('data-native-platform', 'ios');
-            document.documentElement.classList.add('native-ios-mac');
-          } else if (nativePlatform === 'mac') {
-            document.documentElement.classList.add('native-mac-desktop');
-          }
-        }, { proUnlocked: Boolean(scene.proUnlocked), nativePlatform: scene.nativePlatform ?? null });
-        const waitForTransitions = () => page.evaluate(async () => {
-          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-          const animations = document.getAnimations({ subtree: true })
-            .filter((a) => typeof CSSTransition !== 'undefined' && a instanceof CSSTransition);
-          await Promise.race([
-            Promise.all(animations.map((a) => a.finished.catch(() => undefined))),
-            new Promise((r) => setTimeout(r, 500)),
-          ]);
-        });
-        await waitForTransitions();
-
-        await page.screenshot({ path: `/tmp/light-mode-verify-${scene.id}.png`, fullPage: true });
-
-        const measurePage = async (fallbackBg: [number, number, number]) => page.evaluate(({ lightSelectors, filledPrimarySelectors, darkPreservedSelectors, fallbackBgRgb }) => {
-          function parseRgba(str: string): [number, number, number, number] {
-            const m = str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-            if (!m) return [0, 0, 0, 0];
-            return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
-          }
-          function effectiveBg(el: Element): [number, number, number] {
-            const chain: Array<[number, number, number, number]> = [];
-            let cur: Element | null = el;
-            while (cur) {
-              const rgba = parseRgba(getComputedStyle(cur).backgroundColor);
-              if (rgba[3] > 0) chain.push(rgba);
-              if (rgba[3] >= 0.99) break;
-              cur = cur.parentElement;
-            }
-            let out: [number, number, number] = fallbackBgRgb;
-            for (let i = chain.length - 1; i >= 0; i--) {
-              const [r, g, b, a] = chain[i];
-              out = [r * a + out[0] * (1 - a), g * a + out[1] * (1 - a), b * a + out[2] * (1 - a)];
-            }
-            return out;
-          }
-          function luminance([r, g, b]: [number, number, number]): number {
-            const chan = [r, g, b].map((v) => {
-              const s = v / 255;
-              return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-            });
-            return 0.2126 * chan[0] + 0.7152 * chan[1] + 0.0722 * chan[2];
-          }
-          function contrast(a: [number, number, number], b: [number, number, number]): number {
-            const l1 = luminance(a), l2 = luminance(b);
-            return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-          }
-          const measure = (sels: string[]) => sels.map((sel) => {
-            const el = document.querySelector(sel);
-            if (!el) return { sel, found: false, bgLum: -1, contrast: 0, bg: '', fg: '' };
-            const cs = getComputedStyle(el);
-            const bgRgb = effectiveBg(el);
-            const fgRaw = parseRgba(cs.color);
-            return {
-              sel,
-              found: true,
-              bgLum: luminance(bgRgb),
-              contrast: contrast([fgRaw[0], fgRaw[1], fgRaw[2]], bgRgb),
-              bg: cs.backgroundColor,
-              fg: cs.color,
-            };
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      await context.route('https://imcodes.test/**', async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === '/' || url.pathname === '/index.html') {
+          await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: hostHtml });
+          return;
+        }
+        if (url.pathname === '/api/missing-image-404.png') {
+          await route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
+          return;
+        }
+        if (url.pathname.startsWith('/api/machines')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              machines: [
+                { serverId: 'srv-mini', nodeId: '2519154400', refName: 'mini', displayName: 'mini (macOS)', online: true, os: 'darwin', edition: 'pro', version: '0.1.56', groupId: 'grp-prod', groupName: 'Prod', capabilities: { remoteDesktop: true, remoteExec: true } },
+                { serverId: 'srv-win', nodeId: '7454097385', refName: 'office-win', displayName: 'office-win', online: true, os: 'windows', edition: 'enterprise', version: '0.1.55', outdated: true, groupId: 'grp-prod', groupName: 'Prod', capabilities: { remoteDesktop: true, remoteExec: true } },
+              ],
+            }),
           });
-          return {
-            light: measure(lightSelectors),
-            filled: measure(filledPrimarySelectors),
-            dark: measure(darkPreservedSelectors),
+          return;
+        }
+        if (url.pathname.startsWith('/api/token-usage/summary') || url.pathname.startsWith('/api/usage-summary')) {
+          const row = {
+            factCount: 2,
+            inputTokens: 24000,
+            outputTokens: 8200,
+            cacheTokens: 1600,
+            totalTokens: 33800,
+            costUsdMicros: 780000,
+            metadataCompleteness: 'complete',
           };
-        }, {
-          lightSelectors: scene.lightSelectors,
-          filledPrimarySelectors: scene.filledPrimarySelectors ?? [],
-          darkPreservedSelectors: scene.darkPreservedSelectors ?? [],
-          fallbackBgRgb: fallbackBg,
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              accountTotal: row,
+              byDate: [{ date: '2026-12-16', ...row }],
+              byServer: [{ serverId: 'srv-mini', serverName: 'mini', ...row }],
+              byProviderModel: [{ provider: 'anthropic', model: 'claude-sonnet-4', ...row }],
+              byMainSession: [{ sessionName: 'deck_cd_brain', ...row }],
+              bySubSession: [],
+              byParentSession: [],
+              bySessionModelDate: [],
+              meta: { from: null, to: null, generatedAtMs: Date.now(), filters: {}, primaryBucket: 'accountTotal', partialBuckets: [], appliedLimits: {} },
+            }),
+          });
+          return;
+        }
+        if (url.pathname.startsWith('/api/supervision') || url.pathname.startsWith('/api/global-tasks')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              tasks: [{
+                taskId: 'tsk_79a8f086de',
+                serverId: 'srv-mini',
+                serverName: 'mini',
+                sessionName: 'deck_cd_brain',
+                projectName: 'imcodes',
+                title: 'Light-Mode High-Craft Overhaul',
+                status: 'in_audit',
+                round: 2,
+                reworkCount: 1,
+                p0Count: 0,
+                updatedAt: Date.now() - 25000,
+                brief: '- [x][ ] Check all scenes\\n- [x][x] Keep dark canvas untouched',
+                executorSessionName: 'deck_sub_4y0g3g5t',
+                auditorSessionName: 'deck_sub_35014e02',
+              }],
+              overview: { summary: 'All contrast suites active.', generatedAt: Date.now() },
+              items: [],
+            }),
+          });
+          return;
+        }
+        if (url.pathname.startsWith('/api/cloud-docs')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              docs: [{ id: 'cdoc_demo1', name: 'Light-Mode-Audit.md', kind: 'md', size: 4210, updatedAt: Date.now() - 120000, serverName: 'mini' }],
+              items: [{ id: 'cdoc_demo1', name: 'Light-Mode-Audit.md', kind: 'md', size: 4210, updatedAt: Date.now() - 120000, serverName: 'mini' }],
+              folders: [],
+              sharedFolders: [],
+              sharedDocs: [],
+              teams: [],
+              recentItems: [],
+            }),
+          });
+          return;
+        }
+        if (url.pathname.startsWith('/api/capabilities') || url.pathname.startsWith('/api/agent-skills')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              skills: [{ name: 'theme-audit', source: 'local', description: 'Verify WCAG AA contrast', installed: true, scope: 'project' }],
+              items: [{ name: 'theme-audit', source: 'local', description: 'Verify WCAG AA contrast', installed: true, scope: 'project' }],
+              featured: [],
+            }),
+          });
+          return;
+        }
+        if (url.pathname.startsWith('/api/cron')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              jobs: [{ id: 'cron-1', name: 'Contrast Watch', schedule: '*/30 * * * *', enabled: true, status: 'idle', sessionName: 'deck_cd_brain', nextRunAt: Date.now() + 600000 }],
+              executions: [],
+            }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            shares: [],
+            docs: [],
+            folders: [],
+            sharedFolders: [],
+            sharedDocs: [],
+            teams: [],
+            recentItems: [],
+            groups: [],
+            items: [],
+            sessions: [],
+            servers: [
+              { id: 'srv-mini', name: 'mini', remark: 'Mac Studio Build Host', status: 'online', version: '0.1.56', createdAt: Date.now() - 86400000, updatedAt: Date.now() },
+              { id: 'srv-211', name: '211', remark: 'Linux CI Node', status: 'offline', version: '0.1.55', createdAt: Date.now() - 172800000, updatedAt: Date.now() - 3600000 },
+            ],
+            machines: [],
+            presets: [],
+            keys: [],
+            jobs: [],
+            ok: true,
+          }),
         });
+      });
 
-        const metrics = await measurePage([255, 255, 255]);
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on('pageerror', (err) => pageErrors.push(`${err.message} @@ ${(err.stack || '').split('\\n').slice(0, 3).join(' | ')}`));
 
-        for (const r of metrics.light) {
-          expect(r.found, `[${scene.id}] Missing ${r.sel}`).toBe(true);
-          expect(r.bgLum, `[${scene.id}] ${r.sel} dark bg leak (bg=${r.bg}, lum=${r.bgLum})`).toBeGreaterThan(0.65);
-          expect(r.contrast, `[${scene.id}] ${r.sel} contrast ${r.contrast.toFixed(2)} < 4.5 (fg=${r.fg}, bg=${r.bg})`).toBeGreaterThanOrEqual(4.5);
+      await page.goto('https://imcodes.test/');
+
+      const waitFrame = () => page.evaluate(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        for (const anim of document.getAnimations({ subtree: true })) {
+          try { anim.finish(); } catch {}
         }
-        for (const r of metrics.filled) {
-          expect(r.found, `[${scene.id}] Missing primary ${r.sel}`).toBe(true);
-          expect(r.contrast, `[${scene.id}] ${r.sel} primary contrast ${r.contrast.toFixed(2)} < 4.5 (fg=${r.fg}, bg=${r.bg})`).toBeGreaterThanOrEqual(4.5);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      });
+
+      const interactScene = async (sceneId: string) => {
+        await page.evaluate(() => new Promise((r) => setTimeout(r, 60)));
+        if (sceneId === '05-global-tasks-supervision') {
+          await page.evaluate(() => {
+            const briefBtn = document.querySelector('.supervision-task-console-task .task-pair-brief-toggle, .supervision-task-console-task button') as HTMLElement | null;
+            if (briefBtn) briefBtn.click();
+          });
+          await waitFrame();
+        } else if (sceneId === '07-chat-cards-ask') {
+          await page.evaluate(() => {
+            const chip = document.querySelector('.task-pair-event-card .task-pair-chip, .task-pair-event-card button') as HTMLElement | null;
+            if (chip && !document.querySelector('.task-pair-card-body')) chip.click();
+          });
+          await waitFrame();
+        } else if (sceneId === '08-subsession-daemon-settings') {
+          await page.evaluate(() => {
+            const trig = document.querySelector('.daemon-stats-trigger') as HTMLElement | null;
+            if (trig && !document.querySelector('.daemon-details-panel')) trig.click();
+          });
+          await waitFrame();
         }
-        for (const r of metrics.dark) {
-          expect(r.found, `[${scene.id}] Missing dark preserved ${r.sel}`).toBe(true);
-          expect(r.bgLum, `[${scene.id}] ${r.sel} dark surface broken (lum=${r.bgLum})`).toBeLessThan(0.08);
-          expect(r.contrast, `[${scene.id}] ${r.sel} dark contrast < 4.5`).toBeGreaterThanOrEqual(4.5);
+      };
+
+      const collectDomSnapshot = () => page.evaluate(() => {
+        function isVisible(el: Element): boolean {
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
         }
-
-        // Verify explicit dark mode AND unset default theme remain untouched (zero Light CSS leakage)
-        await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
-        await page.evaluate(() => {
-          document.documentElement.dataset.theme = 'dark';
-        });
-        await waitForTransitions();
-        await page.screenshot({ path: `/tmp/dark-mode-verify-${scene.id}.png`, fullPage: true });
-        const explicitDarkMetrics = await measurePage([10, 14, 20]);
-
-        await page.evaluate(() => {
-          document.documentElement.removeAttribute('data-theme');
-        });
-        await waitForTransitions();
-        const unsetDarkMetrics = await measurePage([10, 14, 20]);
-
-        expect(unsetDarkMetrics).toEqual(explicitDarkMetrics);
-        // Confirm dark mode surfaces stay dark (never stained bright white) and dark-preserved canvases stay dark
-        expect(explicitDarkMetrics.light[0].bgLum, `[${scene.id}] dark mode root leaked light bg`).toBeLessThan(0.25);
-        for (const r of explicitDarkMetrics.dark) {
-          expect(r.bgLum, `[${scene.id}] dark mode ${r.sel} canvas broken`).toBeLessThan(0.08);
+        function parseRgba(str: string): [number, number, number, number] {
+          const m = str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+          if (!m) return [0, 0, 0, 0];
+          return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
         }
+        function effectiveBg(el: Element): [number, number, number] {
+          const chain: Array<[number, number, number, number]> = [];
+          let cur: Element | null = el;
+          while (cur) {
+            const rgba = parseRgba(getComputedStyle(cur).backgroundColor);
+            if (rgba[3] > 0) chain.push(rgba);
+            if (rgba[3] >= 0.99) break;
+            cur = cur.parentElement;
+          }
+          const isDark = document.documentElement.dataset.theme !== 'light';
+          let out: [number, number, number] = isDark ? [10, 14, 20] : [245, 247, 250];
+          for (let i = chain.length - 1; i >= 0; i--) {
+            const [r, g, b, a] = chain[i];
+            out = [r * a + out[0] * (1 - a), g * a + out[1] * (1 - a), b * a + out[2] * (1 - a)];
+          }
+          return out;
+        }
+        function lum([r, g, b]: [number, number, number]): number {
+          const f = (v: number) => {
+            const s = v / 255;
+            return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+          };
+          return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+        }
+        function contrast(a: [number, number, number], b: [number, number, number]): number {
+          const l1 = lum(a), l2 = lum(b);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        }
+        const DARK_EXEMPT = '.remote-desktop-stage, .remote-desktop-floating-shell, .remote-desktop-toolbar-shell, .remote-desktop-toolbar, .remote-desktop-header, .remote-desktop-footer, .xterm, .remote-desktop-wall-picture, .remote-desktop-guest-video';
+        const all = Array.from(document.querySelectorAll('body *'))
+          .filter((el) => !['SCRIPT', 'STYLE', 'HEAD', 'TITLE', 'META', 'LINK'].includes(el.tagName))
+          .filter(isVisible);
+        const signature: Array<{ tag: string; cls: string; color: string; bg: string; bgImg: string; borderTop: string }> = [];
+        const contrastIssues: Array<{ sel: string; text: string; fg: string; bg: string; ratio: number }> = [];
+        const darkStageMetrics: Array<{ sel: string; bgLum: number; textContrast: number }> = [];
 
-        await page.close();
+        for (const el of all) {
+          const cs = getComputedStyle(el);
+          signature.push({
+            tag: el.tagName,
+            cls: typeof el.className === 'string' ? el.className : '',
+            color: cs.color,
+            bg: cs.backgroundColor,
+            bgImg: cs.backgroundImage,
+            borderTop: cs.borderTopColor,
+          });
+          if (el.closest(DARK_EXEMPT)) {
+            if (el.matches('.remote-desktop-stage, .remote-desktop-floating-shell, .remote-desktop-toolbar-shell, .remote-desktop-toolbar, .remote-desktop-header, .remote-desktop-footer, .xterm')) {
+              const bgRgb = effectiveBg(el);
+              const fgRaw = parseRgba(cs.color);
+              darkStageMetrics.push({
+                sel: el.className,
+                bgLum: lum(bgRgb),
+                textContrast: contrast([fgRaw[0], fgRaw[1], fgRaw[2]], bgRgb),
+              });
+            }
+            continue;
+          }
+          const directText = Array.from(el.childNodes)
+            .filter((n) => n.nodeType === 3 && (n.textContent || '').trim().length > 0)
+            .map((n) => (n.textContent || '').trim())
+            .join(' ');
+          if (!directText) continue;
+          const fgRaw = parseRgba(cs.color);
+          const bgRgb = effectiveBg(el);
+          const fgComposite: [number, number, number] = [
+            fgRaw[0] * fgRaw[3] + bgRgb[0] * (1 - fgRaw[3]),
+            fgRaw[1] * fgRaw[3] + bgRgb[1] * (1 - fgRaw[3]),
+            fgRaw[2] * fgRaw[3] + bgRgb[2] * (1 - fgRaw[3]),
+          ];
+          const ratio = contrast(fgComposite, bgRgb);
+          const minRequired = 4.5;
+          if (ratio < minRequired) {
+            contrastIssues.push({
+              sel: `${el.tagName.toLowerCase()}.${String(el.className || '').trim().split(/\s+/).filter(Boolean).join('.')}`,
+              text: directText.slice(0, 60),
+              fg: cs.color,
+              bg: `rgb(${Math.round(bgRgb[0])},${Math.round(bgRgb[1])},${Math.round(bgRgb[2])})`,
+              ratio: Number(ratio.toFixed(2)),
+            });
+          }
+        }
+        return { count: all.length, signature, contrastIssues, darkStageMetrics };
+      });
+
+      const allContrastIssues: Array<{ scene: string; viewport: string; sel: string; text: string; fg: string; bg: string; ratio: number }> = [];
+
+      for (const sc of sceneConfigs) {
+        const viewports: Array<{ key: 'desktop' | 'mobile'; width: number; height: number; mobile: boolean }> = [];
+        if (sc.desktop) viewports.push({ key: 'desktop', width: 1440, height: 900, mobile: false });
+        if (sc.mobile) viewports.push({ key: 'mobile', width: 390, height: 844, mobile: true });
+
+        for (const vp of viewports) {
+          await page.setViewportSize({ width: vp.width, height: vp.height });
+
+          // 1. TRUE DARK BASELINE (#imcodes-light-css disabled, data-theme unset)
+          await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+          await page.evaluate(async ({ id, mobile, pro }) => {
+            for (const child of Array.from(document.body.children)) {
+              if (child.id !== 'app-layout' && child.tagName !== 'SCRIPT') child.remove();
+            }
+            const lightEl = document.getElementById('imcodes-light-css') as HTMLStyleElement | null;
+            if (lightEl) lightEl.disabled = true;
+            document.documentElement.removeAttribute('data-theme');
+            document.documentElement.classList.toggle('pro-unlocked', Boolean(pro));
+            document.documentElement.classList.toggle('native-mac-desktop', !mobile && Boolean(pro));
+            if (mobile) {
+              document.documentElement.setAttribute('data-native-platform', 'ios');
+              document.documentElement.classList.add('native-ios-mac');
+            } else {
+              document.documentElement.removeAttribute('data-native-platform');
+              document.documentElement.classList.remove('native-ios-mac');
+            }
+            await (window as unknown as { __IM: { mountScene: (s: string, o: Record<string, unknown>) => Promise<void> } }).__IM.mountScene(id, { mobile, pro });
+          }, { id: sc.id, mobile: vp.mobile, pro: sc.pro });
+          await waitFrame();
+          await interactScene(sc.id);
+          const trueDarkBaseline = await collectDomSnapshot();
+          expect(trueDarkBaseline.count, `[${sc.id}/${vp.key}] rendered empty DOM`).toBeGreaterThan(3);
+
+          // 2. EXPLICIT data-theme="dark" (#imcodes-light-css enabled) -> must match True Dark Baseline 100%
+          await page.evaluate(() => {
+            const lightEl = document.getElementById('imcodes-light-css') as HTMLStyleElement | null;
+            if (lightEl) lightEl.disabled = false;
+            document.documentElement.dataset.theme = 'dark';
+          });
+          await waitFrame();
+          const explicitDarkSnap = await collectDomSnapshot();
+          expect(explicitDarkSnap.signature, `[${sc.id}/${vp.key}] explicit dark leaked styles-light.css`).toEqual(trueDarkBaseline.signature);
+          const darkShotPath = `/tmp/dark-verify-${sc.id}-${vp.key}${sc.pro ? '-pro' : ''}.png`;
+          await page.screenshot({ path: darkShotPath, fullPage: true });
+          screenshotIndex.push({ scene: sc.id, mode: `dark-${vp.key}`, path: darkShotPath });
+
+          // 3. UNSET data-theme in dark OS (#imcodes-light-css enabled) -> must match True Dark Baseline 100%
+          await page.evaluate(() => {
+            document.documentElement.removeAttribute('data-theme');
+          });
+          await waitFrame();
+          const unsetDarkSnap = await collectDomSnapshot();
+          expect(unsetDarkSnap.signature, `[${sc.id}/${vp.key}] unset dark leaked styles-light.css`).toEqual(trueDarkBaseline.signature);
+
+          // 4. LIGHT MODE (both explicit data-theme="light" and OS colorScheme="light")
+          await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+          await page.evaluate(() => {
+            document.documentElement.dataset.theme = 'light';
+          });
+          await waitFrame();
+          const lightSnap = await collectDomSnapshot();
+          const lightShotPath = `/tmp/light-verify-${sc.id}-${vp.key}${sc.pro ? '-pro' : ''}.png`;
+          const lightShotBuf = await page.screenshot({ path: lightShotPath, fullPage: true });
+          screenshotIndex.push({ scene: sc.id, mode: `light-${vp.key}`, path: lightShotPath });
+
+          if (sc.id === '07-chat-cards-ask') {
+            const chatAudit = await page.evaluate(() => {
+              const fold = document.querySelector('.chat-user.chat-user-origin-user .chat-user-message-fold.is-folded');
+              const foldToggle = document.querySelector('.chat-user.chat-user-origin-user .chat-user-message-fold-toggle');
+              const imgError = document.querySelector('.chat-local-image-preview-error');
+              const collab = document.querySelector('.chat-collab-card');
+              const taskCard = document.querySelector('.task-pair-event-card');
+              const taskBody = document.querySelector('.task-pair-card-body');
+              const rect = fold ? fold.getBoundingClientRect() : null;
+              return {
+                hasFold: Boolean(fold),
+                hasFoldToggle: Boolean(foldToggle),
+                hasImgError: Boolean(imgError),
+                hasCollab: Boolean(collab),
+                hasTaskCard: Boolean(taskCard),
+                hasTaskBody: Boolean(taskBody),
+                foldBottomSample: rect ? { x: rect.left + rect.width * 0.5, y: rect.bottom - 4 } : null,
+              };
+            });
+            expect(chatAudit.hasFold && chatAudit.hasFoldToggle && chatAudit.hasImgError && chatAudit.hasCollab && chatAudit.hasTaskCard && chatAudit.hasTaskBody, `[07/${vp.key}] Missing real chat interactive nodes: ${JSON.stringify(chatAudit)}`).toBe(true);
+            if (chatAudit.foldBottomSample) {
+              const png = decodePngPixels(lightShotBuf);
+              const px = png.getRgb(chatAudit.foldBottomSample.x, chatAudit.foldBottomSample.y);
+              expect(rgbLuminance(px), `[07/${vp.key}] Fold fade ::after leaked dark gradient rgb(${px.join(',')})`).toBeGreaterThan(0.75);
+            }
+          }
+          if (sc.id === '08-subsession-daemon-settings') {
+            const hasDaemonModal = await page.evaluate(() => Boolean(document.querySelector('.daemon-details-panel')));
+            expect(hasDaemonModal, `[08/${vp.key}] DaemonStatsModal did not open on click`).toBe(true);
+          }
+
+          if (sc.isDarkStageOnly) {
+            expect(lightSnap.darkStageMetrics.length).toBeGreaterThan(0);
+            for (const m of lightSnap.darkStageMetrics) {
+              expect(m.bgLum, `[${sc.id}/${vp.key}] dark stage ${m.sel} lightened`).toBeLessThan(0.15);
+              expect(m.textContrast, `[${sc.id}/${vp.key}] dark stage ${m.sel} low contrast`).toBeGreaterThanOrEqual(4.5);
+            }
+          }
+          for (const iss of lightSnap.contrastIssues) {
+            allContrastIssues.push({ scene: sc.id, viewport: vp.key, ...iss });
+          }
+        }
       }
+
+      writeFileSync('/tmp/theme-verify-screenshots.json', JSON.stringify(screenshotIndex, null, 2));
+      expect(
+        allContrastIssues,
+        `Light mode contrast issues (${allContrastIssues.length}):\n${allContrastIssues.map((i) => `[${i.scene}/${i.viewport}] ${i.sel} "${i.text}" ratio=${i.ratio} fg=${i.fg} bg=${i.bg}`).join('\n')}`
+      ).toEqual([]);
+      expect(pageErrors, `Uncaught page errors: ${pageErrors.join(' | ')}`).toEqual([]);
     } finally {
       await browser.close();
     }
-  }, 60_000);
+  });
 });

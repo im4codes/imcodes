@@ -14,7 +14,7 @@ html[data-theme="light"] {
   --light-bg-active: #e0f2fe;
   --light-text: #0f172a;
   --light-text-secondary: #334155;
-  --light-text-muted: #64748b;
+  --light-text-muted: #475569;
   --light-danger: #b91c1c;
   --light-danger-bg: #fef2f2;
   --light-success: #166534;
@@ -429,14 +429,35 @@ html[data-theme="light"] .session-identity-tab-list button[aria-selected="true"]
   color: #0369a1;
 }
 
+html[data-theme="light"] {
+  color-scheme: light;
+}
+
 html[data-theme="light"] .server-setup-url,
+html[data-theme="light"] .dashboard-server-card,
+html[data-theme="light"] .dashboard-server-name,
+html[data-theme="light"] .dashboard-server-cli-toggle,
+html[data-theme="light"] .dashboard-server-cli-group-item,
 html[data-theme="light"] .dashboard-server-cli-title,
 html[data-theme="light"] .dashboard-server-remark-text {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .dashboard-server-card {
+  background: #ffffff;
+  border-color: var(--light-border);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .account-origin-badge {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.34);
+  color: #0369a1;
+}
+
 html[data-theme="light"] .server-setup-add-panel,
 html[data-theme="light"] .server-setup-url-field,
+html[data-theme="light"] .dashboard-server-cli-control,
 html[data-theme="light"] .dashboard-server-cli-row,
 html[data-theme="light"] .dashboard-server-remark-box {
   background: #f8fafc;
@@ -445,12 +466,55 @@ html[data-theme="light"] .dashboard-server-remark-box {
   box-shadow: none;
 }
 
+html[data-theme="light"] .dashboard-server-remark-edit,
+html[data-theme="light"] .dashboard-server-remark-action {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: #334155;
+}
+
+html[data-theme="light"] .dashboard-server-remark-edit:hover,
+html[data-theme="light"] .dashboard-server-remark-action:hover {
+  background: #eef2f6;
+  border-color: var(--light-border-strong);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .dashboard-server-remark-input {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: #0f172a;
+}
+
 html[data-theme="light"] .server-setup-url-prefix,
 html[data-theme="light"] .server-setup-paste-hint,
 html[data-theme="light"] .server-setup-remove,
+html[data-theme="light"] .dashboard-server-date,
+html[data-theme="light"] .dashboard-server-remark,
+html[data-theme="light"] .dashboard-server-remark-count,
+html[data-theme="light"] .dashboard-server-cli-hint,
+html[data-theme="light"] .dashboard-server-cli-scope,
+html[data-theme="light"] .dashboard-server-cli-status,
+html[data-theme="light"] .dashboard-server-cli-groups-title,
 html[data-theme="light"] .dashboard-server-cli-meta,
 html[data-theme="light"] .dashboard-server-remark-muted {
   color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .dashboard-server-remark-error,
+html[data-theme="light"] .dashboard-server-cli-scope.is-warning,
+html[data-theme="light"] .dashboard-server-cli-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .dashboard-server-cli-stale {
+  color: #92400e;
+}
+
+html[data-theme="light"] .dashboard-server-cli-toggle input[type="checkbox"],
+html[data-theme="light"] .dashboard-server-cli-group-item input[type="checkbox"] {
+  color-scheme: light;
+  accent-color: #0369a1;
 }
 
 html[data-theme="light"] .daemon-upgrading-badge {
@@ -1275,14 +1339,21 @@ html[data-theme="light"] .chat-user.chat-user-origin-user.chat-failed .chat-user
   background: linear-gradient(transparent, #fef2f2);
 }
 
-html[data-theme="light"] .chat-user-message-fold-toggle {
+html[data-theme="light"] .chat-user-message-fold-toggle,
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-user-message-fold-toggle,
+html[data-theme="light"] .chat-user.chat-user-origin-agent .chat-user-message-fold-toggle,
+html[data-theme="light"] .chat-user.chat-user-origin-system .chat-user-message-fold-toggle {
   color: #0369a1;
-  background: rgba(255, 255, 255, 0.88);
-  border-color: rgba(2, 132, 199, 0.28);
+  background: #ffffff;
+  border-color: rgba(2, 132, 199, 0.34);
 }
 
-html[data-theme="light"] .chat-user-message-fold-toggle:hover {
+html[data-theme="light"] .chat-user-message-fold-toggle:hover,
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-user-message-fold-toggle:hover,
+html[data-theme="light"] .chat-user.chat-user-origin-agent .chat-user-message-fold-toggle:hover,
+html[data-theme="light"] .chat-user.chat-user-origin-system .chat-user-message-fold-toggle:hover {
   background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.54);
   color: #075985;
 }
 
@@ -1328,10 +1399,12 @@ html[data-theme="light"] .chat-local-image-preview-loading {
   background: linear-gradient(110deg, #f1f5f9, #e2e8f0, #f1f5f9);
 }
 
-html[data-theme="light"] .chat-local-image-preview-fallback {
-  background: #f8fafc;
-  border-color: rgba(15, 23, 42, 0.14);
-  color: #334155;
+html[data-theme="light"] .chat-local-image-preview-error,
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-local-image-preview-error,
+html[data-theme="light"] .chat-local-image-preview-error-row {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.28);
+  color: #991b1b;
 }
 
 html[data-theme="light"] .chat-local-image-preview-error-label {
@@ -2584,6 +2657,7 @@ html[data-theme="light"] .controls-composer-resize {
 
 /* FontPrefsDropdown (Aa menu) */
 html[data-theme="light"] .font-prefs-trigger {
+  background: transparent !important;
   color: #475569 !important;
   border-color: transparent !important;
 }
@@ -2823,6 +2897,29 @@ html[data-theme="light"] .daemon-details-section {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .daemon-details-header h2,
+html[data-theme="light"] .daemon-details-card > strong,
+html[data-theme="light"] .daemon-details-disk strong,
+html[data-theme="light"] .daemon-details-health-row > span:last-child,
+html[data-theme="light"] .daemon-details-direct-diagnostics b,
+html[data-theme="light"] .daemon-details-direct-diagnostics summary {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .daemon-details-version code {
+  background: #eef2ff;
+  border-color: rgba(99, 102, 241, 0.28);
+  color: #3730a3;
+}
+
+html[data-theme="light"] .daemon-details-card > span,
+html[data-theme="light"] .daemon-details-disk,
+html[data-theme="light"] .daemon-details-disk span,
+html[data-theme="light"] .daemon-details-health-row > span:first-child,
+html[data-theme="light"] .daemon-details-direct-result small,
+html[data-theme="light"] .daemon-details-direct-diagnostics em,
+html[data-theme="light"] .daemon-details-direct-diagnostics code,
+html[data-theme="light"] .daemon-details-direct-diagnostics small,
 html[data-theme="light"] .daemon-details-section-label,
 html[data-theme="light"] .daemon-details-version,
 html[data-theme="light"] .daemon-details-empty,
@@ -2830,14 +2927,55 @@ html[data-theme="light"] .daemon-details-clock {
   color: var(--light-text-secondary);
 }
 
+html[data-theme="light"] .daemon-details-card-cpu > strong {
+  color: #15803d;
+}
+
+html[data-theme="light"] .daemon-details-card-memory > strong {
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .daemon-details-card-load > strong {
+  color: #6d28d9;
+}
+
+html[data-theme="light"] .daemon-details-card-uptime > strong,
+html[data-theme="light"] .daemon-details-direct-diagnostics em strong,
+html[data-theme="light"] .daemon-details-direct-result .is-probing {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .daemon-details-direct-result .is-direct {
+  color: #15803d;
+}
+
+html[data-theme="light"] .daemon-details-direct-result .is-warning {
+  color: #b45309;
+}
+
+html[data-theme="light"] .daemon-details-health-row.is-danger > span:last-child,
+html[data-theme="light"] .daemon-details-direct-result .is-danger {
+  color: #b91c1c;
+}
+
 html[data-theme="light"] .daemon-details-disk-track {
   background: #e2e8f0;
+}
+
+html[data-theme="light"] .daemon-details-disk-track > span {
+  background: #0284c7;
 }
 
 html[data-theme="light"] .daemon-details-direct-refresh {
   background: #ffffff;
   border-color: var(--light-border);
   color: var(--light-text);
+}
+
+html[data-theme="light"] .daemon-details-direct-refresh:not(:disabled):hover {
+  border-color: #0369a1;
+  background: #e0f2fe;
+  color: #075985;
 }
 
 html[data-theme="light"] .daemon-details-scanline {
@@ -4755,6 +4893,34 @@ html[data-theme="light"] .remote-desktop-wall-state-copy {
   color: var(--light-text-secondary);
 }
 
+html[data-theme="light"] .controlled-nodes-online-filter,
+html[data-theme="light"] .controlled-node-quick-status-filter {
+  background: #eef2f6;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .controlled-nodes-filter-pill {
+  background: transparent;
+  border-color: transparent;
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controlled-nodes-filter-pill:hover {
+  background: #e2e8f0;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-nodes-filter-pill-count,
+html[data-theme="light"] .controlled-nodes-team-chip-count {
+  background: rgba(15, 23, 42, 0.08);
+  color: #334155;
+}
+
+html[data-theme="light"] .controlled-nodes-filter-pill:hover .controlled-nodes-filter-pill-count,
+html[data-theme="light"] .controlled-nodes-team-chip:hover .controlled-nodes-team-chip-count {
+  color: #0f172a;
+}
+
 html[data-theme="light"] .controlled-nodes-tab.is-active,
 html[data-theme="light"] .controlled-nodes-filter-pill.is-active,
 html[data-theme="light"] .controlled-nodes-linux-edition-btn.is-active,
@@ -4769,6 +4935,29 @@ html[data-theme="light"] .controlled-nodes-install-worker {
   background: #e0f2fe;
   border-color: rgba(2, 132, 199, 0.36);
   color: #0369a1;
+}
+
+html[data-theme="light"] .controlled-nodes-team-chip {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: #334155;
+}
+
+html[data-theme="light"] .controlled-nodes-team-chip:hover {
+  background: #eef2f6;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .controlled-nodes-team-chip.is-active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .controlled-nodes-filter-pill.is-active .controlled-nodes-filter-pill-count,
+html[data-theme="light"] .controlled-nodes-team-chip.is-active .controlled-nodes-team-chip-count {
+  background: rgba(2, 132, 199, 0.16);
+  color: #075985;
 }
 
 html[data-theme="light"] .controlled-nodes-danger-btn,
@@ -4806,12 +4995,64 @@ html[data-theme="light"] .controlled-nodes-hero {
 }
 
 html[data-theme="light"] .controlled-nodes-hero h2,
+html[data-theme="light"] .controlled-nodes-section h3,
+html[data-theme="light"] .controlled-nodes-saved-remote h4,
+html[data-theme="light"] .controlled-nodes-team-block h4,
+html[data-theme="light"] .controlled-nodes-team-list .controlled-nodes-team-name,
+html[data-theme="light"] .controlled-nodes-upgrade-summary strong,
+html[data-theme="light"] .controlled-nodes-control-label,
+html[data-theme="light"] .controlled-nodes-platform-copy strong,
+html[data-theme="light"] .controlled-nodes-usage-os strong,
 html[data-theme="light"] .controlled-nodes-metric strong,
+html[data-theme="light"] .controlled-node-quick-menu-head,
+html[data-theme="light"] .controlled-node-quick-menu-title,
 html[data-theme="light"] .controlled-node-quick-identity,
+html[data-theme="light"] .controlled-node-quick-title-row strong,
+html[data-theme="light"] .controlled-node-quick-identity > strong,
 html[data-theme="light"] .target-machine-row-title,
 html[data-theme="light"] .daemon-rd-setup-section h3,
 html[data-theme="light"] .daemon-rd-setup-machine {
   color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-node-quick-wall {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .controlled-node-quick-wall:hover,
+html[data-theme="light"] .controlled-node-quick-wall:active {
+  background: #075985;
+  border-color: #075985;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .controlled-node-quick-count {
+  background: #eef2f6;
+  border: 1px solid var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-node-quick-other-group {
+  background: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .controlled-node-quick-notice {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .controlled-node-quick-state {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controlled-node-quick-state.is-error {
+  color: #b91c1c;
 }
 
 html[data-theme="light"] .controlled-nodes-metric.is-online strong {
@@ -4839,7 +5080,12 @@ html[data-theme="light"] .remote-desktop-wall-picker-remark {
 
 html[data-theme="light"] .controlled-node-quick-row,
 html[data-theme="light"] .controlled-node-quick-terminal,
+html[data-theme="light"] .controlled-node-quick-window,
+html[data-theme="light"] .controlled-node-quick-cite,
+html[data-theme="light"] .controlled-node-quick-copy-link,
 html[data-theme="light"] .controlled-node-quick-search-input,
+html[data-theme="light"] .controlled-node-quick-search-clear,
+html[data-theme="light"] .controlled-nodes-saved-remote li > button,
 html[data-theme="light"] .target-machine-rd-btn,
 html[data-theme="light"] .daemon-rd-setup-link-row select,
 html[data-theme="light"] .daemon-rd-setup-secondary,
@@ -4850,11 +5096,82 @@ html[data-theme="light"] .remote-desktop-wall-context-menu button {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .controlled-node-quick-search-input::placeholder {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .controlled-node-quick-cite {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .controlled-node-quick-identity code,
+html[data-theme="light"] .controlled-nodes-machine-presence dt,
+html[data-theme="light"] .controlled-nodes-machine-presence dd,
+html[data-theme="light"] .controlled-nodes-machine-meta code,
+html[data-theme="light"] .controlled-nodes-machine-meta span,
+html[data-theme="light"] .controlled-nodes-control-links > span,
+html[data-theme="light"] .controlled-nodes-upgrade-summary > span,
+html[data-theme="light"] .controlled-nodes-usage p,
+html[data-theme="light"] .controlled-nodes-usage-route,
+html[data-theme="light"] .controlled-nodes-usage-route p,
+html[data-theme="light"] .controlled-nodes-group-option-role {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controlled-nodes-machine-meta code,
+html[data-theme="light"] .controlled-nodes-machine-meta span {
+  background: #f1f5f9;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-role-tag {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-auto-unlock-badge,
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-upgrade-status.is-failed,
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-upgrade-reason {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-remote-access-paused,
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-rd-configuring,
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-version.is-outdated,
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-upgrade-status {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
 html[data-theme="light"] .controlled-node-quick-row:hover,
+html[data-theme="light"] .controlled-node-quick-window:hover:not(.is-disabled),
+html[data-theme="light"] .controlled-node-quick-cite:hover:not(.is-disabled),
+html[data-theme="light"] .controlled-node-quick-copy-link:hover:not(.is-disabled),
+html[data-theme="light"] .controlled-node-quick-terminal:hover:not(.is-disabled),
+html[data-theme="light"] .controlled-node-quick-search-clear:hover,
+html[data-theme="light"] .controlled-nodes-saved-remote li > button:hover,
 html[data-theme="light"] .remote-desktop-wall-picker > button:hover,
 html[data-theme="light"] .remote-desktop-wall-context-menu button:hover {
   background: #eef2f6;
   color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-node-quick-row.is-other-group {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.38);
+}
+
+html[data-theme="light"] .controlled-node-quick-row.is-disabled,
+html[data-theme="light"] .controlled-node-quick-terminal.is-disabled,
+html[data-theme="light"] .controlled-node-quick-window.is-disabled,
+html[data-theme="light"] .controlled-node-quick-cite.is-disabled,
+html[data-theme="light"] .controlled-node-quick-copy-link.is-disabled {
+  background: #f1f5f9;
+  color: var(--light-text-muted);
 }
 
 html[data-theme="light"] .daemon-rd-setup-primary {
@@ -4945,6 +5262,7 @@ html[data-theme="light"] .discussion-card-title,
 html[data-theme="light"] .discussions-conclusion-text,
 html[data-theme="light"] .discussions-file-content,
 html[data-theme="light"] .team-discussion-guide-title,
+html[data-theme="light"] .peer-audit-chooser h3,
 html[data-theme="light"] .peer-audit-chooser-row-label,
 html[data-theme="light"] .p2p-dropdown-intro-title,
 html[data-theme="light"] .p2p-dropdown-combo-name {
@@ -4957,13 +5275,43 @@ html[data-theme="light"] .discussions-conclusion-label,
 html[data-theme="light"] .discussions-detail-meta,
 html[data-theme="light"] .team-discussion-guide-kicker,
 html[data-theme="light"] .team-discussion-guide-body,
+html[data-theme="light"] .peer-audit-chooser p,
+html[data-theme="light"] .peer-audit-chooser-reason,
 html[data-theme="light"] .peer-audit-chooser-row-meta,
+html[data-theme="light"] .peer-audit-chooser-row-model,
 html[data-theme="light"] .peer-audit-chooser-empty,
+html[data-theme="light"] .peer-audit-chooser-loading,
 html[data-theme="light"] .p2p-dropdown-intro-body,
 html[data-theme="light"] .p2p-dropdown-rounds-hint,
 html[data-theme="light"] .p2p-alpha-notice,
 html[data-theme="light"] .p2p-menu-section-label {
   color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] button.peer-audit-chooser-row,
+html[data-theme="light"] .peer-audit-chooser-actions button,
+html[data-theme="light"] .peer-audit-modal > [data-testid="peer-audit-pending"] button,
+html[data-theme="light"] .peer-audit-modal > [data-testid="peer-audit-result"] button,
+html[data-theme="light"] .peer-audit-modal > [data-testid="peer-audit-error"] button,
+html[data-theme="light"] button.quick-agent-delegation-preset {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] button.peer-audit-chooser-row:hover,
+html[data-theme="light"] .peer-audit-chooser-actions button:hover {
+  background: #eef2f6;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] button.peer-audit-chooser-row[aria-pressed="true"],
+html[data-theme="light"] button.quick-agent-delegation-preset.active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.44);
+  color: #0369a1;
+  box-shadow: none;
 }
 
 html[data-theme="light"] .p2p-mode-btn-solo,
@@ -5069,8 +5417,11 @@ html[data-theme="light"] .p2p-ring-status {
 
 /* ── 14. Capabilities, MCP, CC Presets & Quick SDK ─────────────────────── */
 html[data-theme="light"] .capabilities-panel,
+html[data-theme="light"] .shared-context-shell-tech .capabilities-panel,
 html[data-theme="light"] .capabilities-panel-header,
 html[data-theme="light"] .capability-card-section,
+html[data-theme="light"] .capability-item,
+html[data-theme="light"] .capability-operation-card,
 html[data-theme="light"] .capability-confirm-dialog,
 html[data-theme="light"] .cc-preset-editor,
 html[data-theme="light"] .cc-preset-import-panel {
@@ -5079,9 +5430,20 @@ html[data-theme="light"] .cc-preset-import-panel {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .capabilities-panel-header h2,
+html[data-theme="light"] .capability-operation-header h3,
+html[data-theme="light"] .capability-item h3,
+html[data-theme="light"] .capability-confirm-dialog h3,
+html[data-theme="light"] .capability-card-section h4,
+html[data-theme="light"] .agent-skills-featured-header h4,
 html[data-theme="light"] .capability-binding-row,
-html[data-theme="light"] .capability-command,
 html[data-theme="light"] .capability-facts,
+html[data-theme="light"] .capability-facts dd,
+html[data-theme="light"] .capability-warning,
+html[data-theme="light"] .capability-finding,
+html[data-theme="light"] .capability-ask-ai > label,
+html[data-theme="light"] .capability-manual-form label,
+html[data-theme="light"] .capability-confirm-dialog label,
 html[data-theme="light"] .cc-preset-field-label,
 html[data-theme="light"] .cc-preset-editor-title,
 html[data-theme="light"] .quick-sdk-col-title,
@@ -5089,7 +5451,67 @@ html[data-theme="light"] .quick-sdk-col-header-models {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .capabilities-panel-header p,
+html[data-theme="light"] .capability-status-detail,
+html[data-theme="light"] .capability-confirm-dialog p,
+html[data-theme="light"] .capability-muted,
+html[data-theme="light"] .capability-empty,
+html[data-theme="light"] .capability-state,
+html[data-theme="light"] .capability-chip-row > *,
+html[data-theme="light"] .capability-binding-row > div,
+html[data-theme="light"] .capability-machine-target-remark {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .capability-source-row input,
+html[data-theme="light"] .capability-manual-form textarea,
+html[data-theme="light"] .capability-manual-form select,
+html[data-theme="light"] .capability-inventory-toolbar input,
+html[data-theme="light"] .capability-inventory-toolbar select,
+html[data-theme="light"] .capability-confirm-dialog select {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .capability-command {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .capability-update-target {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.34);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .capability-eyebrow,
+html[data-theme="light"] .capability-kind,
+html[data-theme="light"] .agent-skills-featured-tab.is-active {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .capability-state-rework,
+html[data-theme="light"] .capability-state-failed,
+html[data-theme="light"] .capability-state-degraded,
+html[data-theme="light"] .capability-finding-severity {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .capability-state-awaiting_confirmation,
+html[data-theme="light"] .capability-state-runtime_pending,
+html[data-theme="light"] .capability-risk-summary,
+html[data-theme="light"] .capability-credential-note {
+  color: #92400e;
+}
+
+html[data-theme="light"] .capability-confirm-overlay {
+  background: rgba(15, 23, 42, 0.36);
+}
+
 html[data-theme="light"] .capability-button,
+html[data-theme="light"] .capability-link-button,
 html[data-theme="light"] .cc-preset-btn-secondary,
 html[data-theme="light"] .cc-preset-btn-discover,
 html[data-theme="light"] .cc-preset-btn-ghost,
@@ -6075,4 +6497,3257 @@ html[data-theme="light"] .layout .subsession-desktop-layout-toggle[aria-pressed=
 
 html[data-theme="light"] .daemon-details-clock {
   color: #0369a1 !important;
+}
+
+
+/* ── 19. Exhaustive Component, Descendant, Interactive & Platform Parity Overrides ─ */
+
+/* Checkboxes & form color-scheme */
+html[data-theme="light"] .session-settings-dialog,
+html[data-theme="light"] .session-settings-dialog input[type="checkbox"],
+html[data-theme="light"] .settings-checkbox-row input[type="checkbox"],
+html[data-theme="light"] .openspec-auto-checkbox input[type="checkbox"],
+html[data-theme="light"] .agent-skills-featured-check input[type="checkbox"],
+html[data-theme="light"] .cloud-docs-share-checkbox input[type="checkbox"],
+html[data-theme="light"] .controlled-nodes-group-option input[type="checkbox"],
+html[data-theme="light"] .upload-choice-remember input[type="checkbox"],
+html[data-theme="light"] .cron-checkbox-row input[type="checkbox"],
+html[data-theme="light"] .incognito-toggle-btn input[type="checkbox"],
+html[data-theme="light"] .single-agent-dialog-checkbox input[type="checkbox"],
+html[data-theme="light"] .quick-sdk-byok-toggle input[type="checkbox"] {
+  color-scheme: light;
+  accent-color: #0369a1;
+}
+
+/* Dashboard, Settings, Account, API Keys, Passkeys, Onboarding & Guides */
+html[data-theme="light"] .dashboard-tab {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .dashboard-tab:hover:not(.is-active) {
+  color: var(--light-text);
+  background: #eef2f6;
+}
+
+html[data-theme="light"] .dashboard-tab.is-active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .dashboard-tab-badge {
+  background: #eef2f6;
+  color: #334155;
+}
+
+html[data-theme="light"] .dashboard-tab.is-active .dashboard-tab-badge {
+  background: rgba(2, 132, 199, 0.16);
+  color: #075985;
+}
+
+html[data-theme="light"] .dashboard-loading,
+html[data-theme="light"] .api-key-scope.is-full,
+html[data-theme="light"] .guide-quick-jump-label,
+html[data-theme="light"] .guide-card-chevron,
+html[data-theme="light"] .guide-block-label,
+html[data-theme="light"] .daemon-guide-section-title {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .dashboard-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .dashboard-card-danger {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+}
+
+html[data-theme="light"] .dashboard-card-danger .dashboard-card-title {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .settings-page-inner .passkey-manager .dashboard-card-title,
+html[data-theme="light"] .passkey-row-name,
+html[data-theme="light"] .settings-shortcut-preview-label,
+html[data-theme="light"] .daemon-guide-section-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .settings-page-inner .passkey-manager .input {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .settings-shortcuts-notice.is-info {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .settings-shortcuts-notice.is-err {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .settings-shortcut-mod-btn:hover:not(:disabled),
+html[data-theme="light"] .api-key-filter-btn:hover:not(.is-active) {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .settings-shortcut-mod-btn.is-active,
+html[data-theme="light"] .api-key-filter-btn.is-active,
+html[data-theme="light"] .guide-pill.is-active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.40);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .api-key-filter-btn.is-active .api-key-filter-count {
+  background: rgba(2, 132, 199, 0.16);
+  color: #075985;
+}
+
+html[data-theme="light"] .settings-shortcut-capture-btn.is-recording,
+html[data-theme="light"] .guide-pill-num,
+html[data-theme="light"] .guide-card-num,
+html[data-theme="light"] .onboarding-step {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .daemon-guide-pending-hint {
+  color: #92400e;
+}
+
+html[data-theme="light"] .onboarding-overlay {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+html[data-theme="light"] .feature-announcement {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-lg);
+}
+
+html[data-theme="light"] .feature-announcement-dismiss {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .feature-announcement-dismiss:hover {
+  color: var(--light-text);
+}
+
+/* Native platform overlay/menu specificity wins */
+html[data-theme="light"][data-native-platform="ios"] .layout .mobile-server-menu,
+html[data-theme="light"][data-native-platform="android"] .layout .mobile-server-menu,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .layout .mobile-server-menu,
+html[data-theme="light"][data-native-platform="ios"] .layout .mobile-server-menu-language,
+html[data-theme="light"][data-native-platform="android"] .layout .mobile-server-menu-language,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .layout .mobile-server-menu-language {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .openspec-auto-details-backdrop,
+html[data-theme="light"][data-native-platform="ios"] .openspec-auto-details-backdrop,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .peer-audit-overlay,
+html[data-theme="light"][data-native-platform="ios"] .peer-audit-overlay,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .cloud-docs-modal-backdrop,
+html[data-theme="light"][data-native-platform="ios"] .cloud-docs-modal-backdrop,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .voice-overlay-backdrop,
+html[data-theme="light"][data-native-platform="ios"] .voice-overlay-backdrop,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .zoom-text-overlay,
+html[data-theme="light"][data-native-platform="ios"] .zoom-text-overlay,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .daemon-details-backdrop,
+html[data-theme="light"][data-native-platform="ios"] .daemon-details-backdrop,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .session-settings-overlay,
+html[data-theme="light"][data-native-platform="ios"] .session-settings-overlay,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .client-downloads-overlay,
+html[data-theme="light"][data-native-platform="ios"] .client-downloads-overlay,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .cc-preset-manager-overlay,
+html[data-theme="light"][data-native-platform="ios"] .cc-preset-manager-overlay,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .external-link-overlay,
+html[data-theme="light"][data-native-platform="ios"] .external-link-overlay,
+html[data-theme="light"] .zoom-text-overlay {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .chat-sel-menu,
+html[data-theme="light"][data-native-platform="ios"] .chat-sel-menu,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .chat-tool-peek,
+html[data-theme="light"][data-native-platform="ios"] .chat-tool-peek,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .chat-history-overlay,
+html[data-theme="light"][data-native-platform="ios"] .chat-history-overlay,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .fb-lightbox-actions,
+html[data-theme="light"][data-native-platform="ios"] .fb-lightbox-actions,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .fb-lightbox-nav,
+html[data-theme="light"][data-native-platform="ios"] .fb-lightbox-nav,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .html-fullscreen-preview-close,
+html[data-theme="light"][data-native-platform="ios"] .html-fullscreen-preview-close,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .html-fullscreen-preview-open-window,
+html[data-theme="light"][data-native-platform="ios"] .html-fullscreen-preview-open-window,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .cron-manager--history .cron-manager-toolbar,
+html[data-theme="light"][data-native-platform="ios"] .cron-manager--history .cron-manager-toolbar,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .session-settings-footer,
+html[data-theme="light"][data-native-platform="ios"] .session-settings-footer,
+html[data-theme="light"] .chat-history-overlay {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-history-overlay-label,
+html[data-theme="light"] .chat-history-step.pending {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .chat-history-step.empty .chat-history-step-count {
+  color: #b45309;
+}
+
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .mobile-swipe-hud-card,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .mobile-swipe-hud-card.is-server,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .mobile-swipe-hud-card.is-session,
+html[data-theme="light"][data-native-platform="ios"] .mobile-swipe-hud-card,
+html[data-theme="light"][data-native-platform="ios"] .mobile-swipe-hud-card.is-server,
+html[data-theme="light"][data-native-platform="ios"] .mobile-swipe-hud-card.is-session,
+html[data-theme="light"] .mobile-swipe-hud-card,
+html[data-theme="light"] .mobile-swipe-hud-card.is-server,
+html[data-theme="light"] .mobile-swipe-hud-card.is-session,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop) .server-switch-watermark-card,
+html[data-theme="light"][data-native-platform="ios"] .server-switch-watermark-card,
+html[data-theme="light"] .server-switch-watermark-card {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-lg);
+}
+
+html[data-theme="light"] .mobile-swipe-hud-header,
+html[data-theme="light"] .mobile-swipe-hud-center-badge,
+html[data-theme="light"] .mobile-swipe-hud-dir-target,
+html[data-theme="light"] .mobile-swipe-hud-dir-target.is-selected,
+html[data-theme="light"] .server-switch-watermark-server-name,
+html[data-theme="light"] .server-switch-watermark-session {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .mobile-swipe-hud-step-badge,
+html[data-theme="light"] .mobile-swipe-hud-hint,
+html[data-theme="light"] .mobile-swipe-hud.is-armed .mobile-swipe-hud-hint {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .mobile-swipe-hud-pct,
+html[data-theme="light"] .mobile-swipe-hud-dir,
+html[data-theme="light"] .mobile-swipe-hud-dir.is-unavailable,
+html[data-theme="light"] .server-switch-watermark-kbd {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .mobile-swipe-hud-dir.is-server.is-active:not(.is-unavailable),
+html[data-theme="light"] .mobile-swipe-hud-dir.is-server.is-armed:not(.is-unavailable),
+html[data-theme="light"] .mobile-swipe-hud-dir.is-session.is-active:not(.is-unavailable),
+html[data-theme="light"] .mobile-swipe-hud-dir.is-session.is-armed:not(.is-unavailable),
+html[data-theme="light"] .mobile-swipe-hud-card.is-server.is-armed .mobile-swipe-hud-pct,
+html[data-theme="light"] .mobile-swipe-hud-card.is-session.is-armed .mobile-swipe-hud-pct,
+html[data-theme="light"] .mobile-swipe-hud-dir.is-server .mobile-swipe-hud-dir-target-row.is-selected .mobile-swipe-hud-step-badge,
+html[data-theme="light"] .mobile-swipe-hud-dir.is-session .mobile-swipe-hud-dir-target-row.is-selected .mobile-swipe-hud-step-badge {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .mobile-swipe-edge-indicator,
+html[data-theme="light"] .pinch-task-mode-indicator {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-md);
+}
+
+html[data-theme="light"] .mobile-swipe-edge-indicator.is-armed,
+html[data-theme="light"] .pinch-task-mode-indicator.is-armed {
+  background: #dcfce7;
+  border-color: rgba(22, 163, 74, 0.40);
+  color: #166534;
+}
+
+html[data-theme="light"] .pinch-task-mode-kbd {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .pinch-task-mode-hint-dismiss {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .task-mode-swipe-scrim,
+html[data-theme="light"] .task-mode-swipe-scrim.is-enter.is-armed,
+html[data-theme="light"] .task-mode-swipe-scrim.is-exit {
+  background: rgba(15, 23, 42, 0.28);
+}
+
+html[data-theme="light"] .task-mode-swipe-preview,
+html[data-theme="light"] .task-mode-swipe-preview.is-from-right {
+  background: #f5f7fa;
+}
+
+/* Sidebar, Mobile Header, Server Menu, Tabs & Subsessions */
+html[data-theme="light"] .layout .sidebar-resize-grip,
+html[data-theme="light"] .sidebar-resize-grip {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .layout .sidebar-resize-grip:hover,
+html[data-theme="light"] .layout .sidebar-resize-grip.is-pointer-hovered,
+html[data-theme="light"] .layout .sidebar-resize-grip:active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .layout .server-icon-push-badge:not(.server-icon-push-badge-inline),
+html[data-theme="light"] .server-icon-push-badge {
+  background: #ffffff;
+  box-shadow: 0 0 0 1px var(--light-border);
+}
+
+html[data-theme="light"] .server-icon-push-badge.is-muted {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .server-icon-upgrade {
+  color: #b45309;
+}
+
+html[data-theme="light"] .server-icon-account-badge {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .server-icon-workspace {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .server-icon-workspace:hover {
+  background: #bae6fd;
+  color: #075985;
+}
+
+html[data-theme="light"] .server-icon-workspace-count {
+  background: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .layout .server-icon-folded-toggle.server-folded-toggle-active,
+html[data-theme="light"] .server-icon-folded-toggle.server-folded-toggle-active,
+html[data-theme="light"] .server-folded-toggle-wide.server-folded-toggle-active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .layout .session-tree-node,
+html[data-theme="light"] .session-tree-node {
+  background: transparent;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .session-tree-collapse-all:hover,
+html[data-theme="light"] .layout .session-tree-toggle:hover,
+html[data-theme="light"] .layout .session-tree-add-sub-btn:hover,
+html[data-theme="light"] .session-tree-collapse-all:hover,
+html[data-theme="light"] .session-tree-toggle:hover {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .layout .session-tree-node--active .session-tree-icon,
+html[data-theme="light"] .layout .sidebar-drop-zone,
+html[data-theme="light"] .sidebar-drop-zone {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .session-tree-summary-ai-icon {
+  color: #b45309;
+}
+
+html[data-theme="light"] .sidebar-pinned-unpin:hover {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .layout .tab.active .session-tab-seq,
+html[data-theme="light"] .layout .tab.brain.active .session-tab-seq {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .layout .tab.brain .session-tab-seq {
+  background: #f5f3ff;
+  border-color: rgba(109, 40, 217, 0.36);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .tab > .share-state-indicator-icon-only,
+html[data-theme="light"] .layout .tab-top-left-badges .share-state-indicator-icon-only,
+html[data-theme="light"] .tab-top-left-badges .share-state-indicator-icon-only,
+html[data-theme="light"] .mobile-server-menu-badges .share-state-indicator-icon-only {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .share-state-indicator-icon-only.share-state-indicator-shared-in,
+html[data-theme="light"] .layout .tab-top-left-badges .share-state-indicator-icon-only.share-state-indicator-shared-in,
+html[data-theme="light"] .tab-top-left-badges .share-state-indicator-icon-only.share-state-indicator-shared-in,
+html[data-theme="light"] .mobile-server-menu-badges .share-state-indicator-icon-only.share-state-indicator-shared-in {
+  background: #f5f3ff;
+  border-color: rgba(109, 40, 217, 0.38);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .tab-server-badge.is-offline {
+  background: #eef2f6;
+  color: #475569;
+}
+
+html[data-theme="light"] .layout-mobile .tab-bar {
+  background: #f8fafc;
+  border-bottom-color: var(--light-border);
+}
+
+html[data-theme="light"] .layout-mobile .tab-add-btn {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .mobile-sidebar-panel {
+  background: #ffffff;
+  border-right-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .mobile-sidebar-overlay.open {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+html[data-theme="light"] .mobile-sidebar-close,
+html[data-theme="light"] .mobile-sidebar-hdr-btn {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .mobile-sidebar-close:active,
+html[data-theme="light"] .mobile-sidebar-hdr-btn.active {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .mobile-dashboard-menu-button {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .mobile-server-btn:active {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .mobile-server-btn-chevron {
+  background: #eef2f6;
+}
+
+html[data-theme="light"] body .layout .mobile-server-actions .view-toggle,
+html[data-theme="light"] body .layout .mobile-remote-desktop-group .daemon-remote-desktop-btn,
+html[data-theme="light"] body .layout .mobile-remote-desktop-group .controlled-nodes-quick-trigger,
+html[data-theme="light"] body .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+html[data-theme="light"] .view-toggle {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] body .layout .mobile-server-actions .view-toggle:hover,
+html[data-theme="light"] body .layout .mobile-server-actions .view-toggle:active,
+html[data-theme="light"] body .layout .mobile-remote-desktop-group .daemon-remote-desktop-btn:hover,
+html[data-theme="light"] body .layout .mobile-remote-desktop-group .controlled-nodes-quick-trigger:hover,
+html[data-theme="light"] .mobile-remote-desktop-group .controlled-nodes-quick-trigger:hover,
+html[data-theme="light"] .mobile-remote-desktop-group .controlled-nodes-quick-trigger[aria-expanded='true'],
+html[data-theme="light"] .view-toggle:hover {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] body .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[aria-pressed='true'],
+html[data-theme="light"].native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn,
+html[data-theme="light"].native-ios-mac .btn.desktop-cloud-docs-marquee-btn {
+  background: #ffffff;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .mobile-server-menu-home:active,
+html[data-theme="light"] .layout .mobile-server-menu-change:active,
+html[data-theme="light"] .layout .mobile-server-menu-server:hover,
+html[data-theme="light"] .layout .mobile-server-menu-server:active {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .mobile-server-menu-server.pinned,
+html[data-theme="light"] .mobile-server-menu-server.pinned {
+  background: #ecfdf5;
+  border-color: rgba(22, 163, 74, 0.34);
+  color: #166534;
+}
+
+html[data-theme="light"] .layout .mobile-server-menu-shared .shared-entry-row {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .mobile-server-menu-shared .shared-entry-row:hover {
+  background: #eef2f6;
+}
+
+html[data-theme="light"] .mobile-server-menu-remote-state.is-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .mobile-server-menu-remote-terminal-btn,
+html[data-theme="light"] .mobile-server-menu-scan {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .mobile-server-menu-remote-terminal-btn:hover:not(:disabled),
+html[data-theme="light"] .mobile-server-menu-remote-terminal-btn:active:not(:disabled),
+html[data-theme="light"] .mobile-server-menu-scan:hover,
+html[data-theme="light"] .mobile-server-menu-scan:active {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .mobile-server-menu-remote-terminal-btn.is-disabled,
+html[data-theme="light"] .mobile-server-menu-remote-terminal-btn:disabled {
+  background: #f1f5f9;
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .mobile-server-workspace-item,
+html[data-theme="light"] .server-workspace-item {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .mobile-server-workspace-item.active,
+html[data-theme="light"] .server-workspace-item.active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+/* Subsession Cards, Rail, Mini-Controls & Session CTX Bar */
+html[data-theme="light"] body .layout .subsession-card:not(.subsession-card-rail),
+html[data-theme="light"] .subsession-card,
+html[data-theme="light"] body .layout .subsession-card.subsession-card-rail {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] body .layout .subsession-card:not(.subsession-card-rail):hover,
+html[data-theme="light"] .subsession-card:hover,
+html[data-theme="light"] body .layout .subsession-card.subsession-card-rail:hover {
+  background: #f8fafc;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] body .layout .subsession-card:not(.subsession-card-rail).open,
+html[data-theme="light"] body .layout .subsession-card:not(.subsession-card-rail).focused,
+html[data-theme="light"] .subsession-card.open,
+html[data-theme="light"] body .layout .subsession-card.subsession-card-rail.open,
+html[data-theme="light"] body .layout .subsession-card.subsession-card-rail.focused {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] body .layout .subsession-card:not(.subsession-card-rail) .subsession-card-icon,
+html[data-theme="light"] body .layout .subsession-card:not(.subsession-card-rail) .subsession-card-seq,
+html[data-theme="light"] body .layout .subcard-seq,
+html[data-theme="light"] .subcard-seq,
+html[data-theme="light"] .subsession-card-seq {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] body .layout .subsession-card:not(.subsession-card-rail) .subsession-card-model,
+html[data-theme="light"] body .layout .subsession-card:not(.subsession-card-rail).open .subsession-card-model,
+html[data-theme="light"] body .layout .subsession-card:not(.subsession-card-rail).focused .subsession-card-model,
+html[data-theme="light"] .subsession-card.open .subsession-card-label {
+  color: #075985;
+}
+
+html[data-theme="light"] .subsession-bar,
+html[data-theme="light"] .subsession-controls-deferred,
+html[data-theme="light"] .subsession-input-bar,
+html[data-theme="light"] .layout .session-ctx-bar {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subsession-vertical-rail-header {
+  background: #f8fafc;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .subsession-vertical-rail-dock-button,
+html[data-theme="light"] .subsession-minimize-btn {
+  background: #f1f5f9;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subsession-vertical-rail-dock-button:hover,
+html[data-theme="light"] .layout .subsession-vertical-rail-dock-button:hover,
+html[data-theme="light"] .layout .team-discussion-layout-button:hover,
+html[data-theme="light"] .team-discussion-layout-button:hover,
+html[data-theme="light"] .subsession-mode-btn:hover,
+html[data-theme="light"] .layout .subsession-mode-btn:hover,
+html[data-theme="light"] .layout .subsession-minimize-btn:hover,
+html[data-theme="light"] .layout .subcard-toolbar-add:hover,
+html[data-theme="light"] .subcard-toolbar-add:hover {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .layout .subsession-vertical-rail-dock-button[aria-pressed='true'],
+html[data-theme="light"] .subsession-vertical-rail-dock-button[aria-pressed='true'],
+html[data-theme="light"] .layout .team-discussion-layout-button[aria-pressed='true'],
+html[data-theme="light"] .team-discussion-layout-button[aria-pressed='true'],
+html[data-theme="light"] .layout .subsession-mode-btn.active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .subsession-drag-icon,
+html[data-theme="light"] .layout .subsession-drag-icon {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .subcard-input,
+html[data-theme="light"] .subsession-input,
+html[data-theme="light"] .subsession-input:focus,
+html[data-theme="light"] .subcard-size-input,
+html[data-theme="light"] .layout .subcard-size-input {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subcard-scroll-bottom,
+html[data-theme="light"] .layout .subcard-scroll-bottom {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subcard-scroll-bottom:hover,
+html[data-theme="light"] .layout .subcard-scroll-bottom:hover,
+html[data-theme="light"] .term-scroll-bottom:hover {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .subcard-stop-btn,
+html[data-theme="light"] .subcard-stop-btn:hover:not(:disabled),
+html[data-theme="light"] .subsession-close-btn:hover {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .subsession-context-menu .subsession-context-menu-danger:hover,
+html[data-theme="light"] .subsession-context-menu .subsession-context-menu-danger:focus-visible {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .subcard-toolbar-btn-auto:hover,
+html[data-theme="light"] .subcard-toolbar-btn-discussions:hover {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .subsession-pair-role.is-auditor {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .layout .daemon-stats-inline-tech,
+html[data-theme="light"] .daemon-stats-inline-tech {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .daemon-stat-uptime,
+html[data-theme="light"] .daemon-stat-sep {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .daemon-stat-load {
+  color: #6d28d9;
+}
+
+html[data-theme="light"] .daemon-stat-cpu.warn {
+  color: #b45309;
+}
+
+html[data-theme="light"] .daemon-stat-cpu.danger {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .daemon-status-card-content {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .daemon-status-card-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .daemon-status-card-row code,
+html[data-theme="light"] .daemon-status-card-warning {
+  color: #92400e;
+}
+
+html[data-theme="light"] .daemon-status-card-state {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .daemon-upgrade-icon {
+  color: #b45309;
+}
+
+/* Composer, Controls, Shortcuts, Voice & Overlay */
+html[data-theme="light"] .controls:has(.controls-input:focus),
+html[data-theme="light"] .controls:has(.controls-input-file-drag-over),
+html[data-theme="light"] .controls:has(.controls-input-p2p),
+html[data-theme="light"] .controls-composer-mobile-expanded,
+html[data-theme="light"] .controls-composer-voice-ready .controls-input,
+html[data-theme="light"] .controls-composer-voice-holding .controls-input,
+html[data-theme="light"] .controls-input-file-drag-over,
+html[data-theme="light"] .controls-input-p2p {
+  background: #ffffff;
+}
+
+html[data-theme="light"] .controls-composer-backdrop {
+  background: rgba(15, 23, 42, 0.32);
+}
+
+html[data-theme="light"] .layout .controls-composer-voice-ready .controls-input:empty::before,
+html[data-theme="light"] .controls-composer-voice-ready .controls-input:empty::before {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .btn-voice,
+html[data-theme="light"] .btn-voice-embedded,
+html[data-theme="light"] .btn-attachment-embedded,
+html[data-theme="light"] .btn-paste-embedded,
+html[data-theme="light"] .controls .btn-attachment-mobile-stacked,
+html[data-theme="light"] .btn-input-clear,
+html[data-theme="light"] .pc-voice-mic-select,
+html[data-theme="light"] .shortcut-btn,
+html[data-theme="light"] .layout .controlled-nodes-shortcut-main,
+html[data-theme="light"] .controlled-nodes-shortcut-main,
+html[data-theme="light"] .layout .controlled-nodes-quick-trigger,
+html[data-theme="light"] .controlled-nodes-quick-trigger {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .btn-voice:hover:not(:disabled),
+html[data-theme="light"] .btn-voice-embedded:hover,
+html[data-theme="light"] .btn-voice-embedded:active,
+html[data-theme="light"] .btn-attachment-embedded:hover,
+html[data-theme="light"] .btn-attachment-embedded:active,
+html[data-theme="light"] .btn-paste-embedded:hover,
+html[data-theme="light"] .btn-paste-embedded:active,
+html[data-theme="light"] .btn-attachment-mobile-stacked:hover,
+html[data-theme="light"] .btn-attachment-mobile-stacked:active,
+html[data-theme="light"] .pc-voice-mic-select:hover:not(:disabled),
+html[data-theme="light"] .pc-voice-mic-select:focus-visible,
+html[data-theme="light"] .shortcut-btn:hover:not(:disabled),
+html[data-theme="light"] .shortcut-btn-tools:hover:not(:disabled),
+html[data-theme="light"] .layout .controlled-nodes-shortcut-main:hover,
+html[data-theme="light"] .controlled-nodes-shortcut-main:hover,
+html[data-theme="light"] .layout .controlled-nodes-quick-trigger:hover,
+html[data-theme="light"] .layout .controlled-nodes-quick-trigger[aria-expanded='true'],
+html[data-theme="light"] .controlled-nodes-quick-trigger:hover,
+html[data-theme="light"] .controlled-nodes-quick-trigger[aria-expanded='true'],
+html[data-theme="light"] .btn-input-expand:hover,
+html[data-theme="light"] .btn-input-expand:active {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .btn-input-expand {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .btn-input-clear:hover {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .shortcut-btn-skills {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .shortcut-btn-skills-count,
+html[data-theme="light"] .shortcut-btn-skills.is-active,
+html[data-theme="light"] .shortcut-btn-skills.has-mounted,
+html[data-theme="light"] .shortcut-btn-skills:hover:not(:disabled),
+html[data-theme="light"] .shortcut-btn-keyboard.is-active,
+html[data-theme="light"] .shortcut-btn-target-machine.is-locked,
+html[data-theme="light"] .shortcut-btn-target-machine-clear,
+html[data-theme="light"] .shortcut-btn-target-machine-clear:hover,
+html[data-theme="light"] .target-machine-rd-btn:hover {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .shortcut-btn-tools.is-on:hover:not(:disabled),
+html[data-theme="light"] .shortcut-btn-nondev-supervision.is-on {
+  color: #166534;
+}
+
+html[data-theme="light"] .shortcut-btn-nondev-mode,
+html[data-theme="light"] .shortcut-btn-nondev-supervision.is-off,
+html[data-theme="light"] .shortcut-btn-target-machine {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .shortcut-btn-execution-clones,
+html[data-theme="light"] .shortcut-btn-execution-clones:hover:not(:disabled) {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .shortcut-btn-auto-active,
+html[data-theme="light"] .shortcut-btn-auto-active:hover:not(:disabled) {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .shortcut-btn-fast-warning:hover {
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .nondev-active-automation-stop-btn {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .composer-delivery-mode {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .composer-delivery-mode.is-queue {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .composer-upload-transport {
+  background: #eef2f6;
+  color: #334155;
+}
+
+html[data-theme="light"] .composer-upload-transport-falling_back,
+html[data-theme="light"] .composer-upload-transport-relay,
+html[data-theme="light"] .composer-upload-transport-recovering {
+  color: #92400e;
+}
+
+html[data-theme="light"] .composer-upload-row-connecting,
+html[data-theme="light"] .composer-upload-row-direct {
+  background: #ecfdf5;
+}
+
+html[data-theme="light"] .composer-upload-row-falling_back,
+html[data-theme="light"] .composer-upload-row-relay,
+html[data-theme="light"] .composer-upload-row-recovering {
+  background: #fffbeb;
+}
+
+html[data-theme="light"] .composer-upload-cancel:hover,
+html[data-theme="light"] .composer-upload-cancel:focus-visible {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .composer-upload-dismiss:hover,
+html[data-theme="light"] .composer-upload-dismiss:focus-visible {
+  background: #e2e8f0;
+}
+
+html[data-theme="light"] .composer-upload-menu-item:hover:not(:disabled),
+html[data-theme="light"] .composer-upload-menu-item:active:not(:disabled),
+html[data-theme="light"] .composer-upload-menu-item:focus-visible,
+html[data-theme="light"] .composer-upload-menu-item.is-active-default {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .composer-upload-menu-checkbox {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controls-queued-hint {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .controls-queued-editing {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controls-queued-pill:hover,
+html[data-theme="light"] .controls-queued-toggle:hover,
+html[data-theme="light"] .controls-queued-action:hover {
+  color: #92400e;
+}
+
+html[data-theme="light"] .controls-queued-action-append:hover {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .controls-queued-action-danger:hover {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .controls-target-name {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controls-target-arrow {
+  color: #6d28d9;
+}
+
+html[data-theme="light"] .auto-dictate-prompt,
+html[data-theme="light"] .layout .auto-dictate-prompt {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-md);
+}
+
+html[data-theme="light"] .voice-hold-hud {
+  background: rgba(245, 247, 250, 0.78);
+}
+
+html[data-theme="light"] .voice-hold-hud-zone-cancel .voice-hold-hud-atmosphere {
+  background: rgba(254, 226, 226, 0.88);
+}
+
+html[data-theme="light"] .voice-hold-hud-zone-edit .voice-hold-hud-atmosphere {
+  background: rgba(220, 252, 231, 0.88);
+}
+
+html[data-theme="light"] .voice-hold-hud-recognizing.is-recognizing,
+html[data-theme="light"] .voice-hold-hud-recognizing.is-starting {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .voice-hold-hud-recognizing.is-ended {
+  color: #92400e;
+}
+
+html[data-theme="light"] .voice-hold-hud-transcript.is-starting,
+html[data-theme="light"] .voice-hold-zone,
+html[data-theme="light"] .voice-hold-zone-send,
+html[data-theme="light"] .voice-notepad-toggle {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .voice-hold-zone-cancel.is-active,
+html[data-theme="light"] .voice-hold-hud-active-hint.is-cancel {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .voice-hold-zone-send.is-active,
+html[data-theme="light"] .voice-notepad-toggle-active,
+html[data-theme="light"] .voice-overlay-service-badge,
+html[data-theme="light"] .voice-model-loading-chip,
+html[data-theme="light"] .voice-notepad-review-target {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .voice-hold-zone-edit.is-active,
+html[data-theme="light"] .voice-hold-hud-active-hint.is-edit {
+  color: #166534;
+}
+
+html[data-theme="light"] .voice-overlay-close:hover,
+html[data-theme="light"] .voice-overlay-retry:hover,
+html[data-theme="light"] .voice-notepad-toggle:hover,
+html[data-theme="light"] .voice-engine-select:hover,
+html[data-theme="light"] .voice-engine-select:focus,
+html[data-theme="light"] .voice-overlay-stream-mirror,
+html[data-theme="light"] .voice-notepad-recovery-actions button {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .voice-notepad-recovery-actions button {
+  background: #f8fafc;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .voice-notepad-recovery-actions button:hover {
+  background: #eef2f6;
+}
+
+html[data-theme="light"] .voice-overlay-mic-active {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .voice-overlay-send:disabled {
+  background: #e2e8f0;
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .voice-overlay-error,
+html[data-theme="light"] .voice-notepad-review-error {
+  color: #b91c1c;
+}
+
+/* Chat Cards, Tools, Cron Run, Memory, Delegation, Links, Attachments */
+html[data-theme="light"] .chat-view::-webkit-scrollbar-track {
+  background: #eef2f6;
+}
+
+html[data-theme="light"] .chat-view::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.42);
+}
+
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-user-status-queued,
+html[data-theme="light"] .chat-user-status-queued {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .chat-user-quote-chevron,
+html[data-theme="light"] .chat-user-quote-block {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .chat-tool-block-fold,
+html[data-theme="light"] .chat-tool-block-fold.is-expanded .chat-tool-fold-header,
+html[data-theme="light"] .chat-tool-fold-footer,
+html[data-theme="light"] .chat-snapshot-content {
+  background: #f8fafc;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .chat-tool-block-fold-content::-webkit-scrollbar-track {
+  background: #eef2f6;
+}
+
+html[data-theme="light"] .chat-tool-block-toggle:hover,
+html[data-theme="light"] .chat-tool-fold-collapse:hover {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .chat-tool-fold-btn:hover,
+html[data-theme="light"] .chat-tool-fold-inline:hover,
+html[data-theme="light"] .chat-thinking-toggle:not(.no-text):hover,
+html[data-theme="light"] .chat-snapshot-toggle:hover,
+html[data-theme="light"] .chat-tool-duration,
+html[data-theme="light"] .chat-tool-detail-summary {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .chat-tool-peek.is-failed .chat-tool-peek-status,
+html[data-theme="light"] .chat-tool-peek-pre.is-failed,
+html[data-theme="light"] .chat-sel-btn-danger,
+html[data-theme="light"] .chat-sel-btn-danger:hover,
+html[data-theme="light"] .chat-dl-btn.is-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .chat-toast {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .chat-mode {
+  background: #f5f3ff;
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .chat-sdk-agents-badge-zero {
+  background: #eef2f6;
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .chat-sdk-agents-toggle.active:hover {
+  color: #166534;
+}
+
+html[data-theme="light"] .chat-sdk-agents-close:hover,
+html[data-theme="light"] .chat-tts-settings-btn:focus-visible,
+html[data-theme="light"] .chat-tts-settings-btn.is-open,
+html[data-theme="light"] .chat-tts-autoread-btn:focus-visible {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-collab-card-jump:hover:not(:disabled) {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .chat-collab-card-jump:disabled {
+  background: #f1f5f9;
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .chat-collab-card-body-wrap.is-folded::after {
+  background: linear-gradient(transparent, #ffffff);
+}
+
+html[data-theme="light"] .chat-collab-card-footer .chat-bubble-time,
+html[data-theme="light"] .chat-file-change-diff-ln,
+html[data-theme="light"] .chat-file-change-coarse-text,
+html[data-theme="light"] .chat-load-older-status,
+html[data-theme="light"] .chat-history-gap-marker {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .chat-load-older-status,
+html[data-theme="light"] .chat-history-gap-marker {
+  background: #f8fafc;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .chat-file-change-path:hover,
+html[data-theme="light"] .chat-path-actions-badge,
+html[data-theme="light"] .chat-path-actions-badge .chat-path-link,
+html[data-theme="light"] .chat-path-actions-badge .chat-dl-btn:hover,
+html[data-theme="light"] .chat-cloud-doc-icon,
+html[data-theme="light"] .chat-loopback-action.is-proxy,
+html[data-theme="light"] .chat-dl-btn.is-busy {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .chat-memory-context-toggle,
+html[data-theme="light"] .chat-memory-context-collapse-bottom:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-memory-context-ref {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .chat-cron-run-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-cron-run-chip,
+html[data-theme="light"] .chat-cron-run-chip.is-policy {
+  background: #f1f5f9;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-cron-run-chip.is-expr,
+html[data-theme="light"] .chat-cron-run-toggle:hover {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .chat-cron-run-next,
+html[data-theme="light"] .chat-cron-run-detail-row,
+html[data-theme="light"] .chat-cron-run-next-label,
+html[data-theme="light"] .chat-cron-run-timezone,
+html[data-theme="light"] .chat-cron-run-footer .chat-bubble-time,
+html[data-theme="light"] .chat-cron-run-contract,
+html[data-theme="light"] .chat-cron-run-task-label {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .chat-cron-run-task {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .task-pair-event-card .task-pair-chip-session,
+html[data-theme="light"] .task-pair-card-hover-preview .task-pair-chip-session {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.34);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .task-pair-event-card .task-pair-chip-session:hover,
+html[data-theme="light"] .task-pair-card-hover-preview .task-pair-chip-session:hover,
+html[data-theme="light"] .task-pair-card-toggle:hover .task-pair-chip-task strong {
+  color: #075985;
+}
+
+html[data-theme="light"] .task-pair-event-card .task-pair-chip-counts,
+html[data-theme="light"] .task-pair-event-card .task-pair-chip-verdict,
+html[data-theme="light"] .task-pair-card-history-status,
+html[data-theme="light"] .task-pair-progression-step,
+html[data-theme="light"] .task-pair-progression-ellipsis,
+html[data-theme="light"] .task-pair-progression-delta.is-unchanged,
+html[data-theme="light"] .task-pair-card-notice {
+  background: #f1f5f9;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .task-pair-event-card .task-pair-chip-held,
+html[data-theme="light"] .task-pair-card-rework-badge.is-reworked,
+html[data-theme="light"] .task-pair-status-rework-badge.is-reworked {
+  color: #92400e;
+}
+
+html[data-theme="light"] .task-pair-event-card .task-pair-chip-unusual,
+html[data-theme="light"] .task-pair-progression-delta.is-worsened {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .task-pair-card-finding-head {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .task-pair-card-payload pre {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .task-pair-card-collapse-bottom:hover,
+html[data-theme="light"] .task-pair-card-collapse-bottom:focus-visible {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .task-pair-card-overview .task-pair-card-event-meta {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .task-pair-card-overview .task-pair-card-role-model {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .task-pair-status-sequence {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .task-pair-decision small {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] :is(.layout .task-pair-status-panel, .layout .supervision-task-console) .task-pair-decision textarea {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] :is(.layout .task-pair-status-panel, .layout .supervision-task-console) .task-pair-decision button {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .delegation-claim,
+html[data-theme="light"] .delegation-claim-substantiated,
+html[data-theme="light"] .delegation-protocol-card,
+html[data-theme="light"] .delegation-reply-card-head span,
+html[data-theme="light"] .delegation-reply-task.is-fallback .delegation-reply-task-ids {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .delegation-claim-execution,
+html[data-theme="light"] .delegation-claim-execution code,
+html[data-theme="light"] .delegation-claim-id code,
+html[data-theme="light"] .delegation-claim-task-title,
+html[data-theme="light"] .delegation-protocol-card-field code,
+html[data-theme="light"] .delegation-reply-card-head .delegation-reply-card-objective,
+html[data-theme="light"] .delegation-reply-card-findings > summary {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .delegation-reply-card[data-verdict] {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .expandable-task-objective-toggle,
+html[data-theme="light"] .expandable-task-objective-toggle:hover,
+html[data-theme="light"] .expandable-task-objective-toggle:focus-visible {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .external-link-btn,
+html[data-theme="light"] .external-link-btn:hover {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .external-link-btn-primary {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .external-link-warning {
+  color: #92400e;
+}
+
+html[data-theme="light"] .attachment-hover-preview,
+html[data-theme="light"] .attachment-lightbox-pending {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .attachment-hover-preview img {
+  background: #f1f5f9;
+}
+
+html[data-theme="light"] .attachment-hover-preview-state,
+html[data-theme="light"] .attachment-hover-preview-caption {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .attachment-badge.is-previewable:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .attachment-badge-toggle:hover {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .attachment-badge-remove:hover {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .transport-chat-wrap {
+  background: var(--light-canvas);
+}
+
+/* Global Task Mode & Supervision Console */
+html[data-theme="light"] .global-task-mode-entry-btn,
+html[data-theme="light"].native-ios-mac .global-task-mode-entry-btn {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .global-task-mode-entry-btn:hover:not(:disabled) {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .global-task-mode-entry-btn[aria-pressed='true'] {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .global-task-mode-entry-btn.is-attention {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .global-task-status-badge.is-attention {
+  color: #92400e;
+}
+
+html[data-theme="light"] .global-task-status-badge.is-audit {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .global-task-status-badge.is-queued {
+  color: #3730a3;
+}
+
+html[data-theme="light"] .global-task-status-badge.is-terminal {
+  color: #475569;
+}
+
+html[data-theme="light"] .global-task-audit-strip.is-pass,
+html[data-theme="light"] .global-task-audit-summary-panel.is-pass {
+  background: #ecfdf5;
+  border-color: rgba(22, 163, 74, 0.34);
+}
+
+html[data-theme="light"] .global-task-audit-summary-panel.is-rework {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+}
+
+html[data-theme="light"] .global-task-audit-strip.is-rework .global-task-audit-strip-verdict,
+html[data-theme="light"] .global-task-audit-verdict-badge.is-rework {
+  color: #92400e;
+}
+
+html[data-theme="light"] .global-task-audit-strip-blocking,
+html[data-theme="light"] .global-task-audit-sev-pill.is-p0,
+html[data-theme="light"] .global-task-mode-sync-badge.is-error,
+html[data-theme="light"] .global-task-cite-empty.is-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .global-task-audit-strip-chip.is-p1,
+html[data-theme="light"] .global-task-audit-sev-pill.is-p1 {
+  color: #9a3412;
+}
+
+html[data-theme="light"] .global-task-audit-strip-chip.is-p2,
+html[data-theme="light"] .global-task-audit-sev-pill.is-p2,
+html[data-theme="light"] .global-task-audit-raw-toggle > summary,
+html[data-theme="light"] .global-task-cite-toggle.is-active {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .global-task-audit-strip-chip,
+html[data-theme="light"] .global-task-audit-sev-pill.is-p3,
+html[data-theme="light"] .global-task-audit-sev-pill.is-p4 {
+  background: #eef2f6;
+  color: #334155;
+}
+
+html[data-theme="light"] .global-task-audit-finding-index,
+html[data-theme="light"] .global-task-brief-hud-item-idx {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .global-task-brief-detail-btn:hover,
+html[data-theme="light"] .global-task-brief-detail-btn:focus-visible,
+html[data-theme="light"] .global-task-card .global-task-brief-icon-btn:hover,
+html[data-theme="light"] .global-task-card .global-task-brief-icon-btn:focus-visible,
+html[data-theme="light"] .global-task-card-collapse-btn:hover,
+html[data-theme="light"] .global-task-card-collapse-btn:focus-visible,
+html[data-theme="light"] .global-task-brief-hud-close:hover,
+html[data-theme="light"] .global-task-brief-hud-close:focus-visible,
+html[data-theme="light"] .global-task-brief-hud-tool-btn:hover:not(:disabled),
+html[data-theme="light"] .global-task-brief-hud-tool-btn:focus-visible:not(:disabled),
+html[data-theme="light"] .global-task-pro-guide-dismiss:hover {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .global-task-brief-hud-tabs,
+html[data-theme="light"] .global-task-brief-hud-markdown,
+html[data-theme="light"] .global-task-add-field select {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .global-task-server-filter-expand,
+html[data-theme="light"] .global-task-quickbar-label,
+html[data-theme="light"] .global-task-desktop-running-row {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .global-task-pro-guide-icon,
+html[data-theme="light"] .global-task-overview-banner-icon,
+html[data-theme="light"] .global-task-brain-pin-btn.is-pinned,
+html[data-theme="light"] .global-task-pin-action-btn.is-pinned {
+  color: #b45309;
+}
+
+html[data-theme="light"] .pro-ai-summary-badge {
+  background: #fef3c7;
+  border-color: rgba(180, 130, 24, 0.36);
+  color: #78350f;
+}
+
+html[data-theme="light"] .global-task-scheduling-deps {
+  color: #3730a3;
+}
+
+html[data-theme="light"] .layout .supervision-task-console-header h2,
+html[data-theme="light"] .supervision-task-console-close:hover,
+html[data-theme="light"] .supervision-task-console-session:hover,
+html[data-theme="light"] .supervision-task-console-session:focus-visible {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .supervision-task-console-state.is-recovery,
+html[data-theme="light"] .supervision-task-console-cursor[data-sync-state="stale"] .supervision-task-console-sync {
+  color: #92400e;
+}
+
+html[data-theme="light"] .supervision-task-console-state.is-error,
+html[data-theme="light"] .supervision-task-console-cursor[data-sync-state="error"] .supervision-task-console-sync {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .supervision-task-console-session.lane-auditor.session-running {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .supervision-task-console-session.session-needs_input,
+html[data-theme="light"] .supervision-task-console-task-meta .is-blocker {
+  color: #9a3412;
+}
+
+html[data-theme="light"] .supervision-task-console-task.activity-running,
+html[data-theme="light"] .supervision-task-console-task.activity-audit-running {
+  background: #ffffff;
+}
+
+html[data-theme="light"] .supervision-task-console-task.activity-pending,
+html[data-theme="light"] .supervision-task-console-task.activity-terminal {
+  background: #f8fafc;
+}
+
+html[data-theme="light"] .supervision-task-console-retry:hover,
+html[data-theme="light"] .supervision-task-console-retry:focus-visible {
+  color: #0369a1;
+}
+
+/* Repo Page */
+html[data-theme="light"] .repo-page {
+  background: var(--light-canvas);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .repo-title,
+html[data-theme="light"] .repo-tab:hover,
+html[data-theme="light"] .repo-switch-btn,
+html[data-theme="light"] .repo-switch-btn:hover:not(:disabled),
+html[data-theme="light"] .repo-inline-link,
+html[data-theme="light"] .repo-inline-link:hover,
+html[data-theme="light"] .repo-detail-link,
+html[data-theme="light"] .repo-detail-link:hover,
+html[data-theme="light"] .repo-load-more-btn,
+html[data-theme="light"] .repo-load-more-btn:hover,
+html[data-theme="light"] .repo-detail-file,
+html[data-theme="light"] .repo-detail-markdown,
+html[data-theme="light"] .repo-state-hint code {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .repo-header-loading,
+html[data-theme="light"] .repo-tab,
+html[data-theme="light"] .repo-refresh-btn,
+html[data-theme="light"] .repo-branch-arrow,
+html[data-theme="light"] .repo-state-box,
+html[data-theme="light"] .repo-detail-body,
+html[data-theme="light"] .repo-detail-stats,
+html[data-theme="light"] .repo-stat-files,
+html[data-theme="light"] .repo-detail-comments-header,
+html[data-theme="light"] .repo-comment-meta,
+html[data-theme="light"] .repo-detail-loading,
+html[data-theme="light"] .repo-detail-retry,
+html[data-theme="light"] .repo-action-meta-grid,
+html[data-theme="light"] .repo-status-pill.is-cancelled {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .repo-header-error,
+html[data-theme="light"] .repo-cli-missing,
+html[data-theme="light"] .repo-callback-badge.is-failed,
+html[data-theme="light"] .repo-tab-error-badge,
+html[data-theme="light"] .repo-feedback-banner.is-error,
+html[data-theme="light"] .repo-state-box.is-error,
+html[data-theme="light"] .repo-detail-error,
+html[data-theme="light"] .repo-status-pill.is-closed,
+html[data-theme="light"] .repo-status-pill.is-failure,
+html[data-theme="light"] .repo-stat-del {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .repo-provider-badge,
+html[data-theme="light"] .repo-num-chip,
+html[data-theme="light"] .repo-label-chip,
+html[data-theme="light"] .repo-mono-chip,
+html[data-theme="light"] .repo-job-pill,
+html[data-theme="light"] .repo-chip-pill.is-default {
+  background: #f1f5f9;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .repo-provider-badge.is-gitlab,
+html[data-theme="light"] .repo-chip-pill.is-remote,
+html[data-theme="light"] .repo-status-pill.is-merged {
+  background: #f5f3ff;
+  border-color: rgba(109, 40, 217, 0.34);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .repo-tabs {
+  background: #eef2f6;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .repo-tab.is-active,
+html[data-theme="light"] .repo-status-pill.is-queued,
+html[data-theme="light"] .repo-action-step-test .repo-action-step-name {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .repo-refresh-btn:hover:not(:disabled),
+html[data-theme="light"] .repo-detail-retry:hover {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .repo-card-wrap.is-current,
+html[data-theme="light"] .repo-feedback-banner {
+  background: #ecfdf5;
+  color: #166534;
+}
+
+html[data-theme="light"] .repo-status-pill.is-running,
+html[data-theme="light"] .repo-detail-truncated {
+  color: #92400e;
+}
+
+html[data-theme="light"] .repo-detail-panel {
+  background: #ffffff;
+  border-color: var(--light-border);
+}
+
+/* Cloud Docs & File Browser & Quick Input */
+html[data-theme="light"] .cloud-docs-standalone-root body,
+html[data-theme="light"] .cloud-docs-standalone-root #app {
+  background: var(--light-canvas);
+}
+
+html[data-theme="light"] .cloud-docs-search,
+html[data-theme="light"] .cloud-docs-tab:hover,
+html[data-theme="light"] .cloud-docs-account-pill:hover,
+html[data-theme="light"] .cloud-docs-account-pill.is-active,
+html[data-theme="light"] .cloud-docs-crumb:hover,
+html[data-theme="light"] .cloud-docs-crumb.is-current,
+html[data-theme="light"] .cloud-docs-icon-btn:hover:not(:disabled),
+html[data-theme="light"] .cloud-docs-share-checkbox,
+html[data-theme="light"] .cloud-docs-mini-chat-close:hover,
+html[data-theme="light"] .cloud-docs-mini-chat-reattach-btn:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cloud-docs-btn:hover:not(:disabled) {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cloud-docs-btn.is-primary {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .cloud-docs-btn.is-danger,
+html[data-theme="light"] .cloud-docs-btn.is-danger:hover:not(:disabled),
+html[data-theme="light"] .cloud-docs-icon-btn.is-danger:hover:not(:disabled),
+html[data-theme="light"] .cloud-docs-popover-item.is-danger,
+html[data-theme="light"] .cloud-docs-popover-item.is-danger:hover,
+html[data-theme="light"] .cloud-docs-banner.is-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .cloud-docs-banner.is-warn,
+html[data-theme="light"] .cloud-docs-banner.is-warning,
+html[data-theme="light"] .cloud-docs-badge.is-warning {
+  color: #92400e;
+}
+
+html[data-theme="light"] .cloud-docs-banner.is-info,
+html[data-theme="light"] .cloud-docs-badge.is-cloud,
+html[data-theme="light"] .cloud-docs-template-plus,
+html[data-theme="light"] .cloud-docs-icon-btn.is-active,
+html[data-theme="light"] .cloud-docs-preview-actions.is-mobile-unified .cloud-docs-btn.is-active {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .cloud-docs-row-col,
+html[data-theme="light"] .cloud-docs-badge.is-muted,
+html[data-theme="light"] .cloud-docs-search-toggle,
+html[data-theme="light"] .cloud-docs-search-clear:hover,
+html[data-theme="light"] .cloud-docs-search-pill.is-mobile-open .cloud-docs-search-collapse,
+html[data-theme="light"] .cloud-docs-search-pill.is-mobile-open .cloud-docs-search-clear,
+html[data-theme="light"] .cloud-docs-mini-chat-status {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .cloud-docs-drop-overlay,
+html[data-theme="light"] .cloud-docs-mini-chat-controls {
+  background: #ffffff;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .desktop-fb-float,
+html[data-theme="light"] .desktop-fb-float,
+html[data-theme="light"] .layout .desktop-fb-titlebar,
+html[data-theme="light"] .fb-preview-video,
+html[data-theme="light"] .fb-preview-audio,
+html[data-theme="light"] .fb-preview-image {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-panel-tab,
+html[data-theme="light"] .fb-list-dirs-first,
+html[data-theme="light"] .fb-col,
+html[data-theme="light"] .fb-changes-truncated-notice,
+html[data-theme="light"] .git-badge-ignored {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .fb-panel-tab:hover,
+html[data-theme="light"] .fb-panel-tab.active,
+html[data-theme="light"] .fb-nav-btn:hover:not(:disabled),
+html[data-theme="light"] .fb-changes-refresh:hover:not(:disabled),
+html[data-theme="light"] .fb-changes-load-more:hover,
+html[data-theme="light"] .fb-breadcrumb-action:hover:not(:disabled),
+html[data-theme="light"] .fb-breadcrumb-seg:hover,
+html[data-theme="light"] .fb-breadcrumb-seg.active,
+html[data-theme="light"] .fb-list-header-cell:hover:not(:disabled),
+html[data-theme="light"] .fb-inline-action-btn,
+html[data-theme="light"] .fb-close:hover,
+html[data-theme="light"] .fb-nav-search-clear:hover,
+html[data-theme="light"] .fb-breadcrumb-ellipsis:hover,
+html[data-theme="light"] .fb-nav-hidden-toggle:hover,
+html[data-theme="light"] .fb-list-filter-clear:hover,
+html[data-theme="light"] .fb-columns-button[aria-expanded="true"],
+html[data-theme="light"] .fb-preview-back:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-list-header-cell.is-active,
+html[data-theme="light"] .fb-breadcrumb-action.is-primary {
+  background: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .fb-inline-action-btn.is-primary {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .fb-nav-btn-error,
+html[data-theme="light"] .fb-nav-btn-error:hover,
+html[data-theme="light"] .fb-changes-refresh.is-error,
+html[data-theme="light"] .fb-lightbox-action.is-error,
+html[data-theme="light"] .fb-context-menu button.danger:hover,
+html[data-theme="light"] .fb-node.git-deleted .fb-node-name,
+html[data-theme="light"] .git-badge-deleted {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .fb-node.git-modified .fb-node-name,
+html[data-theme="light"] .git-badge-modified,
+html[data-theme="light"] .fb-diff-toggle.active,
+html[data-theme="light"] .fb-save-btn.fb-save-dirty {
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .qp-section-header,
+html[data-theme="light"] .qp-quick-list > .qp-section,
+html[data-theme="light"] .qp-scope-toggle,
+html[data-theme="light"] .qp-pagination {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .qp-edit-input {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .qp-manage-btn.is-active,
+html[data-theme="light"] .qp-scope-btn.active,
+html[data-theme="light"] .qp-add-confirm,
+html[data-theme="light"] .qp-toolbar-btn-primary:hover:not(:disabled) {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .qp-item-history {
+  background: #ffffff;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .qp-item-history:hover,
+html[data-theme="light"] .qp-skill-item:hover {
+  background: #eef2f6;
+}
+
+html[data-theme="light"] .qp-pill-custom,
+html[data-theme="light"] .qp-item-text,
+html[data-theme="light"] .qp-machine-item,
+html[data-theme="light"] .qp-sub-header-toggle:hover,
+html[data-theme="light"] .qp-scope-btn:not(.active):hover,
+html[data-theme="light"] .qp-manage-btn:hover,
+html[data-theme="light"] .qp-pill-default,
+html[data-theme="light"] .qp-pill-default:hover,
+html[data-theme="light"] .qp-pill-edit:hover,
+html[data-theme="light"] .qp-page-btn,
+html[data-theme="light"] .qp-page-btn:hover:not(:disabled),
+html[data-theme="light"] .qp-custom-card-text:hover,
+html[data-theme="light"] .qp-card-copy-btn:hover,
+html[data-theme="light"] .qp-chip-default:hover,
+html[data-theme="light"] .qp-skill-npx-close:hover,
+html[data-theme="light"] .qp-verification-source-tabs > button.active,
+html[data-theme="light"] .qp-verification-authorize-header {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .qp-sub-header,
+html[data-theme="light"] .qp-pill-edit,
+html[data-theme="light"] .qp-pill-del,
+html[data-theme="light"] .qp-pill.qp-alias-item .qp-pill-copy-link,
+html[data-theme="light"] .qp-pill.qp-alias-item .qp-pill-edit,
+html[data-theme="light"] .qp-pill.qp-alias-item .qp-pill-del,
+html[data-theme="light"] .qp-card-action-btn,
+html[data-theme="light"] .qp-item-time,
+html[data-theme="light"] .qp-page-info,
+html[data-theme="light"] .qp-machine-remark,
+html[data-theme="light"] .qp-machine-status.is-offline,
+html[data-theme="light"] .qp-machine-status.is-unverified,
+html[data-theme="light"] .qp-verification-source-tabs > button {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .qp-pill.qp-alias-item .qp-pill-edit:hover,
+html[data-theme="light"] .qp-card-edit-btn:hover,
+html[data-theme="light"] .qp-verification-source-list button {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .qp-machine-status.is-unreachable,
+html[data-theme="light"] .qp-skill-missing-indicator {
+  color: #92400e;
+}
+
+html[data-theme="light"] .qp-machine-status.is-unauthorized,
+html[data-theme="light"] .qp-skill-npx-status.is-error,
+html[data-theme="light"] .qp-toolbar-btn-danger:hover,
+html[data-theme="light"] .qp-pill-del:hover,
+html[data-theme="light"] .qp-pill.qp-alias-item .qp-pill-del:hover,
+html[data-theme="light"] .qp-add-cancel:hover,
+html[data-theme="light"] .qp-card-del-btn:hover,
+html[data-theme="light"] .qp-item-del:hover {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .qp-verification-authorize-header select {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+/* Discussions, P2P, Cron, Pins, Share */
+html[data-theme="light"] .discussions-page,
+html[data-theme="light"] .discussions-layout .discussions-detail-fullscreen,
+html[data-theme="light"] .discussions-list-tabs,
+html[data-theme="light"] .discussions-nav-row {
+  background: #f8fafc;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .discussions-list-tab,
+html[data-theme="light"] .discussions-file-content summary,
+html[data-theme="light"] .discussions-participant-tag,
+html[data-theme="light"] .discussions-follow-toggle {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .discussions-list-tab:hover,
+html[data-theme="light"] .discussions-list-tab.active,
+html[data-theme="light"] .discussions-copy-btn:hover,
+html[data-theme="light"] .discussions-copy-menu-item,
+html[data-theme="light"] .discussions-progress-strip-toggle:hover,
+html[data-theme="light"] .discussions-scroll-btn:active,
+html[data-theme="light"] .discussions-round-body,
+html[data-theme="light"] .discussions-file-content pre,
+html[data-theme="light"] .discussion-panel-rail .discussions-progress-mobile-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .discussions-list-tab.active:first-child {
+  background: #dcfce7;
+  color: #166534;
+}
+
+html[data-theme="light"] .discussions-progress-stop,
+html[data-theme="light"] .discussions-progress-node.is-skipped,
+html[data-theme="light"] .discussion-status.failed {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .discussions-progress-segment-index {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .team-discussion-guide-arrow {
+  background: #ffffff;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .team-discussion-guide-close:hover,
+html[data-theme="light"] .team-discussion-guide-action:hover {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .menu-dropdown-p2p,
+html[data-theme="light"] .menu-dropdown-p2p .p2p-dropdown-rounds {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .menu-dropdown-p2p .p2p-dropdown-rounds .p2p-menu-section-label {
+  color: #166534;
+}
+
+html[data-theme="light"] .p2p-dropdown-tab.menu-item,
+html[data-theme="light"] .p2p-ring-text,
+html[data-theme="light"] .p2p-ring-label {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .p2p-dropdown-tab.menu-item:hover,
+html[data-theme="light"] .p2p-settings-btn:hover:not(:disabled) {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .p2p-tag {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .p2p-alpha-badge {
+  color: #92400e;
+}
+
+html[data-theme="light"] .p2p-timer-hop,
+html[data-theme="light"] .p2p-timer-hop-compact {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .cron-form-scroll,
+html[data-theme="light"] .cron-history-panel {
+  background: var(--light-canvas);
+}
+
+html[data-theme="light"] .cron-btn,
+html[data-theme="light"] .cron-segmented-btn:hover,
+html[data-theme="light"] .cron-segmented-btn.is-active,
+html[data-theme="light"] .cron-form-title,
+html[data-theme="light"] .cron-form-title-accent,
+html[data-theme="light"] .cron-preset-btn.is-selected,
+html[data-theme="light"] .cron-checkbox-row,
+html[data-theme="light"] .cron-task-title,
+html[data-theme="light"] .cron-task-expr,
+html[data-theme="light"] .cron-picker-mode-btn,
+html[data-theme="light"] .cron-execution-hero-icon,
+html[data-theme="light"] .cron-execution-hero-copy strong,
+html[data-theme="light"] .cron-execution-detail-action,
+html[data-theme="light"] .cron-execution-detail-action:hover,
+html[data-theme="light"] .cron-execution-copy-btn:hover,
+html[data-theme="light"] .cron-execution-expand-btn:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cron-input,
+html[data-theme="light"] .cron-select {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cron-segmented-btn,
+html[data-theme="light"] .cron-preset-btn,
+html[data-theme="light"] .cron-checkbox-row--disabled,
+html[data-theme="light"] .cron-history-summary-grid b,
+html[data-theme="light"] .cron-history-summary-grid code,
+html[data-theme="light"] .cron-scope-toggle,
+html[data-theme="light"] .cron-task-meta,
+html[data-theme="light"] .cron-task-scope-chip,
+html[data-theme="light"] .cron-task-target,
+html[data-theme="light"] .cron-task-policy,
+html[data-theme="light"] .cron-task-action-summary,
+html[data-theme="light"] .cron-field-label,
+html[data-theme="light"] .cron-picker-preview,
+html[data-theme="light"] .cron-legacy-send,
+html[data-theme="light"] .cron-execution-hero-copy span,
+html[data-theme="light"] .cron-execution-target-badge {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .cron-task-readonly-pill,
+html[data-theme="light"] .cron-task-readonly-note,
+html[data-theme="light"] .cron-char-counter.is-over {
+  color: #92400e;
+}
+
+html[data-theme="light"] .cron-error-banner,
+html[data-theme="light"] .cron-btn--danger.is-armed,
+html[data-theme="light"] .cron-btn--danger:hover:not(:disabled) {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .cron-execution-output-heading {
+  color: #166534;
+}
+
+html[data-theme="light"] .cron-execution-link:hover {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .cron-creator-chip--participant .cron-creator-icon,
+html[data-theme="light"] .cron-creator-role.is-participant {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .message-pins-tabs button,
+html[data-theme="light"] .message-pin-meta {
+  background: #f8fafc;
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .message-pins-tabs button.active {
+  background: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .message-pins-filters input,
+html[data-theme="light"] .message-pins-filters select {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .message-pin-session {
+  color: #92400e;
+}
+
+html[data-theme="light"] .message-pin-remove:hover {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .share-dialog-tab:hover,
+html[data-theme="light"] .share-dialog-tab.is-active,
+html[data-theme="light"] .shared-entries-header,
+html[data-theme="light"] .shared-entries-toggle:hover,
+html[data-theme="light"] .shared-entries-refresh,
+html[data-theme="light"] .shared-entries-refresh:hover,
+html[data-theme="light"] .share-private-device-toggle,
+html[data-theme="light"] .share-private-device-toggle-title,
+html[data-theme="light"] .shared-private-policy-label {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .share-dialog-tab.is-active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .share-scope-hint:hover {
+  background: #eef2f6;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .share-private-device-toggle-help,
+html[data-theme="light"] .shared-private-policy-row,
+html[data-theme="light"] .shared-private-policy-server,
+html[data-theme="light"] .share-list-meta {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .share-security-warning-icon {
+  color: #92400e;
+}
+
+html[data-theme="light"] .share-security-warning.is-participant,
+html[data-theme="light"] .share-security-warning.is-participant .share-security-warning-icon,
+html[data-theme="light"] .share-revoke-btn,
+html[data-theme="light"] .share-revoke-btn.is-armed,
+html[data-theme="light"] .share-revoke-btn.is-armed:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.36);
+  color: #b91c1c;
+}
+
+/* CC Presets, Quick SDK, OpenSpec, Session Dialogs, Credits, Verification & Machine Terminal */
+html[data-theme="light"] .cc-preset-protocol-pill:hover,
+html[data-theme="light"] .cc-preset-protocol-pill.is-active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .cc-preset-btn-secondary:not(:disabled):hover,
+html[data-theme="light"] .cc-preset-btn-ghost:not(:disabled):hover,
+html[data-theme="light"] .cc-preset-manager-close:hover {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cc-preset-saved-header {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .cc-preset-row-btn-delete,
+html[data-theme="light"] .cc-preset-env-remove-btn:hover {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .quick-sdk-col-header,
+html[data-theme="light"] .quick-sdk-byok-toggle:hover,
+html[data-theme="light"] .quick-sdk-refresh-btn:hover:not(:disabled),
+html[data-theme="light"] .quick-sdk-preset-manage-btn:hover:not(:disabled),
+html[data-theme="light"] .quick-sdk-item:hover:not(:disabled),
+html[data-theme="light"] .quick-sdk-item.is-preview,
+html[data-theme="light"] .menu-dropdown-models .quick-sdk-model-item:hover:not(:disabled) {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .quick-sdk-item.is-current:not(.is-preview) {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .menu-dropdown-models .quick-sdk-default-item,
+html[data-theme="light"] .menu-dropdown-models .quick-sdk-default-item:hover:not(:disabled) {
+  color: #166534;
+}
+
+html[data-theme="light"] .quick-sdk-install-btn:hover:not(:disabled) {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .quick-sdk-install-btn.is-retry,
+html[data-theme="light"] .quick-sdk-install-btn.is-retry:hover:not(:disabled) {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .quick-sdk-install-progress {
+  background: #f8fafc;
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .openspec-auto-details-panel .openspec-auto-details-head {
+  background: #f8fafc;
+  border-bottom-color: var(--light-border);
+}
+
+html[data-theme="light"] .openspec-auto-preset small,
+html[data-theme="light"] .openspec-auto-hero-score-pending strong {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .openspec-change-toggle:hover,
+html[data-theme="light"] .openspec-change-toggle:active,
+html[data-theme="light"] .openspec-auto-icon-btn:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .openspec-change-ref-prefix,
+html[data-theme="light"] .openspec-change-row-expanded .openspec-change-toggle,
+html[data-theme="light"] .openspec-auto-warning-subtle {
+  color: #92400e;
+}
+
+html[data-theme="light"] .session-launch-dialog .dialog-header h2,
+html[data-theme="light"] .session-launch-dialog .dialog-header > span,
+html[data-theme="light"] .session-agent-card-icon,
+html[data-theme="light"] .session-agent-card:hover:not(:disabled),
+html[data-theme="light"] .session-agent-card.active,
+html[data-theme="light"] .session-agent-refresh-btn:hover:not(:disabled),
+html[data-theme="light"] .subsession-type-btn:hover,
+html[data-theme="light"] .subsession-type-btn.active,
+html[data-theme="light"] .stop-session-dialog-body strong {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .session-agent-card.active .session-agent-card-icon {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .session-agent-group-title,
+html[data-theme="light"] .session-settings-pool-option-copy span,
+html[data-theme="light"] .session-agent-refresh-btn,
+html[data-theme="light"] .single-agent-dialog-checkbox {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .session-identity-tab-list button.active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .session-usage-backdrop {
+  background: rgba(15, 23, 42, 0.32);
+}
+
+html[data-theme="light"] .session-usage-badge {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .incognito-create-option {
+  background: #f5f3ff;
+  border-color: rgba(109, 40, 217, 0.30);
+  color: #4c1d95;
+}
+
+html[data-theme="light"] .incognito-create-option p,
+html[data-theme="light"] .incognito-toggle-btn,
+html[data-theme="light"] .incognito-toggle-btn.is-active,
+html[data-theme="light"] .incognito-session-badge {
+  background: #f5f3ff;
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .incognito-help-toggle,
+html[data-theme="light"] .incognito-help-toggle:hover,
+html[data-theme="light"] .incognito-help-toggle[aria-expanded="true"] {
+  background: #ede9fe;
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .codex-credits-trigger:hover,
+html[data-theme="light"] .codex-credits-refresh:hover:not(:disabled),
+html[data-theme="light"] .codex-credits-close:hover,
+html[data-theme="light"] .reset-credits-count-badge {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .reset-credits-bucket-tag {
+  background: #eef2f6;
+  color: #334155;
+}
+
+html[data-theme="light"] .reset-credits-disabled-btn {
+  background: #e2e8f0;
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .reset-credits-auth-btn:hover:not(:disabled),
+html[data-theme="light"] .codex-credit-balance-refresh:hover:not(:disabled) {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .reset-credits-auth-revoke:hover:not(:disabled) {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .verification-machine-ssh-form input,
+html[data-theme="light"] .verification-machine-alias {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .verification-machine-status.is-verified {
+  background: #ecfdf5;
+  border-color: rgba(22, 163, 74, 0.34);
+  color: #166534;
+}
+
+html[data-theme="light"] .verification-machine-status.is-unverified {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .verification-machine-status.is-unreachable,
+html[data-theme="light"] .verification-machine-status.is-unauthorized {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .verification-machine-add:hover,
+html[data-theme="light"] .verification-machine-add[aria-expanded="true"] {
+  background: #bae6fd;
+  border-color: rgba(2, 132, 199, 0.56);
+}
+
+html[data-theme="light"] .verification-machine-delete:hover:not(:disabled) {
+  background: #fee2e2;
+  border-color: rgba(220, 38, 38, 0.54);
+}
+
+html[data-theme="light"] .client-downloads-header h2,
+html[data-theme="light"] .client-downloads-btn:hover,
+html[data-theme="light"] .client-downloads-variant-btn.active {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .client-downloads-variant-btn.active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.40);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .qr-scanner-status-overlay {
+  background: #ffffff;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .qr-scanner-status-overlay.is-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .pro-prestige-btn,
+html[data-theme="light"] .btn.desktop-pro-settings-btn,
+html[data-theme="light"] .mobile-sidebar-hdr-btn.mobile-sidebar-pro-btn {
+  background: linear-gradient(135deg, #fef3c7, #fffbeb);
+  border-color: rgba(180, 130, 24, 0.42);
+  color: #78350f;
+}
+
+html[data-theme="light"] .pro-prestige-btn.is-pro-locked,
+html[data-theme="light"] .btn.desktop-pro-settings-btn.is-pro-locked,
+html[data-theme="light"] .mobile-sidebar-hdr-btn.mobile-sidebar-pro-btn.is-pro-locked {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: #475569;
+}
+
+html[data-theme="light"] .pro-prestige-btn:hover,
+html[data-theme="light"] .pro-prestige-btn:focus-visible,
+html[data-theme="light"] .btn.desktop-pro-settings-btn:hover,
+html[data-theme="light"] .mobile-sidebar-hdr-btn.mobile-sidebar-pro-btn:active {
+  background: linear-gradient(135deg, #fde68a, #fef3c7);
+  color: #78350f;
+}
+
+html[data-theme="light"] .workspace-picker-tab:hover,
+html[data-theme="light"] .workspace-picker-group-header {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .workspace-picker-tab.is-active,
+html[data-theme="light"] .workspace-picker-tab-shared {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .workspace-picker-group-status,
+html[data-theme="light"] .workspace-empty-state,
+html[data-theme="light"] .workspace-degraded-state,
+html[data-theme="light"] .workspace-picker-item-sub,
+html[data-theme="light"] .workspace-picker-selected-count {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .ask-source-kind.is-subsession {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .ask-btn-jump:hover,
+html[data-theme="light"] .ask-btn-clear:hover,
+html[data-theme="light"] .ask-pager-btn:not(:disabled):hover,
+html[data-theme="light"] .upload-choice-relay-btn:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .ask-question-compact-badge.is-unanswered {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .download-transfer-actions button:hover,
+html[data-theme="light"] .download-transfer-clear:hover {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .download-transfer-status-line,
+html[data-theme="light"] .download-transfer-details {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .download-transfer-route.route-http,
+html[data-theme="light"] .download-transfer-row[data-status='paused'] .download-transfer-status-line {
+  color: #92400e;
+}
+
+html[data-theme="light"] .download-transfer-route.route-browser {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .download-transfer-row[data-status='failed'] .download-transfer-status-line {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .machine-terminal-tab-close,
+html[data-theme="light"] .machine-terminal-shell-wrap {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .machine-terminal-tab-add:hover,
+html[data-theme="light"] .machine-terminal-tab-add:focus-visible,
+html[data-theme="light"] .machine-terminal-tab-add[aria-expanded="true"],
+html[data-theme="light"] .machine-terminal-banner-btn:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .machine-terminal-status-pill.is-reconnecting,
+html[data-theme="light"] .machine-terminal-status-pill.is-exited,
+html[data-theme="light"] .machine-terminal-banner.is-exited,
+html[data-theme="light"] .machine-terminal-quick-btn.is-active {
+  background: #fffbeb;
+  color: #92400e;
+}
+
+html[data-theme="light"] .machine-terminal-status-pill.is-open {
+  background: #ecfdf5;
+  color: #166534;
+}
+
+html[data-theme="light"] .machine-terminal-status-pill.is-error {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .controlled-nodes-control-panel button,
+html[data-theme="light"] .controlled-nodes-machine-actions button,
+html[data-theme="light"] .controlled-nodes-terminal,
+html[data-theme="light"] .controlled-nodes-terminal-split > .controlled-nodes-terminal-window {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  text-shadow: none;
+}
+
+html[data-theme="light"] .controlled-nodes-control-panel button:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-machine-actions button:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-terminal:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-terminal-split > .controlled-nodes-terminal-window:hover,
+html[data-theme="light"] .controlled-nodes-machine-actions .controlled-nodes-remote-desktop:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-control-toggle:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-control-toggle[aria-expanded="true"] {
+  background: #e0f2fe !important;
+  border-color: rgba(2, 132, 199, 0.44) !important;
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] .controlled-nodes-control-panel button:disabled,
+html[data-theme="light"] .controlled-nodes-machine-actions button:disabled {
+  background: #f1f5f9;
+  border-color: var(--light-border);
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .controlled-nodes-control-links,
+html[data-theme="light"] .controlled-nodes-upgrade-summary,
+html[data-theme="light"] .controlled-nodes-connection-controls,
+html[data-theme="light"] .controlled-nodes-linux-edition-toggle {
+  background: #f8fafc;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .controlled-nodes-connection-controls > span,
+html[data-theme="light"] .controlled-nodes-terminal-hint,
+html[data-theme="light"] .controlled-nodes-empty,
+html[data-theme="light"] .controlled-nodes-status,
+html[data-theme="light"] .controlled-nodes-auto-group-select:disabled,
+html[data-theme="light"] .controlled-nodes-auto-group-hint.is-pending,
+html[data-theme="light"] .controlled-nodes-inline-rename,
+html[data-theme="light"] .controlled-nodes-inline-remark-btn,
+html[data-theme="light"] .controlled-nodes-inline-remark-btn.is-add,
+html[data-theme="light"] .controlled-nodes-rename,
+html[data-theme="light"] .controlled-nodes-remark-count,
+html[data-theme="light"] .controlled-nodes-remark-clear,
+html[data-theme="light"] .controlled-nodes-copy-ref-btn,
+html[data-theme="light"] .controlled-nodes-group-dialog-close,
+html[data-theme="light"] .controlled-nodes-install-manual-btn {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controlled-nodes-rename:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-rename-save:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-rename-cancel:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-group-dialog-close:hover,
+html[data-theme="light"] .controlled-nodes-group-option,
+html[data-theme="light"] .controlled-nodes-remark-clear:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-copy-ref-btn:hover,
+html[data-theme="light"] .controlled-nodes-copy-link-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-copy-command-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-inline-rename:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-inline-remark-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-stale-link-copy,
+html[data-theme="light"] .controlled-nodes-share.share-revoke-btn,
+html[data-theme="light"] .controlled-nodes-share.share-revoke-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-wall:hover,
+html[data-theme="light"] .controlled-nodes-refresh:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-tab:hover,
+html[data-theme="light"] .controlled-nodes-action-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-linux-edition-btn:hover,
+html[data-theme="light"] .controlled-nodes-search-clear,
+html[data-theme="light"] .controlled-nodes-search-clear:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-nodes-auto-unlock-form input {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-nodes-auto-group-label,
+html[data-theme="light"] .controlled-nodes-auto-group-enable {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .controlled-nodes-auto-group-error,
+html[data-theme="light"] .controlled-nodes-remark-error,
+html[data-theme="light"] .controlled-nodes-upgrade-status.is-terminal_blocked,
+html[data-theme="light"] .controlled-nodes-upgrade-status.is-failed,
+html[data-theme="light"] .controlled-nodes-mobile-menu-panel > button.controlled-nodes-revoke.controlled-nodes-menu-item.is-armed,
+html[data-theme="light"] .controlled-nodes-mobile-menu-panel > button.controlled-nodes-revoke.controlled-nodes-menu-item:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-revoke-stale-link-btn.is-armed,
+html[data-theme="light"] .controlled-nodes-revoke-stale-link-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-revoke-link-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-revoke-link-btn.is-armed {
+  background: #fef2f2 !important;
+  border-color: rgba(220, 38, 38, 0.44) !important;
+  color: #b91c1c !important;
+}
+
+html[data-theme="light"] .controlled-nodes-upgrade-status.is-upgrading,
+html[data-theme="light"] .controlled-nodes-status.upgrading,
+html[data-theme="light"] .controlled-nodes-stale-links-title,
+html[data-theme="light"] .controlled-nodes-win-notice-tag,
+html[data-theme="light"] .controlled-nodes-win-notice p {
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .controlled-nodes-upgrade-retry,
+html[data-theme="light"] .controlled-nodes-upgrade-retry:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-upgrade:hover:not(:disabled) {
+  background: #fef3c7 !important;
+  border-color: rgba(217, 119, 6, 0.46) !important;
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .controlled-nodes-machine-row.is-other-group {
+  background: #fffbeb;
+}
+
+html[data-theme="light"] .controlled-nodes-edition-badge.is-headless {
+  background: #f1f5f9;
+  color: #334155;
+}
+
+html[data-theme="light"] .controlled-nodes-mobile-menu-trigger[aria-expanded="true"] {
+  background: #bae6fd !important;
+  color: #0369a1 !important;
+}
+
+/* Remote Desktop Non-Stage Panels, Access, Guest, Wall Chrome, Drawers & Mobile Keyboards */
+html[data-theme="light"] .remote-desktop-access header p,
+html[data-theme="light"] .remote-desktop-access-card p,
+html[data-theme="light"] .remote-desktop-access label,
+html[data-theme="light"] .remote-desktop-link-list span,
+html[data-theme="light"] .remote-desktop-link-audit-summary span,
+html[data-theme="light"] .remote-desktop-link-audit-history li span,
+html[data-theme="light"] .remote-desktop-guest-card > p,
+html[data-theme="light"] .remote-desktop-guest-card label,
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-exit {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .remote-desktop-access input,
+html[data-theme="light"] .remote-desktop-access select,
+html[data-theme="light"] .remote-desktop-guest-card input,
+html[data-theme="light"] .remote-desktop-link-list li,
+html[data-theme="light"] .remote-desktop-link-audit-history,
+html[data-theme="light"] .remote-desktop-link-audit-history li {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-access button,
+html[data-theme="light"] .remote-desktop-guest-card button,
+html[data-theme="light"] .remote-desktop-guest-auth-back,
+html[data-theme="light"] .remote-desktop-guest-state {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-guest-overlay,
+html[data-theme="light"] .remote-desktop-guest,
+html[data-theme="light"] .remote-desktop-guest-auth {
+  background: var(--light-canvas);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-access button.danger {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .remote-desktop-access-alert,
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-hint,
+html[data-theme="light"] .remote-desktop-window-blocked,
+html[data-theme="light"] .remote-desktop-input-blocked,
+html[data-theme="light"] .remote-desktop-retry-reason,
+html[data-theme="light"] .remote-desktop-audio-toggle.is-blocked,
+html[data-theme="light"] .remote-desktop-control-notice,
+html[data-theme="light"] .remote-desktop-readiness-permissions i.is-required {
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .remote-desktop-link-audit-history code {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .remote-desktop-file-badge,
+html[data-theme="light"] .remote-desktop-file-drawer .remote-desktop-file-control,
+html[data-theme="light"] .remote-desktop-file-drawer:where(:not(.is-mobile)) button,
+html[data-theme="light"] .remote-desktop-file-drawer:where(.is-mobile) button:where(:not([class*="fb-"])),
+html[data-theme="light"] .remote-desktop-files button,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-staged-chip,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-staged-chip > button,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-chip-btn,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile,
+html[data-theme="light"] .remote-desktop-remote-browser > .fb-panel,
+html[data-theme="light"] .remote-desktop-legacy-fetch,
+html[data-theme="light"] .remote-desktop-directory-picker,
+html[data-theme="light"] .remote-desktop-file-destination,
+html[data-theme="light"] .remote-desktop-file-path,
+html[data-theme="light"] .remote-desktop-transfer-queue,
+html[data-theme="light"] .remote-desktop-mobile-staged-strip,
+html[data-theme="light"] .remote-desktop-mobile-queue-sheet,
+html[data-theme="light"] .remote-desktop-fetch-row input,
+html[data-theme="light"] .remote-desktop-files input:not([type="file"]),
+html[data-theme="light"] .remote-desktop-legacy-fetch input,
+html[data-theme="light"] .remote-desktop-quality-popover select {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer-head strong,
+html[data-theme="light"] .remote-desktop-file-pane-head strong,
+html[data-theme="light"] .remote-desktop-file-direction-actions strong,
+html[data-theme="light"] .remote-desktop-local-file-row > span,
+html[data-theme="light"] .remote-desktop-transfer-queue-head strong,
+html[data-theme="light"] .remote-desktop-file-drawer .remote-desktop-file-control:hover,
+html[data-theme="light"] .remote-desktop-readiness.is-collapsed > summary > strong,
+html[data-theme="light"] .remote-desktop-readiness > strong,
+html[data-theme="light"] .remote-desktop-readiness-permissions b {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer-head span,
+html[data-theme="light"] .remote-desktop-file-compatibility,
+html[data-theme="light"] .remote-desktop-file-destination > span,
+html[data-theme="light"] .remote-desktop-file-drop small,
+html[data-theme="light"] .remote-desktop-file-pane-head span,
+html[data-theme="light"] .remote-desktop-readiness p,
+html[data-theme="light"] .remote-desktop-readiness-unsupported li,
+html[data-theme="light"] .remote-desktop-resolution-note {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .remote-desktop-file-direction-actions button:not(:disabled):hover,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn.is-primary {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer .remote-desktop-file-control.is-close:hover,
+html[data-theme="light"] .remote-desktop-mobile-transfer-error,
+html[data-theme="light"] .remote-desktop-mobile-queue-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn.is-download.is-ready,
+html[data-theme="light"] .remote-desktop-capture-hint {
+  background: #ecfdf5;
+  color: #166534;
+}
+
+html[data-theme="light"] .remote-desktop-file-pane-head span.is-remote {
+  background: #dcfce7;
+  border-color: rgba(22, 163, 74, 0.34);
+  color: #166534;
+}
+
+html[data-theme="light"] .remote-desktop-mobile-keyboard,
+html[data-theme="light"] .remote-desktop-virtual-mouse {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-mobile-keyboard-tabs button,
+html[data-theme="light"] .remote-desktop-mobile-keyboard-head button,
+html[data-theme="light"] .remote-desktop-combo-quick-keys button,
+html[data-theme="light"] .remote-desktop-combo-modifiers button,
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button,
+html[data-theme="light"] .remote-desktop-virtual-mouse button,
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle,
+html[data-theme="light"] .remote-desktop-keyboard-trigger {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-mobile-keyboard-tabs button.is-active,
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed,
+html[data-theme="light"] .remote-desktop-mobile-keyboard-head .remote-desktop-mobile-keyboard-tabs .remote-desktop-voice-trigger {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-combo-modifiers button.is-held,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.is-held {
+  background: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.44);
+  color: #92400e;
+}
+
+html[data-theme="light"] .remote-desktop-combo-modifiers button.is-locked,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.is-locked {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .remote-desktop-computer-key-upper,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swiping .remote-desktop-computer-key-upper,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed .remote-desktop-computer-key-upper,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed::after,
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle span,
+html[data-theme="light"] .remote-desktop-mobile-queue-count,
+html[data-theme="light"] .remote-desktop-transfer-meta,
+html[data-theme="light"] .remote-desktop-resolution-menu strong {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-connection-progress,
+html[data-theme="light"] .remote-desktop-clipboard-toast,
+html[data-theme="light"] .remote-desktop-media-recovery,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop, [data-native-platform="ios"]) .remote-desktop-media-recovery,
+html[data-theme="light"] .remote-desktop-touch-hint,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop, [data-native-platform="ios"]) .remote-desktop-touch-hint {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-connection-progress > strong {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-workspace-host-tab.is-active,
+html[data-theme="light"] .remote-desktop-workspace-tab[aria-selected="true"],
+html[data-theme="light"] .remote-desktop-display-tabs button[aria-selected="true"],
+html[data-theme="light"] .remote-desktop-quality-mode[aria-checked="true"] {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-mode-switch button:last-child[aria-pressed="true"] {
+  background: #dcfce7;
+  color: #166534;
+}
+
+html[data-theme="light"] .remote-desktop-workspace-tab:hover,
+html[data-theme="light"] .remote-desktop-workspace-icon-button:hover:not(:disabled),
+html[data-theme="light"] .remote-desktop-workspace-chrome-button:hover:not(:disabled),
+html[data-theme="light"] .remote-desktop-workspace-tabbar > .remote-desktop-workspace-add:hover:not(:disabled),
+html[data-theme="light"] .remote-desktop-wall-add-slot:hover,
+html[data-theme="light"] .remote-desktop-wall-add-slot:focus-visible,
+html[data-theme="light"] .remote-desktop-wall-retry-all > span,
+html[data-theme="light"] .remote-desktop-wall-context-menu button:focus-visible,
+html[data-theme="light"] .remote-desktop-quality-mode:hover,
+html[data-theme="light"] .remote-desktop-nerd-toggle:hover,
+html[data-theme="light"] .remote-desktop-nerd-toggle[aria-expanded="true"] {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-workspace-icon-button.is-danger:hover:not(:disabled),
+html[data-theme="light"] .remote-desktop-workspace-chrome-button.is-danger:hover:not(:disabled),
+html[data-theme="light"] .remote-desktop-workspace-tab-close:hover,
+html[data-theme="light"] .remote-desktop-workspace-tab-close:focus-visible,
+html[data-theme="light"] .remote-desktop-wall-context-menu button.is-danger {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .remote-desktop-wall-tile-title,
+html[data-theme="light"] .remote-desktop-wall-state,
+html[data-theme="light"] .remote-desktop-wall-state-copy {
+  background: #ffffff;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-menubar-restore {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-menubar-restore:hover,
+html[data-theme="light"] .remote-desktop-menubar-restore:focus-visible {
+  background: #e0f2fe;
+}
+
+/* Final Gap Closure: Native/Pro/Secondary Chrome & State Parity */
+html[data-theme="light"] .new-device-push-prompt-text,
+html[data-theme="light"] .session-file-drop-card,
+html[data-theme="light"] .voice-notepad-review-instruction,
+html[data-theme="light"] .controlled-nodes-exec-toggle,
+html[data-theme="light"] .peer-audit-result-outcome,
+html[data-theme="light"] .quick-agent-delegation-custom,
+html[data-theme="light"] .zoom-text-body,
+html[data-theme="light"] .machine-terminal-standalone-state,
+html[data-theme="light"] .remote-desktop-standalone-status {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-standalone-root,
+html[data-theme="light"] .remote-desktop-standalone-root body,
+html[data-theme="light"] .remote-desktop-standalone-root #app {
+  background: var(--light-canvas);
+}
+
+html[data-theme="light"] .remote-desktop-panel {
+  background: var(--light-canvas);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .new-device-push-prompt-close,
+html[data-theme="light"] .chat-supervision-prompt-toggle:hover,
+html[data-theme="light"] .chat-supervision-prompt-toggle:focus-visible,
+html[data-theme="light"] .chat-remote-desktop-chip.is-offline,
+html[data-theme="light"] .chat-remote-desktop-chip.is-unknown,
+html[data-theme="light"] .settings-shortcut-slot-label,
+html[data-theme="light"] .subcard-shortcut-btn:hover,
+html[data-theme="light"] .zoom-text-mode-switch button,
+html[data-theme="light"] .cron-btn--secondary.is-armed,
+html[data-theme="light"] .cron-btn--secondary:hover:not(:disabled) {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .new-device-push-prompt-close:hover,
+html[data-theme="light"] .daemon-details-close:active,
+html[data-theme="light"] .controlled-nodes-exec-toggle:hover:not(:disabled),
+html[data-theme="light"] .zoom-text-close:hover,
+html[data-theme="light"] .zoom-text-mode-switch button.active,
+html[data-theme="light"] .controlled-nodes-download-btn:hover:not(:disabled),
+html[data-theme="light"] .shared-context-tab-tech:hover,
+html[data-theme="light"] .layout .shared-context-tab-tech:hover {
+  color: var(--light-text) !important;
+}
+
+html[data-theme="light"] .controlled-nodes-exec-toggle.is-enabled,
+html[data-theme="light"] .chat-remote-desktop-action-btn:hover,
+html[data-theme="light"] .subsession-close-all-strip:hover {
+  background: #ecfdf5;
+  color: #166534;
+}
+
+html[data-theme="light"] .subsession-close-all-strip:disabled,
+html[data-theme="light"] .subsession-close-all-strip:disabled:hover,
+html[data-theme="light"] .subcard-shortcut-btn:active {
+  background: #eef2f6;
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .session-file-drop-overlay {
+  background: rgba(245, 247, 250, 0.86);
+}
+
+html[data-theme="light"] .session-file-drop-hint,
+html[data-theme="light"] .controlled-nodes-usage-route em,
+html[data-theme="light"] .controlled-nodes-edition-badge.is-rd,
+html[data-theme="light"] .controlled-nodes-usage-route.is-command .controlled-nodes-usage-route-tag,
+html[data-theme="light"] .layout .shortcut-btn-nondev-mode.is-on,
+html[data-theme="light"] .layout .shortcut-btn-nondev-mode.is-on:hover:not(:disabled),
+html[data-theme="light"] .layout .task-pair-split-btn:hover,
+html[data-theme="light"] .layout .task-pair-split-btn.is-active {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .controlled-nodes-usage-route.is-download .controlled-nodes-usage-route-tag,
+html[data-theme="light"] .controlled-nodes-download-item.is-mac .controlled-nodes-platform-glyph,
+html[data-theme="light"] .quote-badge .attachment-badge-icon {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .badge-offline {
+  background: #eef2f6;
+  color: #475569;
+}
+
+html[data-theme="light"] .badge-error,
+html[data-theme="light"] .server-setup-remove:hover,
+html[data-theme="light"] .btn-voice-active,
+html[data-theme="light"] .chat-tool-activity-stat.is-failed,
+html[data-theme="light"] .chat-file-change-diff-pre-removed .chat-file-change-diff-sign,
+html[data-theme="light"] .session-live-status-inline.error,
+html[data-theme="light"] .session-live-status-inline.error .session-live-status-text,
+html[data-theme="light"] .daemon-rd-setup-error,
+html[data-theme="light"] .task-pair-status-urgent {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .task-pair-status-icon.is-highlighted,
+html[data-theme="light"] .quick-agent-delegation-state,
+html[data-theme="light"] .controlled-nodes-remote-access-paused,
+html[data-theme="light"] .input-focused .shell-terminal-pane .shell-quick-trigger,
+html[data-theme="light"] .kb-open .shell-terminal-pane .shell-quick-trigger,
+html[data-theme="light"] .controls-wrapper:has(.shell-mobile-keyboard) .shell-quick-trigger {
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .remote-desktop-window-blocked {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+}
+
+html[data-theme="light"] .shared-context-floating-panel .floating-panel-safe-area,
+html[data-theme="light"] .layout .floating-panel:not(.remote-desktop-floating-shell) .floating-panel-safe-area,
+html[data-theme="light"] .layout .floating-panel:not(.remote-desktop-floating-shell) .floating-panel-content,
+html[data-theme="light"] .capability-global-operation .capability-operation-card,
+html[data-theme="light"] .layout .mobile-server-menu-remote-panel .controlled-nodes-team-chip,
+html[data-theme="light"] .layout .mobile-server-menu-remote-btn,
+html[data-theme="light"] .layout .mobile-server-menu-language .lang-switcher option {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .mobile-server-menu-language .lang-switcher {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .mobile-server-menu-remote-panel .controlled-nodes-team-chip:hover,
+html[data-theme="light"] .layout .mobile-server-menu-remote-btn:hover:not(.is-disabled),
+html[data-theme="light"] .layout .mobile-server-menu-remote-btn:active:not(.is-disabled) {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .mobile-server-menu-remote-panel .controlled-nodes-team-chip.is-active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .layout .mobile-server-menu-remote-btn.is-disabled {
+  background: #f1f5f9;
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .chat-panel-toggle,
+html[data-theme="light"] .subcard-terminal-text-preview,
+html[data-theme="light"] .layout .chat-titlebar > .task-pair-status-panel.is-collapsed,
+html[data-theme="light"] .chat-titlebar > .task-pair-status-panel.is-collapsed,
+html[data-theme="light"] .layout .chat-main > .task-pair-status-panel.is-collapsed,
+html[data-theme="light"] .chat-main > .task-pair-status-panel.is-collapsed,
+html[data-theme="light"] .task-pair-status-row,
+html[data-theme="light"] .discussions-scroll-btn-floating,
+html[data-theme="light"] .chat-tool-activity-collapse-footer,
+html[data-theme="light"] .chat-tool-activity-collapse-footer:hover {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .task-pair-status-toggle:hover,
+html[data-theme="light"] .task-pair-status-toggle:focus-visible,
+html[data-theme="light"] .menu-item-active:hover {
+  background: #bae6fd !important;
+  color: #075985 !important;
+}
+
+html[data-theme="light"] .layout .controls-composer.controls-composer-mobile-expanded {
+  background: #ffffff;
+}
+
+html[data-theme="light"] .layout .controls .btn-voice-embedded,
+html[data-theme="light"] .layout .controls .btn-attachment-embedded,
+html[data-theme="light"] .layout .controls .btn-paste-embedded,
+html[data-theme="light"] .layout .controls .btn-voice.btn-voice-embedded-compact {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subcard-scroll::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.36);
+}
+
+html[data-theme="light"] .controlled-nodes-toggle-track {
+  background: #cbd5e1;
+}
+
+html[data-theme="light"].pro-unlocked .layout .mobile-server-menu-server.active {
+  background: #fef3c7;
+  border-color: rgba(180, 130, 24, 0.44);
+  color: #78350f;
+}
+
+html[data-theme="light"].pro-unlocked .global-task-progress-impl-label,
+html[data-theme="light"].pro-unlocked .global-task-progress-audit-label {
+  color: #78350f;
+}
+
+html[data-theme="light"].pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot],
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot] {
+  color: var(--light-text);
+}
+
+/* ── 20. Full-DOM Real-TSX Contrast Closures ────────────────────────────── */
+html[data-theme="light"] .dashboard-server-status {
+  color: #15803d !important;
+}
+
+html[data-theme="light"] .dashboard-server-actions button.btn-secondary[style*="f87171"],
+html[data-theme="light"] .dashboard-server-actions button.btn-secondary[style*="248, 113, 113"],
+html[data-theme="light"] .dashboard-server-actions button[data-testid^="delete-server-"] {
+  color: #b91c1c !important;
+  border-color: rgba(185, 28, 28, 0.34) !important;
+  background: #ffffff !important;
+}
+
+html[data-theme="light"] .dashboard-server-actions button.btn-secondary[style*="f87171"]:hover,
+html[data-theme="light"] .dashboard-server-actions button.btn-secondary[style*="248, 113, 113"]:hover,
+html[data-theme="light"] .dashboard-server-actions button[data-testid^="delete-server-"]:hover {
+  background: #fef2f2 !important;
+}
+
+html[data-theme="light"] .badge.badge-online,
+html[data-theme="light"] .badge-online {
+  background: #dcfce7 !important;
+  color: #166534 !important;
+  border-color: rgba(22, 163, 74, 0.36) !important;
+  box-shadow: none !important;
+}
+
+html[data-theme="light"] .client-downloads-footer a {
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] .repo-tab-spinner {
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] .fb-node.git-untracked .fb-node-name,
+html[data-theme="light"] .fb-node.git-added .fb-node-name {
+  color: #15803d !important;
+}
+
+html[data-theme="light"] .fb-node.git-modified .fb-node-name {
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .fb-node.git-deleted .fb-node-name {
+  color: #b91c1c !important;
+}
+
+html[data-theme="light"] .fb-node-git-dot.git-dot-untracked,
+html[data-theme="light"] .fb-node-git-dot.git-dot-added {
+  background: #15803d !important;
+}
+
+html[data-theme="light"] .fb-node-git-dot.git-dot-modified {
+  background: #b45309 !important;
+}
+
+html[data-theme="light"] .fb-node-git-dot.git-dot-deleted {
+  background: #b91c1c !important;
+}
+
+html[data-theme="light"] .git-badge-untracked,
+html[data-theme="light"] .git-badge-added {
+  background: #dcfce7 !important;
+  color: #166534 !important;
+}
+
+html[data-theme="light"] .git-badge-modified {
+  background: #fef3c7 !important;
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .git-badge-deleted {
+  background: #fee2e2 !important;
+  color: #991b1b !important;
+}
+
+html[data-theme="light"] .git-badge-ignored {
+  background: #e2e8f0 !important;
+  color: #334155 !important;
+}
+
+html[data-theme="light"] .ask-header {
+  color: #4338ca !important;
+}
+
+html[data-theme="light"] .daemon-stat-mem {
+  color: #0369a1 !important;
+  text-shadow: none !important;
+}
+
+html[data-theme="light"] .daemon-local-clock,
+html[data-theme="light"] .daemon-local-clock-digit,
+html[data-theme="light"] .daemon-local-clock-separator {
+  color: #0e7490 !important;
+  opacity: 1 !important;
+  text-shadow: none !important;
+}
+
+html[data-theme="light"] .peer-audit-provider-badge {
+  background: #e2e8f0 !important;
+  color: #0f172a !important;
+  border: 1px solid rgba(15, 23, 42, 0.16) !important;
+}
+
+html[data-theme="light"] .capability-facts dt,
+html[data-theme="light"] .capabilities-panel dt {
+  color: #475569 !important;
+}
+
+html[data-theme="light"] .cron-task-status-pill {
+  background: #eef2f6 !important;
+  color: #334155 !important;
+  border-color: rgba(15, 23, 42, 0.16) !important;
+}
+
+html[data-theme="light"] .p2p-timer-total {
+  background: #e0f2fe !important;
+  color: #0369a1 !important;
+  border-color: rgba(2, 132, 199, 0.32) !important;
+}
+
+html[data-theme="light"] .discussions-progress-segment-index,
+html[data-theme="light"] .discussions-progress-segment.is-pending .discussions-progress-segment-index {
+  color: #334155 !important;
+  text-shadow: none !important;
+}
+
+html[data-theme="light"] button[style*="96, 165, 250"],
+html[data-theme="light"] button[style*="#60a5fa"] {
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] button[style*="148, 163, 184"],
+html[data-theme="light"] button[style*="#94a3b8"],
+html[data-theme="light"] div[style*="148, 163, 184"],
+html[data-theme="light"] div[style*="#94a3b8"] {
+  color: #475569 !important;
+}
+
+html[data-theme="light"] .chat-titlebar {
+  background: #f8fafc !important;
+  border-bottom-color: rgba(15, 23, 42, 0.1) !important;
+  color: var(--light-text) !important;
+}
+
+html[data-theme="light"] .supervision-task-console-cursor[data-sync-state="synced"] .supervision-task-console-sync {
+  color: #0e7490 !important;
+}
+
+html[data-theme="light"] .supervision-task-console-cursor[data-sync-state="stale"] .supervision-task-console-sync {
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .supervision-task-console-cursor[data-sync-state="error"] .supervision-task-console-sync {
+  color: #b91c1c !important;
+}
+
+html[data-theme="light"] .supervision-task-console-retry {
+  background: #e0f2fe !important;
+  border-color: rgba(2, 132, 199, 0.36) !important;
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] .task-pair-chip--queued {
+  --task-pair-status-text: #334155;
+  --task-pair-status-border: rgba(15, 23, 42, 0.24);
+  --task-pair-status-bg: #eef2f6;
+  color: #334155 !important;
+  border-color: rgba(15, 23, 42, 0.24) !important;
+  background: #eef2f6 !important;
+}
+
+html[data-theme="light"] .task-pair-chip--awaiting_brain_decision {
+  --task-pair-status-text: #92400e;
+  --task-pair-status-border: rgba(217, 119, 6, 0.45);
+  --task-pair-status-bg: #fef3c7;
+  color: #92400e !important;
+  border-color: rgba(217, 119, 6, 0.45) !important;
+  background: #fef3c7 !important;
+}
+
+html[data-theme="light"] .chat-path-badge-index {
+  color: #0369a1 !important;
+  background: #e0f2fe !important;
+  border-color: rgba(2, 132, 199, 0.3) !important;
+}
+
+html[data-theme="light"] .chat-dl-btn,
+html[data-theme="light"] .chat-path-actions-badge .chat-dl-btn {
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] .chat-dl-btn:hover,
+html[data-theme="light"] .chat-path-actions-badge .chat-dl-btn:hover {
+  color: #075985 !important;
+}
+
+html[data-theme="light"] .remote-desktop-header button,
+html[data-theme="light"] .remote-desktop-toolbar-shell button,
+html[data-theme="light"] .remote-desktop-footer button {
+  background: rgba(15, 23, 42, 0.88) !important;
+  border-color: rgba(148, 163, 184, 0.34) !important;
+  color: #f8fafc !important;
+}
+
+html[data-theme="light"] .remote-desktop-header button:hover,
+html[data-theme="light"] .remote-desktop-toolbar-shell button:hover,
+html[data-theme="light"] .remote-desktop-footer button:hover {
+  background: rgba(30, 41, 59, 0.96) !important;
+  color: #ffffff !important;
 }
