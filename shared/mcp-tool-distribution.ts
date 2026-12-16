@@ -2,6 +2,11 @@ import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, type SessionAgentType } from './agent-t
 import { AGY_SDK_PROVIDER_ID } from './agy-agent.js';
 import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
 import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
+import {
+  AGENT_SKILL_FILE_NAME,
+  AGENT_SKILLS_DIRECTORY_DISPLAY,
+  BUILTIN_SKILL_NAMES,
+} from './agent-skills.js';
 import { CLOUD_DOC_CHAT_CITATION_PATTERN } from './cloud-docs.js';
 import { REMOTE_DESKTOP_CHAT_CITATION_PATTERN } from './remote-desktop-reference.js';
 
@@ -110,6 +115,7 @@ export const MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS = [
   'For OCU, Open Computer Use, computer use, or computer control requests, never infer unavailability from the initial callable list: when mcp_tool_search is present, search the exact alias ocu to publish the bounded file-transfer-computer-use group, then query the selected exact tool name (computer_use_docs or computer_use_call) for the same generic inputSchema/fallback contract when its live schema is absent; in lazy call_mcp_tool mode without mcp_tool_search, read the computer_use_docs or computer_use_call schema file under <appDataDir>/mcp/<serverName>/<toolName>.json and invoke call_mcp_tool directly with declared Arguments only.',
   `When citing a Remote Desktop host or machine ID in chat, format it as \`${REMOTE_DESKTOP_CHAT_CITATION_PATTERN}\` using its canonical \`nodeId\` or \`serverId\` so the UI opens that Remote Desktop on click.`,
   'For Cloud Docs, 云文档, cloud doc, ONLYOFFICE, DocBuilder, or shared collaborative document tasks, never infer unavailability from the initial callable list: when mcp_tool_search is present, search "cloud doc", "云文档", or exact group "group:cloud-docs" via mcp_tool_search to publish cloud_docs (executes the unified imcodes cloud-docs CLI; start with `["list"]`, `["read","<docId>"]`, or `["docs"]`, and load detailed topics on demand with `["docs","--topic","quickstart|docx|xlsx|pptx|edit|convert|share|troubleshooting"]`, or pass fallbackCall { name: "cloud_docs", arguments }), or in lazy call_mcp_tool mode without mcp_tool_search read the cloud_docs schema file under <appDataDir>/mcp/<serverName>/<toolName>.json and invoke call_mcp_tool directly with declared Arguments only; in EVERY chat reply turn (including turn 2+, follow-ups, and after rename/edit) and EVERY mention within a reply, always cite `[CloudDoc: <name> | id=<docId>]` with the latest filename and `id=<docId>` (never drop `id=<docId>` on repeated mentions, and never output a bare filename, `` `<name>` ``, `<name> (id=...)`, or local Markdown link `[<name>](/path)`).',
+  `Core built-in skills (${AGENT_SKILLS_DIRECTORY_DISPLAY}/<name>/${AGENT_SKILL_FILE_NAME}): read \`${BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS}\` on demand before installing/improvising for host CLIs (xcodebuild/xcrun), playwright-cli/agent-browser/ego-browser, and exec_remote vs shell_session1 routing; read \`${BUILTIN_SKILL_NAMES.EGO_BROWSER}\` for logged-in desktop browser automation.`,
   'Unknown or unregistered names, caller-supplied schemas, wildcard/prefix fallback, and full long-tail publication must fail closed.',
 ].join(' ');
 

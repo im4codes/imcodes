@@ -62,6 +62,11 @@ export const AGENT_SKILLS_PROJECT_LOCK_FILE = 'skills-lock.json' as const;
 
 export const AGENT_SKILL_FILE_NAME = 'SKILL.md' as const;
 
+export const BUILTIN_SKILL_NAMES = {
+  REMOTE_HOST_TOOLS: 'remote-host-tools',
+  EGO_BROWSER: 'ego-browser',
+} as const;
+
 /** Every agent-skills frame type starts with this. */
 export const AGENT_SKILLS_MESSAGE_PREFIX = 'agent_skills.' as const;
 
@@ -402,7 +407,7 @@ export const AGENT_SKILLS_FEATURED_CATALOG: readonly AgentSkillFeaturedEntry[] =
     summaryKey: 'sharedContext.management.agentSkills.featured.summaries.playwrightCli',
   },
   {
-    name: 'ego-browser',
+    name: BUILTIN_SKILL_NAMES.EGO_BROWSER,
     source: 'citrolabs/ego-lite',
     category: AGENT_SKILLS_FEATURED_CATEGORY.AUTOMATION,
     summaryKey: 'sharedContext.management.agentSkills.featured.summaries.egoBrowser',

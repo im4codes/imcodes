@@ -19,6 +19,11 @@ import {
   IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
 } from '../../src/agent/providers/getDefaultMcpServers.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../shared/memory-mcp-server-name.js';
+import {
+  AGENT_SKILL_FILE_NAME,
+  AGENT_SKILLS_DIRECTORY_DISPLAY,
+  BUILTIN_SKILL_NAMES,
+} from '../../shared/agent-skills.js';
 import { formatCloudDocQuoteBadge } from '../../web/src/cloud-docs-reference.js';
 
 describe('shared MCP tool distribution contract', () => {
@@ -135,5 +140,16 @@ describe('shared MCP tool distribution contract', () => {
     expect(MEMORY_MCP_SERVER_INSTRUCTIONS.length).toBeLessThanOrEqual(240);
     expect(MEMORY_MCP_SERVER_INSTRUCTIONS).toContain(canonicalPattern);
     expect(MEMORY_MCP_SERVER_INSTRUCTIONS).toContain('EVERY turn and EVERY mention');
+  });
+
+  it('indexes core built-in host and browser skills concisely in MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS', () => {
+    expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toContain(BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS);
+    expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toContain(BUILTIN_SKILL_NAMES.EGO_BROWSER);
+    expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toContain(AGENT_SKILLS_DIRECTORY_DISPLAY);
+    expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toContain(AGENT_SKILL_FILE_NAME);
+    expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toContain('xcodebuild/xcrun');
+    expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toContain('playwright-cli/agent-browser/ego-browser');
+    expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toContain('exec_remote vs shell_session1');
+    expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toMatch(/read .*remote-host-tools.*on demand/i);
   });
 });

@@ -14,15 +14,13 @@ import { parseDocument } from 'yaml';
 import {
   AGENT_SKILL_FILE_NAME,
   AGENT_SKILLS_DIRECTORY_SEGMENTS,
+  BUILTIN_SKILL_NAMES,
 } from '../../shared/agent-skills.js';
 import { ENROLLMENT_OSES, enrollmentOsFromNodePlatform } from '../../shared/remote-exec.js';
 import { imcodesStateDirForHome } from '../util/imcodes-state-dir.js';
 import logger from '../util/logger.js';
 
-export const BUILTIN_SKILL_NAMES = {
-  REMOTE_HOST_TOOLS: 'remote-host-tools',
-  EGO_BROWSER: 'ego-browser',
-} as const;
+export { BUILTIN_SKILL_NAMES };
 
 export const BUILTIN_SKILL_MARKER_KEY = 'x-imcodes-builtin' as const;
 export const BUILTIN_SKILL_VERSION_KEY = 'x-imcodes-builtin-version' as const;
