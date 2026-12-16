@@ -111,9 +111,13 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
 
     const stopLocked = adapter.slice(adapter.indexOf('void StopLocked('));
     const stopAccepting = stopLocked.indexOf('delivery->StopAccepting();');
+    const clearAudio = stopLocked.indexOf('stop_audio_buf->Clear();');
+    const cancelWaiters = stopLocked.indexOf('for (auto& cb : cancel_waiters)');
     const stopStream = stopLocked.indexOf('stream->Stop(');
     expect(stopAccepting).toBeGreaterThan(0);
-    expect(stopStream).toBeGreaterThan(stopAccepting);
+    expect(clearAudio).toBeGreaterThan(stopAccepting);
+    expect(cancelWaiters).toBeGreaterThan(clearAudio);
+    expect(stopStream).toBeGreaterThan(cancelWaiters);
   });
 
   it('disarms SCStream handlers and atomic stop gate before stopCaptureWithCompletionHandler without capturing this', () => {

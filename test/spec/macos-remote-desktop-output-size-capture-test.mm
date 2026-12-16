@@ -78,7 +78,8 @@ class FakeStream final : public capture::ScreenCaptureKitBackendStream {
              capture::ScreenCaptureKitBackendErrorSink error_sink,
              bool warmup_triggers_error,
              bool error_after_first_frame_ok,
-             bool stop_triggers_error)
+             bool stop_triggers_error,
+             bool supports_audio)
       : log_(log),
         size_(size),
         first_frame_ok_(first_frame_ok),
@@ -86,7 +87,8 @@ class FakeStream final : public capture::ScreenCaptureKitBackendStream {
         error_sink_(std::move(error_sink)),
         warmup_triggers_error_(warmup_triggers_error),
         error_after_first_frame_ok_(error_after_first_frame_ok),
-        stop_triggers_error_(stop_triggers_error) {}
+        stop_triggers_error_(stop_triggers_error),
+        supports_audio_(supports_audio) {}
   bool Start(std::uint32_t, std::string*) override {
     log_->Add("start " + Size(size_));
     return true;
@@ -119,6 +121,14 @@ class FakeStream final : public capture::ScreenCaptureKitBackendStream {
           "fake stop SCStream didStopWithError"});
     }
   }
+  bool SupportsAudio() const noexcept override { return supports_audio_; }
+  void SetAudioEnabledAsync(
+      bool enabled,
+      std::function<void(bool)> completion) noexcept override {
+    if (completion) {
+      completion(supports_audio_ && enabled);
+    }
+  }
 
  private:
   Log* log_;
@@ -129,6 +139,7 @@ class FakeStream final : public capture::ScreenCaptureKitBackendStream {
   bool warmup_triggers_error_;
   bool error_after_first_frame_ok_;
   bool stop_triggers_error_;
+  bool supports_audio_;
 };
 
 class FakeBackend final : public capture::ScreenCaptureKitBackend {
@@ -139,6 +150,7 @@ class FakeBackend final : public capture::ScreenCaptureKitBackend {
   std::atomic<bool> next_warmup_triggers_error{false};
   std::atomic<bool> next_error_after_first_frame_ok{false};
   std::atomic<bool> stop_triggers_error{false};
+  bool supports_audio = false;
   // The next created stream takes this long to deliver its first frame.
   std::atomic<int> next_block_first_frame_ms{0};
   std::mutex sinks_mutex;
@@ -149,6 +161,7 @@ class FakeBackend final : public capture::ScreenCaptureKitBackend {
   bool supports_nv12 = false;
   std::vector<common::PixelFormat> requested_formats;
 
+  bool SupportsAudio() const noexcept override { return supports_audio; }
   bool SupportsOutputSize() const noexcept override { return supports_; }
   bool SupportsPixelFormat(common::PixelFormat format) const noexcept override {
     return format == common::PixelFormat::kBgra8888 ||
@@ -190,7 +203,8 @@ class FakeBackend final : public capture::ScreenCaptureKitBackend {
         std::move(stream_error_sink),
         next_warmup_triggers_error.exchange(false),
         next_error_after_first_frame_ok.exchange(false),
-        stop_triggers_error.load());
+        stop_triggers_error.load(),
+        supports_audio);
   }
 
  private:
@@ -823,7 +837,7 @@ bool TestRetargetCandidateErrorAfterFirstFrameBeforeHandoffKeepsOldStream() {
   return ok;
 }
 
-bool TestOldStreamCallbacksPausedAcrossRetargetHandoffCannotCorruptNewStream() {
+bool RunPausedOldCallbacksAcrossRetargetCase(bool force_retarget_failure) {
   Rig rig;
   if (!MakeRig(&rig, true, /*start=*/false)) return false;
   std::atomic<int> received{0};
@@ -858,48 +872,53 @@ bool TestOldStreamCallbacksPausedAcrossRetargetHandoffCannotCorruptNewStream() {
   });
   std::thread frame_thread([&] { old_frame_sink(TinyFrame()); });
 
-  {
-    std::unique_lock lock(barrier_mutex);
-    if (!Check(barrier_cv.wait_for(lock, std::chrono::milliseconds(2000),
-                                   [&] { return paused_count == 2; }),
-               "both old error and old frame callbacks must pause before delivery commit")) {
+  auto release_and_join = [&]() {
+    {
+      std::lock_guard lock(barrier_mutex);
       release_barrier = true;
       barrier_cv.notify_all();
-      lock.unlock();
-      err_thread.join();
-      frame_thread.join();
-      rig.adapter->SetSinkCallbackHookForTest({});
-      rig.adapter->Stop();
-      return false;
     }
+    if (err_thread.joinable()) err_thread.join();
+    if (frame_thread.joinable()) frame_thread.join();
+  };
+
+  bool paused_ok = false;
+  {
+    std::unique_lock lock(barrier_mutex);
+    paused_ok = barrier_cv.wait_for(lock, std::chrono::milliseconds(2000),
+                                    [&] { return paused_count == 2; });
   }
 
   rig.adapter->SetSinkCallbackHookForTest({});
-  if (!Check(rig.adapter->SetOutputSize({2560, 1350}), "retarget accepted while old callbacks paused") ||
-      !Check(WaitFor([&] {
-               const auto size = rig.adapter->OutputSize();
-               return size.has_value() && size->width == 2560 && size->height == 1350 &&
-                      rig.backend->log.Count("stop 5120x2700") == 1;
-             }),
-             "retarget commits new active token before barrier release")) {
-    std::lock_guard lock(barrier_mutex);
-    release_barrier = true;
-    barrier_cv.notify_all();
-    err_thread.join();
-    frame_thread.join();
+  bool retarget_ok = false;
+  if (paused_ok) {
+    if (force_retarget_failure) {
+      rig.backend->next_first_frame_ok = false;
+    }
+    const bool accepted = rig.adapter->SetOutputSize({2560, 1350});
+    if (accepted) {
+      retarget_ok = WaitFor([&] {
+        const auto size = rig.adapter->OutputSize();
+        return size.has_value() && size->width == 2560 && size->height == 1350 &&
+               rig.backend->log.Count("stop 5120x2700") == 1;
+      }, force_retarget_failure ? 60 : 4000);
+    }
+  }
+
+  // Always unlock before joining so a failed wait/retarget never deadlocks.
+  release_and_join();
+
+  if (force_retarget_failure) {
+    const bool bounded_fail_ok =
+        Check(paused_ok, "forced failure case paused both old callbacks") &&
+        Check(!retarget_ok, "forced failure case exercises timeout/failure cleanup path without deadlock");
     rig.adapter->Stop();
-    return false;
+    return bounded_fail_ok;
   }
 
-  {
-    std::lock_guard lock(barrier_mutex);
-    release_barrier = true;
-    barrier_cv.notify_all();
-  }
-  err_thread.join();
-  frame_thread.join();
-
-  if (!Check(rig.adapter->LastError().code == capture::CaptureErrorCode::kNone,
+  if (!Check(paused_ok, "both old error and old frame callbacks must pause before delivery commit") ||
+      !Check(retarget_ok, "retarget commits new active token before barrier release") ||
+      !Check(rig.adapter->LastError().code == capture::CaptureErrorCode::kNone,
              "resumed old error must not fail new active stream") ||
       !Check(received == 0 && rig.adapter->Statistics().ignored_late_frames >= 1,
              "resumed old frame must be counted late and dropped")) {
@@ -916,6 +935,78 @@ bool TestOldStreamCallbacksPausedAcrossRetargetHandoffCannotCorruptNewStream() {
   const bool ok = Check(received == 1, "new active stream keeps receiving after paused old callbacks finish");
   rig.adapter->Stop();
   return ok;
+}
+
+bool TestOldStreamCallbacksPausedAcrossRetargetHandoffCannotCorruptNewStream() {
+  return RunPausedOldCallbacksAcrossRetargetHandoffCase(/*force_retarget_failure=*/false) &&
+         RunPausedOldCallbacksAcrossRetargetHandoffCase(/*force_retarget_failure=*/true);
+}
+
+bool TestStopRejectsErrorsAndFramesDuringAudioTeardownCallbacks() {
+  Rig rig;
+  if (!MakeRig(&rig, true, /*start=*/false)) return false;
+  rig.backend->supports_audio = true;
+  std::atomic<int> received{0};
+  if (!Check(rig.adapter->Start(rig.display, [&](common::CapturedFrame) { ++received; }),
+             "start for StopLocked audio teardown test")) {
+    return false;
+  }
+
+  capture::ScreenCaptureKitBackendFrameSink frame_sink;
+  capture::ScreenCaptureKitBackendErrorSink error_sink;
+  {
+    std::lock_guard lock(rig.backend->sinks_mutex);
+    frame_sink = rig.backend->frame_sinks[0];
+    error_sink = rig.backend->error_sinks[0];
+  }
+
+  std::mutex hook_mutex;
+  std::condition_variable hook_cv;
+  bool hook_entered = false;
+  bool release_hook = false;
+  rig.adapter->SetAudioCompletionPreEnqueueHookForTest([&] {
+    std::unique_lock lock(hook_mutex);
+    hook_entered = true;
+    hook_cv.notify_all();
+    hook_cv.wait(lock, [&] { return release_hook; });
+  });
+
+  std::atomic<bool> cancel_callback_ran{false};
+  rig.adapter->SetAudioEnabledAsync(true, [&](bool active_enabled) {
+    if (!active_enabled) {
+      cancel_callback_ran.store(true, std::memory_order_release);
+      error_sink(capture::CaptureError{
+          capture::CaptureErrorCode::kStreamStopped,
+          "error fired during StopLocked cancel callback"});
+      frame_sink(TinyFrame());
+    }
+  });
+
+  bool hook_ok = false;
+  {
+    std::unique_lock lock(hook_mutex);
+    hook_ok = hook_cv.wait_for(lock, std::chrono::milliseconds(2000),
+                               [&] { return hook_entered; });
+  }
+
+  // Stop() runs while the waiter is still pending; cancel callback runs after
+  // request_mutex release and must find DeliveryState already stopped.
+  rig.adapter->Stop();
+
+  {
+    std::lock_guard lock(hook_mutex);
+    release_hook = true;
+    hook_cv.notify_all();
+  }
+  rig.adapter->SetAudioCompletionPreEnqueueHookForTest({});
+
+  return Check(hook_ok, "audio configure reached pre-enqueue hook before Stop") &&
+         Check(cancel_callback_ran.load(std::memory_order_acquire),
+               "StopLocked ran audio cancel callback") &&
+         Check(rig.adapter->LastError().code == capture::CaptureErrorCode::kNone,
+               "normal StopLocked cancel callback must not pollute LastError") &&
+         Check(received == 0 && rig.adapter->Statistics().ignored_late_frames >= 1,
+               "StopLocked cancel callback must not deliver frames");
 }
 
 }  // namespace
@@ -938,7 +1029,8 @@ int main() {
                   TestRetargetWarmupFailureErrorDoesNotKillHealthyStream() &&
                   TestActiveStreamStopErrorStillFailsAfterRetarget() &&
                   TestRetargetCandidateErrorAfterFirstFrameBeforeHandoffKeepsOldStream() &&
-                  TestOldStreamCallbacksPausedAcrossRetargetHandoffCannotCorruptNewStream();
+                  TestOldStreamCallbacksPausedAcrossRetargetHandoffCannotCorruptNewStream() &&
+                  TestStopRejectsErrorsAndFramesDuringAudioTeardownCallbacks();
   if (ok) std::cout << "macos output-size capture counterfactuals passed\n";
   return ok ? 0 : 1;
 }

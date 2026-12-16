@@ -2134,6 +2134,9 @@ class ScreenCaptureKitAdapter::Impl {
         pending_request.reset();
         pending_frame_rate.reset();
       }
+      // Revoke active delivery identity atomically with running/generation
+      // teardown before clearing audio state or invoking cancellation callbacks.
+      delivery->StopAccepting();
     }
     if (stop_audio_buf != nullptr) {
       stop_audio_buf->Clear();
@@ -2142,7 +2145,6 @@ class ScreenCaptureKitAdapter::Impl {
       cb(false);
     }
     output_size.store(0, std::memory_order_release);
-    delivery->StopAccepting();
     if (stream) {
       stream->Stop(limits.stream_stop_timeout_ms);
       stream.reset();
