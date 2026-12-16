@@ -3886,6 +3886,7 @@ async fn real_system_ffmpeg_probe_skips_unavailable_hw_encoders() {
     }
 }
 
+#[cfg(unix)]
 fn write_mock_ffmpeg_script(
     path: &std::path::Path,
     pid_file: &std::path::Path,
