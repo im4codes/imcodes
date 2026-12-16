@@ -494,9 +494,7 @@ bool TransportSessionCore::ApplyQualityTarget(const QualityTarget& target,
     if (tightened_by_route) {
       effective.preference.enforce_bitrate_floor = false;
       effective.preference.minimum_bitrate_bps = 0;
-      if (effective.preference.max_height == 2160 &&
-          (effective.bitrate_bps < 12'000'000u ||
-           route_bitrate_cap < 12'000'000u)) {
+      if (effective.preference.max_height == 2160) {
         effective.preference.max_height = 0;
       }
     }
@@ -519,6 +517,14 @@ bool TransportSessionCore::ApplyQualityTarget(const QualityTarget& target,
       imcodes::rd::EffectiveMaxFps(viewer_preference_.max_fps, direct);
   effective.preference.max_bitrate_bps = route_bitrate_cap;
   QualitySelection selection = quality_ladder_.Select(effective);
+  if (!enforce_requested_floor && !direct && !selection.meets_preference_floor) {
+    effective.preference.enforce_bitrate_floor = false;
+    effective.preference.minimum_bitrate_bps = 0;
+    if (effective.preference.max_height == 2160) {
+      effective.preference.max_height = 0;
+    }
+    selection = quality_ladder_.Select(effective);
+  }
   // The transport's bound: the viewer's ceiling, held to the relay / non-direct
   // bitrate ceiling until ICE proves the route direct.
   selection.maximum_bitrate_bps =

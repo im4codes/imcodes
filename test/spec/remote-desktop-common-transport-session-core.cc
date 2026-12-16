@@ -972,6 +972,61 @@ int main() {
                 "direct return restores 50M when operator relay cap present");
       }
 
+      // 14M / 14_999_999 / 15M BWE boundary (where `balanced` picks 1440p60 ahead of 2160p15):
+      // direct -> relay fallback with 4K 50M/60fps (both uncapped relay_cap=0 and relay_cap=15M)
+      // must immediately apply <=30M / <=15M on switch and across follow-up BWE updates.
+      for (const std::uint32_t relay_cap : {0u, 15'000'000u}) {
+        const std::uint32_t expected_relay_max =
+            relay_cap == 0u ? imcodes::rd::kLegacyMaxViewerVideoBitrateBps
+                            : relay_cap;
+        for (const std::uint32_t pre_switch_bwe :
+             {14'000'000u, 14'999'999u, 15'000'000u}) {
+          common::RouteAuthority auth_14m = Authority();
+          auth_14m.relay_bitrate_cap_bps = relay_cap;
+          FakeTransportAdapter adapter_14m;
+          common::TransportSessionCore core_14m(adapter_14m, relay_ladder,
+                                                Limits());
+          Require(core_14m.Start(auth_14m, At(0, 0)) &&
+                      core_14m.OnTransportPath(Stamp(),
+                                               common::TransportPath::kDirect) &&
+                      core_14m.UpdateQualityTarget(
+                          Stamp(),
+                          common::QualityTarget{60'000'000, {3840, 2160}}) &&
+                      core_14m.SetQualityPreference(explicit_50m) &&
+                      core_14m.UpdateQualityTarget(
+                          Stamp(),
+                          common::QualityTarget{pre_switch_bwe, {3840, 2160}}) &&
+                      adapter_14m.qualities.back().maximum_bitrate_bps ==
+                          50'000'000u,
+                  "direct 4K 50M initializes cleanly before relay switch");
+          const std::size_t before_switch = adapter_14m.qualities.size();
+          Require(core_14m.OnTransportPath(Stamp(),
+                                           common::TransportPath::kRelay) &&
+                      adapter_14m.qualities.size() == before_switch + 1 &&
+                      adapter_14m.qualities.back().maximum_bitrate_bps ==
+                          expected_relay_max &&
+                      adapter_14m.qualities.back().bitrate_bps <=
+                          expected_relay_max,
+                  "relay fallback clamps 4K 50M at 14M/15M pre-switch BWE");
+          Require(core_14m.UpdateQualityTarget(
+                      Stamp(),
+                      common::QualityTarget{14'999'999, {3840, 2160}}) &&
+                      adapter_14m.qualities.back().maximum_bitrate_bps ==
+                          expected_relay_max &&
+                      adapter_14m.qualities.back().bitrate_bps <=
+                          expected_relay_max,
+                  "follow-up 14_999_999 BWE on relay remains bounded");
+          Require(core_14m.UpdateQualityTarget(
+                      Stamp(),
+                      common::QualityTarget{80'000'000, {3840, 2160}}) &&
+                      adapter_14m.qualities.back().maximum_bitrate_bps ==
+                          expected_relay_max &&
+                      adapter_14m.qualities.back().bitrate_bps <=
+                          expected_relay_max,
+                  "follow-up 80M BWE on relay remains bounded");
+        }
+      }
+
       // Hard low-bitrate relay caps (350 kbps / 500 kbps): >=1080p keeps the 1080p30 floor (<= 30 fps),
       // while sub-1080p sources select 360p5 / 720p10 (<= 10 fps).
       for (const std::uint32_t low_cap : {350'000u, 500'000u}) {
