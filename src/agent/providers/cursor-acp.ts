@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { Readable, Writable } from 'node:stream';
+import { Readable, Transform, Writable } from 'node:stream';
 import {
   ndJsonStream,
   RequestError,
@@ -155,6 +155,12 @@ interface PendingApprovalEntry {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface PromptWriteEntry {
+  onWriteDispatched: (wireSeq: number) => void;
+  onResponseArrived: () => void;
+  clearPending: () => void;
+}
+
 interface WireSlot {
   waitForPrior?: Promise<void>;
   release: () => void;
@@ -167,6 +173,7 @@ interface PendingTurn {
   physicalTerminal: Promise<void>;
   resolvePhysicalTerminal: () => void;
   dispatched: boolean;
+  wirePromptSeq: number | null;
   boundProcess: ChildProcessWithoutNullStreams | null;
   boundConnGen: number;
   settled: boolean;
@@ -596,9 +603,10 @@ export class CursorAcpProvider implements TransportProvider {
   private reclaimPromises = new Map<number, Promise<void>>();
   private defaultCompactCapability: NonNullable<ProviderCapabilities['compact']> = { ...UNSUPPORTED_COMPACT_CAPABILITY };
   private pendingUpdateSlots = new WeakMap<object, WireSlot>();
+  private pendingUpdateWirePromptSeqs = new WeakMap<object, number | null>();
   private promptTerminals = new WeakMap<PendingTurn, Promise<unknown>>();
   private promptWriteQueues = new WeakMap<AcpClientConnection, {
-    pending: Map<string, Array<{ onResponseArrived: () => void; clearPending: () => void }>>;
+    pending: Map<string, PromptWriteEntry[]>;
     reserveSlot: (state: CursorAcpSessionState) => WireSlot;
   }>();
 
@@ -1131,6 +1139,7 @@ export class CursorAcpProvider implements TransportProvider {
       physicalTerminal,
       resolvePhysicalTerminal,
       dispatched: false,
+      wirePromptSeq: null,
       boundProcess: null,
       boundConnGen: 0,
       settled: false,
@@ -1527,17 +1536,69 @@ export class CursorAcpProvider implements TransportProvider {
     });
 
     const writable = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>;
-    const readable = Readable.toWeb(
-      filterAcpJsonLines(gateChildStream(child.stdout), (line, n) => {
-        if (n === 1 || n % 200 === 0) {
-          logger.debug({ provider: this.id, droppedCount: n, sample: line.slice(0, 160) }, 'Cursor ACP dropped non-JSON stdout line');
-        }
-      }),
-    ) as ReadableStream<Uint8Array>;
-    const rawStream = ndJsonStream(writable, readable);
+    const nextWirePromptSeqRef = { current: 0 };
+    const activeWirePromptBySid = new Map<string, number>();
+    const inboundUpdateWireSeqsBySid = new Map<string, Array<number | null>>();
+    const pendingPromptWrites = new Map<string, PromptWriteEntry[]>();
+    const inFlightPromptWrites = new Map<string | number, PromptWriteEntry & { sid: string; wireSeq: number }>();
 
-    const pendingPromptWrites = new Map<string, Array<{ onResponseArrived: () => void; clearPending: () => void }>>();
-    const inFlightPromptWrites = new Map<string | number, { onResponseArrived: () => void; clearPending: () => void }>();
+    const filteredStdout = filterAcpJsonLines(gateChildStream(child.stdout), (line, n) => {
+      if (n === 1 || n % 200 === 0) {
+        logger.debug({ provider: this.id, droppedCount: n, sample: line.slice(0, 160) }, 'Cursor ACP dropped non-JSON stdout line');
+      }
+    });
+    let wireAnnotatorBuf = '';
+    const wireAnnotator = new Transform({
+      transform(chunk, _enc, cb) {
+        wireAnnotatorBuf += typeof chunk === 'string' ? chunk : Buffer.from(chunk as Uint8Array).toString('utf8');
+        let nl: number;
+        while ((nl = wireAnnotatorBuf.indexOf('\n')) !== -1) {
+          const line = wireAnnotatorBuf.slice(0, nl + 1);
+          wireAnnotatorBuf = wireAnnotatorBuf.slice(nl + 1);
+          const trimmed = line.trim();
+          if (trimmed) {
+            try {
+              const msg = JSON.parse(trimmed) as Record<string, unknown>;
+              if (msg && typeof msg === 'object') {
+                if (msg.id !== undefined && msg.id !== null && !('method' in msg)) {
+                  const entry = inFlightPromptWrites.get(msg.id as string | number);
+                  if (entry && activeWirePromptBySid.get(entry.sid) === entry.wireSeq) {
+                    activeWirePromptBySid.delete(entry.sid);
+                  }
+                } else if (!('id' in msg) && msg.method === 'session/update' && isRecord(msg.params)) {
+                  const sid = msg.params.sessionId;
+                  if (typeof sid === 'string') {
+                    const wireSeq = activeWirePromptBySid.get(sid) ?? null;
+                    let q = inboundUpdateWireSeqsBySid.get(sid);
+                    if (!q) {
+                      q = [];
+                      inboundUpdateWireSeqsBySid.set(sid, q);
+                    }
+                    q.push(wireSeq);
+                  }
+                }
+              }
+            } catch {
+              // Let ndJsonStream handle malformed lines as before.
+            }
+          }
+          this.push(line);
+        }
+        cb();
+      },
+      flush(cb) {
+        if (wireAnnotatorBuf) {
+          this.push(wireAnnotatorBuf);
+          wireAnnotatorBuf = '';
+        }
+        cb();
+      },
+    });
+    filteredStdout.on('error', (err) => wireAnnotator.destroy(err));
+    filteredStdout.pipe(wireAnnotator);
+
+    const readable = Readable.toWeb(wireAnnotator) as ReadableStream<Uint8Array>;
+    const rawStream = ndJsonStream(writable, readable);
     const activeSlotReleasers = new Set<() => void>();
     const reserveSlot = (state: CursorAcpSessionState): WireSlot => {
       const waitForPrior = state.wireOrderTail;
@@ -1625,14 +1686,21 @@ export class CursorAcpProvider implements TransportProvider {
           && isRecord(msg.params)
           && typeof msg.params.sessionId === 'string'
         ) {
-          const q = pendingPromptWrites.get(msg.params.sessionId);
+          const sid = msg.params.sessionId;
+          const wireSeq = ++nextWirePromptSeqRef.current;
+          activeWirePromptBySid.set(sid, wireSeq);
+          const q = pendingPromptWrites.get(sid);
           const entry = q?.shift();
-          if (q && q.length === 0) pendingPromptWrites.delete(msg.params.sessionId);
+          if (q && q.length === 0) pendingPromptWrites.delete(sid);
           if (entry) {
             const reqId = msg.id as string | number;
-            inFlightPromptWrites.set(reqId, entry);
+            entry.onWriteDispatched(wireSeq);
+            inFlightPromptWrites.set(reqId, { ...entry, sid, wireSeq });
             entry.clearPending = () => {
               inFlightPromptWrites.delete(reqId);
+              if (activeWirePromptBySid.get(sid) === wireSeq) {
+                activeWirePromptBySid.delete(sid);
+              }
             };
           }
         }
@@ -1656,6 +1724,9 @@ export class CursorAcpProvider implements TransportProvider {
             const entry = inFlightPromptWrites.get(msg.id as string | number);
             if (entry) {
               inFlightPromptWrites.delete(msg.id as string | number);
+              if (activeWirePromptBySid.get(entry.sid) === entry.wireSeq) {
+                activeWirePromptBySid.delete(entry.sid);
+              }
               entry.onResponseArrived();
             }
           } else if (msg && !('id' in msg)) {
@@ -1663,6 +1734,17 @@ export class CursorAcpProvider implements TransportProvider {
               const sid = msg.params.sessionId;
               const routeId = typeof sid === 'string' ? this.acpToRoute.get(sid) : undefined;
               const state = routeId ? this.sessions.get(routeId) : undefined;
+              let wireSeq: number | null = null;
+              if (typeof sid === 'string') {
+                const q = inboundUpdateWireSeqsBySid.get(sid);
+                if (q && q.length > 0) {
+                  wireSeq = q.shift() ?? null;
+                  if (q.length === 0) inboundUpdateWireSeqsBySid.delete(sid);
+                }
+              }
+              if (isActiveConnect() && this.child === child) {
+                this.pendingUpdateWirePromptSeqs.set(msg.params, wireSeq);
+              }
               if (
                 isActiveConnect()
                 && this.child === child
@@ -2275,10 +2357,12 @@ export class CursorAcpProvider implements TransportProvider {
     );
     const slot = this.pendingUpdateSlots.get(params);
     if (slot) this.pendingUpdateSlots.delete(params);
+    const wirePromptSeq = this.pendingUpdateWirePromptSeqs.get(params) ?? null;
+    this.pendingUpdateWirePromptSeqs.delete(params);
     if (!slot?.waitForPrior) {
       try {
         if (isOriginCurrent()) {
-          this.handleSessionUpdate(params, generation);
+          this.handleSessionUpdate(params, generation, wirePromptSeq);
         }
       } finally {
         slot?.release();
@@ -2289,7 +2373,7 @@ export class CursorAcpProvider implements TransportProvider {
       .catch(() => {})
       .then(() => {
         if (isOriginCurrent()) {
-          this.handleSessionUpdate(params, generation);
+          this.handleSessionUpdate(params, generation, wirePromptSeq);
         }
       })
       .finally(() => {
@@ -2297,7 +2381,7 @@ export class CursorAcpProvider implements TransportProvider {
       });
   }
 
-  private handleSessionUpdate(params: SessionNotification, connGen: number): void {
+  private handleSessionUpdate(params: SessionNotification, connGen: number, wirePromptSeq: number | null): void {
     const routeId = this.acpToRoute.get(params.sessionId);
     if (!routeId) return;
     const state = this.sessions.get(routeId);
@@ -2341,9 +2425,11 @@ export class CursorAcpProvider implements TransportProvider {
       return;
     }
 
-    // All turn-scoped updates require a live non-cancelled turn owned by this session on this connection.
+    // All turn-scoped updates require a live non-cancelled turn owned by this session on this connection
+    // and must have arrived on the wire while that turn's session/prompt was active.
     const turn = state.pendingTurn;
     if (!turn || !state.promptInFlight || turn.cancelled || turn.settled) return;
+    if (wirePromptSeq === null || turn.wirePromptSeq !== wirePromptSeq) return;
 
     if (kind === 'compaction_update' || kind === 'compaction_summary_chunk') {
       this.handleCompactionUpdate(routeId, state, turn, update, kind);
@@ -2622,7 +2708,10 @@ export class CursorAcpProvider implements TransportProvider {
   ): void {
     const queue = this.promptWriteQueues.get(connection);
     let slot: WireSlot | undefined;
-    const entry = {
+    const entry: PromptWriteEntry = {
+      onWriteDispatched: (wireSeq) => {
+        turn.wirePromptSeq = wireSeq;
+      },
       onResponseArrived: () => {
         if (!slot && queue) {
           slot = queue.reserveSlot(state);

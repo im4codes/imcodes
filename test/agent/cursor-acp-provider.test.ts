@@ -459,10 +459,6 @@ describe('CursorAcpProvider', () => {
   it('enforces runtime /compact advertisement gate, translates advertised command, drives compaction end-to-end, and ignores late frames after finish/cancel (P0-7)', async () => {
     let advertiseCompact = false;
     let promptNum = 0;
-    let resolveLateFrame!: () => void;
-    const lateFrameSent = new Promise<void>((resolve) => {
-      resolveLateFrame = resolve;
-    });
     installHarness((req, proc) => {
       if (req.method === 'initialize') {
         proc.reply(req.id!, {
@@ -507,7 +503,6 @@ describe('CursorAcpProvider', () => {
                 sessionUpdate: 'compaction_update',
                 status: 'in_progress',
               });
-              resolveLateFrame();
             }, 5);
           }, 10);
         } else {
@@ -540,6 +535,10 @@ describe('CursorAcpProvider', () => {
     // 2) Advertised `/compress`: runtime.send('/compact') reaches Cursor as `/compress` & reinjects contract post-compaction
     advertiseCompact = true;
     const posProvider = new CursorAcpProvider();
+    const updateSpy = vi.spyOn(
+      posProvider as unknown as { handleSessionUpdate: (params: { update?: { sessionUpdate?: string; status?: string } }) => void },
+      'handleSessionUpdate',
+    );
     await posProvider.connect({ binaryPath: 'cursor-agent' });
     const statuses: Array<string | null> = [];
     const completionsPos: number[] = [];
@@ -563,8 +562,12 @@ describe('CursorAcpProvider', () => {
     await waitFor(() => {
       expect(completionsPos).toHaveLength(2);
     });
-    await lateFrameSent;
-    await new Promise((r) => setTimeout(r, 20)); // allow late compaction_update to flush through stream & be ignored
+    await waitFor(() => {
+      const inProgressCalls = updateSpy.mock.calls.filter(
+        ([p]) => p?.update?.sessionUpdate === 'compaction_update' && p?.update?.status === 'in_progress',
+      );
+      expect(inProgressCalls).toHaveLength(2);
+    });
 
     const proc = spawnedProcesses[1]!;
     const compactPrompt = proc.requests.filter((r) => r.method === 'session/prompt')[1]!;
@@ -580,6 +583,92 @@ describe('CursorAcpProvider', () => {
     expect(JSON.stringify(postCompactPrompt.params?.prompt)).toContain('IDENTITY CONTRACT');
 
     await posProvider.disconnect();
+  });
+
+  it('ignores late compaction_update arriving synchronously after prompt reply before queued next turn writes to wire', async () => {
+    installHarness((req, proc) => {
+      if (req.method === 'initialize') {
+        proc.reply(req.id!, {
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: true },
+        });
+      } else if (req.method === 'session/new') {
+        proc.reply(req.id!, { sessionId: 'acp-compact-queued-1' });
+        proc.notifySessionUpdate('acp-compact-queued-1', {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [{ name: 'compress', description: 'Compress conversation' }],
+        });
+      } else if (req.method === 'session/prompt') {
+        const promptText = ((req.params?.prompt as Array<{ text?: string }>)?.[0]?.text ?? '').trim();
+        if (promptText === '/compress') {
+          proc.notifySessionUpdate('acp-compact-queued-1', {
+            sessionUpdate: 'compaction_update',
+            status: 'in_progress',
+          });
+          proc.notifySessionUpdate('acp-compact-queued-1', {
+            sessionUpdate: 'compaction_summary_chunk',
+            content: { type: 'text', text: 'Internal summary' },
+          });
+          proc.notifySessionUpdate('acp-compact-queued-1', {
+            sessionUpdate: 'compaction_update',
+            status: 'completed',
+          });
+          proc.notifySessionUpdate('acp-compact-queued-1', {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'msg-cq1',
+            content: { type: 'text', text: 'Compacted cleanly' },
+          });
+          setTimeout(() => {
+            proc.reply(req.id!, { stopReason: 'end_turn' });
+            // Late compaction update emitted synchronously in the same stack after reply,
+            // before queued turn 3 can write its session/prompt to the wire.
+            proc.notifySessionUpdate('acp-compact-queued-1', {
+              sessionUpdate: 'compaction_update',
+              status: 'in_progress',
+            });
+          }, 10);
+        } else {
+          proc.notifySessionUpdate('acp-compact-queued-1', {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `Reply: ${promptText}` },
+          });
+          setTimeout(() => proc.reply(req.id!, { stopReason: 'end_turn' }), 10);
+        }
+      }
+    });
+
+    const provider = new CursorAcpProvider();
+    await provider.connect({ binaryPath: 'cursor-agent' });
+    const statuses: Array<string | null> = [];
+    const completions: number[] = [];
+    provider.onStatus((_sid, s) => statuses.push(s.status));
+    provider.onComplete(() => completions.push(1));
+
+    const runtime = new TransportSessionRuntime(provider, 'deck_pos_compact_queued');
+    await runtime.initialize({
+      sessionKey: 'route-pos-compact-queued',
+      cwd: '/tmp/proj',
+      identityPrompt: 'IDENTITY CONTRACT',
+    });
+
+    expect(runtime.send('warm turn')).toBe('sent');
+    await waitFor(() => expect(completions).toHaveLength(1));
+
+    expect(runtime.send('/compact')).toBe('sent');
+    expect(runtime.send('after compact')).toBe('queued');
+
+    await waitFor(() => expect(completions).toHaveLength(3));
+
+    const proc = spawnedProcesses[0]!;
+    const prompts = proc.requests.filter((r) => r.method === 'session/prompt');
+    expect(prompts).toHaveLength(3);
+    expect((prompts[1]!.params?.prompt as Array<{ text: string }>)[0]?.text).toBe('/compress');
+    expect(JSON.stringify(prompts[2]!.params?.prompt)).toContain('IDENTITY CONTRACT');
+    expect(statuses.filter((s) => s === 'compacting')).toHaveLength(1);
+    expect(statuses.at(-1)).toBeNull();
+    expect(provider.getSessionDiagnostics('route-pos-compact-queued')?.compacting).toBe(false);
+
+    await provider.disconnect();
   });
 
   it('refuses fake stop proof before physical child exit on TransportSessionRuntime Stop-and-send, and reclaims dead-pipe siblings (P0-1)', async () => {
