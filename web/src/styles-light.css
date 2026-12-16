@@ -10371,11 +10371,17 @@ html[data-theme="light"] .remote-desktop-resolution-menu button:focus-visible {
   color: var(--light-text);
 }
 
-html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"],
-html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"]:disabled {
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"] {
   background: #0369a1;
   border-color: #0369a1;
   color: #ffffff;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"]:disabled {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #075985;
   opacity: 1;
 }
 
@@ -10384,9 +10390,13 @@ html[data-theme="light"] .remote-desktop-resolution-menu small {
   opacity: 1;
 }
 
-html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"] small,
-html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"]:disabled small {
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"] small {
   color: #ffffff;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"]:disabled small {
+  color: #075985;
   opacity: 1;
 }
 
