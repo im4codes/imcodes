@@ -487,7 +487,7 @@ bool TestCgDisplayStreamLifecycleTeardownAndReentrancy() {
   }
   reentrant_stream.reset();
 
-#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
+#if defined(__cpp_exceptions)
   // 3. Exceptions thrown while copying or invoking frame_sink / error_sink on
   //    to.aidesk.remote-desktop.cgdisplaystream must be contained at the GCD
   //    entry boundary without std::terminate(), and must always restore pending_.

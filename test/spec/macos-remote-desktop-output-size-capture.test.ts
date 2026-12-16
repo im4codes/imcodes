@@ -167,4 +167,32 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
       rmSync(directory, { recursive: true, force: true });
     }
   }, NATIVE_COMPILE_TEST_TIMEOUT_MS);
+
+  it('compiles cg_display_stream_backend.mm and its test under -fobjc-exceptions -fno-cxx-exceptions (darwin only)', async () => {
+    if (process.platform !== 'darwin') return;
+    const sources = [
+      resolve(ROOT, 'native/macos-remote-desktop/cg_display_stream_backend.mm'),
+      resolve(ROOT, 'test/spec/macos-remote-desktop-output-size-capture-test.mm'),
+    ];
+    for (const source of sources) {
+      const compile = await runNative('xcrun', [
+        'clang++',
+        '-fsyntax-only',
+        '-std=c++20',
+        '-fobjc-arc',
+        '-fblocks',
+        '-fobjc-exceptions',
+        '-fno-cxx-exceptions',
+        '-Wall',
+        '-Wextra',
+        '-Werror',
+        '-Wunguarded-availability-new',
+        '-mmacosx-version-min=12.3',
+        '-I', resolve(ROOT, 'native/macos-remote-desktop'),
+        '-I', resolve(ROOT, 'native/remote-desktop-common'),
+        source,
+      ], { encoding: 'utf8' });
+      expect(compile.status, `${source}\n${compile.stdout}\n${compile.stderr}`).toBe(0);
+    }
+  }, NATIVE_COMPILE_TEST_TIMEOUT_MS);
 });

@@ -132,7 +132,9 @@ static const int kCgDisplayStreamQueueKey = 0;
 struct CgDisplayStreamCallbackState {
   template <typename Fn>
   static void RunNoThrow(Fn&& fn) noexcept {
-#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
+    // In ObjC++ with -fobjc-exceptions -fno-cxx-exceptions, Clang enables ObjC
+    // exception macros while C++ try/catch is disabled; gate on __cpp_exceptions.
+#if defined(__cpp_exceptions)
     try {
       fn();
     } catch (...) {
