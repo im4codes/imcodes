@@ -570,6 +570,32 @@ void HandleAudioSampleBuffer(CMSampleBufferRef sample_buffer,
   }
 }
 
+struct AppleScreenCaptureKitStreamState {
+  std::atomic<bool> stopped{false};
+  std::atomic<bool> first_frame_seen{false};
+  std::atomic<bool> terminal_error_seen{false};
+  dispatch_semaphore_t first_frame_semaphore = dispatch_semaphore_create(0);
+  std::mutex sink_mutex;
+  ScreenCaptureKitBackendFrameSink frame_sink;
+  ScreenCaptureKitBackendErrorSink error_sink;
+
+  AppleScreenCaptureKitStreamState(
+      ScreenCaptureKitBackendFrameSink frame_sink_in,
+      ScreenCaptureKitBackendErrorSink error_sink_in)
+      : frame_sink(std::move(frame_sink_in)),
+        error_sink(std::move(error_sink_in)) {}
+
+  void MarkStoppedAndClearSinks() noexcept {
+    stopped.store(true, std::memory_order_release);
+    {
+      std::lock_guard lock(sink_mutex);
+      frame_sink = {};
+      error_sink = {};
+    }
+    dispatch_semaphore_signal(first_frame_semaphore);
+  }
+};
+
 class AppleScreenCaptureKitStream final : public ScreenCaptureKitBackendStream {
  public:
   AppleScreenCaptureKitStream(
@@ -584,21 +610,44 @@ class AppleScreenCaptureKitStream final : public ScreenCaptureKitBackendStream {
         output_(output),
         queue_(queue),
         audio_queue_(audio_queue),
-        configuration_(std::move(configuration)) {
+        configuration_(std::move(configuration)),
+        state_(std::make_shared<AppleScreenCaptureKitStreamState>(
+            std::move(frame_sink),
+            std::move(error_sink))) {
+    std::shared_ptr<AppleScreenCaptureKitStreamState> state = state_;
     output_.frameHandler = ^(CMSampleBufferRef sample_buffer) {
-      std::optional<common::CapturedFrame> frame = ConvertFrame(sample_buffer);
-      if (frame.has_value()) {
-        if (!first_frame_seen_.exchange(true)) {
-          dispatch_semaphore_signal(first_frame_semaphore_);
-        }
-        frame_sink(std::move(*frame));
+      if (state->stopped.load(std::memory_order_acquire)) {
+        return;
       }
+      std::optional<common::CapturedFrame> frame = ConvertFrame(sample_buffer);
+      if (!frame.has_value()) {
+        return;
+      }
+      if (state->stopped.load(std::memory_order_acquire)) {
+        return;
+      }
+      if (!state->first_frame_seen.exchange(true, std::memory_order_acq_rel)) {
+        dispatch_semaphore_signal(state->first_frame_semaphore);
+      }
+      ScreenCaptureKitBackendFrameSink sink;
+      {
+        std::lock_guard lock(state->sink_mutex);
+        if (state->stopped.load(std::memory_order_acquire) ||
+            !state->frame_sink) {
+          return;
+        }
+        sink = state->frame_sink;
+      }
+      sink(std::move(*frame));
     };
     if (configuration_.audio_buffer != nullptr) {
       std::shared_ptr<imcodes::rd::AudioLoopbackBuffer> audio_buffer =
           configuration_.audio_buffer;
       std::shared_ptr<std::atomic<bool>> audio_gate = configuration_.audio_gate;
       output_.audioHandler = ^(CMSampleBufferRef sample_buffer) {
+        if (state->stopped.load(std::memory_order_acquire)) {
+          return;
+        }
         if (audio_gate != nullptr &&
             !audio_gate->load(std::memory_order_acquire)) {
           return;
@@ -607,14 +656,26 @@ class AppleScreenCaptureKitStream final : public ScreenCaptureKitBackendStream {
       };
     }
     output_.errorHandler = ^(NSError* error) {
-      terminal_error_seen_.store(true);
-      if (!first_frame_seen_.load()) {
-        dispatch_semaphore_signal(first_frame_semaphore_);
+      if (state->stopped.load(std::memory_order_acquire)) {
+        return;
       }
-      error_sink(CaptureError{CGPreflightScreenCaptureAccess()
-                                  ? CaptureErrorCode::kStreamStopped
-                                  : CaptureErrorCode::kPermissionDenied,
-                              NSErrorMessage(error)});
+      state->terminal_error_seen.store(true, std::memory_order_release);
+      if (!state->first_frame_seen.load(std::memory_order_acquire)) {
+        dispatch_semaphore_signal(state->first_frame_semaphore);
+      }
+      ScreenCaptureKitBackendErrorSink sink;
+      {
+        std::lock_guard lock(state->sink_mutex);
+        if (state->stopped.load(std::memory_order_acquire) ||
+            !state->error_sink) {
+          return;
+        }
+        sink = state->error_sink;
+      }
+      sink(CaptureError{CGPreflightScreenCaptureAccess()
+                            ? CaptureErrorCode::kStreamStopped
+                            : CaptureErrorCode::kPermissionDenied,
+                        NSErrorMessage(error)});
     };
   }
 
@@ -668,19 +729,19 @@ class AppleScreenCaptureKitStream final : public ScreenCaptureKitBackendStream {
 
   bool WaitForFirstFrame(std::uint32_t timeout_ms,
                          std::string* error) override {
-    if (first_frame_seen_.load()) {
+    if (state_->first_frame_seen.load(std::memory_order_acquire)) {
       return true;
     }
-    if (dispatch_semaphore_wait(first_frame_semaphore_, Deadline(timeout_ms)) !=
-        0) {
+    if (dispatch_semaphore_wait(state_->first_frame_semaphore,
+                                Deadline(timeout_ms)) != 0) {
       if (error != nullptr) {
         *error = "ScreenCaptureKit first frame timed out";
       }
       return false;
     }
-    if (!first_frame_seen_.load()) {
+    if (!state_->first_frame_seen.load(std::memory_order_acquire)) {
       if (error != nullptr) {
-        *error = terminal_error_seen_.load()
+        *error = state_->terminal_error_seen.load(std::memory_order_acquire)
                      ? "ScreenCaptureKit stopped before the first frame"
                      : "ScreenCaptureKit first frame was unavailable";
       }
@@ -730,10 +791,14 @@ class AppleScreenCaptureKitStream final : public ScreenCaptureKitBackendStream {
     if (configuration_.audio_gate != nullptr) {
       configuration_.audio_gate->store(false, std::memory_order_release);
     }
+    // Disarm callbacks and clear Objective-C handlers BEFORE asking SCStream
+    // to stop so `stream:didStopWithError:` emitted during teardown cannot fire
+    // `error_sink` or retain stale state.
+    state_->MarkStoppedAndClearSinks();
+    output_.frameHandler = nil;
+    output_.audioHandler = nil;
+    output_.errorHandler = nil;
     if (!start_requested_) {
-      output_.frameHandler = nil;
-      output_.audioHandler = nil;
-      output_.errorHandler = nil;
       return;
     }
     start_requested_ = false;
@@ -743,9 +808,6 @@ class AppleScreenCaptureKitStream final : public ScreenCaptureKitBackendStream {
       dispatch_semaphore_signal(semaphore);
     }];
     (void)dispatch_semaphore_wait(semaphore, Deadline(timeout_ms));
-    output_.frameHandler = nil;
-    output_.audioHandler = nil;
-    output_.errorHandler = nil;
   }
 
  private:
@@ -754,11 +816,8 @@ class AppleScreenCaptureKitStream final : public ScreenCaptureKitBackendStream {
   dispatch_queue_t queue_ = nullptr;
   dispatch_queue_t audio_queue_ = nullptr;
   ScreenCaptureKitStreamConfiguration configuration_;
+  std::shared_ptr<AppleScreenCaptureKitStreamState> state_;
   std::atomic<bool> audio_supported_{false};
-  dispatch_semaphore_t first_frame_semaphore_ =
-      dispatch_semaphore_create(0);
-  std::atomic<bool> first_frame_seen_{false};
-  std::atomic<bool> terminal_error_seen_{false};
   bool start_requested_ = false;
 };
 
@@ -1285,6 +1344,7 @@ class ScreenCaptureKitAdapter::Impl {
 
     CaptureError create_error;
     std::uint64_t generation = 0;
+    std::uint64_t stream_token = 0;
     std::uint32_t target_frame_rate = limits.frame_rate;
     common::PixelFormat format = common::PixelFormat::kBgra8888;
     std::shared_ptr<imcodes::rd::AudioLoopbackBuffer> audio_buf;
@@ -1292,6 +1352,8 @@ class ScreenCaptureKitAdapter::Impl {
     {
       std::lock_guard lock(request_mutex);
       generation = run_generation;
+      stream_token = ++next_stream_token;
+      active_stream_token->store(stream_token, std::memory_order_release);
       format = pixel_format;
       audio_buf = audio_buffer;
       if (pending_frame_rate.has_value()) {
@@ -1312,8 +1374,10 @@ class ScreenCaptureKitAdapter::Impl {
             .audio_gate = stream_gate,
             .pixel_format = format,
         },
-        FrameSinkFor(generation), ErrorSinkFor(generation), &create_error);
+        FrameSinkFor(generation, stream_token),
+        ErrorSinkFor(generation, stream_token), &create_error);
     if (!stream) {
+      active_stream_token->store(0, std::memory_order_release);
       delivery->Fail(create_error.IsError()
                          ? std::move(create_error)
                          : CaptureError{CaptureErrorCode::kStreamStartFailed,
@@ -1322,6 +1386,7 @@ class ScreenCaptureKitAdapter::Impl {
     }
     std::string start_error;
     if (!stream->Start(limits.stream_start_timeout_ms, &start_error)) {
+      active_stream_token->store(0, std::memory_order_release);
       delivery->Fail({CaptureErrorCode::kStreamStartFailed,
                       start_error.empty() ? "ScreenCaptureKit stream start failed"
                                           : std::move(start_error)});
@@ -1332,6 +1397,7 @@ class ScreenCaptureKitAdapter::Impl {
     std::string first_frame_error;
     if (!stream->WaitForFirstFrame(limits.first_frame_timeout_ms,
                                    &first_frame_error)) {
+      active_stream_token->store(0, std::memory_order_release);
       delivery->Fail(
           {CaptureErrorCode::kFirstFrameTimedOut,
            first_frame_error.empty()
@@ -1554,6 +1620,7 @@ class ScreenCaptureKitAdapter::Impl {
     common::PixelFormat format = common::PixelFormat::kBgra8888;
     bool capture_audio = false;
     std::shared_ptr<imcodes::rd::AudioLoopbackBuffer> audio_buf;
+    std::uint64_t fresh_token = 0;
     {
       std::lock_guard lock(request_mutex);
       if (!running || generation != run_generation) return;
@@ -1567,14 +1634,19 @@ class ScreenCaptureKitAdapter::Impl {
       format = pixel_format;
       capture_audio = desired_audio_enabled;
       audio_buf = audio_buffer;
+      if (!(target.width == current.width && target.height == current.height &&
+            target_fps == current_fps)) {
+        fresh_token = ++next_stream_token;
+      }
     }
-    if (target.width == current.width && target.height == current.height &&
-        target_fps == current_fps) {
+    if (fresh_token == 0) {
       return;
     }
 
     CaptureError create_error;
     // Fresh stream keeps audio gate closed while starting & awaiting first frame.
+    // Its `fresh_token` is NOT active yet, so warmup errors/frames cannot
+    // disturb the running stream.
     auto fresh_gate = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<ScreenCaptureKitBackendStream> fresh = backend->CreateStream(
         ScreenCaptureKitStreamConfiguration{
@@ -1589,7 +1661,8 @@ class ScreenCaptureKitAdapter::Impl {
             .audio_gate = fresh_gate,
             .pixel_format = format,
         },
-        FrameSinkFor(generation), ErrorSinkFor(generation), &create_error);
+        FrameSinkFor(generation, fresh_token),
+        ErrorSinkFor(generation, fresh_token), &create_error);
     std::string error;
     const std::uint32_t start_ms =
         std::min(limits.stream_start_timeout_ms, kRetargetStreamTimeoutMs);
@@ -1627,6 +1700,7 @@ class ScreenCaptureKitAdapter::Impl {
           }
           previous = std::move(stream);
           stream = std::move(fresh);
+          active_stream_token->store(fresh_token, std::memory_order_release);
           ++stream_instance_generation;
           active_audio_gate = fresh_gate;
           retarget_audio_buf = audio_buffer;
@@ -1703,13 +1777,17 @@ class ScreenCaptureKitAdapter::Impl {
  private:
   static constexpr std::uint32_t kRetargetStreamTimeoutMs = 1'500;
 
-  // A stream delivers only while it belongs to the capture that created it: a
-  // stream that outlives a Stop()/Start() (a retarget still warming up) must not
-  // feed the next session's sink.
-  ScreenCaptureKitBackendFrameSink FrameSinkFor(std::uint64_t generation) {
-    return [delivery = delivery, cell = generation_cell, generation](
-               common::CapturedFrame frame) {
-      if (cell->load(std::memory_order_acquire) != generation) {
+  // A stream delivers only while it belongs to the active stream token of the
+  // capture that created it: a warming-up retarget stream, a retired stream
+  // stopped by Retarget(), or a stream that outlived Stop()/Start() must not
+  // feed or fail the active capture.
+  ScreenCaptureKitBackendFrameSink FrameSinkFor(std::uint64_t generation,
+                                                std::uint64_t stream_token) {
+    return [delivery = delivery, cell = generation_cell,
+            active_token = active_stream_token, generation,
+            stream_token](common::CapturedFrame frame) {
+      if (cell->load(std::memory_order_acquire) != generation ||
+          active_token->load(std::memory_order_acquire) != stream_token) {
         delivery->CountLateFrame();
         return;
       }
@@ -1717,10 +1795,15 @@ class ScreenCaptureKitAdapter::Impl {
     };
   }
 
-  ScreenCaptureKitBackendErrorSink ErrorSinkFor(std::uint64_t generation) {
-    return [delivery = delivery, cell = generation_cell, generation](
-               CaptureError error) {
-      if (cell->load(std::memory_order_acquire) != generation) return;
+  ScreenCaptureKitBackendErrorSink ErrorSinkFor(std::uint64_t generation,
+                                                std::uint64_t stream_token) {
+    return [delivery = delivery, cell = generation_cell,
+            active_token = active_stream_token, generation,
+            stream_token](CaptureError error) {
+      if (cell->load(std::memory_order_acquire) != generation ||
+          active_token->load(std::memory_order_acquire) != stream_token) {
+        return;
+      }
       delivery->Fail(std::move(error));
     };
   }
@@ -1920,6 +2003,7 @@ class ScreenCaptureKitAdapter::Impl {
       }
       audio_waiters.clear();
       generation_cell->store(run_generation, std::memory_order_release);
+      active_stream_token->store(0, std::memory_order_release);
       if (forget_pending_request) {
         pending_request.reset();
         pending_frame_rate.reset();
@@ -1950,8 +2034,12 @@ class ScreenCaptureKitAdapter::Impl {
   bool running = false;
   std::uint64_t run_generation = 0;
   std::uint64_t stream_instance_generation = 0;
+  std::uint64_t next_stream_token = 0;
   // run_generation, readable by the stream callbacks without a lock.
   std::shared_ptr<std::atomic<std::uint64_t>> generation_cell =
+      std::make_shared<std::atomic<std::uint64_t>>(0);
+  // Active stream token within `run_generation`, `0` when no stream is active.
+  std::shared_ptr<std::atomic<std::uint64_t>> active_stream_token =
       std::make_shared<std::atomic<std::uint64_t>>(0);
   // An output size / frame rate requested while not running; applied at Start().
   std::optional<common::PixelSize> pending_request;

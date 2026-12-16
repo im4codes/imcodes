@@ -67,10 +67,46 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
     expect(adapter).toContain('StopLocked(/*forget_pending_request=*/true);');
   });
 
-  it('a stream only delivers while it belongs to the capture that created it', () => {
-    expect(adapter).toContain('FrameSinkFor(generation), ErrorSinkFor(generation)');
-    expect(adapter.match(/FrameSinkFor\(generation\), ErrorSinkFor\(generation\)/g)?.length).toBe(2);
-    expect(adapter).toContain('if (cell->load(std::memory_order_acquire) != generation) return;');
+  it('a stream only delivers while it belongs to the capture and active stream token that created it', () => {
+    expect(adapter).toContain('FrameSinkFor(generation, stream_token),');
+    expect(adapter).toContain('ErrorSinkFor(generation, stream_token), &create_error');
+    expect(adapter).toContain('FrameSinkFor(generation, fresh_token),');
+    expect(adapter).toContain('ErrorSinkFor(generation, fresh_token), &create_error');
+    expect(adapter).toContain('cell->load(std::memory_order_acquire) != generation');
+    expect(adapter).toContain('active_token->load(std::memory_order_acquire) != stream_token');
+    const retarget = adapter.slice(
+      adapter.indexOf('void Retarget('),
+      adapter.indexOf('const common::WorkerGeneration worker_generation;'),
+    );
+    const tokenStore = retarget.indexOf('active_stream_token->store(fresh_token, std::memory_order_release);');
+    const previousStop = retarget.indexOf('previous->Stop(');
+    expect(tokenStore).toBeGreaterThan(0);
+    expect(previousStop).toBeGreaterThan(tokenStore);
+    const stopLocked = adapter.slice(adapter.indexOf('void StopLocked('));
+    const clearToken = stopLocked.indexOf('active_stream_token->store(0, std::memory_order_release);');
+    const stopStream = stopLocked.indexOf('stream->Stop(');
+    expect(clearToken).toBeGreaterThan(0);
+    expect(stopStream).toBeGreaterThan(clearToken);
+  });
+
+  it('disarms SCStream handlers and atomic stop gate before stopCaptureWithCompletionHandler without capturing this', () => {
+    const streamSection = adapter.slice(
+      adapter.indexOf('struct AppleScreenCaptureKitStreamState'),
+      adapter.indexOf('class AppleScreenCaptureKitBackend'),
+    );
+    expect(streamSection).toContain('void MarkStoppedAndClearSinks() noexcept');
+    expect(streamSection).toContain('if (state->stopped.load(std::memory_order_acquire))');
+    expect(streamSection).not.toContain('[this]');
+    expect(streamSection).not.toContain('first_frame_seen_');
+    expect(streamSection).not.toContain('terminal_error_seen_');
+    const stopMethod = streamSection.slice(streamSection.indexOf('void Stop(std::uint32_t timeout_ms)'));
+    const markStopped = stopMethod.indexOf('state_->MarkStoppedAndClearSinks();');
+    const clearErrorHandler = stopMethod.indexOf('output_.errorHandler = nil;');
+    const scStop = stopMethod.indexOf('[stream_ stopCaptureWithCompletionHandler:');
+    expect(markStopped).toBeGreaterThan(0);
+    expect(clearErrorHandler).toBeGreaterThan(markStopped);
+    expect(scStop).toBeGreaterThan(clearErrorHandler);
+    expect(adapter).not.toMatch(/\b(try|catch|throw)\b/);
   });
 
   it('never blocks the caller of SetOutputSize and never upscales', () => {
@@ -172,6 +208,7 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
     if (process.platform !== 'darwin') return;
     const sources = [
       resolve(ROOT, 'native/macos-remote-desktop/cg_display_stream_backend.mm'),
+      resolve(ROOT, 'native/macos-remote-desktop/screen_capture_kit_adapter.mm'),
       resolve(ROOT, 'test/spec/macos-remote-desktop-output-size-capture-test.mm'),
     ];
     for (const source of sources) {
