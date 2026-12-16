@@ -788,7 +788,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     }
   });
 
-  it('mounts real Preact TSX pages, dialogs, drawers, menus, and dark stages across Desktop/Mobile & Regular/Pro in Light and Dark modes without regression', { timeout: 120000 }, async () => {
+  it('mounts real Preact TSX pages, dialogs, drawers, menus, and dark stages across Desktop/Mobile & Regular/Pro in Light and Dark modes without regression', { timeout: 180000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -817,21 +817,32 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       import { ControlledNodesPanel } from ${JSON.stringify(resolve(webRoot, 'src/components/ControlledNodesPanel.tsx'))};
       import { ControlledNodeMachineMenu } from ${JSON.stringify(resolve(webRoot, 'src/components/ControlledNodeMachineMenu.tsx'))};
       import { GlobalTaskModeView } from ${JSON.stringify(resolve(webRoot, 'src/components/GlobalTaskModeView.tsx'))};
+      import { GlobalTaskBriefModal } from ${JSON.stringify(resolve(webRoot, 'src/components/GlobalTaskBriefModal.tsx'))};
       import { SupervisionTaskConsoleView } from ${JSON.stringify(resolve(webRoot, 'src/components/SupervisionTaskConsole.tsx'))};
       import { CloudDocsPanel } from ${JSON.stringify(resolve(webRoot, 'src/components/CloudDocsPanel.tsx'))};
       import { FileBrowser } from ${JSON.stringify(resolve(webRoot, 'src/components/FileBrowser.tsx'))};
       import FilePreviewPane from ${JSON.stringify(resolve(webRoot, 'src/components/FilePreviewPane.tsx'))};
       import { DocShareDialog } from ${JSON.stringify(resolve(webRoot, 'src/components/DocShareDialog.tsx'))};
       import { ChatView } from ${JSON.stringify(resolve(webRoot, 'src/components/ChatView.tsx'))};
+      import { MessagePinsBar } from ${JSON.stringify(resolve(webRoot, 'src/components/MessagePinsBar.tsx'))};
       import { SubSessionBar } from ${JSON.stringify(resolve(webRoot, 'src/components/SubSessionBar.tsx'))};
       import { MobileServerMenu } from ${JSON.stringify(resolve(webRoot, 'src/components/MobileServerMenu.tsx'))};
+      import { MobileSharedEntriesMenu } from ${JSON.stringify(resolve(webRoot, 'src/components/MobileSharedEntriesMenu.tsx'))};
+      import { Sidebar } from ${JSON.stringify(resolve(webRoot, 'src/components/Sidebar.tsx'))};
+      import { SidebarPinnedPanel } from ${JSON.stringify(resolve(webRoot, 'src/components/SidebarPinnedPanel.tsx'))};
+      import ${JSON.stringify(resolve(webRoot, 'src/components/pinnedPanelTypes.tsx'))};
+      import { SessionTree } from ${JSON.stringify(resolve(webRoot, 'src/components/SessionTree.tsx'))};
+      import { R2RelayToggle } from ${JSON.stringify(resolve(webRoot, 'src/components/R2RelayToggle.tsx'))};
+      import { setFileRelayUser, setServerR2RelayEnabled } from ${JSON.stringify(resolve(webRoot, 'src/r2-relay-preference.ts'))};
       import { SessionSettingsDialog } from ${JSON.stringify(resolve(webRoot, 'src/components/SessionSettingsDialog.tsx'))};
       import { VoiceOverlay } from ${JSON.stringify(resolve(webRoot, 'src/components/VoiceOverlay.tsx'))};
       import { PeerAuditAuditorChooser } from ${JSON.stringify(resolve(webRoot, 'src/peerAudit/PeerAuditAuditorChooser.tsx'))};
       import { AgentSkillsPanel } from ${JSON.stringify(resolve(webRoot, 'src/components/AgentSkillsPanel.tsx'))};
       import { CronManager } from ${JSON.stringify(resolve(webRoot, 'src/pages/CronManager.tsx'))};
       import { DiscussionsPage } from ${JSON.stringify(resolve(webRoot, 'src/pages/DiscussionsPage.tsx'))};
+      import { P2pProgressCard } from ${JSON.stringify(resolve(webRoot, 'src/components/P2pProgressCard.tsx'))};
       import { P2pComboManager } from ${JSON.stringify(resolve(webRoot, 'src/components/P2pComboManager.tsx'))};
+      import { SharedContextManagementPanel } from ${JSON.stringify(resolve(webRoot, 'src/components/SharedContextManagementPanel.tsx'))};
       import { AskQuestionDialog } from ${JSON.stringify(resolve(webRoot, 'src/components/AskQuestionDialog.tsx'))};
       import { ClientDownloadsModal } from ${JSON.stringify(resolve(webRoot, 'src/components/ClientDownloadsModal.tsx'))};
       import { UsageSummaryPage } from ${JSON.stringify(resolve(webRoot, 'src/pages/UsageSummaryPage.tsx'))};
@@ -843,6 +854,11 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       import { buildCollabInboundMessageText } from ${JSON.stringify(resolve(sharedDir, 'cross-server-collab.ts'))};
 
       const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAADklEQVR4nGNg+M9AAAQAAQAA/wFhVwAAAABJRU5ErkJggg==';
+      setFileRelayUser('user-k1');
+      setServerR2RelayEnabled(true);
+
+      const sampleDiff = '--- a/styles-light.css\\n+++ b/styles-light.css\\n@@ -1,3 +1,3 @@\\n-html[data-theme="light"] .old { color: #94a3b8; }\\n+html[data-theme="light"] .old { color: #334155; }\\n .kept { color: #0f172a; }';
+      const sampleDiffHtml = '<table class="diff-table"><tbody><tr class="diff-row-file"><td colspan="4" class="diff-file-header">styles-light.css</td></tr><tr class="diff-row-hunk"><td colspan="4" class="diff-hunk-header">@@ -1,3 +1,3 @@</td></tr><tr class="diff-row-change"><td class="diff-ln diff-ln-del">1</td><td class="diff-cell diff-del">html[data-theme="light"] .old { color: #94a3b8; }</td><td class="diff-ln diff-ln-add">1</td><td class="diff-cell diff-add">html[data-theme="light"] .old { color: #334155; }</td></tr><tr class="diff-row-ctx"><td class="diff-ln">2</td><td class="diff-cell diff-ctx">.kept { color: #0f172a; }</td><td class="diff-ln">2</td><td class="diff-cell diff-ctx">.kept { color: #0f172a; }</td></tr></tbody></table>';
 
       function createMockWs() {
         const listeners = new Set();
@@ -905,6 +921,13 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   status: 'ok',
                   files: [{ path: '/repo/styles-light.css', code: 'M' }, { path: '/repo/README.md', code: 'A' }],
                 });
+              } else if (type === 'fs.git_diff') {
+                ws.emit({
+                  type: 'fs.git_diff_response',
+                  requestId: reqId,
+                  status: 'ok',
+                  diff: sampleDiff,
+                });
               } else if (type === 'fs.read') {
                 const reqPath = String(msg.path || '/repo/styles-light.css');
                 if (reqPath.includes('missing-shot')) {
@@ -934,8 +957,15 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   requestId: reqId,
                   discussions: [{ id: 'disc-1', fileName: 'light-mode-audit.md', path: '/repo/.imcodes/discussions/light-mode-audit.md', preview: 'Contrast alignment across desktop & mobile cards.', mtime: Date.now() - 45000 }],
                 });
+              } else if (type === 'p2p.read_discussion') {
+                ws.emit({
+                  type: 'p2p.read_discussion_response',
+                  requestId: reqId,
+                  id: msg.id || 'disc-1',
+                  content: '## Light Mode Convergence\\n\\n- Verified Desktop & Mobile surfaces\\n- Verified WCAG AA >= 4.5:1 across all state pills.',
+                });
               } else if (type === 'openspec.auto_deliver.list') {
-                ws.emit({ type: 'openspec.auto_deliver.list_response', requestId: reqId, items: [] });
+                ws.emit({ type: 'openspec.auto_deliver.list_response', requestId: reqId, rows: [] });
               }
             }, 0);
           },
@@ -950,14 +980,14 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           onLatency() {},
           onPongLiveness() {},
           p2pListDiscussions() { const id = 'req-' + Math.random(); ws.send({ type: 'p2p.list_discussions', requestId: id }); return id; },
-          p2pReadDiscussion() { return 'req-' + Math.random(); },
+          p2pReadDiscussion(discId) { const id = 'req-' + Math.random(); ws.send({ type: 'p2p.read_discussion', id: discId, requestId: id }); return id; },
           p2pStatus() { return 'req-' + Math.random(); },
           subSessionRebuild() {},
           subSessionDetectShells() {},
           fsListDir(path) { const id = 'req-' + Math.random(); ws.send({ type: 'fs.ls', path, requestId: id }); return id; },
           fsReadFile(path) { const id = 'req-' + Math.random(); ws.send({ type: 'fs.read', path, requestId: id }); return id; },
           fsGitStatus(path) { const id = 'req-' + Math.random(); ws.send({ type: 'fs.git_status', path, requestId: id }); return id; },
-          fsGitDiff(path) { return 'req-' + Math.random(); },
+          fsGitDiff(path) { const id = 'req-' + Math.random(); ws.send({ type: 'fs.git_diff', path, requestId: id }); return id; },
           repoDetect(projectDir) { const id = 'req-' + Math.random(); ws.send({ type: 'repo.detect', projectDir, requestId: id }); return id; },
           repoListIssues(projectDir) { const id = 'req-' + Math.random(); ws.send({ type: 'repo.list_issues', projectDir, requestId: id }); return id; },
           repoListPRs(projectDir) { const id = 'req-' + Math.random(); ws.send({ type: 'repo.list_prs', projectDir, requestId: id }); return id; },
@@ -978,19 +1008,108 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       }
 
       const servers = [
-        { id: 'srv-mini', name: 'mini', remark: 'Mac Studio Build Host', status: 'online', version: '0.1.56', createdAt: Date.now() - 86400000, updatedAt: Date.now(), lastHeartbeatAt: Date.now(), boundMachineId: 'adef966c', privateDeviceBlocked: false },
-        { id: 'srv-211', name: '211', remark: 'Linux CI Node', status: 'offline', version: '0.1.55', createdAt: Date.now() - 172800000, updatedAt: Date.now() - 3600000, lastHeartbeatAt: Date.now() - 3600000, boundMachineId: '52875714' },
+        {
+          id: 'srv-mini',
+          name: 'mini',
+          remark: 'Mac Studio Build Host',
+          status: 'online',
+          version: '0.1.56',
+          createdAt: Date.now() - 86400000,
+          updatedAt: Date.now(),
+          lastHeartbeatAt: Date.now(),
+          boundMachineId: 'adef966c',
+          privateDeviceBlocked: false,
+          cliControlEnabled: true,
+          cliControlAutoUnlockEnabled: true,
+          cliControlTeamIds: ['grp-1'],
+          cliControlRuntimeStatus: 'pending',
+        },
+        {
+          id: 'srv-211',
+          name: '211',
+          remark: 'Linux CI Node',
+          status: 'offline',
+          version: '0.1.55',
+          createdAt: Date.now() - 172800000,
+          updatedAt: Date.now() - 3600000,
+          lastHeartbeatAt: Date.now() - 3600000,
+          boundMachineId: '52875714',
+        },
       ];
       const cliControl = {
         'srv-mini': {
-          enabled: true,
-          groups: [{ id: 'grp-1', name: 'Primary', description: 'Main dev sessions', enabled: true, members: ['deck_cd_brain', 'deck_sub_4y0g3g5t'] }],
+          availableTeams: [
+            { id: 'grp-1', name: 'Primary', displayPath: 'Org / Primary Dev' },
+            { id: 'grp-2', name: 'Ops', displayPath: 'Org / Ops Team' },
+          ],
+          hostHasBoundGroups: true,
+          runtimeStatus: 'pending',
+          loading: false,
+          loadAttempted: true,
         },
       };
       const subSessions = [
-        { id: 'deck_sub_4y0g3g5t', sessionName: 'deck_sub_4y0g3g5t', type: 'agy-sdk', runtimeType: 'transport', label: 'Ag4', state: 'working', cwd: '/repo', parentSession: 'deck_cd_brain', activeModel: 'claude-sonnet-4-6', requestedModel: 'claude-sonnet-4-6', ccSessionId: null, geminiSessionId: null, transportConfig: null },
+        { id: 'deck_sub_4y0g3g5t', sessionName: 'deck_sub_4y0g3g5t', type: 'claude-code-sdk', runtimeType: 'transport', label: 'Ag4', state: 'working', cwd: '/repo', parentSession: 'deck_cd_brain', activeModel: 'claude-sonnet-4-6', requestedModel: 'claude-sonnet-4-6', ccSessionId: null, geminiSessionId: null, transportConfig: null },
         { id: 'deck_sub_35014e02', sessionName: 'deck_sub_35014e02', type: 'codex-sdk', runtimeType: 'transport', label: 'Cx4', state: 'idle', cwd: '/repo', parentSession: 'deck_cd_brain', activeModel: 'gpt-5.4', requestedModel: 'gpt-5.4', ccSessionId: null, geminiSessionId: null, transportConfig: null },
       ];
+      const mainSessions = [
+        { name: 'deck_cd_brain', label: 'Brain', state: 'working', project: 'imcodes', projectDir: '/repo', agentType: 'claude-code-sdk', runtimeType: 'transport', activeModel: 'claude-opus-4-6' },
+      ];
+      const taskId = 'tsk_79a8f086de';
+      const baseBrief = '### Goal\\n- [x][ ] Audit contrast ratios across panels\\n- [x][x] Preserve dark remote desktop stages';
+      const nowMs = Date.now();
+      const sampleTaskSummary = {
+        taskId,
+        serverId: 'srv-mini',
+        serverName: 'mini',
+        brainSession: 'deck_cd_brain',
+        projectName: 'imcodes',
+        title: 'Light-Mode High-Craft Overhaul',
+        status: 'in_audit',
+        flags: [],
+        round: 2,
+        reworkCount: 1,
+        p0Count: 0,
+        isTerminal: false,
+        updatedAt: nowMs - 15000,
+        createdAt: nowMs - 600000,
+        brief: baseBrief,
+        liveSummary: 'Auditing all Desktop & Mobile light/dark component contrast.',
+        checklist: { total: 5, implemented: 5, audited: 4 },
+        executor: 'deck_sub_4y0g3g5t',
+        executorLabel: 'Ag4',
+        auditor: 'deck_sub_35014e02',
+        auditorLabel: 'Cx4',
+      };
+
+      const mixedDiscussion = {
+        id: 'disc-1',
+        fileId: 'light-mode-audit',
+        topic: 'Light Mode Multi-State Progress Audit',
+        state: 'running',
+        modeKey: 'audit',
+        currentRound: 2,
+        maxRounds: 4,
+        completedHops: 2,
+        totalHops: 5,
+        activeHop: 3,
+        activePhase: 'hop',
+        startedAt: nowMs - 95000,
+        hopStartedAt: nowMs - 18000,
+        hopStates: [
+          { hopIndex: 0, roundIndex: 0, session: 'Ag4', mode: 'audit', status: 'completed' },
+          { hopIndex: 1, roundIndex: 0, session: 'Cx4', mode: 'review', status: 'cancelled' },
+          { hopIndex: 2, roundIndex: 0, session: 'Brain', mode: 'decide', status: 'running' },
+          { hopIndex: 3, roundIndex: 0, session: 'Ag4', mode: 'verify', status: 'queued' },
+          { hopIndex: 4, roundIndex: 0, session: 'Cx4', mode: 'pass', status: 'queued' },
+        ],
+        nodes: [
+          { label: 'Ag4', displayLabel: 'Ag4', agentType: 'claude-code-sdk', mode: 'audit', phase: 'initial', status: 'done' },
+          { label: 'Cx2', displayLabel: 'Cx2', agentType: 'codex-sdk', mode: 'review', phase: 'hop', status: 'skipped' },
+          { label: 'Cx4', displayLabel: 'Cx4', agentType: 'codex-sdk', mode: 'review', phase: 'hop', status: 'active' },
+          { label: 'Brain', displayLabel: 'Brain', agentType: 'claude-code-sdk', mode: 'decide', phase: 'summary', status: 'pending' },
+        ],
+      };
 
       window.__IM = {
         initAppTheme,
@@ -1014,7 +1133,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   onLogout: () => {},
                   onOpenUsageSummary: () => {},
                   sharedEntries: [
-                    { id: 'sh-1', serverId: 'srv-mini', serverName: 'mini', target: { kind: 'main', sessionName: 'deck_cd_brain' }, targetLabel: 'Shared Brain', role: 'viewer', status: 'active' },
+                    { id: 'sh-1', serverId: 'srv-mini', serverName: 'mini', target: { kind: 'main', sessionName: 'deck_cd_brain' }, targetLabel: 'Shared Brain', role: 'participant', status: 'active' },
                   ],
                   sharedEntriesLoading: false,
                   sharedEntriesLoaded: true,
@@ -1022,7 +1141,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   openingSharedEntryId: null,
                   onOpenSharedEntry: () => {},
                   onRefreshSharedEntries: () => {},
-                  proUnlocked: true,
+                  proUnlocked: Boolean(opts.pro),
                   nativeProSupported: true,
                   onOpenPro: () => {},
                 }),
@@ -1082,6 +1201,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 h(ControlledNodeMachineMenu, {
                   anchorRef,
                   open: true,
+                  isSelectable: (m) => Boolean(m.execEnabled),
                   onClose: () => {},
                   onSelect: () => {},
                   onOpenInWindow: () => {},
@@ -1093,44 +1213,14 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               root
             );
           } else if (sceneId === '05-global-tasks-supervision') {
-            const taskId = 'tsk_79a8f086de';
-            const now = Date.now();
             globalTaskModeStore.setState({
               connected: true,
               connecting: false,
               loading: false,
               error: null,
-              servers: [
-                { id: 'srv-mini', name: 'mini', online: true, lastSeenAt: now },
-              ],
-              brains: [
-                { serverId: 'srv-mini', serverName: 'mini', sessionName: 'deck_cd_brain', projectName: 'imcodes', label: 'Brain', state: 'working', activeModel: 'claude-opus-4-6' },
-              ],
-              tasks: [
-                {
-                  taskId,
-                  serverId: 'srv-mini',
-                  serverName: 'mini',
-                  brainSession: 'deck_cd_brain',
-                  projectName: 'imcodes',
-                  title: 'Light-Mode High-Craft Overhaul',
-                  status: 'in_audit',
-                  flags: [],
-                  round: 2,
-                  reworkCount: 1,
-                  p0Count: 0,
-                  isTerminal: false,
-                  updatedAt: now - 15000,
-                  createdAt: now - 600000,
-                  brief: '### Goal\\n- [x][ ] Audit contrast ratios across panels\\n- [x][x] Preserve dark remote desktop stages',
-                  liveSummary: 'Auditing all Desktop & Mobile light/dark component contrast.',
-                  checklist: { total: 5, implemented: 5, audited: 4 },
-                  executor: 'deck_sub_4y0g3g5t',
-                  executorLabel: 'Ag4',
-                  auditor: 'deck_sub_35014e02',
-                  auditorLabel: 'Cx4',
-                },
-              ],
+              servers: [{ id: 'srv-mini', name: 'mini', online: true, lastSeenAt: nowMs }],
+              brains: [{ serverId: 'srv-mini', serverName: 'mini', sessionName: 'deck_cd_brain', projectName: 'imcodes', label: 'Brain', state: 'working', activeModel: 'claude-opus-4-6' }],
+              tasks: [sampleTaskSummary],
               stats: {
                 h24: { completedCount: 4, avgDurationMs: 185000 },
                 h48: { completedCount: 9, avgDurationMs: 210000 },
@@ -1145,7 +1235,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               hasAuthoritativeSnapshot: true,
               syncing: false,
               syncState: 'synced',
-              lastSyncedAt: now,
+              lastSyncedAt: nowMs,
               schemaVersion: 1,
               statusContractVersion: 1,
               projectionVersion: 1,
@@ -1158,13 +1248,13 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 [taskId]: {
                   taskId,
                   title: 'Light-Mode High-Craft Overhaul',
-                  brief: '### Goal\\n- [x][ ] Audit contrast ratios across panels\\n- [x][x] Preserve dark remote desktop stages',
+                  brief: baseBrief,
                   status: 'in_audit',
                   round: 2,
                   reworkCount: 1,
                   p0Count: 0,
-                  createdAt: now - 3600000,
-                  updatedAt: now - 30000,
+                  createdAt: nowMs - 3600000,
+                  updatedAt: nowMs - 30000,
                   executorSessionName: 'deck_sub_4y0g3g5t',
                   auditorSessionName: 'deck_sub_35014e02',
                   workspacePath: '/repo',
@@ -1176,15 +1266,15 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     flags: [],
                     executor: 'deck_sub_4y0g3g5t',
                     auditor: 'deck_sub_35014e02',
-                    brief: '### Goal\\n- [x][ ] Audit contrast ratios across panels\\n- [x][x] Preserve dark remote desktop stages',
+                    brief: baseBrief,
                     briefRevision: 'rev-2',
                     checklist: { total: 2, implemented: 2, audited: 1 },
                   },
                 },
               },
               assignments: {
-                a1: { assignmentId: 'a1', taskId, role: 'executor', sessionName: 'deck_sub_4y0g3g5t', label: 'Ag4', status: 'committed', updatedAt: now - 40000, head: '6e593b49' },
-                a2: { assignmentId: 'a2', taskId, role: 'auditor', sessionName: 'deck_sub_35014e02', label: 'Cx4', status: 'rework', updatedAt: now - 20000 },
+                a1: { assignmentId: 'a1', taskId, role: 'executor', sessionName: 'deck_sub_4y0g3g5t', label: 'Ag4', status: 'committed', updatedAt: nowMs - 40000, head: '4d067dce' },
+                a2: { assignmentId: 'a2', taskId, role: 'auditor', sessionName: 'deck_sub_35014e02', label: 'Cx4', status: 'rework', updatedAt: nowMs - 20000 },
               },
               eventsByTask: {},
               pools: [],
@@ -1194,7 +1284,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             };
             render(
               h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '1fr 380px') + ';gap:14px;' },
-                h(GlobalTaskModeView, { onExit: () => {}, onJumpToSession: () => {}, proUnlocked: true }),
+                h(GlobalTaskModeView, { onExit: () => {}, onJumpToSession: () => {}, proUnlocked: Boolean(opts.pro) }),
                 h('div', { style: 'position:relative;min-height:520px;' },
                   h(SupervisionTaskConsoleView, {
                     state: supState,
@@ -1208,37 +1298,99 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               ),
               root
             );
+          } else if (sceneId === '05b-global-task-brief-hud') {
+            render(
+              h(GlobalTaskBriefModal, {
+                task: sampleTaskSummary,
+                initialTab: 'checklist',
+                statusLabel: 'In Audit',
+                executorDisplay: 'Ag4',
+                auditorDisplay: 'Cx4',
+                onClose: () => {},
+                onJumpToSession: () => {},
+              }),
+              root
+            );
           } else if (sceneId === '06-cloud-docs-files') {
             render(
               h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '1fr 1fr') + ';gap:14px;padding:12px;' },
                 h(CloudDocsPanel, { initialTab: 'recent', companionAccounts: [], primaryAccount: { id: 'u-1', name: 'k1' } }),
-                h('div', { class: 'fb-preview-panel', style: 'min-height:420px;border:1px solid var(--light-border,rgba(148,163,184,0.2));border-radius:10px;padding:8px;' },
-                  h(FilePreviewPane, { path: 'src/styles-light.css', content: 'html[data-theme="light"] .chat-collab-card {\\n  background: #ffffff;\\n  color: #0f172a;\\n}' })
+                h('div', { class: 'fb-preview-panel', style: 'min-height:460px;border:1px solid var(--light-border,rgba(148,163,184,0.2));border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:8px;' },
+                  h(FileBrowser, {
+                    ws,
+                    mode: 'file-single',
+                    initialPath: '/repo',
+                    serverId: 'srv-mini',
+                    layout: 'panel',
+                    hideFooter: true,
+                    autoPreviewPreferDiff: true,
+                    initialPreview: {
+                      status: 'ok',
+                      path: '/repo/styles-light.css',
+                      content: 'html[data-theme="light"] .old { color: #334155; }',
+                      diff: sampleDiff,
+                      diffHtml: sampleDiffHtml,
+                    },
+                  })
                 )
               ),
               root
             );
           } else if (sceneId === '16-modals-file-browser') {
             render(
-              h(FileBrowser, { ws, mode: 'file-single', initialPath: '/repo', serverId: 'srv-mini', layout: 'inline', hideFooter: true }),
+              h(FileBrowser, {
+                ws,
+                mode: 'file-multi',
+                initialPath: '/repo',
+                serverId: 'srv-mini',
+                layout: 'modal',
+                alreadyInserted: [],
+                onInsertPath: () => {},
+                onConfirm: () => {},
+                onClose: () => {},
+              }),
               root
             );
           } else if (sceneId === '07-chat-cards-ask') {
             const longPrompt = Array.from({ length: 16 }, (_, i) => 'Line ' + (i + 1) + ': Verify folded gradient edge, contrast >= 4.5:1, and attachment error/retry row inside light user bubble.').join('\\n');
             const events = [
               {
-                eventId: 'ev-user-1',
+                eventId: 'ev-user-split',
                 type: 'user.message',
-                ts: Date.now() - 120000,
+                ts: nowMs - 160000,
                 payload: {
                   text: longPrompt + '\\n#1:(/repo/IMG_2374.png)\\n#2:(/repo/missing-shot.png)',
                   origin: 'user',
                 },
               },
               {
+                eventId: 'ev-user-text',
+                type: 'user.message',
+                ts: nowMs - 140000,
+                payload: { text: longPrompt, origin: 'user' },
+              },
+              {
+                eventId: 'ev-agent-text',
+                type: 'user.message',
+                ts: nowMs - 120000,
+                payload: { text: longPrompt, origin: 'agent' },
+              },
+              {
+                eventId: 'ev-user-pending',
+                type: 'user.message',
+                ts: nowMs - 110000,
+                payload: { text: longPrompt, origin: 'user', pending: true },
+              },
+              {
+                eventId: 'ev-user-failed',
+                type: 'user.message',
+                ts: nowMs - 105000,
+                payload: { text: longPrompt, origin: 'user', failed: true, failureReason: 'Network timeout' },
+              },
+              {
                 eventId: 'ev-collab-1',
                 type: 'user.message',
-                ts: Date.now() - 95000,
+                ts: nowMs - 95000,
                 payload: {
                   text: buildCollabInboundMessageText({
                     messageId: 'msg_demo1',
@@ -1252,32 +1404,17 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     toSession: 'deck_cd_brain',
                     toProject: 'imcodes',
                     body: 'Please inspect all Desktop and Mobile dual-theme screenshots under /tmp/.',
-                    createdAt: Date.now() - 95000,
-                    expiresAt: Date.now() + 3600000,
+                    createdAt: nowMs - 95000,
+                    expiresAt: nowMs + 3600000,
                   }),
-                },
-              },
-              {
-                eventId: 'ev-tp-1',
-                type: 'task_pair.event',
-                ts: Date.now() - 85000,
-                payload: {
-                  taskId: 'tsk_79a8f086de',
-                  title: 'Light-Mode High-Craft CSS & Dual-Theme Audit',
-                  verb: 'DISPATCH',
-                  toStatus: 'working',
-                  round: 1,
-                  executor: 'deck_sub_4y0g3g5t',
-                  auditor: 'deck_sub_35014e02',
-                  writer: 'deck_cd_brain',
                 },
               },
               {
                 eventId: 'ev-tp-2',
                 type: 'task_pair.event',
-                ts: Date.now() - 80000,
+                ts: nowMs - 80000,
                 payload: {
-                  taskId: 'tsk_79a8f086de',
+                  taskId,
                   title: 'Light-Mode High-Craft CSS & Dual-Theme Audit',
                   verb: 'READY_FOR_AUDIT',
                   toStatus: 'in_audit',
@@ -1285,13 +1422,27 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   executor: 'deck_sub_4y0g3g5t',
                   auditor: 'deck_sub_35014e02',
                   writer: 'deck_sub_4y0g3g5t',
+                  brief: baseBrief,
+                  checklist: { total: 2, implemented: 2, audited: 1 },
                 },
+              },
+              {
+                eventId: 'ev-tool-1',
+                type: 'tool.call',
+                ts: nowMs - 65000,
+                payload: { tool: 'Read', input: 'web/src/styles-light.css' },
+              },
+              {
+                eventId: 'ev-tool-1r',
+                type: 'tool.result',
+                ts: nowMs - 64000,
+                payload: { tool: 'Read', ok: true, output: 'OK' },
               },
               {
                 eventId: 'ev-asst-1',
                 type: 'assistant.text',
-                ts: Date.now() - 40000,
-                payload: { text: 'Verified inline cards, folded user bubbles, and code blocks match regular chat typography.' },
+                ts: nowMs - 40000,
+                payload: { text: 'Verified inline cards, folded user bubbles, pins bar, and code blocks match regular chat typography.' },
               },
             ];
             render(
@@ -1299,13 +1450,24 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 h('header', { class: 'session-header', style: 'display:flex;justify-content:space-between;align-items:center;padding:8px 12px;' },
                   h('div', { style: 'display:flex;gap:8px;align-items:center;' },
                     h('span', { class: 'session-title' }, 'deck_cd_brain'),
-                    h(ProPrestigeButton, { proUnlocked: true, onClick: () => {} })
+                    h(ProPrestigeButton, { proUnlocked: Boolean(opts.pro), onClick: () => {} })
                   ),
-                  h(FontPrefsDropdown, { prefs: DEFAULT_CHAT_FONT, onChange: () => {} })
+                  h('div', { style: 'display:flex;gap:8px;align-items:center;' },
+                    h(MessagePinsBar, {
+                      pins: [
+                        { id: 'pin-1', serverId: 'srv-mini', sessionName: 'deck_cd_brain', eventId: 'ev-asst-1', eventType: 'assistant.text', text: 'Keep dark remote desktop stages untouched.', createdAt: nowMs - 50000 },
+                      ],
+                      currentSessionName: 'deck_cd_brain',
+                      onLocate: () => {},
+                      onUnpin: () => {},
+                    }),
+                    h(FontPrefsDropdown, { prefs: DEFAULT_CHAT_FONT, onChange: () => {} })
+                  )
                 ),
                 h(ChatView, {
                   events,
                   loading: false,
+                  showToolCalls: false,
                   sessionState: 'idle',
                   sessionId: 'deck_cd_brain',
                   sessions: [{ name: 'deck_cd_brain', label: 'Brain', activeModel: 'claude-opus-4-6' }],
@@ -1369,67 +1531,140 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   daemonBadgeState: 'online',
                 }),
                 h(MobileServerMenu, { footer: h('span', null, 'zh-CN') },
-                  h('button', { class: 'mobile-server-menu-item active' }, 'mini (macOS)')
+                  h('button', { class: 'mobile-server-menu-item active' }, 'mini (macOS)'),
+                  h('button', { class: 'mobile-server-menu-item' }, '211 (Offline)'),
+                  h(MobileSharedEntriesMenu, {
+                    entries: [
+                      { id: 'sh-invite-1', serverId: 'srv-remote', serverName: 'shared-lab', target: { kind: 'main', sessionName: 'deck_lab_brain' }, targetLabel: 'Lab Brain', role: 'participant', status: 'active' },
+                    ],
+                    groupServers: [
+                      { id: 'srv-remote', name: 'shared-lab', isOwner: false, blockMyPrivateDevices: false },
+                    ],
+                    onOpen: () => {},
+                    onRefresh: () => {},
+                    onTogglePrivateDeviceBlock: () => {},
+                  })
                 )
               ),
               root
             );
-            // Emit real daemon.stats payload so .daemon-stats-trigger mounts and opens real DaemonStatsModal
+          } else if (sceneId === '08b-daemon-stats-modal') {
+            render(
+              h('div', { style: 'display:flex;flex-direction:column;gap:14px;padding:12px;' },
+                h(SubSessionBar, {
+                  subSessions,
+                  openIds: new Set(['deck_sub_4y0g3g5t']),
+                  maximizedIds: new Set(),
+                  desktopLayoutCapable: !opts.mobile,
+                  onOpen: () => {},
+                  onFocus: () => {},
+                  onClose: () => {},
+                  onRestart: () => {},
+                  ws,
+                  connected: true,
+                  onDiff: () => () => {},
+                  onHistory: () => {},
+                  serverId: 'srv-mini',
+                  daemonBadgeState: 'online',
+                })
+              ),
+              root
+            );
             setTimeout(() => {
               ws.emit({
                 type: 'daemon.stats',
                 daemonVersion: '0.1.56',
-                buildTime: '2026-12-16T00:00:00Z',
-                cpuPercent: 18.4,
-                memoryUsedMb: 712,
-                memoryTotalMb: 16384,
-                loadAvg: [1.12, 0.98, 0.85],
-                uptimeSec: 172800,
-                diskUsedGb: 142,
-                diskTotalGb: 512,
-                healthChecks: [
-                  { name: 'tmux', ok: true, detail: '3.4' },
-                  { name: 'sqlite', ok: true, detail: 'WAL healthy' },
+                cpu: 18.4,
+                memUsed: 4200 * 1024 * 1024,
+                memTotal: 16384 * 1024 * 1024,
+                load1: 1.12,
+                load5: 0.98,
+                load15: 0.85,
+                uptime: 172800,
+                disks: [
+                  { mount: '/Users', usedBytes: 142 * 1024 ** 3, totalBytes: 512 * 1024 ** 3, usedPercent: 27.7 },
+                  { mount: '/Volumes/Data', usedBytes: 860 * 1024 ** 3, totalBytes: 1024 * 1024 ** 3, usedPercent: 84.0 },
                 ],
                 directConnectivity: {
-                  state: 'ready',
-                  route: 'quic',
-                  latencyMs: 11,
-                  candidates: [{ type: 'host', address: '172.16.253.211:4433' }],
+                  availability: 'ready',
+                  capabilities: ['ice', 'quic'],
                 },
               });
-            }, 25);
+            }, 15);
           } else if (sceneId === '09-peer-skills-cron-discussions') {
+            const pinnedCtx = {
+              serverId: 'srv-mini',
+              ws,
+              t: (k, d) => d || k,
+              sessions: mainSessions,
+              subSessions,
+              activeSession: 'deck_cd_brain',
+              onSelectSession: () => {},
+              onSelectSubSession: () => {},
+            };
             render(
-              h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '1fr 1fr') + ';gap:14px;padding:12px;' },
-                h(PeerAuditAuditorChooser, {
-                  api: {
-                    state: {
-                      kind: 'chooser',
-                      reason: 'no_candidate',
-                      candidates: {
-                        revision: 'rev-1',
-                        candidates: [{
-                          sessionName: 'deck_sub_35014e02',
-                          sessionInstanceId: 'inst-1',
-                          runtimeEpoch: 'ep-1',
-                          label: 'Cx4',
-                          normalizedModelId: 'gpt-5.4',
-                          providerFamily: 'openai',
-                          eligible: true,
-                        }],
+              h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '320px 1fr 1fr') + ';gap:14px;padding:12px;' },
+                h(Sidebar, { collapsed: false, serverId: 'srv-mini', pinnedPanels: [] },
+                  h(SessionTree, {
+                    serverId: 'srv-mini',
+                    sessions: mainSessions,
+                    subSessions,
+                    activeSession: 'deck_cd_brain',
+                    unreadCounts: new Map([['deck_sub_4y0g3g5t', 2]]),
+                    proUnlocked: Boolean(opts.pro),
+                    nativeProSupported: true,
+                    onOpenPro: () => {},
+                    onSelectSession: () => {},
+                    onSelectSubSession: () => {},
+                  }),
+                  h('div', { style: 'padding:4px 10px;' }, h(R2RelayToggle, null)),
+                  h(SidebarPinnedPanel, {
+                    panel: { id: 'pin-sub-1', type: 'subsession', props: { sessionName: 'deck_sub_4y0g3g5t', label: 'Ag4' } },
+                    height: 150,
+                    onUnpin: () => {},
+                    onResize: () => {},
+                    ctx: pinnedCtx,
+                  })
+                ),
+                h('div', { style: 'display:flex;flex-direction:column;gap:12px;' },
+                  h('div', { class: 'menu-dropdown menu-dropdown-auto', style: 'position:static;display:block;' },
+                    h('button', { type: 'button', class: 'menu-item' }, '○ 关闭监督'),
+                    h('button', { type: 'button', class: 'menu-item menu-item-active' }, '● 自动监督 + 审计'),
+                    h('div', { class: 'menu-divider' }),
+                    h('button', { type: 'button', class: 'menu-item' }, '指定审计官'),
+                    h('button', { type: 'button', class: 'menu-item', disabled: true }, '暂停（只读权限）'),
+                    h('div', { class: 'menu-divider' }),
+                    h('button', { type: 'button', class: 'menu-item' }, '监督与审计设置')
+                  ),
+                  h(PeerAuditAuditorChooser, {
+                    api: {
+                      state: {
+                        kind: 'chooser',
+                        reason: 'no_candidate',
+                        candidates: {
+                          revision: 'rev-1',
+                          candidates: [{
+                            sessionName: 'deck_sub_35014e02',
+                            sessionInstanceId: 'inst-1',
+                            runtimeEpoch: 'ep-1',
+                            label: 'Cx4',
+                            normalizedModelId: 'gpt-5.4',
+                            providerFamily: 'openai',
+                            eligible: true,
+                          }],
+                        },
                       },
+                      start: () => {},
+                      confirmConsent: () => {},
+                      cancelConsent: () => {},
+                      selectCandidate: () => {},
+                      cancelChooser: () => {},
+                      acknowledgeResult: () => {},
+                      cancelPending: () => {},
                     },
-                    start: () => {},
-                    confirmConsent: () => {},
-                    cancelConsent: () => {},
-                    selectCandidate: () => {},
-                    cancelChooser: () => {},
-                    acknowledgeResult: () => {},
-                    cancelPending: () => {},
-                  },
-                  onClose: () => {},
-                }),
+                    onClose: () => {},
+                  })
+                ),
                 h(AgentSkillsPanel, { serverId: 'srv-mini' })
               ),
               root
@@ -1440,19 +1675,38 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 h('div', { style: 'min-height:420px;height:460px;display:flex;flex-direction:column;' },
                   h(CronManager, { serverId: 'srv-mini', projectName: 'imcodes', sessions: [{ name: 'deck_cd_brain', label: 'Brain', state: 'idle' }], activeSession: 'deck_cd_brain', ws })
                 ),
-                h('div', { style: 'min-height:420px;height:460px;display:flex;flex-direction:column;' },
-                  h(DiscussionsPage, {
-                    ws,
-                    initialSelectedId: 'disc-1',
-                    initialTab: 'team',
-                    serverId: 'srv-mini',
-                    liveDiscussions: [{ id: 'disc-1', topic: 'Light mode review', state: 'running', currentRound: 2, maxRounds: 3, participants: ['Ag4', 'Cx4'], updatedAt: Date.now() }],
-                  })
+                h('div', { style: 'min-height:420px;height:460px;display:flex;flex-direction:column;gap:8px;' },
+                  h(P2pProgressCard, {
+                    discussion: mixedDiscussion,
+                    mobile: Boolean(opts.mobile),
+                    onClick: () => {},
+                  }),
+                  h('div', { style: 'flex:1;min-height:260px;display:flex;flex-direction:column;' },
+                    h(DiscussionsPage, {
+                      ws,
+                      initialSelectedId: 'disc-1',
+                      initialTab: 'team',
+                      serverId: 'srv-mini',
+                      liveDiscussions: [mixedDiscussion],
+                    })
+                  )
                 ),
                 h(P2pComboManager, { customCombos: ['Ag4+Cx4'], onCustomCombosChange: () => {}, compact: false }),
                 h('div', { style: 'min-height:420px;display:flex;flex-direction:column;' },
                   h(UsageSummaryPage, { onBack: () => {} })
                 )
+              ),
+              root
+            );
+          } else if (sceneId === '09c-shared-context-memory') {
+            render(
+              h('div', { style: 'height:100vh;min-height:640px;display:flex;flex-direction:column;' },
+                h(SharedContextManagementPanel, {
+                  serverId: 'srv-mini',
+                  ws,
+                  activeProjectDir: '/repo',
+                  memoryProjectCandidates: [{ id: 'proj:imcodes', projectDir: '/repo', displayName: 'imcodes', status: 'resolved', canonicalRepoId: 'github.com/im4codes/imcodes' }],
+                })
               ),
               root
             );
@@ -1471,7 +1725,16 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 cwd: '/repo',
                 type: 'claude-code-sdk',
                 surface: 'supervision',
-                peerAuditSessions: [],
+                canControlAutomaticSupervision: true,
+                onAddPoolSession: () => {},
+                peerAuditSessions: subSessions.map((s) => ({
+                  sessionName: s.sessionName,
+                  label: s.label,
+                  type: s.type,
+                  parentSession: s.parentSession,
+                  activeModel: s.activeModel,
+                  state: s.state,
+                })),
                 onClose: () => {},
                 onSaved: () => {},
               }),
@@ -1482,6 +1745,33 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               h(VoiceOverlay, { open: true, onClose: () => {}, onSend: () => {}, autoStartListening: false, sessionLabel: 'Brain' }),
               root
             );
+          } else if (sceneId === '15b-voice-hold-hud') {
+            root.innerHTML = \`
+              <div class="voice-hold-hud voice-hold-hud-zone-send" data-zone="send" data-phase="recording">
+                <div class="voice-hold-hud-atmosphere" aria-hidden="true"></div>
+                <div class="voice-hold-hud-transcript-stage">
+                  <div class="voice-hold-hud-transcript">Verify press-and-hold speech overlay contrast across Light & Dark themes.</div>
+                </div>
+                <div class="voice-hold-hud-card">
+                  <div class="voice-hold-hud-header">
+                    <button type="button" class="voice-hold-hud-close" aria-label="Close">×</button>
+                    <span class="voice-hold-hud-service" data-testid="voice-hold-service-badge">Apple Speech</span>
+                    <span class="voice-hold-hud-recognizing is-recognizing">正在识别</span>
+                    <div class="voice-hold-hud-waveform">
+                      <span class="voice-hold-hud-bar" style="height:12px;"></span>
+                      <span class="voice-hold-hud-bar" style="height:18px;"></span>
+                      <span class="voice-hold-hud-bar" style="height:10px;"></span>
+                    </div>
+                  </div>
+                  <div class="voice-hold-hud-active-hint">松开发送 · 左滑取消 · 右滑编辑</div>
+                  <div class="voice-hold-hud-zones">
+                    <div class="voice-hold-zone voice-hold-zone-cancel"><span class="voice-hold-zone-label">取消</span></div>
+                    <div class="voice-hold-zone voice-hold-zone-send is-active"><span class="voice-hold-zone-label">发送</span></div>
+                    <div class="voice-hold-zone voice-hold-zone-edit"><span class="voice-hold-zone-label">转入编辑</span></div>
+                  </div>
+                </div>
+              </div>
+            \`;
           } else if (sceneId === '10-dark-stages-preserved') {
             root.innerHTML = \`
               <div style="padding:16px;display:flex;flex-direction:column;gap:14px;">
@@ -1548,7 +1838,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   }
                   return cur;
                 }
-                return (opts && opts.defaultValue) || String(key);
+                return (typeof opts === 'string' ? opts : (opts && opts.defaultValue)) || String(key);
               }
               export const useTranslation = () => ({ t: lookup, i18n: { language: 'zh-CN', resolvedLanguage: 'zh-CN', changeLanguage: async () => {} } });
               export const Trans = ({ i18nKey, children }) => children || lookup(i18nKey || '');
@@ -1582,31 +1872,65 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     });
 
     const bundleJs = bundleResult.outputFiles[0].text;
-    const baseStyleBlock = `${stylesCss}\n${briefCss}\n${daemonRdCss}\n${rdAccessCss}\n${rdWorkspaceCss}`;
-    const hostHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style id="imcodes-base-css">${baseStyleBlock}</style><style id="imcodes-light-css">${lightCss}</style></head><body style="margin:0;"><div id="app-layout" class="layout"><div id="scene-root" style="flex:1;min-width:0;min-height:100vh;display:flex;flex-direction:column;"></div></div><script>${bundleJs}</script></body></html>`;
+    const componentCss = `${daemonRdCss}\n${rdAccessCss}\n${rdWorkspaceCss}`;
+    // Exact production load order matching web/src/main.tsx:31-34
+    const hostHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style id="imcodes-core-css">${stylesCss}</style><style id="imcodes-light-css">${lightCss}</style><style id="imcodes-brief-css">${briefCss}</style><style id="imcodes-component-css">${componentCss}</style></head><body style="margin:0;"><div id="app-layout" class="layout"><div id="scene-root" style="flex:1;min-width:0;min-height:100vh;display:flex;flex-direction:column;"></div></div><script>${bundleJs}</script></body></html>`;
 
     const browser = await chromium.launch({ executablePath, headless: true });
-    const screenshotIndex: Array<{ scene: string; mode: string; path: string }> = [];
+    const screenshotIndex: Array<{ scene: string; mode: string; pro: boolean; path: string }> = [];
 
-    const sceneConfigs = [
-      { id: '01-dashboard-servers', pro: true, desktop: true, mobile: true },
-      { id: '02-settings-downloads', pro: false, desktop: true, mobile: true },
-      { id: '03-repo-workspace', pro: false, desktop: true, mobile: false },
-      { id: '04-controlled-nodes-menu', pro: true, desktop: true, mobile: true },
-      { id: '05-global-tasks-supervision', pro: true, desktop: true, mobile: true },
-      { id: '06-cloud-docs-files', pro: false, desktop: true, mobile: false },
-      { id: '07-chat-cards-ask', pro: true, desktop: true, mobile: true },
-      { id: '08-subsession-daemon-settings', pro: false, desktop: true, mobile: true },
-      { id: '09-peer-skills-cron-discussions', pro: true, desktop: true, mobile: false },
-      { id: '09b-cron-discussions-usage', pro: true, desktop: true, mobile: false },
-      { id: '10-dark-stages-preserved', pro: false, desktop: true, mobile: false, isDarkStageOnly: true },
-      { id: '11-modals-downloads', pro: false, desktop: true, mobile: true },
-      { id: '12-modals-ask', pro: false, desktop: true, mobile: true },
-      { id: '13-modals-doc-share', pro: false, desktop: true, mobile: true },
-      { id: '14-modals-session-settings', pro: false, desktop: true, mobile: true },
-      { id: '15-modals-voice-overlay', pro: false, desktop: true, mobile: true },
-      { id: '16-modals-file-browser', pro: false, desktop: true, mobile: true },
+    const sceneConfigs: Array<{ id: string; proVariants: boolean[]; isDarkStageOnly?: boolean }> = [
+      { id: '01-dashboard-servers', proVariants: [false, true] },
+      { id: '02-settings-downloads', proVariants: [false, true] },
+      { id: '03-repo-workspace', proVariants: [false] },
+      { id: '04-controlled-nodes-menu', proVariants: [true] },
+      { id: '05-global-tasks-supervision', proVariants: [false, true] },
+      { id: '05b-global-task-brief-hud', proVariants: [true] },
+      { id: '06-cloud-docs-files', proVariants: [false] },
+      { id: '07-chat-cards-ask', proVariants: [false, true] },
+      { id: '08-subsession-daemon-settings', proVariants: [false] },
+      { id: '08b-daemon-stats-modal', proVariants: [false] },
+      { id: '09-peer-skills-cron-discussions', proVariants: [true] },
+      { id: '09b-cron-discussions-usage', proVariants: [false, true] },
+      { id: '09c-shared-context-memory', proVariants: [false] },
+      { id: '10-dark-stages-preserved', proVariants: [false], isDarkStageOnly: true },
+      { id: '11-modals-downloads', proVariants: [false] },
+      { id: '12-modals-ask', proVariants: [false] },
+      { id: '13-modals-doc-share', proVariants: [false] },
+      { id: '14-modals-session-settings', proVariants: [false, true] },
+      { id: '15-modals-voice-overlay', proVariants: [false] },
+      { id: '15b-voice-hold-hud', proVariants: [false] },
+      { id: '16-modals-file-browser', proVariants: [false] },
     ];
+
+    const supervisorDefaultsPayload = {
+      defaults: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [
+            { capabilityId: 'cap:claude-code-sdk:claude-sonnet-4-6', agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: 'claude-sonnet-4-6', role: 'executor' },
+          ],
+        },
+        economyTaskPool: {
+          configs: [
+            { capabilityId: 'cap:codex-sdk:gpt-5.4', agentType: 'codex-sdk', providerFamily: 'openai', runtimeType: 'transport', model: 'gpt-5.4', role: 'executor' },
+          ],
+        },
+      },
+      accountDefaults: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [
+            { capabilityId: 'cap:claude-code-sdk:claude-sonnet-4-6', agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: 'claude-sonnet-4-6', role: 'executor' },
+          ],
+        },
+        economyTaskPool: { configs: [] },
+      },
+      deviceDefaults: null,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: true,
+    };
 
     try {
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -1626,10 +1950,31 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             contentType: 'application/json',
             body: JSON.stringify({
               machines: [
-                { serverId: 'srv-mini', nodeId: '2519154400', refName: 'mini', displayName: 'mini (macOS)', online: true, os: 'darwin', edition: 'pro', version: '0.1.56', groupId: 'grp-prod', groupName: 'Prod', capabilities: { remoteDesktop: true, remoteExec: true } },
-                { serverId: 'srv-win', nodeId: '7454097385', refName: 'office-win', displayName: 'office-win', online: true, os: 'windows', edition: 'enterprise', version: '0.1.55', outdated: true, groupId: 'grp-prod', groupName: 'Prod', capabilities: { remoteDesktop: true, remoteExec: true } },
+                { serverId: 'srv-mini', nodeId: '2519154400', refName: 'mini', displayName: 'mini (macOS)', online: true, execEnabled: true, os: 'darwin', edition: 'pro', version: '0.1.56', groupId: 'grp-prod', groupName: 'Prod', capabilities: [] },
+                { serverId: 'srv-win', nodeId: '7454097385', refName: 'office-win', displayName: 'office-win (disabled)', online: true, execEnabled: false, os: 'windows', edition: 'enterprise', version: '0.1.55', outdated: true, groupId: 'grp-prod', groupName: 'Prod', capabilities: [] },
               ],
             }),
+          });
+          return;
+        }
+        if (url.pathname.includes('/supervision/execution-pool-catalog')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              sessions: [
+                { sessionName: 'deck_sub_4y0g3g5t', parentSession: 'deck_cd_brain', type: 'claude-code-sdk', runtimeType: 'transport', label: 'Ag4', activeModel: 'claude-sonnet-4-6', providerId: 'anthropic', ccPresetId: null, capabilityId: 'cap:claude-code-sdk:claude-sonnet-4-6', ownerCatalog: true },
+                { sessionName: 'deck_sub_35014e02', parentSession: 'deck_cd_brain', type: 'codex-sdk', runtimeType: 'transport', label: 'Cx4', activeModel: 'gpt-5.4', providerId: 'openai', ccPresetId: null, capabilityId: 'cap:codex-sdk:gpt-5.4', ownerCatalog: true },
+              ],
+            }),
+          });
+          return;
+        }
+        if (url.pathname.includes('/supervision/defaults')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify(supervisorDefaultsPayload),
           });
           return;
         }
@@ -1687,6 +2032,38 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           });
           return;
         }
+        if (url.pathname.includes('/tasks/') && url.pathname.endsWith('/brief')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              taskId: 'tsk_79a8f086de',
+              brief: '### Goal\\n- [x][ ] Audit contrast ratios across panels\\n- [x][x] Preserve dark remote desktop stages',
+              briefRevision: 'rev-2',
+              checklist: { total: 2, implemented: 2, audited: 1 },
+              lastAudit: { verb: 'REWORK', round: 1, blocking: ['P0'] },
+            }),
+          });
+          return;
+        }
+        if (url.pathname.startsWith('/api/shared-context/runtime-config') || url.pathname.includes('/shared-context/runtime-config')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              config: {
+                enabled: true,
+                modelSelectionMode: 'manual',
+                primaryBackend: 'claude-code-sdk',
+                primaryModel: 'claude-sonnet-4-6',
+                backupBackend: 'codex-sdk',
+                backupModel: 'gpt-5.4',
+              },
+            }),
+          });
+          return;
+        }
         if (url.pathname.startsWith('/api/cloud-docs')) {
           await route.fulfill({
             status: 200,
@@ -1698,7 +2075,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               sharedFolders: [],
               sharedDocs: [],
               teams: [],
-              recentItems: [],
+              recentItems: [{ id: 'cdoc_demo1', name: 'Light-Mode-Audit.md', kind: 'md', size: 4210, updatedAt: Date.now() - 120000, serverName: 'mini' }],
             }),
           });
           return;
@@ -1762,13 +2139,21 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       const waitFrame = () => page.evaluate(async () => {
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         for (const anim of document.getAnimations({ subtree: true })) {
-          try { anim.finish(); } catch {}
+          try {
+            const iters = anim.effect?.getComputedTiming().iterations;
+            if (iters === Infinity) {
+              anim.pause();
+              anim.currentTime = 0;
+            } else {
+              anim.finish();
+            }
+          } catch {}
         }
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       });
 
       const interactScene = async (sceneId: string) => {
-        await page.evaluate(() => new Promise((r) => setTimeout(r, 60)));
+        await page.evaluate(() => new Promise((r) => setTimeout(r, 80)));
         if (sceneId === '05-global-tasks-supervision') {
           await page.evaluate(() => {
             const briefBtn = document.querySelector('.supervision-task-console-task .task-pair-brief-toggle, .supervision-task-console-task button') as HTMLElement | null;
@@ -1779,12 +2164,21 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           await page.evaluate(() => {
             const chip = document.querySelector('.task-pair-event-card .task-pair-chip, .task-pair-event-card button') as HTMLElement | null;
             if (chip && !document.querySelector('.task-pair-card-body')) chip.click();
+            const pinTrig = document.querySelector('[data-testid="message-pins-trigger"]') as HTMLElement | null;
+            if (pinTrig && !document.querySelector('.message-pins-panel')) pinTrig.click();
           });
           await waitFrame();
-        } else if (sceneId === '08-subsession-daemon-settings') {
+        } else if (sceneId === '08b-daemon-stats-modal') {
           await page.evaluate(() => {
             const trig = document.querySelector('.daemon-stats-trigger') as HTMLElement | null;
             if (trig && !document.querySelector('.daemon-details-panel')) trig.click();
+          });
+          await waitFrame();
+        } else if (sceneId === '09c-shared-context-memory') {
+          await page.evaluate(() => {
+            for (const det of Array.from(document.querySelectorAll('.shared-context-shell-tech details'))) {
+              (det as HTMLDetailsElement).open = true;
+            }
           });
           await waitFrame();
         }
@@ -1792,8 +2186,15 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
 
       const collectDomSnapshot = () => page.evaluate(() => {
         function isVisible(el: Element): boolean {
+          const det = el.closest('details');
+          if (det && !det.open && !el.closest('summary')) return false;
           const cs = getComputedStyle(el);
-          if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+          if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+          let cur: Element | null = el;
+          while (cur) {
+            if (Number(getComputedStyle(cur).opacity) === 0) return false;
+            cur = cur.parentElement;
+          }
           const r = el.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
         }
@@ -1802,22 +2203,42 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           if (!m) return [0, 0, 0, 0];
           return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
         }
-        function effectiveBg(el: Element): [number, number, number] {
-          const chain: Array<[number, number, number, number]> = [];
+        function blendRgb(fg: [number, number, number, number], bg: [number, number, number]): [number, number, number] {
+          const a = fg[3];
+          return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a)];
+        }
+        // CSS stacking/group-opacity exact compositing: renders each ancestor surface bottom-up and
+        // applies each layer's own CSS opacity to its composed subtree over parent canvas.
+        function resolveCompositedColors(el: Element, fgStr: string): { fg: [number, number, number]; bg: [number, number, number] } {
+          const ancestors: Element[] = [];
           let cur: Element | null = el;
           while (cur) {
-            const rgba = parseRgba(getComputedStyle(cur).backgroundColor);
-            if (rgba[3] > 0) chain.push(rgba);
-            if (rgba[3] >= 0.99) break;
+            ancestors.push(cur);
             cur = cur.parentElement;
           }
+          ancestors.reverse(); // html -> ... -> el
           const isDark = document.documentElement.dataset.theme !== 'light';
-          let out: [number, number, number] = isDark ? [10, 14, 20] : [245, 247, 250];
-          for (let i = chain.length - 1; i >= 0; i--) {
-            const [r, g, b, a] = chain[i];
-            out = [r * a + out[0] * (1 - a), g * a + out[1] * (1 - a), b * a + out[2] * (1 - a)];
+          const rootBg: [number, number, number] = isDark ? [10, 14, 20] : [245, 247, 250];
+          const fgRgba = parseRgba(fgStr);
+
+          function renderSubtreeAt(idx: number, outerBg: [number, number, number], withText: boolean): [number, number, number] {
+            if (idx >= ancestors.length) {
+              return withText ? blendRgb(fgRgba, outerBg) : outerBg;
+            }
+            const node = ancestors[idx];
+            const cs = getComputedStyle(node);
+            const nodeOpacity = Math.max(0, Math.min(1, Number(cs.opacity ?? '1')));
+            const bgRgba = parseRgba(cs.backgroundColor);
+            const localBg = bgRgba[3] > 0 ? blendRgb(bgRgba, outerBg) : outerBg;
+            const innerRendered = renderSubtreeAt(idx + 1, localBg, withText);
+            if (nodeOpacity >= 0.999) return innerRendered;
+            return blendRgb([innerRendered[0], innerRendered[1], innerRendered[2], nodeOpacity], outerBg);
           }
-          return out;
+
+          return {
+            bg: renderSubtreeAt(0, rootBg, false),
+            fg: renderSubtreeAt(0, rootBg, true),
+          };
         }
         function lum([r, g, b]: [number, number, number]): number {
           const f = (v: number) => {
@@ -1830,13 +2251,18 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           const l1 = lum(a), l2 = lum(b);
           return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
         }
+
         const DARK_EXEMPT = '.remote-desktop-stage, .remote-desktop-floating-shell, .remote-desktop-toolbar-shell, .remote-desktop-toolbar, .remote-desktop-header, .remote-desktop-footer, .xterm, .remote-desktop-wall-picture, .remote-desktop-guest-video';
+        const isLightTheme = document.documentElement.dataset.theme === 'light';
         const all = Array.from(document.querySelectorAll('body *'))
           .filter((el) => !['SCRIPT', 'STYLE', 'HEAD', 'TITLE', 'META', 'LINK'].includes(el.tagName))
           .filter(isVisible);
         const signature: Array<{ tag: string; cls: string; color: string; bg: string; bgImg: string; borderTop: string }> = [];
         const contrastIssues: Array<{ sel: string; text: string; fg: string; bg: string; ratio: number }> = [];
+        const darkSurfaceIssues: Array<{ sel: string; bg: string; lum: number }> = [];
         const darkStageMetrics: Array<{ sel: string; bgLum: number; textContrast: number }> = [];
+
+        const SURFACE_SELECTOR = '[class*="-panel"], [class*="-card"], [class*="-dialog"], [class*="-modal"], [class*="-drawer"], [class*="-menu"], [class*="-dropdown"], [class*="-shell"], [class*="-strip"], [class*="-header"], [class*="-footer"], .discussions-progress-segment, .controlled-node-quick-row, input, select, textarea, button';
 
         for (const el of all) {
           const cs = getComputedStyle(el);
@@ -1850,158 +2276,374 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           });
           if (el.closest(DARK_EXEMPT)) {
             if (el.matches('.remote-desktop-stage, .remote-desktop-floating-shell, .remote-desktop-toolbar-shell, .remote-desktop-toolbar, .remote-desktop-header, .remote-desktop-footer, .xterm')) {
-              const bgRgb = effectiveBg(el);
-              const fgRaw = parseRgba(cs.color);
+              const { bg, fg } = resolveCompositedColors(el, cs.color);
               darkStageMetrics.push({
                 sel: el.className,
-                bgLum: lum(bgRgb),
-                textContrast: contrast([fgRaw[0], fgRaw[1], fgRaw[2]], bgRgb),
+                bgLum: lum(bg),
+                textContrast: contrast(fg, bg),
               });
             }
             continue;
           }
+
+          if (isLightTheme && el.matches(SURFACE_SELECTOR) && !el.closest('.pro-prestige-btn')) {
+            const selfBgRgba = parseRgba(cs.backgroundColor);
+            if (selfBgRgba[3] > 0.25) {
+              const { bg } = resolveCompositedColors(el, cs.color);
+              const bgL = lum(bg);
+              const isSaturatedBrandButton = el.matches('button:not(:disabled)') && (Math.max(bg[0], bg[1], bg[2]) - Math.min(bg[0], bg[1], bg[2]) >= 80);
+              const isIntentionalAccentControl = isSaturatedBrandButton || el.matches('.btn-primary:not(:disabled), .is-primary:not(:disabled), .is-copied, .cloud-docs-btn.is-primary:not(:disabled), .voice-hold-zone-cancel.is-active, .voice-hold-zone-send.is-active, .voice-hold-zone-edit.is-active, .voice-overlay-send:not(:disabled), .tab.active, .session-tab-seq, .global-task-brief-hud-btn-primary, .subsession-close-all-strip:not(:disabled), [aria-pressed="true"]') || el.closest('button[aria-pressed="true"]');
+              if (!isIntentionalAccentControl && bgL < 0.24) {
+                darkSurfaceIssues.push({
+                  sel: `${el.tagName.toLowerCase()}.${String(el.className || '').trim().split(/\s+/).filter(Boolean).join('.')}`,
+                  bg: `rgb(${Math.round(bg[0])},${Math.round(bg[1])},${Math.round(bg[2])})`,
+                  lum: Number(bgL.toFixed(3)),
+                });
+              }
+            }
+          }
+
+          const checks: Array<{ text: string; fgStr: string; kind: string }> = [];
           const directText = Array.from(el.childNodes)
             .filter((n) => n.nodeType === 3 && (n.textContent || '').trim().length > 0)
             .map((n) => (n.textContent || '').trim())
             .join(' ');
-          if (!directText) continue;
-          const fgRaw = parseRgba(cs.color);
-          const bgRgb = effectiveBg(el);
-          const fgComposite: [number, number, number] = [
-            fgRaw[0] * fgRaw[3] + bgRgb[0] * (1 - fgRaw[3]),
-            fgRaw[1] * fgRaw[3] + bgRgb[1] * (1 - fgRaw[3]),
-            fgRaw[2] * fgRaw[3] + bgRgb[2] * (1 - fgRaw[3]),
-          ];
-          const ratio = contrast(fgComposite, bgRgb);
-          const minRequired = 4.5;
-          if (ratio < minRequired) {
-            contrastIssues.push({
-              sel: `${el.tagName.toLowerCase()}.${String(el.className || '').trim().split(/\s+/).filter(Boolean).join('.')}`,
-              text: directText.slice(0, 60),
-              fg: cs.color,
-              bg: `rgb(${Math.round(bgRgb[0])},${Math.round(bgRgb[1])},${Math.round(bgRgb[2])})`,
-              ratio: Number(ratio.toFixed(2)),
-            });
+          if (directText) checks.push({ text: directText, fgStr: cs.color, kind: 'text' });
+
+          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+            if (el.value.trim()) {
+              checks.push({ text: el.value.trim(), fgStr: cs.color, kind: 'value' });
+            } else if (el.placeholder.trim()) {
+              const phColor = getComputedStyle(el, '::placeholder').color;
+              checks.push({ text: el.placeholder.trim(), fgStr: phColor || cs.color, kind: 'placeholder' });
+            }
+          } else if (el instanceof HTMLSelectElement) {
+            const optText = el.selectedOptions[0]?.text?.trim() || '';
+            if (optText) checks.push({ text: optText, fgStr: cs.color, kind: 'select' });
+          }
+
+          for (const chk of checks) {
+            const { fg, bg } = resolveCompositedColors(el, chk.fgStr);
+            const ratio = contrast(fg, bg);
+            if (ratio < 4.5) {
+              contrastIssues.push({
+                sel: `${el.tagName.toLowerCase()}.${String(el.className || '').trim().split(/\s+/).filter(Boolean).join('.')}[${chk.kind}]`,
+                text: chk.text.slice(0, 60),
+                fg: `rgb(${Math.round(fg[0])},${Math.round(fg[1])},${Math.round(fg[2])})`,
+                bg: `rgb(${Math.round(bg[0])},${Math.round(bg[1])},${Math.round(bg[2])})`,
+                ratio: Number(ratio.toFixed(2)),
+              });
+            }
           }
         }
-        return { count: all.length, signature, contrastIssues, darkStageMetrics };
+        return { count: all.length, signature, contrastIssues, darkSurfaceIssues, darkStageMetrics };
       });
 
-      const allContrastIssues: Array<{ scene: string; viewport: string; sel: string; text: string; fg: string; bg: string; ratio: number }> = [];
+      const allContrastIssues: Array<{ scene: string; viewport: string; pro: boolean; sel: string; text: string; fg: string; bg: string; ratio: number }> = [];
+      const allDarkSurfaceIssues: Array<{ scene: string; viewport: string; pro: boolean; sel: string; bg: string; lum: number }> = [];
 
       for (const sc of sceneConfigs) {
-        const viewports: Array<{ key: 'desktop' | 'mobile'; width: number; height: number; mobile: boolean }> = [];
-        if (sc.desktop) viewports.push({ key: 'desktop', width: 1440, height: 900, mobile: false });
-        if (sc.mobile) viewports.push({ key: 'mobile', width: 390, height: 844, mobile: true });
+        const viewports: Array<{ key: 'desktop' | 'mobile'; width: number; height: number; mobile: boolean }> = [
+          { key: 'desktop', width: 1440, height: 900, mobile: false },
+          { key: 'mobile', width: 390, height: 844, mobile: true },
+        ];
 
-        for (const vp of viewports) {
-          await page.setViewportSize({ width: vp.width, height: vp.height });
+        for (const pro of sc.proVariants) {
+          for (const vp of viewports) {
+            await page.setViewportSize({ width: vp.width, height: vp.height });
 
-          // 1. TRUE DARK BASELINE (#imcodes-light-css disabled, data-theme unset)
-          await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
-          await page.evaluate(async ({ id, mobile, pro }) => {
-            for (const child of Array.from(document.body.children)) {
-              if (child.id !== 'app-layout' && child.tagName !== 'SCRIPT') child.remove();
-            }
-            const lightEl = document.getElementById('imcodes-light-css') as HTMLStyleElement | null;
-            if (lightEl) lightEl.disabled = true;
-            document.documentElement.removeAttribute('data-theme');
-            document.documentElement.classList.toggle('pro-unlocked', Boolean(pro));
-            document.documentElement.classList.toggle('native-mac-desktop', !mobile && Boolean(pro));
-            if (mobile) {
-              document.documentElement.setAttribute('data-native-platform', 'ios');
-              document.documentElement.classList.add('native-ios-mac');
-            } else {
-              document.documentElement.removeAttribute('data-native-platform');
-              document.documentElement.classList.remove('native-ios-mac');
-            }
-            await (window as unknown as { __IM: { mountScene: (s: string, o: Record<string, unknown>) => Promise<void> } }).__IM.mountScene(id, { mobile, pro });
-          }, { id: sc.id, mobile: vp.mobile, pro: sc.pro });
-          await waitFrame();
-          await interactScene(sc.id);
-          const trueDarkBaseline = await collectDomSnapshot();
-          expect(trueDarkBaseline.count, `[${sc.id}/${vp.key}] rendered empty DOM`).toBeGreaterThan(3);
+            // 1. TRUE DARK BASELINE (#imcodes-light-css disabled, data-theme unset)
+            await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+            await page.evaluate(async ({ id, mobile, pro }) => {
+              for (const child of Array.from(document.body.children)) {
+                if (child.id !== 'app-layout' && child.tagName !== 'SCRIPT') child.remove();
+              }
+              const lightEl = document.getElementById('imcodes-light-css') as HTMLStyleElement | null;
+              if (lightEl) lightEl.disabled = true;
+              document.documentElement.removeAttribute('data-theme');
+              document.documentElement.classList.toggle('pro-unlocked', Boolean(pro));
+              document.documentElement.classList.toggle('native-mac-desktop', !mobile && Boolean(pro));
+              if (mobile) {
+                document.documentElement.setAttribute('data-native-platform', 'ios');
+                document.documentElement.classList.add('native-ios-mac');
+              } else {
+                document.documentElement.removeAttribute('data-native-platform');
+                document.documentElement.classList.remove('native-ios-mac');
+              }
+              await (window as unknown as { __IM: { mountScene: (s: string, o: Record<string, unknown>) => Promise<void> } }).__IM.mountScene(id, { mobile, pro });
+            }, { id: sc.id, mobile: vp.mobile, pro });
+            await waitFrame();
+            await interactScene(sc.id);
+            const trueDarkBaseline = await collectDomSnapshot();
+            expect(trueDarkBaseline.count, `[${sc.id}/${vp.key}/pro=${pro}] rendered empty DOM`).toBeGreaterThan(3);
 
-          // 2. EXPLICIT data-theme="dark" (#imcodes-light-css enabled) -> must match True Dark Baseline 100%
-          await page.evaluate(() => {
-            const lightEl = document.getElementById('imcodes-light-css') as HTMLStyleElement | null;
-            if (lightEl) lightEl.disabled = false;
-            document.documentElement.dataset.theme = 'dark';
-          });
-          await waitFrame();
-          const explicitDarkSnap = await collectDomSnapshot();
-          expect(explicitDarkSnap.signature, `[${sc.id}/${vp.key}] explicit dark leaked styles-light.css`).toEqual(trueDarkBaseline.signature);
-          const darkShotPath = `/tmp/dark-verify-${sc.id}-${vp.key}${sc.pro ? '-pro' : ''}.png`;
-          await page.screenshot({ path: darkShotPath, fullPage: true });
-          screenshotIndex.push({ scene: sc.id, mode: `dark-${vp.key}`, path: darkShotPath });
-
-          // 3. UNSET data-theme in dark OS (#imcodes-light-css enabled) -> must match True Dark Baseline 100%
-          await page.evaluate(() => {
-            document.documentElement.removeAttribute('data-theme');
-          });
-          await waitFrame();
-          const unsetDarkSnap = await collectDomSnapshot();
-          expect(unsetDarkSnap.signature, `[${sc.id}/${vp.key}] unset dark leaked styles-light.css`).toEqual(trueDarkBaseline.signature);
-
-          // 4. LIGHT MODE (both explicit data-theme="light" and OS colorScheme="light")
-          await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
-          await page.evaluate(() => {
-            document.documentElement.dataset.theme = 'light';
-          });
-          await waitFrame();
-          const lightSnap = await collectDomSnapshot();
-          const lightShotPath = `/tmp/light-verify-${sc.id}-${vp.key}${sc.pro ? '-pro' : ''}.png`;
-          const lightShotBuf = await page.screenshot({ path: lightShotPath, fullPage: true });
-          screenshotIndex.push({ scene: sc.id, mode: `light-${vp.key}`, path: lightShotPath });
-
-          if (sc.id === '07-chat-cards-ask') {
-            const chatAudit = await page.evaluate(() => {
-              const fold = document.querySelector('.chat-user.chat-user-origin-user .chat-user-message-fold.is-folded');
-              const foldToggle = document.querySelector('.chat-user.chat-user-origin-user .chat-user-message-fold-toggle');
-              const imgError = document.querySelector('.chat-local-image-preview-error');
-              const collab = document.querySelector('.chat-collab-card');
-              const taskCard = document.querySelector('.task-pair-event-card');
-              const taskBody = document.querySelector('.task-pair-card-body');
-              const rect = fold ? fold.getBoundingClientRect() : null;
-              return {
-                hasFold: Boolean(fold),
-                hasFoldToggle: Boolean(foldToggle),
-                hasImgError: Boolean(imgError),
-                hasCollab: Boolean(collab),
-                hasTaskCard: Boolean(taskCard),
-                hasTaskBody: Boolean(taskBody),
-                foldBottomSample: rect ? { x: rect.left + rect.width * 0.5, y: rect.bottom - 4 } : null,
-              };
+            // 2. EXPLICIT data-theme="dark" (#imcodes-light-css enabled) -> parity + dark contrast non-regression
+            await page.evaluate(() => {
+              const lightEl = document.getElementById('imcodes-light-css') as HTMLStyleElement | null;
+              if (lightEl) lightEl.disabled = false;
+              document.documentElement.dataset.theme = 'dark';
             });
-            expect(chatAudit.hasFold && chatAudit.hasFoldToggle && chatAudit.hasImgError && chatAudit.hasCollab && chatAudit.hasTaskCard && chatAudit.hasTaskBody, `[07/${vp.key}] Missing real chat interactive nodes: ${JSON.stringify(chatAudit)}`).toBe(true);
-            if (chatAudit.foldBottomSample) {
-              const png = decodePngPixels(lightShotBuf);
-              const px = png.getRgb(chatAudit.foldBottomSample.x, chatAudit.foldBottomSample.y);
-              expect(rgbLuminance(px), `[07/${vp.key}] Fold fade ::after leaked dark gradient rgb(${px.join(',')})`).toBeGreaterThan(0.75);
-            }
-          }
-          if (sc.id === '08-subsession-daemon-settings') {
-            const hasDaemonModal = await page.evaluate(() => Boolean(document.querySelector('.daemon-details-panel')));
-            expect(hasDaemonModal, `[08/${vp.key}] DaemonStatsModal did not open on click`).toBe(true);
-          }
+            await waitFrame();
+            const explicitDarkSnap = await collectDomSnapshot();
+            expect(explicitDarkSnap.signature, `[${sc.id}/${vp.key}/pro=${pro}] explicit dark leaked styles-light.css`).toEqual(trueDarkBaseline.signature);
+            expect(explicitDarkSnap.contrastIssues, `[${sc.id}/${vp.key}/pro=${pro}] explicit dark contrast drifted`).toEqual(trueDarkBaseline.contrastIssues);
+            const darkShotPath = `/tmp/dark-verify-${sc.id}-${vp.key}${pro ? '-pro' : ''}.png`;
+            await page.screenshot({ path: darkShotPath, fullPage: true });
+            screenshotIndex.push({ scene: sc.id, mode: `dark-${vp.key}`, pro, path: darkShotPath });
 
-          if (sc.isDarkStageOnly) {
-            expect(lightSnap.darkStageMetrics.length).toBeGreaterThan(0);
-            for (const m of lightSnap.darkStageMetrics) {
-              expect(m.bgLum, `[${sc.id}/${vp.key}] dark stage ${m.sel} lightened`).toBeLessThan(0.15);
-              expect(m.textContrast, `[${sc.id}/${vp.key}] dark stage ${m.sel} low contrast`).toBeGreaterThanOrEqual(4.5);
+            // 3. UNSET data-theme in dark OS (#imcodes-light-css enabled) -> parity + dark contrast non-regression
+            await page.evaluate(() => {
+              document.documentElement.removeAttribute('data-theme');
+            });
+            await waitFrame();
+            const unsetDarkSnap = await collectDomSnapshot();
+            expect(unsetDarkSnap.signature, `[${sc.id}/${vp.key}/pro=${pro}] unset dark leaked styles-light.css`).toEqual(trueDarkBaseline.signature);
+            expect(unsetDarkSnap.contrastIssues, `[${sc.id}/${vp.key}/pro=${pro}] unset dark contrast drifted`).toEqual(trueDarkBaseline.contrastIssues);
+
+            // 4. LIGHT MODE (explicit data-theme="light" + OS colorScheme="light")
+            await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+            await page.evaluate(() => {
+              document.documentElement.dataset.theme = 'light';
+            });
+            await waitFrame();
+            const lightSnap = await collectDomSnapshot();
+            const lightShotPath = `/tmp/light-verify-${sc.id}-${vp.key}${pro ? '-pro' : ''}.png`;
+            const lightShotBuf = await page.screenshot({ path: lightShotPath, fullPage: true });
+            screenshotIndex.push({ scene: sc.id, mode: `light-${vp.key}`, pro, path: lightShotPath });
+            const png = decodePngPixels(lightShotBuf);
+
+            // Scene-specific real functional & PNG pixel checks
+            if (sc.id === '01-dashboard-servers') {
+              const s01 = await page.evaluate(() => {
+                const groups = document.querySelectorAll('.dashboard-server-cli-group-list');
+                const autoUnlock = document.querySelectorAll('.dashboard-server-cli-auto-unlock');
+                const statuses = Array.from(document.querySelectorAll('.dashboard-server-status')).map((el) => getComputedStyle(el).color);
+                return { groups: groups.length, autoUnlock: autoUnlock.length, statuses };
+              });
+              expect(s01.groups, `[01/${vp.key}] Missing CLI group list`).toBeGreaterThan(0);
+              expect(s01.autoUnlock, `[01/${vp.key}] Missing auto-unlock hint/toggle`).toBeGreaterThan(0);
+              expect(s01.statuses.length).toBeGreaterThanOrEqual(2);
+              expect(new Set(s01.statuses).size, `[01/${vp.key}] Online vs offline status colors flattened: ${JSON.stringify(s01.statuses)}`).toBeGreaterThanOrEqual(2);
             }
-          }
-          for (const iss of lightSnap.contrastIssues) {
-            allContrastIssues.push({ scene: sc.id, viewport: vp.key, ...iss });
+
+            if (sc.id === '04-controlled-nodes-menu') {
+              const s04 = await page.evaluate(() => {
+                const enabledRow = document.querySelector('.controlled-node-quick-row:not(.is-disabled)');
+                const disabledRow = document.querySelector('.controlled-node-quick-row.is-disabled');
+                if (!enabledRow || !disabledRow) return null;
+                const dName = disabledRow.querySelector('.controlled-node-quick-title-row strong, .controlled-node-quick-identity > strong');
+                const dCode = disabledRow.querySelector('code');
+                const rEnabled = enabledRow.getBoundingClientRect();
+                const rDisabled = disabledRow.getBoundingClientRect();
+                const rName = dName?.getBoundingClientRect();
+                const rCode = dCode?.getBoundingClientRect();
+                return {
+                  disabledOpacity: Number(getComputedStyle(disabledRow).opacity),
+                  enabledBg: getComputedStyle(enabledRow).backgroundColor,
+                  disabledBg: getComputedStyle(disabledRow).backgroundColor,
+                  enabledPt: { x: rEnabled.left + 20, y: rEnabled.top + rEnabled.height / 2 },
+                  disabledPt: { x: rDisabled.left + 20, y: rDisabled.top + rDisabled.height / 2 },
+                  nameBox: rName ? { x1: rName.left, y1: rName.top, x2: rName.right, y2: rName.bottom } : null,
+                  codeBox: rCode ? { x1: rCode.left, y1: rCode.top, x2: rCode.right, y2: rCode.bottom } : null,
+                };
+              });
+              expect(s04, `[04/${vp.key}] Missing both enabled and disabled quick rows`).not.toBeNull();
+              expect(s04!.disabledOpacity, `[04/${vp.key}] .is-disabled row retains opacity dimming`).toBe(1);
+              expect(s04!.disabledBg).not.toBe(s04!.enabledBg);
+              const sampleContrastBox = (box: { x1: number; y1: number; x2: number; y2: number }) => {
+                let minLum = 1, maxLum = 0;
+                for (let x = Math.floor(box.x1); x < Math.ceil(box.x2); x++) {
+                  for (let y = Math.floor(box.y1); y < Math.ceil(box.y2); y++) {
+                    const l = rgbLuminance(png.getRgb(x, y));
+                    if (l < minLum) minLum = l;
+                    if (l > maxLum) maxLum = l;
+                  }
+                }
+                return (maxLum + 0.05) / (minLum + 0.05);
+              };
+              if (s04!.nameBox) expect(sampleContrastBox(s04!.nameBox), `[04/${vp.key}] Disabled row name PNG contrast < 4.5`).toBeGreaterThanOrEqual(4.5);
+              if (s04!.codeBox) expect(sampleContrastBox(s04!.codeBox), `[04/${vp.key}] Disabled row code PNG contrast < 4.5`).toBeGreaterThanOrEqual(4.5);
+            }
+
+            if (sc.id === '06-cloud-docs-files') {
+              const hasDiff = await page.evaluate(() => Boolean(document.querySelector('.fb-diff .diff-cell.diff-add') && document.querySelector('.fb-diff .diff-cell.diff-del')));
+              expect(hasDiff, `[06/${vp.key}] Missing rendered FileBrowser diff`).toBe(true);
+            }
+
+            if (sc.id === '07-chat-cards-ask') {
+              const chatAudit = await page.evaluate(() => {
+                const imgError = document.querySelector('.chat-local-image-preview-error');
+                const collab = document.querySelector('.chat-collab-card');
+                const taskCard = document.querySelector('.task-pair-event-card');
+                const taskBody = document.querySelector('.task-pair-card-body');
+                const pinsPanel = document.querySelector('.message-pins-panel');
+                const splitTextPane = document.querySelector('.chat-user-message-fold.has-split-layout .chat-user-text-pane.is-folded');
+                const foldSamples: Array<{ cls: string; x: number; y: number }> = [];
+                for (const fold of Array.from(document.querySelectorAll('.chat-user-message-fold.is-folded'))) {
+                  const targets = [fold, fold.querySelector('.chat-user-text-pane.is-folded')].filter(Boolean) as Element[];
+                  for (const tgt of targets) {
+                    const acs = getComputedStyle(tgt, '::after');
+                    if (acs.content !== 'none' && acs.content !== '') {
+                      const r = tgt.getBoundingClientRect();
+                      const bottomOff = Number.parseFloat(acs.bottom || '0') || 0;
+                      const heightPx = Number.parseFloat(acs.height || '28') || 28;
+                      foldSamples.push({
+                        cls: `${fold.closest('.chat-user')?.className || ''} -> ${tgt.className}`,
+                        x: r.left + r.width * 0.5,
+                        y: r.bottom - bottomOff - Math.min(6, heightPx * 0.25),
+                      });
+                    }
+                  }
+                }
+                return {
+                  hasImgError: Boolean(imgError),
+                  hasCollab: Boolean(collab),
+                  hasTaskCard: Boolean(taskCard),
+                  hasTaskBody: Boolean(taskBody),
+                  hasPinsPanel: Boolean(pinsPanel),
+                  hasSplitTextPane: Boolean(splitTextPane),
+                  foldSamples,
+                };
+              });
+              expect(chatAudit.hasImgError && chatAudit.hasCollab && chatAudit.hasTaskCard && chatAudit.hasTaskBody && chatAudit.hasPinsPanel, `[07/${vp.key}] Missing chat nodes: ${JSON.stringify(chatAudit)}`).toBe(true);
+              if (!vp.mobile) expect(chatAudit.hasSplitTextPane, `[07/${vp.key}] Missing desktop split-layout fold`).toBe(true);
+              expect(chatAudit.foldSamples.length, `[07/${vp.key}] No active ::after fold targets found`).toBeGreaterThanOrEqual(4);
+              for (const sample of chatAudit.foldSamples) {
+                const px = png.getRgb(sample.x, sample.y);
+                expect(rgbLuminance(px), `[07/${vp.key}] Fold ::after dark fade at ${sample.cls}: rgb(${px.join(',')})`).toBeGreaterThan(0.70);
+              }
+            }
+
+            if (sc.id === '08-subsession-daemon-settings') {
+              const hasInvite = await page.evaluate(() => Boolean(document.querySelector('.mobile-server-menu-shared .shared-entry-row')));
+              expect(hasInvite, `[08/${vp.key}] Missing invited collab entry in MobileServerMenu`).toBe(true);
+            }
+
+            if (sc.id === '08b-daemon-stats-modal') {
+              const hasDisks = await page.evaluate(() => document.querySelectorAll('.daemon-details-disk').length >= 2);
+              expect(hasDisks, `[08b/${vp.key}] DaemonStatsModal disks missing`).toBe(true);
+            }
+
+            if (sc.id === '09-peer-skills-cron-discussions') {
+              const hasSidebarMenu = await page.evaluate(() => Boolean(document.querySelector('.sidebar-panel') && document.querySelector('.sidebar-pinned-panel') && document.querySelector('.menu-dropdown-auto')));
+              expect(hasSidebarMenu, `[09/${vp.key}] Missing sidebar/pinned/supervision menu`).toBe(true);
+            }
+
+            if (sc.id === '09b-cron-discussions-usage') {
+              const segAudit = await page.evaluate((isMobile) => {
+                const segStates = ['is-done', 'is-active', 'is-pending'];
+                const segBgs = segStates.map((st) => {
+                  const el = document.querySelector(`.discussions-progress-segment.${st}`);
+                  if (!el) return null;
+                  const cs = getComputedStyle(el);
+                  const idx = el.querySelector('.discussions-progress-segment-index');
+                  return { st, bg: cs.backgroundColor, fg: idx ? getComputedStyle(idx).color : '' };
+                });
+                const nodeStates = ['is-done', 'is-skipped', 'is-active', 'is-pending'];
+                const nodeBgs = nodeStates.map((st) => {
+                  const el = document.querySelector(`.discussions-progress-node.${st}`);
+                  if (!el) return null;
+                  const cs = getComputedStyle(el);
+                  return { st, bg: cs.backgroundColor, fg: cs.color, border: cs.borderTopColor };
+                });
+                const mobileCard = Boolean(document.querySelector('.discussions-progress-card-mobile'));
+                const mobileActiveNode = Boolean(document.querySelector('.discussions-progress-node.is-active'));
+                const hasLoadedDisc = document.querySelectorAll('.discussions-list-item, .discussions-file-preview').length > 0 && !document.querySelector('.discussions-loading');
+                return { isMobile, segBgs, nodeBgs, mobileCard, mobileActiveNode, hasLoadedDisc };
+              }, vp.mobile);
+              expect(segAudit.hasLoadedDisc, `[09b/${vp.key}] DiscussionsPage still loading or empty`).toBe(true);
+              if (!vp.mobile) {
+                expect(segAudit.segBgs.every((x) => x !== null), `[09b/${vp.key}] Missing desktop segment states: ${JSON.stringify(segAudit.segBgs)}`).toBe(true);
+                const distinctSegBgs = new Set(segAudit.segBgs.map((x) => x!.bg));
+                expect(distinctSegBgs.size, `[09b/${vp.key}] Desktop segment fills collapsed to identical background: ${JSON.stringify(segAudit.segBgs)}`).toBe(3);
+                expect(segAudit.nodeBgs.every((x) => x !== null), `[09b/${vp.key}] Missing desktop node states: ${JSON.stringify(segAudit.nodeBgs)}`).toBe(true);
+                const distinctNodeStyles = new Set(segAudit.nodeBgs.map((x) => `${x!.bg}|${x!.fg}|${x!.border}`));
+                expect(distinctNodeStyles.size, `[09b/${vp.key}] Desktop node states collapsed: ${JSON.stringify(segAudit.nodeBgs)}`).toBe(4);
+              } else {
+                expect(segAudit.mobileCard, `[09b/${vp.key}] Missing mobile ultra-compact progress card`).toBe(true);
+                expect(segAudit.mobileActiveNode, `[09b/${vp.key}] Missing mobile active progress node`).toBe(true);
+              }
+            }
+
+            if (sc.id === '14-modals-session-settings') {
+              const s14 = await page.evaluate(() => {
+                const roleSelects = document.querySelectorAll('[data-testid^="supervision-execution-pool-role-"]');
+                const addBtns = document.querySelectorAll('.session-settings-pool-add');
+                const saveBtn = document.querySelector('.session-settings-footer .btn-primary') as HTMLButtonElement | null;
+                return {
+                  roleCount: roleSelects.length,
+                  addCount: addBtns.length,
+                  saveDisabled: Boolean(saveBtn?.disabled),
+                  saveOpacity: saveBtn ? Number(getComputedStyle(saveBtn).opacity) : 0,
+                  saveBg: saveBtn ? getComputedStyle(saveBtn).backgroundColor : '',
+                };
+              });
+              expect(s14.roleCount, `[14/${vp.key}] Missing pool role selects`).toBeGreaterThan(0);
+              expect(s14.addCount, `[14/${vp.key}] Missing pool + buttons`).toBeGreaterThan(0);
+              expect(s14.saveDisabled, `[14/${vp.key}] Expected disabled Save button test`).toBe(true);
+              expect(s14.saveOpacity, `[14/${vp.key}] Disabled Save button uses opacity dimming`).toBe(1);
+            }
+
+            if (sc.isDarkStageOnly) {
+              expect(lightSnap.darkStageMetrics.length).toBeGreaterThan(0);
+              for (const m of lightSnap.darkStageMetrics) {
+                expect(m.bgLum, `[${sc.id}/${vp.key}] dark stage ${m.sel} lightened`).toBeLessThan(0.15);
+                expect(m.textContrast, `[${sc.id}/${vp.key}] dark stage ${m.sel} low contrast`).toBeGreaterThanOrEqual(4.5);
+              }
+            }
+            for (const iss of lightSnap.contrastIssues) {
+              allContrastIssues.push({ scene: sc.id, viewport: vp.key, pro, ...iss });
+            }
+            for (const dsi of lightSnap.darkSurfaceIssues) {
+              allDarkSurfaceIssues.push({ scene: sc.id, viewport: vp.key, pro, ...dsi });
+            }
           }
         }
       }
 
+      // Counterexample regression checks proving detectors catch opacity dimming and dark-surface leaks,
+      // plus explicit check that all 4 .discussions-progress-segment states keep distinct fills in light mode
+      await page.setViewportSize({ width: 800, height: 600 });
+      await page.evaluate(() => {
+        const root = document.getElementById('scene-root')!;
+        root.innerHTML = '';
+        document.documentElement.dataset.theme = 'light';
+        const badBtn = document.createElement('button');
+        badBtn.textContent = 'Disabled Opacity Regression';
+        badBtn.style.cssText = 'opacity:0.46;background:#0284c7;color:#ffffff;padding:8px 14px;';
+        const badCard = document.createElement('div');
+        badCard.className = 'demo-card';
+        badCard.textContent = 'Dark Card Regression';
+        badCard.style.cssText = 'background:#080b10;color:#ffffff;padding:12px;';
+        const segWrap = document.createElement('div');
+        segWrap.className = 'discussions-progress-bar';
+        for (const st of ['is-done', 'is-active', 'is-skipped', 'is-pending']) {
+          const seg = document.createElement('div');
+          seg.className = `discussions-progress-segment ${st}`;
+          seg.style.cssText = 'width:40px;height:14px;';
+          segWrap.appendChild(seg);
+        }
+        root.append(badBtn, badCard, segWrap);
+      });
+      await waitFrame();
+      const counterexampleSnap = await collectDomSnapshot();
+      expect(counterexampleSnap.contrastIssues.some((i) => i.text.includes('Disabled Opacity Regression') && i.ratio < 4.5)).toBe(true);
+      expect(counterexampleSnap.darkSurfaceIssues.some((i) => i.sel.includes('demo-card') && i.lum < 0.24)).toBe(true);
+      const allFourSegBgs = await page.evaluate(() =>
+        ['is-done', 'is-active', 'is-skipped', 'is-pending'].map((st) =>
+          getComputedStyle(document.querySelector(`.discussions-progress-segment.${st}`)!).backgroundColor
+        )
+      );
+      expect(new Set(allFourSegBgs).size, `All 4 segment states must be distinct: ${JSON.stringify(allFourSegBgs)}`).toBe(4);
+
       writeFileSync('/tmp/theme-verify-screenshots.json', JSON.stringify(screenshotIndex, null, 2));
       expect(
         allContrastIssues,
-        `Light mode contrast issues (${allContrastIssues.length}):\n${allContrastIssues.map((i) => `[${i.scene}/${i.viewport}] ${i.sel} "${i.text}" ratio=${i.ratio} fg=${i.fg} bg=${i.bg}`).join('\n')}`
+        `Light mode contrast issues (${allContrastIssues.length}):\n${allContrastIssues.map((i) => `[${i.scene}/${i.viewport}/pro=${i.pro}] ${i.sel} "${i.text}" ratio=${i.ratio} fg=${i.fg} bg=${i.bg}`).join('\n')}`
+      ).toEqual([]);
+      expect(
+        allDarkSurfaceIssues,
+        `Unintended dark surfaces in light mode (${allDarkSurfaceIssues.length}):\n${allDarkSurfaceIssues.map((i) => `[${i.scene}/${i.viewport}/pro=${i.pro}] ${i.sel} bg=${i.bg} lum=${i.lum}`).join('\n')}`
       ).toEqual([]);
       expect(pageErrors, `Uncaught page errors: ${pageErrors.join(' | ')}`).toEqual([]);
     } finally {
