@@ -260,6 +260,29 @@ TEST(QualityLadderTest, UnlimitedPreservesFpsOnAllRoutesAndCapsBitrateWhenRelaye
                 ViewerVideoBitrateCeiling(unlimited, false, 80'000'000))
                 .max_bps,
             80'000'000u);
+  QualityPreference smooth;
+  smooth.max_height = 1080;
+  smooth.max_fps = 30;
+  smooth.max_bitrate_bps = 6'000'000;
+  smooth.priority = QualityPriority::kFramerate;
+  EXPECT_EQ(ViewerVideoBitrateCeiling(smooth, false, 30'000'000), 6'000'000u);
+  EXPECT_EQ(ViewerVideoBitrateCeiling(smooth, false, 80'000'000), 6'000'000u);
+  EXPECT_EQ(ViewerVideoBitrateCeiling(smooth, false, 2'000'000), 2'000'000u);
+  EXPECT_EQ(SelectTransportBitratePolicy(
+                false, 30'000'000,
+                ViewerVideoBitrateCeiling(smooth, false, 30'000'000))
+                .max_bps,
+            6'000'000u);
+  EXPECT_EQ(SelectTransportBitratePolicy(
+                false, 10'000'000,
+                ViewerVideoBitrateCeiling(smooth, false, 10'000'000))
+                .max_bps,
+            6'000'000u);
+  EXPECT_EQ(SelectTransportBitratePolicy(
+                false, 2'000'000,
+                ViewerVideoBitrateCeiling(smooth, false, 2'000'000))
+                .max_bps,
+            2'000'000u);
 
   QualityPreference op_relayed_30m = unlimited;
   op_relayed_30m.max_fps = EffectiveMaxFps(unlimited.max_fps, false);

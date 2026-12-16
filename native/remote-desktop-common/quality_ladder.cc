@@ -114,8 +114,7 @@ uint32_t ViewerVideoBitrateCeiling(const QualityPreference& preference,
   if (preference.max_bitrate_bps == 0) {
     return relay_ceiling;
   }
-  return std::clamp(preference.max_bitrate_bps,
-                    std::min(kPerPeerVideoBitrateBps, relay_ceiling),
+  return std::clamp(preference.max_bitrate_bps, kMinVideoBitrateBps,
                     relay_ceiling);
 }
 

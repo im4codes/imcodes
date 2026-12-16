@@ -1282,7 +1282,8 @@ int main() {
                   ext_capture.qualities.back().encoded_pixels.height == 2160,
               "extended 30M/80M relay unlimited unlocks 2160p60/240 through TransportSessionCore");
 
-      // Viewer smooth 6M remains capped at min(6M, relay_cap) = 6M.
+      // Viewer smooth 6M remains capped at min(6M, relay_cap) = 6M for both
+      // selected bitrate AND transport maximum_bitrate_bps.
       imcodes::rd::QualityPreference smooth;
       smooth.max_height = 1080;
       smooth.max_fps = 30;
@@ -1290,6 +1291,8 @@ int main() {
       smooth.priority = imcodes::rd::QualityPriority::kFramerate;
       Require(ext_core.SetQualityPreference(smooth) &&
                   ext_capture.qualities.back().bitrate_bps <= 6'000'000u &&
+                  ext_capture.qualities.back().maximum_bitrate_bps ==
+                      6'000'000u &&
                   ext_capture.qualities.back().frame_rate == 30,
               "viewer smooth 6M stays capped under extended relay cap");
 
@@ -1302,6 +1305,28 @@ int main() {
                       imcodes::rd::kMaxViewerVideoBitrateBps &&
                   ext_capture.qualities.back().frame_rate == 240,
               "direct route ignores extended relay cap and keeps 80M ceiling");
+    }
+
+    {
+      // Lower explicit relay_cap_bps (2M < viewer smooth 6M) further bounds
+      // both transport maximum_bitrate_bps and selected quality bitrate.
+      common::RouteAuthority low_auth = Authority();
+      low_auth.relay_bitrate_cap_bps = 2'000'000u;
+      FakeTransportAdapter low_capture;
+      common::TransportSessionCore low_core(low_capture, real_ladder, Limits());
+      imcodes::rd::QualityPreference smooth;
+      smooth.max_height = 1080;
+      smooth.max_fps = 30;
+      smooth.max_bitrate_bps = 6'000'000;
+      smooth.priority = imcodes::rd::QualityPriority::kFramerate;
+      Require(low_core.Start(low_auth, At(0, 0)) &&
+                  low_core.SetQualityPreference(smooth) &&
+                  low_core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
+                  low_core.UpdateQualityTarget(
+                      Stamp(), common::QualityTarget{10'000'000, {1920, 1080}}) &&
+                  low_capture.qualities.back().maximum_bitrate_bps == 2'000'000u &&
+                  low_capture.qualities.back().bitrate_bps <= 2'000'000u,
+              "lower 2M relay cap overrides viewer 6M preference across ladder and transport");
     }
   }
 
