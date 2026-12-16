@@ -2,15 +2,21 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SUPPORTED_LOCALES } from '../src/i18n/locales/index.js';
+import { FILE_TRANSFER_LIMITS } from '@shared/transport/file-transfer.js';
 import {
   base64ToFile,
+  createStagedSharedFile,
   parseSharedPayload,
+  releaseSharedFilesForFiles,
   resetShareReceiverStateForTests,
   subscribeShareReceiver,
   type RawSharedPayload,
   type ShareReceiverPluginContract,
   type SharedPayload,
 } from '../src/services/share-receiver.js';
+import { materializeBlob } from '../src/util/blob-materialize.js';
+import { executeResumableR2Upload, type R2ResumableUploadDeps } from '../src/r2-resumable-upload.js';
+import { uploadFile, configure, configureApiKey, configureExpectedUserId, setServerHttpFileRelayEnabled } from '../src/api.js';
 
 const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
 
@@ -485,5 +491,244 @@ describe('share-receiver service', () => {
     const addErrorRun = simulateScheduleAndPresent({ status: 'authorized', addError: true, fileCount: 1, batch: 'b5' });
     expect(addErrorRun.scheduled).toHaveLength(0);
     expect(addErrorRun.alertPresentedCount).toBe(1);
+  });
+
+  it('supports staged shared files up to 2 GiB with on-demand chunk reads, NotReadableError propagation, and explicit release', async () => {
+    const payloadBytes = Buffer.alloc(3 * 1024 * 1024 + 512, 0x4b);
+    for (let i = 0; i < payloadBytes.length; i += 4096) {
+      payloadBytes[i] = (i / 4096) & 0xff;
+    }
+    const readCalls: Array<{ fileId: string; offset: number; length: number }> = [];
+    const releasedBatches: string[][] = [];
+
+    const plugin: ShareReceiverPluginContract = {
+      consumePendingShares: vi.fn(async () => ({ items: [] })),
+      addListener: vi.fn(async () => ({ remove: async () => {} })),
+      readSharedFileChunk: vi.fn(async ({ fileId, offset, length }) => {
+        readCalls.push({ fileId, offset, length });
+        const slice = payloadBytes.subarray(offset, offset + length);
+        return {
+          base64: slice.toString('base64'),
+          bytesRead: slice.length,
+          eof: offset + slice.length >= payloadBytes.length,
+        };
+      }),
+      releaseSharedFiles: vi.fn(async ({ fileIds }) => {
+        releasedBatches.push(fileIds);
+        return { released: fileIds.length };
+      }),
+    };
+
+    const parsed = parseSharedPayload(
+      {
+        id: 'staged-1',
+        files: [
+          {
+            fileId: '11111111-2222-4333-8444-555555555555',
+            name: 'big-archive.bin',
+            mimeType: 'application/octet-stream',
+            size: payloadBytes.length,
+          },
+        ],
+      },
+      { plugin },
+    );
+
+    expect(parsed).not.toBeNull();
+    expect(parsed!.files).toHaveLength(1);
+    const stagedFile = parsed!.files[0]!;
+    expect(stagedFile.name).toBe('big-archive.bin');
+    expect(stagedFile.size).toBe(payloadBytes.length);
+    // Staging metadata alone must not trigger chunk reads.
+    expect(readCalls).toHaveLength(0);
+
+    // Sub-slice spanning >2 MiB triggers bounded 2 MiB JS bridge chunk calls.
+    const subSlice = stagedFile.slice(1024, 1024 + 2 * 1024 * 1024 + 123, 'application/x-custom');
+    expect(subSlice.size).toBe(2 * 1024 * 1024 + 123);
+    expect(subSlice.type).toBe('application/x-custom');
+    const ab = await subSlice.arrayBuffer();
+    expect(Buffer.compare(Buffer.from(ab), payloadBytes.subarray(1024, 1024 + 2 * 1024 * 1024 + 123))).toBe(0);
+    expect(readCalls).toEqual([
+      { fileId: '11111111-2222-4333-8444-555555555555', offset: 1024, length: 2 * 1024 * 1024 },
+      { fileId: '11111111-2222-4333-8444-555555555555', offset: 1024 + 2 * 1024 * 1024, length: 123 },
+    ]);
+
+    const realBlob = await materializeBlob(subSlice);
+    expect(realBlob).toBeInstanceOf(Blob);
+    expect(realBlob.size).toBe(subSlice.size);
+    expect(realBlob.type).toBe('application/x-custom');
+
+    // Accepts exact 2 GiB metadata and rejects > 2 GiB metadata.
+    const exact2GiB = createStagedSharedFile({
+      fileId: '22222222-2222-4333-8444-555555555555',
+      name: 'exact-2g.iso',
+      mimeType: 'application/octet-stream',
+      size: FILE_TRANSFER_LIMITS.MAX_FILE_SIZE,
+    }, plugin);
+    expect(exact2GiB?.size).toBe(FILE_TRANSFER_LIMITS.MAX_FILE_SIZE);
+
+    const over2GiB = parseSharedPayload({
+      id: 'too-big-meta',
+      files: [{
+        fileId: '33333333-2222-4333-8444-555555555555',
+        name: 'over.iso',
+        mimeType: 'application/octet-stream',
+        size: FILE_TRANSFER_LIMITS.MAX_FILE_SIZE + 1,
+      }],
+    }, { plugin });
+    expect(over2GiB?.files).toEqual([]);
+    expect(over2GiB?.error).toBe('read_failed');
+
+    // Releases only staged files and skips plain File objects.
+    const plain = new File(['ok'], 'plain.txt', { type: 'text/plain' });
+    await releaseSharedFilesForFiles([stagedFile, plain]);
+    expect(releasedBatches).toEqual([['11111111-2222-4333-8444-555555555555']]);
+
+    // Missing / evicted native chunk surfaces NotReadableError so retry aborts cleanly.
+    const brokenPlugin: ShareReceiverPluginContract = {
+      ...plugin,
+      readSharedFileChunk: vi.fn(async () => {
+        throw new Error('Shared file not found');
+      }),
+    };
+    const broken = createStagedSharedFile({
+      fileId: '44444444-2222-4333-8444-555555555555',
+      name: 'missing.bin',
+      mimeType: 'application/octet-stream',
+      size: 64,
+    }, brokenPlugin)!;
+    await expect(broken.slice(0, 64).arrayBuffer()).rejects.toMatchObject({ name: 'NotReadableError' });
+  });
+
+  it('materializes real native Blobs for FormData HTTP uploadFile and R2 XHR uploads', async () => {
+    const content = Buffer.from('staged-upload-pipeline-bytes-0123456789abcdef', 'utf8');
+    const plugin: ShareReceiverPluginContract = {
+      consumePendingShares: vi.fn(async () => ({ items: [] })),
+      addListener: vi.fn(async () => ({ remove: async () => {} })),
+      readSharedFileChunk: vi.fn(async ({ offset, length }) => {
+        const slice = content.subarray(offset, offset + length);
+        return {
+          base64: slice.toString('base64'),
+          bytesRead: slice.length,
+          eof: offset + slice.length >= content.length,
+        };
+      }),
+    };
+    const staged = createStagedSharedFile({
+      fileId: '55555555-2222-4333-8444-555555555555',
+      name: 'staged-doc.txt',
+      mimeType: 'text/plain',
+      size: content.length,
+    }, plugin)!;
+
+    // 1. Test HTTP resumable FormData + XHR upload path in api.ts
+    const sentBodies: unknown[] = [];
+    const OriginalXhr = globalThis.XMLHttpRequest;
+    class MockUploadXhr {
+      upload: { onprogress?: (ev: { lengthComputable: boolean; loaded: number; total: number }) => void } = {};
+      status = 200;
+      responseText = '';
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      open() {}
+      setRequestHeader() {}
+      abort() { this.onabort?.(); }
+      send(body?: unknown) {
+        sentBodies.push(body);
+        if (body instanceof FormData) {
+          this.responseText = `${JSON.stringify({
+            ok: true,
+            attachment: {
+              id: 'att-staged-1',
+              source: 'relay',
+              serverId: 'srv-1',
+              daemonPath: '/tmp/staged-doc.txt',
+              downloadable: true,
+              createdAt: '2026-01-01T00:00:00.000Z',
+            },
+          })}\n`;
+        }
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', MockUploadXhr);
+    try {
+      configure('http://localhost');
+      configureApiKey('test-key');
+      configureExpectedUserId('user-1');
+      setServerHttpFileRelayEnabled(true);
+      const httpRes = await uploadFile('srv-1', staged, undefined, 'cid-staged-http', undefined, undefined, undefined, { skipR2Fallback: true });
+      expect(httpRes.attachment.daemonPath).toBe('/tmp/staged-doc.txt');
+      expect(sentBodies[0]).toBeInstanceOf(FormData);
+      const sentForm = sentBodies[0] as FormData;
+      const uploadedBlob = sentForm.get('file');
+      expect(uploadedBlob).toBeInstanceOf(Blob);
+      expect(await (uploadedBlob as Blob).text()).toBe(content.toString('utf8'));
+
+      // 2. Test R2 XHR upload path (multipart/single-part share uploadBlobViaXhr)
+      sentBodies.length = 0;
+      const deps: R2ResumableUploadDeps = {
+        rawFetch: vi.fn(async (url: string) => {
+          if (url.endsWith('/uploads')) {
+            return new Response(JSON.stringify({ mode: 'single', id: 'r2-1', url: 'https://r2.example/put' }), { status: 200 });
+          }
+          if (url.endsWith('/commit')) {
+            return new Response(
+              JSON.stringify({
+                phase: 'done',
+                ok: true,
+                attachment: {
+                  id: 'att-r2-1',
+                  source: 'r2',
+                  serverId: 'srv-1',
+                  daemonPath: '/tmp/staged-doc.txt',
+                  downloadable: true,
+                  createdAt: '2026-01-01T00:00:00.000Z',
+                },
+              }) + '\n',
+              { status: 200, headers: { 'content-type': 'application/x-ndjson' } },
+            );
+          }
+          return new Response('{}', { status: 404 });
+        }),
+        withSessionName: (url) => url,
+        getExpectedUserId: () => 'user-1',
+        createError: (status, body) => Object.assign(new Error(body), { status }),
+        isRetryableError: () => false,
+        runWithLifecycleRecovery: async (_sig, fn) => fn(),
+      };
+      const r2Res = await executeResumableR2Upload({
+        serverId: 'srv-1',
+        file: staged,
+        deps,
+      });
+      expect(r2Res?.attachment.daemonPath).toBe('/tmp/staged-doc.txt');
+      expect(sentBodies[0]).toBeInstanceOf(Blob);
+      expect(await (sentBodies[0] as Blob).text()).toBe(content.toString('utf8'));
+    } finally {
+      vi.stubGlobal('XMLHttpRequest', OriginalXhr);
+    }
+  });
+
+  it('enforces 2 GiB limits, streaming staging, UUID allowlist, and chunked reads in iOS and Android native plugins', () => {
+    const authPlugin = readFileSync(join(WEB_ROOT, 'ios/App/App/AuthSessionPlugin.swift'), 'utf8');
+    const androidPlugin = readFileSync(
+      join(WEB_ROOT, 'android/app/src/main/java/com/im/codes/ShareReceiverPlugin.java'),
+      'utf8',
+    );
+
+    expect(authPlugin).toContain('maxShareBytes: Int64 = Int64(2) * 1024 * 1024 * 1024');
+    expect(authPlugin).toContain('readSharedFileChunk');
+    expect(authPlugin).toContain('releaseSharedFiles');
+    expect(authPlugin).toContain('isValidSharedFileId');
+    expect(authPlugin).toContain('ShareStaging');
+
+    expect(androidPlugin).toContain('MAX_SHARE_BYTES = 2L * 1024L * 1024L * 1024L');
+    expect(androidPlugin).toContain('readSharedFileChunk');
+    expect(androidPlugin).toContain('releaseSharedFiles');
+    expect(androidPlugin).toContain('UUID_PATTERN');
+    expect(androidPlugin).toContain('share_staging');
+    expect(androidPlugin).not.toContain('totalBytesRead');
   });
 });

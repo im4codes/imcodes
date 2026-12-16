@@ -1,8 +1,11 @@
 import { registerPlugin, type Plugin, type PluginListenerHandle } from '@capacitor/core';
 import { FS_READ_ERROR_CODES } from '@shared/fs-read-error-codes.js';
+import { FILE_TRANSFER_LIMITS } from '@shared/transport/file-transfer.js';
 import { isNative } from '../native.js';
+import { STAGED_BLOB_MATERIALIZER, type MaterializableBlob } from '../util/blob-materialize.js';
 
 export interface RawSharedFileItem {
+  fileId?: string;
   name?: string;
   mimeType?: string;
   size?: number;
@@ -31,8 +34,22 @@ export interface PendingSharedSessionUpload {
   text?: string;
 }
 
+export interface ReadSharedFileChunkResult {
+  base64?: string;
+  bytesRead?: number;
+  eof?: boolean;
+}
+
 export interface ShareReceiverPluginContract extends Plugin {
   consumePendingShares(): Promise<{ items?: RawSharedPayload[] }>;
+  readSharedFileChunk?(options: {
+    fileId: string;
+    offset: number;
+    length: number;
+  }): Promise<ReadSharedFileChunkResult>;
+  releaseSharedFiles?(options: {
+    fileIds: string[];
+  }): Promise<{ released?: number }>;
   addListener(
     eventName: 'sharedPayload',
     listenerFunc: (payload: RawSharedPayload) => void,
@@ -70,6 +87,14 @@ function decodeBase64Bytes(base64: string): Uint8Array {
     ? base64.slice(commaIdx + 1)
     : base64;
   const normalized = raw.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  const fromBase64 = (Uint8Array as unknown as { fromBase64?: (src: string) => Uint8Array }).fromBase64;
+  if (typeof fromBase64 === 'function') {
+    return fromBase64(normalized);
+  }
+  if (typeof Buffer === 'function') {
+    const buf = Buffer.from(normalized, 'base64');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
   if (typeof globalThis.atob === 'function') {
     const binary = globalThis.atob(normalized);
     const bytes = new Uint8Array(binary.length);
@@ -78,8 +103,232 @@ function decodeBase64Bytes(base64: string): Uint8Array {
     }
     return bytes;
   }
-  const buf = Buffer.from(normalized, 'base64');
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  throw new Error('Base64 decoder unavailable');
+}
+
+const SHARED_READ_CHUNK_BYTES = 2 * 1024 * 1024;
+const STAGED_BLOB_READER = Symbol('imcodes.stagedBlobReader');
+
+interface StagedBlobReader {
+  fileId: string;
+  fileSize: number;
+  start: number;
+  end: number;
+  type: string;
+  plugin: ShareReceiverPluginContract;
+}
+
+type StagedBlobLike = MaterializableBlob & {
+  [STAGED_BLOB_READER]?: StagedBlobReader;
+};
+
+function createNotReadableError(message: string): Error {
+  const err = new Error(message);
+  err.name = 'NotReadableError';
+  return err;
+}
+
+function normalizeSliceRange(size: number, start?: number, end?: number): { start: number; end: number } {
+  const rawStart = start === undefined
+    ? 0
+    : start < 0
+      ? Math.max(size + start, 0)
+      : Math.min(start, size);
+  const rawEnd = end === undefined
+    ? size
+    : end < 0
+      ? Math.max(size + end, 0)
+      : Math.min(end, size);
+  const normStart = Math.trunc(rawStart);
+  const normEnd = Math.max(normStart, Math.trunc(rawEnd));
+  return { start: normStart, end: normEnd };
+}
+
+async function readStagedRangeBytes(reader: StagedBlobReader): Promise<Uint8Array> {
+  const total = reader.end - reader.start;
+  if (total <= 0) return new Uint8Array(0);
+  const readChunk = reader.plugin.readSharedFileChunk;
+  if (typeof readChunk !== 'function') {
+    throw createNotReadableError('Shared file chunk reader unavailable');
+  }
+  const out = new Uint8Array(total);
+  let cursor = 0;
+  while (cursor < total) {
+    const requestedLength = Math.min(SHARED_READ_CHUNK_BYTES, total - cursor);
+    let res: ReadSharedFileChunkResult;
+    try {
+      res = await readChunk.call(reader.plugin, {
+        fileId: reader.fileId,
+        offset: reader.start + cursor,
+        length: requestedLength,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'NotReadableError') throw err;
+      throw createNotReadableError(err instanceof Error ? err.message : 'Failed to read shared file chunk');
+    }
+    const base64 = typeof res?.base64 === 'string' ? res.base64 : '';
+    const bytes = base64 ? decodeBase64Bytes(base64) : new Uint8Array(0);
+    const copyLen = Math.min(bytes.byteLength, total - cursor);
+    if (copyLen <= 0) {
+      throw createNotReadableError('Unexpected EOF reading staged shared file');
+    }
+    out.set(bytes.subarray(0, copyLen), cursor);
+    cursor += copyLen;
+    if (res?.eof && cursor < total) {
+      throw createNotReadableError('Unexpected EOF reading staged shared file');
+    }
+  }
+  return out;
+}
+
+function createStagedBlobSlice(reader: StagedBlobReader): Blob {
+  const size = Math.max(0, reader.end - reader.start);
+  const sliceObj: StagedBlobLike = {
+    size,
+    type: reader.type,
+    [STAGED_BLOB_READER]: reader,
+    [STAGED_BLOB_MATERIALIZER]: () => materializeStagedReader(reader),
+    slice(start?: number, end?: number, contentType?: string): Blob {
+      const bounds = normalizeSliceRange(size, start, end);
+      return createStagedBlobSlice({
+        fileId: reader.fileId,
+        fileSize: reader.fileSize,
+        start: reader.start + bounds.start,
+        end: reader.start + bounds.end,
+        type: contentType ?? '',
+        plugin: reader.plugin,
+      });
+    },
+    async arrayBuffer(): Promise<ArrayBuffer> {
+      const bytes = await readStagedRangeBytes(reader);
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    },
+    async bytes(): Promise<Uint8Array<ArrayBuffer>> {
+      const bytes = await readStagedRangeBytes(reader);
+      return bytes as Uint8Array<ArrayBuffer>;
+    },
+    async text(): Promise<string> {
+      const bytes = await readStagedRangeBytes(reader);
+      return new TextDecoder().decode(bytes);
+    },
+    stream(): ReadableStream<Uint8Array<ArrayBuffer>> {
+      let cursor = reader.start;
+      return new ReadableStream<Uint8Array<ArrayBuffer>>({
+        async pull(controller) {
+          if (cursor >= reader.end) {
+            controller.close();
+            return;
+          }
+          const nextEnd = Math.min(reader.end, cursor + SHARED_READ_CHUNK_BYTES);
+          try {
+            const chunk = await readStagedRangeBytes({
+              ...reader,
+              start: cursor,
+              end: nextEnd,
+            });
+            cursor = nextEnd;
+            controller.enqueue(chunk as Uint8Array<ArrayBuffer>);
+            if (cursor >= reader.end) controller.close();
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+      });
+    },
+  };
+  return sliceObj;
+}
+
+export function isStagedSharedBlob(blob: unknown): blob is Blob {
+  return Boolean(blob && typeof blob === 'object' && (blob as StagedBlobLike)[STAGED_BLOB_READER]);
+}
+
+export function getStagedSharedFileId(blob: unknown): string | null {
+  if (!blob || typeof blob !== 'object') return null;
+  return (blob as StagedBlobLike)[STAGED_BLOB_READER]?.fileId ?? null;
+}
+
+async function materializeStagedReader(reader: StagedBlobReader): Promise<Blob> {
+  const total = Math.max(0, reader.end - reader.start);
+  if (total === 0) return new Blob([], { type: reader.type });
+  const parts: ArrayBuffer[] = [];
+  let offset = reader.start;
+  while (offset < reader.end) {
+    const nextEnd = Math.min(reader.end, offset + SHARED_READ_CHUNK_BYTES);
+    const chunk = await readStagedRangeBytes({
+      ...reader,
+      start: offset,
+      end: nextEnd,
+    });
+    parts.push(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength) as ArrayBuffer);
+    offset = nextEnd;
+  }
+  return new Blob(parts, { type: reader.type });
+}
+
+export async function materializeBlob(blob: Blob): Promise<Blob> {
+  const reader = (blob as StagedBlobLike)?.[STAGED_BLOB_READER];
+  if (!reader) return blob;
+  return materializeStagedReader(reader);
+}
+
+export async function releaseSharedFilesForFiles(files: readonly (Blob | null | undefined)[]): Promise<void> {
+  const byPlugin = new Map<ShareReceiverPluginContract, Set<string>>();
+  for (const file of files) {
+    if (!file || typeof file !== 'object') continue;
+    const reader = (file as StagedBlobLike)[STAGED_BLOB_READER];
+    if (!reader) continue;
+    let ids = byPlugin.get(reader.plugin);
+    if (!ids) {
+      ids = new Set<string>();
+      byPlugin.set(reader.plugin, ids);
+    }
+    ids.add(reader.fileId);
+  }
+  for (const [plugin, ids] of byPlugin) {
+    if (ids.size === 0 || typeof plugin.releaseSharedFiles !== 'function') continue;
+    try {
+      await plugin.releaseSharedFiles({ fileIds: Array.from(ids) });
+    } catch {
+      // Best-effort cleanup; 24h orphan sweep handles leftovers.
+    }
+  }
+}
+
+export function createStagedSharedFile(
+  item: RawSharedFileItem,
+  plugin: ShareReceiverPluginContract = ShareReceiver,
+): File | null {
+  if (!item || typeof item !== 'object' || typeof item.fileId !== 'string') {
+    return null;
+  }
+  const fileId = item.fileId.trim();
+  if (!fileId) return null;
+  if (typeof item.size !== 'number' || !Number.isFinite(item.size) || item.size < 0 || item.size > FILE_TRANSFER_LIMITS.MAX_FILE_SIZE) {
+    return null;
+  }
+  const name = typeof item.name === 'string' && item.name.trim()
+    ? item.name.trim()
+    : 'shared-file';
+  const mimeType = typeof item.mimeType === 'string' && item.mimeType.trim()
+    ? item.mimeType.trim()
+    : 'application/octet-stream';
+  const size = Math.trunc(item.size);
+  const lastModified = Date.now();
+  const baseBlob = createStagedBlobSlice({
+    fileId,
+    fileSize: size,
+    start: 0,
+    end: size,
+    type: mimeType,
+    plugin,
+  });
+  const stagedFile = Object.assign(baseBlob, {
+    name,
+    lastModified,
+    webkitRelativePath: '',
+  }) as unknown as File;
+  return stagedFile;
 }
 
 export function base64ToFile(item: RawSharedFileItem): File | null {
@@ -102,15 +351,21 @@ export function base64ToFile(item: RawSharedFileItem): File | null {
   }
 }
 
-export function parseSharedPayload(raw: unknown): SharedPayload | null {
+export function parseSharedPayload(
+  raw: unknown,
+  options?: { plugin?: ShareReceiverPluginContract },
+): SharedPayload | null {
   if (!raw || typeof raw !== 'object') return null;
   const candidate = raw as RawSharedPayload;
   const rawFiles = Array.isArray(candidate.files) ? candidate.files : [];
+  const plugin = options?.plugin ?? ShareReceiver;
   const files: File[] = [];
   let hadDecodeFailure = false;
 
   for (const item of rawFiles) {
-    const file = base64ToFile(item);
+    const file = (item && typeof item === 'object' && typeof item.fileId === 'string')
+      ? createStagedSharedFile(item, plugin)
+      : base64ToFile(item);
     if (file) {
       files.push(file);
     } else {
@@ -162,7 +417,7 @@ export function subscribeShareReceiver(
 
   const deliver = (raw: unknown) => {
     if (disposed) return;
-    const parsed = parseSharedPayload(raw);
+    const parsed = parseSharedPayload(raw, { plugin });
     if (!parsed) return;
     if (!trackPayloadId(parsed.id)) return;
     handler(parsed);

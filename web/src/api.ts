@@ -49,6 +49,7 @@ import {
 import { httpFileRelayDisabledBody, isHttpFileRelayDisabledError } from './upload-error.js';
 export { isHttpFileRelayDisabledError, isServerHttpFileRelayEnabled, setServerHttpFileRelayEnabled };
 import { executeResumableR2Upload, hasSavedR2MultipartUpload, type R2ResumableUploadDeps, type R2UploadPhase } from './r2-resumable-upload.js';
+import { materializeBlob } from './util/blob-materialize.js';
 import {
   registerVoiceHotwordsSyncClient,
   setVoiceHotwordsAuthScope,
@@ -4232,7 +4233,7 @@ class ResumableUploadOffsetError extends ApiError {
   }
 }
 
-async function uploadFileRequest(options: {
+function uploadFileRequest(options: {
   serverId: string;
   file: Blob;
   wholeFile: File;
@@ -4244,6 +4245,31 @@ async function uploadFileRequest(options: {
   destinationDirectory?: string;
 }): Promise<UploadFileRequestResult> {
   assertHttpFileRelayEnabled();
+  const maybeBlob = materializeBlob(options.file);
+  if (maybeBlob instanceof Promise) {
+    return maybeBlob.then((realBlob) => {
+      if (options.signal?.aborted) {
+        const error = new Error('upload_canceled');
+        error.name = 'AbortError';
+        throw error;
+      }
+      return sendUploadFileXhr({ ...options, file: realBlob });
+    });
+  }
+  return sendUploadFileXhr({ ...options, file: maybeBlob });
+}
+
+function sendUploadFileXhr(options: {
+  serverId: string;
+  file: Blob;
+  wholeFile: File;
+  offset: number;
+  clientUploadId?: string;
+  emitProgress: (pct: number) => void;
+  signal?: AbortSignal;
+  sessionName?: string;
+  destinationDirectory?: string;
+}): Promise<UploadFileRequestResult> {
   const form = new FormData();
   form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.FILE, options.file, options.wholeFile.name);
   if (options.clientUploadId) {

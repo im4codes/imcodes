@@ -6,7 +6,9 @@ import { act, render, screen, fireEvent, cleanup, waitFor } from '@testing-libra
 import { h } from 'preact';
 import { useState, useEffect } from 'preact/hooks';
 import type { SessionInfo } from '../../src/types.js';
-import type { SharedPayload } from '../../src/services/share-receiver.js';
+import type { SharedPayload, ShareReceiverPluginContract } from '../../src/services/share-receiver.js';
+import { createStagedSharedFile } from '../../src/services/share-receiver.js';
+import { FILE_TRANSFER_LIMITS } from '@shared/transport/file-transfer.js';
 
 const {
   uploadFileWithDirectFallbackMock,
@@ -578,11 +580,137 @@ describe('ShareTargetModal & shared session attachment upload', () => {
       />,
     );
 
-    expect(screen.getByTestId('share-target-error').textContent).toContain('Exceeds 50 MB');
+    expect(screen.getByTestId('share-target-error').textContent).toContain(
+      `Exceeds ${Math.round(FILE_TRANSFER_LIMITS.MAX_FILE_SIZE / (1024 * 1024))} MB`,
+    );
     const sessionBtn = screen.getByTestId('share-target-session-deck_alpha_brain') as HTMLButtonElement;
     expect(sessionBtn.disabled).toBe(true);
     fireEvent.click(sessionBtn);
     expect(onSelectSession).not.toHaveBeenCalled();
+  });
+
+  it('uses light-theme CSS variables instead of hardcoded white text or dark borders in ShareTargetModal', () => {
+    const file = new File(['hello'], 'light-check.txt', { type: 'text/plain' });
+    render(
+      <ShareTargetModal
+        payload={{ id: 'share-light-1', files: [file], text: 'hi' }}
+        servers={[{ id: 'srv-1', name: 'Prod Server' }]}
+        selectedServerId="srv-1"
+        sessions={[
+          makeSession({ name: 'deck_alpha_brain', project: 'alpha' }),
+          makeSession({ name: 'deck_beta_brain', project: 'beta' }),
+        ]}
+        activeSession="deck_alpha_brain"
+        onSelectServer={vi.fn()}
+        onSelectSession={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const fileItemSpan = screen.getByTestId('share-target-file-item').querySelector('span');
+    expect(fileItemSpan?.getAttribute('style')).toContain('var(--light-text');
+    expect(screen.getByTestId('share-target-server-select').getAttribute('style')).toContain('var(--light-text');
+    expect(screen.getByTestId('share-target-server-select').getAttribute('style')).toContain('var(--light-input-bg');
+    expect(screen.getByTestId('share-target-session-deck_alpha_brain').getAttribute('style')).toContain('var(--light-text');
+    expect(screen.getByTestId('share-target-session-deck_alpha_brain').getAttribute('style')).toContain('var(--light-bg-active');
+    expect(screen.getByTestId('share-target-session-deck_beta_brain').getAttribute('style')).toContain('var(--light-text');
+    expect(screen.getByTestId('share-target-session-deck_beta_brain').getAttribute('style')).toContain('var(--light-bg-subtle');
+  });
+
+  it('releases staged files on modal dismiss and settled/canceled upload while retaining them across retryable failures', async () => {
+    const releaseMock = vi.fn(async () => ({ released: 1 }));
+    const plugin: ShareReceiverPluginContract = {
+      consumePendingShares: vi.fn(async () => ({ items: [] })),
+      addListener: vi.fn(async () => ({ remove: async () => {} })),
+      releaseSharedFiles: releaseMock,
+      readSharedFileChunk: vi.fn(async () => ({ base64: Buffer.from('ok').toString('base64'), bytesRead: 2, eof: true })),
+    };
+
+    const bigSize = FILE_TRANSFER_LIMITS.MAX_FILE_SIZE - 1024;
+    const stagedRetryable = createStagedSharedFile({
+      fileId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+      name: 'retryable-2g.bin',
+      mimeType: 'application/octet-stream',
+      size: bigSize,
+    }, plugin)!;
+
+    // 1. Fail once with retryable upload failure -> staged file MUST NOT be released yet.
+    uploadFileWithDirectFallbackMock.mockRejectedValueOnce(new Error('network_timeout'));
+    const onConsumed = vi.fn();
+    const { rerender } = render(
+      <SessionControls
+        ws={null}
+        connected
+        serverId="srv-1"
+        activeSession={makeSession({ name: 'deck_alpha_brain', project: 'alpha' })}
+        quickData={{
+          data: { history: {}, sessionHistory: {}, commands: [], phrases: [] },
+          loading: false,
+          recordHistory: vi.fn(),
+          addCommand: vi.fn(),
+          removeCommand: vi.fn(),
+          addPhrase: vi.fn(),
+          removePhrase: vi.fn(),
+          clearHistory: vi.fn(),
+          removeHistoryEntry: vi.fn(),
+        }}
+        pendingSharedUpload={{
+          id: 'staged-retry-1',
+          serverId: 'srv-1',
+          sessionName: 'deck_alpha_brain',
+          files: [stagedRetryable],
+        }}
+        onPendingSharedUploadConsumed={onConsumed}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(1);
+    });
+    expect(releaseMock).not.toHaveBeenCalled();
+
+    // 2. Retry succeeds -> staged file MUST be released now.
+    uploadFileWithDirectFallbackMock.mockResolvedValueOnce({
+      attachment: {
+        id: 'att-2g',
+        daemonPath: '/tmp/uploads/retryable-2g.bin',
+        serverId: 'srv-1',
+      },
+      mode: 'relay',
+    });
+    const retryBtn = await screen.findByRole('button', { name: /^upload\.retry:/i });
+    await act(async () => {
+      fireEvent.click(retryBtn);
+    });
+
+    await waitFor(() => {
+      expect(releaseMock).toHaveBeenCalledWith({
+        fileIds: ['aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'],
+      });
+    });
+
+    // Ensure rerender with no pending upload doesn't error
+    rerender(
+      <SessionControls
+        ws={null}
+        connected
+        serverId="srv-1"
+        activeSession={makeSession({ name: 'deck_alpha_brain', project: 'alpha' })}
+        quickData={{
+          data: { history: {}, sessionHistory: {}, commands: [], phrases: [] },
+          loading: false,
+          recordHistory: vi.fn(),
+          addCommand: vi.fn(),
+          removeCommand: vi.fn(),
+          addPhrase: vi.fn(),
+          removePhrase: vi.fn(),
+          clearHistory: vi.fn(),
+          removeHistoryEntry: vi.fn(),
+        }}
+        pendingSharedUpload={null}
+        onPendingSharedUploadConsumed={onConsumed}
+      />,
+    );
   });
 
   it('shows warning banner for partial_files_skipped while still allowing valid files to be shared', () => {

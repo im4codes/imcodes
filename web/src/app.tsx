@@ -708,6 +708,7 @@ import {
 import { useNativeProTrialOnboarding } from './pro-trial-onboarding.js';
 import { useNativeProEntitlement } from './hooks/useNativeProUnlocked.js';
 import { ShareTargetModal } from './components/ShareTargetModal.js';
+import { releaseSharedFilesForFiles } from './services/share-receiver.js';
 import { isIdleSessionStateTimelineEvent, noteLiveIdleSignal, isRunningTimelineEvent } from './timeline-running.js';
 import { isOlderActivityGeneration, isWorkingSessionState, type ActivityGenerationLike } from '@shared/session-activity-types.js';
 import { isP2pDiscussionVisibleInSubSessionBar } from './p2p-discussion-scope.js';
@@ -15225,8 +15226,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [servers, switchToOwnedServerInApp]);
 
   const handleDismissSharedPayload = useCallback((payloadId: string) => {
+    const dismissed = pendingSharedPayloads.find((item) => item.id === payloadId);
+    if (dismissed?.files.length) {
+      void releaseSharedFilesForFiles(dismissed.files);
+    }
     setPendingSharedPayloads((prev) => prev.filter((item) => item.id !== payloadId));
-  }, []);
+  }, [pendingSharedPayloads]);
 
   const handleConfirmShareTargetSession = useCallback((targetServerId: string, targetSessionName: string) => {
     if (!pendingSharedPayload || !targetServerId || !targetSessionName) return;

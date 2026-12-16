@@ -22,7 +22,7 @@ export function isPreviewableImageName(name: string): boolean {
 /** Remember a preview for an uploaded file, keyed by its daemon path. */
 export function rememberAttachmentPreview(path: string, file: Blob & { name?: string; type?: string }): void {
   const looksLikeImage = (file.type ?? '').startsWith('image/') || isPreviewableImageName(file.name ?? '');
-  if (!looksLikeImage || typeof URL.createObjectURL !== 'function') return;
+  if (!looksLikeImage || typeof URL.createObjectURL !== 'function' || !(file instanceof Blob)) return;
   forgetAttachmentPreview(path);
   // Cosmetic: a webview that refuses an object URL must not fail the upload
   // this preview belongs to (the transfer has already committed).

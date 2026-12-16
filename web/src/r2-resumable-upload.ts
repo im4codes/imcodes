@@ -11,6 +11,7 @@ import {
   type R2RelayUploadStageResponse,
 } from '@shared/r2-relay.js';
 import { FS_GENERIC_ERROR_CODES } from '@shared/fs-error-codes.js';
+import { materializeBlob } from './util/blob-materialize.js';
 
 const R2_RESUME_STORAGE_PREFIX = 'imcodes.r2-upload:';
 const R2_RESUME_MAX_ENTRIES = 64;
@@ -253,7 +254,7 @@ async function runWithR2TransientRetry<T>(
   throw lastErr;
 }
 
-function uploadBlobViaXhr(
+function sendBlobViaXhr(
   url: string,
   body: Blob,
   signal: AbortSignal | undefined,
@@ -346,6 +347,29 @@ function uploadBlobViaXhr(
     armWatchdog();
     xhr.send(body);
   });
+}
+
+function uploadBlobViaXhr(
+  url: string,
+  body: Blob,
+  signal: AbortSignal | undefined,
+  stallTimeoutMs: number,
+  createError: R2ResumableUploadDeps['createError'],
+  onBytes: (loaded: number) => void,
+): Promise<void> {
+  try {
+    throwIfAborted(signal);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  const maybeBlob = materializeBlob(body);
+  if (maybeBlob instanceof Promise) {
+    return maybeBlob.then((realBody) => {
+      throwIfAborted(signal);
+      return sendBlobViaXhr(url, realBody, signal, stallTimeoutMs, createError, onBytes);
+    });
+  }
+  return sendBlobViaXhr(url, maybeBlob, signal, stallTimeoutMs, createError, onBytes);
 }
 
 /**

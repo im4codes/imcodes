@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { FS_READ_ERROR_CODES } from '@shared/fs-read-error-codes.js';
+import { FILE_TRANSFER_LIMITS } from '@shared/transport/file-transfer.js';
 import type { SessionInfo } from '../types.js';
 import type { SharedPayload } from '../services/share-receiver.js';
 import { formatLabel } from '../format-label.js';
@@ -59,7 +60,9 @@ export function ShareTargetModal({
   const errorMessage = useMemo(() => {
     if (!payload.error) return null;
     if (payload.error === FS_READ_ERROR_CODES.FILE_TOO_LARGE) {
-      return t('shareTarget.error.file_too_large', { max: 50 });
+      return t('shareTarget.error.file_too_large', {
+        max: Math.round(FILE_TRANSFER_LIMITS.MAX_FILE_SIZE / (1024 * 1024)),
+      });
     }
     if (payload.error === 'read_failed') {
       return t('shareTarget.error.read_failed');
@@ -160,7 +163,7 @@ export function ShareTargetModal({
               style={{
                 padding: '10px 12px',
                 borderRadius: 8,
-                background: 'rgba(239, 68, 68, 0.14)',
+                background: 'var(--light-danger-bg, rgba(239, 68, 68, 0.14))',
                 border: '1px solid rgba(239, 68, 68, 0.4)',
                 color: 'var(--light-danger, #fca5a5)',
                 fontSize: 13,
@@ -214,7 +217,7 @@ export function ShareTargetModal({
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                         whiteSpace: 'nowrap',
-                        color: '#f8fafc',
+                        color: 'var(--light-text, #f8fafc)',
                       }}
                     >
                       📎 {file.name}
@@ -278,9 +281,9 @@ export function ShareTargetModal({
                 width: '100%',
                 padding: '8px 10px',
                 borderRadius: 8,
-                background: 'var(--light-bg, #080b10)',
+                background: 'var(--light-input-bg, #080b10)',
                 border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
-                color: '#f8fafc',
+                color: 'var(--light-text, #f8fafc)',
                 fontSize: 13,
               }}
             >
@@ -363,9 +366,13 @@ export function ShareTargetModal({
                         textAlign: 'left',
                         padding: '10px 12px',
                         borderRadius: 8,
-                        background: isCurrent ? 'rgba(56, 189, 248, 0.16)' : 'rgba(255, 255, 255, 0.05)',
-                        border: isCurrent ? '1px solid rgba(56, 189, 248, 0.55)' : '1px solid rgba(255, 255, 255, 0.12)',
-                        color: '#f8fafc',
+                        background: isCurrent
+                          ? 'var(--light-bg-active, rgba(56, 189, 248, 0.16))'
+                          : 'var(--light-bg-subtle, rgba(255, 255, 255, 0.05))',
+                        border: isCurrent
+                          ? '1px solid var(--light-info, rgba(56, 189, 248, 0.55))'
+                          : '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
+                        color: 'var(--light-text, #f8fafc)',
                         cursor: hasUsableContent && effectiveServerId ? 'pointer' : 'not-allowed',
                         opacity: hasUsableContent && effectiveServerId ? 1 : 0.5,
                       }}

@@ -90,27 +90,242 @@ extension AuthSessionPlugin: ASWebAuthenticationPresentationContextProviding {
 @objc(ShareReceiverPlugin)
 public class ShareReceiverPlugin: CAPPlugin, CAPBridgedPlugin {
     public static let shared = ShareReceiverPlugin()
-    public static let maxShareBytes = 50 * 1024 * 1024
+    public static let maxShareBytes: Int64 = Int64(2) * 1024 * 1024 * 1024
+    public static let maxShareChunkBytes: Int = 4 * 1024 * 1024
     public static let maxPendingShares = 20
+    private static let stagingRetentionInterval: TimeInterval = 24 * 60 * 60
+    private static let stagingSweepInterval: TimeInterval = 300
     private static let duplicatePathDebounceInterval: TimeInterval = 2.0
 
     public let identifier = "ShareReceiverPlugin"
     public let jsName = "ShareReceiver"
     public let pluginMethods: [CAPPluginMethod] = [
-        CAPPluginMethod(name: "consumePendingShares", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "consumePendingShares", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "readSharedFileChunk", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "releaseSharedFiles", returnType: CAPPluginReturnPromise),
     ]
+
+    private struct StagedSharedFile {
+        let fileId: String
+        let url: URL
+        let stagingDir: URL
+        let size: Int64
+    }
+
+    private enum StageError: Error {
+        case tooLarge
+        case readFailed
+    }
 
     private let lock = NSLock()
     private var pendingShares: [[String: Any]] = []
     private var recentHandledPaths: [String: TimeInterval] = [:]
+    private var stagedFiles: [String: StagedSharedFile] = [:]
+    private var lastStagingSweepAt: TimeInterval = 0
     // Reservations and pending paths share the same lock/capacity protocol for
     // direct URL callbacks and the disk scanner. Accepted payloads never evict.
     private var inFlightPaths = Set<String>()
     private var pendingPaths = Set<String>()
     private var failedInboxPaths = Set<String>()
     private let inboxWorker = DispatchQueue(label: "com.imcodes.share-inbox", qos: .userInitiated)
+    private let stagingIOQueue = DispatchQueue(label: "com.imcodes.share-staging-io", qos: .userInitiated, attributes: .concurrent)
     private var inboxScanScheduled = false
     private var inboxRescanRequested = false
+
+    private var stagingRootURL: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent("ShareStaging", isDirectory: true)
+    }
+
+    private static func withAutoreleasePool<T>(_ body: () throws -> T) rethrows -> T {
+        #if canImport(ObjectiveC)
+        return try autoreleasepool(invoking: body)
+        #else
+        return try body()
+        #endif
+    }
+
+    private static func isValidSharedFileId(_ raw: String) -> Bool {
+        guard UUID(uuidString: raw) != nil else { return false }
+        return raw.range(of: "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$", options: .regularExpression) != nil
+    }
+
+    private static func sanitizeStagedFileName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let leaf = (trimmed as NSString).lastPathComponent
+        let cleaned = leaf
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return "shared-file"
+        }
+        return cleaned
+    }
+
+    private static func readFileSize(_ url: URL) -> Int64? {
+        if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let fileSize = values.fileSize {
+            return Int64(fileSize)
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let sizeNumber = attrs[.size] as? NSNumber {
+            return sizeNumber.int64Value
+        }
+        return nil
+    }
+
+    private static func stageSourceFile(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        isManagedInbox: Bool,
+        maxBytes: Int64
+    ) throws -> Int64 {
+        if let knownSize = readFileSize(sourceURL), knownSize > maxBytes {
+            throw StageError.tooLarge
+        }
+        let fm = FileManager.default
+        let stagingDir = destinationURL.deletingLastPathComponent()
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+        if isManagedInbox {
+            do {
+                try fm.moveItem(at: sourceURL, to: destinationURL)
+                let movedSize = readFileSize(destinationURL) ?? 0
+                if movedSize > maxBytes {
+                    try? fm.removeItem(at: stagingDir)
+                    throw StageError.tooLarge
+                }
+                return movedSize
+            } catch let error as StageError {
+                throw error
+            } catch {
+                // Fall back to bounded stream copy if move across volumes fails.
+            }
+        }
+
+        guard let reader = try? FileHandle(forReadingFrom: sourceURL) else {
+            throw StageError.readFailed
+        }
+        defer { try? reader.close() }
+        guard fm.createFile(atPath: destinationURL.path, contents: nil),
+              let writer = try? FileHandle(forWritingTo: destinationURL) else {
+            throw StageError.readFailed
+        }
+        defer { try? writer.close() }
+
+        let bufferSize = 256 * 1024
+        var totalBytes: Int64 = 0
+        while true {
+            var finished = false
+            try withAutoreleasePool {
+                let chunk: Data
+                if #available(iOS 13.4, *) {
+                    chunk = (try reader.read(upToCount: bufferSize)) ?? Data()
+                } else {
+                    chunk = reader.readData(ofLength: bufferSize)
+                }
+                if chunk.isEmpty {
+                    finished = true
+                    return
+                }
+                totalBytes += Int64(chunk.count)
+                if totalBytes > maxBytes {
+                    throw StageError.tooLarge
+                }
+                if #available(iOS 13.4, *) {
+                    try writer.write(contentsOf: chunk)
+                } else {
+                    writer.write(chunk)
+                }
+            }
+            if finished { break }
+        }
+        return totalBytes
+    }
+
+    private func stageFileEntry(from sourceURL: URL, fileName: String, mimeType: String, isManagedInbox: Bool) -> Result<(entry: [String: Any], fileId: String), StageError> {
+        let fileId = UUID().uuidString.lowercased()
+        let stagingDir = stagingRootURL.appendingPathComponent(fileId, isDirectory: true)
+        let stagedURL = stagingDir.appendingPathComponent(Self.sanitizeStagedFileName(fileName), isDirectory: false)
+        do {
+            let fileSize = try Self.stageSourceFile(
+                from: sourceURL,
+                to: stagedURL,
+                isManagedInbox: isManagedInbox,
+                maxBytes: Self.maxShareBytes
+            )
+            let staged = StagedSharedFile(fileId: fileId, url: stagedURL, stagingDir: stagingDir, size: fileSize)
+            lock.lock()
+            stagedFiles[fileId] = staged
+            lock.unlock()
+            return .success((
+                entry: [
+                    "fileId": fileId,
+                    "name": fileName,
+                    "mimeType": mimeType,
+                    "size": NSNumber(value: fileSize),
+                ],
+                fileId: fileId
+            ))
+        } catch StageError.tooLarge {
+            try? FileManager.default.removeItem(at: stagingDir)
+            return .failure(.tooLarge)
+        } catch {
+            try? FileManager.default.removeItem(at: stagingDir)
+            return .failure(.readFailed)
+        }
+    }
+
+    private func discardStagedFileIds(_ fileIds: [String]) {
+        guard !fileIds.isEmpty else { return }
+        var dirsToRemove: [URL] = []
+        lock.lock()
+        for rawId in fileIds {
+            let key = rawId.lowercased()
+            if let staged = stagedFiles.removeValue(forKey: key) {
+                dirsToRemove.append(staged.stagingDir)
+            }
+        }
+        lock.unlock()
+        for dir in dirsToRemove {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    private func sweepOrphanedStagingFilesIfNeeded(now: TimeInterval = Date().timeIntervalSince1970) {
+        lock.lock()
+        guard now - lastStagingSweepAt >= Self.stagingSweepInterval else {
+            lock.unlock()
+            return
+        }
+        lastStagingSweepAt = now
+        let activeKeys = Set(stagedFiles.keys)
+        lock.unlock()
+
+        let fm = FileManager.default
+        let root = stagingRootURL
+        guard let entries = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .creationDateKey],
+            options: []
+        ) else {
+            return
+        }
+        for entry in entries {
+            let key = entry.lastPathComponent.lowercased()
+            guard Self.isValidSharedFileId(key) else { continue }
+            if activeKeys.contains(key) { continue }
+            guard let values = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey]) else {
+                continue
+            }
+            let ts = (values.contentModificationDate ?? values.creationDate)?.timeIntervalSince1970 ?? 0
+            if now - ts >= Self.stagingRetentionInterval {
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
 
     private var inboxRoots: [URL] {
         var roots = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).map { $0.appendingPathComponent("Inbox", isDirectory: true) }
@@ -142,6 +357,7 @@ public class ShareReceiverPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.lock.unlock()
                 if rescan { self.drainInboxFilesIfNeeded(retryFailures: false) }
             }
+            self.sweepOrphanedStagingFilesIfNeeded()
             for root in self.inboxRoots {
                 guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey], options: []) else { continue }
                 let isSharedInboxRoot = root.lastPathComponent == "SharedInbox"
@@ -276,6 +492,7 @@ public class ShareReceiverPlugin: CAPPlugin, CAPBridgedPlugin {
         let relativePaths = manifest.files ?? []
 
         var fileEntries: [[String: Any]] = []
+        var stagedIds: [String] = []
         var errorCode: String?
         var ioReadFailed = false
 
@@ -284,32 +501,26 @@ public class ShareReceiverPlugin: CAPPlugin, CAPBridgedPlugin {
                 errorCode = errorCode ?? "read_failed"
                 continue
             }
-            if let resourceValues = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
-               let fileSize = resourceValues.fileSize,
-               fileSize > Self.maxShareBytes {
-                errorCode = "file_too_large"
-                break
-            }
-            guard let data = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]) else {
-                errorCode = errorCode ?? "read_failed"
-                ioReadFailed = true
-                continue
-            }
-            if data.count > Self.maxShareBytes {
-                errorCode = "file_too_large"
-                break
-            }
             let rawName = fileURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
             let fileName = rawName.isEmpty ? "shared-file" : rawName
-            fileEntries.append([
-                "name": fileName,
-                "mimeType": Self.inferMimeType(for: fileURL),
-                "size": data.count,
-                "base64": data.base64EncodedString()
-            ])
+            let mimeType = Self.inferMimeType(for: fileURL)
+            switch stageFileEntry(from: fileURL, fileName: fileName, mimeType: mimeType, isManagedInbox: true) {
+            case .success(let staged):
+                fileEntries.append(staged.entry)
+                stagedIds.append(staged.fileId)
+            case .failure(.tooLarge):
+                errorCode = "file_too_large"
+            case .failure(.readFailed):
+                errorCode = errorCode ?? "read_failed"
+                ioReadFailed = true
+            }
+            if errorCode == "file_too_large" {
+                break
+            }
         }
 
         if errorCode == "file_too_large" {
+            discardStagedFileIds(stagedIds)
             consumed = true
             var payload: [String: Any] = [
                 "id": payloadId,
@@ -327,6 +538,10 @@ public class ShareReceiverPlugin: CAPPlugin, CAPBridgedPlugin {
             inFlightPaths.remove(normalizedPath)
             lock.unlock()
             return true
+        }
+
+        if !fileEntries.isEmpty && errorCode == "read_failed" {
+            errorCode = "partial_files_skipped"
         }
 
         consumed = !ioReadFailed
@@ -377,12 +592,13 @@ public class ShareReceiverPlugin: CAPPlugin, CAPBridgedPlugin {
         inFlightPaths.insert(normalizedPath)
         lock.unlock()
         let accessed = url.startAccessingSecurityScopedResource()
+        let isManagedInbox = (url.path.contains("/Documents/Inbox/") || url.path.contains("-Inbox/") || url.path.contains("/SharedInbox/")) && isManagedInboxFile(url)
         var consumed = false
         defer {
             if accessed {
                 url.stopAccessingSecurityScopedResource()
             }
-            if consumed && (url.path.contains("/Documents/Inbox/") || url.path.contains("-Inbox/") || url.path.contains("/SharedInbox/")) && isManagedInboxFile(url) {
+            if consumed && isManagedInbox {
                 try? FileManager.default.removeItem(at: url)
             }
         }
@@ -393,9 +609,11 @@ public class ShareReceiverPlugin: CAPPlugin, CAPBridgedPlugin {
             : url.lastPathComponent
         let mimeType = Self.inferMimeType(for: url)
 
-        if let resourceValues = try? url.resourceValues(forKeys: [.fileSizeKey]),
-           let fileSize = resourceValues.fileSize,
-           fileSize > Self.maxShareBytes {
+        let fileEntry: [String: Any]
+        switch stageFileEntry(from: url, fileName: fileName, mimeType: mimeType, isManagedInbox: isManagedInbox) {
+        case .success(let staged):
+            fileEntry = staged.entry
+        case .failure(.tooLarge):
             consumed = true
             dispatchOrEnqueue([
                 "id": payloadId,
@@ -403,9 +621,7 @@ public class ShareReceiverPlugin: CAPPlugin, CAPBridgedPlugin {
                 "error": "file_too_large"
             ], path: normalizedPath)
             return true
-        }
-
-        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
+        case .failure(.readFailed):
             dispatchOrEnqueue([
                 "id": payloadId,
                 "files": [],
@@ -414,22 +630,6 @@ public class ShareReceiverPlugin: CAPPlugin, CAPBridgedPlugin {
             return true
         }
 
-        if data.count > Self.maxShareBytes {
-            consumed = true
-            dispatchOrEnqueue([
-                "id": payloadId,
-                "files": [],
-                "error": "file_too_large"
-            ], path: normalizedPath)
-            return true
-        }
-
-        let fileEntry: [String: Any] = [
-            "name": fileName,
-            "mimeType": mimeType,
-            "size": data.count,
-            "base64": data.base64EncodedString()
-        ]
         consumed = true
         dispatchOrEnqueue([
             "id": payloadId,
@@ -484,6 +684,104 @@ public class ShareReceiverPlugin: CAPPlugin, CAPBridgedPlugin {
         // Retry the remaining disk backlog whenever slots are released; retained
         // read failures are skipped until an explicit activation/open retries them.
         if !items.isEmpty { drainInboxFilesIfNeeded(retryFailures: false) }
+    }
+
+    @objc func readSharedFileChunk(_ call: CAPPluginCall) {
+        guard let rawFileId = call.getString("fileId"),
+              Self.isValidSharedFileId(rawFileId) else {
+            call.reject("Invalid fileId")
+            return
+        }
+        let fileId = rawFileId.lowercased()
+        let offsetDouble = call.getDouble("offset") ?? 0
+        guard offsetDouble.isFinite,
+              offsetDouble >= 0,
+              offsetDouble.rounded(.towardZero) == offsetDouble,
+              offsetDouble <= Double(Self.maxShareBytes) else {
+            call.reject("Invalid offset")
+            return
+        }
+        let offset = Int64(offsetDouble)
+        let requestedLength = call.getInt("length") ?? Self.maxShareChunkBytes
+        guard requestedLength > 0 else {
+            call.reject("Invalid chunk length")
+            return
+        }
+        let boundedLength = min(requestedLength, Self.maxShareChunkBytes)
+
+        lock.lock()
+        let staged = stagedFiles[fileId]
+        lock.unlock()
+        guard let staged = staged else {
+            call.reject("Shared file not found")
+            return
+        }
+        let resolvedRoot = stagingRootURL.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedTarget = staged.url.resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedTarget.path.hasPrefix(resolvedRoot.path + "/") else {
+            call.reject("Invalid staged file path")
+            return
+        }
+
+        stagingIOQueue.async {
+            if offset >= staged.size {
+                call.resolve([
+                    "base64": "",
+                    "bytesRead": 0,
+                    "eof": true,
+                ])
+                return
+            }
+            let remaining = staged.size - offset
+            let readCount = Int(min(Int64(boundedLength), remaining))
+            do {
+                let handle = try FileHandle(forReadingFrom: staged.url)
+                defer { try? handle.close() }
+                if #available(iOS 13.4, *) {
+                    try handle.seek(toOffset: UInt64(offset))
+                } else {
+                    handle.seek(toFileOffset: UInt64(offset))
+                }
+                let result: [String: Any] = try Self.withAutoreleasePool {
+                    let data: Data
+                    if #available(iOS 13.4, *) {
+                        data = (try handle.read(upToCount: readCount)) ?? Data()
+                    } else {
+                        data = handle.readData(ofLength: readCount)
+                    }
+                    let eof = (offset + Int64(data.count)) >= staged.size || data.isEmpty
+                    return [
+                        "base64": data.base64EncodedString(),
+                        "bytesRead": data.count,
+                        "eof": eof,
+                    ]
+                }
+                call.resolve(result)
+            } catch {
+                call.reject("Failed to read shared file chunk")
+            }
+        }
+    }
+
+    @objc func releaseSharedFiles(_ call: CAPPluginCall) {
+        let rawIds = (call.getArray("fileIds") ?? []).compactMap { $0 as? String }
+        var validIds: [String] = []
+        var dirsToRemove: [URL] = []
+
+        lock.lock()
+        for rawId in rawIds where Self.isValidSharedFileId(rawId) {
+            let key = rawId.lowercased()
+            validIds.append(key)
+            if let staged = stagedFiles.removeValue(forKey: key) {
+                dirsToRemove.append(staged.stagingDir)
+            }
+        }
+        lock.unlock()
+
+        for dir in dirsToRemove {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        call.resolve(["released": validIds.count])
     }
 
     private static func inferMimeType(for url: URL) -> String {

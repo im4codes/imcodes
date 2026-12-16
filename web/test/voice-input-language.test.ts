@@ -326,14 +326,15 @@ describe.skipIf(!swiftCompiler)('native Inbox capacity and progress protocol', (
       // Platform-directory and file-read adapters only: the receiver's lock,
       // admission, scan, enqueue, consume, dedupe and cleanup code is unchanged.
       .replace('FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)', '[URL(fileURLWithPath: fixtureRoot + "/Documents")]')
+      .replace('FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)', '[URL(fileURLWithPath: fixtureRoot + "/Caches")]')
       .replace('FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.im.codes")', 'Optional(URL(fileURLWithPath: fixtureRoot + "/group"))')
-      .replace('try? Data(contentsOf: url, options: [.mappedIfSafe])', 'try? fixtureRead(url)');
+      .replace(/try Self\.stageSourceFile\(\s*from: sourceURL,\s*to: stagedURL,\s*isManagedInbox: isManagedInbox,\s*maxBytes: Self\.maxShareBytes\s*\)/, 'try { try fixtureBeforeStage(sourceURL); return try Self.stageSourceFile(from: sourceURL, to: stagedURL, isManagedInbox: isManagedInbox, maxBytes: Self.maxShareBytes) }()');
     const file = join(root, 'Inbox.swift');
     writeFileSync(file, swiftPeers + receiver + swiftCases);
     execFileSync(swiftCompiler, ['-swift-version', '5', file, '-o', executable], { encoding: 'utf8', timeout: 60000 });
   }, 65000);
   afterAll(() => { if (root) rmSync(root, { recursive: true, force: true }); });
-  it.each(['oversize-progress', 'read-failure-progress', 'concurrent-admission', 'ordinary-overflow', 'bridge-not-ready', 'error-only-bounded-retry', 'hidden-and-staging'])('%s', (scenario) => {
+  it.each(['oversize-progress', 'read-failure-progress', 'concurrent-admission', 'ordinary-overflow', 'bridge-not-ready', 'error-only-bounded-retry', 'hidden-and-staging', 'chunked-read-and-release', 'invalid-file-id-rejected', 'oversize-2gb-boundary'])('%s', (scenario) => {
     const directory = mkdtempSync(join(root, scenario + '-'));
     expect(execFileSync(executable, [scenario, directory], { encoding: 'utf8', timeout: 10000 }).trim()).toBe(scenario + ':PASS');
   });
@@ -347,7 +348,25 @@ public struct CAPPluginMethod { public init(name: String, returnType: String) {}
 public class WebView { public func evaluateJavaScript(_ code: String, completionHandler: ((Any?, Error?) -> Void)? = nil) {} }
 public class Bridge { public var webView: WebView? = nil }
 public class CAPPlugin { public var bridge: Bridge? = nil; public func notifyListeners(_ name: String, data: [String: Any]) {} }
-public class CAPPluginCall { public var value: [String: Any] = [:]; public func resolve(_ value: [String: Any]) { self.value = value } }
+public class CAPPluginCall {
+    public var options: [String: Any]
+    public var value: [String: Any] = [:]
+    public var rejectedMessage: String? = nil
+    private let done = DispatchSemaphore(value: 0)
+    public init(_ options: [String: Any] = [:]) { self.options = options }
+    public func getString(_ key: String) -> String? { options[key] as? String }
+    public func getDouble(_ key: String) -> Double? {
+        if let v = options[key] as? Double { return v }
+        if let v = options[key] as? Int64 { return Double(v) }
+        if let v = options[key] as? Int { return Double(v) }
+        return nil
+    }
+    public func getInt(_ key: String) -> Int? { options[key] as? Int }
+    public func getArray(_ key: String) -> [Any]? { options[key] as? [Any] }
+    public func resolve(_ value: [String: Any]) { self.value = value; done.signal() }
+    public func reject(_ message: String) { self.rejectedMessage = message; done.signal() }
+    public func wait(timeout: DispatchTime = .now() + 3) -> Bool { done.wait(timeout: timeout) == .success }
+}
 public struct UTType { public init?(filenameExtension: String) {}; public var preferredMIMEType: String? { "application/octet-stream" } }
 #if os(Linux)
 extension URL { func startAccessingSecurityScopedResource() -> Bool { false }; func stopAccessingSecurityScopedResource() {} }
@@ -355,11 +374,10 @@ extension URL { func startAccessingSecurityScopedResource() -> Bool { false }; f
 let fixtureRoot = CommandLine.arguments[2]
 let readLock = NSLock(), readEntered = DispatchSemaphore(value: 0), readReleased = DispatchSemaphore(value: 0)
 var gatedPath = "", readCounts: [String: Int] = [:]
-func fixtureRead(_ url: URL) throws -> Data {
+func fixtureBeforeStage(_ url: URL) throws {
     readLock.lock(); readCounts[url.path, default: 0] += 1; let gate = url.path == gatedPath; readLock.unlock()
     if gate { readEntered.signal(); guard readReleased.wait(timeout: .now() + 3) == .success else { throw NSError(domain: "read gate timeout", code: 1) } }
     if url.lastPathComponent.hasPrefix("unreadable-") { throw NSError(domain: "injected read fault", code: 1) }
-    return try Data(contentsOf: url, options: [.mappedIfSafe])
 }
 `;
 const swiftCases = `
@@ -442,6 +460,44 @@ case "hidden-and-staging":
     receiver.drainInboxFilesIfNeeded(); settle(receiver)
     require(names(consume(receiver)) == [".env", ".pending-regular-file"], "hidden files skipped or staging exposed")
     require(fm.fileExists(atPath: pending.appendingPathComponent("unpublished.txt").path), "unpublished staging consumed")
+case "chunked-read-and-release":
+    let payloadData = Data((0..<(5 * 1024 * 1024 + 17)).map { UInt8($0 & 0xff) })
+    let srcFile = docs.appendingPathComponent("chunked.bin")
+    try payloadData.write(to: srcFile)
+    require(receiver.handleIncomingFileURL(srcFile), "chunked file rejected")
+    let delivered = consume(receiver)
+    require(delivered.count == 1, "chunked share missing")
+    let fileEntry = (delivered[0]["files"] as? [[String: Any]])?.first
+    require(fileEntry?["base64"] == nil, "staged payload leaked inline base64")
+    let fileId = fileEntry?["fileId"] as? String ?? ""
+    require(!fileId.isEmpty, "missing fileId")
+    let readCall1 = CAPPluginCall(["fileId": fileId, "offset": 0, "length": 4 * 1024 * 1024])
+    receiver.readSharedFileChunk(readCall1); require(readCall1.wait(), "chunk 1 timed out")
+    require((readCall1.value["bytesRead"] as? Int) == 4 * 1024 * 1024 && (readCall1.value["eof"] as? Bool) == false, "bad chunk 1")
+    let readCall2 = CAPPluginCall(["fileId": fileId, "offset": 4 * 1024 * 1024, "length": 4 * 1024 * 1024])
+    receiver.readSharedFileChunk(readCall2); require(readCall2.wait(), "chunk 2 timed out")
+    require((readCall2.value["bytesRead"] as? Int) == 1024 * 1024 + 17 && (readCall2.value["eof"] as? Bool) == true, "bad chunk 2")
+    let relCall = CAPPluginCall(["fileIds": [fileId]])
+    receiver.releaseSharedFiles(relCall)
+    let readAfterRelease = CAPPluginCall(["fileId": fileId, "offset": 0, "length": 16])
+    receiver.readSharedFileChunk(readAfterRelease); require(readAfterRelease.rejectedMessage != nil, "released file still readable")
+case "invalid-file-id-rejected":
+    for badId in ["../etc/passwd", "not-a-uuid", "11111111-2222-4333-8444-555555555555"] {
+        let badCall = CAPPluginCall(["fileId": badId, "offset": 0, "length": 16])
+        receiver.readSharedFileChunk(badCall)
+        require(badCall.rejectedMessage != nil, "invalid/unknown fileId accepted: " + badId)
+    }
+case "oversize-2gb-boundary":
+    let exact2G = docs.appendingPathComponent("exact-2g.bin")
+    try Data("x".utf8).write(to: exact2G)
+    let h1 = try FileHandle(forWritingTo: exact2G); try h1.truncate(atOffset: UInt64(ShareReceiverPlugin.maxShareBytes)); try h1.close()
+    require(receiver.handleIncomingFileURL(exact2G), "exact 2 GiB file rejected")
+    let okItems = consume(receiver)
+    require((okItems.first?["error"] as? String) == nil, "exact 2 GiB produced error")
+    let over2G = try create("over-2g.bin", oversized: true)
+    require(receiver.handleIncomingFileURL(over2G), "oversize 2 GiB+1 not consumed")
+    let errItems = consume(receiver)
+    require((errItems.first?["error"] as? String) == "file_too_large", "oversize 2 GiB+1 missing error")
 default: fatalError("unknown scenario")
 }
 print(scenario + ":PASS")

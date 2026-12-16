@@ -315,7 +315,7 @@ import {
 import {
   type SessionSettingsOpenIntent,
 } from '../session-settings-open-intent.js';
-import type { PendingSharedSessionUpload } from '../services/share-receiver.js';
+import { releaseSharedFilesForFiles, type PendingSharedSessionUpload } from '../services/share-receiver.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 
 export const COMPOSER_HEIGHT_STORAGE_KEY = 'imcodes_composer_height_v1';
@@ -12953,6 +12953,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           if (persisted.snapshotFile) {
             effectiveFile = persisted.snapshotFile;
             composerUploadRetryFiles.set(uploadItem.id, effectiveFile);
+            if (effectiveFile !== initialFile) {
+              void releaseSharedFilesForFiles([initialFile]);
+            }
           }
         }
 
@@ -13033,12 +13036,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         // without a resolved daemon path.
         updateComposerUploadProgress(uploadKey, uploadItem.id, 100);
         updateComposerUploadItem(uploadKey, uploadItem.id, { status: 'done', attachmentPath: daemonPath });
+        void releaseSharedFilesForFiles([effectiveFile]);
         settledUploadIds.push(uploadItem.id);
         return attachment;
       } catch (err) {
         if (abortController.signal.aborted) {
           persistAbortController.abort();
           void deletePendingUpload(clientUploadId);
+          void releaseSharedFilesForFiles([effectiveFile]);
           composerUploadClientIds.delete(uploadItem.id);
           removeComposerUploadItems(uploadKey, [uploadItem.id]);
           settledUploadIds.push(uploadItem.id);
@@ -13082,6 +13087,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           errorMessage = t('upload.upload_failed');
         }
         updateComposerUploadItem(uploadKey, uploadItem.id, { status: 'error', retryable, waitingForConnection: false });
+        if (!retryable) {
+          void releaseSharedFilesForFiles([effectiveFile]);
+        }
         updateComposerUploadSnapshot(uploadKey, { error: errorMessage });
         setTimeout(() => updateComposerUploadSnapshot(uploadKey, { error: null }), 5000);
         if (
@@ -13137,7 +13145,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       controller.abort();
     }
     if (item.waitingForConnection || !controller) {
+      const fileToRelease = composerUploadRetryFiles.get(item.id);
       composerUploadRetryFiles.delete(item.id);
+      if (fileToRelease) void releaseSharedFilesForFiles([fileToRelease]);
       composerUploadAbortControllers.delete(item.id);
       removeComposerUploadItems(composerUploadKey, [item.id]);
     }
@@ -13162,7 +13172,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       void deletePendingUpload(clientUploadId);
       composerUploadClientIds.delete(item.id);
     }
+    const fileToRelease = composerUploadRetryFiles.get(item.id);
     composerUploadRetryFiles.delete(item.id);
+    if (fileToRelease) void releaseSharedFilesForFiles([fileToRelease]);
     removeComposerUploadItems(composerUploadKey, [item.id]);
   }, [composerUploadKey]);
 
