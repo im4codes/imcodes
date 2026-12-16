@@ -18143,9 +18143,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     && !isDocCollaborator
     && userHasPasswordKnown === false
     && userHasPasskey === false
-    && !addAccountMode
-    && !showSettingsPage,
+    && !addAccountMode,
   );
+  const requiresInitialCredentialSetupRef = useRef(requiresInitialCredentialSetup);
+  requiresInitialCredentialSetupRef.current = requiresInitialCredentialSetup;
+  const openSettingsPage = useCallback(() => {
+    if (!authRef.current || requiresInitialCredentialSetupRef.current) return;
+    setShowSettingsPage(true);
+  }, []);
   const hasBlockingNavigationOverlay = showNewUserGuidePrompt
     || requiresInitialCredentialSetup
     || showNewUserGuide
@@ -20057,11 +20062,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   useEffect(() => {
     const onOpenSettings = () => {
-      if (!authRef.current) return;
-      setShowSettingsPage(true);
+      openSettingsPage();
     };
     const onOpenSettingsKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || !authRef.current) return;
+      if (e.defaultPrevented || !authRef.current || requiresInitialCredentialSetupRef.current) return;
       const isComposing = isImeComposingKeyEvent(e);
       if (!matchesOpenSettingsShortcut(e, isMacPlatform())) return;
       if (
@@ -20077,7 +20081,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation?.();
-      setShowSettingsPage(true);
+      openSettingsPage();
     };
     window.addEventListener('imcodes:open-settings', onOpenSettings);
     window.addEventListener('keydown', onOpenSettingsKeyDown, true);
@@ -20085,7 +20089,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       window.removeEventListener('imcodes:open-settings', onOpenSettings);
       window.removeEventListener('keydown', onOpenSettingsKeyDown, true);
     };
-  }, []);
+  }, [openSettingsPage]);
 
   useEffect(() => installMacVoiceShortcutListener({
     getTargetModifier: () => resolvedMacVoiceModifierRef.current,
@@ -21054,14 +21058,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [activeVoiceHotwordProjectKey]);
   useEffect(() => {
     return registerOpenVoiceHotwordsSettingsHandler((projectKey) => {
+      if (requiresInitialCredentialSetupRef.current) return;
       setSettingsFocusTarget((prev) => ({
         section: 'voice-hotwords',
         projectKey: projectKey ?? null,
         token: (prev?.token ?? 0) + 1,
       }));
-      setShowSettingsPage(true);
+      openSettingsPage();
     });
-  }, []);
+  }, [openSettingsPage]);
   const cronJobCount = useCronJobCount({
     enabled: Boolean(nativeReady && auth && selectedServerId),
     serverId: selectedServerId,
@@ -21761,7 +21766,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             sidebarCollapsed={sidebarCollapsed}
             onToggleSidebar={handleToggleSidebar}
             onDownloads={() => setShowDownloadsModal(true)}
-            onSettings={() => setShowSettingsPage(true)}
+            onSettings={openSettingsPage}
             onHome={handleBackToDashboard}
             onAddServer={handleOpenApiKeys}
             isAdmin={isAdmin}
@@ -22001,7 +22006,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               >&#x1f6e1;</button>
             )}
             <button
-              onClick={() => setShowSettingsPage(true)}
+              onClick={openSettingsPage}
               title="Settings"
               style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '14px', padding: '2px 4px', color: 'var(--light-text-muted, #94a3b8)' }}
             >&#x2699;</button>
@@ -23080,7 +23085,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 </button>
                 <button
                   class="mobile-sidebar-hdr-btn"
-                  onClick={() => { setShowSettingsPage(true); closeSidebar(); }}
+                  onClick={() => { openSettingsPage(); closeSidebar(); }}
                   title="Settings"
                 >⚙</button>
                 {isAdmin && (
@@ -23444,7 +23449,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         onLogout={handleLogout}
       />
 
-      {showSettingsPage && (
+      {showSettingsPage && !requiresInitialCredentialSetup && (
         <div
           data-testid="settings-page-overlay"
           style={{
@@ -23476,7 +23481,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               setUserHasPassword(next.hasPassword);
               setUserHasPasswordKnown(next.hasPassword);
             }}
-            onPasskeyStatusChanged={(hasAny) => setUserHasPasskey(hasAny)}
+            onPasskeyStatusChanged={(hasAny) => setUserHasPasskey((prev) => (prev === null ? null : hasAny))}
             accounts={savedAccounts}
             activeUserId={auth?.userId ?? null}
             maxAccounts={maxSavedAccounts}

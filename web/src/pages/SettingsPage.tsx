@@ -376,10 +376,14 @@ export function SettingsPage({
   const [knownHasPasskey, setKnownHasPasskey] = useState<boolean | null>(
     typeof hasPasskeyProp === 'boolean' ? hasPasskeyProp : null,
   );
+  const knownHasPasskeyRef = useRef<boolean | null>(knownHasPasskey);
+  knownHasPasskeyRef.current = knownHasPasskey;
   useEffect(() => {
     if (typeof hasPasskeyProp === 'boolean') {
+      knownHasPasskeyRef.current = hasPasskeyProp;
       setKnownHasPasskey(hasPasskeyProp);
     } else if (hasPasskeyProp === null) {
+      knownHasPasskeyRef.current = null;
       setKnownHasPasskey(null);
     }
   }, [hasPasskeyProp]);
@@ -840,6 +844,7 @@ export function SettingsPage({
               setBoundEmailVerified(Boolean(me.email_verified));
             }
             if (typeof me.has_passkey === 'boolean') {
+              knownHasPasskeyRef.current = me.has_passkey;
               setKnownHasPasskey(me.has_passkey);
               onPasskeyStatusChanged?.(me.has_passkey);
             }
@@ -2550,6 +2555,10 @@ export function SettingsPage({
               <PasskeyManager
                 serverUrl={serverUrl}
                 onPasskeyChanged={(hasAny) => {
+                  // Only propagate list mutations when the server explicitly supports has_passkey.
+                  // Otherwise old servers stay in unknown (null) mode and retain passkey verification.
+                  if (knownHasPasskeyRef.current === null) return;
+                  knownHasPasskeyRef.current = hasAny;
                   setKnownHasPasskey(hasAny);
                   onPasskeyStatusChanged?.(hasAny);
                 }}

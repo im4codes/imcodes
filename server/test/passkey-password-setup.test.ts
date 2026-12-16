@@ -7,10 +7,19 @@ const {
   verifyRegistrationResponseMock,
   verifyAuthenticationResponseMock,
 } = vi.hoisted(() => ({
-  generateRegistrationOptionsMock: vi.fn(async () => ({
-    challenge: 'register-challenge',
-    user: { id: 'dXNlcg', name: 'Alice', displayName: 'Alice' },
-  })),
+  generateRegistrationOptionsMock: vi.fn(async (opts: Record<string, unknown> = {}) => {
+    const rawUserId = opts.userID instanceof Uint8Array
+      ? Buffer.from(opts.userID).toString('base64url')
+      : 'dXNlcg';
+    return {
+      challenge: 'register-challenge',
+      user: {
+        id: rawUserId,
+        name: String(opts.userName ?? 'Alice'),
+        displayName: String(opts.userDisplayName ?? 'Alice'),
+      },
+    };
+  }),
   generateAuthenticationOptionsMock: vi.fn(async (opts: Record<string, unknown>) => ({
     challenge: 'verify-challenge',
     rpId: opts.rpID,
@@ -71,6 +80,8 @@ interface MemChallenge {
 interface MemDb extends Database {
   failNextUsernameUpdateWithUniqueViolation(): void;
   failNextUsernameUpdateWithGenericError(): void;
+  setBeforeNextTransaction(hook: ((rawDb: Database) => Promise<void> | void) | null): void;
+  getLastTransactionSqls(): string[];
   transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T>;
   getAuditLog(): unknown[];
 }
@@ -85,6 +96,8 @@ function makeMemDb(): MemDb {
   const auditLog: unknown[] = [];
   let failNextUsernameUpdateWithUniqueViolation = false;
   let failNextUsernameUpdateWithGenericError = false;
+  let beforeNextTransaction: ((rawDb: Database) => Promise<void> | void) | null = null;
+  let lastTransactionSqls: string[] = [];
 
   function normalize(sql: string): string {
     return sql.toLowerCase().replace(/\s+/g, ' ').trim();
@@ -277,13 +290,36 @@ function makeMemDb(): MemDb {
     exec: async () => {},
     close: async () => {},
     transaction: async <T>(fn: (tx: Database) => Promise<T>) => {
+      if (beforeNextTransaction) {
+        const hook = beforeNextTransaction;
+        beforeNextTransaction = null;
+        await hook(db as unknown as Database);
+      }
+      lastTransactionSqls = [];
+      const txProxy: Database = {
+        queryOne: async <R = unknown>(sql: string, params: unknown[] = []) => {
+          lastTransactionSqls.push(normalize(sql));
+          return (db as unknown as Database).queryOne<R>(sql, params);
+        },
+        query: async <R = unknown>(sql: string, params: unknown[] = []) => {
+          lastTransactionSqls.push(normalize(sql));
+          return (db as unknown as Database).query<R>(sql, params);
+        },
+        execute: async (sql: string, params: unknown[] = []) => {
+          lastTransactionSqls.push(normalize(sql));
+          return (db as unknown as Database).execute(sql, params);
+        },
+        exec: (sql: string) => (db as unknown as Database).exec(sql),
+        transaction: <R>(nested: (inner: Database) => Promise<R>) => (db as unknown as Database).transaction(nested),
+        close: () => (db as unknown as Database).close(),
+      };
       const snapshotUsers = new Map(Array.from(users.entries(), ([k, v]) => [k, { ...v }]));
       const snapshotPasskeys = new Map(Array.from(passkeys.entries(), ([k, v]) => [k, { ...v }]));
       const snapshotChallenges = new Map(Array.from(challenges.entries(), ([k, v]) => [k, { ...v }]));
       const snapshotApiKeys = new Map(Array.from(apiKeys.entries(), ([k, v]) => [k, { ...v }]));
       const snapshotRefreshTokens = new Map(Array.from(refreshTokens.entries(), ([k, v]) => [k, { ...v }]));
       try {
-        return await fn(db as unknown as Database);
+        return await fn(txProxy);
       } catch (err) {
         users.clear(); for (const [k, v] of snapshotUsers) users.set(k, v);
         passkeys.clear(); for (const [k, v] of snapshotPasskeys) passkeys.set(k, v);
@@ -295,6 +331,8 @@ function makeMemDb(): MemDb {
     },
     failNextUsernameUpdateWithUniqueViolation: () => { failNextUsernameUpdateWithUniqueViolation = true; },
     failNextUsernameUpdateWithGenericError: () => { failNextUsernameUpdateWithGenericError = true; },
+    setBeforeNextTransaction: (hook) => { beforeNextTransaction = hook; },
+    getLastTransactionSqls: () => lastTransactionSqls.slice(),
     getAuditLog: () => auditLog,
   } as unknown as MemDb;
   return db;
@@ -911,35 +949,46 @@ describe('passkey password setup', () => {
     expect(tokenExchangeEntry?.[9]).toBe('success');
   });
 
-  it('encodes legacy pure-hex, u_<hex>, UUID, and oversized >64-byte user IDs cleanly within WebAuthn 1..64 bytes', async () => {
-    const legacyHex = '00112233445566778899aabbccddeeff';
-    expect(Buffer.from(encodeWebAuthnUserId(legacyHex))).toEqual(Buffer.from(legacyHex, 'hex'));
+  it.each([
+    {
+      label: 'legacy pure-hex userId',
+      userId: '00112233445566778899aabbccddeeff',
+      expectedBytes: () => Buffer.from('00112233445566778899aabbccddeeff', 'hex'),
+      credId: 'cred-route-hex',
+    },
+    {
+      label: 'u_<24hex> prefixed userId',
+      userId: 'u_a1b2c3d4e5f60718293a4b5c',
+      expectedBytes: () => Buffer.from('u_a1b2c3d4e5f60718293a4b5c', 'utf8'),
+      credId: 'cred-route-prefixed',
+    },
+    {
+      label: 'UUID userId',
+      userId: '550e8400-e29b-41d4-a716-446655440000',
+      expectedBytes: () => Buffer.from('550e8400-e29b-41d4-a716-446655440000', 'utf8'),
+      credId: 'cred-route-uuid',
+    },
+    {
+      label: 'oversized >64-byte userId',
+      userId: `u_${'a'.repeat(100)}`,
+      expectedBytes: () => Buffer.from(encodeWebAuthnUserId(`u_${'a'.repeat(100)}`)),
+      credId: 'cred-route-oversized',
+    },
+  ])('handles /register/begin options.user.id and /register/complete persistence for $label', async ({ userId, expectedBytes, credId }) => {
+    const expected = expectedBytes();
+    expect(Buffer.from(encodeWebAuthnUserId(userId))).toEqual(expected);
+    expect(expected.length).toBeGreaterThanOrEqual(1);
+    expect(expected.length).toBeLessThanOrEqual(64);
 
-    const prefixedId = 'u_a1b2c3d4e5f60718293a4b5c';
-    const prefixedBytes = encodeWebAuthnUserId(prefixedId);
-    expect(Buffer.from(prefixedBytes)).toEqual(Buffer.from(prefixedId, 'utf8'));
-    expect(prefixedBytes.length).toBeGreaterThanOrEqual(1);
-    expect(prefixedBytes.length).toBeLessThanOrEqual(64);
+    await db.execute('INSERT INTO users (id, created_at) VALUES ($1, $2)', [userId, Date.now()]);
+    const userRow = await db.queryOne<MemUser>('SELECT * FROM users WHERE id = $1', [userId]);
+    if (!userRow) throw new Error('missing seeded user');
+    userRow.username = userId;
+    userRow.display_name = 'Test User';
+    const userJwt = signJwt({ sub: userId, role: 'member' }, env.JWT_SIGNING_KEY!);
+    const userAuth = { Authorization: `Bearer ${userJwt}` };
 
-    const uuidId = '550e8400-e29b-41d4-a716-446655440000';
-    const uuidBytes = encodeWebAuthnUserId(uuidId);
-    expect(Buffer.from(uuidBytes)).toEqual(Buffer.from(uuidId, 'utf8'));
-    expect(uuidBytes.length).toBe(36);
-
-    const longId = `u_${'a'.repeat(100)}`;
-    const longBytes = encodeWebAuthnUserId(longId);
-    expect(longBytes.length).toBe(32);
-
-    // Full /register/begin -> /register/complete flow for a non-hex u_<24hex> account
-    await db.execute('INSERT INTO users (id, created_at) VALUES ($1, $2)', [prefixedId, Date.now()]);
-    const userRow = await db.queryOne<MemUser>('SELECT * FROM users WHERE id = $1', [prefixedId]);
-    if (!userRow) throw new Error('missing seeded u_ user');
-    userRow.username = prefixedId;
-    userRow.display_name = 'ThirdParty User';
-    const prefixedJwt = signJwt({ sub: prefixedId, role: 'member' }, env.JWT_SIGNING_KEY!);
-    const prefixedAuth = { Authorization: `Bearer ${prefixedJwt}` };
-
-    const meBeforeRes = await app.request('/api/auth/user/me', { headers: prefixedAuth });
+    const meBeforeRes = await app.request('/api/auth/user/me', { headers: userAuth });
     expect(meBeforeRes.status).toBe(200);
     const meBefore = await meBeforeRes.json() as { has_password: boolean; has_passkey: boolean };
     expect(meBefore.has_password).toBe(false);
@@ -947,24 +996,38 @@ describe('passkey password setup', () => {
 
     const beginRes = await app.request('/api/auth/passkey/register/begin', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...prefixedAuth },
+      headers: { 'Content-Type': 'application/json', ...userAuth },
       body: JSON.stringify({}),
     });
     expect(beginRes.status).toBe(200);
-    const { challengeId } = await beginRes.json() as { challengeId: string };
-    expect(generateRegistrationOptionsMock).toHaveBeenCalled();
-    const lastCall = generateRegistrationOptionsMock.mock.calls.at(-1)?.[0] as { userID?: Uint8Array } | undefined;
-    expect(lastCall?.userID).toBeInstanceOf(Uint8Array);
-    expect(Buffer.from(lastCall!.userID!)).toEqual(Buffer.from(prefixedId, 'utf8'));
+    const beginBody = await beginRes.json() as { challengeId: string; user?: { id?: string } };
+    expect(typeof beginBody.user?.id).toBe('string');
+    const decodedResponseUserId = Buffer.from(beginBody.user!.id!, 'base64url');
+    expect(decodedResponseUserId.length).toBeGreaterThanOrEqual(1);
+    expect(decodedResponseUserId.length).toBeLessThanOrEqual(64);
+    expect(decodedResponseUserId).toEqual(expected);
 
+    verifyRegistrationResponseMock.mockResolvedValueOnce({
+      verified: true,
+      registrationInfo: {
+        credential: {
+          id: credId,
+          publicKey: Uint8Array.from(Buffer.from('new-public-key')),
+          counter: 0,
+        },
+      },
+    });
     const completeRes = await app.request('/api/auth/passkey/register/complete', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...prefixedAuth },
-      body: JSON.stringify({ challengeId, response: { id: 'cred-prefixed-1' }, deviceName: 'iPhone' }),
+      headers: { 'Content-Type': 'application/json', ...userAuth },
+      body: JSON.stringify({ challengeId: beginBody.challengeId, response: { id: credId }, deviceName: 'TestDevice' }),
     });
     expect(completeRes.status).toBe(200);
 
-    const meAfterRes = await app.request('/api/auth/user/me', { headers: prefixedAuth });
+    const stored = await db.queryOne<MemPasskey>('SELECT * FROM passkey_credentials WHERE id = $1', [credId]);
+    expect(stored?.user_id).toBe(userId);
+
+    const meAfterRes = await app.request('/api/auth/user/me', { headers: userAuth });
     expect(meAfterRes.status).toBe(200);
     const meAfter = await meAfterRes.json() as { has_password: boolean; has_passkey: boolean };
     expect(meAfter.has_password).toBe(false);
@@ -990,13 +1053,23 @@ describe('passkey password setup', () => {
     expect(bypassRes.status).toBe(400);
     expect(await bypassRes.json()).toEqual({ error: 'passkey_verification_required' });
 
-    // 2. Weak password / taken username still rejected on direct setup
+    // 2. Weak password / taken username / non-null empty password_hash rejected
     const weakRes = await app.request('/api/auth/passkey/password/setup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...noCredAuth },
       body: JSON.stringify({ username: 'valid.user', newPassword: 'weak' }),
     });
     expect(weakRes.status).toBe(400);
+
+    noCredUser.password_hash = '';
+    const emptyStrPrecheckRes = await app.request('/api/auth/passkey/password/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...noCredAuth },
+      body: JSON.stringify({ username: 'valid.user', newPassword: 'Strong-Pass-123' }),
+    });
+    expect(emptyStrPrecheckRes.status).toBe(400);
+    expect(await emptyStrPrecheckRes.json()).toEqual({ error: 'password_already_set' });
+    noCredUser.password_hash = null;
 
     // 3. Companion credentials and non-active users are rejected by resolveAuthedUser(c, { fresh: true })
     const companionJwt = signJwt({
@@ -1048,5 +1121,83 @@ describe('passkey password setup', () => {
     });
     expect(repeatRes.status).toBe(400);
     expect(await repeatRes.json()).toEqual({ error: 'password_already_set' });
+  });
+
+  it('rejects direct setup inside DB.transaction FOR UPDATE when a passkey or password_hash is added concurrently mid-flight', async () => {
+    const raceUserId = 'u_race_toctou_0001';
+    await db.execute('INSERT INTO users (id, created_at) VALUES ($1, $2)', [raceUserId, Date.now()]);
+    const raceUser = await db.queryOne<MemUser>('SELECT * FROM users WHERE id = $1', [raceUserId]);
+    if (!raceUser) throw new Error('missing race user');
+    raceUser.username = 'race.initial';
+    raceUser.display_name = 'Race User';
+    const raceJwt = signJwt({ sub: raceUserId, role: 'member' }, env.JWT_SIGNING_KEY!);
+    const raceAuth = { Authorization: `Bearer ${raceJwt}` };
+
+    // Case A: passkey bound after pre-check and before transaction re-check
+    db.setBeforeNextTransaction(async (rawDb) => {
+      await rawDb.execute(
+        'INSERT INTO passkey_credentials (id, user_id, public_key, counter, device_name, transports, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        ['cred-race-1', raceUserId, 'pk', 0, 'Phone', null, Date.now()],
+      );
+    });
+    const passkeyRaceRes = await app.request('/api/auth/passkey/password/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...raceAuth },
+      body: JSON.stringify({ username: 'race.hijacked', newPassword: 'Strong-Pass-123' }),
+    });
+    expect(passkeyRaceRes.status).toBe(400);
+    expect(await passkeyRaceRes.json()).toEqual({ error: 'passkey_verification_required' });
+    expect(db.getLastTransactionSqls().some((sql) => sql.includes('select password_hash from users where id = $1 for update'))).toBe(true);
+    expect(db.getLastTransactionSqls().some((sql) => sql.includes('from passkey_credentials where user_id = $1'))).toBe(true);
+    const afterPasskeyRace = await db.queryOne<MemUser>('SELECT * FROM users WHERE id = $1', [raceUserId]);
+    expect(afterPasskeyRace?.username).toBe('race.initial');
+    expect(afterPasskeyRace?.password_hash).toBeNull();
+    expect(db.getAuditLog().some((e) => Array.isArray(e) && e[1] === raceUserId && e[3] === 'auth.password_setup_direct')).toBe(false);
+
+    // Clean passkey for Case B & C
+    const noCredUserId = 'u_race_toctou_0002';
+    await db.execute('INSERT INTO users (id, created_at) VALUES ($1, $2)', [noCredUserId, Date.now()]);
+    const noCredUser = await db.queryOne<MemUser>('SELECT * FROM users WHERE id = $1', [noCredUserId]);
+    if (!noCredUser) throw new Error('missing noCredUser');
+    noCredUser.username = 'race.pw.initial';
+    const pwJwt = signJwt({ sub: noCredUserId, role: 'member' }, env.JWT_SIGNING_KEY!);
+    const pwAuth = { Authorization: `Bearer ${pwJwt}` };
+
+    // Case B: non-null password_hash set after pre-check and before FOR UPDATE read
+    db.setBeforeNextTransaction(async () => {
+      noCredUser.password_hash = 'existing-concurrent-hash';
+      noCredUser.username = 'race.pw.winner';
+    });
+    const pwRaceRes = await app.request('/api/auth/passkey/password/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...pwAuth },
+      body: JSON.stringify({ username: 'race.pw.loser', newPassword: 'Strong-Pass-123' }),
+    });
+    expect(pwRaceRes.status).toBe(400);
+    expect(await pwRaceRes.json()).toEqual({ error: 'password_already_set' });
+    expect(db.getLastTransactionSqls().some((sql) => sql.includes('select password_hash from users where id = $1 for update'))).toBe(true);
+    expect(noCredUser.username).toBe('race.pw.winner');
+    expect(noCredUser.password_hash).toBe('existing-concurrent-hash');
+    expect(db.getAuditLog().some((e) => Array.isArray(e) && e[1] === noCredUserId && e[3] === 'auth.password_setup_direct')).toBe(false);
+
+    // Case C: non-null empty string password_hash set concurrently inside FOR UPDATE must also reject (strict !== null)
+    const emptyUserId = 'u_race_toctou_0003';
+    await db.execute('INSERT INTO users (id, created_at) VALUES ($1, $2)', [emptyUserId, Date.now()]);
+    const emptyUser = await db.queryOne<MemUser>('SELECT * FROM users WHERE id = $1', [emptyUserId]);
+    if (!emptyUser) throw new Error('missing emptyUser');
+    emptyUser.username = 'race.empty.initial';
+    const emptyJwt = signJwt({ sub: emptyUserId, role: 'member' }, env.JWT_SIGNING_KEY!);
+    db.setBeforeNextTransaction(async () => {
+      emptyUser.password_hash = '';
+    });
+    const emptyRaceRes = await app.request('/api/auth/passkey/password/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${emptyJwt}` },
+      body: JSON.stringify({ username: 'race.empty.loser', newPassword: 'Strong-Pass-123' }),
+    });
+    expect(emptyRaceRes.status).toBe(400);
+    expect(await emptyRaceRes.json()).toEqual({ error: 'password_already_set' });
+    expect(emptyUser.username).toBe('race.empty.initial');
+    expect(emptyUser.password_hash).toBe('');
   });
 });

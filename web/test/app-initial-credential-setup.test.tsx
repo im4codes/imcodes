@@ -162,7 +162,26 @@ vi.mock('../src/components/UsageFooter.js', () => ({ UsageFooter: () => null }))
 vi.mock('../src/components/Toast.js', () => ({ ToastContainer: () => null }));
 vi.mock('../src/components/PasskeyManager.js', () => ({ PasskeyManager: () => null }));
 vi.mock('../src/pages/LoginPage.js', () => ({ LoginPage: () => <div data-testid="login-page" /> }));
-vi.mock('../src/pages/SettingsPage.js', () => ({ SettingsPage: () => <div data-testid="settings-page" /> }));
+vi.mock('../src/pages/SettingsPage.js', () => ({
+  SettingsPage: ({
+    hasPasskey,
+    onPasskeyStatusChanged,
+    onBack,
+  }: {
+    hasPasskey?: boolean | null;
+    onPasskeyStatusChanged?: (hasAny: boolean) => void;
+    onBack: () => void;
+  }) => (
+    <div data-testid="settings-page" data-has-passkey={String(hasPasskey)}>
+      <button type="button" data-testid="mock-settings-emit-no-passkey" onClick={() => onPasskeyStatusChanged?.(false)}>
+        emit-no-passkey
+      </button>
+      <button type="button" data-testid="mock-settings-back" onClick={onBack}>
+        back
+      </button>
+    </div>
+  ),
+}));
 vi.mock('../src/pages/DashboardPage.js', () => ({ DashboardPage: () => <div data-testid="dashboard-page" /> }));
 
 import { App } from '../src/app.js';
@@ -170,6 +189,17 @@ import { App } from '../src/app.js';
 describe('App initial credential setup gate', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    fetchMeMock.mockReset();
+    fetchMeMock.mockResolvedValue({
+      id: 'u_abc123',
+      username: 'u_abc123',
+      display_name: 'Default User',
+      is_admin: false,
+      status: 'active',
+      has_password: true,
+      has_passkey: true,
+    });
+    passwordSetupDirectMock.mockReset();
     localStorage.clear();
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'u_abc123', baseUrl: 'http://localhost' }));
     apiFetchMock.mockImplementation(async (path: string) => {
@@ -284,5 +314,92 @@ describe('App initial credential setup gate', () => {
       expect(screen.getByTestId('login-page')).toBeDefined();
     });
     v4.unmount();
+  });
+
+  it('keeps InitialCredentialSetupModal in foreground when imcodes:open-settings or Cmd/Ctrl+, triggers while unresolved, and restores access after completion or logout', async () => {
+    fetchMeMock.mockResolvedValue({
+      id: 'u_abc123',
+      username: 'u_abc123',
+      display_name: 'New User',
+      is_admin: false,
+      status: 'active',
+      has_password: false,
+      has_passkey: false,
+    });
+    passwordSetupDirectMock.mockResolvedValue({
+      ok: true,
+      user: { username: 'chosen.user', has_password: true, has_passkey: false },
+    });
+
+    const view = render(<App />);
+    await screen.findByTestId('initial-credential-setup-modal');
+
+    // Attempt to open Settings via custom event and OS shortcut while initial setup is mandatory
+    window.dispatchEvent(new CustomEvent('imcodes:open-settings'));
+    fireEvent.keyDown(window, { key: ',', code: 'Comma', ctrlKey: true });
+    fireEvent.keyDown(window, { key: ',', code: 'Comma', metaKey: true });
+
+    expect(screen.getByTestId('initial-credential-setup-modal')).toBeDefined();
+    expect(screen.queryByTestId('settings-page')).toBeNull();
+
+    // Complete password setup -> modal closes cleanly and settings shortcut works normally afterward
+    fireEvent.input(screen.getByPlaceholderText('settings.new_password'), { target: { value: 'Strong-Pass-123' } });
+    fireEvent.input(screen.getByPlaceholderText('settings.confirm_password'), { target: { value: 'Strong-Pass-123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'initial_setup.password_submit' }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('initial-credential-setup-modal')).toBeNull();
+    });
+
+    window.dispatchEvent(new CustomEvent('imcodes:open-settings'));
+    expect(await screen.findByTestId('settings-page')).toBeDefined();
+    view.unmount();
+  });
+
+  it('never pops InitialCredentialSetupModal on old servers after deleting last passkey in Settings, while popping on modern servers when has_passkey transitions true -> false', async () => {
+    // 1. Old server (has_passkey omitted -> null): deleting passkey keeps Settings open and closing Settings does NOT pop modal
+    fetchMeMock.mockResolvedValue({
+      id: 'u_abc123',
+      username: 'legacy.user',
+      display_name: 'Legacy User',
+      is_admin: false,
+      status: 'active',
+      has_password: false,
+    });
+
+    const legacyView = render(<App />);
+    await waitFor(() => expect(fetchMeMock).toHaveBeenCalled());
+    const legacySettingsBtns = await screen.findAllByTitle('Settings');
+    fireEvent.click(legacySettingsBtns[0]!);
+    await screen.findByTestId('settings-page');
+    fireEvent.click(screen.getByTestId('mock-settings-emit-no-passkey'));
+    expect(screen.getByTestId('settings-page')).toBeDefined();
+    expect(screen.queryByTestId('initial-credential-setup-modal')).toBeNull();
+    fireEvent.click(screen.getByTestId('mock-settings-back'));
+    expect(screen.queryByTestId('settings-page')).toBeNull();
+    expect(screen.queryByTestId('initial-credential-setup-modal')).toBeNull();
+    legacyView.unmount();
+
+    // 2. Modern server (has_passkey: true -> false with has_password: false): mandatory setup modal immediately takes foreground
+    fetchMeMock.mockClear();
+    fetchMeMock.mockResolvedValue({
+      id: 'u_abc123',
+      username: 'modern.user',
+      display_name: 'Modern User',
+      is_admin: false,
+      status: 'active',
+      has_password: false,
+      has_passkey: true,
+    });
+
+    const modernView = render(<App />);
+    await waitFor(() => expect(fetchMeMock).toHaveBeenCalled());
+    const modernSettingsBtns = await screen.findAllByTitle('Settings');
+    fireEvent.click(modernSettingsBtns[0]!);
+    await screen.findByTestId('settings-page');
+    fireEvent.click(screen.getByTestId('mock-settings-emit-no-passkey'));
+    expect(await screen.findByTestId('initial-credential-setup-modal')).toBeDefined();
+    expect(screen.queryByTestId('settings-page')).toBeNull();
+    modernView.unmount();
   });
 });

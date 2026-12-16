@@ -721,4 +721,99 @@ describe('SettingsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'passkey.add' }));
     expect(await screen.findByText('login.passkey_cancelled')).toBeDefined();
   });
+
+  it('does NOT enable direct password setup or emit onPasskeyStatusChanged(false) on old servers when deleting the last passkey or adding then deleting', async () => {
+    const apiFetchMock = vi.mocked(apiFetch);
+    apiFetchMock.mockResolvedValue({ id: 'u1', username: 'legacy.user' });
+    const onPasskeyStatusChanged = vi.fn();
+
+    // Case 1: old server (hasPasskey={null}) deletes last passkey -> retains passkey verification
+    listPasskeysMock.mockResolvedValue({
+      credentials: [{ id: 'cred-old-last', deviceName: 'Old Key', createdAt: 1700000000000, lastUsedAt: null }],
+    });
+    deletePasskeyMock.mockResolvedValue(undefined);
+
+    const view1 = render(
+      <SettingsPage
+        displayName="Legacy"
+        username="legacy.user"
+        hasPassword={false}
+        hasPasskey={null}
+        serverUrl="https://app.im.codes"
+        initialTab="security"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+        onPasskeyStatusChanged={onPasskeyStatusChanged}
+      />,
+    );
+
+    expect(await screen.findByText('Old Key')).toBeDefined();
+    expect(screen.getByRole('button', { name: 'settings.set_password_btn' })).toBeDefined();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.delete' }));
+    fireEvent.click(screen.getByRole('button', { name: 'common.confirm' }));
+
+    await waitFor(() => {
+      expect(deletePasskeyMock).toHaveBeenCalledWith('cred-old-last');
+      expect(screen.getByText('passkey.none')).toBeDefined();
+    });
+    expect(onPasskeyStatusChanged).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'settings.set_password_btn' })).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'settings.set_password_direct_btn' })).toBeNull();
+    view1.unmount();
+
+    // Case 2: old server (hasPasskey={null}) adds a passkey then deletes it -> still never emits or flips to direct setup
+    nativeState.value = false;
+    vi.stubGlobal('PublicKeyCredential', function PublicKeyCredential() {});
+    vi.stubGlobal('isSecureContext', true);
+    const origCredentialsDesc = Object.getOwnPropertyDescriptor(navigator, 'credentials');
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: { get: vi.fn(), create: vi.fn() },
+    });
+    passkeyRegisterBeginMock.mockResolvedValue({ challengeId: 'cid-old-add', challenge: 'abc' });
+    startRegistrationMock.mockResolvedValue({ id: 'cred-old-added' });
+    passkeyRegisterCompleteMock.mockResolvedValue({ ok: true });
+    listPasskeysMock
+      .mockResolvedValueOnce({ credentials: [] })
+      .mockResolvedValueOnce({ credentials: [{ id: 'cred-old-added', deviceName: 'Added Key', createdAt: 1700000002000, lastUsedAt: null }] });
+
+    try {
+      const view2 = render(
+        <SettingsPage
+          displayName="Legacy"
+          username="legacy.user"
+          hasPassword={false}
+          hasPasskey={null}
+          serverUrl="https://app.im.codes"
+          initialTab="security"
+          onBack={vi.fn()}
+          onDisplayNameChanged={vi.fn()}
+          onUserAuthUpdated={vi.fn()}
+          onPasskeyStatusChanged={onPasskeyStatusChanged}
+        />,
+      );
+
+      await screen.findByText('passkey.none');
+      fireEvent.click(screen.getByRole('button', { name: 'passkey.add' }));
+      expect(await screen.findByText('Added Key')).toBeDefined();
+      expect(onPasskeyStatusChanged).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'common.delete' }));
+      fireEvent.click(screen.getByRole('button', { name: 'common.confirm' }));
+      await waitFor(() => expect(screen.getByText('passkey.none')).toBeDefined());
+      expect(onPasskeyStatusChanged).not.toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: 'settings.set_password_btn' })).toBeDefined();
+      expect(screen.queryByRole('button', { name: 'settings.set_password_direct_btn' })).toBeNull();
+      view2.unmount();
+    } finally {
+      if (origCredentialsDesc) {
+        Object.defineProperty(navigator, 'credentials', origCredentialsDesc);
+      } else {
+        delete (navigator as { credentials?: unknown }).credentials;
+      }
+      vi.unstubAllGlobals();
+    }
+  });
 });

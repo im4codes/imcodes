@@ -903,7 +903,7 @@ passkeyRoutes.post('/password/setup', async (c) => {
   if (user.status !== 'active') {
     return c.json({ error: user.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED }, 403);
   }
-  if (user.password_hash) return c.json({ error: 'password_already_set' }, 400);
+  if (user.password_hash !== null && user.password_hash !== undefined) return c.json({ error: 'password_already_set' }, 400);
 
   const normalizedUsername = username.trim().toLowerCase();
   if (!/^[a-z0-9](?:[a-z0-9._-]{1,30}[a-z0-9])?$/.test(normalizedUsername)) {
@@ -974,7 +974,7 @@ passkeyRoutes.post('/password/setup', async (c) => {
         [userId],
       );
       if (!lockedUser) throw new Error('user_not_found');
-      if (lockedUser.password_hash) throw new Error('password_already_set');
+      if (lockedUser.password_hash !== null && lockedUser.password_hash !== undefined) throw new Error('password_already_set');
 
       if (hasPasskey && challengeId && verifiedCredId && verifiedCredCounter !== null && verifiedNewCounter !== null) {
         const deleted = await tx.execute(
