@@ -3265,12 +3265,16 @@ export function QuickInputPanel({
     const availableAbove = Math.max(120, rawAbove);
     const availableBelow = Math.max(120, rawBelow);
 
+    const availableHeight = shouldOpenBelow ? availableBelow : availableAbove;
+    const uniformHeight = Math.min(availableHeight, Math.max(240, Math.min(Math.floor(viewportHeight * 0.74), 680)));
+
     const style: JSX.CSSProperties = {
       position: 'fixed',
       left: `${Math.round(left)}px`,
       width: `${Math.round(width)}px`,
       maxWidth: `${Math.round(width)}px`,
-      maxHeight: `${shouldOpenBelow ? availableBelow : availableAbove}px`,
+      ...(quickOnly ? {} : { height: `${uniformHeight}px` }),
+      maxHeight: `${availableHeight}px`,
       zIndex: 10002,
     } as preact.JSX.CSSProperties;
 
@@ -3283,7 +3287,7 @@ export function QuickInputPanel({
     }
 
     return style;
-  }, [anchorRef, layoutTick, open]);
+  }, [anchorRef, layoutTick, open, quickOnly]);
 
   if (!open) return null;
 
@@ -3646,7 +3650,7 @@ export function QuickInputPanel({
         onClick={onClose}
       />
       <div
-        class={`qp ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`}
+        class={`qp${quickOnly ? ' is-quick-only' : ''} ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`}
         ref={panelRef}
         style={portalZIndex === undefined ? panelStyle : { ...panelStyle, zIndex: portalZIndex }}
         role="dialog"

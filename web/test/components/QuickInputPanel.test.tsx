@@ -4554,4 +4554,112 @@ describe('QuickInputPanel cross-device & shared-session sync revalidation', () =
     expect(screen.getByText('remote-clean')).toBeTruthy();
     expect(screen.getByTitle(oversized)).toBeTruthy();
   });
+
+  it('sets uniform desktop height across all tabs while preserving maxHeight and quickOnly compact sizing', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+    const anchor = document.createElement('div');
+    anchor.getBoundingClientRect = () => ({
+      x: 248, y: 0, top: 700, left: 248, right: 328, bottom: 728, width: 80, height: 28,
+      toJSON() { return {}; },
+    } as DOMRect);
+
+    const { unmount } = render(
+      <QuickInputPanel
+        open
+        onClose={vi.fn()}
+        onSelect={vi.fn()}
+        onSend={vi.fn()}
+        agentType="claude-code"
+        sessionName="session-a"
+        data={{ history: [], sessionHistory: {}, commands: [], phrases: [] }}
+        loaded
+        onAddCommand={vi.fn()}
+        onAddPhrase={vi.fn()}
+        onRemoveCommand={vi.fn()}
+        onRemovePhrase={vi.fn()}
+        onRemoveHistory={vi.fn()}
+        onRemoveSessionHistory={vi.fn()}
+        onClearHistory={vi.fn()}
+        onClearSessionHistory={vi.fn()}
+        onInsertSkill={vi.fn()}
+        machines={[{ id: 'm1', name: 'm1', online: true } as never]}
+        anchorRef={{ current: anchor }}
+      />,
+    );
+
+    const panel = document.querySelector('.qp') as HTMLElement;
+    expect(panel.classList.contains('is-quick-only')).toBe(false);
+    // Math.floor(844 * 0.74) = 624, availableHeight = 688 -> uniform height 624px
+    expect(panel.style.height).toBe('624px');
+    expect(panel.style.maxHeight).toBe('688px');
+
+    for (const tabBtn of Array.from(document.querySelectorAll('.qp-tab'))) {
+      fireEvent.click(tabBtn);
+      expect(panel.style.height).toBe('624px');
+      expect(panel.style.maxHeight).toBe('688px');
+    }
+    unmount();
+
+    // quickOnly omits fixed inline height and adds is-quick-only
+    const { unmount: unmountQuickOnly } = render(
+      <QuickInputPanel
+        open
+        quickOnly
+        onClose={vi.fn()}
+        onSelect={vi.fn()}
+        onSend={vi.fn()}
+        agentType="claude-code"
+        sessionName="session-a"
+        data={{ history: [], sessionHistory: {}, commands: [], phrases: [] }}
+        loaded
+        onAddCommand={vi.fn()}
+        onAddPhrase={vi.fn()}
+        onRemoveCommand={vi.fn()}
+        onRemovePhrase={vi.fn()}
+        onRemoveHistory={vi.fn()}
+        onRemoveSessionHistory={vi.fn()}
+        onClearHistory={vi.fn()}
+        onClearSessionHistory={vi.fn()}
+        anchorRef={{ current: anchor }}
+      />,
+    );
+    const quickOnlyPanel = document.querySelector('.qp') as HTMLElement;
+    expect(quickOnlyPanel.classList.contains('is-quick-only')).toBe(true);
+    expect(quickOnlyPanel.style.height).toBe('');
+    expect(quickOnlyPanel.style.maxHeight).toBe('688px');
+    unmountQuickOnly();
+
+    // Short viewport / cramped trigger space: height never exceeds maxHeight (availableHeight < 240)
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 300 });
+    anchor.getBoundingClientRect = () => ({
+      x: 248, y: 0, top: 152, left: 248, right: 328, bottom: 180, width: 80, height: 28,
+      toJSON() { return {}; },
+    } as DOMRect);
+    render(
+      <QuickInputPanel
+        open
+        onClose={vi.fn()}
+        onSelect={vi.fn()}
+        onSend={vi.fn()}
+        agentType="claude-code"
+        sessionName="session-a"
+        data={{ history: [], sessionHistory: {}, commands: [], phrases: [] }}
+        loaded
+        onAddCommand={vi.fn()}
+        onAddPhrase={vi.fn()}
+        onRemoveCommand={vi.fn()}
+        onRemovePhrase={vi.fn()}
+        onRemoveHistory={vi.fn()}
+        onRemoveSessionHistory={vi.fn()}
+        onClearHistory={vi.fn()}
+        onClearSessionHistory={vi.fn()}
+        anchorRef={{ current: anchor }}
+      />,
+    );
+    const crampedPanel = document.querySelector('.qp') as HTMLElement;
+    // rawAbove = 140 (< 200) -> opens below; rawBelow = 300 - 180 - 12 = 108 -> availableBelow = 120
+    expect(crampedPanel.style.maxHeight).toBe('120px');
+    expect(crampedPanel.style.height).toBe('120px');
+  });
 });

@@ -5889,6 +5889,7 @@ html.pro-unlocked .voice-mic-auto-glyph {
 .qp-trigger:hover { background: rgba(120,53,15,0.24); border-color: rgba(251,191,36,0.58); color: #fde68a; box-shadow: 0 0 12px rgba(251,191,36,0.16), inset 0 1px 0 rgba(255,255,255,0.05); }
 .qp-backdrop { display: none; }
 .qp { position: absolute; bottom: calc(100% + 6px); left: 0; width: min(calc(var(--imcodes-ui-vw, 100vw) * 0.75), 1050px); max-height: min(calc(var(--imcodes-ui-vh, 100vh) * 0.78), 760px); background: transparent; border: 1px solid rgba(255,255,255,0.18); border-radius: 12px; box-shadow: 0 20px 52px rgba(0,0,0,0.68), inset 0 1px 0 rgba(255,255,255,0.08); z-index: 10002; display: flex; flex-direction: column; overflow: hidden; }
+.qp:not(.is-quick-only) { height: min(calc(var(--imcodes-ui-vh, 100vh) * 0.74), 680px); }
 .qp::before { content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: -1; background: linear-gradient(172deg, rgba(26,30,37,0.985), rgba(14,17,22,0.995)), rgba(12,15,20,0.98); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
 .qp-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid rgba(255,255,255,0.10); flex-shrink: 0; background: rgba(12,15,20,0.58); }
 .qp-toolbar-btn { padding: 5px 11px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.14); border-radius: 7px; color: #dce2e8; font-size: 11px; font-weight: 500; font-family: inherit; cursor: pointer; transition: color 0.14s, border-color 0.14s, background 0.14s, box-shadow 0.14s; }
@@ -6143,6 +6144,7 @@ html.pro-unlocked .voice-mic-auto-glyph {
      max-height stays keyed off --vvh (the visual-viewport height, which already
      excludes the keyboard) so the taller-anchored card still fits above it. */
   .qp { position: fixed; bottom: calc(var(--kbh, 0px) + env(safe-area-inset-bottom, 0px) + 12px); left: 8px; right: 8px; width: calc(var(--imcodes-ui-vw, 100vw) - 16px); box-sizing: border-box; max-height: min(calc(var(--imcodes-ui-vh, 100vh) * 0.82), calc(var(--vvh, var(--imcodes-ui-dvh)) - var(--sat, 0px) - env(safe-area-inset-bottom, 0px) - 88px)); border-radius: 14px; }
+  .qp:not(.is-quick-only) { height: min(calc(var(--imcodes-ui-vh, 100vh) * 0.76), calc(var(--vvh, var(--imcodes-ui-dvh)) - var(--sat, 0px) - env(safe-area-inset-bottom, 0px) - 88px)); }
   .qp-custom-grid { grid-template-columns: 1fr; padding: 6px 10px 8px; }
   .qp-builtin-chips { padding: 4px 10px 10px; }
   .qp-card-action-btn { width: 26px; height: 26px; }
@@ -15400,6 +15402,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .fb-overlay { position: fixed; inset: 0; width: var(--imcodes-ui-vw, 100%); height: var(--vvh, var(--imcodes-ui-dvh)); box-sizing: border-box; z-index: 1000; background: rgba(4,6,10,0.68); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); display: flex; align-items: center; justify-content: center; }
 .fb-modal { background: linear-gradient(180deg, rgba(22,26,34,0.98), rgba(14,18,24,0.99)); border: 1px solid rgba(255,255,255,0.14); border-radius: 14px; width: min(calc(var(--imcodes-ui-vw, 100vw) * 0.92), 680px); max-height: calc(var(--imcodes-ui-vh, 100vh) * 0.84); display: flex; flex-direction: column; box-shadow: 0 18px 48px rgba(0,0,0,0.64), inset 0 1px 0 rgba(255,255,255,0.10); overflow: hidden; }
 .fb-panel { display: flex; flex-direction: column; height: 100%; overflow: hidden; }
+.qp:not(.is-quick-only) > .fb-panel { flex: 1 1 0%; height: auto; min-height: 0; }
 /* Panel layout: remove max-width cap so tree can be resized freely */
 .fb-panel .fb-files-and-changes.fb-tree-split { max-width: none; }
 .fb-panel .fb-body-split > .fb-tree { max-width: none; }
