@@ -283,6 +283,8 @@ interface Props {
   onLoadOlder?: () => void;
   sessionState?: string;
   sessionId?: string | null;
+  /** Explicit incognito flag from the owning session/sub-session model. */
+  incognito?: boolean;
   /** Session labels used by task-pair status rows when the event omits one. */
   sessions?: readonly { name: string; label?: string | null; activeModel?: string | null; requestedModel?: string | null; effort?: string | null }[];
   /** Receives a function that forces the chat list to scroll to the bottom. */
@@ -3972,7 +3974,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -4477,8 +4479,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
 
   const tailIncognito = events.length > 0 && isIncognitoSession(events[events.length - 1]?.payload);
   const isIncognitoChat = useMemo(
-    () => isIncognitoSession(sessions?.find((s) => s.name === sessionId)) || tailIncognito,
-    [sessionId, sessions, tailIncognito],
+    () => !!incognito || isIncognitoSession(sessions?.find((s) => s.name === sessionId)) || tailIncognito,
+    [incognito, sessionId, sessions, tailIncognito],
   );
 
   // tsk_5rf: this used to carry its own copy of the fs.read_response loader and
@@ -4488,8 +4490,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // working. There is now one shared loader, so a contract change cannot fix one
   // surface and silently break the other.
   const handleImagePreview = useMemo<ChatLocalImagePreviewLoader>(() => {
-    const cacheScope = serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`;
-    const scopeKey = serverId ? `${cacheScope}:cwd:${workdir ?? ''}` : cacheScope;
+    const cacheScope = isIncognitoChat
+      ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
+      : (serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`);
+    const scopeKey = isIncognitoChat
+      ? `${cacheScope}:cwd:${workdir ?? ''}`
+      : (serverId ? `${cacheScope}:cwd:${workdir ?? ''}` : cacheScope);
     const resolveKey = (path: string) => buildChatImageCacheKey(cacheScope, path, workdir);
     const loader: ChatLocalImagePreviewLoader = (path: string) => {
       const cacheKey = resolveKey(path);
@@ -4549,7 +4555,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           loaded: true,
         };
       }
-      return peekCachedChatLocalImagePreview(resolveKey(path));
+      return peekCachedChatLocalImagePreview(resolveKey(path), Date.now(), { persist: !isIncognitoChat });
     };
     loader.markLoaded = (path: string) => {
       markChatLocalImagePreviewLoaded(resolveKey(path));

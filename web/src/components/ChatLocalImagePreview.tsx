@@ -1,6 +1,10 @@
 import type { ComponentChildren } from 'preact';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
+import {
+  releaseChatImagePreviewUrl,
+  retainChatImagePreviewUrl,
+} from '../chat-image-preview-cache.js';
 import { ImageLightbox } from './ImageLightbox.js';
 import {
   CHAT_IMAGE_PATH_ATTR,
@@ -105,6 +109,29 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
   const [retryTick, setRetryTick] = useState(0);
   const lastRetryTickRef = useRef(0);
   const onLoadFailedRef = useRef<(() => void) | undefined>(initialPeekRef.current?.onLoadFailed);
+  const retainedPreviewUrlRef = useRef<string | undefined>(undefined);
+  const retainedShownUrlRef = useRef<string | undefined>(undefined);
+
+  const syncRetainedPreviewUrl = useCallback((nextUrl: string | undefined) => {
+    if (retainedPreviewUrlRef.current === nextUrl) return;
+    const prev = retainedPreviewUrlRef.current;
+    retainedPreviewUrlRef.current = nextUrl;
+    if (nextUrl) retainChatImagePreviewUrl(nextUrl);
+    if (prev) releaseChatImagePreviewUrl(prev);
+  }, []);
+
+  const syncRetainedShownUrl = useCallback((nextUrl: string | undefined) => {
+    if (retainedShownUrlRef.current === nextUrl) return;
+    const prev = retainedShownUrlRef.current;
+    retainedShownUrlRef.current = nextUrl;
+    if (nextUrl) retainChatImagePreviewUrl(nextUrl);
+    if (prev) releaseChatImagePreviewUrl(prev);
+  }, []);
+
+  useEffect(() => () => {
+    syncRetainedPreviewUrl(undefined);
+    syncRetainedShownUrl(undefined);
+  }, [syncRetainedPreviewUrl, syncRetainedShownUrl]);
 
   useEffect(() => {
     let cancelled = false;
@@ -115,6 +142,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
     if (!isRetry) {
       const peeked = resolvePeekPreview(loadImagePreviewRef.current, path);
       if (peeked) {
+        syncRetainedPreviewUrl(peeked.state.dataUrl);
         onLoadFailedRef.current = peeked.onLoadFailed;
         setPreview((current) => (samePreviewState(current, peeked.state) ? current : peeked.state));
         return () => {
@@ -123,6 +151,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
       }
     }
 
+    syncRetainedPreviewUrl(undefined);
     setPreview({ status: 'loading' });
     onLoadFailedRef.current = undefined;
 
@@ -131,9 +160,13 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
         if (cancelled) return;
         const dataUrl = typeof result === 'string' ? result : result.dataUrl;
         if (!dataUrl) {
+          syncRetainedPreviewUrl(undefined);
           setPreview({ status: 'error' });
           return;
         }
+        // Retain BEFORE storing in state so LRU eviction during or after load
+        // never revokes the URL while this mounted component owns it.
+        syncRetainedPreviewUrl(dataUrl);
         onLoadFailedRef.current = typeof result === 'string' ? undefined : result.onLoadFailed;
         setPreview({
           status: 'pending',
@@ -142,39 +175,54 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
         });
       })
       .catch(() => {
-        if (!cancelled) setPreview({ status: 'error' });
+        if (!cancelled) {
+          syncRetainedPreviewUrl(undefined);
+          setPreview({ status: 'error' });
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [path, effectScopeOrLoader, retryTick]);
+  }, [path, effectScopeOrLoader, retryTick, syncRetainedPreviewUrl]);
 
   // Loads whatever the viewer is currently paged to. When that is this
   // thumbnail's own path the already-resolved preview is reused, so opening
   // never re-fetches; other paths go through the same loader, which the chat
   // view memoises, so paging back and forth is cheap.
   useEffect(() => {
-    if (!lightboxOpen) return;
+    if (!lightboxOpen) {
+      syncRetainedShownUrl(undefined);
+      return;
+    }
     if (shownPath === path) {
+      if ('dataUrl' in preview) {
+        syncRetainedShownUrl(preview.dataUrl);
+      } else {
+        syncRetainedShownUrl(undefined);
+      }
       setShown(preview);
       return;
     }
     const peeked = resolvePeekPreview(loadImagePreviewRef.current, shownPath);
     if (peeked) {
+      syncRetainedShownUrl(peeked.state.dataUrl);
       setShown({ status: 'ok', dataUrl: peeked.state.dataUrl, alt: peeked.state.alt });
       return;
     }
     let cancelled = false;
+    syncRetainedShownUrl(undefined);
     setShown({ status: 'loading' });
     loadImagePreviewRef.current(shownPath)
       .then((result) => {
         if (cancelled) return;
         const dataUrl = typeof result === 'string' ? result : result.dataUrl;
         if (!dataUrl) {
+          syncRetainedShownUrl(undefined);
           setShown({ status: 'error' });
           return;
         }
+        syncRetainedShownUrl(dataUrl);
         setShown({
           status: 'ok',
           dataUrl,
@@ -182,12 +230,15 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
         });
       })
       .catch(() => {
-        if (!cancelled) setShown({ status: 'error' });
+        if (!cancelled) {
+          syncRetainedShownUrl(undefined);
+          setShown({ status: 'error' });
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [lightboxOpen, shownPath, path, preview, effectScopeOrLoader]);
+  }, [lightboxOpen, shownPath, path, preview, effectScopeOrLoader, syncRetainedShownUrl]);
 
   const openLightbox = useCallback(() => {
     setGallery(collectChatImagePaths(thumbRef.current));
@@ -275,6 +326,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
             const onLoadFailed = onLoadFailedRef.current;
             onLoadFailedRef.current = undefined;
             onLoadFailed?.();
+            syncRetainedPreviewUrl(undefined);
             setPreview({ status: 'error' });
             setLightboxOpen(false);
           }}

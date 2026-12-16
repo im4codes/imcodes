@@ -3,7 +3,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h } from 'preact';
-import { cleanup, render, waitFor } from '@testing-library/preact';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 
@@ -21,9 +21,14 @@ const {
 const {
   CHAT_IMAGE_CACHE_TTL_MS,
   CHAT_IMAGE_IDB_DB_NAME,
+  CHAT_IMAGE_IDB_DB_VERSION,
+  CHAT_IMAGE_IDB_MAX_BYTES,
+  CHAT_IMAGE_IDB_MAX_ENTRIES,
   CHAT_IMAGE_IDB_MAX_SINGLE_BYTES,
   CHAT_IMAGE_IDB_STORE_NAME,
+  CHAT_IMAGE_MEMORY_CACHE_LIMIT,
 } = await import('../../src/chat-image-preview-cache.js');
+const { ChatLocalImagePreview } = await import('../../src/components/ChatLocalImagePreview.js');
 
 const origCreateObjectUrlDesc = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
 const origRevokeObjectUrlDesc = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
@@ -399,6 +404,257 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
     );
     await waitFor(() => expect(fsReadFile).toHaveBeenCalledTimes(3));
     incView2.unmount();
+    vi.unstubAllGlobals();
+  });
+
+  it('enforces 512-entry and 150 MiB IndexedDB limits atomically across concurrent Promise.all writes (P0 #1)', async () => {
+    const t0 = 20_000_000;
+    // Prime the IDB schema cleanly via one cache write, then pre-fill 511 valid records
+    await cache.get('seed:0', async () => ({ dataUrl: 'data:image/png;base64,QQ==', alt: '0.png' }), t0);
+    await cache.flushWrites();
+
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(CHAT_IMAGE_IDB_DB_NAME, CHAT_IMAGE_IDB_DB_VERSION);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
+      for (let i = 1; i < CHAT_IMAGE_IDB_MAX_ENTRIES - 1; i++) {
+        store.put({
+          key: `prefill:${i}`,
+          dataUrl: 'data:image/png;base64,QQ==',
+          mimeType: 'image/png',
+          alt: `${i}.png`,
+          byteSize: 1024,
+          createdAt: t0,
+          expiresAt: t0 + CHAT_IMAGE_CACHE_TTL_MS,
+          lastAccessedAt: t0 + i,
+        });
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+
+    // Concurrently write 4 brand-new entries -> total must stay <= 512 (never 515)
+    await Promise.all([
+      cache.get('burst:1', async () => ({ dataUrl: 'data:image/png;base64,QQ==', alt: 'b1.png' }), t0 + 10_000),
+      cache.get('burst:2', async () => ({ dataUrl: 'data:image/png;base64,QQ==', alt: 'b2.png' }), t0 + 10_001),
+      cache.get('burst:3', async () => ({ dataUrl: 'data:image/png;base64,QQ==', alt: 'b3.png' }), t0 + 10_002),
+      cache.get('burst:4', async () => ({ dataUrl: 'data:image/png;base64,QQ==', alt: 'b4.png' }), t0 + 10_003),
+    ]);
+    await cache.flushWrites();
+
+    const snapshot1 = await new Promise<{ count: number; totalBytes: number }>((resolve, reject) => {
+      const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readonly');
+      const req = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).getAll();
+      req.onsuccess = () => {
+        const rows = req.result as Array<{ byteSize: number }>;
+        resolve({ count: rows.length, totalBytes: rows.reduce((s, r) => s + r.byteSize, 0) });
+      };
+      req.onerror = () => reject(req.error);
+    });
+    expect(snapshot1.count).toBeLessThanOrEqual(CHAT_IMAGE_IDB_MAX_ENTRIES);
+
+    // Byte-budget concurrency test: pre-fill 144 MiB (9 x 16 MiB) and concurrently write 3 x 12 MiB entries
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
+      store.clear();
+      for (let i = 0; i < 9; i++) {
+        store.put({
+          key: `big:${i}`,
+          dataUrl: 'data:image/png;base64,QQ==',
+          mimeType: 'image/png',
+          alt: `big-${i}.png`,
+          byteSize: 16 * 1024 * 1024,
+          createdAt: t0,
+          expiresAt: t0 + CHAT_IMAGE_CACHE_TTL_MS,
+          lastAccessedAt: t0 + i,
+        });
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    const payload12MiB = 'A'.repeat(Math.ceil((12 * 1024 * 1024 * 4) / 3));
+    await Promise.all([
+      cache.get('big-burst:1', async () => ({ dataUrl: `data:image/png;base64,${payload12MiB}`, alt: '1.png' }), t0 + 20_000),
+      cache.get('big-burst:2', async () => ({ dataUrl: `data:image/png;base64,${payload12MiB}`, alt: '2.png' }), t0 + 20_001),
+      cache.get('big-burst:3', async () => ({ dataUrl: `data:image/png;base64,${payload12MiB}`, alt: '3.png' }), t0 + 20_002),
+    ]);
+    await cache.flushWrites();
+
+    const snapshot2 = await new Promise<{ count: number; totalBytes: number }>((resolve, reject) => {
+      const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readonly');
+      const req = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).getAll();
+      req.onsuccess = () => {
+        const rows = req.result as Array<{ byteSize: number }>;
+        resolve({ count: rows.length, totalBytes: rows.reduce((s, r) => s + r.byteSize, 0) });
+      };
+      req.onerror = () => reject(req.error);
+    });
+    expect(snapshot2.totalBytes).toBeLessThanOrEqual(CHAT_IMAGE_IDB_MAX_BYTES);
+    db.close();
+  });
+
+  it('keeps objectUrl alive across LRU eviction during slow load and while thumbnail/lightbox are active, revoking only when released (P0 #2)', async () => {
+    const { revoked } = installObjectUrlMock();
+    const fetchMock = vi.fn(async () => new Response(new Uint8Array([1, 2, 3, 4]), {
+      status: 200,
+      headers: { 'content-type': 'image/png' },
+    }));
+
+    let resolveSlow!: (val: { dataUrl: string; alt: string }) => void;
+    const slowPromise = new Promise<{ dataUrl: string; alt: string }>((r) => { resolveSlow = r; });
+
+    const slowLoader = ((targetPath: string) => cache.get(
+      `srv:p02\0${targetPath}`,
+      () => slowPromise,
+      30_000_000,
+      { materializeStream: true, fetchImpl: fetchMock as unknown as typeof fetch },
+    )) as import('../../src/components/ChatLocalImagePreview.js').ChatLocalImagePreviewLoader;
+
+    const view = render(h(ChatLocalImagePreview, { path: '/repo/slow.png', loadImagePreview: slowLoader }));
+
+    // Trigger LRU eviction (>256 entries) BEFORE slowPromise finishes
+    for (let i = 0; i < CHAT_IMAGE_MEMORY_CACHE_LIMIT + 5; i++) {
+      await cache.get(`srv:p02\0/repo/evict-${i}.png`, async () => ({ dataUrl: `data:image/png;base64,QQ==`, alt: `${i}.png` }), 30_000_100 + i);
+    }
+
+    // Resolve slow load after it was already evicted from RAM cache
+    resolveSlow({ dataUrl: 'https://host/api/server/s1/uploads/slow-1/download', alt: 'slow.png' });
+    await waitFor(() => expect(view.container.querySelector('.chat-local-image-preview-img')?.getAttribute('src')).toBe('blob:mock-1'));
+
+    // Evicted while mounted -> MUST NOT be revoked while component or lightbox holds it
+    await new Promise((r) => setTimeout(r, 150));
+    expect(revoked).not.toContain('blob:mock-1');
+
+    // Fire image load & open ImageLightbox -> still retained
+    const img = view.container.querySelector('.chat-local-image-preview-img') as HTMLImageElement;
+    fireEvent.load(img);
+    fireEvent.click(img);
+    await waitFor(() => expect(view.container.querySelector('.fb-lightbox')).not.toBeNull());
+    expect(revoked).not.toContain('blob:mock-1');
+
+    // Unmount releases thumbnail + lightbox refs -> now evicted URL is revoked cleanly
+    view.unmount();
+    expect(revoked).toContain('blob:mock-1');
+
+    // Explicit invalidation while IDB restore is in-flight must NOT create/leak a dangling objectUrl
+    await cache.get(
+      'srv:p02\0/repo/idb-race.png',
+      async () => ({ dataUrl: 'https://host/api/server/s1/uploads/race-1/download', alt: 'race.png' }),
+      30_010_000,
+      { materializeStream: true, fetchImpl: fetchMock as unknown as typeof fetch },
+    );
+    await cache.flushWrites();
+    cache.clearMemory();
+
+    const pendingRestore = cache.get(
+      'srv:p02\0/repo/idb-race.png',
+      async () => ({ dataUrl: 'https://host/api/server/s1/uploads/race-2/download', alt: 'race.png' }),
+      30_010_500,
+      { materializeStream: true, fetchImpl: fetchMock as unknown as typeof fetch },
+    );
+    cache.invalidate('srv:p02\0/repo/idb-race.png');
+    await pendingRestore;
+    await new Promise((r) => setTimeout(r, 150));
+    expect(revoked).toContain('blob:mock-3');
+  });
+
+  it('isolates explicit incognito sub-sessions from normal sessions even with untagged tail events on the same path (P0 #3)', async () => {
+    installObjectUrlMock();
+    const handlers = new Set<(msg: Record<string, unknown>) => void>();
+    const fsReadFile = vi.fn((path: string, sessionName?: string) => {
+      const reqId = `req:${sessionName}:${path}`;
+      queueMicrotask(() => {
+        for (const hFn of [...handlers]) {
+          hFn({
+            type: 'fs.read_response',
+            requestId: reqId,
+            path,
+            status: 'ok',
+            previewMode: 'stream',
+            mimeType: 'image/png',
+            downloadId: `dl-${sessionName}`,
+          });
+        }
+      });
+      return reqId;
+    });
+    const ws = {
+      fsReadFile,
+      onMessage: (fn: (msg: Record<string, unknown>) => void) => {
+        handlers.add(fn);
+        return () => { handlers.delete(fn); };
+      },
+    } as never;
+
+    const fetchSpy = vi.fn(async (url: RequestInfo | URL) => new Response(new Uint8Array([1, 2, 3]), {
+      status: 200,
+      headers: { 'content-type': 'image/png', 'x-url': String(url) },
+    }));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    // Tail event has NO incognito marker — relies on explicit `incognito` prop from SubSessionWindow/SessionPane!
+    const sharedPathEvents = [{
+      eventId: 'ev-shared-1',
+      type: 'assistant.text',
+      ts: Date.now(),
+      seq: 1,
+      epoch: 1,
+      payload: { text: 'Inspect /repo/shared.png' },
+    }] as never;
+
+    // 1. Load in incognito sub-session first
+    const incView = render(
+      h(ChatView, {
+        serverId: 'srv-1',
+        sessionId: 'deck_inc_sub',
+        incognito: true,
+        workdir: '/repo',
+        ws,
+        events: sharedPathEvents,
+        loading: false,
+      }),
+    );
+    await waitFor(() => expect(incView.container.querySelector('.chat-local-image-preview-img')?.getAttribute('src')).toBe('blob:mock-1'));
+    expect(fsReadFile).toHaveBeenCalledTimes(1);
+    incView.unmount();
+
+    // 2. Normal session on SAME server/workdir/path must NOT hit incognito memory cache
+    const normalView = render(
+      h(ChatView, {
+        serverId: 'srv-1',
+        sessionId: 'deck_normal_main',
+        incognito: false,
+        workdir: '/repo',
+        ws,
+        events: sharedPathEvents,
+        loading: false,
+      }),
+    );
+    await waitFor(() => expect(normalView.container.querySelector('.chat-local-image-preview-img')?.getAttribute('src')).toBe('blob:mock-2'));
+    expect(fsReadFile).toHaveBeenCalledTimes(2);
+    normalView.unmount();
+
+    // 3. Incognito session opening SAME path again must NOT hit normal session's memory or IDB cache
+    cache.clearMemory();
+    const incViewReload = render(
+      h(ChatView, {
+        serverId: 'srv-1',
+        sessionId: 'deck_inc_sub',
+        incognito: true,
+        workdir: '/repo',
+        ws,
+        events: sharedPathEvents,
+        loading: false,
+      }),
+    );
+    await waitFor(() => expect(incViewReload.container.querySelector('.chat-local-image-preview-img')?.getAttribute('src')).toBe('blob:mock-3'));
+    expect(fsReadFile).toHaveBeenCalledTimes(3);
+    incViewReload.unmount();
     vi.unstubAllGlobals();
   });
 });

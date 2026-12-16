@@ -12,6 +12,7 @@ import { resolveAuthoritativeTimelineSignals, resolveTimelineBackedSessionState 
 import { formatLabel } from '../format-label.js';
 import { TerminalView } from './TerminalView.js';
 import { createWsTerminalTransport } from '../ws-terminal-transport.js';
+import { isIncognitoSession } from '@shared/session-incognito-types.js';
 import { ChatView } from './ChatView.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { SubSessionTaskTitle } from './SubSessionTaskTitle.js';
@@ -1377,6 +1378,7 @@ export function SubSessionWindow({
             historyGap={historyGap}
             onLoadMessageContext={loadMessageContext}
             sessionId={sub.sessionName}
+            incognito={isIncognitoSession(effectiveSub)}
             onForceSync={timelineForceRefresh}
             onScrollBottomFn={onChatScrollBottomFn}
             ws={ws}

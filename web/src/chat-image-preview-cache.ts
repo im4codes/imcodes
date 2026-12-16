@@ -20,6 +20,7 @@ export const CHAT_IMAGE_IDB_MAX_SINGLE_BYTES = 20 * 1024 * 1024;
 
 const IDB_ACCESS_TOUCH_MIN_INTERVAL_MS = 5 * 60 * 1000;
 const IDB_OPEN_RETRY_BACKOFF_MS = 3_000;
+const EVICTED_UNRETAINED_URL_GRACE_MS = 100;
 
 interface MemoryCacheEntry {
   promise: Promise<ChatLocalImagePreviewResult>;
@@ -31,6 +32,7 @@ interface MemoryCacheEntry {
   expiresAt: number;
   lastIdbTouchAt: number;
   persist: boolean;
+  invalidated?: boolean;
 }
 
 interface StoredChatImageRecord {
@@ -44,6 +46,12 @@ interface StoredChatImageRecord {
   createdAt: number;
   expiresAt: number;
   lastAccessedAt: number;
+}
+
+interface ObjectUrlRefEntry {
+  count: number;
+  cacheEvicted: boolean;
+  graceTimer?: ReturnType<typeof setTimeout>;
 }
 
 export interface PeekedChatLocalImagePreview {
@@ -64,10 +72,18 @@ export interface GetChatLocalImagePreviewOptions {
 const memoryCache = new Map<string, MemoryCacheEntry>();
 const pendingDeletes = new Map<string, Promise<void>>();
 const pendingWrites = new Map<string, Promise<void>>();
+const objectUrlRefCounts = new Map<string, ObjectUrlRefEntry>();
 
 let idbInstance: IDBDatabase | null = null;
 let idbOpenPromise: Promise<IDBDatabase | null> | null = null;
 let idbDisabledUntilMs = 0;
+let idbMutationChain: Promise<void> = Promise.resolve();
+
+function enqueueIdbMutation<T>(fn: () => Promise<T>): Promise<T> {
+  const next = idbMutationChain.then(fn, fn);
+  idbMutationChain = next.then(() => undefined, () => undefined);
+  return next;
+}
 
 function safeRevokeObjectUrl(url: string | undefined): void {
   if (!url) return;
@@ -89,6 +105,78 @@ function safeCreateObjectUrl(blob: Blob): string | undefined {
     // Fall back when createObjectURL is unavailable
   }
   return undefined;
+}
+
+function clearUrlGraceTimer(rec: ObjectUrlRefEntry): void {
+  if (rec.graceTimer !== undefined) {
+    clearTimeout(rec.graceTimer);
+    rec.graceTimer = undefined;
+  }
+}
+
+function trackObjectUrl(url: string | undefined, cacheEvicted = false): void {
+  if (!url) return;
+  const existing = objectUrlRefCounts.get(url);
+  if (existing) {
+    existing.cacheEvicted = existing.cacheEvicted || cacheEvicted;
+    return;
+  }
+  const rec: ObjectUrlRefEntry = { count: 0, cacheEvicted };
+  if (cacheEvicted) {
+    rec.graceTimer = setTimeout(() => {
+      rec.graceTimer = undefined;
+      const live = objectUrlRefCounts.get(url);
+      if (live && live.cacheEvicted && live.count === 0) {
+        objectUrlRefCounts.delete(url);
+        safeRevokeObjectUrl(url);
+      }
+    }, EVICTED_UNRETAINED_URL_GRACE_MS);
+    rec.graceTimer.unref?.();
+  }
+  objectUrlRefCounts.set(url, rec);
+}
+
+/**
+ * Retain an `objectUrl` owned by the chat image cache while a mounted thumbnail
+ * or open lightbox displays it so LRU eviction never revokes an active URL.
+ */
+export function retainChatImagePreviewUrl(url: string | undefined): void {
+  if (!url) return;
+  const rec = objectUrlRefCounts.get(url);
+  if (!rec) return;
+  clearUrlGraceTimer(rec);
+  rec.count += 1;
+}
+
+/**
+ * Release a previously retained `objectUrl`; revokes it immediately if the cache
+ * has already evicted it and no remaining consumer holds a reference.
+ */
+export function releaseChatImagePreviewUrl(url: string | undefined): void {
+  if (!url) return;
+  const rec = objectUrlRefCounts.get(url);
+  if (!rec) return;
+  rec.count = Math.max(0, rec.count - 1);
+  if (rec.count === 0 && rec.cacheEvicted) {
+    clearUrlGraceTimer(rec);
+    objectUrlRefCounts.delete(url);
+    safeRevokeObjectUrl(url);
+  }
+}
+
+function markObjectUrlCacheEvicted(url: string | undefined): void {
+  if (!url) return;
+  const rec = objectUrlRefCounts.get(url);
+  if (!rec) {
+    safeRevokeObjectUrl(url);
+    return;
+  }
+  rec.cacheEvicted = true;
+  if (rec.count === 0) {
+    clearUrlGraceTimer(rec);
+    objectUrlRefCounts.delete(url);
+    safeRevokeObjectUrl(url);
+  }
 }
 
 function isAbsoluteOrHomePath(path: string): boolean {
@@ -129,6 +217,12 @@ function isQuotaExceededError(err: unknown): boolean {
     || record.name === 'NS_ERROR_DOM_QUOTA_REACHED'
     || record.code === 22
     || record.code === 1014;
+}
+
+function isDataCloneError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: unknown }).name;
+  return name === 'DataCloneError';
 }
 
 function runIdbTx<T>(
@@ -249,177 +343,176 @@ async function readRecordFromIdb(key: string, now: number): Promise<StoredChatIm
   }
 }
 
-async function listAllIdbMetadata(db: IDBDatabase): Promise<Array<{ key: string; byteSize: number; expiresAt: number; lastAccessedAt: number }>> {
-  return runIdbTx((resolve, reject) => {
-    const rows: Array<{ key: string; byteSize: number; expiresAt: number; lastAccessedAt: number }> = [];
-    const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readonly');
-    const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
-    const req = store.openCursor();
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (!cursor) {
-        resolve(rows);
-        return;
-      }
-      const val = cursor.value as StoredChatImageRecord;
-      rows.push({
-        key: val.key,
-        byteSize: typeof val.byteSize === 'number' && Number.isFinite(val.byteSize) ? val.byteSize : 0,
-        expiresAt: typeof val.expiresAt === 'number' ? val.expiresAt : 0,
-        lastAccessedAt: typeof val.lastAccessedAt === 'number' ? val.lastAccessedAt : 0,
-      });
-      cursor.continue();
-    };
-    req.onerror = () => reject(req.error);
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error ?? new Error('idb_scan_aborted'));
-    return tx;
-  });
-}
-
-async function deleteKeysFromIdb(db: IDBDatabase, keys: readonly string[]): Promise<void> {
-  if (keys.length === 0) return;
-  await runIdbTx<void>((resolve, reject) => {
+/**
+ * Atomically scan live metadata, purge expired entries, evict LRU entries down
+ * to the count and byte caps (accounting for replacement delta on the same key),
+ * and put `record` inside ONE `readwrite` transaction.
+ */
+function writeRecordAtomicInIdb(
+  db: IDBDatabase,
+  record: StoredChatImageRecord,
+  now: number,
+  forceFraction = 0,
+): Promise<void> {
+  return runIdbTx<void>((resolve, reject) => {
     const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
     const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
-    for (const key of keys) {
-      store.delete(key);
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error ?? new Error('idb_delete_aborted'));
-    return tx;
-  });
-}
+    const live: Array<{ key: string; byteSize: number; lastAccessedAt: number }> = [];
+    let totalBytes = 0;
 
-async function enforceIdbCapacity(db: IDBDatabase, incomingBytes: number, now: number, forceFraction = 0): Promise<void> {
-  const rows = await listAllIdbMetadata(db);
-  const toDelete: string[] = [];
-  const live: typeof rows = [];
-  let totalBytes = 0;
-
-  for (const row of rows) {
-    if (now > row.expiresAt) {
-      toDelete.push(row.key);
-    } else {
-      live.push(row);
-      totalBytes += row.byteSize;
-    }
-  }
-
-  live.sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
-
-  if (forceFraction > 0 && live.length > 0) {
-    const targetEvict = Math.max(1, Math.ceil(live.length * forceFraction));
-    for (let i = 0; i < targetEvict && live.length > 0; i++) {
-      const victim = live.shift()!;
-      totalBytes -= victim.byteSize;
-      toDelete.push(victim.key);
-    }
-  }
-
-  while (live.length >= CHAT_IMAGE_IDB_MAX_ENTRIES || (totalBytes + incomingBytes > CHAT_IMAGE_IDB_MAX_BYTES && live.length > 0)) {
-    const victim = live.shift()!;
-    totalBytes -= victim.byteSize;
-    toDelete.push(victim.key);
-  }
-
-  await deleteKeysFromIdb(db, toDelete);
-}
-
-function isDataCloneError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const name = (err as { name?: unknown }).name;
-  return name === 'DataCloneError';
-}
-
-async function writeRecordToIdb(record: StoredChatImageRecord, now: number): Promise<void> {
-  if (record.byteSize > CHAT_IMAGE_IDB_MAX_SINGLE_BYTES) return;
-  const db = await ensureIdbOpen(now);
-  if (!db) return;
-
-  const putOnce = (rec: StoredChatImageRecord): Promise<void> => runIdbTx<void>((resolve, reject) => {
-    const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
-    const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
-    store.put(rec);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error ?? new Error('idb_write_aborted'));
+
+    const cursorReq = store.openCursor();
+    cursorReq.onerror = () => reject(cursorReq.error);
+    cursorReq.onsuccess = () => {
+      try {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          const val = cursor.value as StoredChatImageRecord;
+          if (val.key === record.key) {
+            // Existing key is being overwritten; exclude old size from totalBytes
+          } else if (now > val.expiresAt) {
+            cursor.delete();
+          } else {
+            const size = typeof val.byteSize === 'number' && Number.isFinite(val.byteSize) ? val.byteSize : 0;
+            live.push({
+              key: val.key,
+              byteSize: size,
+              lastAccessedAt: typeof val.lastAccessedAt === 'number' ? val.lastAccessedAt : 0,
+            });
+            totalBytes += size;
+          }
+          cursor.continue();
+          return;
+        }
+
+        live.sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
+
+        if (forceFraction > 0 && live.length > 0) {
+          const targetEvict = Math.max(1, Math.ceil(live.length * forceFraction));
+          for (let i = 0; i < targetEvict && live.length > 0; i++) {
+            const victim = live.shift()!;
+            totalBytes -= victim.byteSize;
+            store.delete(victim.key);
+          }
+        }
+
+        while (
+          live.length >= CHAT_IMAGE_IDB_MAX_ENTRIES
+          || (totalBytes + record.byteSize > CHAT_IMAGE_IDB_MAX_BYTES && live.length > 0)
+        ) {
+          const victim = live.shift()!;
+          totalBytes -= victim.byteSize;
+          store.delete(victim.key);
+        }
+
+        // If a single entry somehow exceeds total cap (shouldn't happen due to 20 MiB single cap), guard cleanly
+        if (totalBytes + record.byteSize <= CHAT_IMAGE_IDB_MAX_BYTES) {
+          store.put(record);
+        }
+      } catch (err) {
+        reject(err);
+        try { tx.abort(); } catch {}
+      }
+    };
+
     return tx;
   });
+}
 
-  try {
-    await enforceIdbCapacity(db, record.byteSize, now);
-    await putOnce(record);
-  } catch (err) {
-    if (isDataCloneError(err) && record.blob && typeof record.blob.arrayBuffer === 'function') {
-      try {
-        const bytes = new Uint8Array(await record.blob.arrayBuffer());
-        await putOnce({
-          key: record.key,
-          bytes,
-          mimeType: record.mimeType,
-          alt: record.alt,
-          byteSize: record.byteSize,
-          createdAt: record.createdAt,
-          expiresAt: record.expiresAt,
-          lastAccessedAt: record.lastAccessedAt,
-        });
-      } catch {
-        // Degrade gracefully to memory-only when IndexedDB cannot clone bytes
+async function writeRecordToIdb(record: StoredChatImageRecord, now: number): Promise<void> {
+  if (record.byteSize > CHAT_IMAGE_IDB_MAX_SINGLE_BYTES || record.byteSize > CHAT_IMAGE_IDB_MAX_BYTES) return;
+  return enqueueIdbMutation(async () => {
+    const db = await ensureIdbOpen(now);
+    if (!db) return;
+
+    let currentRecord = record;
+    try {
+      await writeRecordAtomicInIdb(db, currentRecord, now, 0);
+    } catch (err) {
+      if (isDataCloneError(err) && currentRecord.blob && typeof currentRecord.blob.arrayBuffer === 'function') {
+        try {
+          const bytes = new Uint8Array(await currentRecord.blob.arrayBuffer());
+          currentRecord = {
+            key: currentRecord.key,
+            bytes,
+            mimeType: currentRecord.mimeType,
+            alt: currentRecord.alt,
+            byteSize: currentRecord.byteSize,
+            createdAt: currentRecord.createdAt,
+            expiresAt: currentRecord.expiresAt,
+            lastAccessedAt: currentRecord.lastAccessedAt,
+          };
+          await writeRecordAtomicInIdb(db, currentRecord, now, 0);
+          return;
+        } catch (cloneRetryErr) {
+          if (!isQuotaExceededError(cloneRetryErr)) return;
+          err = cloneRetryErr;
+        }
       }
-      return;
-    }
-    if (isQuotaExceededError(err)) {
-      try {
-        await enforceIdbCapacity(db, record.byteSize, now, 0.25);
-        await putOnce(record);
-      } catch {
-        // Degrade gracefully when IndexedDB storage stays full
+      if (isQuotaExceededError(err)) {
+        try {
+          await writeRecordAtomicInIdb(db, currentRecord, now, 0.25);
+        } catch {
+          // Degrade gracefully when IndexedDB storage stays full
+        }
       }
     }
-  }
+  });
 }
 
 async function touchIdbAccess(key: string, now: number): Promise<void> {
-  const db = await ensureIdbOpen(now);
-  if (!db) return;
-  try {
-    await runIdbTx<void>((resolve, reject) => {
-      const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
-      const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
-      const req = store.get(key);
-      req.onsuccess = () => {
-        const rec = req.result as StoredChatImageRecord | undefined;
-        if (rec && now <= rec.expiresAt) {
-          rec.lastAccessedAt = now;
-          store.put(rec);
-        }
-      };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error ?? new Error('idb_touch_aborted'));
-      return tx;
-    });
-  } catch {
-    // Non-fatal
-  }
+  return enqueueIdbMutation(async () => {
+    const db = await ensureIdbOpen(now);
+    if (!db) return;
+    try {
+      await runIdbTx<void>((resolve, reject) => {
+        const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
+        const req = store.get(key);
+        req.onsuccess = () => {
+          const rec = req.result as StoredChatImageRecord | undefined;
+          if (rec && now <= rec.expiresAt) {
+            rec.lastAccessedAt = now;
+            store.put(rec);
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error('idb_touch_aborted'));
+        return tx;
+      });
+    } catch {
+      // Non-fatal
+    }
+  });
 }
 
 async function deleteRecordFromIdb(key: string, now: number = Date.now()): Promise<void> {
-  const db = await ensureIdbOpen(now);
-  if (!db) return;
-  try {
-    await deleteKeysFromIdb(db, [key]);
-  } catch {
-    // Non-fatal
-  }
+  return enqueueIdbMutation(async () => {
+    const db = await ensureIdbOpen(now);
+    if (!db) return;
+    try {
+      await runIdbTx<void>((resolve, reject) => {
+        const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
+        tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error('idb_delete_aborted'));
+        return tx;
+      });
+    } catch {
+      // Non-fatal
+    }
+  });
 }
 
 function evictMemoryEntry(cacheKey: string, entry: MemoryCacheEntry | undefined): void {
   memoryCache.delete(cacheKey);
   if (entry?.objectUrl) {
-    safeRevokeObjectUrl(entry.objectUrl);
+    markObjectUrlCacheEvicted(entry.objectUrl);
   }
 }
 
@@ -478,9 +571,13 @@ async function tryMaterializeStreamUrl(
 export function peekCachedChatLocalImagePreview(
   cacheKey: string,
   now: number = Date.now(),
+  options: { persist?: boolean } = {},
 ): PeekedChatLocalImagePreview | undefined {
   const existing = memoryCache.get(cacheKey);
   if (!existing) return undefined;
+  if (options.persist !== undefined && existing.persist !== options.persist) {
+    return undefined;
+  }
   if (now > existing.expiresAt) {
     evictMemoryEntry(cacheKey, existing);
     return undefined;
@@ -512,6 +609,9 @@ export function markChatLocalImagePreviewLoaded(cacheKey: string): void {
 
 export function invalidateChatLocalImagePreview(cacheKey: string): void {
   const existing = memoryCache.get(cacheKey);
+  if (existing) {
+    existing.invalidated = true;
+  }
   evictMemoryEntry(cacheKey, existing);
   const inflightWrite = pendingWrites.get(cacheKey);
   const delPromise = (inflightWrite ? inflightWrite.catch(() => {}) : Promise.resolve())
@@ -532,12 +632,12 @@ export function getCachedChatLocalImagePreview(
 ): Promise<ChatLocalImagePreviewResult> {
   const persist = options.persist !== false;
   const existing = memoryCache.get(cacheKey);
-  if (existing && now <= existing.expiresAt) {
+  if (existing && !existing.invalidated && existing.persist === persist && now <= existing.expiresAt) {
     memoryCache.delete(cacheKey);
     memoryCache.set(cacheKey, existing);
     return existing.promise;
   }
-  if (existing) {
+  if (existing && (existing.invalidated || now > existing.expiresAt)) {
     evictMemoryEntry(cacheKey, existing);
   }
 
@@ -561,9 +661,9 @@ export function getCachedChatLocalImagePreview(
       await inflightDelete.catch(() => {});
     }
 
-    if (persist) {
+    if (persist && !entry.invalidated) {
       const stored = await readRecordFromIdb(cacheKey, now);
-      if (stored) {
+      if (stored && !entry.invalidated) {
         let restoredDataUrl: string | undefined;
         let restoredObjectUrl: string | undefined;
         if (stored.blob) {
@@ -578,9 +678,12 @@ export function getCachedChatLocalImagePreview(
         }
 
         if (restoredDataUrl) {
+          const evictedDuringRead = memoryCache.get(cacheKey) !== entry;
+          trackObjectUrl(restoredObjectUrl, evictedDuringRead);
+
           const result: ChatLocalImagePreviewResult = {
             dataUrl: restoredDataUrl,
-            alt: stored.alt,
+            alt: stored.alt || undefined,
             onLoadFailed: () => invalidateChatLocalImagePreview(cacheKey),
           };
           entry.resolved = result;
@@ -590,7 +693,7 @@ export function getCachedChatLocalImagePreview(
           entry.createdAt = stored.createdAt;
           entry.expiresAt = stored.expiresAt;
           entry.lastIdbTouchAt = now;
-          if (now - stored.lastAccessedAt >= IDB_ACCESS_TOUCH_MIN_INTERVAL_MS) {
+          if (!evictedDuringRead && now - stored.lastAccessedAt >= IDB_ACCESS_TOUCH_MIN_INTERVAL_MS) {
             void touchIdbAccess(cacheKey, now);
           }
           return result;
@@ -636,6 +739,9 @@ export function getCachedChatLocalImagePreview(
       alt: alt || undefined,
       onLoadFailed: () => {
         rawOnLoadFailed?.();
+        if (objectUrl) {
+          markObjectUrlCacheEvicted(objectUrl);
+        }
         invalidateChatLocalImagePreview(cacheKey);
       },
     };
@@ -647,11 +753,16 @@ export function getCachedChatLocalImagePreview(
     entry.expiresAt = expiresAt;
     entry.lastIdbTouchAt = now;
 
-    // If invalidated while loading, discard without writing stale data to IDB
-    if (memoryCache.get(cacheKey) !== entry) {
+    if (entry.invalidated) {
+      // Explicitly invalidated while in-flight: do not keep alive or persist
       safeRevokeObjectUrl(objectUrl);
       return wrappedResult;
     }
+
+    const evictedDuringLoad = memoryCache.get(cacheKey) !== entry;
+    // If LRU-evicted while in-flight, keep objectUrl valid until mounted consumer
+    // retains/releases it or the unretained grace timer expires (no premature revoke).
+    trackObjectUrl(objectUrl, evictedDuringLoad);
 
     if (persist && isMaterialized && (storedBlob || storedDataUrl)) {
       const writePromise = writeRecordToIdb({
@@ -686,6 +797,11 @@ export function getCachedChatLocalImagePreview(
   return pending;
 }
 
+export async function __flushChatImageCacheWritesForTests(): Promise<void> {
+  await Promise.allSettled([...pendingWrites.values(), ...pendingDeletes.values()]);
+  await idbMutationChain;
+}
+
 export function __clearChatLocalImagePreviewMemoryForTests(): void {
   for (const [key, entry] of memoryCache.entries()) {
     evictMemoryEntry(key, entry);
@@ -696,8 +812,15 @@ export function __clearChatLocalImagePreviewMemoryForTests(): void {
 export async function __clearChatLocalImagePreviewCacheForTests(): Promise<void> {
   __clearChatLocalImagePreviewMemoryForTests();
   await Promise.allSettled([...pendingWrites.values(), ...pendingDeletes.values()]);
+  await idbMutationChain;
   pendingWrites.clear();
   pendingDeletes.clear();
+  for (const [url, rec] of objectUrlRefCounts.entries()) {
+    clearUrlGraceTimer(rec);
+    safeRevokeObjectUrl(url);
+  }
+  objectUrlRefCounts.clear();
+
   if (idbInstance) {
     try {
       await runIdbTx<void>((resolve, reject) => {
@@ -741,6 +864,9 @@ export const __chatLocalImagePreviewCacheInternals = {
   peek: peekCachedChatLocalImagePreview,
   invalidate: invalidateChatLocalImagePreview,
   markLoaded: markChatLocalImagePreviewLoaded,
+  retainUrl: retainChatImagePreviewUrl,
+  releaseUrl: releaseChatImagePreviewUrl,
+  flushWrites: __flushChatImageCacheWritesForTests,
   ttlMs: CHAT_IMAGE_UNMATERIALIZED_TTL_MS,
   persistentTtlMs: CHAT_IMAGE_CACHE_TTL_MS,
   clearMemory: __clearChatLocalImagePreviewMemoryForTests,

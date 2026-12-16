@@ -3,6 +3,7 @@
  * Import this file once at app startup to populate the registry.
  */
 import { registerPanelType, getPanelType, hasPinnedPanelServerProvenance } from './PinnedPanelRegistry.js';
+import { isIncognitoSession } from '@shared/session-incognito-types.js';
 import { ChatView } from './ChatView.js';
 import { TerminalView } from './TerminalView.js';
 import { FileBrowser } from './file-browser-lazy.js';
@@ -157,6 +158,7 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
           refreshing={refreshing}
           historyStatus={historyStatus}
           sessionId={sessionName}
+          incognito={isIncognitoSession(liveSub)}
           sessionState={liveSessionState ?? undefined}
           onForceSync={forceRefresh}
           ws={ctx.ws}

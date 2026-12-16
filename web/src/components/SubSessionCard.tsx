@@ -9,6 +9,7 @@ import { useCoalescedFrame } from '../hooks/useCoalescedFrame.js';
 import type { JSX } from 'preact';
 import { useTranslation } from 'react-i18next';
 import { resizeHandleHoverEvents } from './window-resize.js';
+import { isIncognitoSession } from '@shared/session-incognito-types.js';
 import { ChatView } from './ChatView.js';
 import { SubSessionTaskTitle } from './SubSessionTaskTitle.js';
 import { resolveContextWindow } from '../model-context.js';
@@ -553,6 +554,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
               loading={false}
               refreshing={refreshing}
               sessionId={sub.sessionName}
+              incognito={isIncognitoSession(sub)}
               onForceSync={forceRefresh}
               onScrollBottomFn={setChatScrollFn}
               preview

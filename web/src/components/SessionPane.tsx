@@ -11,6 +11,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks'
 import { useTranslation } from 'react-i18next';
 import { TerminalView } from './TerminalView.js';
 import { createWsTerminalTransport } from '../ws-terminal-transport.js';
+import { isIncognitoSession } from '@shared/session-incognito-types.js';
 import { ChatView } from './ChatView.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { StableSessionControls as SessionControls } from './StableSessionControls.js';
@@ -600,6 +601,7 @@ export function SessionPane({
           historyGap={timelineHistoryGap}
           onLoadMessageContext={loadMessageContext}
           sessionId={sessionName}
+          incognito={isIncognitoSession(session)}
           sessions={sessions}
           sessionState={liveSessionState ?? undefined}
           onScrollBottomFn={setChatScrollFn}

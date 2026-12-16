@@ -1,6 +1,7 @@
 import type { ComponentProps } from 'preact';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
+import { isIncognitoSession } from '@shared/session-incognito-types.js';
 import { ChatView } from './ChatView.js';
 import { StableSessionControls as SessionControls } from './StableSessionControls.js';
 import type { UseQuickDataResult } from './QuickInputPanel.js';
@@ -1604,6 +1605,7 @@ export function CloudDocsMainChatFloat({
               onLoadMessageContext={loadMessageContext}
               onForceSync={timelineForceRefresh}
               sessionId={sessionName}
+              incognito={isIncognitoSession(session)}
               sessions={mainChat.sessions}
               sessionState={liveSessionState ?? undefined}
               onScrollBottomFn={setChatScrollFn}
