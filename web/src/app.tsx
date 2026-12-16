@@ -12641,7 +12641,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   const tid = pq.toolUseId.trim();
                   const eid = pq.eventId?.trim() ?? '';
                   if (tid) dismissedToolUseIds.add(tid);
-                  if (eid) dismissedEventIds.add(eid);
+                  else if (eid) dismissedEventIds.add(eid);
                   historyPendingKeysRef.current.delete(pqKey);
                   pendingQuestionAtMapRef.current.delete(pqKey);
                   pendingQuestionEventTsMapRef.current.delete(pqKey);
@@ -12652,7 +12652,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   const tid = pq.toolUseId.trim();
                   const eid = pq.eventId?.trim() ?? '';
                   if (tid) preservedToolUseIds.add(tid);
-                  if (eid) preservedEventIds.add(eid);
+                  else if (eid) preservedEventIds.add(eid);
                 }
                 next.push(pq);
               }
@@ -12666,7 +12666,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   const tid = meta.toolUseId.trim();
                   const eid = meta.eventId?.trim() ?? '';
                   if (tid) dismissedToolUseIds.add(tid);
-                  if (eid) dismissedEventIds.add(eid);
+                  else if (eid) dismissedEventIds.add(eid);
                   askQuestionMetaByKeyRef.current.delete(metaKey);
                   historyPendingKeysRef.current.delete(metaKey);
                   pendingQuestionAtMapRef.current.delete(metaKey);
@@ -12675,7 +12675,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   const tid = meta.toolUseId.trim();
                   const eid = meta.eventId?.trim() ?? '';
                   if (tid) preservedToolUseIds.add(tid);
-                  if (eid) preservedEventIds.add(eid);
+                  else if (eid) preservedEventIds.add(eid);
                 }
               }
               // Never write unattributed human user.message into the persistent closure table:
