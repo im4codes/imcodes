@@ -27,12 +27,15 @@ use tokio::time::{Duration, Instant};
 pub const REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES: usize = 512 * 1024;
 #[allow(dead_code)]
 pub const MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES: usize = (256 + 16) * 1024;
-pub const DEFAULT_PREPARE_READY_TIMEOUT_MS: u64 = 15_000;
-pub const DEFAULT_OFFER_ANSWER_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_PREPARE_READY_TIMEOUT_MS: u64 = 40_000;
+pub const DEFAULT_OFFER_ANSWER_TIMEOUT_MS: u64 = 35_000;
 pub const DEFAULT_DISCONNECT_GRACE_MS: u64 = 5 * 60_000;
 #[allow(dead_code)]
 pub const DEFAULT_HELLO_TIMEOUT_MS: u64 = 2_000;
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
+// Bounded so macOS UDS connect (30s) + HELLO (15s) remains within NEGOTIATION_TIMEOUT_MS (45s).
+#[allow(dead_code)]
+pub const DEFAULT_MACOS_HELLO_TIMEOUT_MS: u64 = 15_000;
 #[cfg(unix)]
 pub const MACOS_UNIX_SOCKET_PATH_MAX_BYTES: usize = 103;
 
@@ -6067,7 +6070,7 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                             },
                             connection_generation,
                             Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
-                            Duration::from_millis(15_000),
+                            Duration::from_millis(DEFAULT_MACOS_HELLO_TIMEOUT_MS),
                             event_tx,
                         )
                         .await?;
@@ -6189,7 +6192,7 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                             },
                             connection_generation,
                             Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
-                            Duration::from_millis(15_000),
+                            Duration::from_millis(DEFAULT_MACOS_HELLO_TIMEOUT_MS),
                             event_tx,
                             Some(&worker_verifier),
                         )
@@ -6484,6 +6487,113 @@ mod tests {
             core.push_inbound_line(&crash_line, Some(&nonce)),
             WorkerInboundOutcome::Crash(c) if c.pid == 4242 && c.module == "worker.exe"
         ));
+    }
+
+    #[test]
+    fn default_watchdog_timeouts_accommodate_cold_start_within_negotiation_budget() {
+        assert_eq!(DEFAULT_PREPARE_READY_TIMEOUT_MS, 40_000);
+        assert_eq!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS, 35_000);
+        assert_eq!(DEFAULT_MACOS_HELLO_TIMEOUT_MS, 15_000);
+        assert!(DEFAULT_PREPARE_READY_TIMEOUT_MS >= 35_000);
+        assert!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS >= 30_000);
+        assert!(DEFAULT_PREPARE_READY_TIMEOUT_MS < 45_000);
+        assert!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS < 45_000);
+        assert!(DEFAULT_CONNECT_TIMEOUT_MS + DEFAULT_MACOS_HELLO_TIMEOUT_MS <= 45_000);
+
+        let nonce = generate_nonce_b64url();
+        let mut core = RemoteDesktopWorkerCore::new(
+            Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS),
+            Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS),
+            Duration::from_millis(DEFAULT_DISCONNECT_GRACE_MS),
+        );
+        let t0 = Instant::now();
+
+        // 1. Cold Windows worker in Preparing survives past the legacy 15s bound up to 40s-1ms.
+        let prep_cold = sample_prepare("sess_cold", "control", 1);
+        core.track_command(&prep_cold, 1, Some(1001), t0).unwrap();
+        assert!(core
+            .collect_expired_watchdogs(t0 + Duration::from_millis(15_001))
+            .is_empty());
+        assert!(core
+            .collect_expired_watchdogs(t0 + Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS - 1))
+            .is_empty());
+
+        // True wedged Preparing worker expires cleanly at DEFAULT_PREPARE_READY_TIMEOUT_MS (40s).
+        let expired_prep =
+            core.collect_expired_watchdogs(t0 + Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS));
+        assert_eq!(expired_prep.len(), 1);
+        assert_eq!(expired_prep[0].session_id, "sess_cold");
+        assert_eq!(expired_prep[0].terminal["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        assert!(!core.has_active_sessions());
+
+        // 2. Cold MODE_STATE arrives at 22s, followed by OFFER; OfferPending survives >15s up to 35s-1ms,
+        //    and ANSWER clears the deadline cleanly.
+        let t_prep2 = t0 + Duration::from_secs(50);
+        let prep_offer = sample_prepare("sess_offer", "control", 2);
+        core.track_command(&prep_offer, 2, Some(1002), t_prep2).unwrap();
+        let mode_state = json!({
+            "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+            "requestId": "req_1",
+            "sessionId": "sess_offer",
+            "capability": sample_cap(),
+            "mode": "control",
+            "inputEpoch": 1
+        })
+        .to_string();
+        assert!(matches!(
+            core.push_inbound_line(&mode_state, Some(&nonce)),
+            WorkerInboundOutcome::Forward(_)
+        ));
+        let t_offer = t_prep2 + Duration::from_secs(22);
+        let offer = json!({
+            "type": REMOTE_DESKTOP_MSG_OFFER,
+            "requestId": "req_offer",
+            "sessionId": "sess_offer",
+            "capability": sample_cap(),
+            "sdp": "v=0"
+        });
+        core.track_command(&offer, 2, Some(1002), t_offer).unwrap();
+        assert!(core
+            .collect_expired_watchdogs(t_offer + Duration::from_millis(15_001))
+            .is_empty());
+        assert!(core
+            .collect_expired_watchdogs(t_offer + Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS - 1))
+            .is_empty());
+
+        let answer = json!({
+            "type": REMOTE_DESKTOP_MSG_ANSWER,
+            "requestId": "req_offer",
+            "sessionId": "sess_offer",
+            "capability": sample_cap(),
+            "sdp": "v=0"
+        })
+        .to_string();
+        assert!(matches!(
+            core.push_inbound_line(&answer, Some(&nonce)),
+            WorkerInboundOutcome::Forward(_)
+        ));
+        assert!(core
+            .collect_expired_watchdogs(t_offer + Duration::from_secs(120))
+            .is_empty());
+
+        // 3. Wedged OfferPending expires cleanly at DEFAULT_OFFER_ANSWER_TIMEOUT_MS (35s).
+        let t_offer_dead = t0 + Duration::from_secs(200);
+        let prep_dead = sample_prepare("sess_offer_dead", "control", 3);
+        core.track_command(&prep_dead, 3, Some(1003), t_offer_dead).unwrap();
+        let offer_dead = json!({
+            "type": REMOTE_DESKTOP_MSG_OFFER,
+            "requestId": "req_offer_dead",
+            "sessionId": "sess_offer_dead",
+            "capability": sample_cap(),
+            "sdp": "v=0"
+        });
+        core.track_command(&offer_dead, 3, Some(1003), t_offer_dead).unwrap();
+        let expired_offer = core.collect_expired_watchdogs(
+            t_offer_dead + Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS),
+        );
+        assert_eq!(expired_offer.len(), 1);
+        assert_eq!(expired_offer[0].session_id, "sess_offer_dead");
+        assert_eq!(expired_offer[0].terminal["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
     }
 
     #[cfg(unix)]

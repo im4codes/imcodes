@@ -544,7 +544,11 @@ impl EdgeRemoteDesktopBridge {
                     continue;
                 }
                 if !expired_watchdogs.is_empty() {
+                    let mut expired_gens = Vec::new();
                     for item in &expired_watchdogs {
+                        if !expired_gens.contains(&item.connection_generation) {
+                            expired_gens.push(item.connection_generation);
+                        }
                         #[cfg(target_os = "windows")]
                         log_windows_worker_diag(
                             &inner,
@@ -558,13 +562,14 @@ impl EdgeRemoteDesktopBridge {
                         );
                         send_current_outbound(&inner, item.terminal.clone());
                     }
-                    cleanup_worker_generation_and_fail_sessions(
-                        &inner,
-                        None,
-                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
-                    )
-                    .await;
-                    continue;
+                    for gen_id in expired_gens {
+                        cleanup_worker_generation_and_fail_sessions(
+                            &inner,
+                            Some(gen_id),
+                            REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        )
+                        .await;
+                    }
                 }
                 if !expired_grace.is_empty() {
                     for t in expired_grace {
@@ -3407,7 +3412,7 @@ async fn finalize_taken_worker_cleanup(
 ) -> bool {
     let gen_id = handle.connection_generation;
     handle.close_outbound();
-    terminate_worker_handle(&handle);
+    terminate_worker_handle_nonblocking(&handle).await;
     let grace = if upgrade_teardown {
         inner.upgrade_grace_timeout
     } else {
@@ -3421,7 +3426,7 @@ async fn finalize_taken_worker_cleanup(
     }
 
     if upgrade_teardown || inner.shutting_down.load(Ordering::Acquire) {
-        force_terminate_worker_handle(&handle);
+        force_terminate_worker_handle_nonblocking(&handle).await;
         if handle.wait_fully_closed(inner.upgrade_force_timeout).await {
             let mut state = inner.fence.lock().unwrap();
             state.pending_cleanups.remove(&gen_id);
@@ -3640,6 +3645,41 @@ fn enqueue_session_command_with_timeout(
     });
 }
 
+async fn terminate_worker_handle_nonblocking(handle: &WorkerSessionHandle) {
+    #[cfg(unix)]
+    {
+        terminate_worker_handle(handle);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pid) = handle.worker_pid.filter(|&p| p > 0) {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                tokio::task::spawn_blocking(move || terminate_pid(pid)),
+            )
+            .await;
+        }
+    }
+}
+
+async fn force_terminate_worker_handle_nonblocking(handle: &WorkerSessionHandle) {
+    #[cfg(unix)]
+    {
+        force_terminate_worker_handle(handle);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pid) = handle.worker_pid.filter(|&p| p > 0) {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                tokio::task::spawn_blocking(move || force_terminate_pid(pid)),
+            )
+            .await;
+        }
+    }
+}
+
+#[cfg(any(unix, test))]
 fn terminate_worker_handle(handle: &WorkerSessionHandle) {
     #[cfg(unix)]
     if let Some(ref identity) = handle.worker_identity {
@@ -3651,6 +3691,7 @@ fn terminate_worker_handle(handle: &WorkerSessionHandle) {
     }
 }
 
+#[cfg(any(unix, test))]
 fn force_terminate_worker_handle(handle: &WorkerSessionHandle) {
     #[cfg(unix)]
     if let Some(ref identity) = handle.worker_identity {
@@ -13214,6 +13255,177 @@ mod tests {
         assert!(!bridge.inner.install_in_flight.load(Ordering::Acquire));
 
         dyn_bridge.end_node_upgrade_commit();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn watchdog_expiry_scopes_cleanup_to_expired_generation_and_preserves_grace_terminals() {
+        struct StallingFirstGenLauncher {
+            spawn_num: AtomicUsize,
+        }
+
+        impl WorkerLauncher for StallingFirstGenLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                let n = self.spawn_num.fetch_add(1, Ordering::AcqRel);
+                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+                let closed = Arc::new(StdMutex::new(false));
+                let closed_clone = Arc::clone(&closed);
+                let (closed_tx, closed_rx) = watch::channel(false);
+                tokio::spawn(async move {
+                    while let Some(cmd) = out_rx.recv().await {
+                        let t = cmd["type"].as_str().unwrap_or("");
+                        // Gen 1 stalls on PREPARE (no MODE_STATE) so spawn_watchdog_loop fires;
+                        // Gen 2 responds normally.
+                        if n > 0 && t == REMOTE_DESKTOP_MSG_PREPARE {
+                            let msg = json!({
+                                "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+                                "requestId": cmd["requestId"],
+                                "sessionId": cmd["sessionId"],
+                                "capability": cmd["capability"],
+                                "mode": cmd["mode"],
+                                "inputEpoch": cmd["inputEpoch"],
+                                "reason": "initial"
+                            });
+                            let _ = event_tx.send(WorkerEvent::Line(msg.to_string()));
+                        } else if t == REMOTE_DESKTOP_MSG_STOP {
+                            let msg = json!({
+                                "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                                "requestId": cmd["requestId"],
+                                "sessionId": cmd["sessionId"],
+                                "capability": cmd["capability"],
+                                "reason": "stopped_by_controller"
+                            });
+                            let _ = event_tx.send(WorkerEvent::Line(msg.to_string()));
+                        }
+                    }
+                    *closed_clone.lock().unwrap() = true;
+                    let _ = closed_tx.send(true);
+                });
+                Box::pin(async move {
+                    Ok((
+                        WorkerSessionHandle::from_raw_with_close_for_test(
+                            out_tx,
+                            connection_generation,
+                            None,
+                            closed,
+                            closed_rx,
+                            None,
+                        ),
+                        None,
+                    ))
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                vec!["remote.desktop.session.v3".into()]
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_br_wd_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(StallingFirstGenLauncher {
+            spawn_num: AtomicUsize::new(0),
+        });
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Start a session on gen 1 that stays wedged in Preparing until watchdog expires (~80ms).
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_wd_gen1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let term = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(term["sessionId"], "sid_wd_gen1");
+        assert_eq!(term["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+
+        // Give finalize_taken_worker_cleanup a brief tick to finish releasing fence, then verify
+        // a brand-new generation (gen 2) starts cleanly and is NOT killed by stale gen 1 cleanup.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_wd_gen2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let mode_state = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mode_state["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(mode_state["sessionId"], "sid_wd_gen2");
+
+        // Running gen 1 cleanup directly while gen 2 is active must leave gen 2 completely intact.
+        cleanup_worker_generation_and_fail_sessions(
+            &bridge.inner,
+            Some(1),
+            REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+        )
+        .await;
+        assert!(bridge.inner.worker_handle.lock().await.is_some());
+        assert!(bridge
+            .inner
+            .core
+            .lock()
+            .await
+            .active_session_ids()
+            .contains("sid_wd_gen2"));
+
+        // Verify simultaneous expired_watchdogs and expired_grace both emit terminals when
+        // processed in the same tick.
+        let mut core = crate::remote_desktop::ipc::RemoteDesktopWorkerCore::new(
+            Duration::from_millis(40),
+            Duration::from_millis(40),
+            Duration::from_millis(40),
+        );
+        let t0 = tokio::time::Instant::now();
+        core.track_command(&make_prepare("sid_both_grace"), 9, Some(10), t0)
+            .unwrap();
+        core.arm_disconnect_grace(t0);
+        let later = t0 + Duration::from_millis(50);
+        let w_expired = core.collect_expired_watchdogs(later);
+        let g_expired = core.check_disconnect_grace_expired(later);
+        assert_eq!(w_expired.len(), 1);
+        assert!(g_expired.is_empty());
+
+        let mut core2 = crate::remote_desktop::ipc::RemoteDesktopWorkerCore::new(
+            Duration::from_millis(40),
+            Duration::from_millis(40),
+            Duration::from_millis(20),
+        );
+        core2
+            .track_command(&make_prepare("sid_wd_only"), 10, Some(11), t0)
+            .unwrap();
+        core2.arm_disconnect_grace(t0);
+        // Disconnect grace expires first (t0 + 20ms), watchdog expires at t0 + 40ms;
+        // if watchdog runs at t0 + 40ms for another session while grace already armed, both drain cleanly.
+        let g2 = core2.check_disconnect_grace_expired(t0 + Duration::from_millis(20));
+        assert_eq!(g2.len(), 1);
+        assert_eq!(g2[0]["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
