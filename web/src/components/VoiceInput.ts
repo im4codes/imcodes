@@ -442,6 +442,7 @@ interface NativeSession {
   latencyReleasedReported?: boolean;
   listeningStateHandle?: PluginListenerHandle | null;
   abortPendingStart?: (() => void) | null;
+  prefixSignal?: AbortSignal;
   handles: PluginListenerHandle[];
 }
 
@@ -1446,6 +1447,19 @@ function getUnconsumedOwnerBufferedPcm(owner: CaptureOwner | null, session?: Nat
   if (owner.lastNonEmptyText?.trim() || owner.lastTrustedRealText?.trim()) return undefined;
   const pcm = owner.unstartedBufferedPcm ?? session?.fallbackPcm;
   return pcm && pcm.length > 0 ? pcm : undefined;
+}
+
+function startSystemPrefixTranscriptionIfRecognizerCannotAcceptInitialPcm(
+  session: NativeSession,
+  target: NativeSpeechRecognition,
+): void {
+  if (session.isPcApp || target !== getPlatformFallbackSpeechRecognition()) return;
+  const pcm = getUnconsumedOwnerBufferedPcm(session.owner, session);
+  if (!pcm || !isCapacitorNative() || !isNativeTranscribePcmSupported()) return;
+  session.owner.bufferedPcmConsumed = true;
+  session.owner.unstartedBufferedPcm = undefined;
+  session.fallbackPcm = undefined;
+  startSystemInitialPcmPrefixTranscription(session.owner, pcm, session.prefixSignal);
 }
 
 function ensureOwnerBufferedPcmFinalization(
@@ -3199,6 +3213,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
 
     const locale = pickRecognitionLocale();
     const effectiveLocale = locale ?? (recognition !== primaryRecognition ? pickWebAutoLocale() : undefined);
+    startSystemPrefixTranscriptionIfRecognizerCannotAcceptInitialPcm(session, recognition);
     const startOpts = {
       ...(effectiveLocale ? { language: effectiveLocale } : {}),
       partialResults: true,
@@ -3564,6 +3579,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
             retireNativeSessionOwnerIfNotStopping(session);
             return false;
           }
+          startSystemPrefixTranscriptionIfRecognizerCannotAcceptInitialPcm(session, recognition);
           const fallbackLocale = locale ?? pickWebAutoLocale();
           const fallbackOpts = {
             ...startOpts,
@@ -6331,6 +6347,7 @@ async function startLocalListening(
     startInvoked: false,
     accountKey: effectiveScope.accountKey,
     scopeEpoch: effectiveScope.epoch,
+    ...(handoffRecovery?.prefixSignal ?? handoffSignal ? { prefixSignal: handoffRecovery?.prefixSignal ?? handoffSignal } : {}),
     handles: [],
   };
   const startPromise = startListeningInternal(session);
