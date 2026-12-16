@@ -390,6 +390,34 @@ describe('ControlledNodesPanel (12.3)', () => {
     visibility.mockRestore();
   });
 
+  it('skips interval presence refreshes while hidden and resumes immediately when visible again', async () => {
+    vi.useFakeTimers();
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    try {
+      const rendered = render(<ControlledNodesPanel />);
+      expect(refetch).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_PRESENCE_REFRESH_MS * 3);
+      });
+      expect(refetch).toHaveBeenCalledTimes(1);
+
+      visibility.mockReturnValue('visible');
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(refetch).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_PRESENCE_REFRESH_MS);
+      });
+      expect(refetch).toHaveBeenCalledTimes(3);
+
+      rendered.unmount();
+    } finally {
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps background presence reloads visually quiet for an empty loaded list', () => {
     machinesLoaded = true;
     machinesLoading = true;

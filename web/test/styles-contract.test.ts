@@ -2925,7 +2925,7 @@ describe('styles.css regression contracts', () => {
     expect(swipeSettledRule).toMatch(/animation:\s*none/);
     expect(swipeSettledRule).toMatch(/will-change:\s*auto/);
 
-    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running::before\b/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none;[\s\S]*?left:\s*0;[\s\S]*?width:\s*100%;[\s\S]*?opacity:\s*0\.9/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-queued-hint::after[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-auto-active::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.delegation-reply-card\[data-verdict\]::before[\s\S]*?animation:\s*none/);
@@ -3658,8 +3658,35 @@ describe('styles.css regression contracts', () => {
     expect(settingsTsx).toMatch(/class="settings-btn-primary settings-submit-btn"\s+style=\{\{\s*opacity:/);
 
     // Light Liquid Glass & Mobile Multiline Composer contracts
-    expect(lightCss).not.toMatch(/backdrop-filter:\s*none/);
-    expect(lightCss).toContain('html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop)');
+    expect(lightCss).toContain('html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"])');
+    const lightBackdropMatches = lightCss.match(
+      /html\[data-theme="light"\]:not\(\.native-ios-mac\):not\(\.native-mac-desktop\):not\(\[data-native-platform="ios"\]\)[\s\S]*?backdrop-filter:\s*var\(--lg-backdrop\)/g,
+    );
+    expect(lightBackdropMatches).toHaveLength(2);
+    const chromeBackdropBlock = lightBackdropMatches![0];
+    expect(chromeBackdropBlock).toContain('.controls-wrapper::after');
+    expect(chromeBackdropBlock).toContain('.controls-composer');
+    expect(chromeBackdropBlock).toContain('.voice-hold-hud');
+    for (const nestedChild of [
+      '.mobile-sidebar-toggle',
+      '.mobile-server-btn',
+      '.mobile-shared-return-btn',
+      '.mobile-server-actions .view-toggle',
+      '.mobile-remote-desktop-group .daemon-remote-desktop-btn',
+      '.mobile-remote-desktop-group .controlled-nodes-quick-trigger',
+      '.tab:not(.incognito)',
+      '.shortcut-btn',
+      '.controls .btn-attachment-mobile-stacked',
+      '.message-pins-summary',
+      '.chat-session-usage-btn',
+      '.chat-tts-control-group',
+      '.chat-panel-toggle',
+      '.chat-sdk-agents-toggle',
+      '.layout .chat-titlebar > .task-pair-status-panel.is-collapsed',
+    ]) {
+      expect(chromeBackdropBlock).not.toContain(nestedChild);
+    }
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\[data-native-platform="ios"\][\s\S]*?backdrop-filter:\s*none\s*!important/);
     expect(lightCss).toContain('html[data-theme="light"] .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded)');
     expect(lightCss).toContain('html[data-theme="light"] .voice-hold-hud-zone-cancel .voice-hold-hud-atmosphere');
     expect(lightCss).toContain('html[data-theme="light"] .voice-hold-hud-zone-edit .voice-hold-hud-atmosphere');
@@ -3742,6 +3769,19 @@ describe('styles.css regression contracts', () => {
     expect(remotePulseKeyframe).not.toContain('box-shadow');
 
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.session-live-status-inline\.idle\s+\.session-live-status-emoji\.sleep[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-target-bubble::after[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-stop-pending[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-execution-clones\.is-busy[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.queue-append-success-toast::after[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.composer-upload-transport-falling_back\s+\.composer-upload-transport-signal[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.composer-upload-transport-recovering\s+\.composer-upload-transport-signal[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.quick-sdk-install-progress-bar\.is-indeterminate[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controlled-nodes-kicker-signal[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.download-transfer-progress\.indeterminate\s*>\s*span[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none[\s\S]*?width:\s*100%[\s\S]*?opacity:\s*0\.9/);
+    expect(cssWithoutComments).toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none[\s\S]*?width:\s*100%[\s\S]*?opacity:\s*0\.9/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.global-task-mode-entry-btn[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.global-task-mode-entry-btn\.is-attention[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.chat-supervision-heartbeat-glyph[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.subcard-running-pulse::after[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.tab\.busy::after[\s\S]*?animation:\s*none/);

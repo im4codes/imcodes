@@ -32208,7 +32208,16 @@ html[data-native-platform="ios"] .remote-desktop-connection-dots li.is-current .
 html[data-native-platform="ios"] .task-pair-status-dot.is-running,
 html[data-native-platform="ios"] .pinch-task-mode-hint-finger--left,
 html[data-native-platform="ios"] .pinch-task-mode-hint-finger--right,
-html[data-native-platform="ios"] body .pinch-task-mode-indicator.is-armed .pinch-task-mode-indicator-dot {
+html[data-native-platform="ios"] body .pinch-task-mode-indicator.is-armed .pinch-task-mode-indicator-dot,
+html[data-native-platform="ios"] .shortcut-btn-stop-pending,
+html[data-native-platform="ios"] .layout .shortcut-btn-stop-pending,
+html[data-native-platform="ios"] .shortcut-btn-execution-clones.is-busy,
+html[data-native-platform="ios"] .queue-append-success-toast::after,
+html[data-native-platform="ios"] .composer-upload-transport-falling_back .composer-upload-transport-signal,
+html[data-native-platform="ios"] .composer-upload-transport-recovering .composer-upload-transport-signal,
+html[data-native-platform="ios"] .quick-sdk-install-progress-bar.is-indeterminate,
+html[data-native-platform="ios"] .controlled-nodes-kicker-signal,
+html[data-native-platform="ios"] .download-transfer-progress.indeterminate > span {
   animation: none;
 }
 
@@ -32221,6 +32230,14 @@ html[data-native-platform="ios"] .subcard-running-pulse::after {
 html[data-native-platform="ios"] .tab.busy::after {
   animation: none;
   opacity: 0.92;
+}
+
+html[data-native-platform="ios"] .controls-wrapper-running::before {
+  animation: none;
+  left: 0;
+  width: 100%;
+  transform: none;
+  opacity: 0.9;
 }
 
 html[data-native-platform="ios"] .discussions-pulse {
@@ -33503,6 +33520,12 @@ html.native-ios-mac .global-task-mode-entry-btn {
     border-color: rgba(251, 191, 36, 0.98);
     box-shadow: 0 0 14px rgba(245, 158, 11, 0.52), inset 0 1px 0 rgba(253, 230, 138, 0.24);
   }
+}
+
+html[data-native-platform="ios"] .global-task-mode-entry-btn,
+html[data-native-platform="ios"] .view-toggle.global-task-mode-entry-btn.mobile-task-mode-btn,
+html[data-native-platform="ios"] body .global-task-mode-entry-btn.is-attention {
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -41286,6 +41309,21 @@ html.pro-unlocked[data-native-platform="ios"] .layout .tab.busy::after {
   animation: none;
   background-image: linear-gradient(90deg, rgba(245, 196, 81, 0.92), rgba(254, 243, 199, 0.95));
   opacity: 0.92;
+}
+
+html[data-native-platform="ios"] .layout .controls-wrapper-running::before,
+html.pro-unlocked[data-native-platform="ios"] .layout .controls-wrapper-running::before {
+  animation: none;
+  left: 0;
+  width: 100%;
+  transform: none;
+  opacity: 0.9;
+}
+
+html[data-native-platform="ios"] .layout .global-task-mode-entry-btn,
+html[data-native-platform="ios"] .layout .view-toggle.global-task-mode-entry-btn.mobile-task-mode-btn,
+html[data-native-platform="ios"] .layout .global-task-mode-entry-btn.is-attention {
+  animation: none;
 }
 
 html.pro-unlocked .layout .session-ctx-bar {

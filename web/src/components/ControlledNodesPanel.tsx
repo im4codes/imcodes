@@ -1070,7 +1070,10 @@ export function ControlledNodesPanel({
       if (document.visibilityState === 'visible') refreshQuietly();
     };
     refreshQuietly();
-    const timer = window.setInterval(refreshQuietly, CONTROLLED_NODE_PRESENCE_REFRESH_MS);
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      refreshQuietly();
+    }, CONTROLLED_NODE_PRESENCE_REFRESH_MS);
     document.addEventListener('visibilitychange', refreshWhenVisible);
     return () => {
       window.clearInterval(timer);

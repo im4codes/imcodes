@@ -4240,34 +4240,48 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   return c.backdropFilter || (c as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter || '';
                 };
                 const wrapperSelfBlur = readBlur(wrapper);
-                const wrapperAfterBlur = readBlur(wrapper, '::after');
                 const wrapperBorderTop = wrapper ? getComputedStyle(wrapper).borderTopColor : '';
                 const wrapperBorderTopW = wrapper ? getComputedStyle(wrapper).borderTopWidth : '';
-                const iosBlur = readBlur(composer);
+                const iosWrapperAfterBlur = readBlur(wrapper, '::after');
+                const iosComposerBlur = readBlur(composer);
+                const shortcutBtn = document.querySelector('.controls-wrapper .shortcut-btn') as HTMLElement | null;
+                document.documentElement.removeAttribute('data-native-platform');
+                const wrapperAfterBlur = readBlur(wrapper, '::after');
+                const browserComposerBlur = readBlur(composer);
+                const shortcutBtnBlur = readBlur(shortcutBtn);
                 document.documentElement.classList.add('native-ios-mac');
                 const iosMacBlur = readBlur(composer);
                 document.documentElement.classList.remove('native-ios-mac');
                 document.documentElement.classList.add('native-mac-desktop');
                 const macDesktopBlur = readBlur(composer);
                 document.documentElement.classList.remove('native-mac-desktop');
+                document.documentElement.setAttribute('data-native-platform', 'ios');
                 return {
                   hasMultiline: Boolean(multiline),
                   actionsBox: r ? { x: Math.round(r.left + 8), y: Math.round(r.top + r.height / 2), right: r.right, bottom: r.bottom } : null,
                   wrapperSelfBlur,
-                  wrapperAfterBlur,
                   wrapperBorderTop,
                   wrapperBorderTopW,
-                  iosBlur,
+                  iosWrapperAfterBlur,
+                  iosComposerBlur,
+                  wrapperAfterBlur,
+                  browserComposerBlur,
+                  shortcutBtnBlur,
                   iosMacBlur,
                   macDesktopBlur,
                 };
               });
               expect(mlProbe.hasMultiline, `[07g/${vp.key}] Expected .controls-mobile-multiline active`).toBe(true);
               expect(mlProbe.wrapperSelfBlur, `[07g/${vp.key}] .controls-wrapper itself must not hold backdropFilter (would trap fixed children)`).toBe('none');
-              expect(mlProbe.wrapperAfterBlur, `[07g/${vp.key}] .controls-wrapper::after must carry Liquid Glass blur`).toMatch(/blur\(/);
+              expect(mlProbe.iosWrapperAfterBlur, `[07g/${vp.key}] data-native-platform="ios" .controls-wrapper::after must disable backdropFilter`).toBe('none');
+              expect(mlProbe.iosComposerBlur, `[07g/${vp.key}] data-native-platform="ios" .controls-composer must disable backdropFilter`).toBe('none');
+              expect(mlProbe.wrapperAfterBlur, `[07g/${vp.key}] Normal mobile browser .controls-wrapper::after must carry Liquid Glass blur`).toMatch(/blur\(/);
+              expect(mlProbe.browserComposerBlur, `[07g/${vp.key}] Normal mobile browser .controls-composer must carry Liquid Glass blur`).toMatch(/blur\(/);
+              if (mlProbe.shortcutBtnBlur) {
+                expect(mlProbe.shortcutBtnBlur, `[07g/${vp.key}] Child .shortcut-btn inside .controls-wrapper::after must not stack nested backdropFilter`).toBe('none');
+              }
               expect(mlProbe.wrapperBorderTopW, `[07g/${vp.key}] Expected crisp hairline separator above .controls-wrapper`).toBe('1px');
               expect(mlProbe.wrapperBorderTop, `[07g/${vp.key}] .controls-wrapper top border must not revert to invisible white`).not.toMatch(/255,\s*255,\s*255/);
-              expect(mlProbe.iosBlur, `[07g/${vp.key}] Expected real blur on iOS light Liquid Glass`).toMatch(/blur\(/);
               expect(mlProbe.iosMacBlur, `[07g/${vp.key}] .native-ios-mac host must keep backdropFilter disabled`).toBe('none');
               expect(mlProbe.macDesktopBlur, `[07g/${vp.key}] .native-mac-desktop host must keep backdropFilter disabled`).toBe('none');
               expect(mlProbe.actionsBox, `[07g/${vp.key}] Missing multiline trailing actions rect`).not.toBeNull();
@@ -4291,6 +4305,11 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   const actions = document.querySelector('.controls-composer-trailing-actions') as HTMLElement | null;
                   const c = expanded ? getComputedStyle(expanded) : null;
                   const blur = c ? (c.backdropFilter || (c as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter || '') : '';
+                  const prevNativePlatform = document.documentElement.getAttribute('data-native-platform');
+                  if (prevNativePlatform) document.documentElement.removeAttribute('data-native-platform');
+                  const cBrowser = expanded ? getComputedStyle(expanded) : null;
+                  const browserBlur = cBrowser ? (cBrowser.backdropFilter || (cBrowser as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter || '') : '';
+                  if (prevNativePlatform) document.documentElement.setAttribute('data-native-platform', prevNativePlatform);
                   const checkCenterHit = (el: HTMLElement | null) => {
                     if (!el) return { ok: false, reason: 'missing' };
                     const rect = el.getBoundingClientRect();
@@ -4311,6 +4330,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   return {
                     hasExpanded: Boolean(expanded),
                     blur,
+                    browserBlur,
                     expRect: expRect ? { top: Math.round(expRect.top), left: Math.round(expRect.left), bottom: Math.round(expRect.bottom), right: Math.round(expRect.right), height: Math.round(expRect.height) } : null,
                     collapseHit: checkCenterHit(collapseBtn),
                     sendHit: checkCenterHit(sendBtn),
@@ -4319,7 +4339,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 }, maxHeight);
                 expect(probe.hasExpanded, `[07g/${vp.key}/${tag}] Missing .controls-composer-mobile-expanded`).toBe(true);
                 if (themeLabel === 'light') {
-                  expect(probe.blur, `[07g/${vp.key}/${tag}] Expanded mobile composer missing Liquid Glass blur`).toMatch(/blur\(/);
+                  expect(probe.blur, `[07g/${vp.key}/${tag}] Native iOS expanded mobile composer must disable blur`).toBe('none');
+                  expect(probe.browserBlur, `[07g/${vp.key}/${tag}] Normal browser expanded mobile composer missing Liquid Glass blur`).toMatch(/blur\(/);
                 }
                 expect(probe.expRect, `[07g/${vp.key}/${tag}] Missing expanded bounding box`).not.toBeNull();
                 expect(probe.expRect!.top, `[07g/${vp.key}/${tag}] Expanded composer top out of viewport: ${JSON.stringify(probe.expRect)}`).toBeGreaterThanOrEqual(0);
@@ -4787,6 +4808,11 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 const atmo = document.querySelector('.voice-hold-hud-atmosphere') as HTMLElement | null;
                 const hudCs = hud ? getComputedStyle(hud) : null;
                 const hudBlur = hudCs ? (hudCs.backdropFilter || (hudCs as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter || '') : '';
+                const prevNativePlatform = document.documentElement.getAttribute('data-native-platform');
+                if (prevNativePlatform) document.documentElement.removeAttribute('data-native-platform');
+                const hudBrowserCs = hud ? getComputedStyle(hud) : null;
+                const hudBrowserBlur = hudBrowserCs ? (hudBrowserCs.backdropFilter || (hudBrowserCs as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter || '') : '';
+                if (prevNativePlatform) document.documentElement.setAttribute('data-native-platform', prevNativePlatform);
                 const atmoBgImg = atmo ? getComputedStyle(atmo).backgroundImage : '';
                 const hudZ = hudCs ? Number(hudCs.zIndex) : 0;
                 const items = ['.voice-hold-hud', '.voice-hold-hud-card', '.voice-hold-hud-transcript', '.voice-hold-zone-send.is-active', '.voice-hold-zone-send .voice-hold-zone-label']
@@ -4802,16 +4828,20 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 return {
                   hudZ,
                   hudBlur,
+                  hudBrowserBlur,
                   atmoBgImg,
                   hasRealAurora: Boolean(document.querySelector('.voice-hold-hud-aurora') && document.querySelector('.voice-hold-hud[data-phase="recording"]')),
                   items,
                 };
               });
               expect(hudGeom.hudZ, `[15b/${vp.key}] VoiceHoldHud z-index dropped`).toBeGreaterThanOrEqual(2147483022);
-              if (!vp.mobile && pro) {
-                expect(hudGeom.hudBlur, `[15b/${vp.key}/pro=${pro}] Mac desktop host must disable backdropFilter`).toBe('none');
+              if (vp.mobile || pro) {
+                expect(hudGeom.hudBlur, `[15b/${vp.key}/pro=${pro}] Native iOS / Mac desktop host must disable backdropFilter`).toBe('none');
               } else {
                 expect(hudGeom.hudBlur, `[15b/${vp.key}/pro=${pro}] VoiceHoldHud missing Liquid Glass blur`).toMatch(/blur\(/);
+              }
+              if (vp.mobile) {
+                expect(hudGeom.hudBrowserBlur, `[15b/${vp.key}/pro=${pro}] Normal mobile browser VoiceHoldHud missing Liquid Glass blur`).toMatch(/blur\(/);
               }
               expect(hudGeom.atmoBgImg, `[15b/${vp.key}] VoiceHoldHud atmosphere missing gradient`).toMatch(/gradient\(/);
               expect(hudGeom.hasRealAurora, `[15b/${vp.key}] Missing real VoiceHoldHud aurora/recording portal`).toBe(true);
@@ -4824,8 +4854,15 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     const hud = document.querySelector('.voice-hold-hud') as HTMLElement | null;
                     const atmo = document.querySelector('.voice-hold-hud-atmosphere') as HTMLElement | null;
                     const cs = hud ? getComputedStyle(hud) : null;
+                    const blur = cs ? (cs.backdropFilter || (cs as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter || '') : '';
+                    const prevNativePlatform = document.documentElement.getAttribute('data-native-platform');
+                    if (prevNativePlatform) document.documentElement.removeAttribute('data-native-platform');
+                    const browserCs = hud ? getComputedStyle(hud) : null;
+                    const browserBlur = browserCs ? (browserCs.backdropFilter || (browserCs as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter || '') : '';
+                    if (prevNativePlatform) document.documentElement.setAttribute('data-native-platform', prevNativePlatform);
                     return {
-                      blur: cs ? (cs.backdropFilter || (cs as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter || '') : '',
+                      blur,
+                      browserBlur,
                       atmoBgImg: atmo ? getComputedStyle(atmo).backgroundImage : '',
                     };
                   });
@@ -4834,7 +4871,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   await page.waitForSelector('.voice-hold-hud-zone-cancel', { timeout: 3000 });
                   await waitFrame();
                   const cancelGlass = await readZoneGlass();
-                  expect(cancelGlass.blur, `[15b/${vp.key}/cancel] VoiceHoldHud missing blur`).toMatch(/blur\(/);
+                  expect(cancelGlass.blur, `[15b/${vp.key}/cancel] Native iOS VoiceHoldHud must disable blur`).toBe('none');
+                  expect(cancelGlass.browserBlur, `[15b/${vp.key}/cancel] Normal mobile browser VoiceHoldHud missing blur`).toMatch(/blur\(/);
                   expect(cancelGlass.atmoBgImg, `[15b/${vp.key}/cancel] Atmosphere missing gradient`).toMatch(/gradient\(/);
                   await page.screenshot({ path: join(auditShotDir, 'light-final-audit-voice-hud-cancel.png'), fullPage: true });
                   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
@@ -4846,7 +4884,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   await page.waitForSelector('.voice-hold-hud-zone-edit', { timeout: 3000 });
                   await waitFrame();
                   const editGlass = await readZoneGlass();
-                  expect(editGlass.blur, `[15b/${vp.key}/edit] VoiceHoldHud missing blur`).toMatch(/blur\(/);
+                  expect(editGlass.blur, `[15b/${vp.key}/edit] Native iOS VoiceHoldHud must disable blur`).toBe('none');
+                  expect(editGlass.browserBlur, `[15b/${vp.key}/edit] Normal mobile browser VoiceHoldHud missing blur`).toMatch(/blur\(/);
                   expect(editGlass.atmoBgImg, `[15b/${vp.key}/edit] Atmosphere missing gradient`).toMatch(/gradient\(/);
                   await page.screenshot({ path: join(auditShotDir, 'light-final-audit-voice-hud-edit.png'), fullPage: true });
                   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });

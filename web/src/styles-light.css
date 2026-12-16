@@ -12057,30 +12057,15 @@ html[data-theme="light"] .supervision-task-console::before {
    excluding only Mac desktop hosts (.native-ios-mac / .native-mac-desktop).
    Wrappers that host position:fixed overlays blur on ::before / ::after so fixed descendants
    always anchor to the visual viewport instead of a backdrop-filter containing block. */
-html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .mobile-server-bar::after,
-html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .tab-bar::after,
-html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .controls-wrapper::after,
-html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .chat-titlebar::before,
-html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .floating-panel:not(.remote-desktop-floating-shell)::before,
-html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .remote-desktop-floating-shell::before,
-html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .supervision-task-console::before,
-html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) :is(
-  .mobile-sidebar-toggle,
-  .mobile-server-btn,
-  .mobile-shared-return-btn,
-  .mobile-server-actions .view-toggle,
-  .mobile-remote-desktop-group .daemon-remote-desktop-btn,
-  .mobile-remote-desktop-group .controlled-nodes-quick-trigger,
-  .tab:not(.incognito),
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .mobile-server-bar::after,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .tab-bar::after,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .controls-wrapper::after,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .chat-titlebar::before,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .floating-panel:not(.remote-desktop-floating-shell)::before,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .remote-desktop-floating-shell::before,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .supervision-task-console::before,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) :is(
   .controls-composer,
-  .shortcut-btn,
-  .controls .btn-attachment-mobile-stacked,
-  .message-pins-summary,
-  .chat-session-usage-btn,
-  .chat-tts-control-group,
-  .chat-panel-toggle,
-  .chat-sdk-agents-toggle,
-  .layout .chat-titlebar > .task-pair-status-panel.is-collapsed,
   .layout .chat-main > .task-pair-status-panel.is-collapsed,
   .chat-pinned-last-sent,
   .chat-scroll-btn,
@@ -12096,8 +12081,8 @@ html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) :is(
   backdrop-filter: var(--lg-backdrop);
 }
 
-html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .qp::before,
-html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) :is(
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .qp::before,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) :is(
   .layout .mobile-server-menu,
   .layout .mobile-server-menu-language,
   .menu-dropdown,
@@ -13223,4 +13208,99 @@ html[data-theme="light"] .login-brand-pro-crown path {
 
 html[data-theme="light"] .login-brand-pro-crown rect {
   fill: #b45309;
+}
+
+/* Native iOS light mode: disable real-time backdrop-filter blur to prevent WKWebView
+   compositor thermal/battery drain while keeping crisp, high-contrast light surfaces. */
+html[data-theme="light"][data-native-platform="ios"] .mobile-server-bar::after,
+html[data-theme="light"][data-native-platform="ios"] .tab-bar::after,
+html[data-theme="light"][data-native-platform="ios"] .controls-wrapper::after,
+html[data-theme="light"][data-native-platform="ios"] .chat-titlebar::before,
+html[data-theme="light"][data-native-platform="ios"] .floating-panel:not(.remote-desktop-floating-shell)::before,
+html[data-theme="light"][data-native-platform="ios"] .remote-desktop-floating-shell::before,
+html[data-theme="light"][data-native-platform="ios"] .supervision-task-console::before,
+html[data-theme="light"][data-native-platform="ios"] .qp::before,
+html[data-theme="light"][data-native-platform="ios"] :is(
+  .mobile-sidebar-toggle,
+  .mobile-server-btn,
+  .mobile-shared-return-btn,
+  .mobile-server-actions .view-toggle,
+  .mobile-remote-desktop-group .daemon-remote-desktop-btn,
+  .mobile-remote-desktop-group .controlled-nodes-quick-trigger,
+  .tab:not(.incognito),
+  .controls-composer,
+  .shortcut-btn,
+  .controls .btn-attachment-mobile-stacked,
+  .message-pins-summary,
+  .chat-session-usage-btn,
+  .chat-tts-control-group,
+  .chat-panel-toggle,
+  .chat-sdk-agents-toggle,
+  .layout .chat-titlebar > .task-pair-status-panel.is-collapsed,
+  .layout .chat-main > .task-pair-status-panel.is-collapsed,
+  .chat-pinned-last-sent,
+  .chat-scroll-btn,
+  .daemon-details-panel,
+  .session-settings-dialog,
+  .remote-desktop-mobile-keyboard,
+  .remote-desktop-virtual-mouse,
+  .voice-overlay,
+  .voice-hold-hud,
+  .voice-hold-hud-card,
+  .layout .mobile-server-menu,
+  .layout .mobile-server-menu-language,
+  .menu-dropdown,
+  .menu-dropdown-models:has(.quick-sdk-model-split),
+  .menu-dropdown-p2p,
+  .chat-sel-menu,
+  .controlled-node-quick-menu,
+  .controlled-nodes-mobile-menu-panel.is-desktop,
+  .composer-upload-menu,
+  .at-picker,
+  .chat-tool-peek,
+  .chat-history-overlay,
+  .fb-lightbox-nav,
+  .fb-lightbox-actions,
+  .fb-context-menu,
+  .cloud-docs-popover-menu,
+  .cloud-docs-context-menu,
+  .cc-preset-manager-dialog,
+  .server-switch-watermark-card,
+  .mobile-swipe-hud-card,
+  .mobile-swipe-edge-indicator,
+  .pinch-task-mode-indicator,
+  .chat-tts-settings-popover,
+  .task-pair-card-hover-preview,
+  .voice-hold-hud-atmosphere,
+  .voice-hold-hud-transcript,
+  .voice-hold-hud-close,
+  .voice-hold-zone,
+  .session-settings-footer,
+  .daemon-details-backdrop,
+  .session-settings-overlay,
+  .external-link-overlay,
+  .cc-preset-manager-overlay,
+  .openspec-auto-details-backdrop,
+  .peer-audit-overlay,
+  .client-downloads-overlay,
+  .voice-overlay-backdrop,
+  .cloud-docs-modal-backdrop,
+  .global-task-brief-hud-backdrop
+) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html[data-theme="light"][data-native-platform="ios"] .mobile-server-bar::after,
+html[data-theme="light"][data-native-platform="ios"] .tab-bar::after,
+html[data-theme="light"][data-native-platform="ios"] .controls-wrapper::after,
+html[data-theme="light"][data-native-platform="ios"] .chat-titlebar::before {
+  background-color: rgba(248, 250, 252, 0.94);
+}
+
+html[data-theme="light"][data-native-platform="ios"] .controls-composer,
+html[data-theme="light"][data-native-platform="ios"] .floating-panel:not(.remote-desktop-floating-shell)::before,
+html[data-theme="light"][data-native-platform="ios"] .remote-desktop-floating-shell::before,
+html[data-theme="light"][data-native-platform="ios"] .supervision-task-console::before {
+  background-color: rgba(255, 255, 255, 0.96);
 }
