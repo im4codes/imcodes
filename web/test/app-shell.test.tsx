@@ -30835,9 +30835,71 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => expect(screen.queryByTestId('file-browser')).toBeNull());
       const betaAfterPreExistingFb = screen.getByTestId('pane-composer-deck_beta_brain');
       await waitFor(() => expect(document.activeElement).toBe(betaAfterPreExistingFb));
+
+      // 5. Slow cross-server load (>2500ms reassert window):
+      // (a) Without user cancellation, slow >2.5s hydration STILL focuses destination composer cleanly
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', code: 'KeyI', altKey: true, bubbles: true, cancelable: true }));
+      });
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      const alphaBeforeSlow = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(alphaBeforeSlow));
+      resolveSrv2Sessions = null;
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(resolveSrv2Sessions).toBeTypeOf('function'));
+      expect(screen.queryByTestId('pane-composer-deck_gamma_brain')).toBeNull();
+      await new Promise((r) => setTimeout(r, 2750));
+      await act(async () => {
+        resolveSrv2Sessions!({ sessions: srv2Sessions });
+      });
+      const slowGamma = await screen.findByTestId('pane-composer-deck_gamma_brain');
+      await waitFor(() => expect(document.activeElement).toBe(slowGamma));
+
+      // (b) Pressing Tab after >2500ms while target is still pending mount cancels deferred focus,
+      //     and subsequent explicit switch still focuses normally
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      const alphaBeforeSlowCancel = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(alphaBeforeSlowCancel));
+
+      resolveSrv2Sessions = null;
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(resolveSrv2Sessions).toBeTypeOf('function'));
+      expect(screen.queryByTestId('pane-composer-deck_gamma_brain')).toBeNull();
+      await new Promise((r) => setTimeout(r, 2750));
+
+      const lateSidebarBtn = screen.getByText('server-toggle-sidebar');
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true }));
+        lateSidebarBtn.focus();
+      });
+      expect(document.activeElement).toBe(lateSidebarBtn);
+
+      await act(async () => {
+        resolveSrv2Sessions!({ sessions: srv2Sessions });
+      });
+      await screen.findByTestId('pane-composer-deck_gamma_brain');
+      act(() => {
+        wsInstances[wsInstances.length - 1]?.emit({ type: 'session_list', sessions: srv2Sessions });
+      });
+      await new Promise((r) => setTimeout(r, 180));
+      expect(document.activeElement).toBe(lateSidebarBtn);
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      const alphaAfterSlowCancel = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(alphaAfterSlowCancel));
     } finally {
       syncedPrefs.enabled = false;
       view.unmount();
     }
-  }, 25_000);
+  }, 35_000);
 });

@@ -20166,6 +20166,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const serverSwitchFocusGuardRef = useRef<{ token: number; cleanup: () => void; markFocused?: () => void } | null>(null);
   const serverSwitchFocusTokenRef = useRef(0);
   const serverSwitchFocusReassertRef = useRef<(() => void) | null>(null);
+  const navCancelListenerCleanupRef = useRef<{ epochId: number; cleanup: () => void } | null>(null);
   const navAutoFocusEpochRef = useRef<{
     id: number;
     serverId: string | null;
@@ -20173,6 +20174,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     subId: string | null;
     cancelled: boolean;
     wasBlockedOnStart: boolean;
+    hasFocusedTarget: boolean;
   }>({
     id: 0,
     serverId: null,
@@ -20180,11 +20182,61 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     subId: null,
     cancelled: false,
     wasBlockedOnStart: false,
+    hasFocusedTarget: false,
   });
-  const pendingAutoFocusTargetRef = useRef<{ key: string; sessionName: string; isSub: boolean } | null>(null);
-  const attemptAutoFocusForTargetRef = useRef<(target: { key: string; sessionName: string; isSub: boolean } | null) => boolean>(() => false);
+  type AutoFocusTargetInfo = {
+    key: string;
+    sessionName: string;
+    isSub: boolean;
+    serverId?: string;
+    subId?: string;
+  };
+  const pendingAutoFocusTargetRef = useRef<AutoFocusTargetInfo | null>(null);
+  const attemptAutoFocusForTargetRef = useRef<(target: AutoFocusTargetInfo | null) => boolean>(() => false);
 
-  const cancelServerSwitchFocusGuard = useCallback((options?: { userCancelled?: boolean }) => {
+  const doesAutoFocusTargetMatchEpoch = useCallback((
+    target: AutoFocusTargetInfo | null,
+    epoch = navAutoFocusEpochRef.current,
+  ): boolean => {
+    if (!target) return false;
+    if (epoch.serverId && target.serverId !== epoch.serverId) return false;
+    if (epoch.subId) return Boolean(target.isSub && target.subId === epoch.subId);
+    if (epoch.sessionName && target.sessionName !== epoch.sessionName) {
+      const requestedStillPresent = sessionsRef.current.some((s) => s.name === epoch.sessionName);
+      if (
+        requestedStillPresent
+        || pendingAggregateTargetRef.current?.serverId === epoch.serverId
+        || pendingDashboardTabCandidateRef.current?.serverId === epoch.serverId
+        || sharedOpenIntentRef.current !== null
+        || workspaceOpenInFlightRef.current !== null
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }, []);
+
+  const cleanupNavCancelListeners = useCallback((expectedEpochId?: number) => {
+    const activeCancel = navCancelListenerCleanupRef.current;
+    if (!activeCancel) return;
+    if (expectedEpochId !== undefined && activeCancel.epochId !== expectedEpochId) return;
+    navCancelListenerCleanupRef.current = null;
+    activeCancel.cleanup();
+  }, []);
+
+  const markNavEpochFocused = useCallback((epochId: number) => {
+    if (navAutoFocusEpochRef.current.id !== epochId) return;
+    navAutoFocusEpochRef.current.hasFocusedTarget = true;
+    serverSwitchFocusGuardRef.current?.markFocused?.();
+    if (!serverSwitchFocusGuardRef.current) {
+      cleanupNavCancelListeners(epochId);
+    }
+  }, [cleanupNavCancelListeners]);
+
+  const cancelServerSwitchFocusGuard = useCallback((options?: {
+    userCancelled?: boolean;
+    reassertExpiredOnly?: boolean;
+  }) => {
     serverSwitchFocusTokenRef.current += 1;
     serverSwitchFocusReassertRef.current = null;
     if (options?.userCancelled) {
@@ -20193,7 +20245,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const active = serverSwitchFocusGuardRef.current;
     serverSwitchFocusGuardRef.current = null;
     active?.cleanup();
-  }, []);
+    const epoch = navAutoFocusEpochRef.current;
+    const keepCancelListenersForPendingMount = Boolean(
+      options?.reassertExpiredOnly
+      && !epoch.cancelled
+      && !epoch.hasFocusedTarget,
+    );
+    if (!keepCancelListenersForPendingMount) {
+      cleanupNavCancelListeners();
+    }
+  }, [cleanupNavCancelListeners]);
 
   const armServerSwitchFocusGuard = useCallback((options?: {
     exitingDashboard?: boolean;
@@ -20203,13 +20264,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }) => {
     cancelServerSwitchFocusGuard();
     const blockedOnStart = hasBlockingComposerOverlayRef.current || hasDomBlockingOverlay();
+    const epochId = navAutoFocusEpochRef.current.id + 1;
     navAutoFocusEpochRef.current = {
-      id: navAutoFocusEpochRef.current.id + 1,
+      id: epochId,
       serverId: options?.serverId !== undefined ? options.serverId : (selectedServerIdRef.current ?? null),
       sessionName: options?.sessionName ?? null,
       subId: options?.subId ?? null,
       cancelled: false,
       wasBlockedOnStart: blockedOnStart,
+      hasFocusedTarget: false,
     };
     if (
       isMobileRef.current
@@ -20226,15 +20289,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const token = serverSwitchFocusTokenRef.current;
     let timerId: ReturnType<typeof setTimeout> | null = setTimeout(() => {
       if (serverSwitchFocusTokenRef.current === token) {
-        cancelServerSwitchFocusGuard();
+        cancelServerSwitchFocusGuard({ reassertExpiredOnly: true });
       }
     }, 2500);
     let rafId: number | null = null;
-    let disposed = false;
+    let reassertDisposed = false;
+    let cancelListenersDisposed = false;
     let hasFocusedExpected = false;
 
     const reassertIfEligible = () => {
-      if (disposed || serverSwitchFocusTokenRef.current !== token || navAutoFocusEpochRef.current.cancelled) return;
+      if (
+        reassertDisposed
+        || serverSwitchFocusTokenRef.current !== token
+        || navAutoFocusEpochRef.current.id !== epochId
+        || navAutoFocusEpochRef.current.cancelled
+      ) {
+        return;
+      }
       const curActive = document.activeElement;
       if (curActive && isProtectedFocusTarget(curActive)) {
         cancelServerSwitchFocusGuard({ userCancelled: true });
@@ -20250,7 +20321,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
       const target = pendingAutoFocusTargetRef.current;
-      if (!target) return;
+      if (!target || !doesAutoFocusTargetMatchEpoch(target, navAutoFocusEpochRef.current)) return;
       const expectedEl = inputRefsMap.current.get(target.sessionName) ?? null;
       if (canReassertNavigationComposerFocus(curActive, expectedEl, document)) {
         attemptAutoFocusForTargetRef.current(target);
@@ -20258,7 +20329,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
 
     const scheduleCheck = () => {
-      if (disposed || serverSwitchFocusTokenRef.current !== token || navAutoFocusEpochRef.current.cancelled) return;
+      if (
+        reassertDisposed
+        || serverSwitchFocusTokenRef.current !== token
+        || navAutoFocusEpochRef.current.id !== epochId
+        || navAutoFocusEpochRef.current.cancelled
+      ) {
+        return;
+      }
       queueMicrotask(reassertIfEligible);
       if (typeof requestAnimationFrame === 'function') {
         if (rafId !== null && typeof cancelAnimationFrame === 'function') {
@@ -20272,6 +20350,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
 
     const onPointerDownOrClick = (e: Event) => {
+      if (navAutoFocusEpochRef.current.id !== epochId || navAutoFocusEpochRef.current.cancelled) return;
       const targetEl = e.target as Element | null;
       if (
         targetEl?.closest?.('.floating-panel, [role="dialog"], [aria-modal="true"], [data-shortcut-recording="true"]')
@@ -20282,18 +20361,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (navAutoFocusEpochRef.current.id !== epochId || navAutoFocusEpochRef.current.cancelled) return;
       if (e.key === 'Tab') {
         cancelServerSwitchFocusGuard({ userCancelled: true });
       }
     };
 
     const onFocusIn = (e: FocusEvent) => {
+      if (navAutoFocusEpochRef.current.id !== epochId || navAutoFocusEpochRef.current.cancelled) return;
       const targetEl = e.target as Element | null;
       if (!targetEl || targetEl === document.body || targetEl === document.documentElement) return;
       const pending = pendingAutoFocusTargetRef.current;
-      const expectedEl = pending ? inputRefsMap.current.get(pending.sessionName) : null;
+      const matchesPending = Boolean(pending && doesAutoFocusTargetMatchEpoch(pending, navAutoFocusEpochRef.current));
+      const expectedEl = matchesPending && pending ? inputRefsMap.current.get(pending.sessionName) : null;
       if (expectedEl && (targetEl === expectedEl || expectedEl.contains(targetEl))) {
         hasFocusedExpected = true;
+        markNavEpochFocused(epochId);
         return;
       }
       if (isProtectedFocusTarget(targetEl)) {
@@ -20324,9 +20407,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     document.addEventListener('focusout', onFocusOut, true);
     window.addEventListener('supervision:task-pairs', onSupervisionTaskPairs);
 
-    const cleanup = () => {
-      if (disposed) return;
-      disposed = true;
+    const cleanupCancelListeners = () => {
+      if (cancelListenersDisposed) return;
+      cancelListenersDisposed = true;
+      document.removeEventListener('pointerdown', onPointerDownOrClick, true);
+      document.removeEventListener('click', onPointerDownOrClick, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
+
+    const cleanupReassert = () => {
+      if (reassertDisposed) return;
+      reassertDisposed = true;
       if (timerId !== null) {
         clearTimeout(timerId);
         timerId = null;
@@ -20335,23 +20427,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         cancelAnimationFrame(rafId);
         rafId = null;
       }
-      document.removeEventListener('pointerdown', onPointerDownOrClick, true);
-      document.removeEventListener('click', onPointerDownOrClick, true);
-      document.removeEventListener('keydown', onKeyDown, true);
-      document.removeEventListener('focusin', onFocusIn, true);
       document.removeEventListener('focusout', onFocusOut, true);
       window.removeEventListener('supervision:task-pairs', onSupervisionTaskPairs);
     };
 
+    navCancelListenerCleanupRef.current = {
+      epochId,
+      cleanup: cleanupCancelListeners,
+    };
     serverSwitchFocusReassertRef.current = scheduleCheck;
     serverSwitchFocusGuardRef.current = {
       token,
-      cleanup,
+      cleanup: cleanupReassert,
       markFocused: () => {
         hasFocusedExpected = true;
       },
     };
-  }, [cancelServerSwitchFocusGuard]);
+  }, [cancelServerSwitchFocusGuard, doesAutoFocusTargetMatchEpoch, markNavEpochFocused]);
   armServerSwitchFocusGuardRef.current = armServerSwitchFocusGuard;
 
   useEffect(() => () => cancelServerSwitchFocusGuard(), [cancelServerSwitchFocusGuard]);
@@ -21107,7 +21199,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     lastAutoFocusedRef.current = null;
   }
 
-  const autoFocusTarget = useMemo(() => {
+  const autoFocusTarget = useMemo<AutoFocusTargetInfo | null>(() => {
     if (isMobile || !selectedServerId || manualDashboard) return null;
     if (focusedSubId && openSubIds.has(focusedSubId)) {
       const sub = subSessions.find((item) => item.id === focusedSubId);
@@ -21116,6 +21208,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         key: `srv:${selectedServerId}:sub:${focusedSubId}`,
         sessionName: sub ? sub.sessionName : `deck_sub_${focusedSubId}`,
         isSub: true,
+        serverId: selectedServerId,
+        subId: focusedSubId,
       };
     }
     if (activeSession) {
@@ -21127,6 +21221,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         key: `srv:${selectedServerId}:main:${activeSession}:view:${viewMode}`,
         sessionName: activeSession,
         isSub: false,
+        serverId: selectedServerId,
       };
     }
     return null;
@@ -21134,12 +21229,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   pendingAutoFocusTargetRef.current = autoFocusTarget;
 
-  const attemptAutoFocusForTarget = useCallback((target: { key: string; sessionName: string; isSub: boolean } | null): boolean => {
-    if (!target || isMobileRef.current || navAutoFocusEpochRef.current.cancelled) {
+  const attemptAutoFocusForTarget = useCallback((target: AutoFocusTargetInfo | null): boolean => {
+    const epoch = navAutoFocusEpochRef.current;
+    if (!target || isMobileRef.current || epoch.cancelled) {
+      return false;
+    }
+    if ((!epoch.hasFocusedTarget || serverSwitchFocusGuardRef.current) && !doesAutoFocusTargetMatchEpoch(target, epoch)) {
       return false;
     }
     if (hasBlockingComposerOverlayRef.current || hasDomBlockingOverlay()) {
-      if (!navAutoFocusEpochRef.current.wasBlockedOnStart) {
+      if (!epoch.wasBlockedOnStart) {
         cancelServerSwitchFocusGuard({ userCancelled: true });
       }
       return false;
@@ -21156,6 +21255,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     );
     const prev = lastAutoFocusedRef.current;
     if (prev && prev.key === target.key && prev.element === inputEl && !guardReassert) {
+      markNavEpochFocused(epoch.id);
       return true;
     }
     if (target.isSub) {
@@ -21164,16 +21264,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     if (document.activeElement === inputEl) {
       lastAutoFocusedRef.current = { key: target.key, element: inputEl };
-      serverSwitchFocusGuardRef.current?.markFocused?.();
+      markNavEpochFocused(epoch.id);
       return true;
     }
     const focused = focusComposerElement(inputEl);
     if (focused) {
       lastAutoFocusedRef.current = { key: target.key, element: inputEl };
-      serverSwitchFocusGuardRef.current?.markFocused?.();
+      markNavEpochFocused(epoch.id);
     }
     return focused;
-  }, [cancelServerSwitchFocusGuard]);
+  }, [cancelServerSwitchFocusGuard, doesAutoFocusTargetMatchEpoch, markNavEpochFocused]);
   attemptAutoFocusForTargetRef.current = attemptAutoFocusForTarget;
 
   const wasBlockingComposerOverlayRef = useRef(hasBlockingComposerOverlay);
@@ -21213,11 +21313,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [attemptAutoFocusForTarget]);
 
   useEffect(() => {
+    if (
+      !serverSwitchFocusGuardRef.current
+      && !autoFocusTarget
+      && sessionsLoaded
+      && navCancelListenerCleanupRef.current
+      && (!navAutoFocusEpochRef.current.serverId || navAutoFocusEpochRef.current.serverId === selectedServerId)
+      && !pendingAggregateTargetRef.current
+      && !pendingDashboardTabCandidateRef.current
+      && !sharedOpenIntentRef.current
+      && !workspaceOpenInFlightRef.current
+    ) {
+      cleanupNavCancelListeners(navAutoFocusEpochRef.current.id);
+    }
     if (!serverSwitchFocusGuardRef.current || hasBlockingComposerOverlay || navAutoFocusEpochRef.current.cancelled) return;
     serverSwitchFocusReassertRef.current?.();
   }, [
     activeSession,
     aggregateViewActive,
+    autoFocusTarget,
+    cleanupNavCancelListeners,
     connected,
     hasBlockingComposerOverlay,
     selectedServerId,
