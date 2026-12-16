@@ -2212,6 +2212,12 @@ html[data-theme="light"] .cron-task-card--error {
   background: #fef2f2;
 }
 
+html[data-theme="light"] .cron-task-idle-pill {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.40);
+  color: #0369a1;
+}
+
 html[data-theme="light"] .peer-audit-result-outcome--pass {
   background: #dcfce7;
   color: #166534;
@@ -7615,7 +7621,37 @@ html[data-theme="light"] .shortcut-btn-execution-clones:hover:not(:disabled) {
 
 html[data-theme="light"] .shortcut-btn-auto-active,
 html[data-theme="light"] .shortcut-btn-auto-active:hover:not(:disabled) {
-  color: #0369a1;
+  background: #ecfeff;
+  border-color: rgba(8, 145, 178, 0.42);
+  color: #0e7490;
+}
+
+html[data-theme="light"] .shortcut-btn-auto-supervised,
+html[data-theme="light"] .shortcut-btn-auto-supervised:hover:not(:disabled) {
+  --shortcut-auto-primary: #0891b2;
+  --shortcut-auto-secondary: #059669;
+  --shortcut-auto-panel: #ecfeff;
+  --shortcut-auto-scan: rgba(8, 145, 178, 0.14);
+  --shortcut-auto-glow: rgba(8, 145, 178, 0.18);
+  background: #ecfeff;
+  border-color: rgba(8, 145, 178, 0.42);
+  color: #0e7490;
+}
+
+html[data-theme="light"] .shortcut-btn-auto-audit,
+html[data-theme="light"] .shortcut-btn-auto-audit:hover:not(:disabled) {
+  --shortcut-auto-primary: #7c3aed;
+  --shortcut-auto-secondary: #d97706;
+  --shortcut-auto-panel: #f5f3ff;
+  --shortcut-auto-scan: rgba(124, 58, 237, 0.14);
+  --shortcut-auto-glow: rgba(124, 58, 237, 0.18);
+  background: #f5f3ff;
+  border-color: rgba(124, 58, 237, 0.42);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .shortcut-btn-auto-caret {
+  opacity: 1;
 }
 
 html[data-theme="light"] .shortcut-btn-fast-warning:hover {
