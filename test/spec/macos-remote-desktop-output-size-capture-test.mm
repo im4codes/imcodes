@@ -636,10 +636,10 @@ bool TestCgDisplayStreamLifecycleTeardownAndReentrancy() {
 }
 
 bool TestRetargetPreviousStreamStopErrorDoesNotKillNewStream() {
+  std::atomic<int> received{0};
   Rig rig;
   if (!MakeRig(&rig, true, /*start=*/false)) return false;
   rig.backend->stop_triggers_error = true;
-  std::atomic<int> received{0};
   if (!Check(rig.adapter->Start(rig.display, [&](common::CapturedFrame) { ++received; }),
              "start for retarget stop-error counterfactual")) {
     return false;
@@ -727,10 +727,10 @@ bool TestRetargetPreviousStreamStopErrorDoesNotKillNewStream() {
 }
 
 bool TestRetargetWarmupFailureErrorDoesNotKillHealthyStream() {
+  std::atomic<int> received{0};
   Rig rig;
   if (!MakeRig(&rig, true, /*start=*/false)) return false;
   rig.backend->stop_triggers_error = true;
-  std::atomic<int> received{0};
   if (!Check(rig.adapter->Start(rig.display, [&](common::CapturedFrame) { ++received; }),
              "start for warmup failure counterfactual")) {
     return false;
@@ -762,10 +762,10 @@ bool TestRetargetWarmupFailureErrorDoesNotKillHealthyStream() {
 }
 
 bool TestActiveStreamStopErrorStillFailsAfterRetarget() {
+  std::atomic<int> received{0};
   Rig rig;
   if (!MakeRig(&rig, true, /*start=*/false)) return false;
   rig.backend->stop_triggers_error = true;
-  std::atomic<int> received{0};
   if (!Check(rig.adapter->Start(rig.display, [&](common::CapturedFrame) { ++received; }),
              "start for active stream failure test")) {
     return false;
@@ -804,10 +804,10 @@ bool TestActiveStreamStopErrorStillFailsAfterRetarget() {
 }
 
 bool TestRetargetCandidateErrorAfterFirstFrameBeforeHandoffKeepsOldStream() {
+  std::atomic<int> received{0};
   Rig rig;
   if (!MakeRig(&rig, true, /*start=*/false)) return false;
   rig.backend->stop_triggers_error = true;
-  std::atomic<int> received{0};
   if (!Check(rig.adapter->Start(rig.display, [&](common::CapturedFrame) { ++received; }),
              "start for post-first-frame handoff error counterfactual")) {
     return false;
@@ -837,10 +837,10 @@ bool TestRetargetCandidateErrorAfterFirstFrameBeforeHandoffKeepsOldStream() {
   return ok;
 }
 
-bool RunPausedOldCallbacksAcrossRetargetCase(bool force_retarget_failure) {
+bool RunPausedOldCallbacksAcrossRetargetHandoffCase(bool force_retarget_failure) {
+  std::atomic<int> received{0};
   Rig rig;
   if (!MakeRig(&rig, true, /*start=*/false)) return false;
-  std::atomic<int> received{0};
   if (!Check(rig.adapter->Start(rig.display, [&](common::CapturedFrame) { ++received; }),
              "start for paused-callback handoff counterfactual")) {
     return false;
@@ -943,11 +943,20 @@ bool TestOldStreamCallbacksPausedAcrossRetargetHandoffCannotCorruptNewStream() {
 }
 
 bool TestStopRejectsErrorsAndFramesDuringAudioTeardownCallbacks() {
+  struct AudioHookState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool release = false;
+  };
+  auto hook_state = std::make_shared<AudioHookState>();
+  auto cancel_callback_ran = std::make_shared<std::atomic<bool>>(false);
+  auto received = std::make_shared<std::atomic<int>>(0);
+
   Rig rig;
   if (!MakeRig(&rig, true, /*start=*/false)) return false;
   rig.backend->supports_audio = true;
-  std::atomic<int> received{0};
-  if (!Check(rig.adapter->Start(rig.display, [&](common::CapturedFrame) { ++received; }),
+  if (!Check(rig.adapter->Start(rig.display, [received](common::CapturedFrame) { ++(*received); }),
              "start for StopLocked audio teardown test")) {
     return false;
   }
@@ -960,33 +969,29 @@ bool TestStopRejectsErrorsAndFramesDuringAudioTeardownCallbacks() {
     error_sink = rig.backend->error_sinks[0];
   }
 
-  std::mutex hook_mutex;
-  std::condition_variable hook_cv;
-  bool hook_entered = false;
-  bool release_hook = false;
-  rig.adapter->SetAudioCompletionPreEnqueueHookForTest([&] {
-    std::unique_lock lock(hook_mutex);
-    hook_entered = true;
-    hook_cv.notify_all();
-    hook_cv.wait(lock, [&] { return release_hook; });
+  rig.adapter->SetAudioCompletionPreEnqueueHookForTest([hook_state] {
+    std::unique_lock lock(hook_state->mutex);
+    hook_state->entered = true;
+    hook_state->cv.notify_all();
+    hook_state->cv.wait(lock, [&] { return hook_state->release; });
   });
 
-  std::atomic<bool> cancel_callback_ran{false};
-  rig.adapter->SetAudioEnabledAsync(true, [&](bool active_enabled) {
-    if (!active_enabled) {
-      cancel_callback_ran.store(true, std::memory_order_release);
-      error_sink(capture::CaptureError{
-          capture::CaptureErrorCode::kStreamStopped,
-          "error fired during StopLocked cancel callback"});
-      frame_sink(TinyFrame());
-    }
-  });
+  rig.adapter->SetAudioEnabledAsync(
+      true, [cancel_callback_ran, error_sink, frame_sink](bool active_enabled) {
+        if (!active_enabled) {
+          cancel_callback_ran->store(true, std::memory_order_release);
+          error_sink(capture::CaptureError{
+              capture::CaptureErrorCode::kStreamStopped,
+              "error fired during StopLocked cancel callback"});
+          frame_sink(TinyFrame());
+        }
+      });
 
   bool hook_ok = false;
   {
-    std::unique_lock lock(hook_mutex);
-    hook_ok = hook_cv.wait_for(lock, std::chrono::milliseconds(2000),
-                               [&] { return hook_entered; });
+    std::unique_lock lock(hook_state->mutex);
+    hook_ok = hook_state->cv.wait_for(lock, std::chrono::milliseconds(2000),
+                                      [&] { return hook_state->entered; });
   }
 
   // Stop() runs while the waiter is still pending; cancel callback runs after
@@ -994,18 +999,24 @@ bool TestStopRejectsErrorsAndFramesDuringAudioTeardownCallbacks() {
   rig.adapter->Stop();
 
   {
-    std::lock_guard lock(hook_mutex);
-    release_hook = true;
-    hook_cv.notify_all();
+    std::lock_guard lock(hook_state->mutex);
+    hook_state->release = true;
+    hook_state->cv.notify_all();
   }
   rig.adapter->SetAudioCompletionPreEnqueueHookForTest({});
 
+  const auto last_error = rig.adapter->LastError();
+  const auto stats = rig.adapter->Statistics();
+  // Explicitly destroy adapter before checking results so audio_control_queue
+  // drains while hook_state is also kept alive via shared_ptr on any timeout.
+  rig.adapter.reset();
+
   return Check(hook_ok, "audio configure reached pre-enqueue hook before Stop") &&
-         Check(cancel_callback_ran.load(std::memory_order_acquire),
+         Check(cancel_callback_ran->load(std::memory_order_acquire),
                "StopLocked ran audio cancel callback") &&
-         Check(rig.adapter->LastError().code == capture::CaptureErrorCode::kNone,
+         Check(last_error.code == capture::CaptureErrorCode::kNone,
                "normal StopLocked cancel callback must not pollute LastError") &&
-         Check(received == 0 && rig.adapter->Statistics().ignored_late_frames >= 1,
+         Check(received->load() == 0 && stats.ignored_late_frames >= 1,
                "StopLocked cancel callback must not deliver frames");
 }
 
