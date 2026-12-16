@@ -34,7 +34,7 @@ const COMPUTER_KEYBOARD_SWIPE_COMMIT_RATIO = 0.2;
 const COMPUTER_KEY_SWIPE_UP_PX = 14;
 const COMPUTER_KEY_SWIPE_CLICK_GUARD_MS = 400;
 const MOBILE_EDITING_KEY_DEDUPE_MS = 150;
-export const MOBILE_KEY_TAP_FLASH_MS = 140;
+export const MOBILE_KEY_TAP_FLASH_MS = 180;
 
 export function clearKeyPressedTimers(
   timers: Map<HTMLElement, ReturnType<typeof setTimeout>>,

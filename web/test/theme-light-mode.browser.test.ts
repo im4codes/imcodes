@@ -3855,11 +3855,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               expect(keyBox, `[07h/${vp.key}] Missing real keyboard keycap boundingBox`).not.toBeNull();
               expect(keyBox!.x, `[07h/${vp.key}] Expected default QWERTY page keycap inside viewport`).toBeGreaterThanOrEqual(0);
 
-              // Simulate quick 30ms tap (pointerdown + immediate pointerup) -> .is-key-pressed holds 140ms with instant transition:none!
+              // Simulate quick 30ms tap (pointerdown + immediate pointerup) -> .is-key-pressed holds 180ms with instant transition:none!
               await page.mouse.move(keyBox!.x + keyBox!.width / 2, keyBox!.y + keyBox!.height / 2);
               await page.mouse.down();
               await page.mouse.up();
-              await waitFrame();
 
               const lightPressed = await targetKey.evaluate((el) => {
                 const st = getComputedStyle(el);
@@ -3878,8 +3877,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 await page.screenshot({ path: '/tmp/light-final-audit-remote-kb-active.png', fullPage: true });
               }
 
-              // Wait past light 140ms hold so darkRest reflects unpressed rest state, then re-tap in Dark Mode
-              await page.evaluate(() => new Promise((r) => setTimeout(r, 180)));
+              // Wait past light 180ms hold so darkRest reflects unpressed rest state, then re-tap in Dark Mode
+              await page.evaluate(() => new Promise((r) => setTimeout(r, 240)));
               await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
               await waitFrame();
               const darkRest = await targetKey.evaluate((el) => ({
@@ -3889,7 +3888,6 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               expect(darkRest.hasClass, `[07h/${vp.key}] Expected light .is-key-pressed to clear before dark tap`).toBe(false);
               await page.mouse.down();
               await page.mouse.up();
-              await waitFrame();
               const darkPressed = await targetKey.evaluate((el) => {
                 const st = getComputedStyle(el);
                 return {
@@ -3908,10 +3906,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 await page.screenshot({ path: '/tmp/dark-final-audit-remote-kb-active.png', fullPage: true });
               }
 
-              // Wait past 140ms hold duration and confirm .is-key-pressed clears cleanly
-              await page.evaluate(() => new Promise((r) => setTimeout(r, 180)));
+              // Wait past 180ms hold duration and confirm .is-key-pressed clears cleanly
+              await page.evaluate(() => new Promise((r) => setTimeout(r, 240)));
               const cleared = await targetKey.evaluate((el) => el.classList.contains('is-key-pressed'));
-              expect(cleared, `[07h/${vp.key}] Expected .is-key-pressed to clear after 140ms flash`).toBe(false);
+              expect(cleared, `[07h/${vp.key}] Expected .is-key-pressed to clear after 180ms flash`).toBe(false);
               await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
               await waitFrame();
             }

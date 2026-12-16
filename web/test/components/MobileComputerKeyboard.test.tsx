@@ -29,7 +29,7 @@ describe('MobileComputerKeyboard instant tap press feedback', () => {
     vi.useRealTimers();
   });
 
-  it('adds is-key-pressed immediately on pointerdown, resets timer on rapid re-tap, and removes after 140ms', () => {
+  it('adds is-key-pressed immediately on pointerdown, resets timer on rapid re-tap, and removes after MOBILE_KEY_TAP_FLASH_MS', () => {
     const timers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
     const btn = document.createElement('button');
     flashKeyPressedElement(btn, timers);
@@ -38,7 +38,7 @@ describe('MobileComputerKeyboard instant tap press feedback', () => {
     vi.advanceTimersByTime(MOBILE_KEY_TAP_FLASH_MS - 20);
     expect(btn.classList.contains('is-key-pressed')).toBe(true);
 
-    // Re-tap refreshes the 140ms hold instead of clearing early from the first timer.
+    // Re-tap refreshes the hold duration instead of clearing early from the first timer.
     flashKeyPressedElement(btn, timers);
     vi.advanceTimersByTime(40);
     expect(btn.classList.contains('is-key-pressed')).toBe(true);
