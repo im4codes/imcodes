@@ -329,6 +329,7 @@ async function getLatestWs() {
 describe('App incognito window & timeline persistence across disconnects and server switches', () => {
   beforeEach(() => {
     vi.resetModules();
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
     history.replaceState(null, '', '/#/srv-1');
     localStorage.clear();
     sessionStorage.clear();

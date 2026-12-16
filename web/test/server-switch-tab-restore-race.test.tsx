@@ -373,6 +373,7 @@ describe('Server switch tab restoration race', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     cleanup();
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
     localStorage.clear();
     sessionStorage.clear();
     wsInstances.length = 0;

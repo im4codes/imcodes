@@ -2041,6 +2041,7 @@ beforeEach(() => {
   syncedPrefs.get.mockReset().mockResolvedValue(null);
   syncedPrefs.save.mockReset().mockResolvedValue(undefined);
   history.replaceState(null, '', '/');
+  Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
   localStorage.clear();
   sessionStorage.clear();
   wsInstances.length = 0;
@@ -29946,4 +29947,233 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       view.unmount();
     }
   });
+
+  it('enforces tiered desktop <=1050px sidebar auto-collapse and <=1300px sub-session auto-open suppression without erasing storage', async () => {
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => window.setTimeout(() => cb(Date.now()), 16));
+    const origInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    const origVisualViewport = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    const vvListeners = new Set<() => void>();
+    const vvMock = {
+      width: 1440,
+      addEventListener: (type: string, fn: () => void) => {
+        if (type === 'resize') vvListeners.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        if (type === 'resize') vvListeners.delete(fn);
+      },
+    };
+    Object.defineProperty(window, 'visualViewport', { configurable: true, writable: true, value: vvMock });
+
+    const setWidth = (w: number, fireTarget: 'window' | 'visualViewport' = 'window') => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: w });
+      vvMock.width = w;
+      if (fireTarget === 'visualViewport') {
+        for (const fn of vvListeners) fn();
+      } else {
+        window.dispatchEvent(new Event('resize'));
+      }
+    };
+
+    const sidebarMod = await import('../src/components/Sidebar.js');
+    const loadMock = vi.mocked(sidebarMod.loadSidebarCollapsed);
+    const saveMock = vi.mocked(sidebarMod.saveSidebarCollapsed);
+    loadMock.mockReturnValue(false);
+    saveMock.mockClear();
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') {
+        return {
+          sessions: [
+            ...sessionList().sessions,
+            { ...sessionList().sessions[0], name: 'deck_beta_brain', project_name: 'Beta', label: 'Beta Brain' },
+          ],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    useSubSessionsState.subSessions = [
+      {
+        id: 'sub-1',
+        sessionName: 'deck_sub_alpha_helper',
+        parentSession: 'deck_alpha_brain',
+        label: 'Helper',
+        description: 'Helper session',
+        cwd: '/work/alpha',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+      {
+        id: 'sub-2',
+        sessionName: 'deck_sub_alpha_reviewer',
+        parentSession: 'deck_alpha_brain',
+        label: 'Reviewer',
+        description: 'Reviewer session',
+        cwd: '/work/alpha',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+      {
+        id: 'sub-b1',
+        sessionName: 'deck_sub_beta_worker',
+        parentSession: 'deck_beta_brain',
+        label: 'Beta Worker',
+        description: 'Beta sub',
+        cwd: '/work/beta',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+      {
+        id: 'sub-b2',
+        sessionName: 'deck_sub_beta_helper',
+        parentSession: 'deck_beta_brain',
+        label: 'Beta Helper',
+        description: 'Beta helper sub',
+        cwd: '/work/beta',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+    ];
+    useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+
+    // 1. Initial mount at <= 1300px (1280px): sidebar stays open (>1050), sub-session does NOT auto-open and rcc_open_subs_* is preserved
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('rcc_open_subs_deck_alpha_brain', JSON.stringify(['sub-1']));
+    localStorage.setItem('rcc_open_subs_deck_beta_brain', JSON.stringify(['sub-b1']));
+    setWidth(1280);
+    const { App } = await importApp();
+    let view = render(<App />);
+    try {
+      await getActiveWsClient();
+      const sidebar = () => screen.getByTestId('sidebar-panel');
+      expect(sidebar().getAttribute('data-collapsed')).toBe('false');
+      expect(screen.queryByTestId('sub-session-window-sub-1')).toBeNull();
+      expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).toBe(JSON.stringify(['sub-1']));
+
+      // Switching main session at <= 1300px also does not auto-open sub-b1 and preserves its storage
+      fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
+      await screen.findByTestId('session-pane-deck_beta_brain');
+      expect(screen.queryByTestId('sub-session-window-sub-b1')).toBeNull();
+      expect(localStorage.getItem('rcc_open_subs_deck_beta_brain')).toBe(JSON.stringify(['sub-b1']));
+
+      // Manual click still opens sub-session even at <= 1300px
+      fireEvent.click(screen.getByText('tabs-select-deck_alpha_brain'));
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+      fireEvent.click(screen.getByText('subbar-open-sub-1'));
+      expect(await screen.findByTestId('sub-session-window-sub-1')).toBeTruthy();
+
+      // 2. Shrink desktop window to 1050 -> sidebar auto-collapses without persisting true; widen to 1051 via visualViewport -> reopens
+      await act(async () => {
+        setWidth(1050);
+      });
+      expect(sidebar().getAttribute('data-collapsed')).toBe('true');
+      expect(saveMock).not.toHaveBeenCalledWith(true);
+      await act(async () => {
+        setWidth(1051, 'visualViewport');
+      });
+      expect(sidebar().getAttribute('data-collapsed')).toBe('false');
+
+      // 3. Narrow temporary manual open at 1024, widen >1050, then shrink <=1050 auto-collapses again
+      await act(async () => {
+        setWidth(1024);
+      });
+      expect(sidebar().getAttribute('data-collapsed')).toBe('true');
+      fireEvent.click(screen.getByText('server-toggle-sidebar'));
+      expect(sidebar().getAttribute('data-collapsed')).toBe('false');
+      await act(async () => {
+        setWidth(1150);
+      });
+      expect(sidebar().getAttribute('data-collapsed')).toBe('false');
+      await act(async () => {
+        setWidth(980);
+      });
+      expect(sidebar().getAttribute('data-collapsed')).toBe('true');
+
+      // 4. Widen >1050, then manually close -> stays closed across narrow -> wide until manual open
+      await act(async () => {
+        setWidth(1350);
+      });
+      expect(sidebar().getAttribute('data-collapsed')).toBe('false');
+      fireEvent.click(screen.getByText('server-toggle-sidebar'));
+      expect(sidebar().getAttribute('data-collapsed')).toBe('true');
+      expect(saveMock).toHaveBeenCalledWith(true);
+      await act(async () => {
+        setWidth(900);
+      });
+      expect(sidebar().getAttribute('data-collapsed')).toBe('true');
+      await act(async () => {
+        setWidth(1350);
+      });
+      expect(sidebar().getAttribute('data-collapsed')).toBe('true');
+      fireEvent.click(screen.getByText('server-toggle-sidebar'));
+      expect(sidebar().getAttribute('data-collapsed')).toBe('false');
+      expect(saveMock).toHaveBeenLastCalledWith(false);
+
+      // 5. At >1300px (1301px), switching to beta restores sub-b1; shrinking <=1300px closes auto-restored sub-b1 (preserving storage) while keeping manually opened sub-b2
+      await act(async () => {
+        setWidth(1301);
+      });
+      fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
+      await screen.findByTestId('session-pane-deck_beta_brain', undefined, { timeout: 5000 });
+      const b1Win = await screen.findByTestId('sub-session-window-sub-b1', undefined, { timeout: 5000 });
+      expect(b1Win.getAttribute('data-visible')).toBe('true');
+      fireEvent.click(screen.getByText('subbar-open-sub-b2'));
+      const b2Win = await screen.findByTestId('sub-session-window-sub-b2', undefined, { timeout: 5000 });
+      expect(b2Win.getAttribute('data-visible')).toBe('true');
+      await act(async () => {
+        setWidth(1300);
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('sub-session-window-sub-b1').getAttribute('data-visible')).toBe('false');
+        expect(screen.getByTestId('sub-session-window-sub-b2').getAttribute('data-visible')).toBe('true');
+      });
+      expect(localStorage.getItem('rcc_open_subs_deck_beta_brain')).toBe(JSON.stringify(['sub-b1', 'sub-b2']));
+
+      // 6. Initial <=1050px (1024px) startup with manualCollapsed=false starts collapsed and opens >1050px
+      view.unmount();
+      loadMock.mockReturnValue(false);
+      saveMock.mockClear();
+      setWidth(1024);
+      view = render(<App />);
+      await getActiveWsClient();
+      expect(sidebar().getAttribute('data-collapsed')).toBe('true');
+      expect(saveMock).not.toHaveBeenCalledWith(true);
+      await act(async () => {
+        setWidth(1051);
+      });
+      expect(sidebar().getAttribute('data-collapsed')).toBe('false');
+
+      // 7. Initial <=1050px startup with manualCollapsed=true stays closed even when widened >1050px
+      view.unmount();
+      loadMock.mockReturnValue(true);
+      setWidth(950);
+      view = render(<App />);
+      await getActiveWsClient();
+      expect(sidebar().getAttribute('data-collapsed')).toBe('true');
+      await act(async () => {
+        setWidth(1440);
+      });
+      expect(sidebar().getAttribute('data-collapsed')).toBe('true');
+    } finally {
+      view.unmount();
+      rafSpy.mockRestore();
+      loadMock.mockReturnValue(false);
+      if (origInnerWidth) Object.defineProperty(window, 'innerWidth', origInnerWidth);
+      if (origVisualViewport) Object.defineProperty(window, 'visualViewport', origVisualViewport);
+      else delete (window as unknown as { visualViewport?: unknown }).visualViewport;
+    }
+  }, 20_000);
 });

@@ -281,6 +281,7 @@ describe('App Workspace Aggregate integration', () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
     localStorage.clear();
     sessionStorage.clear();
     wsInstances.length = 0;
