@@ -13,7 +13,7 @@ import { TASK_PAIR_TERMINAL_STATUSES, TASK_PAIR_TIMELINE_EVENT, type TaskPairSta
 import { useNowTicker } from '../hooks/useNowTicker.js';
 import { formatTaskDuration } from '../util/tool-duration.js';
 import { watchProjectionStore } from '../watch-projection.js';
-import { TaskPairBrief } from './TaskPairBrief.js';
+import { formatTaskPairBriefSourceVersion, TaskPairBrief } from './TaskPairBrief.js';
 import { TaskAuditVerdictStrip } from './TaskAuditVerdictStrip.js';
 import { GlobalTaskBriefModal } from './GlobalTaskBriefModal.js';
 import { ProAiSummaryBadge } from './ProBadge.js';
@@ -1087,7 +1087,7 @@ export function TaskPairStatusPanel({
           <TaskPairDecisionPanel taskId={String(payload.taskId)} pair={{ ...payload,
             status: payload.toStatus, flags: payload.flags ?? [], round: payload.round ?? 0,
           } as SupervisionConsolePairInfo} taskTitles={taskTitles} />
-          <TaskPairBrief key={JSON.stringify([serverId, scopeSessionId, String(payload.taskId)])} brief={typeof payload.brief === 'string' ? payload.brief : undefined} briefRevision={typeof payload.briefRevision === 'string' ? payload.briefRevision : undefined} checklist={payload.checklist as { total: number; implemented: number; audited: number } | undefined} sourceVersion={`${String(payload.updatedAt ?? '')}:${String(payload.toStatus ?? '')}:${String(payload.round ?? '')}`} taskId={String(payload.taskId)} serverId={serverId ?? undefined} defaultOpen={Boolean((typeof payload.brief === 'string' && payload.brief.trim()) || (typeof payload.briefRevision === 'string' && payload.briefRevision)) && String(payload.taskId) === String(scopedDefaultTaskId)} />
+          <TaskPairBrief key={JSON.stringify([serverId, scopeSessionId, String(payload.taskId)])} brief={typeof payload.brief === 'string' ? payload.brief : undefined} briefRevision={typeof payload.briefRevision === 'string' ? payload.briefRevision : undefined} checklist={payload.checklist as { total: number; implemented: number; audited: number } | undefined} sourceVersion={formatTaskPairBriefSourceVersion({ ts: Number.isFinite(row.updatedAt) ? row.updatedAt : payload.updatedAt, toStatus: payload.toStatus, round: payload.round })} taskId={String(payload.taskId)} serverId={serverId ?? undefined} defaultOpen={Boolean((typeof payload.brief === 'string' && payload.brief.trim()) || (typeof payload.briefRevision === 'string' && payload.briefRevision)) && String(payload.taskId) === String(scopedDefaultTaskId)} />
           {(() => {
             const auditSummary = normalizeGlobalTaskAuditSummary(payload.lastAudit);
             const rawFlags = Array.isArray(payload.flags) ? payload.flags.filter((f): f is string => typeof f === 'string') : [];

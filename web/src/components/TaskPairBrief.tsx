@@ -27,11 +27,22 @@ type InFlightHttpBrief = {
 
 const inFlightHttpBriefs = new Map<string, InFlightHttpBrief>();
 
-function acquireHttpBriefFetch(serverId: string, taskId: string): {
+export function formatTaskPairBriefSourceVersion(input: {
+  ts?: unknown;
+  toStatus?: unknown;
+  round?: unknown;
+}): string {
+  const ts = typeof input.ts === 'number' && Number.isFinite(input.ts) ? String(input.ts) : '';
+  const toStatus = typeof input.toStatus === 'string' ? input.toStatus : '';
+  const round = typeof input.round === 'number' && Number.isFinite(input.round) ? String(input.round) : '';
+  return `${ts}:${toStatus}:${round}`;
+}
+
+function acquireHttpBriefFetch(serverId: string, taskId: string, scopeKey: string): {
   promise: Promise<TaskPairBriefResponse>;
   release: (invalidate?: boolean) => void;
 } {
-  const key = `${serverId}\0${taskId}`;
+  const key = scopeKey || `${serverId}\0${taskId}`;
   let entry = inFlightHttpBriefs.get(key);
   if (!entry) {
     const controller = new AbortController();
@@ -174,7 +185,7 @@ function TaskPairBriefView(props: TaskPairBriefProps) {
     setHttpState((prev) => (prev.status === 'loading' && prev.scopeKey === expectedScopeKey
       ? prev
       : { scopeKey: expectedScopeKey, status: 'loading', retryNonce: prev.retryNonce }));
-    const req = acquireHttpBriefFetch(expectedServerId, expectedTaskId);
+    const req = acquireHttpBriefFetch(expectedServerId, expectedTaskId, expectedScopeKey);
     req.promise
       .then((res) => {
         if (cancelled || latestScopeKeyRef.current !== expectedScopeKey) return;

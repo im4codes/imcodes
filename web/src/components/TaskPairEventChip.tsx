@@ -6,7 +6,7 @@ import {
 } from '../task-pair-progression.js';
 import { isTaskPairChecklistCounts, type TaskPairChecklistCounts } from '@shared/task-pair-checklist.js';
 import { resolveTaskPairMergedReworkCount } from '../task-pair-rework.js';
-import { TaskPairBrief } from './TaskPairBrief.js';
+import { formatTaskPairBriefSourceVersion, TaskPairBrief } from './TaskPairBrief.js';
 import { TaskPairEventDecisions } from './TaskPairEventDecisions.js';
 import {
   redactTaskPairInternalTaskIds,
@@ -231,7 +231,12 @@ export function TaskPairEventChip({
   }
   const mergedCount = mergedList.length;
   const latestMergedEntry = mergedList[mergedCount - 1];
-  const briefSourceVersion = `${latestMergedEntry?.eventId ?? eventId}:${latestMergedEntry?.ts ?? timestamp ?? ''}:${mergedCount}`;
+  const latestMergedPayload = (latestMergedEntry?.payload ?? payload) as Partial<TaskPairEventPayload>;
+  const briefSourceVersion = formatTaskPairBriefSourceVersion({
+    ts: latestMergedEntry?.ts ?? timestamp,
+    toStatus: latestMergedPayload.toStatus ?? event.toStatus,
+    round: latestMergedPayload.round ?? event.round,
+  });
   const reworkCount = isAggregate ? 0 : resolveTaskPairMergedReworkCount(mergedList);
   const reworkBadgeLabel = t('taskPair.panel_rework_badge_label', { count: reworkCount });
   const progression = buildTaskPairProgression(mergedList, t);

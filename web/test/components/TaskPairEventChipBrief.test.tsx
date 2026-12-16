@@ -621,4 +621,114 @@ describe('TaskPairEventChip expanded Brief and Checklist integration', () => {
     second.resolve({ ok: true, taskId: 'tsk_shared_hist', brief: 'Fresh updated body\n- [x][ ] Updated step' });
     await waitFor(() => expect(panel.container.querySelector('[data-testid="mock-markdown"]')?.textContent).toBe('Fresh updated body'));
   });
+
+  it.each([
+    {
+      label: 'progress advance (0/1 -> 1/1)',
+      taskId: 'tsk_cross_tick',
+      oldChecklist: { total: 1, implemented: 0, audited: 0 },
+      oldVerb: 'DISPATCH',
+      oldStatus: 'working',
+      oldBrief: '- [ ][ ] Earlier',
+      newChecklist: { total: 1, implemented: 1, audited: 0 },
+      newVerb: 'CHECK',
+      newStatus: 'working',
+      newBrief: '- [x][ ] Current',
+      expectedOldSummary: '0/1 : 0/1',
+      expectedNewSummary: '1/1 : 0/1',
+      expectedNewRow: '1. Current',
+      expectedNewChecked: true,
+    },
+    {
+      label: 'checklist untick (1/1 -> 0/1)',
+      taskId: 'tsk_cross_untick',
+      oldChecklist: { total: 1, implemented: 1, audited: 0 },
+      oldVerb: 'CHECK',
+      oldStatus: 'working',
+      oldBrief: '- [x][ ] Checked before rework',
+      newChecklist: { total: 1, implemented: 0, audited: 0 },
+      newVerb: 'CHECK',
+      newStatus: 'rework',
+      newBrief: '- [ ][ ] Unchecked after rework',
+      expectedOldSummary: '1/1 : 0/1',
+      expectedNewSummary: '0/1 : 0/1',
+      expectedNewRow: '1. Unchecked after rework',
+      expectedNewChecked: false,
+    },
+  ])('keeps a newly opened TaskPairStatusPanel isolated from a still-pending older TaskPairEventChip HTTP request ($label)', async (spec) => {
+    const oldReq = deferred<TaskPairBriefResponse>();
+    const newReq = deferred<TaskPairBriefResponse>();
+    fetchServerTaskPairBriefMock
+      .mockReturnValueOnce(oldReq.promise)
+      .mockReturnValueOnce(newReq.promise);
+
+    const chip = render(
+      <TaskPairEventChip
+        eventId="evt-old"
+        timestamp={1}
+        serverId="srv-1"
+        payload={{
+          taskId: spec.taskId,
+          title: 'Cross view isolation',
+          writer: 'daemon',
+          verb: spec.oldVerb,
+          toStatus: spec.oldStatus,
+          round: 1,
+          checklist: spec.oldChecklist,
+        }}
+      />,
+    );
+    fireEvent.click(chip.container.querySelector<HTMLButtonElement>('.task-pair-card-toggle')!);
+    fireEvent.click(chip.container.querySelector<HTMLButtonElement>('.task-pair-brief-checklist-toggle')!);
+    expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(1);
+
+    const panel = render(
+      <TaskPairStatusPanel
+        serverId="srv-1"
+        visible
+        events={[
+          {
+            eventId: 'evt-new',
+            sessionId: 'deck_proj_brain',
+            type: TASK_PAIR_TIMELINE_EVENT,
+            ts: 2,
+            seq: 2,
+            epoch: 0,
+            source: 'daemon',
+            confidence: 'high',
+            payload: {
+              taskId: spec.taskId,
+              title: 'Cross view isolation',
+              writer: 'daemon',
+              verb: spec.newVerb,
+              toStatus: spec.newStatus,
+              round: 1,
+              checklist: spec.newChecklist,
+            },
+          } as never,
+        ]}
+      />,
+    );
+    if (panel.container.querySelector('.task-pair-status-panel.is-collapsed')) {
+      fireEvent.click(panel.container.querySelector<HTMLButtonElement>('.task-pair-status-toggle')!);
+    }
+
+    const panelCheckBtn = () => panel.container.querySelector<HTMLButtonElement>('.task-pair-brief-checklist-toggle')!;
+    expect(panelCheckBtn().querySelector('.task-pair-brief-checklist-summary')?.textContent).toBe(spec.expectedNewSummary);
+    fireEvent.click(panelCheckBtn());
+    expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(2);
+
+    // Newer panel response arrives first
+    newReq.resolve({ ok: true, taskId: spec.taskId, brief: spec.newBrief });
+    await waitFor(() => expect(panel.container.querySelector('.task-pair-brief-checklist-row')?.textContent).toBe(spec.expectedNewRow));
+    expect(panelCheckBtn().querySelector('.task-pair-brief-checklist-summary')?.textContent).toBe(spec.expectedNewSummary);
+    expect(panel.container.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(spec.expectedNewChecked);
+
+    // Late resolution of older mounted chip's HTTP request updates only the chip and never overwrites the panel
+    oldReq.resolve({ ok: true, taskId: spec.taskId, brief: spec.oldBrief });
+    await waitFor(() => expect(chip.container.querySelector('.task-pair-brief-checklist-summary')?.textContent).toBe(spec.expectedOldSummary));
+    expect(panelCheckBtn().querySelector('.task-pair-brief-checklist-summary')?.textContent).toBe(spec.expectedNewSummary);
+    expect(panel.container.querySelector('.task-pair-brief-checklist-row')?.textContent).toBe(spec.expectedNewRow);
+    expect(panel.container.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(spec.expectedNewChecked);
+  });
 });
