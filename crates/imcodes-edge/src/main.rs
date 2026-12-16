@@ -214,16 +214,13 @@ where
 {
     let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let deadline = std::time::Instant::now() + timeout;
-    let cancel_on_drop = remote_desktop::artifact::CancelOnDrop(cancel_flag.clone());
-    let timeout_res =
-        tokio::time::timeout(timeout, install_fn(cred, cancel_flag, deadline)).await;
-    drop(cancel_on_drop);
-    timeout_res.map_err(|_| {
-        format!(
-            "remote desktop installation timed out after {}s",
-            timeout.as_secs()
-        )
-    })
+    remote_desktop::artifact::run_with_worker_install_timeout(
+        timeout,
+        remote_desktop::artifact::WINDOWS_COMMIT_ROLLBACK_GRACE,
+        cancel_flag.clone(),
+        install_fn(cred, cancel_flag, deadline),
+    )
+    .await
 }
 
 fn format_install_json_value(

@@ -1437,6 +1437,7 @@ where
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn refresh_aidesk_local_ui_sidecar_full_with<FLock, FProt, FRename>(
     client: &reqwest::Client,

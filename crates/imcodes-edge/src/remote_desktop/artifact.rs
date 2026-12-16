@@ -670,6 +670,88 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Bounded grace period allowing a Windows promotion that has already moved `dest_dir`
+/// aside into `backup_dir` to finish bounded async commit/rollback retries cleanly when
+/// an outer install timeout fires.
+pub(crate) const WINDOWS_COMMIT_ROLLBACK_GRACE: Duration = Duration::from_secs(26);
+
+#[derive(Default)]
+struct WindowsCommitPhaseState {
+    in_commit: std::sync::atomic::AtomicBool,
+}
+
+tokio::task_local! {
+    static WINDOWS_COMMIT_PHASE: std::sync::Arc<WindowsCommitPhaseState>;
+}
+
+struct WindowsCommitPhaseGuard(Option<std::sync::Arc<WindowsCommitPhaseState>>);
+
+impl WindowsCommitPhaseGuard {
+    fn enter(&mut self) {
+        if self.0.is_none() {
+            if let Ok(state) = WINDOWS_COMMIT_PHASE.try_with(|s| std::sync::Arc::clone(s)) {
+                state
+                    .in_commit
+                    .store(true, std::sync::atomic::Ordering::Release);
+                self.0 = Some(state);
+            }
+        }
+    }
+
+    fn leave(&mut self) {
+        if let Some(state) = self.0.take() {
+            state
+                .in_commit
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+impl Drop for WindowsCommitPhaseGuard {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+/// Runs a worker install attempt under `timeout`, signalling `cancel_flag` on timeout and
+/// preserving a bounded async `commit_grace` window only when the installer has already moved
+/// an existing installation into a backup slot and must finish commit or bounded rollback.
+pub(crate) async fn run_with_worker_install_timeout<Fut>(
+    timeout: Duration,
+    commit_grace: Duration,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fut: Fut,
+) -> Result<WorkerInstallOutcome, String>
+where
+    Fut: std::future::Future<Output = WorkerInstallOutcome>,
+{
+    let commit_state = std::sync::Arc::new(WindowsCommitPhaseState::default());
+    let _cancel_on_drop = CancelOnDrop(cancel_flag.clone());
+    let timeout_msg = format!(
+        "remote desktop installation timed out after {}s",
+        timeout.as_secs()
+    );
+    WINDOWS_COMMIT_PHASE
+        .scope(commit_state.clone(), async move {
+            let mut pinned = std::pin::pin!(fut);
+            tokio::select! {
+                res = &mut pinned => Ok(res),
+                _ = tokio::time::sleep(timeout) => {
+                    cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                    if commit_state.in_commit.load(std::sync::atomic::Ordering::Acquire) {
+                        if let Ok(outcome) = tokio::time::timeout(commit_grace, &mut pinned).await {
+                            if outcome.updated {
+                                return Ok(outcome);
+                            }
+                        }
+                    }
+                    Err(timeout_msg)
+                }
+            }
+        })
+        .await
+}
+
 #[cfg(test)]
 fn run_codesign_step(
     program: &std::ffi::OsStr,
@@ -3732,7 +3814,13 @@ where
     FRename: FnMut(&Path, &Path) -> std::io::Result<()>,
 {
     let mut attempt = 0usize;
+    let mut last_err: Option<std::io::Error> = None;
     loop {
+        if should_cancel.is_some_and(|check| check()) {
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")
+            }));
+        }
         match rename_fn(src, dst) {
             Ok(()) => return Ok(()),
             Err(err)
@@ -3746,6 +3834,7 @@ where
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
+                last_err = Some(err);
             }
             Err(err) => return Err(err),
         }
@@ -3798,6 +3887,7 @@ async fn promote_windows_stage_dir_with(
         armed: false,
         restore_fn,
     };
+    let mut commit_guard = WindowsCommitPhaseGuard(None);
     if dest_dir.exists() {
         if let Err(e) = rename_dir_with_retry_delays(
             dest_dir,
@@ -3809,6 +3899,7 @@ async fn promote_windows_stage_dir_with(
         .await
         {
             if should_cancel.is_some_and(|check| check()) {
+                let _ = fs::remove_dir_all(stage_dir);
                 return session_revoked_outcome(
                     current_version,
                     Some(target_version.to_string()),
@@ -3827,10 +3918,17 @@ async fn promote_windows_stage_dir_with(
             };
         }
         restore_guard.armed = true;
+        commit_guard.enter();
     }
-    match rename_dir_with_retry_delays(stage_dir, dest_dir, retry_delays, None, swap_fn).await {
+    let swap_cancel = if restore_guard.armed {
+        None
+    } else {
+        should_cancel
+    };
+    match rename_dir_with_retry_delays(stage_dir, dest_dir, retry_delays, swap_cancel, swap_fn).await {
         Ok(_) => {
             restore_guard.armed = false;
+            commit_guard.leave();
             stage_guard.disarm();
             let _ = fs::remove_dir_all(&backup_dir);
             #[cfg(target_os = "windows")]
@@ -3848,6 +3946,14 @@ async fn promote_windows_stage_dir_with(
             }
         }
         Err(e) => {
+            if !restore_guard.armed && swap_cancel.is_some_and(|check| check()) {
+                let _ = fs::remove_dir_all(stage_dir);
+                return session_revoked_outcome(
+                    current_version,
+                    Some(target_version.to_string()),
+                    Some(exe_sha256.to_string()),
+                );
+            }
             let mut reason = format!("win_swap:{e}");
             if backup_dir.exists() {
                 if let Err(restore_err) = rename_dir_with_retry_delays(
@@ -3863,6 +3969,7 @@ async fn promote_windows_stage_dir_with(
                 }
             }
             restore_guard.armed = false;
+            commit_guard.leave();
             let _ = fs::remove_dir_all(stage_dir);
             WorkerInstallOutcome {
                 updated: false,
@@ -7277,12 +7384,12 @@ mod tests {
             Some("0.1.0"),
             "0.2.0",
             "sha-new",
-            &[Duration::ZERO; 4],
+            &[Duration::ZERO; 5],
             None,
             |src, dst| fs::rename(src, dst),
             |src, dst| {
                 swap_attempts += 1;
-                if swap_attempts <= 2 {
+                if swap_attempts <= 5 {
                     Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "os error 5",
@@ -7299,7 +7406,7 @@ mod tests {
         assert!(outcome.updated);
         assert_eq!(outcome.reason, "updated");
         assert_eq!(outcome.installed_version.as_deref(), Some("0.2.0"));
-        assert_eq!(swap_attempts, 3);
+        assert_eq!(swap_attempts, 6);
         assert_eq!(fs::read(dest_dir.join("version.txt")).unwrap(), b"0.2.0");
         assert!(!stage_dir.exists());
         assert!(fs::read_dir(&sidecar_root)
@@ -7570,6 +7677,380 @@ mod tests {
         assert_eq!(backup_attempts, 1, "cancelled backup retry must abort before sleeping");
         assert_eq!(fs::read(dest_dir.join("version.txt")).unwrap(), b"0.1.0");
         assert!(!stage_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn windows_sidecar_promotion_cancels_during_backup_sleep_without_retrying() {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes_win_promote_cancel_sleep_bak_{}",
+            Uuid::new_v4()
+        ));
+        let sidecar_root = dir.join("state").join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
+        let dest_dir = sidecar_root.join("win32-x64");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(dest_dir.join("version.txt"), b"0.1.0").unwrap();
+
+        let stage_dir = windows_sidecar_stage_dir(&sidecar_root);
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(stage_dir.join("version.txt"), b"0.2.0").unwrap();
+        let mut guard = StagingDirGuard::new(stage_dir.clone());
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled_bg = cancelled.clone();
+        let mut backup_attempts = 0usize;
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            cancelled_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let outcome = promote_windows_stage_dir_with(
+            &sidecar_root,
+            &dest_dir,
+            &stage_dir,
+            &mut guard,
+            Some("0.1.0"),
+            "0.2.0",
+            "sha-new",
+            &[Duration::from_millis(40); 2],
+            Some(&|| cancelled.load(std::sync::atomic::Ordering::SeqCst)),
+            |src, dst| {
+                backup_attempts += 1;
+                if backup_attempts == 1 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "backup_locked",
+                    ))
+                } else {
+                    fs::rename(src, dst)
+                }
+            },
+            |src, dst| fs::rename(src, dst),
+            |src, dst| fs::rename(src, dst),
+        )
+        .await;
+        drop(guard);
+
+        assert!(!outcome.updated);
+        assert_eq!(outcome.reason, "session_revoked");
+        assert_eq!(
+            backup_attempts, 1,
+            "cancel arriving during backup backoff sleep must prevent second backup attempt"
+        );
+        assert_eq!(fs::read(dest_dir.join("version.txt")).unwrap(), b"0.1.0");
+        assert!(!stage_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn windows_sidecar_promotion_cancels_fresh_install_swap_during_sleep_without_retrying() {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes_win_promote_cancel_sleep_fresh_{}",
+            Uuid::new_v4()
+        ));
+        let sidecar_root = dir.join("state").join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
+        let dest_dir = sidecar_root.join("win32-x64");
+        fs::create_dir_all(&sidecar_root).unwrap();
+        assert!(!dest_dir.exists(), "fresh install must have no existing dest_dir");
+
+        let stage_dir = windows_sidecar_stage_dir(&sidecar_root);
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(stage_dir.join("version.txt"), b"0.2.0").unwrap();
+        let mut guard = StagingDirGuard::new(stage_dir.clone());
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled_bg = cancelled.clone();
+        let mut swap_attempts = 0usize;
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            cancelled_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let outcome = promote_windows_stage_dir_with(
+            &sidecar_root,
+            &dest_dir,
+            &stage_dir,
+            &mut guard,
+            None,
+            "0.2.0",
+            "sha-new",
+            &[Duration::from_millis(40); 2],
+            Some(&|| cancelled.load(std::sync::atomic::Ordering::SeqCst)),
+            |src, dst| fs::rename(src, dst),
+            |src, dst| {
+                swap_attempts += 1;
+                if swap_attempts == 1 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "swap_locked",
+                    ))
+                } else {
+                    fs::rename(src, dst)
+                }
+            },
+            |src, dst| fs::rename(src, dst),
+        )
+        .await;
+        drop(guard);
+
+        assert!(!outcome.updated);
+        assert_eq!(outcome.reason, "session_revoked");
+        assert_eq!(
+            swap_attempts, 1,
+            "cancel arriving during fresh-install swap sleep must prevent second swap attempt"
+        );
+        assert!(!dest_dir.exists());
+        assert!(!stage_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn windows_install_timeout_exits_promptly_before_commit_critical_section() {
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = std::time::Instant::now();
+        let res = run_with_worker_install_timeout(
+            Duration::from_millis(10),
+            Duration::from_secs(5),
+            cancel_flag.clone(),
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                WorkerInstallOutcome {
+                    updated: true,
+                    installed_version: Some("0.2.0".to_string()),
+                    target_version: Some("0.2.0".to_string()),
+                    artifact_sha256: None,
+                    reason: "updated".to_string(),
+                    install_error_code: None,
+                }
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(cancel_flag.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "pre-commit timeout must exit promptly without waiting for commit grace"
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_install_timeout_completes_async_restore_retries_when_fired_mid_swap_sleep() {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes_win_timeout_mid_swap_{}",
+            Uuid::new_v4()
+        ));
+        let sidecar_root = dir.join("state").join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
+        let dest_dir = sidecar_root.join("win32-x64");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(dest_dir.join("version.txt"), b"0.1.0").unwrap();
+
+        let stage_dir = windows_sidecar_stage_dir(&sidecar_root);
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(stage_dir.join("version.txt"), b"0.2.0").unwrap();
+        let mut guard = StagingDirGuard::new(stage_dir.clone());
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut backup_attempts = 0usize;
+        let mut swap_attempts = 0usize;
+        let mut restore_attempts = 0usize;
+
+        let res = run_with_worker_install_timeout(
+            Duration::from_millis(5),
+            Duration::from_secs(2),
+            cancel_flag.clone(),
+            promote_windows_stage_dir_with(
+                &sidecar_root,
+                &dest_dir,
+                &stage_dir,
+                &mut guard,
+                Some("0.1.0"),
+                "0.2.0",
+                "sha-new",
+                &[Duration::from_millis(30)],
+                Some(&|| cancel_flag.load(std::sync::atomic::Ordering::Acquire)),
+                |src, dst| {
+                    backup_attempts += 1;
+                    fs::rename(src, dst)
+                },
+                |_src, _dst| {
+                    swap_attempts += 1;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "swap_locked",
+                    ))
+                },
+                |src, dst| {
+                    restore_attempts += 1;
+                    if restore_attempts == 1 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "restore_locked_once",
+                        ))
+                    } else {
+                        fs::rename(src, dst)
+                    }
+                },
+            ),
+        )
+        .await;
+        drop(guard);
+
+        assert!(res.is_err());
+        assert_eq!(backup_attempts, 1);
+        assert_eq!(swap_attempts, 2);
+        assert_eq!(restore_attempts, 2);
+        assert_eq!(fs::read(dest_dir.join("version.txt")).unwrap(), b"0.1.0");
+        assert!(!stage_dir.exists());
+        assert!(fs::read_dir(&sidecar_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .all(|e| !e.file_name().to_string_lossy().starts_with("win32-x64.bak-")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn windows_install_timeout_completes_async_restore_retries_when_fired_mid_restore_sleep() {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes_win_timeout_mid_restore_{}",
+            Uuid::new_v4()
+        ));
+        let sidecar_root = dir.join("state").join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
+        let dest_dir = sidecar_root.join("win32-x64");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(dest_dir.join("version.txt"), b"0.1.0").unwrap();
+
+        let stage_dir = windows_sidecar_stage_dir(&sidecar_root);
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(stage_dir.join("version.txt"), b"0.2.0").unwrap();
+        let mut guard = StagingDirGuard::new(stage_dir.clone());
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut backup_attempts = 0usize;
+        let mut swap_attempts = 0usize;
+        let mut restore_attempts = 0usize;
+
+        let res = run_with_worker_install_timeout(
+            Duration::from_millis(35),
+            Duration::from_secs(2),
+            cancel_flag.clone(),
+            promote_windows_stage_dir_with(
+                &sidecar_root,
+                &dest_dir,
+                &stage_dir,
+                &mut guard,
+                Some("0.1.0"),
+                "0.2.0",
+                "sha-new",
+                &[Duration::from_millis(25), Duration::from_millis(25)],
+                Some(&|| cancel_flag.load(std::sync::atomic::Ordering::Acquire)),
+                |src, dst| {
+                    backup_attempts += 1;
+                    fs::rename(src, dst)
+                },
+                |_src, _dst| {
+                    swap_attempts += 1;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "swap_non_transient",
+                    ))
+                },
+                |src, dst| {
+                    restore_attempts += 1;
+                    if restore_attempts <= 2 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "restore_locked_twice",
+                        ))
+                    } else {
+                        fs::rename(src, dst)
+                    }
+                },
+            ),
+        )
+        .await;
+        drop(guard);
+
+        assert!(res.is_err());
+        assert_eq!(backup_attempts, 1);
+        assert_eq!(swap_attempts, 1);
+        assert_eq!(restore_attempts, 3);
+        assert_eq!(fs::read(dest_dir.join("version.txt")).unwrap(), b"0.1.0");
+        assert!(!stage_dir.exists());
+        assert!(fs::read_dir(&sidecar_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .all(|e| !e.file_name().to_string_lossy().starts_with("win32-x64.bak-")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn windows_install_timeout_retains_backup_on_permanent_restore_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes_win_timeout_perm_restore_{}",
+            Uuid::new_v4()
+        ));
+        let sidecar_root = dir.join("state").join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
+        let dest_dir = sidecar_root.join("win32-x64");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(dest_dir.join("version.txt"), b"0.1.0").unwrap();
+
+        let stage_dir = windows_sidecar_stage_dir(&sidecar_root);
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(stage_dir.join("version.txt"), b"0.2.0").unwrap();
+        let mut guard = StagingDirGuard::new(stage_dir.clone());
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut restore_attempts = 0usize;
+
+        let res = run_with_worker_install_timeout(
+            Duration::from_millis(5),
+            Duration::from_secs(2),
+            cancel_flag.clone(),
+            promote_windows_stage_dir_with(
+                &sidecar_root,
+                &dest_dir,
+                &stage_dir,
+                &mut guard,
+                Some("0.1.0"),
+                "0.2.0",
+                "sha-new",
+                &[Duration::from_millis(30)],
+                Some(&|| cancel_flag.load(std::sync::atomic::Ordering::Acquire)),
+                |src, dst| fs::rename(src, dst),
+                |_src, _dst| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "swap_locked",
+                    ))
+                },
+                |_src, _dst| {
+                    restore_attempts += 1;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "restore_permanently_denied",
+                    ))
+                },
+            ),
+        )
+        .await;
+        drop(guard);
+
+        assert!(res.is_err());
+        assert_eq!(restore_attempts, 2);
+        assert!(!dest_dir.exists());
+        assert!(!stage_dir.exists());
+        let retained_backups: Vec<_> = fs::read_dir(&sidecar_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("win32-x64.bak-"))
+            .collect();
+        assert_eq!(retained_backups.len(), 1);
+        assert_eq!(
+            fs::read(retained_backups[0].path().join("version.txt")).unwrap(),
+            b"0.1.0"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
