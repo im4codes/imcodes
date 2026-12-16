@@ -26,32 +26,36 @@ const HID_RELEASE_RETRY_ATTEMPTS: usize = 3;
 const HID_RELEASE_RETRY_BASE_MS: u64 = 15;
 
 #[derive(Clone, Default)]
-struct HidCancelContext {
-    cancel_flag: Option<Arc<AtomicBool>>,
-    conn_gen: Option<(Arc<AtomicU64>, u64)>,
+pub(crate) struct HidCancelContext {
+    pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
+    pub(crate) conn_gen: Option<(Arc<AtomicU64>, u64)>,
+    pub(crate) hid_gen: Option<(Arc<AtomicU64>, u64)>,
 }
 
 impl HidCancelContext {
-    fn from_flag(cancel_flag: Option<Arc<AtomicBool>>) -> Self {
-        Self {
-            cancel_flag,
-            conn_gen: None,
-        }
-    }
-
-    fn from_conn_gen(conn_gen: Arc<AtomicU64>, expected: u64) -> Self {
+    fn from_conn_and_hid_gen(
+        conn_gen: Arc<AtomicU64>,
+        expected_conn: u64,
+        hid_gen: Arc<AtomicU64>,
+        expected_hid: u64,
+    ) -> Self {
         Self {
             cancel_flag: None,
-            conn_gen: Some((conn_gen, expected)),
+            conn_gen: Some((conn_gen, expected_conn)),
+            hid_gen: Some((hid_gen, expected_hid)),
         }
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel_flag
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
             || self
                 .conn_gen
+                .as_ref()
+                .is_some_and(|(gen_arc, expected)| gen_arc.load(Ordering::Acquire) != *expected)
+            || self
+                .hid_gen
                 .as_ref()
                 .is_some_and(|(gen_arc, expected)| gen_arc.load(Ordering::Acquire) != *expected)
     }
@@ -76,11 +80,12 @@ fn is_definitive_unsent_hid_error(code: &str) -> bool {
 enum HidJob {
     WsMessage {
         expected_conn_gen: u64,
+        expected_hid_gen: u64,
         payload: Value,
         reply_tx: oneshot::Sender<Result<String, KvmError>>,
     },
     RawCommand {
-        cancel_flag: Option<Arc<AtomicBool>>,
+        cancel_ctx: HidCancelContext,
         reply_tx: oneshot::Sender<Result<(), KvmError>>,
         op: HidSerializedOp,
     },
@@ -106,6 +111,7 @@ pub struct KvmHidController {
     pressed_keys: Arc<Mutex<HashSet<String>>>,
     pressed_buttons: Arc<Mutex<HashSet<String>>>,
     conn_gen: Arc<AtomicU64>,
+    hid_gen: Arc<AtomicU64>,
     job_tx: mpsc::UnboundedSender<HidJob>,
     urgent_release_tx: mpsc::UnboundedSender<oneshot::Sender<Result<(), KvmError>>>,
 }
@@ -116,6 +122,14 @@ impl KvmHidController {
     }
 
     pub fn new_with_conn_gen(driver: Arc<dyn KvmDriver>, conn_gen: Arc<AtomicU64>) -> Self {
+        Self::new_with_gens(driver, conn_gen, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn new_with_gens(
+        driver: Arc<dyn KvmDriver>,
+        conn_gen: Arc<AtomicU64>,
+        hid_gen: Arc<AtomicU64>,
+    ) -> Self {
         let pressed_keys = Arc::new(Mutex::new(HashSet::new()));
         let pressed_buttons = Arc::new(Mutex::new(HashSet::new()));
         let (job_tx, mut job_rx) = mpsc::unbounded_channel::<HidJob>();
@@ -128,6 +142,7 @@ impl KvmHidController {
             pressed_buttons: Arc::clone(&pressed_buttons),
         });
         let worker_conn_gen = Arc::clone(&conn_gen);
+        let worker_hid_gen = Arc::clone(&hid_gen);
         tokio::spawn(async move {
             loop {
                 let work = tokio::select! {
@@ -154,29 +169,33 @@ impl KvmHidController {
                     }
                     HidWorkerWork::Job(HidJob::WsMessage {
                         expected_conn_gen,
+                        expected_hid_gen,
                         payload,
                         reply_tx,
                     }) => {
-                        if worker_conn_gen.load(Ordering::Acquire) != expected_conn_gen {
+                        if worker_conn_gen.load(Ordering::Acquire) != expected_conn_gen
+                            || worker_hid_gen.load(Ordering::Acquire) != expected_hid_gen
+                        {
                             let _ = reply_tx.send(Err(KvmError::new(
                                 KVM_ERROR_KVM_UNAVAILABLE,
-                                "Connection closed before HID dispatch",
+                                "Connection or viewer closed before HID dispatch",
                             )));
                             continue;
                         }
-                        let cancel_ctx = HidCancelContext::from_conn_gen(
+                        let cancel_ctx = HidCancelContext::from_conn_and_hid_gen(
                             Arc::clone(&worker_conn_gen),
                             expected_conn_gen,
+                            Arc::clone(&worker_hid_gen),
+                            expected_hid_gen,
                         );
                         let res = worker.handle_ws_payload(&payload, &cancel_ctx).await;
                         let _ = reply_tx.send(res);
                     }
                     HidWorkerWork::Job(HidJob::RawCommand {
-                        cancel_flag,
+                        cancel_ctx,
                         reply_tx,
                         op,
                     }) => {
-                        let cancel_ctx = HidCancelContext::from_flag(cancel_flag);
                         if cancel_ctx.is_cancelled() {
                             let _ = reply_tx.send(Err(hid_cancelled_error()));
                             continue;
@@ -193,6 +212,7 @@ impl KvmHidController {
             pressed_keys,
             pressed_buttons,
             conn_gen,
+            hid_gen,
             job_tx,
             urgent_release_tx,
         }
@@ -208,11 +228,13 @@ impl KvmHidController {
     pub fn enqueue_ws_message(
         &self,
         expected_conn_gen: u64,
+        expected_hid_gen: u64,
         payload: Value,
     ) -> oneshot::Receiver<Result<String, KvmError>> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.job_tx.send(HidJob::WsMessage {
             expected_conn_gen,
+            expected_hid_gen,
             payload,
             reply_tx,
         });
@@ -221,7 +243,8 @@ impl KvmHidController {
 
     pub async fn handle_message(&self, payload: &Value) -> Result<(), KvmError> {
         let current_gen = self.conn_gen.load(Ordering::Acquire);
-        let rx = self.enqueue_ws_message(current_gen, payload.clone());
+        let current_hid_gen = self.hid_gen.load(Ordering::Acquire);
+        let rx = self.enqueue_ws_message(current_gen, current_hid_gen, payload.clone());
         match rx.await {
             Ok(Ok(_event)) => Ok(()),
             Ok(Err(e)) => Err(e),
@@ -235,17 +258,14 @@ impl KvmHidController {
     async fn run_op(
         &self,
         op: HidSerializedOp,
-        cancel_flag: Option<Arc<AtomicBool>>,
+        cancel_ctx: &HidCancelContext,
     ) -> Result<(), KvmError> {
-        if cancel_flag
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
-        {
+        if cancel_ctx.is_cancelled() {
             return Err(hid_cancelled_error());
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.job_tx.send(HidJob::RawCommand {
-            cancel_flag,
+            cancel_ctx: cancel_ctx.clone(),
             reply_tx,
             op,
         });
@@ -263,19 +283,21 @@ impl KvmHidController {
         button: &str,
         action: KvmInputAction,
     ) -> Result<(), KvmError> {
-        self.send_mouse_button_cancellable(button, action, None).await
+        self.send_mouse_button_cancellable(button, action, &HidCancelContext::default())
+            .await
     }
 
     async fn send_mouse_button_cancellable(
         &self,
         button: &str,
         action: KvmInputAction,
-        cancel_flag: Option<Arc<AtomicBool>>,
+        cancel_ctx: &HidCancelContext,
     ) -> Result<(), KvmError> {
+        let uncancel = HidCancelContext::default();
         let eff_cancel = if action == KvmInputAction::Released {
-            None
+            &uncancel
         } else {
-            cancel_flag
+            cancel_ctx
         };
         self.run_op(
             HidSerializedOp::MouseButton {
@@ -288,19 +310,21 @@ impl KvmHidController {
     }
 
     pub async fn send_key(&self, key: &str, action: KvmInputAction) -> Result<(), KvmError> {
-        self.send_key_cancellable(key, action, None).await
+        self.send_key_cancellable(key, action, &HidCancelContext::default())
+            .await
     }
 
     async fn send_key_cancellable(
         &self,
         key: &str,
         action: KvmInputAction,
-        cancel_flag: Option<Arc<AtomicBool>>,
+        cancel_ctx: &HidCancelContext,
     ) -> Result<(), KvmError> {
+        let uncancel = HidCancelContext::default();
         let eff_cancel = if action == KvmInputAction::Released {
-            None
+            &uncancel
         } else {
-            cancel_flag
+            cancel_ctx
         };
         self.run_op(
             HidSerializedOp::Key {
@@ -312,20 +336,22 @@ impl KvmHidController {
         .await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn send_key_combo(&self, keys: &[String]) -> Result<(), KvmError> {
-        self.send_key_combo_cancellable(keys, None).await
+        self.send_key_combo_cancellable(keys, &HidCancelContext::default())
+            .await
     }
 
     async fn send_key_combo_cancellable(
         &self,
         keys: &[String],
-        cancel_flag: Option<Arc<AtomicBool>>,
+        cancel_ctx: &HidCancelContext,
     ) -> Result<(), KvmError> {
         self.run_op(
             HidSerializedOp::KeyCombo {
                 keys: keys.to_vec(),
             },
-            cancel_flag,
+            cancel_ctx,
         )
         .await
     }
@@ -342,22 +368,6 @@ impl KvmHidController {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub async fn execute_ocu_action<F, Fut>(
-        &self,
-        tool: &str,
-        args: &Map<String, Value>,
-        frame_dims: Option<(u32, u32)>,
-        fetch_dims: F,
-    ) -> Result<(), KvmError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Option<(u32, u32)>>,
-    {
-        self.execute_ocu_action_cancellable(tool, args, frame_dims, fetch_dims, None)
-            .await
-    }
-
     pub async fn execute_ocu_action_cancellable<F, Fut>(
         &self,
         tool: &str,
@@ -365,36 +375,32 @@ impl KvmHidController {
         frame_dims: Option<(u32, u32)>,
         fetch_dims: F,
         cancel_flag: Option<Arc<AtomicBool>>,
+        expected_conn_gen: Option<u64>,
     ) -> Result<(), KvmError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Option<(u32, u32)>>,
     {
-        let check_cancel = || {
-            if cancel_flag
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-            {
-                Err(hid_cancelled_error())
-            } else {
-                Ok(())
-            }
+        let cancel_ctx = HidCancelContext {
+            cancel_flag,
+            conn_gen: expected_conn_gen.map(|g| (Arc::clone(&self.conn_gen), g)),
+            hid_gen: None,
         };
-        check_cancel()?;
+        let uncancel = HidCancelContext::default();
+        if cancel_ctx.is_cancelled() {
+            return Err(hid_cancelled_error());
+        }
         match tool {
             "move" => {
                 let (x, y) = resolve_ocu_abs_coords(args, frame_dims, fetch_dims).await?;
-                self.run_op(HidSerializedOp::MouseMoveAbs { x, y }, cancel_flag)
+                self.run_op(HidSerializedOp::MouseMoveAbs { x, y }, &cancel_ctx)
                     .await
             }
             "click" => {
                 if has_ocu_coords(args) {
                     let (x, y) = resolve_ocu_abs_coords(args, frame_dims, fetch_dims).await?;
-                    self.run_op(
-                        HidSerializedOp::MouseMoveAbs { x, y },
-                        cancel_flag.clone(),
-                    )
-                    .await?;
+                    self.run_op(HidSerializedOp::MouseMoveAbs { x, y }, &cancel_ctx)
+                        .await?;
                 }
                 let btn = args
                     .get("button")
@@ -409,71 +415,66 @@ impl KvmHidController {
                     .unwrap_or(1)
                     .clamp(1, 3);
                 for _ in 0..clicks {
-                    check_cancel()?;
-                    self.send_mouse_button_cancellable(
-                        btn,
-                        KvmInputAction::Click,
-                        cancel_flag.clone(),
-                    )
-                    .await?;
+                    if cancel_ctx.is_cancelled() {
+                        return Err(hid_cancelled_error());
+                    }
+                    self.send_mouse_button_cancellable(btn, KvmInputAction::Click, &cancel_ctx)
+                        .await?;
                 }
                 Ok(())
             }
             "perform_secondary_action" | "right_click" => {
                 if has_ocu_coords(args) {
                     let (x, y) = resolve_ocu_abs_coords(args, frame_dims, fetch_dims).await?;
-                    self.run_op(
-                        HidSerializedOp::MouseMoveAbs { x, y },
-                        cancel_flag.clone(),
-                    )
-                    .await?;
+                    self.run_op(HidSerializedOp::MouseMoveAbs { x, y }, &cancel_ctx)
+                        .await?;
                 }
                 self.send_mouse_button_cancellable(
                     KVM_MOUSE_BUTTON_RIGHT,
                     KvmInputAction::Click,
-                    cancel_flag,
+                    &cancel_ctx,
                 )
                 .await
             }
             "double_click" => {
                 if has_ocu_coords(args) {
                     let (x, y) = resolve_ocu_abs_coords(args, frame_dims, fetch_dims).await?;
-                    self.run_op(
-                        HidSerializedOp::MouseMoveAbs { x, y },
-                        cancel_flag.clone(),
-                    )
-                    .await?;
+                    self.run_op(HidSerializedOp::MouseMoveAbs { x, y }, &cancel_ctx)
+                        .await?;
                 }
-                check_cancel()?;
+                if cancel_ctx.is_cancelled() {
+                    return Err(hid_cancelled_error());
+                }
                 self.send_mouse_button_cancellable(
                     KVM_MOUSE_BUTTON_LEFT,
                     KvmInputAction::Click,
-                    cancel_flag.clone(),
+                    &cancel_ctx,
                 )
                 .await?;
-                check_cancel()?;
+                if cancel_ctx.is_cancelled() {
+                    return Err(hid_cancelled_error());
+                }
                 self.send_mouse_button_cancellable(
                     KVM_MOUSE_BUTTON_LEFT,
                     KvmInputAction::Click,
-                    cancel_flag,
+                    &cancel_ctx,
                 )
                 .await
             }
             "triple_click" => {
                 if has_ocu_coords(args) {
                     let (x, y) = resolve_ocu_abs_coords(args, frame_dims, fetch_dims).await?;
-                    self.run_op(
-                        HidSerializedOp::MouseMoveAbs { x, y },
-                        cancel_flag.clone(),
-                    )
-                    .await?;
+                    self.run_op(HidSerializedOp::MouseMoveAbs { x, y }, &cancel_ctx)
+                        .await?;
                 }
                 for _ in 0..3 {
-                    check_cancel()?;
+                    if cancel_ctx.is_cancelled() {
+                        return Err(hid_cancelled_error());
+                    }
                     self.send_mouse_button_cancellable(
                         KVM_MOUSE_BUTTON_LEFT,
                         KvmInputAction::Click,
-                        cancel_flag.clone(),
+                        &cancel_ctx,
                     )
                     .await?;
                 }
@@ -482,27 +483,21 @@ impl KvmHidController {
             "middle_click" => {
                 if has_ocu_coords(args) {
                     let (x, y) = resolve_ocu_abs_coords(args, frame_dims, fetch_dims).await?;
-                    self.run_op(
-                        HidSerializedOp::MouseMoveAbs { x, y },
-                        cancel_flag.clone(),
-                    )
-                    .await?;
+                    self.run_op(HidSerializedOp::MouseMoveAbs { x, y }, &cancel_ctx)
+                        .await?;
                 }
                 self.send_mouse_button_cancellable(
                     KVM_MOUSE_BUTTON_MIDDLE,
                     KvmInputAction::Click,
-                    cancel_flag,
+                    &cancel_ctx,
                 )
                 .await
             }
             "mouse_down" => {
                 if has_ocu_coords(args) {
                     let (x, y) = resolve_ocu_abs_coords(args, frame_dims, fetch_dims).await?;
-                    self.run_op(
-                        HidSerializedOp::MouseMoveAbs { x, y },
-                        cancel_flag.clone(),
-                    )
-                    .await?;
+                    self.run_op(HidSerializedOp::MouseMoveAbs { x, y }, &cancel_ctx)
+                        .await?;
                 }
                 let btn = args
                     .get("button")
@@ -510,17 +505,14 @@ impl KvmHidController {
                     .and_then(|v| v.as_str())
                     .and_then(normalize_mouse_button)
                     .unwrap_or(KVM_MOUSE_BUTTON_LEFT);
-                self.send_mouse_button_cancellable(btn, KvmInputAction::Pressed, cancel_flag)
+                self.send_mouse_button_cancellable(btn, KvmInputAction::Pressed, &cancel_ctx)
                     .await
             }
             "mouse_up" => {
                 if has_ocu_coords(args) {
                     let (x, y) = resolve_ocu_abs_coords(args, frame_dims, fetch_dims).await?;
-                    self.run_op(
-                        HidSerializedOp::MouseMoveAbs { x, y },
-                        cancel_flag.clone(),
-                    )
-                    .await?;
+                    self.run_op(HidSerializedOp::MouseMoveAbs { x, y }, &cancel_ctx)
+                        .await?;
                 }
                 let btn = args
                     .get("button")
@@ -528,7 +520,7 @@ impl KvmHidController {
                     .and_then(|v| v.as_str())
                     .and_then(normalize_mouse_button)
                     .unwrap_or(KVM_MOUSE_BUTTON_LEFT);
-                self.send_mouse_button_cancellable(btn, KvmInputAction::Released, None)
+                self.send_mouse_button_cancellable(btn, KvmInputAction::Released, &uncancel)
                     .await
             }
             "drag" => {
@@ -539,25 +531,15 @@ impl KvmHidController {
                     .and_then(|v| v.as_str())
                     .and_then(normalize_mouse_button)
                     .unwrap_or(KVM_MOUSE_BUTTON_LEFT);
-                self.run_op(
-                    HidSerializedOp::MouseMoveAbs { x: sx, y: sy },
-                    cancel_flag.clone(),
-                )
-                .await?;
-                self.send_mouse_button_cancellable(
-                    btn,
-                    KvmInputAction::Pressed,
-                    cancel_flag.clone(),
-                )
-                .await?;
+                self.run_op(HidSerializedOp::MouseMoveAbs { x: sx, y: sy }, &cancel_ctx)
+                    .await?;
+                self.send_mouse_button_cancellable(btn, KvmInputAction::Pressed, &cancel_ctx)
+                    .await?;
                 let move_res = self
-                    .run_op(
-                        HidSerializedOp::MouseMoveAbs { x: ex, y: ey },
-                        cancel_flag,
-                    )
+                    .run_op(HidSerializedOp::MouseMoveAbs { x: ex, y: ey }, &cancel_ctx)
                     .await;
                 let rel_res = self
-                    .send_mouse_button_cancellable(btn, KvmInputAction::Released, None)
+                    .send_mouse_button_cancellable(btn, KvmInputAction::Released, &uncancel)
                     .await;
                 move_res?;
                 rel_res
@@ -565,16 +547,13 @@ impl KvmHidController {
             "scroll" => {
                 if has_ocu_coords(args) {
                     let (x, y) = resolve_ocu_abs_coords(args, frame_dims, fetch_dims).await?;
-                    self.run_op(
-                        HidSerializedOp::MouseMoveAbs { x, y },
-                        cancel_flag.clone(),
-                    )
-                    .await?;
+                    self.run_op(HidSerializedOp::MouseMoveAbs { x, y }, &cancel_ctx)
+                        .await?;
                 }
                 let (delta_x, delta_y) = resolve_ocu_scroll_deltas(args);
                 self.run_op(
                     HidSerializedOp::MouseWheel { delta_x, delta_y },
-                    cancel_flag,
+                    &cancel_ctx,
                 )
                 .await
             }
@@ -589,7 +568,7 @@ impl KvmHidController {
                     HidSerializedOp::TypeText {
                         text: text.to_string(),
                     },
-                    cancel_flag,
+                    &cancel_ctx,
                 )
                 .await
             }
@@ -614,7 +593,7 @@ impl KvmHidController {
                     if keys.is_empty() || keys.len() > KVM_LIMIT_HID_MAX_COMBO_KEYS {
                         return Err(KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid keys array"));
                     }
-                    return self.send_key_combo_cancellable(&keys, cancel_flag).await;
+                    return self.send_key_combo_cancellable(&keys, &cancel_ctx).await;
                 }
                 let raw_key = args
                     .get("key")
@@ -636,7 +615,7 @@ impl KvmHidController {
                     if parts.is_empty() || parts.len() > KVM_LIMIT_HID_MAX_COMBO_KEYS {
                         return Err(KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid key combo"));
                     }
-                    return self.send_key_combo_cancellable(&parts, cancel_flag).await;
+                    return self.send_key_combo_cancellable(&parts, &cancel_ctx).await;
                 }
                 if !is_non_empty_bounded_utf16(raw_key, KVM_LIMIT_HID_MAX_KEY_NAME_CHARS) {
                     return Err(KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid key"));
@@ -644,7 +623,7 @@ impl KvmHidController {
                 self.send_key_cancellable(
                     &normalize_key_name(raw_key),
                     KvmInputAction::Click,
-                    cancel_flag,
+                    &cancel_ctx,
                 )
                 .await
             }
@@ -664,17 +643,14 @@ impl KvmHidController {
                     .and_then(|v| v.as_u64())
                 {
                     let bounded = dur_ms.clamp(10, 10_000);
-                    self.send_key_cancellable(&key, KvmInputAction::Pressed, cancel_flag.clone())
+                    self.send_key_cancellable(&key, KvmInputAction::Pressed, &cancel_ctx)
                         .await?;
                     let hold_until =
                         tokio::time::Instant::now() + Duration::from_millis(bounded);
                     loop {
-                        if cancel_flag
-                            .as_ref()
-                            .is_some_and(|flag| flag.load(Ordering::Acquire))
-                        {
+                        if cancel_ctx.is_cancelled() {
                             let _ = self
-                                .send_key_cancellable(&key, KvmInputAction::Released, None)
+                                .send_key_cancellable(&key, KvmInputAction::Released, &uncancel)
                                 .await;
                             return Err(hid_cancelled_error());
                         }
@@ -690,7 +666,7 @@ impl KvmHidController {
                         .await;
                     }
                     return self
-                        .send_key_cancellable(&key, KvmInputAction::Released, None)
+                        .send_key_cancellable(&key, KvmInputAction::Released, &uncancel)
                         .await;
                 }
                 let state = args
@@ -698,7 +674,12 @@ impl KvmHidController {
                     .and_then(|v| v.as_str())
                     .unwrap_or(KVM_INPUT_STATE_PRESSED);
                 let action = parse_input_action(state).unwrap_or(KvmInputAction::Pressed);
-                self.send_key_cancellable(&key, action, cancel_flag).await
+                let eff_cancel = if action == KvmInputAction::Released {
+                    &uncancel
+                } else {
+                    &cancel_ctx
+                };
+                self.send_key_cancellable(&key, action, eff_cancel).await
             }
             _ => Err(KvmError::new(
                 KVM_ERROR_INVALID_REQUEST,

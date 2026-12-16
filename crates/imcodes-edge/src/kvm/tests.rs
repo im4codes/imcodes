@@ -2222,7 +2222,7 @@ async fn round3_hid_cancel_and_timeout_preempts_fallback_typing_and_hold_key() {
     // 3. Cancel flag also cancels direct execute_ocu_action_cancellable fallback
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let cancelled = plugin
-        .execute_ocu_tool_cancellable("click", &serde_json::Map::new(), Some(flag))
+        .execute_ocu_tool_cancellable("click", &serde_json::Map::new(), Some(flag), None)
         .await;
     assert!(!cancelled.ok);
 }
@@ -2519,4 +2519,477 @@ async fn round3_unconfigured_desktop_ocu_does_not_bypass_to_kvm_not_configured()
         .await;
     let jet_res = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
     assert!(jet_res["error"].as_str().unwrap_or("").contains(KVM_ERROR_DRIVER_NOT_IMPLEMENTED));
+}
+
+#[tokio::test]
+async fn round4_last_viewer_stop_invalidates_queued_and_inflight_ws_hid_and_preserves_restart() {
+    use super::driver::{KvmCapturedFrame, KvmDriver, KvmHidCommand, KvmInputAction, KvmMsdRequest, KvmProbeResult};
+    use futures_util::future::BoxFuture;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct BlockingMoveDriver {
+        move_entered: Arc<AtomicBool>,
+        move_gate: Arc<tokio::sync::Notify>,
+        events: Arc<StdMutex<Vec<String>>>,
+        held_keys: Arc<StdMutex<std::collections::HashSet<String>>>,
+        held_buttons: Arc<StdMutex<std::collections::HashSet<String>>>,
+    }
+
+    impl KvmDriver for BlockingMoveDriver {
+        fn driver_id(&self) -> &'static str { "blocking_move" }
+        fn backend_id(&self) -> String { "kvmd".to_string() }
+        fn has_explicit_configuration(&self) -> bool { true }
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            Box::pin(async {
+                KvmProbeResult {
+                    available: true,
+                    backend: Some("kvmd".to_string()),
+                    video_mjpeg: true,
+                    hid: true,
+                    ..Default::default()
+                }
+            })
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            Box::pin(async {
+                Ok(KvmCapturedFrame {
+                    jpeg_bytes: minimal_jpeg_with_dimensions(640, 480),
+                    width: Some(640),
+                    height: Some(480),
+                })
+            })
+        }
+        fn start_stream(
+            &self,
+            frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+            mut stop_rx: watch::Receiver<bool>,
+        ) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async move {
+                let _ = frame_tx
+                    .send(Ok(KvmCapturedFrame {
+                        jpeg_bytes: minimal_jpeg_with_dimensions(640, 480),
+                        width: Some(640),
+                        height: Some(480),
+                    }))
+                    .await;
+                while !*stop_rx.borrow() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            })
+        }
+        fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+            let move_entered = Arc::clone(&self.move_entered);
+            let move_gate = Arc::clone(&self.move_gate);
+            let events = Arc::clone(&self.events);
+            let hk = Arc::clone(&self.held_keys);
+            let hb = Arc::clone(&self.held_buttons);
+            Box::pin(async move {
+                match cmd {
+                    KvmHidCommand::MouseMoveAbs { x, y } => {
+                        events.lock().unwrap().push(format!("move:{x},{y}"));
+                        if !move_entered.swap(true, Ordering::AcqRel) {
+                            move_gate.notified().await;
+                        }
+                        Ok(())
+                    }
+                    KvmHidCommand::Key { key, action } => {
+                        events.lock().unwrap().push(format!("key:{key}:{action:?}"));
+                        match action {
+                            KvmInputAction::Pressed => { hk.lock().unwrap().insert(key); }
+                            KvmInputAction::Released | KvmInputAction::Click => { hk.lock().unwrap().remove(&key); }
+                        }
+                        Ok(())
+                    }
+                    KvmHidCommand::MouseButton { button, action } => {
+                        events.lock().unwrap().push(format!("btn:{button}:{action:?}"));
+                        match action {
+                            KvmInputAction::Pressed => { hb.lock().unwrap().insert(button); }
+                            KvmInputAction::Released | KvmInputAction::Click => { hb.lock().unwrap().remove(&button); }
+                        }
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            })
+        }
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> { Box::pin(async { Ok(json!({})) }) }
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> { Box::pin(async { Ok(json!({})) }) }
+    }
+
+    let move_entered = Arc::new(AtomicBool::new(false));
+    let move_gate = Arc::new(tokio::sync::Notify::new());
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    let held_keys = Arc::new(StdMutex::new(std::collections::HashSet::new()));
+    let held_buttons = Arc::new(StdMutex::new(std::collections::HashSet::new()));
+    let drv = Arc::new(BlockingMoveDriver {
+        move_entered: Arc::clone(&move_entered),
+        move_gate: Arc::clone(&move_gate),
+        events: Arc::clone(&events),
+        held_keys: Arc::clone(&held_keys),
+        held_buttons: Arc::clone(&held_buttons),
+    });
+    let plugin = Arc::new(KvmPlugin::from_driver(drv));
+    assert!(plugin.probe_capabilities().await.available);
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (_auth_tx, auth_rx) = watch::channel(true);
+
+    // 1. Start sole viewer "v1"
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "requestId": "start-1", "viewerId": "v1" }),
+        &out_tx,
+        &auth_rx,
+    );
+    let start_ack = timeout(Duration::from_secs(1), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(start_ack["state"], json!(KVM_STREAM_STATE_STREAMING));
+
+    // 2. Dispatch blocking MouseMoveAbs, followed immediately by queued ShiftLeft Down & left mouse Down
+    plugin.dispatch_command(
+        KVM_MSG_HID,
+        &json!({ "type": KVM_MSG_HID, "requestId": "hid-move", "event": KVM_HID_EVENT_MOUSE_MOVE_ABS, "x": 0.5, "y": 0.5 }),
+        &out_tx,
+        &auth_rx,
+    );
+    timeout(Duration::from_secs(1), async {
+        while !move_entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    plugin.dispatch_command(
+        KVM_MSG_HID,
+        &json!({ "type": KVM_MSG_HID, "requestId": "hid-key", "event": KVM_HID_EVENT_KEY, "key": "ShiftLeft", "state": KVM_INPUT_STATE_PRESSED }),
+        &out_tx,
+        &auth_rx,
+    );
+    plugin.dispatch_command(
+        KVM_MSG_HID,
+        &json!({ "type": KVM_MSG_HID, "requestId": "hid-btn", "event": KVM_HID_EVENT_MOUSE_BUTTON, "button": KVM_MOUSE_BUTTON_LEFT, "state": KVM_INPUT_STATE_PRESSED }),
+        &out_tx,
+        &auth_rx,
+    );
+
+    // 3. Stop last viewer "v1" -> hid_gen advances atomically and urgent release_all is queued
+    plugin.dispatch_command(
+        KVM_MSG_STOP,
+        &json!({ "type": KVM_MSG_STOP, "requestId": "stop-1", "viewerId": "v1" }),
+        &out_tx,
+        &auth_rx,
+    );
+    // Let stop_viewer enqueue release_all before releasing the blocked move
+    timeout(Duration::from_secs(1), async {
+        while plugin.video.viewer_count().await != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // 4. Unblock first MouseMoveAbs -> urgent release_all runs, queued Down ops are dropped
+    move_gate.notify_waiters();
+    let mut saw_stop = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(msg)) = timeout(Duration::from_millis(100), out_rx.recv()).await {
+            if msg.get("requestId") == Some(&json!("stop-1")) {
+                saw_stop = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_stop, "did not receive stop-1 reply");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    while let Ok(msg) = out_rx.try_recv() {
+        if msg.get("requestId") == Some(&json!("hid-key")) || msg.get("requestId") == Some(&json!("hid-btn")) {
+            assert_eq!(msg["ok"], json!(false), "pre-stop HID should fail cancelled: {msg}");
+        }
+    }
+
+    let logged = events.lock().unwrap().clone();
+    assert!(
+        !logged.iter().any(|e| e.contains("ShiftLeft") || e.contains("btn:left")),
+        "queued pre-stop Down pressed after last viewer stopped: {logged:?}"
+    );
+    assert!(held_keys.lock().unwrap().is_empty());
+    assert!(held_buttons.lock().unwrap().is_empty());
+    assert_eq!(plugin.hid_controller().pressed_state().await, (vec![], vec![]));
+
+    // 5. Same connection restarts "v2" and new HID KeyA click succeeds cleanly
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "requestId": "start-2", "viewerId": "v2" }),
+        &out_tx,
+        &auth_rx,
+    );
+    let mut start2 = Value::Null;
+    for _ in 0..4 {
+        let msg = timeout(Duration::from_secs(1), out_rx.recv()).await.unwrap().unwrap();
+        if msg.get("requestId") == Some(&json!("start-2")) {
+            start2 = msg;
+            break;
+        }
+    }
+    assert_eq!(start2["requestId"], json!("start-2"));
+    assert_eq!(start2["state"], json!(KVM_STREAM_STATE_STREAMING));
+
+    plugin.dispatch_command(
+        KVM_MSG_HID,
+        &json!({ "type": KVM_MSG_HID, "requestId": "hid-key-2", "event": KVM_HID_EVENT_KEY, "key": "KeyA", "state": KVM_INPUT_STATE_CLICK }),
+        &out_tx,
+        &auth_rx,
+    );
+    let mut key2 = Value::Null;
+    for _ in 0..4 {
+        let msg = timeout(Duration::from_secs(1), out_rx.recv()).await.unwrap().unwrap();
+        if msg.get("requestId") == Some(&json!("hid-key-2")) {
+            key2 = msg;
+            break;
+        }
+    }
+    assert_eq!(key2["requestId"], json!("hid-key-2"));
+    assert_eq!(key2["ok"], json!(true));
+    let events_after = events.lock().unwrap().clone();
+    assert!(
+        events_after.iter().any(|e| e.contains("key:KeyA:Pressed"))
+            && events_after.iter().any(|e| e.contains("key:KeyA:Released")),
+        "expected KeyA press+release after restart, got: {events_after:?}"
+    );
+    plugin.shutdown().await;
+}
+
+#[tokio::test]
+async fn round4_normal_disconnect_cancels_queued_and_multistep_ocu_kvm_before_reconnect() {
+    use super::driver::{KvmCapturedFrame, KvmDriver, KvmHidCommand, KvmInputAction, KvmMsdRequest, KvmProbeResult};
+    use futures_util::future::BoxFuture;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct OcuDisconnectDriver {
+        block_first_move: Arc<AtomicBool>,
+        move_entered: Arc<AtomicBool>,
+        move_gate: Arc<tokio::sync::Notify>,
+        char_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+        key_clicks: Arc<AtomicUsize>,
+        events: Arc<StdMutex<Vec<String>>>,
+        held_keys: Arc<StdMutex<std::collections::HashSet<String>>>,
+        held_buttons: Arc<StdMutex<std::collections::HashSet<String>>>,
+    }
+
+    impl KvmDriver for OcuDisconnectDriver {
+        fn driver_id(&self) -> &'static str { "ocu_disconnect" }
+        fn backend_id(&self) -> String { "kvmd".to_string() }
+        fn has_explicit_configuration(&self) -> bool { true }
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            Box::pin(async {
+                KvmProbeResult {
+                    available: true,
+                    backend: Some("kvmd".to_string()),
+                    video_mjpeg: true,
+                    hid: true,
+                    ..Default::default()
+                }
+            })
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            Box::pin(async {
+                Ok(KvmCapturedFrame {
+                    jpeg_bytes: minimal_jpeg_with_dimensions(1000, 1000),
+                    width: Some(1000),
+                    height: Some(1000),
+                })
+            })
+        }
+        fn start_stream(
+            &self,
+            _frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+            _stop_rx: watch::Receiver<bool>,
+        ) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+            let block_first_move = Arc::clone(&self.block_first_move);
+            let move_entered = Arc::clone(&self.move_entered);
+            let move_gate = Arc::clone(&self.move_gate);
+            let char_delay_ms = Arc::clone(&self.char_delay_ms);
+            let key_clicks = Arc::clone(&self.key_clicks);
+            let events = Arc::clone(&self.events);
+            let hk = Arc::clone(&self.held_keys);
+            let hb = Arc::clone(&self.held_buttons);
+            Box::pin(async move {
+                match cmd {
+                    KvmHidCommand::MouseMoveAbs { x, y } => {
+                        events.lock().unwrap().push(format!("move:{x},{y}"));
+                        if block_first_move.swap(false, Ordering::AcqRel) {
+                            move_entered.store(true, Ordering::Release);
+                            move_gate.notified().await;
+                        }
+                        Ok(())
+                    }
+                    KvmHidCommand::MouseButton { button, action } => {
+                        events.lock().unwrap().push(format!("btn:{button}:{action:?}"));
+                        match action {
+                            KvmInputAction::Pressed => { hb.lock().unwrap().insert(button); }
+                            KvmInputAction::Released | KvmInputAction::Click => { hb.lock().unwrap().remove(&button); }
+                        }
+                        Ok(())
+                    }
+                    KvmHidCommand::TypeText { .. } => Err(KvmError::new(
+                        KVM_ERROR_HTTP_ERROR,
+                        super::kvmd_driver::KVM_HID_PRINT_UNSUPPORTED,
+                    )),
+                    KvmHidCommand::Key { key, action } => {
+                        let d = char_delay_ms.load(Ordering::Acquire);
+                        if d > 0 {
+                            tokio::time::sleep(Duration::from_millis(d)).await;
+                        }
+                        events.lock().unwrap().push(format!("key:{key}:{action:?}"));
+                        if matches!(action, KvmInputAction::Click | KvmInputAction::Pressed) {
+                            key_clicks.fetch_add(1, Ordering::AcqRel);
+                        }
+                        match action {
+                            KvmInputAction::Pressed => { hk.lock().unwrap().insert(key); }
+                            KvmInputAction::Released | KvmInputAction::Click => { hk.lock().unwrap().remove(&key); }
+                        }
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            })
+        }
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> { Box::pin(async { Ok(json!({})) }) }
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> { Box::pin(async { Ok(json!({})) }) }
+    }
+
+    let block_first_move = Arc::new(AtomicBool::new(true));
+    let move_entered = Arc::new(AtomicBool::new(false));
+    let move_gate = Arc::new(tokio::sync::Notify::new());
+    let char_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let key_clicks = Arc::new(AtomicUsize::new(0));
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    let held_keys = Arc::new(StdMutex::new(std::collections::HashSet::new()));
+    let held_buttons = Arc::new(StdMutex::new(std::collections::HashSet::new()));
+    let drv = Arc::new(OcuDisconnectDriver {
+        block_first_move: Arc::clone(&block_first_move),
+        move_entered: Arc::clone(&move_entered),
+        move_gate: Arc::clone(&move_gate),
+        char_delay_ms: Arc::clone(&char_delay_ms),
+        key_clicks: Arc::clone(&key_clicks),
+        events: Arc::clone(&events),
+        held_keys: Arc::clone(&held_keys),
+        held_buttons: Arc::clone(&held_buttons),
+    });
+    let plugin = Arc::new(KvmPlugin::from_driver(drv));
+    assert!(plugin.probe_capabilities().await.available);
+
+    let mut mgr = ComputerUseManager::new().with_kvm_plugin(Arc::clone(&plugin));
+    mgr.test_force_missing_desktop_ocu = true;
+    let mgr = Arc::new(mgr);
+
+    // Part A: Blocking move inside OCU mouse_down interrupted by NORMAL disconnect (no cancel_all!)
+    let (out_tx_1, _out_rx_1) = mpsc::unbounded_channel();
+    let (auth_tx_1, auth_rx_1) = watch::channel(true);
+    mgr.dispatch(
+        json!({
+            "type": COMPUTER_USE_MSG,
+            "correlationId": "cu-r4-mousedown-1",
+            "tool": "mouse_down",
+            "arguments": { "x": 500, "y": 500, "button": "left" },
+            "timeoutMs": 5000
+        }),
+        out_tx_1,
+        auth_rx_1,
+    )
+    .await;
+    timeout(Duration::from_secs(1), async {
+        while !move_entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Normal disconnect runs while move is blocked: unblocks move AFTER disconnect queues release_all
+    let _ = auth_tx_1.send(false);
+    let plugin_disc = Arc::clone(&plugin);
+    let disc_task = tokio::spawn(async move {
+        plugin_disc.on_disconnected().await;
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    move_gate.notify_waiters();
+    timeout(Duration::from_secs(1), disc_task).await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    assert!(
+        !events.lock().unwrap().iter().any(|e| e.contains("btn:left:Pressed")),
+        "mouse_down step 2 ran after normal disconnect: {:?}",
+        *events.lock().unwrap()
+    );
+    assert!(held_buttons.lock().unwrap().is_empty());
+    assert_eq!(plugin.hid_controller().pressed_state().await, (vec![], vec![]));
+
+    // Part B: OCU type_text 404 char-by-char fallback aborts promptly on normal disconnect without waiting full string
+    events.lock().unwrap().clear();
+    char_delay_ms.store(35, Ordering::Release);
+    key_clicks.store(0, Ordering::Release);
+    let (out_tx_2, _out_rx_2) = mpsc::unbounded_channel();
+    let (auth_tx_2, auth_rx_2) = watch::channel(true);
+    mgr.dispatch(
+        json!({
+            "type": COMPUTER_USE_MSG,
+            "correlationId": "cu-r4-typetext-1",
+            "tool": "type_text",
+            "arguments": { "text": "abcdefghijkl" },
+            "timeoutMs": 5000
+        }),
+        out_tx_2,
+        auth_rx_2,
+    )
+    .await;
+    timeout(Duration::from_secs(1), async {
+        while key_clicks.load(Ordering::Acquire) < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let disc_start = std::time::Instant::now();
+    let _ = auth_tx_2.send(false);
+    plugin.on_disconnected().await;
+    let disc_elapsed = disc_start.elapsed();
+    let clicks_at_disc = key_clicks.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let clicks_after = key_clicks.load(Ordering::Acquire);
+
+    assert!(disc_elapsed < Duration::from_millis(200), "disconnect waited too long: {disc_elapsed:?}");
+    assert!(clicks_after <= clicks_at_disc + 2 && clicks_after < 8, "type_text kept typing after disconnect: {clicks_at_disc} -> {clicks_after}");
+    assert!(held_keys.lock().unwrap().is_empty());
+
+    // Part C: Reconnect -> subsequent OCU click works cleanly!
+    char_delay_ms.store(0, Ordering::Release);
+    events.lock().unwrap().clear();
+    let (out_tx_3, mut out_rx_3) = mpsc::unbounded_channel();
+    let (_auth_tx_3, auth_rx_3) = watch::channel(true);
+    mgr.dispatch(
+        json!({
+            "type": COMPUTER_USE_MSG,
+            "correlationId": "cu-r4-reconnect-click",
+            "tool": "click",
+            "arguments": { "x": 100, "y": 200 },
+            "timeoutMs": 5000
+        }),
+        out_tx_3,
+        auth_rx_3,
+    )
+    .await;
+    let ok_res = timeout(Duration::from_secs(2), out_rx_3.recv()).await.unwrap().unwrap();
+    assert_eq!(ok_res["ok"], json!(true), "{ok_res}");
+    assert!(events.lock().unwrap().iter().any(|e| e.contains("btn:left:Pressed")));
+    assert!(held_buttons.lock().unwrap().is_empty());
 }

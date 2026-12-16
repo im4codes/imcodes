@@ -189,6 +189,8 @@ pub struct KvmPlugin {
     probe_lock: Arc<Mutex<()>>,
     ws_bound: AtomicBool,
     conn_gen: Arc<AtomicU64>,
+    hid_gen: Arc<AtomicU64>,
+    conn_watch_tx: watch::Sender<u64>,
     probe_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     probe_interval: Arc<RwLock<Duration>>,
 }
@@ -206,13 +208,17 @@ impl KvmPlugin {
 
     pub fn from_driver(driver: Arc<dyn KvmDriver>) -> Self {
         let conn_gen = Arc::new(AtomicU64::new(0));
-        let video = Arc::new(KvmVideoController::new_with_conn_gen(
+        let hid_gen = Arc::new(AtomicU64::new(0));
+        let (conn_watch_tx, _) = watch::channel(0u64);
+        let video = Arc::new(KvmVideoController::new_with_gens(
             Arc::clone(&driver),
             Arc::clone(&conn_gen),
+            Arc::clone(&hid_gen),
         ));
-        let hid = Arc::new(KvmHidController::new_with_conn_gen(
+        let hid = Arc::new(KvmHidController::new_with_gens(
             Arc::clone(&driver),
             Arc::clone(&conn_gen),
+            Arc::clone(&hid_gen),
         ));
         let msd = Arc::new(KvmMsdController::new(Arc::clone(&driver)));
         let atx = Arc::new(KvmAtxController::new(Arc::clone(&driver)));
@@ -228,6 +234,8 @@ impl KvmPlugin {
             probe_lock: Arc::new(Mutex::new(())),
             ws_bound: AtomicBool::new(false),
             conn_gen,
+            hid_gen,
+            conn_watch_tx,
             probe_task: Arc::new(Mutex::new(None)),
             probe_interval: Arc::new(RwLock::new(DEFAULT_CAPABILITY_REPROBE_INTERVAL)),
         }
@@ -300,6 +308,14 @@ impl KvmPlugin {
 
     pub fn hid_controller(&self) -> &Arc<KvmHidController> {
         &self.hid
+    }
+
+    pub fn current_conn_gen(&self) -> u64 {
+        self.conn_gen.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe_conn_gen(&self) -> watch::Receiver<u64> {
+        self.conn_watch_tx.subscribe()
     }
 
     pub async fn probe_capabilities(&self) -> KvmProbeResult {
@@ -431,7 +447,9 @@ impl KvmPlugin {
 
     pub async fn on_disconnected(&self) {
         self.ws_bound.store(false, Ordering::Release);
-        self.conn_gen.fetch_add(1, Ordering::AcqRel);
+        let next_gen = self.conn_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.hid_gen.fetch_add(1, Ordering::AcqRel);
+        let _ = self.conn_watch_tx.send(next_gen);
         if let Some(handle) = self.probe_task.lock().await.take() {
             handle.abort();
             let _ = handle.await;
@@ -458,10 +476,15 @@ impl KvmPlugin {
             return false;
         }
         let expected_gen = self.conn_gen.load(Ordering::Acquire);
+        let expected_hid_gen = self.hid_gen.load(Ordering::Acquire);
         if msg_type == KVM_MSG_HID && self.is_kvm_enabled() && *auth_rx.borrow() {
             if let Ok(req_id) = validate_optional_request_id(payload) {
                 self.video.record_input_activity();
-                let rx = self.hid.enqueue_ws_message(expected_gen, payload.clone());
+                let rx = self.hid.enqueue_ws_message(
+                    expected_gen,
+                    expected_hid_gen,
+                    payload.clone(),
+                );
                 let this = Arc::clone(self);
                 let payload_clone = payload.clone();
                 let tx = out_tx.clone();
@@ -495,7 +518,7 @@ impl KvmPlugin {
         let tx = out_tx.clone();
         let auth = auth_rx.clone();
         tokio::spawn(async move {
-            this.handle_command(expected_gen, &msg_type, &payload, &tx, &auth)
+            this.handle_command(expected_gen, expected_hid_gen, &msg_type, &payload, &tx, &auth)
                 .await;
         });
         true
@@ -504,6 +527,7 @@ impl KvmPlugin {
     async fn handle_command(
         &self,
         expected_gen: u64,
+        expected_hid_gen: u64,
         msg_type: &str,
         payload: &Value,
         out_tx: &mpsc::UnboundedSender<Value>,
@@ -607,7 +631,7 @@ impl KvmPlugin {
                     .await
                 {
                     Ok((msg, remaining)) => {
-                        if remaining == 0 {
+                        if remaining == 0 && !self.video.has_active_viewers() {
                             let _ = self.hid.release_all().await;
                         }
                         if is_current_conn() {
@@ -643,10 +667,21 @@ impl KvmPlugin {
                     }
                     return;
                 }
+                if self.hid_gen.load(Ordering::Acquire) != expected_hid_gen {
+                    if is_current_conn() {
+                        let _ = out_tx.send(build_error_reply(
+                            KVM_MSG_HID,
+                            payload,
+                            KVM_ERROR_KVM_UNAVAILABLE,
+                            "HID operation cancelled after viewer stop",
+                        ));
+                    }
+                    return;
+                }
                 self.video.record_input_activity();
                 let reply = match self
                     .hid
-                    .enqueue_ws_message(expected_gen, payload.clone())
+                    .enqueue_ws_message(expected_gen, expected_hid_gen, payload.clone())
                     .await
                 {
                     Ok(Ok(event)) => build_hid_success_reply(&event, req_id.as_deref()),
@@ -724,7 +759,7 @@ impl KvmPlugin {
         tool: &str,
         args: &Map<String, Value>,
     ) -> ComputerUseResultPayload {
-        self.execute_ocu_tool_cancellable(tool, args, None).await
+        self.execute_ocu_tool_cancellable(tool, args, None, None).await
     }
 
     pub async fn execute_ocu_tool_cancellable(
@@ -732,13 +767,26 @@ impl KvmPlugin {
         tool: &str,
         args: &Map<String, Value>,
         cancel_flag: Option<Arc<AtomicBool>>,
+        expected_conn_gen: Option<u64>,
     ) -> ComputerUseResultPayload {
+        if expected_conn_gen.is_some_and(|g| self.conn_gen.load(Ordering::Acquire) != g) {
+            return ComputerUseResultPayload::failure(
+                format!("{KVM_ERROR_KVM_UNAVAILABLE}: Connection closed before OCU execution"),
+                false,
+            );
+        }
         let mut probed = self.probed.read().map(|p| p.clone()).unwrap_or_default();
         let need_refresh = !probed.available
             || (tool == KVM_OCU_TOOL_KVM_MSD && !probed.msd)
             || (tool == KVM_OCU_TOOL_KVM_ATX && !probed.atx);
         if need_refresh {
             probed = self.probe_capabilities().await;
+        }
+        if expected_conn_gen.is_some_and(|g| self.conn_gen.load(Ordering::Acquire) != g) {
+            return ComputerUseResultPayload::failure(
+                format!("{KVM_ERROR_KVM_UNAVAILABLE}: Connection closed before OCU execution"),
+                false,
+            );
         }
         if !probed.available {
             let diag = probed.diagnostic_error.clone().unwrap_or_else(|| {
@@ -828,6 +876,7 @@ impl KvmPlugin {
                         .and_then(|s| s.width.zip(s.height))
                 },
                 cancel_flag,
+                expected_conn_gen,
             )
             .await;
         if let Err(err) = hid_res {

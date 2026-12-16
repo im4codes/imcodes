@@ -987,6 +987,7 @@ impl ComputerUseManager {
 
         let mgr = Arc::clone(self);
         let cancel_rx = self.cancel_tx.subscribe();
+        let expected_kvm_conn_gen = self.kvm_plugin.as_ref().map(|k| k.current_conn_gen());
         let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
         tokio::spawn(async move {
             let started = Instant::now();
@@ -1004,7 +1005,15 @@ impl ComputerUseManager {
                     }),
                 );
             }
-            let payload = mgr.execute(req, deadline, cancel_rx).await;
+            let payload = mgr
+                .execute(
+                    req,
+                    deadline,
+                    cancel_rx,
+                    auth_rx.clone(),
+                    expected_kvm_conn_gen,
+                )
+                .await;
             let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             if let Some(dir) = mgr.state_dir.as_deref() {
                 let mut end_obj = serde_json::Map::new();
@@ -1116,8 +1125,17 @@ impl ComputerUseManager {
         timeout_dur: Duration,
         cancel_rx: watch::Receiver<u64>,
     ) -> ComputerUseResultPayload {
-        self.run_kvm_tool(tool, args, Instant::now() + timeout_dur, cancel_rx)
-            .await
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let expected_conn_gen = self.kvm_plugin.as_ref().map(|k| k.current_conn_gen());
+        self.run_kvm_tool(
+            tool,
+            args,
+            Instant::now() + timeout_dur,
+            cancel_rx,
+            auth_rx,
+            expected_conn_gen,
+        )
+        .await
     }
 
     async fn run_kvm_tool(
@@ -1126,18 +1144,60 @@ impl ComputerUseManager {
         args: &Map<String, Value>,
         deadline: Instant,
         mut cancel_rx: watch::Receiver<u64>,
+        mut auth_rx: watch::Receiver<bool>,
+        expected_conn_gen: Option<u64>,
     ) -> ComputerUseResultPayload {
         let Some(kvm) = self.kvm_plugin.as_ref() else {
             return ComputerUseResultPayload::failure(KVM_ERROR_KVM_UNAVAILABLE, false);
         };
+        if !*auth_rx.borrow() || expected_conn_gen.is_some_and(|g| g != kvm.current_conn_gen()) {
+            return ComputerUseResultPayload::failure(
+                crate::kvm::KVM_ERROR_KVM_UNAVAILABLE,
+                false,
+            );
+        }
+        let mut conn_watch_rx = kvm.subscribe_conn_gen();
+        if expected_conn_gen.is_some_and(|g| g != *conn_watch_rx.borrow()) {
+            return ComputerUseResultPayload::failure(
+                crate::kvm::KVM_ERROR_KVM_UNAVAILABLE,
+                false,
+            );
+        }
         let hid_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let outcome = tokio::select! {
             _ = wait_cancel_changed(&mut cancel_rx) => {
                 Err(("authority_revoked", false))
             }
+            _ = async {
+                while *auth_rx.borrow() {
+                    if auth_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                Err((crate::kvm::KVM_ERROR_KVM_UNAVAILABLE, false))
+            }
+            _ = async {
+                if let Some(expected) = expected_conn_gen {
+                    while *conn_watch_rx.borrow() == expected {
+                        if conn_watch_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                Err((crate::kvm::KVM_ERROR_KVM_UNAVAILABLE, false))
+            }
             res = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
-                kvm.execute_ocu_tool_cancellable(tool, args, Some(Arc::clone(&hid_cancel))),
+                kvm.execute_ocu_tool_cancellable(
+                    tool,
+                    args,
+                    Some(Arc::clone(&hid_cancel)),
+                    expected_conn_gen,
+                ),
             ) => match res {
                 Ok(payload) => Ok(payload),
                 Err(_) => Err(("kvm_timeout", true)),
@@ -1197,6 +1257,8 @@ impl ComputerUseManager {
         req: ValidatedComputerUseRequest,
         deadline: Instant,
         mut cancel_rx: watch::Receiver<u64>,
+        auth_rx: watch::Receiver<bool>,
+        expected_kvm_conn_gen: Option<u64>,
     ) -> ComputerUseResultPayload {
         if req.tool == "unlock_screen" {
             return self.run_unlock_screen(deadline, cancel_rx).await;
@@ -1214,7 +1276,14 @@ impl ComputerUseManager {
         }
         if is_kvm_hardware_tool(&req.tool) {
             return self
-                .run_kvm_tool(&req.tool, &req.arguments, deadline, cancel_rx)
+                .run_kvm_tool(
+                    &req.tool,
+                    &req.arguments,
+                    deadline,
+                    cancel_rx,
+                    auth_rx,
+                    expected_kvm_conn_gen,
+                )
                 .await;
         }
         if is_kvm_routable_ocu_tool(&req.tool)
@@ -1225,7 +1294,14 @@ impl ComputerUseManager {
             && !self.has_desktop_ocu_helper().await
         {
             return self
-                .run_kvm_tool(&req.tool, &req.arguments, deadline, cancel_rx)
+                .run_kvm_tool(
+                    &req.tool,
+                    &req.arguments,
+                    deadline,
+                    cancel_rx,
+                    auth_rx,
+                    expected_kvm_conn_gen,
+                )
                 .await;
         }
         if is_browser_tool(&req.tool) {

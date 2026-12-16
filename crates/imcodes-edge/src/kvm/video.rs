@@ -193,14 +193,23 @@ pub struct KvmVideoController {
     dropped_frames_total: Arc<AtomicU64>,
     timings: Arc<RwLock<StreamTimings>>,
     conn_gen: Arc<AtomicU64>,
+    hid_gen: Arc<AtomicU64>,
 }
 
 impl KvmVideoController {
     pub fn new(driver: Arc<dyn KvmDriver>) -> Self {
-        Self::new_with_conn_gen(driver, Arc::new(AtomicU64::new(0)))
+        Self::new_with_gens(
+            driver,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        )
     }
 
-    pub fn new_with_conn_gen(driver: Arc<dyn KvmDriver>, conn_gen: Arc<AtomicU64>) -> Self {
+    pub fn new_with_gens(
+        driver: Arc<dyn KvmDriver>,
+        conn_gen: Arc<AtomicU64>,
+        hid_gen: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             driver,
             state: Arc::new(Mutex::new(VideoSessionState::default())),
@@ -214,6 +223,7 @@ impl KvmVideoController {
             dropped_frames_total: Arc::new(AtomicU64::new(0)),
             timings: Arc::new(RwLock::new(StreamTimings::default())),
             conn_gen,
+            hid_gen,
         }
     }
 
@@ -495,6 +505,7 @@ impl KvmVideoController {
             let remaining = st.viewers.len();
             self.viewer_count_atomic.store(remaining, Ordering::Release);
             let sess = if remaining == 0 {
+                self.hid_gen.fetch_add(1, Ordering::AcqRel);
                 st.session.take()
             } else {
                 None
@@ -525,6 +536,7 @@ impl KvmVideoController {
             let mut st = self.state.lock().await;
             st.viewers.clear();
             self.viewer_count_atomic.store(0, Ordering::Release);
+            self.hid_gen.fetch_add(1, Ordering::AcqRel);
             st.session.take()
         };
         self.frame_queue().clear();
