@@ -55,16 +55,25 @@ beforeEach(() => {
 afterEach(() => setTaskPairStoreForTests(undefined));
 
 for (const [origin, turn] of turns) describe(`Pair access from ${origin}`, () => {
-  it('lists full names/models/briefs for legacy and stale-grant tasks without a backfill', async () => {
+  it('lists full names/models without brief by default and returns brief when includeBrief is true', async () => {
     const listed = await handlers(BRAIN, turn).pair_list!({}) as any;
     expect(listed.pairs).toHaveLength(2);
-    for (const p of listed.pairs) expect(p).toMatchObject({ title: TITLE, brief: BRIEF, executorModel: MODEL, auditorModel: MODEL });
+    for (const p of listed.pairs) {
+      expect(p).toMatchObject({ title: TITLE, executorModel: MODEL, auditorModel: MODEL, lastVerdict: null });
+      expect(p).not.toHaveProperty('brief');
+    }
+    const listedWithBrief = await handlers(BRAIN, turn).pair_list!({ includeBrief: true }) as any;
+    for (const p of listedWithBrief.pairs) expect(p).toMatchObject({ title: TITLE, brief: BRIEF, executorModel: MODEL, auditorModel: MODEL });
   });
-  it.each([BRAIN, EXEC, AUD])('reads full Pair metadata, checklist and event attributes (%s)', async (sessionName) => {
+  it.each([BRAIN, EXEC, AUD])('reads compact Pair metadata by default and full brief with includeBrief (%s)', async (sessionName) => {
     const h = handlers(sessionName, turn);
     const got = await h.pair_get!({ taskId: 'legacy-task' }) as any;
-    expect(got.pair).toMatchObject({ title: TITLE, brief: BRIEF, executorModel: MODEL, auditorModel: MODEL });
-    expect(got.pair.events[0].attrs).toEqual({ title: TITLE, executorModel: MODEL, brief: BRIEF });
+    expect(got.pair).toMatchObject({ title: TITLE, executorModel: MODEL, auditorModel: MODEL, lastVerdict: null });
+    expect(got.pair).not.toHaveProperty('brief');
+    expect(got.pair.events[0].attrs).toEqual({ title: TITLE, executorModel: MODEL });
+    const gotWithBrief = await h.pair_get!({ taskId: 'legacy-task', includeBrief: true }) as any;
+    expect(gotWithBrief.pair).toMatchObject({ title: TITLE, brief: BRIEF, executorModel: MODEL, auditorModel: MODEL });
+    expect(gotWithBrief.pair.events[0].attrs).toEqual({ title: TITLE, executorModel: MODEL, brief: BRIEF });
     expect(await h.pair_task_get!({ taskId: 'legacy-task' })).toMatchObject({ title: TITLE, markdown: BRIEF });
     expect(await h.pair_task_update!({ taskId: 'legacy-task', markdown: '- [ ][ ] updated work' })).toMatchObject({ title: TITLE, markdown: '- [ ][ ] updated work' });
     expect(await h.pair_task_check!({ taskId: 'legacy-task', items: [1], box: 'implemented', checked: true })).toMatchObject({ title: TITLE, markdown: '- [x][ ] updated work' });

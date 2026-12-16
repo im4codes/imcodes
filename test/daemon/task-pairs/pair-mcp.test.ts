@@ -58,6 +58,9 @@ describe('pair MCP projections', () => {
     expect(listedPairs.find((item) => item.taskId === 'running-1')).toMatchObject({ executor: { session: EXEC, state: 'idle' }, executorModel: null, auditorModel: null });
     expect(listedPairs.find((item) => item.taskId === 'queued-1')).toMatchObject({ status: 'queued', queuePosition: expect.any(Number) });
     await expect(handlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]({ taskId: 'running-1' })).resolves.toMatchObject({
+      status: 'ok', pair: { taskId: 'running-1', events: [expect.objectContaining({ id: 'evt-1' })] },
+    });
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]({ taskId: 'running-1', includeBrief: true })).resolves.toMatchObject({
       status: 'ok', pair: { taskId: 'running-1', brief: null, events: [expect.objectContaining({ id: 'evt-1' })] },
     });
   });
@@ -2279,6 +2282,179 @@ describe('pair MCP projections', () => {
       setTaskPairDeliveryDepsForTests(undefined);
       setTaskPairStoreForTests(undefined);
       removeSession(BRAIN); removeSession(EXEC); removeSession(AUD); removeSession(EXEC2); removeSession(OUTSIDER);
+    }
+  });
+
+  it('compacts pair_list/pair_get by default, exposes lastVerdict inline, and preserves includeBrief opt-in and access checks', async () => {
+    const previousEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+    process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
+    setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+    setTaskPairDeliveryDepsForTests({ send: async () => {} });
+    const COMPACT_BRAIN = 'deck_compact_brain', COMPACT_EXEC = 'deck_sub_compact_exec', COMPACT_AUD = 'deck_sub_compact_aud', COMPACT_OUTSIDER = 'deck_sub_compact_out';
+    upsertSession(session(COMPACT_BRAIN, 'brain'));
+    upsertSession(session(COMPACT_EXEC, 'w1'));
+    upsertSession(session(COMPACT_AUD, 'w2'));
+    upsertSession(session(COMPACT_OUTSIDER, 'w3'));
+
+    try {
+      const store = getTaskPairStore();
+      const hugeBrief = `## Goal\n${'A'.repeat(12000)}\n- [ ][ ] item 1`;
+      const longSummary = `Audit summary: ${'S'.repeat(350)}`;
+      putTaskPairFixture(store, PROJECT, {
+        taskId: 'compact-1',
+        brain: COMPACT_BRAIN,
+        executor: COMPACT_EXEC,
+        auditor: COMPACT_AUD,
+        title: 'Compact projection test',
+        brief: hugeBrief,
+        status: 'in_audit',
+        flags: [],
+        flagSides: {},
+        round: 1,
+        deliveryRound: 1,
+        blocking: ['P0'],
+        previousAuditors: [],
+        capCounts: {},
+        capRound: 1,
+        createdAt: 10,
+        updatedAt: 20,
+        material: { worktree: '/tmp/wt', head: 'abc1234', base: '0001112', at: 10 },
+      });
+
+      const localSessions = () => [session(COMPACT_BRAIN, 'brain'), session(COMPACT_EXEC, 'w1'), session(COMPACT_AUD, 'w2'), session(COMPACT_OUTSIDER, 'w3')];
+      const brainHandlers = createMemoryMcpToolHandlers(
+        { ...caller, sessionName: COMPACT_BRAIN },
+        { sendDeps: { listSessions: localSessions } },
+      );
+      const audHandlers = createMemoryMcpToolHandlers(
+        { ...caller, sessionName: COMPACT_AUD },
+        { sendDeps: { listSessions: localSessions } },
+      );
+      const outsiderHandlers = createMemoryMcpToolHandlers(
+        { ...caller, sessionName: COMPACT_OUTSIDER },
+        { sendDeps: { listSessions: localSessions } },
+      );
+
+      const verdictRes = await audHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]!({
+        taskId: 'compact-1',
+        verdict: 'REWORK',
+        blocking: 'P0',
+        p0: 1,
+        summary: longSummary,
+        reason: 'Missing edge check',
+        findings: [{ severity: 'P0', summary: 'Edge case broken', location: 'src/a.ts:10', invariant: 'inv', evidence: 'ev', proposal: 'fix it' }],
+      }) as any;
+      expect(verdictRes).toMatchObject({ status: 'ok', state: 'rework' });
+
+      // Record >10 newer events so default eventLimit=10 truncates the verdict event -> at/writer must be null
+      const baseNow = Date.now();
+      for (let i = 0; i < 12; i += 1) {
+        store.recordEvent({
+          id: `extra-ev-${i}`,
+          project: PROJECT,
+          taskId: 'compact-1',
+          writer: COMPACT_EXEC,
+          role: 'executor',
+          verb: 'WORKING',
+          attrs: { brief: hugeBrief },
+          effect: 'recorded',
+          unusual: false,
+          source: 'explicit_marker',
+          fromStatus: 'rework',
+          toStatus: 'rework',
+          at: baseNow + 1000 + i,
+        });
+      }
+
+      const listed = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_LIST]!({}) as any;
+      expect(listed.status).toBe('ok');
+      expect(listed.pairs).toHaveLength(1);
+      expect(listed.pairs[0]).not.toHaveProperty('brief');
+      expect(listed.pairs[0].lastVerdict).toMatchObject({
+        verdict: 'REWORK',
+        round: 1,
+        deliveryRound: 1,
+        blocking: ['P0'],
+        counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+      });
+      expect(listed.pairs[0].lastVerdict.summary.length).toBeLessThanOrEqual(240);
+      expect(listed.pairs[0].lastVerdict).not.toHaveProperty('findings');
+      expect(JSON.stringify(listed).length).toBeLessThan(4000);
+
+      const got = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]!({ taskId: 'compact-1' }) as any;
+      expect(got.status).toBe('ok');
+      expect(got.pair).not.toHaveProperty('brief');
+      expect(got.pair.events).toHaveLength(10);
+      for (const ev of got.pair.events) {
+        expect(ev.attrs ?? {}).not.toHaveProperty('brief');
+      }
+      expect(got.pair.lastVerdict).toMatchObject({
+        verdict: 'REWORK',
+        round: 1,
+        deliveryRound: 1,
+        head: 'abc1234',
+        blocking: ['P0'],
+        counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+        summary: longSummary,
+        reason: 'Missing edge check',
+        at: null,
+        writer: null,
+      });
+      expect(got.pair.lastVerdict.findings).toHaveLength(1);
+      expect(JSON.stringify(got).length).toBeLessThan(8000);
+
+      // When eventLimit includes the verdict event, at and writer are populated accurately
+      const gotAllEvents = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]!({ taskId: 'compact-1', eventLimit: 50 }) as any;
+      expect(gotAllEvents.pair.lastVerdict.writer).toBe(COMPACT_AUD);
+      expect(typeof gotAllEvents.pair.lastVerdict.at).toBe('number');
+
+      // Legacy marker fallback (auditDetails / reason / noticeText) degrades gracefully
+      putTaskPairFixture(store, PROJECT, {
+        ...pair('compact-legacy', 'passed'),
+        brain: COMPACT_BRAIN,
+        executor: COMPACT_EXEC,
+        auditor: COMPACT_AUD,
+        lastVerdict: {
+          verb: 'PASS',
+          counts: { P0: 0 },
+          judgement: 'applied',
+          round: 2,
+          reason: 'Legacy plain reason',
+          noticeText: 'Legacy notice text',
+        },
+      });
+      const gotLegacy = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]!({ taskId: 'compact-legacy' }) as any;
+      expect(gotLegacy.pair.lastVerdict).toMatchObject({
+        verdict: 'PASS',
+        round: 2,
+        deliveryRound: 1,
+        head: null,
+        summary: 'Legacy notice text',
+        reason: 'Legacy plain reason',
+        findings: [],
+        at: null,
+        writer: null,
+      });
+
+      // includeBrief: true restores full brief on both pair_list and pair_get
+      const listedWithBrief = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_LIST]!({ includeBrief: true }) as any;
+      expect(listedWithBrief.pairs.find((p: any) => p.taskId === 'compact-1')?.brief).toBe(hugeBrief);
+      const gotWithBrief = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]!({ taskId: 'compact-1', includeBrief: true }) as any;
+      expect(gotWithBrief.pair.brief).toBe(hugeBrief);
+      expect(gotWithBrief.pair.events[0].attrs.brief).toBe(hugeBrief);
+
+      // Unauthorized caller is still rejected before exposing lastVerdict or brief
+      await expect(outsiderHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]!({ taskId: 'compact-1', includeBrief: true })).resolves.toMatchObject({
+        status: 'error',
+        reason: 'scope_forbidden',
+      });
+    } finally {
+      await taskPairService.waitForIdle();
+      setTaskPairDeliveryDepsForTests(undefined);
+      setTaskPairStoreForTests(undefined);
+      removeSession(COMPACT_BRAIN); removeSession(COMPACT_EXEC); removeSession(COMPACT_AUD); removeSession(COMPACT_OUTSIDER);
+      if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
+      else process.env.IMCODES_SUPERVISION_ENGINE = previousEngine;
     }
   });
 

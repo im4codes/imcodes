@@ -988,17 +988,18 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_LIST]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_LIST,
-    description: 'List Brain task pairs (running/queued, optional finished).',
+    description: 'List task pairs.',
     inputSchema: objectSchema({
-      includeFinished: booleanSchema('Include recently finished pairs.'),
-      limit: numberSchema('Max pairs to return.'),
+      includeFinished: booleanSchema('Include finished.'),
+      includeBrief: booleanSchema('Include brief.'),
+      limit: numberSchema('Max pairs.'),
     }),
     outputSchema: objectSchema({ status: stringSchema('ok or error.'), pairs: { type: 'array', items: { type: 'object' } } }),
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_GET]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_GET,
-    description: 'Get task pair with brief and events.',
-    inputSchema: objectSchema({ taskId: stringSchema('Task id.'), eventLimit: numberSchema('Max recent events.') }, ['taskId']),
+    description: 'Get task pair, verdict, events.',
+    inputSchema: objectSchema({ taskId: stringSchema('Task id.'), includeBrief: booleanSchema('Include brief.'), eventLimit: numberSchema('Max events.') }, ['taskId']),
     outputSchema: objectSchema({ status: stringSchema('ok or error.'), pair: { type: 'object' } }),
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_HISTORY]: {

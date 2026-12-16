@@ -3303,6 +3303,69 @@ export interface TaskPairAuditDetails {
   nextStep?: string;
 }
 
+export interface ProjectedTaskPairLastVerdict {
+  verdict: 'PASS' | 'REWORK';
+  round: number;
+  deliveryRound: number;
+  head?: string | null;
+  blocking: AuditSeverity[];
+  counts: { p0: number; p1: number; p2: number; p3: number; p4: number };
+  summary: string | null;
+  reason?: string | null;
+  findings?: TaskPairAuditFinding[];
+  at: number | null;
+  writer: string | null;
+}
+
+/** Project stored `lastVerdict` into a compact (`pair_list`) or full (`pair_get`) summary. */
+export function projectTaskPairLastVerdict(
+  state: Pick<TaskPairState, 'lastVerdict' | 'deliveryRound' | 'blocking' | 'material'>,
+  events: Array<{ verb?: string; unusual?: boolean; at?: number; writer?: string }> = [],
+  mode: 'compact' | 'full' = 'full',
+): ProjectedTaskPairLastVerdict | null {
+  const lv = state.lastVerdict;
+  if (!lv) return null;
+  const details = lv.structuredDetails ?? lv.auditDetails;
+  const counts = {
+    p0: lv.counts.P0 ?? 0,
+    p1: lv.counts.P1 ?? 0,
+    p2: lv.counts.P2 ?? 0,
+    p3: lv.counts.P3 ?? 0,
+    p4: lv.counts.P4 ?? 0,
+  };
+  const deliveryRound = taskPairDeliveryRound(state);
+  const verdictEvent = events.find((e) => e.verb === lv.verb && !e.unusual);
+  const at = verdictEvent?.at ?? null;
+  const writer = verdictEvent?.writer ?? null;
+  if (mode === 'compact') {
+    const rawSummary = details?.summary ?? lv.reason ?? lv.noticeText ?? null;
+    const summary = rawSummary && rawSummary.length > 240 ? `${rawSummary.slice(0, 239)}…` : rawSummary;
+    return {
+      verdict: lv.verb,
+      round: lv.round,
+      deliveryRound,
+      blocking: state.blocking,
+      counts,
+      summary,
+      at,
+      writer,
+    };
+  }
+  return {
+    verdict: lv.verb,
+    round: lv.round,
+    deliveryRound,
+    head: state.material?.head ?? null,
+    blocking: state.blocking,
+    counts,
+    summary: details?.summary ?? lv.noticeText ?? null,
+    reason: details?.reason ?? lv.reason ?? null,
+    findings: details?.findings ?? [],
+    at,
+    writer,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Contract body (registered once per session; referenced by id afterwards)
 // ---------------------------------------------------------------------------

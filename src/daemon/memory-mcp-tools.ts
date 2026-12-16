@@ -75,7 +75,7 @@ import { runExclusive } from '../util/keyed-mutex.js';
 import logger from '../util/logger.js';
 import { randomUUID } from 'node:crypto';
 import { hasAuditedPairChecklistItem, parseTaskPairChecklist, taskPairChecklistCounts, updateTaskPairChecklist } from '../../shared/task-pair-checklist.js';
-import { isTerminalTaskPairStatus, TASK_PAIR_CREATE_REQUIRED_MESSAGE, TASK_PAIR_MANUAL_MODE_NOTE, TASK_PAIR_MCP_DELIVERY_EVENT, TASK_PAIR_MCP_DISPATCH_EVENT, TASK_PAIR_NO_AUDITOR, TASK_PAIR_PARTICIPANT_STATUSES, TASK_PAIR_RESOURCE_CLAIM_ACTIONS, TASK_PAIR_RESOURCE_DEFAULT_TTL_MS, TASK_PAIR_RESOURCE_MAX_TTL_MS, TASK_PAIR_RESOURCE_MIN_TTL_MS, TASK_PAIR_RESOURCE_MODES, TASK_PAIR_WORKSPACE_REQUESTS, isTaskPairWorkspaceRequest, taskPairDeliveryRound, taskPairRoleOf, type TaskPairWorkspaceRequest } from '../../shared/task-pair.js';
+import { isTerminalTaskPairStatus, projectTaskPairLastVerdict, TASK_PAIR_CREATE_REQUIRED_MESSAGE, TASK_PAIR_MANUAL_MODE_NOTE, TASK_PAIR_MCP_DELIVERY_EVENT, TASK_PAIR_MCP_DISPATCH_EVENT, TASK_PAIR_NO_AUDITOR, TASK_PAIR_PARTICIPANT_STATUSES, TASK_PAIR_RESOURCE_CLAIM_ACTIONS, TASK_PAIR_RESOURCE_DEFAULT_TTL_MS, TASK_PAIR_RESOURCE_MAX_TTL_MS, TASK_PAIR_RESOURCE_MIN_TTL_MS, TASK_PAIR_RESOURCE_MODES, TASK_PAIR_WORKSPACE_REQUESTS, isTaskPairWorkspaceRequest, taskPairDeliveryRound, taskPairRoleOf, type TaskPairWorkspaceRequest } from '../../shared/task-pair.js';
 import { TASK_PAIR_WORKSPACE_PICK_GUIDANCE, taskPairWorkspaceCreateNote } from '../../shared/task-pair-workspace.js';
 import { Cron } from 'croner';
 import { z } from 'zod';
@@ -3771,6 +3771,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     stored: StoredTaskPair,
     sessions: SessionRecord[],
     queuePositions: Map<string, number> = new Map(),
+    options?: { includeBrief?: boolean },
   ) => {
     const state = stored.state;
     return {
@@ -3790,7 +3791,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       startedAt: state.status === 'queued' ? null : (state.startedAt ?? state.createdAt),
       updatedAt: state.updatedAt,
       flags: filterVisibleTaskPairFlags(state),
-      brief: state.brief ?? null,
+      ...(options?.includeBrief ? { brief: state.brief ?? null } : {}),
       // What Brain asked for (auto when it left the choice to the daemon) and what exists on disk now.
       workspace: {
         requested: state.workspaceKind ?? 'auto',
@@ -5678,9 +5679,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     [MEMORY_MCP_TOOL_NAMES.PAIR_LIST]: async (input) => {
       const context = await pairCallerContext();
       if (context.status === 'error') return context.result;
-      const args = pickAllowedMcpArgs(input, ['includeFinished', 'limit']);
+      const args = pickAllowedMcpArgs(input, ['includeFinished', 'includeBrief', 'limit']);
       const includeFinished = boolArg(args, 'includeFinished') === true;
-      const limit = Math.min(500, Math.max(1, Math.floor(numberArg(args, 'limit') ?? 200)));
+      const includeBrief = boolArg(args, 'includeBrief') === true;
+      const limit = Math.min(500, Math.max(1, Math.floor(numberArg(args, 'limit') ?? 50)));
       const pairs = getTaskPairStore().listPairsForBrain(caller.sessionName!, context.project, includeFinished, limit);
       const queuePositions = queuePositionsOf(pairs);
       // The store already groups queued pairs first; re-sort just that
@@ -5689,12 +5691,18 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const queued = pairs.filter((pair) => pair.state.status === 'queued').sort(compareQueuedTaskPairs);
       const rest = pairs.filter((pair) => pair.state.status !== 'queued');
       const ordered = [...queued, ...rest];
-      return { status: 'ok', pairs: ordered.map((pair) => pairProjection(pair, context.sessions, queuePositions)) };
+      return {
+        status: 'ok',
+        pairs: ordered.map((pair) => ({
+          ...pairProjection(pair, context.sessions, queuePositions, { includeBrief }),
+          lastVerdict: projectTaskPairLastVerdict(pair.state, [], 'compact'),
+        })),
+      };
     },
     [MEMORY_MCP_TOOL_NAMES.PAIR_GET]: async (input) => {
       const context = await pairCallerContext();
       if (context.status === 'error') return context.result;
-      const args = pickAllowedMcpArgs(input, ['taskId', 'eventLimit']);
+      const args = pickAllowedMcpArgs(input, ['taskId', 'includeBrief', 'eventLimit']);
       const taskId = stringArg(args, 'taskId');
       if (!taskId) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'taskId is required');
       const stored = getTaskPairStore().getPair(context.project, taskId);
@@ -5716,18 +5724,27 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         }
         return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'only the project Brain or a current pair participant may query this task pair');
       }
-      const eventLimit = Math.min(200, Math.max(1, Math.floor(numberArg(args, 'eventLimit') ?? 50)));
+      const includeBrief = boolArg(args, 'includeBrief') === true;
+      const eventLimit = Math.min(200, Math.max(1, Math.floor(numberArg(args, 'eventLimit') ?? 10)));
       const queuePositions = stored.state.status === 'queued'
         ? queuePositionsOf(getTaskPairStore().listPairsForBrain(caller.sessionName!, context.project, false, 500))
         : new Map<string, number>();
       const current = refreshPairChecklistAccess(caller, stored);
       if (current.status !== 'ok') return pairAccessError(current);
-      const events = getTaskPairStore().listEvents(context.project, taskId, eventLimit);
+      const rawEvents = getTaskPairStore().listEvents(context.project, taskId, eventLimit);
+      const events = includeBrief
+        ? rawEvents
+        : rawEvents.map((ev) => {
+            if (!ev.attrs || !('brief' in ev.attrs)) return ev;
+            const { brief: _omittedBrief, ...restAttrs } = ev.attrs;
+            return { ...ev, attrs: restAttrs };
+          });
       const profile = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PAIR, sessionIdentityPairKey(taskId)).catch(() => null);
       return {
         status: 'ok',
         pair: {
-          ...pairProjection(current.pair, context.sessions, queuePositions),
+          ...pairProjection(current.pair, context.sessions, queuePositions, { includeBrief }),
+          lastVerdict: projectTaskPairLastVerdict(current.pair.state, rawEvents, 'full'),
           resourceClaims: getTaskPairStore().listResourceClaimsForPair(context.project, taskId),
           resourceCleanup: current.pair.state.resourceCleanup ?? null,
           pairIdentity: profile?.content ?? null,
@@ -8400,10 +8417,12 @@ const schemas = {
   }),
   [MEMORY_MCP_TOOL_NAMES.PAIR_LIST]: z.object({
     includeFinished: z.boolean().optional(),
+    includeBrief: z.boolean().optional(),
     limit: z.number().int().min(1).max(500).optional(),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.PAIR_GET]: z.object({
     taskId: z.string().min(1),
+    includeBrief: z.boolean().optional(),
     eventLimit: z.number().int().min(1).max(200).optional(),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.PAIR_HISTORY]: z.object({

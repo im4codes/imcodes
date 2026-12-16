@@ -2521,11 +2521,14 @@
     },
     {
       "name": "pair_list",
-      "description": "List Brain task pairs (running/queued, optional finished).",
+      "description": "List task pairs.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "includeFinished": {
+            "type": "boolean"
+          },
+          "includeBrief": {
             "type": "boolean"
           },
           "limit": {
@@ -2543,13 +2546,16 @@
     },
     {
       "name": "pair_get",
-      "description": "Get task pair with brief and events.",
+      "description": "Get task pair, verdict, events.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "taskId": {
             "type": "string",
             "minLength": 1
+          },
+          "includeBrief": {
+            "type": "boolean"
           },
           "eventLimit": {
             "type": "integer",
