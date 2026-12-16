@@ -1007,6 +1007,145 @@ describe('SharedVoiceUpgradePrompt — mobile/web high-accuracy shared voice pro
 
     unsubLate();
     reclickView.unmount();
+
+    // 6. Selecting another ready device pc-b in Settings while slow readback #3 is still in flight:
+    //    (a) pc-b PUT FAILS -> MUST roll back to already-confirmed pc-a (NOT null!), prompt stays hidden, 0 extra PUTs;
+    //    (b) pc-b PUT SUCCEEDS -> stays pc-b even when late #3 resolves with null or pc-a!
+    for (const pcBOutcome of ['reject', 'resolve'] as const) {
+      cleanup();
+      apiMocks.fetchRemoteVoiceProviders.mockReset();
+      apiMocks.savePrimaryRemoteVoiceProvider.mockReset();
+      syncAppVoiceClientIdentity(null);
+
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: null,
+        providers: [
+          makeProvider({ deviceId: 'pc-a', displayName: 'PC A' }),
+          makeProvider({ deviceId: 'pc-b', displayName: 'PC B' }),
+        ],
+      });
+
+      let resolveStalePreB!: (snap: RemoteVoiceProvidersSnapshot) => void;
+      let resolveSlowReadbackForB!: (snap: RemoteVoiceProvidersSnapshot) => void;
+      apiMocks.fetchRemoteVoiceProviders
+        .mockImplementationOnce(() => new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveStalePreB = res; }))
+        .mockImplementationOnce(() => new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveSlowReadbackForB = res; }));
+
+      let resolvePutAForB!: (res: { ok: boolean; primaryDeviceId: string | null }) => void;
+      apiMocks.savePrimaryRemoteVoiceProvider
+        .mockImplementationOnce(() => new Promise((res) => { resolvePutAForB = res; }))
+        .mockImplementationOnce(async (id) => {
+          if (pcBOutcome === 'reject') throw new Error('pc_b_save_failed');
+          return { ok: true, primaryDeviceId: id };
+        });
+
+      const slowBView = render(<SharedVoiceUpgradePrompt userId="u-pc-b-race" baseUrl="https://srv.example" />);
+      fireEvent.click(screen.getByTestId('shared-voice-upgrade-switch'));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      const preB = refreshRemoteVoiceProviders();
+      resolveStalePreB({
+        primaryDeviceId: null,
+        providers: [
+          makeProvider({ deviceId: 'pc-a', displayName: 'PC A' }),
+          makeProvider({ deviceId: 'pc-b', displayName: 'PC B' }),
+        ],
+      });
+      await preB;
+      resolvePutAForB({ ok: true, primaryDeviceId: 'pc-a' });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+
+      // During slow readback #3, remote-voice-client MUST already hold confirmed 'pc-a'
+      expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-a');
+
+      if (pcBOutcome === 'reject') {
+        await expect(selectPrimaryRemoteVoiceProvider('pc-b')).rejects.toThrow('pc_b_save_failed');
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        // Failed pc-b MUST roll back to 'pc-a' (not null!), keeping prompt hidden
+        expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-a');
+        expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull();
+
+        // Late #3 resolving with pc-a/null cannot drop 'pc-a'
+        resolveSlowReadbackForB({
+          primaryDeviceId: 'pc-a',
+          providers: [
+            makeProvider({ deviceId: 'pc-a', displayName: 'PC A' }),
+            makeProvider({ deviceId: 'pc-b', displayName: 'PC B' }),
+          ],
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+        expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-a');
+        expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull();
+      } else {
+        await selectPrimaryRemoteVoiceProvider('pc-b');
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-b');
+
+        resolveSlowReadbackForB({
+          primaryDeviceId: 'pc-a',
+          providers: [
+            makeProvider({ deviceId: 'pc-a', displayName: 'PC A' }),
+            makeProvider({ deviceId: 'pc-b', displayName: 'PC B' }),
+          ],
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+        expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-b');
+        expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull();
+      }
+      expect(apiMocks.savePrimaryRemoteVoiceProvider).toHaveBeenCalledTimes(2);
+      slowBView.unmount();
+    }
+
+    // 7. Second configured backoff retry [1500ms, 4000ms] executes cleanly when retry #1 reads stale null
+    cleanup();
+    apiMocks.fetchRemoteVoiceProviders.mockReset();
+    apiMocks.savePrimaryRemoteVoiceProvider.mockReset();
+    syncAppVoiceClientIdentity(null);
+
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: null,
+      providers: [makeProvider({ deviceId: 'pc-a', displayName: 'PC A Double Backoff' })],
+    });
+    let resolveStalePreDouble!: (snap: RemoteVoiceProvidersSnapshot) => void;
+    apiMocks.fetchRemoteVoiceProviders
+      .mockImplementationOnce(() => new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveStalePreDouble = res; }))
+      .mockRejectedValueOnce(new Error('readback_3_fail'))
+      .mockResolvedValueOnce({
+        primaryDeviceId: null,
+        providers: [makeProvider({ deviceId: 'pc-a', displayName: 'PC A Double Backoff' })],
+      })
+      .mockResolvedValueOnce({
+        primaryDeviceId: 'pc-a',
+        providers: [makeProvider({ deviceId: 'pc-a', displayName: 'PC A Double Backoff' })],
+      });
+    let resolveDoublePut!: (res: { ok: boolean; primaryDeviceId: string | null }) => void;
+    apiMocks.savePrimaryRemoteVoiceProvider.mockImplementationOnce(
+      () => new Promise((res) => { resolveDoublePut = res; }),
+    );
+
+    const doubleRetryView = render(<SharedVoiceUpgradePrompt userId="u-double-retry" baseUrl="https://srv.example" />);
+    fireEvent.click(screen.getByTestId('shared-voice-upgrade-switch'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const preDouble = refreshRemoteVoiceProviders();
+    resolveStalePreDouble({
+      primaryDeviceId: null,
+      providers: [makeProvider({ deviceId: 'pc-a', displayName: 'PC A Double Backoff' })],
+    });
+    await preDouble;
+    resolveDoublePut({ ok: true, primaryDeviceId: 'pc-a' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+
+    // First backoff (1500ms) returns stale null -> restored to pc-a & schedules second backoff (4000ms)
+    await act(async () => { await vi.advanceTimersByTimeAsync(SHARED_VOICE_POST_SAVE_SYNC_RETRY_DELAYS_MS[0]); });
+    expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(3);
+    expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-a');
+
+    // Second backoff (4000ms) fires and reconciles from server with zero extra PUTs
+    await act(async () => { await vi.advanceTimersByTimeAsync(SHARED_VOICE_POST_SAVE_SYNC_RETRY_DELAYS_MS[1]); });
+    expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(4);
+    expect(apiMocks.savePrimaryRemoteVoiceProvider).toHaveBeenCalledTimes(1);
+    expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-a');
+    doubleRetryView.unmount();
   });
 
   it('dismisses and closes reliably in-memory even when localStorage.setItem throws QuotaExceededError', async () => {

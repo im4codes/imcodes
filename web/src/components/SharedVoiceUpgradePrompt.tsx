@@ -435,20 +435,18 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
           if (!gen.readbackInFlight && gen.retryTimer === null && gen.retryAttempt === 0) {
             gen.scheduleRetryFn?.();
           }
-          if (!gen.readbackInFlight) {
-            queueMicrotask(() => {
-              if (
-                gen.active
-                && _currentGen === gen
-                && gen.protectConfirmedPrimaryUntilSync
-                && gen.confirmedPrimaryDeviceId === targetId
-                && gen.confirmedSelectionSeq === expectedSeq
-                && readRemoteVoiceSelectionSeq() === expectedSeq
-              ) {
-                applyConfirmedPrimaryRemoteVoiceProvider(targetId);
-              }
-            });
-          }
+          queueMicrotask(() => {
+            if (
+              gen.active
+              && _currentGen === gen
+              && gen.protectConfirmedPrimaryUntilSync
+              && gen.confirmedPrimaryDeviceId === targetId
+              && gen.confirmedSelectionSeq === expectedSeq
+              && readRemoteVoiceSelectionSeq() === expectedSeq
+            ) {
+              applyConfirmedPrimaryRemoteVoiceProvider(targetId);
+            }
+          });
           return;
         }
         if (!nextState.loading && !gen.readbackInFlight && gen.retryTimer === null) {
@@ -556,24 +554,30 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
         if (!isSameSelection() || gen.readbackInFlight) return;
         const retryCtrl = new AbortController();
         syncControllersRef.current.add(retryCtrl);
+        const retryPreFetchedAt = typeof getRemoteVoiceState === 'function' ? getRemoteVoiceState().fetchedAt : 0;
         gen.readbackInFlight = true;
+        let shouldScheduleNextRetry = false;
         void refreshRemoteVoiceProviders({
           timeoutMs: NON_PC_VOICE_REFRESH_TIMEOUT_MS,
           signal: retryCtrl.signal,
         }).then((afterRetry) => {
           if (!isSameSelection() || retryCtrl.signal.aborted) return;
-          if (afterRetry.primaryDeviceId === target.deviceId) {
+          const retryFetched = afterRetry.fetchedAt > retryPreFetchedAt;
+          if (afterRetry.primaryDeviceId === target.deviceId && retryFetched) {
             if (!afterRetry.loading) {
               gen.protectConfirmedPrimaryUntilSync = false;
             }
             return;
           }
           applyConfirmedPrimaryRemoteVoiceProvider(target.deviceId);
-          scheduleBoundedPostSaveRetry();
+          shouldScheduleNextRetry = true;
         }).finally(() => {
           syncControllersRef.current.delete(retryCtrl);
           if (gen.active && _currentGen === gen) {
             gen.readbackInFlight = false;
+          }
+          if (shouldScheduleNextRetry && isSameSelection()) {
+            scheduleBoundedPostSaveRetry();
           }
         });
       }, delayMs);
@@ -601,6 +605,9 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
         const syncPreFetchedAt = afterSave.fetchedAt;
         gen.protectConfirmedPrimaryUntilSync = true;
         gen.readbackInFlight = true;
+        // Restore confirmed primary on the shared client store BEFORE awaiting slow readback so any
+        // subsequent selection (e.g. Settings failing to switch to pc-B) rolls back to target.deviceId.
+        applyConfirmedPrimaryRemoteVoiceProvider(target.deviceId);
         const postSaveSyncCtrl = new AbortController();
         syncControllersRef.current.add(postSaveSyncCtrl);
         let afterSync!: RemoteVoiceClientState;
@@ -620,7 +627,7 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
         }
         if (
           afterSync.primaryDeviceId === target.deviceId
-          && (!afterSync.loading || afterSync.fetchedAt > syncPreFetchedAt)
+          && afterSync.fetchedAt > syncPreFetchedAt
         ) {
           if (!afterSync.loading) {
             gen.protectConfirmedPrimaryUntilSync = false;
