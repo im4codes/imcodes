@@ -559,7 +559,15 @@ export async function refreshRemoteVoiceProviders(
   return run;
 }
 
+let _primarySelectionSeq = 0;
+
+export function getRemoteVoiceSelectionSeq(): number {
+  return _primarySelectionSeq;
+}
+
 export async function selectPrimaryRemoteVoiceProvider(deviceId: string | null): Promise<void> {
+  const epoch = _refreshEpoch;
+  const selectionSeq = ++_primarySelectionSeq;
   const prev = _state.primaryDeviceId;
   _state = { ..._state, primaryDeviceId: deviceId, fallbackNotice: null };
   emitState();
@@ -569,17 +577,19 @@ export async function selectPrimaryRemoteVoiceProvider(deviceId: string | null):
       await saveFn(deviceId);
     }
   } catch (err) {
-    _state = { ..._state, primaryDeviceId: prev };
-    emitState();
+    if (epoch === _refreshEpoch && selectionSeq === _primarySelectionSeq) {
+      _state = { ..._state, primaryDeviceId: prev };
+      emitState();
+    }
     throw err;
   }
 }
 
 export function applyConfirmedPrimaryRemoteVoiceProvider(deviceId: string | null): void {
-  if (_state.primaryDeviceId === deviceId && _state.fallbackNotice === null) {
+  if (_state.primaryDeviceId === deviceId) {
     return;
   }
-  _state = { ..._state, primaryDeviceId: deviceId, fallbackNotice: null };
+  _state = { ..._state, primaryDeviceId: deviceId };
   emitState();
 }
 

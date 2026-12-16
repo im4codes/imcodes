@@ -411,5 +411,46 @@ describe('PC App Qwen3-ASR region-aware mirrors, sticky promotion, persistence, 
       status: { ...baseStatus, mlxSupported: false, localAsrSupported: true, executionProvider: 'directml', vramMb: null },
       persistedDecision: null,
     })).toBe(true);
+    expect(shouldOfferHighAccuracyAsrUpgrade({
+      platform: 'win32',
+      totalMemoryBytes: 32 * 1024 ** 3,
+      status: {
+        ...baseStatus,
+        mlxSupported: false,
+        localAsrSupported: true,
+        executionProvider: 'system',
+        probedExecutionProvider: 'directml',
+        vramMb: null,
+      },
+      persistedDecision: null,
+    })).toBe(true);
+
+    // Linux: requires probed CUDA accelerator; CPU-only must NOT prompt
+    expect(shouldOfferHighAccuracyAsrUpgrade({
+      platform: 'linux',
+      totalMemoryBytes: 32 * 1024 ** 3,
+      status: {
+        ...baseStatus,
+        mlxSupported: false,
+        localAsrSupported: true,
+        executionProvider: 'system',
+        probedExecutionProvider: 'cpu',
+        vramMb: 0,
+      },
+      persistedDecision: null,
+    })).toBe(false);
+    expect(shouldOfferHighAccuracyAsrUpgrade({
+      platform: 'linux',
+      totalMemoryBytes: 32 * 1024 ** 3,
+      status: {
+        ...baseStatus,
+        mlxSupported: false,
+        localAsrSupported: true,
+        executionProvider: 'system',
+        probedExecutionProvider: 'cuda',
+        vramMb: 8192,
+      },
+      persistedDecision: null,
+    })).toBe(true);
   });
 });

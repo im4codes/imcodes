@@ -66,11 +66,15 @@ import {
   useNonPcSharedVoiceRefresh,
 } from '../src/components/SharedVoiceUpgradePrompt.js';
 import {
+  applyConfirmedPrimaryRemoteVoiceProvider,
   getRemoteVoiceState,
   isWebMicPermissionKnownGranted,
   markWebMicPermissionKnownGranted,
   refreshRemoteVoiceProviders,
   resetRemoteVoiceClientForTesting,
+  selectPrimaryRemoteVoiceProvider,
+  setRemoteVoiceFallbackNotice,
+  subscribeRemoteVoiceState,
 } from '../src/remote-voice-client.js';
 import { SUPPORTED_LOCALES } from '../src/i18n/locales/index.js';
 
@@ -699,6 +703,168 @@ describe('SharedVoiceUpgradePrompt — mobile/web high-accuracy shared voice pro
     expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-17b');
     expect(screen.queryByTestId('shared-voice-upgrade-prompt')).toBeNull();
     viewFailB.unmount();
+  });
+
+  it('prevents late cross-account PUT rollback after B manual reselection, invalidates retry on manual reselection, and preserves fallbackNotice in applyConfirmedPrimaryRemoteVoiceProvider', async () => {
+    // 1. applyConfirmedPrimaryRemoteVoiceProvider preserves fallbackNotice & mic cache, and is no-op on identical primary
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: 'pc-init',
+      providers: [makeProvider({ deviceId: 'pc-init' }), makeProvider({ deviceId: 'pc-next' })],
+      fallbackNotice: 'keep_fallback_notice',
+    });
+    markWebMicPermissionKnownGranted(true);
+    let emits = 0;
+    const unsub = subscribeRemoteVoiceState(() => {
+      emits += 1;
+    });
+    applyConfirmedPrimaryRemoteVoiceProvider('pc-init');
+    expect(emits).toBe(0);
+    expect(getRemoteVoiceState().fallbackNotice).toBe('keep_fallback_notice');
+
+    applyConfirmedPrimaryRemoteVoiceProvider('pc-next');
+    expect(emits).toBe(1);
+    expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-next');
+    expect(getRemoteVoiceState().fallbackNotice).toBe('keep_fallback_notice');
+    expect(isWebMicPermissionKnownGranted()).toBe(true);
+    unsub();
+
+    // 2. Account B loads pc-B06, user manually switches to null (local) and pc-B09 while A's PUT is hanging,
+    //    B sets B-notice, then A's PUT rejects -> neither B's primary nor B's fallbackNotice may be rolled back!
+    for (const targetManualPrimary of [null, 'pc-b-09'] as const) {
+      cleanup();
+      apiMocks.fetchRemoteVoiceProviders.mockReset();
+      apiMocks.savePrimaryRemoteVoiceProvider.mockReset();
+      syncAppVoiceClientIdentity(null);
+
+      let tag = 'acct-A';
+      apiMocks.fetchRemoteVoiceProviders.mockImplementation(async () => {
+        if (tag === 'acct-A') {
+          return {
+            primaryDeviceId: 'old-a-pc',
+            providers: [
+              makeProvider({ deviceId: 'old-a-pc', displayName: 'Old A 0.6B', model: 'qwen3-0.6b', modelLabel: 'Qwen3-ASR 0.6B' }),
+              makeProvider({ deviceId: 'pc-a-17b', displayName: 'Only A 1.7B' }),
+            ],
+          };
+        }
+        return {
+          primaryDeviceId: 'pc-b-06',
+          providers: [
+            makeProvider({ deviceId: 'pc-b-06', displayName: 'B 0.6B', model: 'qwen3-0.6b', modelLabel: 'Qwen3-ASR 0.6B' }),
+            makeProvider({ deviceId: 'pc-b-09', displayName: 'B 1.7B Other' }),
+          ],
+        };
+      });
+      let rejectAPutLate!: (err: Error) => void;
+      apiMocks.savePrimaryRemoteVoiceProvider
+        .mockImplementationOnce(() => new Promise((_, rej) => { rejectAPutLate = rej; }))
+        .mockImplementation(async (id) => ({ ok: true, primaryDeviceId: id }));
+
+      const host = render(<TestAppVoiceHost auth={{ userId: 'acct-A', baseUrl: 'https://srv.example' }} />);
+      await waitFor(() => expect(screen.getByText('settings.shared_voice_upgrade_desc:Only A 1.7B:Qwen3-ASR 1.7B')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('shared-voice-upgrade-switch'));
+      await waitFor(() => expect(apiMocks.savePrimaryRemoteVoiceProvider).toHaveBeenCalledTimes(1));
+
+      tag = 'acct-B';
+      host.rerender(<TestAppVoiceHost auth={{ userId: 'acct-B', baseUrl: 'https://srv.example' }} />);
+      await waitFor(() => expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-b-06'));
+
+      // B manually selects local (null) or another device (pc-B09) via Settings/VoiceOverlay, then sets B-notice
+      await selectPrimaryRemoteVoiceProvider(targetManualPrimary);
+      setRemoteVoiceFallbackNotice('B-notice');
+      expect(getRemoteVoiceState().primaryDeviceId).toBe(targetManualPrimary);
+
+      // Now A's stale PUT rejects -> must NOT revert B back to pc-b-06 or wipe B-notice!
+      rejectAPutLate(new Error('late_a_put_fail'));
+      await new Promise((r) => setTimeout(r, 10));
+      expect(getRemoteVoiceState().primaryDeviceId).toBe(targetManualPrimary);
+      expect(getRemoteVoiceState().fallbackNotice).toBe('B-notice');
+      host.unmount();
+    }
+
+    // 3. Same-account bounded readback retry must invalidate cleanly if user manually switches BEFORE or DURING retry
+    vi.useFakeTimers();
+    vi.setSystemTime(300_000);
+    for (const whenManualSwitch of ['before_retry', 'during_inflight_retry'] as const) {
+      cleanup();
+      apiMocks.fetchRemoteVoiceProviders.mockReset();
+      apiMocks.savePrimaryRemoteVoiceProvider.mockReset();
+      syncAppVoiceClientIdentity(null);
+
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: null,
+        providers: [
+          makeProvider({ deviceId: 'pc-a', displayName: 'PC A' }),
+          makeProvider({ deviceId: 'pc-other', displayName: 'PC Other' }),
+        ],
+      });
+
+      let resolveStaleGet!: (snap: RemoteVoiceProvidersSnapshot) => void;
+      let resolveInFlightRetryGet!: (snap: RemoteVoiceProvidersSnapshot) => void;
+      apiMocks.fetchRemoteVoiceProviders
+        .mockImplementationOnce(() => new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveStaleGet = res; }))
+        .mockRejectedValueOnce(new Error('readback_3_fail'))
+        .mockImplementationOnce(() => (
+          whenManualSwitch === 'during_inflight_retry'
+            ? new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveInFlightRetryGet = res; })
+            : Promise.resolve({
+                primaryDeviceId: null,
+                providers: [
+                  makeProvider({ deviceId: 'pc-a', displayName: 'PC A' }),
+                  makeProvider({ deviceId: 'pc-other', displayName: 'PC Other' }),
+                ],
+              })
+        ));
+
+      let resolveCardPut!: (res: { ok: boolean; primaryDeviceId: string | null }) => void;
+      apiMocks.savePrimaryRemoteVoiceProvider
+        .mockImplementationOnce(() => new Promise((res) => { resolveCardPut = res; }))
+        .mockImplementation(async (id) => ({ ok: true, primaryDeviceId: id }));
+
+      const retryView = render(<SharedVoiceUpgradePrompt userId="u-override" baseUrl="https://srv.example" />);
+      fireEvent.click(screen.getByTestId('shared-voice-upgrade-switch'));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      const staleGet = refreshRemoteVoiceProviders();
+      resolveStaleGet({
+        primaryDeviceId: null,
+        providers: [
+          makeProvider({ deviceId: 'pc-a', displayName: 'PC A' }),
+          makeProvider({ deviceId: 'pc-other', displayName: 'PC Other' }),
+        ],
+      });
+      await staleGet;
+      resolveCardPut({ ok: true, primaryDeviceId: 'pc-a' });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+      expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-a');
+
+      const manualChoice = whenManualSwitch === 'before_retry' ? null : 'pc-other';
+      if (whenManualSwitch === 'before_retry') {
+        await selectPrimaryRemoteVoiceProvider(manualChoice);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(SHARED_VOICE_POST_SAVE_SYNC_RETRY_DELAYS_MS[0] + 200);
+        });
+        expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(2);
+      } else {
+        // Trigger retry #4 so it is in-flight, THEN user manually selects 'pc-other' while retry #4 is awaiting
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(SHARED_VOICE_POST_SAVE_SYNC_RETRY_DELAYS_MS[0]);
+        });
+        expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(3);
+        await selectPrimaryRemoteVoiceProvider(manualChoice);
+        // Retry #4 now resolves late with stale primary: pc-a -> must be ignored because selection moved to 'pc-other'
+        resolveInFlightRetryGet({
+          primaryDeviceId: 'pc-a',
+          providers: [
+            makeProvider({ deviceId: 'pc-a', displayName: 'PC A' }),
+            makeProvider({ deviceId: 'pc-other', displayName: 'PC Other' }),
+          ],
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+      }
+      expect(getRemoteVoiceState().primaryDeviceId).toBe(manualChoice);
+      retryView.unmount();
+    }
   });
 
   it('dismisses and closes reliably in-memory even when localStorage.setItem throws QuotaExceededError', async () => {

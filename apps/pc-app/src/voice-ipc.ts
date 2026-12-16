@@ -1031,6 +1031,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       ? {
           localAsrSupported,
           executionProvider: activeBackend === 'system' ? ('system' as const) : cachedWinProvider,
+          probedExecutionProvider: localAsrSupported ? cachedWinProvider : null,
           gpuName: cachedWinGpuName,
           vramMb: cachedWinVramMb,
           ...(isWin32
@@ -1045,6 +1046,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       : {
           localAsrSupported,
           executionProvider: activeBackend === 'system' ? ('system' as const) : ('mlx' as const),
+          probedExecutionProvider: mlxSupported ? ('mlx' as const) : null,
         };
 
     if (downloadingVariant) {

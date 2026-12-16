@@ -52,6 +52,7 @@ export interface PcAppSpeechModelStatus {
   mlxSupported: boolean;
   localAsrSupported?: boolean;
   executionProvider?: 'mlx' | 'directml' | 'cuda' | 'cpu' | 'system';
+  probedExecutionProvider?: 'mlx' | 'directml' | 'cuda' | 'cpu' | null;
   gpuName?: string | null;
   vramMb?: number | null;
   lowVramWarning?: boolean;
@@ -872,10 +873,13 @@ export function shouldOfferHighAccuracyAsrUpgrade(input: {
   }
   const backendSupported = Boolean(status.mlxSupported || status.localAsrSupported);
   if (!backendSupported) return false;
+  const resolvedProvider = status.probedExecutionProvider ?? status.executionProvider;
   if (platform === 'win32') {
     const vramOk = typeof status.vramMb === 'number' && status.vramMb >= WIN32_GPU_MIN_VRAM_MB;
-    const gpuAccelerated = status.executionProvider === 'directml' || status.executionProvider === 'cuda';
+    const gpuAccelerated = resolvedProvider === 'directml' || resolvedProvider === 'cuda';
     if (!vramOk && !gpuAccelerated) return false;
+  } else if (platform === 'linux') {
+    if (resolvedProvider !== 'cuda') return false;
   }
   return true;
 }

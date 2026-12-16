@@ -3437,46 +3437,79 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     expect(relaunchDismissBox).not.toHaveBeenCalled();
     await shellDismiss2.dispose();
 
-    // Case 6: Linux >16 GiB with capable ONNX helper (CUDA & CPU) -> prompts non-blockingly, switches to qwen3-1.7b, preserves Linux menu absence
+    // Case 6: Linux >16 GiB with CUDA ONNX helper prompts non-blockingly (even when selectedModel=system), switches to qwen3-1.7b, and keeps voice:menu absent; Linux CPU-only stays silent
     const linuxBin = path.join(tempDir, 'imcodes-speech-linux');
     writeFileSync(linuxBin, '#!/bin/sh\necho ok\n', { mode: 0o755 });
-    for (const provider of ['cuda', 'cpu'] as const) {
-      const dirLinuxOk = mkdtempSync(path.join(tempDir, `linux-${provider}-ok-`));
-      const linuxMenus: Electron.MenuItemConstructorOptions[][] = [];
-      const linuxOkBox = vi.fn(async () => ({ response: 1 }));
-      const shellLinuxOk = createPcAppShell({
-        platform: 'linux',
-        appName: 'IM.codes',
-        userDataDir: dirLinuxOk,
-        getTotalMemoryBytes: () => 32 * 1024 ** 3,
-        voiceDeps: {
-          linuxSpeechHelperPath: linuxBin,
-          linuxProvider: provider,
-          runHelperAsync: async () => JSON.stringify({
-            ok: true,
-            localAsrSupported: true,
-            provider,
-            cudaEligible: provider === 'cuda',
-            vramMb: provider === 'cuda' ? 8192 : 0,
-          }),
-          spawnHelper: stubSpawnHelper,
-          speechModelsDir: modelsDir,
-          manifests,
-        },
-        createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences }),
-        createPromptWindow: () => { throw new Error('unused'); },
-        setApplicationMenu: (template) => { linuxMenus.push(template); },
-        openExternal: () => {},
-        showSaveDialogSync: () => undefined,
-        showMessageBox: linuxOkBox,
-      });
-      await shellLinuxOk.ensureWindow();
-      await vi.waitFor(() => expect(linuxOkBox).toHaveBeenCalledTimes(1));
-      await vi.waitFor(() => expect(shellLinuxOk.voice.getSpeechModelStatusSync().selectedModel).toBe('qwen3-1.7b'));
-      expect(new PcAppHighAccuracyPromptStore(dirLinuxOk).load()).toBe('accepted');
-      expect(linuxMenus.every((m) => findMenuItem(m, 'voice:menu') === undefined)).toBe(true);
-      await shellLinuxOk.dispose();
-    }
+    const dirLinuxCuda = mkdtempSync(path.join(tempDir, 'linux-cuda-ok-'));
+    const linuxMenus: Electron.MenuItemConstructorOptions[][] = [];
+    const linuxCudaBox = vi.fn(async () => ({ response: 1 }));
+    const shellLinuxCuda = createPcAppShell({
+      platform: 'linux',
+      appName: 'IM.codes',
+      userDataDir: dirLinuxCuda,
+      getTotalMemoryBytes: () => 32 * 1024 ** 3,
+      voiceDeps: {
+        linuxSpeechHelperPath: linuxBin,
+        linuxProvider: 'cuda',
+        runHelperAsync: async () => JSON.stringify({
+          ok: true,
+          localAsrSupported: true,
+          provider: 'cuda',
+          cudaEligible: true,
+          vramMb: 8192,
+        }),
+        spawnHelper: stubSpawnHelper,
+        speechModelsDir: modelsDir,
+        manifests,
+      },
+      createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences }),
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: (template) => { linuxMenus.push(template); },
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: linuxCudaBox,
+    });
+    await shellLinuxCuda.ensureWindow();
+    await vi.waitFor(() => expect(linuxCudaBox).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(shellLinuxCuda.voice.getSpeechModelStatusSync().selectedModel).toBe('qwen3-1.7b'));
+    expect(new PcAppHighAccuracyPromptStore(dirLinuxCuda).load()).toBe('accepted');
+    expect(linuxMenus.every((m) => findMenuItem(m, 'voice:menu') === undefined)).toBe(true);
+    await shellLinuxCuda.dispose();
+
+    const dirLinuxCpu = mkdtempSync(path.join(tempDir, 'linux-cpu-silent-'));
+    const linuxCpuBox = vi.fn(async () => ({ response: 1 }));
+    const shellLinuxCpu = createPcAppShell({
+      platform: 'linux',
+      appName: 'IM.codes',
+      userDataDir: dirLinuxCpu,
+      getTotalMemoryBytes: () => 32 * 1024 ** 3,
+      voiceDeps: {
+        linuxSpeechHelperPath: linuxBin,
+        linuxProvider: 'cpu',
+        runHelperAsync: async () => JSON.stringify({
+          ok: true,
+          localAsrSupported: true,
+          provider: 'cpu',
+          cudaEligible: false,
+          vramMb: 0,
+        }),
+        speechModelsDir: modelsDir,
+        manifests,
+      },
+      createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences }),
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: linuxCpuBox,
+    });
+    await shellLinuxCpu.ensureWindow();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(linuxCpuBox).not.toHaveBeenCalled();
+    expect(shellLinuxCpu.voice.getSpeechModelStatusSync().localAsrSupported).toBe(true);
+    expect(shellLinuxCpu.voice.getSpeechModelStatusSync().probedExecutionProvider).toBe('cpu');
+    expect(shellLinuxCpu.voice.getSpeechModelStatusSync().selectedModel).toBe('system');
+    await shellLinuxCpu.dispose();
 
     // Case 7: Linux >16 GiB without helper / localAsrSupported=false -> stays silent and never prompts
     const dirLinuxNoHelper = mkdtempSync(path.join(tempDir, 'linux-nohelper-'));

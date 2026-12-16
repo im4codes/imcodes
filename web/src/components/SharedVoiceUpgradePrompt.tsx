@@ -10,6 +10,7 @@ import { isPcAppDesktop } from '../native-platform.js';
 import { getLocalPcAppRemoteDeviceId } from '../remote-voice-provider.js';
 import {
   applyConfirmedPrimaryRemoteVoiceProvider,
+  getRemoteVoiceSelectionSeq,
   getRemoteVoiceState,
   refreshRemoteVoiceProviders,
   resetRemoteVoiceClientForTesting,
@@ -32,6 +33,10 @@ export const NON_PC_VOICE_REFRESH_THROTTLE_MS = 15_000;
 export const NON_PC_VOICE_REFRESH_TIMEOUT_MS = 4_000;
 export const SHARED_VOICE_POST_SAVE_SYNC_RETRY_DELAYS_MS = [1_500, 4_000] as const;
 
+function readRemoteVoiceSelectionSeq(): number {
+  return typeof getRemoteVoiceSelectionSeq === 'function' ? getRemoteVoiceSelectionSeq() : 0;
+}
+
 interface VoiceIdentityGeneration {
   epoch: number;
   identityKey: string | null;
@@ -39,11 +44,10 @@ interface VoiceIdentityGeneration {
   activeRefreshController: AbortController | null;
   switchInFlightCount: number;
   deferredRefresh: (() => void) | null;
-  refreshFn: ((opts?: { forceBypassThrottle?: boolean; preserveInFlight?: boolean }) => void) | null;
+  refreshFn: ((opts?: { forceBypassThrottle?: boolean }) => void) | null;
   lastRefreshAt: number;
-  hasResolvedSnapshot: boolean;
-  lastKnownPrimaryDeviceId: string | null;
   confirmedPrimaryDeviceId: string | null;
+  confirmedSelectionSeq: number | null;
   protectConfirmedPrimaryUntilSync: boolean;
   retryTimer: ReturnType<typeof setTimeout> | null;
   retryAttempt: number;
@@ -63,9 +67,8 @@ function createVoiceIdentityGeneration(
     deferredRefresh: null,
     refreshFn: null,
     lastRefreshAt: 0,
-    hasResolvedSnapshot: false,
-    lastKnownPrimaryDeviceId: null,
     confirmedPrimaryDeviceId: null,
+    confirmedSelectionSeq: null,
     protectConfirmedPrimaryUntilSync: false,
     retryTimer: null,
     retryAttempt: 0,
@@ -83,6 +86,15 @@ function clearGenRetryTimer(gen: VoiceIdentityGeneration): void {
   }
 }
 
+function clearConfirmedPrimaryProtection(gen: VoiceIdentityGeneration): void {
+  gen.protectConfirmedPrimaryUntilSync = false;
+  gen.confirmedPrimaryDeviceId = null;
+  gen.confirmedSelectionSeq = null;
+  gen.retryAttempt = 0;
+  gen.scheduleRetryFn = null;
+  clearGenRetryTimer(gen);
+}
+
 function abortGenRefreshController(gen: VoiceIdentityGeneration): void {
   if (gen.activeRefreshController) {
     gen.activeRefreshController.abort();
@@ -95,8 +107,7 @@ function deactivateVoiceIdentityGeneration(gen: VoiceIdentityGeneration): void {
   abortGenRefreshController(gen);
   gen.deferredRefresh = null;
   gen.refreshFn = null;
-  gen.scheduleRetryFn = null;
-  clearGenRetryTimer(gen);
+  clearConfirmedPrimaryProtection(gen);
 }
 
 export function buildVoiceClientIdentityKey(
@@ -117,8 +128,7 @@ export function syncAppVoiceClientIdentity(nextIdentityKey: string | null): void
       || _currentGen.deferredRefresh !== null
       || _currentGen.switchInFlightCount > 0
       || _currentGen.confirmedPrimaryDeviceId !== null
-      || _currentGen.retryTimer !== null
-      || _currentGen.hasResolvedSnapshot;
+      || _currentGen.retryTimer !== null;
     if (hadState) {
       deactivateVoiceIdentityGeneration(_currentGen);
       _nextAppEpoch += 1;
@@ -148,12 +158,11 @@ export function useNonPcSharedVoiceRefresh(input: {
     if (!gen.active || gen.identityKey !== identityKey) {
       return;
     }
-    const triggerRefresh = (opts?: { forceBypassThrottle?: boolean; preserveInFlight?: boolean }) => {
+    const triggerRefresh = (opts?: { forceBypassThrottle?: boolean }) => {
       if (!gen.active || _currentGen !== gen) {
         return;
       }
       const forceBypassThrottle = opts?.forceBypassThrottle === true;
-      const preserveInFlight = opts?.preserveInFlight === true;
       const now = Date.now();
       if (
         !forceBypassThrottle
@@ -164,9 +173,6 @@ export function useNonPcSharedVoiceRefresh(input: {
       }
       if (gen.switchInFlightCount > 0) {
         gen.deferredRefresh = () => triggerRefresh(opts);
-        return;
-      }
-      if (preserveInFlight && gen.activeRefreshController) {
         return;
       }
       abortGenRefreshController(gen);
@@ -181,27 +187,23 @@ export function useNonPcSharedVoiceRefresh(input: {
         if (!gen.active || _currentGen !== gen || controller.signal.aborted) {
           return;
         }
+        if (gen.confirmedSelectionSeq !== null && readRemoteVoiceSelectionSeq() !== gen.confirmedSelectionSeq) {
+          clearConfirmedPrimaryProtection(gen);
+          return;
+        }
         const receivedSnapshot = after.fetchedAt > preFetchedAt || after.providers.length > 0;
-        if (receivedSnapshot) {
-          gen.hasResolvedSnapshot = true;
-          if (gen.protectConfirmedPrimaryUntilSync) {
-            if (after.primaryDeviceId === gen.confirmedPrimaryDeviceId) {
-              gen.protectConfirmedPrimaryUntilSync = false;
-              clearGenRetryTimer(gen);
-              gen.lastKnownPrimaryDeviceId = after.primaryDeviceId;
-            } else if (gen.confirmedPrimaryDeviceId !== null) {
-              if (gen.retryTimer !== null) {
-                applyConfirmedPrimaryRemoteVoiceProvider(gen.confirmedPrimaryDeviceId);
-              } else {
-                // Bounded readback retries already finished and a fresh foreground/online refresh
-                // succeeded from server later; accept the latest authoritative primary.
-                gen.protectConfirmedPrimaryUntilSync = false;
-                gen.confirmedPrimaryDeviceId = null;
-                gen.lastKnownPrimaryDeviceId = after.primaryDeviceId;
-              }
+        if (receivedSnapshot && gen.protectConfirmedPrimaryUntilSync) {
+          if (after.primaryDeviceId === gen.confirmedPrimaryDeviceId) {
+            gen.protectConfirmedPrimaryUntilSync = false;
+            clearGenRetryTimer(gen);
+          } else if (gen.confirmedPrimaryDeviceId !== null) {
+            if (gen.retryTimer !== null) {
+              applyConfirmedPrimaryRemoteVoiceProvider(gen.confirmedPrimaryDeviceId);
+            } else {
+              // Bounded readback retries already finished and a fresh foreground/online refresh
+              // succeeded from server later; accept the latest authoritative primary.
+              clearConfirmedPrimaryProtection(gen);
             }
-          } else {
-            gen.lastKnownPrimaryDeviceId = after.primaryDeviceId;
           }
         }
       }).finally(() => {
@@ -354,12 +356,14 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
   activeUserRef.current = userId;
   const identityEpochRef = useRef(0);
   const syncAbortRef = useRef<AbortController | null>(null);
+  const confirmedSelectionSeqRef = useRef<number | null>(null);
   const [confirmedPrimaryDeviceId, setConfirmedPrimaryDeviceId] = useState<string | null>(null);
 
   useEffect(() => {
     identityEpochRef.current += 1;
     syncAbortRef.current?.abort();
     syncAbortRef.current = null;
+    confirmedSelectionSeqRef.current = null;
     setSwitching(false);
     setPendingTarget(null);
     setConfirmedPrimaryDeviceId(null);
@@ -370,17 +374,34 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
   useEffect(() => () => {
     syncAbortRef.current?.abort();
     syncAbortRef.current = null;
-    clearGenRetryTimer(_currentGen);
+    confirmedSelectionSeqRef.current = null;
+    clearConfirmedPrimaryProtection(_currentGen);
   }, []);
 
   useEffect(() => {
     if (typeof subscribeRemoteVoiceState !== 'function') return;
     const unsub = subscribeRemoteVoiceState((nextState) => {
       const gen = _currentGen;
+      const currentSeq = readRemoteVoiceSelectionSeq();
+      if (
+        (confirmedSelectionSeqRef.current !== null && currentSeq !== confirmedSelectionSeqRef.current)
+        || (gen.confirmedSelectionSeq !== null && currentSeq !== gen.confirmedSelectionSeq)
+      ) {
+        // Another entry point (SharedVoiceSection / VoiceOverlay / another account) issued a newer selection:
+        // cancel any stale readback/retry/confirmation state immediately.
+        confirmedSelectionSeqRef.current = null;
+        syncAbortRef.current?.abort();
+        syncAbortRef.current = null;
+        clearConfirmedPrimaryProtection(gen);
+        setConfirmedPrimaryDeviceId(null);
+        setRemoteState(nextState);
+        return;
+      }
       if (
         gen.active
         && gen.protectConfirmedPrimaryUntilSync
         && gen.confirmedPrimaryDeviceId !== null
+        && gen.confirmedSelectionSeq === currentSeq
       ) {
         if (nextState.primaryDeviceId !== gen.confirmedPrimaryDeviceId) {
           applyConfirmedPrimaryRemoteVoiceProvider(gen.confirmedPrimaryDeviceId);
@@ -415,8 +436,13 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
   const localPcDeviceId = typeof getLocalPcAppRemoteDeviceId === 'function'
     ? getLocalPcAppRemoteDeviceId()
     : null;
+  const currentSeqForRender = readRemoteVoiceSelectionSeq();
+  const hasValidConfirmedPrimary =
+    confirmedPrimaryDeviceId !== null
+    && confirmedSelectionSeqRef.current === currentSeqForRender
+    && (_currentGen.confirmedSelectionSeq === null || _currentGen.confirmedSelectionSeq === currentSeqForRender);
   const effectiveRemoteState: RemoteVoiceClientState =
-    confirmedPrimaryDeviceId !== null && remoteState.primaryDeviceId !== confirmedPrimaryDeviceId
+    hasValidConfirmedPrimary && remoteState.primaryDeviceId !== confirmedPrimaryDeviceId
       ? { ...remoteState, primaryDeviceId: confirmedPrimaryDeviceId }
       : remoteState;
   const candidate = selectUpgradeableOwnHighAccuracyProvider(effectiveRemoteState, userId, localPcDeviceId);
@@ -434,8 +460,11 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
     if (switching || remoteState.loading) return;
     const latestState = typeof getRemoteVoiceState === 'function' ? getRemoteVoiceState() : remoteState;
     if (latestState.loading) return;
+    const seqAtClick = readRemoteVoiceSelectionSeq();
+    const clickConfirmedActive =
+      confirmedPrimaryDeviceId !== null && confirmedSelectionSeqRef.current === seqAtClick;
     const latestCandidate = selectUpgradeableOwnHighAccuracyProvider(
-      confirmedPrimaryDeviceId !== null && latestState.primaryDeviceId !== confirmedPrimaryDeviceId
+      clickConfirmedActive && latestState.primaryDeviceId !== confirmedPrimaryDeviceId
         ? { ...latestState, primaryDeviceId: confirmedPrimaryDeviceId }
         : latestState,
       userId,
@@ -448,25 +477,32 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
     const localEpoch = identityEpochRef.current;
     const gen = _currentGen;
     const target = latestCandidate;
+    let switchSelectionSeq: number | null = null;
     const isSameSwitchContext = () =>
       gen.active
       && _currentGen === gen
       && activeIdentityRef.current === switchIdentity
       && activeUserRef.current === switchUser
       && identityEpochRef.current === localEpoch;
+    const isSameSelection = () =>
+      isSameSwitchContext()
+      && switchSelectionSeq !== null
+      && readRemoteVoiceSelectionSeq() === switchSelectionSeq;
 
     setPendingTarget(target);
     setSwitching(true);
     setErrorText(null);
 
     abortGenRefreshController(gen);
-    clearGenRetryTimer(gen);
+    clearConfirmedPrimaryProtection(gen);
+    confirmedSelectionSeqRef.current = null;
+    setConfirmedPrimaryDeviceId(null);
     gen.switchInFlightCount += 1;
     let ranPostSaveSync = false;
     let postSaveSyncCtrl: AbortController | null = null;
 
     const scheduleBoundedPostSaveRetry = () => {
-      if (!isSameSwitchContext()) return;
+      if (!isSameSelection()) return;
       if (gen.retryTimer !== null) return;
       if (gen.retryAttempt >= SHARED_VOICE_POST_SAVE_SYNC_RETRY_DELAYS_MS.length) {
         return;
@@ -476,7 +512,7 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
       clearGenRetryTimer(gen);
       gen.retryTimer = setTimeout(() => {
         gen.retryTimer = null;
-        if (!isSameSwitchContext()) return;
+        if (!isSameSelection()) return;
         const retryCtrl = new AbortController();
         syncAbortRef.current = retryCtrl;
         void refreshRemoteVoiceProviders({
@@ -486,13 +522,11 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
           if (syncAbortRef.current === retryCtrl) {
             syncAbortRef.current = null;
           }
-          if (!isSameSwitchContext() || retryCtrl.signal.aborted) return;
+          if (!isSameSelection() || retryCtrl.signal.aborted) return;
           if (afterRetry.primaryDeviceId === target.deviceId) {
             if (!afterRetry.loading) {
               gen.protectConfirmedPrimaryUntilSync = false;
             }
-            gen.lastKnownPrimaryDeviceId = target.deviceId;
-            gen.hasResolvedSnapshot = true;
             return;
           }
           applyConfirmedPrimaryRemoteVoiceProvider(target.deviceId);
@@ -503,15 +537,17 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
     gen.scheduleRetryFn = scheduleBoundedPostSaveRetry;
 
     try {
-      await selectPrimaryRemoteVoiceProvider(target.deviceId);
-      if (!isSameSwitchContext()) {
+      const switchPromise = selectPrimaryRemoteVoiceProvider(target.deviceId);
+      switchSelectionSeq = readRemoteVoiceSelectionSeq();
+      await switchPromise;
+      if (!isSameSelection()) {
         return;
       }
 
-      // PUT succeeded for this generation: persist confirmed primary before reconciling any overlapping GET.
+      // PUT succeeded and still matches latest selection: persist confirmed primary before reconciling overlapping GET.
+      confirmedSelectionSeqRef.current = switchSelectionSeq;
+      gen.confirmedSelectionSeq = switchSelectionSeq;
       gen.confirmedPrimaryDeviceId = target.deviceId;
-      gen.lastKnownPrimaryDeviceId = target.deviceId;
-      gen.hasResolvedSnapshot = true;
       gen.retryAttempt = 0;
       setConfirmedPrimaryDeviceId(target.deviceId);
 
@@ -526,7 +562,7 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
           timeoutMs: NON_PC_VOICE_REFRESH_TIMEOUT_MS,
           signal: postSaveSyncCtrl.signal,
         });
-        if (!isSameSwitchContext()) {
+        if (!isSameSelection()) {
           return;
         }
         if (
@@ -536,35 +572,22 @@ export function SharedVoiceUpgradePrompt({ userId = null, baseUrl = null }: Shar
           if (!afterSync.loading) {
             gen.protectConfirmedPrimaryUntilSync = false;
           }
-          gen.lastKnownPrimaryDeviceId = target.deviceId;
         } else {
           // Post-save readback failed/timed out or returned a stale primary; restore confirmed primary
-          // locally without resetting active capture or repeating PUT, and schedule bounded readback retries.
+          // locally without resetting active capture, fallbackNotice, or repeating PUT.
           applyConfirmedPrimaryRemoteVoiceProvider(target.deviceId);
           scheduleBoundedPostSaveRetry();
         }
       }
-      if (isSameSwitchContext()) {
+      if (isSameSelection()) {
         setPendingTarget(null);
       }
     } catch {
-      if (isSameSwitchContext()) {
+      // Stale cross-account or superseded PUT rollbacks are already prevented in remote-voice-client.ts
+      // via _refreshEpoch & _primarySelectionSeq; only surface inline error when still on this exact selection.
+      if (isSameSelection()) {
         setPendingTarget(null);
         setErrorText(t('settings.shared_voice_upgrade_error'));
-      } else if (_currentGen !== gen) {
-        // Account/server changed while old generation PUT rejected and remote-voice-client rolled back primaryDeviceId.
-        // Restore or refresh ONLY on the active generation without cancelling any live in-flight GET on it.
-        const activeGen = _currentGen;
-        if (!activeGen.active || activeGen.identityKey === null) {
-          resetRemoteVoiceClientForTesting();
-        } else if (activeGen.hasResolvedSnapshot) {
-          applyConfirmedPrimaryRemoteVoiceProvider(
-            activeGen.confirmedPrimaryDeviceId ?? activeGen.lastKnownPrimaryDeviceId,
-          );
-        } else {
-          applyConfirmedPrimaryRemoteVoiceProvider(null);
-          activeGen.refreshFn?.({ forceBypassThrottle: true, preserveInFlight: true });
-        }
       }
     } finally {
       if (syncAbortRef.current === postSaveSyncCtrl) {
