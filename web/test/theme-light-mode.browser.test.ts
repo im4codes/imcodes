@@ -5056,10 +5056,11 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     const browser = await chromium.launch({ executablePath, args: ['--no-sandbox'] });
     try {
       const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
       await page.setContent(`<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;"></body></html>`);
       await page.addStyleTag({ content: baseCss });
       await page.addStyleTag({ content: rdWorkspaceCss });
-      await page.addStyleTag({ content: lightCss });
+      const lightStyleHandle = await page.addStyleTag({ content: lightCss });
 
       const waitFrame = () => page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
 
@@ -5405,6 +5406,13 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
       await waitFrame();
       const darkControlChecks = await measureControls();
+      await page.evaluate((el) => {
+        (el as HTMLStyleElement).disabled = true;
+        document.documentElement.removeAttribute('data-theme');
+      }, lightStyleHandle);
+      await waitFrame();
+      const trueDarkBaselineChecks = await measureControls();
+      expect(darkControlChecks, 'Dark RD controls must exactly match true-dark baseline with zero styles-light.css leakage').toEqual(trueDarkBaselineChecks);
       expect(darkControlChecks.standaloneStageBg, 'Dark standalone stage must remain dark').toBeLessThan(0.08);
       for (const key of ['hdrBtn', 'tabBtn', 'ctrlBtn', 'diagSpan', 'res4kSmall', 'localRowName', 'localRowSize'] as const) {
         expect(darkControlChecks[key].ratio, `Dark ${key} contrast regressed < 4.5`).toBeGreaterThanOrEqual(4.5);
