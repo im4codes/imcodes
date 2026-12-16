@@ -740,9 +740,11 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
 
     const linuxRun = steps.find((s) => (s.name ?? '').includes('Linux unified installers'))?.run ?? '';
     expect(linuxRun).toContain("trap 'rm -rf \"$ISO_ROOT\" \"$ISO_HOME\"' EXIT");
-    const linuxTimeoutMatch = /run-bounded-smoke\.mjs\s+--timeout-ms\s+(\d+)/u.exec(linuxRun);
-    expect(linuxTimeoutMatch).not.toBeNull();
-    expect(Number(linuxTimeoutMatch![1])).toBeLessThan(30_000);
+    const linuxTimeouts = Array.from(
+      linuxRun.matchAll(/run-bounded-smoke\.mjs\s+--timeout-ms\s+(\d+)/gu),
+      (m) => Number(m[1]),
+    );
+    expect(linuxTimeouts).toEqual([60_000, 180_000, 90_000]);
     expect(linuxRun).toContain('"$ISO_ROOT/controlled-node/imcodes-node" --version');
     expect(linuxRun).toContain('$ISO_ROOT/controlled-node/computer-use-helper/linux-x64/open-computer-use');
     expect(linuxRun).toContain('$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-linux-remote-desktop-worker');

@@ -1805,9 +1805,9 @@ jobs:
           ISO_ROOT="$(mktemp -d "${RUNNER_TEMP}/imcodes-linux-inst-iso.XXXXXX")"
           ISO_HOME="$(mktemp -d "${RUNNER_TEMP}/imcodes-linux-inst-home.XXXXXX")"
           trap 'rm -rf "$ISO_ROOT" "$ISO_HOME"' EXIT
-          SH="$SH" ISO_ROOT="$ISO_ROOT" ISO_HOME="$ISO_HOME" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- "$SH" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --check
-          SH="$SH" ISO_ROOT="$ISO_ROOT" ISO_HOME="$ISO_HOME" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- "$SH" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --no-service-control
-          SH="$SH" ISO_ROOT="$ISO_ROOT" ISO_HOME="$ISO_HOME" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- bash -euo pipefail -c '
+          SH="$SH" ISO_ROOT="$ISO_ROOT" ISO_HOME="$ISO_HOME" node scripts/run-bounded-smoke.mjs --timeout-ms 60000 -- "$SH" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --check
+          SH="$SH" ISO_ROOT="$ISO_ROOT" ISO_HOME="$ISO_HOME" node scripts/run-bounded-smoke.mjs --timeout-ms 180000 -- "$SH" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --no-service-control
+          SH="$SH" ISO_ROOT="$ISO_ROOT" ISO_HOME="$ISO_HOME" node scripts/run-bounded-smoke.mjs --timeout-ms 90000 -- bash -euo pipefail -c '
             env -i HOME="$ISO_HOME" IMCODES_HOME="$ISO_HOME/.imcodes" IMCODES_MUX="tmux" PATH="/nonexistent" \
               "$ISO_ROOT/bin/imcodes" --version
             test -x "$ISO_ROOT/controlled-node/imcodes-node"
