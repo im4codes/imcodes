@@ -1165,6 +1165,10 @@ class MockH264Transform final : public IMFTransform,
     bool withhold_need_input_after_init = false;
     bool withhold_have_output = false;
     bool suppress_drain_complete = false;
+    bool flood_need_input_events = false;
+    bool queue_output_before_drain_complete = false;
+    bool queue_event_after_drain_complete = false;
+    bool stream_change_on_drain_output = false;
     bool track_codec_api = false;
     bool implement_shutdown = true;
     uint32_t max_frame_height = 0;
@@ -1224,6 +1228,10 @@ class MockH264Transform final : public IMFTransform,
   }
   ULONG refs_at_shutdown() const { return refs_at_shutdown_; }
   ULONG ref_count() const { return refs_.load(); }
+  int flooded_events_returned() const { return flooded_events_returned_; }
+  size_t remaining_events_at_shutdown() const {
+    return remaining_events_at_shutdown_;
+  }
   const std::vector<uint32_t>& set_output_bitrates() const {
     return set_output_bitrates_;
   }
@@ -1415,8 +1423,22 @@ class MockH264Transform final : public IMFTransform,
     }
     if (msg == MFT_MESSAGE_COMMAND_DRAIN) {
       drained_ = true;
+      if (cfg_.queue_output_before_drain_complete ||
+          cfg_.stream_change_on_drain_output) {
+        if (cfg_.async) {
+          QueueEventInternal(METransformHaveOutput, S_OK);
+        } else {
+          ++output_ready_;
+        }
+        if (cfg_.queue_output_before_drain_complete) {
+          ++output_ready_;
+        }
+      }
       if (cfg_.async && !cfg_.suppress_drain_complete) {
         QueueEventInternal(METransformDrainComplete, S_OK);
+      }
+      if (cfg_.async && cfg_.queue_event_after_drain_complete) {
+        QueueEventInternal(METransformNeedInput, S_OK);
       }
     }
     if (msg == MFT_MESSAGE_NOTIFY_START_OF_STREAM && cfg_.async &&
@@ -1475,6 +1497,9 @@ class MockH264Transform final : public IMFTransform,
   }
   HRESULT STDMETHODCALLTYPE ProcessOutput(DWORD, DWORD, MFT_OUTPUT_DATA_BUFFER* out, DWORD* status) override {
     if (status) *status = 0;
+    if (drained_ && cfg_.stream_change_on_drain_output) {
+      return MF_E_TRANSFORM_STREAM_CHANGE;
+    }
     if (FAILED(deferred_process_output_hr_)) {
       const HRESULT hr = deferred_process_output_hr_;
       deferred_process_output_hr_ = S_OK;
@@ -1505,6 +1530,16 @@ class MockH264Transform final : public IMFTransform,
   HRESULT STDMETHODCALLTYPE GetEvent(DWORD, IMFMediaEvent** ev) override {
     if (!ev) return E_POINTER;
     if (events_.empty()) {
+      if (drained_ && cfg_.flood_need_input_events) {
+        ++flooded_events_returned_;
+        Microsoft::WRL::ComPtr<IMFMediaEvent> flooded;
+        if (SUCCEEDED(MFCreateMediaEvent(METransformNeedInput, GUID_NULL, S_OK,
+                                         nullptr, &flooded)) &&
+            flooded) {
+          *ev = flooded.Detach();
+          return S_OK;
+        }
+      }
       if (deferred_have_output_polls_ > 0 &&
           --deferred_have_output_polls_ == 0) {
         QueueEventInternal(METransformHaveOutput, S_OK);
@@ -1579,6 +1614,7 @@ class MockH264Transform final : public IMFTransform,
   HRESULT STDMETHODCALLTYPE Shutdown() override {
     ++shutdown_calls_;
     process_messages_at_shutdown_ = process_messages_.size();
+    remaining_events_at_shutdown_ = events_.size();
     refs_at_shutdown_ = refs_.load();
     return S_OK;
   }
@@ -1615,7 +1651,9 @@ class MockH264Transform final : public IMFTransform,
   bool d3d_manager_bound_ = false;
   std::vector<MFT_MESSAGE_TYPE> process_messages_;
   size_t process_messages_at_shutdown_ = 0;
+  size_t remaining_events_at_shutdown_ = 0;
   ULONG refs_at_shutdown_ = 0;
+  int flooded_events_returned_ = 0;
   int deferred_have_output_polls_ = 0;
   int process_output_error_count_ = 0;
   HRESULT deferred_process_output_hr_ = S_OK;
@@ -4939,14 +4977,29 @@ TEST_F(MfH264EncoderTest,
 
 TEST_F(MfH264EncoderTest,
        HealthyAsyncReconfigureDrainsBeforeEndStreamingAndShutdownWithoutUnbind) {
-  auto run_subcase = [&](bool suppress_drain_complete, const char* session_id) {
-    MockH264Transform::Config hw_cfg{};
-    hw_cfg.async = true;
-    hw_cfg.d3d11_aware = false;
-    hw_cfg.track_codec_api = true;
-    hw_cfg.suppress_drain_complete = suppress_drain_complete;
-    hw_cfg.width = 1920;
-    hw_cfg.height = 1080;
+  auto run_subcase = [&](bool suppress_drain_complete,
+                         bool flood_need_input_events,
+                         bool queue_trailing_event_and_output,
+                         const char* session_id) {
+    MockH264Transform::Config first_cfg{};
+    first_cfg.async = true;
+    first_cfg.d3d11_aware = false;
+    first_cfg.track_codec_api = true;
+    first_cfg.withhold_have_output = queue_trailing_event_and_output;
+    first_cfg.suppress_drain_complete = suppress_drain_complete;
+    first_cfg.flood_need_input_events = flood_need_input_events;
+    first_cfg.queue_output_before_drain_complete =
+        queue_trailing_event_and_output;
+    first_cfg.queue_event_after_drain_complete = queue_trailing_event_and_output;
+    first_cfg.width = 1920;
+    first_cfg.height = 1080;
+
+    MockH264Transform::Config next_cfg{};
+    next_cfg.async = true;
+    next_cfg.d3d11_aware = false;
+    next_cfg.track_codec_api = true;
+    next_cfg.width = 1920;
+    next_cfg.height = 1080;
 
     std::vector<Microsoft::WRL::ComPtr<MockH264Transform>> hw_mfts;
     auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
@@ -4954,7 +5007,8 @@ TEST_F(MfH264EncoderTest,
         [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
           if (!hardware) return false;
           Microsoft::WRL::ComPtr<MockH264Transform> next;
-          next.Attach(new MockH264Transform(hw_cfg));
+          next.Attach(new MockH264Transform(
+              hw_mfts.empty() ? first_cfg : next_cfg));
           hw_mfts.push_back(next);
           *out = next;
           return true;
@@ -4988,6 +5042,10 @@ TEST_F(MfH264EncoderTest,
                                 .set_rtp_timestamp(9'000)
                                 .build();
     ASSERT_EQ(enc.Encode(f1, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    if (queue_trailing_event_and_output) {
+      // Hold f1 in pending_ until Reconfigure()'s COMMAND_DRAIN produces it.
+      EXPECT_EQ(cb.frames.load(), 0);
+    }
 
     // Bump rate to trigger Reconfigure() (1080p30 -> 1080p60).
     webrtc::VideoEncoder::RateControlParameters bump;
@@ -5000,8 +5058,12 @@ TEST_F(MfH264EncoderTest,
                                 .set_timestamp_us(133'333)
                                 .set_rtp_timestamp(12'000)
                                 .build();
+    const auto reconfigure_start = std::chrono::steady_clock::now();
     ASSERT_EQ(enc.Encode(f2, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    const auto reconfigure_elapsed =
+        std::chrono::steady_clock::now() - reconfigure_start;
     ASSERT_EQ(hw_mfts.size(), 2u);
+    EXPECT_LT(reconfigure_elapsed, std::chrono::milliseconds(2'000));
 
     const auto& msgs = hw_mfts[0]->process_messages();
     ASSERT_GE(msgs.size(), 3u);
@@ -5017,6 +5079,15 @@ TEST_F(MfH264EncoderTest,
     // (codec_api_ and event_generator_ were already Reset() beforehand).
     EXPECT_EQ(hw_mfts[0]->refs_at_shutdown(), 4u);
     EXPECT_EQ(hw_mfts[0]->ref_count(), 1u);
+    if (flood_need_input_events) {
+      EXPECT_GT(hw_mfts[0]->flooded_events_returned(), 0);
+    }
+    if (queue_trailing_event_and_output) {
+      // Stopped polling at METransformDrainComplete without searching trailing
+      // events, while still consuming the HaveOutput that arrived before it.
+      EXPECT_EQ(hw_mfts[0]->remaining_events_at_shutdown(), 1u);
+      EXPECT_EQ(cb.frames.load(), 2);
+    }
 
     EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
     EXPECT_EQ(hw_mfts[1]->shutdown_calls(), 1);
@@ -5024,9 +5095,222 @@ TEST_F(MfH264EncoderTest,
     EXPECT_EQ(hw_mfts[1]->ref_count(), 1u);
   };
 
-  run_subcase(/*suppress_drain_complete=*/false, "async-reconfigure-drain-ok");
+  run_subcase(/*suppress_drain_complete=*/false,
+              /*flood_need_input_events=*/false,
+              /*queue_trailing_event_and_output=*/true,
+              "async-reconfigure-drain-ok");
   run_subcase(/*suppress_drain_complete=*/true,
+              /*flood_need_input_events=*/false,
+              /*queue_trailing_event_and_output=*/false,
               "async-reconfigure-drain-bounded-timeout");
+  run_subcase(/*suppress_drain_complete=*/true,
+              /*flood_need_input_events=*/true,
+              /*queue_trailing_event_and_output=*/false,
+              "async-reconfigure-drain-flooded-events-deadline");
+}
+
+TEST_F(MfH264EncoderTest,
+       ReconfigureDrainStreamChangeReleasesOldMftBeforeD3dResetWithoutNestedShutdown) {
+  // CPU-mode hardware MFT subcase (always runs even without D3D11 hardware).
+  {
+    MockH264Transform::Config first_cfg{};
+    first_cfg.async = true;
+    first_cfg.d3d11_aware = false;
+    first_cfg.track_codec_api = true;
+    first_cfg.stream_change_on_drain_output = true;
+    first_cfg.width = 1920;
+    first_cfg.height = 1080;
+
+    MockH264Transform::Config next_cfg{};
+    next_cfg.async = true;
+    next_cfg.d3d11_aware = false;
+    next_cfg.track_codec_api = true;
+    next_cfg.width = 1920;
+    next_cfg.height = 1080;
+
+    std::vector<Microsoft::WRL::ComPtr<MockH264Transform>> hw_mfts;
+    bool reactivated_after_clean_teardown = false;
+    bool saw_unexpected_software_fallback = false;
+    auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->activate_transform =
+        [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+          if (!hardware) {
+            saw_unexpected_software_fallback = true;
+            return false;
+          }
+          if (hw_mfts.size() == 1u) {
+            reactivated_after_clean_teardown =
+                hw_mfts[0]->shutdown_calls() == 1 &&
+                hw_mfts[0]->ref_count() == 1u;
+          }
+          Microsoft::WRL::ComPtr<MockH264Transform> next;
+          next.Attach(new MockH264Transform(
+              hw_mfts.empty() ? first_cfg : next_cfg));
+          hw_mfts.push_back(next);
+          *out = next;
+          return true;
+        };
+
+    QualityPreference pref;
+    pref.max_height = 0;
+    pref.max_fps = 60;
+    pref.max_bitrate_bps = 0;
+    SetMfH264QualityPreferenceForSession("reconfigure-drain-stream-change-cpu",
+                                         pref);
+
+    MfH264Encoder enc(/*prefer_hardware=*/true,
+                      "reconfigure-drain-stream-change-cpu");
+    enc.SetTestHooksForTest(hooks);
+    RecordingCallback cb;
+    ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    webrtc::VideoCodec codec = MakeTestH264Codec(1920, 1080);
+    codec.startBitrate = 6'500;
+    codec.maxBitrate = 20'000;
+    ASSERT_EQ(enc.InitEncode(
+                  &codec,
+                  webrtc::VideoEncoder::Settings(
+                      webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+              WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(hw_mfts.size(), 1u);
+
+    auto frame_buf = webrtc::I420Buffer::Create(1920, 1080);
+    webrtc::I420Buffer::SetBlack(frame_buf.get());
+    webrtc::VideoFrame f1 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(frame_buf)
+                                .set_timestamp_us(100'000)
+                                .set_rtp_timestamp(9'000)
+                                .build();
+    ASSERT_EQ(enc.Encode(f1, nullptr), WEBRTC_VIDEO_CODEC_OK);
+
+    webrtc::VideoEncoder::RateControlParameters bump;
+    ASSERT_TRUE(bump.bitrate.SetBitrate(0, 0, 12'000'000));
+    bump.framerate_fps = 60.0;
+    enc.SetRates(bump);
+
+    webrtc::VideoFrame f2 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(frame_buf)
+                                .set_timestamp_us(133'333)
+                                .set_rtp_timestamp(12'000)
+                                .build();
+    ASSERT_EQ(enc.Encode(f2, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(hw_mfts.size(), 2u);
+    EXPECT_FALSE(saw_unexpected_software_fallback);
+    EXPECT_TRUE(reactivated_after_clean_teardown);
+    EXPECT_EQ(hw_mfts[0]->shutdown_calls(), 1);
+    EXPECT_EQ(hw_mfts[0]->set_d3d_manager_zero_calls(), 0);
+    EXPECT_EQ(hw_mfts[0]->refs_at_shutdown(), 4u);
+    EXPECT_EQ(hw_mfts[0]->ref_count(), 1u);
+    EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
+
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+  if (!CreateTestD3D11DeviceAndTexture(1920, 1080, &device, &ctx, &tex)) {
+    GTEST_SKIP() << "no D3D11 device available";
+  }
+
+  MockH264Transform::Config d3d_cfg{};
+  d3d_cfg.async = true;
+  d3d_cfg.d3d11_aware = true;
+  d3d_cfg.track_codec_api = true;
+  d3d_cfg.stream_change_on_drain_output = true;
+  d3d_cfg.width = 1920;
+  d3d_cfg.height = 1080;
+
+  MockH264Transform::Config next_cfg{};
+  next_cfg.async = true;
+  next_cfg.d3d11_aware = true;
+  next_cfg.track_codec_api = true;
+  next_cfg.width = 1920;
+  next_cfg.height = 1080;
+
+  std::vector<Microsoft::WRL::ComPtr<MockH264Transform>> hw_mfts;
+  bool reactivated_after_d3d_reset_with_zero_old_refs = false;
+  bool saw_unexpected_software_fallback = false;
+  int act = 0;
+  auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hooks->allow_d3d11_video_processor_stub_for_test = true;
+  hooks->activate_transform =
+      [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+        if (!hardware) {
+          saw_unexpected_software_fallback = true;
+          return false;
+        }
+        ++act;
+        if (act == 3 && hw_mfts.size() >= 2u) {
+          // On Reconfigure(), the dying D3D11 MFT (hw_mfts[1]) must already
+          // have run Shutdown() once and dropped every encoder COM ref before
+          // ResetD3D11PipelineLocked() and reactivation of hw_mfts[2].
+          reactivated_after_d3d_reset_with_zero_old_refs =
+              hw_mfts[1]->shutdown_calls() == 1 &&
+              hw_mfts[1]->ref_count() == 1u;
+        }
+        Microsoft::WRL::ComPtr<MockH264Transform> next;
+        next.Attach(new MockH264Transform(act == 2 ? d3d_cfg : next_cfg));
+        hw_mfts.push_back(next);
+        *out = next;
+        return true;
+      };
+
+  QualityPreference pref;
+  pref.max_height = 0;
+  pref.max_fps = 60;
+  pref.max_bitrate_bps = 0;
+  SetMfH264QualityPreferenceForSession("reconfigure-drain-stream-change-d3d11",
+                                       pref);
+
+  MfH264Encoder enc(/*prefer_hardware=*/true,
+                    "reconfigure-drain-stream-change-d3d11");
+  enc.SetTestHooksForTest(hooks);
+  RecordingCallback cb;
+  ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+  webrtc::VideoCodec codec = MakeTestH264Codec(1920, 1080);
+  codec.startBitrate = 6'500;
+  codec.maxBitrate = 20'000;
+  ASSERT_EQ(enc.InitEncode(
+                &codec,
+                webrtc::VideoEncoder::Settings(
+                    webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(hw_mfts.size(), 1u);
+
+  auto d3d_buf = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+      device, ctx, tex, 1920, 1080, 0);
+  webrtc::VideoFrame f1 = webrtc::VideoFrame::Builder()
+                              .set_video_frame_buffer(d3d_buf)
+                              .set_timestamp_us(100'000)
+                              .set_rtp_timestamp(9'000)
+                              .build();
+  ASSERT_EQ(enc.Encode(f1, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(hw_mfts.size(), 2u);
+  EXPECT_TRUE(enc.d3d11_zero_copy_active());
+
+  webrtc::VideoEncoder::RateControlParameters bump;
+  ASSERT_TRUE(bump.bitrate.SetBitrate(0, 0, 12'000'000));
+  bump.framerate_fps = 60.0;
+  enc.SetRates(bump);
+
+  webrtc::VideoFrame f2 = webrtc::VideoFrame::Builder()
+                              .set_video_frame_buffer(d3d_buf)
+                              .set_timestamp_us(133'333)
+                              .set_rtp_timestamp(12'000)
+                              .build();
+  ASSERT_EQ(enc.Encode(f2, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(hw_mfts.size(), 3u);
+  EXPECT_FALSE(saw_unexpected_software_fallback);
+  EXPECT_TRUE(reactivated_after_d3d_reset_with_zero_old_refs);
+  EXPECT_EQ(hw_mfts[1]->shutdown_calls(), 1);
+  EXPECT_EQ(hw_mfts[1]->set_d3d_manager_zero_calls(), 0);
+  EXPECT_EQ(hw_mfts[1]->refs_at_shutdown(), 4u);
+  EXPECT_EQ(hw_mfts[1]->ref_count(), 1u);
+  EXPECT_EQ(hw_mfts[2]->gpu_inputs(), 1);
+  EXPECT_TRUE(enc.d3d11_zero_copy_active());
+
+  EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_EQ(hw_mfts[2]->shutdown_calls(), 1);
+  EXPECT_EQ(hw_mfts[2]->set_d3d_manager_zero_calls(), 0);
+  EXPECT_EQ(hw_mfts[2]->ref_count(), 1u);
 }
 
 TEST_F(MfH264EncoderTest,

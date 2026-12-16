@@ -10,6 +10,7 @@
 #include <mfidl.h>
 #include <mftransform.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstddef>
 #include <deque>
@@ -217,10 +218,15 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   bool Reconfigure();
   bool FallbackToSoftware(const char* reason);
   bool SetCodecValue(const GUID& key, VARIANT value);
-  bool PumpAsyncEvents(size_t attempts, bool wait_for_input);
+  bool PumpAsyncEvents(
+      size_t attempts,
+      bool wait_for_input,
+      std::optional<std::chrono::steady_clock::time_point> deadline =
+          std::nullopt,
+      bool stop_on_drain_complete = false);
   bool WaitForAsyncInput(size_t attempts);
   int DrainAsyncTransform(size_t attempts);
-  int DrainOutput();
+  int DrainOutput(bool allow_stream_change_fallback = true);
   int DeliverSample(IMFSample* sample);
   void RequestKeyFrame();
   void SyncHighResolutionTimerLocked();

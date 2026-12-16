@@ -1213,7 +1213,7 @@ void MfH264Encoder::ReleaseTransformLocked(bool drain_output,
       if (async_)
         DrainAsyncTransform(async_drain_attempts);
       else
-        DrainOutput();
+        DrainOutput(/*allow_stream_change_fallback=*/false);
     } else {
       transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     }
@@ -2375,7 +2375,11 @@ bool MfH264Encoder::SetCodecValue(const GUID& key, VARIANT value) {
   return codec_api_ && SUCCEEDED(codec_api_->SetValue(&key, &value));
 }
 
-bool MfH264Encoder::PumpAsyncEvents(size_t attempts, bool wait_for_input) {
+bool MfH264Encoder::PumpAsyncEvents(
+    size_t attempts,
+    bool wait_for_input,
+    std::optional<std::chrono::steady_clock::time_point> deadline,
+    bool stop_on_drain_complete) {
   if (!async_ || !event_generator_) return !async_;
   last_async_error_hr_ = S_OK;
   if (wait_for_input) last_output_error_hr_ = S_OK;
@@ -2383,6 +2387,10 @@ bool MfH264Encoder::PumpAsyncEvents(size_t attempts, bool wait_for_input) {
   for (size_t attempt = 0; attempt < polls; ++attempt) {
     bool received_event = false;
     for (;;) {
+      if (deadline.has_value() &&
+          std::chrono::steady_clock::now() >= *deadline) {
+        break;
+      }
       ComPtr<IMFMediaEvent> event;
       const HRESULT hr =
           event_generator_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
@@ -2402,8 +2410,10 @@ bool MfH264Encoder::PumpAsyncEvents(size_t attempts, bool wait_for_input) {
           ++async_input_requests_;
         else if (type == METransformHaveOutput)
           ++async_output_events_;
-        else if (type == METransformDrainComplete)
+        else if (type == METransformDrainComplete) {
           async_drain_complete_ = true;
+          if (stop_on_drain_complete) break;
+        }
         if (type == MEError) {
           last_async_error_hr_ = FAILED(status) ? status : E_FAIL;
           return false;
@@ -2425,6 +2435,11 @@ bool MfH264Encoder::PumpAsyncEvents(size_t attempts, bool wait_for_input) {
       return false;
     }
     if (wait_for_input && (!async_ || async_input_requests_ > 0)) return true;
+    if (stop_on_drain_complete && async_drain_complete_) return true;
+    if (deadline.has_value() &&
+        std::chrono::steady_clock::now() >= *deadline) {
+      break;
+    }
     if (!wait_for_input && received_event) continue;
     if (attempt + 1 == polls) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2440,17 +2455,24 @@ bool MfH264Encoder::WaitForAsyncInput(size_t attempts) {
 
 int MfH264Encoder::DrainAsyncTransform(size_t attempts) {
   async_drain_complete_ = false;
-  for (size_t attempt = 0; attempt < attempts; ++attempt) {
-    if (!PumpAsyncEvents(1, false)) return WEBRTC_VIDEO_CODEC_ERROR;
-    const int drained = DrainOutput();
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(attempts);
+  for (;;) {
+    if (!PumpAsyncEvents(/*attempts=*/1, /*wait_for_input=*/false, deadline,
+                         /*stop_on_drain_complete=*/true)) {
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
+    const int drained = DrainOutput(/*allow_stream_change_fallback=*/false);
     if (drained != WEBRTC_VIDEO_CODEC_OK) return drained;
     if (async_drain_complete_) return WEBRTC_VIDEO_CODEC_OK;
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  return WEBRTC_VIDEO_CODEC_ERROR;
 }
 
-int MfH264Encoder::DrainOutput() {
+int MfH264Encoder::DrainOutput(bool allow_stream_change_fallback) {
   last_output_error_hr_ = S_OK;
   MFT_OUTPUT_STREAM_INFO info{};
   const HRESULT stream_info_hr = transform_->GetOutputStreamInfo(0, &info);
@@ -2485,6 +2507,13 @@ int MfH264Encoder::DrainOutput() {
       provided_sample.Attach(output.pSample);
     if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return WEBRTC_VIDEO_CODEC_OK;
     if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+      if (!allow_stream_change_fallback) {
+        // Never invoke TryAcceptCompatibleOutputType or nested
+        // FallbackToSoftware / ResetD3D11PipelineLocked while ReleaseTransformLocked
+        // still owns `dying` on the call stack; unwind DrainOutput first so the
+        // outer teardown finishes Shutdown() and drops all MFT COM refs cleanly.
+        return WEBRTC_VIDEO_CODEC_ERROR;
+      }
       if (hardware_ && hardware_output_stream_changes_++ == 0 &&
           TryAcceptCompatibleOutputType()) {
         RTC_LOG(LS_WARNING)
