@@ -2806,6 +2806,12 @@ exit 0
     // Bounded fixed-deadline & pending-recovery execution tests of install-edge.ps1 when pwsh is available (CI / Windows)
     const pwsh = findPowerShell();
     if (pwsh) {
+      const runInstallEdgePs1 = (edgeExe: string, stateDir: string, timeoutMs: number) =>
+        runPowerShell(
+          pwsh,
+          `& "${staged.installEdgePs1!}" -EdgeExe "${edgeExe}" -ServerUrl "https://app.im.codes" -TimeoutMs ${timeoutMs} -TestStateDir "${stateDir}"\nif (-not $? -and $LASTEXITCODE -eq 0) { exit 1 }\nexit $LASTEXITCODE`,
+        );
+
       const psIsoRoot = join(work, 'ps-iso-hang');
       const psPidFile = join(work, 'ps-noisy-edge.pid');
       const noisyStub = join(work, 'noisy-edge.sh');
@@ -2815,10 +2821,7 @@ exit 0
         { mode: 0o755 },
       );
       const tPs0 = Date.now();
-      const psRun = runPowerShell(
-        pwsh,
-        `& "${staged.installEdgePs1!}" -EdgeExe "${noisyStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 800 -TestStateDir "${psIsoRoot}"`,
-      );
+      const psRun = runInstallEdgePs1(noisyStub, psIsoRoot, 800);
       const psElapsedMs = Date.now() - tPs0;
       expect(psRun.status).toBe(124);
       expect(psElapsedMs).toBeLessThan(10_000);
@@ -2839,10 +2842,7 @@ exit 0
       mkdirSync(join(psUntrustedFile, '..'), { recursive: true });
       writeFileSync(psUntrustedFile, '1\n', 'utf8');
       writeFileSync(psSkipStub, `#!/bin/sh\necho called >> "${psSkipLog}"\nexit 0\n`, { mode: 0o755 });
-      const skipRun = runPowerShell(
-        pwsh,
-        `& "${staged.installEdgePs1!}" -EdgeExe "${psSkipStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000 -TestStateDir "${psBoundIso}"`,
-      );
+      const skipRun = runInstallEdgePs1(psSkipStub, psBoundIso, 2000);
       expect(skipRun.status).toBe(0);
       expect(existsSync(psSkipLog)).toBe(false);
 
@@ -2851,10 +2851,7 @@ exit 0
       const psWriteFailProtected = join(psWriteFailIso, 'protected-hklm');
       mkdirSync(psWriteFailProtected, { recursive: true });
       chmodSync(psWriteFailProtected, 0o555);
-      const writeFailRun = runPowerShell(
-        pwsh,
-        `& "${staged.installEdgePs1!}" -EdgeExe "${psSkipStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000 -TestStateDir "${psWriteFailIso}"`,
-      );
+      const writeFailRun = runInstallEdgePs1(psSkipStub, psWriteFailIso, 2000);
       chmodSync(psWriteFailProtected, 0o755);
       expect(writeFailRun.status).toBe(1);
       expect(existsSync(psSkipLog)).toBe(false);
@@ -2889,29 +2886,20 @@ exit 0
 `,
         { mode: 0o755 },
       );
-      const wr1 = runPowerShell(
-        pwsh,
-        `& "${staged.installEdgePs1!}" -EdgeExe "${psResumeStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 800 -TestStateDir "${psResumeIso}"`,
-      );
+      const wr1 = runInstallEdgePs1(psResumeStub, psResumeIso, 800);
       expect(wr1.status).toBe(124);
       expect(existsSync(psResumeCred)).toBe(true);
       expect(existsSync(psResumeSvc)).toBe(false);
       expect(existsSync(psResumePending)).toBe(true);
       const winCredBefore = readFileSync(psResumeCred);
 
-      const wr2 = runPowerShell(
-        pwsh,
-        `& "${staged.installEdgePs1!}" -EdgeExe "${psResumeStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000 -TestStateDir "${psResumeIso}"`,
-      );
+      const wr2 = runInstallEdgePs1(psResumeStub, psResumeIso, 2000);
       expect(wr2.status).toBe(0);
       expect(existsSync(psResumeSvc)).toBe(true);
       expect(readFileSync(psResumeCred)).toEqual(winCredBefore);
       expect(existsSync(psResumePending)).toBe(false);
 
-      const wr3 = runPowerShell(
-        pwsh,
-        `& "${staged.installEdgePs1!}" -EdgeExe "${psResumeStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000 -TestStateDir "${psResumeIso}"`,
-      );
+      const wr3 = runInstallEdgePs1(psResumeStub, psResumeIso, 2000);
       expect(wr3.status).toBe(0);
       expect(readFileSync(psResumeLog, 'utf8').trim().split('\n')).toHaveLength(2);
     }
