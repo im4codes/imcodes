@@ -32,6 +32,8 @@ interface MemoryCacheEntry {
   expiresAt: number;
   lastIdbTouchAt: number;
   persist: boolean;
+  loadEpoch: number;
+  clearEpoch: number;
   invalidated?: boolean;
 }
 
@@ -73,11 +75,31 @@ const memoryCache = new Map<string, MemoryCacheEntry>();
 const pendingDeletes = new Map<string, Promise<void>>();
 const pendingWrites = new Map<string, Promise<void>>();
 const objectUrlRefCounts = new Map<string, ObjectUrlRefEntry>();
+const keyLoadEpochs = new Map<string, number>();
+const keyInvalidatedEpochs = new Map<string, number>();
 
 let idbInstance: IDBDatabase | null = null;
 let idbOpenPromise: Promise<IDBDatabase | null> | null = null;
 let idbDisabledUntilMs = 0;
 let idbMutationChain: Promise<void> = Promise.resolve();
+let globalClearEpoch = 0;
+
+function allocateKeyLoadEpoch(cacheKey: string): number {
+  const next = (keyLoadEpochs.get(cacheKey) ?? 0) + 1;
+  keyLoadEpochs.set(cacheKey, next);
+  return next;
+}
+
+function isEntryInvalidated(cacheKey: string, entry: MemoryCacheEntry): boolean {
+  return Boolean(entry.invalidated)
+    || entry.clearEpoch !== globalClearEpoch
+    || (keyInvalidatedEpochs.get(cacheKey) ?? 0) >= entry.loadEpoch;
+}
+
+function isEntrySuperseded(cacheKey: string, entry: MemoryCacheEntry): boolean {
+  return entry.clearEpoch !== globalClearEpoch
+    || (keyLoadEpochs.get(cacheKey) ?? 0) !== entry.loadEpoch;
+}
 
 function enqueueIdbMutation<T>(fn: () => Promise<T>): Promise<T> {
   const next = idbMutationChain.then(fn, fn);
@@ -422,19 +444,26 @@ function writeRecordAtomicInIdb(
   });
 }
 
-async function writeRecordToIdb(record: StoredChatImageRecord, now: number): Promise<void> {
+async function writeRecordToIdb(
+  record: StoredChatImageRecord,
+  now: number,
+  shouldAbort?: () => boolean,
+): Promise<void> {
   if (record.byteSize > CHAT_IMAGE_IDB_MAX_SINGLE_BYTES || record.byteSize > CHAT_IMAGE_IDB_MAX_BYTES) return;
   return enqueueIdbMutation(async () => {
+    if (shouldAbort?.()) return;
     const db = await ensureIdbOpen(now);
-    if (!db) return;
+    if (!db || shouldAbort?.()) return;
 
     let currentRecord = record;
     try {
       await writeRecordAtomicInIdb(db, currentRecord, now, 0);
     } catch (err) {
+      if (shouldAbort?.()) return;
       if (isDataCloneError(err) && currentRecord.blob && typeof currentRecord.blob.arrayBuffer === 'function') {
         try {
           const bytes = new Uint8Array(await currentRecord.blob.arrayBuffer());
+          if (shouldAbort?.()) return;
           currentRecord = {
             key: currentRecord.key,
             bytes,
@@ -452,7 +481,7 @@ async function writeRecordToIdb(record: StoredChatImageRecord, now: number): Pro
           err = cloneRetryErr;
         }
       }
-      if (isQuotaExceededError(err)) {
+      if (isQuotaExceededError(err) && !shouldAbort?.()) {
         try {
           await writeRecordAtomicInIdb(db, currentRecord, now, 0.25);
         } catch {
@@ -463,10 +492,11 @@ async function writeRecordToIdb(record: StoredChatImageRecord, now: number): Pro
   });
 }
 
-async function touchIdbAccess(key: string, now: number): Promise<void> {
+async function touchIdbAccess(key: string, now: number, shouldAbort?: () => boolean): Promise<void> {
   return enqueueIdbMutation(async () => {
+    if (shouldAbort?.()) return;
     const db = await ensureIdbOpen(now);
-    if (!db) return;
+    if (!db || shouldAbort?.()) return;
     try {
       await runIdbTx<void>((resolve, reject) => {
         const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
@@ -575,6 +605,10 @@ export function peekCachedChatLocalImagePreview(
 ): PeekedChatLocalImagePreview | undefined {
   const existing = memoryCache.get(cacheKey);
   if (!existing) return undefined;
+  if (isEntryInvalidated(cacheKey, existing)) {
+    evictMemoryEntry(cacheKey, existing);
+    return undefined;
+  }
   if (options.persist !== undefined && existing.persist !== options.persist) {
     return undefined;
   }
@@ -590,7 +624,11 @@ export function peekCachedChatLocalImagePreview(
 
   if (existing.isMaterialized && existing.persist && now - existing.lastIdbTouchAt >= IDB_ACCESS_TOUCH_MIN_INTERVAL_MS) {
     existing.lastIdbTouchAt = now;
-    void touchIdbAccess(cacheKey, now);
+    void touchIdbAccess(
+      cacheKey,
+      now,
+      () => isEntryInvalidated(cacheKey, existing) || isEntrySuperseded(cacheKey, existing),
+    );
   }
 
   return {
@@ -602,7 +640,7 @@ export function peekCachedChatLocalImagePreview(
 
 export function markChatLocalImagePreviewLoaded(cacheKey: string): void {
   const existing = memoryCache.get(cacheKey);
-  if (existing) {
+  if (existing && !isEntryInvalidated(cacheKey, existing)) {
     existing.loaded = true;
   }
 }
@@ -611,6 +649,10 @@ export function invalidateChatLocalImagePreview(cacheKey: string): void {
   const existing = memoryCache.get(cacheKey);
   if (existing) {
     existing.invalidated = true;
+  }
+  const currentEpoch = keyLoadEpochs.get(cacheKey) ?? 0;
+  if (currentEpoch > (keyInvalidatedEpochs.get(cacheKey) ?? 0)) {
+    keyInvalidatedEpochs.set(cacheKey, currentEpoch);
   }
   evictMemoryEntry(cacheKey, existing);
   const inflightWrite = pendingWrites.get(cacheKey);
@@ -632,12 +674,12 @@ export function getCachedChatLocalImagePreview(
 ): Promise<ChatLocalImagePreviewResult> {
   const persist = options.persist !== false;
   const existing = memoryCache.get(cacheKey);
-  if (existing && !existing.invalidated && existing.persist === persist && now <= existing.expiresAt) {
+  if (existing && !isEntryInvalidated(cacheKey, existing) && existing.persist === persist && now <= existing.expiresAt) {
     memoryCache.delete(cacheKey);
     memoryCache.set(cacheKey, existing);
     return existing.promise;
   }
-  if (existing && (existing.invalidated || now > existing.expiresAt)) {
+  if (existing && (isEntryInvalidated(cacheKey, existing) || now > existing.expiresAt)) {
     evictMemoryEntry(cacheKey, existing);
   }
 
@@ -649,6 +691,8 @@ export function getCachedChatLocalImagePreview(
     expiresAt: now + CHAT_IMAGE_CACHE_TTL_MS,
     lastIdbTouchAt: now,
     persist,
+    loadEpoch: allocateKeyLoadEpoch(cacheKey),
+    clearEpoch: globalClearEpoch,
   };
 
   const pending = (async (): Promise<ChatLocalImagePreviewResult> => {
@@ -661,9 +705,9 @@ export function getCachedChatLocalImagePreview(
       await inflightDelete.catch(() => {});
     }
 
-    if (persist && !entry.invalidated) {
+    if (persist && !isEntryInvalidated(cacheKey, entry) && !isEntrySuperseded(cacheKey, entry)) {
       const stored = await readRecordFromIdb(cacheKey, now);
-      if (stored && !entry.invalidated) {
+      if (stored && !isEntryInvalidated(cacheKey, entry) && !isEntrySuperseded(cacheKey, entry)) {
         let restoredDataUrl: string | undefined;
         let restoredObjectUrl: string | undefined;
         if (stored.blob) {
@@ -684,7 +728,11 @@ export function getCachedChatLocalImagePreview(
           const result: ChatLocalImagePreviewResult = {
             dataUrl: restoredDataUrl,
             alt: stored.alt || undefined,
-            onLoadFailed: () => invalidateChatLocalImagePreview(cacheKey),
+            onLoadFailed: () => {
+              if (!isEntrySuperseded(cacheKey, entry)) {
+                invalidateChatLocalImagePreview(cacheKey);
+              }
+            },
           };
           entry.resolved = result;
           entry.objectUrl = restoredObjectUrl;
@@ -694,7 +742,11 @@ export function getCachedChatLocalImagePreview(
           entry.expiresAt = stored.expiresAt;
           entry.lastIdbTouchAt = now;
           if (!evictedDuringRead && now - stored.lastAccessedAt >= IDB_ACCESS_TOUCH_MIN_INTERVAL_MS) {
-            void touchIdbAccess(cacheKey, now);
+            void touchIdbAccess(
+              cacheKey,
+              now,
+              () => isEntryInvalidated(cacheKey, entry) || isEntrySuperseded(cacheKey, entry),
+            );
           }
           return result;
         }
@@ -742,7 +794,9 @@ export function getCachedChatLocalImagePreview(
         if (objectUrl) {
           markObjectUrlCacheEvicted(objectUrl);
         }
-        invalidateChatLocalImagePreview(cacheKey);
+        if (!isEntrySuperseded(cacheKey, entry)) {
+          invalidateChatLocalImagePreview(cacheKey);
+        }
       },
     };
 
@@ -753,29 +807,35 @@ export function getCachedChatLocalImagePreview(
     entry.expiresAt = expiresAt;
     entry.lastIdbTouchAt = now;
 
-    if (entry.invalidated) {
-      // Explicitly invalidated while in-flight: do not keep alive or persist
+    if (isEntryInvalidated(cacheKey, entry)) {
+      // Explicitly invalidated while in-flight (including after LRU eviction): do not keep alive or persist
       safeRevokeObjectUrl(objectUrl);
       return wrappedResult;
     }
 
+    const supersededDuringLoad = isEntrySuperseded(cacheKey, entry);
     const evictedDuringLoad = memoryCache.get(cacheKey) !== entry;
-    // If LRU-evicted while in-flight, keep objectUrl valid until mounted consumer
+    // If LRU-evicted or superseded while in-flight, keep objectUrl valid until mounted consumer
     // retains/releases it or the unretained grace timer expires (no premature revoke).
-    trackObjectUrl(objectUrl, evictedDuringLoad);
+    trackObjectUrl(objectUrl, evictedDuringLoad || supersededDuringLoad);
 
-    if (persist && isMaterialized && (storedBlob || storedDataUrl)) {
-      const writePromise = writeRecordToIdb({
-        key: cacheKey,
-        blob: storedBlob,
-        dataUrl: storedDataUrl,
-        mimeType,
-        alt,
-        byteSize,
-        createdAt: now,
-        expiresAt,
-        lastAccessedAt: now,
-      }, now).finally(() => {
+    // Only the latest non-invalidated load epoch for this key may write to IndexedDB.
+    if (!supersededDuringLoad && persist && isMaterialized && (storedBlob || storedDataUrl)) {
+      const writePromise = writeRecordToIdb(
+        {
+          key: cacheKey,
+          blob: storedBlob,
+          dataUrl: storedDataUrl,
+          mimeType,
+          alt,
+          byteSize,
+          createdAt: now,
+          expiresAt,
+          lastAccessedAt: now,
+        },
+        now,
+        () => isEntryInvalidated(cacheKey, entry),
+      ).finally(() => {
         if (pendingWrites.get(cacheKey) === writePromise) {
           pendingWrites.delete(cacheKey);
         }
@@ -810,6 +870,9 @@ export function __clearChatLocalImagePreviewMemoryForTests(): void {
 }
 
 export async function __clearChatLocalImagePreviewCacheForTests(): Promise<void> {
+  globalClearEpoch += 1;
+  keyLoadEpochs.clear();
+  keyInvalidatedEpochs.clear();
   __clearChatLocalImagePreviewMemoryForTests();
   await Promise.allSettled([...pendingWrites.values(), ...pendingDeletes.values()]);
   await idbMutationChain;

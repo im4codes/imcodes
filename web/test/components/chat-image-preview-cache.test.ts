@@ -657,4 +657,97 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
     incViewReload.unmount();
     vi.unstubAllGlobals();
   });
+
+  it('prevents stale LRU-evicted loads from overwriting newer retried or superseding IndexedDB records (Round 2 P0)', async () => {
+    const t0 = 50_000_000;
+    const key = 'srv:s1\0/repo/raced.png';
+    let resolveLoadA!: (val: { dataUrl: string; alt?: string }) => void;
+    const loadAPromise = cache.get(
+      key,
+      () => new Promise((resolve) => { resolveLoadA = resolve; }),
+      t0,
+    );
+
+    // LRU-evict `key` from memoryCache by loading 256 other entries while A is still in-flight
+    for (let i = 0; i < CHAT_IMAGE_MEMORY_CACHE_LIMIT; i += 1) {
+      await cache.get(`srv:s1\0/repo/filler-${i}.png`, async () => ({
+        dataUrl: `data:image/png;base64,${Buffer.from(`filler-${i}`).toString('base64')}`,
+      }), t0 + 1 + i);
+    }
+    expect(cache.peek(key, t0 + 500)).toBeUndefined();
+
+    // Explicit invalidate after LRU eviction, then load B and persist to IDB
+    cache.invalidate(key);
+    const dataB = `data:image/png;base64,${Buffer.from('BBBB').toString('base64')}`;
+    const loadB = vi.fn(async () => ({ dataUrl: dataB, alt: 'B' }));
+    const resB = await cache.get(key, loadB, t0 + 600);
+    expect(resB.dataUrl).toBe(dataB);
+    await cache.flushWrites();
+
+    // Now stale in-flight load A finally finishes; it must NOT overwrite B in IDB
+    const dataA = `data:image/png;base64,${Buffer.from('AAAA').toString('base64')}`;
+    resolveLoadA({ dataUrl: dataA, alt: 'A' });
+    await loadAPromise;
+    await cache.flushWrites();
+
+    // Simulated reload: must hit B from IndexedDB with zero network/load calls
+    cache.clearMemory();
+    const loadReload = vi.fn(async () => ({ dataUrl: 'data:image/png;base64,Q0NDQw==', alt: 'unexpected' }));
+    const reloaded = await cache.get(key, loadReload, t0 + 1000);
+    expect(reloaded.dataUrl).toBe(dataB);
+    expect(reloaded.alt).toBe('B');
+    expect(loadReload).not.toHaveBeenCalled();
+
+    // Also verify slow LRU-evicted load superseded WITHOUT invalidate cannot overwrite newer load D
+    const key2 = 'srv:s1\0/repo/raced-no-inv.png';
+    let resolveLoadC!: (val: { dataUrl: string; alt?: string }) => void;
+    const loadCPromise = cache.get(
+      key2,
+      () => new Promise((resolve) => { resolveLoadC = resolve; }),
+      t0 + 2000,
+    );
+    for (let i = 0; i < CHAT_IMAGE_MEMORY_CACHE_LIMIT; i += 1) {
+      await cache.get(`srv:s1\0/repo/filler2-${i}.png`, async () => ({
+        dataUrl: `data:image/png;base64,${Buffer.from(`f2-${i}`).toString('base64')}`,
+      }), t0 + 2001 + i);
+    }
+    const dataD = `data:image/png;base64,${Buffer.from('DDDD').toString('base64')}`;
+    await cache.get(key2, async () => ({ dataUrl: dataD, alt: 'D' }), t0 + 2500);
+    await cache.flushWrites();
+
+    const dataC = `data:image/png;base64,${Buffer.from('CCCC').toString('base64')}`;
+    resolveLoadC({ dataUrl: dataC, alt: 'C' });
+    await loadCPromise;
+    await cache.flushWrites();
+
+    cache.clearMemory();
+    const loadReload2 = vi.fn(async () => ({ dataUrl: 'data:image/png;base64,Q0NDQw==' }));
+    const reloaded2 = await cache.get(key2, loadReload2, t0 + 3000);
+    expect(reloaded2.dataUrl).toBe(dataD);
+    expect(loadReload2).not.toHaveBeenCalled();
+
+    // Trade-off check: slow LRU-evicted load that was NOT invalidated or superseded STILL persists to IDB
+    const key3 = 'srv:s1\0/repo/slow-evicted-valid.png';
+    let resolveLoadE!: (val: { dataUrl: string; alt?: string }) => void;
+    const loadEPromise = cache.get(
+      key3,
+      () => new Promise((resolve) => { resolveLoadE = resolve; }),
+      t0 + 4000,
+    );
+    for (let i = 0; i < CHAT_IMAGE_MEMORY_CACHE_LIMIT; i += 1) {
+      await cache.get(`srv:s1\0/repo/filler3-${i}.png`, async () => ({
+        dataUrl: `data:image/png;base64,${Buffer.from(`f3-${i}`).toString('base64')}`,
+      }), t0 + 4001 + i);
+    }
+    const dataE = `data:image/png;base64,${Buffer.from('EEEE').toString('base64')}`;
+    resolveLoadE({ dataUrl: dataE, alt: 'E' });
+    await loadEPromise;
+    await cache.flushWrites();
+
+    cache.clearMemory();
+    const loadReload3 = vi.fn(async () => ({ dataUrl: 'data:image/png;base64,Q0NDQw==' }));
+    const reloaded3 = await cache.get(key3, loadReload3, t0 + 5000);
+    expect(reloaded3.dataUrl).toBe(dataE);
+    expect(loadReload3).not.toHaveBeenCalled();
+  });
 });
