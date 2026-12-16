@@ -3808,4 +3808,27 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.voice-streaming-robot-cursor:not\(\.is-pro\)\s+\.voice-robot-wave-bar\s*\{[^}]*fill:\s*#0284c7;/);
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.login-brand-pro-crown path\s*\{[^}]*stroke:\s*#92400e;/);
   });
+
+  it('styles all Remote Desktop chrome, stage, file transfer, and workspace surfaces for Light Liquid Glass without dark-preservation traps', () => {
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+
+    expect(lightCss).toContain('--light-canvas: #f4f6f9;');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-floating-shell::before');
+    expect(lightCss).toContain('html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .chat-titlebar::before,\nhtml[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .floating-panel:not(.remote-desktop-floating-shell)::before,\nhtml[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .remote-desktop-floating-shell::before');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-floating-shell .floating-panel-safe-area');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-stage video');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-stage {');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-header,');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-toolbar button[aria-pressed="true"]');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-mode-switch button:last-child[aria-pressed="true"]');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-file-drawer button:where(:not([class*="fb-"]))');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-workspace-tabbar');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-wall-tile');
+    expect(lightCss).toContain('html[data-theme="light"] .fb-macos-fda-prompt');
+
+    // Old forced dark overrides must never return
+    expect(lightCss).not.toContain('Remote Desktop Dark Stage & HUD Toolbar Preservation');
+    expect(lightCss).not.toContain('background: #07101c !important;');
+    expect(lightCss).not.toContain('background: rgba(15, 23, 42, 0.88) !important;');
+  });
 });

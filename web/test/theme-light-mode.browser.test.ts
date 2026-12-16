@@ -110,7 +110,7 @@ function resolveChromiumExecutable(chromiumPkg: typeof import('playwright').chro
 }
 
 describe('Global Light Theme & Secondary Panels in real Chromium', () => {
-  it('auto-adapts to system colorScheme, enforces light contrast across secondary panels, keeps remote desktop dark, and preserves dark mode zero-leakage', { timeout: 60000 }, async () => {
+  it('auto-adapts to system colorScheme, enforces light contrast across secondary panels & remote desktop, keeps xterm dark, and preserves dark mode zero-leakage', { timeout: 60000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -270,8 +270,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               <div class="admin-page">Admin Section</div>
               <div class="p2p-config-panel">P2P Config</div>
               <div class="remote-desktop-stage" style="width:320px;height:120px">
+                <div>Stage Ready</div>
                 <div class="remote-desktop-toolbar-shell"><button type="button">Keyboard</button></div>
               </div>
+              <div class="xterm" style="width:320px;padding:8px;background:#090d14;color:#e2e8f0">$ ls -la</div>
               <div class="layout">
                 <div class="tab-bar">
                   <div class="tab-wrap"><button id="plain-tab-inactive" class="tab"><span class="tab-label-text">Plain</span></button></div>
@@ -516,11 +518,12 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         '#agg-tab-offline .tab-server-badge',
         '#agg-tab-mobile-active',
         '#agg-tab-mobile-active .tab-server-badge',
-      ];
-      const darkPreservedSelectors = [
         '.remote-desktop-stage',
         '.remote-desktop-toolbar-shell',
         '.remote-desktop-toolbar-shell button',
+      ];
+      const darkPreservedSelectors = [
+        '.xterm',
       ];
       const allSelectors = [...lightSurfaceSelectors, ...darkPreservedSelectors];
 
@@ -2816,22 +2819,107 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             );
           } else if (sceneId === '10-dark-stages-preserved') {
             root.innerHTML = \`
-              <div style="padding:16px;display:flex;flex-direction:column;gap:14px;">
-                <div class="remote-desktop-stage" style="height:260px;border-radius:12px;padding:14px;display:flex;flex-direction:column;justify-content:space-between;">
-                  <div class="remote-desktop-header" style="padding:8px 12px;border-radius:8px;display:flex;justify-content:space-between;align-items:center;">
-                    <span>mini (macOS) · Direct Video</span>
-                    <button type="button" class="remote-desktop-toolbar-btn">Reconnect</button>
+              <div style="padding:12px;display:flex;flex-direction:column;gap:12px;--sat:24px;">
+                <div class="remote-desktop-workspace-tabbar" style="position:static;border-radius:10px;padding:6px 10px;display:flex;gap:8px;align-items:center;">
+                  <div class="remote-desktop-workspace-host-tab is-active" style="padding:4px 10px;display:inline-flex;align-items:center;gap:6px;">
+                    <button type="button" class="remote-desktop-workspace-tab" aria-selected="true">mini (macOS)</button>
+                    <button type="button" class="remote-desktop-workspace-tab-close">×</button>
                   </div>
-                  <div class="remote-desktop-toolbar-shell" style="display:inline-flex;border-radius:8px;align-self:flex-start;">
-                    <div class="remote-desktop-toolbar" style="border-radius:8px;gap:8px;">
-                      <span>Stage Controls</span>
-                      <div class="remote-desktop-files"><button type="button">Keyboard</button></div>
+                  <div class="remote-desktop-workspace-host-tab" style="padding:4px 10px;display:inline-flex;align-items:center;">
+                    <button type="button" class="remote-desktop-workspace-tab">win-tv</button>
+                  </div>
+                  <button type="button" class="remote-desktop-workspace-add">+</button>
+                </div>
+                <div class="floating-panel \${opts.mobile ? 'is-mobile' : ''} remote-desktop-floating-shell" style="position:static;inset:auto;width:100%;height:auto;max-height:none;border-radius:14px;overflow:hidden;display:flex;flex-direction:column;">
+                  <div class="floating-panel-safe-area" style="height:24px;flex-shrink:0;background:var(--chrome-panel, #12161c);"></div>
+                  <div class="floating-panel-content" style="display:flex;flex-direction:column;">
+                    <div class="remote-desktop-panel is-direct" style="position:static;display:flex;flex-direction:column;min-height:0;">
+                      <div class="remote-desktop-header" style="padding:8px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                        <div>
+                          <strong class="remote-desktop-diagnostic-machine">win-tv</strong>
+                          <span>Direct Video</span>
+                        </div>
+                        <button type="button">Reconnect</button>
+                      </div>
+                      <div class="remote-desktop-toolbar-shell is-toolbar-expanded" style="position:static;">
+                        <div class="remote-desktop-toolbar" style="padding:6px 10px;gap:8px;flex-wrap:wrap;height:auto;">
+                          <div class="remote-desktop-display-tabs">
+                            <button type="button" aria-selected="true">Screen 1</button>
+                            <button type="button" aria-selected="false">Screen 2</button>
+                          </div>
+                          <div class="remote-desktop-mode-switch">
+                            <button type="button" aria-pressed="false">Watch</button>
+                            <button type="button" aria-pressed="true">Control</button>
+                          </div>
+                          <button type="button" class="remote-desktop-unlock-trigger">Unlock</button>
+                          <button type="button" class="remote-desktop-files-trigger" aria-pressed="true">Files</button>
+                          <button type="button" disabled>Disabled</button>
+                        </div>
+                      </div>
+                      <div class="remote-desktop-stage is-controlling" style="position:static;min-height:120px;padding:12px;display:flex;flex-direction:column;gap:8px;align-items:center;justify-content:center;">
+                        <video style="width:120px;height:40px;display:block;"></video>
+                        <div class="remote-desktop-stage-placeholder" style="position:static;padding:8px;">
+                          <div>Desktop Stream</div>
+                          <button type="button">Connect</button>
+                        </div>
+                        <div class="remote-desktop-connection-progress" style="position:static;padding:8px 12px;">
+                          <strong>Connecting...</strong>
+                        </div>
+                      </div>
+                      <div class="remote-desktop-footer" style="position:static;padding:6px 10px;display:flex;justify-content:space-between;align-items:center;">
+                        <div class="remote-desktop-diagnostics"><span>Direct</span><span>60 FPS</span><span>3840x2160</span></div>
+                        <button type="button" class="remote-desktop-nerd-toggle" aria-expanded="true">Stats</button>
+                      </div>
                     </div>
                   </div>
-                  <div class="remote-desktop-footer" style="padding:6px 10px;border-radius:8px;">60 FPS · 11 ms</div>
                 </div>
-                <div class="remote-desktop-floating-shell" style="position:static;width:460px;max-width:100%;height:140px;border-radius:10px;padding:12px;">
-                  <div style="color:#f8fafc;">Floating Remote Stage Shell</div>
+                <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start;">
+                  <div class="remote-desktop-quality-popover" style="position:static;padding:10px;">
+                    <div class="remote-desktop-quality-popover-title">Quality</div>
+                    <button type="button" class="remote-desktop-quality-mode" aria-checked="true">Balanced</button>
+                    <button type="button" class="remote-desktop-quality-mode" aria-checked="false">Crisp</button>
+                  </div>
+                  <div class="remote-desktop-resolution-menu" style="position:static;padding:10px;">
+                    <strong>Resolution</strong>
+                    <button type="button" aria-checked="true">1920x1080</button>
+                    <button type="button" aria-checked="false">1280x720</button>
+                  </div>
+                </div>
+                <div class="remote-desktop-file-drawer \${opts.mobile ? 'is-mobile' : ''}" style="position:static;inset:auto;max-height:none;padding:10px;border-radius:12px;display:flex;flex-direction:column;gap:8px;">
+                  <div class="remote-desktop-file-drawer-head">
+                    <div class="remote-desktop-file-drawer-copy"><strong>File Transfer</strong><span>Ready</span></div>
+                    <button type="button" class="remote-desktop-file-control">×</button>
+                  </div>
+                  <div class="remote-desktop-file-drop" style="padding:10px;min-height:48px;">
+                    <span>Drop files to upload</span>
+                  </div>
+                  <div class="remote-desktop-remote-browser" style="margin-top:8px;">
+                    <div class="fb-panel" style="min-height:auto;padding:8px;">
+                      <div class="fb-nav-stack" style="padding:6px;display:flex;gap:6px;">
+                        <button type="button" class="fb-quick-access-btn">Desktop</button>
+                        <button type="button" class="fb-nav-btn" disabled>Up</button>
+                      </div>
+                      <div class="fb-macos-fda-prompt" style="margin-top:6px;padding:6px;display:flex;justify-content:space-between;align-items:center;">
+                        <span class="fb-macos-fda-prompt-text">Full Disk Access</span>
+                        <button type="button" class="fb-macos-fda-prompt-btn">Grant</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="remote-desktop-transfer-queue" style="margin-top:8px;padding:8px;">
+                    <div class="remote-desktop-transfer-row" style="display:flex;gap:8px;align-items:center;">
+                      <span class="remote-desktop-transfer-direction">Upload</span>
+                      <span class="remote-desktop-transfer-paths">report.pdf</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="remote-desktop-wall" style="position:static;padding:8px;border-radius:10px;">
+                  <div class="remote-desktop-wall-tile" style="position:relative;padding:32px 8px 8px;min-height:96px;">
+                    <div class="remote-desktop-wall-tile-title"><span>Wall Host</span></div>
+                    <div class="remote-desktop-wall-state" style="position:static;padding:8px;">
+                      <span class="remote-desktop-wall-state-copy">Reconnecting</span>
+                      <button type="button" class="remote-desktop-wall-tile-retry">Retry</button>
+                    </div>
+                  </div>
                 </div>
                 <div class="xterm" style="padding:12px;background:#090d14;color:#e2e8f0;border-radius:10px;font-family:monospace;">
                   <div>$ npm run test:web</div>
@@ -3695,7 +3783,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
         }
 
-        const DARK_EXEMPT = '.remote-desktop-stage, .remote-desktop-floating-shell, .remote-desktop-toolbar-shell, .remote-desktop-toolbar, .remote-desktop-header, .remote-desktop-footer, .xterm, .remote-desktop-wall-picture, .remote-desktop-guest-video';
+        const DARK_EXEMPT = '.xterm, .remote-desktop-wall-picture video, .remote-desktop-guest-video, .remote-desktop-stage video';
         const isLightTheme = document.documentElement.dataset.theme === 'light';
         const all = Array.from(document.querySelectorAll('body *'))
           .filter((el) => !['SCRIPT', 'STYLE', 'HEAD', 'TITLE', 'META', 'LINK'].includes(el.tagName))
@@ -3718,7 +3806,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             borderTop: cs.borderTopColor,
           });
           if (el.closest(DARK_EXEMPT)) {
-            if (el.matches('.remote-desktop-stage, .remote-desktop-floating-shell, .remote-desktop-toolbar-shell, .remote-desktop-toolbar, .remote-desktop-header, .remote-desktop-footer, .xterm')) {
+            if (el.matches('.xterm')) {
               const { bg, fg } = resolveCompositedColors(el, cs.color);
               darkStageMetrics.push({
                 sel: el.className,
@@ -4780,6 +4868,60 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               for (const m of lightSnap.darkStageMetrics) {
                 expect(m.bgLum, `[${sc.id}/${vp.key}] dark stage ${m.sel} lightened`).toBeLessThan(0.15);
                 expect(m.textContrast, `[${sc.id}/${vp.key}] dark stage ${m.sel} low contrast`).toBeGreaterThanOrEqual(4.5);
+              }
+              const rdLightAudit = await page.evaluate(() => {
+                const lumOf = (sel: string) => {
+                  const el = document.querySelector(sel);
+                  if (!el) return null;
+                  const cs = getComputedStyle(el);
+                  const parse = (c: string) => {
+                    const m = c.match(/rgba?\(([^)]+)\)/);
+                    if (!m) return [0, 0, 0, 0];
+                    const p = m[1].split(',').map((s) => Number.parseFloat(s.trim()));
+                    return [p[0] ?? 0, p[1] ?? 0, p[2] ?? 0, p[3] ?? 1];
+                  };
+                  const chain: number[][] = [];
+                  let cur: Element | null = el;
+                  while (cur) {
+                    chain.push(parse(getComputedStyle(cur).backgroundColor));
+                    cur = cur.parentElement;
+                  }
+                  let out = [255, 255, 255];
+                  for (let i = chain.length - 1; i >= 0; i--) {
+                    const [r, g, b, a] = chain[i];
+                    out = [r * a + out[0] * (1 - a), g * a + out[1] * (1 - a), b * a + out[2] * (1 - a)];
+                  }
+                  const f = (v: number) => {
+                    const s = v / 255;
+                    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+                  };
+                  return 0.2126 * f(out[0]) + 0.7152 * f(out[1]) + 0.0722 * f(out[2]);
+                };
+                const disabledBtn = document.querySelector('.remote-desktop-toolbar button:disabled');
+                const videoEl = document.querySelector('.remote-desktop-stage video');
+                return {
+                  safeArea: lumOf('.remote-desktop-floating-shell .floating-panel-safe-area'),
+                  header: lumOf('.remote-desktop-header'),
+                  toolbar: lumOf('.remote-desktop-toolbar'),
+                  stage: lumOf('.remote-desktop-stage'),
+                  footer: lumOf('.remote-desktop-footer'),
+                  fileDrawer: lumOf('.remote-desktop-file-drawer'),
+                  fbPanel: lumOf('.remote-desktop-remote-browser > .fb-panel'),
+                  tabbar: lumOf('.remote-desktop-workspace-tabbar'),
+                  wallTileTitle: lumOf('.remote-desktop-wall-tile-title'),
+                  disabledOpacity: disabledBtn ? Number(getComputedStyle(disabledBtn).opacity) : -1,
+                  videoBg: videoEl ? getComputedStyle(videoEl).backgroundColor : '',
+                };
+              });
+              for (const [k, v] of Object.entries(rdLightAudit)) {
+                if (k === 'disabledOpacity') {
+                  expect(v, `[${sc.id}/${vp.key}] RD disabled button uses opacity dimming`).toBe(1);
+                } else if (k === 'videoBg') {
+                  expect(v, `[${sc.id}/${vp.key}] RD <video> must remain black`).toBe('rgb(0, 0, 0)');
+                } else {
+                  expect(v, `[${sc.id}/${vp.key}] Missing RD element ${k}`).not.toBeNull();
+                  expect(v as number, `[${sc.id}/${vp.key}] RD surface ${k} remained dark in light mode (${v})`).toBeGreaterThan(0.65);
+                }
               }
             }
             for (const iss of lightSnap.contrastIssues) {
