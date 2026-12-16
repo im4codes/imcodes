@@ -9930,4 +9930,457 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       else (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt = prevStartWithoutPrompt;
     }
   });
+
+  it('counterexample (tsk_257e75289a): gives ticket/ws_open/ws_ready independent 3000ms budgets while catching true >3000ms ws_open stalls', async () => {
+    vi.useFakeTimers();
+    setupFakeWebAudio({ sampleRate: 16_000 });
+    expect(REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS).toBe(3_000);
+    FakeWebSocket.instances.length = 0;
+
+    try {
+      // Case 1: 2000ms ticket + 2000ms WS open + 2000ms M3 ready (= 6000ms total) must succeed without false ws_open_timeout.
+      let resolveTicket!: (v: { ticket: string }) => void;
+      const startP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        fetchTicket: () => new Promise((res) => { resolveTicket = res; }),
+        onResult: vi.fn(),
+        onError: vi.fn(),
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      resolveTicket({ ticket: 't-slow-phases' });
+      for (let i = 0; i < 5 && FakeWebSocket.instances.length === 0; i++) {
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      const ws1 = FakeWebSocket.instances[0]!;
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      ws1.emitOpen();
+      const startFrame = JSON.parse(ws1.sent[0]!) as { sessionId: string };
+      await vi.advanceTimersByTimeAsync(2_000);
+      ws1.emitMessage({ type: 'voice.session.ready', sessionId: startFrame.sessionId });
+
+      const res1 = await startP;
+      expect(res1.ok).toBe(true);
+      if (res1.ok) {
+        await res1.handle.stop(true);
+      }
+
+      // Case 2: True >3000ms stall during ws_open after 2000ms ticket still times out with ws_open_timeout and preserves bufferedPcm.
+      FakeWebSocket.instances.length = 0;
+      const startStallP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        fetchTicket: async () => {
+          await new Promise((res) => setTimeout(res, 2_000));
+          return { ticket: 't-ws-stall' };
+        },
+        onResult: vi.fn(),
+        onError: vi.fn(),
+      });
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(3_100);
+      const stallRes = await startStallP;
+      expect(stallRes.ok).toBe(false);
+      if (!stallRes.ok) {
+        expect(stallRes.reason).toBe('ws_open_timeout');
+      }
+    } finally {
+      vi.useRealTimers();
+      resetRemoteVoiceClientForTesting();
+    }
+  });
+
+  it('counterexample (tsk_257e75289a): routes mid-hold empty voice.session.end into local fallback while keeping stopped empty voice.session.end clean', async () => {
+    vi.useFakeTimers();
+    const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+    FakeWebSocket.instances.length = 0;
+
+    try {
+      // Case 1: stoppedByCaller === false + empty voice.session.end triggers remote_session_ended_empty fallback with bufferedPcm.
+      const onFallback = vi.fn(() => true);
+      const onEnd = vi.fn();
+      const onErr = vi.fn();
+      const startMidP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        fetchTicket: async () => ({ ticket: 't-mid-empty-end' }),
+        onResult: vi.fn(),
+        onEnd,
+        onError: onErr,
+        onFallback,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      const ws1 = FakeWebSocket.instances[0]!;
+      ws1.emitOpen();
+      const s1 = JSON.parse(ws1.sent[0]!) as { sessionId: string };
+      ws1.emitMessage({ type: 'voice.session.ready', sessionId: s1.sessionId });
+      const res1 = await startMidP;
+      expect(res1.ok).toBe(true);
+
+      audio.emitSamples(new Float32Array([0.4, -0.4, 0.25, -0.25]));
+      ws1.emitMessage({ type: 'voice.session.end', sessionId: s1.sessionId });
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(onEnd).not.toHaveBeenCalled();
+      expect(onErr).not.toHaveBeenCalled();
+      expect(onFallback).toHaveBeenCalledTimes(1);
+      expect(onFallback.mock.calls[0]?.[0]).toBe('remote_session_ended_empty');
+      expect(onFallback.mock.calls[0]?.[1]?.stoppedByCaller).toBe(false);
+      expect(onFallback.mock.calls[0]?.[1]?.bufferedPcm?.length).toBeGreaterThan(0);
+
+      // Case 2: stoppedByCaller === true + empty voice.session.end still invokes onEnd cleanly without fallback.
+      FakeWebSocket.instances.length = 0;
+      const onFallbackStopped = vi.fn(() => true);
+      const onEndStopped = vi.fn();
+      const startStopP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        fetchTicket: async () => ({ ticket: 't-stop-empty-end' }),
+        onResult: vi.fn(),
+        onEnd: onEndStopped,
+        onError: vi.fn(),
+        onFallback: onFallbackStopped,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      const ws2 = FakeWebSocket.instances[0]!;
+      ws2.emitOpen();
+      const s2 = JSON.parse(ws2.sent[0]!) as { sessionId: string };
+      ws2.emitMessage({ type: 'voice.session.ready', sessionId: s2.sessionId });
+      const res2 = await startStopP;
+      expect(res2.ok).toBe(true);
+      if (res2.ok) {
+        const stopWaitP = res2.handle.stop(false);
+        await vi.advanceTimersByTimeAsync(0);
+        ws2.emitMessage({ type: 'voice.session.end', sessionId: s2.sessionId });
+        await stopWaitP;
+      }
+      expect(onEndStopped).toHaveBeenCalledTimes(1);
+      expect(onFallbackStopped).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      resetRemoteVoiceClientForTesting();
+    }
+  });
+
+  it('counterexample (tsk_257e75289a): keeps listening true across non-fatal prime errors, serializes mic release before local start on pre-ready fallback, and rescues buffered PCM when local start fails transiently', async () => {
+    const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+    const prevRawStart = (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+    const prevRawStop = (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
+    const prevRawStartNoPrompt = (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt;
+    const prevTranscribeSystemPcm = (streamingBridge as Record<string, unknown>).transcribeSystemPcm;
+    const prevPlatformAvail = platformBridge.available.getMockImplementation();
+
+    try {
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [
+          {
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+              { name: 'startRawPcmCapture', rtype: 'promise' },
+              { name: 'startRawPcmCaptureWithoutPrompt', rtype: 'promise' },
+              { name: 'stopRawPcmCapture', rtype: 'promise' },
+              { name: 'transcribeSystemPcm', rtype: 'promise' },
+            ],
+          },
+        ],
+      });
+      VoiceInput.setVoiceRecognitionEngine('system');
+      streamingBridge.available.mockResolvedValue({ available: true });
+      streamingBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingBridge.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingBridge.stop.mockResolvedValue({});
+      streamingBridge.addListener.mockImplementation(async (name: string, fn: (data: unknown) => void) => {
+        streamingBridge.listeners[name] = fn;
+        return { remove: vi.fn(async () => {}) };
+      });
+      platformBridge.available.mockResolvedValue({ available: true });
+      platformBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      platformBridge.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      platformBridge.stop.mockResolvedValue({});
+      platformBridge.addListener.mockImplementation(async () => ({ remove: vi.fn(async () => {}) }));
+
+      const transcribeSystemPcm = vi.fn(async () => ({ text: '本地重识别成功' }));
+      (streamingBridge as Record<string, unknown>).transcribeSystemPcm = transcribeSystemPcm;
+
+      // Case A: Pre-ready remote failure while held -> never flashes listening=false, awaits stopRawPcmCapture BEFORE platformBridge.start, and rescues buffered PCM if start throws transiently.
+      const pendingStopRawResolvers: Array<() => void> = [];
+      let stopRawFinished = false;
+      let latestCaptureToken: string | undefined;
+      const startRaw = vi.fn(async (opts?: { captureToken?: string }) => {
+        latestCaptureToken = opts?.captureToken;
+      });
+      const stopRaw = vi.fn(() => new Promise<void>((res) => {
+        pendingStopRawResolvers.push(() => {
+          stopRawFinished = true;
+          res();
+        });
+      }));
+      const resolveAllStopRaw = () => {
+        while (pendingStopRawResolvers.length > 0) {
+          pendingStopRawResolvers.shift()?.();
+        }
+      };
+      (streamingBridge as Record<string, unknown>).startRawPcmCapture = startRaw;
+      (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt = startRaw;
+      (streamingBridge as Record<string, unknown>).stopRawPcmCapture = stopRaw;
+
+      let localStartSawReleasedMic = false;
+      platformBridge.start.mockImplementationOnce(async () => {
+        localStartSawReleasedMic = stopRawFinished;
+        throw new Error('AVAudioEngine_transient_busy');
+      });
+
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        fetchedAt: Date.now(),
+        providers: [
+          { deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true },
+        ],
+      });
+      let rejectTicketA!: (e: Error) => void;
+      apiMocks.fetchRemoteVoiceWsTicket.mockImplementationOnce(() => new Promise((_res, rej) => { rejectTicketA = rej; }));
+
+      const listeningEvents: boolean[] = [];
+      const resultsA: Array<{ text: string; isFinal: boolean }> = [];
+      const errsA: string[] = [];
+      const startAP = VoiceInput.startListening(
+        (text, isFinal) => resultsA.push({ text, isFinal }),
+        (l) => listeningEvents.push(l),
+        (e) => errsA.push(e),
+      );
+
+      await waitFor(() => expect(listeningEvents).toEqual([true]));
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array([500, -500, 700])),
+        level: 0.35,
+        captureToken: latestCaptureToken,
+      });
+
+      rejectTicketA(new Error('provider_offline'));
+      await waitFor(() => expect(pendingStopRawResolvers.length).toBeGreaterThanOrEqual(1));
+      // Listening MUST remain [true] while awaiting mic release (never flash false before local start)
+      expect(listeningEvents).toEqual([true]);
+      expect(platformBridge.start).not.toHaveBeenCalled();
+
+      stopRawFinished = false;
+      resolveAllStopRaw();
+      await waitFor(() => {
+        if (pendingStopRawResolvers.length > 0) resolveAllStopRaw();
+        expect(resultsA.filter((r) => r.isFinal)).toEqual([{ text: '本地重识别成功', isFinal: true }]);
+      });
+      expect(await startAP).toBe(true);
+      expect(localStartSawReleasedMic).toBe(true);
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+      expect(errsA).toEqual([]);
+
+      // Case B: Release during pending mic release on route fallback -> immediately recovers buffered PCM without live local capture!
+      await VoiceInput.stopListening({ abort: true });
+      stopRawFinished = false;
+      stopRaw.mockClear();
+      platformBridge.start.mockClear();
+      transcribeSystemPcm.mockClear();
+      FakeWebSocket.instances.length = 0;
+
+      const startRawB = vi.fn(async (opts?: { captureToken?: string }) => {
+        streamingBridge.listeners.rawPcmChunk?.({
+          pcmBase64: encodeInt16PcmToBase64(new Int16Array([900, -900])),
+          level: 0.4,
+          captureToken: opts?.captureToken,
+        });
+      });
+      (streamingBridge as Record<string, unknown>).startRawPcmCapture = startRawB;
+      (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt = startRawB;
+
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        fetchedAt: Date.now(),
+        providers: [
+          { deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true },
+        ],
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockRejectedValueOnce(new Error('ws_open_timeout'));
+
+      const listeningB: boolean[] = [];
+      const resultsB: Array<{ text: string; isFinal: boolean }> = [];
+      const errsB: string[] = [];
+      const startBP = VoiceInput.startListening(
+        (text, isFinal) => resultsB.push({ text, isFinal }),
+        (l) => listeningB.push(l),
+        (e) => errsB.push(e),
+      );
+
+      await waitFor(() => expect(pendingStopRawResolvers.length).toBeGreaterThanOrEqual(1));
+      const stopBP = VoiceInput.stopListening({ abort: false });
+      resolveAllStopRaw();
+      await Promise.all([startBP, stopBP]);
+
+      expect(platformBridge.start).not.toHaveBeenCalled();
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+      expect(errsB).toEqual([]);
+      expect(resultsB.filter((r) => r.isFinal)).toEqual([{ text: '本地重识别成功', isFinal: true }]);
+    } finally {
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      clearPendingRemoteNativeMicRelease();
+      void audio;
+      if (prevRawStart === undefined) delete (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+      else (streamingBridge as Record<string, unknown>).startRawPcmCapture = prevRawStart;
+      if (prevRawStop === undefined) delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
+      else (streamingBridge as Record<string, unknown>).stopRawPcmCapture = prevRawStop;
+      if (prevRawStartNoPrompt === undefined) delete (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt;
+      else (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt = prevRawStartNoPrompt;
+      if (prevTranscribeSystemPcm === undefined) delete (streamingBridge as Record<string, unknown>).transcribeSystemPcm;
+      else (streamingBridge as Record<string, unknown>).transcribeSystemPcm = prevTranscribeSystemPcm;
+      if (prevPlatformAvail) platformBridge.available.mockImplementation(prevPlatformAvail);
+      resetRemoteVoiceClientForTesting();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample (tsk_257e75289a): SessionControls accepts recovered buffered speech when release-during-remote-fallback yields spoken text cleanly', async () => {
+    vi.useFakeTimers();
+    const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+    const prevRawStart = (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+    const prevRawStop = (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
+    const prevRawStartNoPrompt = (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt;
+    const prevTranscribeSystemPcm = (streamingBridge as Record<string, unknown>).transcribeSystemPcm;
+
+    try {
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [
+          {
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+              { name: 'startRawPcmCapture', rtype: 'promise' },
+              { name: 'startRawPcmCaptureWithoutPrompt', rtype: 'promise' },
+              { name: 'stopRawPcmCapture', rtype: 'promise' },
+              { name: 'transcribeSystemPcm', rtype: 'promise' },
+            ],
+          },
+        ],
+      });
+      VoiceInput.setVoiceRecognitionEngine('system');
+      streamingBridge.available.mockResolvedValue({ available: true });
+      streamingBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingBridge.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingBridge.addListener.mockImplementation(async (name: string, fn: (data: unknown) => void) => {
+        streamingBridge.listeners[name] = fn;
+        return { remove: vi.fn(async () => {}) };
+      });
+      platformBridge.available.mockResolvedValue({ available: true });
+      platformBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      platformBridge.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      markNativeRawPcmPermissionKnownGranted(true);
+      let rawCaptureToken: string | undefined;
+      const startRawSpy = vi.fn(async (opts?: { captureToken?: string }) => {
+        rawCaptureToken = opts?.captureToken;
+      });
+      (streamingBridge as Record<string, unknown>).transcribeSystemPcm = vi.fn(async () => ({ text: '已发送语音' }));
+      (streamingBridge as Record<string, unknown>).startRawPcmCapture = startRawSpy;
+      (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt = startRawSpy;
+      (streamingBridge as Record<string, unknown>).stopRawPcmCapture = vi.fn(async () => {});
+
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        fetchedAt: Date.now(),
+        providers: [
+          { deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true },
+        ],
+      });
+      let rejectTicket!: (e: Error) => void;
+      apiMocks.fetchRemoteVoiceWsTicket.mockImplementationOnce(() => new Promise((_res, rej) => { rejectTicket = rej; }));
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={{
+            name: 'deck_main',
+            project: 'main',
+            role: 'main',
+            agentType: 'claude-code-sdk',
+            state: 'idle',
+            runtimeType: 'transport',
+            projectDir: '/tmp/project',
+          }}
+          quickData={{
+            data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+            loaded: true,
+            recordHistory: vi.fn(),
+            addCommand: vi.fn(),
+            addPhrase: vi.fn(),
+            removeCommand: vi.fn(),
+            removePhrase: vi.fn(),
+            removeHistory: vi.fn(),
+            removeSessionHistory: vi.fn(),
+            clearHistory: vi.fn(),
+            clearSessionHistory: vi.fn(),
+          } as any}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      const input = document.querySelector('.controls-input') as HTMLElement;
+      input.blur();
+      fireEvent.blur(input);
+      await vi.advanceTimersByTimeAsync(0);
+
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 91, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(380);
+      expect(startRawSpy).toHaveBeenCalledTimes(1);
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array([420, -420])),
+        level: 0.4,
+        captureToken: rawCaptureToken,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+
+      // User releases before WS ticket rejects -> remote fallback yields buffered PCM -> local offline rescue transcribes -> SessionControls sends cleanly!
+      fireEvent(input, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 91, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(10);
+      rejectTicket(new Error('ws_open_timeout'));
+      await vi.advanceTimersByTimeAsync(400);
+
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ sessionName: 'deck_main', text: '已发送语音' }));
+      expect(document.body.textContent).not.toContain('Speech recognition failed to start');
+    } finally {
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      clearPendingRemoteNativeMicRelease();
+      vi.useRealTimers();
+      void audio;
+      cleanup();
+      if (prevRawStart === undefined) delete (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+      else (streamingBridge as Record<string, unknown>).startRawPcmCapture = prevRawStart;
+      if (prevRawStop === undefined) delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
+      else (streamingBridge as Record<string, unknown>).stopRawPcmCapture = prevRawStop;
+      if (prevRawStartNoPrompt === undefined) delete (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt;
+      else (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt = prevRawStartNoPrompt;
+      if (prevTranscribeSystemPcm === undefined) delete (streamingBridge as Record<string, unknown>).transcribeSystemPcm;
+      else (streamingBridge as Record<string, unknown>).transcribeSystemPcm = prevTranscribeSystemPcm;
+      resetRemoteVoiceClientForTesting();
+      vi.unstubAllGlobals();
+    }
+  });
 });

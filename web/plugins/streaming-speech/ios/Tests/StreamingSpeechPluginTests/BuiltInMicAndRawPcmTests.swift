@@ -51,6 +51,28 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         XCTAssertTrue(BuiltInMicRoutePolicy.shouldInvalidateEngineOnRouteChange(reasonRawValue: 2, routeChangedFromBuiltIn: false))
         XCTAssertTrue(BuiltInMicRoutePolicy.shouldInvalidateEngineOnRouteChange(reasonRawValue: 0, routeChangedFromBuiltIn: true))
         XCTAssertFalse(BuiltInMicRoutePolicy.shouldInvalidateEngineOnRouteChange(reasonRawValue: 0, routeChangedFromBuiltIn: false))
+
+        // Input port UID switching (including nil -> builtInMic after session activation) must restart tap even when formatChanged == false
+        XCTAssertTrue(BuiltInMicRoutePolicy.didInputPortChange(cachedInputUid: nil, currentInputUid: "built-in-mic"))
+        XCTAssertTrue(BuiltInMicRoutePolicy.didInputPortChange(cachedInputUid: "bt-hfp", currentInputUid: "built-in-mic"))
+        XCTAssertFalse(BuiltInMicRoutePolicy.didInputPortChange(cachedInputUid: "built-in-mic", currentInputUid: "built-in-mic"))
+        XCTAssertFalse(BuiltInMicRoutePolicy.didInputPortChange(cachedInputUid: nil, currentInputUid: nil))
+        XCTAssertTrue(BuiltInMicRoutePolicy.shouldRestartActiveTapOnRouteChange(
+            hasActiveTap: true,
+            reasonRawValue: 3, // categoryChange
+            routeChangedFromBuiltIn: false,
+            formatChanged: false,
+            engineRunning: true,
+            inputPortChanged: true
+        ))
+        XCTAssertFalse(BuiltInMicRoutePolicy.shouldRestartActiveTapOnRouteChange(
+            hasActiveTap: true,
+            reasonRawValue: 3,
+            routeChangedFromBuiltIn: false,
+            formatChanged: false,
+            engineRunning: true,
+            inputPortChanged: false
+        ))
     }
 
     func testRawPcmChunkEncoderChunks1600SamplesIntoLittleEndianInt16Base64AndFlushesTail() {
@@ -535,6 +557,12 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         let single800ms = [Float](repeating: 0.0, count: 12_800)
         XCTAssertEqual(watchdog.observe(samples: single800ms, owner: 3), .none)
         XCTAssertEqual(watchdog.observe(samples: [0.0], owner: 3), .triggerRebuild(attempt: 1))
+
+        // Dead RemoteIO bus emitting sub-floor denormal noise (< 1e-5, e.g. 1e-7 or 5e-6) must NOT latch healthy state and must trigger rebuild.
+        watchdog.beginCapture(owner: 4)
+        let subFloorNoise200ms: [Float] = Array(repeating: 0.0, count: 3198) + [1e-7, -5e-6]
+        XCTAssertEqual(watchdog.observe(samples: subFloorNoise200ms, owner: 4), .none)
+        XCTAssertEqual(watchdog.observe(samples: subFloorNoise200ms, owner: 4), .triggerRebuild(attempt: 1))
     }
 
     func testRawPcmCaptureStreamIsActiveSessionStopsImmediatelyOnFlushStopAdmission() {

@@ -418,6 +418,7 @@ interface NativeSession {
   isPcApp?: boolean;
   isFallback?: boolean;
   initialPcmBase64?: string;
+  fallbackPcm?: Int16Array;
   text: string | null;
   final: boolean;
   aborted: boolean;
@@ -3481,6 +3482,74 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
     if (isSessionStarting()) {
       const msg = err instanceof Error ? err.message : String(err ?? 'Failed to start speech recognition');
       const mapped = /permission|denied|not allowed/i.test(msg) ? 'permission_denied' : msg;
+      const canRescueFallbackPcm =
+        !session.primed
+        && mapped !== 'permission_denied'
+        && (Boolean(session.fallbackPcm && session.fallbackPcm.length > 0) || Boolean(session.owner.pendingInitialPcm) || Boolean(session.owner.initialPcmRecovered))
+        && canFinalizeBufferedPcm()
+        && (!session.owner.scope || isVoiceHotwordsScopeValid(session.owner.scope))
+        && isOwnerCurrent(session.owner);
+      if (canRescueFallbackPcm) {
+        const owner = session.owner;
+        const rescuePcm = session.fallbackPcm;
+        session.retired = true;
+        await cleanupSessionListeners(session);
+        if (_nativeSession === session) _nativeSession = null;
+        if (session.isFallback) {
+          setRemoteVoiceFallbackNotice(mapped);
+          owner.fallbackReason = owner.fallbackReason || mapped;
+        }
+        freezeOwnerPreFallbackBaseline(owner);
+        if (owner.pendingInitialPcm || owner.initialPcmRecovered) {
+          if (owner.pendingInitialPcm) {
+            await owner.pendingInitialPcm.promise;
+          }
+          if (isOwnerCurrent(owner)) {
+            const recoveredText = (owner.lastNonEmptyText ?? owner.preFallbackText)?.trim() ?? '';
+            if (recoveredText) {
+              if (!owner.finalResultEmitted) {
+                owner.finalResultEmitted = true;
+                owner.onResult?.((owner.lastNonEmptyText ?? owner.preFallbackText)!, true);
+              }
+            } else {
+              reportOwnerError(owner, owner.fallbackReason || mapped);
+            }
+          }
+          setOwnerListening(owner, false);
+          retireOwner(owner);
+          syncTtsVoiceSuppression();
+          return Boolean((owner.lastNonEmptyText ?? owner.lastTrustedRealText)?.trim());
+        }
+        const finalizeCtrl = new AbortController();
+        const abortFinalize = () => finalizeCtrl.abort();
+        _pendingFinalizeAbort = abortFinalize;
+        const finalizePromise = trackPendingFinalize(
+          finalizeBufferedSpeechOnOwner(owner, rescuePcm!, finalizeCtrl.signal)
+            .finally(() => {
+              if (_pendingFinalizeAbort === abortFinalize) {
+                _pendingFinalizeAbort = null;
+              }
+              if (owner.pendingFallback?.abort === abortFinalize) {
+                owner.pendingFallback = undefined;
+              }
+              if (
+                !finalizeCtrl.signal.aborted
+                && isOwnerCurrent(owner)
+                && owner.preFallbackText
+                && !owner.finalResultEmitted
+              ) {
+                owner.finalResultEmitted = true;
+                owner.onResult?.(owner.lastNonEmptyText ?? owner.preFallbackText, true);
+              }
+              setOwnerListening(owner, false);
+              retireOwner(owner);
+              syncTtsVoiceSuppression();
+            }),
+        );
+        owner.pendingFallback = { promise: finalizePromise, abort: abortFinalize };
+        await finalizePromise;
+        return Boolean((owner.lastNonEmptyText ?? owner.lastTrustedRealText)?.trim());
+      }
       if (session.primed) {
         const recoverableSilentStop = /cancelled during startup/i.test(mapped);
         if (!recoverableSilentStop) {
@@ -4959,12 +5028,14 @@ export async function startListening(
           if (eager.aborted) return;
           eager.failedReason = reason;
           eager.failedPermission = Boolean(isPermissionDenied);
-          if (eager.listeningNotified) {
+          const isHardwareFatal = /^native_raw_pcm_capture_failed:/i.test(reason);
+          const isFatalPrimeError = Boolean(isPermissionDenied) || isHardwareFatal || !isLocalAvailable();
+          if (isFatalPrimeError && eager.listeningNotified) {
             eager.listeningNotified = false;
             clearListeningIfNoNewerCapture(startIntent, startFreshEpoch);
             eager.onListeningChange?.(false);
           }
-          if (eager.failedPermission || /^native_raw_pcm_capture_failed:/i.test(reason)) {
+          if (eager.failedPermission || isHardwareFatal) {
             eager.wakeBusyDrainWait?.();
             eager.retryAbortCtrl.abort();
             eager.abortCtrl.abort();
@@ -5001,6 +5072,153 @@ export async function startListening(
       eager.resolveHandoff();
       eager.resolveDone();
       return false;
+    };
+
+    const launchLocalFallbackHandoff = (params: {
+      reason: string;
+      hadNotified: boolean;
+      isFallback?: boolean;
+      bufferedPcm?: Int16Array;
+      preFallbackText?: string;
+      retireRemoteOwner?: CaptureOwner | null;
+      remoteGeneration?: number;
+      latencyAttemptToken?: symbol;
+    }): Promise<boolean> | null => {
+      if (isStartIntentSuperseded(startIntent, startFreshEpoch, sessionCtx.scope)) {
+        return null;
+      }
+      if (!isLocalAvailable()) {
+        return null;
+      }
+      const isFallback = params.isFallback ?? true;
+      const preFallbackText = params.preFallbackText ?? '';
+      if (params.remoteGeneration !== undefined && _activeRemoteSession?.generation === params.remoteGeneration) {
+        _activeRemoteSession = null;
+      }
+      if (isFallback && params.reason) {
+        setRemoteVoiceFallbackNotice(params.reason);
+      }
+      _generation++;
+      _listening = false;
+      if (params.retireRemoteOwner) {
+        retireOwner(params.retireRemoteOwner, false, params.hadNotified);
+      }
+      const bufferedPcm = params.bufferedPcm;
+      const recoverablePcm = bufferedPcm && bufferedPcm.length > 0 && canFinalizeBufferedPcm()
+        ? bufferedPcm
+        : undefined;
+      const startupCtrl = new AbortController();
+      const prefixCtrl = new AbortController();
+      let handedOffToLocalOwner = false;
+      let finishCancellation!: (recovered: boolean) => void;
+      const cancelled = new Promise<boolean>((resolve) => {
+        finishCancellation = resolve;
+      });
+      const handoff: {
+        promise: Promise<boolean>;
+        hasRecoverableBufferedPcm: boolean;
+        finish: (abortHandoff: boolean) => void;
+      } = {
+        promise: Promise.resolve(false),
+        hasRecoverableBufferedPcm: Boolean(recoverablePcm),
+        finish: (abortHandoff: boolean) => {
+          if (_pendingLocalHandoff !== handoff) return;
+          _pendingLocalHandoff = null;
+          startupCtrl.abort();
+          if (abortHandoff || !recoverablePcm) {
+            prefixCtrl.abort();
+            finishCancellation(false);
+            if (params.hadNotified && !_activeOwner) onListeningChange?.(false);
+            return;
+          }
+          if (handedOffToLocalOwner) {
+            return;
+          }
+          if (params.hadNotified && !_activeOwner) {
+            onListeningChange?.(false);
+          }
+          if (!isVoiceHotwordsScopeValid(sessionCtx.scope) || !isLocalAvailable() || !canFinalizeBufferedPcm()) {
+            finishCancellation(false);
+            return;
+          }
+          const finalizeOwner = createCaptureOwner(
+            onResult,
+            onListeningChange,
+            onError,
+            compiledHotwords,
+            sessionCtx.scope,
+          );
+          if (preFallbackText) {
+            finalizeOwner.preFallbackText = preFallbackText;
+            finalizeOwner.fallbackReason = params.reason;
+            finalizeOwner.lastNonEmptyText = preFallbackText;
+            if (compiledHotwords) {
+              finalizeOwner.lastTrustedRealText = preFallbackText;
+            }
+          }
+          finalizeOwner.notifiedListening = false;
+          claimActiveOwner(finalizeOwner);
+          const finalizeCtrl = new AbortController();
+          const abortFinalize = () => finalizeCtrl.abort();
+          _pendingFinalizeAbort = abortFinalize;
+          const finalizePromise = trackPendingFinalize(
+            finalizeBufferedSpeechOnOwner(finalizeOwner, recoverablePcm, finalizeCtrl.signal)
+              .finally(() => {
+                if (_pendingFinalizeAbort === abortFinalize) {
+                  _pendingFinalizeAbort = null;
+                }
+                const hasText = Boolean((finalizeOwner.lastNonEmptyText ?? finalizeOwner.lastTrustedRealText)?.trim());
+                if (
+                  !finalizeCtrl.signal.aborted
+                  && isOwnerCurrent(finalizeOwner)
+                  && finalizeOwner.preFallbackText
+                  && !finalizeOwner.finalResultEmitted
+                ) {
+                  finalizeOwner.finalResultEmitted = true;
+                  finalizeOwner.onResult?.(finalizeOwner.lastNonEmptyText ?? finalizeOwner.preFallbackText, true);
+                }
+                retireOwner(finalizeOwner);
+                finishCancellation(!finalizeCtrl.signal.aborted && hasText);
+              }),
+          );
+          finalizeOwner.pendingFallback = { promise: finalizePromise, abort: abortFinalize };
+        },
+      };
+      _pendingLocalHandoff = handoff;
+      const work = startLocalListening(
+        onResult,
+        onListeningChange,
+        onError,
+        startIntent,
+        isFallback,
+        params.hadNotified,
+        bufferedPcm && bufferedPcm.length > 0 ? bufferedPcm : undefined,
+        compiledHotwords,
+        sessionCtx,
+        false,
+        preFallbackText,
+        params.reason,
+        startupCtrl.signal,
+        {
+          ...(recoverablePcm ? { prefixSignal: prefixCtrl.signal } : {}),
+          onLocalOwnerAttached: () => {
+            handedOffToLocalOwner = true;
+            if (_pendingLocalHandoff === handoff) {
+              _pendingLocalHandoff = null;
+            }
+          },
+        },
+        startFreshEpoch,
+        params.latencyAttemptToken ?? attemptToken,
+      );
+      handoff.promise = Promise.race([work, cancelled]);
+      void handoff.promise.catch((err: unknown) => {
+        if (_pendingLocalHandoff !== handoff) return;
+        (onError ?? _onError)?.(err instanceof Error ? err.message : String(err));
+      }).finally(() => {
+        if (_pendingLocalHandoff === handoff) _pendingLocalHandoff = null;
+      });
+      return handoff.promise;
     };
 
     let route = await resolveRemoteVoiceRoute({ signal: eager.abortCtrl.signal });
@@ -5123,129 +5341,18 @@ export async function startListening(
         reason: string,
         bufferedPcm?: Int16Array,
       ): boolean => {
-        if (isStartIntentSuperseded(startIntent, startFreshEpoch, sessionCtx.scope)) {
-          return false;
-        }
-        const localAvail = isLocalAvailable();
-        if (!localAvail) {
-          return false;
-        }
         const preFallbackText = owner.lastNonEmptyText ?? owner.lastTrustedRealText ?? '';
-        if (_activeRemoteSession?.generation === generation) {
-          _activeRemoteSession = null;
-        }
-        setRemoteVoiceFallbackNotice(reason);
-        _generation++;
         const hadNotified = Boolean(owner.notifiedListening);
-        _listening = false;
-        retireOwner(owner, false, hadNotified);
-        const recoverablePcm = bufferedPcm && bufferedPcm.length > 0 && canFinalizeBufferedPcm()
-          ? bufferedPcm
-          : undefined;
-        const startupCtrl = new AbortController();
-        const prefixCtrl = new AbortController();
-        let handedOffToLocalOwner = false;
-        let finishCancellation!: () => void;
-        const cancelled = new Promise<false>((resolve) => {
-          finishCancellation = () => resolve(false);
-        });
-        const work = Promise.resolve().then(() => startLocalListening(
-          onResult,
-          onListeningChange,
-          onError,
-          startIntent,
-          true,
-          hadNotified,
-          bufferedPcm && bufferedPcm.length > 0 ? bufferedPcm : undefined,
-          compiledHotwords,
-          sessionCtx,
-          false,
-          preFallbackText,
+        return launchLocalFallbackHandoff({
           reason,
-          startupCtrl.signal,
-          recoverablePcm
-            ? {
-                prefixSignal: prefixCtrl.signal,
-                onLocalOwnerAttached: () => {
-                  handedOffToLocalOwner = true;
-                },
-              }
-            : undefined,
-          startFreshEpoch,
-          owner.latencyAttemptToken,
-        ));
-        const handoff = {
-          promise: Promise.race([work, cancelled]),
-          hasRecoverableBufferedPcm: Boolean(recoverablePcm),
-          finish: (abortHandoff: boolean) => {
-            if (_pendingLocalHandoff !== handoff) return;
-            _pendingLocalHandoff = null;
-            startupCtrl.abort();
-            if (abortHandoff || !recoverablePcm) {
-              prefixCtrl.abort();
-              finishCancellation();
-              if (hadNotified && !_activeOwner) onListeningChange?.(false);
-              return;
-            }
-            finishCancellation();
-            if (handedOffToLocalOwner) {
-              return;
-            }
-            if (hadNotified && !_activeOwner) {
-              onListeningChange?.(false);
-            }
-            if (!isVoiceHotwordsScopeValid(sessionCtx.scope) || !isLocalAvailable() || !canFinalizeBufferedPcm()) {
-              return;
-            }
-            const finalizeOwner = createCaptureOwner(
-              onResult,
-              onListeningChange,
-              onError,
-              compiledHotwords,
-              sessionCtx.scope,
-            );
-            if (preFallbackText) {
-              finalizeOwner.preFallbackText = preFallbackText;
-              finalizeOwner.fallbackReason = reason;
-              finalizeOwner.lastNonEmptyText = preFallbackText;
-              if (compiledHotwords) {
-                finalizeOwner.lastTrustedRealText = preFallbackText;
-              }
-            }
-            finalizeOwner.notifiedListening = false;
-            claimActiveOwner(finalizeOwner);
-            const finalizeCtrl = new AbortController();
-            const abortFinalize = () => finalizeCtrl.abort();
-            _pendingFinalizeAbort = abortFinalize;
-            const finalizePromise = trackPendingFinalize(
-              finalizeBufferedSpeechOnOwner(finalizeOwner, recoverablePcm, finalizeCtrl.signal)
-                .finally(() => {
-                  if (_pendingFinalizeAbort === abortFinalize) {
-                    _pendingFinalizeAbort = null;
-                  }
-                  if (
-                    !finalizeCtrl.signal.aborted
-                    && isOwnerCurrent(finalizeOwner)
-                    && finalizeOwner.preFallbackText
-                    && !finalizeOwner.finalResultEmitted
-                  ) {
-                    finalizeOwner.finalResultEmitted = true;
-                    finalizeOwner.onResult?.(finalizeOwner.lastNonEmptyText ?? finalizeOwner.preFallbackText, true);
-                  }
-                  retireOwner(finalizeOwner);
-                }),
-            );
-            finalizeOwner.pendingFallback = { promise: finalizePromise, abort: abortFinalize };
-          },
-        };
-        _pendingLocalHandoff = handoff;
-        void handoff.promise.catch((err: unknown) => {
-          if (_pendingLocalHandoff !== handoff) return;
-          (onError ?? _onError)?.(err instanceof Error ? err.message : String(err));
-        }).finally(() => {
-          if (_pendingLocalHandoff === handoff) _pendingLocalHandoff = null;
-        });
-        return true;
+          hadNotified,
+          isFallback: true,
+          bufferedPcm,
+          preFallbackText,
+          retireRemoteOwner: owner,
+          remoteGeneration: generation,
+          latencyAttemptToken: owner.latencyAttemptToken,
+        }) !== null;
       };
       const initialStartPayload = buildRemoteStartPayload();
       const res = fatalPrimeBeforeSession
@@ -5550,28 +5657,27 @@ export async function startListening(
         eager.resolveDone();
         return false;
       }
-      _listening = false;
-      retireOwner(owner, false, hadNotifiedListening);
+      const localHandoffPromise = launchLocalFallbackHandoff({
+        reason: res.reason || 'provider_offline',
+        hadNotified: hadNotifiedListening,
+        isFallback: true,
+        bufferedPcm: res.bufferedPcm,
+        retireRemoteOwner: owner,
+        remoteGeneration: generation,
+        latencyAttemptToken: owner.latencyAttemptToken,
+      });
       eager.resolveHandoff();
       eager.resolveDone();
-      return startLocalListening(
-        onResult,
-        onListeningChange,
-        onError,
-        startIntent,
-        true,
-        hadNotifiedListening,
-        res.bufferedPcm,
-        compiledHotwords,
-        sessionCtx,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        startFreshEpoch,
-        attemptToken,
-      );
+      if (!localHandoffPromise) {
+        _listening = false;
+        retireOwner(owner, true, false);
+        if (hadNotifiedListening) {
+          clearListeningIfNoNewerCapture(startIntent, startFreshEpoch);
+          onListeningChange?.(false);
+        }
+        return false;
+      }
+      return localHandoffPromise;
     }
 
     const isRouteFallback = route.route === 'local_fallback';
@@ -5676,26 +5782,23 @@ export async function startListening(
       return false;
     }
     const hadNotified = eager.listeningNotified;
+    const localHandoffPromise = launchLocalFallbackHandoff({
+      reason: routeFallbackReason ?? '',
+      hadNotified,
+      isFallback: isRouteFallback,
+      bufferedPcm: initialPcm.length > 0 ? initialPcm : undefined,
+      latencyAttemptToken: attemptToken,
+    });
     eager.resolveHandoff();
     eager.resolveDone();
-    return startLocalListening(
-      onResult,
-      onListeningChange,
-      onError,
-      startIntent,
-      isRouteFallback,
-      hadNotified,
-      initialPcm.length > 0 ? initialPcm : undefined,
-      compiledHotwords,
-      sessionCtx,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      startFreshEpoch,
-      attemptToken,
-    );
+    if (!localHandoffPromise) {
+      if (hadNotified) {
+        clearListeningIfNoNewerCapture(startIntent, startFreshEpoch);
+        onListeningChange?.(false);
+      }
+      return false;
+    }
+    return localHandoffPromise;
   }
 
   cancelPendingDeferredRemotePrime();
@@ -5890,6 +5993,7 @@ async function startLocalListening(
       owner.notifiedListening = true;
     }
     claimActiveOwner(owner);
+    handoffRecovery?.onLocalOwnerAttached?.();
     setActiveVoiceService(buildLocalActiveService({ isFallback }));
     if (_webSession && _webSession.primed && !_webSession.retired && !_webSession.ended && _webSession.generation === _generation) {
       const session = _webSession;
@@ -5916,13 +6020,13 @@ async function startLocalListening(
     return startWebListening(owner, { isFallback, scope: effectiveScope });
   }
 
-  if (handoffSignal && isPendingRemoteNativeMicRelease()) {
+  if (isPendingRemoteNativeMicRelease()) {
     try {
       await withTimeout(awaitPendingRemoteNativeMicRelease(), NATIVE_ABORT_DRAIN_MS, 'Previous remote voice mic release timed out');
     } catch {
       // Bound wait so stuck remote drain cannot block handoff recovery forever
     }
-    if (handoffSignal.aborted) return false;
+    if (handoffSignal?.aborted) return false;
     if (isStartIntentSuperseded(startIntent, freshEpoch, effectiveScope)) {
       if (alreadyNotifiedListening) {
         clearListeningIfNoNewerCapture(startIntent, freshEpoch);
@@ -6074,6 +6178,7 @@ async function startLocalListening(
     isPcApp: isPcAppNativeSpeech(),
     isFallback,
     ...(initialPcmBase64 ? { initialPcmBase64 } : {}),
+    ...(initialPcm && initialPcm.length > 0 ? { fallbackPcm: initialPcm } : {}),
     text: null,
     final: false,
     aborted: false,
@@ -6359,22 +6464,24 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     const stillCurrentOwner = !!owner
       && isOwnerCurrent(owner)
       && (!session || (!session.aborted && (_nativeSession === null || _nativeSession === session || !hadCaptureStarted)));
+    const rescueBufferedPcm = !session?.startInvoked
+      ? owner?.unstartedBufferedPcm
+      : (!owner?.lastNonEmptyText?.trim() && !owner?.lastTrustedRealText?.trim() ? session?.fallbackPcm : undefined);
     if (stillCurrentOwner && owner?.pendingInitialPcm) {
       await owner.pendingInitialPcm.promise;
     } else if (
       stillCurrentOwner
       && !hadCaptureStarted
       && session
-      && !session.startInvoked
-      && owner?.unstartedBufferedPcm
+      && rescueBufferedPcm
+      && rescueBufferedPcm.length > 0
       && canFinalizeBufferedPcm()
     ) {
-      const buffered = owner.unstartedBufferedPcm;
       owner.unstartedBufferedPcm = undefined;
       const finalizeCtrl = new AbortController();
       const abortFinalize = () => finalizeCtrl.abort();
       owner.pendingFallback = {
-        promise: finalizeBufferedSpeechOnOwner(owner, buffered, finalizeCtrl.signal).finally(() => {
+        promise: finalizeBufferedSpeechOnOwner(owner, rescueBufferedPcm, finalizeCtrl.signal).finally(() => {
           if (owner.pendingFallback?.abort === abortFinalize) {
             owner.pendingFallback = undefined;
           }

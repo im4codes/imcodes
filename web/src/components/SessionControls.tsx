@@ -11520,7 +11520,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           stopRejected
           || outcome === 'failed'
           || tx.phase === 'failed'
-          || !started
+          || (!started && !spoken)
           || (!tx.didStartRecording && !spoken)
           || tx.error !== null
           || !mountedRef.current
@@ -11529,16 +11529,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             mountedRef.current
             && outcome !== 'failed'
             && tx.error === null
-            && (stopRejected || !started || (!tx.didStartRecording && !spoken))
+            && (stopRejected || (!started && !spoken) || (!tx.didStartRecording && !spoken))
           ) {
             const backendErr = readVoiceInputMethod<() => string | null>('getLastError')?.()?.trim();
-            tx.error = backendErr || (!started ? 'Speech recognition failed to start' : 'Speech recognition did not start');
+            tx.error = backendErr || (!started && !spoken ? 'Speech recognition failed to start' : 'Speech recognition did not start');
             setVoiceHoldError(tx.error);
           }
           rescueVoiceHoldToComposer(tx);
           if (
             !didPreRecordingFallback
-            && (!started || !tx.didStartRecording || tx.error !== null || stopRejected)
+            && ((!started && !spoken) || (!tx.didStartRecording && !spoken) || tx.error !== null || stopRejected)
             && !tx.didStartRecording
             && mountedRef.current
             && voiceHoldPointerRef.current === null
@@ -11923,7 +11923,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           if (voiceHoldTxRef.current !== tx || tx.settled) {
             return false;
           }
-          if (!started || tx.error !== null) {
+          const spoken = Boolean(tx.transcript.trim() || tx.lastNonEmptyTranscript.trim());
+          if ((!started && !spoken) || tx.error !== null) {
             clearVoiceHoldStartTimeout(tx);
             if (tx.drainPromise === null) {
               failTransaction(tx.error ?? 'permission_denied');

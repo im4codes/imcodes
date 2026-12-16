@@ -113,12 +113,23 @@ enum BuiltInMicRoutePolicy {
         )
     }
 
+    static func didInputPortChange(
+        cachedInputUid: String?,
+        currentInputUid: String?
+    ) -> Bool {
+        if let cachedInputUid {
+            return cachedInputUid != currentInputUid
+        }
+        return currentInputUid != nil
+    }
+
     static func shouldRestartActiveTapOnRouteChange(
         hasActiveTap: Bool,
         reasonRawValue: UInt,
         routeChangedFromBuiltIn: Bool,
         formatChanged: Bool,
-        engineRunning: Bool
+        engineRunning: Bool,
+        inputPortChanged: Bool = false
     ) -> Bool {
         guard hasActiveTap,
               shouldInvalidateEngineOnRouteChange(
@@ -127,7 +138,7 @@ enum BuiltInMicRoutePolicy {
               ) else {
             return false
         }
-        return routeChangedFromBuiltIn || formatChanged || !engineRunning
+        return routeChangedFromBuiltIn || formatChanged || !engineRunning || inputPortChanged
     }
 }
 
@@ -1510,6 +1521,9 @@ final class ZeroPcmTapWatchdog {
     static let defaultZeroSampleThreshold = 6_400 // 400ms @ 16kHz mono
     static let defaultMinimumZeroCallbacks = 2
     static let defaultMaxRebuilds = 2
+    // Sub-floor CoreAudio/RemoteIO residual noise (< 1e-5, which quantizes to Int16 0)
+    // must not latch healthy capture while preserving 1e-5 quiet-room floor.
+    static let defaultNonSilentSampleFloor: Float = 1e-5
 
     private let lock = NSLock()
     private let zeroSampleThreshold: Int
@@ -1570,7 +1584,7 @@ final class ZeroPcmTapWatchdog {
 
     func observe(samples: [Float], owner: UInt64) -> ZeroPcmWatchdogAction {
         guard !samples.isEmpty else { return .none }
-        let hasNonZeroSample = samples.contains { $0 != 0 }
+        let hasNonZeroSample = samples.contains { abs($0) >= Self.defaultNonSilentSampleFloor }
         lock.lock()
         defer { lock.unlock() }
         guard activeOwner == owner, owner != 0 else {
@@ -2463,6 +2477,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     private var tapInstalled = false
     private var engineMarkedStale = false
     private var cachedInputFormat: AVAudioFormat?
+    private var cachedInputPortUid: String?
     private var cachedMonoFormat: AVAudioFormat?
     private var cachedConverter: AVAudioConverter?
     private var audioSessionCategoryConfigured: Bool {
@@ -2938,6 +2953,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         engine = nil
         engineMarkedStale = false
         cachedInputFormat = nil
+        cachedInputPortUid = nil
         cachedMonoFormat = nil
         cachedConverter = nil
         if !preserveSessionCategoryConfigured {
@@ -2997,6 +3013,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             audioSessionActive = true
             pendingCycleDeactivationReleasedHardwareOnAudioQueue = false
             preferBuiltInMicIfAvailable(session: session)
+        } else if session.currentRoute.inputs.isEmpty || session.currentRoute.inputs.contains(where: { $0.portType != .builtInMic }) {
+            preferBuiltInMicIfAvailable(session: session)
         }
         pendingCycleDeactivationReleasedHardwareOnAudioQueue = false
         markAudioSessionActivatedOnAudioQueue()
@@ -3029,6 +3047,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 if let mono = cachedMonoFormat ?? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
                    let converter = AVAudioConverter(from: format, to: mono) {
                     cachedInputFormat = format
+                    cachedInputPortUid = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
                     cachedMonoFormat = mono
                     cachedConverter = converter
                     return (existing, format, mono, converter)
@@ -3049,6 +3068,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         created.prepare()
         engine = created
         cachedInputFormat = format
+        cachedInputPortUid = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
         cachedMonoFormat = mono
         cachedConverter = converter
         return (created, format, mono, converter)
@@ -4311,7 +4331,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         let samples = convertBufferTo16kHzMono(buffer, converter: converter, mono: mono)
         if let samples {
             audioConfigRecoveryTracker.noteHealthyPcm(for: .rawPcm(owner)) {
-                !samples.isEmpty && samples.contains { $0 != 0 }
+                !samples.isEmpty && samples.contains { abs($0) >= ZeroPcmTapWatchdog.defaultNonSilentSampleFloor }
             }
             if case .triggerRebuild(let attempt) = rawPcmZeroWatchdog.observe(samples: samples, owner: owner) {
                 scheduleZeroPcmRebuildOnAudioQueue(kind: .rawPcm, owner: owner, attempt: attempt)
@@ -4365,7 +4385,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             }
             let samples = Array(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength)))
             audioConfigRecoveryTracker.noteHealthyPcm(for: .asr(owner)) {
-                !samples.isEmpty && samples.contains { $0 != 0 }
+                !samples.isEmpty && samples.contains { abs($0) >= ZeroPcmTapWatchdog.defaultNonSilentSampleFloor }
             }
             if case .triggerRebuild(let attempt) = asrZeroWatchdog.observe(samples: samples, owner: owner) {
                 scheduleZeroPcmRebuildOnAudioQueue(kind: .asr, owner: owner, attempt: attempt)
@@ -4541,12 +4561,18 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 return
             }
             let currentFormat = activeEngine.inputNode.outputFormat(forBus: 0)
+            let currentInputUid = session.currentRoute.inputs.first?.uid
+            let inputPortChanged = BuiltInMicRoutePolicy.didInputPortChange(
+                cachedInputUid: self.cachedInputPortUid,
+                currentInputUid: currentInputUid
+            )
             guard BuiltInMicRoutePolicy.shouldRestartActiveTapOnRouteChange(
                 hasActiveTap: hasActive,
                 reasonRawValue: reasonRaw,
                 routeChangedFromBuiltIn: routeChangedFromBuiltIn,
                 formatChanged: currentFormat != self.cachedInputFormat,
-                engineRunning: activeEngine.isRunning
+                engineRunning: activeEngine.isRunning,
+                inputPortChanged: inputPortChanged
             ) else {
                 return
             }

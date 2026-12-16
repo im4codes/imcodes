@@ -3090,21 +3090,29 @@ export async function startRemoteVoiceSession(
       handlePreReadyFailure('network_offline');
     }
 
-    readyTimer = setTimeout(() => {
-      const timeoutReason = connectPhase === 'ticket'
-        ? 'ws_ticket_timeout'
-        : connectPhase === 'ws_open'
-          ? 'ws_open_timeout'
-          : 'ready_timeout';
-      if (!beginTermination(timeoutReason)) return;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        try { ws.send(JSON.stringify({ type: 'voice.session.abort', sessionId })); } catch { /* ignore */ }
+    const armReadyPhaseTimer = () => {
+      if (cancelled || terminated || readySettled) return;
+      if (readyTimer !== null) {
+        clearTimeout(readyTimer);
+        readyTimer = null;
       }
-      runAfterDrain(false, () => {
-        cleanupWs();
-        settleReady({ ok: false, reason: timeoutReason });
-      });
-    }, readyTimeoutMs);
+      readyTimer = setTimeout(() => {
+        const timeoutReason = connectPhase === 'ticket'
+          ? 'ws_ticket_timeout'
+          : connectPhase === 'ws_open'
+            ? 'ws_open_timeout'
+            : 'ready_timeout';
+        if (!beginTermination(timeoutReason)) return;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try { ws.send(JSON.stringify({ type: 'voice.session.abort', sessionId })); } catch { /* ignore */ }
+        }
+        runAfterDrain(false, () => {
+          cleanupWs();
+          settleReady({ ok: false, reason: timeoutReason });
+        });
+      }, readyTimeoutMs);
+    };
+    armReadyPhaseTimer();
 
     const ticketPromise = cancelled || terminated
       ? Promise.reject(new Error(terminalReason || 'cancelled'))
@@ -3173,6 +3181,9 @@ export async function startRemoteVoiceSession(
     }
 
     connectPhase = 'ws_open';
+    if (opts.readyTimeoutMs === undefined) {
+      armReadyPhaseTimer();
+    }
     const wsBase = opts.getWsBaseUrl ? opts.getWsBaseUrl() : getApiBaseUrlSafe();
     const wsUrl = `${wsBase.replace(/^http/, 'ws').replace(/\/$/, '')}${REMOTE_VOICE_WS_PATH}?ticket=${encodeURIComponent(ticketRes.ticket)}`;
     ws = opts.createSocket ? opts.createSocket(wsUrl) : new WebSocket(wsUrl);
@@ -3219,6 +3230,9 @@ export async function startRemoteVoiceSession(
     ws.addEventListener('open', () => {
       connectPhase = 'ws_ready';
       if (cancelled || terminated || !ws) return;
+      if (opts.readyTimeoutMs === undefined) {
+        armReadyPhaseTimer();
+      }
       sendVoiceSessionStart();
     });
 
@@ -3265,6 +3279,15 @@ export async function startRemoteVoiceSession(
             cleanupWs();
             resolveEnd?.();
             settleReady({ ok: false, reason: 'ws_closed' });
+          });
+          return;
+        }
+        if (!stoppedByCaller && !hasDeliveredTranscript && !cancelled && opts.onFallback) {
+          if (!beginTermination('remote_session_ended_empty')) return;
+          runAfterDrain(false, () => {
+            cleanupWs();
+            resolveEnd?.();
+            dispatchPostReadyFailure('remote_session_ended_empty');
           });
           return;
         }
