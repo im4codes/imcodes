@@ -4475,10 +4475,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     })
   ), [fileScopeSessionName, mapDownloadError, t, ws]);
 
+  const tailIncognito = events.length > 0 && isIncognitoSession(events[events.length - 1]?.payload);
   const isIncognitoChat = useMemo(
-    () => isIncognitoSession(sessions?.find((s) => s.name === sessionId))
-      || events.some((ev) => isIncognitoSession(ev.payload)),
-    [events, sessionId, sessions],
+    () => isIncognitoSession(sessions?.find((s) => s.name === sessionId)) || tailIncognito,
+    [sessionId, sessions, tailIncognito],
   );
 
   // tsk_5rf: this used to carry its own copy of the fs.read_response loader and
