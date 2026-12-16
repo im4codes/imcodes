@@ -695,6 +695,16 @@ export function TaskPairStatusPanel({
   useEffect(() => {
     if (!visible || collapsed || docHidden || !proUnlocked || !isNativeProTaskSummarySupported()) return;
     const entries = latestPrewarmEntriesRef.current;
+    const currentTaskIds = new Set(entries.map((entry) => entry.taskId));
+    for (const staleId of Array.from(observedProSigsRef.current.keys())) {
+      if (!currentTaskIds.has(staleId)) observedProSigsRef.current.delete(staleId);
+    }
+    for (const staleId of Array.from(settledProSigsRef.current.keys())) {
+      if (!currentTaskIds.has(staleId)) settledProSigsRef.current.delete(staleId);
+    }
+    for (const staleId of Array.from(pendingTerminalProSigsRef.current.keys())) {
+      if (!currentTaskIds.has(staleId)) pendingTerminalProSigsRef.current.delete(staleId);
+    }
     const wasInitialized = initializedProBaselineRef.current;
     const changed: typeof entries = [];
     const fallbackActive: typeof entries = [];

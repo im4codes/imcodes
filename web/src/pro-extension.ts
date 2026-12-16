@@ -948,13 +948,19 @@ async function runCachedNativeProSummary(
       rawCallPromise = Promise.reject(err);
     }
 
+    // Grant the acquired native execution its own full timeout budget so waiting on an earlier low-priority call never starves it.
+    // Track UI timeout so late native settlements still release locks/slots without writing stale positive cache.
+    const remainingMs = TASK_SUMMARY_TIMEOUT_MS;
+    let uiTimedOut = false;
+    let uiTimer: ReturnType<typeof setTimeout> | null = null;
+
     // Slot ownership and same-key single-flight stay bound to the real native promise settlement.
     // Populate cache before releasing nativeInFlight/slot so concurrent renders never hit an uncached microtask gap.
     const nativeExecution = rawCallPromise.then((res) => {
       const aiText = res?.summarized === true && typeof res.summary === 'string'
         ? res.summary.trim()
         : '';
-      if (!scope.disposed && aiText) {
+      if (!uiTimedOut && !scope.disposed && aiText) {
         scope.cooldown.delete(key);
         setBoundedMapEntry(scope.cache, key, aiText, TASK_SUMMARY_CACHE_MAX);
         if (scope === taskSummaryScope) notifyTaskSummaryCacheListeners();
@@ -966,9 +972,6 @@ async function runCachedNativeProSummary(
     });
     void nativeExecution.catch(() => undefined);
 
-    // Grant the acquired native execution its own full timeout budget so waiting on an earlier low-priority call never starves it.
-    const remainingMs = TASK_SUMMARY_TIMEOUT_MS;
-    let uiTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       const outcome = await Promise.race([
         nativeExecution.then(
@@ -976,7 +979,10 @@ async function runCachedNativeProSummary(
           () => ({ kind: 'error' as const }),
         ),
         new Promise<{ kind: 'timeout' }>((resolve) => {
-          uiTimer = setTimeout(() => resolve({ kind: 'timeout' }), remainingMs);
+          uiTimer = setTimeout(() => {
+            uiTimedOut = true;
+            resolve({ kind: 'timeout' });
+          }, remainingMs);
         }),
       ]);
       if (outcome.kind === 'done') {
