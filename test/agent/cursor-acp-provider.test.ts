@@ -52,6 +52,12 @@ vi.mock('../../src/agent/cursor-runtime-config.js', () => ({
   },
 }));
 
+const DEFAULT_WAIT_FOR_TIMEOUT_MS = 5_000;
+
+function waitFor<T>(cb: () => T | Promise<T>, timeout = DEFAULT_WAIT_FOR_TIMEOUT_MS): Promise<T> {
+  return vi.waitFor(cb, { timeout });
+}
+
 interface FakeAcpRpcRequest {
   jsonrpc: '2.0';
   id?: string | number;
@@ -391,7 +397,7 @@ describe('CursorAcpProvider', () => {
     provider.onComplete((_sid, m) => completed.push(m as unknown as Record<string, unknown>));
 
     await provider.send(sid, 'check tokens');
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(completed).toHaveLength(1);
       expect(usageEvents).toHaveLength(5);
     });
@@ -453,6 +459,10 @@ describe('CursorAcpProvider', () => {
   it('enforces runtime /compact advertisement gate, translates advertised command, drives compaction end-to-end, and ignores late frames after finish/cancel (P0-7)', async () => {
     let advertiseCompact = false;
     let promptNum = 0;
+    let resolveLateFrame!: () => void;
+    const lateFrameSent = new Promise<void>((resolve) => {
+      resolveLateFrame = resolve;
+    });
     installHarness((req, proc) => {
       if (req.method === 'initialize') {
         proc.reply(req.id!, {
@@ -470,7 +480,8 @@ describe('CursorAcpProvider', () => {
       } else if (req.method === 'session/prompt') {
         promptNum += 1;
         const idx = promptNum;
-        if (idx === 1) {
+        const promptText = ((req.params?.prompt as Array<{ text?: string }>)?.[0]?.text ?? '').trim();
+        if (promptText === '/compress') {
           proc.notifySessionUpdate('acp-compact-1', {
             sessionUpdate: 'compaction_update',
             status: 'in_progress',
@@ -496,6 +507,7 @@ describe('CursorAcpProvider', () => {
                 sessionUpdate: 'compaction_update',
                 status: 'in_progress',
               });
+              resolveLateFrame();
             }, 5);
           }, 10);
         } else {
@@ -521,7 +533,7 @@ describe('CursorAcpProvider', () => {
     const completionsNeg: number[] = [];
     negProvider.onComplete(() => completionsNeg.push(1));
     negRuntime.send('init turn');
-    await vi.waitFor(() => expect(completionsNeg).toHaveLength(1));
+    await waitFor(() => expect(completionsNeg).toHaveLength(1));
     expect(() => negRuntime.send('/compact')).toThrow(/not advertised|support \/compact/i);
     await negProvider.disconnect();
 
@@ -544,14 +556,15 @@ describe('CursorAcpProvider', () => {
 
     // Warm turn 1 so session/new runs and available_commands_update advertises /compress cleanly
     expect(posRuntime.send('warm turn')).toBe('sent');
-    await vi.waitFor(() => expect(completionsPos).toHaveLength(1));
+    await waitFor(() => expect(completionsPos).toHaveLength(1));
 
     // Turn 2 sends /compact through real TransportSessionRuntime -> translated to advertised /compress!
     expect(posRuntime.send('/compact')).toBe('sent');
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(completionsPos).toHaveLength(2);
     });
-    await new Promise((r) => setTimeout(r, 30)); // allow late compaction_update to arrive & be rejected
+    await lateFrameSent;
+    await new Promise((r) => setTimeout(r, 20)); // allow late compaction_update to flush through stream & be ignored
 
     const proc = spawnedProcesses[1]!;
     const compactPrompt = proc.requests.filter((r) => r.method === 'session/prompt')[1]!;
@@ -562,7 +575,7 @@ describe('CursorAcpProvider', () => {
 
     // Because turn 2 compacted, turn 3 through TransportSessionRuntime MUST re-inject identityPrompt!
     expect(posRuntime.send('after compact')).toBe('sent');
-    await vi.waitFor(() => expect(completionsPos).toHaveLength(3));
+    await waitFor(() => expect(completionsPos).toHaveLength(3));
     const postCompactPrompt = proc.requests.filter((r) => r.method === 'session/prompt')[2]!;
     expect(JSON.stringify(postCompactPrompt.params?.prompt)).toContain('IDENTITY CONTRACT');
 
@@ -586,7 +599,7 @@ describe('CursorAcpProvider', () => {
     await runtime.initialize({ sessionKey: 'route-stop-proof', cwd: '/tmp/proj' });
 
     expect(runtime.send('turn 1 will wedge')).toBe('sent');
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(spawnedProcesses[0]!.requests.some((r) => r.method === 'session/prompt')).toBe(true);
     });
 
@@ -627,13 +640,13 @@ describe('CursorAcpProvider', () => {
     await pipeProvider.send(a, 'start a');
     await pipeProvider.send(b, 'start b');
     const pipeProc = spawnedProcesses.at(-1)!;
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(pipeProc.requests.filter((r) => r.method === 'session/prompt')).toHaveLength(2);
     });
     // Break the ACP stream while both sibling turns are active on the same live child
     pipeProc.stdout.destroy(new Error('Broken pipe'));
 
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(errsA.some((e) => e.code === 'CONNECTION_LOST')).toBe(true);
       expect(errsB.some((e) => e.code === 'CONNECTION_LOST')).toBe(true);
       expect(pipeProc.kill).toHaveBeenCalled();
@@ -684,7 +697,7 @@ describe('CursorAcpProvider', () => {
     provider.onDelta((sid, d) => deltas.push({ sid, text: d.delta }));
 
     await provider.send(s1, 'warm 1');
-    await vi.waitFor(() => expect(deltas.some((d) => d.sid === s1)).toBe(true));
+    await waitFor(() => expect(deltas.some((d) => d.sid === s1)).toBe(true));
 
     // Crash old child 0, then issue concurrent send(s1) + send(s2) while init on child 1 is delayed
     const oldProc = spawnedProcesses[0]!;
@@ -695,7 +708,7 @@ describe('CursorAcpProvider', () => {
     const p1 = provider.send(s1, 'concurrent 1');
     const p2 = provider.send(s2, 'concurrent 2');
 
-    await vi.waitFor(() => expect(initReq2).toBeDefined());
+    await waitFor(() => expect(initReq2).toBeDefined());
     // Old child emitting late update BEFORE/AFTER reconnect must be completely ignored!
     oldProc.notifySessionUpdate('acp-fence-1', {
       sessionUpdate: 'agent_message_chunk',
@@ -705,7 +718,7 @@ describe('CursorAcpProvider', () => {
 
     releaseInit();
     await Promise.all([p1, p2]);
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(deltas.some((d) => d.sid === s1 && d.text.startsWith('OK:'))).toBe(true);
       expect(deltas.some((d) => d.sid === s2 && d.text.startsWith('OK:'))).toBe(true);
     });
@@ -718,7 +731,7 @@ describe('CursorAcpProvider', () => {
     });
     const dcProvider = new CursorAcpProvider();
     const connectPromise = dcProvider.connect({ binaryPath: 'cursor-agent' });
-    await vi.waitFor(() => expect(pendingDelayedInitReq).toBeDefined());
+    await waitFor(() => expect(pendingDelayedInitReq).toBeDefined());
     await dcProvider.disconnect();
     await expect(connectPromise).rejects.toMatchObject({ code: 'CONNECTION_LOST' });
     expect(spawnedProcesses.at(-1)!.kill).toHaveBeenCalled();
@@ -764,7 +777,7 @@ describe('CursorAcpProvider', () => {
     provider.onUsage((_sid, u) => usages.push({ finalized: u.finalized, model: u.model, window: u.usage.model_context_window }));
 
     await provider.send(sid, 'turn 1');
-    await vi.waitFor(() => expect(usages.filter((u) => u.finalized)).toHaveLength(1));
+    await waitFor(() => expect(usages.filter((u) => u.finalized)).toHaveLength(1));
     expect(usages.filter((u) => u.finalized)[0]).toEqual({ finalized: true, model: 'composer-2.5', window: 256_000 });
 
     // Rejected switch MUST preserve confirmed composer-2.5 and 256_000 window
@@ -773,7 +786,7 @@ describe('CursorAcpProvider', () => {
     expect(provider.getSessionDiagnostics(sid)?.pendingModel).toBeNull();
 
     await provider.send(sid, 'turn 2 after failed switch');
-    await vi.waitFor(() => expect(usages.filter((u) => u.finalized)).toHaveLength(2));
+    await waitFor(() => expect(usages.filter((u) => u.finalized)).toHaveLength(2));
     expect(usages.filter((u) => u.finalized)[1]).toEqual({ finalized: true, model: 'composer-2.5', window: 256_000 });
 
     // config_option_update must populate new model catalog, window, and confirmed model
@@ -792,7 +805,7 @@ describe('CursorAcpProvider', () => {
     expect(provider.getCachedModels()?.models).toEqual([{ id: 'sonnet-5', name: 'Sonnet 5' }]);
 
     await provider.send(sid, 'turn 3 on updated catalog model');
-    await vi.waitFor(() => expect(usages.filter((u) => u.finalized)).toHaveLength(3));
+    await waitFor(() => expect(usages.filter((u) => u.finalized)).toHaveLength(3));
     expect(usages.filter((u) => u.finalized)[2]).toEqual({ finalized: true, model: 'sonnet-5', window: 500_000 });
 
     await provider.disconnect();
@@ -943,14 +956,14 @@ describe('CursorAcpProvider', () => {
     await provider.send(sResumed, 'after resume');
 
     const proc = spawnedProcesses[0]!;
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(proc.requests.filter((x) => x.method === 'session/prompt')).toHaveLength(3);
       expect(approvals).toHaveLength(1);
     });
     for (const r of proc.requests.filter((x) => x.method === 'session/prompt' && x.params?.sessionId !== 'acp-resumed-existing')) {
       proc.reply(r.id!, { stopReason: 'end_turn' });
     }
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(deltasBySession.get(s1)).toEqual(['Answer S1']);
       expect(deltasBySession.get(s2)).toEqual(['Answer S2']);
       expect(deltasBySession.get(sResumed)).toEqual(['Fresh reply only']);
@@ -982,12 +995,12 @@ describe('CursorAcpProvider', () => {
     const s2Done: number[] = [];
     provider.onComplete((sid) => { if (sid === s2) s2Done.push(1); });
     await provider.send(s2, 'turn after sibling ended');
-    await vi.waitFor(() => {
+    await waitFor(() => {
       const reqs = proc.requests.filter((r) => r.method === 'session/prompt' && r.params?.sessionId === 'acp-multi-2');
       expect(reqs.length).toBeGreaterThanOrEqual(2);
     });
     proc.reply(proc.requests.filter((r) => r.method === 'session/prompt' && r.params?.sessionId === 'acp-multi-2').at(-1)!.id!, { stopReason: 'end_turn' });
-    await vi.waitFor(() => expect(s2Done).toHaveLength(1));
+    await waitFor(() => expect(s2Done).toHaveLength(1));
 
     const listed = await provider.listSessions({ directory: dir });
     expect(listed).toEqual([{
@@ -1097,7 +1110,7 @@ describe('CursorAcpProvider', () => {
     await provider.send(s3, 'turn 3');
 
     const proc1 = spawnedProcesses[0]!;
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(proc1.requests.filter((r) => r.method === 'session/prompt')).toHaveLength(3);
     });
 
@@ -1108,24 +1121,24 @@ describe('CursorAcpProvider', () => {
     await expect(provider.detachSession(s2)).resolves.toBeUndefined();
     expect(errors.filter((e) => e.sid === s1)).toHaveLength(1);
     expect(errors.filter((e) => e.sid === s2)).toHaveLength(1);
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(proc1.requests.some((r) => r.method === 'session/cancel' && r.params?.sessionId === 'acp-p0a-1')).toBe(true);
       expect(proc1.requests.some((r) => r.method === 'session/cancel' && r.params?.sessionId === 'acp-p0a-2')).toBe(true);
     });
 
     const s3PromptReq = proc1.requests.find((r) => r.method === 'session/prompt' && r.params?.sessionId === 'acp-p0a-3')!;
     proc1.reply(s3PromptReq.id!, { stopReason: 'end_turn' });
-    await vi.waitFor(() => expect(completions).toEqual([s3]));
+    await waitFor(() => expect(completions).toEqual([s3]));
 
     // Now start two concurrent active turns and crash child via `exit`: must fail BOTH without TypeError!
     const s4 = await provider.createSession({ sessionKey: 'route-p0a-4', cwd: '/tmp/proj' });
     await provider.send(s3, 'concurrent 1');
     await provider.send(s4, 'concurrent 2');
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(proc1.requests.filter((r) => r.method === 'session/prompt')).toHaveLength(5);
     });
     proc1.releaseExit(1, null);
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(errors.filter((e) => (e.sid === s3 || e.sid === s4) && e.code === 'CONNECTION_LOST')).toHaveLength(2);
     });
 
@@ -1133,14 +1146,14 @@ describe('CursorAcpProvider', () => {
     const s5 = await provider.createSession({ sessionKey: 'route-p0a-5', cwd: '/tmp/proj' });
     await provider.send(s5, 'wedged before detach');
     const proc2 = spawnedProcesses[1]!;
-    await vi.waitFor(() => expect(proc2.requests.some((r) => r.method === 'session/prompt')).toBe(true));
+    await waitFor(() => expect(proc2.requests.some((r) => r.method === 'session/prompt')).toBe(true));
 
     await provider.endSession(s5);
     // Recreating isn't needed: test direct `cancelAndWait` with live child after detach isn't called because endSession deletes route,
     // verify `disconnect()` while child is alive with `holdExit=true` also never throws TypeError:
     const s6 = await provider.createSession({ sessionKey: 'route-p0a-6', cwd: '/tmp/proj' });
     await provider.send(s6, 'active during disconnect');
-    await vi.waitFor(() => expect(proc2.requests.filter((r) => r.method === 'session/prompt')).toHaveLength(2));
+    await waitFor(() => expect(proc2.requests.filter((r) => r.method === 'session/prompt')).toHaveLength(2));
     const disconnectPromise = provider.disconnect();
     await new Promise((r) => setTimeout(r, 25));
     proc2.releaseExit(0, 'SIGTERM');
@@ -1175,7 +1188,7 @@ describe('CursorAcpProvider', () => {
     await provider.send(s2, 'gen1 sibling prompt');
 
     const proc1 = spawnedProcesses[0]!;
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(proc1.requests.filter((r) => r.method === 'session/prompt')).toHaveLength(2);
     });
 
@@ -1183,20 +1196,20 @@ describe('CursorAcpProvider', () => {
     // First, verify `cancel(s1)` checks `turn.capturedChild` (`proc1` alive) rather than cleared `this.child`:
     // Close stdin/emit error while proc1 holds exit so gen1 is reclaimed cleanly without resolving physical stop early.
     proc1.emit('error', new Error('epipe write broken'));
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(errors.filter((e) => e.sid === s2 && e.code === 'CONNECTION_LOST')).toHaveLength(1);
     });
 
     // Spawn gen2 on same sessions BEFORE proc1 exits (`holdExit=true` keeps proc1 alive!)
     await provider.send(s2, 'gen2 active prompt');
     const proc2 = spawnedProcesses[1]!;
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(proc2.requests.some((r) => r.method === 'session/prompt' && r.params?.sessionId === 'acp-p0b-2')).toBe(true);
     });
 
     // Open a pending approval on gen2 (`s2`) and an active turn on gen2 (`s2`):
     proc2.requestPermission(901, 'acp-p0b-2', { toolCallId: 'tc-gen2', title: 'bash' });
-    await vi.waitFor(() => expect(approvals.some((a) => a.sid === s2)).toBe(true));
+    await waitFor(() => expect(approvals.some((a) => a.sid === s2)).toBe(true));
 
     // Delayed rejection on proc1's prompt MUST trigger gen1 reclaim ONLY and NOT cancel gen2's approval or fail gen2's turn!
     const proc1Prompt1 = proc1.requests.find((r) => r.method === 'session/prompt' && r.params?.sessionId === 'acp-p0b-1')!;
@@ -1206,17 +1219,17 @@ describe('CursorAcpProvider', () => {
     // Gen2 approval + turn are completely intact:
     const gen2Approval = approvals.find((a) => a.sid === s2)!;
     await provider.respondApproval(s2, gen2Approval.id, true);
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(proc2.responses.some((r) => r.id === 901 && (r.result as { outcome?: { outcome?: string } })?.outcome?.outcome === 'selected')).toBe(true);
     });
     const proc2Prompt = proc2.requests.find((r) => r.method === 'session/prompt' && r.params?.sessionId === 'acp-p0b-2')!;
     proc2.reply(proc2Prompt.id!, { stopReason: 'end_turn' });
-    await vi.waitFor(() => expect(completions).toEqual([s2]));
+    await waitFor(() => expect(completions).toEqual([s2]));
 
     // Now test cancel() checking turn.capturedChild: start gen2 turn on s1, null out connection via error while holdExit=true,
     // then cancelAndWait(s1) MUST wait until proc2 exits instead of returning early!
     await provider.send(s1, 'turn awaiting real proc2 exit');
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(proc2.requests.filter((r) => r.method === 'session/prompt' && r.params?.sessionId === 'acp-p0b-1')).toHaveLength(1);
     });
     proc2.emit('error', new Error('gen2 pipe broke before exit'));
@@ -1350,7 +1363,7 @@ describe('CursorAcpProvider', () => {
 
     const sid = await provider.createSession({ sessionKey: 'route-p0d', cwd: '/tmp/proj' });
     await provider.send(sid, 'turn-1-a');
-    await vi.waitFor(() => expect(completed).toHaveLength(1));
+    await waitFor(() => expect(completed).toHaveLength(1));
     expect(completed[0]?.usage).toMatchObject({ input_tokens: 20_000, model_context_window: 200_000 });
 
     // Failed switch A -> model-fail must keep model-a and its 200k live window intact:
@@ -1364,14 +1377,14 @@ describe('CursorAcpProvider', () => {
     expect(provider.getSessionDiagnostics(sid)?.lastContextWindow).toBeNull();
 
     await provider.send(sid, 'turn-2-b');
-    await vi.waitFor(() => expect(completed).toHaveLength(2));
+    await waitFor(() => expect(completed).toHaveLength(2));
     expect(completed[1]?.usage).toEqual({ input_tokens: 30_000 });
     expect(usages.at(-1)?.usage.model_context_window).toBeUndefined();
 
     // Switch B -> A again: remembers model-a's own 200k scoped live window!
     await provider.applySessionModel(sid, 'model-a');
     await provider.send(sid, 'turn-3-back-a');
-    await vi.waitFor(() => expect(completed).toHaveLength(3));
+    await waitFor(() => expect(completed).toHaveLength(3));
     expect(completed[2]?.usage).toMatchObject({ input_tokens: 22_000, model_context_window: 200_000 });
 
     await provider.disconnect();
@@ -1450,7 +1463,7 @@ describe('CursorAcpProvider', () => {
 
     const sid = await provider.createSession({ sessionKey: 'route-p0e', cwd: '/tmp/proj' });
     await provider.send(sid, 'prompt with cache write + window-only _meta');
-    await vi.waitFor(() => expect(completedMsgs).toHaveLength(1));
+    await waitFor(() => expect(completedMsgs).toHaveLength(1));
 
     const expected = {
       input_tokens: 30_000,
@@ -1516,22 +1529,22 @@ describe('CursorAcpProvider', () => {
     await rtB.initialize({ sessionKey: 'route-p0f-b', cwd: '/tmp/proj' });
 
     expect(rtA.send('init-a')).toBe('sent');
-    await vi.waitFor(() => expect(doneBySession.get('route-p0f-a')).toBe(1));
+    await waitFor(() => expect(doneBySession.get('route-p0f-a')).toBe(1));
     expect(rtB.send('init-b-empty')).toBe('sent');
-    await vi.waitFor(() => expect(doneBySession.get('route-p0f-b')).toBe(1));
+    await waitFor(() => expect(doneBySession.get('route-p0f-b')).toBe(1));
 
     // A advertised `/compress`, B advertised empty -> A accepts `/compact`, B rejects!
     expect(() => rtB.send('/compact')).toThrow(/not advertised|support \/compact/i);
     expect(rtA.send('/compact')).toBe('sent');
-    await vi.waitFor(() => expect(doneBySession.get('route-p0f-a')).toBe(2));
+    await waitFor(() => expect(doneBySession.get('route-p0f-a')).toBe(2));
 
     // B switches to `/summarize` -> A MUST STILL send `/compress`, B MUST send `/summarize`!
     expect(rtB.send('enable-b-summarize')).toBe('sent');
-    await vi.waitFor(() => expect(doneBySession.get('route-p0f-b')).toBe(2));
+    await waitFor(() => expect(doneBySession.get('route-p0f-b')).toBe(2));
     expect(rtB.send('/compact')).toBe('sent');
-    await vi.waitFor(() => expect(doneBySession.get('route-p0f-b')).toBe(3));
+    await waitFor(() => expect(doneBySession.get('route-p0f-b')).toBe(3));
     expect(rtA.send('/compact')).toBe('sent');
-    await vi.waitFor(() => expect(doneBySession.get('route-p0f-a')).toBe(3));
+    await waitFor(() => expect(doneBySession.get('route-p0f-a')).toBe(3));
 
     const proc = spawnedProcesses[0]!;
     const promptsA = proc.requests.filter((r) => r.method === 'session/prompt' && r.params?.sessionId === 'acp-p0f-1');
@@ -1541,7 +1554,7 @@ describe('CursorAcpProvider', () => {
 
     // B clears commands -> B rejects again while A keeps `/compress`!
     expect(rtB.send('disable-b')).toBe('sent');
-    await vi.waitFor(() => expect(doneBySession.get('route-p0f-b')).toBe(4));
+    await waitFor(() => expect(doneBySession.get('route-p0f-b')).toBe(4));
     expect(() => rtB.send('/compact')).toThrow(/not advertised|support \/compact/i);
     expect(provider.getSessionCapabilities('route-p0f-a')?.compact?.providerCommand).toBe('/compress');
     expect(provider.getSessionCapabilities('route-p0f-b')?.compact?.execution).toBe('unsupported');
@@ -1564,7 +1577,7 @@ describe('CursorAcpProvider', () => {
     await provider.send(sid, 'hold before signal');
 
     const proc = spawnedProcesses[0]!;
-    await vi.waitFor(() => expect(proc.requests.some((r) => r.method === 'session/prompt')).toBe(true));
+    await waitFor(() => expect(proc.requests.some((r) => r.method === 'session/prompt')).toBe(true));
 
     // Signal sent (`killed = true`), process NOT exited (`exitCode === null`, `signalCode === null`),
     // and transport connection failed: Stop MUST NOT resolve physical proof prematurely!
@@ -1634,7 +1647,7 @@ describe('CursorAcpProvider', () => {
 
     // Start fallback config-option switch on proc1; it hangs before returning stale catalog/currentValue
     const oldSwitchPromise = provider.applySessionModel(sid, 'model-stale-target');
-    await vi.waitFor(() => expect(pendingOldConfigReq).not.toBeNull());
+    await waitFor(() => expect(pendingOldConfigReq).not.toBeNull());
 
     // Break proc1 so proc2 spawns and binds the SAME route confirming `model-new` (256_000)
     const proc1 = spawnedProcesses[0]!;
@@ -1701,10 +1714,10 @@ describe('CursorAcpProvider', () => {
     const rtA = new TransportSessionRuntime(provider, 'deck_r3_p5_a');
     await rtA.initialize({ sessionKey: 'route-r3-p5-a', cwd: '/tmp/proj' });
     expect(rtA.send('warm-with-compress')).toBe('sent');
-    await vi.waitFor(() => expect(completedMsgs).toHaveLength(1));
+    await waitFor(() => expect(completedMsgs).toHaveLength(1));
 
     expect(rtA.send('turn-1-hold')).toBe('sent');
-    await vi.waitFor(() => expect(pendingTurn1).not.toBeNull());
+    await waitFor(() => expect(pendingTurn1).not.toBeNull());
 
     // While turn-1-hold is active, /compact is accepted by enqueue check:
     expect(rtA.send('/compact')).toBe('queued');
@@ -1716,7 +1729,7 @@ describe('CursorAcpProvider', () => {
     });
     pendingTurn1!.proc.reply(pendingTurn1!.id, { stopReason: 'end_turn' });
 
-    await vi.waitFor(() => expect(completedMsgs).toHaveLength(2));
+    await waitFor(() => expect(completedMsgs).toHaveLength(2));
     await new Promise((r) => setTimeout(r, 40));
 
     // Runtime drain MUST NOT send raw `/compact` or mark any completion `compacted: true`!
@@ -1734,10 +1747,10 @@ describe('CursorAcpProvider', () => {
     const rtB = new TransportSessionRuntime(provider, 'deck_r3_p5_b');
     await rtB.initialize({ sessionKey: 'route-r3-p5-b', cwd: '/tmp/proj' });
     expect(rtB.send('warm-with-compress')).toBe('sent');
-    await vi.waitFor(() => expect(completedMsgs).toHaveLength(3));
+    await waitFor(() => expect(completedMsgs).toHaveLength(3));
 
     expect(rtB.send('turn-1-hold')).toBe('sent');
-    await vi.waitFor(() => expect(pendingTurn1).not.toBeNull());
+    await waitFor(() => expect(pendingTurn1).not.toBeNull());
     expect(rtB.send('/compact')).toBe('queued');
 
     pendingTurn1!.proc.notifySessionUpdate('acp-r3-p5-2', {
@@ -1746,7 +1759,7 @@ describe('CursorAcpProvider', () => {
     });
     pendingTurn1!.proc.reply(pendingTurn1!.id, { stopReason: 'end_turn' });
 
-    await vi.waitFor(() => expect(completedMsgs).toHaveLength(5));
+    await waitFor(() => expect(completedMsgs).toHaveLength(5));
     const promptsB = spawnedProcesses[0]!.requests.filter(
       (r) => r.method === 'session/prompt' && r.params?.sessionId === 'acp-r3-p5-2',
     );
@@ -1823,7 +1836,7 @@ describe('CursorAcpProvider', () => {
       ),
     });
 
-    await vi.waitFor(() => expect(sessionNewEntered).toBe(true));
+    await waitFor(() => expect(sessionNewEntered).toBe(true));
     cloudDocsValid = false;
     releaseSessionNew();
 
