@@ -769,7 +769,8 @@ describe('notarizeExecutableAsync', () => {
       const keychainPath = join(dir, 'imcodes-macos-release-signing.keychain-db');
       const loginKeychain = '/Users/runner/Library/Keychains/login.keychain-db';
       const systemKeychain = '/Library/Keychains/System.keychain';
-      let searchList = [loginKeychain, systemKeychain];
+      // Include a pre-existing duplicate unrelated entry [A, B, A] to prove neither import nor cleanup alters unrelated entries
+      let searchList = [loginKeychain, systemKeychain, loginKeychain];
       const setListCalls: string[][] = [];
 
       const runCommand = (_tool: string, args: string[]) => {
@@ -821,23 +822,23 @@ describe('notarizeExecutableAsync', () => {
       });
       expect(installerIdentity.sha1).toBe('C'.repeat(40));
 
-      // Both imports must register keychainPath at most once while preserving order of existing keychains
+      // Both imports must register keychainPath at most once while preserving order & multiplicity of unrelated keychains [A, B, A]
       expect(setListCalls).toEqual([
-        [keychainPath, loginKeychain, systemKeychain],
-        [keychainPath, loginKeychain, systemKeychain],
+        [keychainPath, loginKeychain, systemKeychain, loginKeychain],
+        [keychainPath, loginKeychain, systemKeychain, loginKeychain],
       ]);
 
-      // Simulate duplicate lingering entries in user search list before cleanup
-      searchList = [keychainPath, keychainPath, loginKeychain, systemKeychain];
+      // Simulate duplicate lingering entries in user search list before cleanup while preserving unrelated [A, B, A]
+      searchList = [keychainPath, keychainPath, loginKeychain, systemKeychain, loginKeychain];
       removeSigningMaterial({
         keychainPath,
         extraPaths: [],
         runCommand,
       });
-      expect(searchList).toEqual([loginKeychain, systemKeychain]);
+      expect(searchList).toEqual([loginKeychain, systemKeychain, loginKeychain]);
       expect(existsSync(keychainPath)).toBe(false);
 
-      // Repeated cleanup when keychain is already gone is idempotent
+      // Repeated cleanup when keychain is already gone is idempotent and preserves [A, B, A]
       removeSigningMaterial({
         keychainPath,
         extraPaths: [],
@@ -846,9 +847,35 @@ describe('notarizeExecutableAsync', () => {
       expect(parseKeychainSearchList(runCommand('security', ['list-keychains', '-d', 'user']))).toEqual([
         loginKeychain,
         systemKeychain,
+        loginKeychain,
       ]);
 
-      // If security list-keychains -s fails and leaves keychainPath behind, assertSigningMaterialRemoved still fails loudly
+      // Single import + normal delete-keychain cleanup also preserves unrelated [A, B, A]
+      searchList = [loginKeychain, systemKeychain, loginKeychain];
+      importSigningIdentity({
+        pkcs12Base64: Buffer.from('app-p12').toString('base64'),
+        pkcs12Password: 'p12-pass',
+        keychainPath,
+        keychainPassword: 'kc-pass',
+        teamId: TEAM,
+        certificateType: 'application',
+        runCommand,
+      });
+      removeSigningMaterial({
+        keychainPath,
+        extraPaths: [],
+        runCommand: (_tool: string, args: string[]) => {
+          if (args[0] === 'delete-keychain') {
+            rmSync(keychainPath, { force: true });
+            searchList = searchList.filter((entry) => entry !== keychainPath);
+            return '';
+          }
+          return runCommand(_tool, args);
+        },
+      });
+      expect(searchList).toEqual([loginKeychain, systemKeychain, loginKeychain]);
+
+      // Case A: security list-keychains -s updates the list (readback clean) but throws -> must still fail loudly
       searchList = [keychainPath, loginKeychain];
       expect(() =>
         removeSigningMaterial({
@@ -856,7 +883,23 @@ describe('notarizeExecutableAsync', () => {
           extraPaths: [],
           runCommand: (_tool: string, args: string[]) => {
             if (args[0] === 'list-keychains' && args[3] === '-s') {
-              throw new Error('security -s failed');
+              searchList = [loginKeychain];
+              throw new Error('security -s exited 1 after mutating');
+            }
+            return runCommand(_tool, args);
+          },
+        }),
+      ).toThrow(/macOS release-signing material cleanup was incomplete.*keychain search-list update failed/u);
+
+      // Case B: security list-keychains -s succeeds (exit 0) but readback still contains keychainPath -> must fail loudly
+      searchList = [keychainPath, loginKeychain];
+      expect(() =>
+        removeSigningMaterial({
+          keychainPath,
+          extraPaths: [],
+          runCommand: (_tool: string, args: string[]) => {
+            if (args[0] === 'list-keychains' && args[3] === '-s') {
+              return '';
             }
             return runCommand(_tool, args);
           },

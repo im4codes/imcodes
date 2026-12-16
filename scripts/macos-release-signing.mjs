@@ -149,7 +149,7 @@ export function buildNotarizationRecord(input) {
  * a private key surviving on a runner is the same problem whichever OS leaks it.
  */
 export function assertSigningMaterialRemoved(input) {
-  const { keychainListOutput, remainingPaths } = input;
+  const { keychainListOutput, remainingPaths, searchListUpdateError } = input;
   const leftovers = [];
   if (Array.isArray(remainingPaths) && remainingPaths.length > 0) {
     leftovers.push(...remainingPaths);
@@ -158,6 +158,10 @@ export function assertSigningMaterialRemoved(input) {
   if (typeof keychainPath === 'string' && keychainPath.length > 0
     && String(keychainListOutput ?? '').includes(keychainPath)) {
     leftovers.push(keychainPath);
+  }
+  if (searchListUpdateError) {
+    const reason = searchListUpdateError instanceof Error ? searchListUpdateError.message : String(searchListUpdateError);
+    leftovers.push(`keychain search-list update failed (${reason})`);
   }
   if (leftovers.length > 0) {
     throw new Error(`macOS release-signing material cleanup was incomplete: ${leftovers.join(', ')}`);
@@ -243,8 +247,8 @@ export function importSigningIdentity(input) {
     const existing = parseKeychainSearchList(
       runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
     );
-    const dedupedExisting = Array.from(new Set(existing.filter((entry) => entry !== keychainPath)));
-    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user', '-s', keychainPath, ...dedupedExisting]);
+    const filteredExisting = existing.filter((entry) => entry !== keychainPath);
+    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user', '-s', keychainPath, ...filteredExisting]);
     const certificateType = input.certificateType ?? 'application';
     const findIdentityArgs = buildSecurityFindIdentityArgs(keychainPath, certificateType);
     const found = runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, findIdentityArgs);
@@ -683,18 +687,20 @@ export function removeSigningMaterial(input) {
   const listed = parseKeychainSearchList(
     runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
   );
+  let searchListUpdateError;
   if (listed.some((entry) => entry === keychainPath)) {
-    const remainingKeychains = Array.from(new Set(listed.filter((entry) => entry !== keychainPath)));
+    const remainingKeychains = listed.filter((entry) => entry !== keychainPath);
     try {
       runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user', '-s', ...remainingKeychains]);
-    } catch {
-      // Fall through to assertSigningMaterialRemoved below so cleanup still fails loudly.
+    } catch (error) {
+      searchListUpdateError = error;
     }
   }
   assertSigningMaterialRemoved({
     keychainPath,
     keychainListOutput: runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
     remainingPaths: stillPresent,
+    searchListUpdateError,
   });
 }
 
