@@ -258,6 +258,10 @@ describe('ensureDefaultBuiltinSkills', () => {
     expect(remoteRaw).toMatch(/never.*silently download/i);
     expect(remoteRaw).toContain('UAC');
     expect(remoteRaw).toContain('Gatekeeper');
+    expect(remoteRaw).toContain('winsta0\\default');
+    expect(remoteRaw).toContain('winsta0\\Winlogon');
+    expect(remoteRaw).toContain('Remote Desktop');
+    expect(remoteRaw).toMatch(/after user approval/i);
 
     const egoRaw = readFileSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), 'utf8');
     const egoParsed = parseExternalAgentSkillMarkdown(egoRaw, { name: 'fallback', category: 'general' });
@@ -268,12 +272,18 @@ describe('ensureDefaultBuiltinSkills', () => {
       'ego-browser skill',
       'ego-browser nodejs',
       'shell_session1',
+      'computer_use_call',
       'fetch_file_from_machine',
       'https://lite.ego.app/',
+      'winsta0\\default',
+      'winsta0\\Winlogon',
+      'Gatekeeper',
+      'Remote Desktop',
     ]) {
       expect(egoRaw).toContain(token);
     }
     expect(egoRaw).toMatch(/never.*silently download/i);
+    expect(egoRaw).toMatch(/after user approval/i);
 
     // Confirm dist/builtin-skills/manifest.json contract stays untouched.
     expect(validateBuiltinSkillManifest(EMPTY_BUILTIN_SKILL_MANIFEST)).toEqual({ version: 1, skills: [] });
