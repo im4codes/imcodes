@@ -101,6 +101,8 @@ describe('macOS raw (libvpx) video path wiring', () => {
       expect(setRates.indexOf('inner_->SetRates(parameters)')).toBeGreaterThanOrEqual(0);
       expect(setRates.indexOf('inner_->SetRates(parameters)')).toBeLessThan(setRates.indexOf('adapter->ReportQualityTarget('));
       expect(setRates).toContain('parameters.bitrate.get_sum_bps()');
+      expect(setRates).toContain('PrepareQualityTarget(');
+      expect(transport).toContain('ResolveQualitySourcePixels(');
       expect(tap).toContain('raw->AddAcceptedBytes(encoded_image.size())');
       // Every other call is forwarded untouched, so libwebrtc keeps owning the encode.
       for (const call of ['inner_->Encode(frame, frame_types)', 'inner_->Release()', 'inner_->OnRttUpdate(rtt_ms)',
@@ -119,6 +121,9 @@ describe('macOS raw (libvpx) video path wiring', () => {
       expect(answer.indexOf('ReorderAnswerVideoCodecs(')).toBeLessThan(answer.indexOf('on_answer(serialized)'));
       expect(answer.indexOf('on_answer(serialized)')).toBeGreaterThanOrEqual(0);
       expect(answer.indexOf('on_answer(serialized)')).toBeLessThan(answer.indexOf('peer->SetLocalDescription('));
+      const negotiate = transport.slice(transport.indexOf('bool NegotiateOffer('), transport.indexOf('void Close() noexcept override'));
+      expect(negotiate).toContain('reprioritize_offer = true;');
+      expect(negotiate).toContain('ReorderAnswerVideoCodecs(offer_sdp, /*raw_allowed=*/true)');
     });
 
     it('answers VP9, VP8, H.264 then the utility codecs, and survives a refused preference', () => {
@@ -156,6 +161,7 @@ describe('macOS raw (libvpx) video path wiring', () => {
       expect(open).toMatch(/\(void\)SendQuality\(\);[\s\S]*encoder_announcement_\.ChannelOpened\(\);\s*\(void\)SendEncoderInfo\(\);/);
       const drain = worker.slice(worker.indexOf('void WorkerTransportSink::DrainQualityTarget()'), worker.indexOf('void WorkerTransportSink::HandleDataChannelMessage('));
       expect(drain).toMatch(/\(void\)SendQuality\(\);[\s\S]*\(void\)SendEncoderInfo\(\);/);
+      expect(drain).toContain('encoder_facts_generation()');
     });
 
     it('logs the decision and each change to a file the node can read, not to stderr', () => {

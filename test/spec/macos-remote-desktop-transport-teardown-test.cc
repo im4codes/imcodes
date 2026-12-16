@@ -74,13 +74,19 @@ class RecordingSink final : public MacosTransportCallbackSink {
   void OnTransportPath(const common::TransportCallbackStamp&,
                        common::TransportPath) override {}
   void OnQualityTarget(const common::TransportCallbackStamp&,
-                       common::QualityTarget) override {
+                       common::QualityTarget target) override {
     rate_callbacks.fetch_add(1, std::memory_order_relaxed);
+    last_quality_width.store(target.source_pixels.width,
+                             std::memory_order_relaxed);
+    last_quality_height.store(target.source_pixels.height,
+                              std::memory_order_relaxed);
   }
   void OnTerminal(common::TransportTerminalReason) override {}
 
   std::atomic<int> peer_callbacks{0};
   std::atomic<int> rate_callbacks{0};
+  std::atomic<std::uint32_t> last_quality_width{0};
+  std::atomic<std::uint32_t> last_quality_height{0};
 };
 
 common::RouteAuthority MakeAuthority() {
@@ -355,6 +361,157 @@ void TestAudioTrackDefaultDisabledAndToggle() {
   assert(!buffer->enabled());
 }
 
+void TestRawCodecOfferReordersH264FirstAndHardwareStaysUntouched() {
+  const std::string h264_first_offer =
+      "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+      "m=video 9 UDP/TLS/RTP/SAVPF 109 114 96 97 100 101 98 99\r\n"
+      "a=rtpmap:109 H264/90000\r\na=rtpmap:114 rtx/90000\r\na=fmtp:114 apt=109\r\n"
+      "a=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n"
+      "a=rtpmap:100 VP9/90000\r\na=fmtp:100 profile-id=2\r\n"
+      "a=rtpmap:101 rtx/90000\r\na=fmtp:101 apt=100\r\n"
+      "a=rtpmap:98 VP9/90000\r\na=fmtp:98 profile-id=0\r\n"
+      "a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=98\r\n";
+
+  // 1. Raw-allowed Mac: Offer passed into SetRemoteDescription is reordered to
+  // VP9 profile-id=0 first, ahead of VP9 profile-id=2, VP8, and H264.
+  {
+    imcodes::test_stubs::ResetControl();
+    RecordingSink sink;
+    auto backend = CreatePinnedLibwebrtcTransportBackend();
+    auto* raw_backend = backend.get();
+    auto adapter = std::make_unique<MacosTransportSessionAdapter>(
+        std::move(backend), sink, MakeIce());
+    auto binder = std::make_unique<MacosMediaSenderBinder>();
+    binder->raw_video()->AllowRawCodecs(true);
+    raw_backend->BindAdapter(adapter.get());
+    raw_backend->BindMediaSender(binder.get());
+    assert(adapter->StartTransport(MakeAuthority()));
+    std::string answer;
+    assert(adapter->NegotiateOffer(h264_first_offer, &answer));
+    assert(imcodes::test_stubs::Control().last_remote_offer_sdp.find(
+               "m=video 9 UDP/TLS/RTP/SAVPF 98 99 100 101 96 97 109 114\r\n") !=
+           std::string::npos);
+    adapter->CloseTransport();
+    binder.reset();
+    adapter.reset();
+    imcodes::test_stubs::Control().leaked_encoders.clear();
+  }
+
+  // 2. Hardware H.264 Mac (raw_codecs_allowed == false): Offer stays untouched.
+  {
+    imcodes::test_stubs::ResetControl();
+    RecordingSink sink;
+    auto backend = CreatePinnedLibwebrtcTransportBackend();
+    auto* raw_backend = backend.get();
+    auto adapter = std::make_unique<MacosTransportSessionAdapter>(
+        std::move(backend), sink, MakeIce());
+    auto binder = std::make_unique<MacosMediaSenderBinder>();
+    binder->raw_video()->AllowRawCodecs(false);
+    raw_backend->BindAdapter(adapter.get());
+    raw_backend->BindMediaSender(binder.get());
+    assert(adapter->StartTransport(MakeAuthority()));
+    std::string answer;
+    assert(adapter->NegotiateOffer(h264_first_offer, &answer));
+    assert(imcodes::test_stubs::Control().last_remote_offer_sdp ==
+           h264_first_offer);
+    adapter->CloseTransport();
+    binder.reset();
+    adapter.reset();
+    imcodes::test_stubs::Control().leaked_encoders.clear();
+  }
+}
+
+void TestSetRatesUsesPhysicalDisplayAndInitEncodeSyncsCodecAndFactsGen() {
+  // 1. RawCodecEncoder(VP8) after 640x336 re-init must still report physical
+  // 5120x2700 source_pixels and sync negotiated_codec() + encoder_facts_generation().
+  {
+    imcodes::test_stubs::ResetControl();
+    imcodes::test_stubs::Control().create_codec_name = "VP8";
+    imcodes::test_stubs::Control().init_codec_width = 640;
+    imcodes::test_stubs::Control().init_codec_height = 336;
+    RecordingSink sink;
+    auto backend = CreatePinnedLibwebrtcTransportBackend();
+    auto* raw_backend = backend.get();
+    auto adapter = std::make_unique<MacosTransportSessionAdapter>(
+        std::move(backend), sink, MakeIce());
+    auto binder = std::make_unique<MacosMediaSenderBinder>();
+    auto raw = binder->raw_video();
+    raw->AllowRawCodecs(true);
+    raw->SetNegotiatedCodec(NegotiatedVideoCodec::kVp9);
+    H264SenderConfiguration cfg = MakeSenderConfig();
+    cfg.encoded_pixels = common::PixelSize{5120, 2700};
+    assert(binder->Start(cfg));
+    const std::uint64_t gen_before = raw->encoder_facts_generation();
+
+    raw_backend->BindAdapter(adapter.get());
+    raw_backend->BindMediaSender(binder.get());
+    assert(adapter->StartTransport(MakeAuthority()));
+    assert(raw->negotiated_codec() == NegotiatedVideoCodec::kVp8);
+    assert(raw->encoder_facts().has_value() &&
+           raw->encoder_facts()->codec == NegotiatedVideoCodec::kVp8);
+    assert(raw->encoder_facts_generation() > gen_before);
+    assert(!imcodes::test_stubs::Control().leaked_encoders.empty());
+    webrtc::VideoEncoder::RateControlParameters post_start_rate;
+    post_start_rate.bitrate.sum = 8'000'000;
+    imcodes::test_stubs::Control().leaked_encoders.back()->SetRates(
+        post_start_rate);
+
+    assert(sink.rate_callbacks.load() == 1);
+    assert(sink.last_quality_width.load() == 5120 &&
+           sink.last_quality_height.load() == 2700);
+
+    adapter->CloseTransport();
+    binder.reset();
+    adapter.reset();
+    imcodes::test_stubs::Control().leaked_encoders.clear();
+  }
+
+  // 2. PassthroughH264Encoder clears stale raw_active() state, reports H.264
+  // facts + bumps encoder_facts_generation(), and keeps physical source_pixels.
+  {
+    imcodes::test_stubs::ResetControl();
+    imcodes::test_stubs::Control().create_codec_name = "H264";
+    imcodes::test_stubs::Control().init_codec_width = 640;
+    imcodes::test_stubs::Control().init_codec_height = 336;
+    RecordingSink sink;
+    auto backend = CreatePinnedLibwebrtcTransportBackend();
+    auto* raw_backend = backend.get();
+    auto adapter = std::make_unique<MacosTransportSessionAdapter>(
+        std::move(backend), sink, MakeIce());
+    auto binder = std::make_unique<MacosMediaSenderBinder>();
+    auto raw = binder->raw_video();
+    raw->AllowRawCodecs(true);
+    raw->SetNegotiatedCodec(NegotiatedVideoCodec::kVp9);
+    H264SenderConfiguration cfg = MakeSenderConfig();
+    cfg.encoded_pixels = common::PixelSize{2560, 1440};
+    assert(binder->Start(cfg));
+    const std::uint64_t gen_before = raw->encoder_facts_generation();
+
+    raw_backend->BindAdapter(adapter.get());
+    raw_backend->BindMediaSender(binder.get());
+    assert(adapter->StartTransport(MakeAuthority()));
+    assert(raw->negotiated_codec() == NegotiatedVideoCodec::kH264);
+    assert(!raw->raw_active());
+    assert(raw->encoder_facts().has_value() &&
+           raw->encoder_facts()->codec == NegotiatedVideoCodec::kH264);
+    assert(raw->encoder_facts_generation() > gen_before);
+    assert(!imcodes::test_stubs::Control().leaked_encoders.empty());
+    webrtc::VideoEncoder::RateControlParameters post_start_rate;
+    post_start_rate.bitrate.sum = 10'000'000;
+    imcodes::test_stubs::Control().leaked_encoders.back()->SetRates(
+        post_start_rate);
+
+    assert(sink.rate_callbacks.load() == 1);
+    assert(sink.last_quality_width.load() == 2560 &&
+           sink.last_quality_height.load() == 1440);
+
+    adapter->CloseTransport();
+    binder.reset();
+    adapter.reset();
+    imcodes::test_stubs::Control().leaked_encoders.clear();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -365,5 +522,7 @@ int main() {
   TestOpenFailureCleanupPaths();
   TestConcurrentCloseRace();
   TestAudioTrackDefaultDisabledAndToggle();
+  TestRawCodecOfferReordersH264FirstAndHardwareStaysUntouched();
+  TestSetRatesUsesPhysicalDisplayAndInitEncodeSyncsCodecAndFactsGen();
   return 0;
 }

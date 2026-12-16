@@ -48,9 +48,11 @@ struct VideoSection {
   std::vector<int> payload_order;
   std::map<int, std::string> names;  // payload type -> upper-case codec name
   std::map<int, int> rtx_apt;        // rtx payload type -> associated media pt
+  std::map<int, int> vp9_profile_ids;  // pt -> fmtp profile-id (when present)
 };
 
-std::optional<int> ParseAptParam(std::string_view params) {
+std::optional<int> ParseFmtpIntParam(std::string_view params,
+                                     std::string_view key) {
   std::size_t pos = 0;
   while (pos < params.size()) {
     while (pos < params.size() &&
@@ -67,8 +69,9 @@ std::optional<int> ParseAptParam(std::string_view params) {
     const std::string_view token =
         params.substr(pos, end == std::string_view::npos ? std::string_view::npos
                                                          : end - pos);
-    if (token.rfind("apt=", 0) == 0) {
-      return ParseInt(token.substr(4));
+    if (token.size() > key.size() + 1 &&
+        token.compare(0, key.size(), key) == 0 && token[key.size()] == '=') {
+      return ParseInt(token.substr(key.size() + 1));
     }
     if (end == std::string_view::npos) break;
     pos = end + 1;
@@ -126,8 +129,13 @@ std::optional<VideoSection> FirstVideoSection(std::string_view sdp) {
       if (space == std::string_view::npos) continue;
       const std::optional<int> pt = ParseInt(rest.substr(0, space));
       if (!pt.has_value()) continue;
-      if (const std::optional<int> apt = ParseAptParam(rest.substr(space + 1))) {
+      const std::string_view params = rest.substr(space + 1);
+      if (const std::optional<int> apt = ParseFmtpIntParam(params, "apt")) {
         section.rtx_apt[*pt] = *apt;
+      }
+      if (const std::optional<int> profile_id =
+              ParseFmtpIntParam(params, "profile-id")) {
+        section.vp9_profile_ids[*pt] = *profile_id;
       }
     }
   }
@@ -198,6 +206,7 @@ std::string ReorderAnswerVideoCodecs(std::string_view answer_sdp,
 
   struct CodecGroup {
     int rank = 3;
+    int sub_rank = 0;
     std::vector<int> pts;
   };
   std::vector<CodecGroup> groups;
@@ -209,6 +218,13 @@ std::string ReorderAnswerVideoCodecs(std::string_view answer_sdp,
         name_it != section->names.end() ? name_it->second : std::string{};
     CodecGroup group;
     group.rank = AnswerCodecRank(codec_name, true);
+    if (group.rank == 0) {
+      const auto profile_it = section->vp9_profile_ids.find(pt);
+      if (profile_it != section->vp9_profile_ids.end() &&
+          profile_it->second != 0) {
+        group.sub_rank = 1;
+      }
+    }
     group.pts.push_back(pt);
     const auto child_it = rtx_children.find(pt);
     if (child_it != rtx_children.end()) {
@@ -219,7 +235,8 @@ std::string ReorderAnswerVideoCodecs(std::string_view answer_sdp,
 
   std::stable_sort(groups.begin(), groups.end(),
                    [](const CodecGroup& a, const CodecGroup& b) {
-                     return a.rank < b.rank;
+                     if (a.rank != b.rank) return a.rank < b.rank;
+                     return a.sub_rank < b.sub_rank;
                    });
 
   std::vector<int> reordered_pts;

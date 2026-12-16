@@ -942,8 +942,16 @@ class MacosRemoteDesktopSession::Impl final
   bool UpdateTransportQuality(const common::TransportCallbackStamp& stamp,
                               const common::QualityTarget& target) {
     std::lock_guard lock(mutex_);
+    common::QualityTarget effective_target = target;
+    if (const auto* const display =
+            exposed_topology_.FindDisplay(selected_display_id_);
+        display != nullptr && display->encoded_pixels.IsValid()) {
+      // Always evaluate the quality ladder against the physical display's
+      // native size rather than any downscaled capture/encoder dimension.
+      effective_target.source_pixels = display->encoded_pixels;
+    }
     if (!ActiveLocked() || dependencies_.transport == nullptr ||
-        !transport_core_.UpdateQualityTarget(stamp, target)) {
+        !transport_core_.UpdateQualityTarget(stamp, effective_target)) {
       FinalizeIfTransportTerminatedLocked();
       return false;
     }

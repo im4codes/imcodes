@@ -2232,6 +2232,89 @@ void TestConcurrentEmitDuringAsyncTerminationDoesNotCrash() {
   }
 }
 
+void TestUpdateTransportQualityUsesPhysicalDisplayPixelsAcross360pRetargetRecovery() {
+  // 1. Sub-1080p display (1280x800): drops to 360p5 at 350 kbps, then
+  // recovers to full resolution at 12 Mbps even if SetRates reports 360p5.
+  {
+    Fixture fixture;
+    fixture.display.topology = Topology(1);
+    fixture.display.topology->displays[0].encoded_pixels = {1280, 800};
+    const macos::MacosRemoteDesktopStartRequest request = Request();
+    Require(fixture.session.Start(request),
+            "1280x800 display fixture session should start cleanly");
+    const common::TransportCallbackStamp stamp = StampFor(request);
+    ConnectTransport(fixture, request);
+    Require(fixture.session.OnTransportPath(stamp, common::TransportPath::kDirect),
+            "direct path should unlock full ladder bitrate");
+    Require(fixture.session.SetQualityPreference(
+                {.max_height = 0,
+                 .max_fps = 60,
+                 .priority = imcodes::rd::QualityPriority::kFramerate}),
+            "viewer preference should engage quality ladder");
+
+    Require(fixture.session.UpdateTransportQuality(
+                stamp, {.bitrate_bps = 350'000, .source_pixels = {1280, 800}}),
+            "low initial BWE quality update should succeed");
+    const std::optional<common::QualitySelection> low_quality =
+        fixture.session.transport_diagnostics().quality;
+    Require(low_quality.has_value() &&
+                low_quality->encoded_pixels.width <= 640 &&
+                low_quality->encoded_pixels.height <= 400,
+            "350 kbps BWE on 1280x800 should select 360p5 (<=640x400)");
+
+    Require(fixture.session.UpdateTransportQuality(
+                stamp,
+                {.bitrate_bps = 12'000'000,
+                 .source_pixels = low_quality->encoded_pixels}),
+            "recovery BWE quality update should succeed");
+    const std::optional<common::QualitySelection> recovered_quality =
+        fixture.session.transport_diagnostics().quality;
+    Require(recovered_quality.has_value() &&
+                recovered_quality->encoded_pixels.height >= 720,
+            "12 Mbps recovery must step back up to >=720p using physical display pixels");
+    fixture.session.Stop();
+  }
+
+  // 2. 5K display (5120x2700): downscaled 640x336 SetRates reports must not
+  // trap the ladder at 360p5 or block stepping up to >=1440p at high BWE.
+  {
+    Fixture fixture;
+    fixture.display.topology = Topology(1);
+    fixture.display.topology->displays[0].encoded_pixels = {5120, 2700};
+    const macos::MacosRemoteDesktopStartRequest request = Request();
+    Require(fixture.session.Start(request),
+            "5K display fixture session should start cleanly");
+    const common::TransportCallbackStamp stamp = StampFor(request);
+    ConnectTransport(fixture, request);
+    Require(fixture.session.OnTransportPath(stamp, common::TransportPath::kDirect),
+            "direct path should unlock full ladder bitrate");
+    Require(fixture.session.SetQualityPreference(
+                {.max_height = 0,
+                 .max_fps = 60,
+                 .priority = imcodes::rd::QualityPriority::kFramerate}),
+            "viewer preference should engage quality ladder");
+
+    Require(fixture.session.UpdateTransportQuality(
+                stamp, {.bitrate_bps = 350'000, .source_pixels = {640, 336}}),
+            "low BWE with stale 640x336 SetRates should succeed");
+    const std::optional<common::QualitySelection> low_quality =
+        fixture.session.transport_diagnostics().quality;
+    Require(low_quality.has_value() &&
+                low_quality->encoded_pixels.height >= 1000,
+            "5K display must hold ~1080p floor even when SetRates reports 640x336");
+
+    Require(fixture.session.UpdateTransportQuality(
+                stamp, {.bitrate_bps = 24'000'000, .source_pixels = {640, 336}}),
+            "high BWE with stale 640x336 SetRates should succeed");
+    const std::optional<common::QualitySelection> recovered_quality =
+        fixture.session.transport_diagnostics().quality;
+    Require(recovered_quality.has_value() &&
+                recovered_quality->encoded_pixels.height >= 1440,
+            "24 Mbps must step up to >=1440p on 5K display even with 640x336 input");
+    fixture.session.Stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2252,5 +2335,6 @@ int main() {
   TestAudioCompletionOverlapWithRouteDestructionDoesNotDeadlock();
   TestLoginWindowForbidsAudioWhilePreservingAquaAudioAndVideo();
   TestApplyModeAuthorityRoundTripsAndPendingChannelPromotion();
+  TestUpdateTransportQualityUsesPhysicalDisplayPixelsAcross360pRetargetRecovery();
   return 0;
 }

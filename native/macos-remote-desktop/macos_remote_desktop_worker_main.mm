@@ -904,6 +904,7 @@ class WorkerTransportSink final : public macos::MacosTransportCallbackSink {
   std::shared_ptr<macos::RawVideoPath> raw_video_;
   std::shared_ptr<macos::WorkerVideoLog> video_log_;
   std::optional<macos::EncoderDescription> last_logged_encoder_;
+  std::uint64_t observed_encoder_facts_generation_ = 0;
   bool held_input_armed_ = false;
   std::int64_t last_held_input_ms_ = 0;
   std::optional<int> clipboard_sync_epoch_;
@@ -2104,6 +2105,12 @@ void WorkerTransportSink::DrainQualityTarget() {
     // The first rate update arrives once the encoder is up, so this is when what
     // is really encoding is known; it is sent again only if it changes.
     (void)SendEncoderInfo();
+  }
+  if (raw_video_ != nullptr) {
+    const std::uint64_t facts_gen = raw_video_->encoder_facts_generation();
+    if (facts_gen != observed_encoder_facts_generation_ && SendEncoderInfo()) {
+      observed_encoder_facts_generation_ = facts_gen;
+    }
   }
 }
 

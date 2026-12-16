@@ -43,6 +43,8 @@ struct RawEncoderFacts {
   int cores = 0;               // the capped core count libvpx was told it has
   std::uint32_t width = 0;
   std::uint32_t height = 0;
+
+  bool operator==(const RawEncoderFacts&) const = default;
 };
 
 // The node's raw-codec decision for this route and where the setting came from,
@@ -164,11 +166,18 @@ class RawVideoPath {
 
   void SetEncoderFacts(RawEncoderFacts facts) {
     std::lock_guard lock(mutex_);
+    if (encoder_facts_ == facts) return;
     encoder_facts_ = std::move(facts);
+    encoder_facts_generation_.fetch_add(1, std::memory_order_release);
   }
   void ClearEncoderFacts() {
     std::lock_guard lock(mutex_);
+    if (!encoder_facts_.has_value()) return;
     encoder_facts_.reset();
+    encoder_facts_generation_.fetch_add(1, std::memory_order_release);
+  }
+  [[nodiscard]] std::uint64_t encoder_facts_generation() const noexcept {
+    return encoder_facts_generation_.load(std::memory_order_acquire);
   }
   [[nodiscard]] std::optional<RawEncoderFacts> encoder_facts() const {
     std::lock_guard lock(mutex_);
@@ -205,6 +214,7 @@ class RawVideoPath {
   std::atomic<bool> prefer_nv12_capture_{false};
   std::atomic<NegotiatedVideoCodec> negotiated_{NegotiatedVideoCodec::kUnknown};
   std::atomic<std::uint64_t> no_sink_frames_{0};
+  std::atomic<std::uint64_t> encoder_facts_generation_{0};
   mutable std::mutex mutex_;
   std::shared_ptr<RawFrameSink> sink_;
   std::shared_ptr<const Nv12ToBgraConverter> nv12_to_bgra_;

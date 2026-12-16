@@ -335,11 +335,54 @@ class TrackSourceRawSink final : public RawFrameSink {
   webrtc::scoped_refptr<ImcodesVideoTrackSource> source_;
 };
 
+common::PixelSize ResolveQualitySourcePixels(const RawVideoPath* raw,
+                                             int encoder_width,
+                                             int encoder_height) {
+  if (raw != nullptr) {
+    const common::PixelSize configured = raw->configured_pixels();
+    if (configured.IsValid()) return configured;
+  }
+  if (encoder_width > 0 && encoder_height > 0) {
+    return common::PixelSize{static_cast<std::uint32_t>(encoder_width),
+                             static_cast<std::uint32_t>(encoder_height)};
+  }
+  return common::PixelSize{};
+}
+
+bool PrepareQualityTarget(const AdapterSlot& adapter_slot,
+                          const RawVideoPath* raw, int encoder_width,
+                          int encoder_height, std::uint32_t target_bps,
+                          std::uint32_t& last_target_bps,
+                          common::PixelSize& last_source_pixels,
+                          MacosTransportSessionAdapter** out_adapter,
+                          common::QualityTarget* out_target) {
+  auto* const adapter =
+      adapter_slot != nullptr
+          ? adapter_slot->load(std::memory_order_acquire)
+          : nullptr;
+  const common::PixelSize source_pixels =
+      ResolveQualitySourcePixels(raw, encoder_width, encoder_height);
+  if (adapter == nullptr || !source_pixels.IsValid()) return false;
+  if (target_bps == 0 ||
+      (target_bps == last_target_bps &&
+       source_pixels.width == last_source_pixels.width &&
+       source_pixels.height == last_source_pixels.height)) {
+    return false;
+  }
+  last_target_bps = target_bps;
+  last_source_pixels = source_pixels;
+  *out_adapter = adapter;
+  *out_target = common::QualityTarget{target_bps, source_pixels};
+  return true;
+}
+
 class PassthroughH264Encoder final : public webrtc::VideoEncoder {
  public:
   PassthroughH264Encoder(std::shared_ptr<MediaBinderHandle> binder_handle,
+                         std::shared_ptr<RawVideoPath> raw,
                          AdapterSlot adapter_slot)
       : binder_handle_(std::move(binder_handle)),
+        raw_(std::move(raw)),
         adapter_slot_(std::move(adapter_slot)) {}
 
   ~PassthroughH264Encoder() override {
@@ -363,6 +406,18 @@ class PassthroughH264Encoder final : public webrtc::VideoEncoder {
     }
     source_width_ = codec_settings->width;
     source_height_ = codec_settings->height;
+    last_target_bps_ = 0;
+    last_source_pixels_ = {};
+    if (raw_ != nullptr) {
+      // Keep the raw path aligned with libwebrtc's actual encoder choice so
+      // VideoToolbox frames flow instead of starving on a raw-active mismatch.
+      raw_->SetNegotiatedCodec(NegotiatedVideoCodec::kH264);
+      RawEncoderFacts facts;
+      facts.codec = NegotiatedVideoCodec::kH264;
+      facts.width = static_cast<std::uint32_t>(source_width_);
+      facts.height = static_cast<std::uint32_t>(source_height_);
+      raw_->SetEncoderFacts(std::move(facts));
+    }
     return WEBRTC_VIDEO_CODEC_OK;
   }
 
@@ -401,6 +456,7 @@ class PassthroughH264Encoder final : public webrtc::VideoEncoder {
       });
     }
     binding_ = kInvalidMediaSenderBinding;
+    if (raw_ != nullptr) raw_->ClearEncoderFacts();
     return WEBRTC_VIDEO_CODEC_OK;
   }
 
@@ -416,22 +472,14 @@ class PassthroughH264Encoder final : public webrtc::VideoEncoder {
   }
 
   void SetRates(const RateControlParameters& parameters) override {
-    auto* const adapter =
-        adapter_slot_ != nullptr
-            ? adapter_slot_->load(std::memory_order_acquire)
-            : nullptr;
-    if (adapter == nullptr || source_width_ <= 0 || source_height_ <= 0)
-      return;
-    const std::uint32_t target_bps = parameters.bitrate.get_sum_bps();
-    if (target_bps == 0 || target_bps == last_target_bps_)
-      return;
-    last_target_bps_ = target_bps;
-    adapter->ReportQualityTarget(
-        adapter->stamp(),
-        common::QualityTarget{
-            target_bps,
-            common::PixelSize{static_cast<std::uint32_t>(source_width_),
-                              static_cast<std::uint32_t>(source_height_)}});
+    MacosTransportSessionAdapter* adapter = nullptr;
+    common::QualityTarget target;
+    if (PrepareQualityTarget(adapter_slot_, raw_.get(), source_width_,
+                             source_height_, parameters.bitrate.get_sum_bps(),
+                             last_target_bps_, last_source_pixels_, &adapter,
+                             &target)) {
+      adapter->ReportQualityTarget(adapter->stamp(), target);
+    }
   }
 
   EncoderInfo GetEncoderInfo() const override {
@@ -444,12 +492,14 @@ class PassthroughH264Encoder final : public webrtc::VideoEncoder {
 
  private:
   std::shared_ptr<MediaBinderHandle> binder_handle_;
+  std::shared_ptr<RawVideoPath> raw_;
   // This encoder's own binding, so its teardown can never detach another's.
   MediaSenderBindingId binding_ = kInvalidMediaSenderBinding;
   AdapterSlot adapter_slot_;
   int source_width_ = 0;
   int source_height_ = 0;
   std::uint32_t last_target_bps_ = 0;
+  common::PixelSize last_source_pixels_{};
 };
 
 // The Mac only sends video; it never decodes any. The media engine still needs
@@ -518,12 +568,15 @@ class RawCodecEncoder final : public webrtc::VideoEncoder {
       source_width_ = codec_settings->width;
       source_height_ = codec_settings->height;
     }
+    last_target_bps_ = 0;
+    last_source_pixels_ = {};
     // The thread cap (raw_codec_policy.h): libwebrtc sizes the encoder's thread
     // pool from the core count it is given.
     webrtc::VideoEncoder::Settings capped = settings;
     capped.number_of_cores = RawEncoderCoreBudget(settings.number_of_cores);
     const int result = inner_->InitEncode(codec_settings, capped);
     if (result == WEBRTC_VIDEO_CODEC_OK && raw_ != nullptr) {
+      raw_->SetNegotiatedCodec(codec_);
       // What actually came up, for the viewer's status bar and the worker's log.
       RawEncoderFacts facts;
       facts.codec = codec_;
@@ -557,22 +610,14 @@ class RawCodecEncoder final : public webrtc::VideoEncoder {
 
   void SetRates(const RateControlParameters& parameters) override {
     inner_->SetRates(parameters);
-    auto* const adapter =
-        adapter_slot_ != nullptr
-            ? adapter_slot_->load(std::memory_order_acquire)
-            : nullptr;
-    if (adapter == nullptr || source_width_ <= 0 || source_height_ <= 0)
-      return;
-    const std::uint32_t target_bps = parameters.bitrate.get_sum_bps();
-    if (target_bps == 0 || target_bps == last_target_bps_)
-      return;
-    last_target_bps_ = target_bps;
-    adapter->ReportQualityTarget(
-        adapter->stamp(),
-        common::QualityTarget{
-            target_bps,
-            common::PixelSize{static_cast<std::uint32_t>(source_width_),
-                              static_cast<std::uint32_t>(source_height_)}});
+    MacosTransportSessionAdapter* adapter = nullptr;
+    common::QualityTarget target;
+    if (PrepareQualityTarget(adapter_slot_, raw_.get(), source_width_,
+                             source_height_, parameters.bitrate.get_sum_bps(),
+                             last_target_bps_, last_source_pixels_, &adapter,
+                             &target)) {
+      adapter->ReportQualityTarget(adapter->stamp(), target);
+    }
   }
 
   void OnPacketLossRateUpdate(float packet_loss_rate) override {
@@ -613,6 +658,7 @@ class RawCodecEncoder final : public webrtc::VideoEncoder {
   int source_width_ = 0;
   int source_height_ = 0;
   std::uint32_t last_target_bps_ = 0;
+  common::PixelSize last_source_pixels_{};
 };
 
 class PassthroughH264EncoderFactory final : public webrtc::VideoEncoderFactory {
@@ -661,7 +707,7 @@ class PassthroughH264EncoderFactory final : public webrtc::VideoEncoderFactory {
             std::move(inner), raw_, adapter_slot_, codec);
       }
     }
-    return std::make_unique<PassthroughH264Encoder>(binder_handle_,
+    return std::make_unique<PassthroughH264Encoder>(binder_handle_, raw_,
                                                     adapter_slot_);
   }
 
@@ -1191,6 +1237,7 @@ class PinnedLibwebrtcTransportBackend final
     if (answer_sdp == nullptr)
       return false;
     auto state = std::make_shared<NegotiationState>();
+    bool reprioritize_offer = false;
     {
       std::lock_guard lock(mutex_);
       if (closed_ || peer_ == nullptr)
@@ -1204,14 +1251,15 @@ class PinnedLibwebrtcTransportBackend final
       if (raw_video() != nullptr) {
         const std::shared_ptr<RawVideoPath> raw = raw_video();
         // Both hooks exist for every route; only a Mac that may send a raw codec
-        // changes the answer order. The negotiated codec is recorded for every
-        // route, so the session knows H.264 from "not negotiated yet".
+        // changes the offer/answer order. The negotiated codec is recorded for
+        // every route, so the session knows H.264 from "not negotiated yet".
         if (raw->raw_codecs_allowed() && factory_ != nullptr) {
           state->prepare_answer =
               [factory = factory_](webrtc::PeerConnectionInterface& peer) {
                 ApplyRawCodecAnswerOrder(peer, *factory);
               };
           state->reprioritize_answer = true;
+          reprioritize_offer = true;
         }
         state->on_answer = [raw](const std::string& answer) {
           raw->SetNegotiatedCodec(ParseAnsweredVideoCodec(answer));
@@ -1219,10 +1267,21 @@ class PinnedLibwebrtcTransportBackend final
       }
     }
 
+    // Reorder inbound Offer m=video payload types before SetRemoteDescription so
+    // libwebrtc's VideoSendChannel selects VP9/VP8 as send_codecs[0] even when
+    // the browser sends an H.264-first Offer (setCodecPreferences([H264,...])).
+    std::string reordered_offer_sdp;
+    std::string_view effective_offer_sdp = offer_sdp;
+    if (reprioritize_offer) {
+      reordered_offer_sdp =
+          ReorderAnswerVideoCodecs(offer_sdp, /*raw_allowed=*/true);
+      effective_offer_sdp = reordered_offer_sdp;
+    }
+
     webrtc::SdpParseError parse_error;
     std::unique_ptr<webrtc::SessionDescriptionInterface> offer =
-        webrtc::CreateSessionDescription(webrtc::SdpType::kOffer, offer_sdp,
-                                         &parse_error);
+        webrtc::CreateSessionDescription(webrtc::SdpType::kOffer,
+                                         effective_offer_sdp, &parse_error);
     if (offer == nullptr) {
       ClearNegotiation(state);
       return false;

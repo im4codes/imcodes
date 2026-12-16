@@ -190,6 +190,23 @@ void ReorderAnswerVideoCodecsPrioritizesVp9WithRtxForRawMacs() {
                                       "a=rtpmap:109 H264/90000\r\na=rtpmap:98 VP9/90000\r\n");
   Require(macos::ReorderAnswerVideoCodecs(rejected, true) == rejected,
           "rejected video section stays untouched");
+
+  // VP9 profile-id=2 listed before profile-id=0 in browser Offer: reorder puts
+  // VP9 profile-id=0 (+RTX) ahead of profile-id=2 (+RTX), then VP8, then H264.
+  const std::string vp9_p2_first_offer =
+      "v=0\r\no=- 4 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+      "m=video 9 UDP/TLS/RTP/SAVPF 109 114 100 101 98 99 96 97\r\n"
+      "a=rtpmap:109 H264/90000\r\na=rtpmap:114 rtx/90000\r\na=fmtp:114 apt=109\r\n"
+      "a=rtpmap:100 VP9/90000\r\na=fmtp:100 profile-id=2\r\n"
+      "a=rtpmap:101 rtx/90000\r\na=fmtp:101 apt=100\r\n"
+      "a=rtpmap:98 VP9/90000\r\na=fmtp:98 profile-id=0\r\n"
+      "a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=98\r\n"
+      "a=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n";
+  const std::string vp9_p0_first =
+      macos::ReorderAnswerVideoCodecs(vp9_p2_first_offer, true);
+  Require(vp9_p0_first.find("m=video 9 UDP/TLS/RTP/SAVPF 98 99 100 101 96 97 109 114\r\n") !=
+              std::string::npos,
+          "VP9 profile-id=0 must rank ahead of profile-id=2, VP8, and H264");
 }
 
 }  // namespace

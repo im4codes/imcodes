@@ -15,11 +15,17 @@ constexpr char kPendingName[] = "pending";
 EncoderDescription DescribeEncoder(const EncoderDescriptionInput& input) {
   EncoderDescription description;
   description.raw_codecs = RawCodecReasonName(input.policy.reason);
-  // What the route was told about raw codecs and what the negotiation produced are
-  // two facts; a raw codec is in use only when BOTH say so.
-  const bool raw_in_use = input.raw_codecs_allowed && IsRawCodec(input.negotiated);
+  // Prefer the encoder actually initialised by libwebrtc over the SDP guess when
+  // encoder facts are present, so status and logging match actual RTP frames.
+  const NegotiatedVideoCodec effective_codec =
+      input.raw_facts.has_value() &&
+              input.raw_facts->codec != NegotiatedVideoCodec::kUnknown
+          ? input.raw_facts->codec
+          : input.negotiated;
+  const bool raw_in_use =
+      input.raw_codecs_allowed && IsRawCodec(effective_codec);
   if (raw_in_use) {
-    description.codec = input.negotiated == NegotiatedVideoCodec::kVp9
+    description.codec = effective_codec == NegotiatedVideoCodec::kVp9
                             ? imcodes::rd::kEncoderCodecVp9
                             : imcodes::rd::kEncoderCodecVp8;
     description.implementation = imcodes::rd::kEncoderClassSoftware;
@@ -29,7 +35,7 @@ EncoderDescription DescribeEncoder(const EncoderDescriptionInput& input) {
     description.threads = input.raw_facts.has_value() ? input.raw_facts->cores : 0;
     return description;
   }
-  if (input.negotiated == NegotiatedVideoCodec::kH264) {
+  if (effective_codec == NegotiatedVideoCodec::kH264) {
     description.codec = imcodes::rd::kEncoderCodecH264;
     const bool hardware = input.h264_class == common::EncoderClass::kHardware;
     description.implementation = hardware ? imcodes::rd::kEncoderClassHardware

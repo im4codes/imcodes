@@ -450,11 +450,30 @@ class VideoDecoderFactory {
       const SdpVideoFormat& format) = 0;
 };
 
+class StubLibvpxEncoder final : public VideoEncoder {
+ public:
+  int InitEncode(const VideoCodec*, const Settings&) override { return 0; }
+  int32_t RegisterEncodeCompleteCallback(EncodedImageCallback*) override {
+    return 0;
+  }
+  int32_t Release() override { return 0; }
+  int32_t Encode(const VideoFrame&,
+                 const std::vector<VideoFrameType>*) override {
+    return 0;
+  }
+  void SetRates(const RateControlParameters&) override {}
+  EncoderInfo GetEncoderInfo() const override {
+    EncoderInfo info;
+    info.implementation_name = "libvpx";
+    return info;
+  }
+};
+
 inline std::unique_ptr<VideoEncoder> CreateVp9Encoder(const Environment&, int) {
-  return nullptr;
+  return std::make_unique<StubLibvpxEncoder>();
 }
 inline std::unique_ptr<VideoEncoder> CreateVp8Encoder(const Environment&, int) {
-  return nullptr;
+  return std::make_unique<StubLibvpxEncoder>();
 }
 
 inline constexpr std::size_t kAdmMaxDeviceNameSize = 128;
@@ -762,6 +781,11 @@ struct StubControl {
   webrtc::VideoTrackSourceInterface* last_source = nullptr;
   webrtc::PeerConnectionObserver* last_observer = nullptr;
   int close_calls = 0;
+  std::string last_remote_offer_sdp;
+  std::string create_codec_name = "H264";
+  int init_codec_width = 1280;
+  int init_codec_height = 720;
+  std::uint32_t add_track_bitrate_bps = 2'000'000;
 };
 
 inline StubControl& Control() {
@@ -782,6 +806,11 @@ inline void ResetControl() {
   Control().last_source = nullptr;
   Control().last_observer = nullptr;
   Control().close_calls = 0;
+  Control().last_remote_offer_sdp.clear();
+  Control().create_codec_name = "H264";
+  Control().init_codec_width = 1280;
+  Control().init_codec_height = 720;
+  Control().add_track_bitrate_bps = 2'000'000;
 }
 
 }  // namespace imcodes::test_stubs
@@ -849,13 +878,15 @@ class FakePeerConnection : public PeerConnectionInterface {
     senders_.push_back(sender);
     tracks_.push_back(std::move(track));
     if (encoder_factory_) {
-      auto enc = encoder_factory_->Create(Environment{}, SdpVideoFormat("H264"));
+      auto enc = encoder_factory_->Create(
+          Environment{}, SdpVideoFormat(imcodes::test_stubs::Control().create_codec_name));
       if (enc) {
-        VideoCodec codec{1280, 720};
+        VideoCodec codec{imcodes::test_stubs::Control().init_codec_width,
+                         imcodes::test_stubs::Control().init_codec_height};
         enc->InitEncode(&codec, VideoEncoder::Settings{0, 2, 0});
         enc->RegisterEncodeCompleteCallback(&dummy_cb_);
         VideoEncoder::RateControlParameters rate;
-        rate.bitrate.sum = 2'000'000;
+        rate.bitrate.sum = imcodes::test_stubs::Control().add_track_bitrate_bps;
         enc->SetRates(rate);
         if (imcodes::test_stubs::Control().hold_encoder_past_close) {
           imcodes::test_stubs::Control().leaked_encoders.push_back(std::move(enc));
@@ -874,8 +905,14 @@ class FakePeerConnection : public PeerConnectionInterface {
     return {};
   }
   void SetRemoteDescription(
-      std::unique_ptr<SessionDescriptionInterface>,
+      std::unique_ptr<SessionDescriptionInterface> desc,
       scoped_refptr<SetRemoteDescriptionObserverInterface> obs) override {
+    if (desc != nullptr) {
+      std::string sdp;
+      if (desc->ToString(&sdp)) {
+        imcodes::test_stubs::Control().last_remote_offer_sdp = std::move(sdp);
+      }
+    }
     if (obs) obs->OnSetRemoteDescriptionComplete(RTCError::OK());
   }
   void CreateAnswer(CreateSessionDescriptionObserver* obs,

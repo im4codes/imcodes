@@ -58,7 +58,24 @@ void Vp9IsReportedAsLibvpxSoftwareWithItsThreads() {
   Require(d.name == "libvpx" && d.threads == 12, "the encoder's own name and the capped core count");
 
   input.negotiated = macos::NegotiatedVideoCodec::kVp8;
+  facts.codec = macos::NegotiatedVideoCodec::kVp8;
+  input.raw_facts = facts;
   Require(macos::DescribeEncoder(input).codec == imcodes::rd::kEncoderCodecVp8, "vp8");
+
+  // Counterexample: stale SDP negotiation (kVp9) must not hide the actual running encoder.
+  input.negotiated = macos::NegotiatedVideoCodec::kVp9;
+  facts.codec = macos::NegotiatedVideoCodec::kVp8;
+  input.raw_facts = facts;
+  Require(macos::DescribeEncoder(input).codec == imcodes::rd::kEncoderCodecVp8,
+          "actual vp8 encoder overrides stale vp9 sdp negotiation");
+  facts.codec = macos::NegotiatedVideoCodec::kH264;
+  input.raw_facts = facts;
+  input.h264_class = common::EncoderClass::kSoftware;
+  Require(macos::DescribeEncoder(input).codec == imcodes::rd::kEncoderCodecH264 &&
+              macos::DescribeEncoder(input).name == "Apple H.264 (SW)",
+          "actual h264 encoder overrides stale vp9 sdp negotiation");
+  facts.codec = macos::NegotiatedVideoCodec::kVp9;
+  input.h264_class = common::EncoderClass::kUnknown;
 
   input.raw_facts.reset();
   const macos::EncoderDescription before_init = macos::DescribeEncoder(Input(macos::NegotiatedVideoCodec::kVp9, true));
