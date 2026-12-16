@@ -21,6 +21,20 @@ export interface AgyTranscriptCursor {
 const BACKGROUND_TASK_RUNNING_RE = /Tool is running as a background task with task id:/i;
 const isFiniteNonNegative = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+export function isAgyTranscriptCancelStatus(rowStatus?: string): boolean {
+  const normalized = typeof rowStatus === 'string' ? rowStatus.trim().toUpperCase() : '';
+  return normalized === 'CANCELLED'
+    || normalized === 'CANCELED'
+    || normalized === 'INTERRUPTED';
+}
+
+export function isAgyTranscriptFailureStatus(rowStatus?: string): boolean {
+  const normalized = typeof rowStatus === 'string' ? rowStatus.trim().toUpperCase() : '';
+  return normalized === 'ERROR'
+    || normalized === 'FAILED'
+    || isAgyTranscriptCancelStatus(rowStatus);
+}
 export function isAgyCompactionTranscriptRow(row: AgyTranscriptRow): boolean {
   if (row.status !== 'DONE' || typeof row.content !== 'string') return false;
   const trimmed = row.content.trimStart();
@@ -254,13 +268,7 @@ export class AgyTranscriptBridge {
           const allowTerminalErrorOrCancel = (
             row.type === 'SYSTEM_ERROR'
             || row.type === 'GENERIC'
-          ) && (
-            normalizedStatus === 'ERROR'
-            || normalizedStatus === 'FAILED'
-            || normalizedStatus === 'CANCELLED'
-            || normalizedStatus === 'CANCELED'
-            || normalizedStatus === 'INTERRUPTED'
-          );
+          ) && isAgyTranscriptFailureStatus(normalizedStatus);
           const allowRunningBackgroundTask = row.type === 'GENERIC'
             && normalizedStatus === 'RUNNING'
             && BACKGROUND_TASK_RUNNING_RE.test(row.content ?? '');

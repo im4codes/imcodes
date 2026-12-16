@@ -1462,4 +1462,37 @@ describe('AG captured native foreground ownership', () => {
     expect(out2?.step_index).toBe(16);
     expect(out2?.content).toBe('G2 finished');
   });
+
+  it('preserves interactiveAnchor across sibling GENERIC error/failed/cancel tool rows while clearing on non-GENERIC failures and explicit clearInteractiveAnchor', () => {
+    const owner = new AgyForegroundOwnership(20);
+    owner.observe({
+      ...row(10, 'PLANNER_RESPONSE', ''),
+      tool_calls: [{ name: 'read_file' }, { name: 'ask_question' }],
+    }, 100);
+    expect(owner.hasInteractiveContinuation()).toBe(true);
+
+    // Sibling GENERIC tool failures/cancels must not wipe ask_question anchor in observe().
+    for (const [idx, status] of (['ERROR', 'FAILED', 'CANCELLED'] as const).entries()) {
+      owner.observe({ step_index: 11 + idx, type: 'GENERIC', status, content: `sibling ${status}` }, 110 + idx * 10);
+      expect(owner.hasInteractiveContinuation()).toBe(true);
+    }
+
+    // Explicit provider cleanup clears it deterministically.
+    owner.clearInteractiveAnchor();
+    expect(owner.hasInteractiveContinuation()).toBe(false);
+
+    // Non-GENERIC failure (PLANNER_RESPONSE FAILED / SYSTEM_ERROR ERROR) still clears interactiveAnchor.
+    for (const failRow of [
+      { step_index: 21, type: 'PLANNER_RESPONSE', status: 'FAILED', content: 'planner failed' },
+      { step_index: 31, type: 'SYSTEM_ERROR', status: 'ERROR', content: 'sys err' },
+    ]) {
+      owner.observe({
+        ...row(failRow.step_index - 1, 'PLANNER_RESPONSE', ''),
+        tool_calls: [{ name: 'ask_question' }],
+      }, failRow.step_index * 10);
+      expect(owner.hasInteractiveContinuation()).toBe(true);
+      owner.observe(failRow, failRow.step_index * 10 + 5);
+      expect(owner.hasInteractiveContinuation()).toBe(false);
+    }
+  });
 });

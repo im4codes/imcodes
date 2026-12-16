@@ -9183,4 +9183,175 @@ rl.on('line', (line) => {
       await runtime.kill().catch(() => {});
     }
   });
+
+  it('preserves foreground attribution anchor across sibling GENERIC ERROR/FAILED/CANCELLED for real absorbed ask.answer while clearing anchor when ask_question itself fails', async () => {
+    const { provider, root } = await setup();
+    const id = 'deck_test_agy_batch_sibling_err_attr';
+    const runtime = new TransportSessionRuntime(provider, id);
+    await runtime.initialize({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-a' } as never);
+    try {
+      expect(runtime.send('init', 'batch-sib-init')).toBe('sent');
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+      const sid = runtime.providerSessionId!;
+      const state = (provider as any).sessions.get(sid);
+      const nativeId = state.acpSessionId as string;
+      const file = path.join(root, '.gemini/antigravity-cli/brain', nativeId, '.system_generated/logs/transcript_full.jsonl');
+      await mkdir(path.dirname(file), { recursive: true });
+      const bridge = state.agyBridges.get(nativeId);
+      let step = 10;
+
+      for (const siblingStatus of ['ERROR', 'FAILED', 'CANCELLED'] as const) {
+        step += 10;
+        const askStep = step;
+        const sibStep = step + 1;
+        const genStep = step + 2;
+        const ansStep = step + 3;
+        await appendFile(
+          file,
+          JSON.stringify({
+            step_index: askStep,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: '',
+            tool_calls: [
+              { name: 'read_file', args: { path: 'missing.ts' } },
+              { name: 'ask_question', args: { question: `Pick (${siblingStatus})?` } },
+            ],
+          }) + '\n'
+          + JSON.stringify({
+            step_index: sibStep,
+            type: 'GENERIC',
+            status: siblingStatus,
+            content: `sibling ${siblingStatus}`,
+          }) + '\n',
+        );
+        await bridge.flush();
+        expect(provider.hasPendingQuestion(sid)).toBe(true);
+        expect(state.agyForeground.hasInteractiveContinuation()).toBe(true);
+
+        // Simulate absorbed user answer (no USER_INPUT): anchor must attribute output to ansStep!
+        state.agyForeground.beginTurn();
+        state.agyForeground.register(askStep, `answer-${siblingStatus}`, false, bridge.currentCursor());
+        await appendFile(
+          file,
+          JSON.stringify({
+            step_index: genStep,
+            type: 'GENERIC',
+            status: 'DONE',
+            content: `answer-${siblingStatus}`,
+          }) + '\n'
+          + JSON.stringify({
+            step_index: ansStep,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: `Attributed after ${siblingStatus}`,
+          }) + '\n',
+        );
+        await bridge.flush();
+        const attributed = await state.agyForeground.output(askStep);
+        expect(attributed?.step_index).toBe(ansStep);
+        expect(attributed?.content).toBe(`Attributed after ${siblingStatus}`);
+        state.agyForeground.releaseTurn();
+      }
+
+      // Conversely, when ask_question itself ends in ERROR / FAILED / CANCELLED, BOTH pending and anchor clear cleanly.
+      for (const askFailStatus of ['ERROR', 'FAILED', 'CANCELLED'] as const) {
+        step += 10;
+        await appendFile(
+          file,
+          JSON.stringify({
+            step_index: step,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: '',
+            tool_calls: [{ name: 'ask_question', args: { question: `Fail ${askFailStatus}?` } }],
+          }) + '\n'
+          + JSON.stringify({
+            step_index: step + 1,
+            type: 'GENERIC',
+            status: askFailStatus,
+            content: `ask ${askFailStatus}`,
+          }) + '\n',
+        );
+        await bridge.flush();
+        expect(provider.hasPendingQuestion(sid)).toBe(false);
+        expect(state.agyForeground.hasInteractiveContinuation()).toBe(false);
+      }
+    } finally {
+      await runtime.kill().catch(() => {});
+    }
+  });
+
+  it('keeps child subagent transcript bridge open across GENERIC ERROR/FAILED/CANCELLED tool results while closing on child SYSTEM_ERROR', async () => {
+    const { provider, root } = await setup();
+    const id = 'deck_test_agy_child_generic_error_continue';
+    const runtime = new TransportSessionRuntime(provider, id);
+    await runtime.initialize({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-a' });
+    const events: ToolCallEvent[] = [];
+    provider.onToolCall((sid, evt) => { if (sid === id) events.push(evt); });
+
+    try {
+      expect(runtime.send('launch children', 'child-gen-err-1')).toBe('sent');
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+      const state = (provider as any).sessions.get(id);
+
+      const childOkId = 'child-tool-err-then-done';
+      const childSysErrId = 'child-real-sys-err';
+      const childOkFile = path.join(root, '.gemini/antigravity-cli/brain', childOkId, '.system_generated/logs/transcript_full.jsonl');
+      const childErrFile = path.join(root, '.gemini/antigravity-cli/brain', childSysErrId, '.system_generated/logs/transcript_full.jsonl');
+      await mkdir(path.dirname(childOkFile), { recursive: true });
+      await mkdir(path.dirname(childErrFile), { recursive: true });
+
+      (provider as any).handleSessionUpdate({
+        sessionId: state.acpSessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'launch-child-bridge-test',
+          title: 'Run invoke_subagent',
+          status: 'completed',
+          rawInput: { Subagents: [{ Role: 'OkAfterErr' }, { Role: 'SysErr' }] },
+          rawOutput: JSON.stringify({
+            subagents: [
+              { conversationId: childOkId, status: 'running' },
+              { conversationId: childSysErrId, status: 'running' },
+            ],
+          }),
+        },
+      });
+      await vi.waitFor(() => (
+        Boolean(state.agyBridges?.get(childOkId)) && Boolean(state.agyBridges?.get(childSysErrId))
+      ), { timeout: 5000 });
+
+      // Write GENERIC/ERROR, GENERIC/FAILED, GENERIC/CANCELLED followed by PLANNER_RESPONSE DONE in the SAME batch to real child JSONL.
+      await appendFile(
+        childOkFile,
+        JSON.stringify({ step_index: 1, type: 'GENERIC', status: 'ERROR', content: 'ENOENT: foo.ts' }) + '\n'
+        + JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'FAILED', content: 'grep failed' }) + '\n'
+        + JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'CANCELLED', content: 'cancelled step' }) + '\n'
+        + JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', content: '', model: 'model-a', tool_calls: [{ name: 'read_file' }] }) + '\n'
+        + JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Child recovered and completed', model: 'model-a' }) + '\n',
+      );
+      await state.agyBridges.get(childOkId).flush();
+
+      const okDoneEvt = events.find((e) => e.detail?.meta?.agentPath === childOkId && e.detail?.meta?.terminal);
+      expect(okDoneEvt?.detail?.meta?.normalizedStatus).toBe('complete');
+      expect(okDoneEvt?.output).toBe('Child recovered and completed');
+      expect(events.some((e) => e.detail?.meta?.agentPath === childOkId && e.detail?.meta?.normalizedStatus === 'error')).toBe(false);
+
+      // Control: real child SYSTEM_ERROR/ERROR in child JSONL MUST still emit native_error and close the child bridge.
+      await appendFile(
+        childErrFile,
+        JSON.stringify({ step_index: 1, type: 'SYSTEM_ERROR', status: 'ERROR', content: 'fatal child crash' }) + '\n',
+      );
+      await state.agyBridges.get(childSysErrId).flush();
+
+      const sysErrEvt = events.find((e) => e.detail?.meta?.agentPath === childSysErrId && e.detail?.meta?.terminal);
+      expect(sysErrEvt?.status).toBe('error');
+      expect(sysErrEvt?.detail?.meta?.normalizedStatus).toBe('error');
+      expect(state.agyBridges.get(childSysErrId).isClosed).toBe(true);
+      expect(state.agySubagents.activeCount()).toBe(0);
+    } finally {
+      await runtime.kill().catch(() => {});
+    }
+  });
 });

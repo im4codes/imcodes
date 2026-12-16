@@ -1,5 +1,13 @@
 import { AgyForegroundOwnership } from '../agy-foreground-ownership.js';
-import { AgyTranscriptBridge, agyTranscriptFile, isAgyCompactionTranscriptRow, type AgyTranscriptCursor, type AgyTranscriptRow } from '../agy-transcript-bridge.js';
+import {
+  AgyTranscriptBridge,
+  agyTranscriptFile,
+  isAgyCompactionTranscriptRow,
+  isAgyTranscriptCancelStatus,
+  isAgyTranscriptFailureStatus,
+  type AgyTranscriptCursor,
+  type AgyTranscriptRow,
+} from '../agy-transcript-bridge.js';
 import { countTokensFallback } from '../../context/tokenizer.js';
 import { AgySubagentTracker, extractAgySubagentEvidenceChildIds, isAgyInteractiveTool, isAgySubagentTool, normalizeAgyToolName, stableJson } from '../agy-subagents.js';
 import { AgyCompactionWatermark } from '../agy-compaction-watermark.js';
@@ -1932,8 +1940,9 @@ export class KimiSdkProvider implements TransportProvider {
     const publish = (events: ToolCallEvent[]) => this.publishAgySubagents(sessionId, state, events);
     if (nativeId !== state.acpSessionId) {
       if (row.status === 'RUNNING') return;
+      if (row.type === 'GENERIC') return;
       const rowModel = typeof row.model === 'string' && row.model.trim() ? row.model.trim() : undefined;
-      if (row.type === 'SYSTEM_ERROR' || row.status === 'ERROR') {
+      if (row.type === 'SYSTEM_ERROR' || row.status === 'ERROR' || row.status === 'FAILED') {
         publish(tracker.snapshot(
           { conversationId: nativeId, status: 'error', ...(rowModel ? { model: rowModel } : {}), ...(row.content?.trim() ? { stateDetail: row.content } : {}) },
           'native_error',
@@ -2021,8 +2030,12 @@ export class KimiSdkProvider implements TransportProvider {
       const matched = matchAgyGenericRowToNativeTool(state, row);
       if (row.status !== 'RUNNING' && isNewTranscriptRow) {
         const isCancelStatus = isAgyTranscriptCancelStatus(row.status);
+        const isFailureStatus = isAgyTranscriptFailureStatus(row.status);
         if (matched && isAgyInteractiveTool(matched.orderEntry.name)) {
           state.agyPendingNativeQuestion = undefined;
+          if (isFailureStatus && !state.agyForeground?.isBehindContinuationWatermark(cursor)) {
+            state.agyForeground?.clearInteractiveAnchor();
+          }
           if (isCancelStatus && state.agyReactive) {
             setAgyReactive(state, false);
           }
@@ -2033,6 +2046,9 @@ export class KimiSdkProvider implements TransportProvider {
           && !state.agyNativeToolOrder?.some(entry => isAgyInteractiveTool(entry.name))
         ) {
           state.agyPendingNativeQuestion = undefined;
+          if (isFailureStatus && !state.agyForeground?.isBehindContinuationWatermark(cursor)) {
+            state.agyForeground?.clearInteractiveAnchor();
+          }
           if (
             isCancelStatus
             && state.agyReactive
@@ -6076,20 +6092,6 @@ function isEligibleAgyBackgroundStartTool(toolName?: string, toolInput?: unknown
   if (normalized === 'schedule' && isRecurringAgyScheduleTool(toolName, toolInput)) return false;
   if (normalized === 'runcommand' && isDaemonAgyRunCommandTool(toolName, toolInput)) return false;
   return true;
-}
-
-function isAgyTranscriptCancelStatus(rowStatus?: string): boolean {
-  const normalized = typeof rowStatus === 'string' ? rowStatus.trim().toUpperCase() : '';
-  return normalized === 'CANCELLED'
-    || normalized === 'CANCELED'
-    || normalized === 'INTERRUPTED';
-}
-
-function isAgyTranscriptFailureStatus(rowStatus?: string): boolean {
-  const normalized = typeof rowStatus === 'string' ? rowStatus.trim().toUpperCase() : '';
-  return normalized === 'ERROR'
-    || normalized === 'FAILED'
-    || isAgyTranscriptCancelStatus(rowStatus);
 }
 
 function resolveAgyGenericToolStatus(

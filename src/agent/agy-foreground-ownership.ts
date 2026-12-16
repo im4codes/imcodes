@@ -1,5 +1,9 @@
 import { withTimeoutOutcome } from '../util/timeout-outcome.js';
-import type { AgyTranscriptCursor, AgyTranscriptRow } from './agy-transcript-bridge.js';
+import {
+  isAgyTranscriptFailureStatus,
+  type AgyTranscriptCursor,
+  type AgyTranscriptRow,
+} from './agy-transcript-bridge.js';
 import { isAgySubagentTool, isAgyInteractiveTool } from './agy-subagents.js';
 
 function normalizeTranscriptCursor(cursor?: AgyTranscriptCursor | number): AgyTranscriptCursor | undefined {
@@ -732,6 +736,10 @@ export class AgyForegroundOwnership {
     return this.interactiveAnchor !== undefined;
   }
 
+  clearInteractiveAnchor(): void {
+    this.interactiveAnchor = undefined;
+  }
+
   isBehindContinuationWatermark(cursorOrByteEnd?: AgyTranscriptCursor | number): boolean {
     const watermark = this.continuationWatermark;
     const cursor = normalizeTranscriptCursor(cursorOrByteEnd);
@@ -901,8 +909,8 @@ export class AgyForegroundOwnership {
         this.retainedLane = undefined;
       }
       return false;
-    } else if (row.type === 'SYSTEM_ERROR' || row.status === 'ERROR' || row.status === 'CANCELLED' || row.status === 'CANCELED' || row.status === 'INTERRUPTED') {
-      if (row.step_index > previousObservedStep) {
+    } else if (row.type === 'SYSTEM_ERROR' || (row.type !== 'GENERIC' && isAgyTranscriptFailureStatus(row.status))) {
+      if (row.step_index > previousObservedStep && !this.isBehindContinuationWatermark(cursor)) {
         this.interactiveAnchor = undefined;
       }
       return false;
