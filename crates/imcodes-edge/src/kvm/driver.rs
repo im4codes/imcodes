@@ -232,11 +232,6 @@ impl KvmConfig {
         if let Some(fp) = read_first_env(&["IMCODES_KVM_FFMPEG_PATH"]) {
             cfg.ffmpeg_path = Some(fp);
         }
-        if let Some(allow_1080p) = parse_env_bool(read_first_env(&["IMCODES_KVM_ALLOW_CONSTRAINED_1080P"])) {
-            if allow_1080p {
-                cfg.allow_constrained_1080p = true;
-            }
-        }
         cfg
     }
 

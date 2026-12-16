@@ -104,6 +104,7 @@ export const KVM_LIMITS = {
   MAX_REQUEST_ID_CHARS: 128,
   MAX_VIEWER_SESSION_ID_CHARS: 128,
   MAX_ERROR_MESSAGE_CHARS: 512,
+  MIN_STREAM_DIMENSION: 64,
   MAX_IMAGE_DIMENSION: 8_192,
   MIN_BITRATE_KBPS: 64,
   MAX_BITRATE_KBPS: 50_000,
@@ -787,10 +788,16 @@ export function validateKvmInboundMessage(
       if (raw.codec !== undefined && !isKvmVideoCodec(raw.codec)) {
         return { ok: false, error: 'invalid_codec' };
       }
-      if (raw.maxWidth !== undefined && !isValidImageDimension(raw.maxWidth)) {
+      if (
+        raw.maxWidth !== undefined
+        && (!isValidImageDimension(raw.maxWidth) || raw.maxWidth < KVM_LIMITS.MIN_STREAM_DIMENSION)
+      ) {
         return { ok: false, error: 'invalid_maxWidth' };
       }
-      if (raw.maxHeight !== undefined && !isValidImageDimension(raw.maxHeight)) {
+      if (
+        raw.maxHeight !== undefined
+        && (!isValidImageDimension(raw.maxHeight) || raw.maxHeight < KVM_LIMITS.MIN_STREAM_DIMENSION)
+      ) {
         return { ok: false, error: 'invalid_maxHeight' };
       }
       if (

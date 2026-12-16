@@ -3456,11 +3456,72 @@ Buffers:           12345 kB
     assert!(args.windows(2).any(|w| w == ["-threads", "2"]), "args={args:?}");
     assert!(args.windows(2).any(|w| w == ["-preset", "ultrafast"]), "args={args:?}");
     assert!(args.windows(2).any(|w| w == ["-tune", "zerolatency"]), "args={args:?}");
-    assert!(args.windows(2).any(|w| w == ["-vf", "scale='min(1280,iw)':-2"]), "args={args:?}");
+    assert!(
+        args.windows(2).any(|w| w == [
+            "-vf",
+            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        ]),
+        "args={args:?}"
+    );
+    assert!(args.windows(2).any(|w| w == ["-f", "mpjpeg"]), "args={args:?}");
+    assert!(args.windows(2).any(|w| w == ["-f", "flv"]), "args={args:?}");
     assert!(args.windows(2).any(|w| w == ["-b:v", "400k"]), "args={args:?}");
-    assert!(args.windows(2).any(|w| w == ["-framerate", "5"]), "args={args:?}");
+    assert!(!args.iter().any(|a| a == "-framerate" || a == "-probesize" || a == "-image2pipe"), "args={args:?}");
     // Zero shell metacharacters / injection
     assert!(!args.iter().any(|a| a == "sh" || a == "-c" || a.contains(";")));
+
+    // Custom small cap & minimum stream dimension floor (64..=8192)
+    let custom_small = compute_encoder_plan(
+        &s805,
+        &sw_caps,
+        Some(KvmVideoCodec::H264),
+        15,
+        Some(320),
+        Some(240),
+        None,
+        false,
+    );
+    assert_eq!(custom_small.max_width, 320);
+    assert_eq!(custom_small.max_height, 240);
+
+    let sub_min = compute_encoder_plan(
+        &s805,
+        &sw_caps,
+        Some(KvmVideoCodec::H264),
+        15,
+        Some(17),
+        Some(33),
+        None,
+        false,
+    );
+    assert_eq!(sub_min.max_width, KVM_LIMIT_MIN_STREAM_DIMENSION);
+    assert_eq!(sub_min.max_height, KVM_LIMIT_MIN_STREAM_DIMENSION);
+
+    // Env var IMCODES_KVM_ALLOW_CONSTRAINED_1080P must NOT override aikvm.json allowConstrained1080p: false
+    let cfg_dir = std::env::temp_dir().join(format!("imcodes-kvm-noenv-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("aikvm.json"),
+        serde_json::json!({
+            "driver": "onekvm",
+            "url": "http://127.0.0.1:1",
+            "allowConstrained1080p": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    unsafe {
+        std::env::set_var("IMCODES_KVM_ALLOW_CONSTRAINED_1080P", "1");
+    }
+    let loaded_cfg = KvmConfig::load(Some(&cfg_dir));
+    unsafe {
+        std::env::remove_var("IMCODES_KVM_ALLOW_CONSTRAINED_1080P");
+    }
+    assert!(
+        !loaded_cfg.allow_constrained_1080p,
+        "env var must never override explicit aikvm.json allowConstrained1080p: false"
+    );
+    let _ = std::fs::remove_dir_all(&cfg_dir);
 
     // 3. Explicit aikvm.json allowConstrained1080p allows 1080p while keeping -threads 2, <=5fps, <=400kbps
     let s805_1080 = compute_encoder_plan(
@@ -3825,18 +3886,15 @@ async fn real_system_ffmpeg_probe_skips_unavailable_hw_encoders() {
     }
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn mock_ffmpeg_dedups_static_frames_slices_h264_and_reaps_children_on_stop_and_circuit_break() {
+fn write_mock_ffmpeg_script(
+    path: &std::path::Path,
+    pid_file: &std::path::Path,
+    feed_log: &std::path::Path,
+    stall_flag: &std::path::Path,
+    crash_flag: &std::path::Path,
+    delay_flag: &std::path::Path,
+) {
     use std::os::unix::fs::PermissionsExt;
-
-    let dir = std::env::temp_dir().join(format!("imcodes-kvm-mockffmpeg-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let mock_ffmpeg = dir.join("mock-ffmpeg");
-    let feed_log = dir.join("feeds.log");
-    let pid_file = dir.join("ffmpeg.pid");
-    let mode_flag = dir.join("block.flag");
-
     let script = format!(
         r#"#!/bin/sh
 case " $* " in
@@ -3846,124 +3904,249 @@ case " $* " in
     ;;
   *" -frames:v 1 "*)
     cat >/dev/null
-    printf '\000\000\000\001\147\102\000\037\000\000\000\001\150\316\074\200\000\000\000\001\145\210\204\041'
+    printf '\106\114\126\001\001\000\000\000\011\000\000\000\000'
+    printf '\011\000\000\030\000\000\000\000\000\000\000\027\000\000\000\000\001\102\000\037\377\341\000\004\147\102\000\037\001\000\004\150\316\074\200\000\000\000\043'
+    printf '\011\000\000\015\000\000\000\000\000\000\000\027\001\000\000\000\000\000\000\004\145\210\204\041\000\000\000\030'
     exit 0
     ;;
 esac
 echo "$$" > "{pid}"
-if [ -f "{blk}" ]; then
+if [ -f "{stall}" ]; then
   exec sleep 30
 fi
 idx=0
-while true; do
-  bytes=$(dd bs=4096 count=1 2>/dev/null | wc -c | tr -d ' ')
-  [ -z "$bytes" ] && break
-  [ "$bytes" -eq 0 ] && break
-  printf 'frame\n' >> "{log}"
-  idx=$((idx + 1))
-  if [ "$idx" -eq 1 ]; then
-    printf '\000\000\000\001\147\102\000\037\000\000\000\001\150\316\074\200\000\000\000\001\145\210\204\041'
-  else
-    printf '\000\000\000\001\101\232\042\021'
-  fi
+while IFS= read -r line; do
+  clean=$(printf '%s' "$line" | tr -d '\r')
+  case "$clean" in
+    Content-Length:*)
+      len=$(printf '%s' "$clean" | sed 's/Content-Length:[[:space:]]*//')
+      IFS= read -r _blank
+      dd bs=1 count=$((len + 2)) >/dev/null 2>&1 || break
+      printf 'frame\n' >> "{log}"
+      idx=$((idx + 1))
+      if [ -f "{delay}" ]; then
+        sleep 0.15
+      fi
+      if [ "$idx" -eq 1 ]; then
+        printf '\106\114\126\001\001\000\000\000\011\000\000\000\000'
+        printf '\011\000\000\030\000\000\000\000\000\000\000\027\000\000\000\000\001\102\000\037\377\341\000\004\147\102\000\037\001\000\004\150\316\074\200\000\000\000\043'
+        printf '\011\000\000\015\000\000\000\000\000\000\000\027\001\000\000\000\000\000\000\004\145\210\204\041\000\000\000\030'
+      elif [ -f "{crash}" ]; then
+        exit 1
+      elif [ ! -f "{stall}" ]; then
+        printf '\011\000\000\015\000\000\000\000\000\000\000\047\001\000\000\000\000\000\000\004\101\232\042\021\000\000\000\030'
+      fi
+      ;;
+  esac
 done
 exit 0
 "#,
         pid = pid_file.display(),
-        blk = mode_flag.display(),
+        stall = stall_flag.display(),
+        crash = crash_flag.display(),
+        delay = delay_flag.display(),
         log = feed_log.display(),
     );
-    std::fs::write(&mock_ffmpeg, script).unwrap();
-    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
 
-    struct SequenceDriver {
-        frames: Vec<Vec<u8>>,
-        latest_raw: Vec<u8>,
-        frame_interval: Duration,
-        repeat_tail: bool,
+struct SequenceMockDriver {
+    frames: Vec<(Vec<u8>, u32, u32)>,
+    latest_raw: Vec<u8>,
+    frame_interval: Duration,
+    repeat_tail: bool,
+    fail_stream: Arc<std::sync::atomic::AtomicBool>,
+    hid_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl driver::KvmDriver for SequenceMockDriver {
+    fn driver_id(&self) -> &'static str { "mock" }
+    fn backend_id(&self) -> String { "onekvm".to_string() }
+    fn has_explicit_configuration(&self) -> bool { true }
+    fn probe(&self) -> futures_util::future::BoxFuture<'_, driver::KvmProbeResult> {
+        Box::pin(async {
+            driver::KvmProbeResult {
+                available: true,
+                backend: Some("onekvm".to_string()),
+                video_mjpeg: true,
+                hid: true,
+                ..Default::default()
+            }
+        })
     }
-    impl driver::KvmDriver for SequenceDriver {
-        fn driver_id(&self) -> &'static str { "mock" }
-        fn backend_id(&self) -> String { "onekvm".to_string() }
-        fn has_explicit_configuration(&self) -> bool { true }
-        fn probe(&self) -> futures_util::future::BoxFuture<'_, driver::KvmProbeResult> {
-            Box::pin(async {
-                driver::KvmProbeResult {
-                    available: true,
-                    backend: Some("onekvm".to_string()),
-                    video_mjpeg: true,
-                    hid: true,
-                    ..Default::default()
-                }
-            })
-        }
-        fn snapshot(&self) -> futures_util::future::BoxFuture<'_, Result<driver::KvmCapturedFrame, KvmError>> {
-            let jpg = self.latest_raw.clone();
-            Box::pin(async move {
-                Ok(driver::KvmCapturedFrame { jpeg_bytes: jpg, width: Some(1920), height: Some(1080) })
-            })
-        }
-        fn start_stream(
-            &self,
-            frame_tx: mpsc::Sender<Result<driver::KvmCapturedFrame, KvmError>>,
-            mut stop_rx: watch::Receiver<bool>,
-        ) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
-            let frames = self.frames.clone();
-            let interval = self.frame_interval;
-            let repeat_tail = self.repeat_tail;
-            Box::pin(async move {
-                for f in &frames {
-                    if *stop_rx.borrow() { break; }
-                    let _ = frame_tx.send(Ok(driver::KvmCapturedFrame {
+    fn snapshot(&self) -> futures_util::future::BoxFuture<'_, Result<driver::KvmCapturedFrame, KvmError>> {
+        let jpg = self.latest_raw.clone();
+        let (w, h) = video::parse_jpeg_dimensions(&jpg).unwrap_or((1920, 1080));
+        Box::pin(async move {
+            Ok(driver::KvmCapturedFrame { jpeg_bytes: jpg, width: Some(w), height: Some(h) })
+        })
+    }
+    fn start_stream(
+        &self,
+        frame_tx: mpsc::Sender<Result<driver::KvmCapturedFrame, KvmError>>,
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
+        let frames = self.frames.clone();
+        let interval = self.frame_interval;
+        let repeat_tail = self.repeat_tail;
+        let fail_stream = Arc::clone(&self.fail_stream);
+        Box::pin(async move {
+            if fail_stream.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(KvmError::new(KVM_ERROR_STREAMER_UNAVAILABLE, "forced outage"));
+            }
+            for (f, w, h) in &frames {
+                if *stop_rx.borrow() { break; }
+                let _ = frame_tx.send(Ok(driver::KvmCapturedFrame {
+                    jpeg_bytes: f.clone(),
+                    width: Some(*w),
+                    height: Some(*h),
+                })).await;
+                tokio::time::sleep(interval).await;
+            }
+            if repeat_tail {
+                let mut idx = 0usize;
+                while !*stop_rx.borrow() {
+                    let (f, w, h) = &frames[idx % frames.len()];
+                    idx += 1;
+                    if frame_tx.send(Ok(driver::KvmCapturedFrame {
                         jpeg_bytes: f.clone(),
-                        width: Some(1920),
-                        height: Some(1080),
-                    })).await;
+                        width: Some(*w),
+                        height: Some(*h),
+                    })).await.is_err() {
+                        break;
+                    }
                     tokio::time::sleep(interval).await;
                 }
-                if repeat_tail {
-                    let mut idx = 0usize;
-                    while !*stop_rx.borrow() {
-                        let f = &frames[idx % frames.len()];
-                        idx += 1;
-                        if frame_tx.send(Ok(driver::KvmCapturedFrame {
-                            jpeg_bytes: f.clone(),
-                            width: Some(1920),
-                            height: Some(1080),
-                        })).await.is_err() {
-                            break;
-                        }
-                        tokio::time::sleep(interval).await;
-                    }
-                } else {
-                    while !*stop_rx.borrow() {
-                        if stop_rx.changed().await.is_err() { break; }
-                    }
+            } else {
+                while !*stop_rx.borrow() {
+                    if stop_rx.changed().await.is_err() { break; }
                 }
-                Ok(())
-            })
-        }
-        fn send_hid(&self, _: driver::KvmHidCommand) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn msd(&self, _: driver::KvmMsdRequest) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
-            Box::pin(async { Ok(json!({})) })
-        }
-        fn atx(&self, _: String) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
-            Box::pin(async { Ok(json!({})) })
-        }
+            }
+            Ok(())
+        })
+    }
+    fn send_hid(&self, _: driver::KvmHidCommand) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
+        let c = Arc::clone(&self.hid_count);
+        Box::pin(async move {
+            c.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(())
+        })
+    }
+    fn msd(&self, _: driver::KvmMsdRequest) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
+        Box::pin(async { Ok(json!({})) })
+    }
+    fn atx(&self, _: String) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
+        Box::pin(async { Ok(json!({})) })
+    }
+}
+
+#[test]
+fn flv_h264_demuxer_reconstructs_split_idr_and_multislice_across_read_pauses() {
+    use super::encoder::FlvH264Demuxer;
+
+    let mut flv = Vec::new();
+    // FLV header (9 bytes) + PrevTagSize0 (4 bytes)
+    flv.extend_from_slice(&[b'F', b'L', b'V', 0x01, 0x01, 0, 0, 0, 9, 0, 0, 0, 0]);
+
+    let sps = [0x67u8, 0x42, 0x00, 0x1F];
+    let pps = [0x68u8, 0xCE, 0x3C, 0x80];
+    // AVCDecoderConfigurationRecord
+    let mut seq_body = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+    seq_body.extend_from_slice(&[0x01, 0x42, 0x00, 0x1F, 0xFF, 0xE1]);
+    seq_body.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    seq_body.extend_from_slice(&sps);
+    seq_body.push(0x01);
+    seq_body.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    seq_body.extend_from_slice(&pps);
+
+    let push_flv_tag = |out: &mut Vec<u8>, body: &[u8]| {
+        let sz = body.len() as u32;
+        out.push(0x09); // video tag
+        out.extend_from_slice(&sz.to_be_bytes()[1..4]);
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&(11 + sz).to_be_bytes());
+    };
+
+    push_flv_tag(&mut flv, &seq_body);
+
+    // IDR tag containing two slices (must emit ONE complete AU with prepended SPS+PPS)
+    let idr_s1 = [0x65u8, 0x88, 0x84, 0x21, 0xAA, 0xBB];
+    let idr_s2 = [0x65u8, 0x02, 0x11, 0x22, 0xCC, 0xDD];
+    let mut idr_body = vec![0x17, 0x01, 0x00, 0x00, 0x00];
+    idr_body.extend_from_slice(&(idr_s1.len() as u32).to_be_bytes());
+    idr_body.extend_from_slice(&idr_s1);
+    idr_body.extend_from_slice(&(idr_s2.len() as u32).to_be_bytes());
+    idr_body.extend_from_slice(&idr_s2);
+    push_flv_tag(&mut flv, &idr_body);
+
+    // Multi-slice P-frame tag
+    let p_s1 = [0x41u8, 0x9A, 0x22, 0x11];
+    let p_s2 = [0x41u8, 0x02, 0x33, 0x44];
+    let mut p_body = vec![0x27, 0x01, 0x00, 0x00, 0x00];
+    p_body.extend_from_slice(&(p_s1.len() as u32).to_be_bytes());
+    p_body.extend_from_slice(&p_s1);
+    p_body.extend_from_slice(&(p_s2.len() as u32).to_be_bytes());
+    p_body.extend_from_slice(&p_s2);
+    push_flv_tag(&mut flv, &p_body);
+
+    // Feed arbitrary tiny chunks simulating >20ms stdout read pauses mid-IDR and between slices
+    let mut demuxer = FlvH264Demuxer::new();
+    let mut aus = Vec::new();
+    for chunk in flv.chunks(3) {
+        aus.extend(demuxer.push_bytes(chunk).unwrap());
     }
 
-    let f1 = minimal_jpeg_with_dimensions(1920, 1080);
+    assert_eq!(aus.len(), 2, "must emit exactly 1 IDR AU and 1 P AU");
+    assert!(aus[0].keyframe);
+    assert!(!aus[1].keyframe);
+
+    let mut expected_idr = Vec::new();
+    for nal in [&sps[..], &pps[..], &idr_s1[..], &idr_s2[..]] {
+        expected_idr.extend_from_slice(&[0, 0, 0, 1]);
+        expected_idr.extend_from_slice(nal);
+    }
+    assert_eq!(aus[0].data, expected_idr);
+
+    let mut expected_p = Vec::new();
+    for nal in [&p_s1[..], &p_s2[..]] {
+        expected_p.extend_from_slice(&[0, 0, 0, 1]);
+        expected_p.extend_from_slice(nal);
+    }
+    assert_eq!(aus[1].data, expected_p);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mock_ffmpeg_dedups_static_frames_slices_h264_and_reaps_children_on_stop_and_circuit_break() {
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-mockffmpeg-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock_ffmpeg = dir.join("mock-ffmpeg");
+    let feed_log = dir.join("feeds.log");
+    let pid_file = dir.join("ffmpeg.pid");
+    let stall_flag = dir.join("block.flag");
+    let crash_flag = dir.join("crash.flag");
+    let delay_flag = dir.join("delay.flag");
+    write_mock_ffmpeg_script(&mock_ffmpeg, &pid_file, &feed_log, &stall_flag, &crash_flag, &delay_flag);
+
+    let f1 = minimal_jpeg_with_dimensions(1280, 1024);
     let mut f2 = f1.clone();
     f2.push(0x00);
 
     let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
-        Arc::new(SequenceDriver {
-            frames: vec![f1.clone(), f1.clone(), f1.clone(), f2.clone()],
+        Arc::new(SequenceMockDriver {
+            frames: vec![
+                (f1.clone(), 1280, 1024),
+                (f1.clone(), 1280, 1024),
+                (f1.clone(), 1280, 1024),
+                (f2.clone(), 1280, 1024),
+            ],
             latest_raw: f1.clone(),
             frame_interval: Duration::from_millis(250),
             repeat_tail: false,
+            fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }),
         encoder::KvmEncoderOptions {
             ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
@@ -3985,6 +4168,16 @@ exit 0
     let (_auth_tx, auth_rx) = watch::channel(true);
     let q = plugin.frame_queue();
 
+    // Also verify invalid maxWidth < 64 is rejected cleanly.
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "bad", "requestId": "r-bad", "maxWidth": 32 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let err_st = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(err_st["error"], json!(KVM_ERROR_INVALID_REQUEST));
+
     plugin.dispatch_command(
         KVM_MSG_START,
         &json!({ "type": KVM_MSG_START, "viewerId": "v-h264", "requestId": "r1", "codec": "h264", "fps": 15 }),
@@ -4000,7 +4193,8 @@ exit 0
     let au1 = timeout(Duration::from_secs(3), q.pop()).await.unwrap().unwrap();
     assert_eq!(au1.mime_type.as_str(), KVM_FRAME_MIME_H264);
     assert_eq!(au1.keyframe, Some(true));
-    assert_eq!(au1.width, Some(1280));
+    // 5:4 1280x1024 constrained to <=1280x720 must scale both axes to 900x720!
+    assert_eq!(au1.width, Some(900));
     assert_eq!(au1.height, Some(720));
 
     let au2 = timeout(Duration::from_secs(3), q.pop()).await.unwrap().unwrap();
@@ -4011,18 +4205,17 @@ exit 0
     let feed_count = feeds_raw.lines().count();
     assert_eq!(feed_count, 2, "duplicate static frames must not be fed to ffmpeg: {feeds_raw:?}");
 
-    // OCU screenshot returns full lossless JPEG untouched (f2 was the latest streamed 1080p frame)
+    // OCU screenshot returns full lossless JPEG untouched (f2 was latest 1280x1024 frame)
     let ocu = plugin.execute_ocu_tool(KVM_OCU_TOOL_SCREENSHOT, &serde_json::Map::new()).await;
     assert!(ocu.ok);
     assert_eq!(ocu.content[0]["mimeType"], json!("image/jpeg"));
     let shot_bytes = BASE64_STANDARD.decode(ocu.content[0]["data"].as_str().unwrap()).unwrap();
     assert_eq!(shot_bytes, f2);
-    assert_eq!(parse_jpeg_dimensions(&shot_bytes), Some((1920, 1080)));
+    assert_eq!(parse_jpeg_dimensions(&shot_bytes), Some((1280, 1024)));
 
     let pid_str = std::fs::read_to_string(&pid_file).unwrap();
     let pid: libc::pid_t = pid_str.trim().parse().unwrap();
 
-    // Stop viewer and verify ffmpeg child is cleanly terminated and reaped (no zombie!)
     plugin.dispatch_command(
         KVM_MSG_STOP,
         &json!({ "type": KVM_MSG_STOP, "viewerId": "v-h264", "requestId": "r2" }),
@@ -4030,20 +4223,22 @@ exit 0
         &auth_rx,
     );
     let _stop_st = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let alive = unsafe { libc::kill(pid, 0) } == 0;
     assert!(!alive, "mock ffmpeg pid {pid} must not remain alive or zombie after stop");
     plugin.shutdown().await;
 
-    // Test low-memory (< 120 MiB) circuit breaker falling back to mjpeg_passthrough & reaping blocked child
+    // Low-memory (< 120 MiB) circuit breaker + state sync check (P0 #4)
     let _ = std::fs::remove_file(&pid_file);
-    std::fs::write(&mode_flag, "1").unwrap();
+    std::fs::write(&stall_flag, "1").unwrap();
     let plugin2 = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
-        Arc::new(SequenceDriver {
-            frames: vec![f1.clone(), f2.clone()],
+        Arc::new(SequenceMockDriver {
+            frames: vec![(f1.clone(), 1280, 1024), (f2.clone(), 1280, 1024)],
             latest_raw: f1.clone(),
             frame_interval: Duration::from_millis(100),
             repeat_tail: true,
+            fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }),
         encoder::KvmEncoderOptions {
             ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
@@ -4080,14 +4275,533 @@ exit 0
     }
     assert!(saw_step_down, "expected fps step-down before circuit breaker");
     assert!(saw_mjpeg_fallback, "low MemAvailable must trip circuit breaker to mjpeg_passthrough");
+
+    // Re-starting H.264 while circuit-broken MUST reply mjpeg / mjpeg_passthrough (never stale h264)
+    plugin2.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-lowmem-2", "requestId": "r-after-cb", "codec": "h264", "fps": 5 }),
+        &out2_tx,
+        &auth_rx,
+    );
+    let mut re_st = None;
+    let r_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < r_deadline {
+        if let Ok(Some(ev)) = timeout(Duration::from_millis(300), out2_rx.recv()).await {
+            if ev.get("requestId").and_then(|v| v.as_str()) == Some("r-after-cb") {
+                re_st = Some(ev);
+                break;
+            }
+        }
+    }
+    let re_st = re_st.expect("expected kvm.state reply for second viewer after circuit break");
+    assert_eq!(re_st["codec"], json!(KVM_VIDEO_CODEC_MJPEG));
+    assert_eq!(re_st["encoder"], json!(KVM_ENCODER_BACKEND_MJPEG_PASSTHROUGH));
+
     if let Ok(pid2_str) = std::fs::read_to_string(&pid_file) {
         if let Ok(pid2) = pid2_str.trim().parse::<libc::pid_t>() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
             let alive2 = unsafe { libc::kill(pid2, 0) } == 0;
             assert!(!alive2, "blocked ffmpeg pid {pid2} must be reaped after circuit breaker");
         }
     }
 
     plugin2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_ffmpeg_mpjpeg_flv_constrains_5_4_portrait_custom_and_emits_before_eof() {
+    use super::encoder::{
+        build_ffmpeg_args, compute_encoder_plan, resolve_ffmpeg_executable, DeviceProbeEnv,
+        EncoderOutputEvent, FfmpegCapabilities, FfmpegEncoderProcess, HostProfile,
+        KvmEncoderBackend, KvmVideoCodec,
+    };
+
+    let Some(ffmpeg_bin) = resolve_ffmpeg_executable(None) else {
+        return;
+    };
+
+    let make_real_jpeg = |w: u32, h: u32, color: &str| -> Vec<u8> {
+        let out = std::process::Command::new(&ffmpeg_bin)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={color}:s={w}x{h}"),
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "ffmpeg jpeg gen failed: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+
+    let probe_annexb_dims = |annex_b: &[u8]| -> (u32, u32) {
+        let tmp = std::env::temp_dir().join(format!("imcodes-ffprobe-{}.h264", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, annex_b).unwrap();
+        let ffprobe = std::path::Path::new(&ffmpeg_bin)
+            .with_file_name("ffprobe")
+            .to_string_lossy()
+            .to_string();
+        let probe_bin = if std::path::Path::new(&ffprobe).exists() {
+            ffprobe
+        } else {
+            "ffprobe".to_string()
+        };
+        let out = std::process::Command::new(probe_bin)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=s=x:p=0",
+                tmp.to_string_lossy().as_ref(),
+            ])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(out.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let (ws, hs) = text.split_once('x').expect("expected WxH");
+        (ws.parse().unwrap(), hs.parse().unwrap())
+    };
+
+    let s805 = HostProfile {
+        cpu_cores: 4,
+        arch: "armv7".to_string(),
+        mem_total_mib: Some(1024),
+        mem_available_mib: Some(512),
+    };
+    let caps = FfmpegCapabilities {
+        ffmpeg_bin: Some(ffmpeg_bin.clone()),
+        selected_h264: Some(KvmEncoderBackend::FfmpegLibx264),
+        available_h264_encoders: vec![KvmEncoderBackend::FfmpegLibx264],
+        vaapi_device: None,
+    };
+    let _ = DeviceProbeEnv::default();
+
+    // Case A: Constrained 5:4 1280x1024 + single static frame emits BEFORE Frame 2 or EOF!
+    let plan_720 = compute_encoder_plan(&s805, &caps, Some(KvmVideoCodec::H264), 15, None, None, None, false);
+    let mut proc = FfmpegEncoderProcess::spawn(&ffmpeg_bin, &build_ffmpeg_args(&plan_720)).unwrap();
+    let j_5_4 = make_real_jpeg(1280, 1024, "red");
+    proc.write_jpeg(&j_5_4, Duration::from_secs(2)).await.unwrap();
+    let ev1 = timeout(Duration::from_secs(4), proc.out_rx.recv()).await.unwrap().unwrap();
+    let au1 = match ev1 {
+        EncoderOutputEvent::AccessUnit { au, .. } => au,
+        other => panic!("expected first static frame AU before EOF, got {other:?}"),
+    };
+    assert!(au1.keyframe);
+    let (w1, h1) = probe_annexb_dims(&au1.data);
+    assert!(w1 <= 1280 && h1 <= 720, "5:4 output must fit 1280x720: got {w1}x{h1}");
+    assert_eq!((w1, h1), (900, 720));
+
+    // Write 5 more changing frames and verify ALL 6 AUs arrive BEFORE closing stdin!
+    for color in ["green", "blue", "yellow", "cyan", "magenta"] {
+        let j = make_real_jpeg(1280, 1024, color);
+        proc.write_jpeg(&j, Duration::from_secs(2)).await.unwrap();
+        let ev = timeout(Duration::from_secs(4), proc.out_rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev, EncoderOutputEvent::AccessUnit { .. }), "expected live AU before EOF, got {ev:?}");
+    }
+    proc.shutdown().await;
+
+    // Case B: Portrait 720x1280 constrained to 1280x720 -> height <= 720!
+    let mut proc_port = FfmpegEncoderProcess::spawn(&ffmpeg_bin, &build_ffmpeg_args(&plan_720)).unwrap();
+    let j_port = make_real_jpeg(720, 1280, "blue");
+    proc_port.write_jpeg(&j_port, Duration::from_secs(2)).await.unwrap();
+    let ev_p = timeout(Duration::from_secs(4), proc_port.out_rx.recv()).await.unwrap().unwrap();
+    let au_p = match ev_p {
+        EncoderOutputEvent::AccessUnit { au, .. } => au,
+        other => panic!("expected portrait AU, got {other:?}"),
+    };
+    let (wp, hp) = probe_annexb_dims(&au_p.data);
+    assert!(wp <= 1280 && hp <= 720, "portrait output must fit 1280x720: got {wp}x{hp}");
+    assert_eq!((wp, hp), (404, 720));
+    proc_port.shutdown().await;
+
+    // Case C: Custom small cap 320x240 from 640x480
+    let plan_custom = compute_encoder_plan(&s805, &caps, Some(KvmVideoCodec::H264), 15, Some(320), Some(240), None, false);
+    let mut proc_c = FfmpegEncoderProcess::spawn(&ffmpeg_bin, &build_ffmpeg_args(&plan_custom)).unwrap();
+    let j_c = make_real_jpeg(640, 480, "white");
+    proc_c.write_jpeg(&j_c, Duration::from_secs(2)).await.unwrap();
+    let ev_c = timeout(Duration::from_secs(4), proc_c.out_rx.recv()).await.unwrap().unwrap();
+    let au_c = match ev_c {
+        EncoderOutputEvent::AccessUnit { au, .. } => au,
+        other => panic!("expected custom capped AU, got {other:?}"),
+    };
+    let (wc, hc) = probe_annexb_dims(&au_c.data);
+    assert!(wc <= 320 && hc <= 240, "custom output must fit 320x240: got {wc}x{hc}");
+    assert_eq!((wc, hc), (320, 240));
+    proc_c.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn h264_queue_purge_late_joiner_snapshot_async_au_drop_cleanup_and_30fps_watchdog() {
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-rework-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock_ffmpeg = dir.join("mock-ffmpeg");
+    let feed_log = dir.join("feeds.log");
+    let pid_file = dir.join("ffmpeg.pid");
+    let stall_flag = dir.join("stall.flag");
+    let crash_flag = dir.join("crash.flag");
+    let delay_flag = dir.join("delay.flag");
+    write_mock_ffmpeg_script(&mock_ffmpeg, &pid_file, &feed_log, &stall_flag, &crash_flag, &delay_flag);
+
+    let f1 = minimal_jpeg_with_dimensions(1280, 720);
+    let (_auth_tx, auth_rx) = watch::channel(true);
+
+    // 1. P0 #4b + #5a: Legacy viewer switch purges queued H.264 IDR; late-joining H.264 viewer on static screen gets decodable frame!
+    {
+        let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+            Arc::new(SequenceMockDriver {
+                frames: vec![(f1.clone(), 1280, 720)],
+                latest_raw: f1.clone(),
+                frame_interval: Duration::from_millis(200),
+                repeat_tail: false,
+                fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+            encoder::KvmEncoderOptions {
+                ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+                allow_constrained_1080p: false,
+            },
+        ));
+        let _ = plugin.probe_capabilities().await;
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let q = plugin.frame_queue();
+
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "v1", "requestId": "s1", "codec": "h264", "fps": 5 }),
+            &out_tx,
+            &auth_rx,
+        );
+        let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        // Wait for IDR AU to enqueue (do NOT pop it yet — we want to test queue purge & GOP cache!)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while q.len() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(q.len() >= 1, "expected H.264 IDR in queue");
+        // Drain v1's IDR so queue is empty on static screen, then join v2!
+        let first_au = q.pop().await.unwrap();
+        assert_eq!(first_au.mime_type.as_str(), KVM_FRAME_MIME_H264);
+        assert_eq!(first_au.keyframe, Some(true));
+
+        // Second H.264 viewer joins while screen is completely static: must get immediate cached IDR!
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "v2", "requestId": "s2", "codec": "h264", "fps": 5 }),
+            &out_tx,
+            &auth_rx,
+        );
+        let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        let late_au = timeout(Duration::from_secs(1), q.pop()).await.unwrap().unwrap();
+        assert_eq!(late_au.mime_type.as_str(), KVM_FRAME_MIME_H264);
+        assert_eq!(late_au.keyframe, Some(true));
+
+        // Push one more H.264 frame into queue via v3 joining, then WITHOUT draining queue switch to legacy viewer (codec: None)
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "v3", "requestId": "s3", "codec": "h264", "fps": 5 }),
+            &out_tx,
+            &auth_rx,
+        );
+        let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert!(q.len() >= 1);
+
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "legacy", "requestId": "s-legacy" }),
+            &out_tx,
+            &auth_rx,
+        );
+        let leg_st = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(leg_st["codec"], json!(KVM_VIDEO_CODEC_MJPEG));
+        let next_frame = timeout(Duration::from_secs(2), q.pop()).await.unwrap().unwrap();
+        assert_eq!(
+            next_frame.mime_type.as_str(),
+            KVM_FRAME_MIME_JPEG,
+            "stale H.264 IDR must be purged before legacy viewer receives any frame"
+        );
+        plugin.shutdown().await;
+    }
+
+    // 2. P0 #5b + #5c: Snapshot fallback async H.264 AU emission + reconnect recovery clears last_fed_hash
+    {
+        std::fs::write(&delay_flag, "1").unwrap();
+        let fail_stream = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+            Arc::new(SequenceMockDriver {
+                frames: vec![(f1.clone(), 1280, 720)],
+                latest_raw: f1.clone(),
+                frame_interval: Duration::from_millis(200),
+                repeat_tail: false,
+                fail_stream: Arc::clone(&fail_stream),
+                hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+            encoder::KvmEncoderOptions {
+                ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+                allow_constrained_1080p: false,
+            },
+        ));
+        plugin
+            .video
+            .set_stream_timings_for_test(Duration::from_millis(200), Duration::from_millis(250), Duration::from_millis(400));
+        let _ = plugin.probe_capabilities().await;
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let q = plugin.frame_queue();
+
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "v-snap", "requestId": "rs1", "codec": "h264", "fps": 5 }),
+            &out_tx,
+            &auth_rx,
+        );
+        let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        // Delayed AU (150ms) during snapshot fallback MUST arrive asynchronously instead of being lost at end of window
+        let snap_au = timeout(Duration::from_secs(3), q.pop()).await.unwrap().unwrap();
+        assert_eq!(snap_au.mime_type.as_str(), KVM_FRAME_MIME_H264);
+        assert_eq!(snap_au.keyframe, Some(true));
+
+        // Now allow stream reconnect with the SAME f1 frame: last_fed_hash must be cleared so reconnect emits fresh IDR!
+        let _ = std::fs::remove_file(&delay_flag);
+        fail_stream.store(false, std::sync::atomic::Ordering::Release);
+        let re_au = timeout(Duration::from_secs(3), q.pop()).await.unwrap().unwrap();
+        assert_eq!(re_au.mime_type.as_str(), KVM_FRAME_MIME_H264);
+        assert_eq!(re_au.keyframe, Some(true));
+        plugin.shutdown().await;
+    }
+
+    // 3. P0 #6: Directly dropping KvmPlugin / KvmVideoController without calling stop/shutdown stops loop & reaps ffmpeg!
+    {
+        let _ = std::fs::remove_file(&pid_file);
+        let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+            Arc::new(SequenceMockDriver {
+                frames: vec![(f1.clone(), 1280, 720)],
+                latest_raw: f1.clone(),
+                frame_interval: Duration::from_millis(100),
+                repeat_tail: true,
+                fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+            encoder::KvmEncoderOptions {
+                ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+                allow_constrained_1080p: false,
+            },
+        ));
+        let _ = plugin.probe_capabilities().await;
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let q = plugin.frame_queue();
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "v-drop", "requestId": "rd", "codec": "h264", "fps": 5 }),
+            &out_tx,
+            &auth_rx,
+        );
+        let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        let _ = timeout(Duration::from_secs(2), q.pop()).await.unwrap().unwrap();
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "mock ffmpeg must be running before drop");
+
+        drop(plugin);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "dropping controller without stop/shutdown must stop loop & reap ffmpeg pid {pid}");
+    }
+
+    // 4. P0 #7: Normal memory (4096 MiB) -> 30fps stall trips watchdog, blocked pipe write_timeout trips circuit breaker, crash trips circuit breaker, HID stays usable!
+    {
+        std::fs::write(&stall_flag, "1").unwrap();
+        let mut f_alt = f1.clone();
+        f_alt.push(0x01);
+        let hid_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+            Arc::new(SequenceMockDriver {
+                frames: vec![(f1.clone(), 1280, 720), (f_alt.clone(), 1280, 720)],
+                latest_raw: f1.clone(),
+                frame_interval: Duration::from_millis(20),
+                repeat_tail: true,
+                fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hid_count: Arc::clone(&hid_count),
+            }),
+            encoder::KvmEncoderOptions {
+                ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+                allow_constrained_1080p: false,
+            },
+        ));
+        plugin.video.set_host_profile_for_test(encoder::HostProfile {
+            cpu_cores: 8,
+            arch: "x64".to_string(),
+            mem_total_mib: Some(8192),
+            mem_available_mib: Some(4096),
+        });
+        plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+        let _ = plugin.probe_capabilities().await;
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let q = plugin.frame_queue();
+
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "v-30fps", "requestId": "rw1", "codec": "h264", "fps": 30 }),
+            &out_tx,
+            &auth_rx,
+        );
+        let mut fell_back = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) = timeout(Duration::from_millis(400), out_rx.recv()).await {
+                if ev.get("codec").and_then(|v| v.as_str()) == Some(KVM_VIDEO_CODEC_MJPEG) {
+                    fell_back = true;
+                    break;
+                }
+            }
+        }
+        assert!(fell_back, "30fps silent-swallow ffmpeg must trip no-output watchdog with normal memory");
+        let jpeg_after = timeout(Duration::from_secs(2), q.pop()).await.unwrap().unwrap();
+        assert_eq!(jpeg_after.mime_type.as_str(), KVM_FRAME_MIME_JPEG);
+        plugin.dispatch_command(
+            KVM_MSG_HID,
+            &json!({ "type": KVM_MSG_HID, "event": KVM_HID_EVENT_KEY, "key": "Enter", "state": "click" }),
+            &out_tx,
+            &auth_rx,
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(hid_count.load(std::sync::atomic::Ordering::Acquire) >= 1, "HID must remain functional after watchdog fallback");
+        plugin.shutdown().await;
+    }
+
+    // Blocked pipe > 256 KiB write_timeout test (normal memory 4096 MiB)
+    {
+        std::fs::write(&stall_flag, "1").unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        let mut huge_jpg = minimal_jpeg_with_dimensions(1280, 720);
+        huge_jpg.resize(256 * 1024, 0xAA);
+        let hid_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+            Arc::new(SequenceMockDriver {
+                frames: vec![(huge_jpg.clone(), 1280, 720)],
+                latest_raw: huge_jpg.clone(),
+                frame_interval: Duration::from_millis(50),
+                repeat_tail: false,
+                fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hid_count: Arc::clone(&hid_count),
+            }),
+            encoder::KvmEncoderOptions {
+                ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+                allow_constrained_1080p: false,
+            },
+        ));
+        plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+        plugin.video.set_write_timeout_for_test(Duration::from_millis(120));
+        let _ = plugin.probe_capabilities().await;
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let q = plugin.frame_queue();
+
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "v-wt", "requestId": "rwt", "codec": "h264", "fps": 5 }),
+            &out_tx,
+            &auth_rx,
+        );
+        let mut saw_timeout_fb = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) = timeout(Duration::from_millis(300), out_rx.recv()).await {
+                if ev.get("codec").and_then(|v| v.as_str()) == Some(KVM_VIDEO_CODEC_MJPEG) {
+                    saw_timeout_fb = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_timeout_fb, "blocked >256KiB stdin pipe must trip write_timeout circuit breaker");
+        let jpeg_after = timeout(Duration::from_secs(2), q.pop()).await.unwrap().unwrap();
+        assert_eq!(jpeg_after.mime_type.as_str(), KVM_FRAME_MIME_JPEG);
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "blocked-stdin child pid {pid} must be reaped");
+            }
+        }
+        plugin.shutdown().await;
+    }
+
+    // Crash exit fallback test
+    {
+        let _ = std::fs::remove_file(&stall_flag);
+        std::fs::write(&crash_flag, "1").unwrap();
+        let mut f_alt = f1.clone();
+        f_alt.push(0x02);
+        let hid_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+            Arc::new(SequenceMockDriver {
+                frames: vec![(f1.clone(), 1280, 720), (f_alt, 1280, 720)],
+                latest_raw: f1.clone(),
+                frame_interval: Duration::from_millis(250),
+                repeat_tail: true,
+                fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hid_count: Arc::clone(&hid_count),
+            }),
+            encoder::KvmEncoderOptions {
+                ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+                allow_constrained_1080p: false,
+            },
+        ));
+        plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+        let _ = plugin.probe_capabilities().await;
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let q = plugin.frame_queue();
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "v-crash", "requestId": "rcr", "codec": "h264", "fps": 5 }),
+            &out_tx,
+            &auth_rx,
+        );
+        let mut saw_crash_fb = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) = timeout(Duration::from_millis(300), out_rx.recv()).await {
+                if ev.get("codec").and_then(|v| v.as_str()) == Some(KVM_VIDEO_CODEC_MJPEG) {
+                    saw_crash_fb = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_crash_fb, "unexpected ffmpeg crash must trip fallback to mjpeg_passthrough");
+        // Verify stream recovers emitting JPEG frames after ffmpeg crash
+        let mut saw_jpeg = false;
+        let j_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < j_deadline {
+            if let Ok(Some(fr)) = timeout(Duration::from_millis(400), q.pop()).await {
+                if fr.mime_type.as_str() == KVM_FRAME_MIME_JPEG {
+                    saw_jpeg = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_jpeg, "stream must continue emitting JPEG frames after ffmpeg crash fallback");
+        plugin.dispatch_command(
+            KVM_MSG_HID,
+            &json!({ "type": KVM_MSG_HID, "event": KVM_HID_EVENT_KEY, "key": "Space", "state": "click" }),
+            &out_tx,
+            &auth_rx,
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(hid_count.load(std::sync::atomic::Ordering::Acquire) >= 1, "HID must keep working after ffmpeg crash");
+        plugin.shutdown().await;
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

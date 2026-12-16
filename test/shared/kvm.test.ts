@@ -370,6 +370,7 @@ describe('shared/kvm protocol contract', () => {
     expect(intConsts.get('KVM_LIMIT_MAX_REQUEST_ID_CHARS')).toBe(KVM_LIMITS.MAX_REQUEST_ID_CHARS);
     expect(intConsts.get('KVM_LIMIT_MAX_VIEWER_SESSION_ID_CHARS')).toBe(KVM_LIMITS.MAX_VIEWER_SESSION_ID_CHARS);
     expect(intConsts.get('KVM_LIMIT_MAX_IMAGE_DIMENSION')).toBe(KVM_LIMITS.MAX_IMAGE_DIMENSION);
+    expect(intConsts.get('KVM_LIMIT_MIN_STREAM_DIMENSION')).toBe(KVM_LIMITS.MIN_STREAM_DIMENSION);
     expect(intConsts.get('KVM_LIMIT_MIN_BITRATE_KBPS')).toBe(KVM_LIMITS.MIN_BITRATE_KBPS);
     expect(intConsts.get('KVM_LIMIT_MAX_BITRATE_KBPS')).toBe(KVM_LIMITS.MAX_BITRATE_KBPS);
 
@@ -451,6 +452,25 @@ describe('shared/kvm protocol contract', () => {
       viewerId: 'bad-width',
       maxWidth: 0,
     })).toMatchObject({ ok: false, error: 'invalid_maxWidth' });
+
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.START,
+      viewerId: 'too-small-width',
+      maxWidth: KVM_LIMITS.MIN_STREAM_DIMENSION - 1,
+    })).toMatchObject({ ok: false, error: 'invalid_maxWidth' });
+
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.START,
+      viewerId: 'too-small-height',
+      maxHeight: KVM_LIMITS.MIN_STREAM_DIMENSION - 1,
+    })).toMatchObject({ ok: false, error: 'invalid_maxHeight' });
+
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.START,
+      viewerId: 'min-valid-dims',
+      maxWidth: KVM_LIMITS.MIN_STREAM_DIMENSION,
+      maxHeight: KVM_LIMITS.MIN_STREAM_DIMENSION,
+    })).toMatchObject({ ok: true });
 
     expect(validateKvmInboundMessage({
       type: KVM_MSG.START,

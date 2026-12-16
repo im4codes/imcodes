@@ -1,9 +1,10 @@
 use super::driver::{KvmCapturedFrame, KvmDriver};
 use super::encoder::{
     build_ffmpeg_args, compute_encoder_plan, probe_ffmpeg_capabilities,
-    probe_host_system_ffmpeg_cached, read_mem_available_mib, DeviceProbeEnv, EncoderOutputEvent,
-    EncoderPlan, FfmpegCapabilities, FfmpegEncoderProcess, HostProfile, KvmEncoderBackend,
-    KvmEncoderOptions, KvmFrameMimeType, KvmVideoCodec, OverloadDecision, OverloadMonitor,
+    probe_host_system_ffmpeg_cached, read_mem_available_mib, AnnexBAccessUnit, DeviceProbeEnv,
+    EncoderOutputEvent, EncoderPlan, FfmpegCapabilities, FfmpegEncoderProcess, HostProfile,
+    KvmEncoderBackend, KvmEncoderOptions, KvmFrameMimeType, KvmVideoCodec, OverloadDecision,
+    OverloadMonitor, MAX_IN_FLIGHT_ENCODE_FRAMES,
 };
 use super::{
     is_non_empty_bounded_utf16, KvmError, KVM_CAPABILITY_VIDEO_H264, KVM_ERROR_AUTH_FAILED,
@@ -13,8 +14,8 @@ use super::{
     KVM_LIMIT_KEYFRAME_HEARTBEAT_MS, KVM_LIMIT_MAX_BITRATE_KBPS, KVM_LIMIT_MAX_FPS,
     KVM_LIMIT_MAX_FRAME_BYTES, KVM_LIMIT_MAX_IMAGE_DIMENSION, KVM_LIMIT_MAX_REQUEST_ID_CHARS,
     KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES, KVM_LIMIT_MAX_VIEWER_SESSION_ID_CHARS,
-    KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MIN_FPS, KVM_MSG_FRAME, KVM_MSG_STATE,
-    KVM_STREAM_STATE_ERROR, KVM_STREAM_STATE_STOPPED, KVM_STREAM_STATE_STREAMING,
+    KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MIN_FPS, KVM_LIMIT_MIN_STREAM_DIMENSION, KVM_MSG_FRAME,
+    KVM_MSG_STATE, KVM_STREAM_STATE_ERROR, KVM_STREAM_STATE_STOPPED, KVM_STREAM_STATE_STREAMING,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -23,7 +24,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
@@ -90,6 +91,9 @@ impl PendingVideoFrame {
     }
 }
 
+const MAX_CACHED_GOP_AUS: usize = 30;
+const MAX_CACHED_GOP_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 struct ViewerSubscription {
     active_fps: u64,
@@ -102,15 +106,66 @@ struct ViewerSubscription {
 
 struct StreamSession {
     generation: u64,
-    active_plan: EncoderPlan,
     stop_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
+}
+
+#[derive(Debug, Clone)]
+struct SessionRuntimeStatus {
+    generation: u64,
+    requested_plan: EncoderPlan,
+    actual_codec: KvmVideoCodec,
+    actual_backend: KvmEncoderBackend,
+    actual_fps: u64,
+    performance_tier: super::encoder::KvmPerformanceTier,
+    circuit_broken_to_mjpeg: bool,
+    cached_gop: Vec<AnnexBAccessUnit>,
+    cached_gop_bytes: usize,
+    cached_dims: Option<(u32, u32)>,
+}
+
+impl SessionRuntimeStatus {
+    fn from_initial_plan(generation: u64, plan: &EncoderPlan) -> Self {
+        Self {
+            generation,
+            requested_plan: plan.clone(),
+            actual_codec: plan.codec,
+            actual_backend: plan.backend,
+            actual_fps: plan.fps,
+            performance_tier: plan.performance_tier,
+            circuit_broken_to_mjpeg: false,
+            cached_gop: Vec::new(),
+            cached_gop_bytes: 0,
+            cached_dims: None,
+        }
+    }
+
+    fn record_gop_au(&mut self, au: AnnexBAccessUnit, dims: Option<(u32, u32)>) {
+        self.cached_dims = dims;
+        if au.keyframe {
+            self.cached_gop_bytes = au.data.len();
+            self.cached_gop.clear();
+            if au.data.len() <= MAX_CACHED_GOP_BYTES {
+                self.cached_gop.push(au);
+            }
+            return;
+        }
+        if self.cached_gop.is_empty() {
+            return;
+        }
+        if self.cached_gop.len() < MAX_CACHED_GOP_AUS
+            && self.cached_gop_bytes.saturating_add(au.data.len()) <= MAX_CACHED_GOP_BYTES
+        {
+            self.cached_gop_bytes += au.data.len();
+            self.cached_gop.push(au);
+        }
+    }
 }
 
 #[derive(Default)]
 struct VideoSessionState {
     viewers: HashMap<String, ViewerSubscription>,
-    session: Option<StreamSession>,
+    runtime: Option<SessionRuntimeStatus>,
     next_gen: u64,
 }
 
@@ -165,6 +220,7 @@ pub struct BoundedDropOldestFrameQueue {
     items: StdMutex<VecDeque<PendingVideoFrame>>,
     notify: Notify,
     closed: AtomicBool,
+    active_generation: AtomicU64,
 }
 
 impl BoundedDropOldestFrameQueue {
@@ -174,12 +230,41 @@ impl BoundedDropOldestFrameQueue {
             items: StdMutex::new(VecDeque::with_capacity(capacity.max(1))),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
+            active_generation: AtomicU64::new(0),
+        }
+    }
+
+    pub fn set_generation(&self, gen: u64) {
+        self.active_generation.store(gen, Ordering::Release);
+    }
+
+    /// Atomically switches the queue generation and clears any stale frames from prior sessions.
+    pub fn reset_for_generation(&self, gen: u64) {
+        if let Ok(mut guard) = self.items.lock() {
+            self.active_generation.store(gen, Ordering::Release);
+            guard.clear();
+        } else {
+            self.active_generation.store(gen, Ordering::Release);
         }
     }
 
     /// Pushes a frame, evicting the oldest non-keyframe first under backpressure so the
     /// latest keyframe is preserved whenever possible. Returns how many frames were dropped.
     pub fn push_drop_oldest(&self, frame: PendingVideoFrame) -> usize {
+        self.push_drop_oldest_checked(None, frame)
+    }
+
+    /// Pushes a frame only if `active_generation == expected_gen`, preventing late frames
+    /// from an older stopped/restarted session generation from leaking to new viewers.
+    pub fn push_drop_oldest_for_gen(&self, expected_gen: u64, frame: PendingVideoFrame) -> usize {
+        self.push_drop_oldest_checked(Some(expected_gen), frame)
+    }
+
+    fn push_drop_oldest_checked(
+        &self,
+        expected_gen: Option<u64>,
+        frame: PendingVideoFrame,
+    ) -> usize {
         if self.closed.load(Ordering::Acquire) {
             return 0;
         }
@@ -187,6 +272,11 @@ impl BoundedDropOldestFrameQueue {
         if let Ok(mut guard) = self.items.lock() {
             if self.closed.load(Ordering::Acquire) {
                 return 0;
+            }
+            if let Some(exp) = expected_gen {
+                if self.active_generation.load(Ordering::Acquire) != exp {
+                    return 0;
+                }
             }
             let incoming_is_kf = frame.keyframe == Some(true);
             while guard.len() >= self.capacity {
@@ -207,6 +297,8 @@ impl BoundedDropOldestFrameQueue {
                 }
             }
             guard.push_back(frame);
+        } else {
+            return 0;
         }
         self.notify.notify_one();
         dropped
@@ -267,6 +359,8 @@ impl Default for StreamTimings {
 pub struct KvmVideoController {
     driver: Arc<dyn KvmDriver>,
     state: Arc<Mutex<VideoSessionState>>,
+    session_handle: Arc<Mutex<Option<StreamSession>>>,
+    lifecycle_stop_tx: watch::Sender<bool>,
     outbound_queue: Arc<StdMutex<Arc<BoundedDropOldestFrameQueue>>>,
     latest_frame: Arc<Mutex<Option<CachedJpegFrame>>>,
     viewer_count_atomic: Arc<AtomicUsize>,
@@ -286,6 +380,12 @@ pub struct KvmVideoController {
     probe_env: Arc<RwLock<DeviceProbeEnv>>,
     mem_available_probe: Arc<RwLock<Arc<dyn Fn() -> Option<u64> + Send + Sync>>>,
     write_timeout: Arc<RwLock<Duration>>,
+}
+
+impl Drop for KvmVideoController {
+    fn drop(&mut self) {
+        let _ = self.lifecycle_stop_tx.send(true);
+    }
 }
 
 impl KvmVideoController {
@@ -329,9 +429,12 @@ impl KvmVideoController {
     ) -> Self {
         let host_profile = HostProfile::probe();
         let probe_env = DeviceProbeEnv::probe_host();
+        let (lifecycle_stop_tx, _) = watch::channel(false);
         Self {
             driver,
             state: Arc::new(Mutex::new(VideoSessionState::default())),
+            session_handle: Arc::new(Mutex::new(None)),
+            lifecycle_stop_tx,
             outbound_queue: Arc::new(StdMutex::new(Arc::new(BoundedDropOldestFrameQueue::new(
                 KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES,
             )))),
@@ -497,6 +600,10 @@ impl KvmVideoController {
     }
 
     pub fn bind_frame_queue(&self, queue: Arc<BoundedDropOldestFrameQueue>) {
+        if let Ok(st) = self.state.try_lock() {
+            let gen = st.runtime.as_ref().map(|r| r.generation).unwrap_or(st.next_gen);
+            queue.set_generation(gen);
+        }
         if let Ok(mut guard) = self.outbound_queue.lock() {
             guard.close();
             *guard = queue;
@@ -692,13 +799,20 @@ impl KvmVideoController {
             self.encoder_opts.allow_constrained_1080p,
         );
 
-        let need_restart = st
-            .session
-            .as_ref()
-            .is_some_and(|s| s.active_plan != plan);
+        let need_restart = st.runtime.as_ref().is_some_and(|rt| {
+            if rt.circuit_broken_to_mjpeg && plan.codec == KvmVideoCodec::H264 {
+                false
+            } else {
+                rt.requested_plan != plan
+            }
+        });
         if need_restart {
-            let old_sess = st.session.take();
+            st.next_gen = st.next_gen.wrapping_add(1);
+            let purge_gen = st.next_gen;
+            self.frame_queue().reset_for_generation(purge_gen);
+            st.runtime = None;
             drop(st);
+            let old_sess = self.session_handle.lock().await.take();
             stop_taken_session(old_sess).await;
             st = self.state.lock().await;
             if let Some(expected_gen) = expected_conn_gen {
@@ -716,14 +830,53 @@ impl KvmVideoController {
             );
         }
 
+        if st.viewers.is_empty() {
+            return Err(KvmError::new(
+                KVM_ERROR_KVM_UNAVAILABLE,
+                "Video viewer removed before stream start",
+            ));
+        }
+
+        if st.runtime.is_none() {
+            let stale_sess = self.session_handle.lock().await.take();
+            if stale_sess.is_some() {
+                drop(st);
+                stop_taken_session(stale_sess).await;
+                st = self.state.lock().await;
+                if let Some(expected_gen) = expected_conn_gen {
+                    if self.conn_gen.load(Ordering::Acquire) != expected_gen || !*auth_rx.borrow() {
+                        return Err(KvmError::new(
+                            KVM_ERROR_KVM_UNAVAILABLE,
+                            "Connection closed before video stream start",
+                        ));
+                    }
+                }
+                plan = st.compute_plan(
+                    &host,
+                    &enc_caps,
+                    self.encoder_opts.allow_constrained_1080p,
+                );
+            }
+        }
+
         let viewer_count = st.viewers.len();
-        if viewer_count > 0 && st.session.is_none() {
+        let mut replay_frames: Vec<(u64, PendingVideoFrame)> = Vec::new();
+        let reply_codec;
+        let reply_encoder;
+        let reply_fps;
+        let reply_tier;
+
+        if viewer_count > 0 && st.runtime.is_none() {
             st.next_gen = st.next_gen.wrapping_add(1);
             let my_gen = st.next_gen;
+            self.frame_queue().set_generation(my_gen);
+            st.runtime = Some(SessionRuntimeStatus::from_initial_plan(my_gen, &plan));
             let (stop_tx, stop_rx) = watch::channel(false);
+            let lifecycle_stop_rx = self.lifecycle_stop_tx.subscribe();
 
             let driver = Arc::clone(&self.driver);
             let state = Arc::clone(&self.state);
+            let session_handle_weak = Arc::downgrade(&self.session_handle);
             let outbound_queue_ref = Arc::clone(&self.outbound_queue);
             let latest_frame = Arc::clone(&self.latest_frame);
             let last_input = Arc::clone(&self.last_input_epoch_ms);
@@ -752,6 +905,7 @@ impl KvmVideoController {
                     my_gen,
                     driver,
                     state,
+                    session_handle_weak,
                     outbound_queue_ref,
                     latest_frame,
                     last_input,
@@ -762,6 +916,7 @@ impl KvmVideoController {
                     out_tx_err,
                     auth_rx_err,
                     stop_rx,
+                    lifecycle_stop_rx,
                     timings,
                     session_plan,
                     ffmpeg_bin,
@@ -771,14 +926,96 @@ impl KvmVideoController {
                 .await;
             });
 
-            st.session = Some(StreamSession {
+            *self.session_handle.lock().await = Some(StreamSession {
                 generation: my_gen,
-                active_plan: plan.clone(),
                 stop_tx,
                 task,
             });
+            reply_codec = plan.codec;
+            reply_encoder = plan.backend;
+            reply_fps = plan.fps;
+            reply_tier = plan.performance_tier;
+        } else if let Some(ref rt) = st.runtime {
+            reply_codec = rt.actual_codec;
+            reply_encoder = rt.actual_backend;
+            reply_fps = rt.actual_fps;
+            reply_tier = rt.performance_tier;
+            if rt.actual_codec == KvmVideoCodec::H264
+                && !rt.cached_gop.is_empty()
+                && rt.cached_gop.len() <= KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES
+            {
+                for au in &rt.cached_gop {
+                    let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    replay_frames.push((
+                        rt.generation,
+                        PendingVideoFrame {
+                            payload_bytes: au.data.clone(),
+                            mime_type: KvmFrameMimeType::H264,
+                            codec: Some(KvmVideoCodec::H264),
+                            keyframe: Some(au.keyframe),
+                            width: rt.cached_dims.map(|d| d.0),
+                            height: rt.cached_dims.map(|d| d.1),
+                            seq: seq_num,
+                            timestamp_ms: now_epoch_ms(),
+                            heartbeat: false,
+                        },
+                    ));
+                }
+            } else {
+                let rt_gen = rt.generation;
+                if let Some(cached) = self.latest_frame.lock().await.clone() {
+                    let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    replay_frames.push((
+                        rt_gen,
+                        PendingVideoFrame {
+                            payload_bytes: cached.bytes,
+                            mime_type: KvmFrameMimeType::Jpeg,
+                            codec: Some(KvmVideoCodec::Mjpeg),
+                            keyframe: None,
+                            width: cached.width,
+                            height: cached.height,
+                            seq: seq_num,
+                            timestamp_ms: now_epoch_ms(),
+                            heartbeat: false,
+                        },
+                    ));
+                } else if rt.actual_codec == KvmVideoCodec::H264 {
+                    if let Some(idr) = rt.cached_gop.first() {
+                        let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        replay_frames.push((
+                            rt_gen,
+                            PendingVideoFrame {
+                                payload_bytes: idr.data.clone(),
+                                mime_type: KvmFrameMimeType::H264,
+                                codec: Some(KvmVideoCodec::H264),
+                                keyframe: Some(true),
+                                width: rt.cached_dims.map(|d| d.0),
+                                height: rt.cached_dims.map(|d| d.1),
+                                seq: seq_num,
+                                timestamp_ms: now_epoch_ms(),
+                                heartbeat: false,
+                            },
+                        ));
+                    }
+                }
+            }
+        } else {
+            reply_codec = plan.codec;
+            reply_encoder = plan.backend;
+            reply_fps = plan.fps;
+            reply_tier = plan.performance_tier;
         }
         drop(st);
+        if !replay_frames.is_empty() {
+            let q = self.frame_queue();
+            for (gen, frame) in replay_frames {
+                let dropped = q.push_drop_oldest_for_gen(gen, frame);
+                if dropped > 0 {
+                    self.dropped_frames_total
+                        .fetch_add(dropped as u64, Ordering::Relaxed);
+                }
+            }
+        }
 
         let dims = self.latest_dimensions().await;
         let mut msg = json!({
@@ -787,10 +1024,10 @@ impl KvmVideoController {
             "capabilities": effective_caps,
             "backend": self.driver.backend_id(),
             "viewerCount": viewer_count,
-            "fps": plan.fps,
-            "codec": plan.codec.as_str(),
-            "encoder": plan.backend.as_str(),
-            "performanceTier": plan.performance_tier.as_str(),
+            "fps": reply_fps,
+            "codec": reply_codec.as_str(),
+            "encoder": reply_encoder.as_str(),
+            "performanceTier": reply_tier.as_str(),
         });
         if let Some(req_id) = req_id {
             if let Some(obj) = msg.as_object_mut() {
@@ -844,16 +1081,20 @@ impl KvmVideoController {
             let remaining = st.viewers.len();
             self.viewer_count_atomic.store(remaining, Ordering::Release);
             let (sess, rel_rx) = if remaining == 0 {
+                st.next_gen = st.next_gen.wrapping_add(1);
+                let purge_gen = st.next_gen;
+                self.frame_queue().reset_for_generation(purge_gen);
+                st.runtime = None;
                 self.hid_gen.fetch_add(1, Ordering::AcqRel);
                 let rx = self.hid.as_ref().map(|h| h.enqueue_release_all());
-                (st.session.take(), rx)
+                let sess = self.session_handle.lock().await.take();
+                (sess, rx)
             } else {
                 (None, None)
             };
             (remaining, sess, rel_rx)
         };
         if remaining == 0 {
-            self.frame_queue().clear();
             stop_taken_session(sess_to_stop).await;
             if let Some(rx) = release_rx {
                 let _ = rx.await;
@@ -879,11 +1120,15 @@ impl KvmVideoController {
             let mut st = self.state.lock().await;
             st.viewers.clear();
             self.viewer_count_atomic.store(0, Ordering::Release);
+            st.next_gen = st.next_gen.wrapping_add(1);
+            let purge_gen = st.next_gen;
+            self.frame_queue().reset_for_generation(purge_gen);
+            st.runtime = None;
             self.hid_gen.fetch_add(1, Ordering::AcqRel);
             let rx = self.hid.as_ref().map(|h| h.enqueue_release_all());
-            (st.session.take(), rx)
+            let sess = self.session_handle.lock().await.take();
+            (sess, rx)
         };
-        self.frame_queue().clear();
         stop_taken_session(sess_to_stop).await;
         if let Some(rx) = release_rx {
             let _ = rx.await;
@@ -907,7 +1152,7 @@ fn parse_optional_dim(payload: &Value, field: &str) -> Result<Option<u32>, KvmEr
         Some(v) => v
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| (1..=KVM_LIMIT_MAX_IMAGE_DIMENSION).contains(&n))
+            .filter(|&n| (KVM_LIMIT_MIN_STREAM_DIMENSION..=KVM_LIMIT_MAX_IMAGE_DIMENSION).contains(&n))
             .map(Some)
             .ok_or_else(|| KvmError::new(KVM_ERROR_INVALID_REQUEST, format!("Invalid {field}"))),
     }
@@ -937,6 +1182,7 @@ async fn stop_taken_session(sess_opt: Option<StreamSession>) {
 }
 
 struct FrameEmitter {
+    my_gen: u64,
     outbound_queue_ref: Arc<StdMutex<Arc<BoundedDropOldestFrameQueue>>>,
     latest_frame: Arc<Mutex<Option<CachedJpegFrame>>>,
     last_input: Arc<AtomicU64>,
@@ -945,17 +1191,19 @@ struct FrameEmitter {
     state: Arc<Mutex<VideoSessionState>>,
     viewer_count_atomic: Arc<AtomicUsize>,
     last_sent_hash: Option<[u8; 32]>,
+    last_fed_hash: Option<[u8; 32]>,
     last_sent_at: Option<Instant>,
     last_emit_at: Option<Instant>,
-    last_fed_at: Option<Instant>,
     last_input_dims: Option<(u32, u32)>,
     active_plan: EncoderPlan,
     overload_fps_cap: Option<u64>,
-    has_emitted_h264: bool,
-    warmup_primes: u8,
 }
 
 impl FrameEmitter {
+    fn reset_for_new_encoder(&mut self) {
+        self.last_fed_hash = None;
+    }
+
     async fn current_fps_or_empty(&self) -> Option<(u64, u64)> {
         let st = self.state.lock().await;
         if st.viewers.is_empty() {
@@ -998,6 +1246,16 @@ impl FrameEmitter {
         Some(Duration::from_millis((1_000 / target_fps).max(1)))
     }
 
+    async fn stall_limit(&self) -> Duration {
+        let min_interval = self
+            .min_interval_ms()
+            .await
+            .unwrap_or_else(|| Duration::from_millis(1_000 / KVM_LIMIT_MIN_FPS));
+        min_interval
+            .saturating_mul(3)
+            .max(Duration::from_millis(1_500))
+    }
+
     fn enqueue_pending(&mut self, pending: PendingVideoFrame) {
         let queue = self
             .outbound_queue_ref
@@ -1005,7 +1263,7 @@ impl FrameEmitter {
             .map(|g| Arc::clone(&*g))
             .ok();
         if let Some(q) = queue {
-            let dropped = q.push_drop_oldest(pending);
+            let dropped = q.push_drop_oldest_for_gen(self.my_gen, pending);
             if dropped > 0 {
                 self.dropped_total.fetch_add(dropped as u64, Ordering::Relaxed);
             }
@@ -1039,15 +1297,19 @@ impl FrameEmitter {
         self.last_sent_hash = Some(fingerprint);
     }
 
-    fn enqueue_h264_au(&mut self, au: super::encoder::AnnexBAccessUnit) {
-        self.has_emitted_h264 = true;
-        let (width, height) = self
-            .last_input_dims
-            .map(|(w, h)| {
-                scaled_dimensions(w, h, self.active_plan.max_width, self.active_plan.max_height)
-            })
-            .map(|(w, h)| (Some(w), Some(h)))
-            .unwrap_or((None, None));
+    async fn enqueue_h264_au(&mut self, au: super::encoder::AnnexBAccessUnit) {
+        let dims = self.last_input_dims.map(|(w, h)| {
+            scaled_dimensions(w, h, self.active_plan.max_width, self.active_plan.max_height)
+        });
+        {
+            let mut st = self.state.lock().await;
+            if let Some(ref mut rt) = st.runtime {
+                if rt.generation == self.my_gen {
+                    rt.record_gop_au(au.clone(), dims);
+                }
+            }
+        }
+        let (width, height) = dims.map(|(w, h)| (Some(w), Some(h))).unwrap_or((None, None));
         let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let pending = PendingVideoFrame {
             payload_bytes: au.data,
@@ -1061,6 +1323,39 @@ impl FrameEmitter {
             heartbeat: false,
         };
         self.enqueue_pending(pending);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_step_down(
+        &mut self,
+        new_fps: u64,
+        auth_rx: &watch::Receiver<bool>,
+        out_tx: &mpsc::UnboundedSender<Value>,
+        caps: &[String],
+        backend_id: &str,
+        reason: &str,
+    ) {
+        self.active_plan.fps = new_fps;
+        self.overload_fps_cap = Some(new_fps);
+        {
+            let mut st = self.state.lock().await;
+            if let Some(ref mut rt) = st.runtime {
+                if rt.generation == self.my_gen {
+                    rt.actual_fps = new_fps;
+                }
+            }
+        }
+        let vc = self.viewer_count_atomic.load(Ordering::Acquire);
+        emit_video_streaming_state(
+            auth_rx,
+            out_tx,
+            caps,
+            backend_id,
+            vc,
+            new_fps,
+            &self.active_plan,
+            Some(reason),
+        );
     }
 
     async fn trip_to_mjpeg(
@@ -1079,9 +1374,23 @@ impl FrameEmitter {
         self.active_plan.codec = KvmVideoCodec::Mjpeg;
         self.active_plan.backend = KvmEncoderBackend::MjpegPassthrough;
         self.overload_fps_cap = None;
-        self.last_fed_at = None;
+        self.last_fed_hash = None;
+        self.last_sent_hash = None;
         let vc = self.viewer_count_atomic.load(Ordering::Acquire);
         let fallback_fps = overload.current_fps().max(KVM_LIMIT_MIN_FPS);
+        {
+            let mut st = self.state.lock().await;
+            if let Some(ref mut rt) = st.runtime {
+                if rt.generation == self.my_gen {
+                    rt.actual_codec = KvmVideoCodec::Mjpeg;
+                    rt.actual_backend = KvmEncoderBackend::MjpegPassthrough;
+                    rt.actual_fps = fallback_fps;
+                    rt.circuit_broken_to_mjpeg = true;
+                    rt.cached_gop.clear();
+                    rt.cached_gop_bytes = 0;
+                }
+            }
+        }
         emit_video_streaming_state(
             auth_rx,
             out_tx,
@@ -1148,22 +1457,24 @@ impl FrameEmitter {
         }
 
         if self.active_plan.codec == KvmVideoCodec::H264 {
-            // Check in-flight encoder stall before feeding more work.
+            // Check in-flight encoder stall or full queue before feeding more work.
             let stall_limit = min_interval.saturating_mul(3).max(Duration::from_millis(1_500));
             if let Some(ref proc) = encoder_proc {
-                if let Some(elapsed) = proc.oldest_in_flight_elapsed() {
-                    if elapsed > stall_limit {
-                        self.trip_to_mjpeg(
-                            encoder_proc,
-                            overload,
-                            auth_rx,
-                            out_tx,
-                            caps,
-                            backend_id,
-                            "FFmpeg encoder stalled; falling back to MJPEG passthrough",
-                        )
-                        .await;
-                    }
+                let stalled = proc.in_flight_count() >= MAX_IN_FLIGHT_ENCODE_FRAMES
+                    || proc
+                        .oldest_in_flight_elapsed()
+                        .is_some_and(|elapsed| elapsed > stall_limit);
+                if stalled {
+                    self.trip_to_mjpeg(
+                        encoder_proc,
+                        overload,
+                        auth_rx,
+                        out_tx,
+                        caps,
+                        backend_id,
+                        "FFmpeg encoder stalled; falling back to MJPEG passthrough",
+                    )
+                    .await;
                 }
             }
 
@@ -1171,19 +1482,8 @@ impl FrameEmitter {
                 match overload.record_mem_available(mem_probe()) {
                     OverloadDecision::Ok => {}
                     OverloadDecision::StepDown { new_fps, reason } => {
-                        self.active_plan.fps = new_fps;
-                        self.overload_fps_cap = Some(new_fps);
-                        let vc = self.viewer_count_atomic.load(Ordering::Acquire);
-                        emit_video_streaming_state(
-                            auth_rx,
-                            out_tx,
-                            caps,
-                            backend_id,
-                            vc,
-                            new_fps,
-                            &self.active_plan,
-                            Some(&reason),
-                        );
+                        self.sync_step_down(new_fps, auth_rx, out_tx, caps, backend_id, &reason)
+                            .await;
                     }
                     OverloadDecision::TripCircuitBreaker { reason } => {
                         self.trip_to_mjpeg(
@@ -1221,19 +1521,9 @@ impl FrameEmitter {
             return true;
         }
 
-        // H.264 path: deduplicate strictly BEFORE writing to ffmpeg stdin.
-        if is_duplicate {
-            // Only during initial cold-start pipe probing (before any H.264 AU has been produced),
-            // permit at most 2 delayed prime writes if screen is 100% static so ffmpeg outputs frame 1.
-            let should_prime = !self.has_emitted_h264
-                && self.warmup_primes < 2
-                && self
-                    .last_fed_at
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(350));
-            if !should_prime {
-                return true;
-            }
-            self.warmup_primes += 1;
+        // H.264 path: deduplicate strictly against the currently running encoder's fed frames.
+        if encoder_proc.is_some() && self.last_fed_hash == Some(fingerprint) {
+            return true;
         }
 
         if encoder_proc.is_none() {
@@ -1277,10 +1567,9 @@ impl FrameEmitter {
         if let Some(ref mut proc) = encoder_proc {
             match proc.write_jpeg(&frame.jpeg_bytes, write_timeout).await {
                 Ok(()) => {
+                    self.last_fed_hash = Some(fingerprint);
                     self.last_sent_hash = Some(fingerprint);
-                    let now_inst = Instant::now();
-                    self.last_fed_at = Some(now_inst);
-                    self.last_emit_at = Some(now_inst);
+                    self.last_emit_at = Some(Instant::now());
                 }
                 Err(err) => {
                     self.trip_to_mjpeg(
@@ -1305,24 +1594,16 @@ fn scaled_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u3
     if src_w == 0 || src_h == 0 {
         return (src_w, src_h);
     }
-    let scale_w_only = max_h.saturating_mul(16) >= max_w.saturating_mul(9);
-    if scale_w_only {
-        if src_w <= max_w {
-            return ((src_w & !1).max(2), (src_h & !1).max(2));
-        }
-        let out_w = (max_w & !1).max(2);
-        let scaled_h = ((src_h as u64 * out_w as u64) / src_w as u64) as u32;
-        let out_h = ((scaled_h + 1) & !1).max(2);
-        return (out_w, out_h);
-    }
     if src_w <= max_w && src_h <= max_h {
         return ((src_w & !1).max(2), (src_h & !1).max(2));
     }
-    let ratio_w = max_w as f64 / src_w as f64;
-    let ratio_h = max_h as f64 / src_h as f64;
-    let ratio = ratio_w.min(ratio_h);
-    let out_w = (((src_w as f64 * ratio).floor() as u32) & !1).max(2);
-    let out_h = (((src_h as f64 * ratio).floor() as u32) & !1).max(2);
+    let ratio = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
+    let out_w = (((src_w as f64 * ratio).floor() as u32) & !1)
+        .max(2)
+        .min((max_w & !1).max(2));
+    let out_h = (((src_h as f64 * ratio).floor() as u32) & !1)
+        .max(2)
+        .min((max_h & !1).max(2));
     (out_w, out_h)
 }
 
@@ -1330,6 +1611,92 @@ async fn recv_encoder_event(proc_opt: &mut Option<FfmpegEncoderProcess>) -> Opti
     match proc_opt {
         Some(proc) => proc.out_rx.recv().await,
         None => std::future::pending::<Option<EncoderOutputEvent>>().await,
+    }
+}
+
+async fn encoder_stall_sleep(stall_deadline: Option<tokio::time::Instant>) {
+    match stall_deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_encoder_event(
+    enc_event: Option<EncoderOutputEvent>,
+    encoder_proc: &mut Option<FfmpegEncoderProcess>,
+    emitter: &mut FrameEmitter,
+    overload: &mut OverloadMonitor,
+    h264_aus_emitted: &mut u64,
+    idle_deadline: Option<&mut tokio::time::Instant>,
+    auth_rx: &watch::Receiver<bool>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    caps: &[String],
+    backend_id: &str,
+    timings: &StreamTimings,
+) {
+    match enc_event {
+        Some(EncoderOutputEvent::AccessUnit { au, .. }) => {
+            let encode_dur = encoder_proc.as_mut().and_then(|p| p.record_au_completed());
+            *h264_aus_emitted = h264_aus_emitted.saturating_add(1);
+            emitter.enqueue_h264_au(au).await;
+            if let Some(deadline) = idle_deadline {
+                *deadline = tokio::time::Instant::now() + timings.stream_idle_timeout;
+            }
+            if *h264_aus_emitted > 1 {
+                if let Some(dur) = encode_dur {
+                    match overload.record_encode_duration(dur) {
+                        OverloadDecision::Ok => {}
+                        OverloadDecision::StepDown { new_fps, reason } => {
+                            emitter
+                                .sync_step_down(new_fps, auth_rx, out_tx, caps, backend_id, &reason)
+                                .await;
+                        }
+                        OverloadDecision::TripCircuitBreaker { reason } => {
+                            emitter
+                                .trip_to_mjpeg(
+                                    encoder_proc,
+                                    overload,
+                                    auth_rx,
+                                    out_tx,
+                                    caps,
+                                    backend_id,
+                                    &reason,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+        Some(EncoderOutputEvent::Failed(reason)) => {
+            emitter
+                .trip_to_mjpeg(
+                    encoder_proc,
+                    overload,
+                    auth_rx,
+                    out_tx,
+                    caps,
+                    backend_id,
+                    &reason,
+                )
+                .await;
+        }
+        None => {
+            if encoder_proc.is_some() {
+                emitter
+                    .trip_to_mjpeg(
+                        encoder_proc,
+                        overload,
+                        auth_rx,
+                        out_tx,
+                        caps,
+                        backend_id,
+                        "FFmpeg encoder exited unexpectedly; falling back to MJPEG passthrough",
+                    )
+                    .await;
+            }
+        }
     }
 }
 
@@ -1344,6 +1711,7 @@ async fn run_video_capture_loop(
     my_gen: u64,
     driver: Arc<dyn KvmDriver>,
     state: Arc<Mutex<VideoSessionState>>,
+    session_handle_weak: Weak<Mutex<Option<StreamSession>>>,
     outbound_queue_ref: Arc<StdMutex<Arc<BoundedDropOldestFrameQueue>>>,
     latest_frame: Arc<Mutex<Option<CachedJpegFrame>>>,
     last_input: Arc<AtomicU64>,
@@ -1354,6 +1722,7 @@ async fn run_video_capture_loop(
     out_tx_err: mpsc::UnboundedSender<Value>,
     auth_rx_err: watch::Receiver<bool>,
     mut stop_rx: watch::Receiver<bool>,
+    mut lifecycle_stop_rx: watch::Receiver<bool>,
     timings: StreamTimings,
     initial_plan: EncoderPlan,
     ffmpeg_bin: Option<String>,
@@ -1362,6 +1731,7 @@ async fn run_video_capture_loop(
 ) {
     let mut overload = OverloadMonitor::new(initial_plan.fps);
     let mut emitter = FrameEmitter {
+        my_gen,
         outbound_queue_ref,
         latest_frame,
         last_input,
@@ -1370,14 +1740,12 @@ async fn run_video_capture_loop(
         state: Arc::clone(&state),
         viewer_count_atomic,
         last_sent_hash: None,
+        last_fed_hash: None,
         last_sent_at: None,
         last_emit_at: None,
-        last_fed_at: None,
         last_input_dims: None,
         active_plan: initial_plan,
         overload_fps_cap: None,
-        has_emitted_h264: false,
-        warmup_primes: 0,
     };
     let mut encoder_proc: Option<FfmpegEncoderProcess> = None;
     let mut h264_aus_emitted = 0u64;
@@ -1386,7 +1754,7 @@ async fn run_video_capture_loop(
     let mut emitted_outage_err = false;
     let backend_id = driver.backend_id();
 
-    'outer: while !*stop_rx.borrow() {
+    'outer: while !*stop_rx.borrow() && !*lifecycle_stop_rx.borrow() {
         if emitter.current_fps_or_empty().await.is_none() {
             break;
         }
@@ -1407,7 +1775,7 @@ async fn run_video_capture_loop(
         let mut fatal_err: Option<KvmError> = None;
 
         loop {
-            if *stop_rx.borrow() {
+            if *stop_rx.borrow() || *lifecycle_stop_rx.borrow() {
                 let _ = attempt_stop_tx.send(true);
                 driver_handle.abort();
                 let _ = driver_handle.await;
@@ -1419,6 +1787,10 @@ async fn run_video_capture_loop(
             } else {
                 idle_deadline
             };
+            let stall_limit = emitter.stall_limit().await;
+            let stall_deadline = encoder_proc
+                .as_ref()
+                .and_then(|p| p.in_flight_stall_deadline(stall_limit));
 
             tokio::select! {
                 biased;
@@ -1430,74 +1802,39 @@ async fn run_video_capture_loop(
                         break 'outer;
                     }
                 }
-                enc_event = recv_encoder_event(&mut encoder_proc) => {
-                    match enc_event {
-                        Some(EncoderOutputEvent::AccessUnit { au, .. }) => {
-                            let encode_dur = encoder_proc
-                                .as_mut()
-                                .and_then(|p| p.record_au_completed());
-                            h264_aus_emitted = h264_aus_emitted.saturating_add(1);
-                            emitter.enqueue_h264_au(au);
-                            idle_deadline = tokio::time::Instant::now() + timings.stream_idle_timeout;
-                            if h264_aus_emitted > 1 {
-                                if let Some(dur) = encode_dur {
-                                    match overload.record_encode_duration(dur) {
-                                        OverloadDecision::Ok => {}
-                                        OverloadDecision::StepDown { new_fps, reason } => {
-                                            emitter.active_plan.fps = new_fps;
-                                            emitter.overload_fps_cap = Some(new_fps);
-                                            let vc = emitter.viewer_count_atomic.load(Ordering::Acquire);
-                                            emit_video_streaming_state(
-                                                &auth_rx_err,
-                                                &out_tx_err,
-                                                &caps_for_err,
-                                                &backend_id,
-                                                vc,
-                                                new_fps,
-                                                &emitter.active_plan,
-                                                Some(&reason),
-                                            );
-                                        }
-                                        OverloadDecision::TripCircuitBreaker { reason } => {
-                                            emitter.trip_to_mjpeg(
-                                                &mut encoder_proc,
-                                                &mut overload,
-                                                &auth_rx_err,
-                                                &out_tx_err,
-                                                &caps_for_err,
-                                                &backend_id,
-                                                &reason,
-                                            ).await;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Some(EncoderOutputEvent::Failed(reason)) => {
-                            emitter.trip_to_mjpeg(
-                                &mut encoder_proc,
-                                &mut overload,
-                                &auth_rx_err,
-                                &out_tx_err,
-                                &caps_for_err,
-                                &backend_id,
-                                &reason,
-                            ).await;
-                        }
-                        None => {
-                            if encoder_proc.is_some() {
-                                emitter.trip_to_mjpeg(
-                                    &mut encoder_proc,
-                                    &mut overload,
-                                    &auth_rx_err,
-                                    &out_tx_err,
-                                    &caps_for_err,
-                                    &backend_id,
-                                    "FFmpeg encoder exited unexpectedly; falling back to MJPEG passthrough",
-                                ).await;
-                            }
-                        }
+                _ = lifecycle_stop_rx.changed() => {
+                    if *lifecycle_stop_rx.borrow() {
+                        let _ = attempt_stop_tx.send(true);
+                        driver_handle.abort();
+                        let _ = driver_handle.await;
+                        break 'outer;
                     }
+                }
+                enc_event = recv_encoder_event(&mut encoder_proc) => {
+                    handle_encoder_event(
+                        enc_event,
+                        &mut encoder_proc,
+                        &mut emitter,
+                        &mut overload,
+                        &mut h264_aus_emitted,
+                        Some(&mut idle_deadline),
+                        &auth_rx_err,
+                        &out_tx_err,
+                        &caps_for_err,
+                        &backend_id,
+                        &timings,
+                    ).await;
+                }
+                _ = encoder_stall_sleep(stall_deadline) => {
+                    emitter.trip_to_mjpeg(
+                        &mut encoder_proc,
+                        &mut overload,
+                        &auth_rx_err,
+                        &out_tx_err,
+                        &caps_for_err,
+                        &backend_id,
+                        "FFmpeg encoder stalled; falling back to MJPEG passthrough",
+                    ).await;
                 }
                 _ = tokio::time::sleep_until(active_deadline) => {
                     last_stream_err = Some(KvmError::new(
@@ -1558,6 +1895,7 @@ async fn run_video_capture_loop(
         driver_handle.abort();
         let _ = driver_handle.await;
         shutdown_encoder(&mut encoder_proc).await;
+        emitter.reset_for_new_encoder();
 
         if let Some(err) = fatal_err {
             emit_video_error_state(
@@ -1573,19 +1911,62 @@ async fn run_video_capture_loop(
         // Snapshot fallback window before attempting stream reconnect.
         let fallback_until = tokio::time::Instant::now() + backoff;
         let mut snapshot_ok_once = false;
-        while !*stop_rx.borrow() && tokio::time::Instant::now() < fallback_until {
+        while !*stop_rx.borrow()
+            && !*lifecycle_stop_rx.borrow()
+            && tokio::time::Instant::now() < fallback_until
+        {
             let Some(interval) = emitter.min_interval_ms().await else {
                 break 'outer;
             };
-            let snap_res = tokio::select! {
-                biased;
-                _ = stop_rx.changed() => {
-                    if *stop_rx.borrow() {
-                        break 'outer;
+            let snap_res = {
+                let snap_fut = driver.snapshot();
+                tokio::pin!(snap_fut);
+                loop {
+                    let stall_limit = emitter.stall_limit().await;
+                    let stall_deadline = encoder_proc
+                        .as_ref()
+                        .and_then(|p| p.in_flight_stall_deadline(stall_limit));
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() {
+                                break 'outer;
+                            }
+                        }
+                        _ = lifecycle_stop_rx.changed() => {
+                            if *lifecycle_stop_rx.borrow() {
+                                break 'outer;
+                            }
+                        }
+                        enc_event = recv_encoder_event(&mut encoder_proc) => {
+                            handle_encoder_event(
+                                enc_event,
+                                &mut encoder_proc,
+                                &mut emitter,
+                                &mut overload,
+                                &mut h264_aus_emitted,
+                                None,
+                                &auth_rx_err,
+                                &out_tx_err,
+                                &caps_for_err,
+                                &backend_id,
+                                &timings,
+                            ).await;
+                        }
+                        _ = encoder_stall_sleep(stall_deadline) => {
+                            emitter.trip_to_mjpeg(
+                                &mut encoder_proc,
+                                &mut overload,
+                                &auth_rx_err,
+                                &out_tx_err,
+                                &caps_for_err,
+                                &backend_id,
+                                "FFmpeg encoder stalled; falling back to MJPEG passthrough",
+                            ).await;
+                        }
+                        res = &mut snap_fut => break res,
                     }
-                    continue;
                 }
-                res = driver.snapshot() => res,
             };
             match snap_res {
                 Ok(frame) => {
@@ -1607,30 +1988,6 @@ async fn run_video_capture_loop(
                         .await
                     {
                         break 'outer;
-                    }
-                    // Drain any immediately produced H.264 AUs during snapshot fallback.
-                    while let Some(proc) = encoder_proc.as_mut() {
-                        match proc.out_rx.try_recv() {
-                            Ok(EncoderOutputEvent::AccessUnit { au, .. }) => {
-                                let _ = proc.record_au_completed();
-                                emitter.enqueue_h264_au(au);
-                            }
-                            Ok(EncoderOutputEvent::Failed(reason)) => {
-                                emitter
-                                    .trip_to_mjpeg(
-                                        &mut encoder_proc,
-                                        &mut overload,
-                                        &auth_rx_err,
-                                        &out_tx_err,
-                                        &caps_for_err,
-                                        &backend_id,
-                                        &reason,
-                                    )
-                                    .await;
-                                break;
-                            }
-                            Err(_) => break,
-                        }
                     }
                 }
                 Err(err) => {
@@ -1661,6 +2018,65 @@ async fn run_video_capture_loop(
                     break;
                 }
             }
+            let next_snap_at = tokio::time::Instant::now() + interval;
+            loop {
+                if tokio::time::Instant::now() >= next_snap_at {
+                    break;
+                }
+                let stall_limit = emitter.stall_limit().await;
+                let stall_deadline = encoder_proc
+                    .as_ref()
+                    .and_then(|p| p.in_flight_stall_deadline(stall_limit));
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break 'outer;
+                        }
+                    }
+                    _ = lifecycle_stop_rx.changed() => {
+                        if *lifecycle_stop_rx.borrow() {
+                            break 'outer;
+                        }
+                    }
+                    enc_event = recv_encoder_event(&mut encoder_proc) => {
+                        handle_encoder_event(
+                            enc_event,
+                            &mut encoder_proc,
+                            &mut emitter,
+                            &mut overload,
+                            &mut h264_aus_emitted,
+                            None,
+                            &auth_rx_err,
+                            &out_tx_err,
+                            &caps_for_err,
+                            &backend_id,
+                            &timings,
+                        ).await;
+                    }
+                    _ = encoder_stall_sleep(stall_deadline) => {
+                        emitter.trip_to_mjpeg(
+                            &mut encoder_proc,
+                            &mut overload,
+                            &auth_rx_err,
+                            &out_tx_err,
+                            &caps_for_err,
+                            &backend_id,
+                            "FFmpeg encoder stalled; falling back to MJPEG passthrough",
+                        ).await;
+                    }
+                    _ = tokio::time::sleep_until(next_snap_at) => break,
+                }
+            }
+        }
+        // Flush any in-flight snapshot H.264 AU asynchronously before shutting down the encoder.
+        let flush_deadline =
+            tokio::time::Instant::now() + write_timeout.min(Duration::from_millis(500));
+        while !*stop_rx.borrow()
+            && !*lifecycle_stop_rx.borrow()
+            && encoder_proc.as_ref().is_some_and(|p| p.in_flight_count() > 0)
+            && tokio::time::Instant::now() < flush_deadline
+        {
             tokio::select! {
                 biased;
                 _ = stop_rx.changed() => {
@@ -1668,10 +2084,31 @@ async fn run_video_capture_loop(
                         break 'outer;
                     }
                 }
-                _ = tokio::time::sleep(interval) => {}
+                _ = lifecycle_stop_rx.changed() => {
+                    if *lifecycle_stop_rx.borrow() {
+                        break 'outer;
+                    }
+                }
+                enc_event = recv_encoder_event(&mut encoder_proc) => {
+                    handle_encoder_event(
+                        enc_event,
+                        &mut encoder_proc,
+                        &mut emitter,
+                        &mut overload,
+                        &mut h264_aus_emitted,
+                        None,
+                        &auth_rx_err,
+                        &out_tx_err,
+                        &caps_for_err,
+                        &backend_id,
+                        &timings,
+                    ).await;
+                }
+                _ = tokio::time::sleep_until(flush_deadline) => break,
             }
         }
         shutdown_encoder(&mut encoder_proc).await;
+        emitter.reset_for_new_encoder();
 
         if !snapshot_ok_once {
             if !emitted_outage_err {
@@ -1693,6 +2130,11 @@ async fn run_video_capture_loop(
                         break 'outer;
                     }
                 }
+                _ = lifecycle_stop_rx.changed() => {
+                    if *lifecycle_stop_rx.borrow() {
+                        break 'outer;
+                    }
+                }
                 _ = tokio::time::sleep(backoff) => {}
             }
         }
@@ -1700,9 +2142,18 @@ async fn run_video_capture_loop(
     }
 
     shutdown_encoder(&mut encoder_proc).await;
-    let mut st = state.lock().await;
-    if st.session.as_ref().is_some_and(|s| s.generation == my_gen) {
-        st.session = None;
+    {
+        let mut st = state.lock().await;
+        if st.runtime.as_ref().is_some_and(|r| r.generation == my_gen) {
+            st.runtime = None;
+        }
+    }
+    if let Some(sh) = session_handle_weak.upgrade() {
+        if let Ok(mut guard) = sh.try_lock() {
+            if guard.as_ref().is_some_and(|s| s.generation == my_gen) {
+                *guard = None;
+            }
+        }
     }
 }
 
