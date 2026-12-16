@@ -1,5 +1,6 @@
 use crate::enrollment::ControlledNodeCredential;
 use crate::extension::{RemoteDesktopBridge, TryRunIdleError};
+use crate::kvm::{KvmPlugin, KVM_ERROR_KVM_UNAVAILABLE, KVM_OCU_TOOL_KVM_ATX, KVM_OCU_TOOL_KVM_MSD, KVM_OCU_TOOL_SCREENSHOT};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
@@ -193,12 +194,23 @@ pub const COMPUTER_USE_TOOLS: &[&str] = &[
     "list_apps",
     "get_app_state",
     "accessibility_tree",
+    "screenshot",
     "click",
+    "move",
+    "mouse_down",
+    "mouse_up",
+    "right_click",
+    "double_click",
+    "triple_click",
+    "middle_click",
     "perform_secondary_action",
     "scroll",
     "drag",
+    "type",
     "type_text",
+    "key",
     "press_key",
+    "hold_key",
     "set_value",
     "action_batch",
     "shell_session1",
@@ -212,6 +224,8 @@ pub const COMPUTER_USE_TOOLS: &[&str] = &[
     "browser_batch",
     "browser_close",
     "unlock_screen",
+    KVM_OCU_TOOL_KVM_MSD,
+    KVM_OCU_TOOL_KVM_ATX,
 ];
 
 pub const COMPUTER_USE_UNLOCK_SCREEN_MAX_ATTEMPTS: u32 = 3;
@@ -251,13 +265,31 @@ fn is_action_tool(tool: &str) -> bool {
     matches!(
         tool,
         "click"
+            | "move"
+            | "mouse_down"
+            | "mouse_up"
+            | "right_click"
+            | "double_click"
+            | "triple_click"
+            | "middle_click"
             | "perform_secondary_action"
             | "scroll"
             | "drag"
+            | "type"
             | "type_text"
+            | "key"
             | "press_key"
+            | "hold_key"
             | "set_value"
     )
+}
+
+fn is_kvm_hardware_tool(tool: &str) -> bool {
+    matches!(tool, KVM_OCU_TOOL_KVM_MSD | KVM_OCU_TOOL_KVM_ATX)
+}
+
+fn is_kvm_routable_ocu_tool(tool: &str) -> bool {
+    tool == KVM_OCU_TOOL_SCREENSHOT || is_action_tool(tool)
 }
 
 fn is_action_batch_step_tool(tool: &str) -> bool {
@@ -633,7 +665,7 @@ pub struct ComputerUseResultPayload {
 }
 
 impl ComputerUseResultPayload {
-    fn success(content: Vec<Value>, truncated: bool) -> Self {
+    pub(crate) fn success(content: Vec<Value>, truncated: bool) -> Self {
         Self {
             ok: true,
             content,
@@ -643,7 +675,7 @@ impl ComputerUseResultPayload {
         }
     }
 
-    fn failure(error: impl Into<String>, timed_out: bool) -> Self {
+    pub(crate) fn failure(error: impl Into<String>, timed_out: bool) -> Self {
         Self::failure_with_content(error, timed_out, Vec::new(), false)
     }
 
@@ -830,9 +862,12 @@ pub struct ComputerUseManager {
     state_dir: Option<PathBuf>,
     cred_shared: Option<Arc<Mutex<ControlledNodeCredential>>>,
     remote_desktop_bridge: Option<Arc<dyn RemoteDesktopBridge>>,
+    kvm_plugin: Option<Arc<KvmPlugin>>,
     linux_a11y_coord: Arc<LinuxDesktopA11yCoordination>,
     #[cfg(test)]
     test_allow_headless_linux_ocu: bool,
+    #[cfg(test)]
+    pub(crate) test_force_missing_desktop_ocu: bool,
     #[cfg(test)]
     test_unlock_backend: Option<Arc<dyn TestUnlockBackend>>,
 }
@@ -883,9 +918,12 @@ impl ComputerUseManager {
             state_dir: None,
             cred_shared: None,
             remote_desktop_bridge: None,
+            kvm_plugin: None,
             linux_a11y_coord: Arc::new(LinuxDesktopA11yCoordination::new()),
             #[cfg(test)]
             test_allow_headless_linux_ocu: false,
+            #[cfg(test)]
+            test_force_missing_desktop_ocu: false,
             #[cfg(test)]
             test_unlock_backend: None,
         }
@@ -904,6 +942,11 @@ impl ComputerUseManager {
 
     pub fn with_remote_desktop_bridge(mut self, bridge: Arc<dyn RemoteDesktopBridge>) -> Self {
         self.remote_desktop_bridge = Some(bridge);
+        self
+    }
+
+    pub fn with_kvm_plugin(mut self, kvm: Arc<KvmPlugin>) -> Self {
+        self.kvm_plugin = Some(kvm);
         self
     }
 
@@ -1044,6 +1087,51 @@ impl ComputerUseManager {
         }
     }
 
+    async fn has_desktop_ocu_helper(&self) -> bool {
+        #[cfg(test)]
+        if self.test_force_missing_desktop_ocu {
+            return false;
+        }
+        let state_dir = self.state_dir.as_deref();
+        #[cfg(target_os = "linux")]
+        {
+            let bound_user = self.configured_bound_user().await;
+            let user_ids = resolve_linux_ocu_spawn_context(bound_user.as_deref(), false)
+                .await
+                .ok()
+                .and_then(|ctx| ctx.user.map(|u| (u.uid, u.gid)));
+            resolve_open_computer_use_binary_for_unix_user(state_dir, user_ids).is_ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            resolve_open_computer_use_binary_for_unix_user(state_dir, None).is_ok()
+        }
+    }
+
+    async fn run_kvm_tool(
+        &self,
+        tool: &str,
+        args: &Map<String, Value>,
+        deadline: Instant,
+        mut cancel_rx: watch::Receiver<u64>,
+    ) -> ComputerUseResultPayload {
+        let Some(kvm) = self.kvm_plugin.as_ref() else {
+            return ComputerUseResultPayload::failure(KVM_ERROR_KVM_UNAVAILABLE, false);
+        };
+        tokio::select! {
+            _ = wait_cancel_changed(&mut cancel_rx) => {
+                ComputerUseResultPayload::failure("authority_revoked", false)
+            }
+            res = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                kvm.execute_ocu_tool(tool, args),
+            ) => match res {
+                Ok(payload) => payload,
+                Err(_) => ComputerUseResultPayload::failure("kvm_timeout", true),
+            }
+        }
+    }
+
     async fn execute(
         self: &Arc<Self>,
         req: ValidatedComputerUseRequest,
@@ -1063,6 +1151,19 @@ impl ComputerUseManager {
                 cancel_rx,
             )
             .await;
+        }
+        if is_kvm_hardware_tool(&req.tool) {
+            return self
+                .run_kvm_tool(&req.tool, &req.arguments, deadline, cancel_rx)
+                .await;
+        }
+        if is_kvm_routable_ocu_tool(&req.tool)
+            && self.kvm_plugin.as_ref().is_some_and(|k| k.is_kvm_enabled())
+            && !self.has_desktop_ocu_helper().await
+        {
+            return self
+                .run_kvm_tool(&req.tool, &req.arguments, deadline, cancel_rx)
+                .await;
         }
         if is_browser_tool(&req.tool) {
             let _desktop_op_guard =

@@ -6,6 +6,7 @@ mod extension;
 mod file_transfer;
 mod install_report;
 mod instance_lock;
+mod kvm;
 mod local_panel;
 mod local_panel_window;
 mod macos_aidesk_refresh;

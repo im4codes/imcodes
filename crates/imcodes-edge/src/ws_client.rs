@@ -7,6 +7,7 @@ use crate::enrollment::{
 use crate::exec::MachineExecWorker;
 use crate::extension::RemoteDesktopBridge;
 use crate::file_transfer::{handle_file_message, FileTransferState};
+use crate::kvm::KvmPlugin;
 use crate::local_panel::ServerConnectionWarning;
 use crate::port_forward::manager::{ManagerOptions, PortForwardManager};
 use crate::remote_desktop::{
@@ -363,6 +364,7 @@ pub fn is_privileged_command(msg_type: &str) -> bool {
         || msg_type.starts_with("file.")
         || msg_type.starts_with("remote_desktop.")
         || msg_type.starts_with("port_forward.")
+        || msg_type.starts_with("kvm.")
 }
 
 async fn revoke_authority_for_bad_ack(
@@ -374,6 +376,7 @@ async fn revoke_authority_for_bad_ack(
     pf_manager: &PortForwardManager,
     bridge: &Arc<dyn RemoteDesktopBridge>,
     computer_use: Option<&Arc<ComputerUseManager>>,
+    kvm_plugin: Option<&Arc<KvmPlugin>>,
 ) -> InboundDecision {
     eprintln!("imcodes-edge: {reason}");
     let _ = auth_tx.send(false);
@@ -387,6 +390,9 @@ async fn revoke_authority_for_bad_ack(
     }
     pf_manager.close_all("auth_revoked").await;
     bridge.on_auth_revoked();
+    if let Some(kvm) = kvm_plugin {
+        kvm.on_disconnected().await;
+    }
     InboundDecision::Reconnect
 }
 
@@ -526,6 +532,50 @@ pub(crate) async fn handle_inbound_text_frame_with_managers(
     terminal_manager: Option<&MachineTerminalManager>,
     computer_use: Option<&Arc<ComputerUseManager>>,
 ) -> InboundDecision {
+    handle_inbound_text_frame_with_managers_and_kvm(
+        txt,
+        session,
+        auth_tx,
+        auth_rx,
+        cred_shared,
+        cfg,
+        exec_worker,
+        file_state,
+        pf_manager,
+        upgrader,
+        bridge,
+        out_tx,
+        shutdown_tx,
+        is_upgrade_probe,
+        cred_watch_tx,
+        terminal_manager,
+        computer_use,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm(
+    txt: &str,
+    session: &mut SessionAuthState,
+    auth_tx: &watch::Sender<bool>,
+    auth_rx: &watch::Receiver<bool>,
+    cred_shared: &Arc<Mutex<ControlledNodeCredential>>,
+    cfg: &EdgeConfig,
+    exec_worker: &MachineExecWorker,
+    file_state: &Arc<FileTransferState>,
+    pf_manager: &Arc<PortForwardManager>,
+    upgrader: &UpgradeCoordinator,
+    bridge: &Arc<dyn RemoteDesktopBridge>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    shutdown_tx: &watch::Sender<bool>,
+    is_upgrade_probe: bool,
+    cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
+    terminal_manager: Option<&MachineTerminalManager>,
+    computer_use: Option<&Arc<ComputerUseManager>>,
+    kvm_plugin: Option<&Arc<KvmPlugin>>,
+) -> InboundDecision {
     let parsed: Value = match serde_json::from_str(txt) {
         Ok(v) => v,
         Err(_) => return InboundDecision::Continue,
@@ -551,6 +601,7 @@ pub(crate) async fn handle_inbound_text_frame_with_managers(
                 pf_manager,
                 bridge,
                 computer_use,
+                kvm_plugin,
             )
             .await;
         }
@@ -569,6 +620,7 @@ pub(crate) async fn handle_inbound_text_frame_with_managers(
                 pf_manager,
                 bridge,
                 computer_use,
+                kvm_plugin,
             )
             .await;
         }
@@ -584,6 +636,7 @@ pub(crate) async fn handle_inbound_text_frame_with_managers(
                     pf_manager,
                     bridge,
                     computer_use,
+                    kvm_plugin,
                 )
                 .await;
             }
@@ -606,6 +659,7 @@ pub(crate) async fn handle_inbound_text_frame_with_managers(
                 pf_manager,
                 bridge,
                 computer_use,
+                kvm_plugin,
             )
             .await;
         }
@@ -641,6 +695,9 @@ pub(crate) async fn handle_inbound_text_frame_with_managers(
         let _ = write_liveness_lease(cfg);
         if !already_authenticated {
             bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+            if let Some(kvm) = kvm_plugin {
+                kvm.on_authenticated(out_tx.clone(), auth_rx.clone());
+            }
             if !is_upgrade_probe {
                 upgrader.replay_unacked_result_on_connect(out_tx, auth_rx);
             }
@@ -766,6 +823,10 @@ pub(crate) async fn handle_inbound_text_frame_with_managers(
         if let (Some(tx), Some(cred)) = (cred_watch_tx, updated) {
             let _ = tx.send(cred);
         }
+    } else if msg_type.starts_with("kvm.") {
+        if let Some(kvm) = kvm_plugin {
+            let _ = kvm.dispatch_command(msg_type, &parsed, out_tx, auth_rx);
+        }
     } else {
         let _ = bridge.dispatch_command(msg_type, &parsed, out_tx, auth_rx);
     }
@@ -790,9 +851,10 @@ pub fn build_ws_url(server_url: &str, server_id: &str) -> Result<String, String>
     Ok(format!("{ws_scheme}://{host_fmt}{port_part}/api/server/{server_id}/ws"))
 }
 
-pub fn build_advertised_capabilities_for(
+pub fn build_advertised_capabilities_for_with_kvm(
     bridge: &dyn RemoteDesktopBridge,
     posix_edge_supported: bool,
+    kvm_plugin: Option<&KvmPlugin>,
 ) -> Vec<String> {
     let mut caps = vec![
         "controlled-node.safe-self-upgrade.v2".to_string(),
@@ -815,18 +877,40 @@ pub fn build_advertised_capabilities_for(
             caps.push(extra);
         }
     }
+    if let Some(kvm) = kvm_plugin {
+        for extra in kvm.capabilities() {
+            if !caps.contains(&extra) && caps.len() < MAX_AUTH_CAPABILITIES {
+                caps.push(extra);
+            }
+        }
+    }
     caps
 }
 
-pub fn build_advertised_capabilities(bridge: &dyn RemoteDesktopBridge) -> Vec<String> {
-    build_advertised_capabilities_for(
+pub fn build_advertised_capabilities_for(
+    bridge: &dyn RemoteDesktopBridge,
+    posix_edge_supported: bool,
+) -> Vec<String> {
+    build_advertised_capabilities_for_with_kvm(bridge, posix_edge_supported, None)
+}
+
+pub fn build_advertised_capabilities_with_kvm(
+    bridge: &dyn RemoteDesktopBridge,
+    kvm_plugin: Option<&KvmPlugin>,
+) -> Vec<String> {
+    build_advertised_capabilities_for_with_kvm(
         bridge,
         cfg!(any(
             target_os = "windows",
             target_os = "macos",
             target_os = "linux"
         )),
+        kvm_plugin,
     )
+}
+
+pub fn build_advertised_capabilities(bridge: &dyn RemoteDesktopBridge) -> Vec<String> {
+    build_advertised_capabilities_with_kvm(bridge, None)
 }
 
 fn insert_worker_telemetry(frame: &mut Value, bridge: &dyn RemoteDesktopBridge) {
@@ -841,7 +925,11 @@ fn insert_worker_telemetry(frame: &mut Value, bridge: &dyn RemoteDesktopBridge) 
     }
 }
 
-pub fn build_auth_frame(cred: &ControlledNodeCredential, bridge: &dyn RemoteDesktopBridge) -> Value {
+pub fn build_auth_frame_with_kvm(
+    cred: &ControlledNodeCredential,
+    bridge: &dyn RemoteDesktopBridge,
+    kvm_plugin: Option<&KvmPlugin>,
+) -> Value {
     let mut frame = json!({
         "type": "auth",
         "serverId": cred.server_id,
@@ -849,10 +937,14 @@ pub fn build_auth_frame(cred: &ControlledNodeCredential, bridge: &dyn RemoteDesk
         "daemonVersion": DAEMON_VERSION,
         "abiProfile": ABI_PROFILE_EDGE,
         "runtimeArch": runtime_arch(),
-        "capabilities": build_advertised_capabilities(bridge),
+        "capabilities": build_advertised_capabilities_with_kvm(bridge, kvm_plugin),
     });
     insert_worker_telemetry(&mut frame, bridge);
     frame
+}
+
+pub fn build_auth_frame(cred: &ControlledNodeCredential, bridge: &dyn RemoteDesktopBridge) -> Value {
+    build_auth_frame_with_kvm(cred, bridge, None)
 }
 
 pub fn build_heartbeat_frame() -> Value {
@@ -1030,8 +1122,10 @@ async fn finish_shutdown(
     computer_use: &Arc<ComputerUseManager>,
     terminal_manager: &MachineTerminalManager,
     upgrader: &UpgradeCoordinator,
+    kvm_plugin: &Arc<KvmPlugin>,
 ) -> ConnectionExitReason {
     bridge.shutdown();
+    kvm_plugin.shutdown().await;
     exec_worker.cancel_all().await;
     computer_use.cancel_all().await;
     let _ = tokio::time::timeout(
@@ -1075,6 +1169,7 @@ async fn run_connected_ws_loop<S, R, SE, RE>(
     file_state: &Arc<FileTransferState>,
     pf_manager: &Arc<PortForwardManager>,
     upgrader: &UpgradeCoordinator,
+    kvm_plugin: &Arc<KvmPlugin>,
     shutdown_rx: &mut watch::Receiver<bool>,
     shutdown_tx: &watch::Sender<bool>,
     cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
@@ -1110,6 +1205,7 @@ where
     let mut authority_revoked = false;
     let mut failure_reason: Option<&'static str> = None;
     let mut cap_watch = bridge.capability_watch();
+    let mut kvm_cap_watch = kvm_plugin.capability_watch();
     let mut fence_watch = bridge.upgrade_fence_watch();
 
     // Dedicated single-writer task so stalled socket writes (TCP backpressure)
@@ -1242,9 +1338,20 @@ where
                 if cap_changed
                     && *auth_rx.borrow()
                     && !bridge.is_upgrade_blocked()
-                    && build_advertised_capabilities(bridge.as_ref()) != sent_caps
+                    && build_advertised_capabilities_with_kvm(bridge.as_ref(), Some(kvm_plugin.as_ref())) != sent_caps
                 {
                     eprintln!("imcodes-edge: capabilities changed, reconnecting to republish auth frame");
+                    let _ = auth_tx.send(false);
+                    break;
+                }
+            }
+            kvm_cap_changed = kvm_cap_watch.changed() => {
+                if kvm_cap_changed.is_ok()
+                    && *auth_rx.borrow()
+                    && !bridge.is_upgrade_blocked()
+                    && build_advertised_capabilities_with_kvm(bridge.as_ref(), Some(kvm_plugin.as_ref())) != sent_caps
+                {
+                    eprintln!("imcodes-edge: kvm capabilities changed, reconnecting to republish auth frame");
                     let _ = auth_tx.send(false);
                     break;
                 }
@@ -1260,7 +1367,7 @@ where
                         .retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
                         .await;
                     if !bridge.is_upgrade_blocked()
-                        && build_advertised_capabilities(bridge.as_ref()) != sent_caps
+                        && build_advertised_capabilities_with_kvm(bridge.as_ref(), Some(kvm_plugin.as_ref())) != sent_caps
                     {
                         eprintln!("imcodes-edge: capabilities changed after fence release, reconnecting");
                         let _ = auth_tx.send(false);
@@ -1298,7 +1405,7 @@ where
                     Some(Ok(Message::Text(txt))) => {
                         last_inbound = Instant::now();
                         let was_auth = session_auth.authenticated;
-                        let decision = handle_inbound_text_frame_with_managers(
+                        let decision = handle_inbound_text_frame_with_managers_and_kvm(
                             &txt,
                             &mut session_auth,
                             auth_tx,
@@ -1316,6 +1423,7 @@ where
                             cred_watch_tx,
                             Some(terminal_manager.as_ref()),
                             Some(computer_use),
+                            Some(kvm_plugin),
                         )
                         .await;
                         if !was_auth && session_auth.authenticated {
@@ -1461,9 +1569,12 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
 
     let initial_cred = cred_shared.lock().await.clone();
     let exec_worker = MachineExecWorker::with_bound_user(initial_cred.bound_user.clone());
+    let kvm_plugin = Arc::new(KvmPlugin::from_state_dir(Some(cfg.state_dir.clone())));
+    kvm_plugin.probe_if_explicitly_configured().await;
     let mut cu_mgr =
         ComputerUseManager::with_provisioning(cfg.state_dir.clone(), cred_shared.clone())
-            .with_remote_desktop_bridge(Arc::clone(&bridge));
+            .with_remote_desktop_bridge(Arc::clone(&bridge))
+            .with_kvm_plugin(Arc::clone(&kvm_plugin));
     if let Some(coord) = linux_a11y_coord {
         cu_mgr = cu_mgr.with_linux_a11y_coordination(coord);
     }
@@ -1486,13 +1597,13 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
 
     loop {
         if *shutdown_rx.borrow() {
-            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader).await;
+            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin).await;
         }
         if should_exit_superseded_exe(&upgrader) {
             eprintln!(
                 "imcodes-edge: current executable is superseded (.upgrade-old / deleted); exiting WS loop"
             );
-            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader).await;
+            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin).await;
         }
         if let Some(ref tx) = ws_state_tx {
             let _ = tx.send("connecting".to_string());
@@ -1512,7 +1623,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     );
                 }
                 if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms)).await {
-                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
+                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                         .await;
                 }
                 backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
@@ -1528,7 +1639,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                 tokio_tungstenite::connect_async(&ws_url),
             ) => res,
             _ = wait_for_shutdown(&mut shutdown_rx) => {
-                return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader).await;
+                return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin).await;
             }
         };
 
@@ -1555,6 +1666,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                                 &computer_use,
                                 &terminal_manager,
                                 &upgrader,
+                                &kvm_plugin,
                             )
                             .await;
                         }
@@ -1562,8 +1674,8 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                         continue;
                     }
                 });
-                let sent_caps = build_advertised_capabilities(bridge.as_ref());
-                let auth_frame = build_auth_frame(&cred_snapshot, bridge.as_ref());
+                let sent_caps = build_advertised_capabilities_with_kvm(bridge.as_ref(), Some(kvm_plugin.as_ref()));
+                let auth_frame = build_auth_frame_with_kvm(&cred_snapshot, bridge.as_ref(), Some(kvm_plugin.as_ref()));
                 let auth_send_res = tokio::select! {
                     res = ws_sink.send(Message::Text(auth_frame.to_string().into())) => Some(res),
                     _ = wait_for_shutdown(&mut shutdown_rx) => None,
@@ -1573,7 +1685,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                         let _ = auth_tx.send(false);
                         bridge.on_disconnected();
                         pf_manager.close_all("shutdown").await;
-                        return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
+                        return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                             .await;
                     }
                     Some(Err(err)) => {
@@ -1598,6 +1710,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                                 &computer_use,
                                 &terminal_manager,
                                 &upgrader,
+                                &kvm_plugin,
                             )
                             .await;
                         }
@@ -1619,7 +1732,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                         let _ = auth_tx.send(false);
                         bridge.on_disconnected();
                         pf_manager.close_all("shutdown").await;
-                        return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
+                        return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                             .await;
                     }
                     Some(Err(err)) => {
@@ -1638,7 +1751,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                         if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms))
                             .await
                         {
-                            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader).await;
+                            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin).await;
                         }
                         backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                         continue;
@@ -1658,6 +1771,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     &file_state,
                     &pf_manager,
                     &upgrader,
+                    &kvm_plugin,
                     &mut shutdown_rx,
                     &shutdown_tx,
                     cred_watch_tx.as_ref(),
@@ -1679,7 +1793,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                 {
                     ConnectedLoopOutcome::Shutdown => {
                         pf_manager.close_all("shutdown").await;
-                        return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
+                        return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                             .await;
                     }
                     ConnectedLoopOutcome::Disconnected {
@@ -1690,6 +1804,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                 };
 
                 let _ = auth_tx.send(false);
+                kvm_plugin.on_disconnected().await;
                 if let Some(ref tx) = ws_state_tx {
                     let _ = tx.send("disconnected".to_string());
                 }
@@ -1718,11 +1833,12 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                 exec_worker.cancel_all().await;
                 pf_manager.close_all("ws_disconnected").await;
                 if *shutdown_rx.borrow() {
-                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
+                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                         .await;
                 }
                 if let Some(exit) = permanent_close {
                     bridge.shutdown();
+                    kvm_plugin.shutdown().await;
                     return exit;
                 }
             }
@@ -1731,7 +1847,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     eprintln!(
                         "imcodes-edge: current executable is superseded (.upgrade-old / deleted) on ws connect timeout; exiting WS loop"
                     );
-                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
+                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                         .await;
                 }
                 if !*shutdown_rx.borrow() {
@@ -1753,7 +1869,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     WS_CONNECT_TIMEOUT_MS
                 );
                 if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(sleep_ms)).await {
-                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
+                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                         .await;
                 }
                 backoff_ms = next_backoff;
@@ -1764,7 +1880,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     eprintln!(
                         "imcodes-edge: current executable is superseded (.upgrade-old / deleted) on ws connect failure; exiting WS loop"
                     );
-                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
+                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                         .await;
                 }
                 if !*shutdown_rx.borrow() {
@@ -1795,7 +1911,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     eprintln!("imcodes-edge: ws connect failed: {err}");
                 }
                 if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(sleep_ms)).await {
-                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
+                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                         .await;
                 }
                 backoff_ms = next_backoff;
@@ -1812,7 +1928,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
         let (sleep_ms, next_backoff) =
             compute_ws_connect_failure_backoff(backoff_ms, false, None, jitter_pct);
         if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(sleep_ms)).await {
-            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader).await;
+            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin).await;
         }
         backoff_ms = next_backoff;
     }
@@ -4443,6 +4559,9 @@ Connection: close\r\n\r\n"
 
         let tm_for_task = Arc::clone(&terminal_manager);
         let cu_for_task = Arc::new(ComputerUseManager::new());
+        let kvm_for_task = Arc::new(KvmPlugin::from_config(
+            crate::kvm::driver::KvmConfig::with_explicit_url("http://127.0.0.1:0"),
+        ));
         let shutdown_tx_for_task = shutdown_tx.clone();
         let loop_handle = tokio::spawn(async move {
             let mut backoff_ms = INITIAL_BACKOFF_MS;
@@ -4458,6 +4577,7 @@ Connection: close\r\n\r\n"
                 &file_state,
                 &pf_manager,
                 &upgrader,
+                &kvm_for_task,
                 &mut shutdown_rx,
                 &shutdown_tx_for_task,
                 None,
