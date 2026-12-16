@@ -824,6 +824,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       import FilePreviewPane from ${JSON.stringify(resolve(webRoot, 'src/components/FilePreviewPane.tsx'))};
       import { DocShareDialog } from ${JSON.stringify(resolve(webRoot, 'src/components/DocShareDialog.tsx'))};
       import { ChatView } from ${JSON.stringify(resolve(webRoot, 'src/components/ChatView.tsx'))};
+      import { ChatMachinePresenceContext } from ${JSON.stringify(resolve(webRoot, 'src/chat-machine-presence.tsx'))};
       import { MessagePinsBar } from ${JSON.stringify(resolve(webRoot, 'src/components/MessagePinsBar.tsx'))};
       import { SubSessionBar } from ${JSON.stringify(resolve(webRoot, 'src/components/SubSessionBar.tsx'))};
       import { MobileServerMenu } from ${JSON.stringify(resolve(webRoot, 'src/components/MobileServerMenu.tsx'))};
@@ -973,6 +974,17 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 const reqPath = String(msg.path || '/repo/styles-light.css');
                 if (reqPath.includes('missing-shot')) {
                   ws.emit({ type: 'fs.read_response', requestId: reqId, path: reqPath, status: 'error', error: 'ENOENT: image missing' });
+                } else if (reqPath.includes('IMG_2385') || reqPath.includes('IMG_2384')) {
+                  const portraitSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="180" height="390"><rect width="180" height="390" fill="#dbeafe"/><rect x="14" y="24" width="152" height="52" rx="10" fill="#0284c7"/><rect x="14" y="96" width="152" height="240" rx="10" fill="#ffffff"/></svg>';
+                  ws.emit({
+                    type: 'fs.read_response',
+                    requestId: reqId,
+                    path: reqPath,
+                    status: 'ok',
+                    encoding: 'base64',
+                    mimeType: 'image/svg+xml',
+                    content: btoa(portraitSvg),
+                  });
                 } else if (reqPath.endsWith('.png')) {
                   ws.emit({
                     type: 'fs.read_response',
@@ -1688,7 +1700,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     toServerId: 'srv-mini',
                     toSession: 'deck_cd_brain',
                     toProject: 'imcodes',
-                    body: 'Please inspect all Desktop and Mobile dual-theme screenshots under /tmp/.',
+                    body: 'Please inspect ' + String.fromCharCode(96) + 'styles-light.css' + String.fromCharCode(96) + ', [RemoteDesktop: mini | id=mach-mini], and [RemoteDesktop: 211 | id=mach-211] screenshots under /tmp/.',
                     createdAt: nowMs - 95000,
                     expiresAt: nowMs + 3600000,
                   }),
@@ -1712,23 +1724,162 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 },
               },
             ];
+            const machinePresenceValue = {
+              machines: [
+                { id: 'mach-mini', name: 'mini', online: true, os: 'darwin', hostname: 'mini.local', canRemoteDesktop: true, canTerminal: true, capabilities: { remoteDesktop: true, terminal: true } },
+                { id: 'mach-211', name: '211', online: false, os: 'linux', hostname: 'lab-211', canRemoteDesktop: true, canTerminal: true, capabilities: { remoteDesktop: true, terminal: true } },
+              ],
+              servers: [
+                { id: 'mach-mini', name: 'mini', status: 'online' },
+                { id: 'mach-211', name: '211', status: 'offline' },
+              ],
+              onTerminalClick: () => {},
+              terminalLabel: 'Terminal',
+            };
             render(
-              h('div', { style: 'display:flex;flex-direction:column;gap:12px;padding:8px 12px;' },
-                h(ChatView, {
-                  events,
-                  loading: false,
-                  showToolCalls: true,
-                  sessionState: 'idle',
-                  sessionId: 'deck_cd_brain',
-                  sessions: [{ name: 'deck_cd_brain', label: 'Brain', activeModel: 'claude-opus-4-6' }],
-                  ws,
-                  workdir: '/repo',
-                  serverId: 'srv-mini',
-                  onPreviewFile: () => {},
-                  onCloudDocClick: () => {},
-                  onRemoteDesktopClick: () => {},
-                  onCollabJump: () => {},
-                })
+              h(ChatMachinePresenceContext.Provider, { value: machinePresenceValue },
+                h('div', { style: 'display:flex;flex-direction:column;gap:12px;padding:8px 12px;' },
+                  h(ChatView, {
+                    events,
+                    loading: false,
+                    showToolCalls: true,
+                    sessionState: 'idle',
+                    sessionId: 'deck_cd_brain',
+                    sessions: [{ name: 'deck_cd_brain', label: 'Brain', activeModel: 'claude-opus-4-6' }],
+                    ws,
+                    workdir: '/repo',
+                    serverId: 'srv-mini',
+                    onPreviewFile: () => {},
+                    onCloudDocClick: () => {},
+                    onRemoteDesktopClick: () => {},
+                    onCollabJump: () => {},
+                    onQuote: () => {},
+                  })
+                )
+              ),
+              root
+            );
+          } else if (sceneId === '07i-chat-split-and-upload-progress') {
+            const machinePresenceValue = {
+              machines: [
+                { id: 'mach-mini', name: 'mini', online: true, os: 'darwin', hostname: 'mini.local', canRemoteDesktop: true, canTerminal: true, capabilities: { remoteDesktop: true, terminal: true } },
+                { id: 'mach-211', name: '211', online: false, os: 'linux', hostname: 'lab-211', canRemoteDesktop: true, canTerminal: true, capabilities: { remoteDesktop: true, terminal: true } },
+              ],
+              servers: [
+                { id: 'mach-mini', name: 'mini', status: 'online' },
+                { id: 'mach-211', name: '211', status: 'offline' },
+              ],
+              onTerminalClick: () => {},
+              terminalLabel: 'Terminal',
+            };
+            const splitEvents = [
+              {
+                eventId: 'ev-split-2up',
+                type: 'user.message',
+                ts: nowMs - 40000,
+                payload: {
+                  messageOrigin: 'user',
+                  text: '#1:(/tmp/IMG_2385.png) #2:(/tmp/IMG_2384.png) 检查 390px 下两张竖屏截图横向并排、右侧文字对齐且左侧媒体区 <= 120px',
+                },
+              },
+              {
+                eventId: 'ev-remote-parsed',
+                type: 'assistant.text',
+                ts: nowMs - 20000,
+                payload: {
+                  text: '已解析远桌设备 [RemoteDesktop: mini | id=mach-mini]、离线节点 [RemoteDesktop: 211 | id=mach-211] 与未知节点 [RemoteDesktop: lab-box | id=mach-unknown]，关联样式 ' + String.fromCharCode(96) + 'styles-light.css' + String.fromCharCode(96) + '。',
+                },
+              },
+            ];
+            render(
+              h(ChatMachinePresenceContext.Provider, { value: machinePresenceValue },
+                h('div', {
+                  class: opts.mobile ? 'layout layout-mobile' : 'layout',
+                  style: 'min-height:100vh;display:flex;flex-direction:column;justify-content:space-between;background:var(--light-canvas, #0f172a);',
+                },
+                  h('div', { style: 'flex:1;display:flex;flex-direction:column;min-height:0;' },
+                    h(ChatView, {
+                      events: splitEvents,
+                      loading: false,
+                      showToolCalls: true,
+                      messagePinsEnabled: true,
+                      sessionState: 'idle',
+                      sessionId: 'deck_cd_brain',
+                      sessions: [{ name: 'deck_cd_brain', label: 'Brain', activeModel: 'claude-opus-4-6' }],
+                      ws,
+                      workdir: '/repo',
+                      serverId: 'srv-mini',
+                      onPreviewFile: () => {},
+                      onCloudDocClick: () => {},
+                      onRemoteDesktopClick: () => {},
+                      onCollabJump: () => {},
+                      onQuote: () => {},
+                    }),
+                    h('div', { class: 'chat-titlebar', style: 'display:flex;align-items:center;gap:6px;padding:4px 8px;flex-wrap:wrap;' },
+                      h('div', { class: 'task-pair-status-panel is-collapsed' },
+                        h('button', { type: 'button', class: 'task-pair-status-toggle task-pair-status-compact' },
+                          h('span', { class: 'task-pair-status-icons' },
+                            h('span', { class: 'task-pair-status-icon is-running' }, '▶ 1'),
+                            h('span', { class: 'task-pair-status-mobile-label' }, '任务状态')
+                          )
+                        )
+                      )
+                    )
+                  ),
+                  h('div', { class: 'controls-wrapper', style: 'padding:8px;display:flex;flex-direction:column;gap:8px;' },
+                    h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;' },
+                      h('button', { type: 'button', class: 'shortcut-btn shortcut-btn-auto shortcut-btn-auto-audit shortcut-btn-auto-active' },
+                        h('span', { class: 'shortcut-btn-auto-dot', 'aria-hidden': 'true' }),
+                        h('span', { class: 'shortcut-btn-auto-label' }, '审计'),
+                        h('span', { class: 'shortcut-btn-auto-caret', 'aria-hidden': 'true' }, '▾')
+                      ),
+                      h('button', { type: 'button', class: 'shortcut-btn shortcut-btn-auto shortcut-btn-auto-supervised shortcut-btn-auto-active' },
+                        h('span', { class: 'shortcut-btn-auto-dot', 'aria-hidden': 'true' }),
+                        h('span', { class: 'shortcut-btn-auto-label' }, '监督'),
+                        h('span', { class: 'shortcut-btn-auto-caret', 'aria-hidden': 'true' }, '▾')
+                      )
+                    ),
+                    h('div', { class: 'composer-upload-list' },
+                      h('div', { class: 'composer-upload-row composer-upload-row-connecting' },
+                        h('span', { class: 'composer-upload-name' }, 'connecting-shot.png'),
+                        h('span', { class: 'composer-upload-transport composer-upload-transport-connecting' },
+                          h('span', { class: 'composer-upload-transport-signal' }),
+                          'Connecting'
+                        ),
+                        h('button', { type: 'button', class: 'composer-upload-cancel' }, 'Cancel'),
+                        h('div', { class: 'composer-upload-progress-track' }, h('div', { class: 'composer-upload-progress-fill', style: 'width:32%' })),
+                        h('span', { class: 'composer-upload-progress-value' }, '32%'),
+                        h('div', { class: 'composer-upload-stats' }, h('span', null, '240 KB / 750 KB'))
+                      ),
+                      h('div', { class: 'composer-upload-row composer-upload-row-direct' },
+                        h('span', { class: 'composer-upload-name' }, 'direct-video.mov'),
+                        h('span', { class: 'composer-upload-transport composer-upload-transport-direct' },
+                          h('span', { class: 'composer-upload-transport-signal' }),
+                          'Direct'
+                        ),
+                        h('button', { type: 'button', class: 'composer-upload-cancel' }, 'Cancel'),
+                        h('div', { class: 'composer-upload-progress-track' }, h('div', { class: 'composer-upload-progress-fill', style: 'width:68%' })),
+                        h('span', { class: 'composer-upload-progress-value' }, '68%'),
+                        h('div', { class: 'composer-upload-stats' }, h('span', null, '12.4 MB/s'))
+                      ),
+                      h('div', { class: 'composer-upload-row composer-upload-row-relay' },
+                        h('span', { class: 'composer-upload-name' }, 'relay-failed.zip'),
+                        h('span', { class: 'composer-upload-transport composer-upload-transport-relay' },
+                          h('span', { class: 'composer-upload-transport-signal' }),
+                          'Relay'
+                        ),
+                        h('div', { class: 'composer-upload-error-actions' },
+                          h('button', { type: 'button', class: 'composer-upload-retry' }, 'Retry'),
+                          h('button', { type: 'button', class: 'composer-upload-dismiss' }, 'Dismiss')
+                        ),
+                        h('div', { class: 'composer-upload-progress-track' }, h('div', { class: 'composer-upload-progress-fill composer-upload-progress-fill-error', style: 'width:45%' })),
+                        h('span', { class: 'composer-upload-progress-value' }, '45%'),
+                        h('div', { class: 'composer-upload-stats' }, h('span', null, 'Interrupted'))
+                      )
+                    ),
+                    h('div', { class: 'download-transfer-progress', style: 'width:100%' }, h('span', { style: 'width:62%' }))
+                  )
+                )
               ),
               root
             );
@@ -2541,6 +2692,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       { id: '07f-chat-multigrid-expanded', proVariants: [false, true] },
       { id: '07g-mobile-multiline-composer', proVariants: [false, true] },
       { id: '07h-remote-mobile-keyboard-press', proVariants: [false, true] },
+      { id: '07i-chat-split-and-upload-progress', proVariants: [false, true] },
       { id: '08-subsession-daemon-settings', proVariants: [false, true] },
       { id: '08b-daemon-stats-modal', proVariants: [false, true] },
       { id: '08c-server-icon-rail', proVariants: [false, true] },
@@ -3761,6 +3913,67 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               const cleared = await targetKey.evaluate((el) => el.classList.contains('is-key-pressed'));
               expect(cleared, `[07h/${vp.key}] Expected .is-key-pressed to clear after 140ms flash`).toBe(false);
               await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+              await waitFrame();
+            }
+
+            if (sc.id === '07i-chat-split-and-upload-progress') {
+              const runSplitUploadCheck = async (themeLabel: 'light' | 'dark') => {
+                const probe = await page.evaluate(() => {
+                  const mediaPane = document.querySelector('.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-user-media-pane') as HTMLElement | null;
+                  const textPane = document.querySelector('.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-user-text-pane') as HTMLElement | null;
+                  const tiles = mediaPane
+                    ? Array.from(mediaPane.querySelectorAll(':scope > .chat-local-image-preview')).filter((el) => getComputedStyle(el).display !== 'none').map((el) => el.getBoundingClientRect().toJSON())
+                    : [];
+                  const auditBtn = document.querySelector('.shortcut-btn-auto.shortcut-btn-auto-audit.shortcut-btn-auto-active') as HTMLElement | null;
+                  const auditAfter = auditBtn ? getComputedStyle(auditBtn, '::after').backgroundImage + '|' + getComputedStyle(auditBtn, '::after').backgroundColor : '';
+                  const pinsBg = document.querySelector('.message-pins-summary') ? getComputedStyle(document.querySelector('.message-pins-summary')!).backgroundColor : '';
+                  const directChipColor = document.querySelector('.composer-upload-transport-direct') ? getComputedStyle(document.querySelector('.composer-upload-transport-direct')!).color : '';
+                  const connectingChipColor = document.querySelector('.composer-upload-transport-connecting') ? getComputedStyle(document.querySelector('.composer-upload-transport-connecting')!).color : '';
+                  const remoteIconColor = document.querySelector('.chat-remote-desktop-chip:not(.is-offline):not(.is-unknown) .chat-remote-desktop-icon')
+                    ? getComputedStyle(document.querySelector('.chat-remote-desktop-chip:not(.is-offline):not(.is-unknown) .chat-remote-desktop-icon')!).color
+                    : '';
+                  return {
+                    hasSplitMulti: Boolean(mediaPane && textPane),
+                    mediaRect: mediaPane ? mediaPane.getBoundingClientRect().toJSON() : null,
+                    textRect: textPane ? textPane.getBoundingClientRect().toJSON() : null,
+                    tiles,
+                    auditAfter,
+                    pinsBg,
+                    directChipColor,
+                    connectingChipColor,
+                    remoteIconColor,
+                  };
+                });
+                expect(probe.hasSplitMulti, `[07i/${vp.key}/${themeLabel}] Missing 2-image split layout`).toBe(true);
+                expect(probe.tiles, `[07i/${vp.key}/${themeLabel}] Expected 2 visible media tiles`).toHaveLength(2);
+                expect(probe.mediaRect!.height, `[07i/${vp.key}/${themeLabel}] Split 2-image mediaPane height exceeded 120px: ${probe.mediaRect!.height}`).toBeLessThanOrEqual(120);
+                expect(Math.abs(probe.tiles[0]!.top - probe.tiles[1]!.top), `[07i/${vp.key}/${themeLabel}] 2 portrait images stacked vertically instead of 2 columns: ${JSON.stringify(probe.tiles)}`).toBeLessThanOrEqual(2);
+                expect(probe.tiles[1]!.left, `[07i/${vp.key}/${themeLabel}] Tile #2 not right of Tile #1`).toBeGreaterThan(probe.tiles[0]!.left);
+                expect(probe.textRect!.left, `[07i/${vp.key}/${themeLabel}] Text pane not right of mediaPane`).toBeGreaterThanOrEqual(probe.mediaRect!.right - 1);
+                if (themeLabel === 'light') {
+                  expect(probe.auditAfter, `[07i/${vp.key}] Audit pill ::after fell back to dark purple/slate`).not.toMatch(/35,\s*15,\s*51|15,\s*23,\s*42/);
+                  expect(probe.pinsBg, `[07i/${vp.key}] Pins summary leaked dark brown bg`).not.toMatch(/69,\s*39,\s*5|120,\s*53,\s*15/);
+                  expect(probe.directChipColor, `[07i/${vp.key}] Upload direct chip leaked light neon green`).toBe('rgb(22, 101, 52)');
+                  expect(probe.connectingChipColor, `[07i/${vp.key}] Upload connecting chip leaked pale cyan`).toBe('rgb(3, 105, 161)');
+                  expect(probe.remoteIconColor, `[07i/${vp.key}] Online remote desktop icon leaked #6ee7b7`).toBe('rgb(4, 120, 87)');
+                }
+              };
+              await page.evaluate(() => { document.documentElement.setAttribute('data-native-platform', 'ios'); });
+              await waitFrame();
+              await runSplitUploadCheck('light');
+              if (!pro) {
+                await page.screenshot({ path: vp.mobile ? '/tmp/light-final-audit-07i-split-upload-mobile.png' : '/tmp/light-final-audit-07i-split-upload-desktop.png', fullPage: true });
+              }
+              await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+              await waitFrame();
+              await runSplitUploadCheck('dark');
+              if (!pro && vp.mobile) {
+                await page.screenshot({ path: '/tmp/dark-final-audit-07i-split-upload-mobile.png', fullPage: true });
+              }
+              await page.evaluate(() => {
+                document.documentElement.dataset.theme = 'light';
+                document.documentElement.removeAttribute('data-native-platform');
+              });
               await waitFrame();
             }
 

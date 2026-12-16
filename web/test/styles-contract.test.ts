@@ -3668,5 +3668,14 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled)');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled)');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swiping');
+
+    // Split multi-image height <= 120px & Light parity real-device fixes
+    expect(css).toContain('.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-user-media-pane:not(.is-expanded)');
+    expect(lightCss).toContain('html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::after');
+    expect(lightCss).toContain('html[data-theme="light"].pro-unlocked .layout .message-pins-summary');
+    expect(lightCss).toContain('html[data-theme="light"] .chat-remote-desktop-icon');
+    expect(lightCss).toContain('html[data-theme="light"] .composer-upload-transport-connecting');
+    expect(lightCss).toContain('html[data-theme="light"] .composer-upload-transport-direct');
+    expect(lightCss).toContain('html[data-theme="light"] .download-transfer-progress > span');
   });
 });

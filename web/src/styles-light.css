@@ -2160,9 +2160,7 @@ html[data-theme="light"] .chat-tts-settings-select,
 html[data-theme="light"] .chat-tts-settings-voice-preview-btn,
 html[data-theme="light"] .chat-supervision-status-run-toggle,
 html[data-theme="light"] .chat-supervision-status-run-details,
-html[data-theme="light"] .chat-cloud-doc-chip,
-html[data-theme="light"] .chat-remote-desktop-chip,
-html[data-theme="light"] .chat-remote-desktop-action-btn {
+html[data-theme="light"] .chat-cloud-doc-chip {
   background: #f8fafc;
   border-color: var(--light-border);
   color: var(--light-text);
@@ -6222,11 +6220,15 @@ html[data-theme="light"] .pc-app-update-secondary {
 html[data-theme="light"] .pc-app-update-progress,
 html[data-theme="light"] .download-transfer-progress {
   background: #e2e8f0;
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 html[data-theme="light"] .pc-app-update-progress-fill,
-html[data-theme="light"] .download-transfer-progress-fill {
-  background: #0369a1;
+html[data-theme="light"] .download-transfer-progress-fill,
+html[data-theme="light"] .download-transfer-progress > span {
+  background: linear-gradient(90deg, #0284c7, #0369a1);
+  box-shadow: none;
 }
 
 html[data-theme="light"] .daemon-guide-inline-code {
@@ -7745,24 +7747,67 @@ html[data-theme="light"] .composer-delivery-mode.is-queue {
 
 html[data-theme="light"] .composer-upload-transport {
   background: #eef2f6;
+  border-color: rgba(15, 23, 42, 0.14);
   color: #334155;
+}
+
+html[data-theme="light"] .composer-upload-transport-connecting {
+  border-color: rgba(2, 132, 199, 0.36);
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .composer-upload-transport-direct {
+  border-color: rgba(22, 163, 74, 0.38);
+  background: #dcfce7;
+  color: #166534;
 }
 
 html[data-theme="light"] .composer-upload-transport-falling_back,
 html[data-theme="light"] .composer-upload-transport-relay,
 html[data-theme="light"] .composer-upload-transport-recovering {
+  border-color: rgba(217, 119, 6, 0.38);
+  background: #fef3c7;
   color: #92400e;
 }
 
-html[data-theme="light"] .composer-upload-row-connecting,
+html[data-theme="light"] .composer-upload-row-connecting {
+  border-color: rgba(2, 132, 199, 0.24);
+  background: linear-gradient(100deg, rgba(224, 242, 254, 0.72), rgba(255, 255, 255, 0.92));
+}
+
 html[data-theme="light"] .composer-upload-row-direct {
-  background: #ecfdf5;
+  border-color: rgba(22, 163, 74, 0.24);
+  background: linear-gradient(100deg, rgba(220, 252, 231, 0.68), rgba(255, 255, 255, 0.92));
 }
 
 html[data-theme="light"] .composer-upload-row-falling_back,
 html[data-theme="light"] .composer-upload-row-relay,
 html[data-theme="light"] .composer-upload-row-recovering {
-  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.24);
+  background: linear-gradient(100deg, rgba(254, 243, 199, 0.68), rgba(255, 255, 255, 0.92));
+}
+
+html[data-theme="light"] .composer-upload-progress-fill {
+  background: linear-gradient(90deg, #0284c7, #0369a1);
+  box-shadow: none;
+}
+
+html[data-theme="light"] .composer-upload-row-direct .composer-upload-progress-fill {
+  background: linear-gradient(90deg, #16a34a, #15803d);
+  box-shadow: none;
+}
+
+html[data-theme="light"] .composer-upload-row-falling_back .composer-upload-progress-fill,
+html[data-theme="light"] .composer-upload-row-relay .composer-upload-progress-fill,
+html[data-theme="light"] .composer-upload-row-recovering .composer-upload-progress-fill {
+  background: linear-gradient(90deg, #d97706, #b45309);
+  box-shadow: none;
+}
+
+html[data-theme="light"] .composer-upload-progress-fill-error {
+  background: #dc2626 !important;
+  box-shadow: none !important;
 }
 
 html[data-theme="light"] .composer-upload-cancel:hover,
@@ -10965,6 +11010,13 @@ html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) :is(
   .shortcut-btn,
   .controls .btn-attachment-mobile-stacked,
   .chat-titlebar,
+  .message-pins-summary,
+  .chat-session-usage-btn,
+  .chat-tts-control-group,
+  .chat-panel-toggle,
+  .chat-sdk-agents-toggle,
+  .layout .chat-titlebar > .task-pair-status-panel.is-collapsed,
+  .layout .chat-main > .task-pair-status-panel.is-collapsed,
   .chat-pinned-last-sent,
   .chat-scroll-btn,
   .chat-assistant,
@@ -11032,4 +11084,351 @@ html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) :is(
 ) {
   -webkit-backdrop-filter: var(--lg-backdrop) !important;
   backdrop-filter: var(--lg-backdrop) !important;
+}
+
+/* ── 23. High-Specificity Real-Device Light Parity (IMG_2386/2387/2388 + Remote Chips + Upload Progress) ── */
+
+/* Shortcut bar Audit / Supervised pill: never fall back to dark #230f33 / rgba(15,23,42,0.96) ::after */
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto,
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto,
+html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto {
+  --shortcut-auto-primary: #64748b;
+  --shortcut-auto-secondary: #94a3b8;
+  --shortcut-auto-panel: rgba(248, 250, 252, 0.94);
+  --shortcut-auto-scan: rgba(14, 165, 233, 0.14);
+  --shortcut-auto-glow: rgba(14, 165, 233, 0.14);
+  background-color: rgba(255, 255, 255, 0.84);
+  background-image: var(--lg-surface-pill);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #334155;
+  text-shadow: none;
+  box-shadow: var(--lg-shadow-sm);
+}
+
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active,
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active,
+html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active {
+  background-color: rgba(236, 254, 255, 0.92);
+  border-color: rgba(8, 145, 178, 0.42);
+  color: #0e7490;
+  text-shadow: none;
+  box-shadow: var(--lg-shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-supervised,
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-supervised:hover:not(:disabled),
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-supervised,
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-supervised:hover:not(:disabled),
+html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-supervised {
+  --shortcut-auto-primary: #0284c7;
+  --shortcut-auto-secondary: #059669;
+  --shortcut-auto-panel: rgba(236, 254, 255, 0.94);
+  --shortcut-auto-scan: rgba(14, 165, 233, 0.16);
+  --shortcut-auto-glow: rgba(2, 132, 199, 0.18);
+  background-color: #ecfeff;
+  background-image: linear-gradient(175deg, rgba(255, 255, 255, 0.90), rgba(224, 242, 254, 0.86));
+  border-color: rgba(8, 145, 178, 0.44);
+  color: #0e7490;
+  box-shadow: var(--lg-shadow-sm), 0 0 0 0.5px rgba(8, 145, 178, 0.22);
+}
+
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-audit,
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-audit:hover:not(:disabled),
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-audit,
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-audit:hover:not(:disabled),
+html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-audit {
+  --shortcut-auto-primary: #7c3aed;
+  --shortcut-auto-secondary: #d97706;
+  --shortcut-auto-panel: rgba(245, 243, 255, 0.94);
+  --shortcut-auto-scan: rgba(124, 58, 237, 0.14);
+  --shortcut-auto-glow: rgba(124, 58, 237, 0.16);
+  background-color: #f5f3ff;
+  background-image: linear-gradient(175deg, rgba(255, 255, 255, 0.90), rgba(237, 233, 254, 0.88));
+  border-color: rgba(124, 58, 237, 0.42);
+  color: #5b21b6;
+  box-shadow: var(--lg-shadow-sm), 0 0 0 0.5px rgba(124, 58, 237, 0.22);
+}
+
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::before,
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::before,
+html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::before {
+  opacity: 0.42;
+}
+
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::after,
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::after,
+html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::after {
+  background:
+    linear-gradient(105deg, transparent 34%, var(--shortcut-auto-scan) 49%, transparent 64%) 130% 0 / 220% 100% no-repeat,
+    linear-gradient(180deg, rgba(255, 255, 255, 0.72), rgba(255, 255, 255, 0.14)),
+    var(--shortcut-auto-panel);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90);
+}
+
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto .shortcut-btn-auto-label,
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto .shortcut-btn-auto-caret {
+  color: inherit;
+  opacity: 1;
+}
+
+/* Chat top bar pills, pins summary, usage button, TTS control, panel toggles, SDK agent chips & task status badge */
+html[data-theme="light"] .layout .message-pins-summary,
+html[data-theme="light"].pro-unlocked .layout .message-pins-summary {
+  background-color: rgba(255, 251, 235, 0.92);
+  background-image: linear-gradient(175deg, rgba(255, 255, 255, 0.88), rgba(254, 243, 199, 0.76));
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+  box-shadow: var(--lg-shadow-sm);
+}
+
+html[data-theme="light"] .layout .message-pins-summary:hover,
+html[data-theme="light"] .layout .message-pins-bar.expanded .message-pins-summary,
+html[data-theme="light"].pro-unlocked .layout .message-pins-summary:hover,
+html[data-theme="light"].pro-unlocked .layout .message-pins-bar.expanded .message-pins-summary {
+  background-color: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.56);
+  color: #78350f;
+}
+
+html[data-theme="light"] .layout .message-pins-count,
+html[data-theme="light"].pro-unlocked .layout .message-pins-count {
+  color: #92400e;
+}
+
+html[data-theme="light"] .layout .chat-session-usage-btn,
+html[data-theme="light"] .layout .chat-tts-control-group,
+html[data-theme="light"] .layout .chat-panel-toggle,
+html[data-theme="light"] .layout .chat-sdk-agents-toggle,
+html[data-theme="light"].pro-unlocked .layout .chat-session-usage-btn,
+html[data-theme="light"].pro-unlocked .layout .chat-tts-control-group,
+html[data-theme="light"].pro-unlocked .layout .chat-panel-toggle,
+html[data-theme="light"].pro-unlocked .layout .chat-sdk-agents-toggle {
+  background-color: rgba(255, 255, 255, 0.84);
+  background-image: var(--lg-surface-pill);
+  border-color: var(--lg-edge-border);
+  color: var(--light-text);
+  box-shadow: var(--lg-shadow-sm);
+}
+
+html[data-theme="light"] .layout .chat-session-usage-btn:hover,
+html[data-theme="light"] .layout .chat-session-usage-btn:focus-visible,
+html[data-theme="light"] .layout .chat-panel-toggle:hover,
+html[data-theme="light"] .layout .chat-panel-toggle.is-active,
+html[data-theme="light"] .layout .chat-tts-autoread-btn:hover,
+html[data-theme="light"] .layout .chat-tts-autoread-btn:focus-visible,
+html[data-theme="light"] .layout .chat-tts-settings-btn:hover,
+html[data-theme="light"] .layout .chat-tts-settings-btn.is-open,
+html[data-theme="light"].pro-unlocked .layout .chat-session-usage-btn:hover,
+html[data-theme="light"].pro-unlocked .layout .chat-panel-toggle:hover,
+html[data-theme="light"].pro-unlocked .layout .chat-panel-toggle.is-active {
+  background-color: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .layout .chat-tts-autoread-btn,
+html[data-theme="light"] .layout .chat-tts-settings-btn {
+  color: var(--light-text-secondary);
+  border-left-color: rgba(15, 23, 42, 0.10);
+}
+
+html[data-theme="light"] .layout .chat-tts-autoread-btn.is-active {
+  background-color: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .layout .chat-tts-autoread-btn.is-speaking {
+  background-color: #cffafe;
+  color: #0e7490;
+}
+
+html[data-theme="light"] .layout .chat-tts-control-group:has(.chat-tts-autoread-btn.is-active),
+html[data-theme="light"] .layout .chat-tts-control-group:has(.chat-tts-autoread-btn.is-speaking) {
+  border-color: rgba(2, 132, 199, 0.46);
+}
+
+html[data-theme="light"] .layout .chat-sdk-agents-toggle.active,
+html[data-theme="light"] .layout .chat-sdk-agents-toggle.active:hover {
+  background-color: #ecfdf5;
+  background-image: linear-gradient(175deg, rgba(255, 255, 255, 0.88), rgba(209, 250, 229, 0.78));
+  border-color: rgba(5, 150, 105, 0.40);
+  color: #065f46;
+}
+
+html[data-theme="light"] .layout .chat-sdk-agents-badge-zero,
+html[data-theme="light"].pro-unlocked .layout .chat-sdk-agents-badge-zero {
+  background-color: rgba(226, 232, 240, 0.92);
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  color: #334155;
+}
+
+html[data-theme="light"] .layout .chat-titlebar > .task-pair-status-panel.is-collapsed,
+html[data-theme="light"] .layout .chat-main > .task-pair-status-panel.is-collapsed,
+html[data-theme="light"].pro-unlocked .layout .chat-titlebar > .task-pair-status-panel.is-collapsed,
+html[data-theme="light"].pro-unlocked .layout .chat-main > .task-pair-status-panel.is-collapsed {
+  background-color: rgba(255, 255, 255, 0.86);
+  background-image: var(--lg-surface-pill);
+  border-color: var(--lg-edge-border);
+  color: var(--light-text);
+  box-shadow: var(--lg-shadow-sm);
+}
+
+html[data-theme="light"] .layout .chat-titlebar > .task-pair-status-panel.is-mobile.is-collapsed .task-pair-status-compact {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .task-pair-status-compact,
+html[data-theme="light"] .layout .task-pair-status-mobile-label {
+  color: var(--light-text);
+}
+
+/* Collab cards + inline code + Task Pair event card contrast + Parsed Remote Desktop chips */
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-collab-card,
+html[data-theme="light"].pro-unlocked .chat-view:not(.chat-view-preview) .chat-collab-card {
+  background-color: rgba(255, 255, 255, 0.84);
+  background-image: var(--lg-surface);
+  border-color: rgba(2, 132, 199, 0.24);
+  border-left-color: #0284c7;
+  color: var(--light-text);
+  box-shadow: var(--lg-shadow);
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-collab-card-header {
+  border-bottom-color: rgba(15, 23, 42, 0.08);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-collab-card-body,
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-collab-card-detail-text {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) :is(.chat-collab-card, .delegation-reply-card, .peer-audit-result-card) :not(pre) > code,
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-collab-card-detail-row code,
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-collab-card .chat-inline-code {
+  background-color: #e8eff7;
+  border: 1px solid rgba(15, 23, 42, 0.13);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-collab-card pre,
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-collab-card pre code,
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-collab-card-raw {
+  background-color: #f4f7fb;
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .task-pair-event-card,
+html[data-theme="light"].pro-unlocked .chat-view:not(.chat-view-preview) .task-pair-event-card {
+  background-color: rgba(255, 255, 255, 0.84);
+  background-image: var(--lg-surface);
+  border-color: var(--lg-edge-border);
+  border-left-color: var(--task-pair-status-border, #0284c7);
+  color: var(--light-text);
+  box-shadow: var(--lg-shadow);
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-task strong {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-toggle:hover .task-pair-chip-task strong {
+  color: #075985;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-title-preview-icon {
+  color: #0369a1;
+  opacity: 1;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-chip,
+html[data-theme="light"] .chat-remote-desktop-chip {
+  background-color: #ecfdf5;
+  background-image: linear-gradient(170deg, rgba(255, 255, 255, 0.90), rgba(209, 250, 229, 0.82));
+  border-color: rgba(5, 150, 105, 0.42);
+  color: #065f46;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-chip:hover:not(:disabled),
+html[data-theme="light"] .chat-remote-desktop-chip:hover:not(:disabled) {
+  background-color: #d1fae5;
+  background-image: none;
+  border-color: rgba(5, 150, 105, 0.68);
+  color: #064e3b;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-chip .chat-remote-desktop-icon,
+html[data-theme="light"] .chat-remote-desktop-icon {
+  color: #047857;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-chip.is-offline,
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-chip.is-unknown,
+html[data-theme="light"] .chat-remote-desktop-chip.is-offline,
+html[data-theme="light"] .chat-remote-desktop-chip.is-unknown {
+  background-color: #f1f5f9;
+  background-image: none;
+  border-color: rgba(100, 116, 139, 0.36);
+  color: #334155;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-chip.is-offline:hover:not(:disabled),
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-chip.is-unknown:hover:not(:disabled),
+html[data-theme="light"] .chat-remote-desktop-chip.is-offline:hover:not(:disabled),
+html[data-theme="light"] .chat-remote-desktop-chip.is-unknown:hover:not(:disabled) {
+  background-color: #e2e8f0;
+  border-color: rgba(71, 85, 105, 0.56);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-chip.is-offline .chat-remote-desktop-icon,
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-chip.is-unknown .chat-remote-desktop-icon,
+html[data-theme="light"] .chat-remote-desktop-chip.is-offline .chat-remote-desktop-icon,
+html[data-theme="light"] .chat-remote-desktop-chip.is-unknown .chat-remote-desktop-icon {
+  color: #475569;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-chip:disabled,
+html[data-theme="light"] .chat-remote-desktop-chip:disabled {
+  opacity: 0.78;
+}
+
+html[data-theme="light"] .chat-remote-desktop-label {
+  color: inherit;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-action-btn,
+html[data-theme="light"] .chat-remote-desktop-action-btn {
+  background-color: #f8fafc;
+  border-color: rgba(5, 150, 105, 0.36);
+  color: #047857;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-action-btn:hover,
+html[data-theme="light"] .chat-remote-desktop-action-btn:hover,
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-remote-desktop-action-btn.is-copied,
+html[data-theme="light"] .chat-remote-desktop-action-btn.is-copied {
+  background-color: #d1fae5;
+  border-color: rgba(5, 150, 105, 0.68);
+  color: #065f46;
+}
+
+html[data-theme="light"] .chat-remote-desktop-action-btn:focus-visible {
+  outline: 1.5px solid #047857;
+  outline-offset: 1px;
+}
+
+html[data-theme="light"] .chat-remote-desktop-actions-wrap:has(> .chat-remote-desktop-chip:is(.is-offline, .is-unknown)) .chat-remote-desktop-action-btn {
+  border-color: rgba(100, 116, 139, 0.34);
+  color: #334155;
+}
+
+html[data-theme="light"] .chat-remote-desktop-actions-wrap:has(> .chat-remote-desktop-chip:is(.is-offline, .is-unknown)) .chat-remote-desktop-action-btn:hover {
+  background-color: #e2e8f0;
+  border-color: rgba(71, 85, 105, 0.56);
+  color: #0f172a;
 }
