@@ -5328,7 +5328,52 @@ html[data-theme="light"] button.quick-agent-delegation-preset.active {
   box-shadow: none;
 }
 
-html[data-theme="light"] .p2p-mode-btn-solo,
+html[data-theme="light"] .p2p-mode-btn-solo {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text) !important;
+}
+
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="245, 158, 11"],
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="#f59e0b"] {
+  color: #b45309 !important;
+}
+
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="59, 130, 246"],
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="#3b82f6"] {
+  color: #1d4ed8 !important;
+}
+
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="6, 182, 212"],
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="#06b6d4"] {
+  color: #0e7490 !important;
+}
+
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="167, 139, 250"],
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="#a78bfa"] {
+  color: #6d28d9 !important;
+}
+
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="34, 197, 94"],
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="#22c55e"] {
+  color: #15803d !important;
+}
+
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="148, 163, 184"],
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="#94a3b8"] {
+  color: #475569 !important;
+}
+
+html[data-theme="light"] .shortcut-btn[style*="249, 115, 22"],
+html[data-theme="light"] .shortcut-btn[style*="#f97316"] {
+  color: #c2410c !important;
+}
+
+html[data-theme="light"] .shortcut-btn[style*="56, 189, 248"],
+html[data-theme="light"] .shortcut-btn[style*="#38bdf8"] {
+  color: #0369a1 !important;
+}
+
 html[data-theme="light"] .p2p-settings-btn,
 html[data-theme="light"] .p2p-dropdown-round,
 html[data-theme="light"] .discussions-copy-btn,
@@ -5347,7 +5392,7 @@ html[data-theme="light"] .p2p-dropdown-tab.menu-item-active,
 html[data-theme="light"] .discussions-copy-menu-item:hover {
   background: #e0f2fe;
   border-color: rgba(2, 132, 199, 0.42);
-  color: #0369a1;
+  color: #0369a1 !important;
 }
 
 html[data-theme="light"].pro-unlocked .discussions-list,

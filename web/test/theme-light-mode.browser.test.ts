@@ -788,7 +788,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     }
   });
 
-  it('mounts real Preact TSX pages, dialogs, drawers, menus, and dark stages across Desktop/Mobile & Regular/Pro in Light and Dark modes without regression', { timeout: 180000 }, async () => {
+  it('mounts real Preact TSX pages, dialogs, drawers, menus, and dark stages across Desktop/Mobile & Regular/Pro in Light and Dark modes without regression', { timeout: 300000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -850,6 +850,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       import { SdkModeRecommendation } from ${JSON.stringify(resolve(webRoot, 'src/components/SdkModeRecommendation.tsx'))};
       import { QwenCodingPlanHint } from ${JSON.stringify(resolve(webRoot, 'src/components/QwenCodingPlanHint.tsx'))};
       import { ProPrestigeButton } from ${JSON.stringify(resolve(webRoot, 'src/components/ProBadge.tsx'))};
+      import { SessionControls } from ${JSON.stringify(resolve(webRoot, 'src/components/SessionControls.tsx'))};
+      import { TeamManagementPanel } from ${JSON.stringify(resolve(webRoot, 'src/components/TeamManagementPanel.tsx'))};
+      import { MEMORY_WS } from ${JSON.stringify(resolve(sharedDir, 'memory-ws.ts'))};
+      import { MEMORY_FEATURE_FLAGS_BY_NAME, memoryFeatureFlagEnvKey } from ${JSON.stringify(resolve(sharedDir, 'feature-flags.ts'))};
       import { globalTaskModeStore } from ${JSON.stringify(resolve(webRoot, 'src/global-task-mode-store.ts'))};
       import { buildCollabInboundMessageText } from ${JSON.stringify(resolve(sharedDir, 'cross-server-collab.ts'))};
 
@@ -966,6 +970,53 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 });
               } else if (type === 'openspec.auto_deliver.list') {
                 ws.emit({ type: 'openspec.auto_deliver.list_response', requestId: reqId, rows: [] });
+              } else if (type === MEMORY_WS.PERSONAL_QUERY) {
+                ws.emit({
+                  type: MEMORY_WS.PERSONAL_RESPONSE,
+                  requestId: reqId,
+                  stats: { totalRecords: 2, matchedRecords: 2, latestUpdatedAt: Date.now() - 10000, localUnavailable: false },
+                  records: [{ id: 'mem-loc-1', summary: 'Light-mode contrast threshold >= 4.5:1 enforced across all controls.', scope: 'personal', projectionClass: 'durable_memory_candidate', projectId: 'github.com/im4codes/imcodes', updatedAt: Date.now() - 15000 }],
+                  pendingRecords: [],
+                  projects: [{ projectId: 'github.com/im4codes/imcodes', displayName: 'imcodes', recordCount: 2, latestUpdatedAt: Date.now() - 15000 }],
+                });
+              } else if (type === MEMORY_WS.FEATURES_QUERY) {
+                const flags = Object.values(MEMORY_FEATURE_FLAGS_BY_NAME);
+                ws.emit({
+                  type: MEMORY_WS.FEATURES_RESPONSE,
+                  requestId: reqId,
+                  records: flags.map((flag) => ({
+                    flag,
+                    enabled: true,
+                    requested: true,
+                    source: 'config',
+                    envKey: memoryFeatureFlagEnvKey(flag),
+                    dependencies: [],
+                    dependencyBlocked: [],
+                    disabledBehavior: 'Disabled when turned off.',
+                  })),
+                });
+              } else if (type === MEMORY_WS.PREF_QUERY) {
+                ws.emit({ type: MEMORY_WS.PREF_RESPONSE, requestId: reqId, records: [{ id: 'pref-1', category: 'ui', state: 'active', text: 'Preserve dark stages in light theme.', content: 'Preserve dark stages in light theme.', updatedAt: Date.now() - 20000 }] });
+              } else if (type === MEMORY_WS.SKILL_QUERY) {
+                ws.emit({ type: MEMORY_WS.SKILL_RESPONSE, requestId: reqId, entries: [] });
+              } else if (type === MEMORY_WS.OBSERVATION_QUERY) {
+                ws.emit({ type: MEMORY_WS.OBSERVATION_RESPONSE, requestId: reqId, records: [] });
+              } else if (type === MEMORY_WS.MCP_STATUS_QUERY) {
+                ws.emit({
+                  type: MEMORY_WS.MCP_STATUS_RESPONSE,
+                  requestId: reqId,
+                  updatedAt: Date.now(),
+                  providers: [
+                    { providerId: 'claude-code-sdk', status: 'healthy', enabled: true, toolCallsCount: 14, lastSeenAt: Date.now() - 5000 },
+                    { providerId: 'codex-sdk', status: 'healthy', enabled: true, toolCallsCount: 9, lastSeenAt: Date.now() - 8000 },
+                  ],
+                  toolFamilies: [
+                    { family: 'memory', enabled: true, allowedProviders: ['claude-code-sdk', 'codex-sdk'] },
+                  ],
+                  recentCalls: [
+                    { id: 'mc-1', providerId: 'claude-code-sdk', toolName: 'search_memory', status: 'ok', durationMs: 18, occurredAt: Date.now() - 12000, family: 'memory' },
+                  ],
+                });
               }
             }, 0);
           },
@@ -1212,7 +1263,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               ),
               root
             );
-          } else if (sceneId === '05-global-tasks-supervision') {
+          } else if (sceneId === '05-global-task-mode') {
             globalTaskModeStore.setState({
               connected: true,
               connecting: false,
@@ -1228,6 +1279,13 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 m1: { completedCount: 53, avgDurationMs: 260000 },
               },
             });
+            render(
+              h('div', { style: 'min-height:100vh;display:flex;flex-direction:column;' },
+                h(GlobalTaskModeView, { onExit: () => {}, onJumpToSession: () => {}, proUnlocked: Boolean(opts.pro) })
+              ),
+              root
+            );
+          } else if (sceneId === '05c-supervision-console') {
             const supState = {
               scope: { kind: 'main', serverId: 'srv-mini', sessionName: 'deck_cd_brain' },
               subscriptionId: 'sub-1',
@@ -1283,18 +1341,15 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               error: null,
             };
             render(
-              h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '1fr 380px') + ';gap:14px;' },
-                h(GlobalTaskModeView, { onExit: () => {}, onJumpToSession: () => {}, proUnlocked: Boolean(opts.pro) }),
-                h('div', { style: 'position:relative;min-height:520px;' },
-                  h(SupervisionTaskConsoleView, {
-                    state: supState,
-                    mobile: Boolean(opts.mobile),
-                    width: opts.mobile ? 370 : 380,
-                    maxWidth: 420,
-                    onClose: () => {},
-                    onNavigateSession: () => {},
-                  })
-                )
+              h('div', { style: 'position:relative;min-height:560px;padding:12px;' },
+                h(SupervisionTaskConsoleView, {
+                  state: supState,
+                  mobile: Boolean(opts.mobile),
+                  width: opts.mobile ? 370 : 420,
+                  maxWidth: 460,
+                  onClose: () => {},
+                  onNavigateSession: () => {},
+                })
               ),
               root
             );
@@ -1311,28 +1366,32 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               }),
               root
             );
-          } else if (sceneId === '06-cloud-docs-files') {
+          } else if (sceneId === '06a-cloud-docs') {
             render(
-              h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '1fr 1fr') + ';gap:14px;padding:12px;' },
-                h(CloudDocsPanel, { initialTab: 'recent', companionAccounts: [], primaryAccount: { id: 'u-1', name: 'k1' } }),
-                h('div', { class: 'fb-preview-panel', style: 'min-height:460px;border:1px solid var(--light-border,rgba(148,163,184,0.2));border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:8px;' },
-                  h(FileBrowser, {
-                    ws,
-                    mode: 'file-single',
-                    initialPath: '/repo',
-                    serverId: 'srv-mini',
-                    layout: 'panel',
-                    hideFooter: true,
-                    autoPreviewPreferDiff: true,
-                    initialPreview: {
-                      status: 'ok',
-                      path: '/repo/styles-light.css',
-                      content: 'html[data-theme="light"] .old { color: #334155; }',
-                      diff: sampleDiff,
-                      diffHtml: sampleDiffHtml,
-                    },
-                  })
-                )
+              h('div', { style: 'padding:12px;display:flex;flex-direction:column;gap:12px;' },
+                h(CloudDocsPanel, { initialTab: 'recent', companionAccounts: [], primaryAccount: { id: 'u-1', name: 'k1' } })
+              ),
+              root
+            );
+          } else if (sceneId === '06b-file-browser-diff') {
+            render(
+              h('div', { class: 'fb-preview-panel', style: 'min-height:460px;margin:12px;border:1px solid var(--light-border,rgba(148,163,184,0.2));border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:8px;' },
+                h(FileBrowser, {
+                  ws,
+                  mode: 'file-single',
+                  initialPath: '/repo',
+                  serverId: 'srv-mini',
+                  layout: 'panel',
+                  hideFooter: true,
+                  autoPreviewPreferDiff: true,
+                  initialPreview: {
+                    status: 'ok',
+                    path: '/repo/styles-light.css',
+                    content: 'html[data-theme="light"] .old { color: #334155; }',
+                    diff: sampleDiff,
+                    diffHtml: sampleDiffHtml,
+                  },
+                })
               ),
               root
             );
@@ -1364,29 +1423,115 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 },
               },
               {
+                eventId: 'ev-tool-1',
+                type: 'tool.call',
+                ts: nowMs - 65000,
+                payload: { tool: 'Read', input: 'web/src/styles-light.css' },
+              },
+              {
+                eventId: 'ev-tool-1r',
+                type: 'tool.result',
+                ts: nowMs - 64000,
+                payload: { tool: 'Read', ok: true, output: 'OK' },
+              },
+              {
+                eventId: 'ev-asst-1',
+                type: 'assistant.text',
+                ts: nowMs - 40000,
+                payload: { text: 'Verified inline cards, split folded user bubble with error retry, pins bar, and code blocks match regular chat typography.' },
+              },
+            ];
+            render(
+              h('div', { style: 'display:flex;flex-direction:column;gap:12px;' },
+                h('header', { class: 'session-header', style: 'position:relative;z-index:20;display:flex;justify-content:space-between;align-items:center;padding:8px 12px;margin-bottom:156px;' },
+                  h('div', { style: 'display:flex;gap:8px;align-items:center;' },
+                    h('span', { class: 'session-title' }, 'deck_cd_brain'),
+                    h(ProPrestigeButton, { proUnlocked: Boolean(opts.pro), onClick: () => {} })
+                  ),
+                  h('div', { style: 'display:flex;gap:8px;align-items:center;' },
+                    h(MessagePinsBar, {
+                      pins: [
+                        { id: 'pin-1', serverId: 'srv-mini', sessionName: 'deck_cd_brain', eventId: 'ev-asst-1', eventType: 'assistant.text', text: 'Keep dark remote desktop stages untouched.', createdAt: nowMs - 50000 },
+                      ],
+                      currentSessionName: 'deck_cd_brain',
+                      onLocate: () => {},
+                      onUnpin: () => {},
+                    }),
+                    h(FontPrefsDropdown, { prefs: DEFAULT_CHAT_FONT, onChange: () => {} })
+                  )
+                ),
+                h(ChatView, {
+                  events,
+                  loading: false,
+                  showToolCalls: false,
+                  sessionState: 'idle',
+                  sessionId: 'deck_cd_brain',
+                  sessions: [{ name: 'deck_cd_brain', label: 'Brain', activeModel: 'claude-opus-4-6' }],
+                  ws,
+                  workdir: '/repo',
+                  serverId: 'srv-mini',
+                  onPreviewFile: () => {},
+                  onCloudDocClick: () => {},
+                  onRemoteDesktopClick: () => {},
+                  onCollabJump: () => {},
+                }),
+                h('div', { style: 'padding:0 12px 16px;display:flex;flex-direction:column;gap:10px;' },
+                  h(SdkModeRecommendation, { agentType: 'claude-code-sdk' }),
+                  h(QwenCodingPlanHint, { selected: true })
+                )
+              ),
+              root
+            );
+          } else if (sceneId === '07b-chat-cards-folds') {
+            const longPrompt = Array.from({ length: 16 }, (_, i) => 'Line ' + (i + 1) + ': Verify single-column folded edge contrast across user, agent, pending, and failed bubbles.').join('\\n');
+            const events = [
+              {
                 eventId: 'ev-user-text',
                 type: 'user.message',
                 ts: nowMs - 140000,
-                payload: { text: longPrompt, origin: 'user' },
+                payload: { text: longPrompt, messageOrigin: 'user' },
               },
               {
                 eventId: 'ev-agent-text',
                 type: 'user.message',
                 ts: nowMs - 120000,
-                payload: { text: longPrompt, origin: 'agent' },
+                payload: { text: longPrompt, messageOrigin: 'agent' },
               },
               {
                 eventId: 'ev-user-pending',
                 type: 'user.message',
                 ts: nowMs - 110000,
-                payload: { text: longPrompt, origin: 'user', pending: true },
+                payload: { text: longPrompt, messageOrigin: 'user', pending: true },
               },
               {
                 eventId: 'ev-user-failed',
                 type: 'user.message',
                 ts: nowMs - 105000,
-                payload: { text: longPrompt, origin: 'user', failed: true, failureReason: 'Network timeout' },
+                payload: { text: longPrompt, messageOrigin: 'user', failed: true, failureReason: 'Network timeout' },
               },
+            ];
+            render(
+              h('div', { style: 'display:flex;flex-direction:column;gap:12px;padding:8px 12px;' },
+                h(ChatView, {
+                  events,
+                  loading: false,
+                  showToolCalls: true,
+                  sessionState: 'idle',
+                  sessionId: 'deck_cd_brain',
+                  sessions: [{ name: 'deck_cd_brain', label: 'Brain', activeModel: 'claude-opus-4-6' }],
+                  ws,
+                  workdir: '/repo',
+                  serverId: 'srv-mini',
+                  onPreviewFile: () => {},
+                  onCloudDocClick: () => {},
+                  onRemoteDesktopClick: () => {},
+                  onCollabJump: () => {},
+                })
+              ),
+              root
+            );
+          } else if (sceneId === '07c-chat-cards-collab-brief') {
+            const events = [
               {
                 eventId: 'ev-collab-1',
                 type: 'user.message',
@@ -1426,48 +1571,13 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   checklist: { total: 2, implemented: 2, audited: 1 },
                 },
               },
-              {
-                eventId: 'ev-tool-1',
-                type: 'tool.call',
-                ts: nowMs - 65000,
-                payload: { tool: 'Read', input: 'web/src/styles-light.css' },
-              },
-              {
-                eventId: 'ev-tool-1r',
-                type: 'tool.result',
-                ts: nowMs - 64000,
-                payload: { tool: 'Read', ok: true, output: 'OK' },
-              },
-              {
-                eventId: 'ev-asst-1',
-                type: 'assistant.text',
-                ts: nowMs - 40000,
-                payload: { text: 'Verified inline cards, folded user bubbles, pins bar, and code blocks match regular chat typography.' },
-              },
             ];
             render(
-              h('div', { style: 'display:flex;flex-direction:column;gap:12px;' },
-                h('header', { class: 'session-header', style: 'display:flex;justify-content:space-between;align-items:center;padding:8px 12px;' },
-                  h('div', { style: 'display:flex;gap:8px;align-items:center;' },
-                    h('span', { class: 'session-title' }, 'deck_cd_brain'),
-                    h(ProPrestigeButton, { proUnlocked: Boolean(opts.pro), onClick: () => {} })
-                  ),
-                  h('div', { style: 'display:flex;gap:8px;align-items:center;' },
-                    h(MessagePinsBar, {
-                      pins: [
-                        { id: 'pin-1', serverId: 'srv-mini', sessionName: 'deck_cd_brain', eventId: 'ev-asst-1', eventType: 'assistant.text', text: 'Keep dark remote desktop stages untouched.', createdAt: nowMs - 50000 },
-                      ],
-                      currentSessionName: 'deck_cd_brain',
-                      onLocate: () => {},
-                      onUnpin: () => {},
-                    }),
-                    h(FontPrefsDropdown, { prefs: DEFAULT_CHAT_FONT, onChange: () => {} })
-                  )
-                ),
+              h('div', { style: 'display:flex;flex-direction:column;gap:12px;padding:8px 12px;' },
                 h(ChatView, {
                   events,
                   loading: false,
-                  showToolCalls: false,
+                  showToolCalls: true,
                   sessionState: 'idle',
                   sessionId: 'deck_cd_brain',
                   sessions: [{ name: 'deck_cd_brain', label: 'Brain', activeModel: 'claude-opus-4-6' }],
@@ -1478,11 +1588,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   onCloudDocClick: () => {},
                   onRemoteDesktopClick: () => {},
                   onCollabJump: () => {},
-                }),
-                h('div', { style: 'padding:0 12px 16px;display:flex;flex-direction:column;gap:10px;' },
-                  h(SdkModeRecommendation, { agentType: 'claude-code-sdk' }),
-                  h(QwenCodingPlanHint, { selected: true })
-                )
+                })
               ),
               root
             );
@@ -1514,6 +1620,26 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           } else if (sceneId === '08-subsession-daemon-settings') {
             render(
               h('div', { style: 'display:flex;flex-direction:column;gap:14px;padding:12px;' },
+                h('div', { class: 'session-header', style: 'display:flex;align-items:center;gap:8px;position:relative;z-index:20;' },
+                  h('div', { class: 'mobile-server-switcher-wrap' },
+                    h('button', { type: 'button', class: 'btn btn-secondary', style: 'min-height:32px;' }, 'mini ▾'),
+                    h(MobileServerMenu, { footer: h('span', null, 'zh-CN') },
+                      h('button', { class: 'mobile-server-menu-item active' }, 'mini (macOS)'),
+                      h('button', { class: 'mobile-server-menu-item' }, '211 (Offline)'),
+                      h(MobileSharedEntriesMenu, {
+                        entries: [
+                          { id: 'sh-invite-1', serverId: 'srv-remote', serverName: 'shared-lab', target: { kind: 'main', sessionName: 'deck_lab_brain' }, targetLabel: 'Lab Brain', role: 'participant', status: 'active' },
+                        ],
+                        groupServers: [
+                          { id: 'srv-remote', name: 'shared-lab', isOwner: false, blockMyPrivateDevices: false },
+                        ],
+                        onOpen: () => {},
+                        onRefresh: () => {},
+                        onTogglePrivateDeviceBlock: () => {},
+                      })
+                    )
+                  )
+                ),
                 h(SubSessionBar, {
                   subSessions,
                   openIds: new Set(['deck_sub_4y0g3g5t']),
@@ -1529,22 +1655,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   onHistory: () => {},
                   serverId: 'srv-mini',
                   daemonBadgeState: 'online',
-                }),
-                h(MobileServerMenu, { footer: h('span', null, 'zh-CN') },
-                  h('button', { class: 'mobile-server-menu-item active' }, 'mini (macOS)'),
-                  h('button', { class: 'mobile-server-menu-item' }, '211 (Offline)'),
-                  h(MobileSharedEntriesMenu, {
-                    entries: [
-                      { id: 'sh-invite-1', serverId: 'srv-remote', serverName: 'shared-lab', target: { kind: 'main', sessionName: 'deck_lab_brain' }, targetLabel: 'Lab Brain', role: 'participant', status: 'active' },
-                    ],
-                    groupServers: [
-                      { id: 'srv-remote', name: 'shared-lab', isOwner: false, blockMyPrivateDevices: false },
-                    ],
-                    onOpen: () => {},
-                    onRefresh: () => {},
-                    onTogglePrivateDeviceBlock: () => {},
-                  })
-                )
+                })
               ),
               root
             );
@@ -1591,7 +1702,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 },
               });
             }, 15);
-          } else if (sceneId === '09-peer-skills-cron-discussions') {
+          } else if (sceneId === '09-peer-skills-supervision') {
             const pinnedCtx = {
               serverId: 'srv-mini',
               ws,
@@ -1602,8 +1713,18 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               onSelectSession: () => {},
               onSelectSubSession: () => {},
             };
+            const scQuickData = {
+              data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+              loaded: true,
+              recordHistory: () => {},
+              refresh: () => {},
+              addCommand: () => {},
+              addPhrase: () => {},
+              removeCommand: () => {},
+              removePhrase: () => {},
+            };
             render(
-              h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '320px 1fr 1fr') + ';gap:14px;padding:12px;' },
+              h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '300px 1fr 1fr') + ';gap:14px;padding:12px;' },
                 h(Sidebar, { collapsed: false, serverId: 'srv-mini', pinnedPanels: [] },
                   h(SessionTree, {
                     serverId: 'srv-mini',
@@ -1626,15 +1747,26 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     ctx: pinnedCtx,
                   })
                 ),
-                h('div', { style: 'display:flex;flex-direction:column;gap:12px;' },
-                  h('div', { class: 'menu-dropdown menu-dropdown-auto', style: 'position:static;display:block;' },
-                    h('button', { type: 'button', class: 'menu-item' }, '○ 关闭监督'),
-                    h('button', { type: 'button', class: 'menu-item menu-item-active' }, '● 自动监督 + 审计'),
-                    h('div', { class: 'menu-divider' }),
-                    h('button', { type: 'button', class: 'menu-item' }, '指定审计官'),
-                    h('button', { type: 'button', class: 'menu-item', disabled: true }, '暂停（只读权限）'),
-                    h('div', { class: 'menu-divider' }),
-                    h('button', { type: 'button', class: 'menu-item' }, '监督与审计设置')
+                h('div', { style: 'display:flex;flex-direction:column;gap:14px;' },
+                  h('div', { style: 'padding-top:260px;padding-bottom:60px;position:relative;' },
+                    h(SessionControls, {
+                      ws,
+                      activeSession: {
+                        name: 'deck_cd_brain',
+                        project: 'imcodes',
+                        role: 'brain',
+                        agentType: 'claude-code-sdk',
+                        state: 'idle',
+                        runtimeType: 'transport',
+                        projectDir: '/repo',
+                        automaticSupervision: { mode: 'supervised_audit' },
+                      },
+                      quickData: scQuickData,
+                      sessions: mainSessions,
+                      subSessions,
+                      serverId: 'srv-mini',
+                      onSettings: () => {},
+                    })
                   ),
                   h(PeerAuditAuditorChooser, {
                     api: {
@@ -1672,10 +1804,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           } else if (sceneId === '09b-cron-discussions-usage') {
             render(
               h('div', { style: 'display:grid;grid-template-columns:' + (opts.mobile ? '1fr' : '1fr 1fr') + ';gap:14px;padding:12px;' },
-                h('div', { style: 'min-height:420px;height:460px;display:flex;flex-direction:column;' },
+                h('div', { style: 'min-height:420px;display:flex;flex-direction:column;' },
                   h(CronManager, { serverId: 'srv-mini', projectName: 'imcodes', sessions: [{ name: 'deck_cd_brain', label: 'Brain', state: 'idle' }], activeSession: 'deck_cd_brain', ws })
                 ),
-                h('div', { style: 'min-height:420px;height:460px;display:flex;flex-direction:column;gap:8px;' },
+                h('div', { style: 'min-height:420px;display:flex;flex-direction:column;gap:8px;' },
                   h(P2pProgressCard, {
                     discussion: mixedDiscussion,
                     mobile: Boolean(opts.mobile),
@@ -1698,14 +1830,26 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               ),
               root
             );
-          } else if (sceneId === '09c-shared-context-memory') {
+          } else if (sceneId === '09c-shared-context-memory' || sceneId === '09d-shared-context-mcp') {
             render(
-              h('div', { style: 'height:100vh;min-height:640px;display:flex;flex-direction:column;' },
+              h('div', { style: 'min-height:640px;display:flex;flex-direction:column;' },
                 h(SharedContextManagementPanel, {
                   serverId: 'srv-mini',
                   ws,
                   activeProjectDir: '/repo',
                   memoryProjectCandidates: [{ id: 'proj:imcodes', projectDir: '/repo', displayName: 'imcodes', status: 'resolved', canonicalRepoId: 'github.com/im4codes/imcodes' }],
+                })
+              ),
+              root
+            );
+          } else if (sceneId === '09e-team-management') {
+            render(
+              h('div', { style: 'padding:12px;display:flex;flex-direction:column;gap:12px;' },
+                h(TeamManagementPanel, {
+                  machines: [
+                    { serverId: 'srv-mini', nodeId: '2519154400', refName: 'mini', displayName: 'mini (macOS)', online: true, execEnabled: true, os: 'darwin', edition: 'pro', version: '0.1.56', groupId: 'grp-prod', groupName: 'Prod', capabilities: [] },
+                  ],
+                  onMachinesChanged: () => {},
                 })
               ),
               root
@@ -1746,32 +1890,38 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               root
             );
           } else if (sceneId === '15b-voice-hold-hud') {
-            root.innerHTML = \`
-              <div class="voice-hold-hud voice-hold-hud-zone-send" data-zone="send" data-phase="recording">
-                <div class="voice-hold-hud-atmosphere" aria-hidden="true"></div>
-                <div class="voice-hold-hud-transcript-stage">
-                  <div class="voice-hold-hud-transcript">Verify press-and-hold speech overlay contrast across Light & Dark themes.</div>
-                </div>
-                <div class="voice-hold-hud-card">
-                  <div class="voice-hold-hud-header">
-                    <button type="button" class="voice-hold-hud-close" aria-label="Close">×</button>
-                    <span class="voice-hold-hud-service" data-testid="voice-hold-service-badge">Apple Speech</span>
-                    <span class="voice-hold-hud-recognizing is-recognizing">正在识别</span>
-                    <div class="voice-hold-hud-waveform">
-                      <span class="voice-hold-hud-bar" style="height:12px;"></span>
-                      <span class="voice-hold-hud-bar" style="height:18px;"></span>
-                      <span class="voice-hold-hud-bar" style="height:10px;"></span>
-                    </div>
-                  </div>
-                  <div class="voice-hold-hud-active-hint">松开发送 · 左滑取消 · 右滑编辑</div>
-                  <div class="voice-hold-hud-zones">
-                    <div class="voice-hold-zone voice-hold-zone-cancel"><span class="voice-hold-zone-label">取消</span></div>
-                    <div class="voice-hold-zone voice-hold-zone-send is-active"><span class="voice-hold-zone-label">发送</span></div>
-                    <div class="voice-hold-zone voice-hold-zone-edit"><span class="voice-hold-zone-label">转入编辑</span></div>
-                  </div>
-                </div>
-              </div>
-            \`;
+            const scQuickData = {
+              data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+              loaded: true,
+              recordHistory: () => {},
+              refresh: () => {},
+              addCommand: () => {},
+              addPhrase: () => {},
+              removeCommand: () => {},
+              removePhrase: () => {},
+            };
+            render(
+              h('div', { style: 'min-height:100vh;display:flex;flex-direction:column;justify-content:flex-end;padding:12px;' },
+                h(SessionControls, {
+                  ws,
+                  activeSession: {
+                    name: 'deck_cd_brain',
+                    project: 'imcodes',
+                    role: 'brain',
+                    agentType: 'claude-code-sdk',
+                    state: 'idle',
+                    runtimeType: 'transport',
+                    projectDir: '/repo',
+                  },
+                  quickData: scQuickData,
+                  sessions: mainSessions,
+                  subSessions,
+                  serverId: 'srv-mini',
+                  onSettings: () => {},
+                })
+              ),
+              root
+            );
           } else if (sceneId === '10-dark-stages-preserved') {
             root.innerHTML = \`
               <div style="padding:16px;display:flex;flex-direction:column;gap:14px;">
@@ -1874,7 +2024,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     const bundleJs = bundleResult.outputFiles[0].text;
     const componentCss = `${daemonRdCss}\n${rdAccessCss}\n${rdWorkspaceCss}`;
     // Exact production load order matching web/src/main.tsx:31-34
-    const hostHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style id="imcodes-core-css">${stylesCss}</style><style id="imcodes-light-css">${lightCss}</style><style id="imcodes-brief-css">${briefCss}</style><style id="imcodes-component-css">${componentCss}</style></head><body style="margin:0;"><div id="app-layout" class="layout"><div id="scene-root" style="flex:1;min-width:0;min-height:100vh;display:flex;flex-direction:column;"></div></div><script>${bundleJs}</script></body></html>`;
+    const hostHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style id="imcodes-core-css">${stylesCss}</style><style id="imcodes-light-css">${lightCss}</style><style id="imcodes-brief-css">${briefCss}</style><style id="imcodes-component-css">${componentCss}</style></head><body style="margin:0;"><div id="app-layout" class="layout" style="height:auto;min-height:100vh;"><div id="scene-root" style="flex:1;min-width:0;min-height:100vh;display:flex;flex-direction:column;"></div></div><script>${bundleJs}</script></body></html>`;
 
     const browser = await chromium.launch({ executablePath, headless: true });
     const screenshotIndex: Array<{ scene: string; mode: string; pro: boolean; path: string }> = [];
@@ -1882,26 +2032,35 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     const sceneConfigs: Array<{ id: string; proVariants: boolean[]; isDarkStageOnly?: boolean }> = [
       { id: '01-dashboard-servers', proVariants: [false, true] },
       { id: '02-settings-downloads', proVariants: [false, true] },
-      { id: '03-repo-workspace', proVariants: [false] },
-      { id: '04-controlled-nodes-menu', proVariants: [true] },
-      { id: '05-global-tasks-supervision', proVariants: [false, true] },
-      { id: '05b-global-task-brief-hud', proVariants: [true] },
-      { id: '06-cloud-docs-files', proVariants: [false] },
+      { id: '03-repo-workspace', proVariants: [false, true] },
+      { id: '04-controlled-nodes-menu', proVariants: [false, true] },
+      { id: '05-global-task-mode', proVariants: [false, true] },
+      { id: '05b-global-task-brief-hud', proVariants: [false, true] },
+      { id: '05c-supervision-console', proVariants: [false, true] },
+      { id: '06a-cloud-docs', proVariants: [false, true] },
+      { id: '06b-file-browser-diff', proVariants: [false, true] },
       { id: '07-chat-cards-ask', proVariants: [false, true] },
-      { id: '08-subsession-daemon-settings', proVariants: [false] },
-      { id: '08b-daemon-stats-modal', proVariants: [false] },
-      { id: '09-peer-skills-cron-discussions', proVariants: [true] },
+      { id: '07b-chat-cards-folds', proVariants: [false, true] },
+      { id: '07c-chat-cards-collab-brief', proVariants: [false, true] },
+      { id: '08-subsession-daemon-settings', proVariants: [false, true] },
+      { id: '08b-daemon-stats-modal', proVariants: [false, true] },
+      { id: '09-peer-skills-supervision', proVariants: [false, true] },
       { id: '09b-cron-discussions-usage', proVariants: [false, true] },
-      { id: '09c-shared-context-memory', proVariants: [false] },
-      { id: '10-dark-stages-preserved', proVariants: [false], isDarkStageOnly: true },
-      { id: '11-modals-downloads', proVariants: [false] },
-      { id: '12-modals-ask', proVariants: [false] },
-      { id: '13-modals-doc-share', proVariants: [false] },
+      { id: '09c-shared-context-memory', proVariants: [false, true] },
+      { id: '09d-shared-context-mcp', proVariants: [false, true] },
+      { id: '09e-team-management', proVariants: [false, true] },
+      { id: '10-dark-stages-preserved', proVariants: [false, true], isDarkStageOnly: true },
+      { id: '11-modals-downloads', proVariants: [false, true] },
+      { id: '12-modals-ask', proVariants: [false, true] },
+      { id: '13-modals-doc-share', proVariants: [false, true] },
       { id: '14-modals-session-settings', proVariants: [false, true] },
-      { id: '15-modals-voice-overlay', proVariants: [false] },
-      { id: '15b-voice-hold-hud', proVariants: [false] },
-      { id: '16-modals-file-browser', proVariants: [false] },
+      { id: '15-modals-voice-overlay', proVariants: [false, true] },
+      { id: '15b-voice-hold-hud', proVariants: [false, true] },
+      { id: '16-modals-file-browser', proVariants: [false, true] },
     ];
+    for (const sc of sceneConfigs) {
+      expect(sc.proVariants, `Scene ${sc.id} must cover both Regular (false) and Pro (true)`).toEqual([false, true]);
+    }
 
     const supervisorDefaultsPayload = {
       defaults: {
@@ -1934,6 +2093,61 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
 
     try {
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      await context.addInitScript(() => {
+        Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
+        Object.defineProperty(navigator, 'permissions', {
+          configurable: true,
+          value: {
+            query: async () => ({
+              state: 'granted',
+              onchange: null,
+              addEventListener() {},
+              removeEventListener() {},
+            }),
+          },
+        });
+        class FakeSpeechRecognition {
+          continuous = true;
+          interimResults = true;
+          lang = 'zh-CN';
+          onstart: (() => void) | null = null;
+          onaudiostart: (() => void) | null = null;
+          onresult: ((ev: unknown) => void) | null = null;
+          onerror: ((ev: unknown) => void) | null = null;
+          onend: (() => void) | null = null;
+          _timer: ReturnType<typeof setInterval> | null = null;
+          start() {
+            const emit = () => {
+              const item = Object.assign([{ transcript: 'Verify press-and-hold speech overlay contrast across Light & Dark themes.' }], { isFinal: false });
+              const results = Object.assign([item], { length: 1 });
+              this.onresult?.({ resultIndex: 0, results });
+            };
+            setTimeout(() => {
+              this.onstart?.();
+              this.onaudiostart?.();
+              emit();
+              this._timer = setInterval(emit, 300);
+            }, 15);
+          }
+          stop() {
+            if (this._timer) {
+              clearInterval(this._timer);
+              this._timer = null;
+            }
+            setTimeout(() => {
+              this.onend?.();
+            }, 10);
+          }
+          abort() {
+            if (this._timer) {
+              clearInterval(this._timer);
+              this._timer = null;
+            }
+          }
+        }
+        (window as unknown as Record<string, unknown>).SpeechRecognition = FakeSpeechRecognition;
+        (window as unknown as Record<string, unknown>).webkitSpeechRecognition = FakeSpeechRecognition;
+      });
       await context.route('https://imcodes.test/**', async (route) => {
         const url = new URL(route.request().url());
         if (url.pathname === '/' || url.pathname === '/index.html') {
@@ -2052,14 +2266,101 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             status: 200,
             contentType: 'application/json',
             body: JSON.stringify({
-              config: {
-                enabled: true,
-                modelSelectionMode: 'manual',
-                primaryBackend: 'claude-code-sdk',
-                primaryModel: 'claude-sonnet-4-6',
-                backupBackend: 'codex-sdk',
-                backupModel: 'gpt-5.4',
+              snapshot: {
+                persisted: {
+                  modelSelectionMode: 'manual',
+                  primaryContextBackend: 'claude-code-sdk',
+                  primaryContextModel: 'claude-sonnet-4-6',
+                  backupContextBackend: 'codex-sdk',
+                  backupContextModel: 'gpt-5.4',
+                  enablePersonalMemorySync: true,
+                  memoryRecallMinScore: 0.4,
+                  memoryScoringWeights: { similarity: 0.45, recency: 0.25, frequency: 0.15, projectAffinity: 0.15 },
+                },
+                effective: {
+                  modelSelectionMode: 'manual',
+                  primaryContextBackend: 'claude-code-sdk',
+                  primaryContextModel: 'claude-sonnet-4-6',
+                  backupContextBackend: 'codex-sdk',
+                  backupContextModel: 'gpt-5.4',
+                  enablePersonalMemorySync: true,
+                  memoryRecallMinScore: 0.4,
+                },
+                envPrimaryOverrideActive: false,
+                envBackupOverrideActive: false,
+                defaultPrimaryContextBackend: 'codex-sdk',
+                defaultPrimaryContextModel: 'gpt-6-luna',
               },
+            }),
+          });
+          return;
+        }
+        if (url.pathname.startsWith('/api/shared-context/personal-memory')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              stats: { totalRecords: 2, matchedRecords: 2, latestUpdatedAt: Date.now() - 10000 },
+              records: [{ id: 'pm-1', summary: 'Cloud synced contrast verification summary.', scope: 'personal', projectionClass: 'durable_memory_candidate', projectId: 'github.com/im4codes/imcodes', updatedAt: Date.now() - 12000 }],
+              pendingRecords: [],
+            }),
+          });
+          return;
+        }
+        if (url.pathname === '/api/team') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              teams: [{ id: 'team-1', name: 'Core Platform Team', role: 'owner', memberCount: 2, machineCount: 1, createdAt: Date.now() - 86400000 }],
+            }),
+          });
+          return;
+        }
+        if (url.pathname.startsWith('/api/team/')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              id: 'team-1',
+              name: 'Core Platform Team',
+              myRole: 'owner',
+              members: [
+                { user_id: 'u-1', username: 'k1', display_name: 'k1', role: 'owner', joined_at: Date.now() - 86400000 },
+                { user_id: 'u-2', username: 'alice', display_name: 'Alice', role: 'admin', joined_at: Date.now() - 43200000 },
+              ],
+            }),
+          });
+          return;
+        }
+        if (url.pathname.startsWith('/api/agent-mcp')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              servers: [
+                {
+                  name: 'context7',
+                  transport: 'stdio',
+                  command: 'npx',
+                  packageName: '@upstash/context7-mcp',
+                  envNames: ['CONTEXT7_API_KEY'],
+                  headerNames: [],
+                  agents: ['claude-code', 'codex'],
+                },
+                {
+                  name: 'imcodes-memory',
+                  transport: 'stdio',
+                  command: 'imcodes',
+                  envNames: [],
+                  headerNames: [],
+                  agents: ['claude-code', 'codex'],
+                },
+              ],
+              agents: [
+                { agent: 'claude-code', displayName: 'Claude Code' },
+                { agent: 'codex', displayName: 'Codex' },
+              ],
             }),
           });
           return;
@@ -2118,8 +2419,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             items: [],
             sessions: [],
             servers: [
-              { id: 'srv-mini', name: 'mini', remark: 'Mac Studio Build Host', status: 'online', version: '0.1.56', createdAt: Date.now() - 86400000, updatedAt: Date.now() },
-              { id: 'srv-211', name: '211', remark: 'Linux CI Node', status: 'offline', version: '0.1.55', createdAt: Date.now() - 172800000, updatedAt: Date.now() - 3600000 },
+              { id: 'srv-mini', name: 'mini', remark: 'Mac Studio Build Host', status: 'online', lastHeartbeatAt: Date.now() - 5000, statusObservedAt: Date.now() - 5000, version: '0.1.56', createdAt: Date.now() - 86400000, updatedAt: Date.now() },
+              { id: 'srv-211', name: '211', remark: 'Linux CI Node', status: 'offline', lastHeartbeatAt: Date.now() - 3600000, statusObservedAt: Date.now() - 3600000, version: '0.1.55', createdAt: Date.now() - 172800000, updatedAt: Date.now() - 3600000 },
             ],
             machines: [],
             presets: [],
@@ -2152,9 +2453,9 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       });
 
-      const interactScene = async (sceneId: string) => {
-        await page.evaluate(() => new Promise((r) => setTimeout(r, 80)));
-        if (sceneId === '05-global-tasks-supervision') {
+      const interactScene = async (sceneId: string, vp: { width: number; height: number; mobile: boolean }) => {
+        await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+        if (sceneId === '05c-supervision-console') {
           await page.evaluate(() => {
             const briefBtn = document.querySelector('.supervision-task-console-task .task-pair-brief-toggle, .supervision-task-console-task button') as HTMLElement | null;
             if (briefBtn) briefBtn.click();
@@ -2162,10 +2463,14 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           await waitFrame();
         } else if (sceneId === '07-chat-cards-ask') {
           await page.evaluate(() => {
-            const chip = document.querySelector('.task-pair-event-card .task-pair-chip, .task-pair-event-card button') as HTMLElement | null;
-            if (chip && !document.querySelector('.task-pair-card-body')) chip.click();
             const pinTrig = document.querySelector('[data-testid="message-pins-trigger"]') as HTMLElement | null;
             if (pinTrig && !document.querySelector('.message-pins-panel')) pinTrig.click();
+          });
+          await waitFrame();
+        } else if (sceneId === '07c-chat-cards-collab-brief') {
+          await page.evaluate(() => {
+            const chip = document.querySelector('.task-pair-event-card .task-pair-chip, .task-pair-event-card button') as HTMLElement | null;
+            if (chip && !document.querySelector('.task-pair-card-body')) chip.click();
           });
           await waitFrame();
         } else if (sceneId === '08b-daemon-stats-modal') {
@@ -2174,6 +2479,9 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             if (trig && !document.querySelector('.daemon-details-panel')) trig.click();
           });
           await waitFrame();
+        } else if (sceneId === '09-peer-skills-supervision') {
+          await page.locator('.shortcut-btn-auto').click();
+          await waitFrame();
         } else if (sceneId === '09c-shared-context-memory') {
           await page.evaluate(() => {
             for (const det of Array.from(document.querySelectorAll('.shared-context-shell-tech details'))) {
@@ -2181,8 +2489,98 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             }
           });
           await waitFrame();
+        } else if (sceneId === '09d-shared-context-mcp') {
+          await page.evaluate(() => {
+            const mcpTab = Array.from(document.querySelectorAll('.shared-context-tab-tech'))
+              .find((el) => (el.textContent || '').trim() === 'MCP') as HTMLElement | undefined;
+            mcpTab?.click();
+          });
+          await page.evaluate(() => new Promise((r) => setTimeout(r, 80)));
+          await waitFrame();
+        } else if (sceneId === '15b-voice-hold-hud') {
+          if (!vp.mobile) {
+            await page.setViewportSize({ width: 390, height: 844 });
+            await page.evaluate(() => new Promise((r) => setTimeout(r, 60)));
+            await waitFrame();
+          }
+          const box = await page.locator('.controls-input').boundingBox();
+          expect(box, `[15b/${vp.mobile ? 'mobile' : 'desktop'}] Missing .controls-input`).not.toBeNull();
+          await page.mouse.move(box!.x + Math.min(40, box!.width / 3), box!.y + box!.height / 2);
+          await page.mouse.down();
+          await page.waitForSelector('.voice-hold-hud[data-phase="recording"]', { timeout: 5000 });
+          if (!vp.mobile) {
+            await page.setViewportSize({ width: vp.width, height: vp.height });
+          }
+          await waitFrame();
         }
       };
+
+      const assertTargetsVisiblyRendered = (selectors: string[], opts: { scrollEach?: boolean } = {}) =>
+        page.evaluate(({ sels, scrollEach }) => {
+          const results: Array<{ selector: string; ok: boolean; reason?: string; hitTag?: string; hitCls?: string; cx?: number; cy?: number; docY?: number }> = [];
+          for (const selector of sels) {
+            const el = document.querySelector(selector);
+            if (!el) {
+              results.push({ selector, ok: false, reason: 'missing_in_dom' });
+              continue;
+            }
+            if (scrollEach) {
+              el.scrollIntoView({ block: 'center', inline: 'center' });
+            }
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.05) {
+              results.push({ selector, ok: false, reason: `hidden_style:${cs.display}/${cs.visibility}/${cs.opacity}` });
+              continue;
+            }
+            let r = el.getBoundingClientRect();
+            if (r.width < 2 || r.height < 2) {
+              results.push({ selector, ok: false, reason: `empty_rect:${r.width}x${r.height}` });
+              continue;
+            }
+            let cl = Math.max(0, r.left);
+            let ct = Math.max(0, r.top);
+            let cr = Math.min(window.innerWidth, r.right);
+            let cb = Math.min(window.innerHeight, r.bottom);
+            let cur = el.parentElement;
+            while (cur && cur !== document.documentElement) {
+              const pcs = getComputedStyle(cur);
+              if (pcs.overflowX !== 'visible' || pcs.overflowY !== 'visible' || pcs.overflow !== 'visible') {
+                const pr = cur.getBoundingClientRect();
+                if (pcs.overflowX !== 'visible') {
+                  cl = Math.max(cl, pr.left);
+                  cr = Math.min(cr, pr.right);
+                }
+                if (pcs.overflowY !== 'visible') {
+                  ct = Math.max(ct, pr.top);
+                  cb = Math.min(cb, pr.bottom);
+                }
+              }
+              cur = cur.parentElement;
+            }
+            if (cr - cl < Math.min(8, r.width) || cb - ct < Math.min(8, r.height)) {
+              results.push({ selector, ok: false, reason: `clipped_or_offscreen:[${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.right)},${Math.round(r.bottom)}]->[${Math.round(cl)},${Math.round(ct)},${Math.round(cr)},${Math.round(cb)}]` });
+              continue;
+            }
+            const cx = (cl + cr) / 2;
+            const cy = (ct + cb) / 2;
+            const hit = document.elementFromPoint(cx, cy);
+            const hitOk = Boolean(hit && (el === hit || el.contains(hit) || hit.contains(el)));
+            if (!hitOk) {
+              results.push({
+                selector,
+                ok: false,
+                reason: 'occluded_at_center',
+                hitTag: hit?.tagName || 'null',
+                hitCls: typeof hit?.className === 'string' ? hit.className : '',
+                cx,
+                cy,
+              });
+              continue;
+            }
+            results.push({ selector, ok: true, cx, cy, docY: cy + window.scrollY });
+          }
+          return results;
+        }, { sels: selectors, scrollEach: Boolean(opts.scrollEach) });
 
       const collectDomSnapshot = () => page.evaluate(() => {
         function isVisible(el: Element): boolean {
@@ -2350,7 +2748,9 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
 
         for (const pro of sc.proVariants) {
           for (const vp of viewports) {
+            await page.mouse.up().catch(() => {});
             await page.setViewportSize({ width: vp.width, height: vp.height });
+            await page.evaluate(() => window.scrollTo(0, 0));
 
             // 1. TRUE DARK BASELINE (#imcodes-light-css disabled, data-theme unset)
             await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
@@ -2373,7 +2773,14 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               await (window as unknown as { __IM: { mountScene: (s: string, o: Record<string, unknown>) => Promise<void> } }).__IM.mountScene(id, { mobile, pro });
             }, { id: sc.id, mobile: vp.mobile, pro });
             await waitFrame();
-            await interactScene(sc.id);
+            await interactScene(sc.id, vp);
+            await page.evaluate(() => {
+              window.scrollTo(0, 0);
+              for (const el of Array.from(document.querySelectorAll('.shared-context-shell-tech, .shared-context-main-tech, #scene-root'))) {
+                (el as HTMLElement).scrollTop = 0;
+              }
+            });
+            await waitFrame();
             const trueDarkBaseline = await collectDomSnapshot();
             expect(trueDarkBaseline.count, `[${sc.id}/${vp.key}/pro=${pro}] rendered empty DOM`).toBeGreaterThan(3);
 
@@ -2465,18 +2872,31 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               if (s04!.codeBox) expect(sampleContrastBox(s04!.codeBox), `[04/${vp.key}] Disabled row code PNG contrast < 4.5`).toBeGreaterThanOrEqual(4.5);
             }
 
-            if (sc.id === '06-cloud-docs-files') {
-              const hasDiff = await page.evaluate(() => Boolean(document.querySelector('.fb-diff .diff-cell.diff-add') && document.querySelector('.fb-diff .diff-cell.diff-del')));
-              expect(hasDiff, `[06/${vp.key}] Missing rendered FileBrowser diff`).toBe(true);
+            if (sc.id === '05-global-task-mode') {
+              const vis05 = await assertTargetsVisiblyRendered(['.global-task-card'], { scrollEach: true });
+              expect(vis05.every((r) => r.ok), `[05/${vp.key}] GlobalTaskModeView card not visibly rendered: ${JSON.stringify(vis05)}`).toBe(true);
+            }
+
+            if (sc.id === '05c-supervision-console') {
+              const vis05c = await assertTargetsVisiblyRendered(['.supervision-task-console', '.supervision-task-console-task'], { scrollEach: true });
+              expect(vis05c.every((r) => r.ok), `[05c/${vp.key}] SupervisionTaskConsole not visibly rendered: ${JSON.stringify(vis05c)}`).toBe(true);
+            }
+
+            if (sc.id === '06a-cloud-docs') {
+              const vis06a = await assertTargetsVisiblyRendered(['.cloud-docs-panel']);
+              expect(vis06a.every((r) => r.ok), `[06a/${vp.key}] CloudDocsPanel occluded/clipped: ${JSON.stringify(vis06a)}`).toBe(true);
+            }
+
+            if (sc.id === '06b-file-browser-diff') {
+              const vis06b = await assertTargetsVisiblyRendered(['.fb-diff', '.fb-diff .diff-cell.diff-add', '.fb-diff .diff-cell.diff-del'], { scrollEach: true });
+              expect(vis06b.every((r) => r.ok), `[06b/${vp.key}] FileBrowser diff occluded/clipped: ${JSON.stringify(vis06b)}`).toBe(true);
             }
 
             if (sc.id === '07-chat-cards-ask') {
+              const vis07 = await assertTargetsVisiblyRendered(['.message-pins-panel', '.chat-local-image-preview-error', '.chat-user-message-fold.is-folded'], { scrollEach: true });
+              expect(vis07.every((r) => r.ok), `[07/${vp.key}] Visible chat targets failed hit-test: ${JSON.stringify(vis07)}`).toBe(true);
+              await page.evaluate(() => window.scrollTo(0, 0));
               const chatAudit = await page.evaluate(() => {
-                const imgError = document.querySelector('.chat-local-image-preview-error');
-                const collab = document.querySelector('.chat-collab-card');
-                const taskCard = document.querySelector('.task-pair-event-card');
-                const taskBody = document.querySelector('.task-pair-card-body');
-                const pinsPanel = document.querySelector('.message-pins-panel');
                 const splitTextPane = document.querySelector('.chat-user-message-fold.has-split-layout .chat-user-text-pane.is-folded');
                 const foldSamples: Array<{ cls: string; x: number; y: number }> = [];
                 for (const fold of Array.from(document.querySelectorAll('.chat-user-message-fold.is-folded'))) {
@@ -2489,44 +2909,131 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                       const heightPx = Number.parseFloat(acs.height || '28') || 28;
                       foldSamples.push({
                         cls: `${fold.closest('.chat-user')?.className || ''} -> ${tgt.className}`,
-                        x: r.left + r.width * 0.5,
-                        y: r.bottom - bottomOff - Math.min(6, heightPx * 0.25),
+                        x: r.left + window.scrollX + r.width * 0.5,
+                        y: r.bottom + window.scrollY - bottomOff - Math.min(6, heightPx * 0.25),
                       });
                     }
                   }
                 }
-                return {
-                  hasImgError: Boolean(imgError),
-                  hasCollab: Boolean(collab),
-                  hasTaskCard: Boolean(taskCard),
-                  hasTaskBody: Boolean(taskBody),
-                  hasPinsPanel: Boolean(pinsPanel),
-                  hasSplitTextPane: Boolean(splitTextPane),
-                  foldSamples,
-                };
+                return { hasSplitTextPane: Boolean(splitTextPane), foldSamples };
               });
-              expect(chatAudit.hasImgError && chatAudit.hasCollab && chatAudit.hasTaskCard && chatAudit.hasTaskBody && chatAudit.hasPinsPanel, `[07/${vp.key}] Missing chat nodes: ${JSON.stringify(chatAudit)}`).toBe(true);
               if (!vp.mobile) expect(chatAudit.hasSplitTextPane, `[07/${vp.key}] Missing desktop split-layout fold`).toBe(true);
-              expect(chatAudit.foldSamples.length, `[07/${vp.key}] No active ::after fold targets found`).toBeGreaterThanOrEqual(4);
+              expect(chatAudit.foldSamples.length, `[07/${vp.key}] No active ::after fold targets found`).toBeGreaterThanOrEqual(1);
               for (const sample of chatAudit.foldSamples) {
                 const px = png.getRgb(sample.x, sample.y);
                 expect(rgbLuminance(px), `[07/${vp.key}] Fold ::after dark fade at ${sample.cls}: rgb(${px.join(',')})`).toBeGreaterThan(0.70);
               }
             }
 
+            if (sc.id === '07b-chat-cards-folds') {
+              const vis07b = await assertTargetsVisiblyRendered(
+                ['.chat-user.chat-user-origin-user .chat-user-message-fold.is-folded', '.chat-user.chat-user-origin-agent .chat-user-message-fold.is-folded', '.chat-user.chat-pending .chat-user-message-fold.is-folded', '.chat-user.chat-failed .chat-user-message-fold.is-folded'],
+                { scrollEach: true },
+              );
+              expect(vis07b.every((r) => r.ok), `[07b/${vp.key}] Single-col fold targets missing/occluded: ${JSON.stringify(vis07b)}`).toBe(true);
+              await page.evaluate(() => window.scrollTo(0, 0));
+              const foldAudit = await page.evaluate(() => {
+                const foldSamples: Array<{ cls: string; x: number; y: number }> = [];
+                for (const fold of Array.from(document.querySelectorAll('.chat-user-message-fold.is-folded'))) {
+                  const acs = getComputedStyle(fold, '::after');
+                  if (acs.content !== 'none' && acs.content !== '') {
+                    const r = fold.getBoundingClientRect();
+                    const bottomOff = Number.parseFloat(acs.bottom || '0') || 0;
+                    const heightPx = Number.parseFloat(acs.height || '28') || 28;
+                    foldSamples.push({
+                      cls: `${fold.closest('.chat-user')?.className || ''} -> ${fold.className}`,
+                      x: r.left + window.scrollX + r.width * 0.5,
+                      y: r.bottom + window.scrollY - bottomOff - Math.min(6, heightPx * 0.25),
+                    });
+                  }
+                }
+                return { foldSamples };
+              });
+              expect(foldAudit.foldSamples.length, `[07b/${vp.key}] Expected single-col fold targets (user/agent/pending/failed)`).toBeGreaterThanOrEqual(4);
+              for (const sample of foldAudit.foldSamples) {
+                const px = png.getRgb(sample.x, sample.y);
+                expect(rgbLuminance(px), `[07b/${vp.key}] Fold ::after dark fade at ${sample.cls}: rgb(${px.join(',')})`).toBeGreaterThan(0.70);
+              }
+            }
+
+            if (sc.id === '07c-chat-cards-collab-brief') {
+              const vis07c = await assertTargetsVisiblyRendered(['.chat-collab-card', '.task-pair-event-card', '.task-pair-card-body'], { scrollEach: true });
+              expect(vis07c.every((r) => r.ok), `[07c/${vp.key}] Collab/TaskPair targets occluded or offscreen: ${JSON.stringify(vis07c)}`).toBe(true);
+              await page.evaluate(() => window.scrollTo(0, 0));
+            }
+
             if (sc.id === '08-subsession-daemon-settings') {
-              const hasInvite = await page.evaluate(() => Boolean(document.querySelector('.mobile-server-menu-shared .shared-entry-row')));
-              expect(hasInvite, `[08/${vp.key}] Missing invited collab entry in MobileServerMenu`).toBe(true);
+              const vis08 = await assertTargetsVisiblyRendered(['.mobile-server-menu', '.mobile-server-menu-shared .shared-entry-row']);
+              expect(vis08.every((r) => r.ok), `[08/${vp.key}] MobileServerMenu or invite entry offscreen/clipped/occluded: ${JSON.stringify(vis08)}`).toBe(true);
+              for (const hit of vis08) {
+                if (hit.cx != null && hit.docY != null) {
+                  const bg = png.getRgb(hit.cx, hit.docY);
+                  expect(rgbLuminance(bg), `[08/${vp.key}] MobileServerMenu pixel at (${hit.cx},${hit.docY}) not light: rgb(${bg.join(',')})`).toBeGreaterThan(0.5);
+                }
+              }
             }
 
             if (sc.id === '08b-daemon-stats-modal') {
-              const hasDisks = await page.evaluate(() => document.querySelectorAll('.daemon-details-disk').length >= 2);
-              expect(hasDisks, `[08b/${vp.key}] DaemonStatsModal disks missing`).toBe(true);
+              const vis08b = await assertTargetsVisiblyRendered(['.daemon-details-panel', '.daemon-details-disk']);
+              expect(vis08b.every((r) => r.ok), `[08b/${vp.key}] DaemonStatsModal disks missing/occluded: ${JSON.stringify(vis08b)}`).toBe(true);
             }
 
-            if (sc.id === '09-peer-skills-cron-discussions') {
-              const hasSidebarMenu = await page.evaluate(() => Boolean(document.querySelector('.sidebar-panel') && document.querySelector('.sidebar-pinned-panel') && document.querySelector('.menu-dropdown-auto')));
-              expect(hasSidebarMenu, `[09/${vp.key}] Missing sidebar/pinned/supervision menu`).toBe(true);
+            if (sc.id === '09-peer-skills-supervision') {
+              const vis09 = await assertTargetsVisiblyRendered(['.sidebar-panel', '.sidebar-pinned-panel', '.menu-dropdown-auto', '.menu-dropdown-auto .menu-item', '.capabilities-panel'], { scrollEach: true });
+              expect(vis09.every((r) => r.ok), `[09/${vp.key}] Sidebar/pinned/real supervision menu occluded/clipped: ${JSON.stringify(vis09)}`).toBe(true);
+            }
+
+            if (sc.id === '09c-shared-context-memory') {
+              const bodyText = await page.evaluate(() => document.body.innerText || '');
+              expect(bodyText, `[09c/${vp.key}] SharedContext processing error leaked`).not.toContain('无法加载此服务器的处理设置');
+              const vis09c = await assertTargetsVisiblyRendered(['.shared-context-shell-tech', '.shared-context-hero-tech', '.shared-context-tab-tech.is-active'], { scrollEach: true });
+              expect(vis09c.every((r) => r.ok), `[09c/${vp.key}] SharedContext memory targets failed hit-test: ${JSON.stringify(vis09c)}`).toBe(true);
+            }
+
+            if (sc.id === '09d-shared-context-mcp') {
+              const mcpAudit = await page.evaluate(() => ({
+                activeTabText: document.querySelector('.shared-context-tab-tech.is-active')?.textContent?.trim() || '',
+                hasCapabilities: Boolean(document.querySelector('.shared-context-capability-panel, .capabilities-panel')),
+                hasProviderCard: (document.body.innerText || '').includes('claude-code-sdk') || (document.body.innerText || '').includes('search_memory'),
+                hasLoadedServer: (document.body.innerText || '').includes('context7') && !(document.body.innerText || '').includes('加载中...'),
+              }));
+              expect(mcpAudit.activeTabText, `[09d/${vp.key}] Did not switch to MCP tab`).toBe('MCP');
+              expect(mcpAudit.hasCapabilities && mcpAudit.hasProviderCard && mcpAudit.hasLoadedServer, `[09d/${vp.key}] MCP panel missing content or stuck loading: ${JSON.stringify(mcpAudit)}`).toBe(true);
+            }
+
+            if (sc.id === '09e-team-management') {
+              const teamAudit = await page.evaluate(() => ({
+                hasTeamText: (document.body.innerText || '').includes('Core Platform Team'),
+                hasMember: (document.body.innerText || '').includes('Alice') || (document.body.innerText || '').includes('alice'),
+              }));
+              expect(teamAudit.hasTeamText && teamAudit.hasMember, `[09e/${vp.key}] Team panel missing loaded team/member data: ${JSON.stringify(teamAudit)}`).toBe(true);
+            }
+
+            if (sc.id === '15b-voice-hold-hud') {
+              const closeHit = await assertTargetsVisiblyRendered(['.voice-hold-hud-close']);
+              expect(closeHit.every((r) => r.ok), `[15b/${vp.key}] VoiceHoldHud close button occluded/offscreen: ${JSON.stringify(closeHit)}`).toBe(true);
+              const hudGeom = await page.evaluate(() => {
+                const hud = document.querySelector('.voice-hold-hud') as HTMLElement | null;
+                const hudZ = hud ? Number(getComputedStyle(hud).zIndex) : 0;
+                const items = ['.voice-hold-hud', '.voice-hold-hud-card', '.voice-hold-hud-transcript', '.voice-hold-zone-send.is-active', '.voice-hold-zone-send .voice-hold-zone-label']
+                  .map((sel) => {
+                    const el = document.querySelector(sel) as HTMLElement | null;
+                    if (!el) return { sel, ok: false, reason: 'missing' };
+                    const cs = getComputedStyle(el);
+                    const r = el.getBoundingClientRect();
+                    const inVp = r.width >= 8 && r.height >= 8 && r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth + 1 && r.bottom <= window.innerHeight + 1;
+                    const vis = cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0.05;
+                    return { sel, ok: inVp && vis, inVp, vis, rect: [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)] };
+                  });
+                return {
+                  hudZ,
+                  hasRealAurora: Boolean(document.querySelector('.voice-hold-hud-aurora') && document.querySelector('.voice-hold-hud[data-phase="recording"]')),
+                  items,
+                };
+              });
+              expect(hudGeom.hudZ, `[15b/${vp.key}] VoiceHoldHud z-index dropped`).toBeGreaterThanOrEqual(2147483022);
+              expect(hudGeom.hasRealAurora, `[15b/${vp.key}] Missing real VoiceHoldHud aurora/recording portal`).toBe(true);
+              expect(hudGeom.items.every((x) => x.ok), `[15b/${vp.key}] Real VoiceHoldHud elements offscreen/hidden: ${JSON.stringify(hudGeom.items)}`).toBe(true);
             }
 
             if (sc.id === '09b-cron-discussions-usage') {
@@ -2601,8 +3108,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         }
       }
 
-      // Counterexample regression checks proving detectors catch opacity dimming and dark-surface leaks,
-      // plus explicit check that all 4 .discussions-progress-segment states keep distinct fills in light mode
+      // Counterexample regression checks proving detectors catch:
+      // 1) opacity dimming, 2) dark-surface leaks, 3) identical 4-state segment fills,
+      // 4) offscreen/clipped menus, and 5) occluded targets covered by an overlay.
+      await page.mouse.up().catch(() => {});
       await page.setViewportSize({ width: 800, height: 600 });
       await page.evaluate(() => {
         const root = document.getElementById('scene-root')!;
@@ -2623,18 +3132,45 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           seg.style.cssText = 'width:40px;height:14px;';
           segWrap.appendChild(seg);
         }
-        root.append(badBtn, badCard, segWrap);
+        const offscreenMenu = document.createElement('div');
+        offscreenMenu.id = 'offscreen-menu-counterexample';
+        offscreenMenu.className = 'mobile-server-menu';
+        offscreenMenu.style.cssText = 'position:absolute;top:-320px;left:0;width:240px;height:160px;';
+        const occludedTarget = document.createElement('div');
+        occludedTarget.id = 'occluded-card-counterexample';
+        occludedTarget.style.cssText = 'position:fixed;top:120px;left:120px;width:200px;height:80px;background:#ffffff;z-index:10;';
+        occludedTarget.textContent = 'Occluded Card';
+        const overlayScrim = document.createElement('div');
+        overlayScrim.id = 'overlay-scrim-counterexample';
+        overlayScrim.style.cssText = 'position:fixed;top:100px;left:100px;width:260px;height:140px;background:#ffffff;z-index:20;';
+        root.append(badBtn, badCard, segWrap, offscreenMenu, occludedTarget, overlayScrim);
       });
       await waitFrame();
       const counterexampleSnap = await collectDomSnapshot();
       expect(counterexampleSnap.contrastIssues.some((i) => i.text.includes('Disabled Opacity Regression') && i.ratio < 4.5)).toBe(true);
       expect(counterexampleSnap.darkSurfaceIssues.some((i) => i.sel.includes('demo-card') && i.lum < 0.24)).toBe(true);
+      const visCounterexamples = await assertTargetsVisiblyRendered(['#offscreen-menu-counterexample', '#occluded-card-counterexample']);
+      expect(visCounterexamples[0]?.ok, 'Offscreen menu counterexample must fail').toBe(false);
+      expect(visCounterexamples[0]?.reason).toContain('clipped_or_offscreen');
+      expect(visCounterexamples[1]?.ok, 'Occluded card counterexample must fail').toBe(false);
+      expect(visCounterexamples[1]?.reason).toBe('occluded_at_center');
       const allFourSegBgs = await page.evaluate(() =>
         ['is-done', 'is-active', 'is-skipped', 'is-pending'].map((st) =>
           getComputedStyle(document.querySelector(`.discussions-progress-segment.${st}`)!).backgroundColor
         )
       );
       expect(new Set(allFourSegBgs).size, `All 4 segment states must be distinct: ${JSON.stringify(allFourSegBgs)}`).toBe(4);
+
+      for (const sc of sceneConfigs) {
+        for (const pro of [false, true]) {
+          for (const vpMode of ['light-desktop', 'light-mobile', 'dark-desktop', 'dark-mobile']) {
+            expect(
+              screenshotIndex.some((e) => e.scene === sc.id && e.pro === pro && e.mode === vpMode),
+              `Missing screenshot manifest entry for ${sc.id} / ${vpMode} / pro=${pro}`,
+            ).toBe(true);
+          }
+        }
+      }
 
       writeFileSync('/tmp/theme-verify-screenshots.json', JSON.stringify(screenshotIndex, null, 2));
       expect(
