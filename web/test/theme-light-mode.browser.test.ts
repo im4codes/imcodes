@@ -582,6 +582,188 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       expect(lightTabVsBadge.badgeOffline.borderTopColor).toContain('236, 104, 58');
       expect(lightTabVsBadge.badgeMobileActive.borderTopColor).toContain('160, 96, 246');
 
+      // Verify full symmetric 4-corner pill rounding, equal 1px borders, active distinction & mobile 5+ agg tabs
+      const lightTabCapsules = await page.evaluate(() => {
+        const readTabGeom = (sel: string) => {
+          const el = document.querySelector(sel) as HTMLElement;
+          const s = getComputedStyle(el);
+          const bef = getComputedStyle(el, '::before');
+          return {
+            tl: s.borderTopLeftRadius,
+            tr: s.borderTopRightRadius,
+            bl: s.borderBottomLeftRadius,
+            br: s.borderBottomRightRadius,
+            bt: s.borderTopWidth,
+            bb: s.borderBottomWidth,
+            blw: s.borderLeftWidth,
+            brw: s.borderRightWidth,
+            bg: s.backgroundColor,
+            bgImg: s.backgroundImage,
+            shadow: s.boxShadow,
+            beforeDisplay: bef.display,
+          };
+        };
+        const barAfterRadius = getComputedStyle(document.querySelector('.tab-bar')!, '::after').borderTopLeftRadius;
+        return {
+          barAfterRadius,
+          plainInactive: readTabGeom('#plain-tab-inactive'),
+          plainActive: readTabGeom('#plain-tab-active'),
+          aggInactive: readTabGeom('#agg-tab-inactive'),
+          aggActive: readTabGeom('#agg-tab-active'),
+          aggBrainActive: readTabGeom('#agg-tab-brain-active'),
+        };
+      });
+      expect(lightTabCapsules.barAfterRadius).not.toBe('0px');
+      for (const tabGeom of [
+        lightTabCapsules.plainInactive,
+        lightTabCapsules.plainActive,
+        lightTabCapsules.aggInactive,
+        lightTabCapsules.aggActive,
+        lightTabCapsules.aggBrainActive,
+      ]) {
+        expect(tabGeom.tl).toBe('6px');
+        expect(tabGeom.tr).toBe('6px');
+        expect(tabGeom.bl).toBe('6px');
+        expect(tabGeom.br).toBe('6px');
+        expect(tabGeom.bt).toBe('1px');
+        expect(tabGeom.bb).toBe('1px');
+        expect(tabGeom.blw).toBe('1px');
+        expect(tabGeom.brw).toBe('1px');
+      }
+      expect(lightTabCapsules.plainActive.bg).not.toBe(lightTabCapsules.plainInactive.bg);
+      expect(lightTabCapsules.aggBrainActive.bg).toBe('rgb(252, 254, 255)');
+      expect(lightTabCapsules.aggBrainActive.bgImg).toContain('linear-gradient');
+      expect(lightTabCapsules.plainActive.bgImg).toContain('linear-gradient');
+      expect(lightTabCapsules.aggBrainActive.shadow).not.toContain('124, 58, 237');
+      expect(lightTabCapsules.plainActive.beforeDisplay).toBe('none');
+      expect(lightTabCapsules.aggBrainActive.beforeDisplay).toBe('none');
+
+      const mobileAgg5Page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      try {
+        await mobileAgg5Page.setContent(
+          `<!doctype html><html data-theme="light"><head><meta charset="utf-8"><style>${stylesCss}\n${lightCss}</style></head><body style="margin:0;"><div class="layout layout-mobile" style="width:390px;"><div class="tab-bar is-workspace-aggregate">${[
+            { id: 'slot0', rgb: '48, 138, 250', srv: 'mini', label: 'Brain-Long-Workbench', cls: 'tab brain active' },
+            { id: 'slot1', rgb: '42, 184, 122', srv: 'k1-srv', label: 'Ag1-Worker', cls: 'tab' },
+            { id: 'slot2', rgb: '226, 162, 34', srv: 'prod-eu', label: 'Ag2-Worker-Node', cls: 'tab' },
+            { id: 'slot3', rgb: '236, 104, 58', srv: 'offline', label: 'Ag3-Offline', cls: 'tab tab-workspace-offline' },
+            { id: 'slot4', rgb: '160, 96, 246', srv: 'gpu-01', label: 'Ag4-Runner', cls: 'tab' },
+          ].map((item, idx) => `<div class="tab-wrap"><button class="${item.cls}" type="button"><span class="tab-top-left-badges"><sup class="session-tab-seq">${idx + 1}</sup><span class="agent-badge" style="background:#0284c7">ag</span><span class="tab-server-badge" data-server-color-slot="${item.id}" style="--agg-server-rgb:${item.rgb}">${item.srv}</span></span><span class="tab-agg-main"><span class="tab-label-text">${item.label}</span></span></button></div>`).join('')}</div></div></body></html>`,
+        );
+        const mobChecks = await mobileAgg5Page.evaluate(() => {
+          const bar = document.querySelector('.tab-bar')!;
+          const barRect = bar.getBoundingClientRect();
+          const tabs = Array.from(bar.querySelectorAll('.tab'));
+          return {
+            count: tabs.length,
+            rows: tabs.map((t) => {
+              const ts = getComputedStyle(t);
+              const tr = t.getBoundingClientRect();
+              const bg = t.querySelector('.tab-top-left-badges')!.getBoundingClientRect();
+              const lbl = t.querySelector('.tab-label-text')!.getBoundingClientRect();
+              return {
+                bl: ts.borderBottomLeftRadius,
+                bb: ts.borderBottomWidth,
+                badgeInsideTop: bg.top >= tr.top + 1 && tr.top >= barRect.top + 1,
+                noLabelOverlap: bg.bottom <= lbl.top + 1.5,
+              };
+            }),
+          };
+        });
+        expect(mobChecks.count).toBe(5);
+        for (const r of mobChecks.rows) {
+          expect(r.bl).toBe('6px');
+          expect(r.bb).toBe('1px');
+          expect(r.badgeInsideTop).toBe(true);
+          expect(r.noLabelOverlap).toBe(true);
+        }
+
+        // Verify mobile & desktop .subsession-window preserves --subsession-accent-color border even without .subsession-window-active
+        // and verify .subcard / .subsession-card keep uniform 1px borders + rounded 10px clipping + colored accent.
+        await mobileAgg5Page.setContent(
+          `<!doctype html><html data-theme="light" class="pro-unlocked"><head><meta charset="utf-8"><style>${stylesCss}\n${lightCss}</style></head><body style="margin:0;"><div class="layout layout-mobile" style="width:390px;"><div id="mob-subwin" class="subsession-window" style="--subsession-accent-color: rgb(168, 85, 247); position:relative;"><div class="subsession-header"><span class="subsession-drag-icon">⠿</span><span class="subsession-title">Worker</span></div></div></div><div class="layout" style="width:900px;"><div id="desk-subwin" class="subsession-window" style="--subsession-accent-color: rgb(14, 165, 233); position:relative;"><div class="subsession-header"><span class="subsession-drag-icon">⠿</span><span class="subsession-title">DeskWin</span></div></div><div id="desk-subcard" class="subcard subcard-open" style="--subsession-accent-color: rgb(168, 85, 247);"><div class="subcard-header"><span class="subcard-label">Worker</span></div></div><div id="desk-subsession-card" class="subsession-card" style="--subsession-accent-color: rgb(14, 165, 233);"><div class="subsession-card-header">Card</div></div></div></body></html>`,
+        );
+        const subWinCheck = await mobileAgg5Page.evaluate(() => {
+          const win = document.getElementById('mob-subwin')!;
+          const deskWin = document.getElementById('desk-subwin')!;
+          const hdr = win.querySelector('.subsession-header')!;
+          const drag = win.querySelector('.subsession-drag-icon')!;
+          const card = document.getElementById('desk-subcard')!;
+          const scCard = document.getElementById('desk-subsession-card')!;
+          const ws = getComputedStyle(win);
+          const dws = getComputedStyle(deskWin);
+          const hs = getComputedStyle(hdr);
+          const ds = getComputedStyle(drag);
+          const bef = getComputedStyle(win, '::before');
+          const cs = getComputedStyle(card);
+          const scs = getComputedStyle(scCard);
+          return {
+            borderWidth: ws.borderTopWidth,
+            borderColor: ws.borderTopColor,
+            deskBorderWidth: dws.borderTopWidth,
+            deskBorderColor: dws.borderTopColor,
+            boxShadow: ws.boxShadow,
+            beforeBg: bef.backgroundColor,
+            headerBg: hs.backgroundColor,
+            dragColor: ds.color,
+            cardTopWidth: cs.borderTopWidth,
+            cardLeftWidth: cs.borderLeftWidth,
+            cardRadius: cs.borderTopLeftRadius,
+            cardOverflow: cs.overflow,
+            cardShadow: cs.boxShadow,
+            scBorderTopColor: scs.borderTopColor,
+          };
+        });
+        expect(subWinCheck.borderWidth).toBe('2px');
+        expect(subWinCheck.borderColor).toBe('rgb(168, 85, 247)');
+        expect(subWinCheck.deskBorderWidth).toBe('2px');
+        expect(subWinCheck.deskBorderColor).toBe('rgb(14, 165, 233)');
+        expect(subWinCheck.beforeBg).toBe('rgb(168, 85, 247)');
+        expect(subWinCheck.headerBg).not.toBe('rgb(238, 242, 246)');
+        expect(subWinCheck.dragColor).not.toBe('rgb(100, 116, 139)');
+        expect(subWinCheck.cardTopWidth).toBe(subWinCheck.cardLeftWidth);
+        expect(subWinCheck.cardRadius).toBe('10px');
+        expect(subWinCheck.cardOverflow).toBe('hidden');
+        expect(subWinCheck.cardShadow).toContain('168, 85, 247');
+        expect(subWinCheck.scBorderTopColor).toBe('rgb(14, 165, 233)');
+
+        // Verify VoiceStreamingRobot Pro crown / wave bars / head contrast & non-Pro sky-blue contrast in light mode (IMG_2401)
+        await mobileAgg5Page.setContent(
+          `<!doctype html><html data-theme="light" class="pro-unlocked"><head><meta charset="utf-8"><style>${stylesCss}\n${lightCss}</style></head><body style="margin:0;background:#fff;"><span id="vr-pro" class="voice-streaming-robot-cursor is-active is-pro"><svg class="voice-streaming-robot-svg" viewBox="-5 -5 34 34" width="22" height="22" fill="none"><g class="voice-robot-wave-ring"><circle class="voice-robot-wave-halo" cx="12" cy="12" r="13.2" stroke="rgba(245,196,81,0.55)" stroke-width="1.15"/><g><rect class="voice-robot-wave-bar" x="11.25" y="-3.6" width="1.5" height="4" rx="0.75" fill="#fde68a"/></g></g><circle class="voice-robot-aura" cx="12" cy="2.3" r="3.1" fill="rgba(251,191,36,0.36)"/><g class="voice-robot-crown"><path d="M7.2 7.2L6.5 3.1l3.1 2.2L12 2.1l2.4 3.2 3.1-2.2-.7 4.1H7.2Z" fill="#f5c451" stroke="#fde68a" stroke-width="0.9"/><rect x="7.4" y="6.5" width="9.2" height="1.2" rx="0.6" fill="#fbbf24"/></g><circle class="voice-robot-antenna" cx="12" cy="2.1" r="1.15" fill="#fde68a"/><rect x="4.5" y="7" width="15" height="12" rx="4.2" fill="#0f172a" stroke="#f5c451" stroke-width="1.7"/><line x1="3" y1="12.5" x2="4.5" y2="12.5" stroke="#f5c451"/><circle class="voice-robot-eye" cx="9.2" cy="12.2" r="1.45" fill="#fde68a"/><path d="M9.4 15.6c.8.7 1.7 1 2.6 1s1.8-.3 2.6-1" stroke="#fbbf24"/></svg></span><span id="vr-std" class="voice-streaming-robot-cursor is-active"><svg class="voice-streaming-robot-svg" viewBox="-5 -5 34 34" width="22" height="22" fill="none"><g class="voice-robot-wave-ring"><circle class="voice-robot-wave-halo" cx="12" cy="12" r="13.2" stroke="rgba(56,189,248,0.45)"/><g><rect class="voice-robot-wave-bar" x="11.25" y="-3.6" width="1.5" height="4" rx="0.75" fill="#67e8f9"/></g></g><circle class="voice-robot-aura" cx="12" cy="4" r="3" fill="rgba(34,211,238,0.28)"/><line x1="12" y1="7" x2="12" y2="4.8" stroke="#67e8f9"/><circle class="voice-robot-antenna" cx="12" cy="4" r="1.6" fill="#67e8f9"/><rect x="4.5" y="7" width="15" height="12" rx="4.2" fill="#0f172a" stroke="#38bdf8" stroke-width="1.7"/></svg></span><svg class="login-brand-pro-crown" viewBox="0 0 32 22"><path d="M5.5 16.5L3.2 7l6.8 4.4L16 3.8l6 7.6L28.8 7l-2.3 9.5H5.5Z" fill="#f5c451" stroke="#fde68a"/><rect x="6" y="17.8" width="20" height="2.4" rx="1.2" fill="#fbbf24"/></svg></body></html>`,
+        );
+        const robotCheck = await mobileAgg5Page.evaluate(() => {
+          const pro = document.getElementById('vr-pro')!;
+          const std = document.getElementById('vr-std')!;
+          const crownPath = pro.querySelector('.voice-robot-crown path')!;
+          const crownRect = pro.querySelector('.voice-robot-crown rect')!;
+          const waveBar = pro.querySelector('.voice-robot-wave-bar')!;
+          const headRect = pro.querySelector('.voice-streaming-robot-svg > rect')!;
+          const stdBar = std.querySelector('.voice-robot-wave-bar')!;
+          const loginPath = document.querySelector('.login-brand-pro-crown path')!;
+          return {
+            proFilter: getComputedStyle(pro).filter,
+            crownFill: getComputedStyle(crownPath).fill,
+            crownStroke: getComputedStyle(crownPath).stroke,
+            crownStrokeWidth: getComputedStyle(crownPath).strokeWidth,
+            crownBaseFill: getComputedStyle(crownRect).fill,
+            proWaveFill: getComputedStyle(waveBar).fill,
+            proHeadStroke: getComputedStyle(headRect).stroke,
+            stdWaveFill: getComputedStyle(stdBar).fill,
+            loginCrownStroke: getComputedStyle(loginPath).stroke,
+          };
+        });
+        expect(robotCheck.proFilter).not.toContain('245, 196, 81');
+        expect(robotCheck.crownFill).toBe('rgb(251, 191, 36)');
+        expect(robotCheck.crownStroke).toBe('rgb(146, 64, 14)');
+        expect(robotCheck.crownStrokeWidth).toBe('1.05px');
+        expect(robotCheck.crownBaseFill).toBe('rgb(180, 83, 9)');
+        expect(robotCheck.proWaveFill).toBe('rgb(180, 83, 9)');
+        expect(robotCheck.proHeadStroke).toBe('rgb(180, 83, 9)');
+        expect(robotCheck.stdWaveFill).toBe('rgb(2, 132, 199)');
+        expect(robotCheck.loginCrownStroke).toBe('rgb(146, 64, 14)');
+      } finally {
+        await mobileAgg5Page.close();
+      }
+
       for (const sel of darkPreservedSelectors) {
         const entry = lightReport[sel];
         expect(entry.found, `Missing selector ${sel}`).toBe(true);
@@ -1504,6 +1686,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   ws,
                   mode: 'file-single',
                   initialPath: '/repo',
+                  changesRootPath: '/repo',
                   serverId: 'srv-mini',
                   layout: 'panel',
                   hideFooter: true,
@@ -3759,6 +3942,29 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 const px = png.getRgb(sample.x, sample.y);
                 expect(rgbLuminance(px), `[${sc.id}/${vp.key}] Fold ::after dark fade at ${sample.cls}: rgb(${px.join(',')})`).toBeGreaterThan(0.70);
               }
+              if (sc.id === '07b-chat-cards-folds') {
+                const userBubbleStyle = await page.evaluate(() => {
+                  const el = document.querySelector('.chat-user.chat-user-origin-user');
+                  if (!el) return null;
+                  const s = getComputedStyle(el);
+                  return {
+                    tl: s.borderTopLeftRadius,
+                    tr: s.borderTopRightRadius,
+                    bl: s.borderBottomLeftRadius,
+                    br: s.borderBottomRightRadius,
+                    bt: s.borderTopWidth,
+                    brw: s.borderRightWidth,
+                    overflow: s.overflow,
+                  };
+                });
+                expect(userBubbleStyle, `[07b/${vp.key}] Missing .chat-user-origin-user`).not.toBeNull();
+                expect(userBubbleStyle!.tl).toBe('12px');
+                expect(userBubbleStyle!.tr).toBe('12px');
+                expect(userBubbleStyle!.bl).toBe('12px');
+                expect(userBubbleStyle!.br).toBe('12px');
+                expect(userBubbleStyle!.brw).toBe(userBubbleStyle!.bt);
+                expect(userBubbleStyle!.overflow).toBe('hidden');
+              }
             }
 
             if (sc.id === '07c-chat-cards-collab-brief') {
@@ -3772,6 +3978,31 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 '.task-pair-brief-content:not(.task-pair-brief-checklist-panel)',
               ]);
               expect(vis07c.every((r) => r.ok), `[07c/${vp.key}] Collab/TaskPair/Checklist/Brief targets occluded or offscreen: ${JSON.stringify(vis07c)}`).toBe(true);
+              const cardBorderChecks = await page.evaluate(() => ['.chat-collab-card', '.task-pair-event-card'].map((sel) => {
+                const el = document.querySelector(sel);
+                if (!el) return { sel, found: false };
+                const s = getComputedStyle(el);
+                return {
+                  sel,
+                  found: true,
+                  tl: s.borderTopLeftRadius,
+                  tr: s.borderTopRightRadius,
+                  bl: s.borderBottomLeftRadius,
+                  br: s.borderBottomRightRadius,
+                  bt: s.borderTopWidth,
+                  blw: s.borderLeftWidth,
+                  overflow: s.overflow,
+                };
+              }));
+              for (const card of cardBorderChecks) {
+                expect(card.found, `[07c/${vp.key}] Missing ${card.sel}`).toBe(true);
+                expect(card.tl).toBe('12px');
+                expect(card.tr).toBe('12px');
+                expect(card.bl).toBe('12px');
+                expect(card.br).toBe('12px');
+                expect(card.blw).toBe(card.bt);
+                expect(card.overflow).toBe('hidden');
+              }
             }
 
             if (sc.id === '07e-chat-nondev-summary') {
@@ -3827,6 +4058,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 };
                 const wrapperSelfBlur = readBlur(wrapper);
                 const wrapperAfterBlur = readBlur(wrapper, '::after');
+                const wrapperBorderTop = wrapper ? getComputedStyle(wrapper).borderTopColor : '';
+                const wrapperBorderTopW = wrapper ? getComputedStyle(wrapper).borderTopWidth : '';
                 const iosBlur = readBlur(composer);
                 document.documentElement.classList.add('native-ios-mac');
                 const iosMacBlur = readBlur(composer);
@@ -3839,6 +4072,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   actionsBox: r ? { x: Math.round(r.left + 8), y: Math.round(r.top + r.height / 2), right: r.right, bottom: r.bottom } : null,
                   wrapperSelfBlur,
                   wrapperAfterBlur,
+                  wrapperBorderTop,
+                  wrapperBorderTopW,
                   iosBlur,
                   iosMacBlur,
                   macDesktopBlur,
@@ -3847,6 +4082,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               expect(mlProbe.hasMultiline, `[07g/${vp.key}] Expected .controls-mobile-multiline active`).toBe(true);
               expect(mlProbe.wrapperSelfBlur, `[07g/${vp.key}] .controls-wrapper itself must not hold backdropFilter (would trap fixed children)`).toBe('none');
               expect(mlProbe.wrapperAfterBlur, `[07g/${vp.key}] .controls-wrapper::after must carry Liquid Glass blur`).toMatch(/blur\(/);
+              expect(mlProbe.wrapperBorderTopW, `[07g/${vp.key}] Expected crisp hairline separator above .controls-wrapper`).toBe('1px');
+              expect(mlProbe.wrapperBorderTop, `[07g/${vp.key}] .controls-wrapper top border must not revert to invisible white`).not.toMatch(/255,\s*255,\s*255/);
               expect(mlProbe.iosBlur, `[07g/${vp.key}] Expected real blur on iOS light Liquid Glass`).toMatch(/blur\(/);
               expect(mlProbe.iosMacBlur, `[07g/${vp.key}] .native-ios-mac host must keep backdropFilter disabled`).toBe('none');
               expect(mlProbe.macDesktopBlur, `[07g/${vp.key}] .native-mac-desktop host must keep backdropFilter disabled`).toBe('none');
@@ -4182,10 +4419,92 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               ).toBe(true);
             }
 
+            if (sc.id === '06b-file-browser-diff') {
+              const fbTabCheck = await page.evaluate(() => {
+                const tabsWrap = document.querySelector('.fb-panel-tabs') as HTMLElement | null;
+                const activeTab = document.querySelector('.fb-panel-tab.active') as HTMLElement | null;
+                const inactiveTab = document.querySelector('.fb-panel-tab:not(.active)') as HTMLElement | null;
+                if (!tabsWrap || !activeTab || !inactiveTab) return { found: false };
+                const as = getComputedStyle(activeTab);
+                const is = getComputedStyle(inactiveTab);
+                const ws = getComputedStyle(tabsWrap);
+                return {
+                  found: true,
+                  wrapBg: ws.backgroundColor,
+                  activeBg: as.backgroundImage + '|' + as.backgroundColor,
+                  inactiveBg: is.backgroundImage + '|' + is.backgroundColor,
+                  activeBorderBottom: as.borderBottomColor,
+                  activeBorderBottomWidth: as.borderBottomWidth,
+                  activeColor: as.color,
+                };
+              });
+              expect(fbTabCheck.found, `[06b/${vp.key}] Missing .fb-panel-tabs active/inactive buttons`).toBe(true);
+              expect(fbTabCheck.activeBorderBottom, `[06b/${vp.key}] Active .fb-panel-tab must have vivid #0284c7 bottom highlight`).toBe('rgb(2, 132, 199)');
+              expect(fbTabCheck.activeBorderBottomWidth, `[06b/${vp.key}] Active .fb-panel-tab bottom underline width`).toBe('3px');
+              expect(fbTabCheck.activeBg, `[06b/${vp.key}] Active .fb-panel-tab background must differ clearly from inactive tab`).not.toBe(fbTabCheck.inactiveBg);
+              expect(fbTabCheck.activeColor, `[06b/${vp.key}] Active .fb-panel-tab color must be vivid sky blue`).toBe('rgb(3, 105, 161)');
+            }
+
+            if (sc.id === '08-subsession-daemon-settings') {
+              const subcardCheck = await page.evaluate(() => {
+                const card = document.querySelector('.subcard, .subsession-card:not(.subsession-card-rail)') as HTMLElement | null;
+                if (!card) return { found: false };
+                const cs = getComputedStyle(card);
+                return {
+                  found: true,
+                  isSubcard: card.classList.contains('subcard'),
+                  borderTopWidth: cs.borderTopWidth,
+                  borderLeftWidth: cs.borderLeftWidth,
+                  borderTopColor: cs.borderTopColor,
+                  borderRadius: cs.borderTopLeftRadius,
+                  overflow: cs.overflow,
+                };
+              });
+              if (subcardCheck.found) {
+                if (subcardCheck.isSubcard) {
+                  expect(subcardCheck.borderTopWidth, `[08/${vp.key}] .subcard top border must match 1px side borders`).toBe(subcardCheck.borderLeftWidth);
+                  expect(subcardCheck.borderRadius, `[08/${vp.key}] .subcard rounded corner`).toBe('10px');
+                  expect(subcardCheck.overflow, `[08/${vp.key}] .subcard overflow hidden`).toBe('hidden');
+                } else {
+                  expect(subcardCheck.borderTopColor, `[08/${vp.key}] .subsession-card must preserve colored accent`).not.toBe('rgba(15, 23, 42, 0.12)');
+                }
+              }
+            }
+
             if (sc.id === '09f-sidebar-pinned') {
               const targetSel = vp.mobile ? '.mobile-sidebar-panel' : '.sidebar-panel';
               const vis09f = await assertTargetsVisiblyRendered([targetSel, '.sidebar-pinned-panel']);
               expect(vis09f.every((r) => r.ok), `[09f/${vp.key}] Sidebar/pinned missing or occluded: ${JSON.stringify(vis09f)}`).toBe(true);
+              const handleProbe = await page.evaluate(() => {
+                const pinnedHandle = document.querySelector('.sidebar-pinned-resize-handle') as HTMLElement | null;
+                const sidebarHandle = document.querySelector('.sidebar-resize-handle') as HTMLElement | null;
+                if (!pinnedHandle) return { found: false };
+                const hs = getComputedStyle(pinnedHandle);
+                const hb = getComputedStyle(pinnedHandle, '::before');
+                const hr = pinnedHandle.getBoundingClientRect();
+                const sAfter = sidebarHandle ? getComputedStyle(sidebarHandle, '::after') : null;
+                return {
+                  found: true,
+                  height: hr.height,
+                  bgImage: hs.backgroundImage,
+                  borderTop: hs.borderTopColor,
+                  beforeContent: hb.content,
+                  beforeWidth: Number.parseFloat(hb.width || '0'),
+                  beforeHeight: Number.parseFloat(hb.height || '0'),
+                  beforeBg: hb.backgroundColor,
+                  sidebarAfterBg: sAfter ? sAfter.backgroundColor : null,
+                };
+              });
+              expect(handleProbe.found, `[09f/${vp.key}] Missing .sidebar-pinned-resize-handle`).toBe(true);
+              expect(handleProbe.height, `[09f/${vp.key}] Expected visible resize handle height >= 8px`).toBeGreaterThanOrEqual(8);
+              expect(handleProbe.beforeContent, `[09f/${vp.key}] Expected permanent ::before grip pill`).not.toBe('none');
+              expect(handleProbe.beforeWidth, `[09f/${vp.key}] Expected visible grip pill width >= 30px`).toBeGreaterThanOrEqual(30);
+              expect(handleProbe.beforeHeight, `[09f/${vp.key}] Expected visible grip pill height >= 2.5px`).toBeGreaterThanOrEqual(2.5);
+              expect(handleProbe.beforeBg, `[09f/${vp.key}] Grip pill must use dark slate contrast instead of white`).toContain('15, 23, 42');
+              expect(handleProbe.borderTop, `[09f/${vp.key}] Expected hairline separator on pinned resize handle`).toContain('15, 23, 42');
+              if (!vp.mobile) {
+                expect(handleProbe.sidebarAfterBg, `[09f/${vp.key}] Expected visible .sidebar-resize-handle::after grip`).toContain('15, 23, 42');
+              }
             }
 
             if (sc.id === '09i-agent-skills') {

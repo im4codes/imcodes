@@ -3741,4 +3741,65 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+body\s+\.global-task-mode-entry-btn\.is-attention[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.view-toggle\.mobile-cloud-docs-marquee-btn::before[\s\S]*?animation:\s*none/);
   });
+
+  it('enforces light-mode rounded capsule tabs, crisp inner badges, uniform card borders, bottom dock separation, and visible resize handles', () => {
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+
+    // 1. Crisp rectangular 4-corner-uniform light tabs with full-background active tint (zero purple top bar)
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.tab-bar::after[\s\S]*?border-radius:\s*inherit/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.tab,[\s\S]*?border-radius:\s*6px;[\s\S]*?border-bottom-width:\s*1px;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.tab\.active,[\s\S]*?background-color:\s*#fcfeff;[\s\S]*?background-image:\s*linear-gradient\(180deg,\s*#dff2fe 0%,\s*#cfe8fe 100%\);[\s\S]*?border-radius:\s*6px;[\s\S]*?font-weight:\s*700;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.tab\.brain\.active,[\s\S]*?background-color:\s*#fcfeff;[\s\S]*?background-image:\s*linear-gradient\(180deg,\s*#dff2fe 0%,\s*#cfe8fe 100%\);[\s\S]*?border-radius:\s*6px;[\s\S]*?font-weight:\s*700;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.tab\.brain\.active::before,[\s\S]*?display:\s*none;/);
+    expect(lightCss).not.toContain('inset 0 2px 0 #7c3aed');
+    expect(lightCss).not.toContain('inset 0 2px 0 #0284c7');
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.tab-rename-input[\s\S]*?border-radius:\s*6px;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.tab-top-left-badges,[\s\S]*?top:\s*3px;\s*left:\s*6px;/);
+
+    // 2. Uniform 1px borders + rounded corner clipping on chat cards (no thick miter-cut side borders)
+    for (const sel of [
+      '\\.chat-collab-card',
+      '\\.task-pair-event-card',
+      '\\.chat-cron-run',
+      '\\.chat-pinned-last-sent',
+      '\\.chat-file-change',
+      '\\.chat-memory-context',
+      '\\.chat-user\\.chat-user-origin-user',
+    ]) {
+      expect(lightCss).toMatch(new RegExp(`html\\[data-theme="light"\\][^\\{]*${sel}[^\\{]*\\{[^\\}]*border-radius:\\s*(?:10px|12px);[^\\}]*overflow:\\s*hidden;`));
+    }
+
+    // 3. Controls-wrapper & usage footer clear hairline top separator + backdrop-filter strictly on ::after
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.controls-wrapper,[\s\S]*?border-top:\s*1px solid rgba\(15,\s*23,\s*42,\s*0\.14\);/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.session-usage-footer,[\s\S]*?border-top:\s*1px solid rgba\(15,\s*23,\s*42,\s*0\.12\);/);
+    expect(lightCss).not.toMatch(/\.controls-wrapper\s*\{[^}]*backdrop-filter:/);
+
+    // 4. Visible light-mode resize handles & grip pills
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.sidebar-pinned-resize-handle,[\s\S]*?border-top:\s*1px solid rgba\(15,\s*23,\s*42,\s*0\.12\)/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.sidebar-pinned-resize-handle::before,[\s\S]*?background:\s*rgba\(15,\s*23,\s*42,\s*0\.36\)/);
+    expect(lightCss).toContain('html[data-theme="light"] .sidebar-resize-handle::after');
+    expect(lightCss).toContain('html[data-theme="light"] .fb-resize-handle::after');
+    expect(lightCss).toContain('html[data-theme="light"] .subcard-resize-handle::after');
+    expect(lightCss).toContain('html[data-theme="light"] .zoom-text-resize-handle.is-bottom::after');
+    expect(lightCss).toContain('html[data-theme="light"] .mini-chat-resize-n::after');
+
+    // 5. FileBrowser Files / Changes active tab & badge differentiation (IMG_2398)
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.fb-panel-tabs\s*\{[^}]*background:\s*#e9eff7/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.fb-panel-tab\.active\s*\{[^}]*border-bottom:\s*3px solid #0284c7/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.fb-panel-tab\.active\s+\.fb-panel-tab-badge\s*\{[^}]*background:\s*#0369a1;[^}]*color:\s*#ffffff;/);
+
+    // 6. Subsession window & subcard colored accent borders in light mode (IMG_2399)
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.subsession-window,[\s\S]*?border-width:\s*2px;\s*border-color:\s*var\(--subsession-accent-color/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.subsession-window\s+\.subsession-header,[\s\S]*?color-mix\(in srgb,\s*var\(--subsession-accent-color/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.subcard,[\s\S]*?box-shadow:\s*inset 0 3px 0 0 var\(--subsession-accent-color/);
+
+    // 7. VoiceStreamingRobot Pro crown & non-Pro waves + login Pro crown contrast in light mode (IMG_2401)
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.voice-streaming-robot-cursor\.is-pro\s+\.voice-robot-crown path\s*\{[^}]*fill:\s*#fbbf24;[^}]*stroke:\s*#92400e;[^}]*stroke-width:\s*1\.05px;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.voice-streaming-robot-cursor\.is-pro\s+\.voice-robot-crown rect\s*\{[^}]*fill:\s*#b45309;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.voice-streaming-robot-cursor\.is-pro\s+\.voice-robot-wave-bar\s*\{[^}]*fill:\s*#b45309;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.voice-streaming-robot-cursor\.is-pro\s+\.voice-streaming-robot-svg\s*>\s*rect\s*\{[^}]*stroke:\s*#b45309;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.voice-streaming-robot-cursor:not\(\.is-pro\)\s+\.voice-robot-wave-bar\s*\{[^}]*fill:\s*#0284c7;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.login-brand-pro-crown path\s*\{[^}]*stroke:\s*#92400e;/);
+  });
 });
