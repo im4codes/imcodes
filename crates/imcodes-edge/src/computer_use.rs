@@ -1108,6 +1108,18 @@ impl ComputerUseManager {
         }
     }
 
+    #[cfg(test)]
+    pub async fn run_kvm_tool_for_test(
+        &self,
+        tool: &str,
+        args: &Map<String, Value>,
+        timeout_dur: Duration,
+        cancel_rx: watch::Receiver<u64>,
+    ) -> ComputerUseResultPayload {
+        self.run_kvm_tool(tool, args, Instant::now() + timeout_dur, cancel_rx)
+            .await
+    }
+
     async fn run_kvm_tool(
         &self,
         tool: &str,
@@ -1118,13 +1130,14 @@ impl ComputerUseManager {
         let Some(kvm) = self.kvm_plugin.as_ref() else {
             return ComputerUseResultPayload::failure(KVM_ERROR_KVM_UNAVAILABLE, false);
         };
+        let hid_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let outcome = tokio::select! {
             _ = wait_cancel_changed(&mut cancel_rx) => {
                 Err(("authority_revoked", false))
             }
             res = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
-                kvm.execute_ocu_tool(tool, args),
+                kvm.execute_ocu_tool_cancellable(tool, args, Some(Arc::clone(&hid_cancel))),
             ) => match res {
                 Ok(payload) => Ok(payload),
                 Err(_) => Err(("kvm_timeout", true)),
@@ -1133,6 +1146,7 @@ impl ComputerUseManager {
         let mut payload = match outcome {
             Ok(p) => p,
             Err((code, timed_out)) => {
+                hid_cancel.store(true, std::sync::atomic::Ordering::Release);
                 let _ = tokio::time::timeout(
                     Duration::from_secs(3),
                     kvm.hid_controller().release_all(),
@@ -1207,7 +1221,7 @@ impl ComputerUseManager {
             && self
                 .kvm_plugin
                 .as_ref()
-                .is_some_and(|k| k.is_kvm_enabled() || k.has_diagnostic_failure())
+                .is_some_and(|k| k.is_kvm_enabled() || k.has_intentional_diagnostic_failure())
             && !self.has_desktop_ocu_helper().await
         {
             return self
@@ -13551,12 +13565,12 @@ impl ComputerUseManager {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    static TEST_OCU_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static TEST_OCU_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn validates_computer_use_frames_and_rejects_bad_tool_args_and_timeouts() {

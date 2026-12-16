@@ -965,6 +965,10 @@ impl KvmDriver for KvmdCompatDriver {
 
     fn has_explicit_configuration(&self) -> bool {
         self.config.explicit_url.is_some()
+            || !matches!(
+                self.config.driver.trim().to_ascii_lowercase().as_str(),
+                "" | KVM_BACKEND_AUTO
+            )
     }
 
     fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
@@ -1084,13 +1088,15 @@ fn parse_write_remote_line(
     Ok(Some(val))
 }
 
-fn is_incomplete_write_remote_result(res: &Value) -> bool {
-    if res.get("completed").and_then(|v| v.as_bool()) == Some(false)
-        || res.get("done").and_then(|v| v.as_bool()) == Some(false)
+fn is_incomplete_progress_obj(obj: &Value, parent_completed: bool) -> bool {
+    if obj.get("completed").and_then(|v| v.as_bool()) == Some(false)
+        || obj.get("done").and_then(|v| v.as_bool()) == Some(false)
+        || obj.get("complete").and_then(|v| v.as_bool()) == Some(false)
+        || obj.get("in_progress").and_then(|v| v.as_bool()) == Some(true)
     {
         return true;
     }
-    if res
+    if obj
         .get("state")
         .and_then(|v| v.as_str())
         .is_some_and(|s| {
@@ -1102,16 +1108,32 @@ fn is_incomplete_write_remote_result(res: &Value) -> bool {
     {
         return true;
     }
-    let completed_true = res.get("completed").and_then(|v| v.as_bool()) == Some(true)
-        || res.get("done").and_then(|v| v.as_bool()) == Some(true);
-    if !completed_true {
-        if let (Some(written), Some(size)) = (
-            res.get("written").and_then(|v| v.as_u64()),
-            res.get("size").and_then(|v| v.as_u64()),
-        ) {
-            if size > 0 && written < size {
+    let completed_true = parent_completed
+        || obj.get("completed").and_then(|v| v.as_bool()) == Some(true)
+        || obj.get("done").and_then(|v| v.as_bool()) == Some(true)
+        || obj.get("complete").and_then(|v| v.as_bool()) == Some(true);
+    let in_storage_true = obj.get("in_storage").and_then(|v| v.as_bool()) == Some(true);
+    if !completed_true && !in_storage_true {
+        if let Some(size) = obj.get("size").and_then(|v| v.as_u64()).filter(|&s| s > 0) {
+            let written = obj.get("written").and_then(|v| v.as_u64()).unwrap_or(0);
+            if written < size {
                 return true;
             }
+        }
+    }
+    false
+}
+
+fn is_incomplete_write_remote_result(res: &Value) -> bool {
+    if is_incomplete_progress_obj(res, false) {
+        return true;
+    }
+    let parent_completed = res.get("completed").and_then(|v| v.as_bool()) == Some(true)
+        || res.get("done").and_then(|v| v.as_bool()) == Some(true)
+        || res.get("complete").and_then(|v| v.as_bool()) == Some(true);
+    if let Some(image) = res.get("image") {
+        if is_incomplete_progress_obj(image, parent_completed) {
+            return true;
         }
     }
     false

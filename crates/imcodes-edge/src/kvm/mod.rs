@@ -142,10 +142,32 @@ pub struct KvmError {
     pub message: String,
 }
 
+pub(crate) fn utf16_unit_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+pub(crate) fn is_non_empty_bounded_utf16(s: &str, max_units: usize) -> bool {
+    !s.trim().is_empty() && utf16_unit_len(s) <= max_units
+}
+
+pub(crate) fn truncate_utf16_units(s: &str, max_units: usize) -> String {
+    let mut units = 0usize;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let ch_units = ch.len_utf16();
+        if units + ch_units > max_units {
+            break;
+        }
+        units += ch_units;
+        out.push(ch);
+    }
+    out
+}
+
 impl KvmError {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         let raw = message.into();
-        let trimmed: String = raw.chars().take(KVM_LIMIT_MAX_ERROR_MESSAGE_CHARS).collect();
+        let trimmed = truncate_utf16_units(&raw, KVM_LIMIT_MAX_ERROR_MESSAGE_CHARS);
         Self {
             code,
             message: trimmed,
@@ -184,7 +206,10 @@ impl KvmPlugin {
 
     pub fn from_driver(driver: Arc<dyn KvmDriver>) -> Self {
         let conn_gen = Arc::new(AtomicU64::new(0));
-        let video = Arc::new(KvmVideoController::new(Arc::clone(&driver)));
+        let video = Arc::new(KvmVideoController::new_with_conn_gen(
+            Arc::clone(&driver),
+            Arc::clone(&conn_gen),
+        ));
         let hid = Arc::new(KvmHidController::new_with_conn_gen(
             Arc::clone(&driver),
             Arc::clone(&conn_gen),
@@ -241,6 +266,16 @@ impl KvmPlugin {
         self.probed
             .read()
             .is_ok_and(|p| !p.available && p.diagnostic_error.is_some())
+    }
+
+    pub fn has_intentional_diagnostic_failure(&self) -> bool {
+        self.probed.read().is_ok_and(|p| {
+            !p.available
+                && p.diagnostic_error.as_ref().is_some_and(|diag| {
+                    diag.code == KVM_ERROR_DRIVER_NOT_IMPLEMENTED
+                        || self.driver.has_explicit_configuration()
+                })
+        })
     }
 
     pub fn capability_watch(&self) -> watch::Receiver<u64> {
@@ -422,9 +457,9 @@ impl KvmPlugin {
         ) {
             return false;
         }
+        let expected_gen = self.conn_gen.load(Ordering::Acquire);
         if msg_type == KVM_MSG_HID && self.is_kvm_enabled() && *auth_rx.borrow() {
             if let Ok(req_id) = validate_optional_request_id(payload) {
-                let expected_gen = self.conn_gen.load(Ordering::Acquire);
                 self.video.record_input_activity();
                 let rx = self.hid.enqueue_ws_message(expected_gen, payload.clone());
                 let this = Arc::clone(self);
@@ -460,19 +495,23 @@ impl KvmPlugin {
         let tx = out_tx.clone();
         let auth = auth_rx.clone();
         tokio::spawn(async move {
-            this.handle_command(&msg_type, &payload, &tx, &auth).await;
+            this.handle_command(expected_gen, &msg_type, &payload, &tx, &auth)
+                .await;
         });
         true
     }
 
     async fn handle_command(
         &self,
+        expected_gen: u64,
         msg_type: &str,
         payload: &Value,
         out_tx: &mpsc::UnboundedSender<Value>,
         auth_rx: &watch::Receiver<bool>,
     ) {
-        if !*auth_rx.borrow() {
+        let is_current_conn =
+            || *auth_rx.borrow() && self.conn_gen.load(Ordering::Acquire) == expected_gen;
+        if !is_current_conn() {
             return;
         }
         let req_id = match validate_optional_request_id(payload) {
@@ -494,7 +533,9 @@ impl KvmPlugin {
                 } else {
                     build_error_reply(msg_type, payload, err.code, &err.message)
                 };
-                let _ = out_tx.send(err_reply);
+                if is_current_conn() {
+                    let _ = out_tx.send(err_reply);
+                }
                 return;
             }
         };
@@ -506,6 +547,9 @@ impl KvmPlugin {
         if need_refresh {
             probed = self.probe_capabilities().await;
         }
+        if !is_current_conn() {
+            return;
+        }
         let caps = probed.to_capability_vec();
 
         match msg_type {
@@ -514,28 +558,36 @@ impl KvmPlugin {
                     let diag = probed.diagnostic_error.clone().unwrap_or_else(|| {
                         KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "AIKVM backend is not available")
                     });
-                    let _ = out_tx.send(build_state_error_reply(
-                        KVM_STREAM_STATE_UNAVAILABLE,
-                        caps,
-                        &self.driver.backend_id(),
-                        req_id.as_deref(),
-                        diag.code,
-                        &diag.message,
-                    ));
+                    if is_current_conn() {
+                        let _ = out_tx.send(build_state_error_reply(
+                            KVM_STREAM_STATE_UNAVAILABLE,
+                            caps,
+                            &self.driver.backend_id(),
+                            req_id.as_deref(),
+                            diag.code,
+                            &diag.message,
+                        ));
+                    }
                     return;
                 }
                 match self
                     .video
-                    .start_viewer(payload, caps, out_tx.clone(), auth_rx.clone())
+                    .start_viewer_for_conn(
+                        Some(expected_gen),
+                        payload,
+                        caps,
+                        out_tx.clone(),
+                        auth_rx.clone(),
+                    )
                     .await
                 {
                     Ok(state_msg) => {
-                        if *auth_rx.borrow() {
+                        if is_current_conn() {
                             let _ = out_tx.send(state_msg);
                         }
                     }
                     Err(err) => {
-                        if *auth_rx.borrow() {
+                        if is_current_conn() {
                             let _ = out_tx.send(build_state_error_reply(
                                 KVM_STREAM_STATE_ERROR,
                                 self.capabilities(),
@@ -549,17 +601,21 @@ impl KvmPlugin {
                 }
             }
             KVM_MSG_STOP => {
-                match self.video.stop_viewer(payload, caps).await {
+                match self
+                    .video
+                    .stop_viewer_for_conn(Some(expected_gen), payload, caps)
+                    .await
+                {
                     Ok((msg, remaining)) => {
                         if remaining == 0 {
                             let _ = self.hid.release_all().await;
                         }
-                        if *auth_rx.borrow() {
+                        if is_current_conn() {
                             let _ = out_tx.send(msg);
                         }
                     }
                     Err(err) => {
-                        if *auth_rx.borrow() {
+                        if is_current_conn() {
                             let _ = out_tx.send(build_state_error_reply(
                                 KVM_STREAM_STATE_ERROR,
                                 self.capabilities(),
@@ -577,16 +633,17 @@ impl KvmPlugin {
                     let diag = probed.diagnostic_error.clone().unwrap_or_else(|| {
                         KvmError::new(KVM_ERROR_HID_UNAVAILABLE, "KVM HID is not available")
                     });
-                    let _ = out_tx.send(build_error_reply(
-                        KVM_MSG_HID,
-                        payload,
-                        diag.code,
-                        &diag.message,
-                    ));
+                    if is_current_conn() {
+                        let _ = out_tx.send(build_error_reply(
+                            KVM_MSG_HID,
+                            payload,
+                            diag.code,
+                            &diag.message,
+                        ));
+                    }
                     return;
                 }
                 self.video.record_input_activity();
-                let expected_gen = self.conn_gen.load(Ordering::Acquire);
                 let reply = match self
                     .hid
                     .enqueue_ws_message(expected_gen, payload.clone())
@@ -603,7 +660,7 @@ impl KvmPlugin {
                         "HID worker unavailable",
                     ),
                 };
-                if *auth_rx.borrow() {
+                if is_current_conn() {
                     let _ = out_tx.send(reply);
                 }
             }
@@ -628,7 +685,7 @@ impl KvmPlugin {
                         Err(err) => build_error_reply(KVM_MSG_MSD, payload, err.code, &err.message),
                     }
                 };
-                if *auth_rx.borrow() {
+                if is_current_conn() {
                     let _ = out_tx.send(reply);
                 }
             }
@@ -653,7 +710,7 @@ impl KvmPlugin {
                         Err(err) => build_error_reply(KVM_MSG_ATX, payload, err.code, &err.message),
                     }
                 };
-                if *auth_rx.borrow() {
+                if is_current_conn() {
                     let _ = out_tx.send(reply);
                 }
             }
@@ -661,10 +718,20 @@ impl KvmPlugin {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn execute_ocu_tool(
         &self,
         tool: &str,
         args: &Map<String, Value>,
+    ) -> ComputerUseResultPayload {
+        self.execute_ocu_tool_cancellable(tool, args, None).await
+    }
+
+    pub async fn execute_ocu_tool_cancellable(
+        &self,
+        tool: &str,
+        args: &Map<String, Value>,
+        cancel_flag: Option<Arc<AtomicBool>>,
     ) -> ComputerUseResultPayload {
         let mut probed = self.probed.read().map(|p| p.clone()).unwrap_or_default();
         let need_refresh = !probed.available
@@ -749,13 +816,19 @@ impl KvmPlugin {
         let frame_dims = self.video.latest_dimensions().await;
         let hid_res = self
             .hid
-            .execute_ocu_action(tool, args, frame_dims, || async {
-                self.video
-                    .capture_snapshot_base64(Some(5_000))
-                    .await
-                    .ok()
-                    .and_then(|s| s.width.zip(s.height))
-            })
+            .execute_ocu_action_cancellable(
+                tool,
+                args,
+                frame_dims,
+                || async {
+                    self.video
+                        .capture_snapshot_base64(Some(5_000))
+                        .await
+                        .ok()
+                        .and_then(|s| s.width.zip(s.height))
+                },
+                cancel_flag,
+            )
             .await;
         if let Err(err) = hid_res {
             return ComputerUseResultPayload::failure(
@@ -783,9 +856,7 @@ impl KvmPlugin {
 fn validate_optional_request_id(payload: &Value) -> Result<Option<String>, KvmError> {
     match payload.get("requestId") {
         None => Ok(None),
-        Some(Value::String(s))
-            if !s.trim().is_empty() && s.len() <= KVM_LIMIT_MAX_REQUEST_ID_CHARS =>
-        {
+        Some(Value::String(s)) if is_non_empty_bounded_utf16(s, KVM_LIMIT_MAX_REQUEST_ID_CHARS) => {
             Ok(Some(s.clone()))
         }
         Some(_) => Err(KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid requestId")),
@@ -845,10 +916,7 @@ fn build_state_error_reply(
     obj.insert("error".to_string(), json!(code));
     obj.insert(
         "message".to_string(),
-        json!(message
-            .chars()
-            .take(KVM_LIMIT_MAX_ERROR_MESSAGE_CHARS)
-            .collect::<String>()),
+        json!(truncate_utf16_units(message, KVM_LIMIT_MAX_ERROR_MESSAGE_CHARS)),
     );
     if let Some(id) = req_id.filter(|s| !s.trim().is_empty()) {
         obj.insert("requestId".to_string(), json!(id));
@@ -891,15 +959,12 @@ fn build_error_reply(msg_type: &str, req: &Value, code: &str, message: &str) -> 
     obj.insert("error".to_string(), json!(code));
     obj.insert(
         "message".to_string(),
-        json!(message
-            .chars()
-            .take(KVM_LIMIT_MAX_ERROR_MESSAGE_CHARS)
-            .collect::<String>()),
+        json!(truncate_utf16_units(message, KVM_LIMIT_MAX_ERROR_MESSAGE_CHARS)),
     );
     if let Some(req_id) = req
         .get("requestId")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty() && s.len() <= KVM_LIMIT_MAX_REQUEST_ID_CHARS)
+        .filter(|s| is_non_empty_bounded_utf16(s, KVM_LIMIT_MAX_REQUEST_ID_CHARS))
     {
         obj.insert("requestId".to_string(), json!(req_id));
     }

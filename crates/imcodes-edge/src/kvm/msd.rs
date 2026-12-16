@@ -124,7 +124,7 @@ impl KvmMsdController {
 }
 
 pub fn validate_msd_image_name(raw: &str) -> Result<(), KvmError> {
-    if raw.trim().is_empty() || raw.len() > KVM_LIMIT_MSD_MAX_IMAGE_NAME_CHARS {
+    if !super::is_non_empty_bounded_utf16(raw, KVM_LIMIT_MSD_MAX_IMAGE_NAME_CHARS) {
         return Err(KvmError::new(
             KVM_ERROR_INVALID_REQUEST,
             "Invalid MSD image name length",

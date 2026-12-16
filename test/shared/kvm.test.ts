@@ -359,4 +359,59 @@ describe('shared/kvm protocol contract', () => {
     expect(intConsts.get('KVM_LIMIT_MAX_VIEWER_SESSION_ID_CHARS')).toBe(KVM_LIMITS.MAX_VIEWER_SESSION_ID_CHARS);
     expect(intConsts.get('KVM_LIMIT_MAX_IMAGE_DIMENSION')).toBe(KVM_LIMITS.MAX_IMAGE_DIMENSION);
   });
+
+  it('counts multi-byte CJK and surrogate-pair emoji by UTF-16 code units across CHARS fields', () => {
+    const exactCjkReqId = '字'.repeat(KVM_LIMITS.MAX_REQUEST_ID_CHARS);
+    const exactCjkViewerId = '端'.repeat(KVM_LIMITS.MAX_VIEWER_SESSION_ID_CHARS);
+    const exactCjkKey = '键'.repeat(KVM_LIMITS.HID_MAX_KEY_NAME_CHARS);
+    const exactCjkImage = `${'镜'.repeat(KVM_LIMITS.MSD_MAX_IMAGE_NAME_CHARS - 4)}.iso`;
+
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.START,
+      requestId: exactCjkReqId,
+      viewerId: exactCjkViewerId,
+    })).toMatchObject({ ok: true });
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.START,
+      requestId: `${exactCjkReqId}x`,
+      viewerId: exactCjkViewerId,
+    })).toMatchObject({ ok: false, error: 'invalid_requestId' });
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.START,
+      requestId: exactCjkReqId,
+      viewerId: `${exactCjkViewerId}x`,
+    })).toMatchObject({ ok: false, error: 'invalid_viewerId' });
+
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.HID,
+      event: KVM_HID_EVENT.KEY,
+      key: exactCjkKey,
+      state: 'click',
+    })).toMatchObject({ ok: true });
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.HID,
+      event: KVM_HID_EVENT.KEY,
+      key: `${exactCjkKey}x`,
+      state: 'click',
+    })).toMatchObject({ ok: false, error: 'invalid_key' });
+
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.MSD,
+      action: KVM_MSD_ACTION.MOUNT,
+      image: exactCjkImage,
+    })).toMatchObject({ ok: true });
+
+    // Non-BMP emoji counts as 2 UTF-16 code units: 64 emojis = 128 UTF-16 units
+    const exactEmojiId = '😀'.repeat(KVM_LIMITS.MAX_REQUEST_ID_CHARS / 2);
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.STOP,
+      requestId: exactEmojiId,
+      viewerId: exactEmojiId,
+    })).toMatchObject({ ok: true });
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.STOP,
+      requestId: `${exactEmojiId}a`,
+      viewerId: exactEmojiId,
+    })).toMatchObject({ ok: false, error: 'invalid_requestId' });
+  });
 });
