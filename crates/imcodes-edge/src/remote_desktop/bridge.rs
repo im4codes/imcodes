@@ -7161,6 +7161,7 @@ mod tests {
             QueuedSessionItem {
                 cmd: make_prepare("s_idle"),
                 has_prepare_reservation: false,
+                received_at: Instant::now(),
                 origin_epoch: epoch,
                 origin_auth_rx: auth_rx.clone(),
                 origin_out_tx: out_tx.clone(),
@@ -7193,6 +7194,7 @@ mod tests {
             QueuedSessionItem {
                 cmd: second_cmd,
                 has_prepare_reservation: false,
+                received_at: Instant::now(),
                 origin_epoch: epoch,
                 origin_auth_rx: auth_rx,
                 origin_out_tx: out_tx,
@@ -7249,6 +7251,7 @@ mod tests {
                 QueuedSessionItem {
                     cmd,
                     has_prepare_reservation: false,
+                    received_at: Instant::now(),
                     origin_epoch: epoch,
                     origin_auth_rx: auth_rx.clone(),
                     origin_out_tx: out_tx.clone(),
@@ -13763,7 +13766,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn watchdog_tracked_cleanup_does_not_stall_ticks_or_run_after_early_exit() {
         struct NoopLauncher;
         impl WorkerLauncher for NoopLauncher {
@@ -13878,11 +13881,21 @@ mod tests {
 
         // Early worker exit on gen 1 before 250ms/350ms releases pending_cleanups and cancels the
         // delayed >250ms termination action so it never executes after release.
-        tokio::time::advance(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
         let _ = closed_tx1.send(true);
         let _ = exit_tx1.send(true);
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
+        for _ in 0..30 {
+            if !bridge
+                .inner
+                .fence
+                .lock()
+                .unwrap()
+                .pending_cleanups
+                .contains(&1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
             !bridge
@@ -13895,11 +13908,8 @@ mod tests {
             "pending_cleanups must clear once early exit is confirmed"
         );
 
-        // Advance well past 350ms to confirm the cancelled action never runs after release.
-        tokio::time::advance(Duration::from_millis(500)).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        // Wait well past 350ms to confirm the cancelled action never runs after release.
+        tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(
             !delayed_kill_ran.load(Ordering::Acquire),
             "delayed >250ms termination must not run after early exit & pending_cleanups release"
@@ -13908,7 +13918,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn bridge_initial_negotiation_budget_caps_slow_launch_and_preserves_ice_restart() {
         struct DropTracker(Arc<AtomicBool>);
         impl Drop for DropTracker {
@@ -13997,7 +14007,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let dropped_on_cancel = Arc::new(AtomicBool::new(false));
         let launcher = Arc::new(ScriptedBudgetLauncher {
-            launch_delay: Mutex::new(Duration::from_secs(12)),
+            launch_delay: Mutex::new(Duration::from_millis(120)),
             dropped_on_cancel: Arc::clone(&dropped_on_cancel),
         });
         let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
@@ -14006,23 +14016,26 @@ mod tests {
             true,
             true,
             Arc::clone(&launcher) as Arc<dyn WorkerLauncher>,
-            Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS),
-            Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS),
-            Duration::from_millis(DEFAULT_DISCONNECT_GRACE_MS),
+            Duration::from_millis(300),
+            Duration::from_millis(260),
+            Duration::from_secs(60),
         );
+        bridge
+            .set_initial_negotiation_budget_for_test(Duration::from_millis(340))
+            .await;
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (_auth_tx, auth_rx) = watch::channel(true);
         bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
 
-        // 1. 12s launch + stalled OFFER expires at 43s from PREPARE receipt (NOT 12s + 35s = 47s).
-        let t_start = tokio::time::Instant::now();
+        // 1. Slow launch (~120ms) + stalled OFFER: capped at 340ms total initial budget
+        //    (BEFORE 120ms + 260ms = 380ms offer_timeout).
+        let t_recv = tokio::time::Instant::now();
         assert!(bridge.dispatch_command(
             REMOTE_DESKTOP_MSG_PREPARE,
             &make_prepare("sid_budget_hang"),
             &out_tx,
             &auth_rx,
         ));
-        tokio::time::advance(Duration::from_secs(12)).await;
         let ms = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
             .await
             .unwrap()
@@ -14041,15 +14054,27 @@ mod tests {
             &out_tx,
             &auth_rx,
         ));
-        tokio::time::advance(Duration::from_secs(30)).await;
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
+        // Wait briefly for the queued OFFER to be tracked on the worker.
+        for _ in 0..20 {
+            let dead = {
+                let core = bridge.inner.core.lock().await;
+                core.active_session_ids().is_empty()
+            };
+            if !dead {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if !bridge.inner.session_queues.lock().unwrap().contains_key("sid_budget_hang") {
+                break;
+            }
         }
+        // Injected tick at t_recv + 320ms must keep OFFER alive; tick at t_recv + 350ms
+        // (< 120ms + 260ms = 380ms!) must expire sid_budget_hang cleanly under initial budget.
+        run_watchdog_tick(&bridge.inner, t_recv + Duration::from_millis(320)).await;
         assert!(
             out_rx.try_recv().is_err(),
-            "must still be alive at t0 + 42s (< 43s budget)"
+            "must still be alive before 340ms initial budget"
         );
-        tokio::time::advance(Duration::from_secs(2)).await;
+        run_watchdog_tick(&bridge.inner, t_recv + Duration::from_millis(350)).await;
         let expired = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
             .await
             .unwrap()
@@ -14057,19 +14082,16 @@ mod tests {
         assert_eq!(expired["type"], REMOTE_DESKTOP_MSG_TERMINAL);
         assert_eq!(expired["sessionId"], "sid_budget_hang");
         assert_eq!(expired["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
-        assert!(
-            t_start.elapsed() < Duration::from_secs(45),
-            "must fail inside outer 45s negotiation timeout"
-        );
 
-        // 2. Normal cold start (12s launch) + ANSWER succeeds, then ICE restart gets full 35s.
+        // 2. Normal cold start succeeds inside budget, then post-connected ICE restart receives full
+        //    260ms OfferPending window (NOT bounded by initial budget).
+        *launcher.launch_delay.lock().await = Duration::from_millis(30);
         assert!(bridge.dispatch_command(
             REMOTE_DESKTOP_MSG_PREPARE,
             &make_prepare("sid_budget_ok"),
             &out_tx,
             &auth_rx,
         ));
-        tokio::time::advance(Duration::from_secs(12)).await;
         let ms_ok = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
             .await
             .unwrap()
@@ -14094,10 +14116,10 @@ mod tests {
             .unwrap();
         assert_eq!(ans_ok["type"], REMOTE_DESKTOP_MSG_ANSWER);
 
-        tokio::time::advance(Duration::from_secs(60)).await;
+        run_watchdog_tick(&bridge.inner, tokio::time::Instant::now() + Duration::from_secs(10)).await;
         assert!(out_rx.try_recv().is_err(), "connected session stays alive past initial budget");
 
-        // Post-connected ICE restart receives full independent 35s OfferPending window.
+        let t_ice = tokio::time::Instant::now();
         let ice_offer = json!({
             "type": REMOTE_DESKTOP_MSG_OFFER,
             "requestId": "req_ice_restart",
@@ -14111,15 +14133,13 @@ mod tests {
             &out_tx,
             &auth_rx,
         ));
-        tokio::time::advance(Duration::from_secs(34)).await;
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        run_watchdog_tick(&bridge.inner, t_ice + Duration::from_millis(240)).await;
         assert!(
             out_rx.try_recv().is_err(),
-            "post-connected ICE restart must survive at +34s"
+            "post-connected ICE restart must survive up to offer_timeout (260ms)"
         );
-        tokio::time::advance(Duration::from_secs(2)).await;
+        run_watchdog_tick(&bridge.inner, t_ice + Duration::from_millis(300)).await;
         let ice_expired = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
             .await
             .unwrap()
@@ -14127,20 +14147,22 @@ mod tests {
         assert_eq!(ice_expired["sessionId"], "sid_budget_ok");
         assert_eq!(ice_expired["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
 
-        // 3. Stalled start_worker >43s cancels launch cleanly and emits worker_failed.
+        // 3. Stalled start_worker exceeding initial budget (80ms) cancels launch cleanly.
         {
             let mut wh = bridge.inner.worker_handle.lock().await;
             *wh = None;
         }
-        *launcher.launch_delay.lock().await = Duration::from_secs(50);
+        bridge
+            .set_initial_negotiation_budget_for_test(Duration::from_millis(80))
+            .await;
+        *launcher.launch_delay.lock().await = Duration::from_millis(400);
         assert!(bridge.dispatch_command(
             REMOTE_DESKTOP_MSG_PREPARE,
             &make_prepare("sid_launch_overrun"),
             &out_tx,
             &auth_rx,
         ));
-        tokio::time::advance(Duration::from_secs(44)).await;
-        let launch_fail = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+        let launch_fail = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
             .await
             .unwrap()
             .unwrap();

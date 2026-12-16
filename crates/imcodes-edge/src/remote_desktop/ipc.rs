@@ -3507,11 +3507,11 @@ pub enum ProcessProbeState {
     Unverifiable,
 }
 
-#[derive(Clone)]
 pub type WorkerTerminateFn = Arc<dyn Fn(bool) + Send + Sync>;
 #[cfg(test)]
 pub type WorkerAsyncTerminateFn = Arc<dyn Fn(bool) -> BoxFuture<'static, ()> + Send + Sync>;
 
+#[derive(Clone)]
 pub struct WorkerSessionHandle {
     outbound_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<Value>>>>,
     pub worker_pid: Option<u32>,
