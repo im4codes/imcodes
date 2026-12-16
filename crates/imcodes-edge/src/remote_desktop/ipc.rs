@@ -2351,6 +2351,7 @@ pub struct WatchdogExpired {
     pub terminal: Value,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct GraceExpired {
     pub session_id: String,
@@ -3026,6 +3027,7 @@ impl RemoteDesktopWorkerCore {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn check_disconnect_grace_expired(&mut self, now: Instant) -> Vec<Value> {
         self.collect_expired_disconnect_grace(now)
             .into_iter()
