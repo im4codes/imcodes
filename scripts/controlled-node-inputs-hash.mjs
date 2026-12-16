@@ -66,6 +66,7 @@ export const CONTROLLED_NODE_INPUT_FILES = Object.freeze([
   'scripts/ci-npm-ci.sh',
   'scripts/ci-retry.sh',
   'scripts/controlled-node-abi.mjs',
+  'scripts/controlled-node-edge-targets.mjs',
   'scripts/controlled-node-image-bundle.mjs',
   'scripts/copy-computer-use-helper.mjs',
   'scripts/copy-edge-helper.mjs',

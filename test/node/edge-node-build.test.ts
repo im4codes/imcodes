@@ -6,8 +6,10 @@ import {
   EDGE_TARGETS,
   assertWindowsBinaryHasNoDynamicCrtImports,
   buildEncodedRustflagsForTriple,
+  detectHostTargetKey,
   listPeImportDlls,
 } from '../../scripts/build-edge-node.mjs';
+import { canHostExecuteEdgeTarget } from '../../scripts/controlled-node-edge-targets.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 
@@ -129,6 +131,23 @@ describe('build-edge-node Windows static CRT + PE import guard', () => {
       rustTriples: ['armv7-unknown-linux-musleabihf'],
       binName: 'imcodes-edge',
     });
+    expect(detectHostTargetKey('win32', 'arm64')).toBe('win-x64');
+    expect(detectHostTargetKey('win32', 'x64')).toBe('win-x64');
+    expect(detectHostTargetKey('darwin', 'arm64')).toBe('macos');
+    expect(detectHostTargetKey('darwin', 'x64')).toBe('macos');
+    expect(detectHostTargetKey('linux', 'x64')).toBe('linux-x64');
+    expect(detectHostTargetKey('linux', 'arm64')).toBe('linux-arm64');
+    expect(detectHostTargetKey('linux', 'arm')).toBe('linux-armv7');
+    expect(detectHostTargetKey('linux', 'armv7')).toBe('linux-armv7');
+    expect(detectHostTargetKey('linux', 'riscv64')).toBeNull();
+    expect(detectHostTargetKey('freebsd', 'x64')).toBeNull();
+
+    expect(canHostExecuteEdgeTarget(EDGE_TARGETS['win-x64'], 'win32', 'arm64')).toBe(true);
+    expect(canHostExecuteEdgeTarget(EDGE_TARGETS['linux-x64'], 'win32', 'arm64')).toBe(false);
+    expect(canHostExecuteEdgeTarget(EDGE_TARGETS['linux-x64'], 'freebsd', 'x64')).toBe(false);
+    expect(canHostExecuteEdgeTarget(EDGE_TARGETS['linux-armv7'], 'linux', 'x64')).toBe(false);
+    expect(canHostExecuteEdgeTarget(EDGE_TARGETS['linux-armv7'], 'linux', 'arm')).toBe(true);
+    expect(canHostExecuteEdgeTarget(EDGE_TARGETS.macos, 'darwin', 'arm64')).toBe(true);
 
     const winFlags = buildEncodedRustflagsForTriple('x86_64-pc-windows-msvc', {
       repoRoot: '/repo',

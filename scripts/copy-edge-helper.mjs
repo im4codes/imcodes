@@ -14,12 +14,15 @@
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import edgeTargets from '../shared/controlled-node-edge-targets.json' with { type: 'json' };
+import {
+  CONTROLLED_NODE_EDGE_TARGETS as edgeTargets,
+  resolveEdgeScriptHostTarget,
+} from './controlled-node-edge-targets.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const scriptDir = dirname(__filename);
 const root = resolve(scriptDir, '..');
-const requireHelper = process.env.IMCODES_REQUIRE_EDGE_HELPER === '1'
+const requireHelperDefault = process.env.IMCODES_REQUIRE_EDGE_HELPER === '1'
   || process.env.IMCODES_REQUIRE_EDGE_HELPER === 'true';
 
 export const TARGETS = Object.values(edgeTargets).map((entry) => ({
@@ -29,9 +32,7 @@ export const TARGETS = Object.values(edgeTargets).map((entry) => ({
 }));
 
 export function hostPlatformKey(platform = process.platform, arch = process.arch) {
-  return Object.values(edgeTargets).find(
-    (entry) => entry.nodePlatform === platform && entry.nodeArches.includes(arch),
-  )?.platformKey ?? edgeTargets.LINUX_X64.platformKey;
+  return resolveEdgeScriptHostTarget(platform, arch)?.platformKey ?? null;
 }
 
 function isRegularFile(filePath) {
@@ -46,7 +47,7 @@ function isRegularFile(filePath) {
 }
 
 export function findArtifactForTarget(target, sourceRoots, hostKey = hostPlatformKey()) {
-  const allowBareBinName = target.platformKey === hostKey;
+  const allowBareBinName = Boolean(hostKey && target.platformKey === hostKey);
   for (const src of sourceRoots) {
     if (isRegularFile(src)) {
       if (allowBareBinName) return src;
@@ -64,35 +65,46 @@ export function findArtifactForTarget(target, sourceRoots, hostKey = hostPlatfor
   return null;
 }
 
-export function copyEdgeHelpers() {
+export function copyEdgeHelpers({
+  sourceRoots,
+  destRoot,
+  hostKey = hostPlatformKey(),
+  requireHelper = requireHelperDefault,
+  localCargoCandidates,
+} = {}) {
   const explicitSource = process.env.IMCODES_EDGE_HELPER_SOURCE?.trim();
-  const sourceRoots = [
+  const resolvedSourceRoots = sourceRoots ?? [
     ...(explicitSource ? [resolve(explicitSource)] : []),
     join(root, 'dist-edge-helpers'),
     join(root, 'server', 'controlled-node-artifacts'),
   ];
-  const localCargoBinName = process.platform === 'win32' ? 'imcodes-edge.exe' : 'imcodes-edge';
-  const localCargoRelease = join(root, 'target', 'release', localCargoBinName);
-  const localCargoDebug = join(root, 'target', 'debug', localCargoBinName);
+  const localCargoBinName = hostKey === edgeTargets.WIN_X64.platformKey ? 'imcodes-edge.exe' : 'imcodes-edge';
+  const resolvedLocalCargoCandidates = localCargoCandidates ?? [
+    join(root, 'target', 'release', localCargoBinName),
+    join(root, 'target', 'debug', localCargoBinName),
+  ];
 
   const explicitDest = process.env.IMCODES_EDGE_HELPER_DEST?.trim();
-  const destRoot = explicitDest ? resolve(explicitDest) : join(root, 'dist', 'edge-helper');
-  rmSync(destRoot, { recursive: true, force: true });
+  const resolvedDestRoot = destRoot ?? (explicitDest ? resolve(explicitDest) : join(root, 'dist', 'edge-helper'));
+  rmSync(resolvedDestRoot, { recursive: true, force: true });
 
-  const hostKey = hostPlatformKey();
   let copiedCount = 0;
   const missingTargets = [];
   for (const target of TARGETS) {
-    let sourceFile = findArtifactForTarget(target, sourceRoots, hostKey);
-    if (!sourceFile && target.platformKey === hostKey) {
-      if (isRegularFile(localCargoRelease)) sourceFile = localCargoRelease;
-      else if (isRegularFile(localCargoDebug)) sourceFile = localCargoDebug;
+    let sourceFile = findArtifactForTarget(target, resolvedSourceRoots, hostKey);
+    if (!sourceFile && hostKey && target.platformKey === hostKey) {
+      for (const candidate of resolvedLocalCargoCandidates) {
+        if (isRegularFile(candidate)) {
+          sourceFile = candidate;
+          break;
+        }
+      }
     }
     if (!sourceFile) {
       missingTargets.push(target.platformKey);
       continue;
     }
-    const destDir = join(destRoot, target.platformKey);
+    const destDir = join(resolvedDestRoot, target.platformKey);
     mkdirSync(destDir, { recursive: true });
     const destFile = join(destDir, target.binName);
     copyFileSync(sourceFile, destFile);
@@ -107,7 +119,7 @@ export function copyEdgeHelpers() {
     if (requireHelper) throw new Error(msg);
     console.warn(`${msg} (skipping)`);
   } else {
-    console.log(`copy-edge-helper: copied ${copiedCount} target(s) -> ${destRoot}${missingTargets.length ? ` (skipped: ${missingTargets.join(', ')})` : ''}`);
+    console.log(`copy-edge-helper: copied ${copiedCount} target(s) -> ${resolvedDestRoot}${missingTargets.length ? ` (skipped: ${missingTargets.join(', ')})` : ''}`);
   }
 }
 

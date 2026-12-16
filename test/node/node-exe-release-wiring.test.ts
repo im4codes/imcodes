@@ -2387,7 +2387,7 @@ process.stdout.write(res);
     expect(restoreStep?.run).toContain('--artifacts-dir dist-edge-helpers');
 
     // Verify scripts/copy-edge-helper.mjs stages all 5 targets byte-for-byte, never aliases bare host binary across arches, and fails closed if incomplete
-    const { findArtifactForTarget } = await import('../../scripts/copy-edge-helper.mjs');
+    const { copyEdgeHelpers, findArtifactForTarget, hostPlatformKey, TARGETS } = await import('../../scripts/copy-edge-helper.mjs');
     const tmpRoot = mkdtempSync(join(tmpdir(), 'imcodes-copy-edge-helper-'));
     try {
       const stageDir = join(tmpRoot, 'dist-edge-helpers');
@@ -2400,8 +2400,8 @@ process.stdout.write(res);
       for (const name of formalNames) {
         writeFileSync(join(stageDir, name), `#!/bin/sh\necho "--pty-host ${name}"\n`, 'utf8');
       }
-      // Also plant a bare host binary in stageDir: must NEVER satisfy non-host targets or override formal artifacts
-      writeFileSync(join(stageDir, 'imcodes-edge'), '#!/bin/sh\necho "--pty-host x64-only"\n', 'utf8');
+      // Also plant a bare host binary in stageDir: formal target artifacts must win over bare `imcodes-edge` on every host
+      writeFileSync(join(stageDir, 'imcodes-edge'), '#!/bin/sh\necho "--pty-host bare-host-only"\n', 'utf8');
 
       execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
         env: {
@@ -2418,8 +2418,10 @@ process.stdout.write(res);
       expect(readFileSync(join(outDir, 'darwin-universal', 'imcodes-edge'), 'utf8')).toBe('#!/bin/sh\necho "--pty-host imcodes-edge-macos"\n');
       expect(readFileSync(join(outDir, 'win32-x64', 'imcodes-edge.exe'), 'utf8')).toBe('#!/bin/sh\necho "--pty-host imcodes-edge.exe"\n');
 
-      // Counterexample: removing imcodes-edge-linux-armv7 while bare `imcodes-edge` (`x64-only`) remains MUST fail closed when IMCODES_REQUIRE_EDGE_HELPER=1
-      rmSync(join(stageDir, 'imcodes-edge-linux-armv7'));
+      // CLI integration fail-closed check (host-independent: remove a non-host target without local bare fallback)
+      const currentHostKey = hostPlatformKey();
+      const nonHostTarget = TARGETS.find((t) => t.platformKey !== currentHostKey && t.platformKey !== 'win32-x64')!;
+      rmSync(join(stageDir, nonHostTarget.artifactName));
       expect(() => execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
         env: {
           ...process.env,
@@ -2429,9 +2431,7 @@ process.stdout.write(res);
         },
         stdio: 'pipe',
       })).toThrow();
-
-      // Re-adding imcodes-edge-linux-armv7 with distinct bytes passes and copies byte-for-byte
-      writeFileSync(join(stageDir, 'imcodes-edge-linux-armv7'), 'armv7-unique-binary-bytes', 'utf8');
+      writeFileSync(join(stageDir, nonHostTarget.artifactName), `restored-${nonHostTarget.artifactName}`, 'utf8');
       execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
         env: {
           ...process.env,
@@ -2441,31 +2441,101 @@ process.stdout.write(res);
         },
         stdio: 'pipe',
       });
-      expect(readFileSync(join(outDir, 'linux-armv7', 'imcodes-edge'), 'utf8')).toBe('armv7-unique-binary-bytes');
+      expect(readFileSync(join(outDir, nonHostTarget.platformKey, nonHostTarget.binName), 'utf8')).toBe(
+        `restored-${nonHostTarget.artifactName}`,
+      );
 
-      // Non-required run with ONLY bare `imcodes-edge` + `imcodes-edge.exe` must NOT populate linux-armv7 or linux-arm64
-      const hostOnlyDir = join(tmpRoot, 'host-only');
-      const hostOnlyOut = join(tmpRoot, 'host-only-out');
-      mkdirSync(hostOnlyDir, { recursive: true });
-      writeFileSync(join(hostOnlyDir, 'imcodes-edge'), 'x64-only', 'utf8');
-      writeFileSync(join(hostOnlyDir, 'imcodes-edge.exe'), 'win-only', 'utf8');
-      execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
-        env: {
-          ...process.env,
-          IMCODES_EDGE_HELPER_SOURCE: hostOnlyDir,
-          IMCODES_EDGE_HELPER_DEST: hostOnlyOut,
-          IMCODES_REQUIRE_EDGE_HELPER: '0',
-        },
-        stdio: 'pipe',
-      });
-      expect(existsSync(join(hostOnlyOut, 'linux-armv7', 'imcodes-edge'))).toBe(false);
-      expect(existsSync(join(hostOnlyOut, 'linux-arm64', 'imcodes-edge'))).toBe(false);
+      // Parameterized cross-arch isolation across linux-x64, linux-arm64, and linux-armv7 hosts
+      const linuxHostKeys = ['linux-x64', 'linux-arm64', 'linux-armv7'] as const;
+      for (const simulatedHostKey of linuxHostKeys) {
+        for (const crossKey of linuxHostKeys) {
+          if (crossKey === simulatedHostKey) continue;
+          const crossSpec = TARGETS.find((t) => t.platformKey === crossKey)!;
+          const crossSrc = join(tmpRoot, `src-${simulatedHostKey}-miss-${crossKey}`);
+          const crossDest = join(tmpRoot, `dest-${simulatedHostKey}-miss-${crossKey}`);
+          mkdirSync(crossSrc, { recursive: true });
+          for (const t of TARGETS) {
+            if (t.platformKey === crossKey) continue;
+            writeFileSync(join(crossSrc, t.artifactName), `formal-${t.artifactName}`, 'utf8');
+          }
+          writeFileSync(join(crossSrc, 'imcodes-edge'), `bare-host-${simulatedHostKey}`, 'utf8');
+
+          // Missing non-host target MUST fail closed even when bare `imcodes-edge` exists
+          expect(() => copyEdgeHelpers({
+            sourceRoots: [crossSrc],
+            destRoot: crossDest,
+            hostKey: simulatedHostKey,
+            requireHelper: true,
+            localCargoCandidates: [],
+          })).toThrow(/missing helper/);
+
+          // Restoring the missing target succeeds and copies exact target bytes
+          writeFileSync(join(crossSrc, crossSpec.artifactName), `exact-${crossKey}-bytes`, 'utf8');
+          copyEdgeHelpers({
+            sourceRoots: [crossSrc],
+            destRoot: crossDest,
+            hostKey: simulatedHostKey,
+            requireHelper: true,
+            localCargoCandidates: [],
+          });
+          expect(readFileSync(join(crossDest, crossKey, 'imcodes-edge'), 'utf8')).toBe(`exact-${crossKey}-bytes`);
+        }
+
+        // With ONLY bare `imcodes-edge` + `imcodes-edge.exe`, ONLY simulatedHostKey + win32-x64 populate; all other Linux/macOS targets stay absent
+        const bareDir = join(tmpRoot, `bare-${simulatedHostKey}`);
+        const bareOut = join(tmpRoot, `bare-out-${simulatedHostKey}`);
+        mkdirSync(bareDir, { recursive: true });
+        writeFileSync(join(bareDir, 'imcodes-edge'), `bare-${simulatedHostKey}`, 'utf8');
+        writeFileSync(join(bareDir, 'imcodes-edge.exe'), 'win32-only', 'utf8');
+        copyEdgeHelpers({
+          sourceRoots: [bareDir],
+          destRoot: bareOut,
+          hostKey: simulatedHostKey,
+          requireHelper: false,
+          localCargoCandidates: [],
+        });
+        expect(readFileSync(join(bareOut, simulatedHostKey, 'imcodes-edge'), 'utf8')).toBe(`bare-${simulatedHostKey}`);
+        expect(readFileSync(join(bareOut, 'win32-x64', 'imcodes-edge.exe'), 'utf8')).toBe('win32-only');
+        for (const otherKey of [...linuxHostKeys, 'darwin-universal'] as const) {
+          if (otherKey === simulatedHostKey) continue;
+          expect(existsSync(join(bareOut, otherKey, 'imcodes-edge'))).toBe(false);
+        }
+      }
+
+      // Host key mapping preserves Windows x64 fallback for win32/arm64 and fails closed (null) on unsupported OS/arch without writing to linux-x64
+      expect(hostPlatformKey('win32', 'arm64')).toBe('win32-x64');
+      expect(hostPlatformKey('win32', 'x64')).toBe('win32-x64');
+      expect(hostPlatformKey('darwin', 'arm64')).toBe('darwin-universal');
+      expect(hostPlatformKey('freebsd', 'x64')).toBeNull();
+      expect(hostPlatformKey('linux', 'riscv64')).toBeNull();
+
+      const singleBareFile = join(tmpRoot, 'single-imcodes-edge');
+      writeFileSync(singleBareFile, 'single-file-payload', 'utf8');
+      const linuxX64Target = TARGETS.find((t) => t.platformKey === 'linux-x64')!;
+      expect(findArtifactForTarget(linuxX64Target, [singleBareFile], hostPlatformKey('win32', 'arm64'))).toBeNull();
+      expect(findArtifactForTarget(linuxX64Target, [singleBareFile], hostPlatformKey('freebsd', 'x64'))).toBeNull();
+
+      const unsupportedDir = join(tmpRoot, 'unsupported-host');
+      const unsupportedOut = join(tmpRoot, 'unsupported-out');
+      mkdirSync(unsupportedDir, { recursive: true });
+      writeFileSync(join(unsupportedDir, 'imcodes-edge'), 'bare-untagged', 'utf8');
+      expect(() => copyEdgeHelpers({
+        sourceRoots: [unsupportedDir],
+        destRoot: unsupportedOut,
+        hostKey: hostPlatformKey('freebsd', 'x64'),
+        requireHelper: true,
+        localCargoCandidates: [],
+      })).toThrow(/missing helper/);
+      expect(existsSync(join(unsupportedOut, 'linux-x64', 'imcodes-edge'))).toBe(false);
 
       // Precedence check: bare host `imcodes-edge` in earlier root must NOT shadow `imcodes-edge-linux-armv7` in later root
+      const bareHostOnlyDir = join(tmpRoot, 'bare-host-only');
+      mkdirSync(bareHostOnlyDir, { recursive: true });
+      writeFileSync(join(bareHostOnlyDir, 'imcodes-edge'), 'x64-only', 'utf8');
       writeFileSync(join(altStageDir, 'imcodes-edge-linux-armv7'), 'alt-armv7-bytes', 'utf8');
       expect(findArtifactForTarget(
         { platformKey: 'linux-armv7', artifactName: 'imcodes-edge-linux-armv7', binName: 'imcodes-edge' },
-        [hostOnlyDir, altStageDir],
+        [bareHostOnlyDir, altStageDir],
         'linux-x64',
       )).toBe(join(altStageDir, 'imcodes-edge-linux-armv7'));
     } finally {

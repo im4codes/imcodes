@@ -207,13 +207,17 @@ describe('controlled-node edge ABI profile and artifact helpers', () => {
     expect(controlledNodeArtifactFilename(armv7.os, armv7.arch, CONTROLLED_NODE_ABI_EDGE)).toBe(armv7.fileName);
 
     // Input hash coverage
-    expect(collectControlledNodeInputFiles(repoRoot)).toContain('shared/controlled-node-edge-targets.json');
+    const inputFiles = collectControlledNodeInputFiles(repoRoot);
+    expect(inputFiles).toContain('shared/controlled-node-edge-targets.json');
+    expect(inputFiles).toContain('scripts/controlled-node-edge-targets.mjs');
 
     // Shared host resolvers + scripts stay aligned with JSON source of truth
     expect(resolveBindControlledNodeTarget('linux', 'arm')).toEqual({ os: armv7.os, arch: armv7.arch });
     expect(resolveBindControlledNodeTarget('linux', armv7.arch)).toEqual({ os: armv7.os, arch: armv7.arch });
+    expect(resolveBindControlledNodeTarget('win32', 'arm64')).toBeNull();
     expect(getEdgeHelperPlatformKey('linux', 'arm')).toBe(armv7.platformKey);
     expect(getEdgeHelperPlatformKey('linux', armv7.arch)).toBe(armv7.platformKey);
+    expect(getEdgeHelperPlatformKey('win32', 'arm64')).toBeNull();
     expect(EDGE_TARGETS[armv7.buildTargetKey]).toEqual({
       fileName: armv7.fileName,
       os: armv7.os,

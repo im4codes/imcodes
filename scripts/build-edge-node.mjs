@@ -7,8 +7,12 @@ import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import abiProfiles from '../shared/controlled-node-abi-profiles.json' with { type: 'json' };
-import edgeTargets from '../shared/controlled-node-edge-targets.json' with { type: 'json' };
 import macosNodeAppConfig from '../shared/controlled-node-macos-app.json' with { type: 'json' };
+import {
+  CONTROLLED_NODE_EDGE_TARGETS as edgeTargets,
+  canHostExecuteEdgeTarget,
+  resolveEdgeScriptHostTarget,
+} from './controlled-node-edge-targets.mjs';
 import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 import {
   buildWindowsSigningPsArgs,
@@ -38,10 +42,8 @@ export const EDGE_TARGETS = Object.fromEntries(
   ]),
 );
 
-export function detectHostTargetKey() {
-  return Object.values(edgeTargets).find(
-    (entry) => entry.nodePlatform === process.platform && entry.nodeArches.includes(process.arch),
-  )?.buildTargetKey ?? edgeTargets.LINUX_X64.buildTargetKey;
+export function detectHostTargetKey(platform = process.platform, arch = process.arch) {
+  return resolveEdgeScriptHostTarget(platform, arch)?.buildTargetKey ?? null;
 }
 
 function installedRustTargets() {
@@ -518,6 +520,9 @@ export async function buildEdgeArtifact({
   macosSigningIdentity = process.env.IMCODES_MACOS_SIGNING_IDENTITY,
   signingEnv = process.env,
 } = {}) {
+  if (!targetKey) {
+    throw new Error(`Unsupported edge build host: ${process.platform}/${process.arch}`);
+  }
   const spec = EDGE_TARGETS[targetKey];
   if (!spec) {
     throw new Error(`Unsupported edge build target: ${targetKey}`);
@@ -603,12 +608,7 @@ export async function buildEdgeArtifact({
   }
 
   // Verify embedded `--version` matches buildVersion whenever executable can run on this host OS
-  const hostSpec = EDGE_TARGETS[detectHostTargetKey()];
-  const hostCanExec = Boolean(
-    hostSpec
-    && ((spec.os === edgeTargets.MACOS.os && process.platform === edgeTargets.MACOS.nodePlatform)
-      || (spec.os === hostSpec.os && spec.arch === hostSpec.arch)),
-  );
+  const hostCanExec = canHostExecuteEdgeTarget(spec);
   if (hostCanExec) {
     const reportedVersion = execFileSync(destPath, ['--version'], { encoding: 'utf8' }).trim();
     if (reportedVersion !== buildVersion) {
