@@ -209,17 +209,25 @@ export function buildSecurityFindIdentityArgs(keychainPath, certificateType = 'a
     : ['find-identity', '-v', '-p', 'codesigning', keychainPath];
 }
 
+/** Parse `security list-keychains -d user` output into unquoted keychain paths. */
+export function parseKeychainSearchList(output) {
+  return String(output ?? '')
+    .split('\n')
+    .map((line) => line.trim().replace(/^"|"$/gu, ''))
+    .filter(Boolean);
+}
+
 export function importSigningIdentity(input) {
-  const { pkcs12Base64, pkcs12Password, keychainPath, keychainPassword, teamId } = input;
+  const { pkcs12Base64, pkcs12Password, keychainPath, keychainPassword, teamId, runCommand = run } = input;
   const pkcs12Path = `${keychainPath}.p12`;
   writeFileSync(pkcs12Path, Buffer.from(pkcs12Base64, 'base64'), { mode: 0o600 });
   try {
     if (!existsSync(keychainPath)) {
-      run(MACOS_RELEASE_SIGNING_TOOLS.security, ['create-keychain', '-p', keychainPassword, keychainPath]);
+      runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['create-keychain', '-p', keychainPassword, keychainPath]);
     }
-    run(MACOS_RELEASE_SIGNING_TOOLS.security, ['set-keychain-settings', '-lut', '21600', keychainPath]);
-    run(MACOS_RELEASE_SIGNING_TOOLS.security, ['unlock-keychain', '-p', keychainPassword, keychainPath]);
-    run(MACOS_RELEASE_SIGNING_TOOLS.security, [
+    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['set-keychain-settings', '-lut', '21600', keychainPath]);
+    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['unlock-keychain', '-p', keychainPassword, keychainPath]);
+    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, [
       'import', pkcs12Path,
       '-k', keychainPath,
       '-P', pkcs12Password,
@@ -227,17 +235,19 @@ export function importSigningIdentity(input) {
       '-T', MACOS_RELEASE_SIGNING_TOOLS.productsign,
       '-f', 'pkcs12',
     ]);
-    run(MACOS_RELEASE_SIGNING_TOOLS.security, [
+    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, [
       'set-key-partition-list',
       '-S', 'apple-tool:,apple:',
       '-s', '-k', keychainPassword, keychainPath,
     ]);
-    const existing = run(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user'])
-      .split('\n').map((line) => line.trim().replace(/^"|"$/gu, '')).filter(Boolean);
-    run(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user', '-s', keychainPath, ...existing]);
+    const existing = parseKeychainSearchList(
+      runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
+    );
+    const dedupedExisting = Array.from(new Set(existing.filter((entry) => entry !== keychainPath)));
+    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user', '-s', keychainPath, ...dedupedExisting]);
     const certificateType = input.certificateType ?? 'application';
     const findIdentityArgs = buildSecurityFindIdentityArgs(keychainPath, certificateType);
-    const found = run(MACOS_RELEASE_SIGNING_TOOLS.security, findIdentityArgs);
+    const found = runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, findIdentityArgs);
     return selectDeveloperIdSigningIdentity(found, {
       teamId,
       certificateType,
@@ -670,6 +680,17 @@ export function removeSigningMaterial(input) {
       return false;
     }
   });
+  const listed = parseKeychainSearchList(
+    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
+  );
+  if (listed.some((entry) => entry === keychainPath)) {
+    const remainingKeychains = Array.from(new Set(listed.filter((entry) => entry !== keychainPath)));
+    try {
+      runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user', '-s', ...remainingKeychains]);
+    } catch {
+      // Fall through to assertSigningMaterialRemoved below so cleanup still fails loudly.
+    }
+  }
   assertSigningMaterialRemoved({
     keychainPath,
     keychainListOutput: runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),

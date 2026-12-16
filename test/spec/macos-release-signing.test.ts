@@ -7,11 +7,13 @@ import {
   buildNotarizationRecord,
   buildSecurityFindIdentityArgs,
   buildUnstapledNotarizationRecord,
+  importSigningIdentity,
   isTransientCodesignTimestampFailure,
   MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS,
   macosArtifactCanBeSubmittedDirectly,
   macosArtifactSupportsStapling,
   notarizeExecutableAsync,
+  parseKeychainSearchList,
   parseNotarizationSubmission,
   removeSigningMaterial,
   resolveCleanupExtraPaths,
@@ -756,6 +758,110 @@ describe('notarizeExecutableAsync', () => {
           args[0] === 'list-keychains' ? '    "/Users/runner/Library/Keychains/login.keychain-db"\n' : '',
       });
       expect(existsSync(partialKeyPath)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('deduplicates keychain search list across sequential import + import-installer and removes lingering duplicate entries on cleanup', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-keychain-dedup-'));
+    try {
+      const keychainPath = join(dir, 'imcodes-macos-release-signing.keychain-db');
+      const loginKeychain = '/Users/runner/Library/Keychains/login.keychain-db';
+      const systemKeychain = '/Library/Keychains/System.keychain';
+      let searchList = [loginKeychain, systemKeychain];
+      const setListCalls: string[][] = [];
+
+      const runCommand = (_tool: string, args: string[]) => {
+        if (args[0] === 'create-keychain') {
+          writeFileSync(keychainPath, 'keychain-db');
+          return '';
+        }
+        if (args[0] === 'list-keychains' && args[2] === 'user' && args[3] === '-s') {
+          const next = args.slice(4);
+          setListCalls.push(next);
+          searchList = next;
+          return '';
+        }
+        if (args[0] === 'list-keychains' && args[2] === 'user') {
+          return searchList.map((entry) => `    "${entry}"`).join('\n') + '\n';
+        }
+        if (args[0] === 'find-identity') {
+          if (args.includes('codesigning')) {
+            return `${DEV_ID_LINE}\n     1 valid identities found\n`;
+          }
+          return `  1) ${'C'.repeat(40)} "Developer ID Installer: Lei Sun (${TEAM})"\n     1 valid identities found\n`;
+        }
+        if (args[0] === 'delete-keychain') {
+          // Simulate security delete-keychain failing to remove a duplicate or lingering search-list entry
+          throw new Error('delete-keychain failed');
+        }
+        return '';
+      };
+
+      const appIdentity = importSigningIdentity({
+        pkcs12Base64: Buffer.from('app-p12').toString('base64'),
+        pkcs12Password: 'p12-pass',
+        keychainPath,
+        keychainPassword: 'kc-pass',
+        teamId: TEAM,
+        certificateType: 'application',
+        runCommand,
+      });
+      expect(appIdentity.sha1).toBe('A'.repeat(40));
+
+      const installerIdentity = importSigningIdentity({
+        pkcs12Base64: Buffer.from('inst-p12').toString('base64'),
+        pkcs12Password: 'p12-pass',
+        keychainPath,
+        keychainPassword: 'kc-pass',
+        teamId: TEAM,
+        certificateType: 'installer',
+        runCommand,
+      });
+      expect(installerIdentity.sha1).toBe('C'.repeat(40));
+
+      // Both imports must register keychainPath at most once while preserving order of existing keychains
+      expect(setListCalls).toEqual([
+        [keychainPath, loginKeychain, systemKeychain],
+        [keychainPath, loginKeychain, systemKeychain],
+      ]);
+
+      // Simulate duplicate lingering entries in user search list before cleanup
+      searchList = [keychainPath, keychainPath, loginKeychain, systemKeychain];
+      removeSigningMaterial({
+        keychainPath,
+        extraPaths: [],
+        runCommand,
+      });
+      expect(searchList).toEqual([loginKeychain, systemKeychain]);
+      expect(existsSync(keychainPath)).toBe(false);
+
+      // Repeated cleanup when keychain is already gone is idempotent
+      removeSigningMaterial({
+        keychainPath,
+        extraPaths: [],
+        runCommand,
+      });
+      expect(parseKeychainSearchList(runCommand('security', ['list-keychains', '-d', 'user']))).toEqual([
+        loginKeychain,
+        systemKeychain,
+      ]);
+
+      // If security list-keychains -s fails and leaves keychainPath behind, assertSigningMaterialRemoved still fails loudly
+      searchList = [keychainPath, loginKeychain];
+      expect(() =>
+        removeSigningMaterial({
+          keychainPath,
+          extraPaths: [],
+          runCommand: (_tool: string, args: string[]) => {
+            if (args[0] === 'list-keychains' && args[3] === '-s') {
+              throw new Error('security -s failed');
+            }
+            return runCommand(_tool, args);
+          },
+        }),
+      ).toThrow(/macOS release-signing material cleanup was incomplete/u);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
