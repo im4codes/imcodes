@@ -453,12 +453,22 @@ class VideoDecoderFactory {
 class StubLibvpxEncoder final : public VideoEncoder {
  public:
   int InitEncode(const VideoCodec*, const Settings&) override { return 0; }
-  int32_t RegisterEncodeCompleteCallback(EncodedImageCallback*) override {
+  int32_t RegisterEncodeCompleteCallback(EncodedImageCallback* cb) override {
+    cb_ = cb;
     return 0;
   }
-  int32_t Release() override { return 0; }
+  int32_t Release() override {
+    cb_ = nullptr;
+    return 0;
+  }
   int32_t Encode(const VideoFrame&,
                  const std::vector<VideoFrameType>*) override {
+    if (cb_ != nullptr) {
+      EncodedImage img;
+      img.size_ = 128;
+      CodecSpecificInfo info;
+      cb_->OnEncodedImage(img, &info);
+    }
     return 0;
   }
   void SetRates(const RateControlParameters&) override {}
@@ -467,6 +477,9 @@ class StubLibvpxEncoder final : public VideoEncoder {
     info.implementation_name = "libvpx";
     return info;
   }
+
+ private:
+  EncodedImageCallback* cb_ = nullptr;
 };
 
 inline std::unique_ptr<VideoEncoder> CreateVp9Encoder(const Environment&, int) {
@@ -777,7 +790,7 @@ struct StubControl {
   bool hold_encoder_past_close = true;
 
   std::vector<std::unique_ptr<webrtc::VideoEncoder>> leaked_encoders;
-  std::unique_ptr<webrtc::VideoEncoderFactory> last_encoder_factory;
+  std::shared_ptr<webrtc::VideoEncoderFactory> last_encoder_factory;
   webrtc::VideoTrackSourceInterface* last_source = nullptr;
   webrtc::PeerConnectionObserver* last_observer = nullptr;
   int close_calls = 0;
@@ -786,6 +799,9 @@ struct StubControl {
   int init_codec_width = 1280;
   int init_codec_height = 720;
   std::uint32_t add_track_bitrate_bps = 2'000'000;
+  std::string fake_answer_sdp = "v=0\r\na=rtpmap:96 H264/90000\r\n";
+  bool notify_stub_h264_encoded = false;
+  std::atomic<int> encoded_image_count{0};
 };
 
 inline StubControl& Control() {
@@ -811,6 +827,9 @@ inline void ResetControl() {
   Control().init_codec_width = 1280;
   Control().init_codec_height = 720;
   Control().add_track_bitrate_bps = 2'000'000;
+  Control().fake_answer_sdp = "v=0\r\na=rtpmap:96 H264/90000\r\n";
+  Control().notify_stub_h264_encoded = false;
+  Control().encoded_image_count.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace imcodes::test_stubs
@@ -919,7 +938,7 @@ class FakePeerConnection : public PeerConnectionInterface {
                     const RTCOfferAnswerOptions&) override {
     if (!obs) return;
     auto* ans = new SessionDescriptionInterface();
-    ans->sdp_ = "v=0\r\na=rtpmap:96 H264/90000\r\n";
+    ans->sdp_ = imcodes::test_stubs::Control().fake_answer_sdp;
     obs->OnSuccess(ans);
     obs->Release();
   }
@@ -947,6 +966,8 @@ class FakePeerConnection : public PeerConnectionInterface {
   class DummyCb final : public EncodedImageCallback {
    public:
     Result OnEncodedImage(const EncodedImage&, const CodecSpecificInfo*) override {
+      imcodes::test_stubs::Control().encoded_image_count.fetch_add(
+          1, std::memory_order_relaxed);
       return Result(Result::OK);
     }
   } dummy_cb_;
@@ -1007,6 +1028,7 @@ CreateModularPeerConnectionFactory(PeerConnectionFactoryDependencies deps) {
   if (imcodes::test_stubs::Control().fail_create_factory) return nullptr;
   std::shared_ptr<VideoEncoderFactory> shared_factory(
       std::move(deps.video_encoder_factory));
+  imcodes::test_stubs::Control().last_encoder_factory = shared_factory;
   return make_ref_counted<FakePeerConnectionFactory>(std::move(shared_factory));
 }
 

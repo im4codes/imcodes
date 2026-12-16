@@ -390,6 +390,67 @@ void SwitchObserverReachesBothEncoders() {
   Require(notified == 2, "a size change from either encoder moves the capture");
 }
 
+void OwnerTokensProtectFactsAndSeparateSdpCandidate() {
+  macos::RawVideoPath path(nullptr);
+  path.AllowRawCodecs(true);
+  path.SetNegotiatedCodec(macos::NegotiatedVideoCodec::kVp9);
+  Require(path.negotiated_codec() == macos::NegotiatedVideoCodec::kVp9 &&
+              path.raw_active(),
+          "before encoder init, SDP candidate drives raw_active");
+
+  macos::RawEncoderFacts h264_facts;
+  h264_facts.codec = macos::NegotiatedVideoCodec::kH264;
+  h264_facts.width = 1920;
+  h264_facts.height = 1080;
+  const auto h264_owner = path.SetEncoderFacts(
+      macos::RawVideoPath::kNoEncoderOwner, h264_facts);
+  const auto gen_h264 = path.encoder_facts_generation();
+  Require(path.negotiated_codec() == macos::NegotiatedVideoCodec::kH264 &&
+              !path.raw_active(),
+          "live H264 encoder overrides initial VP9 SDP candidate");
+
+  // Repeat ICE renegotiation emits VP9 SDP answer while H264 encoder stays live.
+  path.SetNegotiatedCodec(macos::NegotiatedVideoCodec::kVp9);
+  Require(path.sdp_negotiated_codec() == macos::NegotiatedVideoCodec::kVp9 &&
+              path.negotiated_codec() == macos::NegotiatedVideoCodec::kH264 &&
+              !path.raw_active(),
+          "renegotiation SDP candidate must not clobber live encoder routing");
+
+  // Successor VP8 encoder takes ownership; late release of H264 must be a no-op.
+  macos::RawEncoderFacts vp8_facts;
+  vp8_facts.codec = macos::NegotiatedVideoCodec::kVp8;
+  vp8_facts.implementation = "libvpx";
+  vp8_facts.cores = 2;
+  vp8_facts.width = 1920;
+  vp8_facts.height = 1080;
+  const auto vp8_owner = path.SetEncoderFacts(
+      macos::RawVideoPath::kNoEncoderOwner, vp8_facts);
+  const auto gen_vp8 = path.encoder_facts_generation();
+  Require(gen_vp8 > gen_h264 &&
+              path.negotiated_codec() == macos::NegotiatedVideoCodec::kVp8 &&
+              path.raw_active(),
+          "live VP8 replacement switches routing and bumps generation");
+
+  // Even an identical-facts replacement mints a distinct token so stale release ignores it.
+  const auto vp8_owner_2 = path.SetEncoderFacts(
+      macos::RawVideoPath::kNoEncoderOwner, vp8_facts);
+  Require(vp8_owner_2 != vp8_owner && path.encoder_facts_generation() == gen_vp8,
+          "identical-facts replacement moves ownership without redundant generation bump");
+
+  path.ClearEncoderFacts(h264_owner);
+  path.ClearEncoderFacts(vp8_owner);
+  Require(path.encoder_facts().has_value() &&
+              path.encoder_facts()->codec == macos::NegotiatedVideoCodec::kVp8 &&
+              path.encoder_facts_generation() == gen_vp8,
+          "late release of previous owners must not clear current encoder or bump generation");
+
+  path.ClearEncoderFacts(vp8_owner_2);
+  Require(!path.encoder_facts().has_value() &&
+              path.encoder_facts_generation() > gen_vp8 &&
+              path.negotiated_codec() == macos::NegotiatedVideoCodec::kVp9,
+          "current owner release clears facts, bumps generation, and falls back to SDP candidate");
+}
+
 }  // namespace
 
 int main() {
@@ -411,6 +472,7 @@ int main() {
   SwitchReconfigureDoesNotRebuildTheIdleSession();
   SwitchStopsBothAndForgetsTheRoute();
   SwitchObserverReachesBothEncoders();
+  OwnerTokensProtectFactsAndSeparateSdpCandidate();
   std::cout << "raw video path counterfactuals passed\n";
   return 0;
 }

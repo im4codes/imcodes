@@ -107,11 +107,26 @@ class RawVideoPath {
     return prefer_nv12_capture_.load(std::memory_order_acquire);
   }
 
+  using EncoderOwnerToken = std::uint64_t;
+  static inline constexpr EncoderOwnerToken kNoEncoderOwner = 0;
+
   void SetNegotiatedCodec(NegotiatedVideoCodec codec) noexcept {
-    negotiated_.store(codec, std::memory_order_release);
+    sdp_negotiated_.store(codec, std::memory_order_release);
   }
+  [[nodiscard]] NegotiatedVideoCodec sdp_negotiated_codec() const noexcept {
+    return sdp_negotiated_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] NegotiatedVideoCodec active_encoder_codec() const noexcept {
+    return active_encoder_codec_.load(std::memory_order_acquire);
+  }
+  // Effective codec for media routing and status reporting: prefer the live
+  // initialized encoder while one owns this path, falling back to the latest
+  // SDP negotiation candidate before initialization or after owner release.
   [[nodiscard]] NegotiatedVideoCodec negotiated_codec() const noexcept {
-    return negotiated_.load(std::memory_order_acquire);
+    const NegotiatedVideoCodec active =
+        active_encoder_codec_.load(std::memory_order_acquire);
+    if (active != NegotiatedVideoCodec::kUnknown) return active;
+    return sdp_negotiated_.load(std::memory_order_acquire);
   }
   // True while frames must go to the raw sink rather than to VideoToolbox.
   [[nodiscard]] bool raw_active() const noexcept {
@@ -164,14 +179,33 @@ class RawVideoPath {
     return (*converter)(frame, max_bytes);
   }
 
-  void SetEncoderFacts(RawEncoderFacts facts) {
+  // Claims/refreshes active encoder ownership and publishes encoder facts.
+  // Passing `kNoEncoderOwner` mints a fresh monotonic owner token; even when
+  // `facts` matches the previous encoder's facts, ownership moves to the new
+  // token while the notification generation only increments on fact changes.
+  [[nodiscard]] EncoderOwnerToken SetEncoderFacts(EncoderOwnerToken token,
+                                                  RawEncoderFacts facts) {
     std::lock_guard lock(mutex_);
-    if (encoder_facts_ == facts) return;
-    encoder_facts_ = std::move(facts);
-    encoder_facts_generation_.fetch_add(1, std::memory_order_release);
+    if (token == kNoEncoderOwner) {
+      token = next_encoder_owner_token_++;
+    }
+    encoder_owner_ = token;
+    active_encoder_codec_.store(facts.codec, std::memory_order_release);
+    if (encoder_facts_ != facts) {
+      encoder_facts_ = std::move(facts);
+      encoder_facts_generation_.fetch_add(1, std::memory_order_release);
+    }
+    return token;
   }
-  void ClearEncoderFacts() {
+  // Only the current owner may clear active encoder state; a late Release() or
+  // destruction of an evicted encoder is a no-op.
+  void ClearEncoderFacts(EncoderOwnerToken token) {
+    if (token == kNoEncoderOwner) return;
     std::lock_guard lock(mutex_);
+    if (encoder_owner_ != token) return;
+    encoder_owner_ = kNoEncoderOwner;
+    active_encoder_codec_.store(NegotiatedVideoCodec::kUnknown,
+                                std::memory_order_release);
     if (!encoder_facts_.has_value()) return;
     encoder_facts_.reset();
     encoder_facts_generation_.fetch_add(1, std::memory_order_release);
@@ -212,10 +246,13 @@ class RawVideoPath {
   const std::shared_ptr<std::atomic<std::uint64_t>> accepted_bytes_;
   std::atomic<bool> raw_codecs_allowed_{false};
   std::atomic<bool> prefer_nv12_capture_{false};
-  std::atomic<NegotiatedVideoCodec> negotiated_{NegotiatedVideoCodec::kUnknown};
+  std::atomic<NegotiatedVideoCodec> sdp_negotiated_{NegotiatedVideoCodec::kUnknown};
+  std::atomic<NegotiatedVideoCodec> active_encoder_codec_{NegotiatedVideoCodec::kUnknown};
   std::atomic<std::uint64_t> no_sink_frames_{0};
   std::atomic<std::uint64_t> encoder_facts_generation_{0};
   mutable std::mutex mutex_;
+  EncoderOwnerToken next_encoder_owner_token_ = 1;
+  EncoderOwnerToken encoder_owner_ = kNoEncoderOwner;
   std::shared_ptr<RawFrameSink> sink_;
   std::shared_ptr<const Nv12ToBgraConverter> nv12_to_bgra_;
   std::optional<RawEncoderFacts> encoder_facts_;

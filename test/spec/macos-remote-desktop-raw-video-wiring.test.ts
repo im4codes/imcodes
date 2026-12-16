@@ -178,10 +178,12 @@ describe('macOS raw (libvpx) video path wiring', () => {
     });
 
     it('records what libvpx actually came up as, and forgets it on release', () => {
-      expect(transport).toContain('raw_->SetEncoderFacts(std::move(facts));');
+      expect(transport).toContain('encoder_owner_token_ =');
+      expect(transport).toContain('raw_->SetEncoderFacts(encoder_owner_token_, std::move(facts))');
       expect(transport).toContain('facts.implementation = inner_->GetEncoderInfo().implementation_name;');
       expect(transport).toContain('facts.cores = capped.number_of_cores;');
-      expect(transport).toMatch(/int32_t Release\(\) override \{\s*if \(raw_ != nullptr\) raw_->ClearEncoderFacts\(\);/);
+      expect(transport).toContain('raw->ClearEncoderFacts(token);');
+      expect(transport).toMatch(/int32_t Release\(\) override \{\s*ReleaseEncoderOwnership\(raw_, encoder_owner_token_\);/);
     });
 
     it('draws the real encoder in the status bar, keeping the class-only text for older nodes', () => {

@@ -376,6 +376,14 @@ bool PrepareQualityTarget(const AdapterSlot& adapter_slot,
   return true;
 }
 
+void ReleaseEncoderOwnership(const std::shared_ptr<RawVideoPath>& raw,
+                             RawVideoPath::EncoderOwnerToken& token) {
+  if (raw != nullptr && token != RawVideoPath::kNoEncoderOwner) {
+    raw->ClearEncoderFacts(token);
+  }
+  token = RawVideoPath::kNoEncoderOwner;
+}
+
 class PassthroughH264Encoder final : public webrtc::VideoEncoder {
  public:
   PassthroughH264Encoder(std::shared_ptr<MediaBinderHandle> binder_handle,
@@ -395,6 +403,7 @@ class PassthroughH264Encoder final : public webrtc::VideoEncoder {
         if (binder_ != nullptr) binder_->Unbind(binding_);
       });
     }
+    ReleaseEncoderOwnership(raw_, encoder_owner_token_);
   }
 
   int32_t InitEncode(const webrtc::VideoCodec* codec_settings,
@@ -409,14 +418,14 @@ class PassthroughH264Encoder final : public webrtc::VideoEncoder {
     last_target_bps_ = 0;
     last_source_pixels_ = {};
     if (raw_ != nullptr) {
-      // Keep the raw path aligned with libwebrtc's actual encoder choice so
-      // VideoToolbox frames flow instead of starving on a raw-active mismatch.
-      raw_->SetNegotiatedCodec(NegotiatedVideoCodec::kH264);
+      // Claim active encoder ownership without overwriting the SDP candidate so
+      // repeat negotiations reusing this encoder keep routing H.264 frames.
       RawEncoderFacts facts;
       facts.codec = NegotiatedVideoCodec::kH264;
       facts.width = static_cast<std::uint32_t>(source_width_);
       facts.height = static_cast<std::uint32_t>(source_height_);
-      raw_->SetEncoderFacts(std::move(facts));
+      encoder_owner_token_ =
+          raw_->SetEncoderFacts(encoder_owner_token_, std::move(facts));
     }
     return WEBRTC_VIDEO_CODEC_OK;
   }
@@ -456,7 +465,7 @@ class PassthroughH264Encoder final : public webrtc::VideoEncoder {
       });
     }
     binding_ = kInvalidMediaSenderBinding;
-    if (raw_ != nullptr) raw_->ClearEncoderFacts();
+    ReleaseEncoderOwnership(raw_, encoder_owner_token_);
     return WEBRTC_VIDEO_CODEC_OK;
   }
 
@@ -493,6 +502,8 @@ class PassthroughH264Encoder final : public webrtc::VideoEncoder {
  private:
   std::shared_ptr<MediaBinderHandle> binder_handle_;
   std::shared_ptr<RawVideoPath> raw_;
+  RawVideoPath::EncoderOwnerToken encoder_owner_token_ =
+      RawVideoPath::kNoEncoderOwner;
   // This encoder's own binding, so its teardown can never detach another's.
   MediaSenderBindingId binding_ = kInvalidMediaSenderBinding;
   AdapterSlot adapter_slot_;
@@ -557,6 +568,10 @@ class RawCodecEncoder final : public webrtc::VideoEncoder {
         adapter_slot_(std::move(adapter_slot)),
         codec_(codec) {}
 
+  ~RawCodecEncoder() override {
+    ReleaseEncoderOwnership(raw_, encoder_owner_token_);
+  }
+
   void SetFecControllerOverride(
       webrtc::FecControllerOverride* fec_controller_override) override {
     inner_->SetFecControllerOverride(fec_controller_override);
@@ -576,15 +591,15 @@ class RawCodecEncoder final : public webrtc::VideoEncoder {
     capped.number_of_cores = RawEncoderCoreBudget(settings.number_of_cores);
     const int result = inner_->InitEncode(codec_settings, capped);
     if (result == WEBRTC_VIDEO_CODEC_OK && raw_ != nullptr) {
-      raw_->SetNegotiatedCodec(codec_);
-      // What actually came up, for the viewer's status bar and the worker's log.
+      // What actually came up, for the viewer's status bar, routing, and log.
       RawEncoderFacts facts;
       facts.codec = codec_;
       facts.implementation = inner_->GetEncoderInfo().implementation_name;
       facts.cores = capped.number_of_cores;
       facts.width = static_cast<std::uint32_t>(std::max(0, source_width_));
       facts.height = static_cast<std::uint32_t>(std::max(0, source_height_));
-      raw_->SetEncoderFacts(std::move(facts));
+      encoder_owner_token_ =
+          raw_->SetEncoderFacts(encoder_owner_token_, std::move(facts));
     }
     return result;
   }
@@ -598,7 +613,7 @@ class RawCodecEncoder final : public webrtc::VideoEncoder {
   }
 
   int32_t Release() override {
-    if (raw_ != nullptr) raw_->ClearEncoderFacts();
+    ReleaseEncoderOwnership(raw_, encoder_owner_token_);
     return inner_->Release();
   }
 
@@ -652,6 +667,8 @@ class RawCodecEncoder final : public webrtc::VideoEncoder {
 
   std::unique_ptr<webrtc::VideoEncoder> inner_;
   std::shared_ptr<RawVideoPath> raw_;
+  RawVideoPath::EncoderOwnerToken encoder_owner_token_ =
+      RawVideoPath::kNoEncoderOwner;
   AdapterSlot adapter_slot_;
   const NegotiatedVideoCodec codec_;
   CountingCallback counting_callback_;
