@@ -37,7 +37,13 @@ function buildResendMetadata(
     ...(entry.peerAudit ? { peerAudit: entry.peerAudit } : {}),
     ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
     ...(entry.commandMode ? { commandMode: true as const } : {}),
-    ...(entry.askAnswer ? { askAnswer: true as const, queuePlacement: 'front' as const } : {}),
+    ...(entry.askAnswer
+      ? {
+          askAnswer: true as const,
+          ...(!entry.askAsyncAnswer ? { queuePlacement: 'front' as const } : {}),
+        }
+      : {}),
+    ...(entry.askAsyncAnswer ? { askAsyncAnswer: true as const } : {}),
     ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
     ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
     ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
@@ -72,6 +78,8 @@ function buildAppendPrivateMetadata(
     ...(entry.peerAudit ? { peerAudit: entry.peerAudit } : {}),
     ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
     ...(entry.commandMode ? { commandMode: true as const } : {}),
+    ...(entry.askAnswer ? { askAnswer: true as const } : {}),
+    ...(entry.askAsyncAnswer ? { askAsyncAnswer: true as const } : {}),
     ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
     ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
     ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),

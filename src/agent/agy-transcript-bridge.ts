@@ -250,10 +250,21 @@ export class AgyTranscriptBridge {
           let row: AgyTranscriptRow;
           try { row = JSON.parse(line) as AgyTranscriptRow; } catch { continue; }
           if (!Number.isSafeInteger(row.step_index) || row.step_index <= this.lastStep) continue;
+          const normalizedStatus = typeof row.status === 'string' ? row.status.trim().toUpperCase() : '';
+          const allowTerminalErrorOrCancel = (
+            row.type === 'SYSTEM_ERROR'
+            || row.type === 'GENERIC'
+          ) && (
+            normalizedStatus === 'ERROR'
+            || normalizedStatus === 'FAILED'
+            || normalizedStatus === 'CANCELLED'
+            || normalizedStatus === 'CANCELED'
+            || normalizedStatus === 'INTERRUPTED'
+          );
           const allowRunningBackgroundTask = row.type === 'GENERIC'
-            && row.status === 'RUNNING'
+            && normalizedStatus === 'RUNNING'
             && BACKGROUND_TASK_RUNNING_RE.test(row.content ?? '');
-          if (row.status !== 'DONE' && !allowRunningBackgroundTask) continue;
+          if (normalizedStatus !== 'DONE' && !allowRunningBackgroundTask && !allowTerminalErrorOrCancel) continue;
           this.lastStep = row.step_index;
           if (isAgyCompactionTranscriptRow(row)) {
             this.latestUsage = undefined;

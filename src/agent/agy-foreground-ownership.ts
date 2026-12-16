@@ -395,13 +395,17 @@ export class AgyForegroundOwnership {
     if (startsFreshForegroundTurn || this.turnStartGeneration === undefined) {
       this.turnStartGeneration = generation;
     }
-    if (startsFreshForegroundTurn && this.interactiveAnchor !== undefined) {
-      this.interactiveResume = {
-        generation,
-        afterStep: Math.max(this.interactiveAnchor, this.lastObservedStep),
-        invalidated: false,
-      };
-      this.interactiveAnchor = undefined;
+    if (startsFreshForegroundTurn) {
+      if (this.interactiveAnchor !== undefined) {
+        this.interactiveResume = {
+          generation,
+          afterStep: Math.max(this.interactiveAnchor, this.lastObservedStep),
+          invalidated: false,
+        };
+        this.interactiveAnchor = undefined;
+      } else {
+        this.interactiveResume = undefined;
+      }
     }
     if (shareActiveTurn) {
       // A shared-turn continuation (e.g., ask_question answer or mid-turn steer)
@@ -716,6 +720,14 @@ export class AgyForegroundOwnership {
     return undefined;
   }
 
+  private activeInteractiveResume(): { generation: number; afterStep: number; invalidated: boolean } | undefined {
+    const resume = this.interactiveResume;
+    if (!resume || resume.invalidated) return undefined;
+    const prompt = this.prompts.get(resume.generation);
+    if (!prompt || prompt.output || prompt.timedOut) return undefined;
+    return resume;
+  }
+
   hasInteractiveContinuation(): boolean {
     return this.interactiveAnchor !== undefined;
   }
@@ -734,7 +746,13 @@ export class AgyForegroundOwnership {
       // registering the outbound prompt. Do not fill the new turn's buffer.
       return this.interactiveAnchor !== undefined && this.turnStartGeneration === undefined;
     }
-    const prompt = this.prompts.get(this.interactiveResume.generation) ?? this.retainedLane;
+    const resumePrompt = this.prompts.get(this.interactiveResume.generation);
+    if (resumePrompt && (resumePrompt.output || resumePrompt.timedOut)) {
+      // The prompt owning interactiveResume has already completed; do not
+      // suppress subsequent reactive steps before releaseTurn().
+      return false;
+    }
+    const prompt = resumePrompt ?? this.retainedLane;
     return prompt?.lastResponse !== row && prompt?.output !== row;
   }
 
@@ -791,7 +809,7 @@ export class AgyForegroundOwnership {
     const previousObservedStep = this.lastObservedStep;
     this.lastObservedStep = Math.max(this.lastObservedStep, row.step_index);
     const cursor = normalizeTranscriptCursor(cursorOrByteEnd);
-    const resume = this.interactiveResume;
+    const resume = this.activeInteractiveResume();
     const watermark = this.continuationWatermark;
     const explicitInput = row.type === 'USER_INPUT' && row.source === 'USER_EXPLICIT';
     const peerWakeup = row.type === 'SYSTEM_MESSAGE' && /\[Message\].*sender=/.test(row.content ?? '');
@@ -907,14 +925,13 @@ export class AgyForegroundOwnership {
           && (!row.status || row.status === 'DONE')
           && !this.isBehindContinuationWatermark(cursor)
         ) {
-          const hasInteractiveTool = isTerminalForegroundRow(row)
+          const hasInteractiveTool = !row.tool_calls?.some(call => typeof call?.name === 'string' && isAgySubagentTool(call.name))
             && Boolean(row.tool_calls?.some(call => typeof call?.name === 'string' && isAgyInteractiveTool(call.name)));
           if (hasInteractiveTool) {
             this.interactiveAnchor = row.step_index;
           } else if (
             this.interactiveAnchor !== undefined
             && row.step_index > this.interactiveAnchor
-            && (!row.tool_calls?.length || isTerminalForegroundRow(row))
           ) {
             this.interactiveAnchor = undefined;
           }

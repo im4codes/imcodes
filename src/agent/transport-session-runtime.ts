@@ -289,6 +289,8 @@ export interface PendingTransportMessage {
   emergency?: true;
   /** @internal: explicit human ask.answer reply; allowed across pending-question append fences. */
   askAnswer?: true;
+  /** @internal: distinguishes async-card replies from active control replies; excluded from public snapshots. */
+  askAsyncAnswer?: true;
   /** @internal: explicit ask.question toolUseId answered by this queued/drained entry; excluded from public snapshots. */
   askToolUseId?: string;
   /** @internal: explicit ask.question eventId answered by this queued/drained entry; excluded from public snapshots. */
@@ -393,6 +395,7 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   delete publicEntry.commandMode;
   delete publicEntry.emergency;
   delete publicEntry.askAnswer;
+  delete publicEntry.askAsyncAnswer;
   delete publicEntry.askToolUseId;
   delete publicEntry.askQuestionEventId;
   delete publicEntry.askAnswerCommandId;
@@ -472,6 +475,8 @@ export interface TransportSendMetadata {
   emergency?: true;
   /** @internal: explicit human ask.answer reply; allowed across pending-question append fences. */
   askAnswer?: true;
+  /** @internal: marks an async-card answer that must stay queued on blocking providers when another synchronous wait is open. */
+  askAsyncAnswer?: true;
   /** @internal: explicit ask.question toolUseId answered by this queued/drained entry. */
   askToolUseId?: string;
   /** @internal: explicit ask.question eventId answered by this queued/drained entry. */
@@ -1738,7 +1743,8 @@ export class TransportSessionRuntime implements SessionRuntime {
         ) {
           if (this._status === 'tool_running' || this._status === 'thinking') {
             this.setStatus('idle');
-          } else if (!this.hasPendingAskQuestion() && this._pendingMessages.length > 0) {
+          }
+          if (!this.hasPendingAskQuestion() && this._pendingMessages.length > 0) {
             this.drainPendingIfNoActiveTurn('provider-status-idle');
           }
         }
@@ -2794,6 +2800,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             delegationReply?: unknown;
             commandMode?: unknown;
             askAnswer?: unknown;
+            askAsyncAnswer?: unknown;
             askToolUseId?: unknown;
             askQuestionEventId?: unknown;
             askAnswerCommandId?: unknown;
@@ -2857,6 +2864,7 @@ export class TransportSessionRuntime implements SessionRuntime {
                 : {}),
               ...(material.commandMode === true ? { commandMode: true as const } : {}),
               ...(material.askAnswer === true ? { askAnswer: true as const } : {}),
+              ...(material.askAsyncAnswer === true ? { askAsyncAnswer: true as const } : {}),
               ...(typeof material.askToolUseId === 'string' && material.askToolUseId.trim()
                 ? { askToolUseId: material.askToolUseId.trim() }
                 : {}),
@@ -4212,6 +4220,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       throw new Error('Transport queue handoff does not match clientMessageId');
     }
     const isAskAnswer = metadata?.askAnswer === true;
+    const isAskAsyncAnswer = isAskAnswer && metadata?.askAsyncAnswer === true;
     const allowNonBlockingHumanPreempt = !this.hasActiveTurnWork()
       && this.isManualHumanNonBlockingPreemptCandidate(
         message,
@@ -4219,7 +4228,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         metadata,
       );
     const deferForPendingAskQuestion = (this.hasPendingAskQuestion() || metadata?.askQuestionBlocked === true)
-      && !isAskAnswer
+      && !this.canBypassPendingAskQuestion(metadata)
       && !allowNonBlockingHumanPreempt;
     const nativeAppendRequested = !deferForPendingAskQuestion
       && metadata?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
@@ -4286,6 +4295,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(metadata?.delegationReply ? { delegationReply: { ...metadata.delegationReply } } : {}),
       ...(metadata?.commandMode ? { commandMode: true as const } : {}),
       ...(isAskAnswer ? { askAnswer: true as const } : {}),
+      ...(isAskAsyncAnswer ? { askAsyncAnswer: true as const } : {}),
       ...(typeof metadata?.askToolUseId === 'string' && metadata.askToolUseId.trim()
         ? { askToolUseId: metadata.askToolUseId.trim() }
         : {}),
@@ -4337,7 +4347,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         if (queueHandoff && !existing.queueHandoff) {
           existing.queueHandoff = { ...queueHandoff };
         }
-        if (deferForPendingAskQuestion && !existing.askAnswer) {
+        if (deferForPendingAskQuestion && !this.canBypassPendingAskQuestion(existing)) {
           this.demoteAskQuestionBlockedEntriesToFifo([existing]);
         }
         if (
@@ -4474,7 +4484,8 @@ export class TransportSessionRuntime implements SessionRuntime {
     privateMetadata?: TransportSendMetadata,
   ): Promise<ExternalAppendResult> {
     if (!this._providerSessionId) return 'stale';
-    if (!this.hasActiveTurnWork() && !(this.hasPendingAskQuestion() && privateMetadata?.askAnswer !== true)) {
+    const blockedByPendingAsk = this.hasPendingAskQuestion() && !this.canBypassPendingAskQuestion(privateMetadata);
+    if (!this.hasActiveTurnWork() && !blockedByPendingAsk) {
       try {
         return this.send(message, clientMessageId, undefined, undefined, {
           ...(supervisionReference ? { supervisionReference } : {}),
@@ -4486,9 +4497,11 @@ export class TransportSessionRuntime implements SessionRuntime {
         return error instanceof Error && error.message.includes('temporarily unavailable') ? 'retry' : 'stale';
       }
     }
-    if (this.hasPendingAskQuestion() && privateMetadata?.askAnswer !== true) {
-      // Never inject external/daemon/inter-session/cron traffic into a turn awaiting an interactive question,
-      // and never return 'unsupported' (which callers treat as a cancel-and-preempt trigger).
+    if (blockedByPendingAsk) {
+      // Never inject external/daemon/inter-session/cron traffic (or unrelated
+      // async-card replies on blocking providers) into a turn awaiting an open
+      // interactive question, and never return 'unsupported' (which callers treat
+      // as a cancel-and-preempt trigger).
       // Enqueue durably in plain FIFO (never APPEND) so it stays queued until the turn ends.
       return this.send(message, clientMessageId, undefined, undefined, {
         ...privateMetadata,
@@ -4526,7 +4539,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     const store = getTransportQueueStore();
     let mutated = false;
     for (const entry of entries) {
-      if (entry.askAnswer === true) continue;
+      if (this.canBypassPendingAskQuestion(entry)) continue;
       const needsUpdate = entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
         || entry.activeTurnDeliveryKind !== undefined
         || entry.askQuestionBlocked !== true;
@@ -4907,7 +4920,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       return { status: 'control_unsupported' };
     }
     if (!this.canAppendEntriesToCurrentThread(selected)) {
-      if (this.hasPendingAskQuestion() && !selected.every((entry) => entry.askAnswer === true)) {
+      if (this.hasPendingAskQuestion() && !selected.every((entry) => this.canBypassPendingAskQuestion(entry))) {
         this.demoteAskQuestionBlockedEntriesToFifo(selected);
       }
       return { status: 'deferred' };
@@ -5003,7 +5016,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     const preAppendFence = captureTurnAuthorityFence();
     if (!this.canAppendEntriesToCurrentThread(selected)) {
       restoreReservation();
-      if (this.hasPendingAskQuestion() && !selected.every((entry) => entry.askAnswer === true)) {
+      if (this.hasPendingAskQuestion() && !selected.every((entry) => this.canBypassPendingAskQuestion(entry))) {
         this.demoteAskQuestionBlockedEntriesToFifo(selected);
       }
       return { status: 'deferred' };
@@ -5045,7 +5058,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (admission !== AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED) {
       restoreReservation();
       if ((this.hasPendingAskQuestion() || this._askQuestionOpenedSeq !== preAdmissionAskSeq)
-        && !selected.every((entry) => entry.askAnswer === true)) {
+        && !selected.every((entry) => this.canBypassPendingAskQuestion(entry))) {
         this.demoteAskQuestionBlockedEntriesToFifo(selected);
         return { status: 'deferred' };
       }
@@ -5337,6 +5350,27 @@ export class TransportSessionRuntime implements SessionRuntime {
     const answerer = this.provider as Partial<InteractiveQuestionAnswerer>;
     return typeof answerer.resolvePendingQuestion === 'function'
       || typeof answerer.resolvePendingQuestionAsync === 'function';
+  }
+
+  private canBypassPendingAskQuestion(entry?: {
+    askAnswer?: boolean;
+    askAsyncAnswer?: boolean;
+    askToolUseId?: string;
+  }): boolean {
+    if (entry?.askAnswer !== true) return false;
+    if (!this.hasPendingAskQuestion()) return true;
+    if (!this.supportsBlockingQuestionProvider()) return true;
+    if (entry.askAsyncAnswer === true) return false;
+    const trimmedToolUseId = typeof entry.askToolUseId === 'string' && entry.askToolUseId.trim()
+      ? entry.askToolUseId.trim()
+      : undefined;
+    if (trimmedToolUseId && this._providerSessionId && typeof this.provider.hasPendingQuestion === 'function') {
+      return this.provider.hasPendingQuestion(this._providerSessionId, trimmedToolUseId);
+    }
+    if (trimmedToolUseId && this._openTools.has(trimmedToolUseId)) {
+      return isAskQuestionToolName(this._openTools.get(trimmedToolUseId)!.name);
+    }
+    return !trimmedToolUseId;
   }
 
   private isManualHumanNonBlockingPreemptCandidate(
@@ -6258,6 +6292,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
         ...(entry.commandMode ? { commandMode: true } : {}),
         ...(entry.askAnswer ? { askAnswer: true } : {}),
+        ...(entry.askAsyncAnswer ? { askAsyncAnswer: true } : {}),
         ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
         ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
         ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
@@ -7792,7 +7827,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           .filter((entry) => (
             (!authorizedIds || authorizedIds.has(entry.clientMessageId))
             && (
-              entry.askAnswer === true
+              this.canBypassPendingAskQuestion(entry)
               || (!activeTurnWork && this.isManualHumanNonBlockingPreemptCandidate(entry.text, entry.clientMessageId, entry))
             )
           ))
@@ -8363,7 +8398,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
 
   private canAppendEntriesToCurrentThread(entries: readonly PendingTransportMessage[]): boolean {
-    if (this.hasPendingAskQuestion() && !entries.every((entry) => entry.askAnswer === true)) {
+    if (this.hasPendingAskQuestion() && !entries.every((entry) => this.canBypassPendingAskQuestion(entry))) {
       return false;
     }
     if (entries.some((entry) => entry.askQuestionBlocked === true)) {

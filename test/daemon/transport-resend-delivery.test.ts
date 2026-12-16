@@ -323,5 +323,35 @@ describe('transport resend delivery policy', () => {
         askAnswerCommandId: 'cmd-ask-fifo',
       },
     );
+
+    // Async card reply keeps askAnswer/askAsyncAnswer correlation without cutting queuePlacement: 'front'
+    const asyncHarness = runtimeHarness();
+    asyncHarness.send.mockReturnValue('queued');
+    await expect(deliverTransportResendEntry(asyncHarness.runtime, {
+      text: 'Old async card option',
+      commandId: 'cmd-ask-async',
+      clientMessageId: 'msg-ask-async',
+      deliveryMode: 'append',
+      askAnswer: true,
+      askAsyncAnswer: true,
+      askToolUseId: 'toolu_async_a',
+      askAnswerCommandId: 'cmd-ask-async',
+      queuedAt: Date.now(),
+    })).resolves.toBe('queued');
+
+    expect(asyncHarness.appendExternalMessageToActiveTurn).not.toHaveBeenCalled();
+    expect(asyncHarness.send).toHaveBeenCalledWith(
+      'Old async card option',
+      'msg-ask-async',
+      undefined,
+      undefined,
+      {
+        deliveryMode: 'append',
+        askAnswer: true,
+        askAsyncAnswer: true,
+        askToolUseId: 'toolu_async_a',
+        askAnswerCommandId: 'cmd-ask-async',
+      },
+    );
   });
 });

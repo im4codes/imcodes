@@ -104,6 +104,8 @@ export interface ResendEntry {
   appendFallbackReason?: TransportAppendFallbackReason;
   /** @internal: explicit human ask.answer reply preserved across runtime replacement. */
   askAnswer?: true;
+  /** @internal: distinguishes async-card replies (never bypass synchronous waits on blocking providers) from active control replies. */
+  askAsyncAnswer?: true;
   /** @internal: explicit ask.question toolUseId answered by this resend entry. */
   askToolUseId?: string;
   /** @internal: explicit ask.question eventId answered when toolUseId is absent. */
@@ -376,6 +378,7 @@ function enqueueResendInternal(
     ...(normalizedEntry.delegationReply ? { delegationReply: normalizedEntry.delegationReply } : {}),
     ...(normalizedEntry.commandMode ? { commandMode: true } : {}),
     ...(normalizedEntry.askAnswer ? { askAnswer: true } : {}),
+    ...(normalizedEntry.askAsyncAnswer ? { askAsyncAnswer: true } : {}),
     ...(normalizedEntry.askToolUseId ? { askToolUseId: normalizedEntry.askToolUseId } : {}),
     ...(normalizedEntry.askQuestionEventId ? { askQuestionEventId: normalizedEntry.askQuestionEventId } : {}),
     ...(normalizedEntry.askAnswerCommandId ? { askAnswerCommandId: normalizedEntry.askAnswerCommandId } : {}),

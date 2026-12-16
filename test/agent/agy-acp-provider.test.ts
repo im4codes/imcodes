@@ -8988,4 +8988,199 @@ rl.on('line', (line) => {
       await runtime.kill().catch(() => {});
     }
   });
+
+  it('clears pending question via real transcript file SYSTEM_ERROR/ERROR and GENERIC/CANCELLED or ERROR without DONE, drains runtime FIFO, and keeps pending when a sibling non-interactive tool fails', async () => {
+    const { provider, root } = await setup();
+    const runtime = new TransportSessionRuntime(provider, 'deck_test_agy_real_err_drain');
+    const deltas: string[] = [];
+    const offDelta = provider.onDelta((_sid, delta) => {
+      if (delta.delta) deltas.push(delta.delta);
+    });
+    await runtime.initialize({ sessionKey: 'deck_test_agy_real_err_drain', cwd: process.cwd(), agentId: 'model-a' } as never);
+    try {
+      expect(runtime.send('initial turn', 'agy-err-1')).toBe('sent');
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+
+      const sid = runtime.providerSessionId!;
+      const state = (provider as any).sessions.get(sid);
+      const nativeId = state.acpSessionId as string;
+      const file = path.join(root, '.gemini/antigravity-cli/brain', nativeId, '.system_generated/logs/transcript_full.jsonl');
+      await mkdir(path.dirname(file), { recursive: true });
+
+      // 1. Sibling non-interactive tool read_file + ask_question in same batch; read_file GENERIC/ERROR must NOT clear pending ask_question.
+      await appendFile(
+        file,
+        JSON.stringify({
+          step_index: 30,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: '',
+          tool_calls: [
+            { name: 'read_file', args: { path: 'missing.ts' } },
+            { name: 'ask_question', args: { question: 'Retry or skip?' } },
+          ],
+        }) + '\n'
+        + JSON.stringify({
+          step_index: 31,
+          type: 'GENERIC',
+          status: 'ERROR',
+          content: 'ENOENT: missing.ts',
+        }) + '\n',
+      );
+      await vi.waitFor(() => expect(state.agyLastNativeTranscriptStep).toBeGreaterThanOrEqual(31), { timeout: 5000 });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      // Deferred cron stays queued while ask_question is still waiting despite read_file ERROR.
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('[长任务巡检] wait for ask_question', 'agy-err-cron-1'),
+      ).resolves.toBe('queued');
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual(['agy-err-cron-1']);
+
+      // 2. Real transcript file receives SYSTEM_ERROR/ERROR with NO follow-up DONE row (including while agyReactive was true):
+      // bridge must forward SYSTEM_ERROR, clear pending question, clear reactive thinking, transition idle, and drain FIFO.
+      await appendFile(
+        file,
+        JSON.stringify({
+          step_index: 32,
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: '[Message] sender=peer content=reactive note',
+        }) + '\n'
+        + JSON.stringify({
+          step_index: 33,
+          type: 'SYSTEM_ERROR',
+          status: 'ERROR',
+          content: 'stream aborted',
+        }) + '\n',
+      );
+      await vi.waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(false), { timeout: 5000 });
+      await vi.waitFor(() => expect(runtime.pendingCount).toBe(0), { timeout: 5000 });
+      // Once agyForeground is authoritative (reactive wakeup used native output), the drained turn
+      // expects its matching transcript output row to complete.
+      await appendFile(
+        file,
+        JSON.stringify({
+          step_index: 34,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          content: '[长任务巡检] wait for ask_question',
+        }) + '\n'
+        + JSON.stringify({
+          step_index: 35,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'cron 1 done',
+        }) + '\n',
+      );
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+
+      // 3. Real transcript file receives GENERIC/CANCELLED for reactive ask_question with NO follow-up DONE -> clears pending & drains FIFO.
+      await appendFile(
+        file,
+        JSON.stringify({
+          step_index: 40,
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: '[Message] sender=peer content=wakeup 2',
+        }) + '\n'
+        + JSON.stringify({
+          step_index: 41,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: '',
+          tool_calls: [{ name: 'ask_question', args: { question: 'Proceed?' } }],
+        }) + '\n',
+      );
+      await vi.waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(true), { timeout: 5000 });
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('[长任务巡检] queued before cancel', 'agy-err-cron-2'),
+      ).resolves.toBe('queued');
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual(['agy-err-cron-2']);
+
+      // Also verify a failed PLANNER_RESPONSE written to transcript is never published as assistant text.
+      await appendFile(
+        file,
+        JSON.stringify({
+          step_index: 42,
+          type: 'PLANNER_RESPONSE',
+          status: 'ERROR',
+          content: 'SHOULD_NOT_EMIT_AS_TEXT',
+        }) + '\n'
+        + JSON.stringify({
+          step_index: 43,
+          type: 'GENERIC',
+          status: 'CANCELLED',
+          content: 'Cancelled by user',
+        }) + '\n',
+      );
+      await vi.waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(false), { timeout: 5000 });
+      await vi.waitFor(() => expect(runtime.pendingCount).toBe(0), { timeout: 5000 });
+      await appendFile(
+        file,
+        JSON.stringify({
+          step_index: 44,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          content: '[长任务巡检] queued before cancel',
+        }) + '\n'
+        + JSON.stringify({
+          step_index: 45,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'cron 2 done',
+        }) + '\n',
+      );
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+
+      // 4. Real transcript file receives GENERIC/ERROR for ask_question with NO follow-up DONE -> clears pending & drains FIFO.
+      await appendFile(
+        file,
+        JSON.stringify({
+          step_index: 50,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: '',
+          tool_calls: [{ name: 'ask_question', args: { question: 'Confirm?' } }],
+        }) + '\n',
+      );
+      await vi.waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(true), { timeout: 5000 });
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('[长任务巡检] queued before tool err', 'agy-err-cron-3'),
+      ).resolves.toBe('queued');
+      await appendFile(
+        file,
+        JSON.stringify({
+          step_index: 51,
+          type: 'GENERIC',
+          status: 'ERROR',
+          content: 'tool invocation failed',
+        }) + '\n',
+      );
+      await vi.waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(false), { timeout: 5000 });
+      await vi.waitFor(() => expect(runtime.pendingCount).toBe(0), { timeout: 5000 });
+      await appendFile(
+        file,
+        JSON.stringify({
+          step_index: 52,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          content: '[长任务巡检] queued before tool err',
+        }) + '\n'
+        + JSON.stringify({
+          step_index: 53,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'cron 3 done',
+        }) + '\n',
+      );
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+      expect(deltas.some((d) => d.includes('SHOULD_NOT_EMIT_AS_TEXT'))).toBe(false);
+    } finally {
+      offDelta();
+      await runtime.kill().catch(() => {});
+    }
+  });
 });

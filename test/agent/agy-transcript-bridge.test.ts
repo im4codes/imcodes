@@ -200,4 +200,37 @@ describe('AG native transcript event bridge',()=>{
    expect(b.latestStepUsage).toEqual({stepIndex:2837,input_tokens:500,cache_read_tokens:1200,output_tokens:45});
  });
 
+ it('delivers SYSTEM_ERROR and GENERIC terminal error/cancel statuses while keeping baseline/step deduplication and filtering non-DONE PLANNER_RESPONSE',async()=>{
+   const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-terminal-bridge-'));roots.push(home);
+   const file=agyTranscriptFile(home,'terminal-statuses')!;await mkdir(path.dirname(file),{recursive:true});
+   await writeFile(file,[
+     JSON.stringify({step_index:0,type:'SYSTEM_ERROR',status:'ERROR',content:'old error'}),
+     JSON.stringify({step_index:1,type:'GENERIC',status:'CANCELLED',content:'old cancel'}),
+   ].join('\n')+'\n');
+
+   const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+   await b.start(false);
+   expect(cb).not.toHaveBeenCalled();
+
+   await appendFile(file,[
+     JSON.stringify({step_index:2,type:'PLANNER_RESPONSE',status:'DONE',content:'Ask?',tool_calls:[{name:'ask_question'}]}),
+     JSON.stringify({step_index:3,type:'PLANNER_RESPONSE',status:'ERROR',content:'filtered planner err'}),
+     JSON.stringify({step_index:4,type:'PLANNER_RESPONSE',status:'CANCELLED',content:'filtered planner cancel'}),
+     JSON.stringify({step_index:5,type:'SYSTEM_ERROR',status:'ERROR',content:'upstream failed'}),
+     JSON.stringify({step_index:6,type:'GENERIC',status:'CANCELLED',content:'cancelled'}),
+     JSON.stringify({step_index:7,type:'GENERIC',status:'ERROR',content:'tool failed'}),
+     JSON.stringify({step_index:8,type:'GENERIC',status:'DONE',content:'tool done'}),
+     JSON.stringify({step_index:7,type:'GENERIC',status:'ERROR',content:'duplicate'}),
+   ].join('\n')+'\n');
+   await b.flush();
+
+   expect(cb.mock.calls.map(([r])=>[r.step_index,r.type,r.status])).toEqual([
+     [2,'PLANNER_RESPONSE','DONE'],
+     [5,'SYSTEM_ERROR','ERROR'],
+     [6,'GENERIC','CANCELLED'],
+     [7,'GENERIC','ERROR'],
+     [8,'GENERIC','DONE'],
+   ]);
+ });
+
 });

@@ -760,8 +760,8 @@ export interface TransportProvider {
    */
   onError(cb: (sessionId: string, error: ProviderError) => void): () => void;
 
-  /** True when the session currently has an unanswered interactive question waiting on user input. */
-  hasPendingQuestion?(sessionId: string): boolean;
+  /** True when the session currently has an unanswered interactive question waiting on user input (optionally matching `expectedToolUseId`). */
+  hasPendingQuestion?(sessionId: string, expectedToolUseId?: string): boolean;
 
   /**
    * Strongly-typed active-work snapshot for lifecycle gating.

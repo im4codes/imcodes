@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, renameSync, rmSync, statSync, truncateSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { AgyForegroundOwnership, NATIVE_OUTPUT_DEADLINE_MS } from '../../src/agent/agy-foreground-ownership.js';
+import { AgyForegroundOwnership, isTerminalForegroundRow, NATIVE_OUTPUT_DEADLINE_MS } from '../../src/agent/agy-foreground-ownership.js';
 import { AgyTranscriptBridge, type AgyTranscriptRow } from '../../src/agent/agy-transcript-bridge.js';
 const row = (step: number, type: string, content: string, source = 'MODEL'): AgyTranscriptRow => ({step_index:step,type,content,source,status:'DONE'});
 describe('AG captured native foreground ownership', () => {
@@ -1392,5 +1392,74 @@ describe('AG captured native foreground ownership', () => {
       tool_calls: [{ name: 'ask_question', args: { question: 'Stale?' } }],
     }, { incarnation: '1:2:0', byteOffset: 700 });
     expect(oReplay.hasInteractiveContinuation()).toBe(false);
+  });
+
+  it('clears interactiveAnchor on unowned non-interactive DONE tool rows without promoting them to foreground output', async () => {
+    const owner = new AgyForegroundOwnership(20);
+    owner.observe({
+      ...row(10, 'PLANNER_RESPONSE', 'Need choice'),
+      tool_calls: [{ name: 'ask_question', args: { question: 'Pick?' } }],
+    }, 100);
+    expect(owner.hasInteractiveContinuation()).toBe(true);
+
+    // A non-interactive DONE PLANNER_RESPONSE (e.g. read_file with empty content)
+    // is NOT terminal foreground prose, yet it proves planning moved past ask_question.
+    const readToolRow = {
+      ...row(11, 'PLANNER_RESPONSE', ''),
+      tool_calls: [{ name: 'read_file', args: { path: 'a.ts' } }],
+    };
+    expect(isTerminalForegroundRow(readToolRow)).toBe(false);
+    owner.observe(readToolRow, 150);
+    expect(owner.hasInteractiveContinuation()).toBe(false);
+
+    // Next unrelated send must fail closed rather than reusing the stale anchor from step 10.
+    owner.beginTurn();
+    owner.register(1, 'Answer 1', false, 150);
+    owner.observe({ step_index: 12, type: 'GENERIC', content: 'foreign output', status: 'DONE', source: 'SYSTEM' }, 200);
+    expect(owner.observe(row(13, 'PLANNER_RESPONSE', 'Unattributed reply'), 250)).toBe(false);
+    expect(await owner.output(1)).toBeUndefined();
+  });
+
+  it('captures a second reactive ask_question in the same batch after an absorbed G1 finishes before releaseTurn()', async () => {
+    const owner = new AgyForegroundOwnership(50);
+
+    // Turn 0 leaves reactive ask_question Q1 at step 10.
+    owner.observe({
+      ...row(10, 'PLANNER_RESPONSE', ''),
+      tool_calls: [{ name: 'ask_question', args: { question: 'Q1?' } }],
+    }, 100);
+    expect(owner.hasInteractiveContinuation()).toBe(true);
+
+    // G1 is itself an absorbed ask.answer (no USER_INPUT), so bindMatchedPrompt preserves interactiveResume.
+    owner.beginTurn();
+    owner.register(1, 'Answer 1', false, 100);
+    owner.observe({ step_index: 11, type: 'GENERIC', content: 'Answer 1', status: 'DONE', source: 'SYSTEM' }, 150);
+    expect(owner.observe(row(12, 'PLANNER_RESPONSE', 'G1 finished'), 200)).toBe(true);
+    expect((await owner.output(1))?.step_index).toBe(12);
+    expect(owner.hasInteractiveContinuation()).toBe(false);
+
+    // BEFORE releaseTurn() runs, AG reactively wakes and emits a new ask_question Q2 in the same batch.
+    owner.observe(row(13, 'SYSTEM_MESSAGE', 'reactive wakeup before releaseTurn'), 250);
+    const q2Row = {
+      ...row(14, 'PLANNER_RESPONSE', 'Ask Q2'),
+      tool_calls: [{ name: 'ask_question', args: { question: 'Q2?' } }],
+    };
+    owner.observe(q2Row, 300);
+    expect(owner.hasInteractiveContinuation()).toBe(true);
+    expect(owner.suppressUnownedContinuationRow(q2Row)).toBe(false);
+
+    // releaseTurn() clears G1 state while preserving interactiveAnchor for Q2.
+    owner.releaseTurn();
+    expect(owner.hasInteractiveContinuation()).toBe(true);
+
+    // G2 answers Q2 (absorbed GENERIC + final PLANNER_RESPONSE) and attributes cleanly.
+    owner.beginTurn();
+    owner.register(2, 'Answer 2', false, 300);
+    expect(owner.hasInteractiveContinuation()).toBe(false);
+    owner.observe({ step_index: 15, type: 'GENERIC', content: 'Answer 2', status: 'DONE', source: 'SYSTEM' }, 350);
+    expect(owner.observe(row(16, 'PLANNER_RESPONSE', 'G2 finished'), 400)).toBe(true);
+    const out2 = await owner.output(2);
+    expect(out2?.step_index).toBe(16);
+    expect(out2?.content).toBe('G2 finished');
   });
 });

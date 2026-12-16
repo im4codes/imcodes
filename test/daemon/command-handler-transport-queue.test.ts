@@ -11177,6 +11177,7 @@ describe('handleWebCommand transport queue behavior', () => {
       await flushAsync();
       expect(send).toHaveBeenCalledWith('Route 1', 'cmd-ag-cached-live', undefined, undefined, expect.objectContaining({
         askAnswer: true,
+        askAsyncAnswer: true,
         askToolUseId: toolUseId,
         askAnswerCommandId: 'cmd-ag-cached-live',
         deliveryMode: 'append',
@@ -11205,11 +11206,173 @@ describe('handleWebCommand transport queue behavior', () => {
       expect(resendEntries).toContainEqual(expect.objectContaining({
         text: 'Go',
         askAnswer: true,
+        askAsyncAnswer: true,
         askToolUseId: toolUseId2,
         askAnswerCommandId: 'cmd-ag-cached-fallback',
         deliveryMode: 'append',
       }));
       clearAllResend();
+    });
+
+    it('keeps blocking-provider old async card A in FIFO while live synchronous question B is pending (no steer/cancel), and drains A once B resolves', async () => {
+      const { clearAllResend } = await import('../../src/daemon/transport-resend-queue.js');
+      const { TransportSessionRuntime } = await import('../../src/agent/transport-session-runtime.js');
+      const { PendingQuestionRegistry } = await import('../../src/agent/pending-question-registry.js');
+      clearAllResend();
+      resetAskAnswerLedgerForTests();
+
+      const questions = new PendingQuestionRegistry<string>();
+      let turnCompleteResolve: (() => void) | null = null;
+      const sendCompleteCbs = new Set<(sid: string, msg: { id: string; role: 'assistant'; content: string; status: 'complete' }) => void>();
+      const notifyActiveDelegation = vi.fn().mockResolvedValue('delivered');
+      const codexProvider = {
+        id: 'codex-sdk',
+        connectionMode: 'persistent' as const,
+        sessionOwnership: 'shared' as const,
+        capabilities: {
+          streaming: true,
+          toolCalling: true,
+          approval: false,
+          sessionRestore: false,
+          multiTurn: true,
+          attachments: false,
+          activeDelegationNotification: 'native' as const,
+        },
+        connect: vi.fn().mockResolvedValue(undefined),
+        disconnect: vi.fn().mockResolvedValue(undefined),
+        createSession: vi.fn().mockResolvedValue('codex-sess-1'),
+        endSession: vi.fn().mockResolvedValue(undefined),
+        send: vi.fn().mockImplementation(async (sid: string) => {
+          void new Promise<void>((resolve) => {
+            turnCompleteResolve = resolve;
+          }).then(() => {
+            for (const cb of sendCompleteCbs) {
+              cb(sid, { id: `m-${Date.now()}`, role: 'assistant', content: 'Done', status: 'complete' });
+            }
+          });
+        }),
+        cancel: vi.fn().mockResolvedValue(undefined),
+        onDelta: () => () => {},
+        onComplete: (cb: (sid: string, msg: { id: string; role: 'assistant'; content: string; status: 'complete' }) => void) => {
+          sendCompleteCbs.add(cb);
+          return () => sendCompleteCbs.delete(cb);
+        },
+        onError: () => () => {},
+        notifyActiveDelegation,
+        hasPendingQuestion: (sid: string, expectedId?: string) => questions.has(sid, expectedId),
+        resolvePendingQuestionAsync: vi.fn(async (_sessionName: string, answer: string, expectedId?: string) => {
+          const status = questions.resolveIfMatches('codex-sess-1', answer, expectedId);
+          return status;
+        }),
+      };
+
+      const runtime = new TransportSessionRuntime(codexProvider as never, 'deck_codex_sync_b');
+      await runtime.initialize({ sessionKey: 'deck_codex_sync_b' });
+
+      const cancelSpy = vi.spyOn(runtime, 'cancel');
+      getProviderMock.mockReturnValue(codexProvider);
+      getTransportRuntimeMock.mockReturnValue(runtime);
+      getSessionMock.mockReturnValue({
+        name: 'deck_codex_sync_b',
+        projectName: 'proj',
+        projectDir: '/tmp/proj',
+        role: 'brain',
+        agentType: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: 1,
+        updatedAt: 1,
+      });
+
+      const serverLink = { send: vi.fn(), sendBinary: vi.fn(), onMessage: vi.fn() };
+      emitMock.mockImplementation((sessionId: string, type: string, payload: Record<string, unknown>, opts?: { eventId?: string }) => {
+        const evt = { eventId: opts?.eventId ?? `evt-${Date.now()}`, sessionId, type, payload };
+        for (const listener of timelineEmitterListeners) listener(evt);
+        return evt;
+      });
+      try {
+        // Start turn 1 and open synchronous question B while an older async card A exists in ledger.
+        expect(runtime.send('start turn with sync B', 'codex-t1')).toBe('sent');
+        await vi.waitFor(() => expect(codexProvider.send).toHaveBeenCalledTimes(1));
+
+        const asyncIdA = 'call_async_card_A';
+        const syncIdB = 'call_sync_question_B';
+        timelineEmitter.emit('deck_codex_sync_b', 'ask.question', {
+          toolUseId: asyncIdA,
+          nonBlocking: true,
+          questions: [{ question: 'Old card A?', options: [{ label: 'Old A' }] }],
+        });
+        const syncBPromise = questions.wait('codex-sess-1', {
+          timeoutMs: 60_000,
+          fallback: 'timeout',
+          toolUseId: syncIdB,
+        });
+        timelineEmitter.emit('deck_codex_sync_b', 'ask.question', {
+          toolUseId: syncIdB,
+          waitMs: 60_000,
+          questions: [{ question: 'Live sync B?', options: [{ label: 'Live B' }] }],
+        });
+
+        expect(runtime.hasPendingAskQuestion()).toBe(true);
+        expect(codexProvider.hasPendingQuestion('codex-sess-1', syncIdB)).toBe(true);
+        expect(codexProvider.hasPendingQuestion('codex-sess-1', asyncIdA)).toBe(false);
+
+        // User answers old async card A while live synchronous question B is open ->
+        // MUST stay queued in FIFO, MUST NOT call notifyActiveDelegation (turn/steer), MUST NOT cancel B.
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_codex_sync_b',
+          toolUseId: asyncIdA,
+          commandId: 'cmd-async-a',
+          answer: 'Old A',
+        }, serverLink as any);
+        await flushAsync();
+
+        expect(notifyActiveDelegation).not.toHaveBeenCalled();
+        expect(cancelSpy).not.toHaveBeenCalled();
+        expect(codexProvider.cancel).not.toHaveBeenCalled();
+        expect(codexProvider.send).toHaveBeenCalledTimes(1);
+        expect(runtime.pendingEntries).toEqual([
+          expect.objectContaining({
+            clientMessageId: 'cmd-async-a',
+            text: 'Old A',
+          }),
+        ]);
+        expect((runtime as unknown as { _pendingMessages: Array<Record<string, unknown>> })._pendingMessages).toEqual([
+          expect.objectContaining({
+            clientMessageId: 'cmd-async-a',
+            askAnswer: true,
+            askAsyncAnswer: true,
+            askToolUseId: asyncIdA,
+            askQuestionBlocked: true,
+          }),
+        ]);
+        expect((runtime as unknown as { _pendingMessages: Array<Record<string, unknown>> })._pendingMessages[0]).not.toHaveProperty('deliveryMode');
+
+        // Now resolve live synchronous question B cleanly and finish turn 1 -> deferred A drains into turn 2!
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_codex_sync_b',
+          toolUseId: syncIdB,
+          commandId: 'cmd-sync-b',
+          answer: 'Live B',
+        }, serverLink as any);
+        await flushAsync();
+        await expect(syncBPromise).resolves.toBe('Live B');
+        expect(runtime.hasPendingAskQuestion()).toBe(false);
+
+        turnCompleteResolve?.();
+        await vi.waitFor(() => expect(codexProvider.send).toHaveBeenCalledTimes(2));
+        const drainedCallJson = JSON.stringify(codexProvider.send.mock.calls[1]);
+        expect(drainedCallJson).toContain('Old card A?');
+        expect(drainedCallJson).toContain('Old A');
+      } finally {
+        clearAllResend();
+        cancelSpy.mockRestore();
+        await runtime.kill().catch(() => {});
+      }
     });
   });
 

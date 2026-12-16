@@ -10676,5 +10676,103 @@ ${PREFERENCE_CONTEXT_END}`;
         await blkRuntime.kill().catch(() => {});
       }
     });
+
+    it('isolates blocking-provider old async card A from unrelated synchronous question B across send/append/drain while allowing matching control replies and AG async replies', async () => {
+      let activeQuestionId: string | null = null;
+      const codexMock = makeMockProvider('codex-sdk');
+      codexMock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      codexMock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      codexMock.provider.hasPendingQuestion = vi.fn((_sid: string, expectedToolUseId?: string) => {
+        if (!activeQuestionId) return false;
+        if (!expectedToolUseId) return true;
+        return activeQuestionId === expectedToolUseId;
+      });
+      (codexMock.provider as { resolvePendingQuestionAsync?: () => Promise<'resolved'> }).resolvePendingQuestionAsync = vi.fn(async () => 'resolved');
+
+      const codexRuntime = new TransportSessionRuntime(codexMock.provider, 'deck_codex_async_vs_sync');
+      await codexRuntime.initialize({ sessionKey: 'deck_codex_async_vs_sync' });
+      try {
+        // Turn 1 starts, then synchronous question B opens during Turn 1.
+        expect(codexRuntime.send('turn 1', 'codex-turn-1')).toBe('sent');
+        await waitForProviderSendCount(codexMock.provider, 1);
+        activeQuestionId = 'sync-B';
+        expect(codexRuntime.hasPendingAskQuestion()).toBe(true);
+
+        // Old async card A (via cachedAsyncPrompt metadata) must NOT call notifyActiveDelegation (turn/steer)
+        // and must stay askQuestionBlocked in FIFO across both send() and appendExternalMessageToActiveTurn().
+        expect(codexRuntime.send('answer A', 'msg-async-A', undefined, undefined, {
+          askAnswer: true,
+          askAsyncAnswer: true,
+          askToolUseId: 'async-A',
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        })).toBe('queued');
+        await expect(codexRuntime.appendExternalMessageToActiveTurn('answer A ext', 'msg-async-A-ext', undefined, undefined, {
+          askAnswer: true,
+          askAsyncAnswer: true,
+          askToolUseId: 'async-A',
+        })).resolves.toBe('queued');
+        // Mismatched non-async reply targeting A also cannot bypass B.
+        expect(codexRuntime.send('stale A', 'msg-stale-A', undefined, undefined, {
+          askAnswer: true,
+          askToolUseId: 'async-A',
+        })).toBe('queued');
+
+        await flushDispatch();
+        expect(codexMock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+
+        // Turn 1 stops while B is still pending -> A must STILL stay in FIFO when idle (_drainPending respects B).
+        codexMock.fireComplete('sess-1');
+        await flushDispatch();
+        expect(codexMock.provider.send).toHaveBeenCalledTimes(1);
+        expect(codexRuntime.pendingEntries.map((e) => e.clientMessageId)).toEqual([
+          'msg-async-A',
+          'msg-async-A-ext',
+          'msg-stale-A',
+        ]);
+        expect((codexRuntime as unknown as { _pendingMessages: Array<Record<string, unknown>> })._pendingMessages[0]).toMatchObject({
+          askAnswer: true,
+          askAsyncAnswer: true,
+          askToolUseId: 'async-A',
+          askQuestionBlocked: true,
+        });
+        expect((codexRuntime as unknown as { _pendingMessages: Array<Record<string, unknown>> })._pendingMessages[0]).not.toHaveProperty('deliveryMode');
+
+        // Matching synchronous control reply for B (`askToolUseId: 'sync-B'`, not async card) CAN bypass/front.
+        expect(codexRuntime.send('answer B', 'msg-sync-B', undefined, undefined, {
+          queuePlacement: 'front',
+          askAnswer: true,
+          askToolUseId: 'sync-B',
+        })).toBe('sent');
+        await waitForProviderSendCount(codexMock.provider, 2);
+        expect(JSON.stringify((codexMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('answer B');
+
+        // Once B clears and turn completes, deferred async-card A replies drain and deliver cleanly.
+        activeQuestionId = null;
+        codexMock.fireComplete('sess-1');
+        await waitForProviderSendCount(codexMock.provider, 3);
+        const drainedA = JSON.stringify((codexMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[2]);
+        expect(drainedA).toContain('answer A');
+      } finally {
+        await codexRuntime.kill().catch(() => {});
+      }
+
+      // AG non-blocking provider's own cachedAsyncPrompt answer (`askAnswer: true, askAsyncAnswer: true`)
+      // STILL bypasses AG's own pending native question immediately.
+      const agMock = makeMockProvider('agy-sdk');
+      agMock.provider.hasPendingQuestion = vi.fn(() => true);
+      const agRuntime = new TransportSessionRuntime(agMock.provider, 'deck_ag_async_self_bypass');
+      await agRuntime.initialize({ sessionKey: 'deck_ag_async_self_bypass' });
+      try {
+        expect(agRuntime.send('AG native answer', 'ag-ans-self', undefined, undefined, {
+          askAnswer: true,
+          askAsyncAnswer: true,
+          askToolUseId: 'call_ag_1',
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        })).toBe('sent');
+        await waitForProviderSendCount(agMock.provider, 1);
+      } finally {
+        await agRuntime.kill().catch(() => {});
+      }
+    });
   });
 });

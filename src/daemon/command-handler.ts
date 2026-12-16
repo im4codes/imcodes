@@ -5927,6 +5927,7 @@ type SendAuthorityBinding = {
 
 interface InternalAskAnswerMetadata {
   askAnswer?: true;
+  askAsyncAnswer?: true;
   askToolUseId?: string;
   askQuestionEventId?: string;
   askAnswerCommandId?: string;
@@ -6031,6 +6032,7 @@ async function handleSendBound(
     ? cmd.askQuestionEventId.trim()
     : '';
   const effectiveAskAnswer = internalAskMetadata?.askAnswer === true;
+  const effectiveAskAsyncAnswer = effectiveAskAnswer && internalAskMetadata?.askAsyncAnswer === true;
   const effectiveAskToolUseId = internalAskMetadata?.askToolUseId || rawCmdAskToolUseId || undefined;
   const effectiveAskQuestionEventId = internalAskMetadata?.askQuestionEventId || rawCmdAskQuestionEventId || undefined;
   const effectiveAskAnswerCommandId = internalAskMetadata?.askAnswerCommandId;
@@ -6994,6 +6996,7 @@ async function handleSendBound(
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
       ...(effectiveAskAnswer ? { askAnswer: true as const } : {}),
+      ...(effectiveAskAsyncAnswer ? { askAsyncAnswer: true as const } : {}),
       ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
       ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
       ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
@@ -7124,6 +7127,7 @@ async function handleSendBound(
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
       ...(effectiveAskAnswer ? { askAnswer: true as const } : {}),
+      ...(effectiveAskAsyncAnswer ? { askAsyncAnswer: true as const } : {}),
       ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
       ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
       ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
@@ -7342,6 +7346,7 @@ async function handleSendBound(
       // which can only anchor what the entry carries.
       const hasAskMeta = Boolean(
         effectiveAskAnswer
+        || effectiveAskAsyncAnswer
         || effectiveAskToolUseId
         || effectiveAskQuestionEventId
         || effectiveAskAnswerCommandId
@@ -7357,6 +7362,7 @@ async function handleSendBound(
             ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
             ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
             ...(effectiveAskAnswer ? { askAnswer: true as const } : {}),
+            ...(effectiveAskAsyncAnswer ? { askAsyncAnswer: true as const } : {}),
             ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
             ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
             ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
@@ -10965,6 +10971,7 @@ async function deliverAskAnswer(
         ...authority.liveCommandAuthorities(),
       }, serverLink, {
         askAnswer: true,
+        askAsyncAnswer: true,
         ...(toolUseId ? { askToolUseId: toolUseId } : {}),
         ...(eventId ? { askQuestionEventId: eventId } : {}),
         ...(commandId ? { askAnswerCommandId: commandId } : {}),
@@ -10980,6 +10987,7 @@ async function deliverAskAnswer(
       providerText,
       timelineCommitted: true,
       askAnswer: true,
+      askAsyncAnswer: true,
       ...(toolUseId ? { askToolUseId: toolUseId } : {}),
       ...(commandId ? { askAnswerCommandId: commandId } : {}),
       // Ordinary native append respects synchronous-question fences and

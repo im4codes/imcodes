@@ -1980,7 +1980,7 @@ export class KimiSdkProvider implements TransportProvider {
       if (isNewTranscriptRow) state.agyPendingNativeQuestion = undefined;
       clearAgyNativeToolOrder(state);
     }
-    if (row.type === 'SYSTEM_ERROR' || row.status === 'ERROR' || row.status === 'CANCELLED' || row.status === 'CANCELED' || row.status === 'INTERRUPTED') {
+    if (row.type === 'SYSTEM_ERROR' || (row.type !== 'GENERIC' && isAgyTranscriptFailureStatus(row.status))) {
       if (isNewTranscriptRow) state.agyPendingNativeQuestion = undefined;
     }
     if (row.type === 'PLANNER_RESPONSE') {
@@ -2020,15 +2020,26 @@ export class KimiSdkProvider implements TransportProvider {
     if (row.type === 'GENERIC' && (row.content || row.status !== 'RUNNING')) {
       const matched = matchAgyGenericRowToNativeTool(state, row);
       if (row.status !== 'RUNNING' && isNewTranscriptRow) {
+        const isCancelStatus = isAgyTranscriptCancelStatus(row.status);
         if (matched && isAgyInteractiveTool(matched.orderEntry.name)) {
           state.agyPendingNativeQuestion = undefined;
+          if (isCancelStatus && state.agyReactive) {
+            setAgyReactive(state, false);
+          }
         } else if (
           !matched
           && state.agyPendingNativeQuestion
           && row.step_index > state.agyPendingNativeQuestion.stepIndex
-          && !(state.agyNativeToolOrder?.some(entry => !isAgyInteractiveTool(entry.name)))
+          && !state.agyNativeToolOrder?.some(entry => isAgyInteractiveTool(entry.name))
         ) {
           state.agyPendingNativeQuestion = undefined;
+          if (
+            isCancelStatus
+            && state.agyReactive
+            && !state.agyNativeToolOrder?.some(entry => !isAgySubagentTool(entry.name))
+          ) {
+            setAgyReactive(state, false);
+          }
         }
       }
       const resolvedToolStatus = resolveAgyGenericToolStatus(row.status, matched?.pending?.status);
@@ -2084,7 +2095,7 @@ export class KimiSdkProvider implements TransportProvider {
       if ((wasReactive || wasPendingNativeQuestion) && !state.promptInFlight && this.syncAgyStatusAfterTurn(sessionId, state)) {
         this.scheduleDeferredSharedRecycleIfDrained();
       }
-      if (wasReactive || row.status === 'ERROR') return;
+      if (wasReactive || isAgyTranscriptFailureStatus(row.status)) return;
     }
     if (isAgyCompactionTranscriptRow(row)) {
       state.agyLatestStepUsage = undefined;
@@ -2150,7 +2161,7 @@ export class KimiSdkProvider implements TransportProvider {
       }
       return;
     }
-    if (row.status === 'RUNNING') return;
+    if (row.status === 'RUNNING' || isAgyTranscriptFailureStatus(row.status)) return;
     setAgyReactive(state, false);
     if (!row.content?.trim()) {
       if (!state.promptInFlight && this.syncAgyStatusAfterTurn(sessionId, state)) {
@@ -6067,13 +6078,18 @@ function isEligibleAgyBackgroundStartTool(toolName?: string, toolInput?: unknown
   return true;
 }
 
+function isAgyTranscriptCancelStatus(rowStatus?: string): boolean {
+  const normalized = typeof rowStatus === 'string' ? rowStatus.trim().toUpperCase() : '';
+  return normalized === 'CANCELLED'
+    || normalized === 'CANCELED'
+    || normalized === 'INTERRUPTED';
+}
+
 function isAgyTranscriptFailureStatus(rowStatus?: string): boolean {
   const normalized = typeof rowStatus === 'string' ? rowStatus.trim().toUpperCase() : '';
   return normalized === 'ERROR'
     || normalized === 'FAILED'
-    || normalized === 'CANCELLED'
-    || normalized === 'CANCELED'
-    || normalized === 'INTERRUPTED';
+    || isAgyTranscriptCancelStatus(rowStatus);
 }
 
 function resolveAgyGenericToolStatus(
