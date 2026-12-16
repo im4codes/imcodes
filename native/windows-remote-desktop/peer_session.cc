@@ -911,6 +911,7 @@ bool PeerSession::SetMode(const Authority& update, const std::string& reason) {
 }
 
 bool PeerSession::Tick(int64_t now_unix_ms) {
+  ReconcilePendingSoftwareFallbackDiag(/*terminating=*/false);
   clipboard_paste_assembler_.Expire(std::chrono::steady_clock::now());
   common::TransportTime now = NowTransportTime();
   now.unix_ms = now_unix_ms;
@@ -980,6 +981,7 @@ void PeerSession::HandleMediaStats(uint64_t generation,
   }
   if (closed_ || generation != media_stats_generation_) return;
   media_stats_in_flight_ = false;
+  ReconcilePendingSoftwareFallbackDiag(/*terminating=*/false);
   for (const auto& sample : traffic) emit_(imcodes::rd::TrafficEnvelope(authority_, sample, traffic_peer_id_));
   if (!has_outbound_video || !source_) return;
   const std::string capture_diag = source_->diagnostics_summary();
@@ -1024,10 +1026,16 @@ void PeerSession::HandleMediaStats(uint64_t generation,
       extra["sourceFrames"] = static_cast<Json::UInt64>(source_frames);
       extra["outboundBytes"] = static_cast<Json::UInt64>(outbound_bytes);
       extra["wasHardware"] = enc_is_hw;
-      extra["switchedToSoftware"] = fallback_requested;
+      extra["fallbackRequested"] = fallback_requested;
+      extra["switchedToSoftware"] = false;
       if (fallback_requested) {
+        const auto fb_status =
+            GetMfH264SoftwareFallbackStatusForSession(authority_.session_id);
+        stall_fallback_pending_ = true;
+        stall_fallback_pending_seq_ = fb_status ? fb_status->seq : 0;
+        extra["fallbackState"] = "pending";
         extra["action"] = "session_software_fallback_requested";
-        EmitDiag("media_stall_encoder_fallback",
+        EmitDiag("media_stall_encoder_fallback_requested",
                  "stallMs=" + std::to_string(stall_ms), extra);
       } else {
         extra["action"] = "keyframe_requested";
@@ -1069,10 +1077,62 @@ void PeerSession::ResetMediaProgressWatchdog() {
   }
 }
 
+void PeerSession::ReconcilePendingSoftwareFallbackDiag(bool terminating) {
+  if (!stall_fallback_pending_) {
+    if (terminating) {
+      ClearMfH264SoftwareFallbackStatusForSession(authority_.session_id);
+    }
+    return;
+  }
+  const auto status =
+      GetMfH264SoftwareFallbackStatusForSession(authority_.session_id);
+  const bool matches_seq =
+      status.has_value() &&
+      (stall_fallback_pending_seq_ == 0 ||
+       status->seq == stall_fallback_pending_seq_);
+  if (matches_seq && status->state == SoftwareFallbackState::kSucceeded) {
+    stall_fallback_pending_ = false;
+    stall_fallback_pending_seq_ = 0;
+    Json::Value extra(Json::objectValue);
+    extra["wasHardware"] = true;
+    extra["fallbackRequested"] = true;
+    extra["switchedToSoftware"] = true;
+    extra["fallbackState"] = "confirmed";
+    extra["action"] = "session_software_fallback_confirmed";
+    EmitDiag("media_stall_encoder_fallback", "fallbackState=confirmed", extra);
+  } else if (matches_seq && status->state == SoftwareFallbackState::kFailed) {
+    stall_fallback_pending_ = false;
+    stall_fallback_pending_seq_ = 0;
+    Json::Value extra(Json::objectValue);
+    extra["wasHardware"] = true;
+    extra["fallbackRequested"] = true;
+    extra["switchedToSoftware"] = false;
+    extra["fallbackState"] = "failed";
+    extra["action"] = "session_software_fallback_failed";
+    EmitDiag("media_stall_encoder_fallback_failed", "fallbackState=failed",
+             extra);
+  } else if (terminating) {
+    stall_fallback_pending_ = false;
+    stall_fallback_pending_seq_ = 0;
+    Json::Value extra(Json::objectValue);
+    extra["wasHardware"] = true;
+    extra["fallbackRequested"] = true;
+    extra["switchedToSoftware"] = false;
+    extra["fallbackState"] = "unconfirmed";
+    extra["action"] = "session_software_fallback_unconfirmed";
+    EmitDiag("media_stall_encoder_fallback_unconfirmed",
+             "fallbackState=unconfirmed", extra);
+  }
+  if (terminating) {
+    ClearMfH264SoftwareFallbackStatusForSession(authority_.session_id);
+  }
+}
+
 void PeerSession::Close(const char* terminal_reason,
                         bool emit_terminal,
                         const char* close_source) {
   if (closed_) return;
+  ReconcilePendingSoftwareFallbackDiag(/*terminating=*/true);
   pending_terminal_reason_ = terminal_reason ? terminal_reason : "worker_failed";
   pending_terminal_source_ =
       close_source ? close_source : "session.close";
@@ -1396,6 +1456,7 @@ std::string PeerSession::BuildTerminalDetail(
 
 void PeerSession::OnTerminal(
     common::TransportTerminalReason reason) noexcept {
+  ReconcilePendingSoftwareFallbackDiag(/*terminating=*/true);
   const char* wire_reason = pending_terminal_reason_.empty()
                                 ? "peer_failed"
                                 : pending_terminal_reason_.c_str();

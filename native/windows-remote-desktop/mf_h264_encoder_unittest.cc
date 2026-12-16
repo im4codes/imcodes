@@ -5876,6 +5876,18 @@ TEST_F(MfH264EncoderTest,
   EXPECT_FALSE(RequestSoftwareFallbackForSession("already-sw-sess"));
   EXPECT_TRUE(RequestSoftwareFallbackForSession("stall-sess-a"));
 
+  // Requesting fallback only queues a pending switch; hardware stays active
+  // until Encode() actually reconfigures the encoder.
+  EXPECT_TRUE(enc_a.GetRuntimeDiagnostics().hardware);
+  EXPECT_EQ(enc_a.GetRuntimeDiagnostics().software_fallback_state,
+            SoftwareFallbackState::kPending);
+  const auto pending_status =
+      GetMfH264SoftwareFallbackStatusForSession("stall-sess-a");
+  ASSERT_TRUE(pending_status.has_value());
+  EXPECT_EQ(pending_status->state, SoftwareFallbackState::kPending);
+  EXPECT_FALSE(
+      GetMfH264SoftwareFallbackStatusForSession("healthy-sess-b").has_value());
+
   auto frame_buf = webrtc::I420Buffer::Create(1280, 720);
   webrtc::I420Buffer::SetBlack(frame_buf.get());
   webrtc::VideoFrame f_a = webrtc::VideoFrame::Builder()
@@ -5892,14 +5904,86 @@ TEST_F(MfH264EncoderTest,
   ASSERT_EQ(enc_b.Encode(f_b, nullptr), WEBRTC_VIDEO_CODEC_OK);
 
   EXPECT_FALSE(enc_a.GetRuntimeDiagnostics().hardware);
+  EXPECT_EQ(enc_a.GetRuntimeDiagnostics().software_fallback_state,
+            SoftwareFallbackState::kSucceeded);
+  const auto succeeded_status =
+      GetMfH264SoftwareFallbackStatusForSession("stall-sess-a");
+  ASSERT_TRUE(succeeded_status.has_value());
+  EXPECT_EQ(succeeded_status->state, SoftwareFallbackState::kSucceeded);
+  EXPECT_FALSE(succeeded_status->hardware);
+  EXPECT_TRUE(succeeded_status->initialized);
   EXPECT_TRUE(enc_b.GetRuntimeDiagnostics().hardware);
   EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
             hw_allowed_before);
   EXPECT_FALSE(RequestSoftwareFallbackForSession("stall-sess-a"));
 
+  ClearMfH264SoftwareFallbackStatusForSession("stall-sess-a");
+  EXPECT_FALSE(
+      GetMfH264SoftwareFallbackStatusForSession("stall-sess-a").has_value());
+
   EXPECT_EQ(enc_a.Release(), WEBRTC_VIDEO_CODEC_OK);
   EXPECT_EQ(enc_b.Release(), WEBRTC_VIDEO_CODEC_OK);
   EXPECT_EQ(enc_sw.Release(), WEBRTC_VIDEO_CODEC_OK);
+}
+
+TEST_F(MfH264EncoderTest,
+       SessionSoftwareFallbackReconfigureFailureReportsFailedStateAcrossRelease) {
+  MockH264Transform::Config hw_cfg{};
+  hw_cfg.async = false;
+  hw_cfg.d3d11_aware = false;
+
+  auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hooks->activate_transform =
+      [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+        if (!hardware) {
+          return false;
+        }
+        Microsoft::WRL::ComPtr<MockH264Transform> next;
+        next.Attach(new MockH264Transform(hw_cfg));
+        *out = next;
+        return true;
+      };
+
+  MfH264Encoder enc(/*prefer_hardware=*/true, "fail-sw-sess");
+  enc.SetTestHooksForTest(hooks);
+  RecordingCallback cb;
+  ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+
+  webrtc::VideoCodec codec = MakeTestH264Codec(1280, 720);
+  codec.startBitrate = 2'000;
+  codec.maxBitrate = 5'000;
+  const webrtc::VideoEncoder::Settings settings(
+      webrtc::VideoEncoder::Capabilities(false), 2, 1200);
+  ASSERT_EQ(enc.InitEncode(&codec, settings), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+
+  ASSERT_TRUE(RequestSoftwareFallbackForSession("fail-sw-sess"));
+  const auto pending = GetMfH264SoftwareFallbackStatusForSession("fail-sw-sess");
+  ASSERT_TRUE(pending.has_value());
+  EXPECT_EQ(pending->state, SoftwareFallbackState::kPending);
+
+  auto frame_buf = webrtc::I420Buffer::Create(1280, 720);
+  webrtc::I420Buffer::SetBlack(frame_buf.get());
+  webrtc::VideoFrame frame = webrtc::VideoFrame::Builder()
+                                 .set_video_frame_buffer(frame_buf)
+                                 .set_timestamp_us(100'000)
+                                 .set_rtp_timestamp(0)
+                                 .build();
+  EXPECT_EQ(enc.Encode(frame, nullptr), WEBRTC_VIDEO_CODEC_ERROR);
+
+  const auto failed = GetMfH264SoftwareFallbackStatusForSession("fail-sw-sess");
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_EQ(failed->state, SoftwareFallbackState::kFailed);
+  EXPECT_FALSE(failed->initialized);
+  EXPECT_FALSE(failed->hardware);
+
+  // Status remains observable after Release() so PeerSession sees the failure.
+  EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+  const auto after_release =
+      GetMfH264SoftwareFallbackStatusForSession("fail-sw-sess");
+  ASSERT_TRUE(after_release.has_value());
+  EXPECT_EQ(after_release->state, SoftwareFallbackState::kFailed);
+  ClearMfH264SoftwareFallbackStatusForSession("fail-sw-sess");
 }
 
 }  // namespace

@@ -795,7 +795,8 @@ fn insert_allowlisted_diag_field(obj: &mut serde_json::Map<String, Value>, k: &s
             }
         }
         "secureConsole" | "forcedKill" | "waitTimedOut" | "alreadyExited" | "cancelled" | "ok"
-        | "truncated" | "timedOut" | "wasHardware" | "switchedToSoftware" => {
+        | "truncated" | "timedOut" | "wasHardware" | "fallbackRequested"
+        | "switchedToSoftware" => {
             if v.is_boolean() || v.is_null() {
                 obj.insert(k.to_string(), v);
             }
@@ -805,7 +806,7 @@ fn insert_allowlisted_diag_field(obj: &mut serde_json::Map<String, Value>, k: &s
         | "iceGatheringState" | "channel" | "state" | "path" | "preset" | "action" | "tool"
         | "correlationId" | "ownerKey" | "direction" | "msgType" | "exceptionCode" | "module"
         | "moduleOffset" | "errorCategory" | "errorCode" | "category" | "stream" | "hresult"
-        | "wireReason" => {
+        | "wireReason" | "fallbackState" => {
             if let Some(s) = v.as_str() {
                 if is_safe_diag_token(s, 128, true) && !s.contains('\\') && !s.contains('=') {
                     obj.insert(k.to_string(), Value::String(s.to_string()));

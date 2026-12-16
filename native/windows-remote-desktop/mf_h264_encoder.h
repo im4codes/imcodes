@@ -41,6 +41,20 @@ namespace imcodes::rd {
 
 class Nv12GpuPool;
 
+enum class SoftwareFallbackState {
+  kNone = 0,
+  kPending = 1,
+  kSucceeded = 2,
+  kFailed = 3,
+};
+
+struct MfH264SoftwareFallbackStatus {
+  SoftwareFallbackState state = SoftwareFallbackState::kNone;
+  uint64_t seq = 0;
+  bool initialized = false;
+  bool hardware = false;
+};
+
 struct MfH264RuntimeDiagnostics {
   bool initialized = false;
   bool hardware = false;
@@ -52,6 +66,8 @@ struct MfH264RuntimeDiagnostics {
   bool d3d11_zero_copy_active = false;
   uint64_t d3d11_zero_copy_frames = 0;
   uint64_t cpu_fallback_frames = 0;
+  SoftwareFallbackState software_fallback_state = SoftwareFallbackState::kNone;
+  uint64_t software_fallback_seq = 0;
 };
 
 struct MfH264PerformanceDiagnostics {
@@ -88,6 +104,9 @@ void SetMfH264QualityPreferenceForSession(
     const QualityPreference& preference) noexcept;
 void DisqualifyHardwareEncoderForProcess();
 bool RequestSoftwareFallbackForSession(std::string_view session_id);
+std::optional<MfH264SoftwareFallbackStatus>
+GetMfH264SoftwareFallbackStatusForSession(std::string_view session_id);
+void ClearMfH264SoftwareFallbackStatusForSession(std::string_view session_id);
 // Legacy encoder preference (relay cap already folded in), published by a
 // session's quality ladder. It is consumed for single-viewer compatibility;
 // with multiple active encoders each transport's SetRates target is the
@@ -300,6 +319,8 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   bool force_keyframe_ = true;
   bool reconfigure_pending_ = false;
   std::atomic<bool> software_fallback_requested_{false};
+  SoftwareFallbackState software_fallback_state_ = SoftwareFallbackState::kNone;
+  uint64_t software_fallback_seq_ = 0;
   int64_t last_encoded_timestamp_us_ = 0;
   HRESULT last_async_error_hr_ = S_OK;
   HRESULT last_output_error_hr_ = S_OK;

@@ -15155,4 +15155,485 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[cfg(target_os = "windows")]
+    #[ignore = "requires live Windows Session 1 desktop, pinned SDK live_webrtc_peer.exe, compiled worker exe, and signed OCU exe"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn windows_live_bridge_webrtc_media_and_ocu_dual_log_roundtrip() {
+        use std::process::{Command as StdCommand, Stdio as StdStdio};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+
+        let worker_exe = PathBuf::from(
+            std::env::var("IMCODES_WIN_LIVE_WORKER_EXE")
+                .expect("IMCODES_WIN_LIVE_WORKER_EXE must be set"),
+        );
+        let peer_exe = PathBuf::from(
+            std::env::var("IMCODES_WIN_LIVE_PEER_EXE")
+                .expect("IMCODES_WIN_LIVE_PEER_EXE must be set"),
+        );
+        assert!(worker_exe.is_file(), "missing worker exe: {}", worker_exe.display());
+        assert!(peer_exe.is_file(), "missing peer exe: {}", peer_exe.display());
+        let ocu_exe = std::env::var("IMCODES_COMPUTER_USE_EXE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(crate::computer_use::WINDOWS_DEFAULT_OCU_DIR)
+                    .join("open-computer-use.exe")
+            });
+        assert!(ocu_exe.is_file(), "missing signed OCU exe: {}", ocu_exe.display());
+
+        struct CleanupGuard {
+            dir: PathBuf,
+            peer_pid: Option<u32>,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.peer_pid {
+                    let _ = StdCommand::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .output();
+                }
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("imcodes_live_e2e_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut guard = CleanupGuard {
+            dir: dir.clone(),
+            peer_pid: None,
+        };
+
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let worker_exe_for_verify = worker_exe.clone();
+        let launcher = Arc::new(PlatformWorkerLauncher::new(
+            dir.clone(),
+            Arc::new(move || Ok(worker_exe_for_verify.clone())),
+            Arc::new(|| {
+                vec![
+                    crate::remote_desktop::REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+                    crate::remote_desktop::REMOTE_DESKTOP_PLATFORM_WIN.to_string(),
+                    crate::remote_desktop::REMOTE_DESKTOP_CAPABILITY.to_string(),
+                    crate::remote_desktop::REMOTE_DESKTOP_ENCODER_H264.to_string(),
+                    crate::remote_desktop::REMOTE_DESKTOP_ADAPTER_INPUT.to_string(),
+                ]
+            }),
+        ));
+
+        let bridge = Arc::new(EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::clone(&cred),
+            true,
+            true,
+            launcher,
+            Duration::from_millis(crate::remote_desktop::ipc::DEFAULT_PREPARE_READY_TIMEOUT_MS),
+            Duration::from_millis(crate::remote_desktop::ipc::DEFAULT_OFFER_ANSWER_TIMEOUT_MS),
+            Duration::from_secs(10),
+        ));
+        let cu_mgr = Arc::new(
+            crate::computer_use::ComputerUseManager::with_provisioning(
+                dir.clone(),
+                Arc::clone(&cred),
+            )
+            .with_remote_desktop_bridge(bridge.clone()),
+        );
+
+        let (rd_out_tx, mut rd_out_rx) = mpsc::unbounded_channel::<Value>();
+        let (_rd_auth_tx, rd_auth_rx) = watch::channel(true);
+        bridge.on_authenticated(rd_out_tx.clone(), rd_auth_rx.clone());
+
+        let mut peer_child = tokio::process::Command::new(&peer_exe)
+            .stdin(StdStdio::piped())
+            .stdout(StdStdio::piped())
+            .stderr(StdStdio::piped())
+            .spawn()
+            .expect("spawn live_webrtc_peer.exe");
+        guard.peer_pid = peer_child.id();
+        let mut peer_stdin = peer_child.stdin.take().unwrap();
+        let mut peer_stdout = TokioBufReader::new(peer_child.stdout.take().unwrap()).lines();
+        let peer_stderr = peer_child.stderr.take().unwrap();
+        tokio::spawn(async move {
+            let mut err_lines = TokioBufReader::new(peer_stderr).lines();
+            while let Ok(Some(_)) = err_lines.next_line().await {}
+        });
+
+        let (peer_msg_tx, mut peer_msg_rx) = mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = peer_stdout.next_line().await {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    let _ = peer_msg_tx.send(v);
+                }
+            }
+        });
+
+        let first_peer_msg = tokio::time::timeout(Duration::from_secs(15), peer_msg_rx.recv())
+            .await
+            .expect("timed out waiting for peer offer")
+            .expect("peer exited before offer");
+        assert_eq!(first_peer_msg["type"], "offer");
+        let offer_sdp = first_peer_msg["sdp"]
+            .as_str()
+            .expect("peer offer sdp string")
+            .to_string();
+
+        let req_id = "req_live_prepare_0001";
+        let sid = "sess_live_win_e2e_01";
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let prepare = json!({
+            "type": REMOTE_DESKTOP_MSG_PREPARE,
+            "requestId": req_id,
+            "sessionId": sid,
+            "capability": sample_cap(),
+            "expiresAt": now_ms + 300_000,
+            "leaseExpiresAt": now_ms + 60_000,
+            "daemonGeneration": 1,
+            "mode": "control",
+            "inputEpoch": 1,
+            "iceServers": [{"urls": ["stun:127.0.0.1:3478"]}]
+        });
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &prepare,
+            &rd_out_tx,
+            &rd_auth_rx,
+        ));
+
+        let mut offer_sent = false;
+        let mut peer_connected = false;
+        let mut last_peer_stats: Option<Value> = None;
+        let mut bytes_before_ocu = 0u64;
+        let mut frames_before_ocu = 0u64;
+        let mut traffic_msgs_seen = 0u64;
+        let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut poll_tick = tokio::time::interval(Duration::from_millis(250));
+
+        while tokio::time::Instant::now() < connect_deadline {
+            tokio::select! {
+                Some(msg) = rd_out_rx.recv() => {
+                    let t = msg["type"].as_str().unwrap_or("");
+                    if t == REMOTE_DESKTOP_MSG_TERMINAL {
+                        let rd_dump = fs::read_to_string(
+                            crate::remote_desktop::windows_session::worker_log_path(&dir),
+                        ).unwrap_or_default();
+                        panic!("unexpected terminal during connect: {msg}\n--- RD_LOG ---\n{rd_dump}");
+                    }
+                    if t == crate::remote_desktop::REMOTE_DESKTOP_MSG_MODE_STATE && !offer_sent {
+                        offer_sent = true;
+                        let offer = json!({
+                            "type": REMOTE_DESKTOP_MSG_OFFER,
+                            "requestId": req_id,
+                            "sessionId": sid,
+                            "capability": sample_cap(),
+                            "sdp": offer_sdp
+                        });
+                        assert!(bridge.dispatch_command(
+                            REMOTE_DESKTOP_MSG_OFFER,
+                            &offer,
+                            &rd_out_tx,
+                            &rd_auth_rx,
+                        ));
+                    } else if t == REMOTE_DESKTOP_MSG_ANSWER {
+                        let line = serde_json::to_string(&json!({
+                            "type": "answer",
+                            "sdp": msg["sdp"]
+                        })).unwrap() + "\n";
+                        peer_stdin.write_all(line.as_bytes()).await.unwrap();
+                        peer_stdin.flush().await.unwrap();
+                    } else if t == crate::remote_desktop::REMOTE_DESKTOP_MSG_ICE {
+                        let line = serde_json::to_string(&json!({
+                            "type": "ice",
+                            "mid": msg["mid"],
+                            "candidate": msg["candidate"]
+                        })).unwrap() + "\n";
+                        peer_stdin.write_all(line.as_bytes()).await.unwrap();
+                        peer_stdin.flush().await.unwrap();
+                    } else if t == crate::remote_desktop::REMOTE_DESKTOP_TRAFFIC_WORKER_MSG {
+                        traffic_msgs_seen += 1;
+                    }
+                }
+                Some(pmsg) = peer_msg_rx.recv() => {
+                    match pmsg["type"].as_str().unwrap_or("") {
+                        "ice" => {
+                            let ice_cmd = json!({
+                                "type": crate::remote_desktop::REMOTE_DESKTOP_MSG_ICE,
+                                "requestId": req_id,
+                                "sessionId": sid,
+                                "capability": sample_cap(),
+                                "mid": pmsg["mid"],
+                                "candidate": pmsg["candidate"]
+                            });
+                            assert!(bridge.dispatch_command(
+                                crate::remote_desktop::REMOTE_DESKTOP_MSG_ICE,
+                                &ice_cmd,
+                                &rd_out_tx,
+                                &rd_auth_rx,
+                            ));
+                        }
+                        "stats" => {
+                            last_peer_stats = Some(pmsg.clone());
+                            let ps = pmsg["peerState"].as_str().unwrap_or("");
+                            let is = pmsg["iceState"].as_str().unwrap_or("");
+                            let ch = pmsg["openChannels"].as_u64().unwrap_or(0);
+                            let br = pmsg["bytesReceived"].as_u64().unwrap_or(0);
+                            let fr = pmsg["framesReceived"].as_u64().unwrap_or(0);
+                            let sf = pmsg["sinkFrames"].as_u64().unwrap_or(0);
+                            if ps == "connected"
+                                && matches!(is, "connected" | "completed")
+                                && ch >= 3
+                                && br > 0
+                                && (fr > 0 || sf > 0)
+                            {
+                                peer_connected = true;
+                                bytes_before_ocu = br;
+                                frames_before_ocu = fr.max(sf);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ = poll_tick.tick() => {
+                    peer_stdin.write_all(b"{\"type\":\"poll_stats\"}\n").await.unwrap();
+                    peer_stdin.flush().await.unwrap();
+                }
+            }
+        }
+        if !peer_connected {
+            let rd_dump = fs::read_to_string(
+                crate::remote_desktop::windows_session::worker_log_path(&dir),
+            )
+            .unwrap_or_default();
+            panic!(
+                "live WebRTC peer failed to reach connected media+channels state; last_peer_stats={last_peer_stats:?}\n--- RD_LOG ---\n{rd_dump}"
+            );
+        }
+
+        // Execute real production OCU calls while remote desktop WebRTC session is live.
+        let (cu_out_tx, mut cu_out_rx) = mpsc::unbounded_channel::<Value>();
+        let (_cu_auth_tx, cu_auth_rx) = watch::channel(true);
+        let owner = json!({
+            "sessionName": "deck_win_live_e2e",
+            "sessionInstanceId": "inst_live_e2e",
+            "runtimeEpoch": "ep_live_e2e"
+        });
+        cu_mgr
+            .dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "cid_live_apps",
+                    "resourceOwner": owner,
+                    "tool": "list_apps",
+                    "arguments": {},
+                    "timeoutMs": 15000
+                }),
+                cu_out_tx.clone(),
+                cu_auth_rx.clone(),
+            )
+            .await;
+        let list_res = tokio::time::timeout(Duration::from_secs(20), cu_out_rx.recv())
+            .await
+            .expect("OCU list_apps timeout")
+            .expect("OCU channel closed");
+        assert_eq!(
+            list_res["ok"],
+            Value::Bool(true),
+            "OCU tool list_apps failed: {list_res}"
+        );
+        let first_app = list_res
+            .get("content")
+            .and_then(|c| c.as_array())
+            .and_then(|items| {
+                items.iter().find_map(|item| {
+                    item.get("text")
+                        .and_then(|v| v.as_str())
+                        .and_then(|txt| {
+                            txt.lines()
+                                .map(str::trim)
+                                .find(|l| l.contains(" -- "))
+                                .and_then(|l| l.split(" -- ").next())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        })
+                })
+            })
+            .expect("list_apps returned no controllable app");
+
+        cu_mgr
+            .dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "cid_live_state",
+                    "resourceOwner": owner,
+                    "tool": "get_app_state",
+                    "arguments": {
+                        "app": first_app,
+                        "includeImage": true,
+                        "maxNodes": 50
+                    },
+                    "timeoutMs": 15000
+                }),
+                cu_out_tx.clone(),
+                cu_auth_rx.clone(),
+            )
+            .await;
+        let state_res = tokio::time::timeout(Duration::from_secs(20), cu_out_rx.recv())
+            .await
+            .expect("OCU get_app_state timeout")
+            .expect("OCU channel closed");
+        assert_eq!(
+            state_res["ok"],
+            Value::Bool(true),
+            "OCU tool get_app_state failed: {state_res}"
+        );
+        let has_content = state_res
+            .get("content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    matches!(
+                        item.get("type").and_then(|v| v.as_str()),
+                        Some("text" | "image")
+                    )
+                })
+            });
+        assert!(has_content, "get_app_state result missing content: {state_res}");
+
+        // Verify media remains live and advances AFTER OCU activity.
+        let mut bytes_after_ocu = bytes_before_ocu;
+        let mut frames_after_ocu = frames_before_ocu;
+        let mut post_ocu_connected = false;
+        let post_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < post_deadline {
+            tokio::select! {
+                Some(msg) = rd_out_rx.recv() => {
+                    let t = msg["type"].as_str().unwrap_or("");
+                    assert_ne!(t, REMOTE_DESKTOP_MSG_TERMINAL, "unexpected disconnect during/after OCU: {msg}");
+                    if t == crate::remote_desktop::REMOTE_DESKTOP_TRAFFIC_WORKER_MSG {
+                        traffic_msgs_seen += 1;
+                    }
+                }
+                Some(pmsg) = peer_msg_rx.recv() => {
+                    if pmsg["type"] == "stats" {
+                        let ps = pmsg["peerState"].as_str().unwrap_or("");
+                        let is = pmsg["iceState"].as_str().unwrap_or("");
+                        let br = pmsg["bytesReceived"].as_u64().unwrap_or(0);
+                        let fr = pmsg["framesReceived"].as_u64().unwrap_or(0);
+                        let sf = pmsg["sinkFrames"].as_u64().unwrap_or(0);
+                        if ps == "connected" && matches!(is, "connected" | "completed") {
+                            post_ocu_connected = true;
+                            bytes_after_ocu = br;
+                            frames_after_ocu = fr.max(sf);
+                            if bytes_after_ocu > bytes_before_ocu {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ = poll_tick.tick() => {
+                    peer_stdin.write_all(b"{\"type\":\"poll_stats\"}\n").await.unwrap();
+                    peer_stdin.flush().await.unwrap();
+                }
+            }
+        }
+        assert!(post_ocu_connected, "WebRTC peer lost connection during/after OCU");
+        assert!(
+            bytes_after_ocu > bytes_before_ocu,
+            "expected RTP bytesReceived to advance after OCU: before={bytes_before_ocu}, after={bytes_after_ocu}"
+        );
+
+        // Clean OCU teardown + clean controller STOP teardown.
+        cu_mgr.cancel_all().await;
+        let stop = json!({
+            "type": REMOTE_DESKTOP_MSG_STOP,
+            "requestId": req_id,
+            "sessionId": sid,
+            "capability": sample_cap()
+        });
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_STOP, &stop, &rd_out_tx, &rd_auth_rx));
+        let term = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let msg = rd_out_rx.recv().await.expect("rd_out_rx closed before terminal");
+                if msg["type"] == REMOTE_DESKTOP_MSG_TERMINAL {
+                    return msg;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for STOP terminal");
+        assert_eq!(term["reason"], "stopped_by_controller");
+        bridge.shutdown().await;
+
+        // Wait briefly for worker process_exit log line to flush.
+        let worker_log_path = crate::remote_desktop::windows_session::worker_log_path(&dir);
+        let wait_exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < wait_exit_deadline {
+            if fs::read_to_string(&worker_log_path)
+                .map(|s| s.contains("\"event\":\"process_exit\""))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let _ = peer_stdin.write_all(b"{\"type\":\"close\"}\n").await;
+        let _ = peer_stdin.flush().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), peer_child.wait()).await;
+        if let Some(pid) = guard.peer_pid.take() {
+            let _ = StdCommand::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output();
+        }
+
+        // Validate BOTH production diagnostic logs + absence of leaked secrets/payloads.
+        let rd_log = fs::read_to_string(&worker_log_path).expect("remote-desktop-worker.log missing");
+        let ocu_log_path = crate::remote_desktop::computer_use_log_path(&dir);
+        let ocu_log = fs::read_to_string(&ocu_log_path).expect("computer-use.log missing");
+
+        for (label, raw) in [("remote-desktop-worker.log", &rd_log), ("computer-use.log", &ocu_log)] {
+            assert!(!raw.is_empty(), "{label} must be non-empty");
+            assert!(!raw.contains(sample_cap()), "{label} leaked capability token");
+            assert!(!raw.contains("a=ice-pwd"), "{label} leaked SDP secret");
+            assert!(!raw.contains("a=fingerprint"), "{label} leaked SDP fingerprint");
+            assert!(!raw.contains("imageBase64"), "{label} leaked OCU image field");
+            assert!(!raw.contains("/9j/"), "{label} leaked JPEG base64 payload");
+            assert!(!raw.contains("iVBOR"), "{label} leaked PNG base64 payload");
+            for line in raw.lines() {
+                let parsed: Value = serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("{label} invalid JSON line ({e}): {line}"));
+                assert!(parsed.get("timestampMs").is_some(), "{label} line missing timestampMs: {line}");
+                assert!(parsed.get("event").is_some(), "{label} line missing event: {line}");
+            }
+        }
+
+        assert!(rd_log.contains("\"event\":\"spawn_verified\""));
+        assert!(rd_log.contains("\"event\":\"handshake_ready\""));
+        assert!(rd_log.contains("\"event\":\"prepare_sent\""));
+        assert!(rd_log.contains("\"workerEvent\":\"peer_connection_state\"") && rd_log.contains("\"peerState\":\"connected\""));
+        assert!(rd_log.contains("\"workerEvent\":\"ice_connection_state\"") && rd_log.contains("\"iceState\":\"connected\""));
+        assert!(rd_log.contains("\"workerEvent\":\"session_terminal\"") && rd_log.contains("\"subReason\":\"stopped_by_controller\""));
+        assert!(rd_log.contains("\"event\":\"terminal\"") && rd_log.contains("\"terminalReason\":\"stopped_by_controller\""));
+        assert!(rd_log.contains("\"event\":\"process_exit\""));
+
+        assert!(ocu_log.contains("\"event\":\"tool_start\"") && ocu_log.contains("\"tool\":\"list_apps\""));
+        assert!(ocu_log.contains("\"event\":\"tool_start\"") && ocu_log.contains("\"tool\":\"get_app_state\""));
+        assert!(ocu_log.contains("\"event\":\"ocu_helper_spawn_start\""));
+        assert!(ocu_log.contains("\"event\":\"ocu_helper_initialized\""));
+        assert!(ocu_log.contains("\"event\":\"tool_end\"") && ocu_log.contains("\"ok\":true"));
+        assert!(ocu_log.contains("\"event\":\"ocu_helper_close_requested\""));
+        assert!(ocu_log.contains("\"event\":\"ocu_helper_exit\""));
+
+        eprintln!(
+            "LIVE_WINDOWS_E2E_OK bytes_before_ocu={bytes_before_ocu} bytes_after_ocu={bytes_after_ocu} frames_before_ocu={frames_before_ocu} frames_after_ocu={frames_after_ocu} traffic_msgs={traffic_msgs_seen} rd_lines={} ocu_lines={}",
+            rd_log.lines().count(),
+            ocu_log.lines().count()
+        );
+        eprintln!("--- RD_LOG ---\n{rd_log}--- OCU_LOG ---\n{ocu_log}");
+    }
 }

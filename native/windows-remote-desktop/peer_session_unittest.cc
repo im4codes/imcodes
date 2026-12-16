@@ -33,6 +33,12 @@
 #include "third_party/imcodes_remote_desktop/mf_h264_encoder.h"
 
 #include <mfapi.h>
+#include <mferror.h>
+#include <cstring>
+#include "api/video/encoded_image.h"
+#include "api/video/i420_buffer.h"
+#include "api/video/video_codec_constants.h"
+#include "modules/video_coding/include/video_codec_interface.h"
 #include "third_party/imcodes_remote_desktop/quality_ladder.h"
 
 namespace imcodes::rd {
@@ -54,10 +60,11 @@ class PeerSessionTestAccessor {
       RequestUnlock request_unlock = {},
       bool channels_ready = true,
       std::vector<Json::Value>* emitted_signals = nullptr,
-      common::TransportSessionLimits limits = WindowsDefaultTransportLimits()) {
+      common::TransportSessionLimits limits = WindowsDefaultTransportLimits(),
+      const char* session_id = "session-1") {
     Authority authority;
     authority.request_id = "req-1";
-    authority.session_id = "session-1";
+    authority.session_id = session_id;
     authority.capability = "0123456789abcdef0123456789abcdef0123456789a";
     authority.mode = mode;
     authority.input_epoch = input_epoch;
@@ -1492,6 +1499,388 @@ TEST(PeerSessionTest, IceConnectionStateAndPreTerminalSnapshotSurviveTickCleanup
   worker_thread->Stop();
   network_thread->Stop();
   webrtc::CleanupSSL();
+}
+
+namespace {
+
+class MinimalSyncH264Transform final : public IMFTransform {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_IMFTransform) {
+      *ppv = static_cast<IMFTransform*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG next = --refs_;
+    if (next == 0) delete this;
+    return next;
+  }
+  HRESULT STDMETHODCALLTYPE GetStreamLimits(DWORD*, DWORD*, DWORD*,
+                                            DWORD*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetStreamCount(DWORD* in_c, DWORD* out_c) override {
+    if (in_c) *in_c = 1;
+    if (out_c) *out_c = 1;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetStreamIDs(DWORD, DWORD*, DWORD, DWORD*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetInputStreamInfo(DWORD,
+                                               MFT_INPUT_STREAM_INFO* info) override {
+    if (!info) return E_POINTER;
+    *info = {};
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetOutputStreamInfo(
+      DWORD,
+      MFT_OUTPUT_STREAM_INFO* info) override {
+    if (!info) return E_POINTER;
+    *info = {};
+    info->cbSize = 4096;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetAttributes(IMFAttributes** attrs) override {
+    if (!attrs) return E_POINTER;
+    Microsoft::WRL::ComPtr<IMFAttributes> created;
+    HRESULT hr = MFCreateAttributes(&created, 4);
+    if (FAILED(hr)) return hr;
+    created->SetUINT32(MF_TRANSFORM_ASYNC, FALSE);
+    created->SetUINT32(MF_SA_D3D11_AWARE, FALSE);
+    *attrs = created.Detach();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetInputStreamAttributes(DWORD,
+                                                     IMFAttributes**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetOutputStreamAttributes(DWORD,
+                                                      IMFAttributes**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE DeleteInputStream(DWORD) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE AddInputStreams(DWORD, DWORD*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetInputAvailableType(DWORD,
+                                                  DWORD,
+                                                  IMFMediaType**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetOutputAvailableType(DWORD,
+                                                   DWORD,
+                                                   IMFMediaType**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetInputType(DWORD, IMFMediaType*, DWORD) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetOutputType(DWORD, IMFMediaType*, DWORD) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetInputCurrentType(DWORD,
+                                                IMFMediaType**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetOutputCurrentType(DWORD,
+                                                 IMFMediaType**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetInputStatus(DWORD, DWORD* flags) override {
+    if (flags) *flags = MFT_INPUT_STATUS_ACCEPT_DATA;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetOutputStatus(DWORD* flags) override {
+    if (flags) *flags = has_output_ ? MFT_OUTPUT_STATUS_SAMPLE_READY : 0;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetOutputBounds(LONGLONG, LONGLONG) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE ProcessEvent(DWORD, IMFMediaEvent*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE ProcessMessage(MFT_MESSAGE_TYPE,
+                                           ULONG_PTR) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE ProcessInput(DWORD, IMFSample*, DWORD) override {
+    has_output_ = true;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE ProcessOutput(DWORD,
+                                          DWORD count,
+                                          MFT_OUTPUT_DATA_BUFFER* samples,
+                                          DWORD* status) override {
+    if (status) *status = 0;
+    if (!has_output_ || count == 0 || !samples || !samples[0].pSample) {
+      return MF_E_TRANSFORM_NEED_MORE_INPUT;
+    }
+    has_output_ = false;
+    Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
+    if (FAILED(samples[0].pSample->GetBufferByIndex(0, &buf)) || !buf) {
+      return E_FAIL;
+    }
+    BYTE* dst = nullptr;
+    DWORD max_len = 0;
+    if (FAILED(buf->Lock(&dst, &max_len, nullptr)) || max_len < 5) {
+      return E_FAIL;
+    }
+    static constexpr BYTE kFakeIdr[5] = {0x00, 0x00, 0x00, 0x01, 0x65};
+    std::memcpy(dst, kFakeIdr, sizeof(kFakeIdr));
+    buf->Unlock();
+    buf->SetCurrentLength(sizeof(kFakeIdr));
+    return S_OK;
+  }
+
+ private:
+  std::atomic<ULONG> refs_{1};
+  bool has_output_ = false;
+};
+
+class MinimalEncodedCallback final : public webrtc::EncodedImageCallback {
+ public:
+  Result OnEncodedImage(const webrtc::EncodedImage&,
+                        const webrtc::CodecSpecificInfo*) override {
+    return Result(Result::OK);
+  }
+  void OnFrameDropped(uint32_t, int, bool) override {}
+};
+
+webrtc::VideoCodec MakePeerTestH264Codec() {
+  webrtc::VideoCodec codec{};
+  codec.codecType = webrtc::kVideoCodecH264;
+  codec.width = 1280;
+  codec.height = 720;
+  codec.maxFramerate = 30;
+  codec.startBitrate = 2'000;
+  codec.maxBitrate = 5'000;
+  codec.minBitrate = 300;
+  return codec;
+}
+
+webrtc::VideoFrame MakeBlackPeerTestFrame(int64_t ts_us, uint32_t rtp_ts) {
+  auto buf = webrtc::I420Buffer::Create(1280, 720);
+  webrtc::I420Buffer::SetBlack(buf.get());
+  return webrtc::VideoFrame::Builder()
+      .set_video_frame_buffer(buf)
+      .set_timestamp_us(ts_us)
+      .set_rtp_timestamp(rtp_ts)
+      .build();
+}
+
+std::vector<Json::Value> FilterWorkerDiags(const std::vector<Json::Value>& out,
+                                           const std::string& event) {
+  std::vector<Json::Value> matches;
+  for (const auto& v : out) {
+    if (v["type"].asString() == kWorkerDiagType &&
+        v["event"].asString() == event) {
+      matches.push_back(v);
+    }
+  }
+  return matches;
+}
+
+}  // namespace
+
+TEST(PeerSessionTest,
+     StallSoftwareFallbackReportsPendingThenConfirmedFailedOrUnconfirmed) {
+  ASSERT_TRUE(SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL)));
+  const webrtc::VideoEncoder::Settings enc_settings(
+      webrtc::VideoEncoder::Capabilities(false), 2, 1200);
+  const webrtc::VideoCodec codec = MakePeerTestH264Codec();
+  InputArbiter input([](UINT count, LPINPUT, int) { return count; },
+                     []() { return true; });
+  auto noop_seq = []() -> DWORD { return 1; };
+  auto noop_clip = [](DWORD) -> std::optional<std::u16string> {
+    return std::nullopt;
+  };
+
+  // Case 1: 14s stall requests fallback ("pending", switchedToSoftware=false),
+  // and session closes with NO subsequent frame -> "unconfirmed".
+  {
+    auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->activate_transform = [](bool,
+                                   Microsoft::WRL::ComPtr<IMFTransform>* out) {
+      Microsoft::WRL::ComPtr<MinimalSyncH264Transform> tx;
+      tx.Attach(new MinimalSyncH264Transform());
+      *out = tx;
+      return true;
+    };
+    MfH264Encoder enc(/*prefer_hardware=*/true, "sess_stall_unconfirmed");
+    enc.SetTestHooksForTest(hooks);
+    MinimalEncodedCallback cb;
+    ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc.InitEncode(&codec, enc_settings), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+
+    std::vector<Json::Value> sent_frames;
+    std::vector<Json::Value> emitted;
+    int64_t clock_ms = 10'000;
+    auto session = PeerSessionTestAccessor::CreateReadySession(
+        120'000, 60'000, &input, noop_seq, noop_clip,
+        [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+        &sent_frames, kControlMode, 1, {}, true, {}, true, &emitted,
+        WindowsDefaultTransportLimits(), "sess_stall_unconfirmed");
+    auto fake_source = std::make_unique<FakeVideoSourceLease>();
+    auto* raw_source = fake_source.get();
+    PeerSessionTestAccessor::AttachSourceForTest(*session,
+                                                 std::move(fake_source));
+    session->HandleMediaStats(0, true, 1024);
+
+    clock_ms = 25'000;  // 15s >= kWindowsMediaStallEncoderFallbackMs (14s)
+    raw_source->frames.store(12);
+    session->HandleMediaStats(0, true, 1024);
+
+    auto reqs = FilterWorkerDiags(emitted, "media_stall_encoder_fallback_requested");
+    ASSERT_EQ(reqs.size(), 1u);
+    EXPECT_TRUE(reqs[0]["wasHardware"].asBool());
+    EXPECT_TRUE(reqs[0]["fallbackRequested"].asBool());
+    EXPECT_FALSE(reqs[0]["switchedToSoftware"].asBool());
+    EXPECT_EQ(reqs[0]["fallbackState"].asString(), "pending");
+    EXPECT_TRUE(FilterWorkerDiags(emitted, "media_stall_encoder_fallback").empty());
+    EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+
+    session->Close("stopped_by_controller", true, "controller.stop");
+    auto unconf =
+        FilterWorkerDiags(emitted, "media_stall_encoder_fallback_unconfirmed");
+    ASSERT_EQ(unconf.size(), 1u);
+    EXPECT_TRUE(unconf[0]["fallbackRequested"].asBool());
+    EXPECT_FALSE(unconf[0]["switchedToSoftware"].asBool());
+    EXPECT_EQ(unconf[0]["fallbackState"].asString(), "unconfirmed");
+    EXPECT_TRUE(FilterWorkerDiags(emitted, "media_stall_encoder_fallback").empty());
+    EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
+
+  // Case 2: 14s stall requests fallback ("pending"), next Encode() fails
+  // software reconfiguration -> "failed" even if encoder is released before stats.
+  {
+    auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->activate_transform = [](bool hardware,
+                                   Microsoft::WRL::ComPtr<IMFTransform>* out) {
+      if (!hardware) return false;
+      Microsoft::WRL::ComPtr<MinimalSyncH264Transform> tx;
+      tx.Attach(new MinimalSyncH264Transform());
+      *out = tx;
+      return true;
+    };
+    MfH264Encoder enc(/*prefer_hardware=*/true, "sess_stall_failed");
+    enc.SetTestHooksForTest(hooks);
+    MinimalEncodedCallback cb;
+    ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc.InitEncode(&codec, enc_settings), WEBRTC_VIDEO_CODEC_OK);
+
+    std::vector<Json::Value> sent_frames;
+    std::vector<Json::Value> emitted;
+    int64_t clock_ms = 10'000;
+    auto session = PeerSessionTestAccessor::CreateReadySession(
+        120'000, 60'000, &input, noop_seq, noop_clip,
+        [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+        &sent_frames, kControlMode, 1, {}, true, {}, true, &emitted,
+        WindowsDefaultTransportLimits(), "sess_stall_failed");
+    auto fake_source = std::make_unique<FakeVideoSourceLease>();
+    auto* raw_source = fake_source.get();
+    PeerSessionTestAccessor::AttachSourceForTest(*session,
+                                                 std::move(fake_source));
+    session->HandleMediaStats(0, true, 1024);
+
+    clock_ms = 25'000;
+    raw_source->frames.store(12);
+    session->HandleMediaStats(0, true, 1024);
+    ASSERT_EQ(
+        FilterWorkerDiags(emitted, "media_stall_encoder_fallback_requested").size(),
+        1u);
+    EXPECT_TRUE(FilterWorkerDiags(emitted, "media_stall_encoder_fallback").empty());
+
+    EXPECT_EQ(enc.Encode(MakeBlackPeerTestFrame(100'000, 0), nullptr),
+              WEBRTC_VIDEO_CODEC_ERROR);
+    EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+
+    clock_ms = 26'000;
+    session->HandleMediaStats(0, true, 1024);
+    auto failed = FilterWorkerDiags(emitted, "media_stall_encoder_fallback_failed");
+    ASSERT_EQ(failed.size(), 1u);
+    EXPECT_TRUE(failed[0]["fallbackRequested"].asBool());
+    EXPECT_FALSE(failed[0]["switchedToSoftware"].asBool());
+    EXPECT_EQ(failed[0]["fallbackState"].asString(), "failed");
+    EXPECT_TRUE(FilterWorkerDiags(emitted, "media_stall_encoder_fallback").empty());
+    session->Close("stopped_by_controller", true, "controller.stop");
+  }
+
+  // Case 3: 14s stall requests fallback ("pending"), next Encode() succeeds
+  // in switching ONLY target session to software -> "confirmed" once realized.
+  {
+    auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->activate_transform = [](bool,
+                                   Microsoft::WRL::ComPtr<IMFTransform>* out) {
+      Microsoft::WRL::ComPtr<MinimalSyncH264Transform> tx;
+      tx.Attach(new MinimalSyncH264Transform());
+      *out = tx;
+      return true;
+    };
+    MfH264Encoder enc_target(/*prefer_hardware=*/true, "sess_stall_confirmed");
+    MfH264Encoder enc_other(/*prefer_hardware=*/true, "sess_healthy_concurrent");
+    enc_target.SetTestHooksForTest(hooks);
+    enc_other.SetTestHooksForTest(hooks);
+    MinimalEncodedCallback cb;
+    ASSERT_EQ(enc_target.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc_other.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc_target.InitEncode(&codec, enc_settings), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc_other.InitEncode(&codec, enc_settings), WEBRTC_VIDEO_CODEC_OK);
+
+    std::vector<Json::Value> sent_frames;
+    std::vector<Json::Value> emitted;
+    int64_t clock_ms = 10'000;
+    auto session = PeerSessionTestAccessor::CreateReadySession(
+        120'000, 60'000, &input, noop_seq, noop_clip,
+        [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+        &sent_frames, kControlMode, 1, {}, true, {}, true, &emitted,
+        WindowsDefaultTransportLimits(), "sess_stall_confirmed");
+    auto fake_source = std::make_unique<FakeVideoSourceLease>();
+    auto* raw_source = fake_source.get();
+    PeerSessionTestAccessor::AttachSourceForTest(*session,
+                                                 std::move(fake_source));
+    session->HandleMediaStats(0, true, 1024);
+
+    clock_ms = 25'000;
+    raw_source->frames.store(12);
+    session->HandleMediaStats(0, true, 1024);
+    ASSERT_EQ(
+        FilterWorkerDiags(emitted, "media_stall_encoder_fallback_requested").size(),
+        1u);
+    EXPECT_TRUE(FilterWorkerDiags(emitted, "media_stall_encoder_fallback").empty());
+    EXPECT_TRUE(enc_target.GetRuntimeDiagnostics().hardware);
+
+    ASSERT_EQ(enc_target.Encode(MakeBlackPeerTestFrame(100'000, 0), nullptr),
+              WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_FALSE(enc_target.GetRuntimeDiagnostics().hardware);
+    EXPECT_TRUE(enc_other.GetRuntimeDiagnostics().hardware);
+
+    clock_ms = 26'000;
+    session->HandleMediaStats(0, true, 4096);
+    auto confirmed = FilterWorkerDiags(emitted, "media_stall_encoder_fallback");
+    ASSERT_EQ(confirmed.size(), 1u);
+    EXPECT_TRUE(confirmed[0]["fallbackRequested"].asBool());
+    EXPECT_TRUE(confirmed[0]["switchedToSoftware"].asBool());
+    EXPECT_EQ(confirmed[0]["fallbackState"].asString(), "confirmed");
+    EXPECT_TRUE(
+        FilterWorkerDiags(emitted, "media_stall_encoder_fallback_failed").empty());
+    EXPECT_TRUE(
+        FilterWorkerDiags(emitted, "media_stall_encoder_fallback_unconfirmed").empty());
+
+    session->Close("stopped_by_controller", true, "controller.stop");
+    EXPECT_EQ(enc_target.Release(), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_EQ(enc_other.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
 }
 
 }  // namespace

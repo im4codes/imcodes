@@ -41,6 +41,38 @@ using Microsoft::WRL::ComPtr;
 
 std::mutex g_diagnostics_mutex;
 MfH264RuntimeDiagnostics g_diagnostics;
+std::mutex g_fallback_status_mutex;
+std::unordered_map<std::string, MfH264SoftwareFallbackStatus>
+    g_session_fallback_status;
+std::atomic<uint64_t> g_next_software_fallback_seq{0};
+constexpr size_t kMaxTrackedFallbackSessions = 64;
+
+void RecordSessionSoftwareFallbackStatus(const std::string& session_id,
+                                         SoftwareFallbackState state,
+                                         uint64_t seq,
+                                         bool initialized,
+                                         bool hardware) {
+  if (session_id.empty()) return;
+  std::lock_guard<std::mutex> lock(g_fallback_status_mutex);
+  if (state == SoftwareFallbackState::kNone) {
+    g_session_fallback_status.erase(session_id);
+    return;
+  }
+  if (g_session_fallback_status.size() >= kMaxTrackedFallbackSessions &&
+      g_session_fallback_status.find(session_id) ==
+          g_session_fallback_status.end()) {
+    auto oldest = g_session_fallback_status.begin();
+    for (auto it = g_session_fallback_status.begin();
+         it != g_session_fallback_status.end(); ++it) {
+      if (it->second.seq < oldest->second.seq) oldest = it;
+    }
+    if (oldest != g_session_fallback_status.end()) {
+      g_session_fallback_status.erase(oldest);
+    }
+  }
+  g_session_fallback_status[session_id] =
+      MfH264SoftwareFallbackStatus{state, seq, initialized, hardware};
+}
 std::atomic<bool> g_hardware_encoder_allowed{true};
 // -1 means mfx_mft_h264ve_*.dll has not been observed loaded in this process
 // yet; never cache "not Intel" before an Intel hardware MFT actually loads.
@@ -525,6 +557,21 @@ bool RequestSoftwareFallbackForSession(std::string_view session_id) {
   return requested;
 }
 
+std::optional<MfH264SoftwareFallbackStatus>
+GetMfH264SoftwareFallbackStatusForSession(std::string_view session_id) {
+  if (session_id.empty()) return std::nullopt;
+  std::lock_guard<std::mutex> lock(g_fallback_status_mutex);
+  const auto it = g_session_fallback_status.find(std::string(session_id));
+  if (it == g_session_fallback_status.end()) return std::nullopt;
+  return it->second;
+}
+
+void ClearMfH264SoftwareFallbackStatusForSession(std::string_view session_id) {
+  if (session_id.empty()) return;
+  std::lock_guard<std::mutex> lock(g_fallback_status_mutex);
+  g_session_fallback_status.erase(std::string(session_id));
+}
+
 MfH264Encoder::MfH264Encoder(bool prefer_hardware, std::string session_id)
     : prefer_hardware_(prefer_hardware), session_id_(std::move(session_id)) {}
 MfH264Encoder::~MfH264Encoder() {
@@ -683,7 +730,18 @@ void MfH264Encoder::ApplyQualityPreference(const QualityPreference& preference) 
 bool MfH264Encoder::RequestSoftwareFallbackIfHardware() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!initialized_ || !hardware_) return false;
+  if (software_fallback_requested_.load(std::memory_order_acquire) &&
+      software_fallback_state_ == SoftwareFallbackState::kPending) {
+    return true;
+  }
   software_fallback_requested_.store(true, std::memory_order_release);
+  software_fallback_state_ = SoftwareFallbackState::kPending;
+  software_fallback_seq_ =
+      g_next_software_fallback_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  RecordSessionSoftwareFallbackStatus(session_id_, software_fallback_state_,
+                                      software_fallback_seq_, initialized_,
+                                      hardware_);
+  PublishDiagnostics();
   return true;
 }
 
@@ -773,6 +831,11 @@ int MfH264Encoder::InitEncodeLocked(const webrtc::VideoCodec* codec_settings,
   force_keyframe_ = true;
   reconfigure_pending_ = false;
   software_fallback_requested_.store(false, std::memory_order_release);
+  software_fallback_state_ = SoftwareFallbackState::kNone;
+  software_fallback_seq_ = 0;
+  RecordSessionSoftwareFallbackStatus(session_id_, software_fallback_state_,
+                                      software_fallback_seq_, initialized_,
+                                      hardware_);
   last_encoded_timestamp_us_ = 0;
   performance_ = {};
   PublishDiagnostics();
@@ -826,11 +889,27 @@ int32_t MfH264Encoder::Encode(
   }
   if (reconfigure_pending_ && !Reconfigure())
     return WEBRTC_VIDEO_CODEC_ERROR;
-  if (software_fallback_requested_.exchange(false, std::memory_order_acq_rel) &&
-      hardware_) {
-    if (!ActivateSoftwareFallbackLocked("session media stall software fallback",
-                                        /*blacklist_hardware=*/false)) {
-      return WEBRTC_VIDEO_CODEC_ERROR;
+  if (software_fallback_requested_.exchange(false, std::memory_order_acq_rel)) {
+    if (hardware_) {
+      const bool ok = ActivateSoftwareFallbackLocked(
+          "session media stall software fallback",
+          /*blacklist_hardware=*/false);
+      software_fallback_state_ =
+          ok ? SoftwareFallbackState::kSucceeded
+             : SoftwareFallbackState::kFailed;
+      RecordSessionSoftwareFallbackStatus(session_id_, software_fallback_state_,
+                                          software_fallback_seq_, initialized_,
+                                          hardware_);
+      PublishDiagnostics();
+      if (!ok) {
+        return WEBRTC_VIDEO_CODEC_ERROR;
+      }
+    } else if (software_fallback_state_ == SoftwareFallbackState::kPending) {
+      software_fallback_state_ = SoftwareFallbackState::kSucceeded;
+      RecordSessionSoftwareFallbackStatus(session_id_, software_fallback_state_,
+                                          software_fallback_seq_, initialized_,
+                                          hardware_);
+      PublishDiagnostics();
     }
   }
   const int64_t frame_timestamp_us = frame.timestamp_us();
@@ -2753,6 +2832,7 @@ void MfH264Encoder::PublishDiagnostics() const {
       height_,                fps_,
       bitrate_bps_,           d3d11_zero_copy_active_,
       d3d11_zero_copy_frames_, cpu_fallback_frames_,
+      software_fallback_state_, software_fallback_seq_,
   };
   std::lock_guard lock(g_diagnostics_mutex);
   g_diagnostics = diagnostics_;

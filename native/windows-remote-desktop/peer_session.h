@@ -247,6 +247,7 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   std::string BuildTerminalDetail(common::TransportTerminalReason reason,
                                   const char* wire_reason) const;
   std::string BuildChannelStatesSummary() const;
+  void ReconcilePendingSoftwareFallbackDiag(bool terminating);
 
   Authority authority_;
   const webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory_;
@@ -334,6 +335,8 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   std::optional<PreTerminalSnapshot> pre_terminal_snapshot_;
   int64_t stall_recovery_episode_progress_ms_ = -1;
   bool stall_hw_fallback_attempted_for_episode_ = false;
+  bool stall_fallback_pending_ = false;
+  uint64_t stall_fallback_pending_seq_ = 0;
   bool emit_transport_terminal_ = false;
   uint64_t media_stats_generation_ = 0;
   int64_t media_stats_requested_at_ms_ = 0;

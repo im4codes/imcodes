@@ -2994,6 +2994,7 @@ impl RemoteDesktopWorkerCore {
                 "preset",
                 "desktop",
                 "action",
+                "fallbackState",
             ] {
                 if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
                     let clean = sanitize_diag_text(s, 128);
@@ -3002,7 +3003,7 @@ impl RemoteDesktopWorkerCore {
                     }
                 }
             }
-            for key in ["wasHardware", "switchedToSoftware"] {
+            for key in ["wasHardware", "fallbackRequested", "switchedToSoftware"] {
                 if let Some(b) = val.get(key).and_then(|v| v.as_bool()) {
                     safe_fields.insert(key.to_string(), json!(b));
                 }
