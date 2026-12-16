@@ -136,9 +136,15 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     for (const file of excludedFiles) {
       expect(file).not.toMatch(/(macos|darwin|posix|\bios\b|aidesk|tmux|sqlite|worktree|launchd|codesign|\bgit\b)/i);
     }
+    const agnosticBodyGuard = /(?:from\s+|import\s*\()['"](?:node:)?(?:os|child_process|net|dgram|tls|http|https|sqlite|worker_threads)['"]|(?:from\s+|import\s*\()['"][^'"]*(?:session-store|context-store|transport-queue-store|transport-resend-queue|supervision-state-store|supervisor-defaults-cache|task-pairs\/store|shared-context-acl-state|skill-resolver|managed-skill-path|memory-short-ref|jsonl-watcher|memory-mcp-server)|node:sqlite|DatabaseSync|\b(?:getSupervisionTaskRegistry|enqueueResend|reloadSupervisorDefaults)\b|process\.platform|process\.arch|WebSocketServer|\bmkdtemp|\btmpdir|\bhomedir|StdioClientTransport|createIsolatedSharedContextDb|createSharedContextDb|fs\.watch\b|\bwatch\s*\(|lstatSync|chmodSync|\bchmod\b|symlink|realpath|net\.createServer|http\.createServer|\bspawnSync\b|\bexecSync\b|\bspawn\s*\(|\bexecFile\b/;
+    // Counterexample guard: confirm the safety check catches require('node:sqlite') and indirect SQLite entrypoints.
+    expect("const { DatabaseSync } = require('node:sqlite');").toMatch(agnosticBodyGuard);
+    expect("getSupervisionTaskRegistry();").toMatch(agnosticBodyGuard);
+    expect("enqueueResend('s1', payload);").toMatch(agnosticBodyGuard);
+    expect("import { reloadSupervisorDefaults } from '../../src/daemon/supervisor-defaults-cache.js';").toMatch(agnosticBodyGuard);
     for (const file of agnosticExcludedFiles) {
       const body = readFileSync(join(REPO_ROOT, file), 'utf8');
-      expect(body).not.toMatch(/(?:from\s+|import\s*\()['"](?:node:)?(?:os|child_process|net|dgram|tls|http|https|sqlite|worker_threads)['"]|(?:from\s+|import\s*\()['"][^'"]*(?:session-store|context-store|transport-queue-store|task-pairs\/store|shared-context-acl-state|skill-resolver|managed-skill-path|memory-short-ref|jsonl-watcher|memory-mcp-server)|process\.platform|process\.arch|WebSocketServer|\bmkdtemp|\btmpdir|\bhomedir|DatabaseSync|StdioClientTransport|createIsolatedSharedContextDb|createSharedContextDb|fs\.watch\b|\bwatch\s*\(|lstatSync|chmodSync|\bchmod\b|symlink|realpath|net\.createServer|http\.createServer|\bspawnSync\b|\bexecSync\b|\bspawn\s*\(|\bexecFile\b/);
+      expect(body).not.toMatch(agnosticBodyGuard);
     }
     for (const file of nonMacExcludedFiles) {
       expect(file).toMatch(/(?:^|\/)(?:windows|linux)-|\/linux-remote-desktop\//i);
@@ -192,6 +198,15 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       'test/daemon/task-pairs/git-init.test.ts',
       'test/store/session-store-sqlite.test.ts',
       'test/daemon/systemd-oom-repair.test.ts',
+      'test/daemon/brain-delegation-evidence.test.ts',
+      'test/daemon/execution-pool-concurrent-patches.test.ts',
+      'test/daemon/peer-audit-result.test.ts',
+      'test/daemon/supervision-coordinator-authority.test.ts',
+      'test/daemon/supervision-watchdog-scope.test.ts',
+      'test/daemon/supervisor-defaults-cache.test.ts',
+      'test/daemon/transport-resend-delivery.test.ts',
+      'test/daemon/transport-resend-queue-emit.test.ts',
+      'test/daemon/transport-restore-backoff-session-manager.test.ts',
       'test/util/posix-atomic-upgrade.test.ts',
       'test/util/posix-upgrade-launch-chain.test.ts',
       'test/node/macos-user-session.test.ts',
