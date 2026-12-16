@@ -3,7 +3,7 @@ use crate::enrollment::ControlledNodeCredential;
 use crate::extension::{LocalRemoteDesktopStatusSnapshot, RemoteDesktopBridge};
 use crate::local_panel_window::{open_local_panel_window_for_server, LocalPanelWindowReason};
 use crate::remote_desktop::artifact::{
-    discover_installed_worker_state, install_or_refresh_platform_worker_cancellable,
+    discover_installed_worker_state, install_or_refresh_platform_worker_cancellable_with_sha256,
     verify_worker_executable_for_launch, WorkerInstallCancelContext, WorkerInstallOutcome,
 };
 #[cfg(target_os = "linux")]
@@ -3169,7 +3169,7 @@ fn send_current_outbound(inner: &BridgeInner, msg: Value) {
 }
 
 fn notify_fence_if_idle(inner: &BridgeInner, state: &FenceState) {
-    if state.is_completely_idle() {
+    if state.is_completely_idle() && !inner.install_in_flight.load(Ordering::Acquire) {
         let next = *inner.fence_clear_tx.borrow() + 1;
         let _ = inner.fence_clear_tx.send(next);
     }
@@ -4631,6 +4631,10 @@ fn trigger_install(
         let outcome =
             run_install_or_refresh_locked(&inner, origin_epoch, &origin_auth_rx).await;
         inner.install_in_flight.store(false, Ordering::Release);
+        {
+            let state = inner.fence.lock().unwrap();
+            notify_fence_if_idle(&inner, &state);
+        }
         if !is_origin_active(&inner, origin_epoch, &origin_auth_rx) {
             return;
         }
@@ -4746,6 +4750,28 @@ fn trigger_refresh(
         return;
     }
 
+    if !inner.fence.lock().unwrap().is_completely_idle() {
+        inner.install_in_flight.store(false, Ordering::Release);
+        {
+            let state = inner.fence.lock().unwrap();
+            notify_fence_if_idle(&inner, &state);
+        }
+        send_to_origin_if_active(
+            &inner,
+            origin_epoch,
+            &origin_auth_rx,
+            &origin_out_tx,
+            json!({
+                "type": CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS,
+                "attemptId": attempt_id,
+                "phase": WORKER_REFRESH_PHASE_DEFERRED,
+                "reason": "worker_busy",
+                "recordedAt": now_epoch_ms(),
+            }),
+        );
+        return;
+    }
+
     tokio::spawn(async move {
         send_to_origin_if_active(
             &inner,
@@ -4763,6 +4789,10 @@ fn trigger_refresh(
         let outcome =
             run_install_or_refresh_locked(&inner, origin_epoch, &origin_auth_rx).await;
         inner.install_in_flight.store(false, Ordering::Release);
+        {
+            let state = inner.fence.lock().unwrap();
+            notify_fence_if_idle(&inner, &state);
+        }
 
         if !is_origin_active(&inner, origin_epoch, &origin_auth_rx) {
             return;
@@ -4817,6 +4847,8 @@ async fn run_install_or_refresh_locked(
     let feature_enabled = inner.feature_enabled;
     let override_exe = inner.override_exe.clone();
 
+    let current_sha = inner.worker_telemetry.lock().unwrap().1.clone();
+
     let outcome = run_install_or_refresh_locked_with(
         inner,
         origin_epoch,
@@ -4824,11 +4856,13 @@ async fn run_install_or_refresh_locked(
         cfg!(target_os = "linux"),
         move |cred, current_ver, cancel_cb| {
             let sd = state_dir.clone();
+            let sha = current_sha.clone();
             async move {
-                install_or_refresh_platform_worker_cancellable(
+                install_or_refresh_platform_worker_cancellable_with_sha256(
                     &sd,
                     &cred,
                     current_ver.as_deref(),
+                    sha.as_deref(),
                     &|| cancel_cb(),
                 )
                 .await
@@ -5213,7 +5247,8 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
     }
 
     fn is_upgrade_blocked(&self) -> bool {
-        self.inner.fence.lock().unwrap().is_upgrade_blocked()
+        self.inner.install_in_flight.load(Ordering::Acquire)
+            || self.inner.fence.lock().unwrap().is_upgrade_blocked()
     }
 
     fn installed_worker_telemetry(&self) -> (Option<String>, Option<String>) {
@@ -5226,6 +5261,10 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             return false;
         }
         state.node_upgrade_commit_active = true;
+        if self.inner.install_in_flight.load(Ordering::Acquire) {
+            state.node_upgrade_commit_active = false;
+            return false;
+        }
         true
     }
 
@@ -13091,6 +13130,90 @@ mod tests {
             )
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn trigger_refresh_blocks_node_upgrade_immediately_via_install_in_flight_and_echoes_distinct_attempt_ids() {
+        let dir = std::env::temp_dir().join(format!("bridge_mutex_att_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = test_cfg(&dir);
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let bridge = Arc::new(EdgeRemoteDesktopBridge::with_test_launcher(
+            cfg,
+            cred,
+            true,
+            true,
+            Arc::new(DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(vec!["remote.desktop.session.v3".into()])),
+                Arc::new(AtomicUsize::new(0)),
+            )),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ));
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+        let mut fence_watch = bridge.inner.fence_clear_tx.subscribe();
+        let dyn_bridge: &dyn RemoteDesktopBridge = bridge.as_ref();
+
+        // 1. Order A: Worker refresh acquires install_in_flight first (even before sidecar_commit_active is taken).
+        assert!(!dyn_bridge.is_upgrade_blocked());
+        bridge.inner.install_in_flight.store(true, Ordering::Release);
+        assert!(dyn_bridge.is_upgrade_blocked());
+        assert!(!dyn_bridge.try_begin_node_upgrade_commit());
+
+        // Overlapping manual request gets deferred with its own distinct attemptId without disturbing in-flight auto.
+        trigger_refresh(
+            Arc::clone(&bridge.inner),
+            &json!({ "type": CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST, "attemptId": "manual-overlap-1" }),
+            epoch,
+            auth_rx.clone(),
+            out_tx.clone(),
+        );
+        let deferred = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(deferred["phase"], WORKER_REFRESH_PHASE_DEFERRED);
+        assert_eq!(deferred["reason"], "refresh_in_progress");
+        assert_eq!(deferred["attemptId"], "manual-overlap-1");
+        assert!(dyn_bridge.is_upgrade_blocked());
+
+        // Releasing install_in_flight notifies fence_watch and unblocks node upgrade commit cleanly.
+        bridge.inner.install_in_flight.store(false, Ordering::Release);
+        {
+            let state = bridge.inner.fence.lock().unwrap();
+            notify_fence_if_idle(&bridge.inner, &state);
+        }
+        tokio::time::timeout(Duration::from_secs(1), fence_watch.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!dyn_bridge.is_upgrade_blocked());
+
+        // 2. Order B: Node upgrade commit active -> trigger_refresh immediately defers worker_busy and clears install_in_flight.
+        assert!(dyn_bridge.try_begin_node_upgrade_commit());
+        trigger_refresh(
+            Arc::clone(&bridge.inner),
+            &json!({ "type": CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST, "attemptId": "auto-blocked-by-upg" }),
+            epoch,
+            auth_rx.clone(),
+            out_tx.clone(),
+        );
+        let busy_deferred = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(busy_deferred["phase"], WORKER_REFRESH_PHASE_DEFERRED);
+        assert_eq!(busy_deferred["reason"], "worker_busy");
+        assert_eq!(busy_deferred["attemptId"], "auto-blocked-by-upg");
+        assert!(!bridge.inner.install_in_flight.load(Ordering::Acquire));
+
+        dyn_bridge.end_node_upgrade_commit();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -910,4 +910,250 @@ describe('WsBridge automatic remote-desktop worker synchronization', () => {
     expect(missingRes.status).toBe(409);
     expect(await missingRes.json()).toEqual({ error: 'remote_desktop_worker_refresh_unsupported' });
   });
+
+  it('syncs same-version changed-SHA artifacts on Windows/Linux and backs off if a buggy legacy node conflicts on heartbeats', async () => {
+    const dir = makeTempDir();
+    const winA = writeWindowsWorker(dir, '2026.12.20-dev.1', '-build-a');
+    const linA = writeLinuxWorker(dir, '2026.12.20-dev.1', '-build-a');
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.APP_VERSION = '2026.12.1-dev.1';
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const winId = 'auto-worker-win-rebuild';
+    const winConn = await connectAndWaitAuth(
+      winId,
+      makeControlledDb({ os: CONTROLLED_NODE_OS_WIN, arch: 'x64' }),
+      {
+        daemonVersion: '2026.12.9999-dev.1',
+        capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY],
+        [CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.VERSION]: '2026.12.20-dev.1',
+        [CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.SHA256]: winA.sha256,
+      },
+    );
+    const linId = 'auto-worker-lin-rebuild';
+    const linConn = await connectAndWaitAuth(
+      linId,
+      makeControlledDb({ os: CONTROLLED_NODE_OS_LINUX, arch: 'x64' }),
+      {
+        [CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.VERSION]: '2026.12.20-dev.1',
+        [CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.SHA256]: linA.sha256,
+      },
+    );
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(winConn.ws.refreshRequestCount()).toBe(0);
+    expect(linConn.ws.refreshRequestCount()).toBe(0);
+
+    // Publish same version 2026.12.20-dev.1 with changed binaries (SHA B) -> both detect on heartbeat and refresh once!
+    const winB = writeWindowsWorker(dir, '2026.12.20-dev.1', '-build-b');
+    const linB = writeLinuxWorker(dir, '2026.12.20-dev.1', '-build-b');
+    await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS + 50);
+    winConn.ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.9999-dev.1' })));
+    linConn.ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.1-dev.1' })));
+    await waitForReal(() => winConn.ws.refreshRequestCount() === 1 && linConn.ws.refreshRequestCount() === 1);
+
+    // Modern Windows node updates cleanly and subsequent heartbeat reports SHA B -> converges at 1 request.
+    const winReq = winConn.ws.sentMessages().find((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)!;
+    winConn.ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: winReq.attemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED,
+      installedVersion: '2026.12.20-dev.1',
+      targetVersion: '2026.12.20-dev.1',
+      artifactSha256: winB.sha256,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+    winConn.ws.emit('message', Buffer.from(JSON.stringify({
+      type: 'heartbeat',
+      daemonVersion: '2026.12.9999-dev.1',
+      [CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.VERSION]: '2026.12.20-dev.1',
+      [CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.SHA256]: winB.sha256,
+    })));
+    await flushMicrotasks();
+    expect(winConn.ws.refreshRequestCount()).toBe(1);
+
+    // Suppose a buggy Linux node claims worker_current with SHA B while heartbeat still reports disk SHA A -> must enter bounded backoff (no ping-pong)!
+    const linReq = linConn.ws.sentMessages().find((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)!;
+    linConn.ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: linReq.attemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED,
+      installedVersion: '2026.12.20-dev.1',
+      targetVersion: '2026.12.20-dev.1',
+      artifactSha256: linB.sha256,
+      reason: CONTROLLED_NODE_WORKER_REFRESH_REASONS.CURRENT,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+    // Immediate conflict against disk SHA A -> backed off; even heartbeat with SHA A inside backoff window must NOT resend!
+    await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS + 50);
+    linConn.ws.emit('message', Buffer.from(JSON.stringify({
+      type: 'heartbeat',
+      daemonVersion: '2026.12.1-dev.1',
+      [CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.VERSION]: '2026.12.20-dev.1',
+      [CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.SHA256]: linA.sha256,
+    })));
+    await flushMicrotasks();
+    expect(linConn.ws.refreshRequestCount()).toBe(1);
+    expect(linB.sha256).not.toBe(linA.sha256);
+  });
+
+  it('converges telemetry-less macOS nodes on SUCCEEDED (updated) with packageSha256 without duplicate requests', async () => {
+    const dir = makeTempDir();
+    const macSet = writeMacosWorkerSet(dir, 'arm64', '2026.12.25-dev.1');
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.APP_VERSION = '2026.12.1-dev.1';
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const serverId = 'auto-worker-mac-updated-no-telemetry';
+    const { ws } = await connectAndWaitAuth(
+      serverId,
+      makeControlledDb({ os: CONTROLLED_NODE_OS_MAC, arch: 'arm64' }),
+      { runtimeArch: 'arm64' },
+    );
+
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(serverId) + 10);
+    expect(ws.refreshRequestCount()).toBe(1);
+    const req = ws.sentMessages().find((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)!;
+    expect(typeof req.attemptId).toBe('string');
+
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: req.attemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+
+    // macOS edge sends updated (no reason: worker_current) with installedVersion and packageSha256 (which != worker sha256)
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: req.attemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED,
+      installedVersion: '2026.12.25-dev.1',
+      targetVersion: '2026.12.25-dev.1',
+      artifactSha256: macSet.packageSha256,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+    expect(ws.refreshRequestCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS + 100);
+    ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.1-dev.1' })));
+    await flushMicrotasks();
+    expect(ws.refreshRequestCount()).toBe(1);
+  });
+
+  it('keeps in-flight auto refresh intact across manual refresh DEFERRED and evaluates new target immediately on old target FAILED', async () => {
+    const dir = makeTempDir();
+    writeLinuxWorker(dir, '2026.12.30-dev.1', '-v1');
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.APP_VERSION = '2026.12.1-dev.1';
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const serverId = 'auto-worker-interleaved-manual';
+    const { bridge, ws } = await connectAndWaitAuth(serverId, makeControlledDb());
+
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(serverId) + 10);
+    expect(ws.refreshRequestCount()).toBe(1);
+    const autoReq1 = ws.sentMessages().filter((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)[0]!;
+    expect(typeof autoReq1.attemptId).toBe('string');
+
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: autoReq1.attemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+
+    // Manual refresh fires while auto 1 is active -> node defers manual with its own attemptId & refresh_in_progress
+    const gen = (bridge as unknown as { daemonGeneration: number }).daemonGeneration;
+    expect(bridge.tryRefreshControlledNodeRemoteDesktopWorker(gen)).toBe('sent');
+    expect(ws.refreshRequestCount()).toBe(2);
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: 'manual-req-edge-id-1',
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.DEFERRED,
+      reason: 'refresh_in_progress',
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+
+    // Auto 1 MUST still be treated as active on this generation: heartbeats/re-evaluations must NOT dispatch another auto request!
+    ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.1-dev.1' })));
+    await flushMicrotasks();
+    expect(
+      (bridge as unknown as { hasInFlightControlledNodeWorkerRefresh(): boolean }).hasInFlightControlledNodeWorkerRefresh(),
+    ).toBe(true);
+    expect(ws.refreshRequestCount()).toBe(2);
+
+    // Publish newer target B (same version, different SHA) while A is STILL in flight, then A finishes FAILED!
+    const targetB = writeLinuxWorker(dir, '2026.12.30-dev.1', '-v2');
+    await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS + 50);
+    ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.1-dev.1' })));
+    await waitForReal(() => (bridge as unknown as { controlledNodeWorkerTargetSha256: string | null }).controlledNodeWorkerTargetSha256 === targetB.sha256);
+    expect(ws.refreshRequestCount()).toBe(2);
+
+    // Delayed FAILED from auto A must NOT put target B into 10m backoff; it immediately dispatches auto B!
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: autoReq1.attemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.FAILED,
+      reason: 'network_reset',
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+    expect(ws.refreshRequestCount()).toBe(3);
+  });
+
+  it('enforces bidirectional mutual exclusion between worker refresh and daemon.upgrade when worker starts first', async () => {
+    const dir = makeTempDir();
+    writeLinuxDaemonArtifact(dir, '2026.12.40-dev.1');
+    writeLinuxWorker(dir, '2026.12.40-dev.1');
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.APP_VERSION = '2026.12.1-dev.1';
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const serverId = 'auto-worker-first-mutex';
+    // Authenticate with daemon ALREADY at 2026.12.40-dev.1? No: initially APP_VERSION == 2026.12.1-dev.1 so daemon is current, worker mismatches.
+    const { bridge, ws } = await connectAndWaitAuth(serverId, makeControlledDb(), {
+      daemonVersion: '2026.12.1-dev.1',
+    });
+    // Override controlledNodeArtifactTargetVersion to current so worker starts first cleanly, then daemon upgrade arrives mid-refresh.
+    (bridge as unknown as { controlledNodeArtifactTargetVersion: string | null }).controlledNodeArtifactTargetVersion = '2026.12.1-dev.1';
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(serverId) + 10);
+    expect(ws.refreshRequestCount()).toBe(1);
+    const req = ws.sentMessages().find((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)!;
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: req.attemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+
+    // Now daemon upgrade target is set to 2026.12.40-dev.1 while worker refresh is STARTED -> daemon.upgrade MUST stay pending_offline!
+    (bridge as unknown as { controlledNodeArtifactTargetVersion: string | null }).controlledNodeArtifactTargetVersion = '2026.12.40-dev.1';
+    process.env.APP_VERSION = '2026.12.40-dev.1';
+    const upgRes = bridge.requestDaemonUpgrade({ targetVersion: '2026.12.40-dev.1', source: 'auto' });
+    expect(upgRes.deliveryStatus).toBe('pending_offline');
+    expect(ws.sentMessages().some((m) => m.type === 'daemon.upgrade')).toBe(false);
+
+    // Worker refresh reaches terminal state (e.g. FAILED for another reason or SUCCEEDED) -> daemon.upgrade flushes IMMEDIATELY before any worker retry!
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: req.attemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.FAILED,
+      reason: 'download_failed',
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+    expect(ws.sentMessages().some((m) => m.type === 'daemon.upgrade')).toBe(true);
+    expect(ws.refreshRequestCount()).toBe(1);
+  });
 });

@@ -3303,10 +3303,28 @@ pub async fn install_or_refresh_platform_worker_cancellable(
     current_version: Option<&str>,
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> WorkerInstallOutcome {
-    install_or_refresh_platform_worker_cancellable_for_target(
+    install_or_refresh_platform_worker_cancellable_with_sha256(
         state_dir,
         cred,
         current_version,
+        None,
+        is_cancelled,
+    )
+    .await
+}
+
+pub async fn install_or_refresh_platform_worker_cancellable_with_sha256(
+    state_dir: &Path,
+    cred: &ControlledNodeCredential,
+    current_version: Option<&str>,
+    current_sha256: Option<&str>,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> WorkerInstallOutcome {
+    install_or_refresh_platform_worker_cancellable_for_target_with_sha256(
+        state_dir,
+        cred,
+        current_version,
+        current_sha256,
         runtime_os(),
         runtime_arch(),
         is_cancelled,
@@ -3322,10 +3340,32 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target(
     arch: &str,
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> WorkerInstallOutcome {
+    install_or_refresh_platform_worker_cancellable_for_target_with_sha256(
+        state_dir,
+        cred,
+        current_version,
+        None,
+        os,
+        arch,
+        is_cancelled,
+    )
+    .await
+}
+
+pub async fn install_or_refresh_platform_worker_cancellable_for_target_with_sha256(
+    state_dir: &Path,
+    cred: &ControlledNodeCredential,
+    current_version: Option<&str>,
+    current_sha256: Option<&str>,
+    os: &str,
+    arch: &str,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> WorkerInstallOutcome {
     install_or_refresh_platform_worker_core(
         state_dir,
         cred,
         current_version,
+        current_sha256,
         os,
         arch,
         is_cancelled,
@@ -3347,6 +3387,7 @@ pub async fn install_or_refresh_platform_worker_with_deadline(
         state_dir,
         cred,
         current_version,
+        None,
         runtime_os(),
         runtime_arch(),
         &|| false,
@@ -3370,6 +3411,7 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
         state_dir,
         cred,
         current_version,
+        None,
         os,
         arch,
         is_cancelled,
@@ -3727,11 +3769,56 @@ async fn promote_windows_stage_dir_with(
     }
 }
 
+fn verify_windows_installed_matches_target(
+    state_dir: &Path,
+    manifest_file: &str,
+    expected: &WindowsWorkerManifest,
+) -> bool {
+    let worker_dir = state_dir
+        .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+        .join("win32-x64");
+    if has_symlink_component_from(state_dir, &worker_dir) || !worker_dir.is_dir() {
+        return false;
+    }
+    let manifest_path = worker_dir.join(manifest_file);
+    let exe_path = worker_dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME);
+    let vd_zip_path = worker_dir.join(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME);
+    if is_symlink_path(&manifest_path) || is_symlink_path(&exe_path) || is_symlink_path(&vd_zip_path) {
+        return false;
+    }
+    let Ok(local_m_bytes) = fs::read(&manifest_path) else {
+        return false;
+    };
+    let Ok(local_m) = parse_and_validate_windows_manifest(&local_m_bytes) else {
+        return false;
+    };
+    if local_m.worker_version != expected.worker_version
+        || local_m.sha256 != expected.sha256
+        || local_m.size != expected.size
+        || local_m.virtual_display.sha256 != expected.virtual_display.sha256
+        || local_m.virtual_display.size != expected.virtual_display.size
+    {
+        return false;
+    }
+    let Ok(exe_bytes) = fs::read(&exe_path) else {
+        return false;
+    };
+    if exe_bytes.len() != expected.size || sha256_hex(&exe_bytes) != expected.sha256 {
+        return false;
+    }
+    let Ok(vd_bytes) = fs::read(&vd_zip_path) else {
+        return false;
+    };
+    vd_bytes.len() == expected.virtual_display.size
+        && sha256_hex(&vd_bytes) == expected.virtual_display.sha256
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn install_or_refresh_platform_worker_core(
     state_dir: &Path,
     cred: &ControlledNodeCredential,
     current_version: Option<&str>,
+    current_sha256: Option<&str>,
     os: &str,
     arch: &str,
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
@@ -3868,7 +3955,16 @@ async fn install_or_refresh_platform_worker_core(
                 );
             }
             let release_dir = releases_dir.join(&release_name);
-            if current_version == Some(manifest.worker_version.as_str()) && release_dir.is_dir() {
+            let current_sel = store_root.join("current");
+            let current_sel_matches = !has_symlink_component_from(state_dir, &current_sel)
+                && fs::read_to_string(&current_sel).is_ok_and(|s| s.trim() == release_name);
+            let current_sha_matches = current_sha256
+                .is_none_or(|s| s == manifest.components.worker.sha256 || s == set_sha);
+            if current_version == Some(manifest.worker_version.as_str())
+                && current_sha_matches
+                && current_sel_matches
+                && release_dir.is_dir()
+            {
                 ensure_macos_store_permissions(
                     state_dir,
                     &store_root,
@@ -3993,8 +4089,14 @@ async fn install_or_refresh_platform_worker_core(
             };
             let current_lv: &dyn LinuxSharedLibVerifier = linux_verifier.unwrap_or(&fallback_lv);
             if current_version == Some(manifest.build.version.as_str())
+                && current_sha256.is_none_or(|s| s == manifest.artifact.sha256)
                 && !has_symlink_component_from(state_dir, &worker_dir)
-                && verify_linux_worker_dir_with(&worker_dir, "x64", current_lv).is_ok()
+                && verify_linux_worker_dir_with(&worker_dir, "x64", current_lv).is_ok_and(
+                    |local_manifest| {
+                        local_manifest.build.version == manifest.build.version
+                            && local_manifest.artifact.sha256 == manifest.artifact.sha256
+                    },
+                )
             {
                 return WorkerInstallOutcome {
                     updated: false,
@@ -4293,7 +4395,10 @@ async fn install_or_refresh_platform_worker_core(
                     };
                 }
             };
-            if current_version == Some(manifest.worker_version.as_str()) {
+            if current_version == Some(manifest.worker_version.as_str())
+                && current_sha256.is_none_or(|s| s == manifest.sha256)
+                && verify_windows_installed_matches_target(state_dir, &manifest_file, &manifest)
+            {
                 return WorkerInstallOutcome {
                     updated: false,
                     installed_version: Some(manifest.worker_version.clone()),
@@ -6586,6 +6691,7 @@ mod tests {
             &state_dir,
             &cred,
             None,
+            None,
             "linux",
             "x64",
             &|| false,
@@ -7867,6 +7973,345 @@ mod tests {
             bench_target("apple_app_calculator_ro", calc, calc, None, "identifier \"com.apple.calculator\"");
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn linux_same_version_changed_sha_reinstalls_and_then_converges_on_worker_current() {
+        struct AllowAllLinuxLibs;
+        impl LinuxSharedLibVerifier for AllowAllLinuxLibs {
+            fn verify(&self, _bin_path: &Path) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_lin_same_ver_sha_{}", Uuid::new_v4()));
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let make_manifest = |version: &str, bytes: &[u8]| -> Vec<u8> {
+            let sha = sha256_hex(bytes);
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1,
+                "artifact": {
+                    "fileName": REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
+                    "os": "linux",
+                    "arch": "x64",
+                    "size": bytes.len(),
+                    "sha256": sha,
+                },
+                "build": { "source": "test", "version": version }
+            }))
+            .unwrap()
+        };
+
+        let bin_a = b"linux-worker-1.0.0-build-a".to_vec();
+        let sha_a = sha256_hex(&bin_a);
+        let man_a = make_manifest("1.0.0", &bin_a);
+
+        let bin_b = b"linux-worker-1.0.0-build-b-rebuilt".to_vec();
+        let sha_b = sha256_hex(&bin_b);
+        let man_b = make_manifest("1.0.0", &bin_b);
+
+        let current_bin = std::sync::Arc::new(std::sync::Mutex::new((bin_a.clone(), man_a.clone())));
+        let bin_downloads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bin_downloads_srv = std::sync::Arc::clone(&bin_downloads);
+        let cur_srv = std::sync::Arc::clone(&current_bin);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cur = std::sync::Arc::clone(&cur_srv);
+                let dl_cnt = std::sync::Arc::clone(&bin_downloads_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (b, m) = {
+                        let g = cur.lock().unwrap();
+                        g.clone()
+                    };
+                    let body = if first.contains(ASSET_REMOTE_DESKTOP_WORKER_MANIFEST) {
+                        m
+                    } else {
+                        dl_cnt.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        b
+                    };
+                    let sha = sha256_hex(&body);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nx-imcodes-node-artifact-sha256: {sha}\r\nx-imcodes-node-artifact-size-bytes: {}\r\nx-imcodes-node-artifact-version: 1.0.0\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv-lin-sha".into(),
+            server_url: format!("http://127.0.0.1:{port}"),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+            claim_state: None,
+        };
+        let verifier = AllowAllLinuxLibs;
+
+        // 1. Fresh install of 1.0.0 (SHA A)
+        let o1 = install_or_refresh_platform_worker_core(
+            &state_dir,
+            &cred,
+            None,
+            None,
+            "linux",
+            "x64",
+            &|| false,
+            Some(&verifier),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        assert!(o1.updated);
+        assert_eq!(o1.artifact_sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(bin_downloads.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        // 2. Same version AND same SHA -> worker_current without downloading binary
+        let o2 = install_or_refresh_platform_worker_core(
+            &state_dir,
+            &cred,
+            Some("1.0.0"),
+            Some(&sha_a),
+            "linux",
+            "x64",
+            &|| false,
+            Some(&verifier),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        assert!(!o2.updated);
+        assert_eq!(o2.reason, "worker_current");
+        assert_eq!(o2.artifact_sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(bin_downloads.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        // 3. Republish 1.0.0 with SHA B != SHA A (same version string!) -> MUST download & install B!
+        *current_bin.lock().unwrap() = (bin_b.clone(), man_b);
+        let o3 = install_or_refresh_platform_worker_core(
+            &state_dir,
+            &cred,
+            Some("1.0.0"),
+            Some(&sha_a),
+            "linux",
+            "x64",
+            &|| false,
+            Some(&verifier),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        assert!(o3.updated, "same-version rebuild must update binary: {o3:?}");
+        assert_eq!(o3.reason, "updated");
+        assert_eq!(o3.artifact_sha256.as_deref(), Some(sha_b.as_str()));
+        assert_eq!(bin_downloads.load(std::sync::atomic::Ordering::Acquire), 2);
+        let installed_bin = state_dir
+            .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+            .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR)
+            .join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
+        assert_eq!(fs::read(&installed_bin).unwrap(), bin_b);
+
+        // 4. Subsequent check with SHA B -> worker_current
+        let o4 = install_or_refresh_platform_worker_core(
+            &state_dir,
+            &cred,
+            Some("1.0.0"),
+            Some(&sha_b),
+            "linux",
+            "x64",
+            &|| false,
+            Some(&verifier),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        assert!(!o4.updated);
+        assert_eq!(o4.reason, "worker_current");
+        assert_eq!(o4.artifact_sha256.as_deref(), Some(sha_b.as_str()));
+        assert_eq!(bin_downloads.load(std::sync::atomic::Ordering::Acquire), 2);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn windows_same_version_changed_sha_refuses_worker_current_and_requests_download() {
+        let dir = std::env::temp_dir().join(format!("rd_win_same_ver_sha_{}", Uuid::new_v4()));
+        let state_dir = dir.join("state");
+        let win_dir = state_dir
+            .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+            .join("win32-x64");
+        fs::create_dir_all(&win_dir).unwrap();
+
+        let make_win_manifest = |version: &str, exe: &[u8], vd: &[u8]| -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({
+                "manifestVersion": 2,
+                "workerVersion": version,
+                "protocolVersion": REMOTE_DESKTOP_PROTOCOL_VERSION,
+                "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                "os": "win32",
+                "arch": "x64",
+                "fileName": REMOTE_DESKTOP_WIN_WORKER_FILENAME,
+                "size": exe.len(),
+                "sha256": sha256_hex(exe),
+                "authenticodeSignerSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "libwebrtcRevision": LIBWEBRTC_REVISION,
+                "virtualDisplay": {
+                    "archiveFileName": REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
+                    "packageManifestFileName": REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME,
+                    "size": vd.len(),
+                    "sha256": sha256_hex(vd),
+                },
+                "toolchain": {
+                    "msvc": "14.42",
+                    "windowsSdk": "10.0.22621.0",
+                    "cmake": "3.30.0",
+                    "ninja": "1.12.1",
+                    "depotTools": DEPOT_TOOLS_REVISION,
+                }
+            }))
+            .unwrap()
+        };
+
+        let exe_a = b"win-exe-1.0.0-a".to_vec();
+        let vd_a = b"win-vd-1.0.0-a".to_vec();
+        let sha_a = sha256_hex(&exe_a);
+        let man_a = make_win_manifest("1.0.0", &exe_a, &vd_a);
+        let manifest_name = format!(
+            "{REMOTE_DESKTOP_WIN_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+        );
+        fs::write(win_dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME), &exe_a).unwrap();
+        fs::write(win_dir.join(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME), &vd_a).unwrap();
+        fs::write(win_dir.join(&manifest_name), &man_a).unwrap();
+
+        let exe_b = b"win-exe-1.0.0-b-rebuilt".to_vec();
+        let man_b = make_win_manifest("1.0.0", &exe_b, &vd_a);
+
+        let current_remote = std::sync::Arc::new(std::sync::Mutex::new((exe_a.clone(), man_a.clone())));
+        let exe_downloads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exe_downloads_srv = std::sync::Arc::clone(&exe_downloads);
+        let cur_srv = std::sync::Arc::clone(&current_remote);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cur = std::sync::Arc::clone(&cur_srv);
+                let dl_cnt = std::sync::Arc::clone(&exe_downloads_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (exe, man) = {
+                        let g = cur.lock().unwrap();
+                        g.clone()
+                    };
+                    let body = if first.contains(ASSET_REMOTE_DESKTOP_WORKER_MANIFEST) {
+                        man
+                    } else if first.contains(ASSET_REMOTE_DESKTOP_VIRTUAL_DISPLAY) {
+                        b"win-vd-1.0.0-a".to_vec()
+                    } else {
+                        dl_cnt.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        exe
+                    };
+                    let sha = sha256_hex(&body);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nx-imcodes-node-artifact-sha256: {sha}\r\nx-imcodes-node-artifact-size-bytes: {}\r\nx-imcodes-node-artifact-version: 1.0.0\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv-win-sha".into(),
+            server_url: format!("http://127.0.0.1:{port}"),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+            claim_state: None,
+        };
+
+        // 1. Matching local SHA A and remote SHA A -> worker_current with zero exe download
+        let same = install_or_refresh_platform_worker_cancellable_for_target_with_sha256(
+            &state_dir,
+            &cred,
+            Some("1.0.0"),
+            Some(&sha_a),
+            "win",
+            "x64",
+            &|| false,
+        )
+        .await;
+        assert_eq!(same.reason, "worker_current");
+        assert_eq!(same.artifact_sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(exe_downloads.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // 2. Remote updates to 1.0.0 with SHA B -> MUST NOT return worker_current, and MUST request exe download
+        // (tested both with current_sha256=Some(sha_a) and even when current_sha256=None via disk verification).
+        *current_remote.lock().unwrap() = (exe_b, man_b);
+        let diff_with_sha = install_or_refresh_platform_worker_cancellable_for_target_with_sha256(
+            &state_dir,
+            &cred,
+            Some("1.0.0"),
+            Some(&sha_a),
+            "win",
+            "x64",
+            &|| false,
+        )
+        .await;
+        assert_ne!(diff_with_sha.reason, "worker_current");
+        assert_eq!(exe_downloads.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        let diff_disk_only = install_or_refresh_platform_worker_cancellable_for_target(
+            &state_dir,
+            &cred,
+            Some("1.0.0"),
+            "win",
+            "x64",
+            &|| false,
+        )
+        .await;
+        assert_ne!(diff_disk_only.reason, "worker_current");
+        assert_eq!(exe_downloads.load(std::sync::atomic::Ordering::Acquire), 2);
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }
