@@ -3,7 +3,8 @@ use crate::enrollment::{atomic_write_bytes, normalize_server_origin, ControlledN
 use crate::local_panel::{SettingsPane, LOCAL_PANEL_HOST, LOCAL_PANEL_PORT, LOCAL_PANEL_ROOT_PATH};
 use crate::remote_desktop::artifact::{
     compiled_windows_signer_pin, download_rd_artifact_with_options,
-    RealWindowsAuthenticodeVerifier, WindowsAuthenticodeVerifier,
+    rename_dir_with_retry_delays, RealWindowsAuthenticodeVerifier, WindowsAuthenticodeVerifier,
+    WINDOWS_RENAME_RETRY_DELAYS,
 };
 use crate::remote_desktop::{is_symlink_path, is_valid_sha256_lower};
 use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
@@ -1419,7 +1420,7 @@ pub async fn refresh_aidesk_local_ui_sidecar_with<FLock>(
 where
     FLock: Fn(&Path) -> Result<(), String>,
 {
-    refresh_aidesk_local_ui_sidecar_full_with(
+    refresh_aidesk_local_ui_sidecar_io_with(
         client,
         cred,
         exec_dir,
@@ -1429,7 +1430,8 @@ where
         auth_verifier,
         &lock_down_dir,
         default_sidecar_dir_protected,
-        |from, to| fs::rename(from, to).map_err(|e| format!("rename:{e}")),
+        &WINDOWS_RENAME_RETRY_DELAYS,
+        |from, to| fs::rename(from, to),
         allow_insecure_http_for_test,
     )
     .await
@@ -1454,6 +1456,43 @@ where
     FProt: Fn(&Path) -> bool,
     FRename: Fn(&Path, &Path) -> Result<(), String>,
 {
+    refresh_aidesk_local_ui_sidecar_io_with(
+        client,
+        cred,
+        exec_dir,
+        platform_os,
+        platform_arch,
+        compiled_signer_pin,
+        auth_verifier,
+        lock_down_dir,
+        check_dir_protected,
+        &[],
+        move |from, to| rename_dir(from, to).map_err(std::io::Error::other),
+        allow_insecure_http_for_test,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn refresh_aidesk_local_ui_sidecar_io_with<FLock, FProt, FRename>(
+    client: &reqwest::Client,
+    cred: &ControlledNodeCredential,
+    exec_dir: &Path,
+    platform_os: &str,
+    platform_arch: &str,
+    compiled_signer_pin: Option<&str>,
+    auth_verifier: &dyn WindowsAuthenticodeVerifier,
+    lock_down_dir: FLock,
+    check_dir_protected: FProt,
+    rename_retry_delays: &[Duration],
+    mut rename_dir: FRename,
+    allow_insecure_http_for_test: bool,
+) -> AideskLocalUiRefreshOutcome
+where
+    FLock: Fn(&Path) -> Result<(), String>,
+    FProt: Fn(&Path) -> bool,
+    FRename: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     if platform_os != "win32" || platform_arch != "x64" {
         return AideskLocalUiRefreshOutcome {
             updated: false,
@@ -1469,7 +1508,16 @@ where
 
     // Recover the previous generation FIRST if a prior swap crashed after moving final_dir -> backup_dir.
     if !final_dir.exists() && backup_dir.exists() {
-        if rename_dir(&backup_dir, &final_dir).is_err() {
+        if rename_dir_with_retry_delays(
+            &backup_dir,
+            &final_dir,
+            rename_retry_delays,
+            None,
+            &mut rename_dir,
+        )
+        .await
+        .is_err()
+        {
             return AideskLocalUiRefreshOutcome {
                 updated: false,
                 reason: AideskLocalUiRefreshReason::HostInUse,
@@ -1773,7 +1821,16 @@ where
     // generation is confirmed installed & protected.
     let stale_backup_dir = if backup_dir.exists() && final_dir.exists() {
         let stale = parent_dir.join(format!("win32-x64.previous.stale-{}", Uuid::new_v4()));
-        if rename_dir(&backup_dir, &stale).is_err() {
+        if rename_dir_with_retry_delays(
+            &backup_dir,
+            &stale,
+            rename_retry_delays,
+            None,
+            &mut rename_dir,
+        )
+        .await
+        .is_err()
+        {
             return AideskLocalUiRefreshOutcome {
                 updated: false,
                 reason: AideskLocalUiRefreshReason::HostInUse,
@@ -1788,9 +1845,25 @@ where
 
     let mut moved_aside = false;
     if final_dir.exists() {
-        if rename_dir(&final_dir, &backup_dir).is_err() {
+        if rename_dir_with_retry_delays(
+            &final_dir,
+            &backup_dir,
+            rename_retry_delays,
+            None,
+            &mut rename_dir,
+        )
+        .await
+        .is_err()
+        {
             if let Some(ref stale) = stale_backup_dir {
-                let _ = fs::rename(stale, &backup_dir);
+                let _ = rename_dir_with_retry_delays(
+                    stale,
+                    &backup_dir,
+                    rename_retry_delays,
+                    None,
+                    &mut rename_dir,
+                )
+                .await;
             }
             return AideskLocalUiRefreshOutcome {
                 updated: false,
@@ -1802,11 +1875,34 @@ where
         moved_aside = true;
     }
 
-    if rename_dir(&staged_dir, &final_dir).is_err() {
+    if rename_dir_with_retry_delays(
+        &staged_dir,
+        &final_dir,
+        rename_retry_delays,
+        None,
+        &mut rename_dir,
+    )
+    .await
+    .is_err()
+    {
         if moved_aside {
-            let _ = fs::rename(&backup_dir, &final_dir);
+            let _ = rename_dir_with_retry_delays(
+                &backup_dir,
+                &final_dir,
+                rename_retry_delays,
+                None,
+                &mut rename_dir,
+            )
+            .await;
         } else if let Some(ref stale) = stale_backup_dir {
-            let _ = fs::rename(stale, &backup_dir);
+            let _ = rename_dir_with_retry_delays(
+                stale,
+                &backup_dir,
+                rename_retry_delays,
+                None,
+                &mut rename_dir,
+            )
+            .await;
         }
         return AideskLocalUiRefreshOutcome {
             updated: false,
@@ -1824,9 +1920,23 @@ where
             let _ = fs::remove_dir_all(&final_dir);
         }
         if moved_aside {
-            let _ = fs::rename(&backup_dir, &final_dir);
+            let _ = rename_dir_with_retry_delays(
+                &backup_dir,
+                &final_dir,
+                rename_retry_delays,
+                None,
+                &mut rename_dir,
+            )
+            .await;
         } else if let Some(ref stale) = stale_backup_dir {
-            let _ = fs::rename(stale, &backup_dir);
+            let _ = rename_dir_with_retry_delays(
+                stale,
+                &backup_dir,
+                rename_retry_delays,
+                None,
+                &mut rename_dir,
+            )
+            .await;
         }
         return AideskLocalUiRefreshOutcome {
             updated: false,
@@ -6553,6 +6663,43 @@ mod tests {
         assert_eq!(r_ok.reason, AideskLocalUiRefreshReason::Updated);
         assert_eq!(fs::read(final_dir.join("aidesk-local-ui.exe")).unwrap(), exe_v2);
         assert!(!backup_dir.exists(), "redundant backup must be cleaned up after confirmed success");
+
+        // 3d. Transient PermissionDenied during staged->final swap retries cleanly via shared helper.
+        fs::write(final_dir.join("aidesk-local-ui.exe"), &exe_v1).unwrap();
+        let _ = fs::remove_file(final_dir.join(AIDESK_LOCAL_UI_MANIFEST_FILENAME));
+        let mut swap_attempts = 0usize;
+        let r_retry = refresh_aidesk_local_ui_sidecar_io_with(
+            &client,
+            &cred,
+            &dir,
+            "win32",
+            "x64",
+            Some(&signer),
+            &auth,
+            |_| Ok(()),
+            |_| true,
+            &[Duration::ZERO; 4],
+            |from, to| {
+                if to == final_dir
+                    && from.to_string_lossy().contains(".aidesk-local-ui-refresh-")
+                {
+                    swap_attempts += 1;
+                    if swap_attempts <= 2 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "os error 5",
+                        ));
+                    }
+                }
+                fs::rename(from, to)
+            },
+            true,
+        )
+        .await;
+        assert!(r_retry.updated);
+        assert_eq!(r_retry.reason, AideskLocalUiRefreshReason::Updated);
+        assert_eq!(swap_attempts, 3);
+        assert_eq!(fs::read(final_dir.join("aidesk-local-ui.exe")).unwrap(), exe_v2);
 
         origin_task.abort();
         let _ = fs::remove_dir_all(&dir);
