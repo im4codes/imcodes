@@ -236,6 +236,7 @@ class ScreenCaptureKitAdapter final : public common::CaptureAdapter,
       bool enabled,
       std::function<void(bool active_enabled)> completion) noexcept;
   void SetAudioCompletionPreEnqueueHookForTest(std::function<void()> hook);
+  void SetSinkCallbackHookForTest(std::function<void()> hook);
 
   [[nodiscard]] bool CursorCaptureSupported(
       std::string_view display_id) const noexcept;

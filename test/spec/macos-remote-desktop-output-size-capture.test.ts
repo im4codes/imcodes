@@ -67,26 +67,53 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
     expect(adapter).toContain('StopLocked(/*forget_pending_request=*/true);');
   });
 
-  it('a stream only delivers while it belongs to the capture and active stream token that created it', () => {
+  it('a stream only delivers or fails under the delivery mutex for the active stream token and un-terminated candidate', () => {
     expect(adapter).toContain('FrameSinkFor(generation, stream_token),');
     expect(adapter).toContain('ErrorSinkFor(generation, stream_token), &create_error');
     expect(adapter).toContain('FrameSinkFor(generation, fresh_token),');
     expect(adapter).toContain('ErrorSinkFor(generation, fresh_token), &create_error');
-    expect(adapter).toContain('cell->load(std::memory_order_acquire) != generation');
-    expect(adapter).toContain('active_token->load(std::memory_order_acquire) != stream_token');
+
+    const deliverySection = adapter.slice(
+      adapter.indexOf('struct DeliveryState'),
+      adapter.indexOf('class ScreenCaptureKitAdapter::Impl'),
+    );
+    const deliverFn = deliverySection.slice(deliverySection.indexOf('void Deliver('));
+    const errorFn = deliverySection.slice(deliverySection.indexOf('void HandleStreamError('));
+    expect(deliverFn).toContain('std::lock_guard lock(mutex);');
+    expect(deliverFn).toContain('active_generation != generation');
+    expect(deliverFn).toContain('active_stream_token != stream_token');
+    expect(errorFn).toContain('std::lock_guard lock(mutex);');
+    expect(errorFn).toContain('candidate_generation == generation &&');
+    expect(errorFn).toContain('candidate_stream_token == stream_token');
+    expect(errorFn).toContain('candidate_terminal_failed = true;');
+    expect(errorFn).toContain('active_generation != generation');
+    expect(errorFn).toContain('active_stream_token != stream_token');
+
+    const waitFn = adapter.slice(
+      adapter.indexOf('bool WaitForFirstFrame('),
+      adapter.indexOf('bool SupportsAudio('),
+    );
+    expect(waitFn.indexOf('state_->terminal_error_seen.load(std::memory_order_acquire)')).toBeLessThan(
+      waitFn.indexOf('if (!state_->first_frame_seen.load(std::memory_order_acquire))'),
+    );
+    expect(waitFn).toContain('state_->terminal_error_seen.load(std::memory_order_acquire) ||');
+
     const retarget = adapter.slice(
       adapter.indexOf('void Retarget('),
       adapter.indexOf('const common::WorkerGeneration worker_generation;'),
     );
-    const tokenStore = retarget.indexOf('active_stream_token->store(fresh_token, std::memory_order_release);');
+    const beginCandidate = retarget.indexOf('delivery->BeginCandidate(generation, fresh_token);');
+    const tryCommit = retarget.indexOf('delivery->TryCommitRetargetCandidate(generation, fresh_token);');
     const previousStop = retarget.indexOf('previous->Stop(');
-    expect(tokenStore).toBeGreaterThan(0);
-    expect(previousStop).toBeGreaterThan(tokenStore);
+    expect(beginCandidate).toBeGreaterThan(0);
+    expect(tryCommit).toBeGreaterThan(beginCandidate);
+    expect(previousStop).toBeGreaterThan(tryCommit);
+
     const stopLocked = adapter.slice(adapter.indexOf('void StopLocked('));
-    const clearToken = stopLocked.indexOf('active_stream_token->store(0, std::memory_order_release);');
+    const stopAccepting = stopLocked.indexOf('delivery->StopAccepting();');
     const stopStream = stopLocked.indexOf('stream->Stop(');
-    expect(clearToken).toBeGreaterThan(0);
-    expect(stopStream).toBeGreaterThan(clearToken);
+    expect(stopAccepting).toBeGreaterThan(0);
+    expect(stopStream).toBeGreaterThan(stopAccepting);
   });
 
   it('disarms SCStream handlers and atomic stop gate before stopCaptureWithCompletionHandler without capturing this', () => {

@@ -2,6 +2,7 @@
 // backend: no screen is captured and no permission is involved.
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -76,6 +77,7 @@ class FakeStream final : public capture::ScreenCaptureKitBackendStream {
              int block_ms,
              capture::ScreenCaptureKitBackendErrorSink error_sink,
              bool warmup_triggers_error,
+             bool error_after_first_frame_ok,
              bool stop_triggers_error)
       : log_(log),
         size_(size),
@@ -83,6 +85,7 @@ class FakeStream final : public capture::ScreenCaptureKitBackendStream {
         block_ms_(block_ms),
         error_sink_(std::move(error_sink)),
         warmup_triggers_error_(warmup_triggers_error),
+        error_after_first_frame_ok_(error_after_first_frame_ok),
         stop_triggers_error_(stop_triggers_error) {}
   bool Start(std::uint32_t, std::string*) override {
     log_->Add("start " + Size(size_));
@@ -93,6 +96,11 @@ class FakeStream final : public capture::ScreenCaptureKitBackendStream {
     // Stands in for a capture API that is slow to deliver its first frame.
     if (block_ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(block_ms_));
     log_->Add("first-frame " + Size(size_));
+    if (first_frame_ok_ && error_after_first_frame_ok_ && error_sink_) {
+      error_sink_(capture::CaptureError{
+          capture::CaptureErrorCode::kStreamStopped,
+          "fake SCStream didStopWithError after first frame"});
+    }
     if (!first_frame_ok_) {
       if (warmup_triggers_error_ && error_sink_) {
         error_sink_(capture::CaptureError{
@@ -119,6 +127,7 @@ class FakeStream final : public capture::ScreenCaptureKitBackendStream {
   int block_ms_;
   capture::ScreenCaptureKitBackendErrorSink error_sink_;
   bool warmup_triggers_error_;
+  bool error_after_first_frame_ok_;
   bool stop_triggers_error_;
 };
 
@@ -128,6 +137,7 @@ class FakeBackend final : public capture::ScreenCaptureKitBackend {
   Log log;
   std::atomic<bool> next_first_frame_ok{true};
   std::atomic<bool> next_warmup_triggers_error{false};
+  std::atomic<bool> next_error_after_first_frame_ok{false};
   std::atomic<bool> stop_triggers_error{false};
   // The next created stream takes this long to deliver its first frame.
   std::atomic<int> next_block_first_frame_ms{0};
@@ -179,6 +189,7 @@ class FakeBackend final : public capture::ScreenCaptureKitBackend {
         next_block_first_frame_ms.exchange(0),
         std::move(stream_error_sink),
         next_warmup_triggers_error.exchange(false),
+        next_error_after_first_frame_ok.exchange(false),
         stop_triggers_error.load());
   }
 
@@ -778,6 +789,135 @@ bool TestActiveStreamStopErrorStillFailsAfterRetarget() {
   return ok;
 }
 
+bool TestRetargetCandidateErrorAfterFirstFrameBeforeHandoffKeepsOldStream() {
+  Rig rig;
+  if (!MakeRig(&rig, true, /*start=*/false)) return false;
+  rig.backend->stop_triggers_error = true;
+  std::atomic<int> received{0};
+  if (!Check(rig.adapter->Start(rig.display, [&](common::CapturedFrame) { ++received; }),
+             "start for post-first-frame handoff error counterfactual")) {
+    return false;
+  }
+  rig.backend->next_error_after_first_frame_ok = true;
+  if (!Check(rig.adapter->SetOutputSize({2560, 1350}), "retarget accepted") ||
+      !Check(WaitFor([&] { return rig.backend->log.Count("stop 2560x1350") == 1; }),
+             "candidate that failed after first frame must be stopped before swap")) {
+    return false;
+  }
+  if (!Check(rig.adapter->LastError().code == capture::CaptureErrorCode::kNone,
+             "candidate post-first-frame error must not fail healthy session") ||
+      !Check(!rig.adapter->OutputSize().has_value(),
+             "adapter must not switch output size onto terminated candidate") ||
+      !Check(rig.backend->log.Count("stop 5120x2700") == 0,
+             "healthy old stream must stay running")) {
+    return false;
+  }
+  capture::ScreenCaptureKitBackendFrameSink healthy_sink;
+  {
+    std::lock_guard lock(rig.backend->sinks_mutex);
+    healthy_sink = rig.backend->frame_sinks.front();
+  }
+  healthy_sink(TinyFrame());
+  const bool ok = Check(received == 1, "healthy old stream keeps delivering after candidate handoff abort");
+  rig.adapter->Stop();
+  return ok;
+}
+
+bool TestOldStreamCallbacksPausedAcrossRetargetHandoffCannotCorruptNewStream() {
+  Rig rig;
+  if (!MakeRig(&rig, true, /*start=*/false)) return false;
+  std::atomic<int> received{0};
+  if (!Check(rig.adapter->Start(rig.display, [&](common::CapturedFrame) { ++received; }),
+             "start for paused-callback handoff counterfactual")) {
+    return false;
+  }
+
+  capture::ScreenCaptureKitBackendFrameSink old_frame_sink;
+  capture::ScreenCaptureKitBackendErrorSink old_error_sink;
+  {
+    std::lock_guard lock(rig.backend->sinks_mutex);
+    old_frame_sink = rig.backend->frame_sinks[0];
+    old_error_sink = rig.backend->error_sinks[0];
+  }
+
+  std::mutex barrier_mutex;
+  std::condition_variable barrier_cv;
+  int paused_count = 0;
+  bool release_barrier = false;
+  rig.adapter->SetSinkCallbackHookForTest([&] {
+    std::unique_lock lock(barrier_mutex);
+    ++paused_count;
+    barrier_cv.notify_all();
+    barrier_cv.wait(lock, [&] { return release_barrier; });
+  });
+
+  std::thread err_thread([&] {
+    old_error_sink(capture::CaptureError{
+        capture::CaptureErrorCode::kStreamStopped,
+        "old error entered before retarget"});
+  });
+  std::thread frame_thread([&] { old_frame_sink(TinyFrame()); });
+
+  {
+    std::unique_lock lock(barrier_mutex);
+    if (!Check(barrier_cv.wait_for(lock, std::chrono::milliseconds(2000),
+                                   [&] { return paused_count == 2; }),
+               "both old error and old frame callbacks must pause before delivery commit")) {
+      release_barrier = true;
+      barrier_cv.notify_all();
+      lock.unlock();
+      err_thread.join();
+      frame_thread.join();
+      rig.adapter->SetSinkCallbackHookForTest({});
+      rig.adapter->Stop();
+      return false;
+    }
+  }
+
+  rig.adapter->SetSinkCallbackHookForTest({});
+  if (!Check(rig.adapter->SetOutputSize({2560, 1350}), "retarget accepted while old callbacks paused") ||
+      !Check(WaitFor([&] {
+               const auto size = rig.adapter->OutputSize();
+               return size.has_value() && size->width == 2560 && size->height == 1350 &&
+                      rig.backend->log.Count("stop 5120x2700") == 1;
+             }),
+             "retarget commits new active token before barrier release")) {
+    std::lock_guard lock(barrier_mutex);
+    release_barrier = true;
+    barrier_cv.notify_all();
+    err_thread.join();
+    frame_thread.join();
+    rig.adapter->Stop();
+    return false;
+  }
+
+  {
+    std::lock_guard lock(barrier_mutex);
+    release_barrier = true;
+    barrier_cv.notify_all();
+  }
+  err_thread.join();
+  frame_thread.join();
+
+  if (!Check(rig.adapter->LastError().code == capture::CaptureErrorCode::kNone,
+             "resumed old error must not fail new active stream") ||
+      !Check(received == 0 && rig.adapter->Statistics().ignored_late_frames >= 1,
+             "resumed old frame must be counted late and dropped")) {
+    rig.adapter->Stop();
+    return false;
+  }
+
+  capture::ScreenCaptureKitBackendFrameSink new_frame_sink;
+  {
+    std::lock_guard lock(rig.backend->sinks_mutex);
+    new_frame_sink = rig.backend->frame_sinks[1];
+  }
+  new_frame_sink(TinyFrame());
+  const bool ok = Check(received == 1, "new active stream keeps receiving after paused old callbacks finish");
+  rig.adapter->Stop();
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -796,7 +936,9 @@ int main() {
                   TestCgDisplayStreamLifecycleTeardownAndReentrancy() &&
                   TestRetargetPreviousStreamStopErrorDoesNotKillNewStream() &&
                   TestRetargetWarmupFailureErrorDoesNotKillHealthyStream() &&
-                  TestActiveStreamStopErrorStillFailsAfterRetarget();
+                  TestActiveStreamStopErrorStillFailsAfterRetarget() &&
+                  TestRetargetCandidateErrorAfterFirstFrameBeforeHandoffKeepsOldStream() &&
+                  TestOldStreamCallbacksPausedAcrossRetargetHandoffCannotCorruptNewStream();
   if (ok) std::cout << "macos output-size capture counterfactuals passed\n";
   return ok ? 0 : 1;
 }

@@ -729,20 +729,26 @@ class AppleScreenCaptureKitStream final : public ScreenCaptureKitBackendStream {
 
   bool WaitForFirstFrame(std::uint32_t timeout_ms,
                          std::string* error) override {
-    if (state_->first_frame_seen.load(std::memory_order_acquire)) {
-      return true;
-    }
-    if (dispatch_semaphore_wait(state_->first_frame_semaphore,
-                                Deadline(timeout_ms)) != 0) {
+    if (state_->terminal_error_seen.load(std::memory_order_acquire)) {
       if (error != nullptr) {
-        *error = "ScreenCaptureKit first frame timed out";
+        *error = "ScreenCaptureKit stopped before handoff";
       }
       return false;
     }
     if (!state_->first_frame_seen.load(std::memory_order_acquire)) {
+      if (dispatch_semaphore_wait(state_->first_frame_semaphore,
+                                  Deadline(timeout_ms)) != 0) {
+        if (error != nullptr) {
+          *error = "ScreenCaptureKit first frame timed out";
+        }
+        return false;
+      }
+    }
+    if (state_->terminal_error_seen.load(std::memory_order_acquire) ||
+        !state_->first_frame_seen.load(std::memory_order_acquire)) {
       if (error != nullptr) {
         *error = state_->terminal_error_seen.load(std::memory_order_acquire)
-                     ? "ScreenCaptureKit stopped before the first frame"
+                     ? "ScreenCaptureKit stopped before handoff"
                      : "ScreenCaptureKit first frame was unavailable";
       }
       return false;
@@ -1058,16 +1064,116 @@ class AppleScreenCaptureKitBackend final : public ScreenCaptureKitBackend {
 struct DeliveryState {
   mutable std::mutex mutex;
   bool accepting = false;
+  std::uint64_t active_generation = 0;
+  std::uint64_t active_stream_token = 0;
+  std::uint64_t candidate_generation = 0;
+  std::uint64_t candidate_stream_token = 0;
+  bool candidate_terminal_failed = false;
+  CaptureError candidate_terminal_error;
   std::uint32_t max_pending_frames = 0;
   common::CapturedFrameSink sink;
   CaptureError last_error;
   ScreenCaptureKitStatistics statistics;
+  std::function<void()> pre_sink_callback_hook;
 
-  void Deliver(common::CapturedFrame frame) {
+  void BeginStart(std::uint64_t generation,
+                  std::uint64_t stream_token,
+                  common::CapturedFrameSink next_sink) {
+    std::lock_guard lock(mutex);
+    accepting = true;
+    active_generation = generation;
+    active_stream_token = stream_token;
+    candidate_generation = 0;
+    candidate_stream_token = 0;
+    candidate_terminal_failed = false;
+    candidate_terminal_error = {};
+    sink = std::move(next_sink);
+    last_error = {};
+  }
+
+  void FailStartup(std::uint64_t generation,
+                   std::uint64_t stream_token,
+                   CaptureError error) {
+    std::lock_guard lock(mutex);
+    if (active_generation == generation &&
+        active_stream_token == stream_token) {
+      active_stream_token = 0;
+    }
+    if (!accepting) {
+      return;
+    }
+    accepting = false;
+    sink = {};
+    last_error = std::move(error);
+  }
+
+  void BeginCandidate(std::uint64_t generation, std::uint64_t stream_token) {
+    std::lock_guard lock(mutex);
+    candidate_generation = generation;
+    candidate_stream_token = stream_token;
+    candidate_terminal_failed = false;
+    candidate_terminal_error = {};
+  }
+
+  void ClearCandidate(std::uint64_t generation, std::uint64_t stream_token) {
+    std::lock_guard lock(mutex);
+    if (candidate_generation == generation &&
+        candidate_stream_token == stream_token) {
+      candidate_generation = 0;
+      candidate_stream_token = 0;
+      candidate_terminal_failed = false;
+      candidate_terminal_error = {};
+    }
+  }
+
+  bool TryCommitRetargetCandidate(std::uint64_t generation,
+                                  std::uint64_t fresh_token) {
+    std::lock_guard lock(mutex);
+    const bool matches_candidate =
+        candidate_generation == generation &&
+        candidate_stream_token == fresh_token;
+    const bool ok =
+        accepting && matches_candidate && !candidate_terminal_failed;
+    if (matches_candidate) {
+      candidate_generation = 0;
+      candidate_stream_token = 0;
+      candidate_terminal_failed = false;
+      candidate_terminal_error = {};
+    }
+    if (!ok) {
+      return false;
+    }
+    active_generation = generation;
+    active_stream_token = fresh_token;
+    return true;
+  }
+
+  void StopAccepting() noexcept {
+    std::lock_guard lock(mutex);
+    accepting = false;
+    active_generation = 0;
+    active_stream_token = 0;
+    candidate_generation = 0;
+    candidate_stream_token = 0;
+    candidate_terminal_failed = false;
+    candidate_terminal_error = {};
+    sink = {};
+  }
+
+  std::function<void()> CopyPreSinkCallbackHook() const {
+    std::lock_guard lock(mutex);
+    return pre_sink_callback_hook;
+  }
+
+  void Deliver(std::uint64_t generation,
+               std::uint64_t stream_token,
+               common::CapturedFrame frame) {
     common::CapturedFrameSink current_sink;
     {
       std::lock_guard lock(mutex);
-      if (!accepting) {
+      if (active_generation != generation ||
+          active_stream_token != stream_token ||
+          !accepting) {
         ++statistics.ignored_late_frames;
         return;
       }
@@ -1092,15 +1198,19 @@ struct DeliveryState {
     }
   }
 
-  // A frame from a stream that no longer belongs to the running capture.
-  void CountLateFrame() {
+  void HandleStreamError(std::uint64_t generation,
+                         std::uint64_t stream_token,
+                         CaptureError error) {
     std::lock_guard lock(mutex);
-    ++statistics.ignored_late_frames;
-  }
-
-  void Fail(CaptureError error) {
-    std::lock_guard lock(mutex);
-    if (!accepting) {
+    if (candidate_generation == generation &&
+        candidate_stream_token == stream_token) {
+      candidate_terminal_failed = true;
+      candidate_terminal_error = std::move(error);
+      return;
+    }
+    if (active_generation != generation ||
+        active_stream_token != stream_token ||
+        !accepting) {
       return;
     }
     accepting = false;
@@ -1335,12 +1445,6 @@ class ScreenCaptureKitAdapter::Impl {
     }
     // A size requested before the capture ran is kept (see SetOutputSize).
     StopLocked(/*forget_pending_request=*/false);
-    {
-      std::lock_guard lock(delivery->mutex);
-      delivery->accepting = true;
-      delivery->sink = std::move(sink);
-      delivery->last_error = {};
-    }
 
     CaptureError create_error;
     std::uint64_t generation = 0;
@@ -1353,7 +1457,6 @@ class ScreenCaptureKitAdapter::Impl {
       std::lock_guard lock(request_mutex);
       generation = run_generation;
       stream_token = ++next_stream_token;
-      active_stream_token->store(stream_token, std::memory_order_release);
       format = pixel_format;
       audio_buf = audio_buffer;
       if (pending_frame_rate.has_value()) {
@@ -1361,6 +1464,7 @@ class ScreenCaptureKitAdapter::Impl {
         pending_frame_rate.reset();
       }
     }
+    delivery->BeginStart(generation, stream_token, std::move(sink));
     stream = backend->CreateStream(
         ScreenCaptureKitStreamConfiguration{
             .native_display_id = found->second.native_display_id,
@@ -1377,19 +1481,21 @@ class ScreenCaptureKitAdapter::Impl {
         FrameSinkFor(generation, stream_token),
         ErrorSinkFor(generation, stream_token), &create_error);
     if (!stream) {
-      active_stream_token->store(0, std::memory_order_release);
-      delivery->Fail(create_error.IsError()
-                         ? std::move(create_error)
-                         : CaptureError{CaptureErrorCode::kStreamStartFailed,
-                                        "ScreenCaptureKit stream creation failed"});
+      delivery->FailStartup(
+          generation, stream_token,
+          create_error.IsError()
+              ? std::move(create_error)
+              : CaptureError{CaptureErrorCode::kStreamStartFailed,
+                             "ScreenCaptureKit stream creation failed"});
       return false;
     }
     std::string start_error;
     if (!stream->Start(limits.stream_start_timeout_ms, &start_error)) {
-      active_stream_token->store(0, std::memory_order_release);
-      delivery->Fail({CaptureErrorCode::kStreamStartFailed,
-                      start_error.empty() ? "ScreenCaptureKit stream start failed"
-                                          : std::move(start_error)});
+      delivery->FailStartup(
+          generation, stream_token,
+          {CaptureErrorCode::kStreamStartFailed,
+           start_error.empty() ? "ScreenCaptureKit stream start failed"
+                               : std::move(start_error)});
       stream->Stop(limits.stream_stop_timeout_ms);
       stream.reset();
       return false;
@@ -1397,8 +1503,8 @@ class ScreenCaptureKitAdapter::Impl {
     std::string first_frame_error;
     if (!stream->WaitForFirstFrame(limits.first_frame_timeout_ms,
                                    &first_frame_error)) {
-      active_stream_token->store(0, std::memory_order_release);
-      delivery->Fail(
+      delivery->FailStartup(
+          generation, stream_token,
           {CaptureErrorCode::kFirstFrameTimedOut,
            first_frame_error.empty()
                ? "ScreenCaptureKit first frame did not arrive before deadline"
@@ -1644,9 +1750,10 @@ class ScreenCaptureKitAdapter::Impl {
     }
 
     CaptureError create_error;
-    // Fresh stream keeps audio gate closed while starting & awaiting first frame.
-    // Its `fresh_token` is NOT active yet, so warmup errors/frames cannot
-    // disturb the running stream.
+    // Register warmup candidate identity before CreateStream so any startup
+    // error emitted during Start/WaitForFirstFrame or right before handoff is
+    // recorded on the candidate without disturbing the healthy running stream.
+    delivery->BeginCandidate(generation, fresh_token);
     auto fresh_gate = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<ScreenCaptureKitBackendStream> fresh = backend->CreateStream(
         ScreenCaptureKitStreamConfiguration{
@@ -1670,10 +1777,14 @@ class ScreenCaptureKitAdapter::Impl {
         std::min(limits.first_frame_timeout_ms, kRetargetStreamTimeoutMs);
     if (!fresh || !fresh->Start(start_ms, &error) ||
         !fresh->WaitForFirstFrame(frame_ms, &error)) {
+      delivery->ClearCandidate(generation, fresh_token);
       if (fresh) fresh->Stop(limits.stream_stop_timeout_ms);
       // Keep the running stream, and let a later request try again.
       std::lock_guard lock(request_mutex);
-      if (generation == run_generation) {
+      if (generation == run_generation &&
+          requested_size.width == target.width &&
+          requested_size.height == target.height &&
+          requested_frame_rate == target_fps) {
         requested_size = current_size;
         requested_frame_rate = current_frame_rate;
       }
@@ -1689,10 +1800,27 @@ class ScreenCaptureKitAdapter::Impl {
     {
       std::lock_guard stream_lock(stream_mutex);
       bool still_running = false;
+      bool commit_retarget = false;
       {
         std::lock_guard lock(request_mutex);
         still_running = running && generation == run_generation;
         if (still_running && stream) {
+          // Verify under `delivery->mutex` that the candidate did not suffer a
+          // terminal error after its first frame and atomically switch active
+          // stream ownership to `fresh_token` in one critical section.
+          commit_retarget =
+              delivery->TryCommitRetargetCandidate(generation, fresh_token);
+          if (!commit_retarget &&
+              requested_size.width == target.width &&
+              requested_size.height == target.height &&
+              requested_frame_rate == target_fps) {
+            requested_size = current_size;
+            requested_frame_rate = current_frame_rate;
+          }
+        } else {
+          delivery->ClearCandidate(generation, fresh_token);
+        }
+        if (commit_retarget) {
           current_size = target;
           current_frame_rate = target_fps;
           if (active_audio_gate) {
@@ -1700,7 +1828,6 @@ class ScreenCaptureKitAdapter::Impl {
           }
           previous = std::move(stream);
           stream = std::move(fresh);
-          active_stream_token->store(fresh_token, std::memory_order_release);
           ++stream_instance_generation;
           active_audio_gate = fresh_gate;
           retarget_audio_buf = audio_buffer;
@@ -1736,7 +1863,7 @@ class ScreenCaptureKitAdapter::Impl {
                             std::memory_order_release);
         }
       }
-      if (still_running && retarget_audio_buf != nullptr &&
+      if (commit_retarget && retarget_audio_buf != nullptr &&
           retarget_clear_audio) {
         retarget_audio_buf->Clear();
         if (retarget_promote_audio && promoted_audio_gate != nullptr) {
@@ -1774,37 +1901,38 @@ class ScreenCaptureKitAdapter::Impl {
     audio_lifetime->pre_enqueue_hook = std::move(hook);
   }
 
+  void SetSinkCallbackHookForTest(std::function<void()> hook) {
+    std::lock_guard lock(delivery->mutex);
+    delivery->pre_sink_callback_hook = std::move(hook);
+  }
+
  private:
   static constexpr std::uint32_t kRetargetStreamTimeoutMs = 1'500;
 
-  // A stream delivers only while it belongs to the active stream token of the
-  // capture that created it: a warming-up retarget stream, a retired stream
-  // stopped by Retarget(), or a stream that outlived Stop()/Start() must not
-  // feed or fail the active capture.
+  // Stream identity (`active_generation`, `active_stream_token`, and warmup
+  // `candidate_*`) is published, invalidated, and verified under the same
+  // `delivery->mutex` critical section as `sink` / `accepting` / `last_error`
+  // updates, so retired or failed-candidate callbacks paused across a switch
+  // cannot deliver late frames or fail the new stream.
   ScreenCaptureKitBackendFrameSink FrameSinkFor(std::uint64_t generation,
                                                 std::uint64_t stream_token) {
-    return [delivery = delivery, cell = generation_cell,
-            active_token = active_stream_token, generation,
+    return [delivery = delivery, generation,
             stream_token](common::CapturedFrame frame) {
-      if (cell->load(std::memory_order_acquire) != generation ||
-          active_token->load(std::memory_order_acquire) != stream_token) {
-        delivery->CountLateFrame();
-        return;
+      if (auto hook = delivery->CopyPreSinkCallbackHook()) {
+        hook();
       }
-      delivery->Deliver(std::move(frame));
+      delivery->Deliver(generation, stream_token, std::move(frame));
     };
   }
 
   ScreenCaptureKitBackendErrorSink ErrorSinkFor(std::uint64_t generation,
                                                 std::uint64_t stream_token) {
-    return [delivery = delivery, cell = generation_cell,
-            active_token = active_stream_token, generation,
+    return [delivery = delivery, generation,
             stream_token](CaptureError error) {
-      if (cell->load(std::memory_order_acquire) != generation ||
-          active_token->load(std::memory_order_acquire) != stream_token) {
-        return;
+      if (auto hook = delivery->CopyPreSinkCallbackHook()) {
+        hook();
       }
-      delivery->Fail(std::move(error));
+      delivery->HandleStreamError(generation, stream_token, std::move(error));
     };
   }
 
@@ -2002,8 +2130,6 @@ class ScreenCaptureKitAdapter::Impl {
         if (w.second) cancel_waiters.push_back(std::move(w.second));
       }
       audio_waiters.clear();
-      generation_cell->store(run_generation, std::memory_order_release);
-      active_stream_token->store(0, std::memory_order_release);
       if (forget_pending_request) {
         pending_request.reset();
         pending_frame_rate.reset();
@@ -2016,11 +2142,7 @@ class ScreenCaptureKitAdapter::Impl {
       cb(false);
     }
     output_size.store(0, std::memory_order_release);
-    {
-      std::lock_guard lock(delivery->mutex);
-      delivery->accepting = false;
-      delivery->sink = {};
-    }
+    delivery->StopAccepting();
     if (stream) {
       stream->Stop(limits.stream_stop_timeout_ms);
       stream.reset();
@@ -2035,12 +2157,6 @@ class ScreenCaptureKitAdapter::Impl {
   std::uint64_t run_generation = 0;
   std::uint64_t stream_instance_generation = 0;
   std::uint64_t next_stream_token = 0;
-  // run_generation, readable by the stream callbacks without a lock.
-  std::shared_ptr<std::atomic<std::uint64_t>> generation_cell =
-      std::make_shared<std::atomic<std::uint64_t>>(0);
-  // Active stream token within `run_generation`, `0` when no stream is active.
-  std::shared_ptr<std::atomic<std::uint64_t>> active_stream_token =
-      std::make_shared<std::atomic<std::uint64_t>>(0);
   // An output size / frame rate requested while not running; applied at Start().
   std::optional<common::PixelSize> pending_request;
   std::optional<std::uint32_t> pending_frame_rate;
@@ -2164,6 +2280,11 @@ void ScreenCaptureKitAdapter::SetAudioEnabledAsync(
 void ScreenCaptureKitAdapter::SetAudioCompletionPreEnqueueHookForTest(
     std::function<void()> hook) {
   impl_->SetAudioCompletionPreEnqueueHookForTest(std::move(hook));
+}
+
+void ScreenCaptureKitAdapter::SetSinkCallbackHookForTest(
+    std::function<void()> hook) {
+  impl_->SetSinkCallbackHookForTest(std::move(hook));
 }
 
 bool ScreenCaptureKitAdapter::CursorCaptureSupported(
