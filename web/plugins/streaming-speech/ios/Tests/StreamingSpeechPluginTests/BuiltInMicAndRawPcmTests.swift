@@ -646,6 +646,162 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         noCallback.cancel()
     }
 
+    func testRawPcmStartupCoordinatorUnifiesZeroEmptyNoCallbackAndExhaustionInProductionOrder() {
+        let queue = DispatchQueue(label: "StreamingSpeechPluginTests.unifiedRawPcmStartup")
+        let zero200ms = [Float](repeating: 0.0, count: 3200)
+        let subLsbResidual200ms: [Float] = Array(repeating: 0.0, count: 3199) + [1e-5]
+        let quietHealthy200ms: [Float] = Array(repeating: 0.0, count: 3199) + [1e-4]
+
+        // 1. Single zero or 1e-5 sub-LSB frame followed by NO further callbacks keeps timer armed and fires attempt 1 rebuild;
+        //    empty frames and nil conversions also leave timer armed; rebuild re-arms timer on new tap install.
+        let coord1 = RawPcmStartupCoordinator(queue: queue, timeoutSeconds: 0.04)
+        var stallRebuilds: [Int] = []
+        let stallRebuildExp = expectation(description: "single residual frame + stall still triggers attempt 1")
+        queue.sync {
+            coord1.beginCapture(owner: 101)
+            coord1.onTapInstalled(owner: 101) { owner in
+                if case .triggerRebuild(let attempt) = coord1.handleNoCallbackStall(owner: owner) {
+                    stallRebuilds.append(attempt)
+                    // Simulate invalidateEngine + reinstallTap clearing old timer and re-arming
+                    coord1.cancelTimerOnly(owner: owner)
+                    coord1.onTapInstalled(owner: owner) { _ in }
+                    coord1.zeroWatchdog.finishRebuildAttempt(owner: owner, succeeded: true)
+                    stallRebuildExp.fulfill()
+                }
+            }
+            XCTAssertEqual(coord1.observeTapSamples(nil, owner: 101), .none)
+            XCTAssertTrue(coord1.hasPendingTimerForTesting)
+            XCTAssertEqual(coord1.observeTapSamples([], owner: 101), .none)
+            XCTAssertTrue(coord1.hasPendingTimerForTesting)
+            XCTAssertEqual(coord1.observeTapSamples(subLsbResidual200ms, owner: 101), .none)
+            XCTAssertTrue(coord1.hasPendingTimerForTesting)
+        }
+        wait(for: [stallRebuildExp], timeout: 2.0)
+        XCTAssertEqual(stallRebuilds, [1])
+        queue.sync {
+            XCTAssertTrue(coord1.hasPendingTimerForTesting)
+            coord1.clear()
+            XCTAssertFalse(coord1.hasPendingTimerForTesting)
+        }
+
+        // 2. Continuous zeros in production call order: zero rebuild cancels old timer, ZeroPcmRebuildCoordinator
+        //    reinstalls & re-arms for attempt 2, then exhaustion fails via both timer stall AND continuous zeros.
+        let coord2 = RawPcmStartupCoordinator(queue: queue, timeoutSeconds: 0.04)
+        var exhaustedDetails: [String] = []
+        let stallAfterExhaustExp = expectation(description: "post-exhaust single zero + no-callback stall triggers failExhausted")
+        queue.sync {
+            coord2.beginCapture(owner: 202)
+            let armTap: () -> Void = {
+                coord2.onTapInstalled(owner: 202) { owner in
+                    switch coord2.handleNoCallbackStall(owner: owner) {
+                    case .triggerRebuild, .none:
+                        break
+                    case .failExhausted(let detail):
+                        exhaustedDetails.append("stall:\(detail)")
+                        stallAfterExhaustExp.fulfill()
+                    }
+                }
+            }
+            armTap()
+            XCTAssertTrue(coord2.hasPendingTimerForTesting)
+
+            // Attempt 1 triggered by continuous zero callbacks (>= 6400 samples across 2 callbacks): old timer cancelled immediately
+            XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .none)
+            XCTAssertEqual(coord2.observeTapSamples(subLsbResidual200ms, owner: 202), .triggerRebuild(attempt: 1))
+            XCTAssertFalse(coord2.hasPendingTimerForTesting)
+
+            // ZeroPcmRebuildCoordinator runs invalidate + reinstallTap (re-arming timer) + finishRebuildAttempt
+            let outcome1 = ZeroPcmRebuildCoordinator.executeRebuild(
+                owner: 202,
+                attempt: 1,
+                watchdog: coord2.zeroWatchdog,
+                isStillActive: { true },
+                prepareEngineAndSession: { _ in coord2.cancelTimerOnly() },
+                reinstallTap: { armTap() },
+                scheduleRetry: { _ in },
+                abortStaleCapture: {},
+                failActiveCapture: { _ in }
+            )
+            XCTAssertEqual(outcome1, .rebuilt)
+            XCTAssertTrue(coord2.hasPendingTimerForTesting)
+
+            // Attempt 2 triggered by continuous zeros on tap 2 -> cancels timer -> reinstall re-arms tap 3 timer
+            XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .none)
+            XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .triggerRebuild(attempt: 2))
+            XCTAssertFalse(coord2.hasPendingTimerForTesting)
+            let outcome2 = ZeroPcmRebuildCoordinator.executeRebuild(
+                owner: 202,
+                attempt: 2,
+                watchdog: coord2.zeroWatchdog,
+                isStillActive: { true },
+                prepareEngineAndSession: { _ in coord2.cancelTimerOnly() },
+                reinstallTap: { armTap() },
+                scheduleRetry: { _ in },
+                abortStaleCapture: {},
+                failActiveCapture: { _ in }
+            )
+            XCTAssertEqual(outcome2, .rebuilt)
+            XCTAssertTrue(coord2.hasPendingTimerForTesting)
+
+            // Tap 3 has budget exhausted: single zero callback keeps timer armed, then stall fires failExhausted
+            XCTAssertEqual(coord2.observeTapSamples(subLsbResidual200ms, owner: 202), .none)
+            XCTAssertTrue(coord2.hasPendingTimerForTesting)
+        }
+        wait(for: [stallAfterExhaustExp], timeout: 2.0)
+        XCTAssertEqual(exhaustedDetails, ["stall:Microphone produced no audio"])
+        queue.sync {
+            XCTAssertFalse(coord2.hasPendingTimerForTesting)
+            coord2.clear()
+        }
+
+        // 2b. Continuous zeros after budget exhaustion also fail deterministically at threshold without leaking timer.
+        let coord2b = RawPcmStartupCoordinator(queue: queue, timeoutSeconds: 0.5)
+        queue.sync {
+            coord2b.beginCapture(owner: 203)
+            coord2b.onTapInstalled(owner: 203) { _ in }
+            XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
+            XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .triggerRebuild(attempt: 1))
+            coord2b.zeroWatchdog.finishRebuildAttempt(owner: 203, succeeded: true)
+            coord2b.onTapInstalled(owner: 203) { _ in }
+            XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
+            XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .triggerRebuild(attempt: 2))
+            coord2b.zeroWatchdog.finishRebuildAttempt(owner: 203, succeeded: true)
+            coord2b.onTapInstalled(owner: 203) { _ in }
+            XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
+            XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .failExhausted(detail: "Microphone produced no audio"))
+            XCTAssertFalse(coord2b.hasPendingTimerForTesting)
+            coord2b.clear()
+        }
+
+        // 3. Normal quiet-room signal (1e-4 -> Int16 3) disarms timer, ignores post-speech zeros,
+        //    and switching to a new owner isolates stale stops/timers cleanly.
+        let coord3 = RawPcmStartupCoordinator(queue: queue, timeoutSeconds: 0.04)
+        var unexpectedStalls: [UInt64] = []
+        let settleExp = expectation(description: "healthy quiet room + post-speech silence never triggers stall or rebuild")
+        queue.sync {
+            coord3.beginCapture(owner: 301)
+            coord3.onTapInstalled(owner: 301) { owner in unexpectedStalls.append(owner) }
+            XCTAssertEqual(coord3.observeTapSamples(zero200ms, owner: 301), .none)
+            XCTAssertEqual(coord3.observeTapSamples(quietHealthy200ms, owner: 301), .healthy)
+            XCTAssertFalse(coord3.hasPendingTimerForTesting)
+            for _ in 0..<10 {
+                XCTAssertEqual(coord3.observeTapSamples(zero200ms, owner: 301), .none)
+            }
+            // Stopping owner 301 and rapidly cycling owner 302 cancels stale callbacks cleanly
+            coord3.clear(owner: 301)
+            coord3.beginCapture(owner: 302)
+            coord3.onTapInstalled(owner: 302) { owner in unexpectedStalls.append(owner) }
+            XCTAssertEqual(coord3.observeTapSamples(zero200ms, owner: 301), .none)
+            coord3.clear(owner: 302)
+        }
+        queue.asyncAfter(deadline: .now() + 0.09) {
+            settleExp.fulfill()
+        }
+        wait(for: [settleExp], timeout: 2.0)
+        XCTAssertTrue(unexpectedStalls.isEmpty)
+        XCTAssertFalse(coord3.hasPendingTimerForTesting)
+    }
+
     func testRawPcmCaptureStreamIsActiveSessionStopsImmediatelyOnFlushStopAdmission() {
         let stream = RawPcmCaptureStream(dispatchMain: { $0() })
         let owner = stream.beginNextSession()

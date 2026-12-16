@@ -400,6 +400,7 @@ interface CaptureOwner {
   finalResultEmitted?: boolean;
   pendingInitialPcm?: { promise: Promise<void>; abort: () => void };
   unstartedBufferedPcm?: Int16Array;
+  bufferedPcmConsumed?: boolean;
   notifiedListening?: boolean;
   normalStopRequested?: boolean;
   pendingFallback?: { promise: Promise<void>; abort: () => void };
@@ -1437,6 +1438,86 @@ function encodeInitialPcmForLocalStart(initialPcm?: Int16Array): string | undefi
     return encodeInt16PcmToBase64(initialPcm);
   }
   return undefined;
+}
+
+function getUnconsumedOwnerBufferedPcm(owner: CaptureOwner | null, session?: NativeSession | null): Int16Array | undefined {
+  if (!owner || owner.retired || owner.bufferedPcmConsumed) return undefined;
+  if (owner.pendingInitialPcm || owner.initialPcmRecovered || owner.pendingFallback) return undefined;
+  if (owner.lastNonEmptyText?.trim() || owner.lastTrustedRealText?.trim()) return undefined;
+  const pcm = owner.unstartedBufferedPcm ?? session?.fallbackPcm;
+  return pcm && pcm.length > 0 ? pcm : undefined;
+}
+
+function ensureOwnerBufferedPcmFinalization(
+  owner: CaptureOwner,
+  session: NativeSession | null,
+  options?: { reason?: string; trackGlobalPending?: boolean },
+): Promise<void> | null {
+  if (owner.pendingFallback) {
+    return owner.pendingFallback.promise;
+  }
+  const pcm = getUnconsumedOwnerBufferedPcm(owner, session);
+  if (!pcm || !canFinalizeBufferedPcm() || !isOwnerCurrent(owner)) {
+    return null;
+  }
+  owner.bufferedPcmConsumed = true;
+  owner.unstartedBufferedPcm = undefined;
+  if (session) {
+    session.fallbackPcm = undefined;
+  }
+  if (options?.reason) {
+    setRemoteVoiceFallbackNotice(options.reason);
+    owner.fallbackReason = owner.fallbackReason || options.reason;
+  }
+  freezeOwnerPreFallbackBaseline(owner);
+  const finalizeCtrl = new AbortController();
+  const abortFinalize = () => finalizeCtrl.abort();
+  if (options?.trackGlobalPending) {
+    _pendingFinalizeAbort = abortFinalize;
+  }
+  const rawPromise = finalizeBufferedSpeechOnOwner(owner, pcm, finalizeCtrl.signal).finally(() => {
+    if (options?.trackGlobalPending && _pendingFinalizeAbort === abortFinalize) {
+      _pendingFinalizeAbort = null;
+    }
+    if (owner.pendingFallback?.abort === abortFinalize) {
+      owner.pendingFallback = undefined;
+    }
+  });
+  const promise = options?.trackGlobalPending ? trackPendingFinalize(rawPromise) : rawPromise;
+  owner.pendingFallback = { promise, abort: abortFinalize };
+  return promise;
+}
+
+async function drainUnstartedOwnerBufferedPcmOnStop(
+  owner: CaptureOwner | null,
+  session: NativeSession | null,
+  stopFailure: string | null,
+): Promise<void> {
+  if (!owner) return;
+  const canRescue = isOwnerCurrent(owner)
+    && !session?.aborted
+    && (!session || _nativeSession === null || _nativeSession === session || !session.captureStarted);
+  if (!canRescue) return;
+  if (owner.pendingInitialPcm) {
+    await owner.pendingInitialPcm.promise;
+  } else if (owner.pendingFallback) {
+    await owner.pendingFallback.promise;
+  } else {
+    const p = ensureOwnerBufferedPcmFinalization(owner, session, {
+      reason: owner.fallbackReason,
+      trackGlobalPending: true,
+    });
+    if (p) {
+      await p;
+    }
+  }
+  if (isOwnerCurrent(owner) && !session?.aborted) {
+    if (owner.initialPcmRecovered && !owner.finalResultEmitted && (owner.lastNonEmptyText || owner.preFallbackText)) {
+      owner.finalResultEmitted = true;
+      owner.onResult?.((owner.lastNonEmptyText ?? owner.preFallbackText)!, true);
+    }
+    reportMissingFallbackContinuationIfNeeded(owner, stopFailure);
+  }
 }
 
 function freezeOwnerPreFallbackBaseline(owner: CaptureOwner): void {
@@ -3212,7 +3293,6 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       };
       session.startInvoked = true;
       session.nativeInvoked = true;
-      session.owner.unstartedBufferedPcm = undefined;
       session.startedHotwordsKey = serializeHotwordsTerms(canPassHotwords ? ownerHotwords : undefined);
       const startCall = withTimeout(
         withoutPrompt ? target.startWithoutPrompt!(effectiveOpts) : target.start(effectiveOpts),
@@ -3529,6 +3609,11 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
     }
 
     session.captureStarted = true;
+    if (session.initialPcmBase64 && (session.isPcApp || recognition !== getPlatformFallbackSpeechRecognition())) {
+      session.owner.bufferedPcmConsumed = true;
+      session.owner.unstartedBufferedPcm = undefined;
+      session.fallbackPcm = undefined;
+    }
     if (!session.primed && session.deferAudioPause) {
       session.deferAudioPause = false;
       pauseBackgroundAudio();
@@ -3554,21 +3639,26 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       const canRescueFallbackPcm =
         !session.primed
         && mapped !== 'permission_denied'
-        && (Boolean(session.fallbackPcm && session.fallbackPcm.length > 0) || Boolean(session.owner.pendingInitialPcm) || Boolean(session.owner.initialPcmRecovered))
+        && (Boolean(getUnconsumedOwnerBufferedPcm(session.owner, session)) || Boolean(session.owner.pendingInitialPcm) || Boolean(session.owner.initialPcmRecovered))
         && canFinalizeBufferedPcm()
         && (!session.owner.scope || isVoiceHotwordsScopeValid(session.owner.scope))
         && isOwnerCurrent(session.owner);
       if (canRescueFallbackPcm) {
         const owner = session.owner;
-        const rescuePcm = session.fallbackPcm;
-        session.retired = true;
-        await cleanupSessionListeners(session);
-        if (_nativeSession === session) _nativeSession = null;
         if (session.isFallback) {
           setRemoteVoiceFallbackNotice(mapped);
           owner.fallbackReason = owner.fallbackReason || mapped;
         }
         freezeOwnerPreFallbackBaseline(owner);
+        const finalizePromise = !owner.pendingInitialPcm && !owner.initialPcmRecovered
+          ? ensureOwnerBufferedPcmFinalization(owner, session, {
+              reason: session.isFallback ? mapped : undefined,
+              trackGlobalPending: true,
+            })
+          : null;
+        session.retired = true;
+        await cleanupSessionListeners(session);
+        if (_nativeSession === session) _nativeSession = null;
         if (owner.pendingInitialPcm || owner.initialPcmRecovered) {
           if (owner.pendingInitialPcm) {
             await owner.pendingInitialPcm.promise;
@@ -3589,34 +3679,16 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
           syncTtsVoiceSuppression();
           return Boolean((owner.lastNonEmptyText ?? owner.lastTrustedRealText)?.trim());
         }
-        const finalizeCtrl = new AbortController();
-        const abortFinalize = () => finalizeCtrl.abort();
-        _pendingFinalizeAbort = abortFinalize;
-        const finalizePromise = trackPendingFinalize(
-          finalizeBufferedSpeechOnOwner(owner, rescuePcm!, finalizeCtrl.signal)
-            .finally(() => {
-              if (_pendingFinalizeAbort === abortFinalize) {
-                _pendingFinalizeAbort = null;
-              }
-              if (owner.pendingFallback?.abort === abortFinalize) {
-                owner.pendingFallback = undefined;
-              }
-              if (
-                !finalizeCtrl.signal.aborted
-                && isOwnerCurrent(owner)
-                && owner.preFallbackText
-                && !owner.finalResultEmitted
-              ) {
-                owner.finalResultEmitted = true;
-                owner.onResult?.(owner.lastNonEmptyText ?? owner.preFallbackText, true);
-              }
-              setOwnerListening(owner, false);
-              retireOwner(owner);
-              syncTtsVoiceSuppression();
-            }),
-        );
-        owner.pendingFallback = { promise: finalizePromise, abort: abortFinalize };
-        await finalizePromise;
+        if (finalizePromise) {
+          await finalizePromise;
+        }
+        if (isOwnerCurrent(owner) && owner.preFallbackText && !owner.finalResultEmitted) {
+          owner.finalResultEmitted = true;
+          owner.onResult?.((owner.lastNonEmptyText ?? owner.preFallbackText)!, true);
+        }
+        setOwnerListening(owner, false);
+        retireOwner(owner);
+        syncTtsVoiceSuppression();
         return Boolean((owner.lastNonEmptyText ?? owner.lastTrustedRealText)?.trim());
       }
       if (session.primed) {
@@ -6236,7 +6308,7 @@ async function startLocalListening(
     && isNativeTranscribePcmSupported()
   ) {
     startSystemInitialPcmPrefixTranscription(owner, initialPcm, handoffRecovery?.prefixSignal ?? handoffSignal);
-  } else if (initialPcm && initialPcm.length > 0 && initialPcmBase64) {
+  } else if (initialPcm && initialPcm.length > 0) {
     owner.unstartedBufferedPcm = initialPcm;
   }
   handoffRecovery?.onLocalOwnerAttached?.();
@@ -6442,14 +6514,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     if (session) session.retired = true;
     await cleanupSessionListeners(session);
     if (_nativeSession === session) _nativeSession = null;
-    if (owner?.pendingInitialPcm) {
-      await owner.pendingInitialPcm.promise;
-    }
-    if (isOwnerCurrent(owner) && owner?.initialPcmRecovered && !owner.finalResultEmitted && (owner.lastNonEmptyText || owner.preFallbackText)) {
-      owner.finalResultEmitted = true;
-      owner.onResult?.((owner.lastNonEmptyText ?? owner.preFallbackText)!, true);
-    }
-    reportMissingFallbackContinuationIfNeeded(owner, null);
+    await drainUnstartedOwnerBufferedPcmOnStop(owner, session, null);
     retireOwner(owner);
     return;
   }
@@ -6533,38 +6598,21 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     const stillCurrentOwner = !!owner
       && isOwnerCurrent(owner)
       && (!session || (!session.aborted && (_nativeSession === null || _nativeSession === session || !hadCaptureStarted)));
-    const rescueBufferedPcm = !session?.startInvoked
-      ? owner?.unstartedBufferedPcm
-      : (!owner?.lastNonEmptyText?.trim() && !owner?.lastTrustedRealText?.trim() ? session?.fallbackPcm : undefined);
-    if (stillCurrentOwner && owner?.pendingInitialPcm) {
-      await owner.pendingInitialPcm.promise;
-    } else if (
-      stillCurrentOwner
-      && !hadCaptureStarted
-      && session
-      && rescueBufferedPcm
-      && rescueBufferedPcm.length > 0
-      && canFinalizeBufferedPcm()
-    ) {
-      owner.unstartedBufferedPcm = undefined;
-      const finalizeCtrl = new AbortController();
-      const abortFinalize = () => finalizeCtrl.abort();
-      owner.pendingFallback = {
-        promise: finalizeBufferedSpeechOnOwner(owner, rescueBufferedPcm, finalizeCtrl.signal).finally(() => {
-          if (owner.pendingFallback?.abort === abortFinalize) {
-            owner.pendingFallback = undefined;
-          }
-        }),
-        abort: abortFinalize,
-      };
-      await owner.pendingFallback.promise;
-    }
-    if (stillCurrentOwner && isOwnerCurrent(owner) && !session?.aborted) {
-      if (owner?.initialPcmRecovered && !owner.finalResultEmitted && (owner.lastNonEmptyText || owner.preFallbackText)) {
-        owner.finalResultEmitted = true;
-        owner.onResult?.((owner.lastNonEmptyText ?? owner.preFallbackText)!, true);
+    if (hadCaptureStarted) {
+      if (stillCurrentOwner && owner?.pendingInitialPcm) {
+        await owner.pendingInitialPcm.promise;
+      } else if (stillCurrentOwner && owner?.pendingFallback) {
+        await owner.pendingFallback.promise;
       }
-      reportMissingFallbackContinuationIfNeeded(owner, stopFailure);
+      if (stillCurrentOwner && isOwnerCurrent(owner) && !session?.aborted) {
+        if (owner?.initialPcmRecovered && !owner.finalResultEmitted && (owner.lastNonEmptyText || owner.preFallbackText)) {
+          owner.finalResultEmitted = true;
+          owner.onResult?.((owner.lastNonEmptyText ?? owner.preFallbackText)!, true);
+        }
+        reportMissingFallbackContinuationIfNeeded(owner, stopFailure);
+      }
+    } else if (stillCurrentOwner) {
+      await drainUnstartedOwnerBufferedPcmOnStop(owner, session, stopFailure);
     }
 
     await cleanupSessionListeners(session);
@@ -6578,7 +6626,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
 
   setPendingStop(
     stopPromise,
-    hadCaptureStarted || owner?.pendingInitialPcm || owner?.unstartedBufferedPcm
+    hadCaptureStarted || owner?.pendingInitialPcm || owner?.pendingFallback || getUnconsumedOwnerBufferedPcm(owner, session)
       ? drainTimeoutMs + NATIVE_UNSTARTED_STOP_DRAIN_MS + 1_000
       : unstartedWaitBudgetMs + 500,
     isPlatformFallbackSession(session),
