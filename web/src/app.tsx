@@ -2064,6 +2064,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setSharedReturnServer(null);
     setShowSharedReturnGuide(false);
     setOpenSubIds(new Set());
+    suppressedOpenSubIdsRef.current.clear();
     setMaximizedSubIds(new Set());
     incognitoOpenSubWindowsRef.current.clear();
     incognitoMaximizedSubWindowsRef.current.clear();
@@ -5711,21 +5712,37 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const openSubPersistenceSessionRef = useRef(initialHashStateRef.current.sessionName);
   const openSubPersistenceServerRef = useRef(selectedServerId);
   const autoRestoredSubIdsRef = useRef<Set<string>>(new Set());
-  const [openSubIds, setOpenSubIdsRaw] = useState<Set<string>>(() => {
-    if (shouldSuppressDesktopSubSessionAutoOpen(getDesktopSidebarViewportWidth(), isMobileDevice())) {
-      return new Set();
+  const suppressedOpenSubIdsRef = useRef<Map<string, Set<string>>>(new Map());
+  const getSubOpenSuppressionKey = (srvId: string | null | undefined, mainSession: string | null | undefined) => (
+    mainSession ? `${srvId ?? ''}:${mainSession}` : null
+  );
+  const markSubSessionsManuallyOpened = useCallback((...ids: string[]) => {
+    for (const id of ids) {
+      autoRestoredSubIdsRef.current.delete(id);
     }
+  }, []);
+  const [openSubIds, setOpenSubIdsRaw] = useState<Set<string>>(() => {
+    const initial = openSubPersistenceSessionRef.current;
+    const savedInitial = new Set<string>();
     try {
-      const initial = openSubPersistenceSessionRef.current;
       if (initial) {
         const raw = localStorage.getItem(`rcc_open_subs_${initial}`);
         if (raw) {
-          const parsed = new Set(JSON.parse(raw) as string[]);
-          autoRestoredSubIdsRef.current = new Set(parsed);
-          return parsed;
+          for (const id of JSON.parse(raw) as string[]) savedInitial.add(id);
         }
       }
     } catch { /* ignore */ }
+    if (shouldSuppressDesktopSubSessionAutoOpen(getDesktopSidebarViewportWidth(), isMobileDevice())) {
+      const initialScopeKey = getSubOpenSuppressionKey(openSubPersistenceServerRef.current, initial);
+      if (initialScopeKey && savedInitial.size > 0) {
+        suppressedOpenSubIdsRef.current.set(initialScopeKey, savedInitial);
+      }
+      return new Set();
+    }
+    if (savedInitial.size > 0) {
+      autoRestoredSubIdsRef.current = new Set(savedInitial);
+      return savedInitial;
+    }
     return new Set();
   });
   // Keep windows that were open in a previously visited main-session tab
@@ -5744,22 +5761,39 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   openSubIdsRef.current = openSubIds;
   const activeSplitPairRef = useRef<{ taskId: string; title: string; executorSubId: string; auditorSubId: string } | null>(null);
   const [activeSplitPairTaskId, setActiveSplitPairTaskId] = useState<string | null>(null);
-  const persistOpenSubIds = useCallback((next: Set<string>) => {
+  const persistOpenSubIds = useCallback((next: Set<string>, options?: { dropSuppressedIds?: Iterable<string> }) => {
     const mainSession = openSubPersistenceSessionRef.current;
     const srvId = openSubPersistenceServerRef.current;
     if (!mainSession) return;
+    const memKey = srvId ? `${srvId}:${mainSession}` : null;
+    const existingIncogIds = memKey ? incognitoOpenSubWindowsRef.current.get(memKey) : undefined;
+    const scopeKey = getSubOpenSuppressionKey(srvId, mainSession);
+    const suppressed = scopeKey ? suppressedOpenSubIdsRef.current.get(scopeKey) : undefined;
+    if (suppressed) {
+      if (options?.dropSuppressedIds) {
+        for (const id of options.dropSuppressedIds) suppressed.delete(id);
+      }
+      for (const id of next) {
+        suppressed.delete(id);
+      }
+      if (suppressed.size === 0 && scopeKey) {
+        suppressedOpenSubIdsRef.current.delete(scopeKey);
+      }
+    }
+    const effective = new Set(suppressed);
+    for (const id of next) effective.add(id);
     const isIncogSub = (id: string) => (
       rawSubSessionsRef.current.some((s) => s.id === id && s.incognito === true)
       || isIncognitoTimelineSession(srvId, `deck_sub_${id}`)
+      || Boolean(existingIncogIds?.has(id))
     );
     const normalIds: string[] = [];
     const incogIds = new Set<string>();
-    for (const id of next) {
+    for (const id of effective) {
       if (isIncogSub(id)) incogIds.add(id);
       else normalIds.push(id);
     }
-    if (srvId) {
-      const memKey = `${srvId}:${mainSession}`;
+    if (memKey) {
       if (incogIds.size > 0) incognitoOpenSubWindowsRef.current.set(memKey, incogIds);
       else incognitoOpenSubWindowsRef.current.delete(memKey);
     }
@@ -5799,13 +5833,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [maximizedSubIds, persistMaximizedSubIds]);
   const setOpenSubIds = useCallback((
     updater: Set<string> | ((prev: Set<string>) => Set<string>),
-    options?: { retainPrevious?: boolean; skipPersist?: boolean; autoRestored?: boolean },
+    options?: {
+      retainPrevious?: boolean;
+      skipPersist?: boolean;
+      autoRestored?: boolean;
+      manualIds?: Iterable<string>;
+      dropSuppressedIds?: Iterable<string>;
+    },
   ) => {
     // Resolve functional updates against the synchronous ref. Several window
     // actions can run in one browser turn; waiting for Preact's state updater
     // would make the retained-set reconciliation observe an older open set.
     const previous = openSubIdsRef.current;
     const next = typeof updater === 'function' ? updater(previous) : updater;
+    const dropSuppressedIds = options?.dropSuppressedIds ? Array.from(options.dropSuppressedIds) : undefined;
+    if (options?.manualIds) {
+      for (const id of options.manualIds) autoRestoredSubIdsRef.current.delete(id);
+    }
+    if (next === previous && (!dropSuppressedIds || dropSuppressedIds.length === 0)) {
+      return;
+    }
     openSubIdsRef.current = next;
     if (options?.autoRestored) {
       autoRestoredSubIdsRef.current = new Set(next);
@@ -5822,7 +5869,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
     if (!options?.skipPersist) {
-      persistOpenSubIds(next);
+      persistOpenSubIds(next, dropSuppressedIds ? { dropSuppressedIds } : undefined);
+    }
+    if (next === previous) {
+      return;
     }
     setRetainedOpenSubIds((retained) => {
       const updated = new Set(retained);
@@ -7930,9 +7980,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const openSubSessionMaximized = useCallback((id: string) => {
     if (routeSubSessionOpenIfRestricted(id, 'maximized')) return;
-    autoRestoredSubIdsRef.current.delete(id);
+    markSubSessionsManuallyOpened(id);
     if (isMobileRef.current) {
-      setOpenSubIds((prev) => (prev.has(id) ? new Set() : new Set([id])));
+      setOpenSubIds((prev) => (prev.has(id) ? new Set() : new Set([id])), { manualIds: [id] });
       return;
     }
     unpinSubSessionPanel(id);
@@ -7940,9 +7990,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setOpenSubIds((prev) => {
       if (prev.has(id)) return prev;
       return new Set([...prev, id]);
-    });
+    }, { manualIds: [id] });
     bringSubToFront(id);
-  }, [bringSubToFront, routeSubSessionOpenIfRestricted, setOpenSubIds, setSubSessionMaximized, unpinSubSessionPanel]);
+  }, [bringSubToFront, markSubSessionsManuallyOpened, routeSubSessionOpenIfRestricted, setOpenSubIds, setSubSessionMaximized, unpinSubSessionPanel]);
 
   // Per-session chat scroll functions — registered by SessionPane and SubSessionWindow.
   type ChatScrollCallback = (opts?: { passive?: boolean }) => boolean | void;
@@ -8103,26 +8153,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const maximizeOpenSubSession = useCallback((id: string) => {
     if (routeSubSessionOpenIfRestricted(id, 'maximized')) return;
     if (isMobileRef.current) return;
-    autoRestoredSubIdsRef.current.delete(id);
+    markSubSessionsManuallyOpened(id);
     unpinSubSessionPanel(id);
     setSubSessionMaximized(id, true);
-    setOpenSubIds((prev) => (prev.has(id) ? prev : new Set([...prev, id])));
+    setOpenSubIds((prev) => (prev.has(id) ? prev : new Set([...prev, id])), { manualIds: [id] });
     bringSubToFront(id);
     scheduleSubChatScrollToBottom(id);
-  }, [bringSubToFront, routeSubSessionOpenIfRestricted, scheduleSubChatScrollToBottom, setOpenSubIds, setSubSessionMaximized, unpinSubSessionPanel]);
+  }, [bringSubToFront, markSubSessionsManuallyOpened, routeSubSessionOpenIfRestricted, scheduleSubChatScrollToBottom, setOpenSubIds, setSubSessionMaximized, unpinSubSessionPanel]);
 
   const restoreSubSession = useCallback((id: string) => {
+    markSubSessionsManuallyOpened(id);
     clearSubSessionMaximized(id);
     bringSubToFront(id);
     scheduleSubChatScrollToBottom(id);
-  }, [bringSubToFront, clearSubSessionMaximized, scheduleSubChatScrollToBottom]);
+  }, [bringSubToFront, clearSubSessionMaximized, markSubSessionsManuallyOpened, scheduleSubChatScrollToBottom]);
 
   const openSubSessionWindow = useCallback((id: string, opts?: { scrollToBottom?: boolean }) => {
-    autoRestoredSubIdsRef.current.delete(id);
+    markSubSessionsManuallyOpened(id);
     clearSubSessionMaximized(id);
 
     if (isMobileRef.current) {
-      setOpenSubIds(new Set([id]));
+      setOpenSubIds(new Set([id]), { manualIds: [id] });
       if (opts?.scrollToBottom !== false) {
         scheduleSubChatScrollToBottom(id);
       } else {
@@ -8132,18 +8183,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
 
     unpinSubSessionPanel(id);
-    setOpenSubIds((prev) => (prev.has(id) ? prev : new Set([...prev, id])));
+    setOpenSubIds((prev) => (prev.has(id) ? prev : new Set([...prev, id])), { manualIds: [id] });
     bringSubToFront(id);
     if (opts?.scrollToBottom !== false) {
       scheduleSubChatScrollToBottom(id);
     } else {
       clearPendingSubChatScroll(id);
     }
-  }, [bringSubToFront, clearPendingSubChatScroll, clearSubSessionMaximized, scheduleSubChatScrollToBottom, setOpenSubIds, unpinSubSessionPanel]);
+  }, [bringSubToFront, clearPendingSubChatScroll, clearSubSessionMaximized, markSubSessionsManuallyOpened, scheduleSubChatScrollToBottom, setOpenSubIds, unpinSubSessionPanel]);
 
   const toggleSubSession = useCallback((id: string) => {
     if (routeSubSessionOpenIfRestricted(id, 'normal')) return;
-    autoRestoredSubIdsRef.current.delete(id);
+    markSubSessionsManuallyOpened(id);
 
     const mobile = isMobileRef.current;
 
@@ -8240,10 +8291,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const next = new Set(prev);
       for (const id of availableIds) next.add(id);
       return next.size === prev.size ? prev : next;
-    });
+    }, { manualIds: availableIds });
 
     for (const id of availableIds) {
-      autoRestoredSubIdsRef.current.delete(id);
+      markSubSessionsManuallyOpened(id);
       unpinSubSessionPanel(id);
       ensureDesktopWindow(DESKTOP_WINDOW_IDS.subSession(id), getSubSessionDesktopWindowMeta(id));
     }
@@ -8506,25 +8557,37 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setMaximizedSubIds(persistedMax);
       setDesktopFileBrowserMaximized(false);
       // Restore saved open sub-sessions for the target main session
+      const targetScopeKey = getSubOpenSuppressionKey(currentServerId, name);
+      const suppressedForTarget = targetScopeKey ? suppressedOpenSubIdsRef.current.get(targetScopeKey) : undefined;
       const suppressSubAutoOpen = shouldSuppressDesktopSubSessionAutoOpen(
         getDesktopSidebarViewportWidth(),
         isMobileRef.current,
       );
-      if (name && !suppressSubAutoOpen) {
-        const nextOpen = new Set<string>();
+      const savedForTarget = new Set<string>();
+      if (name) {
         try {
           const raw = localStorage.getItem(`rcc_open_subs_${name}`);
           if (raw) {
-            for (const id of JSON.parse(raw) as string[]) nextOpen.add(id);
+            for (const id of JSON.parse(raw) as string[]) savedForTarget.add(id);
           }
         } catch { /* ignore */ }
         const incogOpen = currentServerId ? incognitoOpenSubWindowsRef.current.get(`${currentServerId}:${name}`) : undefined;
         if (incogOpen) {
-          for (const id of incogOpen) nextOpen.add(id);
+          for (const id of incogOpen) savedForTarget.add(id);
         }
-        restoredOpenSubIds = Array.from(nextOpen);
-        setOpenSubIds(nextOpen, { retainPrevious: true, autoRestored: true });
+        if (suppressedForTarget) {
+          for (const id of suppressedForTarget) savedForTarget.add(id);
+        }
+      }
+      if (name && !suppressSubAutoOpen) {
+        if (targetScopeKey) suppressedOpenSubIdsRef.current.delete(targetScopeKey);
+        restoredOpenSubIds = Array.from(savedForTarget);
+        setOpenSubIds(savedForTarget, { retainPrevious: true, autoRestored: true });
       } else {
+        if (targetScopeKey) {
+          if (savedForTarget.size > 0) suppressedOpenSubIdsRef.current.set(targetScopeKey, savedForTarget);
+          else suppressedOpenSubIdsRef.current.delete(targetScopeKey);
+        }
         autoRestoredSubIdsRef.current.clear();
         setOpenSubIds(new Set(), { retainPrevious: true, skipPersist: suppressSubAutoOpen });
       }
@@ -10174,6 +10237,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     openSubPersistenceServerRef.current = null;
     openSubIdsRef.current = new Set();
     autoRestoredSubIdsRef.current.clear();
+    suppressedOpenSubIdsRef.current.clear();
     setOpenSubIdsRaw(new Set());
     setRetainedOpenSubIds(new Set());
     setMaximizedSubIds(new Set());
@@ -10541,7 +10605,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         } else if (options?.openSubSessionLayout === 'normal') {
           clearSubSessionMaximized(subIdToOpen);
         }
-        setOpenSubIds((prev) => (prev.has(subIdToOpen) ? prev : new Set([...prev, subIdToOpen])));
+        setOpenSubIds((prev) => (prev.has(subIdToOpen) ? prev : new Set([...prev, subIdToOpen])), { manualIds: [subIdToOpen] });
         bringSubToFront(subIdToOpen);
         scheduleSubChatScrollToBottom(subIdToOpen);
       } else if (options?.openSubSessionId) {
@@ -10552,7 +10616,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         } else if (options.openSubSessionLayout === 'normal') {
           clearSubSessionMaximized(subIdToOpen);
         }
-        setOpenSubIds((prev) => (prev.has(subIdToOpen) ? prev : new Set([...prev, subIdToOpen])));
+        setOpenSubIds((prev) => (prev.has(subIdToOpen) ? prev : new Set([...prev, subIdToOpen])), { manualIds: [subIdToOpen] });
         bringSubToFront(subIdToOpen);
         scheduleSubChatScrollToBottom(subIdToOpen);
       }
@@ -11146,12 +11210,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
     }
+    autoRestoredSubIdsRef.current.delete(id);
     setOpenSubIds((prev) => {
       if (!prev.has(id)) return prev;
       const next = new Set(prev);
       next.delete(id);
       return next;
-    });
+    }, { dropSuppressedIds: [id] });
     removeDesktopWindow(DESKTOP_WINDOW_IDS.subSession(id));
     if (activeSplitPairRef.current && (activeSplitPairRef.current.executorSubId === id || activeSplitPairRef.current.auditorSubId === id)) {
       activeSplitPairRef.current = null;
@@ -12223,7 +12288,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (isPinnedPanelForServer(panel, selectedServerId)) {
         const sub = subSessions.find((s) => s.sessionName === (panel.props?.sessionName as string));
         if (sub) {
-          setOpenSubIds((prev) => new Set([...prev, sub.id]));
+          setOpenSubIds((prev) => new Set([...prev, sub.id]), { manualIds: [sub.id] });
           bringSubToFront(sub.id);
         }
       }
@@ -12266,6 +12331,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (shouldSuppressDesktopSubSessionAutoOpen(width, isMobile) && autoRestoredSubIdsRef.current.size > 0) {
         const toClose = new Set(autoRestoredSubIdsRef.current);
         autoRestoredSubIdsRef.current.clear();
+        const scopeKey = getSubOpenSuppressionKey(
+          openSubPersistenceServerRef.current,
+          openSubPersistenceSessionRef.current,
+        );
+        if (scopeKey) {
+          const existing = suppressedOpenSubIdsRef.current.get(scopeKey) ?? new Set<string>();
+          for (const id of toClose) existing.add(id);
+          suppressedOpenSubIdsRef.current.set(scopeKey, existing);
+        }
         setOpenSubIds((prev) => {
           let changed = false;
           const next = new Set(prev);
@@ -12922,6 +12996,32 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ? m.id
           : (rawSession.startsWith('deck_sub_') ? rawSession.slice('deck_sub_'.length) : '');
         if (removedId) {
+          autoRestoredSubIdsRef.current.delete(removedId);
+          const srvPrefix = `${selectedServerId ?? ''}:`;
+          const activeScopeKey = getSubOpenSuppressionKey(
+            openSubPersistenceServerRef.current,
+            openSubPersistenceSessionRef.current,
+          );
+          let removedFromCurrentSuppressed = false;
+          for (const [scopeKey, suppressedIds] of suppressedOpenSubIdsRef.current) {
+            if (!scopeKey.startsWith(srvPrefix) || !suppressedIds.delete(removedId)) continue;
+            if (suppressedIds.size === 0) suppressedOpenSubIdsRef.current.delete(scopeKey);
+            if (scopeKey === activeScopeKey) {
+              removedFromCurrentSuppressed = true;
+            } else {
+              const otherMain = scopeKey.slice(srvPrefix.length);
+              if (otherMain) {
+                try {
+                  const raw = localStorage.getItem(`rcc_open_subs_${otherMain}`);
+                  if (raw) {
+                    const filtered = (JSON.parse(raw) as string[]).filter((id) => id !== removedId);
+                    if (filtered.length > 0) safeLocalStorageSetItem(`rcc_open_subs_${otherMain}`, JSON.stringify(filtered));
+                    else safeLocalStorageRemoveItem(`rcc_open_subs_${otherMain}`);
+                  }
+                } catch { /* ignore */ }
+              }
+            }
+          }
           setAuthorizedScopedSubState((prev) => {
             if (!prev.ids.has(removedId)) return prev;
             const next = new Set(prev.ids);
@@ -12947,7 +13047,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             const next = new Set(prev);
             next.delete(removedId);
             return next;
-          });
+          }, removedFromCurrentSuppressed ? { dropSuppressedIds: [removedId] } : undefined);
           removeDesktopWindow(DESKTOP_WINDOW_IDS.subSession(removedId));
         }
       }
@@ -15155,6 +15255,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     updatePendingNav((prev) => (prev?.nativeProOrigin ? null : prev));
     setActiveSession(null);
     setOpenSubIds(new Set());
+    suppressedOpenSubIdsRef.current.clear();
     setMaximizedSubIds(new Set());
     incognitoOpenSubWindowsRef.current.clear();
     incognitoMaximizedSubWindowsRef.current.clear();
@@ -15708,6 +15809,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     openSubPersistenceServerRef.current = null;
     openSubIdsRef.current = new Set();
     autoRestoredSubIdsRef.current.clear();
+    suppressedOpenSubIdsRef.current.clear();
     setOpenSubIdsRaw(new Set());
     setRetainedOpenSubIds(new Set());
     setMaximizedSubIds(new Set());
@@ -18152,7 +18254,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       next.add(executorSubId);
       next.add(auditorSubId);
       return next;
-    });
+    }, { manualIds: [executorSubId, auditorSubId] });
 
     ensureDesktopWindow(DESKTOP_WINDOW_IDS.subSession(auditorSubId), getSubSessionDesktopWindowMeta(auditorSubId), { bringToFront: true });
     ensureDesktopWindow(DESKTOP_WINDOW_IDS.subSession(executorSubId), getSubSessionDesktopWindowMeta(executorSubId), { bringToFront: true });
@@ -18277,6 +18379,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     openSubPersistenceServerRef.current = null;
     openSubIdsRef.current = new Set();
     autoRestoredSubIdsRef.current.clear();
+    suppressedOpenSubIdsRef.current.clear();
     setOpenSubIdsRaw(new Set());
     setRetainedOpenSubIds(new Set());
     setMaximizedSubIds(new Set());
@@ -25095,7 +25198,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               const passedExtra = Object.keys(iterationExtra).length > 0 ? iterationExtra : undefined;
               const sub = await createSubSession(type, shellBin, cwd, iterationLabel, passedExtra);
               if (sub) {
-                setOpenSubIds((prev) => new Set([...prev, sub.id]));
+                setOpenSubIds((prev) => new Set([...prev, sub.id]), { manualIds: [sub.id] });
                 bringSubToFront(sub.id);
               }
             }

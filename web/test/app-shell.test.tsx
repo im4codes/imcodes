@@ -30176,4 +30176,244 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       else delete (window as unknown as { visualViewport?: unknown }).visualViewport;
     }
   }, 20_000);
+
+  it('preserves suppressed saved normal/incognito sub-sessions across unrelated removals and manual opens, removes genuinely deleted suppressed entries, and exempts pair-split/restored auto windows on shrink', async () => {
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => window.setTimeout(() => cb(Date.now()), 16));
+    const origInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    const setWidth = (w: number) => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: w });
+      window.dispatchEvent(new Event('resize'));
+    };
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') {
+        return {
+          sessions: [
+            ...sessionList().sessions,
+            { ...sessionList().sessions[0], name: 'deck_beta_brain', project_name: 'Beta', label: 'Beta Brain' },
+          ],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    useSubSessionsState.subSessions = [
+      {
+        id: 'sub-1',
+        sessionName: 'deck_sub_alpha_1',
+        parentSession: 'deck_alpha_brain',
+        label: 'Alpha 1',
+        description: 'Alpha 1',
+        cwd: '/work/alpha',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+      {
+        id: 'sub-2',
+        sessionName: 'deck_sub_alpha_2',
+        parentSession: 'deck_alpha_brain',
+        label: 'Alpha 2',
+        description: 'Alpha 2',
+        cwd: '/work/alpha',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+      {
+        id: 'inc-a1',
+        sessionName: 'deck_sub_inc_a1',
+        parentSession: 'deck_alpha_brain',
+        label: 'Alpha Incognito',
+        description: 'Incognito sub',
+        cwd: '/work/alpha',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+        incognito: true,
+      },
+      {
+        id: 'sub-b1',
+        sessionName: 'deck_sub_beta_1',
+        parentSession: 'deck_beta_brain',
+        label: 'Beta 1',
+        description: 'Beta 1',
+        cwd: '/work/beta',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+      {
+        id: 'sub-b2',
+        sessionName: 'deck_sub_beta_2',
+        parentSession: 'deck_beta_brain',
+        label: 'Beta 2',
+        description: 'Beta 2',
+        cwd: '/work/beta',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+      {
+        id: 'sub-b3',
+        sessionName: 'deck_sub_beta_3',
+        parentSession: 'deck_beta_brain',
+        label: 'Beta 3',
+        description: 'Beta 3',
+        cwd: '/work/beta',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+    ];
+    useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('rcc_open_subs_deck_alpha_brain', JSON.stringify(['sub-1']));
+    localStorage.setItem('rcc_open_subs_deck_beta_brain', JSON.stringify(['sub-b1', 'sub-b3']));
+    localStorage.setItem('rcc_maximized_subs_srv-1_deck_beta_brain', JSON.stringify(['sub-b3']));
+    setWidth(1440);
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      const ws = await getActiveWsClient();
+      await screen.findByTestId('session-pane-deck_alpha_brain', undefined, { timeout: 5000 });
+      expect((await screen.findByTestId('sub-session-window-sub-1', undefined, { timeout: 5000 })).getAttribute('data-visible')).toBe('true');
+
+      // Open incognito sub-session at wide desktop (stored in memory, never in localStorage)
+      fireEvent.click(screen.getByText('subbar-open-inc-a1'));
+      expect((await screen.findByTestId('sub-session-window-inc-a1', undefined, { timeout: 5000 })).getAttribute('data-visible')).toBe('true');
+      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-1']);
+
+      // Switch to beta at 1440 -> both sub-b1 and sub-b3 auto-restore; restore maximized sub-b3 via restoreSubSession
+      fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
+      await screen.findByTestId('session-pane-deck_beta_brain', undefined, { timeout: 5000 });
+      const b1 = await screen.findByTestId('sub-session-window-sub-b1', undefined, { timeout: 5000 });
+      const b3 = await screen.findByTestId('sub-session-window-sub-b3', undefined, { timeout: 5000 });
+      expect(b1.getAttribute('data-visible')).toBe('true');
+      expect(b3.getAttribute('data-visible')).toBe('true');
+      expect(b3.getAttribute('data-maximized')).toBe('true');
+
+      // Trigger pair-split opening already-restored sub-b1 + unopen sub-b2; both must become exempt from narrow shrink
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('deck:pair-split', {
+          detail: { taskId: 'demo', executor: 'sub-b1', auditor: 'sub-b2', action: 'open' },
+        }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('sub-session-window-sub-b1').getAttribute('data-visible')).toBe('true');
+        expect(screen.getByTestId('sub-session-window-sub-b2').getAttribute('data-visible')).toBe('true');
+      });
+
+      // Shrink to 1300px: pair-split sub-b1 + sub-b2 remain visible, untouched auto-restored sub-b3 hides while keeping storage
+      await act(async () => {
+        setWidth(1300);
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('sub-session-window-sub-b1').getAttribute('data-visible')).toBe('true');
+        expect(screen.getByTestId('sub-session-window-sub-b2').getAttribute('data-visible')).toBe('true');
+        expect(screen.getByTestId('sub-session-window-sub-b3').getAttribute('data-visible')).toBe('false');
+      });
+      expect(new Set(JSON.parse(localStorage.getItem('rcc_open_subs_deck_beta_brain') || '[]'))).toEqual(
+        new Set(['sub-b1', 'sub-b2', 'sub-b3']),
+      );
+
+      // Unrelated subsession.removed at 1300px must not drop hidden sub-b3 from storage
+      await act(async () => {
+        ws.emit({ type: 'subsession.removed', id: 'sub-unrelated' });
+      });
+      expect(new Set(JSON.parse(localStorage.getItem('rcc_open_subs_deck_beta_brain') || '[]'))).toEqual(
+        new Set(['sub-b1', 'sub-b2', 'sub-b3']),
+      );
+
+      // Switch back to Alpha at 1280px: both sub-1 and inc-a1 are suppressed without losing storage or leaking inc-a1 into localStorage
+      await act(async () => {
+        setWidth(1280);
+      });
+      fireEvent.click(screen.getByText('tabs-select-deck_alpha_brain'));
+      await screen.findByTestId('session-pane-deck_alpha_brain', undefined, { timeout: 5000 });
+      await waitFor(() => {
+        expect(screen.getByTestId('sub-session-window-sub-1').getAttribute('data-visible')).toBe('false');
+        expect(screen.getByTestId('sub-session-window-inc-a1').getAttribute('data-visible')).toBe('false');
+      });
+      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-1']);
+
+      // Unrelated removal + manual open/close of sub-2 at 1280px preserves suppressed sub-1 and memory-only inc-a1
+      await act(async () => {
+        ws.emit({ type: 'subsession.removed', id: 'sub-unrelated' });
+      });
+      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-1']);
+
+      fireEvent.click(screen.getByText('subbar-open-sub-2'));
+      expect((await screen.findByTestId('sub-session-window-sub-2', undefined, { timeout: 5000 })).getAttribute('data-visible')).toBe('true');
+      expect(new Set(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]'))).toEqual(new Set(['sub-1', 'sub-2']));
+      expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).not.toContain('inc-a1');
+
+      // Closing manual sub-2 at 1280px keeps suppressed sub-1 intact
+      fireEvent.click(screen.getByText('subbar-open-sub-2'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('sub-session-window-sub-2')).toBeNull();
+      });
+      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-1']);
+
+      // Widen back to 1301px and switch Beta -> Alpha: sub-b3 restores on Beta, restoreSubSession exempts sub-b3 on re-shrink, and Alpha restores both sub-1 & inc-a1
+      await act(async () => {
+        setWidth(1301);
+      });
+      fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
+      await screen.findByTestId('session-pane-deck_beta_brain', undefined, { timeout: 5000 });
+      await waitFor(() => {
+        expect(screen.getByTestId('sub-session-window-sub-b3').getAttribute('data-visible')).toBe('true');
+      });
+      fireEvent.click(screen.getByText('sub-window-toggle-max-sub-b3'));
+      await waitFor(() => {
+        expect(screen.getByTestId('sub-session-window-sub-b3').getAttribute('data-maximized')).toBe('false');
+      });
+      await act(async () => {
+        setWidth(1300);
+      });
+      expect(screen.getByTestId('sub-session-window-sub-b3').getAttribute('data-visible')).toBe('true');
+
+      await act(async () => {
+        setWidth(1301);
+      });
+      fireEvent.click(screen.getByText('tabs-select-deck_alpha_brain'));
+      await screen.findByTestId('session-pane-deck_alpha_brain', undefined, { timeout: 5000 });
+      await waitFor(() => {
+        expect(screen.getByTestId('sub-session-window-sub-1').getAttribute('data-visible')).toBe('true');
+        expect(screen.getByTestId('sub-session-window-inc-a1').getAttribute('data-visible')).toBe('true');
+      });
+
+      // Actual subsession.removed for suppressed sub-1 at 1280px removes only sub-1 while keeping sub-2
+      fireEvent.click(screen.getByText('subbar-open-sub-2'));
+      expect((await screen.findByTestId('sub-session-window-sub-2', undefined, { timeout: 5000 })).getAttribute('data-visible')).toBe('true');
+      fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
+      await screen.findByTestId('session-pane-deck_beta_brain', undefined, { timeout: 5000 });
+      await act(async () => {
+        setWidth(1280);
+      });
+      fireEvent.click(screen.getByText('tabs-select-deck_alpha_brain'));
+      await screen.findByTestId('session-pane-deck_alpha_brain', undefined, { timeout: 5000 });
+      await act(async () => {
+        ws.emit({ type: 'subsession.removed', id: 'sub-1' });
+      });
+      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-2']);
+      expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).not.toContain('inc-a1');
+    } finally {
+      view.unmount();
+      rafSpy.mockRestore();
+      if (origInnerWidth) Object.defineProperty(window, 'innerWidth', origInnerWidth);
+    }
+  }, 20_000);
 });
