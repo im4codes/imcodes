@@ -1082,6 +1082,8 @@ describe('pair contract consistency regressions', () => {
     expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/pair_reassign \/ session_close within pairing\/pool rules/);
     expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/never to evade security, authorization, or pool limits/);
     expect(TASK_PAIR_SCOPE_DECISION_RULE).not.toContain('`');
+    expect(TASK_PAIR_SCOPE_DECISION_RULE).not.toContain('<imcodes-agent-identity>');
+    expect(buildTaskPairMarkerContract()).not.toContain('<imcodes-agent-identity>');
     expect(TASK_PAIR_SCOPE_DECISION_RULE).toContain('pair_create.pairIdentity');
     expect(TASK_PAIR_SCOPE_DECISION_RULE).toContain('session_identity_set(identityScope="pair", append=true)');
     expect(TASK_PAIR_SCOPE_DECISION_RULE).toMatch(/pair_reassign \/ session_close/);

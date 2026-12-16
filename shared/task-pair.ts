@@ -934,7 +934,7 @@ export const TASK_PAIR_SCOPE_DECISION_RULE: string =
   + 'scope; a decision sent only by message does not bind a replaced auditor. '
   + 'Brain also seeds shared constraints/test-env rules with pair_create.pairIdentity '
   + 'or appends settled rulings/key handoffs via session_identity_set(identityScope="pair", append=true) '
-  + 'so every current or reassigned participant inherits them in <imcodes-agent-identity> '
+  + 'so every current or reassigned participant inherits them in the active agent-identity block '
   + '(seed constraints at creation and update only at key milestones — never per step — '
   + 'to avoid repeatedly invalidating trailing prompt prefix cache on reused or long-context sub-sessions). '
   + 'For product-scope objections only, Brain may reject over-defensive or scope-override audit findings/REWORK blocks and, '
