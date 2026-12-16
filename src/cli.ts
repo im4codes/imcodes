@@ -109,6 +109,7 @@ import {
 import { markNonDaemonProcess } from './daemon/process-role.js';
 import { resolveImcodesHome } from './util/windows-daemon-lock.js';
 import { resolvePosixDaemonServicePaths } from './util/posix-daemon-service.js';
+import { repairInstalledSystemdServiceUnit } from './util/systemd-unit.js';
 import { imcodesStateDir } from './util/imcodes-state-dir.js';
 
 const { version } = JSON.parse(readFileSync(join(PROJECT_ROOT, 'package.json'), 'utf8')) as { version: string };
@@ -389,27 +390,9 @@ function ensureServiceForeground(): void {
       console.log('Patched plist: added --foreground');
     }
   } else if (platform === 'linux') {
-    const svc = resolvePosixDaemonServicePaths().systemdUnitPath;
-    if (!existsSync(svc)) return;
-    const content = readFileSync(svc, 'utf8');
-    if (content.includes('--foreground')
-      && /^KillMode=control-group$/m.test(content)
-      && /^TimeoutStopSec=45s$/m.test(content)
-      && /^SendSIGKILL=yes$/m.test(content)) return;
-    let patched = content.replace(/^(ExecStart=.*imcodes start)$/m, '$1 --foreground');
-    for (const [pattern, line] of [
-      [/^KillMode=.*$/m, 'KillMode=control-group'],
-      [/^TimeoutStopSec=.*$/m, 'TimeoutStopSec=45s'],
-      [/^SendSIGKILL=.*$/m, 'SendSIGKILL=yes'],
-    ] as const) {
-      patched = pattern.test(patched)
-        ? patched.replace(pattern, line)
-        : patched.replace(/^\[Service\]$/m, `[Service]\n${line}`);
-    }
-    if (patched !== content) {
-      writeFileSync(svc, patched, 'utf8');
-      try { execSync('systemctl --user daemon-reload', { stdio: 'ignore' }); } catch { /* ok */ }
-      console.log('Patched systemd service: foreground + bounded control-group shutdown authority');
+    const result = repairInstalledSystemdServiceUnit({ ensureForeground: true });
+    if (result.changed) {
+      console.log('Patched systemd service: foreground + OOMPolicy=continue + bounded control-group shutdown authority');
     }
   }
 }

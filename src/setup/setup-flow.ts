@@ -1630,6 +1630,7 @@ ExecStart=${renderSystemdExecStart(target)}
 Restart=on-failure
 RestartSec=5
 KillMode=control-group
+OOMPolicy=continue
 ${renderSystemdTerminalDiagnostics()}
 TimeoutStopSec=45s
 SendSIGKILL=yes

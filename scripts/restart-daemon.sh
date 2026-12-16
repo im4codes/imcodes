@@ -102,10 +102,11 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   fi
 
   USER_SERVICE="$HOME/.config/systemd/user/imcodes.service"
-  if [[ -f "$USER_SERVICE" ]]; then
+  if [[ -f "$USER_SERVICE" && ! -L "$USER_SERVICE" ]]; then
     LOCAL_EXEC="ExecStart=$PROJECT_ROOT/bin/imcodes-launch.sh start --foreground"
     if ! grep -Fxq "$LOCAL_EXEC" "$USER_SERVICE" \
       || ! grep -Fxq "KillMode=control-group" "$USER_SERVICE" \
+      || ! grep -Fxq "OOMPolicy=continue" "$USER_SERVICE" \
       || ! grep -Fxq "TimeoutStopSec=45s" "$USER_SERVICE" \
       || ! grep -Fxq "SendSIGKILL=yes" "$USER_SERVICE"; then
       backup="$USER_SERVICE.bak.$(date +%Y%m%d%H%M%S)"
@@ -115,6 +116,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
         function emit_missing() {
           if (!replaced) { print exec_line; replaced=1 }
           if (!kill_mode) { print "KillMode=control-group"; kill_mode=1 }
+          if (!oom_policy) { print "OOMPolicy=continue"; oom_policy=1 }
           if (!timeout_stop) { print "TimeoutStopSec=45s"; timeout_stop=1 }
           if (!send_sigkill) { print "SendSIGKILL=yes"; send_sigkill=1 }
         }
@@ -122,6 +124,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
         /^\[/ { if (in_service) emit_missing(); in_service=0; print; next }
         in_service && /^ExecStart=/ { print exec_line; replaced=1; next }
         in_service && /^KillMode=/ { print "KillMode=control-group"; kill_mode=1; next }
+        in_service && /^OOMPolicy=/ { if (!oom_policy) { print "OOMPolicy=continue"; oom_policy=1 } next }
         in_service && /^TimeoutStopSec=/ { print "TimeoutStopSec=45s"; timeout_stop=1; next }
         in_service && /^SendSIGKILL=/ { print "SendSIGKILL=yes"; send_sigkill=1; next }
         { print }
@@ -133,7 +136,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
         echo "Patched systemd unit failed verification; restored $backup" >&2
         exit 1
       fi
-      echo "Patched systemd ExecStart and bounded cgroup shutdown authority: $PROJECT_ROOT"
+      echo "Patched systemd ExecStart, OOMPolicy=continue and bounded cgroup shutdown authority: $PROJECT_ROOT"
     fi
   fi
 fi

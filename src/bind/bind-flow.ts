@@ -421,6 +421,7 @@ ExecStart=${renderSystemdExecStart(target)}
 Restart=always
 RestartSec=5
 KillMode=control-group
+OOMPolicy=continue
 ${renderSystemdTerminalDiagnostics()}
 TimeoutStopSec=45s
 SendSIGKILL=yes

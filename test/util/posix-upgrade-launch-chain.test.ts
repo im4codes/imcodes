@@ -120,9 +120,12 @@ describeUnix('upgrade script step 3.5', () => {
   });
 
   it('Linux is unchanged: the systemd ExecStart still points at the shell supervisor when the package ships it, node + entry when not', () => {
-    expect(runChain({ os: 'Linux', withCli: true }).unit).toMatch(/ExecStart=.*\/imcodes\/bin\/imcodes-launch\.sh start --foreground/u);
+    const withLauncher = runChain({ os: 'Linux', withCli: true }).unit;
+    expect(withLauncher).toMatch(/ExecStart=.*\/imcodes\/bin\/imcodes-launch\.sh start --foreground/u);
+    expect(withLauncher).toContain('OOMPolicy=continue');
     const direct = runChain({ os: 'Linux', withCli: true, withLauncher: false }).unit;
     expect(direct).toContain(`ExecStart=${NODE_UNDER_TEST} `);
     expect(direct).toMatch(/\/dist\/src\/index\.js start --foreground/u);
+    expect(direct).toContain('OOMPolicy=continue');
   });
 });

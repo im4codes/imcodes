@@ -147,9 +147,17 @@ describe('shipped recovery trigger units', () => {
   });
 });
 
-describe('installers ship the recovery trigger', () => {
+describe('installers ship the recovery trigger and OOMPolicy=continue', () => {
   it.each(INSTALLERS)('%s installs the recovery units', (relativePath) => {
     const source = readFileSync(join(repoRoot, relativePath), 'utf8');
     expect(source).toContain('installRecoveryUnits(renderRecoveryExecStart(');
+  });
+
+  it.each(INSTALLERS)('%s includes OOMPolicy=continue in the daemon systemd unit template', (relativePath) => {
+    const source = readFileSync(join(repoRoot, relativePath), 'utf8');
+    expect(source).toContain('OOMPolicy=continue');
+    expect(source).toContain('KillMode=control-group');
+    expect(source).toContain('TimeoutStopSec=45s');
+    expect(source).toContain('SendSIGKILL=yes');
   });
 });

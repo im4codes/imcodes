@@ -962,20 +962,40 @@ regenerate_launch_chain() {
     elif [ -f "$SVC" ]; then
       NEW_EXEC="$LINUX_EXEC"
       OLD_EXEC=$(grep -m1 '^ExecStart=' "$SVC" || echo '(none)')
-      if [ "$OLD_EXEC" = "$NEW_EXEC" ]; then
-        log "[step 3.5] systemd ExecStart already current"
+      HAS_OOM_CONTINUE=$(awk '
+        BEGIN { in_s=0; ok=0; bad=0 }
+        /^\\[Service\\][[:space:]]*$/ { in_s=1; next }
+        /^\\[/ { in_s=0; next }
+        in_s && /^OOMPolicy=continue[[:space:]]*$/ { ok=1; next }
+        in_s && /^OOMPolicy=/ { bad=1; next }
+        END { print (ok && !bad) ? 1 : 0 }
+      ' "$SVC")
+      if [ "$OLD_EXEC" = "$NEW_EXEC" ] && [ "$HAS_OOM_CONTINUE" = "1" ]; then
+        log "[step 3.5] systemd ExecStart and OOMPolicy=continue already current"
       else
-        log "[step 3.5] rewriting ExecStart"
-        log "[step 3.5]   from: $OLD_EXEC"
-        log "[step 3.5]   to:   $NEW_EXEC"
+        if [ "$OLD_EXEC" != "$NEW_EXEC" ]; then
+          log "[step 3.5] rewriting ExecStart"
+          log "[step 3.5]   from: $OLD_EXEC"
+          log "[step 3.5]   to:   $NEW_EXEC"
+        else
+          log "[step 3.5] patching OOMPolicy=continue in systemd unit"
+        fi
         # Use awk for portability — sed -i's in-place behavior differs
         # between BSD (mac) and GNU (linux), and quoting the replacement
         # gets thorny with paths that may contain '/'. awk on a temp
         # file is unambiguous on every Unix.
         if awk -v new="$NEW_EXEC" '
-          BEGIN { done = 0 }
-          /^ExecStart=/ { if (!done) { print new; done = 1; next } }
+          BEGIN { done=0; oom=0; in_s=0 }
+          function emit_missing() {
+            if (!done) { print new; done=1 }
+            if (!oom) { print "OOMPolicy=continue"; oom=1 }
+          }
+          /^\\[Service\\][[:space:]]*$/ { in_s=1; print; next }
+          /^\\[/ { if (in_s) emit_missing(); in_s=0; print; next }
+          in_s && /^ExecStart=/ { if (!done) { print new; done=1 } else { print } next }
+          in_s && /^OOMPolicy=/ { if (!oom) { print "OOMPolicy=continue"; oom=1 } next }
           { print }
+          END { if (in_s) emit_missing() }
         ' "$SVC" > "$SVC.new" && mv "$SVC.new" "$SVC"; then
           systemctl --user daemon-reload >> "$LOG" 2>&1 && log "[step 3.5] systemd daemon-reload OK" || log "[step 3.5] systemd daemon-reload FAILED (non-fatal)"
         else

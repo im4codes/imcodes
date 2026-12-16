@@ -94,6 +94,7 @@ import { augmentEnvWithBundledNodeToolchain } from '../util/bundled-npm.js';
 import { registerMemoryProbe } from './memory-probes.js';
 import { DAEMON_MEMORY_GUARD_EXIT_CODE, DAEMON_MEMORY_GUARD_HARD_EXIT_MS } from '../../shared/daemon-memory-guard.js';
 import { recordDaemonStart } from '../util/daemon-status.js';
+import { repairInstalledSystemdServiceUnit } from '../util/systemd-unit.js';
 import { installDaemonRuntimeDiagnosticsProvider } from './runtime-diagnostics.js';
 import { P2P_TERMINAL_RUN_STATUSES } from '../../shared/p2p-status.js';
 import { pickReadableSessionDisplay } from '../../shared/session-display.js';
@@ -964,6 +965,17 @@ export async function startup(): Promise<DaemonContext> {
   // Captures an initial heap snapshot into the runtime status; subsequent
   // refreshes ride the heartbeat write (no dedicated timer / extra I/O).
   recordDaemonStart({ version: DAEMON_VERSION });
+
+  if (process.platform === 'linux' && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
+    try {
+      const unitRepair = repairInstalledSystemdServiceUnit();
+      if (unitRepair.changed) {
+        logger.info({ unitPath: unitRepair.unitPath }, 'Repaired installed systemd unit with OOMPolicy=continue');
+      }
+    } catch (err) {
+      logger.warn({ err }, 'Failed to repair installed systemd unit on startup (non-fatal)');
+    }
+  }
 
   const config = await loadConfig();
   logger.info({ config: config.daemon }, 'Config loaded');

@@ -895,26 +895,102 @@ function escapeXml(value) {
     .replaceAll("'", '&apos;');
 }
 
+const SYSTEMD_MANAGED_EXEC_START_RE = /^ExecStart=(?:"[^"]*[/\\]imcodes-launch\.sh"|[^\s]*[/\\]imcodes-launch\.sh|(?:"[^"]*[/\\]node[^"]*"|[^\s]*[/\\]?node[^\s]*)\s+(?:"[^"]*[/\\](?:imcodes|index\.js)"|[^\s]*[/\\](?:imcodes|index\.js))|(?:"[^"]*[/\\]imcodes"|[^\s]*[/\\]imcodes|imcodes))\s+start(?:\s+--foreground)?\s*$/u;
+
+function isManagedSystemdUnitContent(content) {
+  const lines = content.split(/\r?\n/u);
+  let inService = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (/^\[.+\]$/u.test(trimmed)) {
+      inService = trimmed === '[Service]';
+      continue;
+    }
+    if (inService && SYSTEMD_MANAGED_EXEC_START_RE.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function updateSystemdExecStartContent(existingContent, newExecStart) {
   const eol = existingContent.includes('\r\n') ? '\r\n' : '\n';
   const lines = existingContent.split(/\r?\n/u);
-  let replaced = false;
-  const nextLines = lines.map((line) => {
-    if (!replaced && /^ExecStart=/u.test(line)) {
-      replaced = true;
-      return `ExecStart=${newExecStart}`;
-    }
-    return line;
-  });
-  if (!replaced) {
-    const serviceIdx = nextLines.findIndex((line) => /^\[Service\]\s*$/u.test(line.trim()));
-    if (serviceIdx >= 0) {
-      nextLines.splice(serviceIdx + 1, 0, `ExecStart=${newExecStart}`);
-    } else {
+  const hasServiceSection = lines.some((line) => /^\[Service\]\s*$/u.test(line.trim()));
+  if (!hasServiceSection) {
+    let replaced = false;
+    const nextLines = lines.map((line) => {
+      if (!replaced && /^ExecStart=/u.test(line)) {
+        replaced = true;
+        return `ExecStart=${newExecStart}`;
+      }
+      return line;
+    });
+    if (!replaced) {
       nextLines.push(`ExecStart=${newExecStart}`);
     }
+    return nextLines.join(eol);
   }
-  return nextLines.join(eol);
+
+  let inService = false;
+  let replacedExec = false;
+  let seenOomPolicy = false;
+  const output = [];
+
+  const flushServiceAdditions = () => {
+    const additions = [];
+    if (!replacedExec) {
+      additions.push(`ExecStart=${newExecStart}`);
+      replacedExec = true;
+    }
+    if (!seenOomPolicy) {
+      additions.push('OOMPolicy=continue');
+      seenOomPolicy = true;
+    }
+    if (additions.length === 0) return;
+    let insertAt = output.length;
+    while (insertAt > 0 && output[insertAt - 1].trim() === '') {
+      insertAt--;
+    }
+    output.splice(insertAt, 0, ...additions);
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (/^\[.+\]$/u.test(trimmed)) {
+      if (inService) {
+        flushServiceAdditions();
+      }
+      inService = trimmed === '[Service]';
+      output.push(rawLine);
+      continue;
+    }
+    if (!inService) {
+      output.push(rawLine);
+      continue;
+    }
+    if (/^ExecStart=/u.test(trimmed)) {
+      if (!replacedExec) {
+        replacedExec = true;
+        output.push(`ExecStart=${newExecStart}`);
+      } else {
+        output.push(rawLine);
+      }
+      continue;
+    }
+    if (/^OOMPolicy=/u.test(trimmed)) {
+      if (!seenOomPolicy) {
+        seenOomPolicy = true;
+        output.push('OOMPolicy=continue');
+      }
+      continue;
+    }
+    output.push(rawLine);
+  }
+  if (inService) {
+    flushServiceAdditions();
+  }
+  return output.join(eol);
 }
 
 export function updateLaunchdProgramArgsPlist(existingXml, programArgs) {
@@ -947,7 +1023,16 @@ export function prepareServiceLaunchTarget(spec) {
   if (!spec || spec.kind === 'none') return null;
 
   const filePath = spec.filePath;
-  const existed = existsSync(filePath);
+  let stat = null;
+  try {
+    stat = lstatSync(filePath);
+  } catch {
+    stat = null;
+  }
+  if (spec.kind === 'systemd' && stat?.isSymbolicLink()) {
+    return null;
+  }
+  const existed = stat !== null;
   const previousBytesBase64 = existed ? readFileSync(filePath).toString('base64') : null;
 
   if (spec.kind === 'systemd') {
@@ -955,11 +1040,15 @@ export function prepareServiceLaunchTarget(spec) {
       if (!spec.createIfMissing || !spec.defaultUnitContent) {
         return null;
       }
-      writeFileAtomicSync(filePath, spec.defaultUnitContent, 'utf8');
+      const initialContent = updateSystemdExecStartContent(spec.defaultUnitContent, spec.execStart);
+      writeFileAtomicSync(filePath, initialContent, 'utf8');
       runSystemdDaemonReload();
       return { kind: 'systemd', filePath, existed: false, previousBytesBase64: null };
     }
     const existingText = readFileSync(filePath, 'utf8');
+    if (!isManagedSystemdUnitContent(existingText)) {
+      return null;
+    }
     const updatedText = updateSystemdExecStartContent(existingText, spec.execStart);
     if (updatedText === existingText) {
       return null;
