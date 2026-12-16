@@ -1,9 +1,10 @@
 /**
  * @vitest-environment node
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
@@ -1619,6 +1620,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               root
             );
           } else if (sceneId === '05-global-task-mode') {
+            // Keep seeded connected state deterministic across dark/light snapshot comparisons without hitting live /api sync.
+            globalTaskModeStore.acquire = () => () => {};
+            globalTaskModeStore.start = async () => {};
+            globalTaskModeStore.stop = () => {};
             globalTaskModeStore.setState({
               connected: true,
               connecting: false,
@@ -2914,6 +2919,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     const hostHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style id="imcodes-core-css">${stylesCss}</style><style id="imcodes-light-css">${lightCss}</style><style id="imcodes-brief-css">${briefCss}</style><style id="imcodes-component-css">${componentCss}</style></head><body style="margin:0;"><div id="app-layout" class="layout" style="height:auto;min-height:100vh;"><div id="scene-root" style="flex:1;min-width:0;min-height:100vh;display:flex;flex-direction:column;"></div></div><script>${bundleJs}</script></body></html>`;
 
     const browser = await chromium.launch({ executablePath, headless: true });
+    const auditShotDir = mkdtempSync(join(tmpdir(), 'imcodes-light-audit-'));
     const screenshotIndex: Array<{ scene: string; mode: string; pro: boolean; path: string }> = [];
 
     const sceneConfigs: Array<{ id: string; proVariants: boolean[]; isDarkStageOnly?: boolean }> = [
@@ -3829,7 +3835,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             const explicitDarkSnap = await collectDomSnapshot();
             expect(explicitDarkSnap.signature, `[${sc.id}/${vp.key}/pro=${pro}] explicit dark leaked styles-light.css`).toEqual(trueDarkBaseline.signature);
             expect(explicitDarkSnap.contrastIssues, `[${sc.id}/${vp.key}/pro=${pro}] explicit dark contrast drifted`).toEqual(trueDarkBaseline.contrastIssues);
-            const darkShotPath = `/tmp/dark-final-audit-${sc.id}-${vp.key}${pro ? '-pro' : ''}.png`;
+            const darkShotPath = join(auditShotDir, `dark-final-audit-${sc.id}-${vp.key}${pro ? '-pro' : ''}.png`);
             await page.screenshot({ path: darkShotPath, fullPage: true });
             screenshotIndex.push({ scene: sc.id, mode: `dark-${vp.key}`, pro, path: darkShotPath });
             if (sc.id === '07c-chat-cards-collab-brief') {
@@ -3853,7 +3859,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             });
             await waitFrame();
             const lightSnap = await collectDomSnapshot();
-            const lightShotPath = `/tmp/light-final-audit-${sc.id}-${vp.key}${pro ? '-pro' : ''}.png`;
+            const lightShotPath = join(auditShotDir, `light-final-audit-${sc.id}-${vp.key}${pro ? '-pro' : ''}.png`);
             const lightShotBuf = await page.screenshot({ path: lightShotPath, fullPage: true });
             screenshotIndex.push({ scene: sc.id, mode: `light-${vp.key}`, pro, path: lightShotPath });
             const png = decodePngPixels(lightShotBuf);
@@ -4109,10 +4115,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
 
             if (sc.id === '07g-mobile-multiline-composer' && vp.mobile) {
               if (!pro) {
-                await page.screenshot({ path: '/tmp/light-final-audit-mobile-multiline-composer.png', fullPage: true });
+                await page.screenshot({ path: join(auditShotDir, 'light-final-audit-mobile-multiline-composer.png'), fullPage: true });
                 await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
                 await waitFrame();
-                await page.screenshot({ path: '/tmp/dark-final-audit-mobile-multiline-composer.png', fullPage: true });
+                await page.screenshot({ path: join(auditShotDir, 'dark-final-audit-mobile-multiline-composer.png'), fullPage: true });
                 await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
                 await waitFrame();
               }
@@ -4228,7 +4234,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               expect(expSnap.contrastIssues, `[07g/${vp.key}] Expanded mobile composer contrast issues: ${JSON.stringify(expSnap.contrastIssues)}`).toEqual([]);
               const lightExpProbe = await assertExpandedReachable('light', vp.height, 'light-full');
               if (!pro) {
-                const expPng = decodePngPixels(await page.screenshot({ path: '/tmp/light-final-audit-mobile-composer-expanded.png', fullPage: true }));
+                const expPng = decodePngPixels(await page.screenshot({ path: join(auditShotDir, 'light-final-audit-mobile-composer-expanded.png'), fullPage: true }));
                 const epx = expPng.getRgb(lightExpProbe.actionsSample!.x, lightExpProbe.actionsSample!.y);
                 expect(rgbLuminance(epx), `[07g/${vp.key}] Expanded composer trailing bar leaked dark bg: rgb(${epx.join(',')})`).toBeGreaterThan(0.72);
               }
@@ -4246,7 +4252,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               await waitFrame();
               await assertExpandedReachable('dark', vp.height, 'dark-full');
               if (!pro) {
-                await page.screenshot({ path: '/tmp/dark-final-audit-mobile-composer-expanded.png', fullPage: true });
+                await page.screenshot({ path: join(auditShotDir, 'dark-final-audit-mobile-composer-expanded.png'), fullPage: true });
               }
               await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
               await waitFrame();
@@ -4352,7 +4358,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 expect(activeKey.hasClass).toBe(true);
                 expect(activeKey.transform, `[07h/${vp.key}/${theme}] Expected non-reduced motion scale transform`).not.toBe('none');
                 if (vp.mobile && !pro) {
-                  await page.screenshot({ path: `/tmp/${theme}-final-audit-remote-kb-active.png`, fullPage: true });
+                  await page.screenshot({ path: join(auditShotDir, `${theme}-final-audit-remote-kb-active.png`), fullPage: true });
                 }
                 await page.evaluate(() => new Promise((r) => setTimeout(r, 240)));
                 const cleared = await targetKey.evaluate((el) => el.classList.contains('is-key-pressed'));
@@ -4421,13 +4427,13 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               await waitFrame();
               await runSplitUploadCheck('light');
               if (!pro) {
-                await page.screenshot({ path: vp.mobile ? '/tmp/light-final-audit-07i-split-upload-mobile.png' : '/tmp/light-final-audit-07i-split-upload-desktop.png', fullPage: true });
+                await page.screenshot({ path: join(auditShotDir, vp.mobile ? 'light-final-audit-07i-split-upload-mobile.png' : 'light-final-audit-07i-split-upload-desktop.png'), fullPage: true });
               }
               await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
               await waitFrame();
               await runSplitUploadCheck('dark');
               if (!pro && vp.mobile) {
-                await page.screenshot({ path: '/tmp/dark-final-audit-07i-split-upload-mobile.png', fullPage: true });
+                await page.screenshot({ path: join(auditShotDir, 'dark-final-audit-07i-split-upload-mobile.png'), fullPage: true });
               }
               await page.evaluate(() => {
                 document.documentElement.dataset.theme = 'light';
@@ -4724,10 +4730,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   const cancelGlass = await readZoneGlass();
                   expect(cancelGlass.blur, `[15b/${vp.key}/cancel] VoiceHoldHud missing blur`).toMatch(/blur\(/);
                   expect(cancelGlass.atmoBgImg, `[15b/${vp.key}/cancel] Atmosphere missing gradient`).toMatch(/gradient\(/);
-                  await page.screenshot({ path: '/tmp/light-final-audit-voice-hud-cancel.png', fullPage: true });
+                  await page.screenshot({ path: join(auditShotDir, 'light-final-audit-voice-hud-cancel.png'), fullPage: true });
                   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
                   await waitFrame();
-                  await page.screenshot({ path: '/tmp/dark-final-audit-voice-hud-cancel.png', fullPage: true });
+                  await page.screenshot({ path: join(auditShotDir, 'dark-final-audit-voice-hud-cancel.png'), fullPage: true });
                   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
 
                   await page.mouse.move(anchor.x + 70, anchor.y);
@@ -4736,10 +4742,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   const editGlass = await readZoneGlass();
                   expect(editGlass.blur, `[15b/${vp.key}/edit] VoiceHoldHud missing blur`).toMatch(/blur\(/);
                   expect(editGlass.atmoBgImg, `[15b/${vp.key}/edit] Atmosphere missing gradient`).toMatch(/gradient\(/);
-                  await page.screenshot({ path: '/tmp/light-final-audit-voice-hud-edit.png', fullPage: true });
+                  await page.screenshot({ path: join(auditShotDir, 'light-final-audit-voice-hud-edit.png'), fullPage: true });
                   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
                   await waitFrame();
-                  await page.screenshot({ path: '/tmp/dark-final-audit-voice-hud-edit.png', fullPage: true });
+                  await page.screenshot({ path: join(auditShotDir, 'dark-final-audit-voice-hud-edit.png'), fullPage: true });
                   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
 
                   await page.mouse.move(anchor.x, anchor.y);
@@ -4861,7 +4867,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         }
       }
 
-      writeFileSync('/tmp/theme-verify-screenshots.json', JSON.stringify(screenshotIndex, null, 2));
+      writeFileSync(join(auditShotDir, 'theme-verify-screenshots.json'), JSON.stringify(screenshotIndex, null, 2));
       expect(
         allContrastIssues,
         `Light mode contrast issues (${allContrastIssues.length}):\n${allContrastIssues.map((i) => `[${i.scene}/${i.viewport}/pro=${i.pro}] ${i.sel} "${i.text}" ratio=${i.ratio} fg=${i.fg} bg=${i.bg}`).join('\n')}`
@@ -4873,6 +4879,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       expect(pageErrors, `Uncaught page errors: ${pageErrors.join(' | ')}`).toEqual([]);
     } finally {
       await browser.close();
+      rmSync(auditShotDir, { recursive: true, force: true });
     }
   });
 });

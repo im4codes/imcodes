@@ -1273,35 +1273,40 @@ describe('ChatView compact tool activity', () => {
   });
 
   it('visits deeply nested single-key tool inputs in linear single pass without exponential recursion', () => {
-    const measureLeafVisits = (depth: number) => {
-      let leafVisits = 0;
-      let nested: Record<string, unknown> = Object.defineProperty({}, 'leaf', {
-        enumerable: true,
-        get() {
-          leafVisits += 1;
-          return 'deep-leaf';
-        },
-      });
-      for (let i = 0; i < depth; i++) {
-        nested = { data: nested };
-      }
-      const unmergedCall = makeEvent(
-        `deep-call-${depth}`,
-        'tool.call',
-        { tool: 'CustomDeep', toolCallId: `tc-deep-${depth}`, input: nested },
-        1,
-      );
-      const { container, unmount } = render(<ChatView events={[unmergedCall]} loading={false} />);
-      expect(container.querySelector('.chat-tool-activity-last-name')?.textContent).toBe('CustomDeep');
-      expect(container.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('deep-leaf');
-      unmount();
-      return leafVisits;
-    };
+    vi.useFakeTimers();
+    try {
+      const measureLeafVisits = (depth: number) => {
+        let leafVisits = 0;
+        let nested: Record<string, unknown> = Object.defineProperty({}, 'leaf', {
+          enumerable: true,
+          get() {
+            leafVisits += 1;
+            return 'deep-leaf';
+          },
+        });
+        for (let i = 0; i < depth; i++) {
+          nested = { data: nested };
+        }
+        const unmergedCall = makeEvent(
+          `deep-call-${depth}`,
+          'tool.call',
+          { tool: 'CustomDeep', toolCallId: `tc-deep-${depth}`, input: nested },
+          1,
+        );
+        const { container, unmount } = render(<ChatView events={[unmergedCall]} loading={false} />);
+        expect(container.querySelector('.chat-tool-activity-last-name')?.textContent).toBe('CustomDeep');
+        expect(container.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('deep-leaf');
+        unmount();
+        return leafVisits;
+      };
 
-    const shallowVisits = measureLeafVisits(4);
-    const deepVisits = measureLeafVisits(20);
-    // Exponential O(2^D) would jump from ~16 to >1,000,000 at depth 20; linear single-pass stays constant across depths.
-    expect(deepVisits).toBe(shallowVisits);
-    expect(deepVisits).toBeLessThanOrEqual(4);
+      const shallowVisits = measureLeafVisits(4);
+      const deepVisits = measureLeafVisits(20);
+      // Exponential O(2^D) would jump from ~16 to >1,000,000 at depth 20; linear single-pass stays constant across depths.
+      expect(deepVisits).toBe(shallowVisits);
+      expect(deepVisits).toBeLessThanOrEqual(4);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
