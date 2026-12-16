@@ -53,6 +53,7 @@ export interface PendingAccountCleanupRecord {
 const inMemoryPendingAccountCleanups = new Map<string, Map<string, PendingAccountCleanupRecord>>();
 const completedCleanupOpIds = new Map<string, Set<string>>();
 const activeInProcessCleanupOps = new Map<string, Set<string>>();
+const reservingCleanupOps = new Map<string, Set<string>>();
 let nextCleanupOpSeq = 0;
 const authSeqQueues = new Map<string, Promise<void>>();
 const pendingCleanupMutationQueues = new Map<string, Promise<void>>();
@@ -274,8 +275,9 @@ export async function listSavedAccounts(serverUrl?: string | null): Promise<Save
   if (!serverStorageMutexTails.has(normalized)) {
     const pending = await readPendingAccountCleanupRecordsStatus(normalized);
     const owned = activeInProcessCleanupOps.get(normalized);
+    const reserving = reservingCleanupOps.get(normalized);
     const hasUnownedPending = pending.status === 'ok'
-      && pending.records.some((rec) => !owned?.has(rec.opId));
+      && pending.records.some((rec) => !owned?.has(rec.opId) && !reserving?.has(rec.opId));
     if (hasUnownedPending) {
       await drainPendingAccountCleanups(normalized).catch(() => {});
     }
@@ -929,6 +931,22 @@ function releaseActiveInProcessCleanupOp(normalized: string, opId: string): void
   if (set.size === 0) activeInProcessCleanupOps.delete(normalized);
 }
 
+function registerReservingCleanupOp(normalized: string, opId: string): void {
+  let set = reservingCleanupOps.get(normalized);
+  if (!set) {
+    set = new Set<string>();
+    reservingCleanupOps.set(normalized, set);
+  }
+  set.add(opId);
+}
+
+function releaseReservingCleanupOp(normalized: string, opId: string): void {
+  const set = reservingCleanupOps.get(normalized);
+  if (!set) return;
+  set.delete(opId);
+  if (set.size === 0) reservingCleanupOps.delete(normalized);
+}
+
 export async function reservePendingAccountCleanup(
   serverUrl: string | null | undefined,
   options: {
@@ -940,65 +958,56 @@ export async function reservePendingAccountCleanup(
   if (!normalized) return null;
   const opId = `cleanup_${Date.now()}_${++nextCleanupOpSeq}`;
   registerActiveInProcessCleanupOp(normalized, opId);
+  registerReservingCleanupOp(normalized, opId);
   const targetUserId = options.targetUserId?.trim() || null;
-  const syncCutoffAt = nextMonotonicAuthTimestamp();
-  const placeholder: PendingAccountCleanupRecord = {
-    opId,
-    serverUrl: normalized,
-    mode: options.mode,
-    targetUserId,
-    cutoffCommitSeq: lastAuthCommitSeqByServer.get(normalized) ?? 0,
-    cutoffAt: syncCutoffAt,
-    snapshots: [],
-    preservedUsers: {},
-    updatedAt: syncCutoffAt,
-  };
-  let memMap = inMemoryPendingAccountCleanups.get(normalized);
-  if (!memMap) {
-    memMap = new Map<string, PendingAccountCleanupRecord>();
-    inMemoryPendingAccountCleanups.set(normalized, memMap);
-  }
-  memMap.set(opId, placeholder);
 
-  return enqueueNormalizedOp(authSeqQueues, normalized, async () => {
-    const entriesRes = await readAccountEntriesV3Status(normalized).catch(() => ({ status: 'unavailable' as const }));
-    const maxEntrySeq = entriesRes.status === 'ok'
-      ? entriesRes.entries.reduce((max, e) => Math.max(max, e.commitSeq ?? 0), 0)
-      : 0;
-    const maxEntryAt = entriesRes.status === 'ok'
-      ? entriesRes.entries.reduce((max, e) => Math.max(max, e.updatedAt ?? 0), 0)
-      : 0;
-    const cutoffCommitSeq = await allocateAuthCommitSeqUnlocked(normalized, maxEntrySeq);
-    const cutoffAt = nextMonotonicAuthTimestamp(maxEntryAt);
-    const initialRecord: PendingAccountCleanupRecord = {
-      opId,
-      serverUrl: normalized,
-      mode: options.mode,
-      targetUserId,
-      cutoffCommitSeq,
-      cutoffAt,
-      snapshots: [],
-      preservedUsers: {},
-      updatedAt: cutoffAt,
-    };
-    return enqueueNormalizedOp(pendingCleanupMutationQueues, normalized, async () => {
-      const existingRes = await readPendingAccountCleanupRecordsStatus(normalized);
-      const existingRecords = existingRes.status === 'ok'
-        ? existingRes.records
-        : [...(inMemoryPendingAccountCleanups.get(normalized)?.values() ?? [])];
-      const existingSameOp = existingRecords.find((r) => r.opId === opId);
-      const mergedRecord: PendingAccountCleanupRecord = existingSameOp
-        ? {
-            ...initialRecord,
-            preservedUsers: existingSameOp.preservedUsers,
-            updatedAt: nextMonotonicAuthTimestamp(existingSameOp.updatedAt),
-          }
-        : initialRecord;
-      const others = existingRecords.filter((r) => r.opId !== opId);
-      await writePendingAccountCleanupRecords(normalized, [...others, mergedRecord]);
-      return mergedRecord;
+  try {
+    return await enqueueNormalizedOp(authSeqQueues, normalized, async () => {
+      const entriesRes = await readAccountEntriesV3Status(normalized).catch(() => ({ status: 'unavailable' as const }));
+      const maxEntrySeq = entriesRes.status === 'ok'
+        ? entriesRes.entries.reduce((max, e) => Math.max(max, e.commitSeq ?? 0), 0)
+        : 0;
+      const maxEntryAt = entriesRes.status === 'ok'
+        ? entriesRes.entries.reduce((max, e) => Math.max(max, e.updatedAt ?? 0), 0)
+        : 0;
+      const cutoffCommitSeq = await allocateAuthCommitSeqUnlocked(normalized, maxEntrySeq);
+      const cutoffAt = nextMonotonicAuthTimestamp(maxEntryAt);
+      const initialRecord: PendingAccountCleanupRecord = {
+        opId,
+        serverUrl: normalized,
+        mode: options.mode,
+        targetUserId,
+        cutoffCommitSeq,
+        cutoffAt,
+        snapshots: [],
+        preservedUsers: {},
+        updatedAt: cutoffAt,
+      };
+      return enqueueNormalizedOp(pendingCleanupMutationQueues, normalized, async () => {
+        if (completedCleanupOpIds.get(normalized)?.has(opId)) {
+          releaseActiveInProcessCleanupOp(normalized, opId);
+          return initialRecord;
+        }
+        const existingRes = await readPendingAccountCleanupRecordsStatus(normalized);
+        const existingRecords = existingRes.status === 'ok'
+          ? existingRes.records
+          : [...(inMemoryPendingAccountCleanups.get(normalized)?.values() ?? [])];
+        const existingSameOp = existingRecords.find((r) => r.opId === opId);
+        const mergedRecord: PendingAccountCleanupRecord = existingSameOp
+          ? {
+              ...initialRecord,
+              preservedUsers: existingSameOp.preservedUsers,
+              updatedAt: nextMonotonicAuthTimestamp(existingSameOp.updatedAt),
+            }
+          : initialRecord;
+        const others = existingRecords.filter((r) => r.opId !== opId);
+        await writePendingAccountCleanupRecords(normalized, [...others, mergedRecord]);
+        return mergedRecord;
+      });
     });
-  });
+  } finally {
+    releaseReservingCleanupOp(normalized, opId);
+  }
 }
 
 export async function attachPendingAccountCleanupSnapshots(
@@ -1010,6 +1019,7 @@ export async function attachPendingAccountCleanupSnapshots(
   if (!normalized || !opId) return;
   const sanitized = sanitizeSnapshotsForStorage(snapshots);
   await enqueueNormalizedOp(pendingCleanupMutationQueues, normalized, async () => {
+    if (completedCleanupOpIds.get(normalized)?.has(opId)) return;
     const existingRes = await readPendingAccountCleanupRecordsStatus(normalized);
     if (existingRes.status !== 'ok') return;
     const target = existingRes.records.find((r) => r.opId === opId);
@@ -1108,15 +1118,19 @@ export async function executePendingAccountCleanup(
 ): Promise<{ outcome: 'cleaned' | 'unavailable'; preservedCount: number }> {
   const normalized = normalizeCredentialServerUrl(serverUrl);
   if (!normalized) return { outcome: 'cleaned', preservedCount: 0 };
+  if (options?.cleanupOpId && reservingCleanupOps.get(normalized)?.has(options.cleanupOpId)) {
+    await (authSeqQueues.get(normalized) ?? Promise.resolve());
+  }
 
   const existingRes = await readPendingAccountCleanupRecordsStatus(normalized);
   if (existingRes.status === 'unavailable') {
     return { outcome: 'unavailable', preservedCount: 0 };
   }
   const hasExplicitOpId = options !== undefined && Object.prototype.hasOwnProperty.call(options, 'cleanupOpId');
+  const reservingSet = reservingCleanupOps.get(normalized);
   const matchedRecord = hasExplicitOpId
     ? (options?.cleanupOpId ? existingRes.records.find((r) => r.opId === options.cleanupOpId) ?? null : null)
-    : (existingRes.records[0] ?? null);
+    : (existingRes.records.find((r) => !reservingSet?.has(r.opId)) ?? null);
 
   if (hasExplicitOpId && !matchedRecord) {
     if (options?.cleanupOpId) releaseActiveInProcessCleanupOp(normalized, options.cleanupOpId);
@@ -1142,8 +1156,13 @@ export async function executePendingAccountCleanup(
   };
 
   const upsertOrKeepRecords = async (): Promise<void> => {
-    const others = existingRes.records.filter((r) => r.opId !== activeRecord.opId);
-    await writePendingAccountCleanupRecords(normalized, [...others, activeRecord]);
+    await enqueueNormalizedOp(pendingCleanupMutationQueues, normalized, async () => {
+      if (completedCleanupOpIds.get(normalized)?.has(activeRecord.opId)) return;
+      const latestRes = await readPendingAccountCleanupRecordsStatus(normalized);
+      const baseRecords = latestRes.status === 'ok' ? latestRes.records : existingRes.records;
+      const others = baseRecords.filter((r) => r.opId !== activeRecord.opId);
+      await writePendingAccountCleanupRecords(normalized, [...others, activeRecord]);
+    });
   };
 
   const entriesRes = await readAccountEntriesV3Status(normalized);
@@ -1253,10 +1272,12 @@ export async function executePendingAccountCleanup(
     recordCompletedCleanupOpId(normalized, matchedRecord.opId);
   }
   releaseActiveInProcessCleanupOp(normalized, activeRecord.opId);
-  const latestRes = await readPendingAccountCleanupRecordsStatus(normalized);
-  const remainingPending = (latestRes.status === 'ok' ? latestRes.records : existingRes.records)
-    .filter((r) => r.opId !== activeRecord.opId);
-  await writePendingAccountCleanupRecords(normalized, remainingPending);
+  await enqueueNormalizedOp(pendingCleanupMutationQueues, normalized, async () => {
+    const latestRes = await readPendingAccountCleanupRecordsStatus(normalized);
+    const remainingPending = (latestRes.status === 'ok' ? latestRes.records : existingRes.records)
+      .filter((r) => r.opId !== activeRecord.opId);
+    await writePendingAccountCleanupRecords(normalized, remainingPending);
+  });
   return { outcome: 'cleaned', preservedCount: preservedUsers.size };
 }
 
@@ -1268,13 +1289,15 @@ export async function drainPendingAccountCleanups(serverUrl: string | null | und
     schedulePendingAccountCleanupRetry(normalized);
     return 'unavailable';
   }
-  if (existingRes.records.length === 0) return 'cleaned';
+  const initialReady = existingRes.records.filter((rec) => !reservingCleanupOps.get(normalized)?.has(rec.opId));
+  if (initialReady.length === 0) return 'cleaned';
   const result = await runWithServerAuthStorageLock(normalized, async () => {
     const recheck = await readPendingAccountCleanupRecordsStatus(normalized);
     if (recheck.status === 'unavailable') return { outcome: 'unavailable' as const, preservedCount: 0 };
-    if (recheck.records.length === 0) return { outcome: 'cleaned' as const, preservedCount: 0 };
+    const readyRecords = recheck.records.filter((rec) => !reservingCleanupOps.get(normalized)?.has(rec.opId));
+    if (readyRecords.length === 0) return { outcome: 'cleaned' as const, preservedCount: 0 };
     let totalPreserved = 0;
-    for (const rec of recheck.records) {
+    for (const rec of readyRecords) {
       const res = await executePendingAccountCleanup(normalized, {
         cleanupOpId: rec.opId,
         mode: rec.mode,
@@ -1332,6 +1355,7 @@ export function resetPendingAccountCleanupsForTests(): void {
   inMemoryPendingAccountCleanups.clear();
   completedCleanupOpIds.clear();
   activeInProcessCleanupOps.clear();
+  reservingCleanupOps.clear();
   authSeqQueues.clear();
   pendingCleanupMutationQueues.clear();
   lastAuthCommitSeqByServer.clear();

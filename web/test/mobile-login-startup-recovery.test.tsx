@@ -3499,4 +3499,400 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
       subLaSpy.mockRestore();
     }
   }, 15_000);
+
+  it('[Round 7 P0-1] foreground drain during paused deck_auth_commit_seq_v3 read never consumes uninitialized reserve op (single/all), drains ready ops, and preserves slow-snapshot Bob', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+
+    // Seed C and A with non-zero commitSeq on server 1, plus an already-ready cleanup op on server 2
+    const seedBio = await import('../src/biometric-auth.js');
+    seedBio.resetPendingAccountCleanupsForTests();
+    await seedBio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-charlie',
+      apiKey: 'charlie-key',
+      keyId: 'kid-charlie',
+      username: 'charlie',
+      displayName: 'Charlie',
+    });
+    await seedBio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      apiKey: 'alice-key',
+      keyId: 'kid-alice',
+      username: 'alice',
+      displayName: 'Alice',
+    });
+    await seedBio.storeAccountCredentials({
+      serverUrl: 'https://ready-other.example',
+      userId: 'user-stale',
+      apiKey: 'stale-key',
+      keyId: 'kid-stale',
+      username: 'stale',
+      displayName: 'Stale',
+    });
+    await seedBio.preparePendingAccountCleanup('https://ready-other.example', { mode: 'all' });
+
+    // Simulate cold restart: wipe module state only, keep persisted Preferences.
+    vi.resetModules();
+    const bio = await import('../src/biometric-auth.js');
+
+    let releaseSeqRead!: () => void;
+    const seqGate = new Promise<void>((resolve) => {
+      releaseSeqRead = resolve;
+    });
+    let pauseSeqRead = true;
+    let notifySeqReadPaused!: () => void;
+    const seqReadPausedP = new Promise<void>((resolve) => {
+      notifySeqReadPaused = resolve;
+    });
+    prefsBehavior.getImpl = async (key: string) => {
+      if (pauseSeqRead && key.startsWith('deck_auth_commit_seq_v3:')) {
+        notifySeqReadPaused();
+        await seqGate;
+      }
+      return prefsStore.get(key) ?? null;
+    };
+
+    // Start beginPendingAccountCleanupWithSnapshots(mode: 'all') and wait until seq read is paused.
+    const beginAllP = bio.beginPendingAccountCleanupWithSnapshots('https://native.example', {
+      mode: 'all',
+      explicitUserIds: ['user-alice'],
+    });
+    await seqReadPausedP;
+
+    // Foreground visibilitychange triggers drain on both servers while reserve is still uninitialized!
+    expect(await bio.drainPendingAccountCleanups('https://native.example')).toBe('cleaned');
+    // Already-ready op on the other server MUST still drain cleanly.
+    expect(await bio.drainPendingAccountCleanups('https://ready-other.example')).toBe('cleaned');
+    expect(await bio.listSavedAccounts('https://ready-other.example')).toEqual([]);
+
+    // Now Bob logs in AFTER begin(all) started (queues on authSeqQueues behind reserve).
+    let releaseSnapRead!: () => void;
+    const snapGate = new Promise<void>((resolve) => {
+      releaseSnapRead = resolve;
+    });
+    let pauseSnapRead = true;
+    const bobLoginP = bio.runWithServerAuthStorageLock('https://native.example', async () => {
+      await bio.storeAccountCredentials({
+        serverUrl: 'https://native.example',
+        userId: 'user-bob',
+        apiKey: 'bob-key',
+        keyId: 'kid-bob',
+        username: 'bob',
+        displayName: 'Bob',
+      });
+      await bio.switchActiveAccount('https://native.example', 'user-bob');
+    });
+
+    // Release seq read, pause snapshot read momentarily so Bob runs alongside slow snapshot, then finish.
+    pauseSeqRead = false;
+    prefsBehavior.getImpl = async (key: string) => {
+      if (pauseSnapRead && key.startsWith('deck_auth_key_v3:') && (key.includes('user-alice') || key.includes('user-charlie'))) {
+        await snapGate;
+      }
+      return prefsStore.get(key) ?? null;
+    };
+    releaseSeqRead();
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    await bobLoginP;
+    pauseSnapRead = false;
+    prefsBehavior.getImpl = null;
+    releaseSnapRead();
+
+    const beginAllRes = await beginAllP;
+    expect(beginAllRes.cleanupOpId).toBeTruthy();
+    const execAllRes = await bio.runWithServerAuthStorageLock('https://native.example', async () => (
+      bio.executePendingAccountCleanup('https://native.example', {
+        cleanupOpId: beginAllRes.cleanupOpId,
+        mode: 'all',
+        snapshots: beginAllRes.snapshots,
+        allowIndexClear: false,
+        clearActiveSession: false,
+      })
+    ));
+    // Old C & A MUST be evicted; Bob MUST survive!
+    expect(execAllRes).toEqual({ outcome: 'cleaned', preservedCount: 1 });
+    expect((await bio.listSavedAccounts('https://native.example')).map((a) => a.userId)).toEqual(['user-bob']);
+    expect(await bio.getActiveAccountId('https://native.example')).toBe('user-bob');
+
+    // Also prove single-logout path under the same paused seq-read + foreground drain interleaving!
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-dan',
+      apiKey: 'dan-key',
+      keyId: 'kid-dan',
+      username: 'dan',
+      displayName: 'Dan',
+    });
+    vi.resetModules();
+    const singleBio = await import('../src/biometric-auth.js');
+    let releaseSingleSeq!: () => void;
+    const singleSeqGate = new Promise<void>((resolve) => {
+      releaseSingleSeq = resolve;
+    });
+    let pauseSingleSeq = true;
+    let notifySingleSeqPaused!: () => void;
+    const singleSeqPausedP = new Promise<void>((resolve) => {
+      notifySingleSeqPaused = resolve;
+    });
+    prefsBehavior.getImpl = async (key: string) => {
+      if (pauseSingleSeq && key.startsWith('deck_auth_commit_seq_v3:')) {
+        notifySingleSeqPaused();
+        await singleSeqGate;
+      }
+      return prefsStore.get(key) ?? null;
+    };
+    const beginSingleP = singleBio.beginPendingAccountCleanupWithSnapshots('https://native.example', {
+      mode: 'single',
+      targetUserId: 'user-dan',
+      explicitUserIds: ['user-dan'],
+      filterSnapshots: (s) => s.userId === 'user-dan',
+    });
+    await singleSeqPausedP;
+    expect(await singleBio.drainPendingAccountCleanups('https://native.example')).toBe('cleaned');
+    pauseSingleSeq = false;
+    prefsBehavior.getImpl = null;
+    releaseSingleSeq();
+    const singleRes = await beginSingleP;
+    const execSingleRes = await singleBio.runWithServerAuthStorageLock('https://native.example', async () => (
+      singleBio.executePendingAccountCleanup('https://native.example', {
+        cleanupOpId: singleRes.cleanupOpId,
+        mode: 'single',
+        targetUserId: 'user-dan',
+        snapshots: singleRes.snapshots,
+        clearActiveSession: true,
+      })
+    ));
+    expect(execSingleRes).toEqual({ outcome: 'cleaned', preservedCount: 0 });
+    expect((await singleBio.listSavedAccounts('https://native.example')).map((a) => a.userId)).toEqual(['user-bob']);
+    expect(await singleBio.getActiveAccountId('https://native.example')).toBeNull();
+  }, 15_000);
+
+  it('[Round 7 P0-2] legacy seq-less confirmed Push/LA buckets (gen5) still retry after restart 403 + unregister 500, and supersede only on later real confirmation (gen1)', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+
+    const updateTok = 'e'.repeat(64);
+    const serverUrl = 'https://native.example';
+    const userId = 'user-alice';
+    const encodedServer = encodeURIComponent(serverUrl);
+    const encodedUser = encodeURIComponent(userId);
+
+    // Seed exact pre-upgrade e32bfabf8 format: confirmed=true, generation=5, NO lastConfirmedSeq / lastConfirmedAt!
+    prefsStore.set(`deck_push_users_v1:${encodedServer}`, JSON.stringify([userId]));
+    prefsStore.set(
+      `deck_live_activity_target_v1:${encodedServer}:${encodedUser}`,
+      JSON.stringify([{
+        token: updateTok,
+        tokenKind: 'update',
+        bundleId: 'im.codes',
+        serverUrl,
+        userId,
+        generation: 5,
+        confirmed: true,
+      }]),
+    );
+    prefsStore.set(
+      `deck_push_target_v1:${encodedServer}:${encodedUser}`,
+      JSON.stringify({
+        token: 'apns-legacy-tok',
+        platform: 'ios',
+        serverUrl,
+        userId,
+        generation: 5,
+        confirmed: true,
+        updatedAt: 1000,
+      }),
+    );
+
+    const proExt = await import('../src/pro-extension.js');
+    const hasProSpy = vi.spyOn(proExt, 'hasNativeProPlugin').mockReturnValue(true);
+    const getLaSpy = vi.spyOn(proExt, 'getNativeProLiveActivityPushTokens').mockResolvedValue({
+      updateToken: updateTok,
+      bundleId: 'im.codes',
+      locale: 'zh-CN',
+    });
+    const subLaSpy = vi.spyOn(proExt, 'subscribeNativeProLiveActivityToken').mockImplementation(() => () => {});
+
+    try {
+      const bio = await import('../src/biometric-auth.js');
+      const registry = await import('../src/push-token-registry.js');
+      const push = await import('../src/push-notifications.js');
+      const coldSwitch = await import('../src/push-account-switch.js');
+
+      await bio.storeAccountCredentials({
+        serverUrl,
+        userId,
+        apiKey: 'alice-key',
+        keyId: 'kid-alice',
+        username: 'alice',
+        displayName: 'Alice',
+      });
+
+      // After upgrade, cold-start process runs on gen=1 and receives 403 on register (no new confirm).
+      let unregAttempt = 0;
+      let laUnregOkCount = 0;
+      let pushUnregOkCount = 0;
+      fetchMock.mockImplementation(async (url: string) => {
+        const path = new URL(url, serverUrl).pathname;
+        if (path === '/api/push/register' || path === '/api/push/live-activity/register') {
+          return new Response(JSON.stringify({ error: 'forbidden' }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (path === '/api/push/live-activity/unregister') {
+          unregAttempt += 1;
+          if (unregAttempt === 1) {
+            return new Response(JSON.stringify({ error: 'db_error' }), { status: 500 });
+          }
+          laUnregOkCount += 1;
+          return makeJsonResponse({ ok: true });
+        }
+        if (path === '/api/push/unregister') {
+          if (unregAttempt <= 1 && pushUnregOkCount === 0) {
+            // Return 500 on first switch teardown too
+            return new Response(JSON.stringify({ error: 'db_error' }), { status: 500 });
+          }
+          pushUnregOkCount += 1;
+          return makeJsonResponse({ ok: true });
+        }
+        return makeJsonResponse({ ok: true });
+      });
+
+      const initP = push.initPushNotifications('alice-key', serverUrl, userId);
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      pushListeners.registration?.({ value: 'apns-legacy-tok' });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      await initP;
+      await registry.waitForInFlightPushRegistrations();
+
+      // Switch/sign-out fails unregister with 500 -> writes history retry items (from gen=1 / migrated baseline seq=0).
+      await coldSwitch.preparePushNotificationsForAccountSwitch({
+        serverUrl,
+        fromUserId: userId,
+        fromApiKey: 'alice-key',
+        toUserId: 'user-bob',
+        requireConfirmed: true,
+        historyCleanupMode: 'best_effort',
+      });
+
+      // Simulate cold restart after queuing history!
+      vi.resetModules();
+      const coldRegistry = await import('../src/push-token-registry.js');
+      const coldSwitch2 = await import('../src/push-account-switch.js');
+
+      // Pending history MUST remain retryable (NOT suppressed by legacy gen5 > gen1)!
+      const laVisible = await coldRegistry.getRegisteredLiveActivityTargetsWithStatus(serverUrl, userId);
+      const pushVisible = await coldRegistry.getRegisteredPushTargetsWithStatus(serverUrl, userId);
+      expect(laVisible.targets.some((t) => t.token === updateTok && t.cleanupKind === 'history')).toBe(true);
+      expect(pushVisible.targets.some((t) => t.token === 'apns-legacy-tok' && t.cleanupKind === 'history')).toBe(true);
+      for (const item of await coldRegistry.getPendingPushUnregisters(serverUrl)) {
+        expect(await coldRegistry.isHistoryTargetSuperseded(item.targetKind ?? 'push', item)).toBe(false);
+      }
+
+      // Now backend recovers -> background drain MUST execute actual DELETE/unregister and clear legacy gen5 buckets!
+      await coldSwitch2.drainPendingHistoryTargetsForTests(serverUrl);
+      expect(laUnregOkCount).toBe(1);
+      expect(pushUnregOkCount).toBe(1);
+      expect(await coldRegistry.getPendingPushUnregisters(serverUrl)).toEqual([]);
+      expect((await coldRegistry.getRegisteredLiveActivityTargetsWithStatus(serverUrl, userId)).targets).toEqual([]);
+      expect((await coldRegistry.getRegisteredPushTargetsWithStatus(serverUrl, userId)).targets).toEqual([]);
+
+      // Contrast: re-seed legacy gen5 confirmed bucket + gen1 history item, then perform a REAL gen1 confirmation -> MUST supersede!
+      prefsStore.set(
+        `deck_live_activity_target_v1:${encodedServer}:${encodedUser}`,
+        JSON.stringify([{
+          token: updateTok,
+          tokenKind: 'update',
+          bundleId: 'im.codes',
+          serverUrl,
+          userId,
+          generation: 5,
+          confirmed: true,
+        }]),
+      );
+      vi.resetModules();
+      const contrastProExt = await import('../src/pro-extension.js');
+      const contrastHasPro = vi.spyOn(contrastProExt, 'hasNativeProPlugin').mockReturnValue(true);
+      const contrastGetLa = vi.spyOn(contrastProExt, 'getNativeProLiveActivityPushTokens').mockResolvedValue({
+        updateToken: updateTok,
+        bundleId: 'im.codes',
+        locale: 'zh-CN',
+      });
+      const contrastSubLa = vi.spyOn(contrastProExt, 'subscribeNativeProLiveActivityToken').mockImplementation(() => () => {});
+      try {
+        const contrastRegistry = await import('../src/push-token-registry.js');
+        const contrastBio = await import('../src/biometric-auth.js');
+        const contrastPush = await import('../src/push-notifications.js');
+        await contrastBio.storeAccountCredentials({
+          serverUrl,
+          userId,
+          apiKey: 'alice-key-2',
+          keyId: 'kid-alice-2',
+          username: 'alice',
+          displayName: 'Alice',
+        });
+        await contrastRegistry.recordPendingPushUnregister({
+          targetKind: 'live_activity',
+          cleanupKind: 'history',
+          registrationGeneration: 1,
+          registrationConfirmedSeq: 0,
+          liveActivityTokenKind: 'update',
+          bundleId: 'im.codes',
+          serverUrl,
+          userId,
+          token: updateTok,
+          platform: 'ios',
+          apiKey: null,
+          revokeKeyId: null,
+          pushUnregistered: false,
+          keyRevoked: true,
+        });
+        fetchMock.mockImplementation(async (url: string) => {
+          const path = new URL(url, serverUrl).pathname;
+          if (path === '/api/push/live-activity/register' || path === '/api/push/register') {
+            return makeJsonResponse({ ok: true });
+          }
+          return makeJsonResponse({ ok: true });
+        });
+        const contrastInitP = contrastPush.initPushNotifications('alice-key-2', serverUrl, userId);
+        await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+        pushListeners.registration?.({ value: 'apns-legacy-tok' });
+        await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+        await contrastInitP;
+        await contrastRegistry.waitForInFlightPushRegistrations();
+        const laAfterConfirm = await contrastRegistry.getRegisteredLiveActivityTargetsWithStatus(serverUrl, userId);
+        expect(laAfterConfirm.targets.some((t) => t.token === updateTok && t.cleanupKind === 'history')).toBe(false);
+        expect(laAfterConfirm.targets.some((t) => t.token === updateTok && t.confirmed === true && (t.lastConfirmedSeq ?? 0) >= 1)).toBe(true);
+        expect(await contrastRegistry.isHistoryTargetSuperseded('live_activity', {
+          serverUrl,
+          userId,
+          token: updateTok,
+          registrationGeneration: 1,
+          registrationConfirmedSeq: 0,
+          updatedAt: Date.now() + 10_000,
+        })).toBe(true);
+        expect(await contrastRegistry.isHistoryTargetSuperseded('push', {
+          serverUrl,
+          userId,
+          token: 'apns-legacy-tok',
+          registrationGeneration: 1,
+          registrationConfirmedSeq: 0,
+          updatedAt: Date.now() + 10_000,
+        })).toBe(true);
+      } finally {
+        contrastHasPro.mockRestore();
+        contrastGetLa.mockRestore();
+        contrastSubLa.mockRestore();
+      }
+    } finally {
+      hasProSpy.mockRestore();
+      getLaSpy.mockRestore();
+      subLaSpy.mockRestore();
+    }
+  }, 15_000);
 });
