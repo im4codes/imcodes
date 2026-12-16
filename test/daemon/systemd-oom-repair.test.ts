@@ -561,4 +561,114 @@ describe('scripts/restart-daemon.sh systemd patcher safety & OOMPolicy=continue'
     const oneshotMulti = '[Service]\nType=oneshot\nExecStart=/usr/local/bin/custom-prepare\nExecStart=/usr/local/bin/imcodes start --foreground\n';
     expect(runRestartUnitPatch(oneshotMulti).unit).toBe(oneshotMulti);
   });
+
+  it('executes owned_systemd_launch_chain and is_managed_imcodes_unit cleanly under host awk across managed and custom boundary units', () => {
+    const dir = makeTempDir('imcodes-awk-ownership-');
+    const generated = buildPosixUpgradeScript({
+      logFile: join(dir, 'upgrade.log'),
+      scriptDir: dir,
+      statusFile: join(dir, 'status.json'),
+      registryArg: '',
+      pkgSpec: 'imcodes@2.0.0',
+      targetVer: '2.0.0',
+      currentVer: '1.0.0',
+      oldDaemonPid: null,
+      restartCmd: 'true',
+      launchAgentPath: join(dir, 'Library/LaunchAgents/imcodes.daemon.plist'),
+      cleanupAfterSec: 3600,
+      stateDir: join(dir, 'state'),
+      nodeBin: '/usr/bin/node',
+      nodeDir: '/usr/bin',
+      atomicInstallerPath: join(dir, 'staged.mjs'),
+    });
+    const ownedFnStart = generated.indexOf('owned_systemd_launch_chain()');
+    const ownedFnEnd = generated.indexOf('\n}\n', ownedFnStart) + 3;
+    const ownedFn = generated.slice(ownedFnStart, ownedFnEnd);
+    expect(ownedFn).toContain('\\/');
+    expect(ownedFn).toContain('[^\\/]');
+    expect(ownedFn).not.toContain('[/]');
+    expect(ownedFn).not.toContain('[^/]');
+    expect(ownedFn).not.toContain('\\\\/');
+
+    const restartText = readFileSync(join(REPO_ROOT, 'scripts', 'restart-daemon.sh'), 'utf8');
+    const managedFnStart = restartText.indexOf('is_managed_imcodes_unit()');
+    const managedFnEnd = restartText.indexOf('\n  }\n', managedFnStart) + 5;
+    const managedFn = restartText.slice(managedFnStart, managedFnEnd);
+    expect(managedFn).toContain('\\/');
+    expect(managedFn).toContain('[^\\/]');
+    expect(managedFn).not.toContain('[/]');
+    expect(managedFn).not.toContain('[^/]');
+
+    const cases: Array<{ name: string; content: string; expected: boolean }> = [
+      {
+        name: 'bare imcodes binary',
+        content: '[Service]\nExecStart=imcodes start --foreground\n',
+        expected: true,
+      },
+      {
+        name: 'launcher binary',
+        content: '[Service]\nExecStart=/usr/local/bin/imcodes-launch.sh start --foreground\n',
+        expected: true,
+      },
+      {
+        name: 'quoted path with spaces',
+        content: '[Unit]\nDescription=IM.codes Daemon (/home/k/.imcodes-work)\n[Service]\nExecStart="/opt/my app/bin/imcodes-launch.sh" start --foreground\n',
+        expected: true,
+      },
+      {
+        name: 'node with .imcodes path',
+        content: '[Service]\nExecStart=/usr/local/bin/node20 /home/k/.imcodes/pkg/index.js start\n',
+        expected: true,
+      },
+      {
+        name: 'node with imcodes-hyphenated path',
+        content: '[Service]\nExecStart="/opt/node dir/bin/node" "/opt/imcodes-dev/dist/imcodes.js" start --foreground\n',
+        expected: true,
+      },
+      {
+        name: 'trusted desc with dist/src/index.js',
+        content: '[Unit]\nDescription=IM.codes Daemon\n[Service]\nExecStart=/usr/bin/node /srv/work/dist/src/index.js start --foreground\n',
+        expected: true,
+      },
+      {
+        name: 'custom node script rejected',
+        content: '[Service]\nExecStart=/usr/local/bin/node /srv/my-app/index.js start\n',
+        expected: false,
+      },
+      {
+        name: 'extra slash after node rejected',
+        content: '[Unit]\nDescription=IM.codes Daemon\n[Service]\nExecStart=/usr/bin/node/evil /opt/imcodes/dist/src/index.js start --foreground\n',
+        expected: false,
+      },
+      {
+        name: 'untrusted dist/src/index.js without Description rejected',
+        content: '[Service]\nExecStart=/usr/bin/node /srv/other/dist/src/index.js start --foreground\n',
+        expected: false,
+      },
+    ];
+
+    for (const [idx, c] of cases.entries()) {
+      const unitPath = join(dir, `unit-${idx}.service`);
+      writeFileSync(unitPath, c.content, 'utf8');
+      for (const fnBody of [ownedFn, managedFn]) {
+        const fnName = fnBody.startsWith('owned_systemd_launch_chain')
+          ? 'owned_systemd_launch_chain'
+          : 'is_managed_imcodes_unit';
+        let status = 0;
+        let stderr = '';
+        try {
+          execFileSync('bash', ['-c', `${fnBody}\n${fnName} "$1"`, 'bash', unitPath], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+        } catch (err) {
+          const e = err as { status?: number; stderr?: string };
+          status = e.status ?? 1;
+          stderr = e.stderr ?? '';
+        }
+        expect(stderr, `${c.name} (${fnName}) stderr`).toBe('');
+        expect(status, `${c.name} (${fnName}) exit`).toBe(c.expected ? 0 : 1);
+      }
+    }
+  });
 });

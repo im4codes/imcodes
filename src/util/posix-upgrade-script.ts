@@ -708,7 +708,7 @@ owned_systemd_launch_chain() {
       if (rest ~ /^"[^"]+"$/ || rest !~ /[[:space:]]/) {
         prog = rest
         if (prog ~ /^"[^"]+"$/) prog = substr(prog, 2, length(prog) - 2)
-        if (tolower(prog) ~ /(^|[/])(imcodes-launch[.]sh|imcodes)$/) exit 0
+        if (tolower(prog) ~ /(^|\\/)(imcodes-launch[.]sh|imcodes)$/) exit 0
         exit 1
       }
       if (rest ~ /^"[^"]+"[[:space:]]+/) {
@@ -725,10 +725,10 @@ owned_systemd_launch_chain() {
       }
       if (script ~ /^"[^"]+"$/) script = substr(script, 2, length(script) - 2)
       if (script == "" || (script ~ /[[:space:]]/ && rest !~ /"$/)) exit 1
-      if (tolower(bin) !~ /(^|[/])node[^/]*$/) exit 1
+      if (tolower(bin) !~ /(^|\\/)node[^\\/]*$/) exit 1
       ls = tolower(script)
-      if (ls ~ /(^|[/])([.]imcodes|imcodes(-[^/]+)?)[/].*(index[.]js|imcodes([.]js)?)$/ || ls ~ /(^|[/])imcodes([.]js)?$/) exit 0
-      if (trusted_desc && ls ~ /(^|[/])dist[/]src[/]index[.]js$/) exit 0
+      if (ls ~ /(^|\\/)([.]imcodes|imcodes(-[^\\/]+)?)\\/.*(index[.]js|imcodes([.]js)?)$/ || ls ~ /(^|\\/)imcodes([.]js)?$/) exit 0
+      if (trusted_desc && ls ~ /(^|\\/)dist\\/src\\/index[.]js$/) exit 0
       exit 1
     }
   ' "$1"
