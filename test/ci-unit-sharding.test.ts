@@ -121,23 +121,24 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       .filter((f) => daemonSet.has(f));
 
     expect(nonMacExcludedFiles.length).toBeGreaterThanOrEqual(17);
-    expect(agnosticExcludedFiles.length).toBeGreaterThanOrEqual(150);
+    expect(agnosticExcludedFiles.length).toBeGreaterThanOrEqual(380);
     const nonMacSet = new Set(nonMacExcludedFiles);
     expect(agnosticExcludedFiles.filter((f) => nonMacSet.has(f))).toEqual([]);
 
     const excludedFiles = [...new Set([...nonMacExcludedFiles, ...agnosticExcludedFiles])].sort();
-    expect(excludedFiles.length).toBeGreaterThanOrEqual(167);
+    expect(excludedFiles.length).toBeGreaterThanOrEqual(397);
     expect(excludedFiles.filter((f) => coreSet.has(f) || rdSet.has(f))).toEqual([]);
     expect([...coreFiles, ...rdFiles, ...excludedFiles].sort()).toEqual(daemonFiles);
 
     // Safety guard: never exclude real macOS / Darwin / POSIX / SQLite / symlink / git /
-    // chmod / iOS / codesign / StdioClientTransport / fs.watch / Unix-socket tests.
+    // chmod / iOS / codesign / StdioClientTransport / fs.watch / Unix-socket / OS / process /
+    // worker-thread / network server tests.
     for (const file of excludedFiles) {
       expect(file).not.toMatch(/(macos|darwin|posix|\bios\b|aidesk|tmux|sqlite|worktree|launchd|codesign|\bgit\b)/i);
     }
     for (const file of agnosticExcludedFiles) {
       const body = readFileSync(join(REPO_ROOT, file), 'utf8');
-      expect(body).not.toMatch(/(?:from\s+|import\s*\()['"][^'"]*(?:session-store|context-store|transport-queue-store|task-pairs\/store|shared-context-acl-state|skill-resolver|managed-skill-path|memory-short-ref|jsonl-watcher|memory-mcp-server)|node:sqlite|DatabaseSync|StdioClientTransport|createIsolatedSharedContextDb|createSharedContextDb|fs\.watch\b|\bwatch\s*\(|lstatSync|chmodSync|\bchmod\b|symlink|realpath|net\.createServer|\bspawnSync\b|\bexecSync\b/);
+      expect(body).not.toMatch(/(?:from\s+|import\s*\()['"](?:node:)?(?:os|child_process|net|dgram|tls|http|https|sqlite|worker_threads)['"]|(?:from\s+|import\s*\()['"][^'"]*(?:session-store|context-store|transport-queue-store|task-pairs\/store|shared-context-acl-state|skill-resolver|managed-skill-path|memory-short-ref|jsonl-watcher|memory-mcp-server)|process\.platform|process\.arch|WebSocketServer|\bmkdtemp|\btmpdir|\bhomedir|DatabaseSync|StdioClientTransport|createIsolatedSharedContextDb|createSharedContextDb|fs\.watch\b|\bwatch\s*\(|lstatSync|chmodSync|\bchmod\b|symlink|realpath|net\.createServer|http\.createServer|\bspawnSync\b|\bexecSync\b|\bspawn\s*\(|\bexecFile\b/);
     }
     for (const file of nonMacExcludedFiles) {
       expect(file).toMatch(/(?:^|\/)(?:windows|linux)-|\/linux-remote-desktop\//i);
@@ -190,7 +191,9 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       'test/capability/skill-transfer-archive.test.ts',
       'test/daemon/task-pairs/git-init.test.ts',
       'test/store/session-store-sqlite.test.ts',
+      'test/daemon/systemd-oom-repair.test.ts',
       'test/util/posix-atomic-upgrade.test.ts',
+      'test/util/posix-upgrade-launch-chain.test.ts',
       'test/node/macos-user-session.test.ts',
       'test/shared/macos-daemon-launch.test.ts',
       'test/shared/macos-full-disk-access.test.ts',
