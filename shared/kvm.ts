@@ -105,7 +105,69 @@ export const KVM_LIMITS = {
   MAX_VIEWER_SESSION_ID_CHARS: 128,
   MAX_ERROR_MESSAGE_CHARS: 512,
   MAX_IMAGE_DIMENSION: 8_192,
+  MIN_BITRATE_KBPS: 64,
+  MAX_BITRATE_KBPS: 50_000,
 } as const;
+
+export const KVM_VIDEO_CODEC = {
+  AUTO: 'auto',
+  MJPEG: 'mjpeg',
+  H264: 'h264',
+} as const;
+
+export type KvmVideoCodec = typeof KVM_VIDEO_CODEC[keyof typeof KVM_VIDEO_CODEC];
+
+export const KVM_VIDEO_CODECS = [
+  KVM_VIDEO_CODEC.AUTO,
+  KVM_VIDEO_CODEC.MJPEG,
+  KVM_VIDEO_CODEC.H264,
+] as const;
+
+export const KVM_FRAME_MIME_TYPE = {
+  JPEG: 'image/jpeg',
+  H264: 'video/h264',
+} as const;
+
+export type KvmFrameMimeType = typeof KVM_FRAME_MIME_TYPE[keyof typeof KVM_FRAME_MIME_TYPE];
+
+export const KVM_FRAME_MIME_TYPES = [
+  KVM_FRAME_MIME_TYPE.JPEG,
+  KVM_FRAME_MIME_TYPE.H264,
+] as const;
+
+export const KVM_ENCODER_BACKEND = {
+  MJPEG_PASSTHROUGH: 'mjpeg_passthrough',
+  FFMPEG_V4L2M2M: 'ffmpeg_v4l2m2m',
+  FFMPEG_VAAPI: 'ffmpeg_vaapi',
+  FFMPEG_QSV: 'ffmpeg_qsv',
+  FFMPEG_VIDEOTOOLBOX: 'ffmpeg_videotoolbox',
+  FFMPEG_LIBX264: 'ffmpeg_libx264',
+  FFMPEG_OPENH264: 'ffmpeg_openh264',
+} as const;
+
+export type KvmEncoderBackend = typeof KVM_ENCODER_BACKEND[keyof typeof KVM_ENCODER_BACKEND];
+
+export const KVM_ENCODER_BACKENDS = [
+  KVM_ENCODER_BACKEND.MJPEG_PASSTHROUGH,
+  KVM_ENCODER_BACKEND.FFMPEG_V4L2M2M,
+  KVM_ENCODER_BACKEND.FFMPEG_VAAPI,
+  KVM_ENCODER_BACKEND.FFMPEG_QSV,
+  KVM_ENCODER_BACKEND.FFMPEG_VIDEOTOOLBOX,
+  KVM_ENCODER_BACKEND.FFMPEG_LIBX264,
+  KVM_ENCODER_BACKEND.FFMPEG_OPENH264,
+] as const;
+
+export const KVM_PERFORMANCE_TIER = {
+  CONSTRAINED: 'constrained',
+  STANDARD: 'standard',
+} as const;
+
+export type KvmPerformanceTier = typeof KVM_PERFORMANCE_TIER[keyof typeof KVM_PERFORMANCE_TIER];
+
+export const KVM_PERFORMANCE_TIERS = [
+  KVM_PERFORMANCE_TIER.CONSTRAINED,
+  KVM_PERFORMANCE_TIER.STANDARD,
+] as const;
 
 export const KVM_HID_EVENT = {
   MOUSE_MOVE_ABS: 'mouse_move_abs',
@@ -264,6 +326,10 @@ export interface KvmStartMessage {
   requestId?: string;
   fps?: number;
   idleFps?: number;
+  codec?: KvmVideoCodec;
+  maxWidth?: number;
+  maxHeight?: number;
+  maxBitrateKbps?: number;
 }
 
 export interface KvmStopMessage {
@@ -282,13 +348,16 @@ export interface KvmStateMessage {
   width?: number;
   height?: number;
   fps?: number;
+  codec?: KvmVideoCodec;
+  encoder?: KvmEncoderBackend;
+  performanceTier?: KvmPerformanceTier;
   error?: KvmErrorCode;
   message?: string;
 }
 
 export interface KvmFrameMessage {
   type: typeof KVM_MSG.FRAME;
-  mimeType: 'image/jpeg';
+  mimeType: KvmFrameMimeType;
   data: string;
   seq: number;
   timestampMs: number;
@@ -296,6 +365,8 @@ export interface KvmFrameMessage {
   height?: number;
   viewerId?: string;
   heartbeat?: boolean;
+  keyframe?: boolean;
+  codec?: KvmVideoCodec;
 }
 
 export type KvmHidPayload =
@@ -404,6 +475,10 @@ export type KvmValidationResult<T> = { ok: true; value: T } | { ok: false; error
 
 const VALID_CAPABILITIES = new Set<string>(KVM_CAPABILITIES);
 const VALID_BACKENDS = new Set<string>(KVM_BACKENDS);
+const VALID_VIDEO_CODECS = new Set<string>(KVM_VIDEO_CODECS);
+const VALID_FRAME_MIME_TYPES = new Set<string>(KVM_FRAME_MIME_TYPES);
+const VALID_ENCODER_BACKENDS = new Set<string>(KVM_ENCODER_BACKENDS);
+const VALID_PERFORMANCE_TIERS = new Set<string>(KVM_PERFORMANCE_TIERS);
 const VALID_STREAM_STATES = new Set<string>(Object.values(KVM_STREAM_STATE));
 const VALID_ERRORS = new Set<string>(Object.values(KVM_ERROR));
 const VALID_MOUSE_BUTTONS = new Set<string>(Object.values(KVM_MOUSE_BUTTON));
@@ -452,6 +527,22 @@ export function isKvmCapability(value: unknown): value is KvmCapability {
 
 export function isKvmBackend(value: unknown): value is KvmBackend {
   return typeof value === 'string' && VALID_BACKENDS.has(value);
+}
+
+export function isKvmVideoCodec(value: unknown): value is KvmVideoCodec {
+  return typeof value === 'string' && VALID_VIDEO_CODECS.has(value);
+}
+
+export function isKvmFrameMimeType(value: unknown): value is KvmFrameMimeType {
+  return typeof value === 'string' && VALID_FRAME_MIME_TYPES.has(value);
+}
+
+export function isKvmEncoderBackend(value: unknown): value is KvmEncoderBackend {
+  return typeof value === 'string' && VALID_ENCODER_BACKENDS.has(value);
+}
+
+export function isKvmPerformanceTier(value: unknown): value is KvmPerformanceTier {
+  return typeof value === 'string' && VALID_PERFORMANCE_TIERS.has(value);
 }
 
 /**
@@ -693,6 +784,24 @@ export function validateKvmInboundMessage(
           return { ok: false, error: 'invalid_idleFps' };
         }
       }
+      if (raw.codec !== undefined && !isKvmVideoCodec(raw.codec)) {
+        return { ok: false, error: 'invalid_codec' };
+      }
+      if (raw.maxWidth !== undefined && !isValidImageDimension(raw.maxWidth)) {
+        return { ok: false, error: 'invalid_maxWidth' };
+      }
+      if (raw.maxHeight !== undefined && !isValidImageDimension(raw.maxHeight)) {
+        return { ok: false, error: 'invalid_maxHeight' };
+      }
+      if (
+        raw.maxBitrateKbps !== undefined
+        && (typeof raw.maxBitrateKbps !== 'number'
+          || !Number.isInteger(raw.maxBitrateKbps)
+          || raw.maxBitrateKbps < KVM_LIMITS.MIN_BITRATE_KBPS
+          || raw.maxBitrateKbps > KVM_LIMITS.MAX_BITRATE_KBPS)
+      ) {
+        return { ok: false, error: 'invalid_maxBitrateKbps' };
+      }
       return {
         ok: true,
         value: {
@@ -701,6 +810,10 @@ export function validateKvmInboundMessage(
           ...(raw.requestId !== undefined ? { requestId: raw.requestId } : {}),
           ...(raw.fps !== undefined ? { fps: raw.fps } : {}),
           ...(raw.idleFps !== undefined ? { idleFps: raw.idleFps } : {}),
+          ...(raw.codec !== undefined ? { codec: raw.codec } : {}),
+          ...(raw.maxWidth !== undefined ? { maxWidth: raw.maxWidth } : {}),
+          ...(raw.maxHeight !== undefined ? { maxHeight: raw.maxHeight } : {}),
+          ...(raw.maxBitrateKbps !== undefined ? { maxBitrateKbps: raw.maxBitrateKbps } : {}),
         },
       };
     }
@@ -799,14 +912,22 @@ export function validateKvmOutboundMessage(
       if (raw.height !== undefined && !isValidImageDimension(raw.height)) {
         return { ok: false, error: 'invalid_dimensions' };
       }
-      if (
-        raw.fps !== undefined
+      if (raw.fps !== undefined
         && (typeof raw.fps !== 'number'
           || !Number.isInteger(raw.fps)
           || raw.fps < KVM_LIMITS.MIN_FPS
           || raw.fps > KVM_LIMITS.MAX_FPS)
       ) {
         return { ok: false, error: 'invalid_fps' };
+      }
+      if (raw.codec !== undefined && !isKvmVideoCodec(raw.codec)) {
+        return { ok: false, error: 'invalid_codec' };
+      }
+      if (raw.encoder !== undefined && !isKvmEncoderBackend(raw.encoder)) {
+        return { ok: false, error: 'invalid_encoder' };
+      }
+      if (raw.performanceTier !== undefined && !isKvmPerformanceTier(raw.performanceTier)) {
+        return { ok: false, error: 'invalid_performanceTier' };
       }
       if (raw.error !== undefined && (typeof raw.error !== 'string' || !VALID_ERRORS.has(raw.error))) {
         return { ok: false, error: 'invalid_error' };
@@ -829,13 +950,16 @@ export function validateKvmOutboundMessage(
           ...(raw.width !== undefined ? { width: raw.width as number } : {}),
           ...(raw.height !== undefined ? { height: raw.height as number } : {}),
           ...(raw.fps !== undefined ? { fps: raw.fps as number } : {}),
+          ...(raw.codec !== undefined ? { codec: raw.codec } : {}),
+          ...(raw.encoder !== undefined ? { encoder: raw.encoder } : {}),
+          ...(raw.performanceTier !== undefined ? { performanceTier: raw.performanceTier } : {}),
           ...(raw.error !== undefined ? { error: raw.error as KvmErrorCode } : {}),
           ...(raw.message !== undefined ? { message: raw.message } : {}),
         },
       };
     }
     case KVM_MSG.FRAME: {
-      if (raw.mimeType !== 'image/jpeg') return { ok: false, error: 'invalid_mimeType' };
+      if (!isKvmFrameMimeType(raw.mimeType)) return { ok: false, error: 'invalid_mimeType' };
       if (
         typeof raw.data !== 'string'
         || raw.data.length === 0
@@ -867,11 +991,25 @@ export function validateKvmOutboundMessage(
       if (raw.heartbeat !== undefined && typeof raw.heartbeat !== 'boolean') {
         return { ok: false, error: 'invalid_heartbeat' };
       }
+      if (raw.keyframe !== undefined && typeof raw.keyframe !== 'boolean') {
+        return { ok: false, error: 'invalid_keyframe' };
+      }
+      if (raw.codec !== undefined) {
+        if (!isKvmVideoCodec(raw.codec)) {
+          return { ok: false, error: 'invalid_codec' };
+        }
+        if (
+          (raw.codec === KVM_VIDEO_CODEC.MJPEG && raw.mimeType !== KVM_FRAME_MIME_TYPE.JPEG)
+          || (raw.codec === KVM_VIDEO_CODEC.H264 && raw.mimeType !== KVM_FRAME_MIME_TYPE.H264)
+        ) {
+          return { ok: false, error: 'invalid_codec' };
+        }
+      }
       return {
         ok: true,
         value: {
           type: KVM_MSG.FRAME,
-          mimeType: 'image/jpeg',
+          mimeType: raw.mimeType,
           data: raw.data,
           seq: raw.seq,
           timestampMs: raw.timestampMs,
@@ -879,6 +1017,8 @@ export function validateKvmOutboundMessage(
           ...(raw.height !== undefined ? { height: raw.height as number } : {}),
           ...(raw.viewerId !== undefined ? { viewerId: raw.viewerId as string } : {}),
           ...(raw.heartbeat !== undefined ? { heartbeat: raw.heartbeat as boolean } : {}),
+          ...(raw.keyframe !== undefined ? { keyframe: raw.keyframe as boolean } : {}),
+          ...(raw.codec !== undefined ? { codec: raw.codec } : {}),
         },
       };
     }

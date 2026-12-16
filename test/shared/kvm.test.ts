@@ -8,7 +8,11 @@ import {
   KVM_BACKENDS,
   KVM_CAPABILITIES,
   KVM_CAPABILITY,
+  KVM_ENCODER_BACKEND,
+  KVM_ENCODER_BACKENDS,
   KVM_ERROR,
+  KVM_FRAME_MIME_TYPE,
+  KVM_FRAME_MIME_TYPES,
   KVM_HID_EVENT,
   KVM_INBOUND_MESSAGE_TYPES,
   KVM_INPUT_STATE,
@@ -21,9 +25,17 @@ import {
   KVM_OCU_TOOL,
   KVM_OCU_TOOLS,
   KVM_OUTBOUND_MESSAGE_TYPES,
+  KVM_PERFORMANCE_TIER,
+  KVM_PERFORMANCE_TIERS,
   KVM_STREAM_STATE,
+  KVM_VIDEO_CODEC,
+  KVM_VIDEO_CODECS,
   isKvmBackend,
   isKvmCapability,
+  isKvmEncoderBackend,
+  isKvmFrameMimeType,
+  isKvmPerformanceTier,
+  isKvmVideoCodec,
   isValidKvmMsdImageName,
   isValidKvmMsdImageUrl,
   normalizeHidCoordinateToAbs,
@@ -358,6 +370,172 @@ describe('shared/kvm protocol contract', () => {
     expect(intConsts.get('KVM_LIMIT_MAX_REQUEST_ID_CHARS')).toBe(KVM_LIMITS.MAX_REQUEST_ID_CHARS);
     expect(intConsts.get('KVM_LIMIT_MAX_VIEWER_SESSION_ID_CHARS')).toBe(KVM_LIMITS.MAX_VIEWER_SESSION_ID_CHARS);
     expect(intConsts.get('KVM_LIMIT_MAX_IMAGE_DIMENSION')).toBe(KVM_LIMITS.MAX_IMAGE_DIMENSION);
+    expect(intConsts.get('KVM_LIMIT_MIN_BITRATE_KBPS')).toBe(KVM_LIMITS.MIN_BITRATE_KBPS);
+    expect(intConsts.get('KVM_LIMIT_MAX_BITRATE_KBPS')).toBe(KVM_LIMITS.MAX_BITRATE_KBPS);
+
+    expect(strConsts.get('KVM_VIDEO_CODEC_AUTO')).toBe(KVM_VIDEO_CODEC.AUTO);
+    expect(strConsts.get('KVM_VIDEO_CODEC_MJPEG')).toBe(KVM_VIDEO_CODEC.MJPEG);
+    expect(strConsts.get('KVM_VIDEO_CODEC_H264')).toBe(KVM_VIDEO_CODEC.H264);
+    expect(strConsts.get('KVM_FRAME_MIME_JPEG')).toBe(KVM_FRAME_MIME_TYPE.JPEG);
+    expect(strConsts.get('KVM_FRAME_MIME_H264')).toBe(KVM_FRAME_MIME_TYPE.H264);
+    expect(strConsts.get('KVM_ENCODER_BACKEND_MJPEG_PASSTHROUGH')).toBe(KVM_ENCODER_BACKEND.MJPEG_PASSTHROUGH);
+    expect(strConsts.get('KVM_ENCODER_BACKEND_FFMPEG_V4L2M2M')).toBe(KVM_ENCODER_BACKEND.FFMPEG_V4L2M2M);
+    expect(strConsts.get('KVM_ENCODER_BACKEND_FFMPEG_VAAPI')).toBe(KVM_ENCODER_BACKEND.FFMPEG_VAAPI);
+    expect(strConsts.get('KVM_ENCODER_BACKEND_FFMPEG_QSV')).toBe(KVM_ENCODER_BACKEND.FFMPEG_QSV);
+    expect(strConsts.get('KVM_ENCODER_BACKEND_FFMPEG_VIDEOTOOLBOX')).toBe(KVM_ENCODER_BACKEND.FFMPEG_VIDEOTOOLBOX);
+    expect(strConsts.get('KVM_ENCODER_BACKEND_FFMPEG_LIBX264')).toBe(KVM_ENCODER_BACKEND.FFMPEG_LIBX264);
+    expect(strConsts.get('KVM_ENCODER_BACKEND_FFMPEG_OPENH264')).toBe(KVM_ENCODER_BACKEND.FFMPEG_OPENH264);
+    expect(strConsts.get('KVM_PERFORMANCE_TIER_CONSTRAINED')).toBe(KVM_PERFORMANCE_TIER.CONSTRAINED);
+    expect(strConsts.get('KVM_PERFORMANCE_TIER_STANDARD')).toBe(KVM_PERFORMANCE_TIER.STANDARD);
+  });
+
+  it('validates H.264 codec, encoder backend, performance tier, and preserves legacy MJPEG defaults', () => {
+    expect(KVM_VIDEO_CODECS).toEqual(['auto', 'mjpeg', 'h264']);
+    expect(KVM_FRAME_MIME_TYPES).toEqual(['image/jpeg', 'video/h264']);
+    expect(KVM_ENCODER_BACKENDS).toEqual([
+      'mjpeg_passthrough',
+      'ffmpeg_v4l2m2m',
+      'ffmpeg_vaapi',
+      'ffmpeg_qsv',
+      'ffmpeg_videotoolbox',
+      'ffmpeg_libx264',
+      'ffmpeg_openh264',
+    ]);
+    expect(KVM_PERFORMANCE_TIERS).toEqual(['constrained', 'standard']);
+    expect(isKvmVideoCodec(KVM_VIDEO_CODEC.H264)).toBe(true);
+    expect(isKvmVideoCodec('vp9')).toBe(false);
+    expect(isKvmFrameMimeType(KVM_FRAME_MIME_TYPE.H264)).toBe(true);
+    expect(isKvmFrameMimeType('image/png')).toBe(false);
+    expect(isKvmEncoderBackend(KVM_ENCODER_BACKEND.FFMPEG_LIBX264)).toBe(true);
+    expect(isKvmEncoderBackend('x265')).toBe(false);
+    expect(isKvmPerformanceTier(KVM_PERFORMANCE_TIER.CONSTRAINED)).toBe(true);
+    expect(isKvmPerformanceTier('ultra')).toBe(false);
+
+    // Legacy start without codec/maxWidth/maxHeight/maxBitrateKbps remains valid
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.START,
+      viewerId: 'legacy-viewer',
+    })).toEqual({
+      ok: true,
+      value: { type: KVM_MSG.START, viewerId: 'legacy-viewer' },
+    });
+
+    // Extended start with H.264 caps
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.START,
+      viewerId: 'h264-viewer',
+      codec: KVM_VIDEO_CODEC.H264,
+      maxWidth: 1280,
+      maxHeight: 720,
+      maxBitrateKbps: 400,
+    })).toEqual({
+      ok: true,
+      value: {
+        type: KVM_MSG.START,
+        viewerId: 'h264-viewer',
+        codec: KVM_VIDEO_CODEC.H264,
+        maxWidth: 1280,
+        maxHeight: 720,
+        maxBitrateKbps: 400,
+      },
+    });
+
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.START,
+      viewerId: 'bad-codec',
+      codec: 'hevc',
+    })).toMatchObject({ ok: false, error: 'invalid_codec' });
+
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.START,
+      viewerId: 'bad-width',
+      maxWidth: 0,
+    })).toMatchObject({ ok: false, error: 'invalid_maxWidth' });
+
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.START,
+      viewerId: 'bad-height',
+      maxHeight: KVM_LIMITS.MAX_IMAGE_DIMENSION + 1,
+    })).toMatchObject({ ok: false, error: 'invalid_maxHeight' });
+
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.START,
+      viewerId: 'bad-bitrate',
+      maxBitrateKbps: KVM_LIMITS.MIN_BITRATE_KBPS - 1,
+    })).toMatchObject({ ok: false, error: 'invalid_maxBitrateKbps' });
+
+    // Outbound kvm.state with codec/encoder/performanceTier
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264],
+      backend: KVM_BACKEND.ONEKVM,
+      codec: KVM_VIDEO_CODEC.H264,
+      encoder: KVM_ENCODER_BACKEND.FFMPEG_LIBX264,
+      performanceTier: KVM_PERFORMANCE_TIER.CONSTRAINED,
+      width: 1280,
+      height: 720,
+      fps: 5,
+    })).toMatchObject({
+      ok: true,
+      value: {
+        codec: KVM_VIDEO_CODEC.H264,
+        encoder: KVM_ENCODER_BACKEND.FFMPEG_LIBX264,
+        performanceTier: KVM_PERFORMANCE_TIER.CONSTRAINED,
+      },
+    });
+
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      capabilities: [KVM_CAPABILITY.AIKVM],
+      encoder: 'bad_encoder',
+    })).toMatchObject({ ok: false, error: 'invalid_encoder' });
+
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      capabilities: [KVM_CAPABILITY.AIKVM],
+      performanceTier: 'bad_tier',
+    })).toMatchObject({ ok: false, error: 'invalid_performanceTier' });
+
+    // Outbound kvm.frame with video/h264 + keyframe + codec
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.H264,
+      data: Buffer.from('\x00\x00\x00\x01\x65idr').toString('base64'),
+      seq: 2,
+      timestampMs: 1_700_000_000_500,
+      width: 1280,
+      height: 720,
+      keyframe: true,
+      codec: KVM_VIDEO_CODEC.H264,
+    })).toMatchObject({
+      ok: true,
+      value: {
+        mimeType: 'video/h264',
+        keyframe: true,
+        codec: 'h264',
+      },
+    });
+
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.H264,
+      data: Buffer.from('nal').toString('base64'),
+      seq: 3,
+      timestampMs: 1_700_000_000_600,
+      keyframe: 'yes',
+    })).toMatchObject({ ok: false, error: 'invalid_keyframe' });
+
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.H264,
+      data: Buffer.from('nal').toString('base64'),
+      seq: 4,
+      timestampMs: 1_700_000_000_700,
+      codec: KVM_VIDEO_CODEC.MJPEG,
+    })).toMatchObject({ ok: false, error: 'invalid_codec' });
   });
 
   it('counts multi-byte CJK and surrogate-pair emoji by UTF-16 code units across CHARS fields', () => {

@@ -1,5 +1,6 @@
 pub mod atx;
 pub mod driver;
+pub mod encoder;
 pub mod hid;
 pub mod kvmd_driver;
 pub mod msd;
@@ -10,6 +11,7 @@ mod tests;
 use crate::computer_use::ComputerUseResultPayload;
 use atx::KvmAtxController;
 use driver::{create_kvm_driver, KvmConfig, KvmDriver, KvmProbeResult};
+use encoder::KvmEncoderOptions;
 use hid::KvmHidController;
 use msd::KvmMsdController;
 use serde_json::{json, Map, Value};
@@ -70,6 +72,26 @@ pub const KVM_LIMIT_MAX_REQUEST_ID_CHARS: usize = 128;
 pub const KVM_LIMIT_MAX_VIEWER_SESSION_ID_CHARS: usize = 128;
 pub const KVM_LIMIT_MAX_ERROR_MESSAGE_CHARS: usize = 512;
 pub const KVM_LIMIT_MAX_IMAGE_DIMENSION: u32 = 8_192;
+pub const KVM_LIMIT_MIN_BITRATE_KBPS: u32 = 64;
+pub const KVM_LIMIT_MAX_BITRATE_KBPS: u32 = 50_000;
+
+pub const KVM_VIDEO_CODEC_AUTO: &str = "auto";
+pub const KVM_VIDEO_CODEC_MJPEG: &str = "mjpeg";
+pub const KVM_VIDEO_CODEC_H264: &str = "h264";
+
+pub const KVM_FRAME_MIME_JPEG: &str = "image/jpeg";
+pub const KVM_FRAME_MIME_H264: &str = "video/h264";
+
+pub const KVM_ENCODER_BACKEND_MJPEG_PASSTHROUGH: &str = "mjpeg_passthrough";
+pub const KVM_ENCODER_BACKEND_FFMPEG_V4L2M2M: &str = "ffmpeg_v4l2m2m";
+pub const KVM_ENCODER_BACKEND_FFMPEG_VAAPI: &str = "ffmpeg_vaapi";
+pub const KVM_ENCODER_BACKEND_FFMPEG_QSV: &str = "ffmpeg_qsv";
+pub const KVM_ENCODER_BACKEND_FFMPEG_VIDEOTOOLBOX: &str = "ffmpeg_videotoolbox";
+pub const KVM_ENCODER_BACKEND_FFMPEG_LIBX264: &str = "ffmpeg_libx264";
+pub const KVM_ENCODER_BACKEND_FFMPEG_OPENH264: &str = "ffmpeg_openh264";
+
+pub const KVM_PERFORMANCE_TIER_CONSTRAINED: &str = "constrained";
+pub const KVM_PERFORMANCE_TIER_STANDARD: &str = "standard";
 
 pub const KVM_HID_EVENT_MOUSE_MOVE_ABS: &str = "mouse_move_abs";
 pub const KVM_HID_EVENT_MOUSE_MOVE: &str = "mouse_move";
@@ -202,11 +224,22 @@ impl KvmPlugin {
     }
 
     pub fn from_config(config: KvmConfig) -> Self {
+        let encoder_opts = KvmEncoderOptions {
+            ffmpeg_path: config.ffmpeg_path.clone(),
+            allow_constrained_1080p: config.allow_constrained_1080p,
+        };
         let driver = create_kvm_driver(config);
-        Self::from_driver(driver)
+        Self::from_driver_with_encoder_opts(driver, encoder_opts)
     }
 
     pub fn from_driver(driver: Arc<dyn KvmDriver>) -> Self {
+        Self::from_driver_with_encoder_opts(driver, KvmEncoderOptions::default())
+    }
+
+    pub fn from_driver_with_encoder_opts(
+        driver: Arc<dyn KvmDriver>,
+        encoder_opts: KvmEncoderOptions,
+    ) -> Self {
         let conn_gen = Arc::new(AtomicU64::new(0));
         let hid_gen = Arc::new(AtomicU64::new(0));
         let (conn_watch_tx, _) = watch::channel(0u64);
@@ -215,11 +248,12 @@ impl KvmPlugin {
             Arc::clone(&conn_gen),
             Arc::clone(&hid_gen),
         ));
-        let video = Arc::new(KvmVideoController::new_with_controllers(
+        let video = Arc::new(KvmVideoController::new_with_controllers_and_encoder(
             Arc::clone(&driver),
             Arc::clone(&conn_gen),
             Arc::clone(&hid_gen),
             Some(Arc::clone(&hid)),
+            encoder_opts,
         ));
         let msd = Arc::new(KvmMsdController::new(Arc::clone(&driver)));
         let atx = Arc::new(KvmAtxController::new(Arc::clone(&driver)));
@@ -326,21 +360,49 @@ impl KvmPlugin {
     }
 
     pub async fn probe_capabilities(&self) -> KvmProbeResult {
-        let _guard = self.probe_lock.lock().await;
-        let next = self.driver.probe().await;
-        let changed = if let Ok(mut cur) = self.probed.write() {
-            if *cur != next {
-                *cur = next.clone();
-                true
+        let mut next = {
+            let _guard = self.probe_lock.lock().await;
+            let mut res = self.driver.probe().await;
+            if res.available && res.video_mjpeg && !res.video_h264 && self.video.is_h264_probed() {
+                res.video_h264 = self.video.cached_h264_available();
+            }
+            let changed = if let Ok(mut cur) = self.probed.write() {
+                if *cur != res {
+                    *cur = res.clone();
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
+            };
+            if changed {
+                let next_gen = self.cap_watch_tx.borrow().wrapping_add(1);
+                let _ = self.cap_watch_tx.send(next_gen);
             }
-        } else {
-            false
+            res
         };
-        if changed {
-            let next_gen = self.cap_watch_tx.borrow().wrapping_add(1);
-            let _ = self.cap_watch_tx.send(next_gen);
+
+        if next.available && next.video_mjpeg && !next.video_h264 && !self.video.is_h264_probed()
+        {
+            let h264_ok = self.video.probe_h264_available().await;
+            if h264_ok {
+                next.video_h264 = true;
+                let changed = if let Ok(mut cur) = self.probed.write() {
+                    if cur.available && cur.video_mjpeg && !cur.video_h264 {
+                        cur.video_h264 = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    let next_gen = self.cap_watch_tx.borrow().wrapping_add(1);
+                    let _ = self.cap_watch_tx.send(next_gen);
+                }
+            }
         }
         next
     }
@@ -397,6 +459,7 @@ impl KvmPlugin {
                         "state": KVM_STREAM_STATE_IDLE,
                         "capabilities": probed.to_capability_vec(),
                         "viewerCount": loop_this.video.viewer_count().await,
+                        "performanceTier": loop_this.video.performance_tier_str(),
                     });
                     if let (Some(backend), Some(obj)) =
                         (probed.backend.as_deref(), state_msg.as_object_mut())

@@ -1,0 +1,1410 @@
+use super::{
+    KVM_ENCODER_BACKEND_FFMPEG_LIBX264, KVM_ENCODER_BACKEND_FFMPEG_OPENH264,
+    KVM_ENCODER_BACKEND_FFMPEG_QSV, KVM_ENCODER_BACKEND_FFMPEG_V4L2M2M,
+    KVM_ENCODER_BACKEND_FFMPEG_VAAPI, KVM_ENCODER_BACKEND_FFMPEG_VIDEOTOOLBOX,
+    KVM_ENCODER_BACKEND_MJPEG_PASSTHROUGH, KVM_FRAME_MIME_H264, KVM_FRAME_MIME_JPEG,
+    KVM_LIMIT_MAX_BITRATE_KBPS, KVM_LIMIT_MAX_FPS, KVM_LIMIT_MAX_FRAME_BYTES,
+    KVM_LIMIT_MAX_IMAGE_DIMENSION, KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MIN_FPS,
+    KVM_PERFORMANCE_TIER_CONSTRAINED, KVM_PERFORMANCE_TIER_STANDARD, KVM_VIDEO_CODEC_AUTO,
+    KVM_VIDEO_CODEC_H264, KVM_VIDEO_CODEC_MJPEG,
+};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinHandle;
+
+pub const LOW_MEMORY_THRESHOLD_MIB: u64 = 120;
+pub const CONSTRAINED_MEM_TOTAL_THRESHOLD_MIB: u64 = 1_536;
+pub const CONSTRAINED_SW_MAX_FPS: u64 = 5;
+pub const CONSTRAINED_SW_MAX_BITRATE_KBPS: u32 = 400;
+pub const CONSTRAINED_SW_THREADS: usize = 2;
+pub const CONSTRAINED_SW_MAX_WIDTH: u32 = 1_280;
+pub const CONSTRAINED_SW_MAX_HEIGHT: u32 = 720;
+pub const STANDARD_SW_MAX_FPS: u64 = 10;
+pub const STANDARD_MAX_WIDTH: u32 = 1_920;
+pub const STANDARD_MAX_HEIGHT: u32 = 1_080;
+pub const ENCODE_LATENCY_OVERLOAD_FACTOR: f64 = 1.5;
+
+const PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
+const DEFAULT_STDERR_TAIL_BYTES: usize = 1_024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvmVideoCodec {
+    Auto,
+    Mjpeg,
+    H264,
+}
+
+impl KvmVideoCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => KVM_VIDEO_CODEC_AUTO,
+            Self::Mjpeg => KVM_VIDEO_CODEC_MJPEG,
+            Self::H264 => KVM_VIDEO_CODEC_H264,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            KVM_VIDEO_CODEC_AUTO => Some(Self::Auto),
+            KVM_VIDEO_CODEC_MJPEG => Some(Self::Mjpeg),
+            KVM_VIDEO_CODEC_H264 => Some(Self::H264),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvmFrameMimeType {
+    Jpeg,
+    H264,
+}
+
+impl KvmFrameMimeType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Jpeg => KVM_FRAME_MIME_JPEG,
+            Self::H264 => KVM_FRAME_MIME_H264,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvmEncoderBackend {
+    MjpegPassthrough,
+    FfmpegV4l2m2m,
+    FfmpegVaapi,
+    FfmpegQsv,
+    FfmpegVideotoolbox,
+    FfmpegLibx264,
+    FfmpegOpenh264,
+}
+
+impl KvmEncoderBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MjpegPassthrough => KVM_ENCODER_BACKEND_MJPEG_PASSTHROUGH,
+            Self::FfmpegV4l2m2m => KVM_ENCODER_BACKEND_FFMPEG_V4L2M2M,
+            Self::FfmpegVaapi => KVM_ENCODER_BACKEND_FFMPEG_VAAPI,
+            Self::FfmpegQsv => KVM_ENCODER_BACKEND_FFMPEG_QSV,
+            Self::FfmpegVideotoolbox => KVM_ENCODER_BACKEND_FFMPEG_VIDEOTOOLBOX,
+            Self::FfmpegLibx264 => KVM_ENCODER_BACKEND_FFMPEG_LIBX264,
+            Self::FfmpegOpenh264 => KVM_ENCODER_BACKEND_FFMPEG_OPENH264,
+        }
+    }
+
+    pub fn is_hardware(self) -> bool {
+        matches!(
+            self,
+            Self::FfmpegV4l2m2m
+                | Self::FfmpegVaapi
+                | Self::FfmpegQsv
+                | Self::FfmpegVideotoolbox
+        )
+    }
+
+    pub fn ffmpeg_encoder_name(self) -> Option<&'static str> {
+        match self {
+            Self::MjpegPassthrough => None,
+            Self::FfmpegV4l2m2m => Some("h264_v4l2m2m"),
+            Self::FfmpegVaapi => Some("h264_vaapi"),
+            Self::FfmpegQsv => Some("h264_qsv"),
+            Self::FfmpegVideotoolbox => Some("h264_videotoolbox"),
+            Self::FfmpegLibx264 => Some("libx264"),
+            Self::FfmpegOpenh264 => Some("libopenh264"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvmPerformanceTier {
+    Constrained,
+    Standard,
+}
+
+impl KvmPerformanceTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Constrained => KVM_PERFORMANCE_TIER_CONSTRAINED,
+            Self::Standard => KVM_PERFORMANCE_TIER_STANDARD,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostProfile {
+    pub cpu_cores: usize,
+    pub arch: String,
+    pub mem_total_mib: Option<u64>,
+    pub mem_available_mib: Option<u64>,
+}
+
+impl HostProfile {
+    pub fn probe() -> Self {
+        let cpu_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let arch = crate::config::runtime_arch().to_string();
+        let (mem_total_mib, mem_available_mib) = read_proc_meminfo();
+        Self {
+            cpu_cores,
+            arch,
+            mem_total_mib,
+            mem_available_mib,
+        }
+    }
+
+    pub fn is_hardware_constrained(&self) -> bool {
+        let arch_lc = self.arch.to_ascii_lowercase();
+        let is_constrained_arch = matches!(
+            arch_lc.as_str(),
+            "armv7" | "armv7l" | "arm" | "armhf"
+        );
+        let is_low_cores = self.cpu_cores <= 2;
+        let is_low_ram = self
+            .mem_total_mib
+            .is_some_and(|mib| mib <= CONSTRAINED_MEM_TOTAL_THRESHOLD_MIB);
+        is_constrained_arch || is_low_cores || is_low_ram
+    }
+}
+
+pub fn parse_proc_meminfo(raw: &str) -> (Option<u64>, Option<u64>) {
+    let mut mem_total_mib = None;
+    let mut mem_available_mib = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            mem_total_mib = parse_meminfo_kib_to_mib(rest);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            mem_available_mib = parse_meminfo_kib_to_mib(rest);
+        }
+    }
+    (mem_total_mib, mem_available_mib)
+}
+
+fn parse_meminfo_kib_to_mib(raw: &str) -> Option<u64> {
+    let num_str = raw.split_whitespace().next()?;
+    let kib = num_str.parse::<u64>().ok()?;
+    Some(kib / 1024)
+}
+
+pub fn read_proc_meminfo() -> (Option<u64>, Option<u64>) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
+            return parse_proc_meminfo(&raw);
+        }
+    }
+    (None, None)
+}
+
+pub fn read_mem_available_mib() -> Option<u64> {
+    read_proc_meminfo().1
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KvmEncoderOptions {
+    pub ffmpeg_path: Option<String>,
+    pub allow_constrained_1080p: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeviceProbeEnv {
+    pub v4l2_nodes: Vec<PathBuf>,
+    pub vaapi_render_nodes: Vec<PathBuf>,
+    pub is_macos: bool,
+}
+
+impl DeviceProbeEnv {
+    pub fn probe_host() -> Self {
+        let mut v4l2_nodes = Vec::new();
+        let mut vaapi_render_nodes = Vec::new();
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(entries) = std::fs::read_dir("/dev") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if let Some(suffix) = name_str.strip_prefix("video") {
+                        if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+                            v4l2_nodes.push(entry.path());
+                        }
+                    }
+                }
+            }
+            v4l2_nodes.sort();
+            if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str.starts_with("renderD") {
+                        vaapi_render_nodes.push(entry.path());
+                    }
+                }
+            }
+            vaapi_render_nodes.sort();
+        }
+        Self {
+            v4l2_nodes,
+            vaapi_render_nodes,
+            is_macos: cfg!(target_os = "macos"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfmpegCapabilities {
+    pub ffmpeg_bin: Option<String>,
+    pub selected_h264: Option<KvmEncoderBackend>,
+    pub available_h264_encoders: Vec<KvmEncoderBackend>,
+    pub vaapi_device: Option<String>,
+}
+
+impl Default for FfmpegCapabilities {
+    fn default() -> Self {
+        Self {
+            ffmpeg_bin: None,
+            selected_h264: None,
+            available_h264_encoders: Vec::new(),
+            vaapi_device: None,
+        }
+    }
+}
+
+impl FfmpegCapabilities {
+    pub fn is_h264_available(&self) -> bool {
+        self.ffmpeg_bin.is_some() && self.selected_h264.is_some()
+    }
+}
+
+const CANDIDATE_H264_ENCODERS: &[KvmEncoderBackend] = &[
+    KvmEncoderBackend::FfmpegV4l2m2m,
+    KvmEncoderBackend::FfmpegVaapi,
+    KvmEncoderBackend::FfmpegQsv,
+    KvmEncoderBackend::FfmpegVideotoolbox,
+    KvmEncoderBackend::FfmpegLibx264,
+    KvmEncoderBackend::FfmpegOpenh264,
+];
+
+pub fn parse_ffmpeg_encoders_output(raw: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('V') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(flags) = parts.next() else {
+            continue;
+        };
+        if flags.len() != 6
+            || !flags
+                .chars()
+                .all(|c| matches!(c, 'V' | 'F' | 'S' | 'X' | 'B' | 'D' | '.'))
+        {
+            continue;
+        }
+        if let Some(name) = parts.next() {
+            if !name.is_empty()
+                && name != "="
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+pub fn select_best_h264_backend(
+    listed_encoders: &[String],
+    env: &DeviceProbeEnv,
+) -> Option<KvmEncoderBackend> {
+    select_working_h264_backends(listed_encoders, env, |_| true)
+        .into_iter()
+        .next()
+}
+
+pub fn select_working_h264_backends<F>(
+    listed_encoders: &[String],
+    env: &DeviceProbeEnv,
+    mut smoke_ok: F,
+) -> Vec<KvmEncoderBackend>
+where
+    F: FnMut(KvmEncoderBackend) -> bool,
+{
+    let mut available = Vec::new();
+    for &backend in CANDIDATE_H264_ENCODERS {
+        let Some(enc_name) = backend.ffmpeg_encoder_name() else {
+            continue;
+        };
+        if !listed_encoders.iter().any(|n| n == enc_name) {
+            continue;
+        }
+        let device_precondition_ok = match backend {
+            KvmEncoderBackend::FfmpegV4l2m2m => !env.v4l2_nodes.is_empty(),
+            KvmEncoderBackend::FfmpegVaapi => !env.vaapi_render_nodes.is_empty(),
+            KvmEncoderBackend::FfmpegQsv => !cfg!(target_os = "linux") || !env.vaapi_render_nodes.is_empty(),
+            KvmEncoderBackend::FfmpegVideotoolbox => env.is_macos,
+            KvmEncoderBackend::FfmpegLibx264 | KvmEncoderBackend::FfmpegOpenh264 => true,
+            KvmEncoderBackend::MjpegPassthrough => false,
+        };
+        if !device_precondition_ok {
+            continue;
+        }
+        if smoke_ok(backend) {
+            available.push(backend);
+        }
+    }
+    available
+}
+
+pub fn resolve_ffmpeg_executable(explicit: Option<&str>) -> Option<String> {
+    if let Some(raw) = explicit {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+            return None;
+        }
+        let path = Path::new(trimmed);
+        if path.components().count() > 1 {
+            if path.is_file() {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+        return find_in_path_or_defaults(trimmed);
+    }
+    find_in_path_or_defaults("ffmpeg")
+}
+
+fn find_in_path_or_defaults(bin_name: &str) -> Option<String> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().to_string());
+            }
+            #[cfg(windows)]
+            {
+                let exe = dir.join(format!("{bin_name}.exe"));
+                if exe.is_file() {
+                    return Some(exe.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    for fallback in [
+        "/usr/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/opt/homebrew/bin/ffmpeg",
+    ] {
+        if bin_name == "ffmpeg" && Path::new(fallback).is_file() {
+            return Some(fallback.to_string());
+        }
+    }
+    None
+}
+
+async fn run_command_with_timeout(
+    mut cmd: Command,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+) -> Option<(bool, Vec<u8>)> {
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if stdin_payload.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin_opt = child.stdin.take();
+    if let (Some(mut stdin), Some(bytes)) = (stdin_opt.take(), stdin_payload) {
+        let write_res = tokio::time::timeout(timeout, async move {
+            let _ = stdin.write_all(bytes).await;
+            let _ = stdin.flush().await;
+            drop(stdin);
+        })
+        .await;
+        if write_res.is_err() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return None;
+        }
+    }
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => Some((out.status.success(), out.stdout)),
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
+async fn smoke_probe_encoder(
+    ffmpeg_bin: &str,
+    backend: KvmEncoderBackend,
+    vaapi_device: Option<&str>,
+) -> bool {
+    let Some(enc_name) = backend.ffmpeg_encoder_name() else {
+        return false;
+    };
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    if backend == KvmEncoderBackend::FfmpegVaapi {
+        if let Some(dev) = vaapi_device {
+            args.push("-vaapi_device".into());
+            args.push(dev.to_string());
+        }
+    }
+    args.extend([
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-s".into(),
+        "128x128".into(),
+        "-i".into(),
+        "pipe:0".into(),
+        "-frames:v".into(),
+        "1".into(),
+    ]);
+    if backend == KvmEncoderBackend::FfmpegVaapi {
+        args.extend(["-vf".into(), "format=nv12,hwupload".into()]);
+    }
+    args.extend([
+        "-c:v".into(),
+        enc_name.to_string(),
+        "-threads".into(),
+        "1".into(),
+        "-f".into(),
+        "h264".into(),
+        "pipe:1".into(),
+    ]);
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(&args);
+    let dummy_yuv420 = vec![0u8; 128 * 128 * 3 / 2];
+    matches!(
+        run_command_with_timeout(cmd, Some(&dummy_yuv420), PROBE_TIMEOUT).await,
+        Some((true, out)) if !out.is_empty()
+    )
+}
+
+pub async fn probe_ffmpeg_capabilities(
+    opts: &KvmEncoderOptions,
+    env: &DeviceProbeEnv,
+) -> FfmpegCapabilities {
+    let Some(ffmpeg_bin) = resolve_ffmpeg_executable(opts.ffmpeg_path.as_deref()) else {
+        return FfmpegCapabilities::default();
+    };
+    let mut list_cmd = Command::new(&ffmpeg_bin);
+    list_cmd.args(["-hide_banner", "-encoders"]);
+    let Some((true, stdout)) = run_command_with_timeout(list_cmd, None, PROBE_TIMEOUT).await else {
+        return FfmpegCapabilities::default();
+    };
+    let listed = parse_ffmpeg_encoders_output(&String::from_utf8_lossy(&stdout));
+    let vaapi_device = env
+        .vaapi_render_nodes
+        .first()
+        .map(|p| p.to_string_lossy().to_string());
+
+    let prefiltered = select_working_h264_backends(&listed, env, |_| true);
+    let probes = prefiltered.iter().map(|&backend| {
+        let bin = ffmpeg_bin.clone();
+        let vaapi = vaapi_device.clone();
+        async move {
+            let ok = smoke_probe_encoder(&bin, backend, vaapi.as_deref()).await;
+            (backend, ok)
+        }
+    });
+    let results = futures_util::future::join_all(probes).await;
+    let available_h264_encoders: Vec<KvmEncoderBackend> = results
+        .into_iter()
+        .filter_map(|(b, ok)| if ok { Some(b) } else { None })
+        .collect();
+    let selected_h264 = available_h264_encoders.first().copied();
+    FfmpegCapabilities {
+        ffmpeg_bin: Some(ffmpeg_bin),
+        selected_h264,
+        available_h264_encoders,
+        vaapi_device,
+    }
+}
+
+const SYSTEM_PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+pub async fn probe_host_system_ffmpeg_cached(opts: &KvmEncoderOptions) -> FfmpegCapabilities {
+    if opts.ffmpeg_path.is_some() {
+        let env = DeviceProbeEnv::probe_host();
+        return probe_ffmpeg_capabilities(opts, &env).await;
+    }
+    static CACHE: OnceLock<Mutex<Option<(Instant, FfmpegCapabilities)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().await;
+    if let Some((probed_at, ref caps)) = *guard {
+        if probed_at.elapsed() < SYSTEM_PROBE_CACHE_TTL {
+            return caps.clone();
+        }
+    }
+    let env = DeviceProbeEnv::probe_host();
+    let caps = probe_ffmpeg_capabilities(opts, &env).await;
+    *guard = Some((Instant::now(), caps.clone()));
+    caps
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncoderPlan {
+    pub codec: KvmVideoCodec,
+    pub backend: KvmEncoderBackend,
+    pub performance_tier: KvmPerformanceTier,
+    pub fps: u64,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_bitrate_kbps: u32,
+    pub threads: Option<usize>,
+    pub vaapi_device: Option<String>,
+}
+
+pub fn compute_encoder_plan(
+    host: &HostProfile,
+    caps: &FfmpegCapabilities,
+    requested_codec: Option<KvmVideoCodec>,
+    requested_fps: u64,
+    requested_max_width: Option<u32>,
+    requested_max_height: Option<u32>,
+    requested_max_bitrate_kbps: Option<u32>,
+    allow_constrained_1080p: bool,
+) -> EncoderPlan {
+    let host_constrained = host.is_hardware_constrained();
+    let clamped_req_fps = requested_fps.clamp(KVM_LIMIT_MIN_FPS, KVM_LIMIT_MAX_FPS);
+    let wants_h264 = matches!(
+        requested_codec,
+        Some(KvmVideoCodec::Auto | KvmVideoCodec::H264)
+    );
+
+    let selected_h264 = if wants_h264 && caps.is_h264_available() {
+        caps.selected_h264
+    } else {
+        None
+    };
+
+    let Some(backend) = selected_h264 else {
+        return EncoderPlan {
+            codec: KvmVideoCodec::Mjpeg,
+            backend: KvmEncoderBackend::MjpegPassthrough,
+            performance_tier: if host_constrained {
+                KvmPerformanceTier::Constrained
+            } else {
+                KvmPerformanceTier::Standard
+            },
+            fps: clamped_req_fps,
+            max_width: requested_max_width
+                .unwrap_or(STANDARD_MAX_WIDTH)
+                .clamp(64, KVM_LIMIT_MAX_IMAGE_DIMENSION),
+            max_height: requested_max_height
+                .unwrap_or(STANDARD_MAX_HEIGHT)
+                .clamp(64, KVM_LIMIT_MAX_IMAGE_DIMENSION),
+            max_bitrate_kbps: requested_max_bitrate_kbps
+                .unwrap_or(2_000)
+                .clamp(KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MAX_BITRATE_KBPS),
+            threads: None,
+            vaapi_device: None,
+        };
+    };
+
+    if backend.is_hardware() {
+        let cap_bitrate = 8_000u32;
+        return EncoderPlan {
+            codec: KvmVideoCodec::H264,
+            backend,
+            performance_tier: KvmPerformanceTier::Standard,
+            fps: clamped_req_fps.min(KVM_LIMIT_MAX_FPS),
+            max_width: even_dim(
+                requested_max_width
+                    .map(|w| w.min(STANDARD_MAX_WIDTH))
+                    .unwrap_or(STANDARD_MAX_WIDTH),
+            ),
+            max_height: even_dim(
+                requested_max_height
+                    .map(|h| h.min(STANDARD_MAX_HEIGHT))
+                    .unwrap_or(STANDARD_MAX_HEIGHT),
+            ),
+            max_bitrate_kbps: requested_max_bitrate_kbps
+                .map(|b| b.min(cap_bitrate))
+                .unwrap_or(2_000)
+                .clamp(KVM_LIMIT_MIN_BITRATE_KBPS, cap_bitrate),
+            threads: None,
+            vaapi_device: if backend == KvmEncoderBackend::FfmpegVaapi {
+                caps.vaapi_device.clone()
+            } else {
+                None
+            },
+        };
+    }
+
+    if host_constrained {
+        let ceiling_w = if allow_constrained_1080p {
+            STANDARD_MAX_WIDTH
+        } else {
+            CONSTRAINED_SW_MAX_WIDTH
+        };
+        let ceiling_h = if allow_constrained_1080p {
+            STANDARD_MAX_HEIGHT
+        } else {
+            CONSTRAINED_SW_MAX_HEIGHT
+        };
+        return EncoderPlan {
+            codec: KvmVideoCodec::H264,
+            backend,
+            performance_tier: KvmPerformanceTier::Constrained,
+            fps: clamped_req_fps.min(CONSTRAINED_SW_MAX_FPS),
+            max_width: even_dim(
+                requested_max_width
+                    .map(|w| w.min(ceiling_w))
+                    .unwrap_or(ceiling_w),
+            ),
+            max_height: even_dim(
+                requested_max_height
+                    .map(|h| h.min(ceiling_h))
+                    .unwrap_or(ceiling_h),
+            ),
+            max_bitrate_kbps: requested_max_bitrate_kbps
+                .map(|b| b.min(CONSTRAINED_SW_MAX_BITRATE_KBPS))
+                .unwrap_or(CONSTRAINED_SW_MAX_BITRATE_KBPS)
+                .clamp(KVM_LIMIT_MIN_BITRATE_KBPS, CONSTRAINED_SW_MAX_BITRATE_KBPS),
+            threads: Some(CONSTRAINED_SW_THREADS),
+            vaapi_device: None,
+        };
+    }
+
+    let threads = (host.cpu_cores / 2).max(2).min(4);
+    let cap_bitrate = 4_000u32;
+    EncoderPlan {
+        codec: KvmVideoCodec::H264,
+        backend,
+        performance_tier: KvmPerformanceTier::Standard,
+        fps: clamped_req_fps.min(STANDARD_SW_MAX_FPS),
+        max_width: even_dim(
+            requested_max_width
+                .map(|w| w.min(STANDARD_MAX_WIDTH))
+                .unwrap_or(STANDARD_MAX_WIDTH),
+        ),
+        max_height: even_dim(
+            requested_max_height
+                .map(|h| h.min(STANDARD_MAX_HEIGHT))
+                .unwrap_or(STANDARD_MAX_HEIGHT),
+        ),
+        max_bitrate_kbps: requested_max_bitrate_kbps
+            .map(|b| b.min(cap_bitrate))
+            .unwrap_or(1_500)
+            .clamp(KVM_LIMIT_MIN_BITRATE_KBPS, cap_bitrate),
+        threads: Some(threads),
+        vaapi_device: None,
+    }
+}
+
+fn even_dim(v: u32) -> u32 {
+    (v.max(64)) & !1
+}
+
+pub fn build_ffmpeg_args(plan: &EncoderPlan) -> Vec<String> {
+    let Some(enc_name) = plan.backend.ffmpeg_encoder_name() else {
+        return Vec::new();
+    };
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "warning".to_string(),
+        "-fflags".to_string(),
+        "nobuffer".to_string(),
+        "-flags".to_string(),
+        "low_delay".to_string(),
+        "-probesize".to_string(),
+        "32".to_string(),
+        "-analyzeduration".to_string(),
+        "0".to_string(),
+        "-fpsprobesize".to_string(),
+        "0".to_string(),
+    ];
+    if plan.backend == KvmEncoderBackend::FfmpegVaapi {
+        if let Some(ref dev) = plan.vaapi_device {
+            args.push("-vaapi_device".to_string());
+            args.push(dev.clone());
+        }
+    }
+    args.extend([
+        "-f".to_string(),
+        "image2pipe".to_string(),
+        "-vcodec".to_string(),
+        "mjpeg".to_string(),
+        "-framerate".to_string(),
+        plan.fps.max(1).to_string(),
+        "-i".to_string(),
+        "pipe:0".to_string(),
+    ]);
+
+    let scale_expr = if plan.max_height.saturating_mul(16) >= plan.max_width.saturating_mul(9) {
+        format!("scale='min({},iw)':-2", plan.max_width)
+    } else {
+        format!(
+            "scale='min({},iw)':'min({},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            plan.max_width, plan.max_height
+        )
+    };
+    if plan.backend == KvmEncoderBackend::FfmpegVaapi {
+        args.extend(["-vf".to_string(), format!("{scale_expr},format=nv12,hwupload")]);
+    } else {
+        args.extend([
+            "-vf".to_string(),
+            scale_expr,
+            "-pix_fmt".to_string(),
+            "yuv420p".to_string(),
+        ]);
+    }
+
+    let gop = (plan.fps.max(1) * 2).clamp(2, 30);
+    let br = format!("{}k", plan.max_bitrate_kbps);
+    let buf = format!("{}k", plan.max_bitrate_kbps.saturating_mul(2));
+
+    args.extend(["-c:v".to_string(), enc_name.to_string()]);
+    match plan.backend {
+        KvmEncoderBackend::FfmpegLibx264 => {
+            if let Some(t) = plan.threads {
+                args.extend(["-threads".to_string(), t.to_string()]);
+            }
+            args.extend([
+                "-preset".to_string(),
+                "ultrafast".to_string(),
+                "-tune".to_string(),
+                "zerolatency".to_string(),
+                "-profile:v".to_string(),
+                "baseline".to_string(),
+                "-g".to_string(),
+                gop.to_string(),
+                "-keyint_min".to_string(),
+                gop.to_string(),
+                "-b:v".to_string(),
+                br.clone(),
+                "-maxrate".to_string(),
+                br,
+                "-bufsize".to_string(),
+                buf,
+            ]);
+        }
+        KvmEncoderBackend::FfmpegOpenh264 => {
+            if let Some(t) = plan.threads {
+                args.extend(["-threads".to_string(), t.to_string()]);
+            }
+            args.extend([
+                "-g".to_string(),
+                gop.to_string(),
+                "-b:v".to_string(),
+                br.clone(),
+                "-maxrate".to_string(),
+                br,
+            ]);
+        }
+        KvmEncoderBackend::FfmpegVideotoolbox => {
+            args.extend([
+                "-realtime".to_string(),
+                "true".to_string(),
+                "-g".to_string(),
+                gop.to_string(),
+                "-b:v".to_string(),
+                br.clone(),
+                "-maxrate".to_string(),
+                br,
+            ]);
+        }
+        KvmEncoderBackend::FfmpegV4l2m2m
+        | KvmEncoderBackend::FfmpegVaapi
+        | KvmEncoderBackend::FfmpegQsv => {
+            args.extend([
+                "-g".to_string(),
+                gop.to_string(),
+                "-b:v".to_string(),
+                br.clone(),
+                "-maxrate".to_string(),
+                br,
+            ]);
+        }
+        KvmEncoderBackend::MjpegPassthrough => {}
+    }
+
+    args.extend([
+        "-an".to_string(),
+        "-sn".to_string(),
+        "-dn".to_string(),
+        "-flush_packets".to_string(),
+        "1".to_string(),
+        "-f".to_string(),
+        "h264".to_string(),
+        "pipe:1".to_string(),
+    ]);
+    args
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnexBAccessUnit {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct AnnexBAccessUnitParser {
+    stream_buf: Vec<u8>,
+    current_au: Vec<u8>,
+    au_has_vcl: bool,
+    au_is_keyframe: bool,
+    au_has_sps: bool,
+    au_has_pps: bool,
+    cached_sps: Option<Vec<u8>>,
+    cached_pps: Option<Vec<u8>>,
+}
+
+impl AnnexBAccessUnitParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<AnnexBAccessUnit>, String> {
+        if chunk.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.stream_buf.extend_from_slice(chunk);
+        if self.stream_buf.len() > KVM_LIMIT_MAX_FRAME_BYTES * 2 {
+            self.stream_buf.clear();
+            return Err("Annex-B stream buffer overflow".to_string());
+        }
+
+        let mut emitted = Vec::new();
+        let Some(first_sc) = find_start_code(&self.stream_buf, 0) else {
+            // Retain trailing up to 3 bytes in case a 4-byte start code spans chunks.
+            if self.stream_buf.len() > 3 {
+                let drop_len = self.stream_buf.len() - 3;
+                self.stream_buf.drain(..drop_len);
+            }
+            return Ok(emitted);
+        };
+        if first_sc.offset > 0 {
+            self.stream_buf.drain(..first_sc.offset);
+        }
+
+        loop {
+            let Some(sc0) = find_start_code(&self.stream_buf, 0) else {
+                break;
+            };
+            let nal_start = sc0.offset + sc0.len;
+            let Some(sc1) = find_start_code(&self.stream_buf, nal_start) else {
+                break;
+            };
+            let full_nal = self.stream_buf[sc0.offset..sc1.offset].to_vec();
+            self.stream_buf.drain(..sc1.offset);
+            self.ingest_nal(full_nal, sc0.len, &mut emitted);
+        }
+        Ok(emitted)
+    }
+
+    pub fn flush(&mut self) -> Option<AnnexBAccessUnit> {
+        if let Some(sc0) = find_start_code(&self.stream_buf, 0) {
+            if sc0.offset + sc0.len < self.stream_buf.len() {
+                let full_nal = self.stream_buf.drain(sc0.offset..).collect::<Vec<u8>>();
+                self.stream_buf.clear();
+                let mut emitted = Vec::new();
+                self.ingest_nal(full_nal, sc0.len, &mut emitted);
+                if let Some(last) = self.take_current_au() {
+                    if emitted.is_empty() {
+                        return Some(last);
+                    }
+                    // If ingest_nal flushed an earlier AU and opened another, return the older and stash shouldn't happen in flush
+                    self.current_au = last.data;
+                    self.au_is_keyframe = last.keyframe;
+                    self.au_has_vcl = true;
+                }
+                return emitted.into_iter().next();
+            }
+        }
+        self.stream_buf.clear();
+        self.take_current_au()
+    }
+
+    pub fn flush_all(&mut self) -> Vec<AnnexBAccessUnit> {
+        let mut out = Vec::new();
+        if let Some(sc0) = find_start_code(&self.stream_buf, 0) {
+            if sc0.offset + sc0.len < self.stream_buf.len() {
+                let full_nal = self.stream_buf.drain(sc0.offset..).collect::<Vec<u8>>();
+                self.stream_buf.clear();
+                self.ingest_nal(full_nal, sc0.len, &mut out);
+            }
+        }
+        self.stream_buf.clear();
+        if let Some(last) = self.take_current_au() {
+            out.push(last);
+        }
+        out
+    }
+
+    pub fn has_pending_data(&self) -> bool {
+        !self.stream_buf.is_empty() || self.au_has_vcl
+    }
+
+    /// Flushes any complete trailing NAL/Access Unit when the stdout pipe pauses between
+    /// low-latency frames (preserving cached SPS/PPS for subsequent keyframes).
+    pub fn flush_idle(&mut self) -> Vec<AnnexBAccessUnit> {
+        let mut out = Vec::new();
+        if let Some(sc0) = find_start_code(&self.stream_buf, 0) {
+            if sc0.offset + sc0.len < self.stream_buf.len() {
+                let full_nal = self.stream_buf.drain(sc0.offset..).collect::<Vec<u8>>();
+                self.stream_buf.clear();
+                self.ingest_nal(full_nal, sc0.len, &mut out);
+            }
+        }
+        if self.au_has_vcl {
+            if let Some(au) = self.take_current_au() {
+                out.push(au);
+            }
+        }
+        out
+    }
+
+    fn ingest_nal(&mut self, full_nal: Vec<u8>, start_code_len: usize, out: &mut Vec<AnnexBAccessUnit>) {
+        if full_nal.len() <= start_code_len {
+            return;
+        }
+        let nal_body = &full_nal[start_code_len..];
+        let nal_type = nal_body[0] & 0x1F;
+        let is_vcl = matches!(nal_type, 1..=5);
+        let first_mb_zero = nal_body.len() > 1 && (nal_body[1] & 0x80) != 0;
+
+        let starts_new_au = self.au_has_vcl
+            && match nal_type {
+                // AUD, SPS, PPS, SEI after VCL always begin the next access unit.
+                6 | 7 | 8 | 9 => true,
+                // Primary slice (first_mb_in_slice == 0) starts a new frame; keep multi-slice frame together.
+                1..=5 => first_mb_zero || nal_body.len() == 1,
+                _ => false,
+            };
+
+        if starts_new_au {
+            if let Some(au) = self.take_current_au() {
+                out.push(au);
+            }
+        }
+
+        match nal_type {
+            7 => {
+                self.cached_sps = Some(full_nal.clone());
+                self.au_has_sps = true;
+            }
+            8 => {
+                self.cached_pps = Some(full_nal.clone());
+                self.au_has_pps = true;
+            }
+            5 => {
+                // Ensure every IDR Access Unit carries SPS/PPS if the encoder only emitted them once.
+                if !self.au_has_sps {
+                    if let Some(ref sps) = self.cached_sps {
+                        self.current_au.extend_from_slice(sps);
+                        self.au_has_sps = true;
+                    }
+                }
+                if !self.au_has_pps {
+                    if let Some(ref pps) = self.cached_pps {
+                        self.current_au.extend_from_slice(pps);
+                        self.au_has_pps = true;
+                    }
+                }
+                self.au_is_keyframe = true;
+            }
+            _ => {}
+        }
+
+        if is_vcl {
+            self.au_has_vcl = true;
+        }
+        self.current_au.extend_from_slice(&full_nal);
+    }
+
+    fn take_current_au(&mut self) -> Option<AnnexBAccessUnit> {
+        if !self.au_has_vcl || self.current_au.is_empty() {
+            return None;
+        }
+        let data = std::mem::take(&mut self.current_au);
+        let keyframe = self.au_is_keyframe;
+        self.au_has_vcl = false;
+        self.au_is_keyframe = false;
+        self.au_has_sps = false;
+        self.au_has_pps = false;
+        if data.len() > KVM_LIMIT_MAX_FRAME_BYTES {
+            return None;
+        }
+        Some(AnnexBAccessUnit { data, keyframe })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StartCodeMatch {
+    offset: usize,
+    len: usize,
+}
+
+fn find_start_code(buf: &[u8], from: usize) -> Option<StartCodeMatch> {
+    if from + 3 > buf.len() {
+        return None;
+    }
+    let mut i = from;
+    while i + 2 < buf.len() {
+        if buf[i] == 0x00 && buf[i + 1] == 0x00 {
+            if i + 3 < buf.len() && buf[i + 2] == 0x00 && buf[i + 3] == 0x01 {
+                return Some(StartCodeMatch { offset: i, len: 4 });
+            }
+            if buf[i + 2] == 0x01 {
+                return Some(StartCodeMatch { offset: i, len: 3 });
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverloadDecision {
+    Ok,
+    StepDown { new_fps: u64, reason: String },
+    TripCircuitBreaker { reason: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct OverloadMonitor {
+    current_fps: u64,
+    ema_encode_ms: Option<f64>,
+    samples: usize,
+    slow_streak: u32,
+    low_mem_streak: u32,
+    step_downs: u32,
+}
+
+impl OverloadMonitor {
+    pub fn new(initial_fps: u64) -> Self {
+        Self {
+            current_fps: initial_fps.max(1),
+            ema_encode_ms: None,
+            samples: 0,
+            slow_streak: 0,
+            low_mem_streak: 0,
+            step_downs: 0,
+        }
+    }
+
+    pub fn current_fps(&self) -> u64 {
+        self.current_fps
+    }
+
+    pub fn ema_encode_ms(&self) -> Option<f64> {
+        self.ema_encode_ms
+    }
+
+    pub fn step_down_fps(fps: u64) -> Option<u64> {
+        match fps {
+            0..=1 => None,
+            2 => Some(1),
+            3..=5 => Some(2),
+            6..=10 => Some(5),
+            n => Some((n / 2).max(5)),
+        }
+    }
+
+    pub fn record_encode_duration(&mut self, duration: Duration) -> OverloadDecision {
+        let ms = duration.as_secs_f64() * 1_000.0;
+        let next_ema = match self.ema_encode_ms {
+            Some(prev) => prev * 0.6 + ms * 0.4,
+            None => ms,
+        };
+        self.ema_encode_ms = Some(next_ema);
+        self.samples += 1;
+
+        let frame_interval_ms = 1_000.0 / (self.current_fps.max(1) as f64);
+        if self.samples >= 2 && next_ema > frame_interval_ms * ENCODE_LATENCY_OVERLOAD_FACTOR {
+            self.slow_streak += 1;
+            if self.slow_streak >= 2 {
+                self.slow_streak = 0;
+                return self.step_down_or_trip(format!(
+                    "FFmpeg H.264 encode avg {:.0}ms exceeded 1.5x frame interval ({:.0}ms)",
+                    next_ema, frame_interval_ms
+                ));
+            }
+        } else {
+            self.slow_streak = 0;
+        }
+        OverloadDecision::Ok
+    }
+
+    pub fn record_mem_available(&mut self, mem_available_mib: Option<u64>) -> OverloadDecision {
+        let Some(avail) = mem_available_mib else {
+            self.low_mem_streak = 0;
+            return OverloadDecision::Ok;
+        };
+        if avail < LOW_MEMORY_THRESHOLD_MIB {
+            self.low_mem_streak += 1;
+            return self.step_down_or_trip(format!(
+                "MemAvailable {avail} MiB below {LOW_MEMORY_THRESHOLD_MIB} MiB threshold"
+            ));
+        }
+        self.low_mem_streak = 0;
+        OverloadDecision::Ok
+    }
+
+    fn step_down_or_trip(&mut self, reason: String) -> OverloadDecision {
+        if self.step_downs >= 2 {
+            return OverloadDecision::TripCircuitBreaker { reason };
+        }
+        if let Some(next_fps) = Self::step_down_fps(self.current_fps) {
+            self.current_fps = next_fps;
+            self.step_downs += 1;
+            self.ema_encode_ms = None;
+            self.samples = 0;
+            OverloadDecision::StepDown {
+                new_fps: next_fps,
+                reason,
+            }
+        } else {
+            OverloadDecision::TripCircuitBreaker { reason }
+        }
+    }
+}
+
+pub enum EncoderOutputEvent {
+    AccessUnit {
+        au: AnnexBAccessUnit,
+        encode_duration: Option<Duration>,
+    },
+    Failed(String),
+}
+
+pub struct FfmpegEncoderProcess {
+    child: Option<Child>,
+    pid: Option<u32>,
+    stdin: Option<ChildStdin>,
+    in_flight_times: VecDeque<Instant>,
+    stdout_task: Option<JoinHandle<()>>,
+    stderr_task: Option<JoinHandle<()>>,
+    pub out_rx: mpsc::Receiver<EncoderOutputEvent>,
+}
+
+impl FfmpegEncoderProcess {
+    pub fn spawn(ffmpeg_bin: &str, args: &[String]) -> Result<Self, String> {
+        let mut cmd = Command::new(ffmpeg_bin);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn ffmpeg: {e}"))?;
+        let pid = child.id();
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to acquire ffmpeg stdin".to_string())?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to acquire ffmpeg stdout".to_string())?;
+        let mut stderr = child.stderr.take();
+
+        let (out_tx, out_rx) = mpsc::channel::<EncoderOutputEvent>(16);
+
+        let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let stderr_tail_writer = std::sync::Arc::clone(&stderr_tail);
+        let stderr_task = tokio::spawn(async move {
+            if let Some(ref mut err_reader) = stderr {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = err_reader.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    if let Ok(mut guard) = stderr_tail_writer.lock() {
+                        guard.push_str(&chunk);
+                        if guard.len() > DEFAULT_STDERR_TAIL_BYTES {
+                            let trim = guard.len() - DEFAULT_STDERR_TAIL_BYTES;
+                            guard.drain(..trim);
+                        }
+                    }
+                }
+            }
+        });
+
+        let stdout_task = tokio::spawn(async move {
+            let mut parser = AnnexBAccessUnitParser::new();
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                let read_res = if parser.has_pending_data() {
+                    match tokio::time::timeout(Duration::from_millis(20), stdout.read(&mut buf)).await
+                    {
+                        Ok(res) => res,
+                        Err(_) => {
+                            for au in parser.flush_idle() {
+                                if out_tx
+                                    .send(EncoderOutputEvent::AccessUnit {
+                                        au,
+                                        encode_duration: None,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    stdout.read(&mut buf).await
+                };
+
+                match read_res {
+                    Ok(0) => {
+                        for au in parser.flush_all() {
+                            if out_tx
+                                .send(EncoderOutputEvent::AccessUnit {
+                                    au,
+                                    encode_duration: None,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        let err_msg = stderr_tail
+                            .lock()
+                            .ok()
+                            .map(|g| g.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "ffmpeg stdout closed".to_string());
+                        let _ = out_tx.send(EncoderOutputEvent::Failed(err_msg)).await;
+                        break;
+                    }
+                    Ok(n) => {
+                        match parser.push_bytes(&buf[..n]) {
+                            Ok(aus) => {
+                                for au in aus {
+                                    if out_tx
+                                        .send(EncoderOutputEvent::AccessUnit {
+                                            au,
+                                            encode_duration: None,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = out_tx.send(EncoderOutputEvent::Failed(e)).await;
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = out_tx
+                            .send(EncoderOutputEvent::Failed(format!("ffmpeg stdout read error: {e}")))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            child: Some(child),
+            pid,
+            stdin: Some(stdin),
+            in_flight_times: VecDeque::new(),
+            stdout_task: Some(stdout_task),
+            stderr_task: Some(stderr_task),
+            out_rx,
+        })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn record_au_completed(&mut self) -> Option<Duration> {
+        self.in_flight_times.pop_front().map(|t| t.elapsed())
+    }
+
+    pub fn oldest_in_flight_elapsed(&self) -> Option<Duration> {
+        self.in_flight_times.front().map(|t| t.elapsed())
+    }
+
+    pub async fn write_jpeg(&mut self, bytes: &[u8], timeout: Duration) -> Result<(), String> {
+        let Some(ref mut stdin) = self.stdin else {
+            return Err("ffmpeg stdin closed".to_string());
+        };
+        let res = tokio::time::timeout(timeout, async {
+            stdin.write_all(bytes).await?;
+            stdin.flush().await
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {
+                if self.in_flight_times.len() >= 16 {
+                    self.in_flight_times.pop_front();
+                }
+                self.in_flight_times.push_back(Instant::now());
+                Ok(())
+            }
+            Ok(Err(e)) => Err(format!("ffmpeg stdin write error: {e}")),
+            Err(_) => Err(format!("ffmpeg stdin write timed out after {}ms", timeout.as_millis())),
+        }
+    }
+
+    pub async fn shutdown(mut self) {
+        self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            if tokio::time::timeout(Duration::from_millis(200), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            }
+        }
+        if let Some(t) = self.stdout_task.take() {
+            t.abort();
+            let _ = t.await;
+        }
+        if let Some(t) = self.stderr_task.take() {
+            t.abort();
+            let _ = t.await;
+        }
+    }
+}
+
+impl Drop for FfmpegEncoderProcess {
+    fn drop(&mut self) {
+        self.stdin.take();
+        if let Some(t) = self.stdout_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.stderr_task.take() {
+            t.abort();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = child.try_wait();
+        }
+    }
+}

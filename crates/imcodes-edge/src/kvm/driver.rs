@@ -38,6 +38,9 @@ pub struct KvmFileConfig {
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
     pub auto_discover: Option<bool>,
+    pub ffmpeg_path: Option<String>,
+    #[serde(default, alias = "allow1080pSoftware", alias = "h264AllowConstrained1080p")]
+    pub allow_constrained_1080p: bool,
 }
 
 #[derive(Clone)]
@@ -50,6 +53,8 @@ pub struct KvmConfig {
     pub allow_non_loopback: bool,
     pub allowed_hosts: Vec<String>,
     pub auto_discover: bool,
+    pub ffmpeg_path: Option<String>,
+    pub allow_constrained_1080p: bool,
 }
 
 impl Default for KvmConfig {
@@ -63,6 +68,8 @@ impl Default for KvmConfig {
             allow_non_loopback: false,
             allowed_hosts: Vec::new(),
             auto_discover: cfg!(target_os = "linux"),
+            ffmpeg_path: None,
+            allow_constrained_1080p: false,
         }
     }
 }
@@ -78,6 +85,8 @@ impl fmt::Debug for KvmConfig {
             .field("allow_non_loopback", &self.allow_non_loopback)
             .field("allowed_hosts", &self.allowed_hosts)
             .field("auto_discover", &self.auto_discover)
+            .field("ffmpeg_path", &self.ffmpeg_path)
+            .field("allow_constrained_1080p", &self.allow_constrained_1080p)
             .finish()
     }
 }
@@ -160,6 +169,14 @@ impl KvmConfig {
                     if let Some(ad) = parsed.auto_discover {
                         cfg.auto_discover = ad;
                     }
+                    if let Some(fp) = parsed
+                        .ffmpeg_path
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        cfg.ffmpeg_path = Some(fp);
+                    }
+                    cfg.allow_constrained_1080p = parsed.allow_constrained_1080p;
                 }
             }
         }
@@ -211,6 +228,14 @@ impl KvmConfig {
             "IMCODES_ONEKVM_AUTODISCOVER",
         ])) {
             cfg.auto_discover = ad;
+        }
+        if let Some(fp) = read_first_env(&["IMCODES_KVM_FFMPEG_PATH"]) {
+            cfg.ffmpeg_path = Some(fp);
+        }
+        if let Some(allow_1080p) = parse_env_bool(read_first_env(&["IMCODES_KVM_ALLOW_CONSTRAINED_1080P"])) {
+            if allow_1080p {
+                cfg.allow_constrained_1080p = true;
+            }
         }
         cfg
     }
