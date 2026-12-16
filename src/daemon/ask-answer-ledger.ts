@@ -40,11 +40,15 @@ export type AskAnswerBegin =
 export function computeAskAnswerFingerprint(input: {
   sessionName: string;
   toolUseId?: string;
+  eventId?: string;
   actorKey: string;
   answer: string;
 }): string {
+  const questionPart = input.toolUseId
+    ? input.toolUseId
+    : (input.eventId ? `event:${input.eventId}` : '');
   return createHash('sha256')
-    .update(`${input.sessionName}\u0000${input.toolUseId ?? ''}\u0000${input.actorKey}\u0000${input.answer}`)
+    .update(`${input.sessionName}\u0000${questionPart}\u0000${input.actorKey}\u0000${input.answer}`)
     .digest('hex');
 }
 
@@ -57,6 +61,13 @@ export class AskAnswerLedger {
   private readonly mcpAskQuestions = new Set<string>();
   private readonly liveQuestions = new Set<string>();
   private readonly latestQuestionBySession = new Map<string, string>();
+
+  static resolveQuestionKey(toolUseId?: string, eventId?: string): string | undefined {
+    const tid = typeof toolUseId === 'string' ? toolUseId.trim() : '';
+    if (tid) return tid;
+    const eid = typeof eventId === 'string' ? eventId.trim() : '';
+    return eid ? `event:${eid}` : undefined;
+  }
 
   private static questionKey(sessionName: string, toolUseId: string): string {
     return `${sessionName}\u0000${toolUseId}`;

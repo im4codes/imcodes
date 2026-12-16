@@ -74,6 +74,7 @@ interface MinimalEvent {
   type: string;
   ts?: number;
   hidden?: boolean;
+  summary?: boolean;
   payload?: Record<string, unknown> & { streaming?: boolean };
 }
 
@@ -155,7 +156,7 @@ export function findTrailingAskQuestionWithBoundary(
       continue;
     }
     if (event.type === 'tool.result') {
-      if (isMcpSurfacedAskResultPayload(event.payload)) {
+      if (event.summary || isMcpSurfacedAskResultPayload(event.payload)) {
         pendingUnidentifiedResultIndex = null;
         continue;
       }
@@ -213,8 +214,10 @@ export function findTrailingAskQuestionWithBoundary(
       const msgToolUseId = readUserMessageAskToolUseId(event.payload);
       const msgEventId = readUserMessageAskQuestionEventId(event.payload);
       if (msgToolUseId || msgEventId) {
-        if (msgToolUseId) answeredToolIds.add(msgToolUseId);
-        if (msgEventId) answeredEventIds.add(msgEventId);
+        if (String(event.payload?.text ?? '').trim().length > 0) {
+          if (msgToolUseId) answeredToolIds.add(msgToolUseId);
+          if (msgEventId) answeredEventIds.add(msgEventId);
+        }
         continue;
       }
       if (
@@ -641,7 +644,7 @@ export function collectHistoryAskQuestionSnapshot(
       continue;
     }
     if (event.type === 'tool.result') {
-      if (isMcpSurfacedAskResultPayload(event.payload)) continue;
+      if (event.summary || isMcpSurfacedAskResultPayload(event.payload)) continue;
       const id = extractToolResultIdentity(event.payload);
       if (id) {
         const askKind = askKindsByIdentity.get(`tool:${id}`);
@@ -654,6 +657,11 @@ export function collectHistoryAskQuestionSnapshot(
       continue;
     }
     if (event.type === 'user.message' && isHumanUserMessage(event)) {
+      const msgToolUseId = readUserMessageAskToolUseId(event.payload);
+      const msgEventId = readUserMessageAskQuestionEventId(event.payload);
+      if ((msgToolUseId || msgEventId) && String(event.payload?.text ?? '').trim().length === 0) {
+        continue;
+      }
       if (ts !== null && (latestHumanTerminalTs === null || ts > latestHumanTerminalTs)) {
         latestHumanTerminalTs = ts;
       }
@@ -788,7 +796,7 @@ function readNativeAsyncToolResultAnswersWithIndices(events: readonly MinimalEve
       const id = extractToolResultIdentity(event.payload);
       if (!id) continue;
       if (askKinds.get(id) !== 'native_async') continue;
-      if (!isCompletedNativeAskToolResultPayload(event.payload)) continue;
+      if (!isCompletedNativeAskToolResultPayload(event.payload, { summary: event.summary === true })) continue;
       if (!indices.has(id)) {
         indices.set(id, i);
       }
@@ -1162,10 +1170,15 @@ export function resolveAskQuestionAnswerMap(
           break;
         }
       }
-      if (next.type === 'tool.result' && toolUseId) {
+      if (next.type === 'tool.result' && toolUseId && !next.summary) {
         const resId = extractToolResultIdentity(next.payload);
         if (resId && resId === toolUseId) {
-          if (event.type === 'tool.call' && !isAsyncFallbackMcpAskToolCallEvent(event) && !isMcpSurfacedAskResultPayload(next.payload)) {
+          if (
+            event.type === 'tool.call'
+            && !isAsyncFallbackMcpAskToolCallEvent(event)
+            && !isMcpSurfacedAskResultPayload(next.payload)
+            && isCompletedNativeAskToolResultPayload(next.payload, { summary: false })
+          ) {
             resolvedFallback = readToolResultAnswerText(next.payload);
           }
           break;
@@ -1173,8 +1186,16 @@ export function resolveAskQuestionAnswerMap(
       }
       if (isHumanUserMessage(next) && isUserVisible(next)) {
         const msgToolUseId = readUserMessageAskToolUseId(next.payload);
-        if (msgToolUseId) {
-          if (msgToolUseId === toolUseId) break;
+        const msgEventId = readUserMessageAskQuestionEventId(next.payload);
+        if (msgToolUseId || msgEventId) {
+          if ((toolUseId && msgToolUseId === toolUseId) || (event.eventId && msgEventId === event.eventId)) {
+            const explicitText = String(next.payload?.text ?? '').trim();
+            if (explicitText) {
+              resolvedFallback = explicitText;
+              break;
+            }
+            continue;
+          }
           continue;
         }
         if (wasDismissed?.(event.eventId, toolUseId)) break;

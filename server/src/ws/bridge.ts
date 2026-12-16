@@ -592,6 +592,7 @@ import {
   isAsyncFallbackMcpAskToolCallEvent,
   isCompletedNativeAskToolResultPayload,
   isFailedToolResultPayload,
+  isMcpSurfacedAskResultPayload,
   normalizeAskQuestionsPayload,
   readAnsweredNativeAskToolResultText,
   resolveAskQuestionEventToolUseId,
@@ -4014,6 +4015,9 @@ export class WsBridge {
     question?: string;
     suppressedAuto?: boolean;
     waitToken?: string;
+    toolUseId?: string;
+    eventId?: string;
+    eventTs?: number;
     updatedAt: number;
   }>();
   private readonly suppressedInternalPermissionSessions = new Set<string>();
@@ -4021,6 +4025,7 @@ export class WsBridge {
     sessionName: string;
     toolUseId?: string;
     eventId?: string;
+    unidentified?: boolean;
     answer?: string;
     createdAt: number;
   }>();
@@ -12387,16 +12392,42 @@ export class WsBridge {
     }
   }
 
-  private clearPendingLiveActivityQuestionState(sessionName: string): boolean {
+  private clearPendingLiveActivityQuestionState(
+    sessionName: string,
+    match?: { toolUseId?: string; eventId?: string; waitToken?: string; force?: boolean },
+  ): boolean {
+    if (match && !match.force && (match.toolUseId || match.eventId || match.waitToken)) {
+      const cur = this.pendingLiveActivityQuestions.get(sessionName);
+      let bridgeCleared = false;
+      if (cur) {
+        const tokenMismatch = Boolean(match.waitToken && cur.waitToken && match.waitToken !== cur.waitToken);
+        const eventMismatch = Boolean(match.eventId && cur.eventId && match.eventId !== cur.eventId);
+        const toolMismatch = Boolean(
+          match.toolUseId && (cur.toolUseId ? cur.toolUseId !== match.toolUseId : (!match.eventId || !cur.eventId || cur.eventId !== match.eventId)),
+        );
+        const missingEventMatch = Boolean(
+          match.eventId && !cur.eventId && (!match.toolUseId || !cur.toolUseId || cur.toolUseId !== match.toolUseId),
+        );
+        if (!tokenMismatch && !eventMismatch && !toolMismatch && !missingEventMatch) {
+          bridgeCleared = this.pendingLiveActivityQuestions.delete(sessionName);
+        }
+      }
+      const serviceCleared = clearPendingLiveActivityWait(this.serverId, sessionName, {
+        ...(match.waitToken ? { waitToken: match.waitToken } : {}),
+        ...(match.toolUseId ? { toolUseId: match.toolUseId } : {}),
+        ...(match.eventId ? { eventId: match.eventId } : {}),
+      });
+      return bridgeCleared || serviceCleared;
+    }
     const bridgeCleared = this.pendingLiveActivityQuestions.delete(sessionName);
     const serviceCleared = clearPendingLiveActivityWait(this.serverId, sessionName);
     return bridgeCleared || serviceCleared;
   }
 
-  private askQuestionTrackingKey(toolUseId?: string, eventId?: string): string {
+  private askQuestionTrackingKey(toolUseId?: string, eventId?: string): string | null {
     if (toolUseId) return toolUseId;
     if (eventId) return `event:${eventId}`;
-    return 'legacy';
+    return null;
   }
 
   private recordPendingAskAnswerMeta(
@@ -12404,17 +12435,36 @@ export class WsBridge {
     sessionName: string,
     payload: Record<string, unknown>,
   ): void {
-    const toolUseId = typeof payload.toolUseId === 'string' && payload.toolUseId.trim()
+    let toolUseId = typeof payload.toolUseId === 'string' && payload.toolUseId.trim()
       ? payload.toolUseId.trim()
       : undefined;
-    const eventId = typeof payload.eventId === 'string' && payload.eventId.trim()
+    let eventId = typeof payload.eventId === 'string' && payload.eventId.trim()
       ? payload.eventId.trim()
       : undefined;
+    let unidentified = false;
+    if (!toolUseId && !eventId) {
+      const known = this.knownAskQuestionsBySession.get(sessionName);
+      if (known) {
+        const openEntries = [...known.entries()].filter(
+          ([trackKey]) => !this.resolvedAskQuestions.has(`${sessionName}\0${trackKey}`),
+        );
+        if (openEntries.length === 1) {
+          const only = openEntries[0]![1];
+          toolUseId = only.toolUseId;
+          eventId = only.eventId;
+        } else {
+          unidentified = true;
+        }
+      } else {
+        unidentified = true;
+      }
+    }
     const answer = typeof payload.answer === 'string' ? payload.answer : undefined;
     this.pendingAskAnswerMeta.set(commandId, {
       sessionName,
       ...(toolUseId ? { toolUseId } : {}),
       ...(eventId ? { eventId } : {}),
+      ...(unidentified ? { unidentified: true } : {}),
       ...(answer !== undefined ? { answer } : {}),
       createdAt: Date.now(),
     });
@@ -12447,6 +12497,7 @@ export class WsBridge {
     const toolUseId = resolveAskQuestionEventToolUseId({ type, ...(eventId ? { eventId } : {}), payload }).trim() || undefined;
     if (!toolUseId && !eventId) return;
     const trackKey = this.askQuestionTrackingKey(toolUseId, eventId);
+    if (!trackKey) return;
     let sessionMap = this.knownAskQuestionsBySession.get(sessionName);
     if (!sessionMap) {
       sessionMap = new Map();
@@ -12494,7 +12545,9 @@ export class WsBridge {
         : (askQuestionEventId
             ? this.knownAskQuestionsBySession.get(sessionName)?.get(`event:${askQuestionEventId}`)
             : undefined);
-      const answer = typeof payload.text === 'string' ? payload.text : undefined;
+      const trimmedAnswer = typeof payload.answer === 'string' ? payload.answer.trim() : '';
+      const answer = typeof payload.text === 'string' && payload.text.trim().length > 0 ? payload.text : undefined;
+      if (!answer && !trimmedAnswer) return;
       this.recordAndBroadcastAskAnswerResolved({
         sessionName,
         ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
@@ -12536,6 +12589,7 @@ export class WsBridge {
 
   private recordAndBroadcastAskAnswerResolved(item: AskAnswerResolvedItem, isPrivate: boolean): void {
     const trackKey = this.askQuestionTrackingKey(item.toolUseId, item.eventId);
+    if (!trackKey) return;
     const cacheKey = `${item.sessionName}\0${trackKey}`;
     const existing = this.resolvedAskQuestions.get(cacheKey);
     const mergedItem: AskAnswerResolvedItem = {
@@ -12555,7 +12609,10 @@ export class WsBridge {
       if (oldest === undefined) break;
       this.resolvedAskQuestions.delete(oldest);
     }
-    if (!isPrivate && this.clearPendingLiveActivityQuestionState(item.sessionName)) {
+    if (!isPrivate && this.clearPendingLiveActivityQuestionState(item.sessionName, {
+      ...(mergedItem.toolUseId ? { toolUseId: mergedItem.toolUseId } : {}),
+      ...(mergedItem.eventId ? { eventId: mergedItem.eventId } : {}),
+    })) {
       this.maybeScheduleLiveActivityUpdate();
     }
     if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
@@ -13893,8 +13950,19 @@ export class WsBridge {
           const payload = rawEvent.payload as Record<string, unknown> | undefined;
           const commandId = typeof payload?.commandId === 'string' ? payload.commandId : '';
           if (commandId) this.clearInflightOnAuthoritativeEcho(commandId);
-          if (!isPrivate && this.clearPendingLiveActivityQuestionState(sessionId)) {
-            this.maybeScheduleLiveActivityUpdate();
+          const askToolUseId = typeof payload?.askToolUseId === 'string' && payload.askToolUseId.trim()
+            ? payload.askToolUseId.trim()
+            : '';
+          const askQuestionEventId = typeof payload?.askQuestionEventId === 'string' && payload.askQuestionEventId.trim()
+            ? payload.askQuestionEventId.trim()
+            : '';
+          if (!askToolUseId && !askQuestionEventId) {
+            const cur = this.pendingLiveActivityQuestions.get(sessionId);
+            const evTs = typeof rawEvent.ts === 'number' && Number.isFinite(rawEvent.ts) ? rawEvent.ts : undefined;
+            const isOlderThanPending = Boolean(cur?.eventTs !== undefined && evTs !== undefined && evTs < cur.eventTs);
+            if (!isPrivate && !isOlderThanPending && this.clearPendingLiveActivityQuestionState(sessionId)) {
+              this.maybeScheduleLiveActivityUpdate();
+            }
           }
           this.resolveAskQuestionFromTimelineEvent(sessionId, rawEvent, isPrivate);
         }
@@ -13915,12 +13983,23 @@ export class WsBridge {
             const header = typeof firstQuestion?.header === 'string' && firstQuestion.header.trim()
               ? firstQuestion.header.trim()
               : undefined;
+            const askEventId = typeof rawEvent.eventId === 'string' && rawEvent.eventId.trim()
+              ? rawEvent.eventId.trim()
+              : undefined;
+            const askToolUseId = resolveAskQuestionEventToolUseId({
+              type: 'ask.question',
+              ...(askEventId ? { eventId: askEventId } : {}),
+              payload,
+            }).trim() || undefined;
             const waitToken = this.resolveAskQuestionWaitToken(rawEvent, payload);
             this.pendingLiveActivityQuestions.set(sessionId, {
               sessionName: sessionId,
               ...(header ? { header } : {}),
               ...(questionBody ? { question: questionBody } : {}),
               ...(suppressedAuto ? { suppressedAuto: true } : {}),
+              ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
+              ...(askEventId ? { eventId: askEventId } : {}),
+              ...(eventTs !== undefined && Number.isFinite(eventTs) ? { eventTs } : {}),
               waitToken,
               updatedAt: Date.now(),
             });
@@ -13933,6 +14012,9 @@ export class WsBridge {
               recordPendingLiveActivityWait(this.serverId, sessionId, {
                 ...(header ? { header } : {}),
                 ...(questionBody ? { question: questionBody } : {}),
+                ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
+                ...(askEventId ? { eventId: askEventId } : {}),
+                waitToken,
               });
             }
           }
@@ -14048,7 +14130,7 @@ export class WsBridge {
           const ackEventId = typeof msg.askQuestionEventId === 'string' && msg.askQuestionEventId.trim()
             ? msg.askQuestionEventId.trim()
             : askMeta?.eventId;
-          if (askMeta || ackToolUseId || ackEventId) {
+          if (ackToolUseId || ackEventId) {
             this.recordAndBroadcastAskAnswerResolved({
               sessionName,
               ...(ackToolUseId ? { toolUseId: ackToolUseId } : {}),
@@ -15752,6 +15834,8 @@ export class WsBridge {
       name: payload.name ?? payload.toolName ?? 'tool',
       status: payload.status ?? type,
       preview,
+      ...(isMcpSurfacedAskResultPayload(payload) ? { surfaced: true } : {}),
+      ...(isFailedToolResultPayload(payload) ? { isError: true } : {}),
     };
     for (const key of ['toolCallId', 'toolUseId', 'callId', 'id', 'terminalStatus', 'terminalReason']) {
       const value = payload[key];
@@ -24764,6 +24848,8 @@ export class WsBridge {
         const baseQuestionBody = this.extractAskQuestionBody(msg) || 'Waiting for your answer';
         const rawToolUseId = typeof msg.toolUseId === 'string' ? msg.toolUseId.trim() : '';
         const hasValidToolUseId = rawToolUseId.length > 0 && rawToolUseId.length <= ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS;
+        const rawEventId = typeof msg.eventId === 'string' ? msg.eventId.trim() : '';
+        const hasValidEventId = rawEventId.length > 0 && rawEventId.length <= ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS;
         const normalizedQuestions = normalizeAskQuestionsPayload(
           Array.isArray(msg.questions)
             ? msg.questions
@@ -24779,6 +24865,9 @@ export class WsBridge {
         if (hasValidToolUseId) {
           extraPushData.interactive = '1';
           extraPushData.toolUseId = rawToolUseId;
+        }
+        if (hasValidEventId) {
+          extraPushData.eventId = rawEventId;
         }
         const askTs = typeof msg.eventTs === 'number' && Number.isFinite(msg.eventTs)
           ? msg.eventTs

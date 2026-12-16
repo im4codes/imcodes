@@ -188,6 +188,7 @@ describe('interactive ask.question push payload & APNs formatting', () => {
       userId: 'user-1',
       interactive: '1',
       toolUseId: 'toolu_rec_1',
+      eventId: 'evt-ask-1',
       askTs: String(ask1Ts),
       recommendedAnswer: '[Env] Staging (Recommended)',
       recommendedLabel: 'Staging (Recommended)',
@@ -231,6 +232,7 @@ describe('interactive ask.question push payload & APNs formatting', () => {
       userId: 'user-1',
       interactive: '1',
       toolUseId: 'toolu_partial_2',
+      eventId: 'evt-ask-2',
       askTs: String(ask2Ts),
     });
 

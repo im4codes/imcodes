@@ -837,10 +837,26 @@ export function readAnsweredNativeAskToolResultText(payload: Record<string, unkn
  * Determine whether a native interactive question's `tool.result` payload
  * represents a completed (non-failed, non-`surfaced`) resolution — even when
  * the payload uses a non-standard shape with no readable answer text.
+ * Rejects summary-truncated frames (`options.summary` or `preview`-only payloads
+ * lacking raw completion/output/error fields) so stripped summaries never false-close.
  */
-export function isCompletedNativeAskToolResultPayload(payload: Record<string, unknown> | undefined): boolean {
+export function isCompletedNativeAskToolResultPayload(
+  payload: Record<string, unknown> | undefined,
+  options?: { summary?: boolean },
+): boolean {
+  if (options?.summary) return false;
   if (!payload || typeof payload !== 'object') return false;
   if (isFailedToolResultPayload(payload)) return false;
   if (isMcpSurfacedAskResultPayload(payload)) return false;
+  if (
+    isPlainObject(payload.preview)
+    && payload.output === undefined
+    && payload.result === undefined
+    && payload.text === undefined
+    && payload.completed === undefined
+    && payload.ok === undefined
+  ) {
+    return false;
+  }
   return true;
 }

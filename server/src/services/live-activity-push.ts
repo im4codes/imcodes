@@ -117,7 +117,43 @@ interface UnresolvedWaitEntry {
   header?: string;
   question?: string;
   suppressedAuto?: boolean;
+  waitToken?: string;
+  toolUseId?: string;
+  eventId?: string;
   updatedAt: number;
+}
+
+export interface LiveActivityWaitIdentityMatch {
+  waitToken?: string;
+  toolUseId?: string;
+  eventId?: string;
+}
+
+function matchesLiveActivityWaitIdentity(
+  existing: { waitToken?: string; toolUseId?: string; eventId?: string },
+  match: LiveActivityWaitIdentityMatch,
+): boolean {
+  if (match.waitToken && existing.waitToken && match.waitToken !== existing.waitToken) {
+    return false;
+  }
+  if (match.eventId && existing.eventId && match.eventId !== existing.eventId) {
+    return false;
+  }
+  if (match.toolUseId) {
+    if (existing.toolUseId) {
+      if (existing.toolUseId !== match.toolUseId) return false;
+    } else if (!match.eventId || !existing.eventId || existing.eventId !== match.eventId) {
+      return false;
+    }
+  }
+  if (match.eventId) {
+    if (existing.eventId) {
+      if (existing.eventId !== match.eventId) return false;
+    } else if (!match.toolUseId || !existing.toolUseId || existing.toolUseId !== match.toolUseId) {
+      return false;
+    }
+  }
+  return true;
 }
 
 interface RotationCursorEntry {
@@ -263,7 +299,15 @@ export function onLiveActivityUpdateTokenRegistered(
 export function recordPendingLiveActivityWait(
   serverId: string,
   sessionName: string,
-  opts?: { header?: string; question?: string; suppressedAuto?: boolean; nowMs?: number },
+  opts?: {
+    header?: string;
+    question?: string;
+    suppressedAuto?: boolean;
+    waitToken?: string;
+    toolUseId?: string;
+    eventId?: string;
+    nowMs?: number;
+  },
 ): void {
   const sid = serverId.trim();
   const sname = sessionName.trim();
@@ -276,6 +320,9 @@ export function recordPendingLiveActivityWait(
     ...(opts?.header?.trim() ? { header: opts.header.trim() } : {}),
     ...(opts?.question?.trim() ? { question: opts.question.trim() } : {}),
     ...(opts?.suppressedAuto ? { suppressedAuto: true } : {}),
+    ...(opts?.waitToken?.trim() ? { waitToken: opts.waitToken.trim() } : {}),
+    ...(opts?.toolUseId?.trim() ? { toolUseId: opts.toolUseId.trim() } : {}),
+    ...(opts?.eventId?.trim() ? { eventId: opts.eventId.trim() } : {}),
     updatedAt: opts?.nowMs ?? Date.now(),
   });
   while (unresolvedWaitByServerSession.size > MAX_DIGEST_ENTRIES) {
@@ -285,11 +332,22 @@ export function recordPendingLiveActivityWait(
   }
 }
 
-export function clearPendingLiveActivityWait(serverId: string, sessionName: string): boolean {
+export function clearPendingLiveActivityWait(
+  serverId: string,
+  sessionName: string,
+  match?: LiveActivityWaitIdentityMatch,
+): boolean {
   const sid = serverId.trim();
   const sname = sessionName.trim();
   if (!sid || !sname) return false;
-  return unresolvedWaitByServerSession.delete(`${sid}\u0000${sname}`);
+  const key = `${sid}\u0000${sname}`;
+  if (match && (match.waitToken || match.toolUseId || match.eventId)) {
+    const existing = unresolvedWaitByServerSession.get(key);
+    if (!existing || !matchesLiveActivityWaitIdentity(existing, match)) {
+      return false;
+    }
+  }
+  return unresolvedWaitByServerSession.delete(key);
 }
 
 export function clearPendingLiveActivityWaitsForServer(serverId: string): void {

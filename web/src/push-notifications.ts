@@ -1724,9 +1724,12 @@ export interface ClearDeliveredAskQuestionNotificationsOptions {
   serverId?: string | null;
   session?: string | null;
   toolUseId?: string | null;
+  eventId?: string | null;
   toolUseIds?: ReadonlySet<string>;
+  eventIds?: ReadonlySet<string>;
   replyTs?: number;
   excludeToolUseIds?: ReadonlySet<string>;
+  excludeEventIds?: ReadonlySet<string>;
   excludeAsync?: boolean;
 }
 
@@ -1763,12 +1766,31 @@ export function matchesDeliveredAskQuestionNotification(
   if (notifServerId !== serverId || notifSession !== session) return false;
 
   const targetToolUseId = typeof options.toolUseId === 'string' ? options.toolUseId.trim() : '';
+  const targetEventId = typeof options.eventId === 'string' ? options.eventId.trim() : '';
   const notifToolUseId = typeof data.toolUseId === 'string' ? data.toolUseId.trim() : '';
-  if (targetToolUseId) {
-    return notifToolUseId === targetToolUseId;
+  const notifEventId = typeof data.eventId === 'string' ? data.eventId.trim() : '';
+  if (targetToolUseId || targetEventId) {
+    if (targetToolUseId && notifToolUseId) {
+      if (notifToolUseId !== targetToolUseId) return false;
+      if (targetEventId && notifEventId && notifEventId !== targetEventId) return false;
+      return true;
+    }
+    if (targetEventId && notifEventId) {
+      return notifEventId === targetEventId;
+    }
+    return false;
   }
   if (notifToolUseId && options.excludeToolUseIds?.has(notifToolUseId)) {
     return false;
+  }
+  if (notifEventId && options.excludeEventIds?.has(notifEventId)) {
+    return false;
+  }
+  if (notifToolUseId && options.toolUseIds?.has(notifToolUseId)) {
+    return true;
+  }
+  if (notifEventId && options.eventIds?.has(notifEventId)) {
+    return true;
   }
   if (options.excludeAsync !== false) {
     if (isCodexAsyncQuestionId(notifToolUseId)) return false;
@@ -1776,9 +1798,6 @@ export function matchesDeliveredAskQuestionNotification(
     if (nonBlockingFlag === true || nonBlockingFlag === '1' || nonBlockingFlag === 'true') {
       return false;
     }
-  }
-  if (notifToolUseId && options.toolUseIds?.has(notifToolUseId)) {
-    return true;
   }
   const replyTs = typeof options.replyTs === 'number' && Number.isFinite(options.replyTs)
     ? options.replyTs
@@ -1803,8 +1822,12 @@ export async function clearDeliveredAskQuestionNotifications(
   const serverId = typeof options.serverId === 'string' ? options.serverId.trim() : '';
   const session = typeof options.session === 'string' ? options.session.trim() : '';
   if (!serverId || !session) return 0;
-  const hasSingleId = typeof options.toolUseId === 'string' && options.toolUseId.trim().length > 0;
-  const hasKnownIds = Boolean(options.toolUseIds && options.toolUseIds.size > 0);
+  const hasSingleId = (typeof options.toolUseId === 'string' && options.toolUseId.trim().length > 0)
+    || (typeof options.eventId === 'string' && options.eventId.trim().length > 0);
+  const hasKnownIds = Boolean(
+    (options.toolUseIds && options.toolUseIds.size > 0)
+    || (options.eventIds && options.eventIds.size > 0),
+  );
   const hasReplyTs = typeof options.replyTs === 'number' && Number.isFinite(options.replyTs);
   if (!hasSingleId && !hasKnownIds && !hasReplyTs) return 0;
   try {

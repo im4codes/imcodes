@@ -10893,6 +10893,142 @@ describe('handleWebCommand transport queue behavior', () => {
         nowSpy.mockRestore();
       }
     });
+
+    it('deduplicates concurrent event-only (empty toolUseId) ask.answer commands and closes non-text completed native tool.result', async () => {
+      resetAskAnswerLedgerForTests();
+      let resolvePending!: (val: 'resolved' | 'failed') => void;
+      const resolvePendingQuestionAsync = vi.fn(() => new Promise<'resolved' | 'failed'>((resolve) => { resolvePending = resolve; }));
+      const send = vi.fn(() => 'sent');
+      getProviderMock.mockReturnValue({
+        id: 'claude-code-sdk',
+        onDelta: vi.fn(() => () => {}),
+        onComplete: vi.fn(() => () => {}),
+        onError: vi.fn(() => () => {}),
+        onToolCall: vi.fn(() => {}),
+        onStatus: vi.fn(() => () => {}),
+        onUsage: vi.fn(() => () => {}),
+        onApprovalRequest: vi.fn(() => {}),
+        resolvePendingQuestionAsync,
+        resolvePendingQuestion: vi.fn(() => 'no_pending'),
+        hasPendingQuestion: vi.fn(() => false),
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'deck_transport_brain',
+        send,
+        cancel: vi.fn(async () => {}),
+        pendingCount: 0,
+        pendingMessages: [],
+        pendingEntries: [],
+        pendingVersion: 1,
+        getStatus: () => 'idle',
+      });
+
+      const raceEvent = {
+        eventId: 'evt-only-race-1',
+        type: 'ask.question',
+        payload: {
+          toolUseId: '',
+          questions: [{ question: 'Event-only concurrency?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+        },
+      };
+      const emittedHistory: Array<{ eventId: string; type: string; payload: Record<string, unknown> }> = [raceEvent];
+      for (const listener of timelineEmitterListeners) {
+        listener({ ...raceEvent, sessionId: 'deck_transport_brain' });
+      }
+      vi.mocked(timelineStore.readByTypesPreferred).mockImplementation(async (name) => (
+        name === 'deck_transport_brain' ? emittedHistory as any : []
+      ));
+
+      // 1. Dual concurrent commands targeting event-only ask.question -> second returns ALREADY_ANSWERED while first is in-flight
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: '',
+        eventId: 'evt-only-race-1',
+        commandId: 'cmd-evt-race-a',
+        answer: 'Yes',
+      }, serverLink as any);
+      await flushAsync();
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: '',
+        eventId: 'evt-only-race-1',
+        commandId: 'cmd-evt-race-b',
+        answer: 'No',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(resolvePendingQuestionAsync).toHaveBeenCalledTimes(1);
+      expect(ackCalls('cmd-evt-race-b')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+      })]);
+
+      // Finish first failure ('failed') -> claim releases so a retry succeeds!
+      resolvePending('failed');
+      await flushAsync();
+      expect(ackCalls('cmd-evt-race-a')).toEqual([expect.objectContaining({ status: 'error' })]);
+
+      resolvePendingQuestionAsync.mockResolvedValueOnce('resolved');
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: '',
+        eventId: 'evt-only-race-1',
+        commandId: 'cmd-evt-race-retry',
+        answer: 'Yes',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-evt-race-retry')).toEqual([expect.objectContaining({ status: 'accepted' })]);
+
+      // 2. Non-text completed native tool.result ({ completed: true }) rejects both live and post-restart recovery
+      const nonTextAsk = {
+        eventId: 'evt-nontext-native-done',
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'toolu_nontext_done',
+          nonBlocking: true,
+          questions: [{ question: 'Non-text done?', options: [{ label: 'OK' }] }],
+        },
+      };
+      const nonTextResult = {
+        eventId: 'tr-nontext-native-done',
+        type: 'tool.result',
+        payload: { toolCallId: 'toolu_nontext_done', completed: true },
+      };
+      emittedHistory.push(nonTextAsk, nonTextResult);
+      for (const listener of timelineEmitterListeners) {
+        listener({ ...nonTextAsk, sessionId: 'deck_transport_brain' });
+        listener({ ...nonTextResult, sessionId: 'deck_transport_brain' });
+      }
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_nontext_done',
+        commandId: 'cmd-nontext-live',
+        answer: 'OK',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-nontext-live')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+      })]);
+
+      resetAskAnswerLedgerForTests();
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_nontext_done',
+        commandId: 'cmd-nontext-cold',
+        answer: 'OK',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-nontext-cold')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+      })]);
+    });
   });
 
 });

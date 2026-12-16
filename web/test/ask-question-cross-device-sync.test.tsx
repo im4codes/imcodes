@@ -784,6 +784,136 @@ describe('AskQuestion cross-device sync (App, timeline helpers, WsClient)', () =
     });
     await waitFor(() => expect(wsA.requestAskResolvedSnapshot).toHaveBeenCalled());
   });
+
+  it('prevents late local failure from revoking remote confirmation, refuses legacy empty-ID ack wipe, and ignores summary tool.result / blank user.message', async () => {
+    render(<App />);
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+    const wsA = wsInstances[wsInstances.length - 1]!;
+
+    act(() => {
+      wsA.emitMessage({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_a_brain', project: 'Alpha', role: 'brain', state: 'running', agentType: 'codex-sdk' },
+          { name: 'deck_b_brain', project: 'Beta', role: 'brain', state: 'running', agentType: 'codex-sdk' },
+        ],
+      });
+    });
+
+    // 1. User A optimistically answers Q-race, Device B confirms 'Opt B' via ASK_ANSWER_RESOLVED_MSG,
+    //    then User A's stale command fails (or times out) -> MUST keep 'answered' + 'Opt B'!
+    act(() => {
+      wsA.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'ask.question',
+          eventId: 'evt-race-1',
+          sessionId: 'deck_b_brain',
+          ts: Date.now(),
+          payload: {
+            toolUseId: 'toolu_race_1',
+            questions: [{ question: 'Race?', options: [{ label: 'Pick A' }, { label: 'Opt B' }] }],
+          },
+        },
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('ask-card-toolu_race_1')).toBeTruthy());
+
+    act(() => {
+      fireEvent.click(screen.getByTestId('answer-btn-toolu_race_1'));
+    });
+    const raceKey = getPendingQuestionKey('deck_b_brain', 'toolu_race_1', 'evt-race-1');
+    expect(dismissCtxRef.current?.submittedAnswers?.get(raceKey)).toBe('Pick A');
+
+    act(() => {
+      wsA.emitMessage({
+        type: ASK_ANSWER_RESOLVED_MSG,
+        sessionName: 'deck_b_brain',
+        toolUseId: 'toolu_race_1',
+        eventId: 'evt-race-1',
+        answer: 'Opt B',
+        disposition: 'answered',
+        resolvedAt: Date.now(),
+      });
+    });
+    await waitFor(() => expect(dismissCtxRef.current?.submittedAnswers?.get(raceKey)).toBe('Opt B'));
+
+    // Stale command failure arrives AFTER remote confirmation -> must NOT clear submittedAnswers or closedQuestions!
+    act(() => {
+      wsA.emitMessage({
+        type: 'command.ack',
+        commandId: 'cmd-local-1',
+        session: 'deck_b_brain',
+        status: 'error',
+        error: 'delivery_unconfirmed',
+      });
+    });
+    expect(dismissCtxRef.current?.closedQuestions?.get(raceKey)).toBe('answered');
+    expect(dismissCtxRef.current?.submittedAnswers?.get(raceKey)).toBe('Opt B');
+
+    // 2. Empty-toolUseId legacy snapshot without IDs must NEVER close open or future empty-toolUseId questions;
+    //    summary tool.result & blank user.message also must NOT close pending cards; eventId notification cleanup runs.
+    act(() => {
+      wsA.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'ask.question',
+          eventId: 'evt-empty-survive',
+          sessionId: 'deck_b_brain',
+          ts: Date.now(),
+          payload: {
+            toolUseId: '',
+            questions: [{ question: 'Survive legacy?', options: [{ label: 'Yes' }] }],
+          },
+        },
+      });
+      wsA.emitMessage({
+        type: ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
+        serverId: 'srv-a',
+        items: [{ sessionName: 'deck_b_brain', disposition: 'answered', resolvedAt: Date.now() }],
+      });
+      wsA.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'tool.result',
+          eventId: 'tr-sum-ignore',
+          sessionId: 'deck_b_brain',
+          ts: Date.now(),
+          summary: true,
+          payload: { toolCallId: '', status: 'tool.result', preview: { output: 'truncated' } },
+        },
+      });
+      wsA.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'user.message',
+          eventId: 'u-blank-ignore',
+          sessionId: 'deck_b_brain',
+          ts: Date.now(),
+          payload: { text: '   ', askQuestionEventId: 'evt-empty-survive' },
+        },
+      });
+    });
+    expect(screen.getByTestId('ask-card-evt-empty-survive')).toBeTruthy();
+
+    clearDeliveredAskNotificationsSpy.mockClear();
+    act(() => {
+      wsA.emitMessage({
+        type: ASK_ANSWER_RESOLVED_MSG,
+        sessionName: 'deck_b_brain',
+        eventId: 'evt-empty-survive',
+        answer: 'Yes',
+        disposition: 'answered',
+        resolvedAt: Date.now(),
+      });
+    });
+    await waitFor(() => expect(screen.queryByTestId('ask-card-evt-empty-survive')).toBeNull());
+    expect(clearDeliveredAskNotificationsSpy).toHaveBeenCalledWith(expect.objectContaining({
+      serverId: 'srv-a',
+      session: 'deck_b_brain',
+      eventId: 'evt-empty-survive',
+    }));
+  });
 });
 
 describe('find-pending-question & WsClient cross-device helpers', () => {

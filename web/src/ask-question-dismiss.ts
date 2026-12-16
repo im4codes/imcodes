@@ -63,6 +63,7 @@ export const AskQuestionDismissContext = createContext<{
   serverId: string;
   closedQuestions: ReadonlyMap<string, AskQuestionDisposition> | undefined;
   submittedAnswers?: ReadonlyMap<string, string>;
+  authoritativeQuestions?: ReadonlySet<string>;
   dismiss: (sessionName: string, toolUseId: string, eventId: string) => void;
   dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
 } | null>(null);

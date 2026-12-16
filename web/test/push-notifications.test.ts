@@ -1970,7 +1970,7 @@ describe('clearDeliveredAskQuestionNotifications', () => {
       notifications: [oldAsk],
     });
 
-    // Fail-closed: calling without toolUseId, toolUseIds, or replyTs must not blindly wipe notifications.
+    // Fail-closed: calling without toolUseId, eventId, toolUseIds, eventIds, or replyTs must not blindly wipe notifications.
     pushGetDeliveredNotificationsMock.mockClear();
     pushRemoveDeliveredNotificationsMock.mockClear();
     await expect(clearDeliveredAskQuestionNotifications({
@@ -1978,7 +1978,21 @@ describe('clearDeliveredAskQuestionNotifications', () => {
       session: 'deck_a',
     })).resolves.toBe(0);
     expect(pushGetDeliveredNotificationsMock).not.toHaveBeenCalled();
-    expect(pushRemoveDeliveredNotificationsMock).not.toHaveBeenCalled();
+
+    // EventId-only removal (empty toolUseId) clears only matching eventId without touching siblings
+    const evtAsk1 = { id: 'n-evt-1', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', eventId: 'evt-only-1', nonBlocking: '1' } };
+    const evtAsk2 = { id: 'n-evt-2', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', eventId: 'evt-only-2', nonBlocking: '1' } };
+    pushGetDeliveredNotificationsMock.mockResolvedValue({ notifications: [evtAsk1, evtAsk2, oldAsk] });
+    pushRemoveDeliveredNotificationsMock.mockClear();
+    const removedByEventId = await clearDeliveredAskQuestionNotifications({
+      serverId: 'srv-1',
+      session: 'deck_a',
+      eventId: 'evt-only-1',
+    });
+    expect(removedByEventId).toBe(1);
+    expect(pushRemoveDeliveredNotificationsMock).toHaveBeenCalledWith({
+      notifications: [evtAsk1],
+    });
   });
 
   it('skips web and Android without-FCM builds and fails soft when plugin throws or is absent', async () => {

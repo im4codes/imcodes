@@ -220,9 +220,9 @@ import {
   extractAskQuestionsFromToolCallPayload,
   extractToolResultIdentity,
   isAsyncFallbackMcpAskToolCallEvent,
+  isCompletedNativeAskToolResultPayload,
   isFailedToolResultPayload,
   normalizeAskQuestionsPayload,
-  readAnsweredNativeAskToolResultText,
   resolveAskQuestionEventToolUseId,
 } from '../../shared/ask-question-normalize.js';
 import {
@@ -814,17 +814,18 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string
     if (typeof event.sessionId !== 'string' || typeof event.type !== 'string') return;
     if (event.type === 'ask.question') {
       const tid = typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : undefined;
-      if (tid && event.payload?.mcpAskUser === true) {
-        askAnswerLedger.markMcpAskQuestion(event.sessionId, tid);
+      const ledgerId = AskAnswerLedger.resolveQuestionKey(tid, typeof event.eventId === 'string' ? event.eventId : undefined);
+      if (ledgerId && event.payload?.mcpAskUser === true) {
+        askAnswerLedger.markMcpAskQuestion(event.sessionId, ledgerId);
       }
-      if (tid && event.payload?.nonBlocking === true) {
+      if (ledgerId && event.payload?.nonBlocking === true) {
         askAnswerLedger.recordAsyncQuestion(
           event.sessionId,
-          tid,
+          ledgerId,
           normalizeAskQuestionsPayload(event.payload.questions).map(q => q.question).join('\n'),
           'ask_question',
         );
-      } else if (tid) askAnswerLedger.recordQuestion(event.sessionId, tid);
+      } else if (ledgerId) askAnswerLedger.recordQuestion(event.sessionId, ledgerId);
     } else if (isAsyncFallbackMcpAskToolCallEvent({ type: event.type, payload: event.payload })) {
       const tid = resolveAskQuestionEventToolUseId({ eventId: event.eventId, type: event.type, payload: event.payload });
       if (tid) {
@@ -836,7 +837,7 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string
       const tid = extractToolResultIdentity(event.payload);
       if (tid && isFailedToolResultPayload(event.payload)) {
         askAnswerLedger.markFailedToolResult(event.sessionId, tid);
-      } else if (tid && readAnsweredNativeAskToolResultText(event.payload).length > 0) {
+      } else if (tid && isCompletedNativeAskToolResultPayload(event.payload)) {
         askAnswerLedger.markToolResultAnswered(event.sessionId, tid);
       }
     }
@@ -10658,12 +10659,13 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   const commandId = typeof cmd.commandId === 'string' && cmd.commandId.trim() ? cmd.commandId.trim() : undefined;
   const toolUseId = typeof cmd.toolUseId === 'string' && cmd.toolUseId.trim() ? cmd.toolUseId.trim() : undefined;
   const eventId = typeof cmd.eventId === 'string' && cmd.eventId.trim() ? cmd.eventId.trim() : undefined;
+  const ledgerQuestionId = AskAnswerLedger.resolveQuestionKey(toolUseId, eventId);
   const requireToolUseId = cmd.requireToolUseId === true;
   const ackSession = sessionName ?? '';
 
   const settle = (outcome: AskAnswerOutcome, opts?: { preserveClaim?: boolean }): void => {
     if (!commandId) return;
-    askAnswerLedger.settle(commandId, ackSession, toolUseId, outcome, opts);
+    askAnswerLedger.settle(commandId, ackSession, ledgerQuestionId, outcome, opts);
     emitCommandAckReliable(serverLink, {
       commandId,
       sessionName: ackSession,
@@ -10686,12 +10688,13 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     ? computeAskAnswerFingerprint({
         sessionName,
         toolUseId,
+        ...(eventId ? { eventId } : {}),
         actorKey,
         answer,
       })
     : undefined;
 
-  logger.info({ sessionName, commandId, toolUseId, answerChars: answer.length }, 'ask.answer received');
+  logger.info({ sessionName, commandId, toolUseId, eventId, answerChars: answer.length }, 'ask.answer received');
   if (commandId && fingerprint) {
     const begun = askAnswerLedger.begin(commandId, fingerprint);
     if (begun.state === 'conflict') {
@@ -10726,23 +10729,23 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
       return;
     }
 
-    if (toolUseId) {
-      if (!isCodexAsyncQuestionId(toolUseId)) {
+    if (ledgerQuestionId) {
+      if (!toolUseId || !isCodexAsyncQuestionId(toolUseId)) {
         const record = getSession(sessionName);
         const isTransportSession = record?.runtimeType === 'transport'
           || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
-        let asyncPrompt = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
+        let asyncPrompt = askAnswerLedger.getAsyncQuestion(sessionName, ledgerQuestionId);
         if (
           asyncPrompt === undefined
-          && (askAnswerLedger.isFailedFallbackToolResult(sessionName, toolUseId)
-            || askAnswerLedger.isToolResultAnswered(sessionName, toolUseId))
+          && (askAnswerLedger.isFailedFallbackToolResult(sessionName, ledgerQuestionId)
+            || askAnswerLedger.isToolResultAnswered(sessionName, ledgerQuestionId))
         ) {
           fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
           return;
         }
-        const hasLiveQuestion = askAnswerLedger.hasQuestion(sessionName, toolUseId);
+        const hasLiveQuestion = askAnswerLedger.hasQuestion(sessionName, ledgerQuestionId);
         if (asyncPrompt === undefined && !hasLiveQuestion && isTransportSession) {
-          const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId);
+          const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId ?? '', RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS, eventId);
           if (recovered.status === 'answered' || recovered.status === 'failed') {
             fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
             return;
@@ -10753,13 +10756,13 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
         }
         if (asyncPrompt === undefined) {
           const latestQuestionId = askAnswerLedger.getLatestQuestion(sessionName);
-          if (latestQuestionId && latestQuestionId !== toolUseId) {
+          if (latestQuestionId && latestQuestionId !== ledgerQuestionId) {
             fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
             return;
           }
         }
       }
-      if (commandId && !askAnswerLedger.claimQuestion(sessionName, toolUseId, commandId)) {
+      if (commandId && !askAnswerLedger.claimQuestion(sessionName, ledgerQuestionId, commandId)) {
         fail(ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED);
         return;
       }
@@ -10813,9 +10816,12 @@ async function recoverPersistedAsyncQuestion(
   sessionName: string,
   toolUseId: string,
   retryDelaysMs: readonly number[] = RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS,
+  eventId?: string,
 ): Promise<RecoverPersistedAsyncQuestionResult> {
-  const cached = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
-  if (askAnswerLedger.isToolResultAnswered(sessionName, toolUseId)) return { status: 'answered' };
+  const ledgerKey = AskAnswerLedger.resolveQuestionKey(toolUseId, eventId);
+  if (!ledgerKey) return { status: 'missing' };
+  const cached = askAnswerLedger.getAsyncQuestion(sessionName, ledgerKey);
+  if (askAnswerLedger.isToolResultAnswered(sessionName, ledgerKey)) return { status: 'answered' };
   if (cached !== undefined) return { status: 'ok', prompt: cached };
   // A nonBlocking question (or fallback MCP ask_user tool.call) remains answerable
   // after the daemon reconnects/restarts. Bind to the exact persisted session and card,
@@ -10830,8 +10836,10 @@ async function recoverPersistedAsyncQuestion(
     retryDelaysMs,
   );
   const askQuestionEvent = [...history].reverse().find(event => event.type === 'ask.question'
-    && event.payload?.nonBlocking === true && event.payload?.toolUseId === toolUseId);
-  const fallbackToolCallEvent = askQuestionEvent
+    && event.payload?.nonBlocking === true
+    && ((toolUseId && event.payload?.toolUseId === toolUseId)
+      || (!toolUseId && eventId && event.eventId === eventId)));
+  const fallbackToolCallEvent = (askQuestionEvent || !toolUseId)
     ? undefined
     : history.find(event =>
         isAsyncFallbackMcpAskToolCallEvent(event)
@@ -10839,6 +10847,7 @@ async function recoverPersistedAsyncQuestion(
   if (!askQuestionEvent && !fallbackToolCallEvent) return { status: 'missing' };
   if (
     !askQuestionEvent
+    && toolUseId
     && (askAnswerLedger.isFailedFallbackToolResult(sessionName, toolUseId)
       || history.some(event =>
         event.type === 'tool.result'
@@ -10849,11 +10858,15 @@ async function recoverPersistedAsyncQuestion(
   }
   const isMcpAsk = !askQuestionEvent || askQuestionEvent.payload?.mcpAskUser === true;
   if (
-    history.some(event => event.type === 'user.message' && event.payload?.askToolUseId === toolUseId)
-    || (!isMcpAsk && history.some(event =>
+    history.some(event =>
+      event.type === 'user.message'
+      && String(event.payload?.text ?? '').trim().length > 0
+      && ((toolUseId && event.payload?.askToolUseId === toolUseId)
+        || (!toolUseId && eventId && event.payload?.askQuestionEventId === eventId)))
+    || (!isMcpAsk && toolUseId && history.some(event =>
       event.type === 'tool.result'
       && extractToolResultIdentity(event.payload) === toolUseId
-      && readAnsweredNativeAskToolResultText(event.payload).length > 0))
+      && isCompletedNativeAskToolResultPayload(event.payload)))
   ) {
     return { status: 'answered' };
   }
@@ -10863,7 +10876,7 @@ async function recoverPersistedAsyncQuestion(
   const prompt = questions.map(q => q.question).join('\n');
   askAnswerLedger.recordAsyncQuestion(
     sessionName,
-    toolUseId,
+    ledgerKey,
     prompt,
     askQuestionEvent ? 'ask_question' : 'tool_call',
   );
@@ -10898,10 +10911,11 @@ async function deliverAskAnswer(
   const isTransportSession = record?.runtimeType === 'transport'
     || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
   const isCodexAsync = isCodexAsyncQuestionId(toolUseId);
-  if (toolUseId && askAnswerLedger.isToolResultAnswered(sessionName, toolUseId)) {
+  const ledgerQuestionId = AskAnswerLedger.resolveQuestionKey(toolUseId, eventId);
+  if (ledgerQuestionId && askAnswerLedger.isToolResultAnswered(sessionName, ledgerQuestionId)) {
     return 'question_mismatch';
   }
-  const cachedAsyncPrompt = toolUseId ? askAnswerLedger.getAsyncQuestion(sessionName, toolUseId) : undefined;
+  const cachedAsyncPrompt = ledgerQuestionId ? askAnswerLedger.getAsyncQuestion(sessionName, ledgerQuestionId) : undefined;
   if (isCodexAsync || cachedAsyncPrompt !== undefined) {
     if (isCodexAsync && (!isTransportSession || record?.agentType !== 'codex-sdk')) return 'question_mismatch';
     if (!isTransportSession) return 'question_mismatch';
@@ -10909,8 +10923,8 @@ async function deliverAskAnswer(
     if (!answer.trim()) return 'empty';
     let prompt = cachedAsyncPrompt;
     if (prompt === undefined) {
-      if (!toolUseId) return 'question_mismatch';
-      const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId);
+      if (!toolUseId && !eventId) return 'question_mismatch';
+      const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId ?? '', RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS, eventId);
       if (recovered.status !== 'ok') return 'question_mismatch';
       prompt = recovered.prompt;
     }
@@ -11036,8 +11050,8 @@ async function deliverAskAnswer(
           if (!commandId) return;
           if (outcome === 'failed') {
             const retryable = meta?.retryable !== false;
-            if (retryable && toolUseId) {
-              askAnswerLedger.releaseQuestionClaim(sessionName, toolUseId, commandId);
+            if (retryable && ledgerQuestionId) {
+              askAnswerLedger.releaseQuestionClaim(sessionName, ledgerQuestionId, commandId);
             }
             if (fingerprint) {
               askAnswerLedger.updateSettledOutcomeIfMatches(

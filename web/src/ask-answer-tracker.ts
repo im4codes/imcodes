@@ -97,6 +97,33 @@ export class AskAnswerTracker {
     return true;
   }
 
+  /** Cancel pending optimistic confirmations for a question already resolved elsewhere. */
+  cancelMatchingQuestion(target: { serverId?: string; sessionName: string; toolUseId?: string; eventId?: string }): number {
+    const targetSession = target.sessionName.trim();
+    const targetServer = target.serverId?.trim();
+    const targetToolId = target.toolUseId?.trim() ?? '';
+    const targetEventId = target.eventId?.trim() ?? '';
+    if (!targetSession || (!targetToolId && !targetEventId)) return 0;
+    let canceled = 0;
+    for (const [commandId, entry] of [...this.pending.entries()]) {
+      const a = entry.answer;
+      if (a.sessionName !== targetSession) continue;
+      if (targetServer && a.serverId && a.serverId !== targetServer) continue;
+      const entryToolId = a.toolUseId.trim();
+      const entryEventId = a.eventId?.trim() ?? '';
+      let matches = false;
+      if (targetToolId && entryToolId) {
+        matches = targetToolId === entryToolId && (!targetEventId || !entryEventId || targetEventId === entryEventId);
+      } else if (targetEventId && entryEventId) {
+        matches = targetEventId === entryEventId;
+      }
+      if (!matches) continue;
+      this.drop(commandId);
+      canceled += 1;
+    }
+    return canceled;
+  }
+
   dispose(): void {
     for (const entry of this.pending.values()) clearTimeout(entry.timer);
     this.pending.clear();

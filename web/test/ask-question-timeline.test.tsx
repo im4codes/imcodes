@@ -3060,4 +3060,136 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(settledAfterMsg.getAttribute('data-ask-state')).toBe('answered');
     expect(settledAfterMsg.querySelector('.ask-question-compact-answer')?.textContent).toBe('[Target] Staging');
   });
+
+  it('keeps blocking2 interactive when event-only async1 is answered via askQuestionEventId, overrides optimistic answer with authoritative B answer, and ignores summary/blank events', () => {
+    const t0 = 1_700_050_000_000;
+    const serverId = 'srv-p0-chat';
+    const sessionId = 'deck_proj_brain';
+    const async1: TimelineEvent = {
+      eventId: 'async1',
+      sessionId,
+      ts: t0,
+      seq: 1,
+      type: 'ask.question',
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        toolUseId: '',
+        nonBlocking: true,
+        questions: [{ question: 'Async Q1?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    };
+    const blocking2: TimelineEvent = {
+      eventId: 'blocking2',
+      sessionId,
+      ts: t0 + 100,
+      seq: 2,
+      type: 'ask.question',
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        toolUseId: 'b2',
+        questions: [{ question: 'Blocking Q2?', options: [{ label: 'Opt A' }, { label: 'Opt B' }] }],
+      },
+    };
+    const ansAsync1: TimelineEvent = {
+      eventId: 'u-async1',
+      sessionId,
+      ts: t0 + 200,
+      seq: 3,
+      type: 'user.message',
+      source: 'user',
+      confidence: 'high',
+      payload: { text: 'Yes', askQuestionEventId: 'async1' },
+    };
+    // Summary-truncated tool.result + blank explicit user.message must NOT mark blocking2 answered
+    const summaryToolResult: TimelineEvent = {
+      eventId: 'tr-sum-b2',
+      sessionId,
+      ts: t0 + 300,
+      seq: 4,
+      type: 'tool.result',
+      source: 'daemon',
+      confidence: 'high',
+      summary: true,
+      payload: { toolCallId: 'b2', status: 'tool.result', preview: { output: 'truncated' } },
+    };
+    const blankReply: TimelineEvent = {
+      eventId: 'u-blank-b2',
+      sessionId,
+      ts: t0 + 400,
+      seq: 5,
+      type: 'user.message',
+      source: 'user',
+      confidence: 'high',
+      payload: { text: '   ', askToolUseId: 'b2', askQuestionEventId: 'blocking2' },
+    };
+
+    const events = markTimelineHistoryReset([async1, blocking2, ansAsync1, summaryToolResult, blankReply]);
+    const keyB2 = getPendingQuestionKey(sessionId, 'b2', 'blocking2');
+    const renderView = (
+      closed?: Map<string, AskQuestionDisposition>,
+      submitted?: Map<string, string>,
+      authoritative?: ReadonlySet<string>,
+    ) => (
+      <AskQuestionDismissContext.Provider
+        value={{
+          serverId,
+          closedQuestions: closed,
+          submittedAnswers: submitted,
+          authoritativeQuestions: authoritative,
+          dismiss: vi.fn(),
+          dismissInline: vi.fn(),
+        }}
+      >
+        <ChatView
+          events={events}
+          sessionId={sessionId}
+          serverId={serverId}
+          loading={false}
+          onAskAnswer={vi.fn(() => true)}
+        />
+      </AskQuestionDismissContext.Provider>
+    );
+
+    const { container, rerender } = render(renderView(new Map(), new Map(), new Set()));
+    const asyncCard = container.querySelector('.chat-view [data-event-id="async1"]') as HTMLElement;
+    const blockingCard = container.querySelector('.chat-view [data-event-id="blocking2"]') as HTMLElement;
+    expect(asyncCard.getAttribute('data-ask-state')).toBe('answered');
+    expect(blockingCard.getAttribute('data-ask-state')).toBe('pending');
+    expect(blockingCard.querySelector('button.ask-btn-submit')).not.toBeNull();
+
+    // User A clicks optimistic 'Opt A' inline; then authoritative remote answer 'Opt B' overwrites it in compact view!
+    const optALabel = Array.from(blockingCard.querySelectorAll('.ask-option-label')).find((el) => el.textContent === 'Opt A')!;
+    act(() => {
+      fireEvent.click(optALabel);
+    });
+    act(() => {
+      fireEvent.click(blockingCard.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    });
+    expect((container.querySelector('.chat-view [data-event-id="blocking2"]') as HTMLElement).querySelector('.ask-question-compact-answer')?.textContent).toBe('Opt A');
+
+    // Rollback (not yet authoritative -> key deleted from contextSubmittedAnswers): card returns to interactive!
+    rerender(renderView(new Map([[keyB2, 'answered']]), new Map([[keyB2, 'Opt A']]), new Set()));
+    rerender(renderView(new Map(), new Map(), new Set()));
+    expect((container.querySelector('.chat-view [data-event-id="blocking2"]') as HTMLElement).getAttribute('data-ask-state')).toBe('pending');
+
+    // Re-click optimistic 'Opt A', then authoritative 'Opt B' arrives -> MUST display 'Opt B'!
+    const blockingAgain = container.querySelector('.chat-view [data-event-id="blocking2"]') as HTMLElement;
+    const optALabelAgain = Array.from(blockingAgain.querySelectorAll('.ask-option-label')).find((el) => el.textContent === 'Opt A')!;
+    act(() => {
+      fireEvent.click(optALabelAgain);
+    });
+    act(() => {
+      fireEvent.click(blockingAgain.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    });
+    rerender(renderView(
+      new Map([[keyB2, 'answered']]),
+      new Map([[keyB2, 'Opt B']]),
+      new Set([keyB2]),
+    ));
+    const settledB2 = container.querySelector('.chat-view [data-event-id="blocking2"]') as HTMLElement;
+    expect(settledB2.getAttribute('data-ask-state')).toBe('answered');
+    expect(settledB2.querySelector('.ask-question-compact-answer')?.textContent).toBe('Opt B');
+  });
 });

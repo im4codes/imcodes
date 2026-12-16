@@ -3996,7 +3996,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const scopedDismissal = askQuestionDismissal?.serverId === serverId ? askQuestionDismissal : null;
   const closedQuestions = scopedDismissal?.closedQuestions;
   const contextSubmittedAnswers = scopedDismissal?.submittedAnswers;
+  const authoritativeQuestions = scopedDismissal?.authoritativeQuestions;
   const askScopeKey = `${serverId ?? ''}\0${sessionId ?? ''}`;
+  const seenContextSubmittedRef = useRef(new Map<string, { eventId?: string; toolUseId?: string }>());
   const [submittedAskState, setSubmittedAskState] = useState<{ scopeKey: string; answers: Record<string, string> }>(() => ({
     scopeKey: askScopeKey,
     answers: {},
@@ -4005,6 +4007,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     ? submittedAskState.answers
     : EMPTY_SUBMITTED_ASK_ANSWERS;
   useEffect(() => {
+    seenContextSubmittedRef.current.clear();
     setSubmittedAskState((prev) => (prev.scopeKey === askScopeKey ? prev : { scopeKey: askScopeKey, answers: {} }));
   }, [askScopeKey]);
   const recordSubmittedAskAnswer = useCallback((eventId: string | undefined, toolUseId: string, answer: string) => {
@@ -4992,12 +4995,56 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const cardKey = getPendingQuestionKey(ev.sessionId || sessionId || '', tid, ev.eventId);
       const contextAnswer = contextSubmittedAnswers.get(cardKey);
       if (!contextAnswer) continue;
+      const isAuthoritative = Boolean(authoritativeQuestions?.has(cardKey));
       if (!next) next = { ...submittedAskAnswers };
-      if (ev.eventId && !next[ev.eventId]) next[ev.eventId] = contextAnswer;
-      if (tid && !next[tid]) next[tid] = contextAnswer;
+      if (ev.eventId && (!next[ev.eventId] || (isAuthoritative && next[ev.eventId] !== contextAnswer))) {
+        next[ev.eventId] = contextAnswer;
+      }
+      if (tid && (!next[tid] || (isAuthoritative && next[tid] !== contextAnswer))) {
+        next[tid] = contextAnswer;
+      }
     }
     return next ?? submittedAskAnswers;
-  }, [windowEvents, submittedAskAnswers, contextSubmittedAnswers, sessionId]);
+  }, [windowEvents, submittedAskAnswers, contextSubmittedAnswers, authoritativeQuestions, sessionId]);
+  useEffect(() => {
+    if (!scopedDismissal) {
+      seenContextSubmittedRef.current.clear();
+      return;
+    }
+    const seen = seenContextSubmittedRef.current;
+    for (const ev of windowEvents) {
+      if (ev.hidden || (ev.type !== 'ask.question' && ev.type !== 'tool.call')) continue;
+      const tid = resolveAskQuestionEventToolUseId(ev);
+      const cardKey = getPendingQuestionKey(ev.sessionId || sessionId || '', tid, ev.eventId);
+      if (contextSubmittedAnswers?.has(cardKey)) {
+        seen.set(cardKey, {
+          ...(ev.eventId ? { eventId: ev.eventId } : {}),
+          ...(tid ? { toolUseId: tid } : {}),
+        });
+      }
+    }
+    const idsToClear: string[] = [];
+    for (const [cardKey, ids] of [...seen.entries()]) {
+      if (!contextSubmittedAnswers?.has(cardKey)) {
+        seen.delete(cardKey);
+        if (ids.eventId) idsToClear.push(ids.eventId);
+        if (ids.toolUseId) idsToClear.push(ids.toolUseId);
+      }
+    }
+    if (idsToClear.length === 0) return;
+    setSubmittedAskState((prev) => {
+      if (prev.scopeKey !== askScopeKey) return prev;
+      let changed = false;
+      const next = { ...prev.answers };
+      for (const id of idsToClear) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? { scopeKey: askScopeKey, answers: next } : prev;
+    });
+  }, [scopedDismissal, windowEvents, contextSubmittedAnswers, askScopeKey, sessionId]);
   const askAnswerMap = useMemo(
     () => resolveAskQuestionAnswerMap(windowEvents, mergedSubmittedAskAnswers, closedQuestions && sessionId
       ? (eventId, toolUseId) => closedQuestions.get(getPendingQuestionKey(sessionId, toolUseId, eventId)) === 'inline_dismissed'

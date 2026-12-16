@@ -13,6 +13,11 @@ import {
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
 import { TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
 import { sha256Hex } from '../src/security/crypto.js';
+import {
+  clearPendingLiveActivityWait,
+  recordPendingLiveActivityWait,
+  resetLiveActivityPushForTesting,
+} from '../src/services/live-activity-push.js';
 import { WsBridge } from '../src/ws/bridge.js';
 
 class MockWs extends EventEmitter {
@@ -82,6 +87,7 @@ async function setupAuthenticatedBridge(serverId: string) {
 describe('WsBridge cross-device ask.question resolution sync', () => {
   afterEach(() => {
     WsBridge.getAll().clear();
+    resetLiveActivityPushForTesting();
     vi.restoreAllMocks();
   });
 
@@ -414,5 +420,216 @@ describe('WsBridge cross-device ask.question resolution sync', () => {
     expect(shareSnap?.items).toHaveLength(1);
     expect(shareSnap?.items[0]?.sessionName).toBe('deck_allowed_main');
     expect(shareSnap?.items[0]?.toolUseId).toBe('toolu_allowed');
+  });
+
+  it('preserves surfaced/isError in summary tool.result, ignores blank user.message, prevents stale question A from wiping question B LiveActivity wait, and blocks legacy snapshot pollution', async () => {
+    const { bridge, daemonWs, db } = await setupAuthenticatedBridge('srv-p0-counterexamples');
+    const summarySubWs = new MockWs();
+    const deviceB = new MockWs();
+    bridge.handleBrowserConnection(summarySubWs as never, 'user-1', db as never, false);
+    bridge.handleBrowserConnection(deviceB as never, 'user-1', db as never, true);
+
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_s1', project: 'S1', state: 'idle' },
+        { name: 'deck_s2_single', project: 'S2', state: 'idle' },
+      ],
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    summarySubWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.SUBSCRIBE,
+      sessionName: 'deck_s1',
+      mode: 'summary',
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // 1. Summary mode preserves surfaced & isError flags on tool.result
+    const baseTs = Date.now();
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'tool.result',
+        eventId: 'tr-sum-surf',
+        sessionId: 'deck_s1',
+        ts: baseTs,
+        payload: { toolCallId: 'toolu_sum_1', output: JSON.stringify({ status: 'ok', surfaced: true }) },
+      },
+    }));
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'tool.result',
+        eventId: 'tr-sum-err',
+        sessionId: 'deck_s1',
+        ts: baseTs + 1,
+        payload: { toolCallId: 'toolu_sum_2', is_error: true, output: 'aborted' },
+      },
+    }));
+    const sumEvents = summarySubWs.parsedMessages()
+      .filter((m) => m.type === TIMELINE_MESSAGES.EVENT)
+      .map((m) => m.event as Record<string, unknown>);
+    expect(sumEvents[0]).toMatchObject({ summary: true, payload: expect.objectContaining({ surfaced: true }) });
+    expect(sumEvents[1]).toMatchObject({ summary: true, payload: expect.objectContaining({ isError: true }) });
+
+    // 2. Question A then Question B LiveActivity wait: delayed Question A resolution (ACK / user.message / tool.result) MUST NOT clear Question B!
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'ask.question',
+        eventId: 'evt-qA',
+        sessionId: 'deck_s1',
+        ts: baseTs + 100,
+        payload: { toolUseId: 'toolu_qA', questions: [{ question: 'Question A?', options: [{ label: 'Yes' }] }] },
+      },
+    }));
+    recordPendingLiveActivityWait('srv-p0-counterexamples', 'deck_s1', {
+      question: 'Question A?',
+      waitToken: 'evt:evt-qA',
+      toolUseId: 'toolu_qA',
+      eventId: 'evt-qA',
+    });
+
+    // Browser starts answering A, then before ACK arrives, session asks Q-B
+    deviceB.emit('message', JSON.stringify({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_s1',
+      toolUseId: 'toolu_qA',
+      eventId: 'evt-qA',
+      answer: 'Yes',
+      commandId: 'cmd-qA-delayed',
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'ask.question',
+        eventId: 'evt-qB',
+        sessionId: 'deck_s1',
+        ts: baseTs + 110,
+        payload: { toolUseId: 'toolu_qB', questions: [{ question: 'Question B?', options: [{ label: 'Go' }] }] },
+      },
+    }));
+    recordPendingLiveActivityWait('srv-p0-counterexamples', 'deck_s1', {
+      question: 'Question B?',
+      waitToken: 'evt:evt-qB',
+      toolUseId: 'toolu_qB',
+      eventId: 'evt-qB',
+    });
+
+    // Delayed ACK & echo for Q-A must leave Q-B active!
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      commandId: 'cmd-qA-delayed',
+      session: 'deck_s1',
+      status: 'accepted',
+    }));
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'user.message',
+        eventId: 'u-qA-echo',
+        sessionId: 'deck_s1',
+        ts: baseTs + 120,
+        payload: { text: 'Yes', askToolUseId: 'toolu_qA', askQuestionEventId: 'evt-qA' },
+      },
+    }));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([
+      expect.objectContaining({
+        sessionName: 'deck_s1',
+        waitToken: 'evt:evt-qB',
+        questions: [expect.objectContaining({ question: 'Question B?' })],
+      }),
+    ]);
+    // Matching Q-B clears wait cleanly
+    expect(clearPendingLiveActivityWait('srv-p0-counterexamples', 'deck_s1', { waitToken: 'evt:evt-qA', toolUseId: 'toolu_qA', eventId: 'evt-qA' })).toBe(false);
+    expect(clearPendingLiveActivityWait('srv-p0-counterexamples', 'deck_s1', { waitToken: 'evt:evt-qB', toolUseId: 'toolu_qB', eventId: 'evt-qB' })).toBe(true);
+
+    // 3. Blank explicit user.message never broadcasts resolved
+    const resolvedBeforeBlank = deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG).length;
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'user.message',
+        eventId: 'u-blank-1',
+        sessionId: 'deck_s1',
+        ts: baseTs + 130,
+        payload: { text: '   ', askToolUseId: 'toolu_qB', askQuestionEventId: 'evt-qB' },
+      },
+    }));
+    expect(deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(resolvedBeforeBlank);
+
+    // 4. Legacy ASK_ANSWER_COMMAND without IDs on ambiguous (2 open: qB + qC) or 0-question session must NOT pollute snapshot or broadcast 'legacy'
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'ask.question',
+        eventId: 'evt-qC',
+        sessionId: 'deck_s1',
+        ts: baseTs + 140,
+        payload: { toolUseId: 'toolu_qC', questions: [{ question: 'Question C?', options: [{ label: 'Later' }] }] },
+      },
+    }));
+    const resolvedBeforeLegacy = deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG).length;
+    deviceB.emit('message', JSON.stringify({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_s1',
+      answer: 'Ambiguous legacy',
+      commandId: 'cmd-legacy-ambig',
+    }));
+    deviceB.emit('message', JSON.stringify({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_s0_none',
+      answer: 'Zero-open legacy',
+      commandId: 'cmd-legacy-zero',
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      commandId: 'cmd-legacy-ambig',
+      session: 'deck_s1',
+      status: 'accepted_legacy',
+    }));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      commandId: 'cmd-legacy-zero',
+      session: 'deck_s0_none',
+      status: 'accepted_legacy',
+    }));
+    expect(deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(resolvedBeforeLegacy);
+
+    const lateReconnect = new MockWs();
+    bridge.handleBrowserConnection(lateReconnect as never, 'user-1', db as never, false);
+    const snap = lateReconnect.parsedMessages().find((m) => m.type === ASK_ANSWER_RESOLVED_SNAPSHOT_MSG) as { items: AskAnswerResolvedItem[] } | undefined;
+    expect(snap?.items.some((item) => !item.toolUseId && !item.eventId)).toBe(false);
+
+    // Strictly 1 open empty-toolUseId question on another session binds legacy ACK to its eventId
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'ask.question',
+        eventId: 'evt-single-open',
+        sessionId: 'deck_s2_single',
+        ts: baseTs + 200,
+        payload: { toolUseId: '', questions: [{ question: 'Single open?', options: [{ label: 'OK' }] }] },
+      },
+    }));
+    deviceB.emit('message', JSON.stringify({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_s2_single',
+      answer: 'OK',
+      commandId: 'cmd-legacy-single',
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      commandId: 'cmd-legacy-single',
+      session: 'deck_s2_single',
+      status: 'accepted_legacy',
+    }));
+    expect(deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG && m.sessionName === 'deck_s2_single')).toEqual([
+      expect.objectContaining({ sessionName: 'deck_s2_single', eventId: 'evt-single-open', answer: 'OK' }),
+    ]);
   });
 });
