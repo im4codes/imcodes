@@ -100,7 +100,7 @@ Use this specification whenever a task depends on a host-bound CLI, OS-specific 
 
 - **Before user approval**: **Never** silently download or install closed-source / third-party desktop installers (DMG, EXE, MSI, PKG) or trigger unexpected UAC / macOS Gatekeeper / TCC permission prompts. If a required desktop host app or CLI is missing, ask the user for authorization first.
 - **After user approval**: Do **not** stop at handing the user manual setup instructions—automate the rest end-to-end (downloading/running the installer with silent/unattended CLI flags when available, or completing normal wizard and onboarding GUI steps via \`shell_session1\` plus OCU \`computer_use_call\` mouse/keyboard actions).
-- **System-isolated security dialogs only**: Pause for user action (or ask the user to click once / handle via Remote Desktop) **only** when an OS-isolated security prompt blocks OCU input injection—such as Windows Secure Desktop UAC (\`winsta0\\\\Winlogon\`, unreachable from OCU running on \`winsta0\\\\default\`), macOS Gatekeeper, or a system admin password prompt—and then automatically resume and finish the remaining onboarding/setup steps.
+- **System-isolated security dialogs only**: Pause for user action (or ask the user to click once / handle via Remote Desktop) **only** when an OS-isolated security prompt blocks OCU input injection—such as Windows Secure Desktop UAC (\`winsta0\\Winlogon\`, unreachable from OCU running on \`winsta0\\default\`), macOS Gatekeeper, or a system admin password prompt—and then automatically resume and finish the remaining onboarding/setup steps.
 `;
 
 const EGO_BROWSER_MARKDOWN = `---
@@ -133,7 +133,7 @@ First-party IM.codes bridge for driving a real, logged-in desktop browser via \`
 
 - **Before user approval**: **Never** silently download or install the closed-source \`ego lite\` desktop app or trigger unexpected UAC/Gatekeeper prompts. Tell the user what is missing and ask for authorization first.
 - **After user approval**: Do **not** stop with manual installation steps—run \`npx skills add citrolabs/ego-lite --skill ego-browser\` when needed, download/run the \`ego lite\` installer, and automate normal setup/onboarding steps (including \`https://lite.ego.app/\` onboarding) via silent flags or \`shell_session1\` + OCU \`computer_use_call\` GUI automation.
-- **System-isolated security dialogs only**: Pause and ask the user to click once (or complete it via Remote Desktop) **only** if an OS-isolated security dialog prevents OCU injection (Windows Secure Desktop \`winsta0\\\\Winlogon\` UAC from \`winsta0\\\\default\`, macOS Gatekeeper, or an admin password prompt), then immediately resume and finish the remaining setup.
+- **System-isolated security dialogs only**: Pause and ask the user to click once (or complete it via Remote Desktop) **only** if an OS-isolated security dialog prevents OCU injection (Windows Secure Desktop \`winsta0\\Winlogon\` UAC from \`winsta0\\default\`, macOS Gatekeeper, or an admin password prompt), then immediately resume and finish the remaining setup.
 `;
 
 export const DEFAULT_BUILTIN_SKILLS: readonly BuiltinSkillDefinition[] = [
