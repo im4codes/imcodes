@@ -33,6 +33,7 @@ pub const ENCODE_LATENCY_OVERLOAD_FACTOR: f64 = 1.5;
 pub const MAX_IN_FLIGHT_ENCODE_FRAMES: usize = 16;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
+const LIVE_FLUSH_PROBE_TIMEOUT: Duration = Duration::from_millis(1_100);
 const DEFAULT_STDERR_TAIL_BYTES: usize = 1_024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,8 +476,6 @@ async fn smoke_probe_encoder(
         "128x128".into(),
         "-i".into(),
         "pipe:0".into(),
-        "-frames:v".into(),
-        "1".into(),
     ]);
     if backend == KvmEncoderBackend::FfmpegVaapi {
         args.extend(["-vf".into(), "format=nv12,hwupload".into()]);
@@ -486,17 +485,79 @@ async fn smoke_probe_encoder(
         enc_name.to_string(),
         "-threads".into(),
         "1".into(),
+    ]);
+    match backend {
+        KvmEncoderBackend::FfmpegLibx264 => {
+            args.extend([
+                "-preset".into(),
+                "ultrafast".into(),
+                "-tune".into(),
+                "zerolatency".into(),
+                "-profile:v".into(),
+                "baseline".into(),
+            ]);
+        }
+        KvmEncoderBackend::FfmpegVideotoolbox => {
+            args.extend(["-realtime".into(), "true".into(), "-bf".into(), "0".into()]);
+        }
+        _ => {}
+    }
+    args.extend([
+        "-metadata".into(),
+        "comment=imcodes_smoke_probe".into(),
+        "-flush_packets".into(),
+        "1".into(),
         "-f".into(),
         "flv".into(),
         "pipe:1".into(),
     ]);
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(&args);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return false;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return false;
+    };
+
     let dummy_yuv420 = vec![0u8; 128 * 128 * 3 / 2];
-    matches!(
-        run_command_with_timeout(cmd, Some(&dummy_yuv420), PROBE_TIMEOUT).await,
-        Some((true, out)) if !out.is_empty()
-    )
+    let probe_fut = async {
+        if stdin.write_all(&dummy_yuv420).await.is_err() || stdin.flush().await.is_err() {
+            return false;
+        }
+        // Keep stdin open to confirm the encoder flushes Frame 1 live without buffering until
+        // Frame 2 or EOF (required for static KVM screens).
+        let mut demuxer = FlvH264Demuxer::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match stdout.read(&mut buf).await {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => match demuxer.push_bytes(&buf[..n]) {
+                    Ok(aus) if !aus.is_empty() => return true,
+                    Ok(_) => continue,
+                    Err(_) => return false,
+                },
+            }
+        }
+    };
+    let ok = tokio::time::timeout(LIVE_FLUSH_PROBE_TIMEOUT, probe_fut)
+        .await
+        .unwrap_or(false);
+    drop(stdin);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    ok
 }
 
 pub async fn probe_ffmpeg_capabilities(
@@ -842,6 +903,8 @@ pub fn build_ffmpeg_args(plan: &EncoderPlan) -> Vec<String> {
 pub struct AnnexBAccessUnit {
     pub data: Vec<u8>,
     pub keyframe: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -854,6 +917,7 @@ pub struct AnnexBAccessUnitParser {
     au_has_pps: bool,
     cached_sps: Option<Vec<u8>>,
     cached_pps: Option<Vec<u8>>,
+    encoded_dims: Option<(u32, u32)>,
 }
 
 impl AnnexBAccessUnitParser {
@@ -964,6 +1028,7 @@ impl AnnexBAccessUnitParser {
 
         match nal_type {
             7 => {
+                self.encoded_dims = parse_h264_sps_dimensions(nal_body).or(self.encoded_dims);
                 self.cached_sps = Some(full_nal.clone());
                 self.au_has_sps = true;
             }
@@ -1009,7 +1074,16 @@ impl AnnexBAccessUnitParser {
         if data.len() > KVM_LIMIT_MAX_FRAME_BYTES {
             return None;
         }
-        Some(AnnexBAccessUnit { data, keyframe })
+        let (width, height) = self
+            .encoded_dims
+            .map(|(w, h)| (Some(w), Some(h)))
+            .unwrap_or((None, None));
+        Some(AnnexBAccessUnit {
+            data,
+            keyframe,
+            width,
+            height,
+        })
     }
 }
 
@@ -1048,6 +1122,7 @@ pub struct FlvH264Demuxer {
     nal_len_size: usize,
     sps_nals: Vec<Vec<u8>>,
     pps_nals: Vec<Vec<u8>>,
+    encoded_dims: Option<(u32, u32)>,
 }
 
 impl Default for FlvH264Demuxer {
@@ -1064,6 +1139,7 @@ impl FlvH264Demuxer {
             nal_len_size: 4,
             sps_nals: Vec::new(),
             pps_nals: Vec::new(),
+            encoded_dims: None,
         }
     }
 
@@ -1185,6 +1261,10 @@ impl FlvH264Demuxer {
             cursor += len;
         }
         if !sps_list.is_empty() {
+            self.encoded_dims = sps_list
+                .iter()
+                .find_map(|sps| parse_h264_sps_dimensions(sps))
+                .or(self.encoded_dims);
             self.sps_nals = sps_list;
         }
         if !pps_list.is_empty() {
@@ -1224,6 +1304,7 @@ impl FlvH264Demuxer {
                 match nal_type {
                     7 => {
                         has_sps = true;
+                        self.encoded_dims = parse_h264_sps_dimensions(nal).or(self.encoded_dims);
                         self.sps_nals = vec![nal.to_vec()];
                     }
                     8 => {
@@ -1269,11 +1350,196 @@ impl FlvH264Demuxer {
         if annex_b.is_empty() || annex_b.len() > KVM_LIMIT_MAX_FRAME_BYTES {
             return Ok(None);
         }
+        let (width, height) = self
+            .encoded_dims
+            .map(|(w, h)| (Some(w), Some(h)))
+            .unwrap_or((None, None));
         Ok(Some(AnnexBAccessUnit {
             data: annex_b,
             keyframe: is_keyframe,
+            width,
+            height,
         }))
     }
+}
+
+fn nal_to_rbsp(nal: &[u8]) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(nal.len());
+    let mut zeros = 0u8;
+    for &b in nal {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(b);
+        if b == 0 {
+            zeros = zeros.saturating_add(1);
+        } else {
+            zeros = 0;
+        }
+    }
+    rbsp
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_offset: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_offset: 0 }
+    }
+
+    fn read_bits(&mut self, n: u8) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        if n > 32 || self.bit_offset.saturating_add(n as usize) > self.data.len() * 8 {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..n {
+            let byte_idx = self.bit_offset / 8;
+            let bit_idx = 7 - (self.bit_offset % 8);
+            let bit = (self.data[byte_idx] >> bit_idx) & 1;
+            val = (val << 1) | (bit as u32);
+            self.bit_offset += 1;
+        }
+        Some(val)
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut lz = 0u8;
+        while self.read_bits(1)? == 0 {
+            lz = lz.saturating_add(1);
+            if lz > 31 {
+                return None;
+            }
+        }
+        if lz == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(lz)?;
+        Some(((1u32 << lz) - 1).saturating_add(suffix))
+    }
+
+    fn read_se(&mut self) -> Option<i32> {
+        let v = self.read_ue()?;
+        if v % 2 == 1 {
+            Some(((v + 1) / 2) as i32)
+        } else {
+            Some(-((v / 2) as i32))
+        }
+    }
+}
+
+fn skip_scaling_list(r: &mut BitReader<'_>, size: usize) -> Option<()> {
+    let mut last_scale = 8i32;
+    let mut next_scale = 8i32;
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta = r.read_se()?;
+            next_scale = (last_scale + delta + 256) % 256;
+        }
+        if next_scale != 0 {
+            last_scale = next_scale;
+        }
+    }
+    Some(())
+}
+
+/// Parses coded/cropped display `(width, height)` from a raw H.264 SPS NAL unit (no start code).
+pub fn parse_h264_sps_dimensions(sps_nal: &[u8]) -> Option<(u32, u32)> {
+    if sps_nal.len() < 4 || (sps_nal[0] & 0x1F) != 7 {
+        return None;
+    }
+    let rbsp = nal_to_rbsp(&sps_nal[1..]);
+    let mut r = BitReader::new(&rbsp);
+    let profile_idc = r.read_bits(8)?;
+    let _constraint_flags = r.read_bits(8)?;
+    let _level_idc = r.read_bits(8)?;
+    let _sps_id = r.read_ue()?;
+
+    let mut chroma_format_idc = 1u32;
+    let mut separate_colour_plane_flag = 0u32;
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        chroma_format_idc = r.read_ue()?;
+        if chroma_format_idc == 3 {
+            separate_colour_plane_flag = r.read_bits(1)?;
+        }
+        let _bit_depth_luma_minus8 = r.read_ue()?;
+        let _bit_depth_chroma_minus8 = r.read_ue()?;
+        let _qpprime_y_zero = r.read_bits(1)?;
+        if r.read_bits(1)? == 1 {
+            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..count {
+                if r.read_bits(1)? == 1 {
+                    skip_scaling_list(&mut r, if i < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+
+    let _log2_max_frame_num_minus4 = r.read_ue()?;
+    let pic_order_cnt_type = r.read_ue()?;
+    if pic_order_cnt_type == 0 {
+        let _log2_max_poc_lsb_minus4 = r.read_ue()?;
+    } else if pic_order_cnt_type == 1 {
+        let _delta_pic_order_always_zero = r.read_bits(1)?;
+        let _offset_for_non_ref_pic = r.read_se()?;
+        let _offset_for_top_to_bottom_field = r.read_se()?;
+        let cycle_len = r.read_ue()?;
+        for _ in 0..cycle_len.min(256) {
+            let _ = r.read_se()?;
+        }
+    }
+    let _max_num_ref_frames = r.read_ue()?;
+    let _gaps_in_frame_num_allowed = r.read_bits(1)?;
+    let pic_width_in_mbs_minus1 = r.read_ue()?;
+    let pic_height_in_map_units_minus1 = r.read_ue()?;
+    let frame_mbs_only_flag = r.read_bits(1)?;
+    if frame_mbs_only_flag == 0 {
+        let _mb_adaptive_frame_field_flag = r.read_bits(1)?;
+    }
+    let _direct_8x8_inference_flag = r.read_bits(1)?;
+
+    let (mut crop_left, mut crop_right, mut crop_top, mut crop_bottom) = (0u32, 0u32, 0u32, 0u32);
+    if r.read_bits(1)? == 1 {
+        crop_left = r.read_ue()?;
+        crop_right = r.read_ue()?;
+        crop_top = r.read_ue()?;
+        crop_bottom = r.read_ue()?;
+    }
+
+    let raw_w = pic_width_in_mbs_minus1.saturating_add(1).saturating_mul(16);
+    let raw_h = (2u32.saturating_sub(frame_mbs_only_flag))
+        .saturating_mul(pic_height_in_map_units_minus1.saturating_add(1))
+        .saturating_mul(16);
+
+    let chroma_array_type = if separate_colour_plane_flag == 1 {
+        0
+    } else {
+        chroma_format_idc
+    };
+    let (crop_unit_x, crop_unit_y) = if chroma_array_type == 0 {
+        (1u32, 2u32.saturating_sub(frame_mbs_only_flag))
+    } else {
+        let sub_width_c: u32 = if chroma_format_idc == 3 { 1 } else { 2 };
+        let sub_height_c: u32 = if chroma_format_idc == 1 { 2 } else { 1 };
+        (
+            sub_width_c,
+            sub_height_c.saturating_mul(2u32.saturating_sub(frame_mbs_only_flag)),
+        )
+    };
+
+    let width = raw_w.checked_sub(crop_left.saturating_add(crop_right).saturating_mul(crop_unit_x))?;
+    let height = raw_h.checked_sub(crop_top.saturating_add(crop_bottom).saturating_mul(crop_unit_y))?;
+    (width > 0 && height > 0 && width <= KVM_LIMIT_MAX_IMAGE_DIMENSION && height <= KVM_LIMIT_MAX_IMAGE_DIMENSION)
+        .then_some((width, height))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1395,7 +1661,7 @@ pub struct FfmpegEncoderProcess {
     child: Option<Child>,
     pid: Option<u32>,
     stdin: Option<ChildStdin>,
-    in_flight_times: VecDeque<Instant>,
+    in_flight_frames: VecDeque<(Instant, Option<(u32, u32)>)>,
     stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
     pub out_rx: mpsc::Receiver<EncoderOutputEvent>,
@@ -1495,7 +1761,7 @@ impl FfmpegEncoderProcess {
             child: Some(child),
             pid,
             stdin: Some(stdin),
-            in_flight_times: VecDeque::new(),
+            in_flight_frames: VecDeque::new(),
             stdout_task: Some(stdout_task),
             stderr_task: Some(stderr_task),
             out_rx,
@@ -1506,25 +1772,33 @@ impl FfmpegEncoderProcess {
         self.pid
     }
 
-    pub fn record_au_completed(&mut self) -> Option<Duration> {
-        self.in_flight_times.pop_front().map(|t| t.elapsed())
+    pub fn record_au_completed(&mut self) -> (Option<Duration>, Option<(u32, u32)>) {
+        match self.in_flight_frames.pop_front() {
+            Some((t, dims)) => (Some(t.elapsed()), dims),
+            None => (None, None),
+        }
     }
 
     pub fn in_flight_count(&self) -> usize {
-        self.in_flight_times.len()
+        self.in_flight_frames.len()
     }
 
     pub fn oldest_in_flight_elapsed(&self) -> Option<Duration> {
-        self.in_flight_times.front().map(|t| t.elapsed())
+        self.in_flight_frames.front().map(|(t, _)| t.elapsed())
     }
 
     pub fn in_flight_stall_deadline(&self, stall_limit: Duration) -> Option<tokio::time::Instant> {
-        self.in_flight_times
+        self.in_flight_frames
             .front()
-            .map(|t| tokio::time::Instant::from_std(*t + stall_limit))
+            .map(|(t, _)| tokio::time::Instant::from_std(*t + stall_limit))
     }
 
-    pub async fn write_jpeg(&mut self, bytes: &[u8], timeout: Duration) -> Result<(), String> {
+    pub async fn write_jpeg(
+        &mut self,
+        bytes: &[u8],
+        raw_dims: Option<(u32, u32)>,
+        timeout: Duration,
+    ) -> Result<(), String> {
         let Some(ref mut stdin) = self.stdin else {
             return Err("ffmpeg stdin closed".to_string());
         };
@@ -1541,7 +1815,7 @@ impl FfmpegEncoderProcess {
         .await;
         match res {
             Ok(Ok(())) => {
-                self.in_flight_times.push_back(Instant::now());
+                self.in_flight_frames.push_back((Instant::now(), raw_dims));
                 Ok(())
             }
             Ok(Err(e)) => Err(format!("ffmpeg stdin write error: {e}")),
