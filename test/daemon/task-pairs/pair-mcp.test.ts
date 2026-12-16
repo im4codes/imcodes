@@ -2397,16 +2397,71 @@ describe('pair MCP projections', () => {
         counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
         summary: longSummary,
         reason: 'Missing edge check',
-        at: null,
-        writer: null,
+        writer: COMPACT_AUD,
       });
+      expect(typeof got.pair.lastVerdict.at).toBe('number');
       expect(got.pair.lastVerdict.findings).toHaveLength(1);
       expect(JSON.stringify(got).length).toBeLessThan(8000);
 
-      // When eventLimit includes the verdict event, at and writer are populated accurately
-      const gotAllEvents = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]!({ taskId: 'compact-1', eventLimit: 50 }) as any;
-      expect(gotAllEvents.pair.lastVerdict.writer).toBe(COMPACT_AUD);
-      expect(typeof gotAllEvents.pair.lastVerdict.at).toBe('number');
+      // P0 #1 counterexample: REWORK(A, [P0]) -> READY_FOR_AUDIT(B, [P0,P1]) must keep lastVerdict bound to A and [P0]
+      const pairRound2 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: COMPACT_EXEC,
+        marker: {
+          verb: 'READY_FOR_AUDIT',
+          knownVerb: 'READY_FOR_AUDIT',
+          taskId: 'compact-1',
+          attrs: { worktree: '/tmp/wt', head: 'def5678', base: '0001112' },
+        },
+        source: 'marker',
+        eventId: 'evt-ready-round-2',
+      });
+      if (pairRound2.settled) await pairRound2.settled;
+      putTaskPairFixture(store, PROJECT, {
+        ...store.getPair(PROJECT, 'compact-1')!.state,
+        blocking: ['P0', 'P1'],
+      });
+      const gotDuringRound2 = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]!({ taskId: 'compact-1' }) as any;
+      expect(gotDuringRound2.pair).toMatchObject({ status: 'in_audit', round: 2, blocking: ['P0', 'P1'] });
+      expect(gotDuringRound2.pair.lastVerdict).toMatchObject({
+        verdict: 'REWORK',
+        round: 1,
+        deliveryRound: 1,
+        head: 'abc1234',
+        blocking: ['P0'],
+      });
+
+      // P0 #2 counterexample: 5 P0 findings with 600 CJK chars in evidence each stays under inline UTF-8 byte budget
+      const cjkEvidence = '中'.repeat(600);
+      const heavyFindings = Array.from({ length: 5 }, (_, idx) => ({
+        severity: 'P0',
+        summary: `P0 finding ${idx + 1}`,
+        location: `src/file${idx + 1}.ts:10`,
+        invariant: `invariant-${idx + 1}`,
+        evidence: cjkEvidence,
+        proposal: `proposal-${idx + 1}`,
+      }));
+      const heavyVerdictRes = await audHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]!({
+        taskId: 'compact-1',
+        verdict: 'REWORK',
+        blocking: 'P0,P1',
+        p0: 5,
+        summary: 'Heavy audit',
+        findings: heavyFindings,
+      }) as any;
+      expect(heavyVerdictRes).toMatchObject({ status: 'ok', state: 'rework' });
+      const gotHeavy = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]!({ taskId: 'compact-1' }) as any;
+      expect(Buffer.byteLength(JSON.stringify(gotHeavy.pair.lastVerdict), 'utf8')).toBeLessThanOrEqual(4096);
+      expect(Buffer.byteLength(JSON.stringify(gotHeavy), 'utf8')).toBeLessThan(8000);
+      expect(gotHeavy.pair.lastVerdict.findings).toHaveLength(5);
+      expect(gotHeavy.pair.lastVerdict.findings[0]).toMatchObject({
+        severity: 'P0',
+        summary: 'P0 finding 1',
+        location: 'src/file1.ts:10',
+        invariant: 'invariant-1',
+        proposal: 'proposal-1',
+      });
+      expect(gotHeavy.pair.lastVerdict.findings[0].evidence).toContain('[truncated]');
 
       // Legacy marker fallback (auditDetails / reason / noticeText) degrades gracefully
       putTaskPairFixture(store, PROJECT, {
@@ -2437,10 +2492,12 @@ describe('pair MCP projections', () => {
       });
 
       // includeBrief: true restores full brief on both pair_list and pair_get
+      const expectedBrief = store.getPair(PROJECT, 'compact-1')!.state.brief;
+      expect(expectedBrief).toContain('A'.repeat(12000));
       const listedWithBrief = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_LIST]!({ includeBrief: true }) as any;
-      expect(listedWithBrief.pairs.find((p: any) => p.taskId === 'compact-1')?.brief).toBe(hugeBrief);
+      expect(listedWithBrief.pairs.find((p: any) => p.taskId === 'compact-1')?.brief).toBe(expectedBrief);
       const gotWithBrief = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]!({ taskId: 'compact-1', includeBrief: true }) as any;
-      expect(gotWithBrief.pair.brief).toBe(hugeBrief);
+      expect(gotWithBrief.pair.brief).toBe(expectedBrief);
       expect(gotWithBrief.pair.events[0].attrs.brief).toBe(hugeBrief);
 
       // Unauthorized caller is still rejected before exposing lastVerdict or brief

@@ -1612,6 +1612,11 @@ export interface TaskPairLastVerdict {
   counts: TaskPairSeverityCounts;
   judgement: TaskPairVerdictJudgement;
   round: number;
+  deliveryRound?: number;
+  head?: string;
+  blocking?: AuditSeverity[];
+  at?: number;
+  writer?: string;
   noticeText?: string;
   /** Full stripped verdict text without the 4000-char notice slice used by timelines. */
   fullNoticeText?: string;
@@ -2204,6 +2209,7 @@ function clonePair(pair: TaskPairState): TaskPairState {
     lastVerdict: pair.lastVerdict ? {
       ...pair.lastVerdict,
       counts: { ...pair.lastVerdict.counts },
+      ...(pair.lastVerdict.blocking ? { blocking: [...pair.lastVerdict.blocking] } : {}),
       ...(pair.lastVerdict.auditDetails ? { auditDetails: { ...pair.lastVerdict.auditDetails } } : {}),
     } : undefined,
     material: pair.material ? { ...pair.material } : undefined,
@@ -2826,17 +2832,7 @@ export function applyTaskPairMarker(
       const verdict = judgeTaskPairVerdict(verb, attrs, pair.blocking);
       if (verdict.blockingMismatch) unusual = true;
       if (terminal && verb === 'PASS') {
-        const strippedText = ctx.turnText ? stripTaskPairMarkersForDisplay(ctx.turnText).trim() : '';
-        const noticeText = strippedText ? strippedText.slice(0, 4000) : undefined;
-        pair.lastVerdict = {
-          verb,
-          counts: verdict.counts,
-          judgement: verdict.judgement,
-          round: pair.round,
-          ...(noticeText ? { noticeText } : {}),
-          ...(strippedText ? { fullNoticeText: strippedText } : {}),
-          ...(ctx.structuredAuditDetails ? { structuredDetails: ctx.structuredAuditDetails } : {}),
-        };
+        pair.lastVerdict = buildLastVerdictRecord(pair, verb, verdict, ctx.writer, ctx);
         return done('recorded', { verdict });
       }
       applyVerdict(pair, verb, verdict, ctx.writer, intents, ctx);
@@ -3040,6 +3036,31 @@ function resetCapFlagsOnBrainAction(pair: TaskPairState): void {
   resetCaps(pair);
 }
 
+function buildLastVerdictRecord(
+  pair: Pick<TaskPairState, 'round' | 'deliveryRound' | 'blocking' | 'material'>,
+  verb: 'PASS' | 'REWORK',
+  verdict: TaskPairVerdictJudgementResult,
+  writer: string,
+  ctx?: Pick<TaskPairApplyContext, 'turnText' | 'structuredAuditDetails' | 'now'>,
+): TaskPairLastVerdict {
+  const strippedText = ctx?.turnText ? stripTaskPairMarkersForDisplay(ctx.turnText).trim() : '';
+  const noticeText = strippedText ? strippedText.slice(0, 4000) : undefined;
+  return {
+    verb,
+    counts: verdict.counts,
+    judgement: verdict.judgement,
+    round: pair.round,
+    deliveryRound: taskPairDeliveryRound(pair),
+    ...(pair.material?.head ? { head: pair.material.head } : {}),
+    blocking: [...pair.blocking],
+    ...(typeof ctx?.now === 'number' ? { at: ctx.now } : {}),
+    ...(writer ? { writer } : {}),
+    ...(noticeText ? { noticeText } : {}),
+    ...(strippedText ? { fullNoticeText: strippedText } : {}),
+    ...(ctx?.structuredAuditDetails ? { structuredDetails: ctx.structuredAuditDetails } : {}),
+  };
+}
+
 function applyVerdict(
   pair: TaskPairState,
   verb: 'PASS' | 'REWORK',
@@ -3048,17 +3069,7 @@ function applyVerdict(
   intents: TaskPairIntent[],
   ctx?: TaskPairApplyContext,
 ): void {
-  const strippedText = ctx?.turnText ? stripTaskPairMarkersForDisplay(ctx.turnText).trim() : '';
-  const noticeText = strippedText ? strippedText.slice(0, 4000) : undefined;
-  pair.lastVerdict = {
-    verb,
-    counts: verdict.counts,
-    judgement: verdict.judgement,
-    round: pair.round,
-    ...(noticeText ? { noticeText } : {}),
-    ...(strippedText ? { fullNoticeText: strippedText } : {}),
-    ...(ctx?.structuredAuditDetails ? { structuredDetails: ctx.structuredAuditDetails } : {}),
-  };
+  pair.lastVerdict = buildLastVerdictRecord(pair, verb, verdict, writer, ctx);
   if (!isAppliedVerdict(verdict.judgement)) {
     if (spendCap(pair, 'verdict_correction', intents)) {
       intents.push({ kind: 'correction', to: writer, judgement: verdict.judgement });
@@ -3317,9 +3328,65 @@ export interface ProjectedTaskPairLastVerdict {
   writer: string | null;
 }
 
+const LAST_VERDICT_FULL_MAX_BYTES = 4096;
+const LAST_VERDICT_TRUNCATED_SUFFIX = '… [truncated]';
+const utf8Encoder = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).length;
+}
+
+function truncateTextWithTag(value: string | undefined, maxChars: number): string | undefined {
+  if (!value || value.length <= maxChars) return value;
+  return `${value.slice(0, Math.max(0, maxChars))}${LAST_VERDICT_TRUNCATED_SUFFIX}`;
+}
+
+function boundFullLastVerdictPayload(payload: ProjectedTaskPairLastVerdict): ProjectedTaskPairLastVerdict {
+  if (utf8ByteLength(JSON.stringify(payload)) <= LAST_VERDICT_FULL_MAX_BYTES) {
+    return payload;
+  }
+  const cloneFindings = (findings: TaskPairAuditFinding[]) => findings.map((f) => ({ ...f }));
+  const next: ProjectedTaskPairLastVerdict = {
+    ...payload,
+    findings: cloneFindings(payload.findings ?? []),
+  };
+  // Pass 1: shorten low-priority verbose fields (evidence, tradeoffs) while keeping severity/summary/location/invariant/proposal intact.
+  for (const finding of next.findings!) {
+    if (finding.evidence) finding.evidence = truncateTextWithTag(finding.evidence, 120);
+    if (finding.tradeoffs) finding.tradeoffs = truncateTextWithTag(finding.tradeoffs, 120);
+  }
+  if (utf8ByteLength(JSON.stringify(next)) <= LAST_VERDICT_FULL_MAX_BYTES) return next;
+
+  // Pass 2: cap top-level summary and reason.
+  if (next.summary) next.summary = truncateTextWithTag(next.summary, 240) ?? null;
+  if (next.reason) next.reason = truncateTextWithTag(next.reason, 200) ?? null;
+  if (utf8ByteLength(JSON.stringify(next)) <= LAST_VERDICT_FULL_MAX_BYTES) return next;
+
+  // Pass 3: cap remaining finding fields.
+  for (const finding of next.findings!) {
+    if (finding.proposal) finding.proposal = truncateTextWithTag(finding.proposal, 160);
+    if (finding.invariant) finding.invariant = truncateTextWithTag(finding.invariant, 160);
+    if (finding.location) finding.location = truncateTextWithTag(finding.location, 120);
+    if (finding.summary) finding.summary = truncateTextWithTag(finding.summary, 160);
+  }
+  if (utf8ByteLength(JSON.stringify(next)) <= LAST_VERDICT_FULL_MAX_BYTES) return next;
+
+  // Pass 4: drop trailing findings if still over budget and note count in summary.
+  const totalFindings = next.findings!.length;
+  while (next.findings!.length > 0 && utf8ByteLength(JSON.stringify(next)) > LAST_VERDICT_FULL_MAX_BYTES) {
+    next.findings!.pop();
+  }
+  const kept = next.findings!.length;
+  if (kept < totalFindings) {
+    const tag = ` [truncated: showing ${kept}/${totalFindings} findings]`;
+    next.summary = `${next.summary ?? ''}${tag}`;
+  }
+  return next;
+}
+
 /** Project stored `lastVerdict` into a compact (`pair_list`) or full (`pair_get`) summary. */
 export function projectTaskPairLastVerdict(
-  state: Pick<TaskPairState, 'lastVerdict' | 'deliveryRound' | 'blocking' | 'material'>,
+  state: Pick<TaskPairState, 'lastVerdict' | 'round' | 'status' | 'deliveryRound' | 'blocking' | 'material'>,
   events: Array<{ verb?: string; unusual?: boolean; at?: number; writer?: string }> = [],
   mode: 'compact' | 'full' = 'full',
 ): ProjectedTaskPairLastVerdict | null {
@@ -3333,10 +3400,13 @@ export function projectTaskPairLastVerdict(
     p3: lv.counts.P3 ?? 0,
     p4: lv.counts.P4 ?? 0,
   };
-  const deliveryRound = taskPairDeliveryRound(state);
+  const sameAuditRound = state.status !== 'in_audit' || lv.round === state.round;
+  const deliveryRound = lv.deliveryRound ?? (sameAuditRound ? taskPairDeliveryRound(state) : 1);
+  const blocking = lv.blocking ?? (sameAuditRound ? state.blocking : []);
+  const head = lv.head !== undefined ? lv.head : (sameAuditRound ? (state.material?.head ?? null) : null);
   const verdictEvent = events.find((e) => e.verb === lv.verb && !e.unusual);
-  const at = verdictEvent?.at ?? null;
-  const writer = verdictEvent?.writer ?? null;
+  const at = lv.at ?? verdictEvent?.at ?? null;
+  const writer = lv.writer ?? verdictEvent?.writer ?? null;
   if (mode === 'compact') {
     const rawSummary = details?.summary ?? lv.reason ?? lv.noticeText ?? null;
     const summary = rawSummary && rawSummary.length > 240 ? `${rawSummary.slice(0, 239)}…` : rawSummary;
@@ -3344,26 +3414,26 @@ export function projectTaskPairLastVerdict(
       verdict: lv.verb,
       round: lv.round,
       deliveryRound,
-      blocking: state.blocking,
+      blocking,
       counts,
       summary,
       at,
       writer,
     };
   }
-  return {
+  return boundFullLastVerdictPayload({
     verdict: lv.verb,
     round: lv.round,
     deliveryRound,
-    head: state.material?.head ?? null,
-    blocking: state.blocking,
+    head,
+    blocking,
     counts,
     summary: details?.summary ?? lv.noticeText ?? null,
     reason: details?.reason ?? lv.reason ?? null,
     findings: details?.findings ?? [],
     at,
     writer,
-  };
+  });
 }
 
 // ---------------------------------------------------------------------------
