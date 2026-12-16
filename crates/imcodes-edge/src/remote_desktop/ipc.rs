@@ -1,8 +1,8 @@
 use crate::remote_desktop::{
     add_traffic_bytes, constant_time_eq, is_valid_rd_capability, is_valid_rd_id,
-    sanitize_diag_text, validate_daemon_command, validate_daemon_message, validate_worker_traffic,
-    LocalPanelConnection, LocalTrafficBytes, LocalTrafficHistory, LocalTrafficRecord,
-    REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES, REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_CANCEL,
+    sanitize_allowlisted_terminal_detail, sanitize_diag_text, validate_daemon_command,
+    validate_daemon_message, validate_worker_traffic, LocalPanelConnection, LocalTrafficBytes,
+    LocalTrafficHistory, LocalTrafficRecord, REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_CANCEL,
     REMOTE_DESKTOP_MSG_LEASE, REMOTE_DESKTOP_MSG_MODE_STATE, REMOTE_DESKTOP_MSG_OFFER,
     REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_STATUS, REMOTE_DESKTOP_MSG_STOP,
     REMOTE_DESKTOP_MSG_TERMINAL, REMOTE_DESKTOP_TERMINAL_PROTOCOL_ERROR,
@@ -2979,8 +2979,7 @@ impl RemoteDesktopWorkerCore {
             let detail = val
                 .get("detail")
                 .and_then(|v| v.as_str())
-                .map(|s| sanitize_diag_text(s, REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES))
-                .filter(|s| !s.is_empty());
+                .and_then(sanitize_allowlisted_terminal_detail);
             let mut safe_fields = serde_json::Map::new();
             for key in [
                 "subReason",
@@ -2988,17 +2987,24 @@ impl RemoteDesktopWorkerCore {
                 "source",
                 "peerState",
                 "iceState",
+                "iceGatheringState",
                 "channel",
                 "state",
                 "path",
                 "preset",
                 "desktop",
+                "action",
             ] {
                 if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
                     let clean = sanitize_diag_text(s, 128);
                     if !clean.is_empty() {
                         safe_fields.insert(key.to_string(), Value::String(clean));
                     }
+                }
+            }
+            for key in ["wasHardware", "switchedToSoftware"] {
+                if let Some(b) = val.get(key).and_then(|v| v.as_bool()) {
+                    safe_fields.insert(key.to_string(), json!(b));
                 }
             }
             for key in ["stallMs", "sourceFrames", "outboundBytes", "cohortEpoch"] {
@@ -5591,31 +5597,6 @@ pub async fn spawn_linux_stdio_worker_with_env(
     })
 }
 
-/// Builds `(stdout, stderr)` `Stdio` handles appending to `<state_dir>/logs/remote-desktop-worker.log`.
-/// Falls back to `Stdio::null()` if opening or cloning the log file fails so RD never blocks.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn worker_log_stdio_pair(log_path: &Path) -> (Stdio, Stdio) {
-    match super::windows_session::open_worker_log_file_for_stdio(log_path) {
-        Ok(stdout_file) => match stdout_file.try_clone() {
-            Ok(stderr_file) => (Stdio::from(stdout_file), Stdio::from(stderr_file)),
-            Err(err) => {
-                eprintln!(
-                    "[imcodes-edge][rd-worker-log] non-fatal stderr clone error={err} path={}",
-                    log_path.display()
-                );
-                (Stdio::from(stdout_file), Stdio::null())
-            }
-        },
-        Err(err) => {
-            eprintln!(
-                "[imcodes-edge][rd-worker-log] non-fatal open error={err} path={}",
-                log_path.display()
-            );
-            (Stdio::null(), Stdio::null())
-        }
-    }
-}
-
 /// RAII cancellation-safe guard owning an in-flight worker spawn prior to IPC handshake
 /// completion. On both explicit launch/handshake failure AND `tokio::select!` future
 /// drop/cancellation, terminates the pending worker process cleanly and releases waiter
@@ -5682,7 +5663,6 @@ pub async fn spawn_windows_named_pipe_worker(
 
     let pipe_path = windows_pipe_path(pipe_suffix);
     let nonce = generate_nonce_b64url();
-    let log_path = super::windows_session::worker_log_path(state_dir);
     let prepared = match super::windows_session::prepare_system_session_launch() {
         Ok(p) => p,
         Err(err) => {
@@ -5775,12 +5755,11 @@ pub async fn spawn_windows_named_pipe_worker(
             (Some(pid), guard, Some(term_fn))
         }
         None => {
-            let (stdout_cfg, stderr_cfg) = worker_log_stdio_pair(&log_path);
             let mut cmd = tokio::process::Command::new(worker_exe);
             cmd.args(["--pipe", &pipe_path, "--nonce", &nonce])
                 .stdin(Stdio::null())
-                .stdout(stdout_cfg)
-                .stderr(stderr_cfg)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .creation_flags(crate::remote_desktop::WINDOWS_RD_WORKER_CREATION_FLAGS);
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
@@ -5799,6 +5778,29 @@ pub async fn spawn_windows_named_pipe_worker(
                 }
             };
             let pid = child.id();
+            let pipe_ctx = serde_json::json!({
+                "connectionGeneration": connection_generation,
+                "workerPid": pid,
+                "mode": "same_session_fallback",
+            });
+            let stdout_drain = child.stdout.take().map(|stdout| {
+                super::spawn_bounded_diag_pipe_drain(
+                    stdout,
+                    Some(state_dir.to_path_buf()),
+                    super::DiagPipeTarget::Worker,
+                    "stdout",
+                    pipe_ctx.clone(),
+                )
+            });
+            let stderr_drain = child.stderr.take().map(|stderr| {
+                super::spawn_bounded_diag_pipe_drain(
+                    stderr,
+                    Some(state_dir.to_path_buf()),
+                    super::DiagPipeTarget::Worker,
+                    "stderr",
+                    pipe_ctx,
+                )
+            });
             super::windows_session::append_worker_diagnostic_event(
                 state_dir,
                 "spawn_verified",
@@ -5806,7 +5808,7 @@ pub async fn spawn_windows_named_pipe_worker(
                     "connectionGeneration": connection_generation,
                     "workerPid": pid,
                     "mode": "same_session_fallback",
-                    "stdio": "redirected_same_session",
+                    "stdio": "piped_bounded_same_session",
                 }),
             );
             let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
@@ -5832,7 +5834,7 @@ pub async fn spawn_windows_named_pipe_worker(
                     }
                     Ok(()) = &mut cancel_rx => {
                         let _ = child.start_kill();
-                        let _ = child.wait().await;
+                        let status = child.wait().await.ok();
                         super::windows_session::append_worker_diagnostic_event(
                             &state_dir_exit,
                             "process_exit",
@@ -5840,11 +5842,18 @@ pub async fn spawn_windows_named_pipe_worker(
                                 "connectionGeneration": connection_generation,
                                 "workerPid": pid,
                                 "mode": "same_session_fallback",
+                                "exitCode": status.and_then(|s| s.code()),
                                 "cancelled": true,
                             }),
                         );
                         let _ = exit_tx_wait.send(true);
                     }
+                }
+                if let Some(h) = stdout_drain {
+                    let _ = tokio::time::timeout(Duration::from_millis(250), h).await;
+                }
+                if let Some(h) = stderr_drain {
+                    let _ = tokio::time::timeout(Duration::from_millis(250), h).await;
                 }
             });
             let guard = PendingWorkerLaunchGuard::new(
@@ -8462,29 +8471,54 @@ sock.sendall((json.dumps(reply) + "\n").encode())
         let dir = std::env::temp_dir().join(format!("rd_win_stdio_{}", Uuid::new_v4()));
         let log_path = super::super::windows_session::worker_log_path(&dir);
 
-        // Spawn real child process redirecting stdout + stderr via `worker_log_stdio_pair`.
-        let (stdout_cfg, stderr_cfg) = super::worker_log_stdio_pair(&log_path);
+        // Spawn real child process draining stdout + stderr via shared bounded pipe drainer
+        // (never inheriting writable log file handles into child processes).
         #[cfg(unix)]
-        let status = tokio::process::Command::new("sh")
-            .args(["-c", "echo worker_stdout_ok; echo worker_stderr_ok 1>&2"])
-            .stdout(stdout_cfg)
-            .stderr(stderr_cfg)
-            .status()
-            .await
+        let mut child = tokio::process::Command::new("sh")
+            .args([
+                "-c",
+                "echo 'worker dxgi_duplication_ok SECRET_CLIPBOARD_FREE_TEXT'; echo 'error Bearer tok_leak' 1>&2",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
         #[cfg(windows)]
-        let status = tokio::process::Command::new("cmd")
-            .args(["/C", "echo worker_stdout_ok & echo worker_stderr_ok 1>&2"])
-            .stdout(stdout_cfg)
-            .stderr(stderr_cfg)
-            .status()
-            .await
+        let mut child = tokio::process::Command::new("cmd")
+            .args([
+                "/C",
+                "echo worker dxgi_duplication_ok SECRET_CLIPBOARD_FREE_TEXT & echo error Bearer tok_leak 1>&2",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
-        assert!(status.success());
 
-        let contents = fs::read_to_string(&log_path).expect("log file captured child stdio");
-        assert!(contents.contains("worker_stdout_ok"));
-        assert!(contents.contains("worker_stderr_ok"));
+        let h_out = crate::remote_desktop::spawn_bounded_diag_pipe_drain(
+            child.stdout.take().unwrap(),
+            Some(dir.clone()),
+            crate::remote_desktop::DiagPipeTarget::Worker,
+            "stdout",
+            json!({ "connectionGeneration": 1 }),
+        );
+        let h_err = crate::remote_desktop::spawn_bounded_diag_pipe_drain(
+            child.stderr.take().unwrap(),
+            Some(dir.clone()),
+            crate::remote_desktop::DiagPipeTarget::Worker,
+            "stderr",
+            json!({ "connectionGeneration": 1 }),
+        );
+        let status = child.wait().await.unwrap();
+        assert!(status.success());
+        h_out.await.unwrap();
+        h_err.await.unwrap();
+
+        let contents = fs::read_to_string(&log_path).expect("log file captured bounded child stdio");
+        assert!(contents.contains("worker_stdio"));
+        assert!(contents.contains("dxgi_capture"));
+        assert!(contents.contains("auth_or_token_redacted"));
+        assert!(!contents.contains("SECRET_CLIPBOARD_FREE_TEXT"));
+        assert!(!contents.contains("tok_leak"));
 
         // Verify unguarded `WorkerSessionHandle` (System console worker contract) stays open without lock polling.
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Value>();

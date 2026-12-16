@@ -141,6 +141,10 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
       webrtc::PeerConnectionInterface::SignalingState) override {}
   void OnDataChannel(
       webrtc::scoped_refptr<webrtc::DataChannelInterface> channel) override;
+  void OnIceConnectionChange(
+      webrtc::PeerConnectionInterface::IceConnectionState state) override;
+  void OnStandardizedIceConnectionChange(
+      webrtc::PeerConnectionInterface::IceConnectionState state) override;
   void OnIceGatheringChange(
       webrtc::PeerConnectionInterface::IceGatheringState state) override;
   void OnIceCandidate(const webrtc::IceCandidate* candidate) override;
@@ -236,6 +240,10 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   void EmitDiag(std::string_view event,
                 std::string_view detail = {},
                 const Json::Value& extra = Json::nullValue) const;
+  void HandleIceConnectionChange(
+      webrtc::PeerConnectionInterface::IceConnectionState state);
+  std::string ResolveTerminalSource(common::TransportTerminalReason reason) const;
+  void CapturePreTerminalSnapshotIfNeeded();
   std::string BuildTerminalDetail(common::TransportTerminalReason reason,
                                   const char* wire_reason) const;
   std::string BuildChannelStatesSummary() const;
@@ -313,7 +321,17 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   std::string last_failure_detail_;
   std::string last_capture_diag_;
   std::string last_reported_peer_state_ = "new";
+  std::string last_ice_connection_state_ = "new";
   std::string last_ice_gathering_state_ = "new";
+  struct PreTerminalSnapshot {
+    std::string peer_state;
+    std::string ice_connection_state;
+    std::string ice_gathering_state;
+    std::string channels_summary;
+    std::string capture_diag;
+    std::string encoder_summary;
+  };
+  std::optional<PreTerminalSnapshot> pre_terminal_snapshot_;
   int64_t stall_recovery_episode_progress_ms_ = -1;
   bool stall_hw_fallback_attempted_for_episode_ = false;
   bool emit_transport_terminal_ = false;

@@ -13,7 +13,7 @@ use crate::remote_desktop::linux_desktop::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::OwnedRwLockReadGuard;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -964,18 +964,34 @@ impl ComputerUseManager {
             let payload = mgr.execute(req, deadline, cancel_rx).await;
             let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             if let Some(dir) = mgr.state_dir.as_deref() {
+                let mut end_obj = serde_json::Map::new();
+                end_obj.insert(
+                    "correlationId".to_string(),
+                    json!(cid.chars().take(64).collect::<String>()),
+                );
+                end_obj.insert("tool".to_string(), json!(tool));
+                end_obj.insert("ok".to_string(), json!(payload.ok));
+                end_obj.insert("truncated".to_string(), json!(payload.truncated));
+                end_obj.insert("timedOut".to_string(), json!(payload.timed_out));
+                end_obj.insert("durationMs".to_string(), json!(duration_ms));
+                if let Some(err) = payload.error.as_deref() {
+                    let err_summary = crate::remote_desktop::summarize_diag_error(err);
+                    end_obj.insert(
+                        "errorCategory".to_string(),
+                        json!(err_summary.category),
+                    );
+                    if let Some(code) = err_summary.code {
+                        end_obj.insert("errorCode".to_string(), json!(code));
+                    }
+                    end_obj.insert(
+                        "errorByteLen".to_string(),
+                        json!(err_summary.byte_len),
+                    );
+                }
                 crate::remote_desktop::append_computer_use_diagnostic_event(
                     dir,
                     "tool_end",
-                    json!({
-                        "correlationId": cid.chars().take(64).collect::<String>(),
-                        "tool": tool,
-                        "ok": payload.ok,
-                        "truncated": payload.truncated,
-                        "timedOut": payload.timed_out,
-                        "durationMs": duration_ms,
-                        "error": payload.error,
-                    }),
+                    Value::Object(end_obj),
                 );
             }
             if *auth_rx.borrow() {
@@ -1002,7 +1018,7 @@ impl ComputerUseManager {
         self.browser_cleanups.drain_all(Duration::from_secs(2)).await;
         let mut ocu = self.ocu_client.lock().await;
         if let Some(mut client) = ocu.take() {
-            client.close().await;
+            client.close_with_reason("cancel_all").await;
         }
     }
 
@@ -1369,24 +1385,31 @@ impl ComputerUseManager {
             .and_then(|c| c.user.as_ref().map(|u| u.uid));
         #[cfg(target_os = "linux")]
         let desired_linux_a11y_epoch = self.linux_a11y_coord.current_bus_epoch();
-        if guard.as_mut().is_some_and(|c| {
-            c.binary != binary
-                || c.owner_key != owner_key
-                || !c.process.is_alive()
+        let mut replace_reason: Option<&'static str> = None;
+        if let Some(ref mut existing) = *guard {
+            let dead = !existing.process.is_alive();
+            let mismatch = existing.binary != binary
+                || existing.owner_key != owner_key
                 || {
                     #[cfg(target_os = "linux")]
                     {
-                        c.linux_uid != desired_linux_uid
-                            || c.linux_a11y_bus_epoch != desired_linux_a11y_epoch
+                        existing.linux_uid != desired_linux_uid
+                            || existing.linux_a11y_bus_epoch != desired_linux_a11y_epoch
                     }
                     #[cfg(not(target_os = "linux"))]
                     {
                         false
                     }
-                }
-        }) {
+                };
+            if dead {
+                replace_reason = Some("replaced_after_exit");
+            } else if mismatch {
+                replace_reason = Some("replaced");
+            }
+        }
+        if let Some(reason) = replace_reason {
             if let Some(mut old) = guard.take() {
-                old.close().await;
+                old.close_with_reason(reason).await;
             }
         }
         if guard.is_none() {
@@ -1438,7 +1461,7 @@ impl ComputerUseManager {
                 Ok((payload, client_broken)) => {
                     if client_broken {
                         if let Some(mut broken) = guard.take() {
-                            broken.close().await;
+                            broken.close_with_reason("client_broken").await;
                         }
                     }
                     payload
@@ -1446,7 +1469,7 @@ impl ComputerUseManager {
                 Err(e) => {
                     if e != "authority_revoked" {
                         if let Some(mut broken) = guard.take() {
-                            broken.close().await;
+                            broken.close_with_reason("client_broken").await;
                         }
                     }
                     let timed_out = e.contains("timeout");
@@ -1537,7 +1560,7 @@ impl ComputerUseManager {
             }
             Err(e) => {
                 if let Some(mut broken) = guard.take() {
-                    broken.close().await;
+                    broken.close_with_reason("client_broken").await;
                 }
                 let timed_out = e.contains("timeout");
                 ComputerUseResultPayload::failure(e, timed_out)
@@ -8777,9 +8800,20 @@ enum OcuProcessHandle {
     TokioChild(tokio::process::Child),
     #[cfg(windows)]
     ActiveUser {
-        process: crate::remote_desktop::windows_session::ActiveUserProcessGuard,
+        process: Arc<crate::remote_desktop::windows_session::ActiveUserProcessGuard>,
         ctl: Option<AsyncBufReader<tokio::net::windows::named_pipe::NamedPipeServer>>,
     },
+}
+
+fn exit_status_parts(status: std::process::ExitStatus) -> (Option<i32>, Option<i32>) {
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+    (status.code(), signal)
 }
 
 impl OcuProcessHandle {
@@ -8790,34 +8824,68 @@ impl OcuProcessHandle {
             #[cfg(windows)]
             Self::TokioChild(child) => child.id(),
             #[cfg(windows)]
-            Self::ActiveUser { .. } => None,
+            Self::ActiveUser { process, .. } => process.pid(),
         }
     }
 
     fn try_wait_exit(&mut self) -> Option<i32> {
+        self.try_wait_exit_status().and_then(|(code, _)| code)
+    }
+
+    fn try_wait_exit_status(&mut self) -> Option<(Option<i32>, Option<i32>)> {
+        match self {
+            #[cfg(not(windows))]
+            Self::TokioChild { child, .. } => child
+                .try_wait()
+                .ok()
+                .flatten()
+                .map(exit_status_parts),
+            #[cfg(windows)]
+            Self::TokioChild(child) => child
+                .try_wait()
+                .ok()
+                .flatten()
+                .map(exit_status_parts),
+            #[cfg(windows)]
+            Self::ActiveUser { process, .. } => process.try_wait_exit().map(|code| (Some(code), None)),
+        }
+    }
+
+    async fn wait_exit_bounded(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(Option<i32>, Option<i32>), ()> {
         match self {
             #[cfg(not(windows))]
             Self::TokioChild { child, .. } => {
-                child.try_wait().ok().flatten().and_then(|s| s.code())
+                match tokio::time::timeout(timeout, child.wait()).await {
+                    Ok(Ok(status)) => Ok(exit_status_parts(status)),
+                    _ => Err(()),
+                }
             }
             #[cfg(windows)]
             Self::TokioChild(child) => {
-                child.try_wait().ok().flatten().and_then(|s| s.code())
+                match tokio::time::timeout(timeout, child.wait()).await {
+                    Ok(Ok(status)) => Ok(exit_status_parts(status)),
+                    _ => Err(()),
+                }
             }
             #[cfg(windows)]
-            Self::ActiveUser { process, .. } => process.try_wait_exit(),
+            Self::ActiveUser { process, .. } => {
+                let proc_arc = Arc::clone(process);
+                let timeout_ms = timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
+                match tokio::task::spawn_blocking(move || proc_arc.wait_exit_timeout(timeout_ms))
+                    .await
+                {
+                    Ok(Some(code)) => Ok((Some(code), None)),
+                    _ => Err(()),
+                }
+            }
         }
     }
 
     fn is_alive(&mut self) -> bool {
-        match self {
-            #[cfg(not(windows))]
-            Self::TokioChild { child, .. } => matches!(child.try_wait(), Ok(None)),
-            #[cfg(windows)]
-            Self::TokioChild(child) => matches!(child.try_wait(), Ok(None)),
-            #[cfg(windows)]
-            Self::ActiveUser { process, .. } => process.try_wait_exit().is_none(),
-        }
+        self.try_wait_exit_status().is_none()
     }
 
     fn kill(&mut self) {
@@ -9326,49 +9394,33 @@ pub fn run_disclaimed_macos_spawn_cli(args: &[String]) -> i32 {
     }
 }
 
+static OCU_CLIENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn spawn_ocu_stderr_drain<R>(
     reader: R,
     state_dir: Option<PathBuf>,
     owner_key: String,
+    client_id: String,
 ) -> tokio::task::JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    tokio::spawn(async move {
-        let mut lines = AsyncBufReader::new(reader).lines();
-        let owner_diag: String = owner_key.chars().take(64).collect();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let clean = crate::remote_desktop::sanitize_diag_text(
-                &line,
-                crate::remote_desktop::REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES,
-            );
-            if clean.is_empty() {
-                continue;
-            }
-            if let Some(dir) = state_dir.as_deref() {
-                crate::remote_desktop::append_computer_use_diagnostic_event(
-                    dir,
-                    "ocu_helper_stderr",
-                    json!({
-                        "ownerKey": owner_diag,
-                        "line": clean,
-                    }),
-                );
-            }
-        }
-        if let Some(dir) = state_dir.as_deref() {
-            crate::remote_desktop::append_computer_use_diagnostic_event(
-                dir,
-                "ocu_helper_stderr_eof",
-                json!({
-                    "ownerKey": owner_diag,
-                }),
-            );
-        }
-    })
+    let owner_diag: String = owner_key.chars().take(64).collect();
+    crate::remote_desktop::spawn_bounded_diag_pipe_drain(
+        reader,
+        state_dir,
+        crate::remote_desktop::DiagPipeTarget::ComputerUse,
+        "stderr",
+        json!({
+            "ownerKey": owner_diag,
+            "clientId": client_id,
+        }),
+    )
 }
 
 struct OcuMcpClient {
+    client_id: String,
+    started_at: Instant,
     binary: PathBuf,
     owner_key: String,
     state_dir: Option<PathBuf>,
@@ -9377,20 +9429,66 @@ struct OcuMcpClient {
     #[cfg(target_os = "linux")]
     linux_a11y_bus_epoch: u64,
     process: OcuProcessHandle,
-    stdin: OcuStdin,
+    stdin: Option<OcuStdin>,
     line_rx: mpsc::UnboundedReceiver<String>,
     next_id: u64,
-    _reader_task: tokio::task::JoinHandle<()>,
-    _stderr_task: Option<tokio::task::JoinHandle<()>>,
+    reader_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    exit_logged: bool,
 }
 
 impl Drop for OcuMcpClient {
     fn drop(&mut self) {
-        self._reader_task.abort();
-        if let Some(ref handle) = self._stderr_task {
+        if let Some(handle) = self.reader_task.take() {
             handle.abort();
         }
-        self.process.kill();
+        drop(self.stdin.take());
+        if !self.exit_logged {
+            let pid = self.process.pid_u32();
+            let uptime_ms = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let pre_exit = self.process.try_wait_exit_status();
+            let forced_kill = pre_exit.is_none();
+            let (exit_code, signal, wait_timed_out) = match pre_exit {
+                Some((code, sig)) => (code, sig, false),
+                None => {
+                    self.process.kill();
+                    let mut reaped = None;
+                    for _ in 0..10 {
+                        if let Some(st) = self.process.try_wait_exit_status() {
+                            reaped = Some(st);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    match reaped {
+                        Some((code, sig)) => (code, sig, false),
+                        None => (None, None, true),
+                    }
+                }
+            };
+            if let Some(dir) = self.state_dir.as_deref() {
+                let owner_diag: String = self.owner_key.chars().take(64).collect();
+                crate::remote_desktop::append_computer_use_diagnostic_event(
+                    dir,
+                    "ocu_helper_exit",
+                    json!({
+                        "clientId": self.client_id,
+                        "ownerKey": owner_diag,
+                        "pid": pid,
+                        "closeReason": "dropped",
+                        "exitCode": exit_code,
+                        "signal": signal,
+                        "forcedKill": forced_kill,
+                        "waitTimedOut": wait_timed_out,
+                        "uptimeMs": uptime_ms,
+                    }),
+                );
+            }
+            self.exit_logged = true;
+        }
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
     }
 }
 
@@ -9510,6 +9608,7 @@ impl OcuMcpClient {
         allow_headless_linux_test: bool,
         state_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
+        let client_id = format!("ocu_{}", OCU_CLIENT_SEQ.fetch_add(1, Ordering::Relaxed));
         let owner_diag: String = owner_key.chars().take(64).collect();
         let bin_name = binary
             .file_name()
@@ -9521,12 +9620,14 @@ impl OcuMcpClient {
                 dir,
                 "ocu_helper_spawn_start",
                 json!({
+                    "clientId": client_id,
                     "ownerKey": owner_diag,
                     "binary": bin_name,
                 }),
             );
         }
         let mut client = match Self::spawn(
+            client_id.clone(),
             binary,
             owner_key.clone(),
             bound_user,
@@ -9546,6 +9647,7 @@ impl OcuMcpClient {
                         dir,
                         "ocu_helper_spawn_failed",
                         json!({
+                            "clientId": client_id,
                             "ownerKey": owner_diag,
                             "binary": bin_name,
                             "error": e,
@@ -9576,6 +9678,7 @@ impl OcuMcpClient {
                     dir,
                     "ocu_helper_init_failed",
                     json!({
+                        "clientId": client.client_id,
                         "ownerKey": owner_diag,
                         "pid": client.process.pid_u32(),
                         "exitCode": client.process.try_wait_exit(),
@@ -9583,7 +9686,7 @@ impl OcuMcpClient {
                     }),
                 );
             }
-            client.close().await;
+            client.close_with_reason("init_failed").await;
             return Err(e);
         }
         if let Some(dir) = state_dir.as_deref() {
@@ -9591,6 +9694,7 @@ impl OcuMcpClient {
                 dir,
                 "ocu_helper_initialized",
                 json!({
+                    "clientId": client.client_id,
                     "ownerKey": owner_diag,
                     "pid": client.process.pid_u32(),
                 }),
@@ -9606,6 +9710,7 @@ impl OcuMcpClient {
     }
 
     async fn spawn(
+        client_id: String,
         binary: PathBuf,
         owner_key: String,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] bound_user: Option<&str>,
@@ -9616,6 +9721,7 @@ impl OcuMcpClient {
         allow_headless_linux_test: bool,
         state_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
+        let started_at = Instant::now();
         #[cfg(windows)]
         {
             use crate::remote_desktop::windows_session;
@@ -9658,23 +9764,27 @@ impl OcuMcpClient {
                     spawned.stderr,
                     state_dir.clone(),
                     owner_key.clone(),
+                    client_id.clone(),
                 ));
                 let stdin_pipe = spawned
                     .stdin
                     .ok_or_else(|| "open_computer_use_mcp_stdin_missing".to_string())?;
                 return Ok(Self {
+                    client_id,
+                    started_at,
                     binary,
                     owner_key,
                     state_dir,
                     process: OcuProcessHandle::ActiveUser {
-                        process: spawned.process,
+                        process: Arc::new(spawned.process),
                         ctl: Some(spawned.ctl),
                     },
-                    stdin: OcuStdin::ActiveUserPipe(stdin_pipe),
+                    stdin: Some(OcuStdin::ActiveUserPipe(stdin_pipe)),
                     line_rx,
                     next_id: 1,
-                    _reader_task: reader_task,
-                    _stderr_task: stderr_task,
+                    reader_task: Some(reader_task),
+                    stderr_task,
+                    exit_logged: false,
                 });
             }
 
@@ -9697,10 +9807,14 @@ impl OcuMcpClient {
                 .stdout
                 .take()
                 .ok_or_else(|| "open_computer_use_mcp_stdout_missing".to_string())?;
-            let stderr_task = child
-                .stderr
-                .take()
-                .map(|pipe| spawn_ocu_stderr_drain(pipe, state_dir.clone(), owner_key.clone()));
+            let stderr_task = child.stderr.take().map(|pipe| {
+                spawn_ocu_stderr_drain(
+                    pipe,
+                    state_dir.clone(),
+                    owner_key.clone(),
+                    client_id.clone(),
+                )
+            });
             let (line_tx, line_rx) = mpsc::unbounded_channel();
             let reader_task = tokio::spawn(async move {
                 let mut lines = AsyncBufReader::new(stdout).lines();
@@ -9712,15 +9826,18 @@ impl OcuMcpClient {
                 }
             });
             return Ok(Self {
+                client_id,
+                started_at,
                 binary,
                 owner_key,
                 state_dir,
                 process: OcuProcessHandle::TokioChild(child),
-                stdin: OcuStdin::Tokio(stdin),
+                stdin: Some(OcuStdin::Tokio(stdin)),
                 line_rx,
                 next_id: 1,
-                _reader_task: reader_task,
-                _stderr_task: stderr_task,
+                reader_task: Some(reader_task),
+                stderr_task,
+                exit_logged: false,
             });
         }
 
@@ -9814,10 +9931,14 @@ impl OcuMcpClient {
                 .stdout
                 .take()
                 .ok_or_else(|| "open_computer_use_mcp_stdout_missing".to_string())?;
-            let stderr_task = child
-                .stderr
-                .take()
-                .map(|pipe| spawn_ocu_stderr_drain(pipe, state_dir.clone(), owner_key.clone()));
+            let stderr_task = child.stderr.take().map(|pipe| {
+                spawn_ocu_stderr_drain(
+                    pipe,
+                    state_dir.clone(),
+                    owner_key.clone(),
+                    client_id.clone(),
+                )
+            });
             let (line_tx, line_rx) = mpsc::unbounded_channel();
             let reader_task = tokio::spawn(async move {
                 let mut lines = AsyncBufReader::new(stdout).lines();
@@ -9829,6 +9950,8 @@ impl OcuMcpClient {
                 }
             });
             Ok(Self {
+                client_id,
+                started_at,
                 binary,
                 owner_key,
                 state_dir,
@@ -9837,11 +9960,12 @@ impl OcuMcpClient {
                 #[cfg(target_os = "linux")]
                 linux_a11y_bus_epoch: 0,
                 process: OcuProcessHandle::TokioChild { child, pid },
-                stdin: OcuStdin::Tokio(stdin),
+                stdin: Some(OcuStdin::Tokio(stdin)),
                 line_rx,
                 next_id: 1,
-                _reader_task: reader_task,
-                _stderr_task: stderr_task,
+                reader_task: Some(reader_task),
+                stderr_task,
+                exit_logged: false,
             })
         }
     }
@@ -9850,7 +9974,10 @@ impl OcuMcpClient {
         let mut line = value.to_string();
         line.push('\n');
         let write_deadline = tokio::time::Instant::from_std(deadline);
-        match &mut self.stdin {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("open_computer_use_mcp_not_running".to_string());
+        };
+        match stdin {
             OcuStdin::Tokio(s) => {
                 tokio::time::timeout_at(write_deadline, async {
                     s.write_all(line.as_bytes()).await?;
@@ -9921,26 +10048,89 @@ impl OcuMcpClient {
         }
     }
 
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     async fn close(&mut self) {
-        let exit_code = self.process.try_wait_exit();
+        self.close_with_reason("close").await;
+    }
+
+    async fn close_with_reason(&mut self, close_reason: &'static str) {
+        if self.exit_logged {
+            return;
+        }
+        let close_started = Instant::now();
         let pid = self.process.pid_u32();
+        let uptime_ms = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let already = self.process.try_wait_exit_status();
+        let owner_diag: String = self.owner_key.chars().take(64).collect();
         if let Some(dir) = self.state_dir.as_deref() {
-            let owner_diag: String = self.owner_key.chars().take(64).collect();
             crate::remote_desktop::append_computer_use_diagnostic_event(
                 dir,
-                "ocu_helper_close",
+                "ocu_helper_close_requested",
                 json!({
+                    "clientId": self.client_id,
                     "ownerKey": owner_diag,
                     "pid": pid,
-                    "exitCode": exit_code,
+                    "closeReason": close_reason,
+                    "uptimeMs": uptime_ms,
+                    "alreadyExited": already.is_some(),
                 }),
             );
         }
-        self._reader_task.abort();
-        if let Some(ref handle) = self._stderr_task {
+        // Close stdin first to give the helper an EOF opportunity to exit cleanly.
+        drop(self.stdin.take());
+        if let Some(handle) = self.reader_task.take() {
             handle.abort();
         }
-        self.process.kill();
+        let (exit_code, signal, forced_kill, wait_timed_out) = match already {
+            Some((code, sig)) => (code, sig, false, false),
+            None => match self
+                .process
+                .wait_exit_bounded(Duration::from_millis(350))
+                .await
+            {
+                Ok((code, sig)) => (code, sig, false, false),
+                Err(()) => {
+                    self.process.kill();
+                    match self
+                        .process
+                        .wait_exit_bounded(Duration::from_millis(1000))
+                        .await
+                    {
+                        Ok((code, sig)) => (code, sig, true, false),
+                        Err(()) => (None, None, true, true),
+                    }
+                }
+            },
+        };
+        if let Some(handle) = self.stderr_task.take() {
+            let mut handle = handle;
+            if tokio::time::timeout(Duration::from_millis(200), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+            }
+        }
+        let close_duration_ms = close_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        if let Some(dir) = self.state_dir.as_deref() {
+            crate::remote_desktop::append_computer_use_diagnostic_event(
+                dir,
+                "ocu_helper_exit",
+                json!({
+                    "clientId": self.client_id,
+                    "ownerKey": owner_diag,
+                    "pid": pid,
+                    "closeReason": close_reason,
+                    "exitCode": exit_code,
+                    "signal": signal,
+                    "forcedKill": forced_kill,
+                    "waitTimedOut": wait_timed_out,
+                    "closeDurationMs": close_duration_ms,
+                    "uptimeMs": uptime_ms,
+                }),
+            );
+        }
+        self.exit_logged = true;
     }
 }
 
@@ -21422,18 +21612,33 @@ done
         let dir = std::env::temp_dir().join(format!("cu_diag_log_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // 1. Bounded stderr drain captures lines, scrubs secrets, and logs EOF.
+        // 1. Bounded fixed-buffer stderr drain classifies chunks, handles >64KB with no newlines,
+        // and drops arbitrary text / JSON / image / credential payloads completely.
         let (client_stderr, mut server_stderr) = tokio::io::duplex(4096);
-        let drain_handle =
-            spawn_ocu_stderr_drain(client_stderr, Some(dir.clone()), "owner_diag_1".to_string());
-        server_stderr
-            .write_all(b"helper boot ok\nBearer secret_jwt_leak\n")
-            .await
-            .unwrap();
-        drop(server_stderr);
+        let drain_handle = spawn_ocu_stderr_drain(
+            client_stderr,
+            Some(dir.clone()),
+            "owner_diag_1".to_string(),
+            "ocu_test_1".to_string(),
+        );
+        let synthetic_clipboard = "SYNTHETIC_CLIPBOARD_TEXT_DO_NOT_LOG";
+        let synthetic_json = r#"{"text":"SYNTHETIC_JSON_TEXT_FIELD"}"#;
+        let synthetic_image = "data:image/png;base64,iVBORw0KGgoSYNTHETICIMAGE";
+        let synthetic_jwt = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.SYNTHETICJWT";
+        let synthetic_api_key = "sk-synthetic-api-key-placeholder-98765";
+        let no_newline_blob = "N".repeat(68 * 1024);
+        let payload_bytes = format!(
+            "helper boot dxgi ok {synthetic_clipboard}\n{synthetic_json}\n{synthetic_image}\n{synthetic_jwt}\n{synthetic_api_key}\n{no_newline_blob}"
+        );
+        tokio::spawn(async move {
+            server_stderr
+                .write_all(payload_bytes.as_bytes())
+                .await
+                .unwrap();
+        });
         drain_handle.await.unwrap();
 
-        // 2. Dispatching a computer_use request writes tool_start + tool_end without arguments leakage.
+        // 2. Dispatching a computer_use request writes tool_start + tool_end with allowlisted errorCategory/code only.
         let cred = Arc::new(Mutex::new(ControlledNodeCredential {
             version: 1,
             server_id: "srv_1".to_string(),
@@ -21477,19 +21682,44 @@ done
         assert_ne!(reply["error"].as_str(), Some("invalid_timeoutMs"));
         assert_ne!(reply["error"].as_str(), Some("invalid_resourceOwner"));
 
+        // Inject synthetic untrusted error payload through append_computer_use_diagnostic_event too.
+        crate::remote_desktop::append_computer_use_diagnostic_event(
+            &dir,
+            "tool_end",
+            json!({
+                "tool": "type_text",
+                "error": format!("raw fail {synthetic_clipboard} {synthetic_json} {synthetic_api_key}"),
+                "line": synthetic_clipboard,
+            }),
+        );
+
         let log_path = crate::remote_desktop::computer_use_log_path(&dir);
         let content = std::fs::read_to_string(&log_path).unwrap();
         assert!(content.contains("ocu_helper_stderr"));
-        assert!(content.contains("helper boot ok"));
-        assert!(!content.contains("secret_jwt_leak"));
+        assert!(content.contains("\"truncated\":true"));
         assert!(content.contains("ocu_helper_stderr_eof"));
         assert!(content.contains("tool_start"));
         assert!(content.contains("tool_end"));
+        assert!(content.contains("errorCategory"));
+        for forbidden in [
+            synthetic_clipboard,
+            "SYNTHETIC_JSON_TEXT_FIELD",
+            "SYNTHETICIMAGE",
+            "SYNTHETICJWT",
+            synthetic_api_key,
+            "NNNNNNNN",
+            "helper boot",
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "unexpected raw payload leaked into computer-use.log: {forbidden}"
+            );
+        }
 
-        // 3. Log rotation enforces size cap with bounded backups (.1, .2).
+        // 3. Log rotation enforces size cap with bounded backups (.1, .2) BEFORE exceeding limit.
         std::fs::write(
             &log_path,
-            vec![b'x'; (crate::remote_desktop::EDGE_DIAG_LOG_MAX_BYTES as usize) + 32],
+            vec![b'x'; (crate::remote_desktop::EDGE_DIAG_LOG_MAX_BYTES as usize) - 8],
         )
         .unwrap();
         crate::remote_desktop::append_computer_use_diagnostic_event(
@@ -21502,31 +21732,35 @@ done
         assert!(rotated_active.contains("post_rotate"));
         assert!(
             std::fs::metadata(&log_path).unwrap().len()
-                < crate::remote_desktop::EDGE_DIAG_LOG_MAX_BYTES
+                <= crate::remote_desktop::EDGE_DIAG_LOG_MAX_BYTES
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn ocu_mcp_client_drains_helper_stderr_and_logs_lifecycle_to_computer_use_log() {
+    async fn ocu_mcp_client_drains_helper_stderr_and_logs_exit_across_close_kill_and_abnormal_exit() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!("cu_helper_stderr_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let fake_helper = dir.join("fake-ocu.sh");
-        std::fs::write(
-            &fake_helper,
-            "#!/bin/sh\necho 'stderr startup diagnostic Bearer tok_999' >&2\nread line\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\"}}'\nsleep 0.05\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&fake_helper).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_helper, perms).unwrap();
+        let make_script = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
 
+        // 1. Active close of a live process that exits cleanly when stdin hits EOF -> forcedKill=false, exitCode=0.
+        let graceful_helper = make_script(
+            "graceful-ocu.sh",
+            "#!/bin/sh\necho 'stderr startup diagnostic Bearer tok_999' >&2\nread line\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\"}}'\nwhile read next; do :; done\nexit 0\n",
+        );
         let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
-        let mut client = OcuMcpClient::start_inner(
-            fake_helper.clone(),
+        let mut client1 = OcuMcpClient::start_inner(
+            graceful_helper,
             "owner_sh".to_string(),
             None,
             #[cfg(target_os = "linux")]
@@ -21541,19 +21775,84 @@ done
             Some(dir.clone()),
         )
         .await
-        .expect("fake helper starts cleanly");
+        .expect("graceful helper starts cleanly");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        client1.close_with_reason("close").await;
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        client.close().await;
+        // 2. Abnormal unexpected exit (exit code 7) caught by replacement/close.
+        let crash_helper = make_script(
+            "crash-ocu.sh",
+            "#!/bin/sh\nread line\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\"}}'\nsleep 0.03\nexit 7\n",
+        );
+        let mut client2 = OcuMcpClient::start_inner(
+            crash_helper,
+            "owner_sh".to_string(),
+            None,
+            #[cfg(target_os = "linux")]
+            Some(LinuxDesktopContext {
+                env: HashMap::new(),
+                user: None,
+                has_graphical_display: true,
+            }),
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+            true,
+            Some(dir.clone()),
+        )
+        .await
+        .expect("crash helper starts cleanly");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        client2.close_with_reason("replaced_after_exit").await;
+
+        // 3. Stubborn helper ignoring stdin EOF -> bounded forcedKill=true with real signal/exit logged.
+        let stubborn_helper = make_script(
+            "stubborn-ocu.sh",
+            "#!/bin/sh\nread line\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\"}}'\nsleep 10\n",
+        );
+        let mut client3 = OcuMcpClient::start_inner(
+            stubborn_helper,
+            "owner_sh".to_string(),
+            None,
+            #[cfg(target_os = "linux")]
+            Some(LinuxDesktopContext {
+                env: HashMap::new(),
+                user: None,
+                has_graphical_display: true,
+            }),
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+            true,
+            Some(dir.clone()),
+        )
+        .await
+        .expect("stubborn helper starts cleanly");
+        client3.close_with_reason("replaced").await;
 
         let log_content =
             std::fs::read_to_string(crate::remote_desktop::computer_use_log_path(&dir)).unwrap();
-        assert!(log_content.contains("ocu_helper_spawn_start"));
-        assert!(log_content.contains("ocu_helper_initialized"));
-        assert!(log_content.contains("ocu_helper_stderr"));
-        assert!(log_content.contains("stderr startup diagnostic"));
+        let records: Vec<Value> = log_content
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert!(!log_content.contains("tok_999"));
-        assert!(log_content.contains("ocu_helper_close"));
+        assert!(!log_content.contains("stderr startup diagnostic"));
+
+        let exits: Vec<&Value> = records
+            .iter()
+            .filter(|v| v["event"] == "ocu_helper_exit")
+            .collect();
+        assert_eq!(exits.len(), 3, "every helper lifecycle must emit ocu_helper_exit");
+        assert_eq!(exits[0]["closeReason"], "close");
+        assert_eq!(exits[0]["exitCode"], 0);
+        assert_eq!(exits[0]["forcedKill"], false);
+        assert_eq!(exits[1]["closeReason"], "replaced_after_exit");
+        assert_eq!(exits[1]["alreadyExited"], serde_json::Value::Null);
+        assert_eq!(exits[1]["exitCode"], 7);
+        assert_eq!(exits[2]["closeReason"], "replaced");
+        assert_eq!(exits[2]["forcedKill"], true);
+        assert!(exits[2]["closeDurationMs"].as_u64().is_some());
+        assert!(exits[0]["clientId"].as_str().is_some());
+        assert_ne!(exits[0]["clientId"], exits[1]["clientId"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

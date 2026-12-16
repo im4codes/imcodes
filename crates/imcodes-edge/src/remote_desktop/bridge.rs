@@ -4100,11 +4100,7 @@ fn diag_terminal_with_detail(
         obj.insert("reason".to_string(), json!(classify_worker_error_reason(r)));
     }
     if let Some(raw_detail) = detail {
-        let sanitized = crate::remote_desktop::sanitize_diag_text(
-            raw_detail,
-            crate::remote_desktop::REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES,
-        );
-        if !sanitized.is_empty() {
+        if let Some(sanitized) = crate::remote_desktop::sanitize_allowlisted_terminal_detail(raw_detail) {
             if let Some(sub) = crate::remote_desktop::extract_diag_kv(&sanitized, "subReason") {
                 obj.insert("subReason".to_string(), json!(classify_terminal_reason(&sub)));
             }
@@ -10281,16 +10277,27 @@ mod tests {
         let detailed = diag_terminal_with_detail(
             Some(4),
             Some("sid_detail"),
-            "media_unavailable",
+            "peer_failed",
             None,
-            Some("subReason=media_stalled;src=transport.media_stall;peer=connected;Bearer secret_xyz_123;a=fingerprint:sha-256 DEADBEEF"),
+            Some("subReason=media_stalled;src=transport.media_stall;peer=connected;ice=connected;iceGather=complete;ch=imcodes-rd-control=open,imcodes-rd-keyboard=open,imcodes-rd-pointer=connecting;cap=dxgi(resets=0,fail=0,gdiErr=0,hr=0x00000000);frames=42;bytes=8192;stallMs=20100;enc=hw:1080p30:d3d11;Bearer secret_xyz_123;a=fingerprint:sha-256 DEADBEEF"),
         );
-        assert_eq!(detailed["terminalReason"], "media_unavailable");
+        assert_eq!(detailed["terminalReason"], "peer_failed");
         assert_eq!(detailed["subReason"], "media_stalled");
         assert_eq!(detailed["source"], "transport.media_stall");
         let detailed_str = detailed["detail"].as_str().unwrap();
+        assert!(detailed_str.contains("ch=imcodes-rd-control=open,imcodes-rd-keyboard=open,imcodes-rd-pointer=connecting"));
+        assert!(detailed_str.contains("cap=dxgi(resets=0,fail=0,gdiErr=0,hr=0x00000000)"));
         assert!(!detailed_str.contains("secret_xyz_123"));
         assert!(!detailed_str.contains("DEADBEEF"));
+        let media_unavail = diag_terminal_with_detail(
+            Some(5),
+            Some("sid_unavail"),
+            "media_unavailable",
+            None,
+            Some("subReason=media_unavailable;src=worker.prepare_no_factory"),
+        );
+        assert_eq!(media_unavail["terminalReason"], "media_unavailable");
+        assert_eq!(media_unavail["subReason"], "media_unavailable");
         assert_eq!(classify_terminal_reason("channel_failed"), "channel_failed");
         assert_eq!(classify_terminal_reason("adapter_failure"), "adapter_failure");
         assert_eq!(classify_terminal_reason("authority_expired"), "authority_expired");

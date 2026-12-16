@@ -512,6 +512,19 @@ void DisqualifyHardwareEncoderForProcess() {
   g_hardware_encoder_allowed = false;
 }
 
+bool RequestSoftwareFallbackForSession(std::string_view session_id) {
+  if (session_id.empty()) return false;
+  std::lock_guard<std::mutex> active(g_active_encoder_mutex);
+  bool requested = false;
+  for (MfH264Encoder* encoder : g_active_encoders) {
+    if (encoder == nullptr || encoder->session_id() != session_id) continue;
+    if (encoder->RequestSoftwareFallbackIfHardware()) {
+      requested = true;
+    }
+  }
+  return requested;
+}
+
 MfH264Encoder::MfH264Encoder(bool prefer_hardware, std::string session_id)
     : prefer_hardware_(prefer_hardware), session_id_(std::move(session_id)) {}
 MfH264Encoder::~MfH264Encoder() {
@@ -667,6 +680,13 @@ void MfH264Encoder::ApplyQualityPreference(const QualityPreference& preference) 
                                        /*update_pending_dimensions=*/true);
 }
 
+bool MfH264Encoder::RequestSoftwareFallbackIfHardware() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!initialized_ || !hardware_) return false;
+  software_fallback_requested_.store(true, std::memory_order_release);
+  return true;
+}
+
 int MfH264Encoder::InitEncode(const webrtc::VideoCodec* codec_settings,
                               const Settings& settings) {
   // A quality ladder may publish its per-session preference before WebRTC
@@ -752,6 +772,7 @@ int MfH264Encoder::InitEncodeLocked(const webrtc::VideoCodec* codec_settings,
   SyncHighResolutionTimerLocked();
   force_keyframe_ = true;
   reconfigure_pending_ = false;
+  software_fallback_requested_.store(false, std::memory_order_release);
   last_encoded_timestamp_us_ = 0;
   performance_ = {};
   PublishDiagnostics();
@@ -785,6 +806,7 @@ int32_t MfH264Encoder::Release() {
   hardware_max_fps_ = 0;
   software_max_fps_ = 0;
   reconfigure_pending_ = false;
+  software_fallback_requested_.store(false, std::memory_order_release);
   last_encoded_timestamp_us_ = 0;
   SyncHighResolutionTimerLocked();
   PublishDiagnostics();
@@ -804,6 +826,13 @@ int32_t MfH264Encoder::Encode(
   }
   if (reconfigure_pending_ && !Reconfigure())
     return WEBRTC_VIDEO_CODEC_ERROR;
+  if (software_fallback_requested_.exchange(false, std::memory_order_acq_rel) &&
+      hardware_) {
+    if (!ActivateSoftwareFallbackLocked("session media stall software fallback",
+                                        /*blacklist_hardware=*/false)) {
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
+  }
   const int64_t frame_timestamp_us = frame.timestamp_us();
   if (ShouldThrottleEncodedFrameInterval(
           frame_timestamp_us, last_encoded_timestamp_us_, fps_)) {

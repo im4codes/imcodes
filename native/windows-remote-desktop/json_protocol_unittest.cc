@@ -207,10 +207,10 @@ TEST(JsonProtocolTest, TerminalEnvelopeIncludesSanitizedDetailAndWorkerDiagEnvel
   authority.daemon_generation = 3;
   authority.route_generation = 9;
   const Json::Value terminal = TerminalEnvelope(
-      authority, "media_unavailable",
+      authority, "peer_failed",
       "subReason=media_stalled;Bearer secret-abc\nnext");
   EXPECT_EQ(terminal["type"].asString(), kTerminalType);
-  EXPECT_EQ(terminal["reason"].asString(), "media_unavailable");
+  EXPECT_EQ(terminal["reason"].asString(), "peer_failed");
   ASSERT_TRUE(terminal.isMember("detail"));
   EXPECT_EQ(terminal["detail"].asString().find("secret-abc"), std::string::npos);
   EXPECT_EQ(terminal["detail"].asString().find('\n'), std::string::npos);

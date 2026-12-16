@@ -10,6 +10,7 @@
 #include <mfidl.h>
 #include <mftransform.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstddef>
@@ -86,6 +87,7 @@ void SetMfH264QualityPreferenceForSession(
     std::string_view session_id,
     const QualityPreference& preference) noexcept;
 void DisqualifyHardwareEncoderForProcess();
+bool RequestSoftwareFallbackForSession(std::string_view session_id);
 // Legacy encoder preference (relay cap already folded in), published by a
 // session's quality ladder. It is consumed for single-viewer compatibility;
 // with multiple active encoders each transport's SetRates target is the
@@ -115,6 +117,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   EncoderInfo GetEncoderInfo() const override;
   // Re-select under a changed preference without waiting for SetRates.
   void ApplyQualityPreference(const QualityPreference& preference);
+  bool RequestSoftwareFallbackIfHardware();
   const std::string& session_id() const { return session_id_; }
   // Per-instance diagnostics used by the peer's quality adapter and native
   // multi-peer tests. The legacy free getter is only a single-viewer
@@ -296,6 +299,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   bool async_drain_complete_ = false;
   bool force_keyframe_ = true;
   bool reconfigure_pending_ = false;
+  std::atomic<bool> software_fallback_requested_{false};
   int64_t last_encoded_timestamp_us_ = 0;
   HRESULT last_async_error_hr_ = S_OK;
   HRESULT last_output_error_hr_ = S_OK;

@@ -1314,16 +1314,21 @@ TEST(PeerSessionTest, MediaStallMidRecoverySurvivesTransientOcuContentionAndTerm
                v["event"].asString() == "media_stall_warning";
       }));
 
-  // Even past the old 10s limit (at 14.5s): triggers SW encoder fallback, stays alive!
+  // Without an active hardware encoder for this session, 14.5s emits
+  // media_stall_keyframe_retry (never faking a HW->SW switch or poisoning
+  // process-wide hardware encoding).
   clock_ms = 24'500;
   raw_source->frames.store(8);
   session->HandleMediaStats(0, true, 0);
   EXPECT_FALSE(session->closed());
   EXPECT_TRUE(PeerSessionTestAccessor::StallHwFallbackAttempted(*session));
+  EXPECT_TRUE(MfH264Encoder::IsHardwareEncoderAllowedForProcess());
   EXPECT_TRUE(std::any_of(
       emitted_signals.begin(), emitted_signals.end(), [](const Json::Value& v) {
         return v["type"].asString() == kWorkerDiagType &&
-               v["event"].asString() == "media_stall_encoder_fallback";
+               v["event"].asString() == "media_stall_keyframe_retry" &&
+               v["wasHardware"].asBool() == false &&
+               v["switchedToSoftware"].asBool() == false;
       }));
 
   // Outbound bytes advance at 16s: resets stall recovery state cleanly!
@@ -1333,7 +1338,25 @@ TEST(PeerSessionTest, MediaStallMidRecoverySurvivesTransientOcuContentionAndTerm
   EXPECT_FALSE(session->closed());
   EXPECT_FALSE(PeerSessionTestAccessor::StallHwFallbackAttempted(*session));
 
-  // Now stall cleanly past the 20s threshold: closes with media_unavailable + subReason=media_stalled.
+  // Transient disconnect followed by recovery must NOT pollute later stall source.
+  session->OnIceConnectionChange(
+      webrtc::PeerConnectionInterface::IceConnectionState::kIceConnectionDisconnected);
+  session->OnConnectionChange(
+      webrtc::PeerConnectionInterface::PeerConnectionState::kDisconnected);
+  session->OnIceConnectionChange(
+      webrtc::PeerConnectionInterface::IceConnectionState::kIceConnectionConnected);
+  session->OnConnectionChange(
+      webrtc::PeerConnectionInterface::PeerConnectionState::kConnected);
+
+  // Establish post-reconnect media stats baseline (OnPeerConnectionState(kConnected)
+  // resets media progress state so the reconnected peer gets a fresh stall budget).
+  clock_ms = 26'500;
+  raw_source->frames.store(11);
+  session->HandleMediaStats(0, true, 4096);
+  EXPECT_FALSE(session->closed());
+
+  // Now stall cleanly past the 20s threshold: closes with wire peer_failed +
+  // subReason=media_stalled + src=transport.media_stall + ice=connected!
   clock_ms = 47'000;
   raw_source->frames.store(15);
   session->HandleMediaStats(0, true, 4096);
@@ -1343,11 +1366,132 @@ TEST(PeerSessionTest, MediaStallMidRecoverySurvivesTransientOcuContentionAndTerm
         return v["type"].asString() == kTerminalType;
       });
   ASSERT_NE(term_it, emitted_signals.end());
-  EXPECT_EQ((*term_it)["reason"].asString(), "media_unavailable");
+  EXPECT_EQ((*term_it)["reason"].asString(), "peer_failed");
   EXPECT_NE((*term_it)["detail"].asString().find("subReason=media_stalled"),
+            std::string::npos);
+  EXPECT_NE((*term_it)["detail"].asString().find("src=transport.media_stall"),
+            std::string::npos);
+  EXPECT_NE((*term_it)["detail"].asString().find("ice=connected"),
             std::string::npos);
   EXPECT_NE((*term_it)["detail"].asString().find("cap=capture=dxgi"),
             std::string::npos);
+}
+
+TEST(PeerSessionTest, IceConnectionStateAndPreTerminalSnapshotSurviveTickCleanup) {
+  webrtc::InitializeSSL();
+  auto network_thread = webrtc::Thread::CreateWithSocketServer();
+  auto worker_thread = webrtc::Thread::Create();
+  auto signaling_thread = webrtc::Thread::Create();
+  ASSERT_TRUE(network_thread->Start());
+  ASSERT_TRUE(worker_thread->Start());
+  ASSERT_TRUE(signaling_thread->Start());
+
+  auto buffer = std::make_shared<AudioLoopbackBuffer>();
+  auto adm = webrtc::make_ref_counted<LoopbackAudioDeviceModule>(buffer);
+  webrtc::PeerConnectionFactoryDependencies deps;
+  deps.network_thread = network_thread.get();
+  deps.worker_thread = worker_thread.get();
+  deps.signaling_thread = signaling_thread.get();
+  deps.env = webrtc::CreateTestEnvironment();
+  deps.adm = adm;
+  deps.audio_encoder_factory = webrtc::CreateBuiltinAudioEncoderFactory();
+  deps.audio_decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
+  deps.video_encoder_factory = std::make_unique<MfH264EncoderFactory>("test");
+  deps.video_decoder_factory = webrtc::CreateBuiltinVideoDecoderFactory();
+  webrtc::EnableMedia(deps);
+  auto factory = webrtc::CreateModularPeerConnectionFactory(std::move(deps));
+  ASSERT_NE(factory, nullptr);
+
+  struct DummyPCObserver : public webrtc::PeerConnectionObserver {
+    void OnSignalingChange(
+        webrtc::PeerConnectionInterface::SignalingState) override {}
+    void OnDataChannel(
+        webrtc::scoped_refptr<webrtc::DataChannelInterface>) override {}
+    void OnIceGatheringChange(
+        webrtc::PeerConnectionInterface::IceGatheringState) override {}
+    void OnIceCandidate(const webrtc::IceCandidate*) override {}
+  };
+  {
+    DummyPCObserver pc_obs;
+    webrtc::PeerConnectionInterface::RTCConfiguration cfg;
+    cfg.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
+    auto peer = factory->CreatePeerConnectionOrError(
+        cfg, webrtc::PeerConnectionDependencies(&pc_obs));
+    ASSERT_TRUE(peer.ok());
+
+    webrtc::DataChannelInit pointer_init;
+    pointer_init.ordered = false;
+    pointer_init.maxRetransmits = 0;
+    auto dc_pointer =
+        peer.value()->CreateDataChannelOrError(kPointerChannel, &pointer_init);
+    ASSERT_TRUE(dc_pointer.ok());
+
+    InputArbiter input([](UINT count, LPINPUT, int) { return count; },
+                       []() { return true; });
+    int64_t clock_ms = 10'000;
+    std::vector<Json::Value> sent_frames;
+    std::vector<Json::Value> emitted_signals;
+    auto session = PeerSessionTestAccessor::CreateReadySession(
+        120'000, 60'000, &input, []() -> DWORD { return 1; },
+        [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
+        [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+        &sent_frames, kControlMode, 1, {}, true, {}, false, &emitted_signals);
+
+    // Register a real DataChannelInterface (pointer channel starts unopened when
+    // channels_ready=false, so OnDataChannel accepts kConnecting cleanly).
+    session->OnDataChannel(dc_pointer.value());
+    auto fake_source = std::make_unique<FakeVideoSourceLease>();
+    auto* raw_source = fake_source.get();
+    PeerSessionTestAccessor::AttachSourceForTest(*session, std::move(fake_source));
+
+    session->OnIceGatheringChange(
+        webrtc::PeerConnectionInterface::IceGatheringState::kIceGatheringComplete);
+    session->OnIceConnectionChange(
+        webrtc::PeerConnectionInterface::IceConnectionState::kIceConnectionFailed);
+    session->OnIceConnectionChange(
+        webrtc::PeerConnectionInterface::IceConnectionState::kIceConnectionConnected);
+    session->OnConnectionChange(
+        webrtc::PeerConnectionInterface::PeerConnectionState::kConnected);
+
+    // Arm media watchdog at 10s, advance frames, then trigger media stall via Tick().
+    session->HandleMediaStats(0, true, 1024);
+    clock_ms = 15'000;
+    raw_source->frames.store(12);
+    session->HandleMediaStats(0, true, 1024);
+    clock_ms = 32'000;
+    EXPECT_FALSE(session->Tick(clock_ms));
+    EXPECT_TRUE(session->closed());
+
+    auto term_it = std::find_if(
+        emitted_signals.begin(), emitted_signals.end(), [](const Json::Value& v) {
+          return v["type"].asString() == kTerminalType;
+        });
+    ASSERT_NE(term_it, emitted_signals.end());
+    EXPECT_EQ((*term_it)["reason"].asString(), "peer_failed");
+    const std::string detail = (*term_it)["detail"].asString();
+    EXPECT_NE(detail.find("subReason=media_stalled"), std::string::npos);
+    EXPECT_NE(detail.find("src=transport.media_stall"), std::string::npos);
+    EXPECT_NE(detail.find("ice=connected"), std::string::npos);
+    EXPECT_NE(detail.find("iceGather=complete"), std::string::npos);
+    // Live DataChannel summary must be snapshotted BEFORE CloseDataChannel clears it.
+    EXPECT_NE(detail.find(std::string("ch=") + kPointerChannel + "="),
+              std::string::npos);
+    EXPECT_EQ(detail.find("ch=none"), std::string::npos);
+
+    EXPECT_TRUE(std::any_of(
+        emitted_signals.begin(), emitted_signals.end(), [](const Json::Value& v) {
+          return v["type"].asString() == kWorkerDiagType &&
+                 v["event"].asString() == "ice_connection_state" &&
+                 v["iceState"].asString() == "failed";
+        }));
+
+    peer.value()->Close();
+  }
+  factory = nullptr;
+  signaling_thread->Stop();
+  worker_thread->Stop();
+  network_thread->Stop();
+  webrtc::CleanupSSL();
 }
 
 }  // namespace

@@ -21,8 +21,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -191,13 +190,6 @@ pub fn is_authorized_system_pipe_principal(caller_sid: &str) -> bool {
 
 pub fn worker_log_path(state_dir: &Path) -> PathBuf {
     state_dir.join("logs").join(WORKER_LOG_FILENAME)
-}
-
-/// Opens `<state_dir>\logs\remote-desktop-worker.log` for append with Windows
-/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (`0x7`) so log
-/// rotation and self-upgrade file operations are never blocked.
-pub fn open_worker_log_file_for_stdio(log_path: &Path) -> Result<File, String> {
-    super::open_rotated_log_file(log_path)
 }
 
 /// Appends one bounded JSONL diagnostic event from the host daemon directly into
@@ -1142,6 +1134,7 @@ mod win32 {
     extern "system" {
         fn GetCurrentProcess() -> HANDLE;
         fn GetCurrentProcessId() -> DWORD;
+        fn GetProcessId(Process: HANDLE) -> DWORD;
         fn CloseHandle(hObject: HANDLE) -> BOOL;
         fn LocalFree(hMem: HLOCAL) -> HLOCAL;
         fn ProcessIdToSessionId(dwProcessId: DWORD, pSessionId: *mut DWORD) -> BOOL;
@@ -1327,10 +1320,18 @@ mod win32 {
         }
 
         pub fn try_wait_exit(&self) -> Option<i32> {
+            self.wait_exit_timeout(0)
+        }
+
+        pub fn wait_exit(&self) -> Option<i32> {
+            self.wait_exit_timeout(INFINITE)
+        }
+
+        pub fn wait_exit_timeout(&self, timeout_ms: u32) -> Option<i32> {
             if self.0 == 0 {
                 return Some(1);
             }
-            let rc = unsafe { WaitForSingleObject(self.as_raw(), 0) };
+            let rc = unsafe { WaitForSingleObject(self.as_raw(), timeout_ms) };
             if rc != 0 {
                 return None;
             }
@@ -1343,21 +1344,12 @@ mod win32 {
             }
         }
 
-        pub fn wait_exit(&self) -> Option<i32> {
+        pub fn pid(&self) -> Option<u32> {
             if self.0 == 0 {
-                return Some(1);
-            }
-            let rc = unsafe { WaitForSingleObject(self.as_raw(), INFINITE) };
-            if rc != 0 {
                 return None;
             }
-            let mut code: DWORD = 1;
-            let got = unsafe { GetExitCodeProcess(self.as_raw(), &mut code) };
-            if got != 0 {
-                Some(code as i32)
-            } else {
-                Some(1)
-            }
+            let id = unsafe { GetProcessId(self.as_raw()) };
+            (id != 0).then_some(id)
         }
     }
 
@@ -2053,6 +2045,14 @@ mod win32 {
         #[allow(dead_code)]
         pub fn wait_exit(&self) -> Option<i32> {
             self.process.wait_exit()
+        }
+
+        pub fn wait_exit_timeout(&self, timeout_ms: u32) -> Option<i32> {
+            self.process.wait_exit_timeout(timeout_ms)
+        }
+
+        pub fn pid(&self) -> Option<u32> {
+            self.process.pid()
         }
     }
 
@@ -4407,14 +4407,17 @@ mod tests {
         assert_eq!(lines[0]["pid"], 4242);
         assert_eq!(lines[1]["event"], "handshake_ready");
 
-        // Exceed 1 MiB threshold -> next open rotates cleanly to .log.1
-        fs::write(&log_path, vec![b'x'; (WORKER_LOG_MAX_BYTES as usize) + 16]).unwrap();
-        {
-            let mut f = open_worker_log_file_for_stdio(&log_path).expect("rotate log file");
-            writeln!(f, "after_rotate").unwrap();
-        }
+        // Exceed 1 MiB threshold -> next append rotates cleanly to .log.1 BEFORE writing
+        fs::write(&log_path, vec![b'x'; (WORKER_LOG_MAX_BYTES as usize) - 10]).unwrap();
+        append_worker_diagnostic_event(
+            &dir,
+            "post_rotate",
+            serde_json::json!({ "pid": 4242 }),
+        );
         assert!(log_path.with_extension("log.1").is_file());
-        assert_eq!(fs::read_to_string(&log_path).unwrap(), "after_rotate\n");
+        let active = fs::read_to_string(&log_path).unwrap();
+        assert!(active.contains("post_rotate"));
+        assert!(fs::metadata(&log_path).unwrap().len() <= WORKER_LOG_MAX_BYTES);
 
         let _ = fs::remove_dir_all(&dir);
     }

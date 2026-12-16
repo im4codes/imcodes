@@ -5825,5 +5825,82 @@ TEST_F(MfH264EncoderTest,
   EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
 }
 
+TEST_F(MfH264EncoderTest,
+       SessionSoftwareFallbackSwitchesOnlyTargetSessionAndPreservesConcurrentHardware) {
+  MockH264Transform::Config hw_cfg{};
+  hw_cfg.async = false;
+  hw_cfg.d3d11_aware = false;
+  MockH264Transform::Config sw_cfg{};
+  sw_cfg.async = false;
+  sw_cfg.d3d11_aware = false;
+
+  auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hooks->activate_transform =
+      [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+        Microsoft::WRL::ComPtr<MockH264Transform> next;
+        next.Attach(new MockH264Transform(hardware ? hw_cfg : sw_cfg));
+        *out = next;
+        return true;
+      };
+
+  MfH264Encoder enc_a(/*prefer_hardware=*/true, "stall-sess-a");
+  MfH264Encoder enc_b(/*prefer_hardware=*/true, "healthy-sess-b");
+  MfH264Encoder enc_sw(/*prefer_hardware=*/false, "already-sw-sess");
+  enc_a.SetTestHooksForTest(hooks);
+  enc_b.SetTestHooksForTest(hooks);
+  enc_sw.SetTestHooksForTest(hooks);
+
+  RecordingCallback cb_a;
+  RecordingCallback cb_b;
+  RecordingCallback cb_sw;
+  ASSERT_EQ(enc_a.RegisterEncodeCompleteCallback(&cb_a), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(enc_b.RegisterEncodeCompleteCallback(&cb_b), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(enc_sw.RegisterEncodeCompleteCallback(&cb_sw),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  webrtc::VideoCodec codec = MakeTestH264Codec(1280, 720);
+  codec.startBitrate = 2'000;
+  codec.maxBitrate = 5'000;
+  const webrtc::VideoEncoder::Settings settings(
+      webrtc::VideoEncoder::Capabilities(false), 2, 1200);
+  ASSERT_EQ(enc_a.InitEncode(&codec, settings), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(enc_b.InitEncode(&codec, settings), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(enc_sw.InitEncode(&codec, settings), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_TRUE(enc_a.GetRuntimeDiagnostics().hardware);
+  EXPECT_TRUE(enc_b.GetRuntimeDiagnostics().hardware);
+  EXPECT_FALSE(enc_sw.GetRuntimeDiagnostics().hardware);
+
+  // Requesting software fallback on a software-only session returns false.
+  const bool hw_allowed_before =
+      MfH264Encoder::IsHardwareEncoderAllowedForProcess();
+  EXPECT_FALSE(RequestSoftwareFallbackForSession("already-sw-sess"));
+  EXPECT_TRUE(RequestSoftwareFallbackForSession("stall-sess-a"));
+
+  auto frame_buf = webrtc::I420Buffer::Create(1280, 720);
+  webrtc::I420Buffer::SetBlack(frame_buf.get());
+  webrtc::VideoFrame f_a = webrtc::VideoFrame::Builder()
+                               .set_video_frame_buffer(frame_buf)
+                               .set_timestamp_us(100'000)
+                               .set_rtp_timestamp(0)
+                               .build();
+  webrtc::VideoFrame f_b = webrtc::VideoFrame::Builder()
+                               .set_video_frame_buffer(frame_buf)
+                               .set_timestamp_us(133'333)
+                               .set_rtp_timestamp(3000)
+                               .build();
+  ASSERT_EQ(enc_a.Encode(f_a, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(enc_b.Encode(f_b, nullptr), WEBRTC_VIDEO_CODEC_OK);
+
+  EXPECT_FALSE(enc_a.GetRuntimeDiagnostics().hardware);
+  EXPECT_TRUE(enc_b.GetRuntimeDiagnostics().hardware);
+  EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
+            hw_allowed_before);
+  EXPECT_FALSE(RequestSoftwareFallbackForSession("stall-sess-a"));
+
+  EXPECT_EQ(enc_a.Release(), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_EQ(enc_b.Release(), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_EQ(enc_sw.Release(), WEBRTC_VIDEO_CODEC_OK);
+}
+
 }  // namespace
 }  // namespace imcodes::rd

@@ -727,4 +727,28 @@ describe('RemoteDesktopConnectionManager', () => {
     expect(createClientArgs[2]).toHaveLength(3);
     expect(createClientArgs[2]?.[2]).toEqual({ accountUserId: 'usr-comp' });
   });
+
+  it('auto-reconnects on wire peer_failed (including media stall subReason) and halts on true media_unavailable', async () => {
+    vi.useFakeTimers();
+    const { manager, clients } = setupManager();
+    const connection = manager.connection({ serverId: 'server-a' });
+    await connection.start();
+
+    clients[0].emit({
+      state: REMOTE_DESKTOP_STATE.FAILED,
+      terminalReason: REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED,
+    });
+    expect(connection.current().state).toBe(REMOTE_DESKTOP_STATE.RECONNECTING);
+    await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.RECONNECT_BACKOFF_BASE_MS);
+    expect(clients).toHaveLength(2);
+
+    clients[1].emit({
+      state: REMOTE_DESKTOP_STATE.FAILED,
+      terminalReason: REMOTE_DESKTOP_TERMINAL_REASON.MEDIA_UNAVAILABLE,
+    });
+    expect(connection.current().state).toBe(REMOTE_DESKTOP_STATE.FAILED);
+    await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.RECONNECT_BACKOFF_MAX_MS);
+    expect(clients).toHaveLength(2);
+    vi.useRealTimers();
+  });
 });

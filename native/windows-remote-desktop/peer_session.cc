@@ -231,6 +231,29 @@ const char* PeerConnectionStateName(
   return "unknown";
 }
 
+const char* IceConnectionStateName(
+    webrtc::PeerConnectionInterface::IceConnectionState state) noexcept {
+  using IceState = webrtc::PeerConnectionInterface::IceConnectionState;
+  switch (state) {
+    case IceState::kIceConnectionNew:
+      return "new";
+    case IceState::kIceConnectionChecking:
+      return "checking";
+    case IceState::kIceConnectionConnected:
+      return "connected";
+    case IceState::kIceConnectionCompleted:
+      return "completed";
+    case IceState::kIceConnectionFailed:
+      return "failed";
+    case IceState::kIceConnectionDisconnected:
+      return "disconnected";
+    case IceState::kIceConnectionClosed:
+      return "closed";
+    default:
+      return "unknown";
+  }
+}
+
 const char* IceGatheringStateName(
     webrtc::PeerConnectionInterface::IceGatheringState state) noexcept {
   using GatherState =
@@ -979,6 +1002,10 @@ void PeerSession::HandleMediaStats(uint64_t generation,
   if (bytes_advanced) {
     stall_recovery_episode_progress_ms_ = -1;
     stall_hw_fallback_attempted_for_episode_ = false;
+    if (last_failure_source_ == "transport.media_stall") {
+      last_failure_source_.clear();
+      last_failure_detail_.clear();
+    }
   } else if (diag_before.last_media_progress_monotonic_ms > 0 &&
              source_frames_advanced) {
     if (stall_ms >= kWindowsMediaStallEncoderFallbackMs &&
@@ -986,14 +1013,27 @@ void PeerSession::HandleMediaStats(uint64_t generation,
       stall_hw_fallback_attempted_for_episode_ = true;
       stall_recovery_episode_progress_ms_ =
           diag_before.last_media_progress_monotonic_ms;
-      DisqualifyHardwareEncoderForProcess();
+      const auto enc =
+          GetMfH264RuntimeDiagnosticsForSession(authority_.session_id);
+      const bool enc_is_hw = enc.has_value() && enc->initialized && enc->hardware;
+      const bool fallback_requested =
+          enc_is_hw && RequestSoftwareFallbackForSession(authority_.session_id);
       RequestImmediateVideoKeyframe();
       Json::Value extra(Json::objectValue);
       extra["stallMs"] = static_cast<Json::Int64>(stall_ms);
       extra["sourceFrames"] = static_cast<Json::UInt64>(source_frames);
       extra["outboundBytes"] = static_cast<Json::UInt64>(outbound_bytes);
-      EmitDiag("media_stall_encoder_fallback",
-               "stallMs=" + std::to_string(stall_ms), extra);
+      extra["wasHardware"] = enc_is_hw;
+      extra["switchedToSoftware"] = fallback_requested;
+      if (fallback_requested) {
+        extra["action"] = "session_software_fallback_requested";
+        EmitDiag("media_stall_encoder_fallback",
+                 "stallMs=" + std::to_string(stall_ms), extra);
+      } else {
+        extra["action"] = "keyframe_requested";
+        EmitDiag("media_stall_keyframe_retry",
+                 "stallMs=" + std::to_string(stall_ms), extra);
+      }
     } else if (stall_ms >= kWindowsMediaStallWarningMs &&
                stall_recovery_episode_progress_ms_ !=
                    diag_before.last_media_progress_monotonic_ms) {
@@ -1004,18 +1044,16 @@ void PeerSession::HandleMediaStats(uint64_t generation,
       extra["stallMs"] = static_cast<Json::Int64>(stall_ms);
       extra["sourceFrames"] = static_cast<Json::UInt64>(source_frames);
       extra["outboundBytes"] = static_cast<Json::UInt64>(outbound_bytes);
+      extra["action"] = "keyframe_requested";
       EmitDiag("media_stall_warning", "stallMs=" + std::to_string(stall_ms),
                extra);
     }
   }
   if (!transport_core_.RecordMediaProgress(
-          CallbackStamp(), source_frames, outbound_bytes, now) &&
-      transport_core_.terminal_reason() ==
-          common::TransportTerminalReason::kMediaStalled) {
-    last_failure_source_ = "transport.media_stall";
-    last_failure_detail_ = "stallMs=" + std::to_string(stall_ms);
-    DisqualifyHardwareEncoderForProcess();
-  } else if (outbound_bytes > 0 && !media_started) {
+          CallbackStamp(), source_frames, outbound_bytes, now)) {
+    return;
+  }
+  if (outbound_bytes > 0 && !media_started) {
     SendStatus(IsRelayed() ? "relayed" : "direct", InputReady());
   }
 }
@@ -1039,12 +1077,7 @@ void PeerSession::Close(const char* terminal_reason,
   pending_terminal_source_ =
       close_source ? close_source : "session.close";
   emit_transport_terminal_ = emit_terminal;
-  if (source_) {
-    const std::string capture_diag = source_->diagnostics_summary();
-    if (!capture_diag.empty()) {
-      last_capture_diag_ = capture_diag;
-    }
-  }
+  CapturePreTerminalSnapshotIfNeeded();
   common::TransportTerminalReason reason =
       common::TransportTerminalReason::kAdapterFailure;
   if (pending_terminal_reason_ == "stopped_by_controller") {
@@ -1080,8 +1113,15 @@ void PeerSession::Close(const char* terminal_reason,
     extra["subReason"] = TerminalReasonName(reason);
     extra["wireReason"] = pending_terminal_reason_;
     extra["source"] = pending_terminal_source_;
-    extra["peerState"] = last_reported_peer_state_;
-    extra["iceState"] = last_ice_gathering_state_;
+    extra["peerState"] = pre_terminal_snapshot_
+                             ? pre_terminal_snapshot_->peer_state
+                             : last_reported_peer_state_;
+    extra["iceState"] = pre_terminal_snapshot_
+                            ? pre_terminal_snapshot_->ice_connection_state
+                            : last_ice_connection_state_;
+    extra["iceGatheringState"] =
+        pre_terminal_snapshot_ ? pre_terminal_snapshot_->ice_gathering_state
+                               : last_ice_gathering_state_;
     EmitDiag("session_terminal", terminal_detail, extra);
     emit_(TerminalEnvelope(authority_, pending_terminal_reason_.c_str(),
                            terminal_detail));
@@ -1124,7 +1164,7 @@ bool PeerSession::ApplyQuality(const common::QualitySelection& selection) {
     last_failure_detail_ = closed_ ? "closed" : "quality_rejected";
     Json::Value extra(Json::objectValue);
     extra["source"] = last_failure_source_;
-    extra["preset"] = selection.id;
+    extra["preset"] = selection.preset_id;
     EmitDiag("adapter_failure", last_failure_detail_, extra);
   }
   return decision.accepted;
@@ -1143,6 +1183,7 @@ void PeerSession::ReleaseControlAuthority(
 
 void PeerSession::CloseDataChannel(
     common::DataChannelKind channel_kind) noexcept {
+  CapturePreTerminalSnapshotIfNeeded();
   const std::string label = ChannelLabel(channel_kind);
   const auto channel = channels_.find(label);
   if (channel == channels_.end()) return;
@@ -1156,6 +1197,7 @@ void PeerSession::CloseDataChannel(
 }
 
 void PeerSession::CloseTransport() noexcept {
+  CapturePreTerminalSnapshotIfNeeded();
   closed_ = true;
   SetAudioEnabled(false);
   ++media_stats_generation_;
@@ -1216,19 +1258,84 @@ std::string PeerSession::BuildChannelStatesSummary() const {
   return summary;
 }
 
+void PeerSession::CapturePreTerminalSnapshotIfNeeded() {
+  if (pre_terminal_snapshot_.has_value()) return;
+  if (source_) {
+    const std::string capture_diag = source_->diagnostics_summary();
+    if (!capture_diag.empty()) {
+      last_capture_diag_ = capture_diag;
+    }
+  }
+  std::string enc_summary = "none";
+  if (const auto enc =
+          GetMfH264RuntimeDiagnosticsForSession(authority_.session_id)) {
+    enc_summary = std::string(enc->hardware ? "hw" : "sw") + ":" + enc->preset +
+                  (enc->d3d11_zero_copy_active ? ":d3d11" : ":cpu");
+  }
+  pre_terminal_snapshot_ = PreTerminalSnapshot{
+      last_reported_peer_state_,
+      last_ice_connection_state_,
+      last_ice_gathering_state_,
+      BuildChannelStatesSummary(),
+      last_capture_diag_.empty() ? std::string("none") : last_capture_diag_,
+      std::move(enc_summary),
+  };
+}
+
+std::string PeerSession::ResolveTerminalSource(
+    common::TransportTerminalReason reason) const {
+  if (!pending_terminal_source_.empty()) {
+    return pending_terminal_source_;
+  }
+  switch (reason) {
+    case common::TransportTerminalReason::kMediaStalled:
+      return "transport.media_stall";
+    case common::TransportTerminalReason::kIdleTimeout:
+      return "transport.idle_timeout";
+    case common::TransportTerminalReason::kRouteExpired:
+      return "transport.authority_expired";
+    case common::TransportTerminalReason::kLeaseExpired:
+      return "transport.lease_expired";
+    case common::TransportTerminalReason::kStopped:
+      return "controller.stop";
+    case common::TransportTerminalReason::kCandidateOverflow:
+      return "transport.candidate_overflow";
+    case common::TransportTerminalReason::kChannelFailed:
+      return "webrtc.data_channel";
+    case common::TransportTerminalReason::kPeerFailed:
+      if (last_failure_source_ == "webrtc.peer_connection_state" ||
+          last_failure_source_ == "webrtc.ice_connection" ||
+          last_failure_source_ == "webrtc.set_remote_description" ||
+          last_failure_source_ == "webrtc.set_local_description") {
+        return last_failure_source_;
+      }
+      return "webrtc.peer_connection";
+    case common::TransportTerminalReason::kProtocolViolation:
+      if (last_failure_source_.rfind("protocol.", 0) == 0 ||
+          last_failure_source_.rfind("webrtc.", 0) == 0) {
+        return last_failure_source_;
+      }
+      return "transport.protocol_violation";
+    case common::TransportTerminalReason::kAdapterFailure:
+      if (!last_failure_source_.empty() &&
+          last_failure_source_ != "webrtc.peer_connection_state" &&
+          last_failure_source_ != "webrtc.ice_connection") {
+        return last_failure_source_;
+      }
+      return "transport.adapter";
+    case common::TransportTerminalReason::kNone:
+      return !last_failure_source_.empty() ? last_failure_source_
+                                           : std::string("transport.core");
+  }
+  return "transport.core";
+}
+
 std::string PeerSession::BuildTerminalDetail(
     common::TransportTerminalReason reason,
     const char* wire_reason) const {
   const auto& diag = transport_diagnostics_.value_or(transport_core_.diagnostics());
   const std::string sub_reason = TerminalReasonName(reason);
-  const std::string& source =
-      !pending_terminal_source_.empty()
-          ? pending_terminal_source_
-          : (!last_failure_source_.empty()
-                 ? last_failure_source_
-                 : (reason == common::TransportTerminalReason::kMediaStalled
-                        ? std::string("transport.media_stall")
-                        : std::string("transport.core")));
+  const std::string source = ResolveTerminalSource(reason);
   const char* path = diag.path == common::TransportPath::kDirect
                          ? "direct"
                          : (diag.path == common::TransportPath::kRelay
@@ -1241,27 +1348,47 @@ std::string PeerSession::BuildTerminalDetail(
           ? (now.monotonic_ms - diag.last_media_progress_monotonic_ms)
           : 0;
   std::string enc_summary = "none";
-  if (const auto enc =
-          GetMfH264RuntimeDiagnosticsForSession(authority_.session_id)) {
+  if (pre_terminal_snapshot_) {
+    enc_summary = pre_terminal_snapshot_->encoder_summary;
+  } else if (const auto enc =
+                 GetMfH264RuntimeDiagnosticsForSession(authority_.session_id)) {
     enc_summary = std::string(enc->hardware ? "hw" : "sw") + ":" + enc->preset +
                   (enc->d3d11_zero_copy_active ? ":d3d11" : ":cpu");
   }
-  const std::string& cap_summary =
-      last_capture_diag_.empty() ? std::string("none") : last_capture_diag_;
+  const std::string cap_summary =
+      pre_terminal_snapshot_
+          ? pre_terminal_snapshot_->capture_diag
+          : (last_capture_diag_.empty() ? std::string("none")
+                                        : last_capture_diag_);
+  const std::string peer_state = pre_terminal_snapshot_
+                                     ? pre_terminal_snapshot_->peer_state
+                                     : last_reported_peer_state_;
+  const std::string ice_state = pre_terminal_snapshot_
+                                    ? pre_terminal_snapshot_->ice_connection_state
+                                    : last_ice_connection_state_;
+  const std::string ice_gather =
+      pre_terminal_snapshot_ ? pre_terminal_snapshot_->ice_gathering_state
+                             : last_ice_gathering_state_;
+  const std::string channels_summary =
+      pre_terminal_snapshot_ ? pre_terminal_snapshot_->channels_summary
+                             : BuildChannelStatesSummary();
   std::string out =
       "subReason=" + sub_reason +
       ";wire=" + (wire_reason ? wire_reason : "peer_failed") +
       ";src=" + source +
-      ";peer=" + last_reported_peer_state_ +
-      ";ice=" + last_ice_gathering_state_ +
+      ";peer=" + peer_state +
+      ";ice=" + ice_state +
+      ";iceGather=" + ice_gather +
       ";path=" + path +
-      ";ch=" + BuildChannelStatesSummary() +
+      ";ch=" + channels_summary +
       ";frames=" + std::to_string(diag.last_observed_source_frames) +
       ";bytes=" + std::to_string(diag.last_outbound_video_bytes) +
       ";stallMs=" + std::to_string(stall_ms) +
       ";enc=" + enc_summary +
       ";cap=" + cap_summary;
-  if (!last_failure_detail_.empty()) {
+  if (reason == common::TransportTerminalReason::kMediaStalled) {
+    out += ";err=stallMs:" + std::to_string(stall_ms);
+  } else if (!last_failure_detail_.empty()) {
     out += ";err=" + last_failure_detail_;
   }
   return SanitizeDiagText(out, kMaxErrorDetailBytes);
@@ -1290,29 +1417,35 @@ void PeerSession::OnTerminal(
       case common::TransportTerminalReason::kCandidateOverflow:
         wire_reason = "protocol_error";
         break;
-      case common::TransportTerminalReason::kMediaStalled:
-        wire_reason = "media_unavailable";
-        break;
       case common::TransportTerminalReason::kNone:
+      case common::TransportTerminalReason::kMediaStalled:
       case common::TransportTerminalReason::kPeerFailed:
       case common::TransportTerminalReason::kChannelFailed:
       case common::TransportTerminalReason::kAdapterFailure:
+        // Keep wire reason=peer_failed on media stall so existing/older Web
+        // clients retain auto-reconnect via RECONNECTABLE_FAILURES while
+        // detail.subReason=media_stalled distinguishes stall from true
+        // hardware/display unavailability (media_unavailable).
         wire_reason = "peer_failed";
         break;
     }
   }
   if (emit_transport_terminal_) {
     const std::string detail = BuildTerminalDetail(reason, wire_reason);
+    const std::string source = ResolveTerminalSource(reason);
     Json::Value extra(Json::objectValue);
     extra["subReason"] = TerminalReasonName(reason);
     extra["wireReason"] = wire_reason;
-    extra["source"] = !pending_terminal_source_.empty()
-                          ? pending_terminal_source_
-                          : (!last_failure_source_.empty()
-                                 ? last_failure_source_
-                                 : std::string("transport.core"));
-    extra["peerState"] = last_reported_peer_state_;
-    extra["iceState"] = last_ice_gathering_state_;
+    extra["source"] = source;
+    extra["peerState"] = pre_terminal_snapshot_
+                             ? pre_terminal_snapshot_->peer_state
+                             : last_reported_peer_state_;
+    extra["iceState"] = pre_terminal_snapshot_
+                            ? pre_terminal_snapshot_->ice_connection_state
+                            : last_ice_connection_state_;
+    extra["iceGatheringState"] =
+        pre_terminal_snapshot_ ? pre_terminal_snapshot_->ice_gathering_state
+                               : last_ice_gathering_state_;
     EmitDiag("session_terminal", detail, extra);
     emit_(TerminalEnvelope(authority_, wire_reason, detail));
   }
@@ -1469,6 +1602,60 @@ void PeerSession::OnDataChannel(
       CallbackStamp(), CommonChannelKind(label), CommonDataChannelState(state));
 }
 
+void PeerSession::OnIceConnectionChange(
+    webrtc::PeerConnectionInterface::IceConnectionState state) {
+  if (signaling_thread_ && !signaling_thread_->IsCurrent()) {
+    std::weak_ptr<PeerSession> weak = weak_from_this();
+    signaling_thread_->PostTask([weak, state] {
+      if (auto session = weak.lock()) session->HandleIceConnectionChange(state);
+    });
+    return;
+  }
+  HandleIceConnectionChange(state);
+}
+
+void PeerSession::OnStandardizedIceConnectionChange(
+    webrtc::PeerConnectionInterface::IceConnectionState state) {
+  if (signaling_thread_ && !signaling_thread_->IsCurrent()) {
+    std::weak_ptr<PeerSession> weak = weak_from_this();
+    signaling_thread_->PostTask([weak, state] {
+      if (auto session = weak.lock()) session->HandleIceConnectionChange(state);
+    });
+    return;
+  }
+  HandleIceConnectionChange(state);
+}
+
+void PeerSession::HandleIceConnectionChange(
+    webrtc::PeerConnectionInterface::IceConnectionState state) {
+  if (closed_) return;
+  const std::string next = IceConnectionStateName(state);
+  const bool changed = (next != last_ice_connection_state_);
+  last_ice_connection_state_ = next;
+  if (state == webrtc::PeerConnectionInterface::IceConnectionState::
+                   kIceConnectionFailed ||
+      state == webrtc::PeerConnectionInterface::IceConnectionState::
+                   kIceConnectionDisconnected ||
+      state == webrtc::PeerConnectionInterface::IceConnectionState::
+                   kIceConnectionClosed) {
+    last_failure_source_ = "webrtc.ice_connection";
+    last_failure_detail_ = next;
+  } else if (state == webrtc::PeerConnectionInterface::IceConnectionState::
+                          kIceConnectionConnected ||
+             state == webrtc::PeerConnectionInterface::IceConnectionState::
+                          kIceConnectionCompleted) {
+    if (last_failure_source_ == "webrtc.ice_connection") {
+      last_failure_source_.clear();
+      last_failure_detail_.clear();
+    }
+  }
+  if (!changed) return;
+  Json::Value extra(Json::objectValue);
+  extra["iceState"] = next;
+  extra["path"] = IsRelayed() ? "relayed" : "direct";
+  EmitDiag("ice_connection_state", next, extra);
+}
+
 void PeerSession::OnIceGatheringChange(
     webrtc::PeerConnectionInterface::IceGatheringState state) {
   if (signaling_thread_ && !signaling_thread_->IsCurrent()) {
@@ -1481,6 +1668,7 @@ void PeerSession::OnIceGatheringChange(
   if (closed_) return;
   last_ice_gathering_state_ = IceGatheringStateName(state);
   Json::Value extra(Json::objectValue);
+  extra["iceGatheringState"] = last_ice_gathering_state_;
   extra["state"] = last_ice_gathering_state_;
   EmitDiag("ice_gathering_state", last_ice_gathering_state_, extra);
 }
@@ -1524,6 +1712,13 @@ void PeerSession::OnConnectionChange(
       state == webrtc::PeerConnectionInterface::PeerConnectionState::kDisconnected) {
     last_failure_source_ = "webrtc.peer_connection_state";
     last_failure_detail_ = last_reported_peer_state_;
+  } else if (state ==
+             webrtc::PeerConnectionInterface::PeerConnectionState::kConnected) {
+    if (last_failure_source_ == "webrtc.peer_connection_state" ||
+        last_failure_source_ == "webrtc.ice_connection") {
+      last_failure_source_.clear();
+      last_failure_detail_.clear();
+    }
   }
   Json::Value extra(Json::objectValue);
   extra["state"] = last_reported_peer_state_;
@@ -1619,6 +1814,10 @@ void PeerSession::HandleChannelState(const std::string& label) {
       state == webrtc::DataChannelInterface::kClosed) {
     last_failure_source_ = "webrtc.data_channel";
     last_failure_detail_ = label + ":" + DataChannelStateName(state);
+  } else if (state == webrtc::DataChannelInterface::kOpen &&
+             last_failure_source_ == "webrtc.data_channel") {
+    last_failure_source_.clear();
+    last_failure_detail_.clear();
   }
   if (!transport_core_.OnDataChannelState(
           CallbackStamp(), CommonChannelKind(label),
@@ -2698,84 +2897,4 @@ bool PeerSession::ReleaseInput() {
   return released;
 }
 
-const char* PeerConnectionStateName(
-    webrtc::PeerConnectionInterface::PeerConnectionState state) noexcept {
-  using WebRtcState =
-      webrtc::PeerConnectionInterface::PeerConnectionState;
-  switch (state) {
-    case WebRtcState::kNew:
-      return "new";
-    case WebRtcState::kConnecting:
-      return "connecting";
-    case WebRtcState::kConnected:
-      return "connected";
-    case WebRtcState::kDisconnected:
-      return "disconnected";
-    case WebRtcState::kFailed:
-      return "failed";
-    case WebRtcState::kClosed:
-      return "closed";
-  }
-  return "unknown";
-}
-
-const char* IceGatheringStateName(
-    webrtc::PeerConnectionInterface::IceGatheringState state) noexcept {
-  using GatherState =
-      webrtc::PeerConnectionInterface::IceGatheringState;
-  switch (state) {
-    case GatherState::kIceGatheringNew:
-      return "new";
-    case GatherState::kIceGatheringGathering:
-      return "gathering";
-    case GatherState::kIceGatheringComplete:
-      return "complete";
-  }
-  return "unknown";
-}
-
-const char* DataChannelStateName(
-    webrtc::DataChannelInterface::DataState state) noexcept {
-  switch (state) {
-    case webrtc::DataChannelInterface::kConnecting:
-      return "connecting";
-    case webrtc::DataChannelInterface::kOpen:
-      return "open";
-    case webrtc::DataChannelInterface::kClosing:
-      return "closing";
-    case webrtc::DataChannelInterface::kClosed:
-      return "closed";
-  }
-  return "unknown";
-}
-
-}  // namespace
-
-const char* TerminalReasonName(
-    common::TransportTerminalReason reason) noexcept {
-  switch (reason) {
-    case common::TransportTerminalReason::kNone:
-      return "none";
-    case common::TransportTerminalReason::kStopped:
-      return "stopped_by_controller";
-    case common::TransportTerminalReason::kRouteExpired:
-      return "authority_expired";
-    case common::TransportTerminalReason::kLeaseExpired:
-      return "lease_expired";
-    case common::TransportTerminalReason::kIdleTimeout:
-      return "idle_timeout";
-    case common::TransportTerminalReason::kMediaStalled:
-      return "media_stalled";
-    case common::TransportTerminalReason::kPeerFailed:
-      return "peer_failed";
-    case common::TransportTerminalReason::kChannelFailed:
-      return "channel_failed";
-    case common::TransportTerminalReason::kCandidateOverflow:
-      return "candidate_overflow";
-    case common::TransportTerminalReason::kAdapterFailure:
-      return "adapter_failure";
-    case common::TransportTerminalReason::kProtocolViolation:
-      return "protocol_error";
-  }
-  return "unknown";
-} imcodes::rd
+}  // namespace imcodes::rd

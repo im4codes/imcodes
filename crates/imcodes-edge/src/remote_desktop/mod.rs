@@ -6,10 +6,12 @@ pub(crate) mod windows_session;
 
 use serde_json::Value;
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncReadExt;
 
 pub const REMOTE_DESKTOP_PROTOCOL_VERSION: u64 = 2;
 pub const REMOTE_DESKTOP_WORKER_IPC_VERSION: u64 = 1;
@@ -321,9 +323,9 @@ pub fn sanitize_diag_text(raw: &str, max_bytes: usize) -> String {
     format!("{}...", &trimmed[..end])
 }
 
-/// Extracts a safe `key=value` entry from semicolon-delimited diagnostic detail strings.
+/// Extracts a safe `key=value` entry from allowlisted diagnostic detail strings.
 pub fn extract_diag_kv(detail: &str, key: &str) -> Option<String> {
-    let sanitized = sanitize_diag_text(detail, REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES);
+    let sanitized = sanitize_allowlisted_terminal_detail(detail)?;
     for segment in sanitized.split(';') {
         let seg = segment.trim();
         if let Some((k, v)) = seg.split_once('=') {
@@ -338,13 +340,413 @@ pub fn extract_diag_kv(detail: &str, key: &str) -> Option<String> {
     None
 }
 
-pub fn rotate_log_if_oversized(log_path: &Path) {
-    let Ok(meta) = fs::metadata(log_path) else {
-        return;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagErrorSummary {
+    pub category: &'static str,
+    pub code: Option<String>,
+    pub byte_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedStderrSummary {
+    pub category: &'static str,
+    pub code: Option<String>,
+    pub byte_len: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagPipeTarget {
+    Worker,
+    ComputerUse,
+}
+
+fn is_strict_diag_machine_code(token: &str) -> bool {
+    const ALLOWED_MACHINE_PREFIXES: &[&str] = &[
+        "invalid_tool",
+        "invalid_arguments",
+        "invalid_request",
+        "invalid_json",
+        "authority_revoked",
+        "open_computer_use_helper_unavailable",
+        "open_computer_use_mcp_stdin_missing",
+        "open_computer_use_mcp_stdout_missing",
+        "open_computer_use_mcp_exited",
+        "open_computer_use_mcp_timeout",
+        "open_computer_use_spawn_failed",
+        "named_pipe_connect_timeout",
+        "named_pipe_handshake_dropped",
+        "named_pipe_create",
+        "named_pipe_connect",
+        "windows_worker_spawn",
+        "prepare_system_session_launch",
+        "spawn_system_worker",
+        "spawn_same_session_fallback",
+        "worker_recycled",
+        "worker_failed",
+        "idle_dirty",
+        "access_paused",
+        "timeout",
+        "broken_pipe",
+        "eof",
+        "stallms",
+        "hresult",
+    ];
+    const ALLOWED_SUBCODES: &[&str] = &[
+        "initialize",
+        "tools_call",
+        "tools/call",
+        "spawn",
+        "connect",
+        "handshake",
+        "timeout",
+        "eof",
+    ];
+    let (prefix, subcode) = match token.split_once(':') {
+        Some((p, s)) => (p, Some(s)),
+        None => (token, None),
     };
-    if meta.len() < EDGE_DIAG_LOG_MAX_BYTES {
-        return;
+    if !ALLOWED_MACHINE_PREFIXES.contains(&prefix) {
+        return false;
     }
+    match (prefix, subcode) {
+        (_, None) => true,
+        ("stallms", Some(digits)) => {
+            !digits.is_empty() && digits.len() <= 16 && digits.bytes().all(|b| b.is_ascii_digit())
+        }
+        ("hresult", Some(hex)) => {
+            hex.starts_with("0x")
+                && hex.len() > 2
+                && hex.len() <= 18
+                && hex[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        (_, Some(sub)) => ALLOWED_SUBCODES.contains(&sub),
+    }
+}
+
+fn contains_sensitive_or_structured_marker(lower: &str) -> (&'static str, bool) {
+    if lower.contains("data:image/")
+        || lower.contains(";base64,")
+        || lower.contains("ivborw0kggo")
+        || lower.contains("/9j/4aaqskzjrg")
+    {
+        return ("image_payload_suppressed", true);
+    }
+    if lower.contains("bearer ")
+        || lower.contains("eyj")
+        || lower.contains("sk-")
+        || lower.contains("a=fingerprint:")
+        || lower.contains("a=ice-pwd:")
+        || lower.contains("a=ice-ufrag:")
+        || lower.contains("capability=")
+        || lower.contains("credential=")
+        || lower.contains("password=")
+        || lower.contains("secret=")
+        || lower.contains("token=")
+        || lower.contains("nonce=")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+    {
+        return ("auth_or_token_redacted", true);
+    }
+    let trimmed = lower.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') || lower.contains("\":\"") {
+        return ("json_payload_suppressed", true);
+    }
+    ("", false)
+}
+
+/// Maps any raw error string strictly to an allowlisted category + optional allowlisted machine code.
+/// Unknown free-form text, JSON payloads, images, clipboard content, and credentials are dropped.
+pub fn summarize_diag_error(raw: &str) -> DiagErrorSummary {
+    let byte_len = raw.len();
+    let lower = raw.to_ascii_lowercase();
+    let (sensitive_cat, sensitive_hit) = contains_sensitive_or_structured_marker(&lower);
+    let category = if sensitive_hit {
+        sensitive_cat
+    } else if lower.contains("authority_revoked") {
+        "authority_revoked"
+    } else if lower.contains("timeout") || lower.contains("timed_out") || lower.contains("timed out") {
+        "timeout"
+    } else if lower.contains("exited")
+        || lower.contains("broken pipe")
+        || lower.contains("broken_pipe")
+        || lower.contains("eof")
+    {
+        "helper_exited"
+    } else if lower.contains("spawn") {
+        "spawn_failed"
+    } else if lower.contains("named_pipe") || lower.contains("pipe") {
+        "pipe_io"
+    } else if lower.contains("permission")
+        || lower.contains("access denied")
+        || lower.contains("access_denied")
+        || lower.contains("unauthorized")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+    {
+        "permission_denied"
+    } else if lower.contains("not_found")
+        || lower.contains("not found")
+        || lower.contains("unavailable")
+        || lower.contains("enoent")
+        || lower.contains("missing")
+    {
+        "target_not_found"
+    } else if lower.contains("invalid_") || lower.contains("bad_") || lower.contains("malformed") {
+        "invalid_request"
+    } else if lower.contains("protocol") || lower.contains("jsonrpc") || lower.contains("mcp") {
+        "protocol_error"
+    } else {
+        "internal_error"
+    };
+
+    let code = if sensitive_hit {
+        None
+    } else {
+        let head = lower
+            .trim()
+            .split(|c: char| c.is_whitespace() || matches!(c, '=' | '{' | '[' | '"' | '\'' | '\\' | '?' | '&'))
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(':');
+        if is_strict_diag_machine_code(head) {
+            Some(head.to_string())
+        } else {
+            let prefix_only = head.split(':').next().unwrap_or("");
+            if is_strict_diag_machine_code(prefix_only) {
+                Some(prefix_only.to_string())
+            } else {
+                None
+            }
+        }
+    };
+
+    DiagErrorSummary {
+        category,
+        code,
+        byte_len,
+    }
+}
+
+fn extract_hex_hresult(lower: &str) -> Option<String> {
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b'0' && bytes[i + 1] == b'x' {
+            let start = i;
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() && (end - start) <= 18 {
+                end += 1;
+            }
+            if end > i + 2 && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric()) {
+                return Some(lower[start..end].to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Classifies one bounded raw stderr/stdout chunk strictly into static category/code metadata.
+/// Never retains or returns arbitrary stderr text.
+pub fn classify_bounded_stderr_chunk(raw_line: &[u8], truncated: bool) -> BoundedStderrSummary {
+    let byte_len = raw_line.len();
+    let lossy = String::from_utf8_lossy(raw_line);
+    let lower = lossy.to_ascii_lowercase();
+    let (sensitive_cat, sensitive_hit) = contains_sensitive_or_structured_marker(&lower);
+    let category = if sensitive_hit {
+        sensitive_cat
+    } else if lower.contains("dxgi") || lower.contains("duplication") || lower.contains("desktop") {
+        "dxgi_capture"
+    } else if lower.contains("mf_h264") || lower.contains("mft") || lower.contains("encoder") || lower.contains("codec") {
+        "mf_encoder"
+    } else if lower.contains("ice") || lower.contains("stun") || lower.contains("turn") || lower.contains("webrtc") {
+        "webrtc_ice"
+    } else if lower.contains("uia") || lower.contains("accessibility") || lower.contains("automation") {
+        "uia_tree"
+    } else if lower.contains("cdp") || lower.contains("playwright") || lower.contains("chromium") || lower.contains("browser") {
+        "cdp_browser"
+    } else if lower.contains("timeout") || lower.contains("timed out") || lower.contains("timed_out") {
+        "timeout"
+    } else if lower.contains("permission") || lower.contains("access denied") || lower.contains("unauthorized") {
+        "permission_denied"
+    } else if lower.contains("pipe") || lower.contains("broken_pipe") || lower.contains("eof") {
+        "pipe_io"
+    } else if lower.contains("panic") || lower.contains("fatal") || lower.contains("abort") || lower.contains("segfault") {
+        "panic_or_fatal"
+    } else if lower.contains("error") || lower.contains("failed") || lower.contains("err:") {
+        "helper_error"
+    } else if lower.contains("warn") {
+        "helper_warning"
+    } else {
+        "helper_stderr"
+    };
+    let code = if sensitive_hit {
+        None
+    } else if let Some(hr) = extract_hex_hresult(&lower) {
+        Some(format!("hresult:{hr}"))
+    } else {
+        summarize_diag_error(&lower).code
+    };
+    BoundedStderrSummary {
+        category,
+        code,
+        byte_len,
+        truncated,
+    }
+}
+
+fn is_safe_diag_token(s: &str, max_len: usize, allow_colon_slash: bool) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'-' | b'.')
+                || (allow_colon_slash && matches!(b, b':' | b'\\' | b',' | b'='))
+        })
+}
+
+/// Parses and rebuilds semicolon-delimited diagnostic detail strictly from allowlisted keys and
+/// validated values, dropping any unknown keys or arbitrary text.
+pub fn sanitize_allowlisted_terminal_detail(raw: &str) -> Option<String> {
+    let scrubbed = sanitize_diag_text(raw, REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES);
+    if scrubbed.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for segment in scrubbed.split(';') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = seg.split_once('=') else {
+            continue;
+        };
+        let k = k_raw.trim();
+        let v = v_raw.trim();
+        if v.is_empty() {
+            continue;
+        }
+        let formatted = match k {
+            "subReason" | "wire" | "peer" | "ice" | "iceGather" | "path" | "capture" => {
+                if is_safe_diag_token(v, 32, false) {
+                    format!("{k}={v}")
+                } else {
+                    continue;
+                }
+            }
+            "src" => {
+                if is_safe_diag_token(v, 48, false) {
+                    format!("{k}={v}")
+                } else {
+                    continue;
+                }
+            }
+            "frames" | "bytes" | "stallMs" | "resets" | "fails" => {
+                if v.len() <= 24 && v.bytes().all(|b| b.is_ascii_digit()) {
+                    format!("{k}={v}")
+                } else {
+                    continue;
+                }
+            }
+            "hr" => {
+                if v.starts_with("0x")
+                    && v.len() > 2
+                    && v.len() <= 18
+                    && v[2..].bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    format!("hr={v}")
+                } else {
+                    continue;
+                }
+            }
+            "ch" => {
+                if v == "none"
+                    || (v.len() <= 128
+                        && v.split(',').all(|entry| {
+                            entry.split_once('=').is_some_and(|(ch_k, ch_v)| {
+                                matches!(
+                                    ch_k,
+                                    "control"
+                                        | "keyboard"
+                                        | "pointer"
+                                        | "imcodes-rd-control"
+                                        | "imcodes-rd-keyboard"
+                                        | "imcodes-rd-pointer"
+                                ) && matches!(
+                                    ch_v,
+                                    "connecting" | "open" | "closing" | "closed" | "unknown" | "null"
+                                )
+                            })
+                        }))
+                {
+                    format!("ch={v}")
+                } else {
+                    continue;
+                }
+            }
+            "enc" => {
+                if is_safe_diag_token(v, 48, true) && !v.contains('\\') && !v.contains('=') {
+                    format!("enc={v}")
+                } else {
+                    continue;
+                }
+            }
+            "cap" => {
+                if v == "none" {
+                    "cap=none".to_string()
+                } else if let Some(rest) = v.strip_prefix("capture=") {
+                    if is_safe_diag_token(rest, 24, false) {
+                        format!("cap=capture={rest}")
+                    } else {
+                        continue;
+                    }
+                } else if (v.starts_with("dxgi(") || v.starts_with("gdi("))
+                    && v.ends_with(')')
+                    && v.len() <= 96
+                    && v.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'(' | b')' | b',' | b'=' | b':' | b'_' | b'-')
+                    })
+                {
+                    format!("cap={v}")
+                } else {
+                    continue;
+                }
+            }
+            "err" => {
+                let err_summary = summarize_diag_error(v);
+                if let Some(code) = err_summary.code {
+                    format!("err={code}")
+                } else {
+                    format!("err={}", err_summary.category)
+                }
+            }
+            _ => continue,
+        };
+        parts.push(formatted);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(sanitize_diag_text(
+            &parts.join(";"),
+            REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES,
+        ))
+    }
+}
+
+static DIAG_LOG_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn diag_log_lock() -> std::sync::MutexGuard<'static, ()> {
+    DIAG_LOG_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn rotate_log_files_locked(log_path: &Path) -> Result<(), String> {
     for idx in (1..=EDGE_DIAG_LOG_MAX_BACKUPS).rev() {
         let dst = log_path.with_extension(format!("log.{idx}"));
         let src = if idx == 1 {
@@ -353,17 +755,162 @@ pub fn rotate_log_if_oversized(log_path: &Path) {
             log_path.with_extension(format!("log.{}", idx - 1))
         };
         if src.exists() {
-            let _ = fs::remove_file(&dst);
-            let _ = fs::rename(&src, &dst);
+            if dst.exists() {
+                fs::remove_file(&dst).map_err(|e| format!("diag_log_remove:{e}"))?;
+            }
+            fs::rename(&src, &dst).map_err(|e| format!("diag_log_rename:{e}"))?;
         }
+    }
+    Ok(())
+}
+
+fn insert_allowlisted_diag_field(obj: &mut serde_json::Map<String, Value>, k: &str, v: Value) {
+    match k {
+        "detail" => {
+            if let Some(s) = v.as_str() {
+                if let Some(safe) = sanitize_allowlisted_terminal_detail(s) {
+                    obj.insert("detail".to_string(), Value::String(safe));
+                }
+            }
+        }
+        "error" => {
+            if let Some(s) = v.as_str() {
+                let summary = summarize_diag_error(s);
+                obj.entry("errorCategory".to_string())
+                    .or_insert_with(|| Value::String(summary.category.to_string()));
+                if let Some(code) = summary.code {
+                    obj.entry("errorCode".to_string())
+                        .or_insert_with(|| Value::String(code));
+                }
+                obj.entry("errorByteLen".to_string())
+                    .or_insert_with(|| serde_json::json!(summary.byte_len));
+            }
+        }
+        "connectionGeneration" | "workerPid" | "pid" | "exitCode" | "signal" | "uptimeMs"
+        | "closeDurationMs" | "stallMs" | "sourceFrames" | "outboundBytes" | "cohortEpoch"
+        | "durationMs" | "errorByteLen" | "byteLen" | "overflowLines" | "overflowBytes"
+        | "resets" | "fails" => {
+            if v.is_number() || v.is_null() {
+                obj.insert(k.to_string(), v);
+            }
+        }
+        "secureConsole" | "forcedKill" | "waitTimedOut" | "alreadyExited" | "cancelled" | "ok"
+        | "truncated" | "timedOut" | "wasHardware" | "switchedToSoftware" => {
+            if v.is_boolean() || v.is_null() {
+                obj.insert(k.to_string(), v);
+            }
+        }
+        "mode" | "sessionId" | "stdio" | "closeReason" | "clientId" | "stage" | "reason"
+        | "terminalReason" | "subReason" | "source" | "workerEvent" | "peerState" | "iceState"
+        | "iceGatheringState" | "channel" | "state" | "path" | "preset" | "action" | "tool"
+        | "correlationId" | "ownerKey" | "direction" | "msgType" | "exceptionCode" | "module"
+        | "moduleOffset" | "errorCategory" | "errorCode" | "category" | "stream" | "hresult"
+        | "wireReason" => {
+            if let Some(s) = v.as_str() {
+                if is_safe_diag_token(s, 128, true) && !s.contains('\\') && !s.contains('=') {
+                    obj.insert(k.to_string(), Value::String(s.to_string()));
+                } else {
+                    let clean = sanitize_diag_text(s, 128);
+                    if !clean.is_empty() && is_safe_diag_token(&clean, 128, false) {
+                        obj.insert(k.to_string(), Value::String(clean));
+                    }
+                }
+            }
+        }
+        "desktop" => {
+            if let Some(s) = v.as_str() {
+                if matches!(s, r"winsta0\default" | r"winsta0\Winlogon")
+                    || is_safe_diag_token(s, 64, false)
+                {
+                    obj.insert("desktop".to_string(), Value::String(s.to_string()));
+                }
+            }
+        }
+        "binary" => {
+            if let Some(s) = v.as_str() {
+                let basename = Path::new(s)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(s);
+                if is_safe_diag_token(basename, 64, false) {
+                    obj.insert("binary".to_string(), Value::String(basename.to_string()));
+                }
+            }
+        }
+        _ => {}
     }
 }
 
-pub fn open_rotated_log_file(log_path: &Path) -> Result<File, String> {
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("diag_log_mkdir:{e}"))?;
+pub fn append_bounded_jsonl_event_with_limit(
+    log_path: &Path,
+    event: &str,
+    details: Value,
+    max_bytes: u64,
+) -> bool {
+    if max_bytes == 0 {
+        return false;
     }
-    rotate_log_if_oversized(log_path);
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let safe_event = sanitize_diag_text(event, 128);
+    let event_name = if is_safe_diag_token(&safe_event, 64, false) {
+        safe_event
+    } else {
+        "diag_event".to_string()
+    };
+    let mut obj = serde_json::Map::new();
+    obj.insert("version".to_string(), serde_json::json!(1));
+    obj.insert("timestampMs".to_string(), serde_json::json!(ts_ms));
+    obj.insert("event".to_string(), Value::String(event_name));
+    if let Value::Object(extra) = details {
+        for (k, v) in extra {
+            if matches!(k.as_str(), "version" | "timestampMs" | "event") {
+                continue;
+            }
+            insert_allowlisted_diag_field(&mut obj, &k, v);
+        }
+    }
+    let mut encoded = match serde_json::to_string(&Value::Object(obj.clone())) {
+        Ok(s) => format!("{s}\n"),
+        Err(_) => return false,
+    };
+    if (encoded.len() as u64) > max_bytes {
+        obj.remove("detail");
+        encoded = match serde_json::to_string(&Value::Object(obj)) {
+            Ok(s) => format!("{s}\n"),
+            Err(_) => return false,
+        };
+        if (encoded.len() as u64) > max_bytes {
+            return false;
+        }
+    }
+    let _guard = diag_log_lock();
+    if let Some(parent) = log_path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let existing_len = match fs::metadata(log_path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(_) => return false,
+    };
+    let needed = encoded.len() as u64;
+    if existing_len > 0 && existing_len.saturating_add(needed) > max_bytes {
+        if rotate_log_files_locked(log_path).is_err() {
+            return false;
+        }
+        let post_rotate_len = match fs::metadata(log_path) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == ErrorKind::NotFound => 0,
+            Err(_) => return false,
+        };
+        if post_rotate_len.saturating_add(needed) > max_bytes {
+            return false;
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(windows)]
@@ -372,63 +919,177 @@ pub fn open_rotated_log_file(log_path: &Path) -> Result<File, String> {
         const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
         opts.share_mode(FILE_SHARE_ALL);
     }
-    opts.open(log_path)
-        .map_err(|e| format!("diag_log_open:{e}"))
+    let Ok(mut file) = opts.open(log_path) else {
+        return false;
+    };
+    if file.write_all(encoded.as_bytes()).is_err() {
+        return false;
+    }
+    let _ = file.flush();
+    true
 }
 
 pub fn append_rotated_jsonl_event(log_path: &Path, event: &str, details: Value) {
-    let Ok(mut file) = open_rotated_log_file(log_path) else {
-        return;
-    };
-    let ts_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let mut obj = serde_json::Map::new();
-    obj.insert("version".to_string(), serde_json::json!(1));
-    obj.insert("timestampMs".to_string(), serde_json::json!(ts_ms));
-    obj.insert(
-        "event".to_string(),
-        serde_json::json!(sanitize_diag_text(event, 128)),
+    let _ = append_bounded_jsonl_event_with_limit(
+        log_path,
+        event,
+        details,
+        EDGE_DIAG_LOG_MAX_BYTES,
     );
-    if let Value::Object(extra) = details {
-        for (k, v) in extra {
-            if matches!(
-                k.as_str(),
-                "version"
-                    | "timestampMs"
-                    | "event"
-                    | "capability"
-                    | "sdp"
-                    | "iceServers"
-                    | "username"
-                    | "credential"
-                    | "password"
-                    | "nonce"
-                    | "token"
-                    | "secret"
-            ) {
-                continue;
-            }
-            let sanitized_val = match v {
-                Value::String(s) => Value::String(sanitize_diag_text(&s, REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES)),
-                other if other.is_number() || other.is_boolean() || other.is_null() => other,
-                other => Value::String(sanitize_diag_text(
-                    &other.to_string(),
-                    REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES,
-                )),
-            };
-            obj.insert(k, sanitized_val);
-        }
-    }
-    if let Ok(line) = serde_json::to_string(&Value::Object(obj)) {
-        let _ = writeln!(file, "{line}");
-    }
 }
 
 pub fn append_computer_use_diagnostic_event(state_dir: &Path, event: &str, details: Value) {
     let log_path = computer_use_log_path(state_dir);
     append_rotated_jsonl_event(&log_path, event, details);
+}
+
+/// Spawns a bounded fixed-buffer pipe drainer (`[u8; 4096]` chunk reads, 2KB line scan limit)
+/// shared between Windows RD worker stdio and OCU helper stderr. Never logs untrusted free text.
+pub fn spawn_bounded_diag_pipe_drain<R>(
+    mut reader: R,
+    state_dir: Option<PathBuf>,
+    target: DiagPipeTarget,
+    stream: &'static str,
+    context_fields: Value,
+) -> tokio::task::JoinHandle<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    const MAX_LINE_SCAN_BYTES: usize = 2048;
+    tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+        let mut overflowing = false;
+        let mut current_line_bytes: usize = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_lines: u64 = 0;
+        let mut overflow_lines: u64 = 0;
+        let mut emitted_events: u64 = 0;
+
+        let emit_record = |event_name: &str, extra_pairs: Vec<(&str, Value)>| {
+            let Some(dir) = state_dir.as_deref() else {
+                return;
+            };
+            let mut obj = serde_json::Map::new();
+            if let Value::Object(ref ctx) = context_fields {
+                for (k, v) in ctx {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+            obj.insert("stream".to_string(), Value::String(stream.to_string()));
+            for (k, v) in extra_pairs {
+                obj.insert(k.to_string(), v);
+            }
+            let payload = Value::Object(obj);
+            match target {
+                DiagPipeTarget::Worker => {
+                    windows_session::append_worker_diagnostic_event(dir, event_name, payload);
+                }
+                DiagPipeTarget::ComputerUse => {
+                    append_computer_use_diagnostic_event(dir, event_name, payload);
+                }
+            }
+        };
+
+        let flush_line = |buf: &mut Vec<u8>,
+                          is_overflow: &mut bool,
+                          line_bytes: &mut usize,
+                          total_lines: &mut u64,
+                          overflow_lines: &mut u64,
+                          emitted_events: &mut u64| {
+            if *line_bytes == 0 {
+                buf.clear();
+                *is_overflow = false;
+                return;
+            }
+            let summary = classify_bounded_stderr_chunk(buf, *is_overflow);
+            let actual_len = *line_bytes;
+            *total_lines = total_lines.saturating_add(1);
+            if *is_overflow {
+                *overflow_lines = overflow_lines.saturating_add(1);
+            }
+            buf.clear();
+            *is_overflow = false;
+            *line_bytes = 0;
+
+            *emitted_events = emitted_events.saturating_add(1);
+            let line_event = match target {
+                DiagPipeTarget::Worker => "worker_stdio",
+                DiagPipeTarget::ComputerUse => "ocu_helper_stderr",
+            };
+            let mut pairs = vec![
+                ("category", Value::String(summary.category.to_string())),
+                ("byteLen", serde_json::json!(actual_len)),
+                ("truncated", serde_json::json!(summary.truncated)),
+            ];
+            if let Some(code) = summary.code {
+                pairs.push(("errorCode", Value::String(code)));
+            }
+            emit_record(line_event, pairs);
+        };
+
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) => {
+                    flush_line(
+                        &mut line_buf,
+                        &mut overflowing,
+                        &mut current_line_bytes,
+                        &mut total_lines,
+                        &mut overflow_lines,
+                        &mut emitted_events,
+                    );
+                    let eof_event = match target {
+                        DiagPipeTarget::Worker => "worker_stdio_eof",
+                        DiagPipeTarget::ComputerUse => "ocu_helper_stderr_eof",
+                    };
+                    emit_record(
+                        eof_event,
+                        vec![
+                            ("byteLen", serde_json::json!(total_bytes)),
+                            ("overflowLines", serde_json::json!(overflow_lines)),
+                        ],
+                    );
+                    break;
+                }
+                Ok(n) => {
+                    total_bytes = total_bytes.saturating_add(n as u64);
+                    for &b in &chunk[..n] {
+                        if b == b'\n' || b == b'\r' {
+                            flush_line(
+                                &mut line_buf,
+                                &mut overflowing,
+                                &mut current_line_bytes,
+                                &mut total_lines,
+                                &mut overflow_lines,
+                                &mut emitted_events,
+                            );
+                        } else {
+                            current_line_bytes = current_line_bytes.saturating_add(1);
+                            if !overflowing {
+                                if line_buf.len() < MAX_LINE_SCAN_BYTES {
+                                    line_buf.push(b);
+                                } else {
+                                    overflowing = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    flush_line(
+                        &mut line_buf,
+                        &mut overflowing,
+                        &mut current_line_bytes,
+                        &mut total_lines,
+                        &mut overflow_lines,
+                        &mut emitted_events,
+                    );
+                    break;
+                }
+            }
+        }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2051,5 +2712,118 @@ mod tests {
         assert!(parsed_state.ok);
         assert!(!parsed_state.enabled);
         assert!(parsed_state.policy.is_none());
+    }
+
+    #[tokio::test]
+    async fn diag_logging_enforces_allowlist_prerotation_concurrency_and_fail_closed_rotation() {
+        let dir = std::env::temp_dir().join(format!("rd_diag_bounds_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("logs").join("bound-test.log");
+
+        // 1. Concurrent multi-thread writes under a tight cap (512 bytes) never exceed max_bytes
+        // and never produce .log.3 backups.
+        let cap = 512u64;
+        let mut handles = Vec::new();
+        for t in 0..4u64 {
+            let p = log_path.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..12u64 {
+                    assert!(append_bounded_jsonl_event_with_limit(
+                        &p,
+                        "concurrent_diag",
+                        serde_json::json!({
+                            "connectionGeneration": t * 100 + i,
+                            "detail": "subReason=media_stalled;src=transport.media_stall;ch=control=open,keyboard=open",
+                            "line": "FREE_TEXT_SHOULD_BE_DROPPED",
+                            "error": r#"worker_failed: {"text":"CLIPBOARD_JSON_SECRET"} data:image/png;base64,iVBORw0KGgo"#,
+                        }),
+                        cap,
+                    ));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(log_path.is_file());
+        assert!(log_path.with_extension("log.1").is_file());
+        assert!(log_path.with_extension("log.2").is_file());
+        assert!(!log_path.with_extension("log.3").exists());
+        for candidate in [
+            log_path.clone(),
+            log_path.with_extension("log.1"),
+            log_path.with_extension("log.2"),
+        ] {
+            let meta = fs::metadata(&candidate).unwrap();
+            assert!(
+                meta.len() <= cap,
+                "{} exceeded cap {} (len={})",
+                candidate.display(),
+                cap,
+                meta.len()
+            );
+            let txt = fs::read_to_string(&candidate).unwrap();
+            for line in txt.lines() {
+                let parsed: Value = serde_json::from_str(line).expect("valid JSONL line");
+                assert_eq!(parsed["event"], "concurrent_diag");
+            }
+            assert!(!txt.contains("FREE_TEXT_SHOULD_BE_DROPPED"));
+            assert!(!txt.contains("CLIPBOARD_JSON_SECRET"));
+            assert!(!txt.contains("iVBORw0KGgo"));
+        }
+
+        // 2. Rotation failure MUST fail closed (refuse to append beyond cap).
+        let fail_dir = dir.join("fail_rotate");
+        fs::create_dir_all(&fail_dir).unwrap();
+        let fail_log = fail_dir.join("locked.log");
+        // Make locked.log close to cap so next write needs rotation, and place non-empty dirs at
+        // locked.log.1 and locked.log.2 so idx=2 remove_file(locked.log.2) fails across Unix and Windows.
+        assert!(append_bounded_jsonl_event_with_limit(
+            &fail_log,
+            "first_entry",
+            serde_json::json!({ "pid": 1 }),
+            140,
+        ));
+        let len_before = fs::metadata(&fail_log).unwrap().len();
+        for ext in ["log.1", "log.2"] {
+            let blocking_dir = fail_log.with_extension(ext);
+            fs::create_dir_all(blocking_dir.join("nested")).unwrap();
+            fs::write(blocking_dir.join("nested").join("keep"), b"x").unwrap();
+        }
+
+        let wrote = append_bounded_jsonl_event_with_limit(
+            &fail_log,
+            "second_entry",
+            serde_json::json!({ "pid": 2, "detail": "subReason=media_stalled;src=transport.media_stall" }),
+            140,
+        );
+        assert!(!wrote, "append must fail closed when rotation fails");
+        assert_eq!(fs::metadata(&fail_log).unwrap().len(), len_before);
+
+        // 3. Shared bounded pipe drain handles >128KB without newlines safely.
+        let (rx, mut tx) = tokio::io::duplex(4096);
+        let pipe_dir = dir.join("pipe_cap");
+        let drain = spawn_bounded_diag_pipe_drain(
+            rx,
+            Some(pipe_dir.clone()),
+            DiagPipeTarget::Worker,
+            "stderr",
+            serde_json::json!({ "connectionGeneration": 7 }),
+        );
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let chunk = vec![b'Z'; 16 * 1024];
+            for _ in 0..8 {
+                tx.write_all(&chunk).await.unwrap();
+            }
+        });
+        drain.await.unwrap();
+        let pipe_log = fs::read_to_string(windows_session::worker_log_path(&pipe_dir)).unwrap();
+        assert!(pipe_log.contains("worker_stdio"));
+        assert!(pipe_log.contains("\"truncated\":true"));
+        assert!(pipe_log.contains("\"overflowLines\":1"));
+        assert!(!pipe_log.contains("ZZZZZZZZ"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
