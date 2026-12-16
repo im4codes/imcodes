@@ -1045,11 +1045,12 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_CREATE,
-    description: 'Brain-only: quick root-cause check then create task pair (short UI title required; idempotent; pool/secondary IM.codes sub-sessions, auditor="none" skips audit).',
+    description: 'Brain-only: triage, create pair (short UI title required; idempotent; pool/secondary sub-sessions, auditor="none" skips audit).',
     inputSchema: objectSchema({
       taskId: stringSchema('Optional task id (derived from idempotencyKey if omitted).'),
       title: stringSchema('Short UI-locale title.', { minLength: 1 }),
       brief: stringSchema('Markdown brief: Goal, verified Proven files/logs, step-by-step Plan, checkable "- [ ][ ]" Acceptance + verification (required when audited), Boundaries.'),
+      pairIdentity: stringSchema('Optional shared pair constraints.'),
       dependsOn: { type: 'array', maxItems: TASK_PAIR_MAX_DEPENDENCIES, items: { type: 'string', minLength: 1 }, description: 'Same-project tasks to await accepted done.' },
       executor: stringSchema('Exact executor.'),
       auditor: stringSchema('Exact auditor or "none" (default "none" for non-code/office tasks unless strict verification needed).'),
@@ -1059,7 +1060,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       createAuditor: objectSchema({ providerFamily: stringSchema('Provider family (default Brain).'), model: stringSchema('Model (default family secondary).') }),
       executionPool: { type: 'string', enum: ['primary', 'economy'], description: 'Executor pool: "economy" for bounded low-risk tasks; default "primary".' },
       workspace: { type: 'string', enum: [...TASK_PAIR_WORKSPACE_REQUESTS], description: TASK_PAIR_WORKSPACE_PARAMETER_DESCRIPTION },
-      executionPoolHandled: booleanSchema('True when pool setup/skip already ran for this request.'),
+      executionPoolHandled: booleanSchema('True when pool setup/skip already ran.'),
       idempotencyKey: stringSchema(IDEMPOTENCY_KEY_DESC),
     }, ['title', 'brief']),
     outputSchema: objectSchema({

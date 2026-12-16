@@ -8,6 +8,9 @@ import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-aut
 import {
   IMCODES_COLLAB_TOPOLOGY_END,
   IMCODES_COLLAB_TOPOLOGY_START,
+  SESSION_IDENTITY_PAIR_MAX_CHARS,
+  SESSION_IDENTITY_SCOPES,
+  sessionIdentityPairKey,
   sessionIdentityProjectKey,
 } from '../../shared/session-identity.js';
 import {
@@ -21,7 +24,7 @@ import {
   setSessionIdentityProfile,
 } from '../../src/daemon/session-identity-mcp-client.js';
 import { setTaskPairDeliveryDepsForTests } from '../../src/daemon/task-pairs/delivery.js';
-import { setTaskPairStoreForTests, TaskPairStore } from '../../src/daemon/task-pairs/store.js';
+import { getTaskPairStore, setTaskPairStoreForTests, TaskPairStore } from '../../src/daemon/task-pairs/store.js';
 import { removeSession, upsertSession, type SessionRecord } from '../../src/store/session-store.js';
 import type { CollabListTargetsResponse } from '../../src/daemon/collab-client.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
@@ -716,5 +719,111 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
       { serverId: 'srv-dual-brain', brainSession: null, sevenDayUsedPercent: 20 },
       { serverId: 'srv-malformed-no-sessions', brainSession: null, sevenDayUsedPercent: 30 },
     ]);
+  });
+
+  it('seeds, validates, injects, and preserves pairIdentity on pair_create without clobbering replay or breaking omitted calls', async () => {
+    const baseSessions = [makeSession(BRAIN, 'brain', '/srv-a/repo'), ...ALL_EXECS.map((ex) => makeSession(ex, 'w1', '/srv-a/repo'))];
+    const applyIdentitySpy = vi.fn().mockResolvedValue({ applied: true, runtimeType: 'transport' });
+    const setIdentitySpy = vi.fn(setSessionIdentityProfile);
+
+    const handlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => baseSessions },
+      setIdentityProfile: setIdentitySpy as never,
+      applyEffectiveIdentity: applyIdentitySpy,
+    });
+
+    // 1. Valid pairIdentity persists under PAIR scope and refreshes both executor & auditor with <pair>
+    const created = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_pair_id_ok',
+      idempotencyKey: 'idem_pair_id_ok',
+      title: 'Seed pair identity',
+      brief: '- [ ][ ] Confirm pair identity injection',
+      pairIdentity: '  Run tests against isolated 127.0.0.1 stack only.  ',
+      executor: EXEC,
+      auditor: EXEC2,
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(created.status).toBe('ok');
+    expect(created.taskId).toBe('tsk_pair_id_ok');
+
+    const stored = await getSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PAIR, sessionIdentityPairKey('tsk_pair_id_ok'));
+    expect(stored.status).toBe('ok');
+    expect(stored.profile?.content).toBe('Run tests against isolated 127.0.0.1 stack only.');
+
+    const refreshedTargets = applyIdentitySpy.mock.calls.map(([target, prompt]) => ({ target, prompt: String(prompt) }));
+    expect(refreshedTargets.filter((c) => c.target === EXEC && c.prompt.includes('<pair>\nRun tests against isolated 127.0.0.1 stack only.\n</pair>'))).toHaveLength(1);
+    expect(refreshedTargets.filter((c) => c.target === EXEC2 && c.prompt.includes('<pair>\nRun tests against isolated 127.0.0.1 stack only.\n</pair>'))).toHaveLength(1);
+
+    // 2. Subsequent participant append + idempotent pair_create replay must NOT overwrite appended content
+    const execHandlers = createMemoryMcpToolHandlers({ ...makeCaller('srv-a', '/srv-a/repo'), sessionName: EXEC }, {
+      sendDeps: { listSessions: () => baseSessions },
+      applyEffectiveIdentity: applyIdentitySpy,
+    });
+    const appended = await execHandlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'pair',
+      taskId: 'tsk_pair_id_ok',
+      content: 'Executor handoff: DB port 55432',
+      append: true,
+    });
+    expect(appended.status).toBe('ok');
+
+    const replay = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_pair_id_ok',
+      idempotencyKey: 'idem_pair_id_ok',
+      title: 'Seed pair identity',
+      brief: '- [ ][ ] Confirm pair identity injection',
+      pairIdentity: 'Run tests against isolated 127.0.0.1 stack only.',
+      executor: EXEC,
+      auditor: EXEC2,
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(replay).toMatchObject({ status: 'ok', idempotentReplay: true });
+    const afterReplay = await getSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PAIR, sessionIdentityPairKey('tsk_pair_id_ok'));
+    expect(afterReplay.profile?.content).toBe('Run tests against isolated 127.0.0.1 stack only.\n\nExecutor handoff: DB port 55432');
+
+    // 3. Invalid pairIdentity (whitespace or > SESSION_IDENTITY_PAIR_MAX_CHARS) fails BEFORE creating a pair
+    const emptyErr = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_pair_id_empty',
+      title: 'Empty pair identity',
+      brief: 'Should reject before creating',
+      pairIdentity: '   ',
+      executor: EXEC3,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(emptyErr).toMatchObject({ status: 'error', reason: 'validation_failed', message: 'identity_content_required' });
+    expect(getTaskPairStore().getPair(PROJECT, 'tsk_pair_id_empty')).toBeUndefined();
+
+    const tooLargeErr = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_pair_id_large',
+      title: 'Oversized pair identity',
+      brief: 'Should reject before creating',
+      pairIdentity: 'x'.repeat(SESSION_IDENTITY_PAIR_MAX_CHARS + 1),
+      executor: EXEC3,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(tooLargeErr).toMatchObject({ status: 'error', reason: 'validation_failed', message: 'identity_content_too_large' });
+    expect(getTaskPairStore().getPair(PROJECT, 'tsk_pair_id_large')).toBeUndefined();
+
+    // 4. Omitting pairIdentity preserves existing behavior with zero PAIR identity write
+    const callsBeforeOmit = setIdentitySpy.mock.calls.length;
+    const omitted = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_pair_id_omitted',
+      title: 'Omitted pair identity',
+      brief: 'No pair identity needed',
+      executor: EXEC3,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(omitted.status).toBe('ok');
+    expect(setIdentitySpy.mock.calls.length).toBe(callsBeforeOmit);
+    const missingProfile = await getSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PAIR, sessionIdentityPairKey('tsk_pair_id_omitted'));
+    expect(missingProfile.profile).toBeNull();
   });
 });

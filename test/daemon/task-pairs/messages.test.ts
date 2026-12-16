@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { applyTaskPairMarker, buildTaskPairMarkerContract, hasAuditorProposal, scanTaskPairMarkers, TASK_PAIR_AUDITOR_AUTHORITY_RULE, type TaskPairState } from '../../../shared/task-pair.js';
-import { buildAuditorProposalNudgeMessage, buildBrainLineDigestMessage, buildDoneReminderMessage, buildLegacyImportCorrectionMessage, buildExecutorPairBrief, buildExecutorResendMessage, buildDispatchTrailer, buildAuditorAssignmentMessage, buildAuditorHandoffMessage, buildAuditRequestMessage, buildBriefEndHint, buildExecutorHandoffMessage, buildIntegrationDriftDigest, buildNoBriefLine, buildNudgeMessage, buildPassDoneNoticeMessage, buildPassExecutorNoticeMessage, buildReworkNoticeMessage, buildUntitledTaskTitleRequest } from '../../../src/daemon/task-pairs/messages.js';
+import { buildAuditorProposalNudgeMessage, buildBrainLineDigestMessage, buildDoneReminderMessage, buildLegacyImportCorrectionMessage, buildExecutorPairBrief, buildExecutorResendMessage, buildDispatchTrailer, buildAuditorAssignmentMessage, buildAuditorHandoffMessage, buildAuditRequestMessage, buildBriefEndHint, buildExecutorHandoffMessage, buildIntegrationDriftDigest, buildNoBriefLine, buildNudgeMessage, buildPassDoneNoticeMessage, buildPassExecutorNoticeMessage, buildReworkNoticeMessage, buildUntitledTaskTitleRequest, TASK_PAIR_IDENTITY_HANDOFF_RULE } from '../../../src/daemon/task-pairs/messages.js';
 
 function basePair(overrides: Partial<TaskPairState> = {}): TaskPairState {
   return {
@@ -499,6 +499,30 @@ describe('pair prompt consistency regressions', () => {
 
     for (const text of auditorTemplates) {
       expect(text).toContain(TASK_PAIR_AUDITOR_AUTHORITY_RULE);
+      expect(text).not.toContain('`');
+    }
+  });
+
+  it('includes pair identity handoff guidance in assignment, handoff, dispatch trailer, and rework messages without backticks', () => {
+    const pair = basePair({
+      brief: '- [ ][ ] Verify pair identity handoff',
+      status: 'rework',
+      material: { worktree: '/w/repo', base: 'base', head: 'head', at: 1 },
+      lastVerdict: { verb: 'REWORK', counts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 }, judgement: 'consistent', round: 1 },
+    });
+    const templates = [
+      buildExecutorPairBrief(pair),
+      buildDispatchTrailer(pair),
+      buildAuditorAssignmentMessage(pair),
+      buildAuditorHandoffMessage(pair),
+      buildExecutorHandoffMessage(pair, 'deck_sub_old', 'reassigned'),
+      buildReworkNoticeMessage(pair, { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 }),
+    ];
+
+    expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).toContain('session_identity_set(identityScope="pair", append=true)');
+    expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).not.toContain('`');
+    for (const text of templates) {
+      expect(text).toContain(TASK_PAIR_IDENTITY_HANDOFF_RULE);
       expect(text).not.toContain('`');
     }
   });

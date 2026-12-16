@@ -2756,6 +2756,7 @@ function createPairSupportHelpers(
     eventId: string,
     problems: ReturnType<typeof pairParticipantsNotLive>,
     created: readonly import('./task-pairs/session-creation.js').CreatedPairSession[],
+    options: { clearPairIdentity?: boolean } = {},
   ): Promise<ToolResult> => {
     let cancelled = false;
     try {
@@ -2766,6 +2767,14 @@ function createPairSupportHelpers(
       });
     } catch (cancelError) {
       logger.warn({ err: cancelError, taskId }, 'pair_create: could not cancel a pair whose sessions are not live');
+    }
+    if (options.clearPairIdentity) {
+      await identityHelpers.identityClear(
+        SESSION_IDENTITY_SCOPES.PAIR,
+        sessionIdentityPairKey(taskId),
+        undefined,
+        identityHelpers.identityOptions,
+      ).catch(() => {});
     }
     await discardCreatedPairSessions(created);
     return sessionNotLiveError(taskId, problems, { pairCancelled: cancelled, nothingDispatched: true });
@@ -2847,7 +2856,7 @@ function createPairSupportHelpers(
       return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `project '${context.project}' has no Brain session, so pair_create cannot start a pair here`);
     }
     const brainName = caller.sessionName;
-    const args = pickAllowedMcpArgs(input, ['taskId', 'title', 'brief', 'executor', 'auditor', 'executorModel', 'auditorModel', 'createExecutor', 'createAuditor', 'executionPool', 'workspace', 'executionPoolHandled', 'idempotencyKey', 'dependsOn']);
+    const args = pickAllowedMcpArgs(input, ['taskId', 'title', 'brief', 'pairIdentity', 'executor', 'auditor', 'executorModel', 'auditorModel', 'createExecutor', 'createAuditor', 'executionPool', 'workspace', 'executionPoolHandled', 'idempotencyKey', 'dependsOn']);
     const executorArg = stringArg(args, 'executor');
     const workspaceArg = stringArg(args, 'workspace');
     // An unknown value is refused before anything is created or persisted.
@@ -2857,6 +2866,15 @@ function createPairSupportHelpers(
     const workspaceRequest: TaskPairWorkspaceRequest = workspaceArg ?? 'auto';
     const brief = stringArg(args, 'brief');
     if (!brief) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'brief is required');
+    const rawPairIdentity = args.pairIdentity;
+    let normalizedPairIdentity: string | undefined;
+    if (rawPairIdentity !== undefined) {
+      const pairIdentityError = sessionIdentityContentError(rawPairIdentity, SESSION_IDENTITY_SCOPES.PAIR);
+      if (pairIdentityError) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, pairIdentityError);
+      }
+      normalizedPairIdentity = normalizeSessionIdentityContent(rawPairIdentity as string);
+    }
     const auditorArg = stringArg(args, 'auditor');
     const auditorModelArg = stringArg(args, 'auditorModel');
     if ((auditorArg !== undefined && auditorArg === executorArg) || (executorArg && executorArg === caller.sessionName) || (auditorArg && auditorArg !== TASK_PAIR_NO_AUDITOR && auditorArg === caller.sessionName)) {
@@ -3027,24 +3045,56 @@ function createPairSupportHelpers(
           });
       // Any unsettled role (executor or auditor) starts through the queue right away so the pool or no-pool default picks it.
       const persistedBeforeDelivery = store.getPair(context.project, taskId);
-      if (transition && persistedBeforeDelivery) {
-        captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
+      if (!transition || !persistedBeforeDelivery) return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair creation was not persisted'));
+      captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
+      let seededPairIdentity = false;
+      if (normalizedPairIdentity) {
+        try {
+          const savedIdentity = await identityHelpers.identitySet({
+            scope: SESSION_IDENTITY_SCOPES.PAIR,
+            scopeKey: sessionIdentityPairKey(taskId),
+            content: normalizedPairIdentity,
+          }, identityHelpers.identityOptions);
+          if (savedIdentity.status !== 'ok') {
+            logger.warn({ taskId, reason: savedIdentity.reason, message: savedIdentity.message }, 'pair_create: failed to persist initial pairIdentity');
+          } else {
+            seededPairIdentity = true;
+          }
+        } catch (err) {
+          logger.warn({ err, taskId }, 'pair_create: failed to persist initial pairIdentity');
+        }
       }
       if (dependencies.length) await taskPairAutomation.reconcileSuspensions();
       if ((!executor || !auditor) && dependencies.length === 0 && !busyTarget && transition) await taskPairAutomation.runQueue(context.project, brainName);
       const stored = store.getPair(context.project, taskId);
-      if (!transition || !stored) return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair creation was not persisted'));
+      if (!stored) return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair creation was not persisted'));
       // The gate between "persisted" and "dispatched": every assigned session is verified live NOW (it exists, is not stopped/errored,
       // a transport session has its runtime), and only then does a brief go out. A miss cancels the pair and says which session.
       const beforeDelivery = store.getPair(context.project, taskId) ?? stored;
       if (beforeDelivery.state.status !== 'queued') {
         const problems = pairParticipantsNotLive(beforeDelivery.state);
-        if (problems.length > 0) return cancelPairNotLive(context.project, brainName, taskId, eventId, problems, ensured.created);
+        if (problems.length > 0) return cancelPairNotLive(context.project, brainName, taskId, eventId, problems, ensured.created, { clearPairIdentity: seededPairIdentity });
+      }
+      if (seededPairIdentity) {
+        const refreshCandidate = [beforeDelivery.state.executor, beforeDelivery.state.auditor]
+          .filter((name): name is string => Boolean(name) && name !== TASK_PAIR_NO_AUDITOR)
+          .map((name) => byName.get(name) ?? getSession(name))
+          .find((record): record is SessionRecord => Boolean(record));
+        if (refreshCandidate) {
+          await identityHelpers.refreshAffectedIdentities(
+            SESSION_IDENTITY_SCOPES.PAIR,
+            refreshCandidate,
+            true,
+            beforeDelivery,
+          ).catch((err) => {
+            logger.warn({ err, taskId }, 'pair_create: failed to refresh initial pairIdentity');
+          });
+        }
       }
       const deliveries = await deliverStructuredPairBriefs(context.project, taskId, eventId);
       const unreachable = deliveries.filter((receipt) => receipt.status === 'no_session');
       if (unreachable.length > 0) {
-        return cancelPairNotLive(context.project, brainName, taskId, eventId, unreachable.map((receipt) => ({ role: receipt.role, session: receipt.target, problem: 'the session does not exist' })), ensured.created);
+        return cancelPairNotLive(context.project, brainName, taskId, eventId, unreachable.map((receipt) => ({ role: receipt.role, session: receipt.target, problem: 'the session does not exist' })), ensured.created, { clearPairIdentity: seededPairIdentity });
       }
       const latest = store.getPair(context.project, taskId) ?? stored;
       const executionSelection = describeExecutionSelection(brainName, latest.state, { executorNamed: !!executorArg || !!executorModel, auditorNamed: !!auditorArg || !!auditorModel }, {}, ensured.created);
@@ -8322,6 +8372,7 @@ const schemas = {
     taskId: z.string().trim().min(1).optional(),
     title: z.string().trim().min(1),
     brief: z.string().min(1),
+    pairIdentity: z.string().trim().min(1).optional(),
     executor: z.string().trim().min(1).optional(),
     auditor: z.string().trim().min(1).describe('Auditor or "none".').optional(),
     executorModel: z.string().trim().min(1).optional(),
@@ -8330,7 +8381,7 @@ const schemas = {
     createAuditor: z.object({ providerFamily: z.string().trim().min(1).optional(), model: z.string().trim().min(1).optional() }).strict().optional(),
     executionPool: z.enum(['primary', 'economy']).describe('"economy" or "primary".').optional(),
     workspace: z.enum(TASK_PAIR_WORKSPACE_REQUESTS).optional(),
-    executionPoolHandled: z.boolean().describe('True if pool check/skip already ran for this request.').optional(),
+    executionPoolHandled: z.boolean().describe('True if pool check/skip already ran.').optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.PAIR_DISPATCH]: z.object({

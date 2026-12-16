@@ -82,6 +82,9 @@ function blockingSummaryLine(pair: TaskPairState): string {
  */
 export const NO_LEGACY_ARTIFACTS = 'This pair has no assignmentId, auditAttemptId, auditRevision, immutable bundle or scopeFiles; do not wait for or ask for them.';
 
+/** Shared zero-backtick instruction encouraging participants to persist handoffs in `pair` identity. */
+export const TASK_PAIR_IDENTITY_HANDOFF_RULE = 'Pair identity: record persistent test-env limits, settled rulings, or cross-round handoffs via session_identity_set(identityScope="pair", append=true) so replacements and compacted turns inherit them.';
+
 function materialLine(material: ResolvedTaskPairMaterial | TaskPairState['material'] | undefined): string | undefined {
   if (material?.report && !material.worktree && !material.head && !material.path) {
     return 'Material: this pair has NO workspace (Brain chose workspace=none), so there is no worktree, directory, HEAD or diff. The material is the executor\'s validation report and evidence, which they send you with the IM.codes imcodes-memory MCP send_im_message (or send_message) tool ({target: "<deck_* sessionName>", message: "..."}): judge the report, and re-check what you can of the evidence it names (commands, machines, outputs); ask them for anything missing.';
@@ -339,6 +342,7 @@ export function buildReworkNoticeMessage(pair: TaskPairState, counts: TaskPairSe
     verdictLine,
     ...relayLines,
     'Fix every blocking finding for its whole class (every affected instance, with a counterexample test), not as a point patch. Non-blocking findings are follow-ups.',
+    TASK_PAIR_IDENTITY_HANDOFF_RULE,
     `Then resend your validation to the auditor and write ${readyMarker(pair)} with the new head; the re-audit checks only the prior blocking classes plus regressions.`,
     contracts(pair.blocking),
   ].join('\n');
@@ -718,6 +722,7 @@ export function buildAuditorHandoffMessage(pair: TaskPairState): string {
     TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,
     TASK_PAIR_INTERSESSION_SEND_RULE,
     blockingSummaryLine(pair),
+    TASK_PAIR_IDENTITY_HANDOFF_RULE,
     ...(where ? [where] : []),
     `${NO_LEGACY_ARTIFACTS} If the material cannot be reached, write ${marker('NEEDS_INPUT', pair.taskId, 'note="..."')} and wait; that is never a P0.`,
     contracts(pair.blocking),
@@ -814,6 +819,7 @@ export function buildExecutorPairBrief(pair: TaskPairState): string {
     TASK_PAIR_VALIDATION_REPORT_RULE,
     TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,
     NO_LEGACY_ARTIFACTS,
+    TASK_PAIR_IDENTITY_HANDOFF_RULE,
     TASK_PAIR_ASK_DONT_JUST_REPLY_RULE,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
@@ -1067,6 +1073,7 @@ export function buildExecutorHandoffMessage(pair: TaskPairState, previousExecuto
     next,
     TASK_PAIR_WORKSPACE_RULES,
     TASK_PAIR_INTERSESSION_SEND_RULE,
+    TASK_PAIR_IDENTITY_HANDOFF_RULE,
     NO_LEGACY_ARTIFACTS,
     contracts(pair.blocking),
   ].join('\n');
@@ -1082,6 +1089,7 @@ export function buildDispatchTrailer(pair: TaskPairState): string {
     TASK_PAIR_BRAIN_REPORTING_RULE,
     TASK_PAIR_CHECKLIST_RULE,
     TASK_PAIR_INTERSESSION_SEND_RULE,
+    TASK_PAIR_IDENTITY_HANDOFF_RULE,
     ...(pair.auditor && pair.auditor !== TASK_PAIR_NO_AUDITOR ? [TASK_PAIR_AUDITOR_PROPOSAL_RULE] : []),
   ].join('\n');
 }
@@ -1102,8 +1110,10 @@ export function buildAuditorAssignmentMessage(pair: TaskPairState): string {
     TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,
     TASK_PAIR_INTERSESSION_SEND_RULE,
     TASK_PAIR_CHECKLIST_RULE,
+    TASK_PAIR_IDENTITY_HANDOFF_RULE,
     blockingSummaryLine(pair),
     NO_LEGACY_ARTIFACTS,
+    TASK_PAIR_IDENTITY_HANDOFF_RULE,
     TASK_PAIR_ASK_DONT_JUST_REPLY_RULE,
     contracts(pair.blocking),
     TASK_PAIR_PROJECT_PRECEDENCE_CLAUSE,
