@@ -180,12 +180,12 @@ jobs:
     name: Unit Tests (macOS, shard ${{ matrix.shard }}/2)
     # Keep macOS runners on macos-15-intel (x86_64) to avoid GitHub macOS arm64 pool contention/starvation; cross-builds still target both arm64 and x64.
     runs-on: macos-15-intel
-    # Keep Wave 1 macOS jobs in ci.yml at 3 total: 2 core shards (max-parallel: 2) + 1 macos-remote-desktop-tests job.
-    # Leaves 2 slots free under the 5 repo-wide macOS runner cap so simultaneous build-edge-node + mobile-speech runs cannot trigger 15m acquisition cancellations.
+    # Keep Wave 1 macOS jobs in ci.yml at 2 total: 1 active core shard (max-parallel: 1 across 2 shards) + 1 macos-remote-desktop-tests job.
+    # Fits within GitHub's 2-VM macos-15-intel allocation budget and leaves headroom for sibling workflows so runner acquisition never times out at 15m.
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
         shard: [1, 2]
     steps:

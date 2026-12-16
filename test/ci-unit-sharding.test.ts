@@ -58,7 +58,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       expect(job.name).toContain(`shard \${{ matrix.shard }}/${count}`);
       expect(job.strategy?.matrix.shard).toEqual(Array.from({ length: count }, (_, i) => i + 1));
       expect(job.strategy?.['fail-fast']).toBe(false);
-      expect(job.strategy?.['max-parallel']).toBe(id === 'unit-tests' ? 8 : 2);
+      expect(job.strategy?.['max-parallel']).toBe(id === 'unit-tests' ? 8 : 1);
       const script = id === 'macos-unit-tests' ? 'test:unit:macos:core' : 'test:unit';
       expect(job.steps.filter((step) => step.run?.includes('npm run test:unit')).map((step) => step.run))
         .toEqual([`npm run ${script} -- --shard=\${{ matrix.shard }}/${count}`]);
@@ -439,7 +439,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     const macUnit = jobs['macos-unit-tests']!;
     expect(macUnit['runs-on']).toBe('macos-15-intel');
     expect(macUnit.strategy?.matrix.shard).toEqual([1, 2]);
-    expect(macUnit.strategy?.['max-parallel']).toBe(2);
+    expect(macUnit.strategy?.['max-parallel']).toBe(1);
     expect(macUnit['timeout-minutes']).toBe(45);
     const macRdTests = jobs['macos-remote-desktop-tests']!;
     expect(macRdTests['runs-on']).toBe('macos-15-intel');
@@ -554,12 +554,12 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(waitsForMacUnit(edgeExecutablesJob)).toBe(true);
 
     const macUnitMaxParallel = macUnit.strategy?.['max-parallel'] ?? macUnit.strategy!.matrix.shard.length;
-    const ciWave1MacCount = macUnitMaxParallel + 1; // 2 general shards + 1 remote-desktop spec job
-    expect(ciWave1MacCount).toBeLessThanOrEqual(3);
+    const ciWave1MacCount = macUnitMaxParallel + 1; // 1 concurrent core shard (max-parallel: 1) + 1 remote-desktop spec job
+    expect(ciWave1MacCount).toBeLessThanOrEqual(2);
     const isArm64MacRunner = (label?: string) => Boolean(label && label.startsWith('macos-') && !label.endsWith('-intel'));
     const edgeTestMacCount = edgeTestMac ? 1 : 0;
     const wave1PushWithEdgeAndSpeech = ciWave1MacCount + edgeTestMacCount + mobileMacJobs.length;
-    expect(wave1PushWithEdgeAndSpeech).toBeLessThanOrEqual(5);
+    expect(wave1PushWithEdgeAndSpeech).toBeLessThanOrEqual(4);
 
     const wave2PushWithEdgeAndSpeech =
       (waitsForMacUnit(cneJob) ? 1 : 0) +
