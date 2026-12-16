@@ -14,6 +14,19 @@ import {
 } from './controlled-node-abi.js';
 import { AUTH_IDENTITY_ERRORS } from './auth-identity.js';
 import type { DesktopReleaseTarget } from './desktop-release-manifest.js';
+import {
+  CONTROLLED_NODE_ARTIFACT_ASSETS,
+  CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME,
+  CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
+  controlledNodeReleaseArtifactEntryKey,
+} from './controlled-node-release-manifest.js';
+
+export {
+  CONTROLLED_NODE_ARTIFACT_ASSETS,
+  CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME,
+  CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
+  controlledNodeReleaseArtifactEntryKey,
+};
 
 export const CONTROLLED_NODE_OS_WIN = 'win' as const;
 export const CONTROLLED_NODE_OS_MAC = 'mac' as const;
@@ -173,26 +186,6 @@ export const CONTROLLED_NODE_ARTIFACT_UPGRADE_PATH = '/api/enroll/v2/node-artifa
 /** HTTP content coding used for on-the-fly controlled-node artifact downloads. */
 export const CONTROLLED_NODE_ARTIFACT_COMPRESSION_ENCODING = 'gzip' as const;
 
-export const CONTROLLED_NODE_ARTIFACT_ASSETS = {
-  NODE: 'node',
-  NODE_MACOS_APP: 'node-macos-app',
-  COMPUTER_USE_HELPER: 'computer-use-helper',
-  REMOTE_DESKTOP_WORKER: 'remote-desktop-worker',
-  REMOTE_DESKTOP_WORKER_MANIFEST: 'remote-desktop-worker-manifest',
-  REMOTE_DESKTOP_VIRTUAL_DISPLAY: 'remote-desktop-virtual-display',
-  REMOTE_DESKTOP_MACOS_COMPONENT_SET: 'remote-desktop-macos-component-set',
-  /**
-   * The Windows panel window host (aidesk-local-ui.exe), its manifest and its third-party notices: an independent sidecar, refreshed by
-   * the node itself (never part of the transactional self-upgrade set). A missing file answers 404 and means "not published": the node skips.
-   */
-  AIDESK_LOCAL_UI: 'aidesk-local-ui',
-  AIDESK_LOCAL_UI_MANIFEST: 'aidesk-local-ui-manifest',
-  AIDESK_LOCAL_UI_NOTICES: 'aidesk-local-ui-notices',
-  DAEMON_RUNTIME: 'daemon-runtime',
-  DAEMON_RUNTIME_MANIFEST: 'daemon-runtime-manifest',
-  DESKTOP_RELEASE_MANIFEST: 'desktop-release-manifest',
-} as const;
-
 export type DaemonRuntimeArtifactAsset =
   | typeof CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME
   | typeof CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME_MANIFEST;
@@ -303,8 +296,6 @@ export function resolveControlledNodeRuntimeArch(
 
 export const CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN = '1';
 export const CONTROLLED_NODE_EXTERNAL_MAX_REDIRECTS = 5;
-export const CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME = 'release-artifacts-manifest.json';
-export const CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION = 1;
 
 export interface ControlledNodeReleaseArtifactEntry {
   asset: string;
@@ -325,23 +316,6 @@ export interface ControlledNodeReleaseArtifactsManifest {
   version?: string;
   generatedAt: string;
   artifacts: Record<string, ControlledNodeReleaseArtifactEntry>;
-}
-
-export function controlledNodeReleaseArtifactEntryKey(input: {
-  asset: string;
-  os?: string;
-  arch?: string;
-  abiProfile?: ControlledNodeAbiProfile;
-}): string {
-  if (input.asset === CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST) {
-    return input.os && input.arch ? `${input.asset}:${input.os}:${input.arch}` : input.asset;
-  }
-  const os = input.os ?? 'any';
-  const arch = input.arch ?? 'any';
-  const profile = input.abiProfile;
-  return profile === undefined || profile === CONTROLLED_NODE_ABI_MODERN
-    ? `${input.asset}:${os}:${arch}`
-    : `${input.asset}:${os}:${arch}:${profile}`;
 }
 
 export function controlledNodeArtifactKey(

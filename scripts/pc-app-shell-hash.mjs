@@ -34,7 +34,10 @@ export const PC_APP_SHELL_FILES = Object.freeze([
   'scripts/build-pc-app.mjs',
   'scripts/build-macos-bundled-tmux.mjs',
   'scripts/macos-release-signing.mjs',
+  'shared/controlled-node-abi-profiles.json',
+  'shared/controlled-node-abi.ts',
   'shared/controlled-node-macos-app.json',
+  'shared/controlled-node-release-manifest.ts',
   'shared/daemon-r2-package.ts',
   'shared/locale-default-servers.ts',
 ]);

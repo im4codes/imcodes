@@ -117,10 +117,11 @@ foreach ($cp in $credPaths) {
   }
 }
 
-$regView = if ([Environment]::Is64BitOperatingSystem) {
-  [Microsoft.Win32.RegistryView]::Registry64
-} else {
-  [Microsoft.Win32.RegistryView]::Registry32
+function Get-ControlledNodeRegView {
+  if ([Environment]::Is64BitOperatingSystem) {
+    return [Microsoft.Win32.RegistryView]::Registry64
+  }
+  return [Microsoft.Win32.RegistryView]::Registry32
 }
 $regSubKey = 'Software\\IM.codes\\ControlledNode'
 $regValueName = 'EdgeInstallPending'
@@ -144,6 +145,7 @@ function Read-PendingMarker {
   $hklm = $null
   $sub = $null
   try {
+    $regView = Get-ControlledNodeRegView
     $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $regView)
     $sub = $hklm.OpenSubKey($regSubKey, $false)
     if ($null -eq $sub) { return $false }
@@ -177,6 +179,7 @@ function Write-PendingMarker {
   $hklm = $null
   $sub = $null
   try {
+    $regView = Get-ControlledNodeRegView
     $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $regView)
     $sub = $hklm.CreateSubKey($regSubKey, $true)
     if ($null -eq $sub) { throw "Failed to open HKLM\\\\$regSubKey" }
@@ -206,6 +209,7 @@ function Clear-PendingMarker {
   $hklm = $null
   $sub = $null
   try {
+    $regView = Get-ControlledNodeRegView
     $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $regView)
     $sub = $hklm.OpenSubKey($regSubKey, $true)
     if ($null -ne $sub) {

@@ -64,7 +64,7 @@ import {
   CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME,
   CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
   controlledNodeReleaseArtifactEntryKey,
-} from '../shared/controlled-node-artifacts.ts';
+} from '../shared/controlled-node-release-manifest.ts';
 import { CONTROLLED_NODE_ABI_EDGE } from '../shared/controlled-node-abi.ts';
 import {
   DEFAULT_DAEMON_R2_BASE_URL,

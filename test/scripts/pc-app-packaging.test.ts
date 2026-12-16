@@ -1625,8 +1625,15 @@ exit 0
       },
       {
         platform: 'darwin',
-        execFn: (cmd: string) => {
+        execFn: (cmd: string, args: string[] = []) => {
           execCalls.push(cmd);
+          if (cmd === '/usr/bin/ditto') {
+            cpSync(args[0]!, args[1]!, { recursive: true });
+          } else if (cmd === '/usr/bin/pkgbuild' && args[0] === '--analyze') {
+            writeFileSync(args[3]!, '<plist><array/></plist>');
+          } else if (cmd === '/usr/bin/pkgbuild' || cmd === '/usr/bin/productbuild') {
+            writeFileSync(args[args.length - 1]!, 'mock-pkg');
+          }
           return Buffer.alloc(0);
         },
         writeBuildConfigFn: writeConfigSpy,
@@ -2383,12 +2390,29 @@ exit 0
       outDir,
       edgeNodeApp: edgeApp,
       requireEdgeNode: true,
+      verifyBundleSignature: false,
       emitStageOnly: true,
       env: {
         IMCODES_LOCALE_DEFAULT_SERVERS: JSON.stringify([{ url: 'https://app.imcodes.cn', locales: ['zh'] }]),
       },
     });
     expect(stagedPkg.hasEdgeNode).toBe(true);
+    expect(() =>
+      buildMacosPcAppPkg({
+        appPath,
+        version: '0.1.50',
+        arch: 'universal',
+        outDir: join(work, 'bad-edge-sign-out'),
+        edgeNodeApp: edgeApp,
+        hostPlatform: 'darwin',
+        emitStageOnly: true,
+        execFn: (cmd: string, args: string[] = []) => {
+          if (cmd === '/usr/bin/ditto') cpSync(args[0]!, args[1]!, { recursive: true });
+          if (cmd === 'codesign') throw new Error('codesign verification failed');
+          return '';
+        },
+      }),
+    ).toThrow(/codesign verification failed/);
     expect(existsSync(join(stagedPkg.appRoot, 'Applications', 'IM.codes.app', 'Contents', 'Info.plist'))).toBe(true);
     expect(existsSync(join(stagedPkg.scriptsDir, 'postinstall'))).toBe(true);
     const iniText = readFileSync(join(stagedPkg.scriptsDir, 'controlled-node', 'locale-servers.ini'), 'utf8');
@@ -3271,5 +3295,14 @@ exit 0
     expect(wfYml).toContain('--require-edge-node');
     expect(wfYml).toContain('apps/pc-app/release/*.pkg');
     expect(wfYml).toContain('IMCODES_MACOS_INSTALLER_P12_BASE64');
+  });
+
+  it('imports scripts/build-pc-app.mjs directly under native node without Vite/tsx module hooks', () => {
+    const stdout = execFileSync(
+      process.execPath,
+      ['-e', "import('./scripts/build-pc-app.mjs').then((m) => { if (typeof m.runBuildPcApp !== 'function') throw new Error('missing runBuildPcApp'); console.log('BUILD_PC_APP_NATIVE_IMPORT_OK'); })"],
+      { encoding: 'utf8' },
+    );
+    expect(stdout).toContain('BUILD_PC_APP_NATIVE_IMPORT_OK');
   });
 });
