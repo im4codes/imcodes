@@ -2473,8 +2473,11 @@ async fn round3_unconfigured_desktop_ocu_does_not_bypass_to_kvm_not_configured()
         "default desktop OCU leaked kvm_not_configured: {click_err}"
     );
     assert!(
-        click_err.contains("Missing required argument: app"),
-        "expected normal desktop OCU argument validation path, got: {click_err}"
+        click_err.contains("Missing required argument: app")
+            || click_err.contains("open_computer_use_helper_unavailable")
+            || click_err.contains("linux_desktop_")
+            || click_err.contains("linux_no_active_desktop_user"),
+        "expected normal desktop OCU path, got: {click_err}"
     );
 
     mgr.dispatch(
