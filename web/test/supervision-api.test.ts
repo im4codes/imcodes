@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_SUPERVISION_MAX_AUTO_CONTINUE_STREAK,
   DEFAULT_SUPERVISION_MAX_AUTO_CONTINUE_TOTAL,
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
 } from '@shared/supervision-config.js';
 import { DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS } from '@shared/supervision-execution-pool.js';
@@ -345,7 +346,37 @@ describe('supervision API helpers', () => {
     });
     expect(disabled.deviceOverrideEnabled).toBe(false);
     expect(disabled.effectiveScope).toBe('account');
+    expect(disabled.accountUpdateFailed).toBeUndefined();
     const [, disableInit] = fetchMock.mock.calls[1] as [string, RequestInit];
     expect(JSON.parse(String(disableInit.body))).toEqual({ deviceOverrideEnabled: false });
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      ok: true,
+      defaults: { backend: 'codex-sdk', model: CODEX_MODEL_IDS[0] },
+      accountDefaults: { backend: 'claude-code-sdk', model: 'sonnet' },
+      deviceDefaults: { backend: 'codex-sdk', model: CODEX_MODEL_IDS[0] },
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: 'Failed to update account-wide defaults; applied locally.',
+    }));
+    const downgraded = await saveSessionSupervisorDefaultsState(
+      'srv-1',
+      'deck_proj_brain',
+      { backend: 'codex-sdk', model: CODEX_MODEL_IDS[0] },
+      { deviceOverrideEnabled: false, scope: 'account' },
+    );
+    expect(downgraded).toMatchObject({
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: 'Failed to update account-wide defaults; applied locally.',
+    });
   });
 });

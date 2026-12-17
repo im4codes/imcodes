@@ -513,12 +513,11 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       || parsed.concurrencyCap !== undefined;
 
     const preMeta = deps.getDefaultsMeta?.(caller) ?? null;
-    const preRestricted = turnAccess.kind === 'participant'
-      || preMeta?.writableScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE;
-    const preDowngradedFromAccount = preRestricted && parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+    const participantDowngradedFromAccount = turnAccess.kind === 'participant'
+      && parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
     const targetScope: SupervisorDefaultsWritableScope | undefined = turnAccess.kind === 'participant'
       ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
-      : (preDowngradedFromAccount ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : parsed.scope);
+      : parsed.scope;
 
     let targetDefaults: SupervisorDefaultConfig | null;
     let resultMeta: SupervisorDefaultsMetadata | null = null;
@@ -580,7 +579,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
       : (resultMeta?.writableScope ?? preMeta?.writableScope ?? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT);
     const downgradedFromAccount = Boolean(
-      preDowngradedFromAccount
+      participantDowngradedFromAccount
       || writeResult?.accountUpdateFailed
       || (hasPoolOrPolicyChange && parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && savedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE),
     );

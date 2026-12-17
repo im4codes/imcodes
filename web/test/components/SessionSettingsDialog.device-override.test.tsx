@@ -4,7 +4,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { h } from 'preact';
 import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/preact';
-import { normalizeSupervisorDefaultConfig } from '../../../shared/supervision-config.js';
+import {
+  normalizeSupervisorDefaultConfig,
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+} from '../../../shared/supervision-config.js';
 import { buildSupervisionExecutionCapabilityId } from '../../../shared/supervision-execution-pool.js';
 import type { SessionSupervisorDefaultsState } from '../../src/api.js';
 
@@ -272,5 +275,76 @@ describe('SessionSettingsDialog device-level execution pool override', () => {
       }),
       { deviceOverrideEnabled: true, scope: 'device' },
     );
+  });
+
+  it('refreshes state and displays downgrade notice without closing when host becomes shared after dialog opened', async () => {
+    const accountDefaults = makeDefaults('gpt-5.4', 'both');
+    const updatedDevice = makeDefaults('gpt-5.4', 'auditor');
+    const capabilityId = accountDefaults.executionPools!.primaryDevelopmentPool.configs[0]!.capabilityId;
+    const onClose = vi.fn();
+
+    fetchDefaultsStateMock.mockResolvedValue({
+      defaults: accountDefaults,
+      accountDefaults,
+      deviceDefaults: null,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: true,
+    } satisfies SessionSupervisorDefaultsState);
+    saveDefaultsStateMock.mockResolvedValue({
+      defaults: updatedDevice,
+      accountDefaults,
+      deviceDefaults: updatedDevice,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: 'Failed to update account-wide defaults',
+    } satisfies SessionSupervisorDefaultsState);
+
+    render(
+      <SupervisionSettingsDialog
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={onClose}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const toggle = await screen.findByTestId('device-override-toggle') as HTMLInputElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.checked).toBe(false);
+
+    const roleSelect = screen.getByTestId(`supervision-execution-pool-role-${capabilityId}`) as HTMLSelectElement;
+    act(() => {
+      roleSelect.value = 'auditor';
+      roleSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    const saveBtn = screen.getByRole('button', { name: 'save' }) as HTMLButtonElement;
+    await waitFor(() => expect(saveBtn.disabled).toBe(false));
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(saveDefaultsStateMock).toHaveBeenCalledTimes(1));
+    expect(saveDefaultsStateMock).toHaveBeenCalledWith(
+      'srv-1',
+      'deck_proj_brain',
+      expect.any(Object),
+      { deviceOverrideEnabled: false, scope: 'account' },
+    );
+    await waitFor(() => expect(screen.getByTestId('supervision-account-downgrade-notice')).toBeTruthy());
+    expect(screen.getByTestId('supervision-account-downgrade-notice').textContent).toBe('accountUpdateDowngradedSharedHost');
+    expect(onClose).not.toHaveBeenCalled();
+    expect((screen.getByTestId('device-override-toggle') as HTMLInputElement).checked).toBe(true);
   });
 });

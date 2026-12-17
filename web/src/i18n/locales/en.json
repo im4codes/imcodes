@@ -1034,6 +1034,8 @@
       "deviceOverrideHelpActive": "Changes save only for this device without modifying your account-level defaults.",
       "deviceOverrideHelpInactive": "Currently inheriting your account-level defaults across devices.",
       "deviceOverrideHelpParticipant": "Currently using the machine owner's account-level defaults (read-only). Enable to customize this device.",
+      "accountUpdateDowngradedSharedHost": "Failed to update account-wide defaults because this device is shared; your changes were saved as a device-local override and are active on this machine.",
+      "accountUpdateDowngradedParticipant": "Failed to update owner account-wide defaults as a shared participant; your changes were saved as a device-local override and are active on this machine.",
       "globalPrimaryRuntime": "Primary runtime",
       "globalBackupRuntime": "Backup runtime",
       "globalBackupHelp": "Optional. Used when the primary provider is unavailable or returns an invalid decision.",

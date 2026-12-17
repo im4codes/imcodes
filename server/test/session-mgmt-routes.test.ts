@@ -1803,6 +1803,72 @@ describe('session-mgmt persistence routes', () => {
     expect(JSON.parse(prefs.get('supervision.user_default')!)).toMatchObject(initialAccount);
   });
 
+  it('re-checks shared state inside write transaction for session supervision defaults when host becomes shared during lock wait', async () => {
+    mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+      actor: { kind: 'owner', effectiveActorRole: 'owner' },
+    });
+    mockDbQuery.mockResolvedValue([]);
+    const prefs = new Map<string, string>();
+    const initialAccount = {
+      backend: 'claude-code-sdk',
+      model: 'sonnet',
+      timeoutMs: 30_000,
+    };
+    prefs.set('supervision.user_default', JSON.stringify(initialAccount));
+    mockGetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string) => prefs.get(key) ?? null);
+
+    let releaseFirstWrite!: () => void;
+    let signalFirstEnteredWrite!: () => void;
+    const firstEnteredWrite = new Promise<void>((resolve) => { signalFirstEnteredWrite = resolve; });
+    const firstWriteBlocked = new Promise<void>((resolve) => { releaseFirstWrite = resolve; });
+    mockSetUserPref
+      .mockImplementationOnce(async (_db: unknown, _userId: string, key: string, value: string) => {
+        signalFirstEnteredWrite();
+        await firstWriteBlocked;
+        prefs.set(key, value);
+      })
+      .mockImplementation(async (_db: unknown, _userId: string, key: string, value: string) => {
+        prefs.set(key, value);
+      });
+    const app = await buildApp();
+
+    // Lock holder enters tx on srv-2 while srv-1 is still unshared.
+    const lockHolderReq = app.request('/api/server/srv-2/sessions/deck_proj_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceOverrideEnabled: true, scope: 'device', defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' } }),
+    });
+    await firstEnteredWrite;
+
+    // Concurrent owner PUT(scope='account') on srv-1 waits on the same owner tx lock; share commits mid-wait.
+    const racedReq = app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'account', defaults: { backend: 'codex-sdk', model: 'gpt-6-sol' } }),
+    });
+    mockDbQuery.mockResolvedValue([{ shared: true }]);
+    releaseFirstWrite();
+
+    expect((await lockHolderReq).status).toBe(200);
+    const racedRes = await racedReq;
+    expect(racedRes.status).toBe(200);
+    await expect(racedRes.json()).resolves.toMatchObject({
+      ok: true,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
+    });
+    expect(JSON.parse(prefs.get('supervision.user_default')!)).toMatchObject(initialAccount);
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({
+      enabled: true,
+      defaults: { backend: 'codex-sdk', model: 'gpt-6-sol' },
+    });
+  });
+
   it('denies single-session participants PROJECT/USER identity while allowing whole-server participants PROJECT identity and denying USER identity', async () => {
     mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
       actor: {

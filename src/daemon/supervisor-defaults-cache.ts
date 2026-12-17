@@ -692,7 +692,7 @@ export async function updateSupervisorDefaultsCacheWithResult(
       );
       if (deferredWins && deferred) {
         deferredPushedDefaults = null;
-        commitCachedSupervisorDefaults(deferred.defaults, deferred.revision, null);
+        commitCachedSupervisorDefaults(deferred.defaults, deferred.revision, putMeta);
         commitCachedNonDeveloperMode(
           deferred.nonDeveloperMode !== undefined ? deferred.nonDeveloperMode : body.nonDeveloperMode === true,
         );

@@ -13,7 +13,10 @@ import {
   __resetSupervisorDefaultsCacheForTests,
   __setCachedSupervisorDefaultsForTests,
   getCachedSupervisorDefaults,
+  getCachedSupervisorDefaultsMeta,
+  refreshSupervisorDefaultsCache,
   SupervisorDefaultsAuthorityError,
+  updateSupervisorDefaultsCacheWithResult,
 } from '../../src/daemon/supervisor-defaults-cache.js';
 import { configuredPools } from '../../src/daemon/supervision-auto-provision.js';
 import { loadModelTierKnowledge, upsertModelTierKnowledge } from '../../src/daemon/model-tier-knowledge.js';
@@ -879,7 +882,7 @@ describe('execution pool MCP tools', () => {
       accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
       notice: expect.stringContaining('device-local override'),
     });
-    expect(seenSetOpts.at(-1)?.scope).toBe('device');
+    expect(seenSetOpts.at(-1)?.scope).toBe('account');
     const sharedOwnerOmitRes = await sharedOwnerHandlers.execution_pool_set({ concurrencyCap: 5 });
     expect(sharedOwnerOmitRes).toMatchObject({
       status: 'ok',
@@ -890,6 +893,81 @@ describe('execution pool MCP tools', () => {
       notice: expect.stringContaining('device-local override'),
     });
     expect(sharedOwnerOmitRes.accountUpdateFailed).toBeUndefined();
+
+    // 1c. Unshared-host counterexample: cached metadata starts stale with writableScope='device',
+    //     but owner explicit scope='account' passes through to live cache GET/PUT and writes account
+    //     once the live server reports supportedScopes=['account', 'device'].
+    try {
+      __resetSupervisorDefaultsCacheForTests();
+      const staleAccount = defaults();
+      let hostUnshared = false;
+      vi.spyOn(bindFlow, 'loadCredentials').mockResolvedValue({
+        workerUrl: 'http://127.0.0.1:9',
+        serverId: 's-unshared',
+        token: 'tok-test',
+      } as any);
+      const putScopes: Array<string | undefined> = [];
+      let liveAccount = staleAccount;
+      vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+        if ((init?.method ?? 'GET') === 'GET') {
+          return Response.json({
+            defaults: liveAccount,
+            ...(hostUnshared ? { accountDefaults: liveAccount } : {}),
+            deviceOverrideEnabled: false,
+            scope: 'account',
+            writableScope: hostUnshared ? 'account' : 'device',
+            supportedScopes: hostUnshared ? ['account', 'device'] : ['device'],
+            revision: hostUnshared ? 2 : 1,
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { defaults?: Record<string, unknown>; scope?: string };
+        putScopes.push(body.scope);
+        liveAccount = normalizeSupervisorDefaultConfig(body.defaults ?? liveAccount);
+        return Response.json({
+          ok: true,
+          defaults: liveAccount,
+          accountDefaults: liveAccount,
+          savedDefaults: liveAccount,
+          scope: 'account',
+          savedScope: 'account',
+          deviceOverrideEnabled: false,
+          writableScope: 'account',
+          supportedScopes: ['account', 'device'],
+          revision: 3,
+        });
+      }));
+      // Seed stale cached metadata while host was still shared (writableScope='device').
+      await refreshSupervisorDefaultsCache();
+      expect(getCachedSupervisorDefaultsMeta()?.writableScope).toBe('device');
+
+      // Host is unshared; owner calls execution_pool_set with explicit scope='account'.
+      hostUnshared = true;
+      const unsharedOwnerHandlers = createExecutionPoolMcpToolHandlers(caller, {
+        getDefaults: () => getCachedSupervisorDefaults() ?? staleAccount,
+        getDefaultsMeta: () => getCachedSupervisorDefaultsMeta(),
+        setDefaultsWithResult: (_caller, mutate, opts) => updateSupervisorDefaultsCacheWithResult(mutate, opts),
+        isProjectBrain: () => true,
+        resolveTurnAccess: async () => ({ kind: 'owner' }),
+      });
+      const unsharedResult = await unsharedOwnerHandlers.execution_pool_set({
+        concurrencyCap: 9,
+        scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      });
+      expect(unsharedResult).toMatchObject({
+        status: 'ok',
+        concurrencyCap: 9,
+        scope: 'account',
+        savedScope: 'account',
+        writableScope: 'account',
+      });
+      expect(unsharedResult.accountUpdateFailed).toBeUndefined();
+      expect(putScopes).toEqual(['account']);
+      expect(getCachedSupervisorDefaultsMeta()?.writableScope).toBe('account');
+    } finally {
+      __resetSupervisorDefaultsCacheForTests();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
 
     // 2. External CLI / ambiguous participant / forbidden turn access -> both GET and SET rejected
     const forbiddenHandlers = createExecutionPoolMcpToolHandlers(

@@ -1034,6 +1034,8 @@
       "deviceOverrideHelpActive": "已开启设备级覆盖，保存后仅影响当前设备，不会修改账号级默认配置。",
       "deviceOverrideHelpInactive": "当前继承账号级默认配置，保存后将同步到同一账号下的其他设备。",
       "deviceOverrideHelpParticipant": "当前使用机器所有者的账号级默认配置（只读）；开启覆盖后可仅针对本设备自定义。",
+      "accountUpdateDowngradedSharedHost": "修改全局账号级默认配置失败（当前为共享设备，仅未共享设备上的 Owner 可改全局）；已自动降级为本机设备覆盖并在当前设备生效。",
+      "accountUpdateDowngradedParticipant": "修改所有者全局账号级默认配置失败（共享协作者不可修改全局配置）；已自动降级为本机设备覆盖并在当前设备生效。",
       "globalPrimaryRuntime": "主运行时",
       "globalBackupRuntime": "备用运行时",
       "globalBackupHelp": "可选。主提供方不可用或返回无效判定时自动切换。",

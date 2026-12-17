@@ -6,7 +6,7 @@ import { AUDIT_SEVERITY_LEVELS, normalizeAuditBlockingSeverities, type AuditSeve
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
-import { patchSession, patchSubSession } from '../api.js';
+import { patchSession, patchSubSession, type SessionSupervisorDefaultsState } from '../api.js';
 import { formatCodexPresetError } from './cc-preset-form.js';
 import { useSupervisorDefaults } from '../hooks/useSupervisorDefaults.js';
 import { formatTransportModelLabel, readCachedTransportModels, supportsDynamicTransportModels, useTransportModels } from '../hooks/useTransportModels.js';
@@ -33,6 +33,7 @@ import {
   normalizeSupervisorDefaultConfig,
   readSupervisionSnapshotFromTransportConfig,
   resolveSupervisionAuditBlockingSeverities,
+  SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_MODE,
   type SessionSupervisionSnapshot,
   type SupervisionMode,
@@ -815,10 +816,12 @@ export function SessionSettingsDialog({
     scopeKey: string;
     enabled: boolean;
   } | null>(null);
+  const [downgradeNotice, setDowngradeNotice] = useState('');
 
   useEffect(() => {
     setEditedExecutionPools((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
     setEditedDeviceOverride((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
+    setDowngradeNotice('');
     setError('');
   }, [defaultsScopeKey]);
 
@@ -1033,11 +1036,13 @@ export function SessionSettingsDialog({
       return;
     }
     setSaving(true);
+    setDowngradeNotice('');
     setError('');
     try {
+      let savedDefaultsState: SessionSupervisorDefaultsState | null = null;
       if (!nonDeveloperMode && canControlAutomaticSupervision && effectiveSurface !== 'session' && hasGlobalDefaultsChanges) {
         if (disablingOverrideWithoutAccountEdit) {
-          await supervisorDefaultsPref.saveState(null, {
+          savedDefaultsState = await supervisorDefaultsPref.saveState(null, {
             deviceOverrideEnabled: false,
             ...(canEditAccountDefaults ? { scope: 'account' } : {}),
           });
@@ -1045,11 +1050,21 @@ export function SessionSettingsDialog({
           if (!draftSupervisorDefaults) {
             throw new Error(t('session.supervision.defaultsLoadFailed'));
           }
-          await supervisorDefaultsPref.save(draftSupervisorDefaults, {
+          savedDefaultsState = await supervisorDefaultsPref.saveState(draftSupervisorDefaults, {
             deviceOverrideEnabled: activeDeviceOverrideEnabled,
             scope: activeDeviceOverrideEnabled ? 'device' : 'account',
           });
         }
+      }
+      const accountUpdateDowngraded = savedDefaultsState?.accountUpdateFailed === true;
+      if (accountUpdateDowngraded) {
+        setEditedExecutionPools(null);
+        setEditedDeviceOverride(null);
+        setDowngradeNotice(
+          savedDefaultsState?.accountUpdateFailureReason === SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+            ? t('session.supervision.accountUpdateDowngradedParticipant')
+            : t('session.supervision.accountUpdateDowngradedSharedHost'),
+        );
       }
 
       const providerChanged = surface !== 'supervision' && agentType !== type;
@@ -1084,7 +1099,7 @@ export function SessionSettingsDialog({
       }
 
       if (Object.keys(fields).length === 0) {
-        onClose();
+        if (!accountUpdateDowngraded) onClose();
         return;
       }
 
@@ -1106,7 +1121,7 @@ export function SessionSettingsDialog({
         } : {}),
         ...(surface !== 'session' ? { transportConfig: nextTransportConfig } : {}),
       });
-      onClose();
+      if (!accountUpdateDowngraded) onClose();
     } catch (err) {
       setError(formatCodexPresetError(err, t, err instanceof Error ? err.message : String(err)));
     } finally {
@@ -1460,6 +1475,11 @@ export function SessionSettingsDialog({
             {supervisionPanel}
           </div>}
 
+          {downgradeNotice && (
+            <div class="session-settings-notice" role="status" data-testid="supervision-account-downgrade-notice">
+              {downgradeNotice}
+            </div>
+          )}
           {error && <div class="session-settings-error">{error}</div>}
         </div>
 

@@ -514,4 +514,65 @@ describe('daemon supervision defaults participant device-override routes', () =>
     expect(sentByServer.get('srv-other').defaults).toMatchObject({ model: 'gpt-6-luna', pairMaxConcurrency: 7 });
     expect(sentByServer.get('srv-shared').defaults).toMatchObject({ model: 'gpt-6-sol', pairMaxConcurrency: 2 });
   });
+
+  it('re-checks shared state inside write transaction when host becomes shared while waiting on owner prefs lock', async () => {
+    mockIsSharedOrContributedServer.mockResolvedValue(false);
+    mockResolveSharedMachineAuthority.mockResolvedValue({ kind: 'owner', actorUserId: 'owner-1' });
+    const initialAccount = makeConfig('claude-sonnet', 'both');
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(initialAccount));
+    const app = await buildTestApp();
+
+    const { setUserPref } = await import('../src/db/queries.js');
+    let releaseFirstWrite!: () => void;
+    let signalFirstEnteredWrite!: () => void;
+    const firstEnteredWrite = new Promise<void>((resolve) => { signalFirstEnteredWrite = resolve; });
+    const firstWriteBlocked = new Promise<void>((resolve) => { releaseFirstWrite = resolve; });
+    vi.mocked(setUserPref).mockImplementationOnce(async (db, userId, key, value) => {
+      signalFirstEnteredWrite();
+      await firstWriteBlocked;
+      prefsStore.set(`${userId}:${key}`, value);
+      expect(db).toBeTruthy();
+    });
+
+    // Request 1 holds the per-owner prefs transaction lock on srv-other.
+    const lockHolderReq = app.request('/api/server/srv-other/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaults: makeConfig('gpt-6-luna', 'executor'), scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE }),
+    });
+    await firstEnteredWrite;
+
+    // Request 2 enters PUT for srv-shared while Request 1 holds the lock (before shared state flips).
+    const racedReq = app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaults: makeConfig('gpt-6-sol', 'both'), scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT }),
+    });
+    // Share commits before Request 2 acquires the transaction lock.
+    mockIsSharedOrContributedServer.mockResolvedValue(true);
+    releaseFirstWrite();
+
+    expect((await lockHolderReq).status).toBe(200);
+    const racedRes = await racedReq;
+    expect(racedRes.status).toBe(200);
+    const racedBody = await racedRes.json() as Record<string, unknown>;
+    expect(racedBody).toMatchObject({
+      ok: true,
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      deviceOverrideEnabled: true,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+      accountUpdateFailed: true,
+      downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
+    });
+    expect(racedBody).not.toHaveProperty('accountDefaults');
+    expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(initialAccount);
+    expect(JSON.parse(prefsStore.get(`owner-1:${supervisorServerOverridePrefKey('srv-shared')}`)!)).toMatchObject({
+      enabled: true,
+      defaults: { model: 'gpt-6-sol' },
+    });
+  });
 });

@@ -3407,6 +3407,10 @@ export interface SessionSupervisorDefaultsState {
   deviceOverrideEnabled: boolean;
   effectiveScope: SupervisorDefaultsEffectiveScope;
   canEditAccountDefaults: boolean;
+  accountUpdateFailed?: boolean;
+  downgradedFromScope?: 'account';
+  accountUpdateFailureReason?: string;
+  notice?: string;
 }
 
 export interface SaveSessionSupervisorDefaultsOptions {
@@ -3422,6 +3426,10 @@ function parseSessionSupervisorDefaultsState(
     deviceOverrideEnabled?: unknown;
     effectiveScope?: unknown;
     canEditAccountDefaults?: unknown;
+    accountUpdateFailed?: unknown;
+    downgradedFromScope?: unknown;
+    accountUpdateFailureReason?: unknown;
+    notice?: unknown;
   },
   fallbackDefaults?: SupervisorDefaultConfig | null,
 ): SessionSupervisorDefaultsState {
@@ -3434,6 +3442,15 @@ function parseSessionSupervisorDefaultsState(
       ? response.effectiveScope
       : (deviceOverrideEnabled ? 'device' : (defaults ? 'account' : 'none'));
   const canEditAccountDefaults = response.canEditAccountDefaults !== false;
+  const accountUpdateFailed = response.accountUpdateFailed === true;
+  const downgradedFromScope = response.downgradedFromScope === 'account' ? 'account' : undefined;
+  const accountUpdateFailureReason = typeof response.accountUpdateFailureReason === 'string'
+    && response.accountUpdateFailureReason.trim()
+    ? response.accountUpdateFailureReason.trim()
+    : undefined;
+  const notice = typeof response.notice === 'string' && response.notice.trim()
+    ? response.notice.trim()
+    : undefined;
   return {
     defaults,
     accountDefaults,
@@ -3441,6 +3458,10 @@ function parseSessionSupervisorDefaultsState(
     deviceOverrideEnabled,
     effectiveScope,
     canEditAccountDefaults,
+    ...(accountUpdateFailed ? { accountUpdateFailed: true } : {}),
+    ...(downgradedFromScope ? { downgradedFromScope } : {}),
+    ...(accountUpdateFailureReason ? { accountUpdateFailureReason } : {}),
+    ...(notice ? { notice } : {}),
   };
 }
 
@@ -3460,6 +3481,10 @@ export async function fetchSessionSupervisorDefaultsState(
     deviceOverrideEnabled?: unknown;
     effectiveScope?: unknown;
     canEditAccountDefaults?: unknown;
+    accountUpdateFailed?: unknown;
+    downgradedFromScope?: unknown;
+    accountUpdateFailureReason?: unknown;
+    notice?: unknown;
   }>(
     `/api/server/${encodeURIComponent(serverId)}/sessions/${encodeURIComponent(sessionName)}/supervision/defaults`,
   );
@@ -3565,6 +3590,10 @@ export async function saveSessionSupervisorDefaultsState(
     deviceOverrideEnabled?: unknown;
     effectiveScope?: unknown;
     canEditAccountDefaults?: unknown;
+    accountUpdateFailed?: unknown;
+    downgradedFromScope?: unknown;
+    accountUpdateFailureReason?: unknown;
+    notice?: unknown;
   }>(
     `/api/server/${encodeURIComponent(serverId)}/sessions/${encodeURIComponent(sessionName)}/supervision/defaults`,
     {
