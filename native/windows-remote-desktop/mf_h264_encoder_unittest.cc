@@ -4964,7 +4964,7 @@ TEST_F(MfH264EncoderTest,
 
     ASSERT_EQ(hw_mfts.size(), 1u);
     const std::vector<uint32_t> expected_sequence = {
-        182'800'000u, kHardwareFallbackSafeBitrateBps};
+        kMaxViewerVideoBitrateBps, kHardwareFallbackSafeBitrateBps};
     EXPECT_EQ(hw_mfts[0]->set_output_bitrates(), expected_sequence);
     EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
     EXPECT_EQ(enc.GetRuntimeDiagnostics().bitrate_bps,
@@ -4982,8 +4982,9 @@ TEST_F(MfH264EncoderTest,
     EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
   }
 
-  // Subcase B: capable hardware MFT accepting 182.8 Mbps never throttles to
-  // 50 Mbps and issues only the full-bitrate SetOutputType request.
+  // Subcase B: capable hardware MFT accepting kMaxViewerVideoBitrateBps (80 Mbps)
+  // never throttles to 50 Mbps and issues only the clamped ceiling SetOutputType
+  // request for an initial 182.8 Mbps codec request.
   {
     MockH264Transform::Config hw_cfg{};
     hw_cfg.async = false;
@@ -5024,10 +5025,11 @@ TEST_F(MfH264EncoderTest,
               WEBRTC_VIDEO_CODEC_OK);
 
     ASSERT_EQ(hw_mfts.size(), 1u);
-    const std::vector<uint32_t> expected_sequence = {182'800'000u};
+    const std::vector<uint32_t> expected_sequence = {kMaxViewerVideoBitrateBps};
     EXPECT_EQ(hw_mfts[0]->set_output_bitrates(), expected_sequence);
     EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
-    EXPECT_EQ(enc.GetRuntimeDiagnostics().bitrate_bps, 182'800'000u);
+    EXPECT_EQ(enc.GetRuntimeDiagnostics().bitrate_bps,
+              kMaxViewerVideoBitrateBps);
 
     auto frame_buf = webrtc::I420Buffer::Create(1920, 1080);
     webrtc::I420Buffer::SetBlack(frame_buf.get());
