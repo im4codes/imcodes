@@ -5117,24 +5117,42 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             ctx.fillRect(0, 0, w, h);
           };
           paint();
-          const stream = canvas.captureStream(10);
-          const timer = window.setInterval(paint, 100);
+          const stream = canvas.captureStream(30);
+          const timer = window.setInterval(paint, 50);
           (window as unknown as { __rdTimers?: number[]; __rdStreams?: MediaStream[] }).__rdTimers ??= [];
           (window as unknown as { __rdStreams?: MediaStream[] }).__rdStreams ??= [];
           (window as unknown as { __rdTimers: number[] }).__rdTimers.push(timer);
           (window as unknown as { __rdStreams: MediaStream[] }).__rdStreams.push(stream);
           video.srcObject = stream;
           await video.play().catch(() => {});
-          await new Promise<void>((res) => {
-            const deadline = Date.now() + 2000;
+          await new Promise<void>((res, rej) => {
+            const deadline = Date.now() + 6000;
             const poll = () => {
-              if ((video.readyState >= 2 && video.videoWidth === w && video.videoHeight === h) || Date.now() > deadline) {
+              if (video.readyState >= 2 && video.videoWidth === w && video.videoHeight === h) {
                 res();
+                return;
+              }
+              if (Date.now() > deadline) {
+                rej(new Error(`Timed out waiting for video dimensions: ${sel}`));
                 return;
               }
               requestAnimationFrame(poll);
             };
             poll();
+          });
+          await new Promise<void>((res) => {
+            let settled = false;
+            const timeout = window.setTimeout(finish, 3000);
+            function finish() {
+              if (settled) return;
+              settled = true;
+              window.clearTimeout(timeout);
+              res();
+            }
+            const requestFrame = (video as HTMLVideoElement & {
+              requestVideoFrameCallback?: (callback: (now: number, metadata: unknown) => void) => number;
+            }).requestVideoFrameCallback;
+            if (typeof requestFrame === 'function') requestFrame.call(video, finish);
           });
         }, { sel: selector, w: width, h: height });
         await waitFrame();
