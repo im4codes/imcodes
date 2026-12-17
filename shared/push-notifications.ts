@@ -1,5 +1,61 @@
-import type { LiveActivityContentState } from './live-activity.js';
 import { TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION } from './task-pair.js';
+
+export const LIVE_ACTIVITY_STAGE_WORKING = 'working' as const;
+export const LIVE_ACTIVITY_STAGE_AUDITING = 'auditing' as const;
+export const LIVE_ACTIVITY_STAGE_REWORK = 'rework' as const;
+export const LIVE_ACTIVITY_STAGE_BLOCKED = 'blocked' as const;
+export const LIVE_ACTIVITY_STAGE_WAITING = 'waiting' as const;
+export const LIVE_ACTIVITY_STAGE_QUEUED = 'queued' as const;
+
+export type LiveActivityStage =
+  | typeof LIVE_ACTIVITY_STAGE_WORKING
+  | typeof LIVE_ACTIVITY_STAGE_AUDITING
+  | typeof LIVE_ACTIVITY_STAGE_REWORK
+  | typeof LIVE_ACTIVITY_STAGE_BLOCKED
+  | typeof LIVE_ACTIVITY_STAGE_WAITING
+  | typeof LIVE_ACTIVITY_STAGE_QUEUED;
+
+export const VALID_LIVE_ACTIVITY_STAGES = new Set<LiveActivityStage>([
+  LIVE_ACTIVITY_STAGE_WORKING,
+  LIVE_ACTIVITY_STAGE_AUDITING,
+  LIVE_ACTIVITY_STAGE_REWORK,
+  LIVE_ACTIVITY_STAGE_BLOCKED,
+  LIVE_ACTIVITY_STAGE_WAITING,
+  LIVE_ACTIVITY_STAGE_QUEUED,
+]);
+
+export interface LiveActivityItem {
+  key?: string;
+  label: string;
+  badge?: string;
+  colorHex?: string;
+  state: 'running' | 'waiting';
+  stage?: LiveActivityStage;
+  round?: number;
+  startedAt?: number;
+  detail?: string;
+  isAbnormal?: boolean;
+  taskId?: string;
+  serverId?: string;
+  serverName?: string;
+  sessionName?: string;
+}
+
+export interface LiveActivityContentState {
+  runningCount: number;
+  totalCount?: number;
+  waitingCount: number;
+  completedCount?: number;
+  activeLabel?: string;
+  urgentPrompt?: string;
+  locale?: string;
+  featuredIndex?: number;
+  activeItems?: LiveActivityItem[];
+  focusedServerId?: string;
+  focusedSessionName?: string;
+  suppressCompletionAlert?: boolean;
+  updatedAt: number;
+}
 
 export const TIMELINE_SUPPRESS_PUSH_FIELD = 'suppressPush';
 export const PUSH_TIMELINE_EVENT_MAX_AGE_MS = 2 * 60 * 1000;

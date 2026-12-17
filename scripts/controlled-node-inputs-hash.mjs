@@ -140,7 +140,6 @@ export const CONTROLLED_NODE_EXCLUDED_SHARED_FILES = new Set([
   'shared/daemon-auth.ts',
   'shared/daemon-stats.ts',
   'shared/email-auth.ts',
-  'shared/enterprise-contract.ts',
   'shared/html-preview.ts',
   'shared/live-activity.ts',
   'shared/machine-group-invalidation.ts',

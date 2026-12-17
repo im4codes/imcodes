@@ -280,17 +280,17 @@ describe('controlled-node-inputs-hash', () => {
     expect(parsed.localHash).toBe(stdoutHash);
   });
 
-  it('excludes verified web/server-only shared modules and guards against direct or transitive runtime references', () => {
+  it('excludes verified web/server-only shared modules and guards against direct or transitive imports (value and type)', () => {
     const jsLikeRe = /\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/i;
     const textLikeRe = /\.(?:json|rs|c|cc|cpp|h|hpp|m|mm|swift|cs|sh|ps1|yml|yaml|toml|gradle|xml|html|md|txt)$/i;
     const skipDirs = new Set(['node_modules', '.git', 'dist', 'target', '.build', '.gradle', 'coverage', 'test', 'tests', '__tests__']);
 
-    const walkFiles = (relDir: string, out: string[] = []): string[] => {
-      const absDir = join(REPO_ROOT, relDir);
+    const walkFiles = (repoRoot: string, relDir: string, out: string[] = []): string[] => {
+      const absDir = join(repoRoot, relDir);
       if (!existsSync(absDir) || !statSync(absDir).isDirectory()) return out;
       for (const entry of readdirSync(absDir, { withFileTypes: true })) {
         if (entry.isDirectory()) {
-          if (!skipDirs.has(entry.name)) walkFiles(`${relDir}/${entry.name}`, out);
+          if (!skipDirs.has(entry.name)) walkFiles(repoRoot, `${relDir}/${entry.name}`, out);
         } else if (entry.isFile() && !/\.(?:test|spec)\.[^/]+$/i.test(entry.name)) {
           out.push(`${relDir}/${entry.name}`);
         }
@@ -298,80 +298,116 @@ describe('controlled-node-inputs-hash', () => {
       return out;
     };
 
-    const allSharedFiles = walkFiles('shared');
-    const sharedSet = new Set(allSharedFiles);
-    const collectAllAstRefs = (relFile: string): Array<{ spec: string; typeOnly: boolean }> => {
-      const code = readFileSync(join(REPO_ROOT, relFile), 'utf8');
+    const collectAstSpecs = (repoRoot: string, relFile: string): string[] => {
+      const code = readFileSync(join(repoRoot, relFile), 'utf8');
       const sf = ts.createSourceFile(relFile, code, ts.ScriptTarget.Latest, true);
-      const refs: Array<{ spec: string; typeOnly: boolean }> = [];
+      const specs: string[] = [];
       const visit = (node: ts.Node) => {
         if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-          const clause = node.importClause;
-          const typeOnly = Boolean(
-            clause
-            && (clause.isTypeOnly
-              || (!clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings)
-                && clause.namedBindings.elements.length > 0
-                && clause.namedBindings.elements.every((el) => el.isTypeOnly))),
-          );
-          refs.push({ spec: node.moduleSpecifier.text, typeOnly });
+          specs.push(node.moduleSpecifier.text);
         } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-          const typeOnly = Boolean(
-            node.isTypeOnly
-            || (node.exportClause && ts.isNamedExports(node.exportClause)
-              && node.exportClause.elements.length > 0
-              && node.exportClause.elements.every((el) => el.isTypeOnly)),
-          );
-          refs.push({ spec: node.moduleSpecifier.text, typeOnly });
+          specs.push(node.moduleSpecifier.text);
         } else if (ts.isCallExpression(node)) {
           if (node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
-            refs.push({ spec: node.arguments[0].text, typeOnly: false });
+            specs.push(node.arguments[0].text);
           } else if (ts.isIdentifier(node.expression) && node.expression.text === 'require' && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
-            refs.push({ spec: node.arguments[0].text, typeOnly: false });
+            specs.push(node.arguments[0].text);
           } else {
             const strArgs = node.arguments.filter(ts.isStringLiteral).map((arg) => arg.text);
             const sharedIdx = strArgs.indexOf('shared');
             if (sharedIdx >= 0 && sharedIdx + 1 < strArgs.length) {
-              refs.push({ spec: `shared/${strArgs.slice(sharedIdx + 1).join('/')}`, typeOnly: false });
+              specs.push(`shared/${strArgs.slice(sharedIdx + 1).join('/')}`);
             }
           }
         } else if (ts.isStringLiteralLike(node) && (node.text.includes('shared/') || node.text.startsWith('@shared/'))) {
-          refs.push({ spec: node.text, typeOnly: false });
+          specs.push(node.text);
         }
         ts.forEachChild(node, visit);
       };
       visit(sf);
-      return refs;
+      return specs;
     };
 
-    const resolveSharedSpec = (fromFile: string, spec: string): string[] => {
-      const candidates: string[] = [];
-      if (spec.startsWith('@shared/')) {
-        const sub = spec.slice('@shared/'.length).replace(/\.(?:js|mjs|cjs|ts|tsx|mts|cts)$/, '');
-        candidates.push(`shared/${sub}.ts`, `shared/${sub}.tsx`, `shared/${sub}.json`, `shared/${sub}`);
-      } else if (spec.includes('shared/')) {
-        const tail = spec.slice(spec.indexOf('shared/') + 'shared/'.length);
-        const sub = tail.replace(/\.(?:js|mjs|cjs|ts|tsx|mts|cts)$/, '');
-        candidates.push(`shared/${tail}`, `shared/${sub}.ts`, `shared/${sub}.tsx`, `shared/${sub}.json`);
-      } else if (fromFile.startsWith('shared/') && (spec.startsWith('./') || spec.startsWith('../'))) {
-        const norm = posix.normalize(posix.join(posix.dirname(fromFile), spec));
-        const sub = norm.replace(/\.(?:js|mjs|cjs|ts|tsx|mts|cts)$/, '');
-        candidates.push(norm, `${sub}.ts`, `${sub}.tsx`, `${sub}.json`);
+    const findBoundaryViolations = (
+      repoRoot: string,
+      coveredRootFiles: string[],
+      retainedSharedFiles: string[],
+      allSharedFiles: string[],
+      excludedSet: Set<string>,
+    ): string[] => {
+      const sharedSet = new Set(allSharedFiles);
+      const resolveSharedSpec = (fromFile: string, spec: string): string[] => {
+        const candidates: string[] = [];
+        if (spec.startsWith('@shared/')) {
+          const sub = spec.slice('@shared/'.length).replace(/\.(?:js|mjs|cjs|ts|tsx|mts|cts)$/, '');
+          candidates.push(`shared/${sub}.ts`, `shared/${sub}.tsx`, `shared/${sub}.json`, `shared/${sub}`);
+        } else if (spec.includes('shared/')) {
+          const tail = spec.slice(spec.indexOf('shared/') + 'shared/'.length);
+          const sub = tail.replace(/\.(?:js|mjs|cjs|ts|tsx|mts|cts)$/, '');
+          candidates.push(`shared/${tail}`, `shared/${sub}.ts`, `shared/${sub}.tsx`, `shared/${sub}.json`);
+        } else if (fromFile.startsWith('shared/') && (spec.startsWith('./') || spec.startsWith('../'))) {
+          const norm = posix.normalize(posix.join(posix.dirname(fromFile), spec));
+          const sub = norm.replace(/\.(?:js|mjs|cjs|ts|tsx|mts|cts)$/, '');
+          candidates.push(norm, `${sub}.ts`, `${sub}.tsx`, `${sub}.json`);
+        }
+        return candidates.filter((candidate) => sharedSet.has(candidate));
+      };
+
+      const violations: string[] = [];
+      const reachable = new Set<string>(retainedSharedFiles);
+      for (const rootFile of coveredRootFiles) {
+        if (jsLikeRe.test(rootFile)) {
+          for (const spec of collectAstSpecs(repoRoot, rootFile)) {
+            for (const target of resolveSharedSpec(rootFile, spec)) {
+              if (excludedSet.has(target)) violations.push(`${rootFile} -> ${target}`);
+              reachable.add(target);
+            }
+          }
+        } else if (textLikeRe.test(rootFile)) {
+          const text = readFileSync(join(repoRoot, rootFile), 'utf8');
+          for (const candidate of allSharedFiles) {
+            const stem = basename(candidate, '.ts');
+            const base = basename(candidate);
+            if (text.includes(candidate) || text.includes(base) || (candidate.endsWith('.ts') && text.includes(`shared/${stem}`))) {
+              if (excludedSet.has(candidate)) violations.push(`${rootFile} -> ${candidate}`);
+              reachable.add(candidate);
+            }
+          }
+        }
       }
-      return candidates.filter((candidate) => sharedSet.has(candidate));
+
+      const queue = [...reachable];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        if (!jsLikeRe.test(current)) continue;
+        for (const spec of collectAstSpecs(repoRoot, current)) {
+          for (const target of resolveSharedSpec(current, spec)) {
+            if (excludedSet.has(target)) violations.push(`${current} -> ${target}`);
+            if (!reachable.has(target)) {
+              reachable.add(target);
+              queue.push(target);
+            }
+          }
+        }
+      }
+      return violations;
     };
 
+    const allSharedFiles = walkFiles(REPO_ROOT, 'shared');
+    const sharedSet = new Set(allSharedFiles);
     const excludedSet = CONTROLLED_NODE_EXCLUDED_SHARED_FILES as Set<string>;
     expect(excludedSet.size).toBeGreaterThanOrEqual(35);
     expect(excludedSet.has('shared/live-activity.ts')).toBe(true);
     expect(excludedSet.has('shared/workspace-aggregate.ts')).toBe(true);
 
-    const collected = new Set(collectControlledNodeInputFiles(REPO_ROOT));
+    const collectedFiles = collectControlledNodeInputFiles(REPO_ROOT);
+    const collected = new Set(collectedFiles);
     expect(collected.has('shared/aidesk-local-ui-i18n.h')).toBe(true);
     expect(collected.has('shared/controlled-node-abi-profiles.json')).toBe(true);
     expect(collected.has('shared/controlled-node-capabilities.ts')).toBe(true);
     expect(collected.has('shared/machine-terminal.ts')).toBe(true);
     expect(collected.has('shared/aidesk-favicon-generated.ts')).toBe(true);
+    expect(collected.has('shared/enterprise-contract.ts')).toBe(true);
 
     for (const rel of excludedSet) {
       expect(rel.startsWith('shared/')).toBe(true);
@@ -381,51 +417,31 @@ describe('controlled-node-inputs-hash', () => {
     }
 
     const coveredRoots = [
-      ...(CONTROLLED_NODE_INPUT_DIRS as readonly string[]).filter((d) => d !== 'shared').flatMap((d) => walkFiles(d)),
+      ...(CONTROLLED_NODE_INPUT_DIRS as readonly string[]).filter((d) => d !== 'shared').flatMap((d) => walkFiles(REPO_ROOT, d)),
       ...(CONTROLLED_NODE_INPUT_FILES as readonly string[]).filter((f) => existsSync(join(REPO_ROOT, f)) && statSync(join(REPO_ROOT, f)).isFile()),
-      ...walkFiles('apps/pc-app/src'),
-      ...walkFiles('apps/pc-app/scripts'),
+      ...walkFiles(REPO_ROOT, 'apps/pc-app/src'),
+      ...walkFiles(REPO_ROOT, 'apps/pc-app/scripts'),
     ];
+    const retainedShared = collectedFiles.filter((file) => file.startsWith('shared/'));
 
-    const directReferencedShared = new Set<string>();
-    for (const rootFile of coveredRoots) {
-      if (jsLikeRe.test(rootFile)) {
-        for (const { spec } of collectAllAstRefs(rootFile)) {
-          for (const target of resolveSharedSpec(rootFile, spec)) {
-            directReferencedShared.add(target);
-            expect(excludedSet.has(target), `${rootFile} directly references excluded ${target}`).toBe(false);
-          }
-        }
-      } else if (textLikeRe.test(rootFile)) {
-        const text = readFileSync(join(REPO_ROOT, rootFile), 'utf8');
-        for (const candidate of allSharedFiles) {
-          const stem = basename(candidate, '.ts');
-          const base = basename(candidate);
-          if (text.includes(candidate) || text.includes(base) || (candidate.endsWith('.ts') && text.includes(`shared/${stem}`))) {
-            directReferencedShared.add(candidate);
-            expect(excludedSet.has(candidate), `${rootFile} text-references excluded ${candidate}`).toBe(false);
-          }
-        }
-      }
-    }
+    expect(findBoundaryViolations(REPO_ROOT, coveredRoots, retainedShared, allSharedFiles, excludedSet)).toEqual([]);
 
-    // Transitive runtime closure within shared/ (value imports/exports/dynamic imports only; erased `import type` excluded)
-    const runtimeReachable = new Set<string>(directReferencedShared);
-    const queue = [...directReferencedShared];
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      if (!jsLikeRe.test(current)) continue;
-      for (const { spec, typeOnly } of collectAllAstRefs(current)) {
-        if (typeOnly) continue;
-        for (const target of resolveSharedSpec(current, spec)) {
-          expect(excludedSet.has(target), `${current} transitively runtime-imports excluded ${target}`).toBe(false);
-          if (!runtimeReachable.has(target)) {
-            runtimeReachable.add(target);
-            queue.push(target);
-          }
-        }
-      }
-    }
+    // Counterexample: type-only imports (`import type`) across the exclusion boundary must also fail the guard
+    const tempRoot = createFixtureRepo();
+    writeFileSync(join(tempRoot, 'shared/excluded-target.ts'), 'export interface ExcludedType { ok: boolean }\n', 'utf8');
+    writeFileSync(
+      join(tempRoot, 'shared/controlled-node-abi.ts'),
+      'import type { ExcludedType } from "./excluded-target.js";\nexport const abi: ExcludedType = { ok: true };\n',
+      'utf8',
+    );
+    const fakeViolations = findBoundaryViolations(
+      tempRoot,
+      ['src/index.ts'],
+      ['shared/controlled-node-abi.ts'],
+      ['shared/controlled-node-abi.ts', 'shared/excluded-target.ts'],
+      new Set(['shared/excluded-target.ts']),
+    );
+    expect(fakeViolations).toContain('shared/controlled-node-abi.ts -> shared/excluded-target.ts');
   });
 
   it('keeps hash unchanged when excluded shared modules change while hashing native headers and used shared files', () => {
