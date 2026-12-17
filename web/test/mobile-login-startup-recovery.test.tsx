@@ -479,6 +479,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     let releaseLogin!: () => void;
     const pendingLogin = new Promise<void>((resolve) => { releaseLogin = resolve; });
     let loginStarted = false;
+    let backgroundExpiry = false;
     fetchMock.mockImplementation(async (url: string) => {
       const path = new URL(url, 'https://native.example').pathname;
       if (path === '/api/auth/oauth/config') return makeJsonResponse({ github: false, google: false });
@@ -490,7 +491,9 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
       }
       if (path === '/api/test-expiry') return makeJsonResponse({ error: 'unauthorized' }, 401);
       if (path === '/api/auth/refresh') return makeJsonResponse({ error: 'unauthorized' }, 401);
-      if (path === '/api/auth/user/me') return makeJsonResponse({ id: 'user-new' });
+      if (path === '/api/auth/user/me') return backgroundExpiry
+        ? makeJsonResponse({ error: 'unauthorized' }, 401)
+        : makeJsonResponse({ id: 'user-new' });
       if (path === '/api/server') return makeJsonResponse({ servers: [] });
       return makeJsonResponse({ ok: true, value: null });
     });
@@ -503,8 +506,10 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
       fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
       await waitFor(() => expect(loginStarted).toBe(true));
       if (scenario === 'background-expiry') {
+        backgroundExpiry = true;
         const { apiFetch } = await import('../src/api.js');
         await act(async () => { await apiFetch('/api/test-expiry').catch(() => {}); });
+        backgroundExpiry = false;
       }
       await act(async () => releaseLogin());
       if (scenario === 'missing-slot') {
