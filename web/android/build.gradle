@@ -4,6 +4,7 @@ buildscript {
     
     repositories {
         google()
+        maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
         mavenCentral()
     }
     dependencies {
@@ -18,8 +19,15 @@ buildscript {
 apply from: "variables.gradle"
 
 allprojects {
+    tasks.withType(Test).configureEach {
+        def robolectricRepo = System.getProperty('robolectric.dependency.repo.url')
+        if (robolectricRepo) {
+            systemProperty 'robolectric.dependency.repo.url', robolectricRepo
+        }
+    }
     repositories {
         google()
+        maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
         mavenCentral()
     }
 }

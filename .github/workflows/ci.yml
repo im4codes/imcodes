@@ -3331,12 +3331,16 @@ jobs:
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
 
       - name: Cache Gradle dependencies and wrapper
+        id: android-gradle-cache
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: imcodes-android-gradle-${{ runner.os }}-${{ hashFiles('web/android/**/*.gradle*', 'web/android/gradle/wrapper/gradle-wrapper.properties', 'web/package-lock.json', 'packages/**/*.gradle*') }}-v1
+            ~/.m2/repository
+          # Cache entries are immutable: each attempt saves its accumulated downloads.
+          key: imcodes-android-gradle-${{ runner.os }}-${{ hashFiles('web/android/**/*.gradle*', 'web/android/gradle/wrapper/gradle-wrapper.properties', 'web/package-lock.json', 'web/plugins/**/android/**/*.gradle*', 'web/patches/@capgo+capacitor-updater*.patch', 'packages/**/*.gradle*') }}-${{ github.run_id }}-${{ github.run_attempt }}-v2
+          save-always: true
           restore-keys: |
             imcodes-android-gradle-${{ runner.os }}-
 
@@ -3390,6 +3394,7 @@ jobs:
         working-directory: web
         shell: bash
         env:
+          GRADLE_OPTS: -Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2/
           IMCODES_LOCALE_DEFAULT_SERVERS: ${{ vars.IMCODES_LOCALE_DEFAULT_SERVERS || secrets.IMCODES_LOCALE_DEFAULT_SERVERS }}
         run: |
           set -euo pipefail
@@ -3448,6 +3453,17 @@ jobs:
           if [ -d "$HOME/.gradle/caches" ]; then
             find "$HOME/.gradle/caches" -type f -name '*.lock' -delete || true
           fi
+
+      # save-always on actions/cache is deprecated and its post step only runs on success.
+      - name: Save Android dependency cache after build or failure
+        if: always() && steps.android-gradle-cache.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.m2/repository
+          key: imcodes-android-gradle-${{ runner.os }}-${{ hashFiles('web/android/**/*.gradle*', 'web/android/gradle/wrapper/gradle-wrapper.properties', 'web/package-lock.json', 'web/plugins/**/android/**/*.gradle*', 'web/patches/@capgo+capacitor-updater*.patch', 'packages/**/*.gradle*') }}-${{ github.run_id }}-${{ github.run_attempt }}-v2
 
       - name: Get version info
         id: version
