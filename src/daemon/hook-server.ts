@@ -1663,10 +1663,12 @@ async function invokeDaemonExecutionPoolMcpTool(
     setDefaults: (_runtimeCaller, mutate, patchOpts) => updateSupervisorDefaultsCache(mutate, {
       ...defaultsOptions,
       ...(patchOpts?.scope ? { scope: patchOpts.scope } : {}),
+      ...(patchOpts?.auditSource ? { auditSource: patchOpts.auditSource } : {}),
     }),
     setDefaultsWithResult: (_runtimeCaller, mutate, patchOpts) => updateSupervisorDefaultsCacheWithResult(mutate, {
       ...defaultsOptions,
       ...(patchOpts?.scope ? { scope: patchOpts.scope } : {}),
+      ...(patchOpts?.auditSource ? { auditSource: patchOpts.auditSource } : {}),
     }),
     isProjectBrain: supervisionDeps.isProjectBrain,
     probeSdks: (runtimeCaller) => probeExecutionPoolSdks({ callerSessionName: runtimeCaller.sessionName ?? undefined }),

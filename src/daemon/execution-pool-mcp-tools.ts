@@ -29,6 +29,11 @@ import {
 } from '../../shared/execution-pool-mcp.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import {
+  SUPERVISION_AUDIT_SOURCE_TOOL_NAMES,
+  sanitizeSupervisionDefaultsAuditSource,
+  type SupervisionDefaultsAuditSource,
+} from '../../shared/supervision-audit.js';
+import {
   SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_MODE,
   SUPERVISION_WRITABLE_SCOPES,
@@ -62,12 +67,12 @@ export interface ExecutionPoolMcpToolDeps {
   setDefaults?: (
     caller: McpRuntimeCaller,
     mutate: SupervisorDefaultsMutation,
-    options?: { scope?: SupervisorDefaultsWritableScope },
+    options?: { scope?: SupervisorDefaultsWritableScope; auditSource?: SupervisionDefaultsAuditSource },
   ) => Promise<SupervisorDefaultConfig | null> | SupervisorDefaultConfig | null;
   setDefaultsWithResult?: (
     caller: McpRuntimeCaller,
     mutate: SupervisorDefaultsMutation,
-    options?: { scope?: SupervisorDefaultsWritableScope },
+    options?: { scope?: SupervisorDefaultsWritableScope; auditSource?: SupervisionDefaultsAuditSource },
   ) => Promise<SupervisorDefaultsUpdateResult | null> | SupervisorDefaultsUpdateResult | null;
   isProjectBrain?: (caller: McpRuntimeCaller) => boolean;
   probeSdks?: (caller: McpRuntimeCaller) => Promise<ExecutionPoolSdkProbeResult> | ExecutionPoolSdkProbeResult;
@@ -509,7 +514,17 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     let resultMeta: SupervisorDefaultsMetadata | null = null;
     let writeResult: SupervisorDefaultsUpdateResult | null = null;
     if (hasPoolOrPolicyChange) {
-      const writeOpts = targetScope ? { scope: targetScope } : undefined;
+      const auditSource = sanitizeSupervisionDefaultsAuditSource({
+        toolName: SUPERVISION_AUDIT_SOURCE_TOOL_NAMES.EXECUTION_POOL_SET,
+        ...(caller.sessionName ? { sourceSessionName: caller.sessionName } : {}),
+        ...(caller.projectName ? { sourceProjectName: caller.projectName } : {}),
+      });
+      const writeOpts = (targetScope || auditSource)
+        ? {
+            ...(targetScope ? { scope: targetScope } : {}),
+            ...(auditSource ? { auditSource } : {}),
+          }
+        : undefined;
       if (deps.setDefaultsWithResult) {
         writeResult = await deps.setDefaultsWithResult(caller, (current) => applyPatch(current, parsed), writeOpts);
         targetDefaults = writeResult?.defaults ?? null;

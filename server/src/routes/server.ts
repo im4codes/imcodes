@@ -139,6 +139,12 @@ import {
   withOwnerSupervisionPrefsTransaction,
 } from '../util/supervision-defaults-sync.js';
 import {
+  SUPERVISION_AUDIT_ACTIONS,
+  SUPERVISION_AUDIT_ACTOR_KINDS,
+  sanitizeSupervisionDefaultsAuditSource,
+} from '../../../shared/supervision-audit.js';
+import { recordSupervisionDefaultsAudit } from '../util/supervision-defaults-audit.js';
+import {
   REPO_CALLBACK_PREF_KEYS,
   normalizeRepoCallbackGlobalPrefs,
   normalizeRepoCallbackServerPrefs,
@@ -1747,7 +1753,9 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     expectedRevision?: unknown;
     expectedScope?: unknown;
     scope?: unknown;
+    auditSource?: unknown;
   } | null;
+  const auditSource = sanitizeSupervisionDefaultsAuditSource(body?.auditSource);
   const parsed = parseSupervisorDefaultConfig(body?.defaults);
   if (!parsed) return c.json({ error: 'invalid_supervision_defaults' }, 400);
   let expectedRevision: number | undefined;
@@ -1819,6 +1827,8 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
         scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
         nonDeveloperMode: current.nonDeveloperMode,
         revision,
+        beforeForScope: current.deviceOverrideEnabled ? current.deviceDefaults : current.defaults,
+        deviceOverrideEnabledBefore: current.deviceOverrideEnabled,
       };
     }
     await setUserPref(tx, authed.auth.userId, SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(defaults));
@@ -1838,6 +1848,8 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
       scope: resolution.effectiveScope,
       nonDeveloperMode: current.nonDeveloperMode,
       revision,
+      beforeForScope: current.accountDefaults,
+      deviceOverrideEnabledBefore: current.deviceOverrideEnabled,
     };
   });
   if (committed.conflict) {
@@ -1852,6 +1864,23 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
       revision: committed.revision,
     }, 409);
   }
+  await recordSupervisionDefaultsAudit(c.env.DB, c, {
+    userId: authed.auth.userId,
+    serverId,
+    action: SUPERVISION_AUDIT_ACTIONS.DEFAULTS_UPDATE,
+    scope: committed.savedScope,
+    revision: committed.revision,
+    actorKind: isParticipant
+      ? SUPERVISION_AUDIT_ACTOR_KINDS.SHARE_PARTICIPANT
+      : (auditSource?.toolName ? SUPERVISION_AUDIT_ACTOR_KINDS.MCP : SUPERVISION_AUDIT_ACTOR_KINDS.DAEMON),
+    route: 'PUT /api/server/:id/supervision/user-defaults/daemon',
+    before: committed.beforeForScope,
+    after: committed.savedDefaults,
+    deviceOverrideEnabledBefore: committed.deviceOverrideEnabledBefore,
+    deviceOverrideEnabledAfter: committed.deviceOverrideEnabled,
+    sourceServerId: serverId,
+    ...(auditSource ? { auditSource } : {}),
+  });
   await dispatchSupervisionDefaultsPush(c.env.DB, authed.auth.userId, {
     sourceServerId: serverId,
     sourceDefaults: committed.effectiveDefaults,

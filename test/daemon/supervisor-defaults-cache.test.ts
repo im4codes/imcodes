@@ -776,10 +776,56 @@ describe('supervisor defaults cache', () => {
       // Zero PUTs were ever issued to the old server for explicit cross-scope writes.
       expect(fetchMock.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
 
-      // Omitting scope remains backwards-compatible with older servers.
+      // Omitting scope remains backwards-compatible with older servers (and omits auditSource when not passed).
       const compat = await updateSupervisorDefaultsCacheWithResult((current) => ({ ...current, pairMaxConcurrency: 5 }));
       expect(compat?.defaults).toMatchObject({ model: 'old-account-model', pairMaxConcurrency: 5 });
-      expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe('PUT');
+      const compatPutCall = fetchMock.mock.calls.at(-1);
+      expect(compatPutCall?.[1]?.method).toBe('PUT');
+      expect(JSON.parse(String(compatPutCall?.[1]?.body ?? '{}'))).not.toHaveProperty('auditSource');
+    });
+
+    it('forwards sanitized auditSource in daemon PUT payload when supplied', async () => {
+      const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+        if (init?.method === 'GET') {
+          return Response.json({
+            defaults: normalizeSupervisorDefaultConfig({ backend: 'codex-sdk', model: 'gpt-6-luna', pairMaxConcurrency: 2 }),
+            deviceOverrideEnabled: false,
+            scope: 'account',
+            supportedScopes: ['account', 'device'],
+            revision: 3,
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { defaults?: Record<string, unknown> };
+        return Response.json({
+          ok: true,
+          defaults: body.defaults,
+          deviceOverrideEnabled: false,
+          scope: 'account',
+          savedScope: 'account',
+          supportedScopes: ['account', 'device'],
+          revision: 4,
+        });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await updateSupervisorDefaultsCacheWithResult(
+        (current) => ({ ...current, pairMaxConcurrency: 6 }),
+        {
+          auditSource: {
+            toolName: 'execution_pool_set',
+            sourceSessionName: 'deck_app_brain',
+            sourceProjectName: 'imcodes',
+            extraSecret: 'drop-me',
+          } as unknown as { toolName: string; sourceSessionName: string; sourceProjectName: string },
+        },
+      );
+      const putCall = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT');
+      const putBody = JSON.parse(String(putCall?.[1]?.body ?? '{}')) as Record<string, unknown>;
+      expect(putBody.auditSource).toEqual({
+        toolName: 'execution_pool_set',
+        sourceSessionName: 'deck_app_brain',
+        sourceProjectName: 'imcodes',
+      });
     });
   });
 });

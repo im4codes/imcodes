@@ -1,0 +1,619 @@
+import { Hono } from 'hono';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
+import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import {
+  SUPERVISION_AUDIT_ACTIONS,
+  SUPERVISION_AUDIT_ACTOR_KINDS,
+  SUPERVISION_AUDIT_SOURCE_TOOL_NAMES,
+  sanitizeSupervisionDefaultsAuditSource,
+} from '../../shared/supervision-audit.js';
+import { SUPERVISION_AUTO_RESOLVE_MSG } from '../../shared/supervision-auto-resolve.js';
+import {
+  SUPERVISION_DEFAULTS_SCOPE,
+  SUPERVISION_MODE,
+  SUPERVISION_USER_DEFAULT_PREF_KEY,
+  normalizeSupervisorDefaultConfig,
+  supervisorServerOverridePrefKey,
+} from '../../shared/supervision-config.js';
+import { buildSupervisionExecutionCapabilityId } from '../../shared/supervision-execution-pool.js';
+
+const prefsStore = new Map<string, string>();
+const auditInserts: Array<{ sql: string; params: unknown[] }> = [];
+const auditState = {
+  failInsert: false,
+  actorUserId: 'owner-1',
+  shareKind: 'owner' as 'owner' | 'share',
+  shareRole: 'owner' as 'owner' | 'participant',
+  daemonAuthorityKind: 'owner' as 'owner' | 'participant' | 'absent',
+};
+const loggerInfoCalls: Array<{ payload: unknown; msg?: string }> = [];
+const loggerErrorCalls: Array<{ payload: unknown; msg?: string }> = [];
+const sendMachineConfigRequestMock = vi.fn();
+
+vi.mock('../src/util/logger.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/util/logger.js')>('../src/util/logger.js');
+  const wrapped = {
+    ...actual.default,
+    info: vi.fn((payload: unknown, msg?: string) => {
+      loggerInfoCalls.push({ payload, msg });
+    }),
+    error: vi.fn((payload: unknown, msg?: string) => {
+      loggerErrorCalls.push({ payload, msg });
+    }),
+    warn: vi.fn(),
+    debug: vi.fn(),
+  };
+  return {
+    ...actual,
+    default: wrapped,
+  };
+});
+
+vi.mock('../src/security/authorization.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/security/authorization.js')>('../src/security/authorization.js');
+  return {
+    ...actual,
+    requireAuth: () => async (c: { set: (k: string, v: string) => void }, next: () => Promise<void>) => {
+      c.set('userId', auditState.actorUserId);
+      c.set('role', auditState.shareKind === 'share' ? 'participant' : 'owner');
+      await next();
+    },
+    resolveServerRole: vi.fn(async () => (auditState.shareKind === 'share' ? 'participant' : 'owner')),
+    resolveServerMembershipRole: vi.fn(async () => (auditState.shareKind === 'share' ? 'participant' : 'owner')),
+  };
+});
+
+vi.mock('../src/security/daemon-auth.js', () => ({
+  authenticateDaemonServer: vi.fn(async (_c: unknown, serverId: string) => ({
+    ok: true,
+    auth: { serverId, userId: 'owner-1', role: 'owner', nodeRole: NODE_ROLE.FULL },
+  })),
+  daemonAuthFailure: vi.fn((c: { json: (body: unknown, status: number) => Response }) => c.json({ error: 'unauthorized' }, 401)),
+}));
+
+vi.mock('../src/share/shared-machine-authority.js', () => ({
+  resolveSharedMachineAuthority: vi.fn(async () => (
+    auditState.daemonAuthorityKind === 'participant'
+      ? { kind: 'participant', actorUserId: 'participant-1' }
+      : auditState.daemonAuthorityKind === 'owner'
+        ? { kind: 'owner', actorUserId: 'owner-1' }
+        : { kind: 'absent' }
+  )),
+}));
+
+vi.mock('../src/security/daemon-scope.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/security/daemon-scope.js')>('../src/security/daemon-scope.js');
+  return {
+    ...actual,
+    isSharedOrContributedServer: vi.fn(async () => false),
+  };
+});
+
+vi.mock('../src/share/host-cli-control.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/share/host-cli-control.js')>('../src/share/host-cli-control.js');
+  return {
+    ...actual,
+    isHostCliControlEnabled: vi.fn(async () => false),
+  };
+});
+
+vi.mock('../src/routes/share-http-auth.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/routes/share-http-auth.js')>('../src/routes/share-http-auth.js');
+  return {
+    ...actual,
+    resolveHttpShareAccess: vi.fn(async () => ({
+      actor: auditState.shareKind === 'share'
+        ? { kind: 'share', effectiveActorRole: auditState.shareRole, actorUserId: auditState.actorUserId }
+        : { kind: 'owner', effectiveActorRole: 'owner', actorUserId: auditState.actorUserId },
+      serverAccess: { role: auditState.shareKind === 'share' ? 'participant' : 'owner' },
+    })),
+    resolveHttpShareAccessForCoveredSession: vi.fn(async () => ({
+      actor: auditState.shareKind === 'share'
+        ? { kind: 'share', effectiveActorRole: auditState.shareRole, actorUserId: auditState.actorUserId }
+        : { kind: 'owner', effectiveActorRole: 'owner', actorUserId: auditState.actorUserId },
+    })),
+    resolveServerMemberAccessOrShareDeny: vi.fn(async () => ({ ok: true })),
+  };
+});
+
+vi.mock('../src/db/queries.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/db/queries.js')>('../src/db/queries.js');
+  return {
+    ...actual,
+    getUserPref: vi.fn(async (_db: unknown, userId: string, key: string) => prefsStore.get(`${userId}:${key}`) ?? null),
+    setUserPref: vi.fn(async (_db: unknown, userId: string, key: string, value: string) => {
+      prefsStore.set(`${userId}:${key}`, value);
+    }),
+    deleteUserPref: vi.fn(async (_db: unknown, userId: string, key: string) => {
+      prefsStore.delete(`${userId}:${key}`);
+    }),
+    getFullServersByUserId: vi.fn(async () => [
+      { id: 'srv-1', user_id: 'owner-1', name: 'M3' },
+    ]),
+    getServerById: vi.fn(async (_db: unknown, id: string) => ({ id, user_id: 'owner-1', name: 'M3' })),
+    getDbSessionByName: vi.fn(async () => null),
+    getDbSessionsByServer: vi.fn(async () => []),
+    getSubSessionById: vi.fn(async () => null),
+    getSubSessionsByServer: vi.fn(async () => []),
+  };
+});
+
+vi.mock('../src/ws/bridge.js', () => ({
+  WsBridge: {
+    find: vi.fn(() => ({
+      isFullDaemonConnected: () => true,
+      isDaemonConnected: () => true,
+      sendToDaemon: vi.fn(() => true),
+      sendMachineConfigRequest: sendMachineConfigRequestMock,
+    })),
+    get: vi.fn(() => ({
+      sendToDaemon: vi.fn(() => true),
+      sendMachineConfigRequest: sendMachineConfigRequestMock,
+      isTaskPairEngineEnvDisabled: () => false,
+    })),
+  },
+}));
+
+function makePoolConfig(opts: {
+  backend?: string;
+  model: string;
+  role?: 'executor' | 'auditor' | 'both';
+  mode?: 'off' | 'supervised' | 'supervised_audit';
+  pairEngine?: 'pairs' | 'legacy';
+  concurrency?: number;
+  customInstructions?: string;
+}) {
+  const base = {
+    agentType: opts.backend ?? 'codex-sdk',
+    providerFamily: opts.backend === 'claude-code-sdk' ? 'anthropic' : 'openai',
+    runtimeType: 'transport' as const,
+    model: opts.model,
+  };
+  return normalizeSupervisorDefaultConfig({
+    backend: (opts.backend ?? 'codex-sdk') as 'codex-sdk',
+    model: opts.model,
+    ...(opts.mode ? { mode: opts.mode } : { mode: SUPERVISION_MODE.SUPERVISED_AUDIT }),
+    ...(opts.pairEngine ? { pairEngine: opts.pairEngine } : { pairEngine: 'pairs' }),
+    ...(opts.concurrency !== undefined ? { pairMaxConcurrency: opts.concurrency } : { pairMaxConcurrency: 4 }),
+    ...(opts.customInstructions !== undefined ? { customInstructions: opts.customInstructions } : {}),
+    executionPools: {
+      state: 'configured',
+      primaryDevelopmentPool: {
+        configs: [{ ...base, role: opts.role ?? 'both', capabilityId: buildSupervisionExecutionCapabilityId(base) }],
+        controls: { maxConcurrency: opts.concurrency ?? 4 },
+      },
+      economyTaskPool: { configs: [], controls: { maxConcurrency: 2 } },
+    },
+  });
+}
+
+function makeMockDb() {
+  return {
+    queryOne: vi.fn(async () => null),
+    query: vi.fn(async () => []),
+    execute: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('INSERT INTO audit_log')) {
+        if (auditState.failInsert) {
+          throw new Error('simulated audit DB failure');
+        }
+        auditInserts.push({ sql, params });
+      }
+      return { changes: 1 };
+    }),
+    exec: vi.fn(async () => {}),
+    transaction: async <T>(fn: (tx: ReturnType<typeof makeMockDb>) => Promise<T>) => fn(makeMockDb()),
+  };
+}
+
+function parseLastAuditRow() {
+  const last = auditInserts[auditInserts.length - 1];
+  expect(last).toBeDefined();
+  const [, userId, serverId, action, detailsRaw, ip, platform, appVersion, bundleVersion, outcomeCode, createdAt] = last!.params;
+  return {
+    userId,
+    serverId,
+    action,
+    details: JSON.parse(String(detailsRaw)) as Record<string, unknown>,
+    ip,
+    platform,
+    appVersion,
+    bundleVersion,
+    outcomeCode,
+    createdAt,
+  };
+}
+
+describe('supervision defaults & execution pool server audit logging', () => {
+  beforeEach(async () => {
+    prefsStore.clear();
+    auditInserts.length = 0;
+    loggerInfoCalls.length = 0;
+    loggerErrorCalls.length = 0;
+    auditState.failInsert = false;
+    auditState.actorUserId = 'owner-1';
+    auditState.shareKind = 'owner';
+    auditState.shareRole = 'owner';
+    auditState.daemonAuthorityKind = 'owner';
+    sendMachineConfigRequestMock.mockReset();
+    const { __resetSupervisionDefaultsSyncForTests } = await import('../src/util/supervision-defaults-sync.js');
+    __resetSupervisionDefaultsSyncForTests();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('sanitizes auditSource, extracts fallback headers, and strips sensitive/free-text fields from summaries', async () => {
+    expect(sanitizeSupervisionDefaultsAuditSource(null)).toBeUndefined();
+    expect(sanitizeSupervisionDefaultsAuditSource(['bad'])).toBeUndefined();
+    expect(sanitizeSupervisionDefaultsAuditSource({
+      toolName: 'execution_pool_set\n\x00' + 'x'.repeat(120),
+      sourceSessionName: 'deck_app_brain',
+      sourceProjectName: 'imcodes',
+      apiKey: 'secret-should-drop',
+    })).toEqual({
+      toolName: 'execution_pool_set' + 'x'.repeat(80 - 'execution_pool_set'.length),
+      sourceSessionName: 'deck_app_brain',
+      sourceProjectName: 'imcodes',
+    });
+
+    const { extractAuditRequestMetadata } = await import('../src/util/audit-request-metadata.js');
+    const meta = extractAuditRequestMetadata({
+      req: {
+        header: (name: string) => ({
+          'x-forwarded-for': '203.0.113.9, 10.0.0.1',
+          'x-platform': 'IOS',
+          'x-app-version': '2026.12.1',
+          'x-bundle-version': 'bundle-99',
+          'user-agent': 'UA-' + 'a'.repeat(250),
+        })[name.toLowerCase()],
+      },
+    });
+    expect(meta.ip).toBe('203.0.113.9');
+    expect(meta.platform).toBe('ios');
+    expect(meta.appVersion).toBe('2026.12.1');
+    expect(meta.bundleVersion).toBe('bundle-99');
+    expect(meta.userAgent).toHaveLength(200);
+
+    const { diffSupervisionDefaultsForAudit } = await import('../src/util/supervision-defaults-audit.js');
+    const before = makePoolConfig({ model: 'gpt-6-luna', customInstructions: 'SECRET_PROMPT_TOKEN_123' });
+    const after = makePoolConfig({ model: 'gpt-6-sol', concurrency: 8, customInstructions: 'DIFFERENT_SECRET' });
+    const diff = diffSupervisionDefaultsForAudit(before, after);
+    expect(diff.changedFields).toEqual(expect.arrayContaining(['model', 'pairMaxConcurrency', 'primaryPoolMaxConcurrency', 'primaryPool']));
+    expect(JSON.stringify(diff)).not.toContain('SECRET_PROMPT_TOKEN_123');
+    expect(diff.before?.customInstructionsLength).toBe('SECRET_PROMPT_TOKEN_123'.length);
+    expect(diff.before?.primaryPool[0]).toEqual({
+      agentType: 'codex-sdk',
+      model: 'gpt-6-luna',
+      role: 'both',
+      enabled: true,
+      priority: 0,
+    });
+  });
+
+  it('audits PUT and DELETE /api/preferences/supervision_user_default with before/after diff and ignores unrelated pref keys', async () => {
+    const { preferencesRoutes } = await import('../src/routes/preferences.js');
+    const db = makeMockDb();
+    const app = new Hono<{ Bindings: { DB: typeof db }; Variables: { userId: string } }>()
+      .use('*', async (c, next) => {
+        c.set('clientIp' as never, '198.51.100.42' as never);
+        await next();
+      })
+      .route('/api/preferences', preferencesRoutes as never);
+
+    const initial = makePoolConfig({ model: 'gpt-6-luna', concurrency: 3 });
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(initial));
+
+    const updated = makePoolConfig({ model: 'gpt-6-sol', role: 'auditor', concurrency: 6 });
+    const putRes = await app.request(
+      `/api/preferences/${SUPERVISION_USER_DEFAULT_PREF_KEY}`,
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Platform': 'desktop',
+          'X-App-Version': '1.2.3',
+          'X-Bundle-Version': 'b42',
+        },
+        body: JSON.stringify({ value: updated }),
+      },
+      { DB: db },
+    );
+    expect(putRes.status).toBe(200);
+    expect(auditInserts).toHaveLength(1);
+    const putRow = parseLastAuditRow();
+    expect(putRow).toMatchObject({
+      userId: 'owner-1',
+      serverId: null,
+      action: SUPERVISION_AUDIT_ACTIONS.DEFAULTS_UPDATE,
+      ip: '198.51.100.42',
+      platform: 'desktop',
+      appVersion: '1.2.3',
+      bundleVersion: 'b42',
+      outcomeCode: 'success',
+    });
+    expect(putRow.details).toMatchObject({
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.OWNER,
+      revision: 1,
+      before: { model: 'gpt-6-luna', pairMaxConcurrency: 3 },
+      after: { model: 'gpt-6-sol', pairMaxConcurrency: 6 },
+      source: { route: 'PUT /api/preferences/:key' },
+    });
+    expect(putRow.details.changedFields).toEqual(expect.arrayContaining(['model', 'pairMaxConcurrency', 'primaryPool']));
+    expect(loggerInfoCalls.some((c) => c.msg === 'Supervision defaults updated')).toBe(true);
+
+    // Unrelated pref key must not create supervision audit entries.
+    const otherRes = await app.request(
+      '/api/preferences/app_theme',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ value: 'light' }),
+      },
+      { DB: db },
+    );
+    expect(otherRes.status).toBe(200);
+    expect(auditInserts).toHaveLength(1);
+
+    // DELETE captures before snapshot and null after.
+    const delRes = await app.request(
+      `/api/preferences/${SUPERVISION_USER_DEFAULT_PREF_KEY}`,
+      { method: 'DELETE', headers: { 'X-Real-IP': '198.51.100.99' } },
+      { DB: db },
+    );
+    expect(delRes.status).toBe(200);
+    expect(auditInserts).toHaveLength(2);
+    const delRow = parseLastAuditRow();
+    expect(delRow.action).toBe(SUPERVISION_AUDIT_ACTIONS.DEFAULTS_DELETE);
+    expect(delRow.details).toMatchObject({
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.OWNER,
+      revision: 2,
+      before: { model: 'gpt-6-sol', pairMaxConcurrency: 6 },
+      after: null,
+      source: { route: 'DELETE /api/preferences/:key' },
+    });
+  });
+
+  it('audits daemon PUT with sanitized auditSource, supports old daemons without auditSource, and never writes audit on 409/400/403', async () => {
+    const { serverRoutes } = await import('../src/routes/server.js');
+    const db = makeMockDb();
+    const app = new Hono<{ Bindings: { DB: typeof db } }>().route('/api/server', serverRoutes as never);
+
+    const cfg1 = makePoolConfig({ model: 'gpt-6-luna', concurrency: 4 });
+    const putMcp = await app.request(
+      '/api/server/srv-1/supervision/user-defaults/daemon',
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner',
+          'X-Forwarded-For': '203.0.113.55',
+        },
+        body: JSON.stringify({
+          defaults: cfg1,
+          auditSource: {
+            toolName: SUPERVISION_AUDIT_SOURCE_TOOL_NAMES.EXECUTION_POOL_SET,
+            sourceSessionName: 'deck_app_brain',
+            sourceProjectName: 'imcodes',
+            apiKey: 'must-not-leak',
+          },
+        }),
+      },
+      { DB: db, JWT_SIGNING_KEY: 'secret' },
+    );
+    expect(putMcp.status).toBe(200);
+    expect(auditInserts).toHaveLength(1);
+    const row1 = parseLastAuditRow();
+    expect(row1).toMatchObject({
+      userId: 'owner-1',
+      serverId: 'srv-1',
+      action: SUPERVISION_AUDIT_ACTIONS.DEFAULTS_UPDATE,
+      ip: '203.0.113.55',
+    });
+    expect(row1.details).toMatchObject({
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.MCP,
+      revision: 1,
+      before: null,
+      after: { model: 'gpt-6-luna', pairMaxConcurrency: 4 },
+      source: {
+        route: 'PUT /api/server/:id/supervision/user-defaults/daemon',
+        sourceServerId: 'srv-1',
+        toolName: 'execution_pool_set',
+        sourceSessionName: 'deck_app_brain',
+        sourceProjectName: 'imcodes',
+      },
+    });
+    expect(JSON.stringify(row1.details)).not.toContain('must-not-leak');
+
+    // 409 conflict must NOT emit audit log.
+    const countBeforeError = auditInserts.length;
+    const conflictRes = await app.request(
+      '/api/server/srv-1/supervision/user-defaults/daemon',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner' },
+        body: JSON.stringify({ defaults: cfg1, expectedRevision: 99 }),
+      },
+      { DB: db, JWT_SIGNING_KEY: 'secret' },
+    );
+    expect(conflictRes.status).toBe(409);
+
+    // 400 invalid defaults must NOT emit audit log.
+    const badRes = await app.request(
+      '/api/server/srv-1/supervision/user-defaults/daemon',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner' },
+        body: JSON.stringify({ defaults: 'invalid' }),
+      },
+      { DB: db, JWT_SIGNING_KEY: 'secret' },
+    );
+    expect(badRes.status).toBe(400);
+
+    // 403 participant targeting account scope must NOT emit audit log.
+    auditState.daemonAuthorityKind = 'participant';
+    const forbiddenRes = await app.request(
+      '/api/server/srv-1/supervision/user-defaults/daemon',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_part' },
+        body: JSON.stringify({ defaults: cfg1, scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT }),
+      },
+      { DB: db, JWT_SIGNING_KEY: 'secret' },
+    );
+    expect(forbiddenRes.status).toBe(403);
+    expect(auditInserts).toHaveLength(countBeforeError);
+
+    // Legacy daemon without auditSource writing device scope as participant succeeds and records actorKind='share_participant'.
+    const deviceCfg = makePoolConfig({ model: 'gpt-6-sol', concurrency: 2 });
+    const partRes = await app.request(
+      '/api/server/srv-1/supervision/user-defaults/daemon',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_part' },
+        body: JSON.stringify({ defaults: deviceCfg, auditSource: ['legacy-bad-shape'] }),
+      },
+      { DB: db, JWT_SIGNING_KEY: 'secret' },
+    );
+    expect(partRes.status).toBe(200);
+    const row2 = parseLastAuditRow();
+    expect(row2.details).toMatchObject({
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.SHARE_PARTICIPANT,
+      deviceOverrideEnabledBefore: false,
+      deviceOverrideEnabledAfter: true,
+      before: { model: 'gpt-6-luna' },
+      after: { model: 'gpt-6-sol', pairMaxConcurrency: 2 },
+    });
+  });
+
+  it('audits session-mgmt defaults updates (including share_participant actorUserId and deviceOverride toggle) and auto-resolve only when wrote=true', async () => {
+    const { sessionMgmtRoutes } = await import('../src/routes/session-mgmt.js');
+    const db = makeMockDb();
+    const app = new Hono<{ Bindings: { DB: typeof db } }>().route('/api/server', sessionMgmtRoutes as never);
+
+    // Share participant writes device override on owner's server -> user_id = owner-1, actorKind = share_participant, actorUserId = participant-1.
+    auditState.actorUserId = 'participant-1';
+    auditState.shareKind = 'share';
+    auditState.shareRole = 'participant';
+    const partDefaults = makePoolConfig({ model: 'gpt-6-sol', concurrency: 3 });
+    const putPart = await app.request(
+      '/api/server/srv-1/sessions/deck_app_brain/supervision/defaults',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ defaults: partDefaults, deviceOverrideEnabled: true }),
+      },
+      { DB: db },
+    );
+    expect(putPart.status).toBe(200);
+    const rowPart = parseLastAuditRow();
+    expect(rowPart.userId).toBe('owner-1');
+    expect(rowPart.serverId).toBe('srv-1');
+    expect(rowPart.details).toMatchObject({
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.SHARE_PARTICIPANT,
+      actorUserId: 'participant-1',
+      deviceOverrideEnabledBefore: false,
+      deviceOverrideEnabledAfter: true,
+    });
+
+    // Owner turns off device override -> changedFields includes deviceOverrideEnabled.
+    auditState.actorUserId = 'owner-1';
+    auditState.shareKind = 'owner';
+    auditState.shareRole = 'owner';
+    const putDisableOverride = await app.request(
+      '/api/server/srv-1/sessions/deck_app_brain/supervision/defaults',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceOverrideEnabled: false }),
+      },
+      { DB: db },
+    );
+    expect(putDisableOverride.status).toBe(200);
+    const rowDisable = parseLastAuditRow();
+    expect(rowDisable.details).toMatchObject({
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.OWNER,
+      deviceOverrideEnabledBefore: true,
+      deviceOverrideEnabledAfter: false,
+    });
+    expect(rowDisable.details.changedFields).toContain('deviceOverrideEnabled');
+
+    // Auto-resolve when already configured -> wrote === false -> NO audit row!
+    const autoCfg = makePoolConfig({ backend: 'claude-code-sdk', model: 'sonnet', concurrency: 4 });
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(autoCfg));
+    const countBeforeIdempotentAuto = auditInserts.length;
+    const autoHit = await app.request(
+      '/api/server/srv-1/supervision/auto-resolve',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agentType: 'claude-code-sdk' }),
+      },
+      { DB: db },
+    );
+    expect(autoHit.status).toBe(200);
+    expect(auditInserts).toHaveLength(countBeforeIdempotentAuto);
+
+    // Auto-resolve when unconfigured -> wrote === true -> emits DEFAULTS_AUTO_RESOLVE with triggerContext.
+    prefsStore.delete(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`);
+    prefsStore.delete(`owner-1:${supervisorServerOverridePrefKey('srv-1')}`);
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId: 'req-1',
+      ok: true,
+      defaults: autoCfg,
+    });
+    const autoWrite = await app.request(
+      '/api/server/srv-1/supervision/auto-resolve',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agentType: 'claude-code-sdk', requestedModel: 'opus' }),
+      },
+      { DB: db },
+    );
+    expect(autoWrite.status).toBe(200);
+    expect(auditInserts).toHaveLength(countBeforeIdempotentAuto + 1);
+    const autoRow = parseLastAuditRow();
+    expect(autoRow.action).toBe(SUPERVISION_AUDIT_ACTIONS.DEFAULTS_AUTO_RESOLVE);
+    expect(autoRow.details).toMatchObject({
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.AUTO_RESOLVE,
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      source: {
+        route: '/api/server/srv-1/supervision/auto-resolve',
+        sourceServerId: 'srv-1',
+        agentType: 'claude-code-sdk',
+        requestedModel: 'opus',
+      },
+    });
+  });
+
+  it('fails open when audit_log DB insert throws while preserving HTTP 200 and logging logger.error', async () => {
+    const { preferencesRoutes } = await import('../src/routes/preferences.js');
+    const db = makeMockDb();
+    auditState.failInsert = true;
+    const app = new Hono<{ Bindings: { DB: typeof db }; Variables: { userId: string } }>()
+      .route('/api/preferences', preferencesRoutes as never);
+
+    const cfg = makePoolConfig({ model: 'gpt-6-luna', concurrency: 4 });
+    const res = await app.request(
+      `/api/preferences/${SUPERVISION_USER_DEFAULT_PREF_KEY}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ value: cfg }),
+      },
+      { DB: db },
+    );
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({ ok: true, revision: 1 });
+    expect(loggerErrorCalls.some((c) => c.msg === 'Supervision defaults audit log write failed')).toBe(true);
+  });
+});

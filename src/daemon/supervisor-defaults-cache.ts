@@ -48,6 +48,10 @@ import {
 import { assertNotRealImcodesPathInTests } from '../util/test-home-guard.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import {
+  sanitizeSupervisionDefaultsAuditSource,
+  type SupervisionDefaultsAuditSource,
+} from '../../shared/supervision-audit.js';
+import {
   DaemonSharedMachineAuthorityError,
   readSharedMachineAuthorityInvalidationFromResponse,
   resolveDaemonSharedMachineAuthority,
@@ -277,6 +281,7 @@ interface SupervisorDefaultsRequestOptions {
   loadSharedMachineAuthority?: () => Promise<string | null>;
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   scope?: SupervisorDefaultsWritableScope;
+  auditSource?: SupervisionDefaultsAuditSource;
 }
 
 export class SupervisorDefaultsAuthorityError extends Error {}
@@ -523,6 +528,8 @@ export async function updateSupervisorDefaultsCacheWithResult(
       if (expectedRevision !== null) putPayload.expectedRevision = expectedRevision;
       if (expectedScope !== null) putPayload.expectedScope = expectedScope;
       if (options.scope !== undefined) putPayload.scope = options.scope;
+      const sanitizedAuditSource = sanitizeSupervisionDefaultsAuditSource(options.auditSource);
+      if (sanitizedAuditSource) putPayload.auditSource = sanitizedAuditSource;
       const response = await withSharedMachineAuthorityRetry(
         {
           initialAuthority: latestAuthority,

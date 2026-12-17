@@ -47,6 +47,11 @@ import {
   dispatchSupervisionDefaultsPush,
   withOwnerSupervisionPrefsTransaction,
 } from '../util/supervision-defaults-sync.js';
+import {
+  SUPERVISION_AUDIT_ACTIONS,
+  SUPERVISION_AUDIT_ACTOR_KINDS,
+} from '../../../shared/supervision-audit.js';
+import { recordSupervisionDefaultsAudit } from '../util/supervision-defaults-audit.js';
 import { getPodIdentity } from '../util/pod-identity.js';
 import { getSessionRuntimeType, isSessionAgentType } from '../../../shared/agent-types.js';
 import { isDelegationReplyCapableAgentType } from '../../../shared/agent-delegation.js';
@@ -739,6 +744,8 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
     const rawOverride = await getUserPref(tx, resolved.ownerUserId, overrideKey);
     let accountDefaults = parseSupervisorDefaultsJson(rawAccount);
     let serverOverride = parseSupervisorServerOverrideJson(rawOverride);
+    const beforeAccountDefaults = accountDefaults;
+    const beforeResolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
     let accountChanged = false;
 
     const shouldEnableOverride = body.deviceOverrideEnabled === true
@@ -796,9 +803,45 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
 
     const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
     const revision = await allocateSupervisionDefaultsRevision(tx, resolved.ownerUserId);
-    return { ok: true as const, resolution, accountDefaults, accountChanged, revision };
+    const savedScope = shouldEnableOverride
+      ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
+      : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+    const beforeForAudit = shouldEnableOverride
+      ? (beforeResolution.deviceOverrideEnabled ? beforeResolution.deviceDefaults : beforeResolution.defaults)
+      : (body.deviceOverrideEnabled === false ? beforeResolution.defaults : beforeAccountDefaults);
+    const afterForAudit = shouldEnableOverride
+      ? resolution.deviceDefaults
+      : (body.deviceOverrideEnabled === false ? resolution.defaults : accountDefaults);
+    return {
+      ok: true as const,
+      resolution,
+      beforeResolution,
+      savedScope,
+      beforeForAudit,
+      afterForAudit,
+      accountDefaults,
+      accountChanged,
+      revision,
+    };
   });
   if (!outcome.ok) return outcome.response;
+  await recordSupervisionDefaultsAudit(c.env.DB, c, {
+    userId: resolved.ownerUserId,
+    serverId,
+    action: SUPERVISION_AUDIT_ACTIONS.DEFAULTS_UPDATE,
+    scope: outcome.savedScope,
+    revision: outcome.revision,
+    actorKind: isShareParticipant
+      ? SUPERVISION_AUDIT_ACTOR_KINDS.SHARE_PARTICIPANT
+      : SUPERVISION_AUDIT_ACTOR_KINDS.OWNER,
+    actorUserId: c.get('userId' as never) as string,
+    route: 'PUT /api/server/:id/sessions/:name/supervision/defaults',
+    before: outcome.beforeForAudit,
+    after: outcome.afterForAudit,
+    deviceOverrideEnabledBefore: outcome.beforeResolution.deviceOverrideEnabled,
+    deviceOverrideEnabledAfter: outcome.resolution.deviceOverrideEnabled,
+    sourceServerId: serverId,
+  });
   // Push committed state over the authenticated WS/PG NOTIFY channels so
   // shared hosts and remote pods update immediately without stale queue replay.
   await dispatchSupervisionDefaultsPush(c.env.DB, resolved.ownerUserId, {
@@ -957,6 +1000,10 @@ async function resolveAndPersistOwnerSupervisionDefaults(
         accountChanged: false,
         accountDefaults: latestAccountDefaults,
         revision,
+        beforeDefaults: latestDefaults,
+        savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+        deviceOverrideEnabledBefore: latestResolution.deviceOverrideEnabled,
+        deviceOverrideEnabledAfter: true,
       };
     }
     await setUserPref(
@@ -974,10 +1021,34 @@ async function resolveAndPersistOwnerSupervisionDefaults(
       accountChanged: true,
       accountDefaults: mergedDefaults,
       revision,
+      beforeDefaults: latestDefaults,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      deviceOverrideEnabledBefore: latestResolution.deviceOverrideEnabled,
+      deviceOverrideEnabledAfter: latestResolution.deviceOverrideEnabled,
     };
   });
   if (!txOutcome.ok) return txOutcome;
   if (txOutcome.wrote) {
+    await recordSupervisionDefaultsAudit(c.env.DB, c, {
+      userId: params.ownerUserId,
+      serverId: params.serverId,
+      action: SUPERVISION_AUDIT_ACTIONS.DEFAULTS_AUTO_RESOLVE,
+      scope: txOutcome.savedScope,
+      revision: txOutcome.revision,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.AUTO_RESOLVE,
+      actorUserId: c.get('userId' as never) as string,
+      route: c.req.path,
+      before: txOutcome.beforeDefaults,
+      after: txOutcome.defaults,
+      deviceOverrideEnabledBefore: txOutcome.deviceOverrideEnabledBefore,
+      deviceOverrideEnabledAfter: txOutcome.deviceOverrideEnabledAfter,
+      sourceServerId: params.serverId,
+      triggerContext: {
+        ...(params.sessionName ? { sessionName: params.sessionName } : {}),
+        ...(params.agentType ? { agentType: params.agentType } : {}),
+        ...(params.requestedModel ? { requestedModel: params.requestedModel } : {}),
+      },
+    });
     await dispatchSupervisionDefaultsPush(c.env.DB, params.ownerUserId, {
       sourceServerId: params.serverId,
       sourceDefaults: txOutcome.defaults,

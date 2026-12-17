@@ -1,7 +1,15 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+    compress: "true"
+
 services:
   postgres:
     image: pgvector/pgvector:pg18
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_DB: imcodes
       POSTGRES_USER: imcodes
@@ -17,6 +25,7 @@ services:
   server:
     image: ghcr.io/im4codes/imcodes:latest
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "127.0.0.1:19138:19138"
     environment:
@@ -69,6 +78,7 @@ services:
   onlyoffice:
     image: onlyoffice/documentserver:latest
     restart: unless-stopped
+    logging: *default-logging
     environment:
       JWT_ENABLED: "true"
       JWT_SECRET: "${ONLYOFFICE_JWT_SECRET}"
@@ -82,6 +92,7 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "80:80"
       - "443:443"
@@ -96,6 +107,7 @@ services:
   watchtower:
     image: nickfedor/watchtower
     restart: unless-stopped
+    logging: *default-logging
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:

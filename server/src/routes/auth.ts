@@ -43,6 +43,7 @@ import { alignedSessionIssuedAt, evaluateUserAccess, isUserActive, loadUserAcces
 import { isUserStatusActive } from '../../../shared/user-status.js';
 import { publishAccountRevocationTx, revokeAccountEverywhere, revokeCompanionWsSessions } from '../ws/account-watch.js';
 import { companionTicketClaims, resolveCompanionProvenanceFromAuth } from '../security/companion-ws.js';
+import { extractAuditRequestMetadata } from '../util/audit-request-metadata.js';
 import { WsBridge } from '../ws/bridge.js';
 import { invalidatePushReplyBindingsForUser } from './push.js';
 import { COOKIE_SESSION, COOKIE_CSRF, COOKIE_ACCOUNTS, HEADER_CSRF } from '../../../shared/cookie-names.js';
@@ -173,12 +174,6 @@ type AuthAuditEntry = {
   outcomeCode?: string;
 };
 
-type AuthRequestMetadata = {
-  platform: string;
-  appVersion: string;
-  bundleVersion: string;
-};
-
 function toClientUser(
   user: Awaited<ReturnType<typeof getUserById>>,
   enterprise: EnterpriseUserSummary | null = null,
@@ -222,12 +217,7 @@ export function mapPgUniqueConstraintError(err: unknown): (typeof AUTH_ERROR_COD
   return null;
 }
 
-function getAuthRequestMetadata(c: AnyAuthContext): AuthRequestMetadata {
-  const platform = (c.req.header('X-Platform') ?? c.req.header('x-platform') ?? 'unknown').trim().toLowerCase() || 'unknown';
-  const appVersion = (c.req.header('X-App-Version') ?? c.req.header('x-app-version') ?? 'unknown').trim() || 'unknown';
-  const bundleVersion = (c.req.header('X-Bundle-Version') ?? c.req.header('x-bundle-version') ?? 'none').trim() || 'none';
-  return { platform, appVersion, bundleVersion };
-}
+
 
 export interface IssueUserAuthSessionOptions {
   userId: string;
@@ -342,8 +332,7 @@ export async function issueUserAuthSession(
 
 export async function logAuthAudit(c: AnyAuthContext, entry: AuthAuditEntry, db: Database): Promise<void> {
   try {
-    const metadata = getAuthRequestMetadata(c);
-    const ip = entry.ip ?? ((c.get ? (c.get('clientIp' as never) as string | undefined) : undefined) ?? 'unknown');
+    const metadata = extractAuditRequestMetadata(c, entry.ip);
     await db.execute(
       'INSERT INTO audit_log (id, user_id, server_id, action, details, ip, platform, app_version, bundle_version, outcome_code, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)',
       [
@@ -352,7 +341,7 @@ export async function logAuthAudit(c: AnyAuthContext, entry: AuthAuditEntry, db:
         entry.serverId ?? null,
         entry.action,
         entry.details ? JSON.stringify(entry.details) : null,
-        ip,
+        metadata.ip,
         metadata.platform,
         metadata.appVersion,
         metadata.bundleVersion,

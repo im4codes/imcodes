@@ -21,6 +21,14 @@ import {
   NON_DEVELOPER_MODE_PREF_KEY,
   parseStoredNonDeveloperModePref,
 } from '../../../shared/non-developer-mode.js';
+import {
+  SUPERVISION_DEFAULTS_SCOPE,
+} from '../../../shared/supervision-config.js';
+import {
+  SUPERVISION_AUDIT_ACTIONS,
+  SUPERVISION_AUDIT_ACTOR_KINDS,
+} from '../../../shared/supervision-audit.js';
+import { recordSupervisionDefaultsAudit } from '../util/supervision-defaults-audit.js';
 
 export const preferencesRoutes = new Hono<{ Bindings: Env; Variables: { userId: string } }>();
 
@@ -71,11 +79,26 @@ preferencesRoutes.put('/:key', async (c) => {
 
   if (key === SUPERVISION_USER_DEFAULT_PREF_KEY) {
     const accountDefaults = parseSupervisorDefaultsJson(serialized);
-    const { revision, nonDeveloperMode } = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
+    const { revision, nonDeveloperMode, beforeDefaults } = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
+      const beforeRaw = await getUserPref(tx, userId, key);
       await setUserPref(tx, userId, key, serialized);
       const rev = await allocateSupervisionDefaultsRevision(tx, userId);
       const nonDev = await readUserNonDeveloperMode(tx, userId);
-      return { revision: rev, nonDeveloperMode: nonDev };
+      return {
+        revision: rev,
+        nonDeveloperMode: nonDev,
+        beforeDefaults: parseSupervisorDefaultsJson(beforeRaw),
+      };
+    });
+    await recordSupervisionDefaultsAudit(c.env.DB, c, {
+      userId,
+      action: SUPERVISION_AUDIT_ACTIONS.DEFAULTS_UPDATE,
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      revision,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.OWNER,
+      route: 'PUT /api/preferences/:key',
+      before: beforeDefaults,
+      after: accountDefaults,
     });
     await dispatchSupervisionDefaultsPush(c.env.DB, userId, {
       accountDefaults,
@@ -123,11 +146,26 @@ preferencesRoutes.delete('/:key', async (c) => {
   if (isReservedPrefKey(key)) return c.json({ error: 'reserved_key' }, 403);
 
   if (key === SUPERVISION_USER_DEFAULT_PREF_KEY) {
-    const { revision, nonDeveloperMode } = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
+    const { revision, nonDeveloperMode, beforeDefaults } = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
+      const beforeRaw = await getUserPref(tx, userId, key);
       await deleteUserPref(tx, userId, key);
       const rev = await allocateSupervisionDefaultsRevision(tx, userId);
       const nonDev = await readUserNonDeveloperMode(tx, userId);
-      return { revision: rev, nonDeveloperMode: nonDev };
+      return {
+        revision: rev,
+        nonDeveloperMode: nonDev,
+        beforeDefaults: parseSupervisorDefaultsJson(beforeRaw),
+      };
+    });
+    await recordSupervisionDefaultsAudit(c.env.DB, c, {
+      userId,
+      action: SUPERVISION_AUDIT_ACTIONS.DEFAULTS_DELETE,
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      revision,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.OWNER,
+      route: 'DELETE /api/preferences/:key',
+      before: beforeDefaults,
+      after: null,
     });
     await dispatchSupervisionDefaultsPush(c.env.DB, userId, {
       accountDefaults: null,

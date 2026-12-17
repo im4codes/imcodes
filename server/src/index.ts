@@ -95,6 +95,7 @@ import { migratePlaintextAliasesToEncrypted } from './db/alias-queries.js';
 import { randomHex, hashPassword, verifyPassword, encryptSecret, decryptSecret } from './security/crypto.js';
 import { validatePasswordComplexity } from '../../shared/password-rules.js';
 import { checkAuthLockout, recordAuthFailure } from './security/lockout.js';
+import { cleanupAuditLog } from './security/audit.js';
 import { getEmailConfigStatus, sendEmail } from './services/email.js';
 import {
   authRoutes,
@@ -2023,7 +2024,7 @@ function validateOrigin(origin: string, env: Env): boolean {
 
 // ── Cron ──────────────────────────────────────────────────────────────────────
 
-function scheduleCrons(env: Env) {
+export function scheduleCrons(env: Env) {
   cron.schedule('*/5 * * * *', () => {
     healthCheckCron(env).catch((err) => logger.error({ err }, 'Health check cron failed'));
     // Clean up expired auth lockout records older than 1 day
@@ -2052,6 +2053,13 @@ function scheduleCrons(env: Env) {
       .catch((err) => logger.error({ err }, 'Capability candidate expiry sweep failed'));
     sweepExpiredCapabilityHistory(env.DB)
       .catch((err) => logger.error({ err }, 'Capability retention sweep failed'));
+  });
+  cron.schedule('0 3 * * *', () => {
+    cleanupAuditLog(env.DB)
+      .then((deleted) => {
+        if (deleted > 0) logger.info({ deleted }, 'Expired audit_log rows removed');
+      })
+      .catch((err) => logger.error({ err }, 'Audit log cleanup failed'));
   });
   logger.info({}, 'Cron jobs scheduled');
 }

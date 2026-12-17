@@ -23,6 +23,12 @@ services:
   collabora:
     image: collabora/code:latest
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+        compress: "true"
     cap_add:
       - MKNOD
     environment:

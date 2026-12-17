@@ -777,7 +777,14 @@ describe('execution pool MCP tools', () => {
       deviceOverrideEnabled: true,
       writableScope: 'device',
     });
-    expect(seenSetOpts.at(-1)).toEqual({ scope: 'device' });
+    expect(seenSetOpts.at(-1)).toEqual({
+      scope: 'device',
+      auditSource: {
+        toolName: 'execution_pool_set',
+        sourceSessionName: 'deck_brain',
+        sourceProjectName: 'p',
+      },
+    });
     await expect(participantHandlers.execution_pool_set({ concurrencyCap: 3, scope: 'account' })).resolves.toMatchObject({
       status: 'error',
       reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
@@ -811,9 +818,22 @@ describe('execution pool MCP tools', () => {
       concurrencyCap: 7,
       notice: expect.stringContaining('device-local override'),
     });
-    expect(seenSetOpts.at(-1)).toEqual({ scope: 'device' });
+    expect(seenSetOpts.at(-1)).toEqual({
+      scope: 'device',
+      auditSource: {
+        toolName: 'execution_pool_set',
+        sourceSessionName: 'deck_brain',
+        sourceProjectName: 'p',
+      },
+    });
     await expect(ownerHandlers.execution_pool_set({ concurrencyCap: 8 })).resolves.toMatchObject({ status: 'ok', concurrencyCap: 8 });
-    expect(seenSetOpts.at(-1)).toBeUndefined();
+    expect(seenSetOpts.at(-1)).toEqual({
+      auditSource: {
+        toolName: 'execution_pool_set',
+        sourceSessionName: 'deck_brain',
+        sourceProjectName: 'p',
+      },
+    });
 
     // 5. Unsupported-scope error from old server maps to feature_disabled without throwing unhandled rejection
     const { SupervisorDefaultsUnsupportedScopeError } = await import('../../src/daemon/supervisor-defaults-cache.js');
@@ -964,5 +984,41 @@ describe('execution pool MCP tools', () => {
       reason: MCP_ERROR_REASONS.FEATURE_DISABLED,
     });
     expect(fallbackSet).not.toHaveBeenCalled();
+  });
+
+  it('passes execution_pool_set auditSource with caller sessionName and projectName through setDefaultsWithResult', async () => {
+    let saved = defaults();
+    const setDefaultsWithResult = vi.fn(async (_caller, mutate) => {
+      saved = mutate(saved);
+      return {
+        defaults: saved,
+        effectiveDefaults: saved,
+        scope: 'account' as const,
+        savedScope: 'account' as const,
+        deviceOverrideEnabled: false,
+      };
+    });
+    const handlers = createExecutionPoolMcpToolHandlers(caller, {
+      getDefaults: () => saved,
+      setDefaultsWithResult,
+      isProjectBrain: () => true,
+    });
+
+    const result = await handlers.execution_pool_set({
+      entries: [{ model: 'gpt-5.4', provider: 'codex', role: 'executor' }],
+      concurrencyCap: 6,
+    });
+    expect(result).toMatchObject({ status: 'ok', concurrencyCap: 6 });
+    expect(setDefaultsWithResult).toHaveBeenCalledWith(
+      caller,
+      expect.any(Function),
+      {
+        auditSource: {
+          toolName: 'execution_pool_set',
+          sourceSessionName: 'deck_brain',
+          sourceProjectName: 'p',
+        },
+      },
+    );
   });
 });

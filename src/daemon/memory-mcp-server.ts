@@ -670,6 +670,7 @@ export function createMemoryMcpServer(
       updateSupervisorDefaultsCache(mutate, {
         ...defaultsOptions,
         ...(opts?.scope ? { scope: opts.scope } : {}),
+        ...(opts?.auditSource ? { auditSource: opts.auditSource } : {}),
       })),
     ...(!executionPoolToolDeps.setDefaults
       ? {
@@ -677,6 +678,7 @@ export function createMemoryMcpServer(
             updateSupervisorDefaultsCacheWithResult(mutate, {
               ...defaultsOptions,
               ...(opts?.scope ? { scope: opts.scope } : {}),
+              ...(opts?.auditSource ? { auditSource: opts.auditSource } : {}),
             }),
         }
       : {}),
