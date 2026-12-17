@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useState } from 'preact/hooks';
 import type { ITheme } from 'xterm';
 import {
   APP_THEME_DARK_META_COLOR,

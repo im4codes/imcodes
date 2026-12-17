@@ -360,7 +360,6 @@ describe('global light theme infrastructure & isolation', () => {
       expect(apiSpies.getUserPref).not.toHaveBeenCalled();
       expect(apiSpies.saveUserPref).not.toHaveBeenCalled();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Aa' }));
       fireEvent.click(screen.getByTestId('theme-mode-light'));
       expect(window.localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe('light');
       expect(apiSpies.getUserPref).not.toHaveBeenCalled();
