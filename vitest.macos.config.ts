@@ -540,7 +540,6 @@ export const MACOS_CORE_CROSS_PLATFORM_LINUX_COVERED_EXCLUDE = [
   'test/agent/claude-code-sdk-tool-execution-guard.test.ts',
   'test/agent/cursor-streaming.test.ts',
   'test/agent/deepseek-harness-runtime.test.ts',
-  'test/agent/mcp-tool-distribution-contract.test.ts',
   'test/agent/muse-code-sdk-protocol.test.ts',
   'test/agent/provider-process-group-contract.test.ts',
   'test/agent/provider-stop-confirmation.test.ts',

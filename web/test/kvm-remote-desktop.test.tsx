@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { h } from 'preact';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, fireEvent, waitFor, cleanup } from '@testing-library/preact';
 import {
   KVM_ATX_ACTION,
@@ -34,6 +34,55 @@ import { KvmRemoteDesktopView, parseKvmMsdState } from '../src/components/KvmRem
 import { RemoteDesktopPanel } from '../src/components/RemoteDesktopPanel.js';
 import type { ControlledMachineRecord } from '../src/controlled-node-remote-desktop.js';
 import type { RemoteDesktopConnectionManager } from '../src/remote-desktop-connection-manager.js';
+
+const POINTER_EVENT_PROPS = ['onpointerdown', 'onpointermove', 'onpointerup', 'onpointercancel'] as const;
+const originalPointerEventDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'PointerEvent');
+const originalHtmlElementPointerDescriptors = POINTER_EVENT_PROPS.map((prop) => ({
+  prop,
+  descriptor: Object.getOwnPropertyDescriptor(HTMLElement.prototype, prop),
+}));
+
+class TestPointerEvent extends MouseEvent {
+  pointerId: number;
+  pointerType: string;
+  constructor(type: string, init: PointerEventInit = {}) {
+    super(type, init);
+    this.pointerId = init.pointerId ?? 1;
+    this.pointerType = init.pointerType ?? 'mouse';
+  }
+}
+
+beforeAll(() => {
+  Object.defineProperty(globalThis, 'PointerEvent', {
+    configurable: true,
+    writable: true,
+    value: TestPointerEvent,
+  });
+  for (const prop of POINTER_EVENT_PROPS) {
+    if (!(prop in HTMLElement.prototype)) {
+      Object.defineProperty(HTMLElement.prototype, prop, {
+        configurable: true,
+        writable: true,
+        value: null,
+      });
+    }
+  }
+});
+
+afterAll(() => {
+  if (originalPointerEventDescriptor) {
+    Object.defineProperty(globalThis, 'PointerEvent', originalPointerEventDescriptor);
+  } else {
+    delete (globalThis as Record<string, unknown>).PointerEvent;
+  }
+  for (const { prop, descriptor } of originalHtmlElementPointerDescriptors) {
+    if (descriptor) {
+      Object.defineProperty(HTMLElement.prototype, prop, descriptor);
+    } else {
+      delete (HTMLElement.prototype as unknown as Record<string, unknown>)[prop];
+    }
+  }
+});
 
 const i18nMock = vi.hoisted(() => ({
   t: (key: string, opts?: Record<string, unknown>) => {

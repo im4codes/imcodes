@@ -132,7 +132,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
     expect(nonMacExcludedFiles.length).toBeGreaterThanOrEqual(18);
     expect(agnosticExcludedFiles.length).toBeGreaterThanOrEqual(440);
-    expect(crossPlatformExcludedFiles.length).toBeGreaterThanOrEqual(48);
+    expect(crossPlatformExcludedFiles.length).toBeGreaterThanOrEqual(47);
     const nonMacSet = new Set(nonMacExcludedFiles);
     const agnosticSet = new Set(agnosticExcludedFiles);
     expect(agnosticExcludedFiles.filter((f) => nonMacSet.has(f))).toEqual([]);
