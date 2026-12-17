@@ -517,7 +517,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         '#launch-cli-warn [role="note"]',
         '#launch-cli-warn [role="note"] strong',
         '#launch-qwen-hint > div',
-        '#launch-qwen-hint > div > div:nth-child(2)',
+        '#launch-qwen-hint > div > div',
         '#agg-tab-inactive',
         '#agg-tab-inactive .tab-server-badge',
         '#agg-tab-active',
