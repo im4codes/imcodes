@@ -737,7 +737,9 @@
     "tts_autoread_off": "Выключить автоозвучивание и остановить",
     "tts_settings": "Настройки речи",
     "tool_activity_nondev_running": "Выполнение инструментов ({{count}})",
-    "tool_activity_nondev_done": "Вызвано инструментов: {{count}}"
+    "tool_activity_nondev_done": "Вызвано инструментов: {{count}}",
+    "theme_switch_to_dark": "Переключить на тёмную тему",
+    "theme_switch_to_light": "Переключить на светлую тему"
   },
   "session": {
     "paste": "Вставить",

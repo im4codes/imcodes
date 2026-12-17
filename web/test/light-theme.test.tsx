@@ -203,18 +203,19 @@ describe('global light theme infrastructure & isolation', () => {
     vi.restoreAllMocks();
   });
 
-  it('defaults to system mode and resolves light/dark cleanly via resolveAppTheme', () => {
-    expect(DEFAULT_APP_THEME_MODE).toBe(APP_THEME_MODE.SYSTEM);
-    expect(normalizeAppThemeMode(undefined)).toBe('system');
-    expect(normalizeAppThemeMode('bogus')).toBe('system');
+  it('defaults to light mode and resolves light/dark/system cleanly via resolveAppTheme', () => {
+    expect(DEFAULT_APP_THEME_MODE).toBe(APP_THEME_MODE.LIGHT);
+    expect(normalizeAppThemeMode(undefined)).toBe('light');
+    expect(normalizeAppThemeMode('bogus')).toBe('light');
+    expect(resolveAppTheme(undefined, false)).toBe('light');
     expect(resolveAppTheme('system', false)).toBe('dark');
     expect(resolveAppTheme('system', true)).toBe('light');
     expect(resolveAppTheme('dark', true)).toBe('dark');
     expect(resolveAppTheme('light', false)).toBe('light');
-    expect(resolveAppTheme('unknown', false)).toBe('dark');
+    expect(resolveAppTheme('unknown', false)).toBe('light');
   });
 
-  it('follows matchMedia live when in system mode and falls back safely to dark without matchMedia', async () => {
+  it('defaults new users to light mode, follows matchMedia when in system mode, and falls back safely without matchMedia', async () => {
     const mm = installMatchMediaStub(false);
     try {
       function Harness() {
@@ -231,14 +232,7 @@ describe('global light theme infrastructure & isolation', () => {
       }
 
       render(<Harness />);
-      expect(screen.getByTestId('mode').textContent).toBe('system');
-      expect(screen.getByTestId('resolved').textContent).toBe('dark');
-      expect(document.documentElement.dataset.theme).toBe('dark');
-      expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe(APP_THEME_DARK_META_COLOR);
-
-      act(() => {
-        mm.emitChange(true);
-      });
+      expect(screen.getByTestId('mode').textContent).toBe('light');
       expect(screen.getByTestId('resolved').textContent).toBe('light');
       expect(document.documentElement.dataset.theme).toBe('light');
       expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe(APP_THEME_LIGHT_META_COLOR);
@@ -248,9 +242,17 @@ describe('global light theme infrastructure & isolation', () => {
       expect(screen.getByTestId('resolved').textContent).toBe('dark');
       expect(localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe('dark');
       expect(document.documentElement.dataset.theme).toBe('dark');
+      expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe(APP_THEME_DARK_META_COLOR);
 
       fireEvent.click(screen.getByText('to-system'));
+      expect(screen.getByTestId('resolved').textContent).toBe('dark');
+
+      act(() => {
+        mm.emitChange(true);
+      });
       expect(screen.getByTestId('resolved').textContent).toBe('light');
+      expect(document.documentElement.dataset.theme).toBe('light');
+      expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe(APP_THEME_LIGHT_META_COLOR);
 
       act(() => {
         mm.emitChange(false);
@@ -260,12 +262,14 @@ describe('global light theme infrastructure & isolation', () => {
       mm.restore();
     }
 
-    // Without matchMedia, default system mode must safely resolve to dark
+    // Without matchMedia, explicit system mode safely resolves to dark while light stays light
     const prevMatchMedia = window.matchMedia;
     Object.defineProperty(window, 'matchMedia', { value: undefined, configurable: true, writable: true });
     try {
       expect(applyAppTheme('system')).toBe('dark');
       expect(document.documentElement.dataset.theme).toBe('dark');
+      expect(applyAppTheme('light')).toBe('light');
+      expect(document.documentElement.dataset.theme).toBe('light');
     } finally {
       Object.defineProperty(window, 'matchMedia', { value: prevMatchMedia, configurable: true, writable: true });
     }
@@ -292,8 +296,8 @@ describe('global light theme infrastructure & isolation', () => {
     });
   });
 
-  it('fails soft to dark (even on light OS) if localStorage throws SecurityError at runtime', () => {
-    const mm = installMatchMediaStub(true);
+  it('fails soft to light (even on dark OS) if localStorage throws SecurityError at runtime', () => {
+    const mm = installMatchMediaStub(false);
     const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new DOMException('blocked', 'SecurityError');
     });
@@ -302,24 +306,24 @@ describe('global light theme infrastructure & isolation', () => {
     });
 
     try {
-      expect(readAppThemeMode()).toBe('dark');
-      expect(initAppTheme()).toBe('dark');
-      expect(document.documentElement.dataset.theme).toBe('dark');
+      expect(readAppThemeMode()).toBe('light');
+      expect(initAppTheme()).toBe('light');
+      expect(document.documentElement.dataset.theme).toBe('light');
 
       function Harness() {
         const { mode, resolved } = useAppTheme();
         return <span data-testid="err-state">{`${mode}:${resolved}`}</span>;
       }
       render(<Harness />);
-      expect(screen.getByTestId('err-state').textContent).toBe('dark:dark');
+      expect(screen.getByTestId('err-state').textContent).toBe('light:light');
 
       act(() => {
-        mm.emitChange(true);
+        mm.emitChange(false);
       });
-      expect(document.documentElement.dataset.theme).toBe('dark');
-
-      expect(() => writeAppThemeMode('light')).not.toThrow();
       expect(document.documentElement.dataset.theme).toBe('light');
+
+      expect(() => writeAppThemeMode('dark')).not.toThrow();
+      expect(document.documentElement.dataset.theme).toBe('dark');
     } finally {
       getSpy.mockRestore();
       setSpy.mockRestore();
@@ -403,7 +407,7 @@ describe('global light theme infrastructure & isolation', () => {
     }
   });
 
-  it('restores light or system theme synchronously in index.html pre-paint script and falls back to dark on storage throw', () => {
+  it('restores light theme by default in index.html pre-paint script and preserves stored dark/system/pro choices', () => {
     const indexHtml = readFileSync(resolve(__dirname, '../index.html'), 'utf8');
     const headScript = indexHtml.match(/<script>\s*([\s\S]*?)<\/script>\s*<\/head>/)?.[1] ?? '';
     expect(headScript).toContain(APP_THEME_STORAGE_KEY);
@@ -411,7 +415,7 @@ describe('global light theme infrastructure & isolation', () => {
     const runHead = (opts: { storedTheme?: string | null; proUnlocked?: string | null; prefersLight?: boolean; throwStorage?: boolean }) => {
       const dataset: Record<string, string> = {};
       const classes = new Set<string>();
-      const meta: Record<string, string> = { content: '#0a0e1a' };
+      const meta: Record<string, string> = { content: '#f8fafc' };
       const fakeDoc = {
         documentElement: {
           dataset,
@@ -437,11 +441,13 @@ describe('global light theme infrastructure & isolation', () => {
       return { theme: dataset.theme, metaColor: meta.content, pro: classes.has('pro-unlocked') };
     };
 
-    expect(runHead({ prefersLight: false })).toEqual({ theme: 'dark', metaColor: '#0a0e1a', pro: false });
+    expect(runHead({ prefersLight: false })).toEqual({ theme: 'light', metaColor: '#f8fafc', pro: false });
     expect(runHead({ prefersLight: true })).toEqual({ theme: 'light', metaColor: '#f8fafc', pro: false });
+    expect(runHead({ storedTheme: 'system', prefersLight: false })).toEqual({ theme: 'dark', metaColor: '#0a0e1a', pro: false });
+    expect(runHead({ storedTheme: 'system', prefersLight: true })).toEqual({ theme: 'light', metaColor: '#f8fafc', pro: false });
     expect(runHead({ storedTheme: 'dark', prefersLight: true, proUnlocked: '1' })).toEqual({ theme: 'dark', metaColor: '#080b10', pro: true });
     expect(runHead({ storedTheme: 'light', prefersLight: false, proUnlocked: '1' })).toEqual({ theme: 'light', metaColor: '#f8fafc', pro: true });
-    expect(runHead({ throwStorage: true, prefersLight: true })).toEqual({ theme: 'dark', metaColor: '#0a0e1a', pro: false });
+    expect(runHead({ throwStorage: true, prefersLight: false })).toEqual({ theme: 'light', metaColor: '#f8fafc', pro: false });
   });
 
   it('strictly scopes EVERY rule in styles-light.css under html[data-theme="light"] with zero backdrop-filter blur, readable FileBrowser markdown preview children, and dark Remote Desktop stage preserved', () => {
@@ -483,24 +489,24 @@ describe('global light theme infrastructure & isolation', () => {
 
       expect(systemBtn.compareDocumentPosition(darkBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(darkBtn.compareDocumentPosition(lightBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(systemBtn.getAttribute('aria-pressed')).toBe('true');
-
-      fireEvent.click(lightBtn);
       expect(lightBtn.getAttribute('aria-pressed')).toBe('true');
-      expect(document.documentElement.dataset.theme).toBe('light');
-      expect(localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe('light');
 
       fireEvent.click(darkBtn);
       expect(darkBtn.getAttribute('aria-pressed')).toBe('true');
       expect(document.documentElement.dataset.theme).toBe('dark');
       expect(localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe('dark');
+
+      fireEvent.click(lightBtn);
+      expect(lightBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(document.documentElement.dataset.theme).toBe('light');
+      expect(localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe('light');
     } finally {
       mm.restore();
     }
 
     for (const locale of SUPPORTED_LOCALES) {
       const json = JSON.parse(readFileSync(resolve(__dirname, `../src/i18n/locales/${locale}.json`), 'utf8')) as {
-        chat?: { font?: Record<string, unknown> };
+        chat?: { font?: Record<string, unknown>; theme_switch_to_dark?: unknown; theme_switch_to_light?: unknown };
         settings?: Record<string, unknown>;
       };
       expect(typeof json.chat?.font?.themeLabel).toBe('string');
@@ -508,6 +514,10 @@ describe('global light theme infrastructure & isolation', () => {
       expect(typeof json.chat?.font?.themeSystem).toBe('string');
       expect(typeof json.chat?.font?.themeDark).toBe('string');
       expect(typeof json.chat?.font?.themeLight).toBe('string');
+      expect(typeof json.chat?.theme_switch_to_dark).toBe('string');
+      expect((json.chat?.theme_switch_to_dark as string).length).toBeGreaterThan(0);
+      expect(typeof json.chat?.theme_switch_to_light).toBe('string');
+      expect((json.chat?.theme_switch_to_light as string).length).toBeGreaterThan(0);
       expect(typeof json.settings?.theme_desc).toBe('string');
       expect((json.settings?.theme_desc as string).length).toBeGreaterThan(0);
     }

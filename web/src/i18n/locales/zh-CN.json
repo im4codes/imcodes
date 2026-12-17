@@ -737,7 +737,9 @@
     "tts_autoread_off": "关闭自动播报并停止朗读",
     "tts_settings": "语音设置",
     "tool_activity_nondev_running": "正在调用工具（已触发 {{count}} 个）",
-    "tool_activity_nondev_done": "已调用 {{count}} 个工具"
+    "tool_activity_nondev_done": "已调用 {{count}} 个工具",
+    "theme_switch_to_dark": "切换到深色模式",
+    "theme_switch_to_light": "切换到浅色模式"
   },
   "session": {
     "paste": "粘贴",

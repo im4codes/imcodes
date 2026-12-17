@@ -6,6 +6,7 @@ import {
   APP_THEME_LIGHT_META_COLOR,
   APP_THEME_MODE,
   APP_THEME_STORAGE_KEY,
+  DEFAULT_APP_THEME_MODE,
   normalizeAppThemeMode,
   RESOLVED_APP_THEME,
   resolveAppTheme,
@@ -66,14 +67,14 @@ export function getSystemPrefersLight(): boolean {
   }
 }
 
-/** Read the persisted theme mode from localStorage, defaulting to `'system'` when unset or `'dark'` on storage failure. */
+/** Read the persisted theme mode from localStorage, defaulting to `DEFAULT_APP_THEME_MODE` (`'light'`). */
 export function readAppThemeMode(): AppThemeMode {
   try {
     const storage = globalThis.localStorage;
-    if (!storage) return APP_THEME_MODE.DARK;
+    if (!storage) return DEFAULT_APP_THEME_MODE;
     return normalizeAppThemeMode(storage.getItem(APP_THEME_STORAGE_KEY));
   } catch {
-    return APP_THEME_MODE.DARK;
+    return DEFAULT_APP_THEME_MODE;
   }
 }
 

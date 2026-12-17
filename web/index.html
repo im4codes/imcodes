@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
-    <meta name="theme-color" content="#0a0e1a" />
+    <meta name="theme-color" content="#f8fafc" />
     <title>IM.codes — AI Force Workbench · Your Dedicated AI Squad</title>
     <meta name="description" content="AI Force Workbench — Your Dedicated AI Squad. Keep long-running coding-agent sessions within reach from mobile or web, with terminal, files, git, localhost preview, notifications, and multi-agent workflows built in." />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
@@ -404,8 +404,6 @@
         var docElPro = document.documentElement;
         if (window.localStorage && window.localStorage.getItem('imcodes_pro_theme_unlocked') === '1') {
           docElPro.classList.add('pro-unlocked');
-          var themeMeta = document.querySelector('meta[name="theme-color"]');
-          if (themeMeta) themeMeta.setAttribute('content', '#080b10');
         }
       } catch (e) {}
       try {
@@ -419,8 +417,8 @@
           themeStorageFailed = true;
         }
         var themeMode = themeStorageFailed
-          ? 'dark'
-          : ((savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system') ? savedTheme : 'system');
+          ? 'light'
+          : ((savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system') ? savedTheme : 'light');
         var sysPrefersLight = false;
         try {
           sysPrefersLight = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
@@ -429,9 +427,10 @@
         if (docElTheme && docElTheme.dataset) {
           docElTheme.dataset.theme = resolvedTheme;
         }
-        if (resolvedTheme === 'light') {
-          var lightThemeMeta = document.querySelector('meta[name="theme-color"]');
-          if (lightThemeMeta) lightThemeMeta.setAttribute('content', '#f8fafc');
+        var themeMeta = document.querySelector('meta[name="theme-color"]');
+        if (themeMeta) {
+          var isProSplash = !!(docElTheme && docElTheme.classList && docElTheme.classList.contains('pro-unlocked'));
+          themeMeta.setAttribute('content', resolvedTheme === 'light' ? '#f8fafc' : (isProSplash ? '#080b10' : '#0a0e1a'));
         }
       } catch (e) {}
       try {

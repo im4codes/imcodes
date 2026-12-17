@@ -737,7 +737,9 @@
     "tts_autoread_off": "Desactivar lectura automática y detener",
     "tts_settings": "Ajustes de voz",
     "tool_activity_nondev_running": "Ejecutando herramientas ({{count}} llamadas)",
-    "tool_activity_nondev_done": "Se usaron {{count}} herramientas"
+    "tool_activity_nondev_done": "Se usaron {{count}} herramientas",
+    "theme_switch_to_dark": "Cambiar a modo oscuro",
+    "theme_switch_to_light": "Cambiar a modo claro"
   },
   "session": {
     "paste": "Pegar",

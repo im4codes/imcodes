@@ -191,6 +191,8 @@ import {
 } from '../chat-path-actions.js';
 import { FileTypeIcon } from './FileTypeIcon.js';
 import { FontPrefsDropdown, useFontPrefs, DEFAULT_CHAT_FONT } from './FontPrefsDropdown.js';
+import { APP_THEME_MODE, RESOLVED_APP_THEME } from '@shared/theme.js';
+import { useAppTheme } from '../theme.js';
 import { scaledCssFontPx, CHAT_FONT_SIZE_VAR } from '../global-font.js';
 const CHAT_FONT_FAMILY_VAR = '--imcodes-chat-font-family';
 import { shouldUseIosMacTextScale } from '../native-platform.js';
@@ -7750,6 +7752,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     [iosMacTextScale],
   );
   const [chatFontPrefs, setChatFontPrefs] = useFontPrefs('chat', effectiveDefaultChatFont);
+  const { resolved: resolvedTheme, setMode: setThemeMode } = useAppTheme();
   const scaledChatFontSize = scaledCssFontPx(chatFontPrefs.size);
   const chatFontStyle = !preview
     ? ({
@@ -7892,6 +7895,35 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               onChange={setChatFontPrefs}
               variant="compact"
             />
+            <button
+              type="button"
+              class="chat-theme-toggle-btn"
+              data-testid="chat-theme-toggle-btn"
+              title={resolvedTheme === RESOLVED_APP_THEME.LIGHT ? t('chat.theme_switch_to_dark') : t('chat.theme_switch_to_light')}
+              aria-label={resolvedTheme === RESOLVED_APP_THEME.LIGHT ? t('chat.theme_switch_to_dark') : t('chat.theme_switch_to_light')}
+              aria-pressed={resolvedTheme === RESOLVED_APP_THEME.DARK}
+              onClick={() => setThemeMode(
+                resolvedTheme === RESOLVED_APP_THEME.LIGHT ? APP_THEME_MODE.DARK : APP_THEME_MODE.LIGHT,
+              )}
+            >
+              {resolvedTheme === RESOLVED_APP_THEME.LIGHT ? (
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                </svg>
+              ) : (
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2" />
+                  <path d="M12 20v2" />
+                  <path d="m4.93 4.93 1.41 1.41" />
+                  <path d="m17.66 17.66 1.41 1.41" />
+                  <path d="M2 12h2" />
+                  <path d="M20 12h2" />
+                  <path d="m6.34 17.66-1.41 1.41" />
+                  <path d="m19.07 4.93-1.41 1.41" />
+                </svg>
+              )}
+            </button>
             {!nonDeveloperMode && (
               <SessionRepoBranchSummary
                 sessionId={sessionId}

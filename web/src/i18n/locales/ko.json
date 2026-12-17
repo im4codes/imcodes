@@ -737,7 +737,9 @@
     "tts_autoread_off": "자동 읽기 끄기 및 중지",
     "tts_settings": "음성 설정",
     "tool_activity_nondev_running": "도구 실행 중 ({{count}}개 호출됨)",
-    "tool_activity_nondev_done": "도구 {{count}}개 호출됨"
+    "tool_activity_nondev_done": "도구 {{count}}개 호출됨",
+    "theme_switch_to_dark": "다크 모드로 전환",
+    "theme_switch_to_light": "라이트 모드로 전환"
   },
   "session": {
     "paste": "붙여넣기",

@@ -10,6 +10,7 @@ import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
 import { DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
 import { PROVIDER_AUTH_MSG, PROVIDER_AUTH_STATUS } from '@shared/provider-auth.js';
 import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
+import { APP_THEME_MODE, APP_THEME_STORAGE_KEY } from '@shared/theme.js';
 import { CHAT_MESSAGE_ORIGINS } from '@shared/chat-message-origin.js';
 import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@shared/push-notifications.js';
 import { clearAllSupervisionTaskConsoleCaches } from '../src/supervision-task-console-cache.js';
@@ -26435,6 +26436,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     document.head.appendChild(themeMeta);
 
     try {
+      // Pin dark mode when testing dark Obsidian-Gold Pro theme-color transitions
+      localStorage.setItem(APP_THEME_STORAGE_KEY, APP_THEME_MODE.DARK);
       // 1. Fresh unauthenticated native launch (no cache) with StoreKit unlocked -> shows Pro crown on LoginPage
       localStorage.removeItem('imcodes_pro_theme_unlocked');
       document.documentElement.classList.remove('pro-unlocked');
@@ -26518,6 +26521,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     } finally {
       loginAttemptState.useRealLoginPage = false;
       themeMeta.remove();
+      localStorage.removeItem(APP_THEME_STORAGE_KEY);
       localStorage.removeItem('imcodes_pro_theme_unlocked');
       document.documentElement.classList.remove('pro-unlocked');
       nativeState.value = false;

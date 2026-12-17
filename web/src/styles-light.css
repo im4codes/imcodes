@@ -2708,14 +2708,17 @@ html[data-theme="light"] .controls-composer-resize {
 }
 
 /* FontPrefsDropdown (Aa menu) */
-html[data-theme="light"] .font-prefs-trigger {
+html[data-theme="light"] .font-prefs-trigger,
+html[data-theme="light"] .chat-theme-toggle-btn {
   background: transparent !important;
   color: #475569 !important;
   border-color: transparent !important;
 }
 
 html[data-theme="light"] .font-prefs-trigger:hover,
-html[data-theme="light"] .font-prefs-trigger.is-open {
+html[data-theme="light"] .font-prefs-trigger.is-open,
+html[data-theme="light"] .chat-theme-toggle-btn:hover,
+html[data-theme="light"] .chat-theme-toggle-btn:focus-visible {
   background: #e2e8f0 !important;
   border-color: rgba(15, 23, 42, 0.18) !important;
   color: #0f172a !important;

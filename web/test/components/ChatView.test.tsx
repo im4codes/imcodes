@@ -60,6 +60,7 @@ import {
 import { markTimelineHistoryReset, markTimelineTailUpdate } from '../../src/timeline/timeline-history-meta.js';
 import { PRE_ASK_FLUSH_REORDER_WINDOW_MS } from '../../src/find-pending-question.js';
 import type { TimelineEvent } from '../../src/ws-client.js';
+import { APP_THEME_MODE, APP_THEME_STORAGE_KEY } from '../../../shared/theme.js';
 
 const chatMarkdownRenderSpy = vi.hoisted(() => vi.fn());
 const showToolCallsPref = vi.hoisted(() => ({
@@ -235,6 +236,8 @@ vi.mock('react-i18next', () => ({
         'chat.supervision_status_run.collapse': 'Hide repeated supervision status',
         'chat.supervision_status_run.summary': '{{heartbeats}} · {{waiting}} · {{timeRange}}',
         'chat.daemon_notice.supervision_human_input_blocker': '⚠️ Localized human-input blocker warning.',
+        'chat.theme_switch_to_dark': 'Switch to dark mode',
+        'chat.theme_switch_to_light': 'Switch to light mode',
       };
       const pluralKey = typeof options?.count === 'number'
         ? `${key}_${options.count === 1 ? 'one' : 'other'}`
@@ -1745,6 +1748,110 @@ describe('ChatView', () => {
 
     fireEvent.click(branchButton!);
     expect(onViewRepo).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders an icon-only theme toggle immediately to the right of Aa, defaults new users to light, preserves stored dark/system, and toggles locally', () => {
+    window.localStorage.removeItem(APP_THEME_STORAGE_KEY);
+    delete document.documentElement.dataset.theme;
+    ingestSessionRepoContext({
+      sessionId: 'deck_test_brain',
+      projectDir: '/repo/project',
+      context: {
+        status: 'ok',
+        info: { currentBranch: 'feature/a' },
+        repoGeneration: 1,
+      },
+    });
+
+    const firstRender = render(
+      <ChatView
+        events={[] as any}
+        loading={false}
+        sessionId="deck_test_brain"
+        workdir="/repo/project"
+      />,
+    );
+    try {
+      const titlebar = firstRender.container.querySelector('.chat-titlebar') as HTMLDivElement;
+      const fontButton = screen.getByRole('button', { name: 'Aa' });
+      const toggleBtn = screen.getByTestId('chat-theme-toggle-btn') as HTMLButtonElement;
+      const branchHost = firstRender.container.querySelector('.session-repo-branch-summary-chat-titlebar') as HTMLSpanElement;
+      const titlebarChildren = Array.from(titlebar.children);
+
+      expect(fontButton.parentElement?.nextElementSibling).toBe(toggleBtn);
+      expect(titlebarChildren.indexOf(toggleBtn)).toBeLessThan(titlebarChildren.indexOf(branchHost));
+      expect(toggleBtn.textContent).toBe('');
+      expect(toggleBtn.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+      expect(document.documentElement.dataset.theme).toBe('light');
+      expect(toggleBtn.getAttribute('aria-label')).toBe('Switch to dark mode');
+      expect(toggleBtn.getAttribute('title')).toBe('Switch to dark mode');
+      expect(toggleBtn.getAttribute('aria-pressed')).toBe('false');
+
+      fireEvent.click(toggleBtn);
+      expect(window.localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe(APP_THEME_MODE.DARK);
+      expect(document.documentElement.dataset.theme).toBe('dark');
+      expect(toggleBtn.getAttribute('aria-label')).toBe('Switch to light mode');
+      expect(toggleBtn.getAttribute('title')).toBe('Switch to light mode');
+      expect(toggleBtn.getAttribute('aria-pressed')).toBe('true');
+
+      fireEvent.click(toggleBtn);
+      expect(window.localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe(APP_THEME_MODE.LIGHT);
+      expect(document.documentElement.dataset.theme).toBe('light');
+      expect(toggleBtn.getAttribute('aria-pressed')).toBe('false');
+    } finally {
+      firstRender.unmount();
+    }
+
+    // Existing dark-mode user keeps dark mode and can toggle back to light
+    window.localStorage.setItem(APP_THEME_STORAGE_KEY, APP_THEME_MODE.DARK);
+    const darkRender = render(
+      <ChatView events={[] as any} loading={false} sessionId="deck_test_brain" />,
+    );
+    try {
+      const toggleBtn = screen.getByTestId('chat-theme-toggle-btn') as HTMLButtonElement;
+      expect(document.documentElement.dataset.theme).toBe('dark');
+      expect(toggleBtn.getAttribute('aria-pressed')).toBe('true');
+      fireEvent.click(toggleBtn);
+      expect(window.localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe(APP_THEME_MODE.LIGHT);
+      expect(document.documentElement.dataset.theme).toBe('light');
+    } finally {
+      darkRender.unmount();
+    }
+
+    // Existing system-mode user switches to opposite explicit theme based on resolved OS theme
+    const prevMatchMedia = window.matchMedia;
+    let sysRender: ReturnType<typeof render> | null = null;
+    try {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: (query: string) => ({
+          matches: query === '(prefers-color-scheme: light)',
+          media: query,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+        }),
+      });
+      window.localStorage.setItem(APP_THEME_STORAGE_KEY, APP_THEME_MODE.SYSTEM);
+      sysRender = render(
+        <ChatView events={[] as any} loading={false} sessionId="deck_test_brain" />,
+      );
+      const toggleBtn = screen.getByTestId('chat-theme-toggle-btn') as HTMLButtonElement;
+      expect(document.documentElement.dataset.theme).toBe('light');
+      fireEvent.click(toggleBtn);
+      expect(window.localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe(APP_THEME_MODE.DARK);
+      expect(document.documentElement.dataset.theme).toBe('dark');
+    } finally {
+      sysRender?.unmount();
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: prevMatchMedia,
+      });
+      window.localStorage.removeItem(APP_THEME_STORAGE_KEY);
+    }
   });
 
   it('threads serverId into ChatView repo branch summary and isolates identical session/project across servers', () => {

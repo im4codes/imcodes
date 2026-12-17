@@ -9,6 +9,7 @@ import {
   resetPushNotificationPreferencesStateForTesting,
 } from '../src/push-notifications.js';
 import { resetNativeProLiveActivitySyncForTesting } from '../src/pro-extension.js';
+import { APP_THEME_MODE, APP_THEME_STORAGE_KEY } from '@shared/theme.js';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
@@ -817,38 +818,43 @@ describe('SettingsPage push notification settings', () => {
   });
 
   it('applies dark color-scheme and sky accent styling to Settings checkboxes in TSX and CSS', async () => {
-    apiFetchMock.mockResolvedValue({
-      ok: true,
-      types: DEFAULT_PUSH_NOTIFICATION_TYPES,
-      defaultTypes: DEFAULT_PUSH_NOTIFICATION_TYPES,
-      enabledServerIds: null,
-    });
+    localStorage.setItem(APP_THEME_STORAGE_KEY, APP_THEME_MODE.DARK);
+    try {
+      apiFetchMock.mockResolvedValue({
+        ok: true,
+        types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        defaultTypes: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        enabledServerIds: null,
+      });
 
-    const { container } = render(
-      <SettingsPage
-        displayName="Ada"
-        username="ada"
-        hasPassword={true}
-        initialTab="notifications"
-        onBack={vi.fn()}
-        onDisplayNameChanged={vi.fn()}
-        onUserAuthUpdated={vi.fn()}
-      />,
-    );
+      const { container } = render(
+        <SettingsPage
+          displayName="Ada"
+          username="ada"
+          hasPassword={true}
+          initialTab="notifications"
+          onBack={vi.fn()}
+          onDisplayNameChanged={vi.fn()}
+          onUserAuthUpdated={vi.fn()}
+        />,
+      );
 
-    const checkboxes = await waitFor(() => {
-      const list = Array.from(container.querySelectorAll<HTMLInputElement>('.settings-checkbox-row input[type="checkbox"]'));
-      expect(list.length).toBeGreaterThan(0);
-      return list;
-    });
-    for (const checkbox of checkboxes) {
-      expect(checkbox.style.colorScheme).toBe('dark');
-      expect(['#38bdf8', 'rgb(56, 189, 248)']).toContain(checkbox.style.accentColor);
+      const checkboxes = await waitFor(() => {
+        const list = Array.from(container.querySelectorAll<HTMLInputElement>('.settings-checkbox-row input[type="checkbox"]'));
+        expect(list.length).toBeGreaterThan(0);
+        return list;
+      });
+      for (const checkbox of checkboxes) {
+        expect(checkbox.style.colorScheme).toBe('dark');
+        expect(['#38bdf8', 'rgb(56, 189, 248)']).toContain(checkbox.style.accentColor);
+      }
+
+      const { readFileSync } = await import('node:fs');
+      const { resolve } = await import('node:path');
+      const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+      expect(css).toMatch(/\.settings-checkbox-row\s+input\[type="checkbox"\]\s*\{[^}]*color-scheme:\s*dark;[^}]*accent-color:\s*#38bdf8;/);
+    } finally {
+      localStorage.removeItem(APP_THEME_STORAGE_KEY);
     }
-
-    const { readFileSync } = await import('node:fs');
-    const { resolve } = await import('node:path');
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
-    expect(css).toMatch(/\.settings-checkbox-row\s+input\[type="checkbox"\]\s*\{[^}]*color-scheme:\s*dark;[^}]*accent-color:\s*#38bdf8;/);
   });
 });

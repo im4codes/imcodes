@@ -214,9 +214,9 @@ describe('startup splash screen contract', () => {
     expect(bootstrapCode).toContain('imcodes_pro_theme_unlocked');
     expect(indexHtml.indexOf('imcodes_pro_theme_unlocked')).toBeLessThan(indexHtml.indexOf('<div id="splash">'));
 
-    const runBootstrap = (stored: string | null) => {
+    const runBootstrap = (stored: string | null, appTheme: string | null = 'dark') => {
       const classes = new Set<string>();
-      const metaAttrs: Record<string, string> = { content: '#0a0e1a' };
+      const metaAttrs: Record<string, string> = { content: '#f8fafc' };
       const fakeDocument = {
         documentElement: {
           classList: {
@@ -232,12 +232,20 @@ describe('startup splash screen contract', () => {
       };
       const fakeWindow = {
         localStorage: {
-          getItem: (key: string) => (key === 'imcodes_pro_theme_unlocked' ? stored : null),
+          getItem: (key: string) => (
+            key === 'imcodes_pro_theme_unlocked'
+              ? stored
+              : (key === 'imcodes_app_theme' ? appTheme : null)
+          ),
         },
       };
       new Function('window', 'document', bootstrapCode)(fakeWindow, fakeDocument);
       return { classes, themeColor: metaAttrs.content };
     };
+
+    const defaultLightRes = runBootstrap(null, null);
+    expect(defaultLightRes.classes.has('pro-unlocked')).toBe(false);
+    expect(defaultLightRes.themeColor).toBe('#f8fafc');
 
     const absentRes = runBootstrap(null);
     expect(absentRes.classes.has('pro-unlocked')).toBe(false);

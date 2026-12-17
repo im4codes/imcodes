@@ -737,7 +737,9 @@
     "tts_autoread_off": "自動読み上げをオフにして停止",
     "tts_settings": "音声設定",
     "tool_activity_nondev_running": "ツール実行中（{{count}} 件呼び出し）",
-    "tool_activity_nondev_done": "ツールを {{count}} 件呼び出しました"
+    "tool_activity_nondev_done": "ツールを {{count}} 件呼び出しました",
+    "theme_switch_to_dark": "ダークモードに切り替え",
+    "theme_switch_to_light": "ライトモードに切り替え"
   },
   "session": {
     "paste": "貼り付け",

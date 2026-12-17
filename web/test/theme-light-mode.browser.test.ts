@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE } from '../src/workspace-aggregate-colors.js';
+import { APP_THEME_MODE, APP_THEME_STORAGE_KEY } from '../../shared/theme.js';
 
 function decodePngPixels(pngBuffer: Buffer): { width: number; height: number; getRgb: (x: number, y: number) => [number, number, number] } {
   const ihdrLen = pngBuffer.readUInt32BE(8);
@@ -391,16 +392,25 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           { timeout: 5_000 },
         );
 
-      // 1. Default 'system' mode follows prefers-color-scheme on init and live after mount
+      // 1. Unset localStorage defaults to 'light' even under dark OS preference; explicit 'system' follows prefers-color-scheme live
       await page.evaluate(() => {
         localStorage.clear();
         (window as any).__initTheme();
         (window as any).__mountThemeDemo();
+        return new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
       });
       await waitForResolvedTheme('light');
       expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
 
       await page.emulateMedia({ colorScheme: 'dark' });
+      await page.waitForFunction(() => !window.matchMedia('(prefers-color-scheme: light)').matches, undefined, { timeout: 5_000 });
+      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0))));
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
+
+      await page.evaluate(([storageKey, systemMode]) => {
+        localStorage.setItem(storageKey, systemMode);
+        (window as any).__setTheme(systemMode);
+      }, [APP_THEME_STORAGE_KEY, APP_THEME_MODE.SYSTEM] as const);
       await waitForResolvedTheme('dark');
       expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('dark');
 

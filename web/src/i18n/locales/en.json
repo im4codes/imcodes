@@ -737,7 +737,9 @@
     "tts_autoread_off": "Disable auto-read and stop speaking",
     "tts_settings": "Voice settings",
     "tool_activity_nondev_running": "Running tools ({{count}} called)",
-    "tool_activity_nondev_done": "Used {{count}} tools"
+    "tool_activity_nondev_done": "Used {{count}} tools",
+    "theme_switch_to_dark": "Switch to dark mode",
+    "theme_switch_to_light": "Switch to light mode"
   },
   "session": {
     "paste": "Paste",

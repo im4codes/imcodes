@@ -13,13 +13,13 @@ export const RESOLVED_APP_THEME = {
 
 export type ResolvedAppTheme = (typeof RESOLVED_APP_THEME)[keyof typeof RESOLVED_APP_THEME];
 
-export const DEFAULT_APP_THEME_MODE: AppThemeMode = APP_THEME_MODE.SYSTEM;
+export const DEFAULT_APP_THEME_MODE: AppThemeMode = APP_THEME_MODE.LIGHT;
 export const APP_THEME_STORAGE_KEY = 'imcodes_app_theme';
 export const APP_THEME_LIGHT_META_COLOR = '#f8fafc';
 export const APP_THEME_DARK_META_COLOR = '#0a0e1a';
 export const APP_THEME_DARK_PRO_META_COLOR = '#080b10';
 
-/** Normalize any persisted or external theme mode input, defaulting invalid values to `'dark'`. */
+/** Normalize any persisted or external theme mode input, defaulting invalid values to `'light'`. */
 export function normalizeAppThemeMode(raw: unknown): AppThemeMode {
   if (raw === APP_THEME_MODE.DARK || raw === APP_THEME_MODE.LIGHT || raw === APP_THEME_MODE.SYSTEM) {
     return raw;
