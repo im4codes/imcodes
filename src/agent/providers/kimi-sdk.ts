@@ -3813,13 +3813,26 @@ export class KimiSdkProvider implements TransportProvider {
           if (isStandaloneUsageLimit && !settledNow && !owner.hasBoundSuccessor(targetGeneration)) {
             throw this.classifyAgyUnattributedFailure(suppressedText);
           }
-          const output = await owner.output(targetGeneration);
+          let output = await owner.output(targetGeneration);
           this.assertCurrentSession(sessionId,state);
           if (!state.activePromptGenerations?.has(generation)) return;
           if (state.activePromptGenerations.size > 1) break;
           if (owner.hasBoundSuccessor(targetGeneration)) {
             targetGeneration = owner.resolveAggregateGeneration(targetGeneration);
             continue;
+          }
+          if (!output && !owner.getTerminalError(targetGeneration) && state.acpSessionId) {
+            await state.agyBridges?.get(state.acpSessionId)?.flush();
+            this.assertCurrentSession(sessionId, state);
+            if (state.cancelled || !state.activePromptGenerations?.has(generation)) return;
+            if (state.activePromptGenerations.size > 1) break;
+            if (owner.hasBoundSuccessor(targetGeneration)) {
+              targetGeneration = owner.resolveAggregateGeneration(targetGeneration);
+            } else {
+              const nextTarget = owner.resolveAggregateGeneration(targetGeneration);
+              if (nextTarget !== targetGeneration) targetGeneration = nextTarget;
+            }
+            output = owner.settle(targetGeneration);
           }
           if (!output) {
             const terminalError = owner.getTerminalError(targetGeneration);
