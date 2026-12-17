@@ -1176,7 +1176,64 @@ Write-Output 'REMOVE_HELPER_OK'
 
     expect(Object.keys(parsed.jobs).sort()).toEqual(['build-macos', 'build-windows', 'check-shell', 'publish-r2']);
     expect(parsed.jobs['check-shell']['runs-on']).toBe('ubuntu-latest');
-    expect(parsed.jobs['check-shell'].if).toContain("github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'");
+    expect(parsed.jobs['check-shell'].if).toContain("github.event.workflow_run.conclusion == 'success'");
+    expect(parsed.jobs['check-shell'].if).toContain("github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch'");
+    expect(parsed.jobs['check-shell'].if).toContain('github.event.workflow_run.head_repository.id == github.repository_id');
+    // Evaluate the exact workflow_run security gate across all 4 jobs (PR fork/same-repo PR/wrong branch/failure blocked).
+    const evalWorkflowRunGate = (
+      ifExpr: string | undefined,
+      ctx: {
+        eventName: string;
+        conclusion?: string;
+        upstreamEvent?: string;
+        headBranch?: string;
+        headRepoId?: number;
+        repoId?: number;
+        shouldBuild?: string;
+      },
+    ): boolean => {
+      expect(ifExpr).toBeTruthy();
+      const expr = String(ifExpr)
+        .replace(/^\$\{\{\s*|\s*\}\}$/gu, '')
+        .replace(/github\.event_name/gu, JSON.stringify(ctx.eventName))
+        .replace(/github\.event\.workflow_run\.conclusion/gu, JSON.stringify(ctx.conclusion ?? ''))
+        .replace(/github\.event\.workflow_run\.event/gu, JSON.stringify(ctx.upstreamEvent ?? ''))
+        .replace(/github\.event\.workflow_run\.head_branch/gu, JSON.stringify(ctx.headBranch ?? ''))
+        .replace(/github\.event\.workflow_run\.head_repository\.id/gu, String(ctx.headRepoId ?? 0))
+        .replace(/github\.repository_id/gu, String(ctx.repoId ?? 100))
+        .replace(/needs\.check-shell\.outputs\.should_build/gu, JSON.stringify(ctx.shouldBuild ?? 'true'));
+      return Boolean(Function(`"use strict"; return (${expr});`)());
+    };
+    for (const jobName of ['check-shell', 'build-macos', 'build-windows', 'publish-r2'] as const) {
+      const gate = parsed.jobs[jobName].if;
+      // Fork PR naming its branch "dev" or "master" MUST be blocked
+      expect(evalWorkflowRunGate(gate, {
+        eventName: 'workflow_run', conclusion: 'success', upstreamEvent: 'pull_request', headBranch: 'dev', headRepoId: 999, repoId: 100,
+      }), `${jobName} must reject fork PR`).toBe(false);
+      // Same-repo PR from a branch named "dev" MUST be blocked (pull_request does not publish R2 artifacts)
+      expect(evalWorkflowRunGate(gate, {
+        eventName: 'workflow_run', conclusion: 'success', upstreamEvent: 'pull_request', headBranch: 'dev', headRepoId: 100, repoId: 100,
+      }), `${jobName} must reject same-repo pull_request`).toBe(false);
+      // Failed CI push on dev MUST be blocked
+      expect(evalWorkflowRunGate(gate, {
+        eventName: 'workflow_run', conclusion: 'failure', upstreamEvent: 'push', headBranch: 'dev', headRepoId: 100, repoId: 100,
+      }), `${jobName} must reject failed CI`).toBe(false);
+      // Non-release branch (e.g. repro/x) MUST be blocked
+      expect(evalWorkflowRunGate(gate, {
+        eventName: 'workflow_run', conclusion: 'success', upstreamEvent: 'push', headBranch: 'repro/x', headRepoId: 100, repoId: 100,
+      }), `${jobName} must reject non-release branch`).toBe(false);
+      // Legitimate push & workflow_dispatch on dev/master from same repo pass
+      for (const upstreamEvent of ['push', 'workflow_dispatch'] as const) {
+        for (const headBranch of ['dev', 'master'] as const) {
+          expect(evalWorkflowRunGate(gate, {
+            eventName: 'workflow_run', conclusion: 'success', upstreamEvent, headBranch, headRepoId: 100, repoId: 100,
+          }), `${jobName} should allow ${upstreamEvent} on ${headBranch}`).toBe(true);
+        }
+      }
+      // Direct workflow_dispatch and pc-app-v* tag pushes pass
+      expect(evalWorkflowRunGate(gate, { eventName: 'workflow_dispatch' })).toBe(true);
+      expect(evalWorkflowRunGate(gate, { eventName: 'push' })).toBe(true);
+    }
     expect(parsed.jobs['check-shell']['timeout-minutes']).toBeGreaterThan(0);
     expect(parsed.jobs['check-shell'].outputs).toMatchObject({
       channel: '${{ steps.check.outputs.channel }}',
@@ -1193,8 +1250,20 @@ Write-Output 'REMOVE_HELPER_OK'
     }
     const checkStep = parsed.jobs['check-shell'].steps?.find((s) => s.name === 'Compute shell hash and resolve build decision');
     expect(checkStep?.run).toContain('--release-manifest-url');
+    expect(checkStep?.run).toContain('--write-manifest');
     expect(checkStep?.run).toContain('github.event.workflow_run.head_branch');
     expect(checkStep?.run).toContain('github.event.workflow_run.head_sha');
+    for (const jobName of ['build-macos', 'build-windows'] as const) {
+      const steps = parsed.jobs[jobName].steps ?? [];
+      expect(steps.some((s) => s.name === 'Download release artifacts manifest snapshot')).toBe(true);
+      const edgeStep = steps.find((s) => s.name?.includes('controlled-node edge'));
+      const rtStep = steps.find((s) => s.name?.includes('daemon-runtime bundle'));
+      const verifyStep = steps.find((s) => s.name?.includes('bundle manifest hashes'));
+      expect(edgeStep?.run).toContain('--manifest-file');
+      expect(rtStep?.run).toContain('--manifest-file');
+      expect(verifyStep?.run).toContain('EDGE_BUNDLED_SHA256');
+      expect(verifyStep?.run).toContain('RUNTIME_BUNDLED_SHA256');
+    }
     const macBuildStep = parsed.jobs['build-macos'].steps?.find((s) => s.name?.includes('package macOS'));
     expect(macBuildStep?.env?.IMCODES_PC_APP_UPDATE_URL).toBe('${{ needs.check-shell.outputs.update_url }}');
     expect(macBuildStep?.run).toContain('--require-mlx');
@@ -1217,7 +1286,9 @@ Write-Output 'REMOVE_HELPER_OK'
 
     const publishStep = parsed.jobs['publish-r2'].steps?.find((s) => s.name === 'Generate shell-meta.json and sync latest PC App release to R2');
     expect(publishStep?.env?.R2_SUBPATH).toBe('${{ needs.check-shell.outputs.r2_subpath }}');
-    expect(publishStep?.env?.PC_APP_BUNDLED_ARTIFACTS_SHA256).toBe('${{ needs.check-shell.outputs.bundled_artifacts_sha256 }}');
+    expect(publishStep?.env?.PC_APP_CHECK_BUNDLED_SHA256).toBe('${{ needs.check-shell.outputs.bundled_artifacts_sha256 }}');
+    expect(publishStep?.env?.PC_APP_MACOS_BUNDLED_SHA256).toBe('${{ needs.build-macos.outputs.bundled_artifacts_sha256 }}');
+    expect(publishStep?.env?.PC_APP_WINDOWS_BUNDLED_SHA256).toBe('${{ needs.build-windows.outputs.bundled_artifacts_sha256 }}');
     expect(publishStep?.env?.PC_APP_COMMIT).toBe('${{ needs.check-shell.outputs.target_sha }}');
     expect(publishStep?.run).toContain('bundledArtifactsSha256');
     expect(publishStep?.run).toContain('AWS_REQUEST_CHECKSUM_CALCULATION="when_required"');
@@ -1261,6 +1332,7 @@ exit 0
       { mode: 0o755 },
     );
 
+    const sampleBundledSha = 'd'.repeat(64);
     const r2Env = {
       ...process.env,
       PATH: `${binDir}:${process.env.PATH ?? ''}`,
@@ -1271,9 +1343,45 @@ exit 0
       R2_PREFIX: '',
       PC_APP_VERSION: '0.1.0',
       PC_APP_SHELL_SHA256: 'abc',
+      PC_APP_CHECK_BUNDLED_SHA256: sampleBundledSha,
+      PC_APP_MACOS_BUNDLED_SHA256: sampleBundledSha,
+      PC_APP_WINDOWS_BUNDLED_SHA256: sampleBundledSha,
       PC_APP_COMMIT: 'deadbeef',
       R2_SYNC_RETRY_DELAY_SECONDS: '0',
     };
+    // Counterexample: mismatched macOS vs Windows manifest hashes fail closed before publishing
+    const mismatchArchRes = spawnSync('bash', ['-c', publishStep!.run!], {
+      cwd: r2Dir,
+      encoding: 'utf8',
+      env: { ...r2Env, PC_APP_WINDOWS_BUNDLED_SHA256: 'e'.repeat(64), FAIL_UNTIL_ATTEMPT: '0' },
+    });
+    expect(mismatchArchRes.status).not.toBe(0);
+    expect(mismatchArchRes.stderr).toContain('different manifests');
+
+    // Counterexample: check-shell snapshot drift fails closed before publishing
+    const driftCheckRes = spawnSync('bash', ['-c', publishStep!.run!], {
+      cwd: r2Dir,
+      encoding: 'utf8',
+      env: { ...r2Env, PC_APP_CHECK_BUNDLED_SHA256: 'f'.repeat(64), FAIL_UNTIL_ATTEMPT: '0' },
+    });
+    expect(driftCheckRes.status).not.toBe(0);
+    expect(driftCheckRes.stderr).toContain('drifted from check-shell snapshot');
+
+    // Recovery case: when check-shell failed open (PC_APP_CHECK_BUNDLED_SHA256=""), consistent macOS/Windows builds still publish and populate bundledArtifactsSha256
+    const recoveryCheckEnv = { ...r2Env, PC_APP_CHECK_BUNDLED_SHA256: '' };
+    const recoveryCheckRes = spawnSync('bash', ['-c', publishStep!.run!], {
+      cwd: r2Dir,
+      encoding: 'utf8',
+      env: { ...recoveryCheckEnv, FAIL_UNTIL_ATTEMPT: '0' },
+    });
+    expect(recoveryCheckRes.status, `recovery check-shell publish failed: ${recoveryCheckRes.stderr}`).toBe(0);
+    expect(JSON.parse(readFileSync(join(r2Dir, 'dist-pc-app-r2', 'shell-meta.json'), 'utf8'))).toMatchObject({
+      bundledArtifactsSha256: sampleBundledSha,
+      commit: 'deadbeef',
+    });
+
+    writeFileSync(awsLog, '');
+    rmSync(stateFile, { force: true });
     const recoverRes = spawnSync('bash', ['-c', publishStep!.run!], {
       cwd: r2Dir,
       encoding: 'utf8',
@@ -3818,5 +3926,130 @@ exit 0
     expect(verifiedWinPaths).toContain(join(winRes, 'daemon-runtime', 'node.exe'));
     expect(verifiedWinPaths).toContain(helperDllPath);
     expect(verifiedWinPaths).toContain(ptyNodePath);
+  });
+
+  it('binds --fetch-edge and --fetch-daemon-runtime to an immutable manifest snapshot even when remote R2 rolls mid-build', async () => {
+    const work = makeTempDir('imcodes-manifest-snapshot-');
+    const createArchive = async (name: string, ver: string) => {
+      const stage = join(work, `stage-${name}`);
+      mkdirSync(join(stage, 'bin'), { recursive: true });
+      mkdirSync(join(stage, 'package', 'dist', 'src'), { recursive: true });
+      writeFileSync(join(stage, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: ver }));
+      writeFileSync(join(stage, 'package', 'dist', 'src', 'index.js'), `// ${ver}\n`);
+      writeFileSync(join(stage, 'bin', 'node'), '#!/bin/sh\necho ok\n', { mode: 0o755 });
+      writeFileSync(join(stage, 'bin', 'imcodes'), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${ver}"; fi\n`, { mode: 0o755 });
+      const archivePath = join(work, `${name}.tar.gz`);
+      await createArchiveFromDir(stage, archivePath, 'tar.gz');
+      const bytes = readFileSync(archivePath);
+      return { bytes, sha256: createHash('sha256').update(bytes).digest('hex'), sizeBytes: bytes.byteLength, fileName: `${name}.tar.gz` };
+    };
+
+    const rtArmV1 = await createArchive('rt-arm-v1', '2026.12.1-dev.1');
+    const rtX64V1 = await createArchive('rt-x64-v1', '2026.12.1-dev.1');
+    const rtArmV2 = await createArchive('rt-arm-v2', '2026.12.2-dev.2');
+    const edgeWinV1 = Buffer.from('MZ-edge-v1');
+    const edgeWinV1Sha = createHash('sha256').update(edgeWinV1).digest('hex');
+    const edgeWinV2 = Buffer.from('MZ-edge-v2');
+    const edgeWinV2Sha = createHash('sha256').update(edgeWinV2).digest('hex');
+
+    const manifestV1 = {
+      schemaVersion: 1,
+      version: '2026.12.1-dev.1',
+      artifacts: {
+        'node:win:x64:edge': {
+          version: '2026.12.1-dev.1', assetFilename: 'imcodes-edge-v1.exe', sha256: edgeWinV1Sha, sizeBytes: edgeWinV1.byteLength,
+        },
+        'node-macos-app:mac:universal:edge': {
+          version: '2026.12.1-dev.1', assetFilename: 'imcodes-node-macos-app-v1.zip', sha256: 'a'.repeat(64), sizeBytes: 10,
+        },
+        'daemon-runtime:win:x64': {
+          version: '2026.12.1-dev.1', assetFilename: 'rt-win-v1.zip', sha256: 'b'.repeat(64), sizeBytes: 10,
+        },
+        'daemon-runtime:mac:arm64': {
+          version: '2026.12.1-dev.1', relativePath: rtArmV1.fileName, assetFilename: rtArmV1.fileName, sha256: rtArmV1.sha256, sizeBytes: rtArmV1.sizeBytes,
+        },
+        'daemon-runtime:mac:x64': {
+          version: '2026.12.1-dev.1', relativePath: rtX64V1.fileName, assetFilename: rtX64V1.fileName, sha256: rtX64V1.sha256, sizeBytes: rtX64V1.sizeBytes,
+        },
+      },
+    };
+    const manifestV2 = {
+      ...manifestV1,
+      version: '2026.12.2-dev.2',
+      artifacts: {
+        ...manifestV1.artifacts,
+        'node:win:x64:edge': {
+          version: '2026.12.2-dev.2', assetFilename: 'imcodes-edge-v2.exe', sha256: edgeWinV2Sha, sizeBytes: edgeWinV2.byteLength,
+        },
+        'daemon-runtime:mac:arm64': {
+          version: '2026.12.2-dev.2', relativePath: rtArmV2.fileName, assetFilename: rtArmV2.fileName, sha256: rtArmV2.sha256, sizeBytes: rtArmV2.sizeBytes,
+        },
+      },
+    };
+
+    const snapshotPath = join(work, 'release-artifacts-manifest.snapshot.json');
+    writeFileSync(snapshotPath, JSON.stringify(manifestV1));
+    expect(parseBuildPcAppArgs(['--fetch-edge', '--manifest-file', snapshotPath]).manifestFile).toBe(resolve(snapshotPath));
+
+    // Simulate remote R2 rolling to manifestV2 right after check-shell saved snapshotPath!
+    const rollingFetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/release-artifacts-manifest.json')) {
+        return new Response(JSON.stringify(manifestV2), { status: 200 });
+      }
+      if (url.endsWith('/imcodes-edge-v1.exe')) {
+        return new Response(edgeWinV1, { status: 200 });
+      }
+      if (url.endsWith(`/${rtArmV1.fileName}`)) {
+        return new Response(rtArmV1.bytes, { status: 200 });
+      }
+      if (url.endsWith(`/${rtX64V1.fileName}`)) {
+        return new Response(rtX64V1.bytes, { status: 200 });
+      }
+      return new Response('', { status: 404, statusText: 'Not Found' });
+    }) as unknown as typeof fetch;
+
+    const fetchedEdge = await fetchVerifiedEdgeArtifactsForPcApp({
+      channel: 'dev',
+      platform: 'win32',
+      outDir: join(work, 'out-edge'),
+      manifestFile: snapshotPath,
+      fetchFn: rollingFetch,
+      retryDelayMs: 0,
+    });
+    const fetchedRuntime = await fetchVerifiedDaemonRuntimeFromR2({
+      channel: 'dev',
+      platform: 'darwin',
+      outDir: join(work, 'out-rt'),
+      manifestFile: snapshotPath,
+      fetchFn: rollingFetch,
+      hostPlatform: 'linux',
+      retryDelayMs: 0,
+    });
+    expect(fetchedEdge.sha256).toBe(edgeWinV1Sha);
+    expect(fetchedRuntime.version).toBe('2026.12.1-dev.1');
+    expect(fetchedEdge.bundledArtifactsSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(fetchedRuntime.bundledArtifactsSha256).toBe(fetchedEdge.bundledArtifactsSha256);
+    // Remote release-artifacts-manifest.json (v2) was never consulted when manifestFile was supplied
+    expect(rollingFetch.mock.calls.some(([url]) => String(url).endsWith('/release-artifacts-manifest.json'))).toBe(false);
+
+    // Without manifestFile (check-shell fail-open recovery), live fetch returns the v2 bundledArtifactsSha256
+    const liveEdge = await fetchVerifiedEdgeArtifactsForPcApp({
+      channel: 'dev',
+      platform: 'win32',
+      outDir: join(work, 'out-edge-live'),
+      fetchFn: vi.fn(async (url: string) => {
+        if (String(url).endsWith('/release-artifacts-manifest.json')) {
+          return new Response(JSON.stringify(manifestV2), { status: 200 });
+        }
+        if (String(url).endsWith('/imcodes-edge-v2.exe')) {
+          return new Response(edgeWinV2, { status: 200 });
+        }
+        return new Response('', { status: 404 });
+      }) as unknown as typeof fetch,
+      retryDelayMs: 0,
+    });
+    expect(liveEdge.sha256).toBe(edgeWinV2Sha);
+    expect(liveEdge.bundledArtifactsSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(liveEdge.bundledArtifactsSha256).not.toBe(fetchedEdge.bundledArtifactsSha256);
   });
 });

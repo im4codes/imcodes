@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -270,13 +270,38 @@ describe('pc-app-shell-hash', () => {
     delete incompleteManifest.artifacts['daemon-runtime:win:x64' as keyof typeof incompleteManifest.artifacts];
     expect(computeBundledArtifactsHash(incompleteManifest)).toBeNull();
 
-    // 6. CLI --release-manifest-url flag parsing and end-to-end execution
+    // 6. --write-manifest writes exact snapshot ONLY when manifest is valid, and leaves absent on fail-open
+    const snapDir = mkdtempSync(join(tmpdir(), 'imcodes-manifest-snap-'));
+    tempDirs.push(snapDir);
+    const validSnapPath = join(snapDir, 'nested', 'snapshot.json');
+    const failedSnapPath = join(snapDir, 'nested', 'failed.json');
+    await comparePcAppShellHash({
+      repoRoot: root,
+      compareUrl: 'https://dl.im.codes/dev/pc-app/shell-meta.json',
+      releaseManifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+      writeManifestPath: validSnapPath,
+      fetchFn: makeFetch({ shellSha256: localHash }, manifestA),
+    });
+    expect(JSON.parse(readFileSync(validSnapPath, 'utf8'))).toEqual(manifestA);
+
+    await comparePcAppShellHash({
+      repoRoot: root,
+      compareUrl: 'https://dl.im.codes/dev/pc-app/shell-meta.json',
+      releaseManifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+      writeManifestPath: failedSnapPath,
+      fetchFn: makeFetch({ shellSha256: localHash }, incompleteManifest),
+    });
+    expect(existsSync(failedSnapPath)).toBe(false);
+
+    // 7. CLI --release-manifest-url flag parsing and end-to-end execution
     const parsedArgs = parsePcAppShellHashArgs([
       '--repo-root', root,
       '--compare-url', 'https://dl.im.codes/dev/pc-app/shell-meta.json',
       '--release-manifest-url', 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+      '--write-manifest', validSnapPath,
     ]);
     expect(parsedArgs.releaseManifestUrl).toBe('https://dl.im.codes/dev/release-artifacts-manifest.json');
+    expect(parsedArgs.writeManifest).toBe(resolve(validSnapPath));
 
     const server = createServer((req, res) => {
       res.setHeader('content-type', 'application/json');

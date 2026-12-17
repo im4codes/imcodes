@@ -72,6 +72,7 @@ import {
 } from './daemon-runtime-artifacts.mjs';
 import { collectWindowsSignablePeFiles } from './build-daemon-runtime.mjs';
 import { normalizeNodeExeBuildVersion } from './node-exe-artifacts.mjs';
+import { computeBundledArtifactsHash } from './pc-app-shell-hash.mjs';
 import edgeTargets from '../shared/controlled-node-edge-targets.json' with { type: 'json' };
 import macosNodeAppConfig from '../shared/controlled-node-macos-app.json' with { type: 'json' };
 import {
@@ -128,6 +129,7 @@ export function parseBuildPcAppArgs(
     channel: '',
     r2Prefix: process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX?.trim() || process.env.R2_PREFIX?.trim() || '',
     r2BaseUrl: process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL?.trim() || '',
+    manifestFile: '',
     fetchEdge: false,
     fetchDaemonRuntime: false,
     allowBareEdgeNode: false,
@@ -165,6 +167,8 @@ export function parseBuildPcAppArgs(
       opts.r2Prefix = String(argv[++i]).trim();
     } else if (arg === '--r2-base-url' && argv[i + 1]) {
       opts.r2BaseUrl = String(argv[++i]).trim();
+    } else if (arg === '--manifest-file' && argv[i + 1]) {
+      opts.manifestFile = resolve(argv[++i]);
     } else if (arg === '--fetch-edge') {
       opts.fetchEdge = true;
     } else if (arg === '--fetch-daemon-runtime') {
@@ -1813,6 +1817,7 @@ async function fetchAndValidateReleaseArtifactsManifest({
   channel,
   baseUrl,
   r2Prefix,
+  manifestFile,
   env = process.env,
   fetchFn = fetch,
   retryDelayMs = 2000,
@@ -1836,8 +1841,11 @@ async function fetchAndValidateReleaseArtifactsManifest({
       `Invalid controlled-node R2 URL or prefix configuration (base=${String(effectiveBaseInput)}, prefix=${String(r2Prefix ?? env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX ?? '')})`,
     );
   }
-  const manifestUrl = `${channelBaseUrl}/${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME}`;
-  const manifestBuf = await fetchBufferWithRetries(fetchFn, manifestUrl, { retryDelayMs, timeoutMs });
+  const resolvedManifestFile = typeof manifestFile === 'string' && manifestFile.trim() ? resolve(manifestFile) : '';
+  const manifestUrl = resolvedManifestFile || `${channelBaseUrl}/${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME}`;
+  const manifestBuf = resolvedManifestFile
+    ? readFileSync(resolvedManifestFile)
+    : await fetchBufferWithRetries(fetchFn, manifestUrl, { retryDelayMs, timeoutMs });
   let manifest;
   try {
     manifest = JSON.parse(manifestBuf.toString('utf8'));
@@ -1881,6 +1889,7 @@ export async function fetchVerifiedDaemonRuntimeFromR2({
   outDir,
   baseUrl,
   r2Prefix,
+  manifestFile,
   env = process.env,
   fetchFn = fetch,
   execFn = execFileSync,
@@ -1909,11 +1918,13 @@ export async function fetchVerifiedDaemonRuntimeFromR2({
     channel,
     baseUrl,
     r2Prefix,
+    manifestFile,
     env,
     fetchFn,
     retryDelayMs,
     timeoutMs: manifestTimeoutMs,
   });
+  const bundledArtifactsSha256 = computeBundledArtifactsHash(manifest);
 
   const targets = {};
   for (const spec of targetSpecs) {
@@ -1974,6 +1985,7 @@ export async function fetchVerifiedDaemonRuntimeFromR2({
     channel,
     platform,
     manifestUrl,
+    bundledArtifactsSha256,
     version: targets[primaryTarget].version,
     daemonRuntimeDir: targets[primaryTarget].dir,
     ...(targets['darwin-x64'] ? { daemonRuntimeX64Dir: targets['darwin-x64'].dir } : {}),
@@ -1991,6 +2003,7 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
   outDir,
   baseUrl,
   r2Prefix,
+  manifestFile,
   env = process.env,
   allowBareEdgeFallback = false,
   fetchFn = fetch,
@@ -2008,10 +2021,12 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
     channel,
     baseUrl,
     r2Prefix,
+    manifestFile,
     env,
     fetchFn,
     retryDelayMs,
   });
+  const bundledArtifactsSha256 = computeBundledArtifactsHash(manifest);
 
   const downloadVerifiedEntry = async (key) => {
     const entry = manifest.artifacts[key];
@@ -2053,6 +2068,7 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
       channel,
       platform,
       manifestUrl,
+      bundledArtifactsSha256,
       edgeNodeExe: downloaded.destPath,
       version: downloaded.entry.version ?? manifest.version ?? '',
       sha256: downloaded.entry.sha256,
@@ -2111,6 +2127,7 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
     channel,
     platform,
     manifestUrl,
+    bundledArtifactsSha256,
     ...(edgeNodeApp ? { edgeNodeApp } : {}),
     ...(edgeNodeExe ? { edgeNodeExe } : {}),
     version: downloadedAppZip?.entry.version ?? manifest.version ?? '',
@@ -2987,6 +3004,7 @@ async function main() {
       outDir: opts.outDir,
       ...(opts.r2BaseUrl ? { baseUrl: opts.r2BaseUrl } : {}),
       ...(opts.r2Prefix ? { r2Prefix: opts.r2Prefix } : {}),
+      ...(opts.manifestFile ? { manifestFile: opts.manifestFile } : {}),
       allowBareEdgeFallback: Boolean(opts.allowBareEdgeNode),
     });
     process.stdout.write(`${JSON.stringify(fetched, null, 2)}\n`);
@@ -2999,6 +3017,7 @@ async function main() {
       outDir: opts.outDir,
       ...(opts.r2BaseUrl ? { baseUrl: opts.r2BaseUrl } : {}),
       ...(opts.r2Prefix ? { r2Prefix: opts.r2Prefix } : {}),
+      ...(opts.manifestFile ? { manifestFile: opts.manifestFile } : {}),
     });
     process.stdout.write(`${JSON.stringify(fetched, null, 2)}\n`);
     return;

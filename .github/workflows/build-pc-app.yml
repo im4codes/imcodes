@@ -28,7 +28,16 @@ env:
 jobs:
   check-shell:
     name: Check PC App Shell Hash
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    if: >-
+      ${{
+        github.event_name != 'workflow_run'
+        || (
+          github.event.workflow_run.conclusion == 'success'
+          && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+          && (github.event.workflow_run.head_branch == 'master' || github.event.workflow_run.head_branch == 'dev')
+          && github.event.workflow_run.head_repository.id == github.repository_id
+        )
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -97,7 +106,8 @@ jobs:
 
           COMPARE_JSON="$(node scripts/pc-app-shell-hash.mjs \
             --compare-url "${UPDATE_URL}/shell-meta.json" \
-            --release-manifest-url "${RELEASE_MANIFEST_URL}")"
+            --release-manifest-url "${RELEASE_MANIFEST_URL}" \
+            --write-manifest "${RUNNER_TEMP}/release-artifacts-manifest.json")"
           echo "Shell + bundle hash comparison (${CHANNEL}): $COMPARE_JSON"
           SHELL_SHA256="$(printf '%s' "$COMPARE_JSON" | node -e 'const fs=require("node:fs"); process.stdout.write(JSON.parse(fs.readFileSync(0,"utf8")).localHash)')"
           BUNDLED_ARTIFACTS_SHA256="$(printf '%s' "$COMPARE_JSON" | node -e 'const fs=require("node:fs"); process.stdout.write(JSON.parse(fs.readFileSync(0,"utf8")).bundledArtifactsHash ?? "")')"
@@ -133,12 +143,34 @@ jobs:
             echo "update_url=$UPDATE_URL"
             echo "target_sha=$TARGET_SHA"
           } >> "$GITHUB_OUTPUT"
+      - name: Upload release artifacts manifest snapshot
+        if: steps.check.outputs.should_build == 'true' && steps.check.outputs.bundled_artifacts_sha256 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts-manifest-snapshot
+          path: ${{ runner.temp }}/release-artifacts-manifest.json
+          if-no-files-found: error
+          retention-days: 1
 
   build-macos:
     name: PC App macOS (.pkg + .dmg + .zip)
     needs: check-shell
-    if: needs.check-shell.outputs.should_build == 'true'
+    if: >-
+      ${{
+        needs.check-shell.outputs.should_build == 'true'
+        && (
+          github.event_name != 'workflow_run'
+          || (
+            github.event.workflow_run.conclusion == 'success'
+            && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+            && (github.event.workflow_run.head_branch == 'master' || github.event.workflow_run.head_branch == 'dev')
+            && github.event.workflow_run.head_repository.id == github.repository_id
+          )
+        )
+      }}
     runs-on: macos-26
+    outputs:
+      bundled_artifacts_sha256: ${{ steps.resolve_bundle_sha.outputs.bundled_artifacts_sha256 }}
     concurrency:
       group: "${{ github.event_name == 'workflow_run' && format('build-pc-app-macos-{0}', github.event.workflow_run.head_branch) || format('build-pc-app-macos-{0}', github.run_id) }}"
       cancel-in-progress: false
@@ -199,17 +231,33 @@ jobs:
           if [ -n "${IMCODES_MACOS_INSTALLER_P12_BASE64:-}" ]; then
             node scripts/macos-release-signing.mjs import-installer >/dev/null
           fi
+      - name: Download release artifacts manifest snapshot
+        if: needs.check-shell.outputs.bundled_artifacts_sha256 != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts-manifest-snapshot
+          path: ${{ runner.temp }}/manifest-snapshot
       - name: Download and verify macOS controlled-node edge artifacts
+        id: fetch_edge
         env:
           CONTROLLED_NODE_ARTIFACT_R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+          EXPECTED_BUNDLED_SHA256: ${{ needs.check-shell.outputs.bundled_artifacts_sha256 }}
         run: |
           set -euo pipefail
-          node scripts/build-pc-app.mjs \
+          MANIFEST_ARGS=()
+          if [ -n "${EXPECTED_BUNDLED_SHA256:-}" ]; then
+            MANIFEST_ARGS=(--manifest-file "${RUNNER_TEMP}/manifest-snapshot/release-artifacts-manifest.json")
+          fi
+          FETCH_JSON="$(node scripts/build-pc-app.mjs \
             --fetch-edge \
             --channel "${{ needs.check-shell.outputs.channel }}" \
             --r2-prefix "${CONTROLLED_NODE_ARTIFACT_R2_PREFIX:-}" \
             --platform darwin \
-            --out-dir dist-node-exe/pc-app-edge
+            --out-dir dist-node-exe/pc-app-edge \
+            "${MANIFEST_ARGS[@]}")"
+          printf '%s\n' "$FETCH_JSON"
+          BUNDLED_SHA="$(printf '%s' "$FETCH_JSON" | node -e 'const fs=require("node:fs"); process.stdout.write(JSON.parse(fs.readFileSync(0,"utf8")).bundledArtifactsSha256 ?? "");')"
+          echo "bundled_artifacts_sha256=$BUNDLED_SHA" >> "$GITHUB_OUTPUT"
       - name: Write macOS notary API key
         env:
           IMCODES_MACOS_NOTARY_KEY_BASE64: ${{ secrets.IMCODES_MACOS_NOTARY_KEY_BASE64 }}
@@ -243,16 +291,47 @@ jobs:
           fi
           node scripts/build-macos-bundled-tmux.mjs --out-dir dist-node-exe/bundled-tmux-macos --src-cache "$HOME/.cache/imcodes-tmux-src"
       - name: Download and verify macOS arm64 and x64 daemon-runtime bundles
+        id: fetch_runtime
         env:
           CONTROLLED_NODE_ARTIFACT_R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+          EXPECTED_BUNDLED_SHA256: ${{ needs.check-shell.outputs.bundled_artifacts_sha256 }}
         run: |
           set -euo pipefail
-          node scripts/build-pc-app.mjs \
+          MANIFEST_ARGS=()
+          if [ -n "${EXPECTED_BUNDLED_SHA256:-}" ]; then
+            MANIFEST_ARGS=(--manifest-file "${RUNNER_TEMP}/manifest-snapshot/release-artifacts-manifest.json")
+          fi
+          FETCH_JSON="$(node scripts/build-pc-app.mjs \
             --fetch-daemon-runtime \
             --channel "${{ needs.check-shell.outputs.channel }}" \
             --r2-prefix "${CONTROLLED_NODE_ARTIFACT_R2_PREFIX:-}" \
             --platform darwin \
-            --out-dir dist-node-exe/pc-app-daemon-runtime
+            --out-dir dist-node-exe/pc-app-daemon-runtime \
+            "${MANIFEST_ARGS[@]}")"
+          printf '%s\n' "$FETCH_JSON"
+          BUNDLED_SHA="$(printf '%s' "$FETCH_JSON" | node -e 'const fs=require("node:fs"); process.stdout.write(JSON.parse(fs.readFileSync(0,"utf8")).bundledArtifactsSha256 ?? "");')"
+          echo "bundled_artifacts_sha256=$BUNDLED_SHA" >> "$GITHUB_OUTPUT"
+      - name: Verify consistent macOS bundle manifest hashes
+        id: resolve_bundle_sha
+        env:
+          EXPECTED_BUNDLED_SHA256: ${{ needs.check-shell.outputs.bundled_artifacts_sha256 }}
+          EDGE_BUNDLED_SHA256: ${{ steps.fetch_edge.outputs.bundled_artifacts_sha256 }}
+          RUNTIME_BUNDLED_SHA256: ${{ steps.fetch_runtime.outputs.bundled_artifacts_sha256 }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${EDGE_BUNDLED_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || ! [[ "${RUNTIME_BUNDLED_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "missing or invalid macOS bundledArtifactsSha256 (edge=${EDGE_BUNDLED_SHA256:-}, runtime=${RUNTIME_BUNDLED_SHA256:-})" >&2
+            exit 1
+          fi
+          if [ "$EDGE_BUNDLED_SHA256" != "$RUNTIME_BUNDLED_SHA256" ]; then
+            echo "macOS edge and daemon-runtime manifest drift detected ($EDGE_BUNDLED_SHA256 != $RUNTIME_BUNDLED_SHA256)" >&2
+            exit 1
+          fi
+          if [ -n "${EXPECTED_BUNDLED_SHA256:-}" ] && [ "$EDGE_BUNDLED_SHA256" != "$EXPECTED_BUNDLED_SHA256" ]; then
+            echo "macOS manifest drifted from check-shell snapshot ($EDGE_BUNDLED_SHA256 != $EXPECTED_BUNDLED_SHA256)" >&2
+            exit 1
+          fi
+          echo "bundled_artifacts_sha256=$EDGE_BUNDLED_SHA256" >> "$GITHUB_OUTPUT"
       - name: Build, sign, notarize (.app + .pkg), verify, and package macOS .pkg, .dmg & .zip
         env:
           IMCODES_BUILD_VERSION: ${{ needs.check-shell.outputs.version }}
@@ -295,8 +374,22 @@ jobs:
   build-windows:
     name: PC App Windows (.exe)
     needs: check-shell
-    if: needs.check-shell.outputs.should_build == 'true'
+    if: >-
+      ${{
+        needs.check-shell.outputs.should_build == 'true'
+        && (
+          github.event_name != 'workflow_run'
+          || (
+            github.event.workflow_run.conclusion == 'success'
+            && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+            && (github.event.workflow_run.head_branch == 'master' || github.event.workflow_run.head_branch == 'dev')
+            && github.event.workflow_run.head_repository.id == github.repository_id
+          )
+        )
+      }}
     runs-on: windows-2022
+    outputs:
+      bundled_artifacts_sha256: ${{ steps.resolve_bundle_sha.outputs.bundled_artifacts_sha256 }}
     timeout-minutes: 30
     env:
       AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -391,30 +484,78 @@ jobs:
           account: ${{ secrets.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
           endpoint: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
           profile: ${{ secrets.AZURE_ARTIFACT_SIGNING_PROFILE }}
+      - name: Download release artifacts manifest snapshot
+        if: needs.check-shell.outputs.bundled_artifacts_sha256 != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts-manifest-snapshot
+          path: ${{ runner.temp }}/manifest-snapshot
       - name: Download and verify Windows controlled-node edge binary
+        id: fetch_edge
         shell: bash
         env:
           CONTROLLED_NODE_ARTIFACT_R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+          EXPECTED_BUNDLED_SHA256: ${{ needs.check-shell.outputs.bundled_artifacts_sha256 }}
         run: |
           set -euo pipefail
-          node scripts/build-pc-app.mjs \
+          MANIFEST_ARGS=()
+          if [ -n "${EXPECTED_BUNDLED_SHA256:-}" ]; then
+            MANIFEST_ARGS=(--manifest-file "${RUNNER_TEMP}/manifest-snapshot/release-artifacts-manifest.json")
+          fi
+          FETCH_JSON="$(node scripts/build-pc-app.mjs \
             --fetch-edge \
             --channel "${{ needs.check-shell.outputs.channel }}" \
             --r2-prefix "${CONTROLLED_NODE_ARTIFACT_R2_PREFIX:-}" \
             --platform win32 \
-            --out-dir dist-node-exe/pc-app-edge
+            --out-dir dist-node-exe/pc-app-edge \
+            "${MANIFEST_ARGS[@]}")"
+          printf '%s\n' "$FETCH_JSON"
+          BUNDLED_SHA="$(printf '%s' "$FETCH_JSON" | node -e 'const fs=require("node:fs"); process.stdout.write(JSON.parse(fs.readFileSync(0,"utf8")).bundledArtifactsSha256 ?? "");')"
+          echo "bundled_artifacts_sha256=$BUNDLED_SHA" >> "$GITHUB_OUTPUT"
       - name: Download and verify Windows daemon-runtime bundle
+        id: fetch_runtime
         shell: bash
         env:
           CONTROLLED_NODE_ARTIFACT_R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+          EXPECTED_BUNDLED_SHA256: ${{ needs.check-shell.outputs.bundled_artifacts_sha256 }}
         run: |
           set -euo pipefail
-          node scripts/build-pc-app.mjs \
+          MANIFEST_ARGS=()
+          if [ -n "${EXPECTED_BUNDLED_SHA256:-}" ]; then
+            MANIFEST_ARGS=(--manifest-file "${RUNNER_TEMP}/manifest-snapshot/release-artifacts-manifest.json")
+          fi
+          FETCH_JSON="$(node scripts/build-pc-app.mjs \
             --fetch-daemon-runtime \
             --channel "${{ needs.check-shell.outputs.channel }}" \
             --r2-prefix "${CONTROLLED_NODE_ARTIFACT_R2_PREFIX:-}" \
             --platform win32 \
-            --out-dir dist-node-exe/pc-app-daemon-runtime
+            --out-dir dist-node-exe/pc-app-daemon-runtime \
+            "${MANIFEST_ARGS[@]}")"
+          printf '%s\n' "$FETCH_JSON"
+          BUNDLED_SHA="$(printf '%s' "$FETCH_JSON" | node -e 'const fs=require("node:fs"); process.stdout.write(JSON.parse(fs.readFileSync(0,"utf8")).bundledArtifactsSha256 ?? "");')"
+          echo "bundled_artifacts_sha256=$BUNDLED_SHA" >> "$GITHUB_OUTPUT"
+      - name: Verify consistent Windows bundle manifest hashes
+        id: resolve_bundle_sha
+        shell: bash
+        env:
+          EXPECTED_BUNDLED_SHA256: ${{ needs.check-shell.outputs.bundled_artifacts_sha256 }}
+          EDGE_BUNDLED_SHA256: ${{ steps.fetch_edge.outputs.bundled_artifacts_sha256 }}
+          RUNTIME_BUNDLED_SHA256: ${{ steps.fetch_runtime.outputs.bundled_artifacts_sha256 }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${EDGE_BUNDLED_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || ! [[ "${RUNTIME_BUNDLED_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "missing or invalid Windows bundledArtifactsSha256 (edge=${EDGE_BUNDLED_SHA256:-}, runtime=${RUNTIME_BUNDLED_SHA256:-})" >&2
+            exit 1
+          fi
+          if [ "$EDGE_BUNDLED_SHA256" != "$RUNTIME_BUNDLED_SHA256" ]; then
+            echo "Windows edge and daemon-runtime manifest drift detected ($EDGE_BUNDLED_SHA256 != $RUNTIME_BUNDLED_SHA256)" >&2
+            exit 1
+          fi
+          if [ -n "${EXPECTED_BUNDLED_SHA256:-}" ] && [ "$EDGE_BUNDLED_SHA256" != "$EXPECTED_BUNDLED_SHA256" ]; then
+            echo "Windows manifest drifted from check-shell snapshot ($EDGE_BUNDLED_SHA256 != $EXPECTED_BUNDLED_SHA256)" >&2
+            exit 1
+          fi
+          echo "bundled_artifacts_sha256=$EDGE_BUNDLED_SHA256" >> "$GITHUB_OUTPUT"
       - name: Build, sign, and verify Windows PC App .exe
         env:
           IMCODES_BUILD_VERSION: ${{ needs.check-shell.outputs.version }}
@@ -438,7 +579,19 @@ jobs:
   publish-r2:
     name: Publish PC App Auto-Update Feed to R2
     needs: [check-shell, build-macos, build-windows]
-    if: needs.check-shell.outputs.should_build == 'true'
+    if: >-
+      ${{
+        needs.check-shell.outputs.should_build == 'true'
+        && (
+          github.event_name != 'workflow_run'
+          || (
+            github.event.workflow_run.conclusion == 'success'
+            && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+            && (github.event.workflow_run.head_branch == 'master' || github.event.workflow_run.head_branch == 'dev')
+            && github.event.workflow_run.head_repository.id == github.repository_id
+          )
+        )
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -460,20 +613,32 @@ jobs:
           R2_SUBPATH: ${{ needs.check-shell.outputs.r2_subpath }}
           PC_APP_VERSION: ${{ needs.check-shell.outputs.version }}
           PC_APP_SHELL_SHA256: ${{ needs.check-shell.outputs.shell_sha256 }}
-          PC_APP_BUNDLED_ARTIFACTS_SHA256: ${{ needs.check-shell.outputs.bundled_artifacts_sha256 }}
+          PC_APP_CHECK_BUNDLED_SHA256: ${{ needs.check-shell.outputs.bundled_artifacts_sha256 }}
+          PC_APP_MACOS_BUNDLED_SHA256: ${{ needs.build-macos.outputs.bundled_artifacts_sha256 }}
+          PC_APP_WINDOWS_BUNDLED_SHA256: ${{ needs.build-windows.outputs.bundled_artifacts_sha256 }}
           PC_APP_COMMIT: ${{ needs.check-shell.outputs.target_sha }}
         run: |
           set -euo pipefail
           test -f dist-pc-app-r2/latest-mac.yml
           test -f dist-pc-app-r2/latest.yml
+          if ! [[ "${PC_APP_MACOS_BUNDLED_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || ! [[ "${PC_APP_WINDOWS_BUNDLED_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "missing or invalid build bundledArtifactsSha256 (macos=${PC_APP_MACOS_BUNDLED_SHA256:-}, windows=${PC_APP_WINDOWS_BUNDLED_SHA256:-})" >&2
+            exit 1
+          fi
+          if [ "$PC_APP_MACOS_BUNDLED_SHA256" != "$PC_APP_WINDOWS_BUNDLED_SHA256" ]; then
+            echo "macOS and Windows bundles consumed different manifests ($PC_APP_MACOS_BUNDLED_SHA256 != $PC_APP_WINDOWS_BUNDLED_SHA256)" >&2
+            exit 1
+          fi
+          if [ -n "${PC_APP_CHECK_BUNDLED_SHA256:-}" ] && [ "$PC_APP_MACOS_BUNDLED_SHA256" != "$PC_APP_CHECK_BUNDLED_SHA256" ]; then
+            echo "build manifest drifted from check-shell snapshot ($PC_APP_MACOS_BUNDLED_SHA256 != $PC_APP_CHECK_BUNDLED_SHA256)" >&2
+            exit 1
+          fi
           node -e '
             const fs = require("node:fs");
             const meta = {
               version: process.env.PC_APP_VERSION,
               shellSha256: process.env.PC_APP_SHELL_SHA256,
-              ...(process.env.PC_APP_BUNDLED_ARTIFACTS_SHA256
-                ? { bundledArtifactsSha256: process.env.PC_APP_BUNDLED_ARTIFACTS_SHA256 }
-                : {}),
+              bundledArtifactsSha256: process.env.PC_APP_MACOS_BUNDLED_SHA256,
               commit: process.env.PC_APP_COMMIT,
               updatedAt: new Date().toISOString(),
             };

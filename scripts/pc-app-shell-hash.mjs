@@ -11,7 +11,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -202,12 +202,14 @@ export async function comparePcAppShellHash({
   repoRoot = REPO_ROOT,
   compareUrl = DEFAULT_SHELL_META_URL,
   releaseManifestUrl = '',
+  writeManifestPath = '',
   fetchFn = fetch,
   timeoutMs = 10_000,
 } = {}) {
   const localHash = computePcAppShellHash({ repoRoot });
   const trimmedUrl = typeof compareUrl === 'string' ? compareUrl.trim() : '';
   const trimmedManifestUrl = typeof releaseManifestUrl === 'string' ? releaseManifestUrl.trim() : '';
+  const trimmedWriteManifestPath = typeof writeManifestPath === 'string' ? writeManifestPath.trim() : '';
   const withBundledFields = (base, bundledArtifactsHash, remoteBundledArtifactsHash) => (
     trimmedManifestUrl
       ? { ...base, bundledArtifactsHash, remoteBundledArtifactsHash }
@@ -219,6 +221,11 @@ export async function comparePcAppShellHash({
     try {
       const manifestBody = await fetchJsonWithTimeout(fetchFn, trimmedManifestUrl, timeoutMs);
       bundledArtifactsHash = computeBundledArtifactsHash(manifestBody);
+      if (bundledArtifactsHash && trimmedWriteManifestPath) {
+        const absManifestOut = resolve(trimmedWriteManifestPath);
+        mkdirSync(dirname(absManifestOut), { recursive: true });
+        writeFileSync(absManifestOut, `${JSON.stringify(manifestBody, null, 2)}\n`, 'utf8');
+      }
     } catch {
       bundledArtifactsHash = null;
     }
@@ -272,6 +279,7 @@ export function parsePcAppShellHashArgs(argv = process.argv.slice(2)) {
     repoRoot: REPO_ROOT,
     compareUrl: '',
     releaseManifestUrl: '',
+    writeManifest: '',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -279,6 +287,8 @@ export function parsePcAppShellHashArgs(argv = process.argv.slice(2)) {
       opts.compareUrl = String(argv[++i]).trim();
     } else if (arg === '--release-manifest-url' && argv[i + 1]) {
       opts.releaseManifestUrl = String(argv[++i]).trim();
+    } else if (arg === '--write-manifest' && argv[i + 1]) {
+      opts.writeManifest = resolve(argv[++i]);
     } else if (arg === '--repo-root' && argv[i + 1]) {
       opts.repoRoot = resolve(argv[++i]);
     } else {
@@ -295,6 +305,7 @@ async function main() {
       repoRoot: opts.repoRoot,
       compareUrl: opts.compareUrl,
       releaseManifestUrl: opts.releaseManifestUrl,
+      writeManifestPath: opts.writeManifest,
     });
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
