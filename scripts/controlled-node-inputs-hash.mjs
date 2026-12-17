@@ -123,6 +123,55 @@ const IGNORED_DIR_NAMES = new Set([
 ]);
 const IGNORED_FILE_NAMES = new Set(['.DS_Store', 'Thumbs.db']);
 const TEST_FILE_RE = /\.(?:test|spec)\.[^/]+$/i;
+
+/**
+ * Strictly server/web/desktop-shell-only `shared/*.ts` modules with zero runtime or direct
+ * controlled-node references. Never exclude `.h`/`.json` assets or modules used directly/transitively
+ * at runtime by controlled-node, edge, native, or packaging scripts.
+ */
+export const CONTROLLED_NODE_EXCLUDED_SHARED_FILES = new Set([
+  'shared/app-content-security-policy.ts',
+  'shared/auth-error-codes.ts',
+  'shared/auth-token-types.ts',
+  'shared/client-downloads.ts',
+  'shared/context-model-defaults.ts',
+  'shared/cookie-names.ts',
+  'shared/core-lane-status.ts',
+  'shared/daemon-auth.ts',
+  'shared/daemon-stats.ts',
+  'shared/email-auth.ts',
+  'shared/enterprise-contract.ts',
+  'shared/html-preview.ts',
+  'shared/live-activity.ts',
+  'shared/machine-group-invalidation.ts',
+  'shared/mcp-tool-surface-budget.ts',
+  'shared/memory-retention.ts',
+  'shared/oauth-config.ts',
+  'shared/p2p-workflow-library.ts',
+  'shared/p2p-workflow-projection.ts',
+  'shared/p2p-workflow-prompt.ts',
+  'shared/p2p-workflow-redaction.ts',
+  'shared/passkey-desktop.ts',
+  'shared/password-rules.ts',
+  'shared/pc-voice-global.ts',
+  'shared/postgres-json-safe.ts',
+  'shared/provider-config-import.ts',
+  'shared/remote-desktop-app.ts',
+  'shared/remote-voice.ts',
+  'shared/resource-events.ts',
+  'shared/self-learning.ts',
+  'shared/server-icon-label.ts',
+  'shared/server-url.ts',
+  'shared/synced-preference.ts',
+  'shared/theme.ts',
+  'shared/third-party-notices.ts',
+  'shared/transport-queue-reducer.ts',
+  'shared/tts-config.ts',
+  'shared/user-status.ts',
+  'shared/voice-recognition.ts',
+  'shared/webrtc-connectivity.ts',
+  'shared/workspace-aggregate.ts',
+]);
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const COMMIT_RE = /^[0-9a-f]{40}$/i;
 const VERSION_RE = /^[0-9]+(?:\.[0-9]+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/;
@@ -145,7 +194,9 @@ function walkDirFiles(absRoot, relDir, out) {
     } else if (entry.isFile()) {
       if (IGNORED_FILE_NAMES.has(entry.name)) continue;
       if (TEST_FILE_RE.test(entry.name)) continue;
-      out.push(`${relDir}/${entry.name}`);
+      const relPath = `${relDir}/${entry.name}`;
+      if (CONTROLLED_NODE_EXCLUDED_SHARED_FILES.has(relPath)) continue;
+      out.push(relPath);
     }
   }
 }

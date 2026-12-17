@@ -1,13 +1,17 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, posix, resolve } from 'node:path';
+import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 // @ts-expect-error ESM script module
 import {
   collectControlledNodeInputFiles,
   compareControlledNodeInputsHash,
   computeControlledNodeInputsHash,
+  CONTROLLED_NODE_EXCLUDED_SHARED_FILES,
+  CONTROLLED_NODE_INPUT_DIRS,
+  CONTROLLED_NODE_INPUT_FILES,
   REPO_ROOT,
 } from '../../scripts/controlled-node-inputs-hash.mjs';
 
@@ -274,5 +278,179 @@ describe('controlled-node-inputs-hash', () => {
     const parsed = JSON.parse(compareStdout);
     expect(parsed.changed).toBe(true);
     expect(parsed.localHash).toBe(stdoutHash);
+  });
+
+  it('excludes verified web/server-only shared modules and guards against direct or transitive runtime references', () => {
+    const jsLikeRe = /\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/i;
+    const textLikeRe = /\.(?:json|rs|c|cc|cpp|h|hpp|m|mm|swift|cs|sh|ps1|yml|yaml|toml|gradle|xml|html|md|txt)$/i;
+    const skipDirs = new Set(['node_modules', '.git', 'dist', 'target', '.build', '.gradle', 'coverage', 'test', 'tests', '__tests__']);
+
+    const walkFiles = (relDir: string, out: string[] = []): string[] => {
+      const absDir = join(REPO_ROOT, relDir);
+      if (!existsSync(absDir) || !statSync(absDir).isDirectory()) return out;
+      for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          if (!skipDirs.has(entry.name)) walkFiles(`${relDir}/${entry.name}`, out);
+        } else if (entry.isFile() && !/\.(?:test|spec)\.[^/]+$/i.test(entry.name)) {
+          out.push(`${relDir}/${entry.name}`);
+        }
+      }
+      return out;
+    };
+
+    const allSharedFiles = walkFiles('shared');
+    const sharedSet = new Set(allSharedFiles);
+    const collectAllAstRefs = (relFile: string): Array<{ spec: string; typeOnly: boolean }> => {
+      const code = readFileSync(join(REPO_ROOT, relFile), 'utf8');
+      const sf = ts.createSourceFile(relFile, code, ts.ScriptTarget.Latest, true);
+      const refs: Array<{ spec: string; typeOnly: boolean }> = [];
+      const visit = (node: ts.Node) => {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+          const clause = node.importClause;
+          const typeOnly = Boolean(
+            clause
+            && (clause.isTypeOnly
+              || (!clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings)
+                && clause.namedBindings.elements.length > 0
+                && clause.namedBindings.elements.every((el) => el.isTypeOnly))),
+          );
+          refs.push({ spec: node.moduleSpecifier.text, typeOnly });
+        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+          const typeOnly = Boolean(
+            node.isTypeOnly
+            || (node.exportClause && ts.isNamedExports(node.exportClause)
+              && node.exportClause.elements.length > 0
+              && node.exportClause.elements.every((el) => el.isTypeOnly)),
+          );
+          refs.push({ spec: node.moduleSpecifier.text, typeOnly });
+        } else if (ts.isCallExpression(node)) {
+          if (node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
+            refs.push({ spec: node.arguments[0].text, typeOnly: false });
+          } else if (ts.isIdentifier(node.expression) && node.expression.text === 'require' && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
+            refs.push({ spec: node.arguments[0].text, typeOnly: false });
+          } else {
+            const strArgs = node.arguments.filter(ts.isStringLiteral).map((arg) => arg.text);
+            const sharedIdx = strArgs.indexOf('shared');
+            if (sharedIdx >= 0 && sharedIdx + 1 < strArgs.length) {
+              refs.push({ spec: `shared/${strArgs.slice(sharedIdx + 1).join('/')}`, typeOnly: false });
+            }
+          }
+        } else if (ts.isStringLiteralLike(node) && (node.text.includes('shared/') || node.text.startsWith('@shared/'))) {
+          refs.push({ spec: node.text, typeOnly: false });
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+      return refs;
+    };
+
+    const resolveSharedSpec = (fromFile: string, spec: string): string[] => {
+      const candidates: string[] = [];
+      if (spec.startsWith('@shared/')) {
+        const sub = spec.slice('@shared/'.length).replace(/\.(?:js|mjs|cjs|ts|tsx|mts|cts)$/, '');
+        candidates.push(`shared/${sub}.ts`, `shared/${sub}.tsx`, `shared/${sub}.json`, `shared/${sub}`);
+      } else if (spec.includes('shared/')) {
+        const tail = spec.slice(spec.indexOf('shared/') + 'shared/'.length);
+        const sub = tail.replace(/\.(?:js|mjs|cjs|ts|tsx|mts|cts)$/, '');
+        candidates.push(`shared/${tail}`, `shared/${sub}.ts`, `shared/${sub}.tsx`, `shared/${sub}.json`);
+      } else if (fromFile.startsWith('shared/') && (spec.startsWith('./') || spec.startsWith('../'))) {
+        const norm = posix.normalize(posix.join(posix.dirname(fromFile), spec));
+        const sub = norm.replace(/\.(?:js|mjs|cjs|ts|tsx|mts|cts)$/, '');
+        candidates.push(norm, `${sub}.ts`, `${sub}.tsx`, `${sub}.json`);
+      }
+      return candidates.filter((candidate) => sharedSet.has(candidate));
+    };
+
+    const excludedSet = CONTROLLED_NODE_EXCLUDED_SHARED_FILES as Set<string>;
+    expect(excludedSet.size).toBeGreaterThanOrEqual(35);
+    expect(excludedSet.has('shared/live-activity.ts')).toBe(true);
+    expect(excludedSet.has('shared/workspace-aggregate.ts')).toBe(true);
+
+    const collected = new Set(collectControlledNodeInputFiles(REPO_ROOT));
+    expect(collected.has('shared/aidesk-local-ui-i18n.h')).toBe(true);
+    expect(collected.has('shared/controlled-node-abi-profiles.json')).toBe(true);
+    expect(collected.has('shared/controlled-node-capabilities.ts')).toBe(true);
+    expect(collected.has('shared/machine-terminal.ts')).toBe(true);
+    expect(collected.has('shared/aidesk-favicon-generated.ts')).toBe(true);
+
+    for (const rel of excludedSet) {
+      expect(rel.startsWith('shared/')).toBe(true);
+      expect(rel.endsWith('.ts')).toBe(true);
+      expect(sharedSet.has(rel)).toBe(true);
+      expect(collected.has(rel)).toBe(false);
+    }
+
+    const coveredRoots = [
+      ...(CONTROLLED_NODE_INPUT_DIRS as readonly string[]).filter((d) => d !== 'shared').flatMap((d) => walkFiles(d)),
+      ...(CONTROLLED_NODE_INPUT_FILES as readonly string[]).filter((f) => existsSync(join(REPO_ROOT, f)) && statSync(join(REPO_ROOT, f)).isFile()),
+      ...walkFiles('apps/pc-app/src'),
+      ...walkFiles('apps/pc-app/scripts'),
+    ];
+
+    const directReferencedShared = new Set<string>();
+    for (const rootFile of coveredRoots) {
+      if (jsLikeRe.test(rootFile)) {
+        for (const { spec } of collectAllAstRefs(rootFile)) {
+          for (const target of resolveSharedSpec(rootFile, spec)) {
+            directReferencedShared.add(target);
+            expect(excludedSet.has(target), `${rootFile} directly references excluded ${target}`).toBe(false);
+          }
+        }
+      } else if (textLikeRe.test(rootFile)) {
+        const text = readFileSync(join(REPO_ROOT, rootFile), 'utf8');
+        for (const candidate of allSharedFiles) {
+          const stem = basename(candidate, '.ts');
+          const base = basename(candidate);
+          if (text.includes(candidate) || text.includes(base) || (candidate.endsWith('.ts') && text.includes(`shared/${stem}`))) {
+            directReferencedShared.add(candidate);
+            expect(excludedSet.has(candidate), `${rootFile} text-references excluded ${candidate}`).toBe(false);
+          }
+        }
+      }
+    }
+
+    // Transitive runtime closure within shared/ (value imports/exports/dynamic imports only; erased `import type` excluded)
+    const runtimeReachable = new Set<string>(directReferencedShared);
+    const queue = [...directReferencedShared];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (!jsLikeRe.test(current)) continue;
+      for (const { spec, typeOnly } of collectAllAstRefs(current)) {
+        if (typeOnly) continue;
+        for (const target of resolveSharedSpec(current, spec)) {
+          expect(excludedSet.has(target), `${current} transitively runtime-imports excluded ${target}`).toBe(false);
+          if (!runtimeReachable.has(target)) {
+            runtimeReachable.add(target);
+            queue.push(target);
+          }
+        }
+      }
+    }
+  });
+
+  it('keeps hash unchanged when excluded shared modules change while hashing native headers and used shared files', () => {
+    const root = createFixtureRepo();
+    const extraFiles: Record<string, string> = {
+      'shared/aidesk-local-ui-i18n.h': '#define UI_STR "v1"\n',
+      'shared/live-activity.ts': 'export const la = 1;\n',
+      'shared/workspace-aggregate.ts': 'export const wa = 1;\n',
+    };
+    for (const [rel, content] of Object.entries(extraFiles)) {
+      writeFileSync(join(root, rel), content, 'utf8');
+    }
+
+    const collected = collectControlledNodeInputFiles(root);
+    expect(collected).toContain('shared/aidesk-local-ui-i18n.h');
+    expect(collected).toContain('shared/controlled-node-abi.ts');
+    expect(collected).not.toContain('shared/live-activity.ts');
+    expect(collected).not.toContain('shared/workspace-aggregate.ts');
+
+    const baseline = computeControlledNodeInputsHash({ repoRoot: root });
+    writeFileSync(join(root, 'shared/live-activity.ts'), 'export const la = 2;\n', 'utf8');
+    writeFileSync(join(root, 'shared/workspace-aggregate.ts'), 'export const wa = 2;\n', 'utf8');
+    expect(computeControlledNodeInputsHash({ repoRoot: root })).toBe(baseline);
+
+    writeFileSync(join(root, 'shared/aidesk-local-ui-i18n.h'), '#define UI_STR "v2"\n', 'utf8');
+    expect(computeControlledNodeInputsHash({ repoRoot: root })).not.toBe(baseline);
   });
 });

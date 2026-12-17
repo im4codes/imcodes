@@ -1,10 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, posix, resolve } from 'node:path';
+import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 // @ts-expect-error ESM script module
 import {
+  ANDROID_EXCLUDED_SHARED_FILES,
+  ANDROID_INPUT_DIRS,
+  ANDROID_INPUT_FILES,
   collectAndroidInputFiles,
   compareAndroidInputsHash,
   computeAndroidInputsHash,
@@ -219,5 +223,162 @@ describe('android-inputs-hash', () => {
     ).trim();
     expect(seededHash).toMatch(/^[0-9a-f]{64}$/);
     expect(seededHash).not.toBe(stdoutHash);
+  });
+
+  it('excludes verified non-mobile shared modules while keeping web/mobile modules hashed and unreferenced by excluded set', () => {
+    const jsLikeRe = /\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/i;
+    const textLikeRe = /\.(?:json|sh|ps1|yml|yaml|toml|gradle|xml|html|md|txt|kt|java|swift|m|mm|h)$/i;
+    const skipDirs = new Set(['node_modules', '.git', 'dist', 'build', '.build', '.gradle', '.idea', 'coverage', 'test', 'tests', '__tests__']);
+
+    const walkFiles = (relDir: string, out: string[] = []): string[] => {
+      const absDir = join(REPO_ROOT, relDir);
+      if (!existsSync(absDir) || !statSync(absDir).isDirectory()) return out;
+      for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          if (!skipDirs.has(entry.name)) walkFiles(`${relDir}/${entry.name}`, out);
+        } else if (entry.isFile() && !/\.(?:test|spec)\.[^/]+$/i.test(entry.name)) {
+          out.push(`${relDir}/${entry.name}`);
+        }
+      }
+      return out;
+    };
+
+    const allSharedFiles = walkFiles('shared');
+    const sharedSet = new Set(allSharedFiles);
+    const collectAstSpecs = (relFile: string): string[] => {
+      const code = readFileSync(join(REPO_ROOT, relFile), 'utf8');
+      const sf = ts.createSourceFile(relFile, code, ts.ScriptTarget.Latest, true);
+      const specs: string[] = [];
+      const visit = (node: ts.Node) => {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+          specs.push(node.moduleSpecifier.text);
+        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+          specs.push(node.moduleSpecifier.text);
+        } else if (ts.isCallExpression(node)) {
+          if (node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
+            specs.push(node.arguments[0].text);
+          } else if (ts.isIdentifier(node.expression) && node.expression.text === 'require' && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
+            specs.push(node.arguments[0].text);
+          } else {
+            const strArgs = node.arguments.filter(ts.isStringLiteral).map((arg) => arg.text);
+            const sharedIdx = strArgs.indexOf('shared');
+            if (sharedIdx >= 0 && sharedIdx + 1 < strArgs.length) {
+              specs.push(`shared/${strArgs.slice(sharedIdx + 1).join('/')}`);
+            }
+          }
+        } else if (ts.isStringLiteralLike(node) && (node.text.includes('shared/') || node.text.startsWith('@shared/'))) {
+          specs.push(node.text);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+      return specs;
+    };
+
+    const resolveSharedSpec = (fromFile: string, spec: string): string[] => {
+      const candidates: string[] = [];
+      if (spec.startsWith('@shared/')) {
+        const sub = spec.slice('@shared/'.length).replace(/\.(?:js|mjs|cjs|ts|tsx|mts|cts)$/, '');
+        candidates.push(`shared/${sub}.ts`, `shared/${sub}.tsx`, `shared/${sub}.json`, `shared/${sub}`);
+      } else if (spec.includes('shared/')) {
+        const tail = spec.slice(spec.indexOf('shared/') + 'shared/'.length);
+        const sub = tail.replace(/\.(?:js|mjs|cjs|ts|tsx|mts|cts)$/, '');
+        candidates.push(`shared/${tail}`, `shared/${sub}.ts`, `shared/${sub}.tsx`, `shared/${sub}.json`);
+      } else if (fromFile.startsWith('shared/') && (spec.startsWith('./') || spec.startsWith('../'))) {
+        const norm = posix.normalize(posix.join(posix.dirname(fromFile), spec));
+        const sub = norm.replace(/\.(?:js|mjs|cjs|ts|tsx|mts|cts)$/, '');
+        candidates.push(norm, `${sub}.ts`, `${sub}.tsx`, `${sub}.json`);
+      }
+      return candidates.filter((candidate) => sharedSet.has(candidate));
+    };
+
+    const excludedSet = ANDROID_EXCLUDED_SHARED_FILES as Set<string>;
+    expect(excludedSet.size).toBeGreaterThanOrEqual(100);
+    expect(excludedSet.has('shared/live-activity.ts')).toBe(false);
+    expect(excludedSet.has('shared/workspace-aggregate.ts')).toBe(false);
+    expect(excludedSet.has('shared/client-downloads.ts')).toBe(false);
+
+    const collected = new Set(collectAndroidInputFiles(REPO_ROOT));
+    expect(collected.has('shared/live-activity.ts')).toBe(true);
+    expect(collected.has('shared/workspace-aggregate.ts')).toBe(true);
+    expect(collected.has('shared/client-downloads.ts')).toBe(true);
+    expect(collected.has('shared/locale-default-servers.ts')).toBe(true);
+
+    for (const rel of excludedSet) {
+      expect(rel.startsWith('shared/')).toBe(true);
+      expect(rel.endsWith('.ts')).toBe(true);
+      expect(sharedSet.has(rel)).toBe(true);
+      expect(collected.has(rel)).toBe(false);
+    }
+
+    const coveredRoots = [
+      ...(ANDROID_INPUT_DIRS as readonly string[]).filter((d) => d !== 'shared').flatMap((d) => walkFiles(d)),
+      ...walkFiles('packages'),
+      ...(ANDROID_INPUT_FILES as readonly string[]).filter((f) => existsSync(join(REPO_ROOT, f)) && statSync(join(REPO_ROOT, f)).isFile()),
+    ];
+
+    const reachableShared = new Set<string>();
+    for (const rootFile of coveredRoots) {
+      if (jsLikeRe.test(rootFile)) {
+        for (const spec of collectAstSpecs(rootFile)) {
+          for (const target of resolveSharedSpec(rootFile, spec)) {
+            reachableShared.add(target);
+            expect(excludedSet.has(target), `${rootFile} directly references excluded ${target}`).toBe(false);
+          }
+        }
+      } else if (textLikeRe.test(rootFile)) {
+        const text = readFileSync(join(REPO_ROOT, rootFile), 'utf8');
+        for (const candidate of allSharedFiles) {
+          const stem = basename(candidate, '.ts');
+          const base = basename(candidate);
+          if (text.includes(candidate) || text.includes(base) || (candidate.endsWith('.ts') && text.includes(`shared/${stem}`))) {
+            reachableShared.add(candidate);
+            expect(excludedSet.has(candidate), `${rootFile} text-references excluded ${candidate}`).toBe(false);
+          }
+        }
+      }
+    }
+
+    // Full transitive closure within shared/ (both value and type imports/exports)
+    const queue = [...reachableShared];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (!jsLikeRe.test(current)) continue;
+      for (const spec of collectAstSpecs(current)) {
+        for (const target of resolveSharedSpec(current, spec)) {
+          expect(excludedSet.has(target), `${current} transitively imports excluded ${target}`).toBe(false);
+          if (!reachableShared.has(target)) {
+            reachableShared.add(target);
+            queue.push(target);
+          }
+        }
+      }
+    }
+  });
+
+  it('keeps hash unchanged when excluded server/daemon shared modules change while hashing web/mobile shared modules', () => {
+    const root = createFixtureRepo();
+    const extraFiles: Record<string, string> = {
+      'shared/live-activity.ts': 'export const live = 1;\n',
+      'shared/daemon-r2-package.ts': 'export const r2 = 1;\n',
+      'shared/controlled-node-install.ts': 'export const cni = 1;\n',
+    };
+    for (const [rel, content] of Object.entries(extraFiles)) {
+      writeFileSync(join(root, rel), content, 'utf8');
+    }
+
+    const collected = collectAndroidInputFiles(root);
+    expect(collected).toContain('shared/live-activity.ts');
+    expect(collected).toContain('shared/locale-default-servers.ts');
+    expect(collected).not.toContain('shared/daemon-r2-package.ts');
+    expect(collected).not.toContain('shared/controlled-node-install.ts');
+
+    const baseline = computeAndroidInputsHash({ repoRoot: root });
+    writeFileSync(join(root, 'shared/daemon-r2-package.ts'), 'export const r2 = 2;\n', 'utf8');
+    writeFileSync(join(root, 'shared/controlled-node-install.ts'), 'export const cni = 2;\n', 'utf8');
+    expect(computeAndroidInputsHash({ repoRoot: root })).toBe(baseline);
+
+    writeFileSync(join(root, 'shared/live-activity.ts'), 'export const live = 2;\n', 'utf8');
+    expect(computeAndroidInputsHash({ repoRoot: root })).not.toBe(baseline);
   });
 });
