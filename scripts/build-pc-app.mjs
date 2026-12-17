@@ -21,6 +21,7 @@ import {
   constants as fsConstants,
   copyFileSync,
   cpSync,
+  createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -38,6 +39,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import {
@@ -62,7 +64,15 @@ import {
   selectDeveloperIdSigningIdentity,
   signInstallerPackage,
 } from './macos-release-signing.mjs';
-import { resolvePlatformCommand } from './daemon-runtime-artifacts.mjs';
+import {
+  extractArchiveToDir,
+  parseDaemonRuntimeTarget,
+  removeDirForceSync,
+  resolvePlatformCommand,
+} from './daemon-runtime-artifacts.mjs';
+import { collectWindowsSignablePeFiles } from './build-daemon-runtime.mjs';
+import { normalizeNodeExeBuildVersion } from './node-exe-artifacts.mjs';
+import edgeTargets from '../shared/controlled-node-edge-targets.json' with { type: 'json' };
 import macosNodeAppConfig from '../shared/controlled-node-macos-app.json' with { type: 'json' };
 import {
   CONTROLLED_NODE_ARTIFACT_ASSETS,
@@ -72,9 +82,12 @@ import {
 } from '../shared/controlled-node-release-manifest.ts';
 import { CONTROLLED_NODE_ABI_EDGE } from '../shared/controlled-node-abi.ts';
 import {
+  DAEMON_R2_CHANNEL_DEV,
+  DAEMON_R2_CHANNEL_MASTER,
   DEFAULT_DAEMON_R2_BASE_URL,
   resolveControlledNodeR2ChannelBaseUrl,
 } from '../shared/daemon-r2-package.ts';
+import { parseImcodesVersion } from '../shared/imcodes-version.ts';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -116,6 +129,7 @@ export function parseBuildPcAppArgs(
     r2Prefix: process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX?.trim() || process.env.R2_PREFIX?.trim() || '',
     r2BaseUrl: process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL?.trim() || '',
     fetchEdge: false,
+    fetchDaemonRuntime: false,
     allowBareEdgeNode: false,
     requireDaemonRuntime: false,
     requireEdgeNode: false,
@@ -153,6 +167,8 @@ export function parseBuildPcAppArgs(
       opts.r2BaseUrl = String(argv[++i]).trim();
     } else if (arg === '--fetch-edge') {
       opts.fetchEdge = true;
+    } else if (arg === '--fetch-daemon-runtime') {
+      opts.fetchDaemonRuntime = true;
     } else if (arg === '--allow-bare-edge-node') {
       opts.allowBareEdgeNode = true;
     } else if (arg === '--tmux-dir' && argv[i + 1]) {
@@ -205,6 +221,9 @@ export function parseBuildPcAppArgs(
   }
   if ((opts.requireSign || opts.requireNotarize) && opts.allowBareEdgeNode) {
     throw new Error('--allow-bare-edge-node cannot be combined with --require-sign or --require-notarize');
+  }
+  if (opts.fetchEdge && opts.fetchDaemonRuntime) {
+    throw new Error('--fetch-edge cannot be combined with --fetch-daemon-runtime');
   }
   return opts;
 }
@@ -798,7 +817,7 @@ function runWindowsSigningScript(
   );
 }
 
-function validateDaemonRuntimeLayout(daemonRuntimeDir, platform) {
+export function assertBundledDaemonRuntimeLayout(daemonRuntimeDir, platform) {
   const absDir = resolve(daemonRuntimeDir);
   if (!existsSync(absDir) || !statSync(absDir).isDirectory()) {
     throw new Error(`Bundled daemon-runtime directory missing at ${absDir}`);
@@ -825,6 +844,8 @@ function validateDaemonRuntimeLayout(daemonRuntimeDir, platform) {
   }
   return { absDir, entry, nodePath, imcodesCli };
 }
+
+const validateDaemonRuntimeLayout = assertBundledDaemonRuntimeLayout;
 
 function stageBundledDaemonRuntime({
   platform,
@@ -1247,6 +1268,9 @@ export function verifyPackagedMacosApp(
   }
   if (daemonRuntime?.nodePath) {
     execFn('codesign', ['--verify', '--strict', '--verbose=2', daemonRuntime.nodePath], { stdio: 'pipe' });
+    for (const machOFile of collectDaemonRuntimeMachOFiles(join(daemonRuntime.daemonRuntimeDir, 'package'), daemonRuntime.daemonRuntimeDir)) {
+      execFn('codesign', ['--verify', '--strict', '--verbose=2', machOFile], { stdio: 'pipe' });
+    }
   }
   execFn('codesign', ['--verify', '--deep', '--strict', '--verbose=2', absApp], { stdio: 'pipe' });
 
@@ -1303,6 +1327,7 @@ export function verifyPackagedWindowsDir(
     requireWinAsr = false,
     requireEdgeNode = false,
     requireDaemonRuntime = false,
+    requireSign = false,
     platform = process.platform,
     execFn = execFileSync,
     env = process.env,
@@ -1422,10 +1447,14 @@ export function verifyPackagedWindowsDir(
   }
 
   const windowsSigning = resolveWindowsSigningConfig(env);
+  const daemonRuntimePeFiles = daemonRuntime?.daemonRuntimeDir
+    ? collectWindowsSignablePeFiles(daemonRuntime.daemonRuntimeDir)
+    : [];
   const extraVerifyArtifacts = [
     ...(bundledEdgePresent ? [bundledEdgeExe] : []),
-    ...(daemonRuntime?.nodePath ? [daemonRuntime.nodePath] : []),
+    ...daemonRuntimePeFiles,
   ];
+  const effectiveExpectedSha256 = expectedSignerSha256 || (windowsSigning?.mode === 'pfx' ? windowsSigning.sha256 : '');
   if (windowsSigning?.mode === 'azure') {
     const toVerify = [appExe, bundledDaemon, ...extraVerifyArtifacts, ...(installerExePath ? [resolve(installerExePath)] : [])];
     for (const artifact of toVerify) {
@@ -1438,7 +1467,7 @@ export function verifyPackagedWindowsDir(
         { execFn, env, purpose: 'Windows signature verification' },
       );
     }
-  } else if (expectedSignerSha256) {
+  } else if (effectiveExpectedSha256) {
     const toVerify = [appExe, bundledDaemon, ...extraVerifyArtifacts, ...(installerExePath ? [resolve(installerExePath)] : [])];
     for (const artifact of toVerify) {
       runWindowsSigningScript(
@@ -1448,11 +1477,15 @@ export function verifyPackagedWindowsDir(
           '-ArtifactPath',
           artifact,
           '-ExpectedSignerSha256',
-          expectedSignerSha256,
+          effectiveExpectedSha256,
         ],
         { execFn, env, purpose: 'Windows signature verification' },
       );
     }
+  } else if (requireSign) {
+    throw new Error(
+      'Windows release signing configuration (Azure Artifact Signing or PFX) is required for Authenticode verification (--require-sign)',
+    );
   }
 
   return {
@@ -1545,6 +1578,30 @@ function validateSafeArtifactFilename(raw) {
   return raw;
 }
 
+export function validateSafeArtifactRelativePath(rawRelativePath, fallbackAssetFilename) {
+  if (rawRelativePath === undefined) {
+    return validateSafeArtifactFilename(fallbackAssetFilename);
+  }
+  if (
+    typeof rawRelativePath !== 'string'
+    || !rawRelativePath
+    || rawRelativePath.startsWith('/')
+    || rawRelativePath.endsWith('/')
+    || rawRelativePath.includes('\\')
+    || rawRelativePath.includes('\0')
+  ) {
+    throw new Error(`Unsafe controlled-node artifact relativePath in manifest: ${String(rawRelativePath)}`);
+  }
+  const segments = rawRelativePath.split('/');
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..')) {
+    throw new Error(`Unsafe controlled-node artifact relativePath in manifest: ${String(rawRelativePath)}`);
+  }
+  for (const seg of segments) {
+    validateSafeArtifactFilename(seg);
+  }
+  return segments.join('/');
+}
+
 function validateHttpsArtifactBaseUrl(rawBase) {
   let parsed;
   try {
@@ -1558,11 +1615,15 @@ function validateHttpsArtifactBaseUrl(rawBase) {
   return parsed.toString().replace(/\/+$/u, '');
 }
 
-async function fetchBufferWithRetries(fetchFn, url, { maxAttempts = 3, retryDelayMs = 2000 } = {}) {
+async function fetchBufferWithRetries(fetchFn, url, { maxAttempts = 3, retryDelayMs = 2000, timeoutMs = 30_000 } = {}) {
   let lastError;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller && timeoutMs > 0
+      ? setTimeout(() => controller.abort(new Error(`Timed out fetching ${url} after ${timeoutMs}ms`)), timeoutMs)
+      : null;
     try {
-      const res = await fetchFn(url);
+      const res = await fetchFn(url, controller ? { signal: controller.signal } : undefined);
       if (!res || !res.ok) {
         throw new Error(`HTTP ${res?.status ?? 'unknown'} fetching ${url}`);
       }
@@ -1573,11 +1634,294 @@ async function fetchBufferWithRetries(fetchFn, url, { maxAttempts = 3, retryDela
       if (attempt < maxAttempts && retryDelayMs > 0) {
         await new Promise((r) => setTimeout(r, attempt * retryDelayMs));
       }
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   }
   throw new Error(
     `Failed to fetch ${url} after ${maxAttempts} attempts: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
   );
+}
+
+async function fetchStreamToFileWithRetries(
+  fetchFn,
+  url,
+  destPath,
+  {
+    maxAttempts = 3,
+    retryDelayMs = 2000,
+    timeoutMs = 300_000,
+    expectedSize = null,
+    expectedSha256 = '',
+  } = {},
+) {
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller && timeoutMs > 0
+      ? setTimeout(() => controller.abort(new Error(`Timed out fetching ${url} after ${timeoutMs}ms`)), timeoutMs)
+      : null;
+    let writeStream = null;
+    let streamError = null;
+    try {
+      const res = await fetchFn(url, controller ? { signal: controller.signal } : undefined);
+      if (!res || !res.ok) {
+        throw new Error(`HTTP ${res?.status ?? 'unknown'} fetching ${url}`);
+      }
+      const hash = createHash('sha256');
+      let byteLength = 0;
+      mkdirSync(dirname(destPath), { recursive: true });
+      writeStream = createWriteStream(destPath);
+      writeStream.on('error', (err) => {
+        streamError = err;
+      });
+      const writeChunk = async (chunk) => {
+        if (streamError) throw streamError;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        byteLength += buf.byteLength;
+        hash.update(buf);
+        if (!writeStream.write(buf)) {
+          await new Promise((resolveDrain, rejectDrain) => {
+            const onDrain = () => {
+              cleanup();
+              resolveDrain();
+            };
+            const onError = (err) => {
+              cleanup();
+              rejectDrain(err);
+            };
+            const cleanup = () => {
+              writeStream?.off('drain', onDrain);
+              writeStream?.off('error', onError);
+            };
+            writeStream.once('drain', onDrain);
+            writeStream.once('error', onError);
+          });
+        }
+        if (streamError) throw streamError;
+      };
+
+      if (res.body && typeof res.body.getReader === 'function') {
+        const nodeStream = Readable.fromWeb(res.body);
+        for await (const chunk of nodeStream) {
+          await writeChunk(chunk);
+        }
+      } else if (res.body && typeof res.body[Symbol.asyncIterator] === 'function') {
+        for await (const chunk of res.body) {
+          await writeChunk(chunk);
+        }
+      } else if (typeof res.arrayBuffer === 'function') {
+        const buf = Buffer.from(await res.arrayBuffer());
+        await writeChunk(buf);
+      } else {
+        throw new Error(`Response body missing when fetching ${url}`);
+      }
+
+      if (streamError) throw streamError;
+      await new Promise((resolveEnd, rejectEnd) => {
+        writeStream.once('error', rejectEnd);
+        writeStream.end(() => resolveEnd());
+      });
+      writeStream = null;
+      if (streamError) throw streamError;
+
+      if (expectedSize !== null && byteLength !== expectedSize) {
+        throw new Error(`Size mismatch for ${basename(destPath)}: expected ${expectedSize} bytes, got ${byteLength}`);
+      }
+      const actualSha = hash.digest('hex');
+      if (expectedSha256 && actualSha !== expectedSha256) {
+        throw new Error(`SHA-256 mismatch for ${basename(destPath)}: expected ${expectedSha256}, got ${actualSha}`);
+      }
+      return { byteLength, sha256: actualSha };
+    } catch (err) {
+      if (writeStream) {
+        writeStream.destroy();
+        writeStream = null;
+      }
+      rmSync(destPath, { force: true });
+      lastError = err;
+      if (attempt < maxAttempts && retryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, attempt * retryDelayMs));
+      }
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+  throw new Error(
+    `Failed to fetch ${url} after ${maxAttempts} attempts: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+  );
+}
+
+async function fetchAndValidateReleaseArtifactsManifest({
+  channel,
+  baseUrl,
+  r2Prefix,
+  env = process.env,
+  fetchFn = fetch,
+  retryDelayMs = 2000,
+  timeoutMs = 30_000,
+}) {
+  if (channel !== DAEMON_R2_CHANNEL_DEV && channel !== DAEMON_R2_CHANNEL_MASTER) {
+    throw new Error(
+      `Invalid release artifact channel: ${String(channel)} (expected ${DAEMON_R2_CHANNEL_DEV} or ${DAEMON_R2_CHANNEL_MASTER})`,
+    );
+  }
+  const effectiveBaseInput = baseUrl ?? env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL ?? DEFAULT_DAEMON_R2_BASE_URL;
+  validateHttpsArtifactBaseUrl(effectiveBaseInput);
+  const channelBaseUrl = resolveControlledNodeR2ChannelBaseUrl({
+    channel,
+    baseUrl: effectiveBaseInput,
+    r2Prefix,
+    env,
+  });
+  if (!channelBaseUrl) {
+    throw new Error(
+      `Invalid controlled-node R2 URL or prefix configuration (base=${String(effectiveBaseInput)}, prefix=${String(r2Prefix ?? env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX ?? '')})`,
+    );
+  }
+  const manifestUrl = `${channelBaseUrl}/${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME}`;
+  const manifestBuf = await fetchBufferWithRetries(fetchFn, manifestUrl, { retryDelayMs, timeoutMs });
+  let manifest;
+  try {
+    manifest = JSON.parse(manifestBuf.toString('utf8'));
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${manifestUrl}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (
+    !manifest
+    || manifest.schemaVersion !== CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION
+    || !manifest.artifacts
+    || typeof manifest.artifacts !== 'object'
+    || Array.isArray(manifest.artifacts)
+  ) {
+    throw new Error(`Malformed ${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME} at ${manifestUrl}`);
+  }
+  return { channelBaseUrl, manifestUrl, manifest };
+}
+
+function validateCalVerDaemonRuntimeVersion(rawVersion, key, manifestUrl) {
+  const trimmed = typeof rawVersion === 'string' ? rawVersion.trim() : '';
+  if (!trimmed) {
+    throw new Error(`Missing version for ${key} in ${manifestUrl}`);
+  }
+  const normalized = normalizeNodeExeBuildVersion(trimmed);
+  const parsed = parseImcodesVersion(normalized);
+  if (!parsed || parsed.major < 2020) {
+    throw new Error(
+      `Invalid daemon-runtime release version for ${key} in ${manifestUrl}: ${normalized} (expected CalVer release)`,
+    );
+  }
+  return normalized;
+}
+
+/**
+ * Stream-download, SHA-256/size-verify, extract, and validate official CalVer `daemon-runtime`
+ * bundles from R2 `release-artifacts-manifest.json` (`dev` or `master` channel).
+ */
+export async function fetchVerifiedDaemonRuntimeFromR2({
+  channel,
+  platform,
+  outDir,
+  baseUrl,
+  r2Prefix,
+  env = process.env,
+  fetchFn = fetch,
+  execFn = execFileSync,
+  hostPlatform = process.platform,
+  retryDelayMs = 2000,
+  manifestTimeoutMs = 30_000,
+  requestTimeoutMs = 300_000,
+}) {
+  const targetSpecs = platform === 'darwin'
+    ? [
+      { os: edgeTargets.MACOS.os, arch: edgeTargets.LINUX_ARM64.arch, target: 'darwin-arm64' },
+      { os: edgeTargets.MACOS.os, arch: edgeTargets.LINUX_X64.arch, target: 'darwin-x64' },
+    ]
+    : platform === 'win32'
+      ? [{ os: edgeTargets.WIN_X64.os, arch: edgeTargets.LINUX_X64.arch, target: 'win32-x64' }]
+      : platform === 'linux'
+        ? [{ os: edgeTargets.LINUX_X64.os, arch: edgeTargets.LINUX_X64.arch, target: 'linux-x64' }]
+        : null;
+  if (!targetSpecs) {
+    throw new Error(`Unsupported daemon-runtime platform: ${String(platform)}`);
+  }
+
+  const absOutDir = resolve(outDir);
+  mkdirSync(absOutDir, { recursive: true });
+  const { channelBaseUrl, manifestUrl, manifest } = await fetchAndValidateReleaseArtifactsManifest({
+    channel,
+    baseUrl,
+    r2Prefix,
+    env,
+    fetchFn,
+    retryDelayMs,
+    timeoutMs: manifestTimeoutMs,
+  });
+
+  const targets = {};
+  for (const spec of targetSpecs) {
+    const targetMeta = parseDaemonRuntimeTarget(spec.target);
+    const key = controlledNodeReleaseArtifactEntryKey({
+      asset: CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME,
+      os: spec.os,
+      arch: spec.arch,
+    });
+    const entry = manifest.artifacts[key];
+    if (!entry || typeof entry !== 'object') {
+      throw new Error(`Missing ${key} in ${manifestUrl}`);
+    }
+    const version = validateCalVerDaemonRuntimeVersion(entry.version, key, manifestUrl);
+    const relPath = validateSafeArtifactRelativePath(entry.relativePath, entry.assetFilename);
+    const expectedSha = typeof entry.sha256 === 'string' ? entry.sha256.trim().toLowerCase() : '';
+    const expectedSize = Number(entry.sizeBytes);
+    if (!/^[0-9a-f]{64}$/u.test(expectedSha) || !Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
+      throw new Error(`Invalid checksum metadata for manifest key ${key}`);
+    }
+
+    const archiveUrl = `${channelBaseUrl}/${relPath}`;
+    const tmpArchivePath = join(absOutDir, `.${spec.target}.${targetMeta.archiveFormat}.tmp`);
+    const extractDir = join(absOutDir, spec.target);
+    try {
+      await fetchStreamToFileWithRetries(fetchFn, archiveUrl, tmpArchivePath, {
+        retryDelayMs,
+        timeoutMs: requestTimeoutMs,
+        expectedSize,
+        expectedSha256: expectedSha,
+      });
+      removeDirForceSync(extractDir);
+      mkdirSync(extractDir, { recursive: true });
+      extractArchiveToDir(tmpArchivePath, targetMeta.archiveFormat, extractDir, {
+        platform: hostPlatform,
+        execFileSyncImpl: execFn,
+        env,
+      });
+      assertBundledDaemonRuntimeLayout(extractDir, platform);
+    } catch (err) {
+      removeDirForceSync(extractDir);
+      throw err;
+    } finally {
+      rmSync(tmpArchivePath, { force: true });
+    }
+
+    targets[spec.target] = {
+      dir: extractDir,
+      version,
+      sha256: expectedSha,
+      sizeBytes: expectedSize,
+      relativePath: relPath,
+    };
+  }
+
+  const primaryTarget = targetSpecs[0].target;
+  return {
+    channel,
+    platform,
+    manifestUrl,
+    version: targets[primaryTarget].version,
+    daemonRuntimeDir: targets[primaryTarget].dir,
+    ...(targets['darwin-x64'] ? { daemonRuntimeX64Dir: targets['darwin-x64'].dir } : {}),
+    targets,
+  };
 }
 
 /**
@@ -1598,43 +1942,19 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
   verifyBundleSignature = hostPlatform === 'darwin',
   retryDelayMs = 2000,
 }) {
-  if (channel !== 'dev' && channel !== 'master') {
-    throw new Error(`Invalid edge artifact channel: ${String(channel)} (expected dev or master)`);
-  }
   if (platform !== 'darwin' && platform !== 'win32') {
     throw new Error(`Unsupported edge artifact platform: ${String(platform)}`);
   }
   const absOutDir = resolve(outDir);
   mkdirSync(absOutDir, { recursive: true });
-  const effectiveBaseInput = baseUrl ?? env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL ?? DEFAULT_DAEMON_R2_BASE_URL;
-  validateHttpsArtifactBaseUrl(effectiveBaseInput);
-  const channelBaseUrl = resolveControlledNodeR2ChannelBaseUrl({
+  const { channelBaseUrl, manifestUrl, manifest } = await fetchAndValidateReleaseArtifactsManifest({
     channel,
-    baseUrl: effectiveBaseInput,
+    baseUrl,
     r2Prefix,
     env,
+    fetchFn,
+    retryDelayMs,
   });
-  if (!channelBaseUrl) {
-    throw new Error(
-      `Invalid controlled-node R2 URL or prefix configuration (base=${String(effectiveBaseInput)}, prefix=${String(r2Prefix ?? env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX ?? '')})`,
-    );
-  }
-  const manifestUrl = `${channelBaseUrl}/${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME}`;
-  const manifestBuf = await fetchBufferWithRetries(fetchFn, manifestUrl, { retryDelayMs });
-  let manifest;
-  try {
-    manifest = JSON.parse(manifestBuf.toString('utf8'));
-  } catch (err) {
-    throw new Error(`Invalid JSON in ${manifestUrl}: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  if (
-    !manifest
-    || manifest.schemaVersion !== CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION
-    || !manifest.artifacts
-    || typeof manifest.artifacts !== 'object'
-  ) {
-    throw new Error(`Malformed release-artifacts-manifest.json at ${manifestUrl}`);
-  }
 
   const downloadVerifiedEntry = async (key) => {
     const entry = manifest.artifacts[key];
@@ -2124,9 +2444,42 @@ function filesAreByteIdentical(aPath, bPath) {
   return Buffer.compare(readFileSync(aPath), readFileSync(bPath)) === 0;
 }
 
-function signMergedMacosMachO(filePath, { entitlementsPath, execFn = execFileSync, env = process.env } = {}) {
+function collectDaemonRuntimeMachOFiles(searchDir, runtimeRoot) {
+  if (!existsSync(searchDir)) return [];
+  const cuHelperRoot = `${join(runtimeRoot, 'package', 'dist', 'computer-use-helper')}/`;
+  const results = [];
+  const stack = [searchDir];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    for (const name of readdirSync(cur).sort()) {
+      const fullPath = join(cur, name);
+      if (fullPath.startsWith(cuHelperRoot)) continue;
+      const lst = lstatSync(fullPath);
+      if (lst.isSymbolicLink()) continue;
+      if (lst.isDirectory()) {
+        stack.push(fullPath);
+      } else if (lst.isFile() && isMachOBinaryHeader(fullPath)) {
+        results.push(fullPath);
+      }
+    }
+  }
+  return results.sort();
+}
+
+function signMergedMacosMachO(
+  filePath,
+  { entitlementsPath, requireSign = false, execFn = execFileSync, env = process.env } = {},
+) {
   const identity = env.IMCODES_MACOS_SIGNING_IDENTITY?.trim() ?? '';
+  if (identity && !/^[a-f0-9]{40}$/i.test(identity)) {
+    throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a 40-character SHA-1 hex fingerprint');
+  }
   if (!identity) {
+    if (requireSign) {
+      throw new Error(
+        `Developer ID signing identity (IMCODES_MACOS_SIGNING_IDENTITY) is required to sign ${filePath} (--require-sign)`,
+      );
+    }
     execFn('codesign', ['--force', '--sign', '-', filePath], { stdio: 'pipe' });
     return;
   }
@@ -2147,6 +2500,49 @@ function signMergedMacosMachO(filePath, { entitlementsPath, execFn = execFileSyn
   }
 }
 
+function readMachOArchs(filePath, execFn = execFileSync) {
+  const raw = String(execFn('lipo', ['-archs', filePath], { encoding: 'utf8', stdio: 'pipe' }) ?? '').trim();
+  if (!raw) {
+    throw new Error(`lipo -archs returned empty architectures for ${filePath}`);
+  }
+  return raw.split(/\s+/u).filter(Boolean);
+}
+
+function mergeMachOBinaryWithLipo(dstChild, srcChild, { execFn = execFileSync } = {}) {
+  const dstArchs = readMachOArchs(dstChild, execFn);
+  const srcArchs = readMachOArchs(srcChild, execFn);
+  const dstSet = new Set(dstArchs);
+  const missingArchs = [...new Set(srcArchs.filter((arch) => !dstSet.has(arch)))];
+  if (missingArchs.length === 0) {
+    return false;
+  }
+
+  const hasOverlap = srcArchs.some((arch) => dstSet.has(arch));
+  const tmpFat = `${dstChild}.universal.tmp`;
+  const sliceTmps = [];
+  try {
+    let inputs;
+    if (!hasOverlap) {
+      inputs = [dstChild, srcChild];
+    } else {
+      for (const arch of missingArchs) {
+        const sliceTmp = `${dstChild}.${arch}.slice.tmp`;
+        sliceTmps.push(sliceTmp);
+        execFn('lipo', ['-thin', arch, srcChild, '-output', sliceTmp], { stdio: 'pipe' });
+      }
+      inputs = [dstChild, ...sliceTmps];
+    }
+    execFn('lipo', ['-create', ...inputs, '-output', tmpFat], { stdio: 'pipe' });
+    renameSync(tmpFat, dstChild);
+    return true;
+  } finally {
+    rmSync(tmpFat, { force: true });
+    for (const sliceTmp of sliceTmps) {
+      rmSync(sliceTmp, { force: true });
+    }
+  }
+}
+
 /**
  * Merge `darwin-arm64` and `darwin-x64` staged `daemon-runtime` directories into a single
  * relocatable directory tree suitable for a macOS Universal `.app` bundle.
@@ -2155,6 +2551,7 @@ export function mergeUniversalMacosDaemonRuntime({
   arm64Dir,
   x64Dir,
   outDir,
+  requireSign = false,
   execFn = execFileSync,
   env = process.env,
 }) {
@@ -2193,19 +2590,28 @@ export function mergeUniversalMacosDaemonRuntime({
       }
       if (filesAreByteIdentical(dstChild, srcChild)) continue;
       if (isMachOBinaryHeader(dstChild) && isMachOBinaryHeader(srcChild)) {
-        const tmpFat = `${dstChild}.universal.tmp`;
-        execFn('lipo', ['-create', dstChild, srcChild, '-output', tmpFat], { stdio: 'pipe' });
-        renameSync(tmpFat, dstChild);
-        chmodSync(dstChild, (lst.mode & 0o111) !== 0 ? 0o755 : 0o644);
-        signMergedMacosMachO(dstChild, {
-          ...(relPosix === 'bin/node' ? { entitlementsPath } : {}),
-          execFn,
-          env,
-        });
+        if (mergeMachOBinaryWithLipo(dstChild, srcChild, { execFn })) {
+          chmodSync(dstChild, (lst.mode & 0o111) !== 0 ? 0o755 : 0o644);
+        }
       }
     }
   };
   walk(absX64, '');
+
+  // Sign every embedded Mach-O inside-out (package addons/dylibs/spawn-helper first, bin/node last with entitlements).
+  for (const machOFile of collectDaemonRuntimeMachOFiles(join(absOut, 'package'), absOut)) {
+    signMergedMacosMachO(machOFile, { requireSign, execFn, env });
+  }
+  const mergedNodePath = join(absOut, 'bin', 'node');
+  if (existsSync(mergedNodePath) && isMachOBinaryHeader(mergedNodePath)) {
+    signMergedMacosMachO(mergedNodePath, {
+      entitlementsPath,
+      requireSign,
+      execFn,
+      env,
+    });
+  }
+
   validateDaemonRuntimeLayout(absOut, 'darwin');
   return absOut;
 }
@@ -2242,6 +2648,7 @@ function ensureBuiltDaemonRuntime(opts, deps = {}) {
         arm64Dir: opts.daemonRuntimeDir,
         x64Dir: opts.daemonRuntimeX64Dir,
         outDir: mergedDir,
+        requireSign: Boolean(opts.requireSign),
         execFn,
         env,
       });
@@ -2260,6 +2667,7 @@ function ensureBuiltDaemonRuntime(opts, deps = {}) {
       arm64Dir,
       x64Dir,
       outDir: mergedDir,
+      requireSign: Boolean(opts.requireSign),
       execFn,
       env,
     });
@@ -2317,6 +2725,7 @@ export async function runBuildPcApp(opts, deps = {}) {
       requireWinAsr: Boolean(opts.requireWinAsr),
       requireEdgeNode: Boolean(opts.requireEdgeNode),
       requireDaemonRuntime: Boolean(opts.requireDaemonRuntime),
+      requireSign: Boolean(opts.requireSign),
       platform: hostPlatform,
       ...(deps.execFn ? { execFn: deps.execFn } : {}),
       ...(deps.env ? { env: deps.env } : {}),
@@ -2490,6 +2899,7 @@ export async function runBuildPcApp(opts, deps = {}) {
     requireWinAsr: Boolean(opts.requireWinAsr),
     requireEdgeNode: Boolean(opts.requireEdgeNode),
     requireDaemonRuntime: Boolean(opts.requireDaemonRuntime || staged.daemonRuntimeDir),
+    requireSign: Boolean(opts.requireSign),
     platform: hostPlatform,
     ...(deps.execFn ? { execFn: deps.execFn } : {}),
     env: deps.env ?? childEnv,
@@ -2512,6 +2922,17 @@ async function main() {
       ...(opts.r2BaseUrl ? { baseUrl: opts.r2BaseUrl } : {}),
       ...(opts.r2Prefix ? { r2Prefix: opts.r2Prefix } : {}),
       allowBareEdgeFallback: Boolean(opts.allowBareEdgeNode),
+    });
+    process.stdout.write(`${JSON.stringify(fetched, null, 2)}\n`);
+    return;
+  }
+  if (opts.fetchDaemonRuntime) {
+    const fetched = await fetchVerifiedDaemonRuntimeFromR2({
+      channel: opts.channel,
+      platform: opts.platform,
+      outDir: opts.outDir,
+      ...(opts.r2BaseUrl ? { baseUrl: opts.r2BaseUrl } : {}),
+      ...(opts.r2Prefix ? { r2Prefix: opts.r2Prefix } : {}),
     });
     process.stdout.write(`${JSON.stringify(fetched, null, 2)}\n`);
     return;

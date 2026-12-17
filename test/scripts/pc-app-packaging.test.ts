@@ -52,6 +52,7 @@ import {
 } from '../../apps/pc-app/electron-builder.config.mjs';
 // @ts-expect-error ESM script module
 import {
+  assertBundledDaemonRuntimeLayout,
   buildLinuxSpeechHelper,
   buildMacosPcAppPkg,
   buildMacosSpeechHelper,
@@ -59,6 +60,7 @@ import {
   buildPcAppNodeExeEnv,
   buildWindowsSpeechHelper,
   DEFAULT_SPEECH_MLX_PKG_DIR,
+  fetchVerifiedDaemonRuntimeFromR2,
   fetchVerifiedEdgeArtifactsForPcApp,
   mergeUniversalMacosDaemonRuntime,
   parseBuildPcAppArgs,
@@ -69,11 +71,14 @@ import {
   runBuildPcApp,
   stagePcAppResources,
   updateMacosLatestYamlWithPkg,
+  validateSafeArtifactRelativePath,
   verifyPackagedDaemonRuntime,
   verifyPackagedLinuxDir,
   verifyPackagedMacosApp,
   verifyPackagedWindowsDir,
 } from '../../scripts/build-pc-app.mjs';
+// @ts-expect-error ESM script module
+import { createArchiveFromDir } from '../../scripts/daemon-runtime-artifacts.mjs';
 // @ts-expect-error ESM script module
 import {
   renderLocaleServersIni,
@@ -3098,7 +3103,10 @@ exit 0
       outDir: join(work, 'uni-merged'),
       execFn: (cmd: string, args: string[]) => {
         uniCalls.push({ cmd, args });
-        if (cmd === 'lipo') {
+        if (cmd === 'lipo' && args[0] === '-archs') {
+          return args[1] === join(work, 'uni-merged', 'bin', 'node') ? 'arm64\n' : 'x86_64\n';
+        }
+        if (cmd === 'lipo' && args[0] === '-create') {
           const outIdx = args.indexOf('-output');
           writeFileSync(args[outIdx + 1]!, Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00]), { mode: 0o755 });
         }
@@ -3143,10 +3151,531 @@ exit 0
     );
 
     const wfRaw = readFileSync('.github/workflows/build-pc-app.yml', 'utf8');
-    expect(wfRaw).toContain('scripts/build-daemon-runtime.mjs');
-    expect(wfRaw).toContain('--daemon-runtime-dir dist-node-exe/pc-app-daemon-runtime-arm64');
-    expect(wfRaw).toContain('--daemon-runtime-x64-dir dist-node-exe/pc-app-daemon-runtime-x64');
-    expect(wfRaw).toContain('--daemon-runtime-dir dist-node-exe/pc-app-daemon-runtime-win32-x64');
+    expect(wfRaw).not.toContain('scripts/build-daemon-runtime.mjs');
+    expect(wfRaw).toContain('--fetch-daemon-runtime');
+    expect(wfRaw).toContain('--daemon-runtime-dir dist-node-exe/pc-app-daemon-runtime/darwin-arm64');
+    expect(wfRaw).toContain('--daemon-runtime-x64-dir dist-node-exe/pc-app-daemon-runtime/darwin-x64');
+    expect(wfRaw).toContain('--daemon-runtime-dir dist-node-exe/pc-app-daemon-runtime/win32-x64');
     expect(wfRaw).toContain('--require-daemon-runtime');
+    expect(wfRaw).toContain('--require-sign');
+
+    const wfDoc = parseYaml(wfRaw) as {
+      jobs: Record<string, { steps: Array<{ name?: string; uses?: string; with?: Record<string, unknown>; run?: string }> }>;
+    };
+    const macSetupNode = wfDoc.jobs['build-macos']!.steps.find((s) => s.uses?.startsWith('actions/setup-node@'));
+    expect(macSetupNode?.with?.cache).toBe('npm');
+    expect(String(macSetupNode?.with?.['cache-dependency-path'])).toContain('apps/pc-app/package-lock.json');
+    expect(
+      wfDoc.jobs['build-macos']!.steps.some(
+        (s) => s.uses?.startsWith('actions/cache@') && String(s.with?.path).includes('~/Library/Caches/electron-builder'),
+      ),
+    ).toBe(true);
+    expect(
+      wfDoc.jobs['build-macos']!.steps.some(
+        (s) =>
+          s.uses?.startsWith('actions/cache@')
+          && String(s.with?.path).includes('~/Library/Caches/org.swift.swiftpm')
+          && String(s.with?.path).includes('apps/pc-app/native/qwen3-asr/.build'),
+      ),
+    ).toBe(true);
+
+    const winSetupNode = wfDoc.jobs['build-windows']!.steps.find((s) => s.uses?.startsWith('actions/setup-node@'));
+    expect(winSetupNode?.with?.cache).toBe('npm');
+    expect(String(winSetupNode?.with?.['cache-dependency-path'])).toContain('apps/pc-app/package-lock.json');
+    expect(
+      wfDoc.jobs['build-windows']!.steps.some(
+        (s) => s.uses?.startsWith('actions/cache@') && String(s.with?.path).includes('~/AppData/Local/electron-builder/Cache'),
+      ),
+    ).toBe(true);
+  });
+
+  it('fetches, stream-verifies, extracts, and validates CalVer daemon-runtime from R2 across darwin, win32, and linux', async () => {
+    const work = makeTempDir('imcodes-fetch-daemon-runtime-');
+
+    const createArchiveFixture = (name: string, osKind: 'darwin' | 'win32' | 'linux', format: 'tar.gz' | 'zip', ver: string) => {
+      const stage = join(work, `stage-${name}`);
+      mkdirSync(join(stage, 'bin'), { recursive: true });
+      mkdirSync(join(stage, 'package', 'dist', 'src'), { recursive: true });
+      writeFileSync(join(stage, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: ver }));
+      writeFileSync(join(stage, 'package', 'dist', 'src', 'index.js'), '// entry\n');
+      if (osKind === 'win32') {
+        writeFileSync(join(stage, 'node.exe'), 'MZ-win-node');
+        writeFileSync(join(stage, 'bin', 'imcodes.cmd'), `@ECHO off\r\necho ${ver}\r\n`);
+      } else {
+        writeFileSync(join(stage, 'bin', 'node'), `#!/bin/sh\necho ${ver}\n`, { mode: 0o755 });
+        writeFileSync(join(stage, 'bin', 'imcodes'), `#!/bin/sh\necho ${ver}\n`, { mode: 0o755 });
+      }
+      const archivePath = join(work, `${name}.${format}`);
+      createArchiveFromDir(stage, archivePath, format, { platform: 'linux' });
+      const bytes = readFileSync(archivePath);
+      return {
+        bytes,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+        sizeBytes: bytes.byteLength,
+      };
+    };
+
+    const makeStreamingResponse = (bytes: Buffer) => ({
+      ok: true,
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          const mid = Math.floor(bytes.byteLength / 2);
+          controller.enqueue(bytes.subarray(0, mid));
+          controller.enqueue(bytes.subarray(mid));
+          controller.close();
+        },
+      }),
+      arrayBuffer: async () => {
+        throw new Error('must stream archive to disk without arrayBuffer() buffering');
+      },
+    });
+
+    const armVer = '2026.12.10260-dev.8255';
+    const x64Ver = '2026.12.10260-dev.8255';
+    const winVer = '2026.12.10260';
+    const linVer = '2026.12.10260-dev.8255';
+    const armPkg = createArchiveFixture('darwin-arm64', 'darwin', 'tar.gz', armVer);
+    const x64Pkg = createArchiveFixture('darwin-x64', 'darwin', 'tar.gz', x64Ver);
+    const winPkg = createArchiveFixture('win32-x64', 'win32', 'zip', winVer);
+    const linPkg = createArchiveFixture('linux-x64', 'linux', 'tar.gz', linVer);
+
+    const manifestDoc = {
+      schemaVersion: 1,
+      version: armVer,
+      artifacts: {
+        'daemon-runtime:mac:arm64': {
+          asset: 'daemon-runtime',
+          assetFilename: 'daemon-runtime-darwin-arm64.tar.gz',
+          relativePath: 'daemon-runtime/daemon-runtime-darwin-arm64.tar.gz',
+          sha256: armPkg.sha256,
+          sizeBytes: armPkg.sizeBytes,
+          version: armVer,
+        },
+        'daemon-runtime:mac:x64': {
+          asset: 'daemon-runtime',
+          assetFilename: 'daemon-runtime-darwin-x64.tar.gz',
+          relativePath: 'daemon-runtime/daemon-runtime-darwin-x64.tar.gz',
+          sha256: x64Pkg.sha256,
+          sizeBytes: x64Pkg.sizeBytes,
+          version: x64Ver,
+        },
+        'daemon-runtime:win:x64': {
+          asset: 'daemon-runtime',
+          assetFilename: 'daemon-runtime-win32-x64.zip',
+          relativePath: 'daemon-runtime/daemon-runtime-win32-x64.zip',
+          sha256: winPkg.sha256,
+          sizeBytes: winPkg.sizeBytes,
+          version: winVer,
+        },
+        'daemon-runtime:linux:x64': {
+          asset: 'daemon-runtime',
+          assetFilename: 'daemon-runtime-linux-x64.tar.gz',
+          relativePath: 'daemon-runtime/daemon-runtime-linux-x64.tar.gz',
+          sha256: linPkg.sha256,
+          sizeBytes: linPkg.sizeBytes,
+          version: linVer,
+        },
+      },
+    };
+
+    let transientFailedOnce = false;
+    const seenUrls: string[] = [];
+    const fetchMock = (async (url: string) => {
+      seenUrls.push(url);
+      if (url.endsWith('release-artifacts-manifest.json')) {
+        return { ok: true, arrayBuffer: async () => Buffer.from(JSON.stringify(manifestDoc)) };
+      }
+      if (url.endsWith('daemon-runtime/daemon-runtime-darwin-arm64.tar.gz')) {
+        if (!transientFailedOnce) {
+          transientFailedOnce = true;
+          return { ok: false, status: 503 };
+        }
+        return makeStreamingResponse(armPkg.bytes);
+      }
+      if (url.endsWith('daemon-runtime/daemon-runtime-darwin-x64.tar.gz')) {
+        return makeStreamingResponse(x64Pkg.bytes);
+      }
+      if (url.endsWith('daemon-runtime/daemon-runtime-win32-x64.zip')) {
+        return makeStreamingResponse(winPkg.bytes);
+      }
+      if (url.endsWith('daemon-runtime/daemon-runtime-linux-x64.tar.gz')) {
+        return makeStreamingResponse(linPkg.bytes);
+      }
+      return { ok: false, status: 404 };
+    }) as unknown as typeof fetch;
+
+    const darwinOut = join(work, 'out-darwin');
+    const darwinRes = await fetchVerifiedDaemonRuntimeFromR2({
+      channel: 'dev',
+      platform: 'darwin',
+      outDir: darwinOut,
+      r2Prefix: 'custom/prefix/',
+      retryDelayMs: 0,
+      hostPlatform: 'linux',
+      fetchFn: fetchMock,
+    });
+    expect(darwinRes.version).toBe(armVer);
+    expect(darwinRes.daemonRuntimeDir).toBe(join(darwinOut, 'darwin-arm64'));
+    expect(darwinRes.daemonRuntimeX64Dir).toBe(join(darwinOut, 'darwin-x64'));
+    expect(assertBundledDaemonRuntimeLayout(join(darwinOut, 'darwin-arm64'), 'darwin')).toBeTruthy();
+    expect(assertBundledDaemonRuntimeLayout(join(darwinOut, 'darwin-x64'), 'darwin')).toBeTruthy();
+    expect(existsSync(join(darwinOut, '.darwin-arm64.tar.gz.tmp'))).toBe(false);
+    expect(existsSync(join(darwinOut, '.darwin-x64.tar.gz.tmp'))).toBe(false);
+    expect(seenUrls).toContain('https://dl.im.codes/custom/prefix/dev/release-artifacts-manifest.json');
+    expect(seenUrls).toContain('https://dl.im.codes/custom/prefix/dev/daemon-runtime/daemon-runtime-darwin-arm64.tar.gz');
+
+    const winOut = join(work, 'out-win32');
+    const winRes = await fetchVerifiedDaemonRuntimeFromR2({
+      channel: 'master',
+      platform: 'win32',
+      outDir: winOut,
+      retryDelayMs: 0,
+      hostPlatform: 'linux',
+      fetchFn: fetchMock,
+    });
+    expect(winRes.version).toBe(winVer);
+    expect(winRes.daemonRuntimeDir).toBe(join(winOut, 'win32-x64'));
+    expect(assertBundledDaemonRuntimeLayout(join(winOut, 'win32-x64'), 'win32')).toBeTruthy();
+    expect(existsSync(join(winOut, '.win32-x64.zip.tmp'))).toBe(false);
+
+    const linuxOut = join(work, 'out-linux');
+    const linuxRes = await fetchVerifiedDaemonRuntimeFromR2({
+      channel: 'dev',
+      platform: 'linux',
+      outDir: linuxOut,
+      retryDelayMs: 0,
+      hostPlatform: 'linux',
+      fetchFn: fetchMock,
+    });
+    expect(linuxRes.version).toBe(linVer);
+    expect(assertBundledDaemonRuntimeLayout(join(linuxOut, 'linux-x64'), 'linux')).toBeTruthy();
+
+    // Path traversal & relativePath validation counterexamples + legacy fallback
+    expect(() => validateSafeArtifactRelativePath('../evil.zip', 'ok.zip')).toThrow(/Unsafe/);
+    expect(() => validateSafeArtifactRelativePath('/etc/passwd', 'ok.zip')).toThrow(/Unsafe/);
+    expect(() => validateSafeArtifactRelativePath('daemon-runtime\\win.zip', 'ok.zip')).toThrow(/Unsafe/);
+    expect(() => validateSafeArtifactRelativePath('daemon-runtime//win.zip', 'ok.zip')).toThrow(/Unsafe/);
+    expect(() => validateSafeArtifactRelativePath('', 'ok.zip')).toThrow(/Unsafe/);
+    expect(validateSafeArtifactRelativePath(undefined, 'daemon-runtime-win32-x64.zip')).toBe('daemon-runtime-win32-x64.zip');
+
+    // Reject shell version (0.1.x), size mismatch, and SHA-256 mismatch with full tmp cleanup
+    await expect(
+      fetchVerifiedDaemonRuntimeFromR2({
+        channel: 'dev',
+        platform: 'linux',
+        outDir: join(work, 'bad-shell-ver'),
+        retryDelayMs: 0,
+        fetchFn: (async () => ({
+          ok: true,
+          arrayBuffer: async () =>
+            Buffer.from(JSON.stringify({
+              schemaVersion: 1,
+              artifacts: {
+                'daemon-runtime:linux:x64': {
+                  assetFilename: 'daemon-runtime-linux-x64.tar.gz',
+                  relativePath: 'daemon-runtime/daemon-runtime-linux-x64.tar.gz',
+                  sha256: linPkg.sha256,
+                  sizeBytes: linPkg.sizeBytes,
+                  version: '0.1.42',
+                },
+              },
+            })),
+        })) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/expected CalVer release/);
+
+    const badShaOut = join(work, 'bad-sha');
+    await expect(
+      fetchVerifiedDaemonRuntimeFromR2({
+        channel: 'master',
+        platform: 'linux',
+        outDir: badShaOut,
+        retryDelayMs: 0,
+        fetchFn: (async (url: string) => {
+          if (url.endsWith('release-artifacts-manifest.json')) {
+            return {
+              ok: true,
+              arrayBuffer: async () =>
+                Buffer.from(JSON.stringify({
+                  schemaVersion: 1,
+                  artifacts: {
+                    'daemon-runtime:linux:x64': {
+                      assetFilename: 'daemon-runtime-linux-x64.tar.gz',
+                      relativePath: 'daemon-runtime/daemon-runtime-linux-x64.tar.gz',
+                      sha256: '0'.repeat(64),
+                      sizeBytes: linPkg.sizeBytes,
+                      version: linVer,
+                    },
+                  },
+                })),
+            };
+          }
+          return makeStreamingResponse(linPkg.bytes);
+        }) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/SHA-256 mismatch/);
+    expect(existsSync(join(badShaOut, '.linux-x64.tar.gz.tmp'))).toBe(false);
+    expect(existsSync(join(badShaOut, 'linux-x64'))).toBe(false);
+
+    // CLI args validation
+    const fetchDrArgs = parseBuildPcAppArgs([
+      '--fetch-daemon-runtime',
+      '--channel', 'dev',
+      '--platform', 'darwin',
+      '--out-dir', 'dist-node-exe/pc-app-daemon-runtime',
+    ]);
+    expect(fetchDrArgs.fetchDaemonRuntime).toBe(true);
+    expect(() => parseBuildPcAppArgs(['--fetch-edge', '--fetch-daemon-runtime'])).toThrow(/cannot be combined/);
+  });
+
+  it('enforces complete Developer ID Mach-O signing on universal macOS merge, handles overlapping lipo archs safely, and verifies Windows PE signatures under --require-sign', () => {
+    const work = makeTempDir('imcodes-daemon-runtime-signing-');
+    const createMacStage = (dir: string, archTag: 'arm64' | 'x64') => {
+      mkdirSync(join(dir, 'bin'), { recursive: true });
+      mkdirSync(join(dir, 'package', 'dist', 'src'), { recursive: true });
+      mkdirSync(join(dir, 'package', 'node_modules', 'node-pty', 'prebuilds', `darwin-${archTag}`), { recursive: true });
+      mkdirSync(join(dir, 'package', 'node_modules', 'fsevents'), { recursive: true });
+      mkdirSync(join(dir, 'package', 'node_modules', 'partial-fat'), { recursive: true });
+      writeFileSync(join(dir, 'package', 'package.json'), '{"name":"imcodes","version":"2026.12.1"}\n');
+      writeFileSync(join(dir, 'package', 'dist', 'src', 'index.js'), '// entry\n');
+      writeFileSync(join(dir, 'bin', 'node'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, archTag === 'arm64' ? 1 : 2]), { mode: 0o755 });
+      writeFileSync(join(dir, 'bin', 'imcodes'), '#!/bin/sh\necho 2026.12.1\n', { mode: 0o755 });
+      // Single-arch native addons & spawn-helper that do NOT overlap by relative path across arm64/x64
+      writeFileSync(
+        join(dir, 'package', 'node_modules', 'node-pty', 'prebuilds', `darwin-${archTag}`, 'pty.node'),
+        Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x10]),
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(dir, 'package', 'node_modules', 'node-pty', 'prebuilds', `darwin-${archTag}`, 'spawn-helper'),
+        Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x20]),
+        { mode: 0o755 },
+      );
+      // Prebuilt fat Mach-O (like fsevents.node: already arm64 + x86_64, differing only in codesign bytes)
+      writeFileSync(
+        join(dir, 'package', 'node_modules', 'fsevents', 'fsevents.node'),
+        Buffer.from([0xca, 0xfe, 0xba, 0xbe, archTag === 'arm64' ? 0x11 : 0x22]),
+        { mode: 0o755 },
+      );
+      // Partially overlapping fat Mach-O (dst: arm64, src: arm64 + x86_64)
+      writeFileSync(
+        join(dir, 'package', 'node_modules', 'partial-fat', 'partial.node'),
+        Buffer.from([0xca, 0xfe, 0xba, 0xbe, archTag === 'arm64' ? 0x33 : 0x44]),
+        { mode: 0o755 },
+      );
+    };
+
+    const armDir = join(work, 'arm64');
+    const x64Dir = join(work, 'x64');
+    createMacStage(armDir, 'arm64');
+    createMacStage(x64Dir, 'x64');
+
+    const makeLipoExec = (calls: string[][]) => (cmd: string, args: string[]) => {
+      if (cmd === 'lipo') {
+        calls.push(args);
+        if (args[0] === '-archs') {
+          const target = args[1]!;
+          if (target.endsWith('fsevents.node')) return 'arm64 x86_64\n';
+          if (target.endsWith('partial.node')) {
+            return target.startsWith(x64Dir) ? 'arm64 x86_64\n' : 'arm64\n';
+          }
+          if (target.endsWith(join('bin', 'node'))) {
+            return target.startsWith(x64Dir) ? 'x86_64\n' : 'arm64\n';
+          }
+          return 'arm64\n';
+        }
+        if (args[0] === '-thin' || args[0] === '-create') {
+          const outPath = args[args.indexOf('-output') + 1]!;
+          writeFileSync(outPath, Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x99]), { mode: 0o755 });
+        }
+      }
+      return Buffer.alloc(0);
+    };
+
+    // Fail closed when requireSign=true has no IMCODES_MACOS_SIGNING_IDENTITY
+    expect(() =>
+      mergeUniversalMacosDaemonRuntime({
+        arm64Dir: armDir,
+        x64Dir,
+        outDir: join(work, 'merged-fail'),
+        requireSign: true,
+        execFn: makeLipoExec([]),
+        env: {},
+      }),
+    ).toThrow(/IMCODES_MACOS_SIGNING_IDENTITY/);
+
+    // Temp files from partial-fat / lipo failure must be cleaned up by finally
+    const failMergeOut = join(work, 'merged-lipo-fail');
+    expect(() =>
+      mergeUniversalMacosDaemonRuntime({
+        arm64Dir: armDir,
+        x64Dir,
+        outDir: failMergeOut,
+        execFn: (cmd: string, args: string[]) => {
+          if (cmd === 'lipo' && args[0] === '-archs') {
+            return args[1]!.endsWith('partial.node')
+              ? (args[1]!.startsWith(x64Dir) ? 'arm64 x86_64\n' : 'arm64\n')
+              : args[1]!.endsWith('fsevents.node')
+                ? 'arm64 x86_64\n'
+                : args[1]!.startsWith(x64Dir) ? 'x86_64\n' : 'arm64\n';
+          }
+          if (cmd === 'lipo' && args[0] === '-thin') {
+            writeFileSync(args[args.indexOf('-output') + 1]!, Buffer.from([0xcf, 0xfa, 0xed, 0xfe]), { mode: 0o755 });
+          }
+          if (cmd === 'lipo' && args[0] === '-create' && args.some((a) => a.includes('partial.node'))) {
+            throw new Error('simulated lipo create failure');
+          }
+          if (cmd === 'lipo' && args[0] === '-create') {
+            writeFileSync(args[args.indexOf('-output') + 1]!, Buffer.from([0xca, 0xfe, 0xba, 0xbe]), { mode: 0o755 });
+          }
+          return Buffer.alloc(0);
+        },
+        env: {},
+      }),
+    ).toThrow(/simulated lipo create failure/);
+    expect(existsSync(join(failMergeOut, 'package', 'node_modules', 'partial-fat', 'partial.node.x86_64.slice.tmp'))).toBe(false);
+    expect(existsSync(join(failMergeOut, 'package', 'node_modules', 'partial-fat', 'partial.node.universal.tmp'))).toBe(false);
+
+    // With 40-hex Developer ID identity:
+    // - fsevents.node (arm64 + x86_64 in both) skips lipo -create
+    // - bin/node (disjoint arm64 + x86_64) runs lipo -create directly
+    // - partial.node (dst=arm64, src=arm64+x86_64) runs lipo -thin x86_64 then lipo -create
+    // - all package Mach-Os & bin/node get signed with hardened runtime + timestamp (bin/node last with entitlements)
+    const identity = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+    const lipoCalls: string[][] = [];
+    const codesignCalls: string[][] = [];
+    const mergedDir = mergeUniversalMacosDaemonRuntime({
+      arm64Dir: armDir,
+      x64Dir,
+      outDir: join(work, 'merged-ok'),
+      requireSign: true,
+      execFn: (cmd: string, args: string[]) => {
+        if (cmd === 'codesign') {
+          codesignCalls.push(args);
+          return Buffer.alloc(0);
+        }
+        return makeLipoExec(lipoCalls)(cmd, args);
+      },
+      env: { IMCODES_MACOS_SIGNING_IDENTITY: identity },
+    });
+
+    const fseventsLipoCreates = lipoCalls.filter(
+      (args) => args[0] === '-create' && args.some((a) => a.includes('fsevents.node')),
+    );
+    expect(fseventsLipoCreates).toHaveLength(0);
+
+    const nodeLipoCreate = lipoCalls.find(
+      (args) => args[0] === '-create' && args.some((a) => a.endsWith(join('bin', 'node'))),
+    );
+    expect(nodeLipoCreate).toBeDefined();
+    expect(lipoCalls.some((args) => args[0] === '-thin' && args.some((a) => a.endsWith(join('bin', 'node'))))).toBe(false);
+
+    const partialThin = lipoCalls.find(
+      (args) => args[0] === '-thin' && args[1] === 'x86_64' && args[2]!.endsWith('partial.node'),
+    );
+    const partialCreate = lipoCalls.find(
+      (args) => args[0] === '-create' && args.some((a) => a.includes('partial.node.x86_64.slice.tmp')),
+    );
+    expect(partialThin).toBeDefined();
+    expect(partialCreate).toBeDefined();
+    expect(existsSync(join(mergedDir, 'package', 'node_modules', 'partial-fat', 'partial.node.x86_64.slice.tmp'))).toBe(false);
+    expect(existsSync(join(mergedDir, 'package', 'node_modules', 'partial-fat', 'partial.node.universal.tmp'))).toBe(false);
+
+    expect(codesignCalls).toHaveLength(7); // fsevents.node + partial.node + 4 node-pty Mach-Os + bin/node
+    for (const args of codesignCalls) {
+      expect(args).toContain('--timestamp');
+      expect(args).toContain('--options');
+      expect(args).toContain('runtime');
+      expect(args).toContain(identity);
+    }
+    const lastCall = codesignCalls[codesignCalls.length - 1]!;
+    expect(lastCall[lastCall.length - 1]).toBe(join(mergedDir, 'bin', 'node'));
+    expect(lastCall).toContain('--entitlements');
+
+    // verifyPackagedMacosApp also verifies every Mach-O inside daemon-runtime/package
+    const appPath = join(work, 'IM.codes.app');
+    const resDir = join(appPath, 'Contents', 'Resources');
+    createTmuxFixture(resDir);
+    writeFileSync(join(resDir, 'imcodes'), '#!/bin/sh\necho 2026.12.1\n', { mode: 0o755 });
+    writeFileSync(join(resDir, 'imcodes-speech'), '#!/bin/sh\n', { mode: 0o755 });
+    cpSync(mergedDir, join(resDir, 'daemon-runtime'), { recursive: true });
+    writeFileSync(
+      join(resDir, 'daemon-runtime', 'bin', 'imcodes'),
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "2026.12.1"; elif [ "$1" = "bind" ] && [ "$2" = "--help" ]; then echo "Usage: imcodes bind <url>"; else exit 2; fi\n',
+      { mode: 0o755 },
+    );
+    const macVerifyArgs: string[][] = [];
+    verifyPackagedMacosApp(appPath, {
+      requireDaemonRuntime: true,
+      execFn: (cmd: string, args: string[]) => {
+        if (cmd === '/usr/bin/lipo') return 'arm64 x86_64\n';
+        if (cmd === '/usr/bin/otool') {
+          return `${join(resDir, 'bin', 'tmux')}:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)\n`;
+        }
+        if (cmd === 'codesign') {
+          macVerifyArgs.push(args);
+          return '';
+        }
+        if (args[0] === '--version') return '2026.12.1\n';
+        if (args[0] === 'bind') return 'Usage: imcodes bind <url>\n';
+        return '';
+      },
+    });
+    const verifiedTargets = macVerifyArgs.map((a) => a[a.length - 1]);
+    expect(verifiedTargets.some((p) => p.endsWith('pty.node'))).toBe(true);
+    expect(verifiedTargets.some((p) => p.endsWith('spawn-helper'))).toBe(true);
+    expect(verifiedTargets.some((p) => p.endsWith(join('daemon-runtime', 'bin', 'node')))).toBe(true);
+
+    // Windows verifyPackagedWindowsDir verifies ALL daemon-runtime .exe/.dll files and fails closed under requireSign
+    const winDir = join(work, 'win-unpacked');
+    const winRes = join(winDir, 'resources');
+    mkdirSync(join(winRes, 'daemon-runtime', 'bin'), { recursive: true });
+    mkdirSync(join(winRes, 'daemon-runtime', 'package', 'dist', 'src'), { recursive: true });
+    mkdirSync(join(winRes, 'daemon-runtime', 'package', 'node_modules', 'extra'), { recursive: true });
+    writeFileSync(join(winDir, 'IM.codes.exe'), 'MZ-app');
+    writeFileSync(join(winRes, 'imcodes.exe'), 'MZ-daemon');
+    writeFileSync(join(winRes, 'daemon-runtime', 'node.exe'), 'MZ-node');
+    writeFileSync(join(winRes, 'daemon-runtime', 'package', 'dist', 'src', 'index.js'), '// entry\n');
+    writeFileSync(join(winRes, 'daemon-runtime', 'bin', 'imcodes.cmd'), '@ECHO off\r\necho 2026.12.1\r\n');
+    writeFileSync(join(winRes, 'daemon-runtime', 'package', 'node_modules', 'extra', 'helper.dll'), 'MZ-dll');
+
+    const winExecStub = (_cmd: string, args: string[]) => {
+      if (args.includes('--version')) return '2026.12.1\n';
+      if (args.includes('bind')) return 'Usage: imcodes bind <url>\n';
+      return '';
+    };
+
+    expect(() =>
+      verifyPackagedWindowsDir(winDir, {
+        requireDaemonRuntime: true,
+        requireSign: true,
+        execFn: winExecStub,
+        env: {},
+      }),
+    ).toThrow(/--require-sign/);
+
+    const winVerifyArgs: string[][] = [];
+    verifyPackagedWindowsDir(winDir, {
+      requireDaemonRuntime: true,
+      requireSign: true,
+      execFn: (cmd: string, args: string[]) => {
+        winVerifyArgs.push(args);
+        return winExecStub(cmd, args);
+      },
+      env: {
+        SystemRoot: 'C:\\Windows',
+        IMCODES_WINDOWS_SIGNING_MODE: 'azure',
+        IMCODES_AZURE_SIGNING_DLIB_PATH: 'C:\\tools\\Azure.CodeSigning.Dlib.dll',
+        IMCODES_AZURE_SIGNING_METADATA_PATH: 'C:\\temp\\metadata.json',
+        AZURE_CLIENT_ID: 'cid',
+        AZURE_TENANT_ID: 'tid',
+        AZURE_CLIENT_SECRET: 'secret',
+      },
+    });
+    const verifiedWinPaths = winVerifyArgs
+      .filter((a) => a.includes('Verify'))
+      .map((a) => a[a.indexOf('-ArtifactPath') + 1]);
+    expect(verifiedWinPaths).toContain(join(winRes, 'daemon-runtime', 'node.exe'));
+    expect(verifiedWinPaths).toContain(join(winRes, 'daemon-runtime', 'package', 'node_modules', 'extra', 'helper.dll'));
   });
 });
