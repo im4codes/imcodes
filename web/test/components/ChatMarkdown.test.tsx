@@ -2062,4 +2062,46 @@ describe('inline emStrong/del scan budget', () => {
     expect(container.textContent).toContain('$$(docx)');
     expect(container.querySelectorAll('tbody tr')).toHaveLength(1);
   });
+
+  it('preserves closed LaTeX formulas starting with $$(...) across block and inline modes while rendering adjacent and consecutive skills', () => {
+    const md = [
+      // Block math whose body starts with a valid skill-name identifier inside (...)
+      '$$(x)^2$$',
+      '',
+      // Multi-line block math starting with $$(x)
+      '$$(x)',
+      '+ y',
+      '$$',
+      '',
+      // Inline closed math starting with $$(...), adjacent skill, and standalone math after skill
+      'Inline $$(x)^2$$ and $$(x) + y$$ beside $$(remote-host-tools@skill://user_default/remote-host-tools) and $$(docx)$$(writer) and $$(review) plus $$z^2$$.',
+      '',
+      // Skill line immediately followed by a display math block with no blank line
+      '$$(solo)',
+      '$$',
+      'a^2 + b^2',
+      '$$',
+      '',
+      // Skill followed by a closed $$(...) formula in the same paragraph
+      'Use $$(helper) to compute $$(y)^3$$.',
+    ].join('\n');
+
+    const { container } = render(<ChatMarkdown text={md} />);
+
+    // 3 block formulas: $$(x)^2$$, $$(x)+y$$, a^2+b^2; 4 inline formulas: $$(x)^2$$, $$(x)+y$$, $$z^2$$, $$(y)^3$$ => 7 total
+    expect(container.querySelectorAll('.chat-math-block .katex-display')).toHaveLength(3);
+    expect(container.querySelectorAll('.chat-math-inline .katex')).toHaveLength(4);
+    expect(container.querySelectorAll('.katex')).toHaveLength(7);
+
+    // Every skill marker (including adjacent $$(docx)$$(writer) and pre-math $$(review)/$$(solo)/$$(helper)) renders as a chip
+    const chips = Array.from(container.querySelectorAll('.chat-skill-chip'));
+    expect(chips.map((el) => el.textContent?.trim())).toEqual([
+      'remote-host-tools',
+      'docx',
+      'writer',
+      'review',
+      'solo',
+      'helper',
+    ]);
+  });
 });

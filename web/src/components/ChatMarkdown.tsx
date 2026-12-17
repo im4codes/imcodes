@@ -896,16 +896,27 @@ function hasMatchingBacktickCodespan(src: string, tickStart: number): number {
   return -1;
 }
 
-function matchMathBlock(src: string): { raw: string; expr: string } | null {
+function isSubsequentInlineMathOpener(src: string, index: number): boolean {
+  if (index <= 0 || !/\s/.test(src[index - 1]!)) return false;
+  if (index + 2 >= src.length || /\s/.test(src[index + 2]!)) return false;
+  return findInlineMathClose(src.slice(index), 2, '$$', true, false, false) !== null;
+}
+
+function matchMathBlock(src: string, allowSkillOpenerLookahead = true): { raw: string; expr: string } | null {
   const openMatch = MATH_BLOCK_OPEN_RE.exec(src);
   if (!openMatch) return null;
-  if (openMatch[1] === '$$') {
+  const closeDelim = openMatch[1] === '$$' ? '$$' : '\\]';
+  let hasSkillPrefix = false;
+  if (closeDelim === '$$' && allowSkillOpenerLookahead) {
     const openDollarStart = openMatch[0].length - 2;
-    if (src.startsWith(AGENT_SKILL_REFERENCE_MARKER, openDollarStart) && scanAgentSkillReferenceAt(src, openDollarStart).matched) {
-      return null;
+    if (src.startsWith(AGENT_SKILL_REFERENCE_MARKER, openDollarStart)) {
+      const skillMatch = scanAgentSkillReferenceAt(src, openDollarStart);
+      if (skillMatch.matched) {
+        if (src.indexOf('$$', skillMatch.end) === -1) return null;
+        hasSkillPrefix = true;
+      }
     }
   }
-  const closeDelim = openMatch[1] === '$$' ? '$$' : '\\]';
   const contentStart = openMatch[0].length;
   let i = contentStart;
   while (i < src.length) {
@@ -945,6 +956,12 @@ function matchMathBlock(src: string): { raw: string; expr: string } | null {
       const lineEnd = src.indexOf('\n', i + 2);
       const after = lineEnd === -1 ? src.slice(i + 2) : src.slice(i + 2, lineEnd);
       if (!/^[ \t]*$/.test(after)) return null;
+      if (hasSkillPrefix) {
+        const lineStart = src.lastIndexOf('\n', i - 1) + 1;
+        if (/^[ \t]*$/.test(src.slice(lineStart, i)) && matchMathBlock(src.slice(lineStart), false) !== null) {
+          return null;
+        }
+      }
       const expr = src.slice(contentStart, i).trim();
       if (!expr) return null;
       let rawEnd = lineEnd === -1 ? src.length : lineEnd;
@@ -997,6 +1014,8 @@ function findInlineMathClose(
   contentStart: number,
   closer: '$$' | '\\]' | '\\)' | '$',
   allowNewlines: boolean,
+  disambiguateSkillPrefix = false,
+  checkNestedMathOpener = true,
 ): { raw: string; expr: string; displayMode: boolean } | null {
   let i = contentStart;
   while (i < src.length) {
@@ -1029,6 +1048,9 @@ function findInlineMathClose(
       if (src.startsWith(AGENT_SKILL_REFERENCE_MARKER, i) && scanAgentSkillReferenceAt(src, i).matched) {
         return null;
       }
+      if (disambiguateSkillPrefix && checkNestedMathOpener && isSubsequentInlineMathOpener(src, i)) {
+        return null;
+      }
       const expr = src.slice(contentStart, i).trim();
       if (!expr) return null;
       return { raw: src.slice(0, i + 2), expr, displayMode: true };
@@ -1052,10 +1074,15 @@ function findInlineMathClose(
 
 function matchMathInline(src: string): { raw: string; expr: string; displayMode: boolean } | null {
   if (src.startsWith('$$')) {
-    if (src.startsWith(AGENT_SKILL_REFERENCE_MARKER) && scanAgentSkillReferenceAt(src, 0).matched) {
-      return null;
+    let hasSkillPrefix = false;
+    if (src.startsWith(AGENT_SKILL_REFERENCE_MARKER)) {
+      const skillMatch = scanAgentSkillReferenceAt(src, 0);
+      if (skillMatch.matched) {
+        if (src.indexOf('$$', skillMatch.end) === -1) return null;
+        hasSkillPrefix = true;
+      }
     }
-    return findInlineMathClose(src, 2, '$$', true);
+    return findInlineMathClose(src, 2, '$$', true, hasSkillPrefix);
   }
   if (src.startsWith('\\[')) {
     return findInlineMathClose(src, 2, '\\]', true);
@@ -1198,7 +1225,7 @@ const chatMarkdownLexer = new Marked({
           return undefined;
         }
         const match = scanAgentSkillReferenceAt(src, 0);
-        if (!match.matched) return undefined;
+        if (!match.matched || matchMathInline(src) !== null) return undefined;
         return {
           type: 'agentSkillRef',
           raw: src.slice(0, match.end),
