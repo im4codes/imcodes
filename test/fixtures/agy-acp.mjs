@@ -255,7 +255,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         const file=dir+'/transcript_full.jsonl',row=(step_index,type,content,extra={})=>JSON.stringify({step_index,type,content,status:'DONE',source:type==='USER_INPUT'?'USER_EXPLICIT':'MODEL',...extra})+'\n';
         if (!state.steeringPass) {
           state.steeringPass=1;state.steeredRpc=req.id;
-          if (scenario==='absorbed-steering-early-prose-reactive-ask') {
+          if (scenario.startsWith('absorbed-steering-early-prose-')) {
             const reactiveAsk={step_index:2,type:'PLANNER_RESPONSE',content:'Reactive question?',status:'DONE',source:'MODEL',tool_calls:[{name:'ask_question',args:{question:'Proceed?'}}]};
             fs.writeFileSync(file,row(0,'USER_INPUT',text)+row(1,'PLANNER_RESPONSE','G1 early interim prose')+JSON.stringify(reactiveAsk)+'\n');
             note(p.sessionId,{sessionUpdate:'tool_call',toolCallId:'launch',title:'Run invoke_subagent',kind:'other',status:'in_progress',rawInput:{Role:'Child',Prompt:'work'}});
@@ -268,11 +268,17 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           note(p.sessionId,{sessionUpdate:'tool_call',toolCallId:'launch',title:'Run invoke_subagent',kind:'other',status:'in_progress',rawInput:{Role:'Child',Prompt:'work'}});
           return;
         }
-        if (scenario==='absorbed-steering-early-prose-reactive-ask') {
+        if (scenario.startsWith('absorbed-steering-early-prose-')) {
           ok(req.id,{stopReason:'end_turn',usage:{inputTokens:50,outputTokens:1}});
-          setTimeout(()=>{
-            fs.appendFileSync(file,row(3,'USER_INPUT',text,{source:'USER_ANSWER'})+row(4,'PLANNER_RESPONSE','G2-RESUMED-AFTER-EARLY-PROSE'));
-          },35);
+          if (scenario==='absorbed-steering-early-prose-reactive-ask') {
+            setTimeout(()=>{
+              fs.appendFileSync(file,row(3,'USER_INPUT',text,{source:'USER_ANSWER'})+row(4,'PLANNER_RESPONSE','G2-RESUMED-AFTER-EARLY-PROSE'));
+            },35);
+          } else if (scenario==='absorbed-steering-early-prose-g2-first-foreign-only') {
+            setTimeout(()=>{
+              fs.appendFileSync(file,row(3,'USER_INPUT','unrelated foreign prompt')+row(4,'PLANNER_RESPONSE','FOREIGN-ONLY-OUTPUT'));
+            },20);
+          }
           setTimeout(()=>ok(state.steeredRpc,{stopReason:'end_turn',usage:{inputTokens:150,outputTokens:4}}),80);
           return;
         }

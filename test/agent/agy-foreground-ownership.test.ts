@@ -1558,4 +1558,54 @@ describe('AG captured native foreground ownership', () => {
     expect((await absorbed.output(1))?.content).toBe('shared completion');
     absorbed.releaseTurn();
   });
+
+  it('keeps timed-out G2 interactiveResume fail-closed against stale G1 output while recovering valid G2 on onDeadlineFlush', async () => {
+    // 1. No G2 output + empty flush: must return undefined and invalidate G2 rather than reviving G1 step 11.
+    const emptyOwner = new AgyForegroundOwnership(20);
+    emptyOwner.beginTurn();
+    emptyOwner.register(1, 'start', false, 50);
+    emptyOwner.observe(row(10, 'USER_INPUT', '<USER_REQUEST>start</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    emptyOwner.observe(row(11, 'PLANNER_RESPONSE', 'G1 BEFORE QUESTION'), 150);
+    expect((await emptyOwner.output(1))?.step_index).toBe(11);
+    emptyOwner.observe(ask(12, 'Proceed?'), 200);
+    emptyOwner.register(2, 'Proceed', true, 200);
+    expect(emptyOwner.resolveAggregateGeneration(1)).toBe(2);
+    let flushes = 0;
+    expect(await emptyOwner.output(2, async () => { flushes += 1; })).toBeUndefined();
+    expect(flushes).toBe(1);
+    // Subsequent resolution cannot return completed G1 step 11 to satisfy failed G2.
+    expect(emptyOwner.settle(2)).toBeUndefined();
+    emptyOwner.releaseTurn();
+
+    // 2. Foreign-only output flushed at deadline: must stay fail-closed (undefined).
+    const foreignOwner = new AgyForegroundOwnership(20);
+    foreignOwner.beginTurn();
+    foreignOwner.register(1, 'start', false, 50);
+    foreignOwner.observe(row(10, 'USER_INPUT', '<USER_REQUEST>start</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    foreignOwner.observe(row(11, 'PLANNER_RESPONSE', 'G1 BEFORE QUESTION'), 150);
+    expect((await foreignOwner.output(1))?.step_index).toBe(11);
+    foreignOwner.observe(ask(12, 'Proceed?'), 200);
+    foreignOwner.register(2, 'Proceed', true, 200);
+    expect(await foreignOwner.output(2, async () => {
+      foreignOwner.observe(row(13, 'USER_INPUT', '<USER_REQUEST>unrelated foreign prompt</USER_REQUEST>', 'USER_EXPLICIT'), 250);
+      foreignOwner.observe(row(14, 'PLANNER_RESPONSE', 'FOREIGN OUTPUT'), 300);
+    })).toBeUndefined();
+    foreignOwner.releaseTurn();
+
+    // 3. Valid G2 PLANNER_RESPONSE (no USER_INPUT) visible inside onDeadlineFlush: returns G2 before invalidation.
+    const validOwner = new AgyForegroundOwnership(20);
+    validOwner.beginTurn();
+    validOwner.register(1, 'start', false, 50);
+    validOwner.observe(row(10, 'USER_INPUT', '<USER_REQUEST>start</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    validOwner.observe(row(11, 'PLANNER_RESPONSE', 'G1 BEFORE QUESTION'), 150);
+    expect((await validOwner.output(1))?.step_index).toBe(11);
+    validOwner.observe(ask(12, 'Proceed?'), 200);
+    validOwner.register(2, 'Proceed', true, 200);
+    const recovered = await validOwner.output(2, async () => {
+      validOwner.observe(row(13, 'PLANNER_RESPONSE', 'G2 FINAL FLUSH ANSWER'), 260);
+    });
+    expect(recovered?.step_index).toBe(13);
+    expect(recovered?.content).toBe('G2 FINAL FLUSH ANSWER');
+    validOwner.releaseTurn();
+  });
 });

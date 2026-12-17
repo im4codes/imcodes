@@ -9436,9 +9436,8 @@ rl.on('line', (line) => {
     state2.agyForeground = customOwner;
     const origOutput = customOwner.output.bind(customOwner);
     let injected = false;
-    customOwner.output = async (gen: number) => {
-      const out = await origOutput(gen);
-      if (!out && !injected) {
+    customOwner.output = (gen: number, onDeadlineFlush?: () => Promise<void>) => origOutput(gen, async () => {
+      if (!injected) {
         injected = true;
         const file2 = path.join(root2, '.gemini/antigravity-cli/brain', state2.acpSessionId, '.system_generated/logs/transcript_full.jsonl');
         await appendFile(file2, JSON.stringify({
@@ -9448,12 +9447,120 @@ rl.on('line', (line) => {
           content: 'LATE-FLUSH-RECOVERED',
         }) + '\n');
       }
-      return out;
-    };
+      await onDeadlineFlush?.();
+    });
     await p2.send(id2, 'launch');
     await vi.waitFor(() => expect(done2.mock.calls.length + errors2.mock.calls.length).toBeGreaterThanOrEqual(1), { timeout: 5000 });
     expect(errors2).not.toHaveBeenCalled();
     expect(done2).toHaveBeenCalledTimes(1);
     expect(done2.mock.calls[0][1].content).toBe('LATE-FLUSH-RECOVERED');
+  });
+
+  it('fails closed when G2-first/G1-last interactiveResume has no G2 output or foreign-only output, while recovering valid G2 on final flush', async () => {
+    // (a) G2-first / G1-last with no G2 output & unchanged flush: must fail with deadline error, never returning G1 pre-question prose.
+    const { provider: pNoOut } = await setup('absorbed-steering-early-prose-g2-first-no-output');
+    const idNoOut = await route(pNoOut, 'deck_test_agy_g2_first_no_output');
+    const doneNoOut = vi.fn(), errNoOut = vi.fn();
+    pNoOut.onComplete(doneNoOut);
+    pNoOut.onError(errNoOut);
+    await pNoOut.send(idNoOut, 'initial task');
+    const stNoOut = (pNoOut as any).sessions.get(idNoOut);
+    await vi.waitFor(() => expect(stNoOut.agyForeground?.authoritative).toBe(true), { timeout: 5000 });
+    await vi.waitFor(() => expect(stNoOut.agyForeground?.hasInteractiveContinuation()).toBe(true), { timeout: 5000 });
+    stNoOut.agyForeground.deadlineMs = 25;
+    expect(await pNoOut.notifyActiveDelegation(idNoOut, notification('B', 'Proceed'))).toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    await vi.waitFor(() => expect(errNoOut.mock.calls.length + doneNoOut.mock.calls.length).toBeGreaterThanOrEqual(1), { timeout: 5000 });
+    expect(doneNoOut).not.toHaveBeenCalled();
+    expect(errNoOut).toHaveBeenCalledTimes(1);
+    expect(errNoOut.mock.calls[0][1].message).toContain('could not be attributed before its deadline');
+
+    // (b) G2-first / G1-last with foreign-only output: must fail closed with deadline error.
+    const { provider: pForeign } = await setup('absorbed-steering-early-prose-g2-first-foreign-only');
+    const idForeign = await route(pForeign, 'deck_test_agy_g2_first_foreign_only');
+    const doneForeign = vi.fn(), errForeign = vi.fn();
+    pForeign.onComplete(doneForeign);
+    pForeign.onError(errForeign);
+    await pForeign.send(idForeign, 'initial task');
+    const stForeign = (pForeign as any).sessions.get(idForeign);
+    await vi.waitFor(() => expect(stForeign.agyForeground?.authoritative).toBe(true), { timeout: 5000 });
+    await vi.waitFor(() => expect(stForeign.agyForeground?.hasInteractiveContinuation()).toBe(true), { timeout: 5000 });
+    stForeign.agyForeground.deadlineMs = 35;
+    expect(await pForeign.notifyActiveDelegation(idForeign, notification('B', 'Proceed'))).toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    await vi.waitFor(() => expect(errForeign.mock.calls.length + doneForeign.mock.calls.length).toBeGreaterThanOrEqual(1), { timeout: 5000 });
+    expect(doneForeign).not.toHaveBeenCalled();
+    expect(errForeign).toHaveBeenCalledTimes(1);
+    expect(errForeign.mock.calls[0][1].message).toContain('could not be attributed before its deadline');
+
+    // (c) G2-first / G1-last with valid G2 row first visible at final flush: returns G2 rather than G1 pre-question prose.
+    const { provider: pValid, root: rootValid } = await setup('absorbed-steering-early-prose-g2-first-no-output');
+    const idValid = await route(pValid, 'deck_test_agy_g2_first_final_flush');
+    const doneValid = vi.fn(), errValid = vi.fn();
+    pValid.onComplete(doneValid);
+    pValid.onError(errValid);
+    await pValid.send(idValid, 'initial task');
+    const stValid = (pValid as any).sessions.get(idValid);
+    await vi.waitFor(() => expect(stValid.agyForeground?.authoritative).toBe(true), { timeout: 5000 });
+    await vi.waitFor(() => expect(stValid.agyForeground?.hasInteractiveContinuation()).toBe(true), { timeout: 5000 });
+    stValid.agyForeground.deadlineMs = 30;
+    const origValidOutput = stValid.agyForeground.output.bind(stValid.agyForeground);
+    let g2Injected = false;
+    stValid.agyForeground.output = (gen: number, onDeadlineFlush?: () => Promise<void>) => origValidOutput(gen, async () => {
+      if (!g2Injected) {
+        g2Injected = true;
+        const fileValid = path.join(rootValid, '.gemini/antigravity-cli/brain', stValid.acpSessionId, '.system_generated/logs/transcript_full.jsonl');
+        await appendFile(fileValid, JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'G2-VALID-AT-FINAL-FLUSH',
+        }) + '\n');
+      }
+      await onDeadlineFlush?.();
+    });
+    expect(await pValid.notifyActiveDelegation(idValid, notification('B', 'Proceed'))).toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    await vi.waitFor(() => expect(doneValid.mock.calls.length + errValid.mock.calls.length).toBeGreaterThanOrEqual(1), { timeout: 5000 });
+    expect(errValid).not.toHaveBeenCalled();
+    expect(doneValid).toHaveBeenCalledTimes(1);
+    expect(doneValid.mock.calls[0][1].content).toBe('G2-VALID-AT-FINAL-FLUSH');
+  });
+
+  it('clears pending question and interactiveAnchor when a tracked GENERIC RUNNING ask_question finishes after a newer step committed', async () => {
+    const { provider, root } = await setup();
+    const id = 'deck_test_agy_superseded_generic_ask';
+    const runtime = new TransportSessionRuntime(provider, id);
+    await runtime.initialize({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-a' });
+    try {
+      expect(runtime.send('ask flow', 'sup-ask-1')).toBe('sent');
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+      const state = (provider as any).sessions.get(id);
+      const bridge = state.agyBridges.get(state.acpSessionId);
+      const file = path.join(root, '.gemini/antigravity-cli/brain', state.acpSessionId, '.system_generated/logs/transcript_full.jsonl');
+      await mkdir(path.dirname(file), { recursive: true });
+      const askPlanner = JSON.stringify({
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: '',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/tmp/a' } },
+          { name: 'ask_question', args: { question: 'Ready?' } },
+        ],
+      }) + '\n';
+      const askRunning = JSON.stringify({ step_index: 11, type: 'GENERIC', status: 'RUNNING', content: '' }) + '\n';
+      const siblingGeneric = JSON.stringify({ step_index: 12, type: 'GENERIC', status: 'DONE', content: 'read ok' }) + '\n';
+      await writeFile(file, askPlanner + askRunning + siblingGeneric);
+      await bridge.flush();
+      expect(provider.hasPendingQuestion(id)).toBe(true);
+      expect(state.agyForeground.hasInteractiveContinuation()).toBe(true);
+
+      // Rewrite earlier step 11 GENERIC RUNNING -> CANCELED on same inode after step 12 already committed.
+      const askCanceled = JSON.stringify({ step_index: 11, type: 'GENERIC', status: 'CANCELED', content: 'ask canceled cleanly' }) + '\n';
+      await writeFile(file, askPlanner + askCanceled + siblingGeneric);
+      await bridge.flush();
+      expect(provider.hasPendingQuestion(id)).toBe(false);
+      expect(state.agyForeground.hasInteractiveContinuation()).toBe(false);
+    } finally {
+      await runtime.kill().catch(() => {});
+    }
   });
 });

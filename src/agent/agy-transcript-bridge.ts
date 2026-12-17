@@ -17,6 +17,7 @@ export interface AgyStepUsage {
 export interface AgyTranscriptCursor {
   incarnation: string;
   byteOffset: number;
+  trackedGenericCompletion?: boolean;
 }
 const BACKGROUND_TASK_RUNNING_RE = /Tool is running as a background task with task id:/i;
 const isFiniteNonNegative = (value: unknown): value is number =>
@@ -68,7 +69,7 @@ export class AgyTranscriptBridge {
   private watched?: { dir: string; ino: number; dev: number };
   private fileWatched?: { ino: number; dev: number };
   private statFallbackArmed = false;
-  private readonly emittedRunningGenericSteps = new Set<number>();
+  private readonly openGenericSteps = new Map<number, { emittedRunning: boolean; byteOffset?: number }>();
   private readonly onStatChange = (
     curr: { ctimeMs: number; mtimeMs: number; size: number; ino: number; nlink: number },
     prev: { ctimeMs: number; mtimeMs: number; size: number; ino: number; nlink: number },
@@ -130,13 +131,28 @@ export class AgyTranscriptBridge {
     unwatchFile(this.file, this.onStatChange);
   }
 
-  private trackRunningGenericStep(stepIndex: number): void {
-    if (this.emittedRunningGenericSteps.has(stepIndex)) return;
-    if (this.emittedRunningGenericSteps.size >= 64) {
-      const oldest = this.emittedRunningGenericSteps.values().next().value;
-      if (oldest !== undefined) this.emittedRunningGenericSteps.delete(oldest);
+  private trackOpenGenericStep(stepIndex: number, emittedRunning: boolean, byteOffset: number): void {
+    const existing = this.openGenericSteps.get(stepIndex);
+    if (existing) {
+      existing.byteOffset = byteOffset;
+      if (emittedRunning) existing.emittedRunning = true;
+      return;
     }
-    this.emittedRunningGenericSteps.add(stepIndex);
+    if (this.openGenericSteps.size >= 64) {
+      const oldest = this.openGenericSteps.keys().next().value;
+      if (oldest !== undefined) this.openGenericSteps.delete(oldest);
+    }
+    this.openGenericSteps.set(stepIndex, { emittedRunning, byteOffset });
+  }
+
+  private resolveScanStart(): number {
+    let scanStart = this.offset;
+    for (const entry of this.openGenericSteps.values()) {
+      if (entry.byteOffset !== undefined && entry.byteOffset < scanStart) {
+        scanStart = entry.byteOffset;
+      }
+    }
+    return scanStart;
   }
 
   private async armFile(): Promise<boolean> {
@@ -309,19 +325,25 @@ export class AgyTranscriptBridge {
       if (this.inode === undefined || this.dev !== dev || this.inode !== ino) {
         this.truncationEpoch = 0;
         this.offset = 0; this.parsedBytes = 0; this.partial = ''; this.decoder = new StringDecoder('utf8');
-        this.emittedRunningGenericSteps.clear();
+        for (const entry of this.openGenericSteps.values()) entry.byteOffset = undefined;
       } else if (size < this.offset) {
         this.truncationEpoch += 1;
         this.offset = 0; this.parsedBytes = 0; this.partial = ''; this.decoder = new StringDecoder('utf8');
-        this.emittedRunningGenericSteps.clear();
+        for (const entry of this.openGenericSteps.values()) entry.byteOffset = undefined;
       }
       this.dev = dev;
       this.inode = ino;
-      if (size <= this.offset) return;
+      const scanStart = this.resolveScanStart();
+      if (size <= scanStart) return;
+      if (scanStart < this.offset) {
+        this.parsedBytes = scanStart;
+        this.partial = '';
+        this.decoder = new StringDecoder('utf8');
+      }
       const incarnation = `${dev}:${ino}:${this.truncationEpoch}`;
       const end = size;
       let trailingRunningOffset: number | undefined;
-      for await (const bytes of createReadStream(this.file, { start: this.offset, end: end - 1, highWaterMark: 64 * 1024 })) {
+      for await (const bytes of createReadStream(this.file, { start: scanStart, end: end - 1, highWaterMark: 64 * 1024 })) {
         if (this.closed) return;
         this.partial += this.decoder.write(bytes as Buffer);
         let lineEnd: number;
@@ -338,18 +360,12 @@ export class AgyTranscriptBridge {
             row.type === 'SYSTEM_ERROR'
             || row.type === 'GENERIC'
           ) && isAgyTranscriptFailureStatus(normalizedStatus);
-          const isTrackedRunningGenericCompletion = row.type === 'GENERIC'
-            && row.step_index <= this.lastStep
-            && this.emittedRunningGenericSteps.has(row.step_index)
-            && (normalizedStatus === 'DONE' || allowTerminalErrorOrCancel);
+          const existingOpenGeneric = row.type === 'GENERIC' ? this.openGenericSteps.get(row.step_index) : undefined;
+          const isTerminalStatus = normalizedStatus === 'DONE' || allowTerminalErrorOrCancel;
+          const isTrackedRunningGenericCompletion = Boolean(existingOpenGeneric && isTerminalStatus);
           if (row.step_index <= this.lastStep && !isTrackedRunningGenericCompletion) {
-            if (
-              row.type === 'GENERIC'
-              && normalizedStatus === 'RUNNING'
-              && this.emittedRunningGenericSteps.has(row.step_index)
-              && trailingRunningOffset === undefined
-            ) {
-              trailingRunningOffset = rowByteStart;
+            if (row.type === 'GENERIC' && normalizedStatus === 'RUNNING' && existingOpenGeneric) {
+              existingOpenGeneric.byteOffset = rowByteStart;
             }
             continue;
           }
@@ -357,24 +373,31 @@ export class AgyTranscriptBridge {
             && normalizedStatus === 'RUNNING'
             && BACKGROUND_TASK_RUNNING_RE.test(row.content ?? '');
           if (normalizedStatus !== 'DONE' && !allowRunningBackgroundTask && !allowTerminalErrorOrCancel) {
+            if (row.type === 'GENERIC' && normalizedStatus === 'RUNNING') {
+              this.trackOpenGenericStep(row.step_index, existingOpenGeneric?.emittedRunning ?? false, rowByteStart);
+            }
             if (normalizedStatus === 'RUNNING' && trailingRunningOffset === undefined) {
               trailingRunningOffset = rowByteStart;
             }
             continue;
           }
+          let trackedGenericCompletion = false;
           if (isTrackedRunningGenericCompletion) {
-            this.emittedRunningGenericSteps.delete(row.step_index);
-            trailingRunningOffset = undefined;
+            this.openGenericSteps.delete(row.step_index);
+            trackedGenericCompletion = true;
+            if (trailingRunningOffset === rowByteStart) trailingRunningOffset = undefined;
           } else if (allowRunningBackgroundTask) {
-            this.trackRunningGenericStep(row.step_index);
+            const alreadyEmitted = existingOpenGeneric?.emittedRunning === true;
+            this.trackOpenGenericStep(row.step_index, true, rowByteStart);
             if (trailingRunningOffset === undefined) {
               trailingRunningOffset = rowByteStart;
             }
+            if (alreadyEmitted) {
+              this.lastStep = Math.max(this.lastStep, row.step_index);
+              continue;
+            }
           } else {
             trailingRunningOffset = undefined;
-            for (const step of this.emittedRunningGenericSteps) {
-              if (step < row.step_index) this.emittedRunningGenericSteps.delete(step);
-            }
           }
           this.lastStep = Math.max(this.lastStep, row.step_index);
           if (isAgyCompactionTranscriptRow(row)) {
@@ -391,7 +414,13 @@ export class AgyTranscriptBridge {
               ...(isFiniteNonNegative(row.output_tokens) ? { output_tokens: row.output_tokens } : {}),
             };
           }
-          if (!this.closed && !baseline) this.onRow(row, { incarnation, byteOffset: rowByteEnd });
+          if (!this.closed && !baseline) {
+            this.onRow(row, {
+              incarnation,
+              byteOffset: rowByteEnd,
+              ...(trackedGenericCompletion ? { trackedGenericCompletion: true } : {}),
+            });
+          }
         }
       }
       if (trailingRunningOffset !== undefined) {
