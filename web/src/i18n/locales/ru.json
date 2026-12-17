@@ -6792,7 +6792,11 @@
       "invalid_qr": "Этот QR-код не является кодом входа или привязки IM.codes.",
       "wrong_origin": "Этот QR-код ведёт на другой сервер и был заблокирован.",
       "manual_placeholder": "Вставьте https://…/qr-auth?… или imcodes://qr-auth?…",
-      "manual_submit": "Открыть"
+      "manual_submit": "Открыть",
+      "retry_camera": "Повторить камеру",
+      "native_fallback": "Фото / Вручную",
+      "native_torch": "Фонарик",
+      "native_hint": "Поместите QR-код в рамку"
     },
     "confirm": {
       "title": "Подтверждение QR-запроса",

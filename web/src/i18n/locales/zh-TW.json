@@ -6792,7 +6792,11 @@
       "invalid_qr": "這不是有效的 IM.codes 登入或裝置認領 QR 碼。",
       "wrong_origin": "此 QR 碼指向其他伺服器，已安全攔截。",
       "manual_placeholder": "貼上 https://…/qr-auth?… 或 imcodes://qr-auth?…",
-      "manual_submit": "辨識"
+      "manual_submit": "辨識",
+      "retry_camera": "重試相機",
+      "native_fallback": "相簿 / 手動輸入",
+      "native_torch": "手電筒",
+      "native_hint": "將 QR 碼置於框內即可自動辨識"
     },
     "confirm": {
       "title": "掃碼確認",

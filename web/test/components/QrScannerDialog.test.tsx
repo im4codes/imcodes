@@ -5,8 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h } from 'preact';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 
-const { jsQrMock } = vi.hoisted(() => ({
+const { jsQrMock, nativeScannerMock } = vi.hoisted(() => ({
   jsQrMock: vi.fn(),
+  nativeScannerMock: {
+    isSupported: vi.fn(),
+    scan: vi.fn(),
+  },
 }));
 
 vi.mock('react-i18next', () => ({
@@ -17,14 +21,41 @@ vi.mock('jsqr', () => ({
   default: (...args: unknown[]) => jsQrMock(...args),
 }));
 
+vi.mock('@capacitor/core', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    registerPlugin: vi.fn(() => nativeScannerMock),
+  };
+});
+
 import { QrScannerDialog } from '../../src/components/QrScannerDialog.js';
 
 function createFakeStream() {
-  const track1 = { stop: vi.fn(), kind: 'video' };
-  const track2 = { stop: vi.fn(), kind: 'audio' };
+  const listeners = new Map<string, Set<() => void>>();
+  const track1 = {
+    stop: vi.fn(),
+    kind: 'video',
+    readyState: 'live',
+    addEventListener: vi.fn((event: string, cb: () => void) => {
+      if (!listeners.has(event)) listeners.set(event, new Set());
+      listeners.get(event)!.add(cb);
+    }),
+    removeEventListener: vi.fn((event: string, cb: () => void) => {
+      listeners.get(event)?.delete(cb);
+    }),
+    emit: (event: string) => {
+      for (const cb of listeners.get(event) ?? []) cb();
+    },
+  };
+  const track2 = { stop: vi.fn(), kind: 'audio', readyState: 'live' };
   return {
-    stream: { getTracks: () => [track1, track2] } as unknown as MediaStream,
+    stream: {
+      getTracks: () => [track1, track2],
+      getVideoTracks: () => [track1],
+    } as unknown as MediaStream,
     tracks: [track1, track2],
+    videoTrack: track1,
   };
 }
 
@@ -33,10 +64,12 @@ describe('QrScannerDialog', () => {
   const originalCreateImageBitmap = globalThis.createImageBitmap;
   const originalGetContext = HTMLCanvasElement.prototype.getContext;
   const originalBarcodeDetector = (globalThis as unknown as { BarcodeDetector?: unknown }).BarcodeDetector;
+  const originalCapacitor = (globalThis as unknown as { Capacitor?: unknown }).Capacitor;
 
   beforeEach(() => {
     vi.clearAllMocks();
     delete (globalThis as unknown as { BarcodeDetector?: unknown }).BarcodeDetector;
+    delete (globalThis as unknown as { Capacitor?: unknown }).Capacitor;
     HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
       drawImage: vi.fn(),
       getImageData: vi.fn(() => ({ data: new Uint8ClampedArray(16), width: 2, height: 2 })),
@@ -44,6 +77,7 @@ describe('QrScannerDialog', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     Object.defineProperty(navigator, 'mediaDevices', {
       configurable: true,
@@ -61,9 +95,14 @@ describe('QrScannerDialog', () => {
     } else {
       delete (globalThis as unknown as { BarcodeDetector?: unknown }).BarcodeDetector;
     }
+    if (originalCapacitor !== undefined) {
+      (globalThis as unknown as { Capacitor?: unknown }).Capacitor = originalCapacitor;
+    } else {
+      delete (globalThis as unknown as { Capacitor?: unknown }).Capacitor;
+    }
   });
 
-  it('accepts valid imcodes://qr-auth and matching-origin HTTPS payloads and rejects phishing URLs', () => {
+  it('accepts valid imcodes://qr-auth and matching-origin HTTPS payloads and rejects phishing URLs', async () => {
     Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined });
     const onScanned = vi.fn();
 
@@ -76,6 +115,7 @@ describe('QrScannerDialog', () => {
       />,
     );
 
+    await waitFor(() => expect(screen.getByTestId('qr-scanner-manual-input')).toBeTruthy());
     const input = screen.getByTestId('qr-scanner-manual-input');
     const submit = screen.getByTestId('qr-scanner-manual-submit');
 
@@ -364,5 +404,291 @@ describe('QrScannerDialog', () => {
     } finally {
       HTMLMediaElement.prototype.play = originalPlay;
     }
+  });
+
+  it('requests 720p/24-30fps stream with OverconstrainedError fallback, enforces inline video attributes, and waits for real first frame before leaving starting', async () => {
+    const fake = createFakeStream();
+    const getUserMedia = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('overconstrained'), { name: 'OverconstrainedError' }))
+      .mockResolvedValueOnce(fake.stream);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    jsQrMock.mockReturnValue(null);
+
+    render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={vi.fn()} />,
+    );
+
+    await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2));
+    expect(getUserMedia).toHaveBeenNthCalledWith(1, {
+      video: {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 24, max: 30 },
+      },
+      audio: false,
+    });
+    expect(getUserMedia).toHaveBeenNthCalledWith(2, {
+      video: { facingMode: { ideal: 'environment' } },
+      audio: false,
+    });
+
+    const video = screen.getByTestId('qr-scanner-video') as HTMLVideoElement;
+    await waitFor(() => expect(video.srcObject).toBe(fake.stream));
+    expect(video.muted).toBe(true);
+    expect(video.defaultMuted).toBe(true);
+    expect(video.playsInline).toBe(true);
+    expect(video.getAttribute('playsinline')).toBe('');
+    expect(video.getAttribute('webkit-playsinline')).toBe('');
+    expect(video.getAttribute('muted')).toBe('');
+
+    // No frame yet -> stays in 'starting' overlay and never invokes jsQR prematurely
+    expect(screen.getByTestId('qr-scanner-starting-overlay')).toBeTruthy();
+    expect(jsQrMock).not.toHaveBeenCalled();
+
+    // Real first frame arrives -> transitions to 'active' and removes starting overlay
+    Object.defineProperty(video, 'readyState', { configurable: true, value: 2 });
+    Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(video, 'videoHeight', { configurable: true, value: 720 });
+    video.dispatchEvent(new Event('loadeddata'));
+
+    await waitFor(() => expect(screen.queryByTestId('qr-scanner-starting-overlay')).toBeNull());
+    await waitFor(() => expect(jsQrMock).toHaveBeenCalled());
+  });
+
+  it('self-heals black screen on first-frame timeout (play retry -> stream fallback re-pull -> error + retry button recovery)', async () => {
+    vi.useFakeTimers();
+    const stream1 = createFakeStream();
+    const stream2 = createFakeStream();
+    const stream3 = createFakeStream();
+    const playMock = vi.fn(async () => undefined);
+    const originalPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = playMock as unknown as typeof HTMLMediaElement.prototype.play;
+
+    const getUserMedia = vi.fn()
+      .mockResolvedValueOnce(stream1.stream)
+      .mockResolvedValueOnce(stream2.stream)
+      .mockResolvedValueOnce(stream3.stream);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    jsQrMock.mockReturnValue({
+      data: 'imcodes://qr-auth?s=0123456789abcdef0123456789abcdef&t=AbCdEfGhIjKlMnOpQrStUvWx',
+    });
+
+    try {
+      const onScanned = vi.fn();
+      render(
+        <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScanned} />,
+      );
+
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+      expect(playMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('qr-scanner-starting-overlay')).toBeTruthy();
+
+      // 1500ms with no first frame -> automatic play() retry
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(playMock).toHaveBeenCalledTimes(2);
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+      // +1800ms still no frame -> releases stream1 and re-pulls camera with fallback constraints
+      await vi.advanceTimersByTimeAsync(1800);
+      for (const track of stream1.tracks) {
+        expect(track.stop).toHaveBeenCalledTimes(1);
+      }
+      expect(getUserMedia).toHaveBeenCalledTimes(2);
+      expect(getUserMedia).toHaveBeenNthCalledWith(2, {
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      });
+
+      // +1800ms fallback stream also stalls -> stops stream2, enters error state with Retry button
+      await vi.advanceTimersByTimeAsync(1800);
+      for (const track of stream2.tracks) {
+        expect(track.stop).toHaveBeenCalledTimes(1);
+      }
+      expect(screen.getByTestId('qr-scanner-error').textContent).toBe('qr_auth.scanner.camera_unavailable');
+      const retryBtn = screen.getByTestId('qr-scanner-retry-btn');
+
+      // User clicks Retry camera -> starts stream3 and decodes once frame arrives
+      fireEvent.click(retryBtn);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(3);
+
+      const video = screen.getByTestId('qr-scanner-video') as HTMLVideoElement;
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 4 });
+      Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1280 });
+      Object.defineProperty(video, 'videoHeight', { configurable: true, value: 720 });
+      video.dispatchEvent(new Event('playing'));
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(onScanned).toHaveBeenCalledTimes(1);
+      for (const track of stream3.tracks) {
+        expect(track.stop).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      HTMLMediaElement.prototype.play = originalPlay;
+    }
+  });
+
+  it('crops center 70% square clamped to 640px and alternates jsQR dontInvert/attemptBoth at 200ms cadence', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeStream();
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: vi.fn(async () => fake.stream) },
+    });
+    const drawImage = vi.fn();
+    const getImageData = vi.fn((_x: number, _y: number, w: number, h: number) => ({
+      data: new Uint8ClampedArray(w * h * 4),
+      width: w,
+      height: h,
+    }));
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+      drawImage,
+      getImageData,
+    })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    jsQrMock.mockReturnValue(null);
+
+    render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={vi.fn()} />,
+    );
+
+    await vi.advanceTimersByTimeAsync(10);
+    const video = screen.getByTestId('qr-scanner-video') as HTMLVideoElement;
+    Object.defineProperty(video, 'readyState', { configurable: true, value: 4 });
+    Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1920 });
+    Object.defineProperty(video, 'videoHeight', { configurable: true, value: 1080 });
+    video.dispatchEvent(new Event('loadeddata'));
+
+    // Frame 0 (immediate upon first frame), then 200ms, 400ms, 600ms
+    await vi.advanceTimersByTimeAsync(620);
+    expect(drawImage).toHaveBeenCalledWith(video, 582, 162, 756, 756, 0, 0, 640, 640);
+    expect(jsQrMock).toHaveBeenCalledTimes(4);
+    expect(jsQrMock.mock.calls[0]?.[3]).toEqual({ inversionAttempts: 'dontInvert' });
+    expect(jsQrMock.mock.calls[1]?.[3]).toEqual({ inversionAttempts: 'dontInvert' });
+    expect(jsQrMock.mock.calls[2]?.[3]).toEqual({ inversionAttempts: 'dontInvert' });
+    expect(jsQrMock.mock.calls[3]?.[3]).toEqual({ inversionAttempts: 'attemptBoth' });
+  });
+
+  it('recovers automatically when live video track ends unexpectedly', async () => {
+    const stream1 = createFakeStream();
+    const stream2 = createFakeStream();
+    const getUserMedia = vi.fn()
+      .mockResolvedValueOnce(stream1.stream)
+      .mockResolvedValueOnce(stream2.stream);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+
+    render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={vi.fn()} />,
+    );
+    await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
+
+    const video = screen.getByTestId('qr-scanner-video') as HTMLVideoElement;
+    await waitFor(() => expect(video.srcObject).toBe(stream1.stream));
+
+    stream1.videoTrack.readyState = 'ended';
+    stream1.videoTrack.emit('ended');
+
+    await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(video.srcObject).toBe(stream2.stream));
+    for (const track of stream1.tracks) {
+      expect(track.stop).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('uses NativeQrScanner on supported iOS native shells and handles scanned/cancelled/denied/fallback/unavailable gracefully', async () => {
+    (globalThis as unknown as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'NativeQrScanner',
+    };
+    const getUserMedia = vi.fn();
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+
+    // 1. Native hardware scan succeeds immediately without starting WebView getUserMedia
+    nativeScannerMock.isSupported.mockResolvedValue({ supported: true });
+    nativeScannerMock.scan.mockResolvedValueOnce({
+      status: 'scanned',
+      value: 'imcodes://qr-auth?s=0123456789abcdef0123456789abcdef&t=AbCdEfGhIjKlMnOpQrStUvWx',
+    });
+    const onScanned1 = vi.fn();
+    const view1 = render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScanned1} />,
+    );
+    await waitFor(() => expect(onScanned1).toHaveBeenCalledTimes(1));
+    expect(getUserMedia).not.toHaveBeenCalled();
+    view1.unmount();
+
+    // 2. Native cancelled closes dialog cleanly
+    nativeScannerMock.scan.mockResolvedValueOnce({ status: 'cancelled' });
+    const onClose2 = vi.fn();
+    const view2 = render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={onClose2} onScanned={vi.fn()} />,
+    );
+    await waitFor(() => expect(onClose2).toHaveBeenCalledTimes(1));
+    expect(getUserMedia).not.toHaveBeenCalled();
+    view2.unmount();
+
+    // 3. Native denied surfaces permission error + photo/manual fallback without opening WebView camera
+    nativeScannerMock.scan.mockResolvedValueOnce({ status: 'denied' });
+    const view3 = render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={vi.fn()} />,
+    );
+    await waitFor(() => expect(screen.getByTestId('qr-scanner-error').textContent).toBe('qr_auth.scanner.camera_denied'));
+    expect(screen.getByTestId('qr-scanner-upload-btn')).toBeTruthy();
+    expect(getUserMedia).not.toHaveBeenCalled();
+    view3.unmount();
+
+    // 4. Native fallback button stays in WebView photo/manual sheet (no duplicate WebView camera start) and Retry re-opens native
+    nativeScannerMock.scan
+      .mockResolvedValueOnce({ status: 'fallback' })
+      .mockResolvedValueOnce({ status: 'cancelled' });
+    const onClose4 = vi.fn();
+    const view4 = render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={onClose4} onScanned={vi.fn()} />,
+    );
+    await waitFor(() => expect(screen.getByTestId('qr-scanner-fallback-overlay')).toBeTruthy());
+    expect(getUserMedia).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('qr-scanner-retry-btn'));
+    await waitFor(() => expect(onClose4).toHaveBeenCalledTimes(1));
+    view4.unmount();
+
+    // 5. Mac / camera-less iOS host (isSupported=false) seamlessly falls back to WebView getUserMedia
+    nativeScannerMock.isSupported.mockResolvedValueOnce({ supported: false });
+    const fakeWeb = createFakeStream();
+    getUserMedia.mockResolvedValueOnce(fakeWeb.stream);
+    const view5 = render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={vi.fn()} />,
+    );
+    await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
+    view5.unmount();
+
+    // 6. Legacy iOS shell without NativeQrScanner plugin skips native bridge cleanly
+    (globalThis as unknown as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: () => false,
+    };
+    nativeScannerMock.isSupported.mockClear();
+    const fakeLegacy = createFakeStream();
+    getUserMedia.mockResolvedValueOnce(fakeLegacy.stream);
+    const view6 = render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={vi.fn()} />,
+    );
+    await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2));
+    expect(nativeScannerMock.isSupported).not.toHaveBeenCalled();
+    view6.unmount();
   });
 });

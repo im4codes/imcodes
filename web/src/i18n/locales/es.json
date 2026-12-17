@@ -6792,7 +6792,11 @@
       "invalid_qr": "Este código QR no es válido para iniciar sesión o reclamar dispositivos en IM.codes.",
       "wrong_origin": "Este código QR apunta a otro servidor y fue bloqueado.",
       "manual_placeholder": "Pega https://…/qr-auth?… o imcodes://qr-auth?…",
-      "manual_submit": "Abrir"
+      "manual_submit": "Abrir",
+      "retry_camera": "Reintentar cámara",
+      "native_fallback": "Foto / Manual",
+      "native_torch": "Linterna",
+      "native_hint": "Alinea el código QR dentro del recuadro"
     },
     "confirm": {
       "title": "Confirmar solicitud QR",

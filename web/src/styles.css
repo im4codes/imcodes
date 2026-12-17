@@ -38474,6 +38474,7 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   gap: 8px;
 }
 .qr-scanner-actions .btn {
+  flex: 1 1 0;
   width: 100%;
 }
 .qr-scanner-manual-form {

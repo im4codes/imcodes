@@ -6792,7 +6792,11 @@
       "invalid_qr": "有効な IM.codes ログインまたはデバイス紐付けQRコードではありません。",
       "wrong_origin": "別のサーバー向けのQRコードのためブロックしました。",
       "manual_placeholder": "https://…/qr-auth?… または imcodes://qr-auth?… を貼り付け",
-      "manual_submit": "開く"
+      "manual_submit": "開く",
+      "retry_camera": "カメラを再試行",
+      "native_fallback": "写真 / 手入力",
+      "native_torch": "ライト",
+      "native_hint": "QRコードを枠内に合わせてください"
     },
     "confirm": {
       "title": "QRリクエストの確認",

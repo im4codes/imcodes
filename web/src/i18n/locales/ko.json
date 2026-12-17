@@ -6792,7 +6792,11 @@
       "invalid_qr": "유효한 IM.codes 로그인 또는 기기 등록 QR 코드가 아닙니다.",
       "wrong_origin": "다른 서버를 가리키는 QR 코드이므로 차단되었습니다.",
       "manual_placeholder": "https://…/qr-auth?… 또는 imcodes://qr-auth?… 붙여넣기",
-      "manual_submit": "열기"
+      "manual_submit": "열기",
+      "retry_camera": "카메라 다시 시도",
+      "native_fallback": "사진 / 직접 입력",
+      "native_torch": "손전등",
+      "native_hint": "QR 코드를 프레임 안에 맞춰주세요"
     },
     "confirm": {
       "title": "QR 요청 확인",

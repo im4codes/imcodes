@@ -6792,7 +6792,11 @@
       "invalid_qr": "这不是有效的 IM.codes 登录或设备认领二维码。",
       "wrong_origin": "该二维码指向其他服务器，已安全拦截。",
       "manual_placeholder": "粘贴 https://…/qr-auth?… 或 imcodes://qr-auth?…",
-      "manual_submit": "识别"
+      "manual_submit": "识别",
+      "retry_camera": "重试相机",
+      "native_fallback": "相册 / 手动输入",
+      "native_torch": "手电筒",
+      "native_hint": "将二维码放入框内即可自动识别"
     },
     "confirm": {
       "title": "扫码确认",

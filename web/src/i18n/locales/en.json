@@ -6792,7 +6792,11 @@
       "invalid_qr": "This QR code is not a valid IM.codes login or claim code.",
       "wrong_origin": "This QR code targets a different server and was blocked.",
       "manual_placeholder": "Paste https://…/qr-auth?… or imcodes://qr-auth?…",
-      "manual_submit": "Open"
+      "manual_submit": "Open",
+      "retry_camera": "Retry camera",
+      "native_fallback": "Photo / Manual",
+      "native_torch": "Flashlight",
+      "native_hint": "Align QR code within the frame"
     },
     "confirm": {
       "title": "Confirm QR Request",
