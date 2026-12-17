@@ -43,6 +43,9 @@ import {
 import {
   CONTROLLED_NODE_MACOS_APP_EXECUTABLE_PATH,
 } from '../../shared/controlled-node-macos-app.js';
+import {
+  TIMELINE_HISTORY_ERROR_REASONS,
+} from '../../shared/timeline-history-errors.js';
 
 describe('computer use runner open-computer-use CLI', () => {
   it('bounds accessibility state by default and reports the exact omitted node count', () => {
@@ -2691,7 +2694,7 @@ done
       isRoot: () => true,
       resolveAquaUid: () => new Promise(() => {}),
       execText: async () => ({ stdout: '', stderr: '', timedOut: false }),
-    })).rejects.toThrow('deadline_exceeded');
+    })).rejects.toThrow(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
     const acUid = new AbortController();
     setTimeout(() => acUid.abort(), 30);
     await expect(probeMacosLsappinfoForegroundForTest({
@@ -2715,7 +2718,7 @@ done
         frontCalledAfterExpiredUid = true;
         return { stdout: 'ASN:0x0-0x1:\n', stderr: '', timedOut: false };
       },
-    })).rejects.toThrow('deadline_exceeded');
+    })).rejects.toThrow(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
     expect(frontCalledAfterExpiredUid).toBe(false);
 
     const postUidTimeouts: number[] = [];
