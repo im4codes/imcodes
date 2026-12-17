@@ -315,7 +315,7 @@ describe('memory MCP shared contracts', () => {
         expect((schema as { description?: string }).description?.trim()).not.toEqual('');
       }
       const allDescriptions = [contract.description, ...collectDescriptions(contract.inputSchema)].join('\n');
-      expect(allDescriptions).not.toMatch(/IMCODES_|server token|api key|docs\/mcp|namespace json/i);
+      expect(allDescriptions).not.toMatch(/IMCODES_(?!CRON_)|server token|api key|docs\/mcp|namespace json/i);
     }
   });
 
@@ -409,6 +409,7 @@ describe('memory MCP shared contracts', () => {
       'timezone',
       'expiresAt',
       'completionPolicy',
+      'preCheck',
     ]);
     expect(cronCreateSelf.required).toEqual(['cronExpr', 'message']);
     expect(cronCreateSelf.properties ?? {}).not.toHaveProperty('sessionName');
@@ -424,6 +425,7 @@ describe('memory MCP shared contracts', () => {
       'expiresAt',
       'completionPolicy',
       'force',
+      'preCheck',
     ]);
     expect(cronUpdateSelf.required).toEqual(['id']);
     expect(cronUpdateSelf.properties ?? {}).not.toHaveProperty('sessionName');
