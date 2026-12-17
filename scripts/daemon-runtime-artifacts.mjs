@@ -252,6 +252,44 @@ export function buildBundledPosixShWrapper(cliScriptName) {
   ].join('\n');
 }
 
+/** Build a self-contained Windows `bin/imcodes.cmd` wrapper pointing directly at bundled `node.exe` and `package/dist/src/index.js`. */
+export function buildBundledImcodesWindowsCmdWrapper() {
+  return [
+    '@ECHO off',
+    'SETLOCAL',
+    'IF EXIST "%~dp0..\\node.exe" GOTO :use_root_node',
+    'IF EXIST "%~dp0node.exe" GOTO :use_bin_node',
+    'node.exe "%~dp0..\\package\\dist\\src\\index.js" %*',
+    'GOTO :done',
+    ':use_root_node',
+    '"%~dp0..\\node.exe" "%~dp0..\\package\\dist\\src\\index.js" %*',
+    'GOTO :done',
+    ':use_bin_node',
+    '"%~dp0node.exe" "%~dp0..\\package\\dist\\src\\index.js" %*',
+    ':done',
+    'EXIT /B %ERRORLEVEL%',
+    '',
+  ].join('\r\n');
+}
+
+/** Build a symlink-free POSIX `bin/imcodes` wrapper pointing directly at sibling `node` and `package/dist/src/index.js`. */
+export function buildBundledImcodesPosixShWrapper() {
+  return [
+    '#!/bin/sh',
+    'set -eu',
+    'case "$0" in',
+    '  */*) basedir=$(CDPATH=\'\' cd -- "${0%/*}" && pwd) ;;',
+    '  *) basedir=$(pwd) ;;',
+    'esac',
+    'rootdir=$(CDPATH=\'\' cd -- "$basedir/.." && pwd)',
+    'if [ -x "$basedir/node" ]; then',
+    '  exec "$basedir/node" "$rootdir/package/dist/src/index.js" "$@"',
+    'fi',
+    'exec node "$rootdir/package/dist/src/index.js" "$@"',
+    '',
+  ].join('\n');
+}
+
 /**
  * Copy and prune a verified `npm` installation into `destNpmDir`, stripping docs/tests/markdown
  * and refusing/skipping any symbolic links, special files, or escaping entry names.

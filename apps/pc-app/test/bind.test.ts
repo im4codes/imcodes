@@ -327,6 +327,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       'bind',
       'https://app.im.codes/bind/deck_secret_abc',
       'studio-mac',
+      '--skip-controlled-node',
     ]);
     expect(notifications[0]?.body).toContain('studio-mac');
     expect(notifications[0]?.body.toLowerCase()).toContain('auto-start on login');
@@ -615,12 +616,14 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       fetchImpl: typeof globalThis.fetch;
       runCli?: BindCoordinator['performBind'] extends never ? never : (cmd: string, args: string[], o: { env: NodeJS.ProcessEnv; timeoutMs: number }) => Promise<CliRunResult>;
       shownBoxes: BindMessageBoxOptions[];
+      env?: NodeJS.ProcessEnv;
     }) =>
       new BindCoordinator({
         platform: 'darwin',
         imcodesHome,
         resourcesPath,
         plistPath,
+        ...(opts.env ? { env: opts.env } : {}),
         hostname: () => 'host-err',
         getCurrentTrustedOrigin: () => 'https://err.im.codes',
         onDidNavigateTrustedOrigin: () => () => {},
@@ -640,6 +643,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const calls: Array<{ method: string; url: string }> = [];
       const coord = createCoord({
         shownBoxes,
+        env: { PATH: '' },
         fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
           const method = init?.method ?? 'GET';
           calls.push({ method, url: String(url) });
@@ -664,7 +668,9 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         { method: 'DELETE', url: 'https://err.im.codes/api/auth/user/me/keys/key_revoke_1' },
       ]);
       expect(shownBoxes[0]?.detail).toContain('permission denied writing plist');
-      expect(shownBoxes[0]?.detail).toContain('imcodes bind https://err.im.codes/bind/<api-key> host-err');
+      expect(shownBoxes[0]?.detail).toContain('Retry Bind');
+      expect(shownBoxes[0]?.detail).not.toContain('<api-key>');
+      expect(shownBoxes[0]?.detail).not.toContain('deck_ok_1');
     }
 
     // Case 2: Uncertain (mint_key_unknown on thrown network error AND malformed 201) -> NO DELETE, NO retry
@@ -673,6 +679,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const calls: Array<{ method: string; url: string }> = [];
       const coord = createCoord({
         shownBoxes,
+        env: { PATH: '' },
         fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
           calls.push({ method: init?.method ?? 'GET', url: String(url) });
           if (mode === 'throw') throw new Error('socket hang up');
@@ -692,6 +699,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const calls: Array<{ method: string; url: string }> = [];
       const coord = createCoord({
         shownBoxes,
+        env: { PATH: '' },
         fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
           calls.push({ method: init?.method ?? 'GET', url: String(url) });
           return new Response('unauthorized', { status: 401 });
@@ -709,6 +717,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const calls: Array<{ method: string; url: string }> = [];
       const coord = createCoord({
         shownBoxes,
+        env: { PATH: '' },
         fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
           calls.push({ method: init?.method ?? 'GET', url: String(url) });
           return new Response(JSON.stringify({ id: 'key_timeout', apiKey: 'deck_t1' }), { status: 201 });
@@ -734,6 +743,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const calls: Array<{ method: string; url: string }> = [];
       const coord = createCoord({
         shownBoxes,
+        env: { PATH: '' },
         fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
           calls.push({ method: init?.method ?? 'GET', url: String(url) });
           return new Response(JSON.stringify({ id: 'key_present', apiKey: 'deck_p1' }), { status: 201 });
@@ -766,6 +776,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const calls: Array<{ method: string; url: string }> = [];
       const coord = createCoord({
         shownBoxes,
+        env: { PATH: '' },
         fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
           calls.push({ method: init?.method ?? 'GET', url: String(url) });
           return new Response(JSON.stringify({ id: 'key_enoent', apiKey: 'deck_enoent_1' }), { status: 201 });
@@ -785,7 +796,8 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       expect(calls).toHaveLength(1); // POST only — DELETE must NOT be called!
       expect(shownBoxes[0]?.title).toContain('Uncertain');
       expect(shownBoxes[0]?.detail).toContain('spawn ENOENT');
-      expect(shownBoxes[0]?.detail).toContain('imcodes bind https://err.im.codes/bind/<api-key> host-err');
+      expect(shownBoxes[0]?.detail).not.toContain('<api-key>');
+      expect(shownBoxes[0]?.detail).toContain('Retry Bind');
     }
 
     // Case 7: CLI returns status null without error -> NO DELETE (retain key as uncertain!)
@@ -794,6 +806,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const calls: Array<{ method: string; url: string }> = [];
       const coord = createCoord({
         shownBoxes,
+        env: { PATH: '' },
         fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
           calls.push({ method: init?.method ?? 'GET', url: String(url) });
           return new Response(JSON.stringify({ id: 'key_null_status', apiKey: 'deck_null_1' }), { status: 201 });
@@ -864,6 +877,40 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         existsSync: (p) => p === path.join(resourcesPath, 'imcodes.exe'),
       }),
     ).toBe(path.join(resourcesPath, 'imcodes.exe'));
+
+    // Bundled daemon-runtime CLI wrappers take priority over fallback imcodes[.exe] across win32, darwin, and linux
+    expect(
+      resolveImcodesBinPath({
+        platform: 'win32',
+        env: {},
+        resourcesPath,
+        existsSync: (p) =>
+          p === path.join(resourcesPath, 'daemon-runtime', 'bin', 'imcodes.cmd') ||
+          p === path.join(resourcesPath, 'imcodes.exe'),
+      }),
+    ).toBe(path.join(resourcesPath, 'daemon-runtime', 'bin', 'imcodes.cmd'));
+
+    expect(
+      resolveImcodesBinPath({
+        platform: 'darwin',
+        env: {},
+        resourcesPath,
+        existsSync: (p) =>
+          p === path.join(resourcesPath, 'daemon-runtime', 'bin', 'imcodes') ||
+          p === path.join(resourcesPath, 'imcodes'),
+      }),
+    ).toBe(path.join(resourcesPath, 'daemon-runtime', 'bin', 'imcodes'));
+
+    expect(
+      resolveImcodesBinPath({
+        platform: 'linux',
+        env: {},
+        resourcesPath,
+        existsSync: (p) =>
+          p === path.join(resourcesPath, 'daemon-runtime', 'bin', 'imcodes') ||
+          p === path.join(resourcesPath, 'imcodes'),
+      }),
+    ).toBe(path.join(resourcesPath, 'daemon-runtime', 'bin', 'imcodes'));
   });
 
   it('inspects macOS LaunchAgent ProgramArguments and EnvironmentVariables.PATH with distinct warnings and triggers Rebind Now without editing plist', async () => {
@@ -4021,5 +4068,197 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       `POST ${origin}/api/auth/user/me/keys`,
       `DELETE ${origin}/api/auth/user/me/keys/key_retry_1`,
     ]);
+  });
+
+  it('invokes .cmd wrappers on win32 through ComSpec /d /s /c with windowsVerbatimArguments', async () => {
+    const spawnCalls: Array<{ file: string; args: readonly string[]; opts: Record<string, unknown> }> = [];
+    const out = await defaultRunCli(
+      'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\bin\\imcodes.cmd',
+      ['bind', 'https://app.im.codes/bind/deck_secret', 'win host', '--skip-controlled-node'],
+      {
+        platform: 'win32',
+        env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+        timeoutMs: 5_000,
+        spawnImpl: ((file: string, args: readonly string[], opts: Record<string, unknown>) => {
+          spawnCalls.push({ file, args, opts });
+          const child = Object.assign(new EventEmitter(), {
+            stdout: new EventEmitter(),
+            stderr: new EventEmitter(),
+            kill: vi.fn(),
+          });
+          queueMicrotask(() => child.emit('close', 0, null));
+          return child as never;
+        }) as never,
+      },
+    );
+
+    expect(out.status).toBe(0);
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]?.file).toBe('C:\\Windows\\System32\\cmd.exe');
+    expect(spawnCalls[0]?.args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(spawnCalls[0]?.args[3]).toBe(
+      '""C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\bin\\imcodes.cmd" bind https://app.im.codes/bind/deck_secret "win host" --skip-controlled-node"',
+    );
+    expect(spawnCalls[0]?.opts.windowsVerbatimArguments).toBe(true);
+    expect(spawnCalls[0]?.opts.windowsHide).toBe(true);
+  });
+
+  it('passes --skip-controlled-node, redacts apiKey on cli_failed_revoked, and omits manualCommand', async () => {
+    const origin = 'https://app.im.codes';
+    const cookies = createFakeCookies({
+      [origin]: [
+        { name: COOKIE_SESSION, value: 'jwt-redact-1' },
+        { name: COOKIE_CSRF, value: 'csrf-redact-1' },
+      ],
+    });
+    const cliArgsSeen: string[][] = [];
+    const promptInputs: Array<Parameters<typeof openBindFailurePrompt>[0]> = [];
+
+    const coord = new BindCoordinator({
+      platform: 'win32',
+      imcodesHome: path.join(tempRoot, 'home-redact-1'),
+      resourcesPath,
+      plistPath,
+      hostname: () => 'win-redact',
+      getCurrentTrustedOrigin: () => origin,
+      onDidNavigateTrustedOrigin: () => () => {},
+      createPromptWindow: (() => {
+        const winEmitter = new EventEmitter();
+        const wc = new EventEmitter();
+        Object.assign(wc, { setWindowOpenHandler: vi.fn() });
+        return {
+          on: (e, l) => winEmitter.on(e, l),
+          close: () => winEmitter.emit('closed'),
+          isDestroyed: () => false,
+          loadURL: async (url: string) => {
+            const decoded = decodeURIComponent(url);
+            promptInputs.push({ title: 'captured', summary: decoded, details: decoded, locale: 'en' } as never);
+            queueMicrotask(() => {
+              wc.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/close`);
+            });
+          },
+          webContents: wc as never,
+        } as PromptWindowLike;
+      }) as PromptWindowFactory,
+      showMessageBox: async () => ({ response: 1 }),
+      showNotification: () => {},
+      probeSystemTmux: () => true,
+      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+        if (init?.method === 'POST') {
+          return new Response(JSON.stringify({ id: 'key_redact_1', apiKey: 'deck_secret_leak_check' }), { status: 201 });
+        }
+        return new Response(null, { status: 204 });
+      }) as typeof globalThis.fetch,
+      runCli: async (_cmd, args) => {
+        cliArgsSeen.push([...args]);
+        return {
+          status: 2,
+          signal: null,
+          timedOut: false,
+          stdout: '',
+          stderr: 'failed while calling https://app.im.codes/bind/deck_secret_leak_check',
+        };
+      },
+    });
+
+    const out = await coord.maybeBind(origin, cookies);
+    expect(out.status).toBe('failed');
+    expect(out.error?.kind).toBe('cli_failed_revoked');
+    expect(out.error?.manualCommand).toBeUndefined();
+    expect(out.error?.stderr).toContain('[REDACTED]');
+    expect(out.error?.stderr).not.toContain('deck_secret_leak_check');
+    expect(cliArgsSeen[0]).toEqual(['bind', 'https://app.im.codes/bind/deck_secret_leak_check', 'win-redact', '--skip-controlled-node']);
+    expect(promptInputs).toHaveLength(1);
+    expect(promptInputs[0]?.summary).not.toContain('deck_secret_leak_check');
+    expect(promptInputs[0]?.summary).toContain('[REDACTED]');
+    expect(promptInputs[0]?.summary).not.toContain('class="cmd-details"');
+    expect(promptInputs[0]?.summary).not.toContain('data-action="copy-command"');
+  });
+
+  it('includes PowerShell manualCommand with --skip-controlled-node only when key is retained and binary is real', async () => {
+    const winResDir = path.join(tempRoot, 'resources-win-manual');
+    const winCmd = path.join(winResDir, 'daemon-runtime', 'bin', 'imcodes.cmd');
+    mkdirSync(path.dirname(winCmd), { recursive: true });
+    writeFileSync(winCmd, '@echo off\r\n', 'utf8');
+
+    const origin = 'https://app.im.codes';
+    const cookies = createFakeCookies({
+      [origin]: [
+        { name: COOKIE_SESSION, value: 'jwt-ps-manual' },
+        { name: COOKIE_CSRF, value: 'csrf-ps-manual' },
+      ],
+    });
+    let capturedHtml = '';
+
+    const coord = new BindCoordinator({
+      platform: 'win32',
+      imcodesHome: path.join(tempRoot, 'home-ps-manual'),
+      resourcesPath: winResDir,
+      plistPath,
+      hostname: () => 'win-ps-host',
+      getCurrentTrustedOrigin: () => origin,
+      onDidNavigateTrustedOrigin: () => () => {},
+      createPromptWindow: (() => {
+        const winEmitter = new EventEmitter();
+        const wc = new EventEmitter();
+        Object.assign(wc, { setWindowOpenHandler: vi.fn() });
+        return {
+          on: (e, l) => winEmitter.on(e, l),
+          close: () => winEmitter.emit('closed'),
+          isDestroyed: () => false,
+          loadURL: async (url: string) => {
+            capturedHtml = decodeURIComponent(url);
+            queueMicrotask(() => {
+              wc.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/close`);
+            });
+          },
+          webContents: wc as never,
+        } as PromptWindowLike;
+      }) as PromptWindowFactory,
+      showMessageBox: async () => ({ response: 1 }),
+      showNotification: () => {},
+      probeSystemTmux: () => true,
+      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+        if (init?.method === 'POST') {
+          return new Response(JSON.stringify({ id: 'key_ps_1', apiKey: 'deck_ps_secret_1' }), { status: 201 });
+        }
+        return new Response(null, { status: 204 });
+      }) as typeof globalThis.fetch,
+      runCli: async () => ({
+        status: null,
+        signal: null,
+        timedOut: true,
+        stdout: '',
+        stderr: 'timed out hitting https://app.im.codes/bind/deck_ps_secret_1',
+      }),
+    });
+
+    const out = await coord.maybeBind(origin, cookies);
+    expect(out.status).toBe('failed');
+    expect(out.error?.kind).toBe('cli_failed_uncertain');
+    expect(out.error?.manualCommand).toBe(
+      `& '${winCmd}' bind 'https://app.im.codes/bind/deck_ps_secret_1' 'win-ps-host' --skip-controlled-node`,
+    );
+    expect(out.error?.stderr).not.toContain('deck_ps_secret_1');
+    expect(capturedHtml).toContain('class="cmd-details"');
+    expect(capturedHtml).toContain('data-action="copy-command"');
+    expect(capturedHtml).toContain(`&amp; &#39;${winCmd}&#39; bind &#39;https://app.im.codes/bind/deck_ps_secret_1&#39; &#39;win-ps-host&#39; --skip-controlled-node`);
+    expect(capturedHtml).toContain('[REDACTED]');
+  });
+
+  it('omits command section and Copy Command from bind failure prompt when manualCommand is absent', () => {
+    const html = decodeURIComponent(
+      buildBindFailurePromptDataUrl({
+        severity: 'error',
+        title: 'Binding failed',
+        message: 'Bind failed',
+        errorText: 'stderr details',
+        locale: 'en',
+      }),
+    );
+    expect(html).not.toContain('class="cmd-details"');
+    expect(html).not.toContain('data-box="command"');
+    expect(html).not.toContain('data-action="copy-command"');
+    expect(html).toContain('data-action="retry"');
   });
 });

@@ -210,14 +210,108 @@ export function resolveImcodesBinPath(options: {
   const explicit = options.imcodesBinPath?.trim() || env.IMCODES_BIN_PATH?.trim();
   if (explicit) return explicit;
 
-  const exeName = options.platform === 'win32' ? 'imcodes.exe' : 'imcodes';
+  const isWin = options.platform === 'win32';
+  const exeName = isWin ? 'imcodes.exe' : 'imcodes';
+  const runtimeCliName = isWin ? 'imcodes.cmd' : 'imcodes';
   if (options.resourcesPath) {
+    const bundledRuntimeCli = path.join(options.resourcesPath, 'daemon-runtime', 'bin', runtimeCliName);
+    if (checkExists(bundledRuntimeCli)) return bundledRuntimeCli;
     const direct = path.join(options.resourcesPath, exeName);
     if (checkExists(direct)) return direct;
     const nested = path.join(options.resourcesPath, 'bin', exeName);
     if (checkExists(nested)) return nested;
   }
   return exeName;
+}
+
+function quoteWindowsCmdToken(token: string): string {
+  if (/[\0\r\n]/u.test(token)) {
+    throw new Error('command token contains forbidden control characters');
+  }
+  if (token.includes('"')) {
+    throw new Error('command token cannot contain double quotes for cmd.exe');
+  }
+  if (token.length === 0) return '""';
+  if (!/[\s&|<>^()%!]/u.test(token)) return token;
+  return `"${token}"`;
+}
+
+function resolveCliSpawnInvocation(
+  command: string,
+  args: readonly string[],
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): { file: string; args: string[]; windowsVerbatimArguments?: boolean } {
+  if (platform === 'win32' && /\.(?:cmd|bat)$/iu.test(command)) {
+    const comspec = env.ComSpec?.trim() || env.COMSPEC?.trim() || 'cmd.exe';
+    const cmdLine = [command, ...args].map(quoteWindowsCmdToken).join(' ');
+    return {
+      file: comspec,
+      args: ['/d', '/s', '/c', `"${cmdLine}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { file: command, args: [...args] };
+}
+
+function isCommandResolvableOnPath(
+  command: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  checkExists: (filePath: string) => boolean,
+): boolean {
+  if (path.isAbsolute(command) || /[\\/]/u.test(command)) {
+    return checkExists(command);
+  }
+  const pathRaw = env.PATH ?? env.Path ?? '';
+  if (!pathRaw) return false;
+  const sep = platform === 'win32' ? ';' : ':';
+  const candidates = platform === 'win32' && !/\.[a-z0-9]+$/iu.test(command)
+    ? [`${command}.cmd`, `${command}.exe`, command]
+    : [command];
+  for (const dir of pathRaw.split(sep)) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    for (const candidate of candidates) {
+      if (checkExists(path.join(trimmed, candidate))) return true;
+    }
+  }
+  return false;
+}
+
+function quotePosixShellArg(value: string): string {
+  return `'${value.replaceAll("'", "'\"'\"'")}'`;
+}
+
+function quotePowerShellArg(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+function formatManualBindCommand(options: {
+  platform: NodeJS.Platform;
+  imcodesPath: string;
+  explicitOverride: boolean;
+  env: NodeJS.ProcessEnv;
+  existsSync: (filePath: string) => boolean;
+  origin: string;
+  apiKey: string;
+  host: string;
+}): string | undefined {
+  const usable = options.explicitOverride
+    || path.isAbsolute(options.imcodesPath)
+    || /[\\/]/u.test(options.imcodesPath)
+    || isCommandResolvableOnPath(options.imcodesPath, options.platform, options.env, options.existsSync);
+  if (!usable) return undefined;
+  const bindUrl = `${options.origin}/bind/${options.apiKey}`;
+  if (options.platform === 'win32') {
+    return `& ${quotePowerShellArg(options.imcodesPath)} bind ${quotePowerShellArg(bindUrl)} ${quotePowerShellArg(options.host)} --skip-controlled-node`;
+  }
+  return `${quotePosixShellArg(options.imcodesPath)} bind ${quotePosixShellArg(bindUrl)} ${quotePosixShellArg(options.host)} --skip-controlled-node`;
+}
+
+function redactBindSecret(text: string, apiKey: string): string {
+  if (!text || !apiKey) return text;
+  return text.split(apiKey).join('[REDACTED]');
 }
 
 /**
@@ -399,14 +493,30 @@ async function runCliOnce(
   const effectivePlatform = options.platform ?? process.platform;
   const spawnFn = options.spawnImpl ?? spawn;
   return await new Promise<CliRunResult>((resolve) => {
+    let invocation: { file: string; args: string[]; windowsVerbatimArguments?: boolean };
+    try {
+      invocation = resolveCliSpawnInvocation(command, args, effectivePlatform, options.env);
+    } catch (err) {
+      resolve({
+        status: null,
+        signal: null,
+        timedOut: false,
+        stdout: '',
+        stderr: '',
+        error: err instanceof Error ? err : new Error(String(err)),
+        spawned: false,
+      });
+      return;
+    }
     const spawnOpts: SpawnOptions = {
       env: options.env,
       stdio: ['ignore', 'pipe', 'pipe'],
       ...(effectivePlatform === 'win32' ? { windowsHide: true } : {}),
+      ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     };
     let child;
     try {
-      child = spawnFn(command, args, spawnOpts);
+      child = spawnFn(invocation.file, invocation.args, spawnOpts);
     } catch (err) {
       resolve({
         status: null,
@@ -1338,7 +1448,6 @@ export class BindCoordinator {
       }
       return { aborted: true };
     }
-    const manualCommand = `imcodes bind ${origin}/bind/<api-key> ${host}`;
     const imcodesPath = resolveImcodesBinPath({
       platform: this.deps.platform,
       imcodesBinPath: this.deps.imcodesBinPath,
@@ -1346,10 +1455,11 @@ export class BindCoordinator {
       env: preparedEnv,
       existsSync: this.checkExists,
     });
+    const explicitBinOverride = Boolean(this.deps.imcodesBinPath?.trim() || preparedEnv.IMCODES_BIN_PATH?.trim());
 
     const result = await this.runCli(
       imcodesPath,
-      ['bind', `${origin}/bind/${apiKey}`, host],
+      ['bind', `${origin}/bind/${apiKey}`, host, '--skip-controlled-node'],
       {
         env: preparedEnv,
         timeoutMs: this.cliTimeoutMs,
@@ -1393,7 +1503,8 @@ export class BindCoordinator {
         ? `${result.error.message} (${errCode})`
         : result.error.message
       : '';
-    const stderrText = (result.stderr || errorDetail).trim();
+    const rawStderrText = (result.stderr || errorDetail).trim();
+    const stderrText = redactBindSecret(rawStderrText, apiKey);
     const serverJsonPresent = serverJsonExistsOnDisk(this.imcodesHome, this.checkExists);
     const normalNonZeroExit =
       result.error == null &&
@@ -1408,7 +1519,7 @@ export class BindCoordinator {
       throw new BindError(
         'cli_failed_revoked',
         stderrText || `imcodes bind exited with status ${String(result.status)}`,
-        { keyId, manualCommand, stderr: stderrText },
+        { keyId, stderr: stderrText },
       );
     }
 
@@ -1422,10 +1533,21 @@ export class BindCoordinator {
           ? `imcodes bind failed to execute cleanly (${errorDetail || 'no exit status'})`
           : `imcodes bind exited with status ${String(result.status)} after server.json appeared`;
 
+    const manualCommand = formatManualBindCommand({
+      platform: this.deps.platform,
+      imcodesPath,
+      explicitOverride: explicitBinOverride,
+      env: preparedEnv,
+      existsSync: this.checkExists,
+      origin,
+      apiKey,
+      host,
+    });
+
     const bindError = new BindError(
       'cli_failed_uncertain',
       stderrText ? `${uncertainReason}: ${stderrText}` : uncertainReason,
-      { keyId, manualCommand, stderr: stderrText },
+      { keyId, ...(manualCommand ? { manualCommand } : {}), stderr: stderrText },
     );
 
     if (preLaunchNotStarted) {
@@ -1461,16 +1583,13 @@ export class BindCoordinator {
       throw new BindError(
         'mint_key_unknown',
         err instanceof Error ? err.message : String(err),
-        { manualCommand: `imcodes bind ${requestOrigin}/bind/<api-key> ${host}` },
       );
     } finally {
       clearTimeout(timer);
     }
 
     if (response.status !== 201) {
-      throw new BindError('mint_key_rejected', `Key creation rejected with HTTP ${response.status}`, {
-        manualCommand: `imcodes bind ${requestOrigin}/bind/<api-key> ${host}`,
-      });
+      throw new BindError('mint_key_rejected', `Key creation rejected with HTTP ${response.status}`);
     }
 
     const body = (await response.json().catch(() => null)) as
@@ -1483,9 +1602,7 @@ export class BindCoordinator {
       typeof body.apiKey !== 'string' ||
       !body.apiKey.startsWith('deck_')
     ) {
-      throw new BindError('mint_key_unknown', 'Unexpected response shape from key creation endpoint', {
-        manualCommand: `imcodes bind ${requestOrigin}/bind/<api-key> ${host}`,
-      });
+      throw new BindError('mint_key_unknown', 'Unexpected response shape from key creation endpoint');
     }
 
     return { id: body.id, apiKey: body.apiKey };
@@ -1547,10 +1664,9 @@ export class BindCoordinator {
     if (!this.isSessionStillActive(origin, epochAtAttempt)) {
       return 'close';
     }
-    const manualCommand =
-      err.manualCommand ?? `imcodes bind ${origin}/bind/<api-key> ${this.getHostname()}`;
-    const manualHint = err.manualCommand
-      ? tPcApp(this.locale, 'bind.failure.manualCommand', { command: err.manualCommand })
+    const manualCommand = err.manualCommand?.trim() || undefined;
+    const manualHint = manualCommand
+      ? tPcApp(this.locale, 'bind.failure.manualCommand', { command: manualCommand })
       : tPcApp(this.locale, 'bind.failure.manualFallback', { origin, host: this.getHostname() });
     const controlledNodeNote = this.resolveControlledNodeNote(origin);
 

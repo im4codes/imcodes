@@ -34,6 +34,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   DAEMON_RUNTIME_FILES_FILENAME,
   DEFAULT_DAEMON_RUNTIME_NODE_VERSION,
+  buildBundledImcodesPosixShWrapper,
+  buildBundledImcodesWindowsCmdWrapper,
   buildBundledPosixShWrapper,
   buildBundledWindowsCmdWrapper,
   copyAndPruneNpmDir,
@@ -563,6 +565,7 @@ function normalizePosixExecutableBits(stageDir) {
   const binDir = join(stageDir, 'bin');
   const execFiles = new Set([
     join(binDir, 'node'),
+    join(binDir, 'imcodes'),
     join(binDir, 'npm'),
     join(binDir, 'npx'),
   ]);
@@ -770,6 +773,13 @@ async function main() {
     cpSync(join(repoRoot, 'config'), join(packageDir, 'config'), { recursive: true, dereference: false });
     if (existsSync(join(repoRoot, 'bin'))) {
       cpSync(join(repoRoot, 'bin'), join(packageDir, 'bin'), { recursive: true, dereference: false });
+    }
+    const binDir = join(stageDir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    if (targetInfo.isWindows) {
+      writeFileSync(join(binDir, 'imcodes.cmd'), buildBundledImcodesWindowsCmdWrapper());
+    } else {
+      writeFileSync(join(binDir, 'imcodes'), buildBundledImcodesPosixShWrapper(), { mode: 0o755 });
     }
 
     let sourceNodeModulesDir = opts.sourceNodeModules;

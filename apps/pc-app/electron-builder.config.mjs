@@ -26,6 +26,8 @@ export const PC_APP_MAC_NESTED_BINARIES = Object.freeze([
   'Contents/Resources/imcodes-speech',
 ]);
 export const PC_APP_MAC_MLX_BINARY = 'Contents/Resources/imcodes-speech-mlx';
+export const PC_APP_MAC_DAEMON_RUNTIME_NODE = 'Contents/Resources/daemon-runtime/bin/node';
+export const PC_APP_MAC_DAEMON_RUNTIME_GLOB = 'Contents/Resources/daemon-runtime/**';
 
 /**
  * Resolve macOS code-signing options for electron-builder.
@@ -97,10 +99,13 @@ export function createPcAppElectronBuilderConfig({
   platform,
   macArch = process.arch === 'arm64' ? 'arm64' : 'x64',
   winArch = 'x64',
+  linuxArch = 'x64',
   outDir = 'release',
   macStageDir = resolve(REPO_ROOT, '.pc-app-stage', 'darwin'),
   winStageDir = resolve(REPO_ROOT, '.pc-app-stage', 'win32'),
+  linuxStageDir = resolve(REPO_ROOT, '.pc-app-stage', 'linux'),
   includeMlxSpeech,
+  includeDaemonRuntime,
   version,
   env = process.env,
   updateUrl = resolvePcAppUpdateUrl(env),
@@ -115,9 +120,15 @@ export function createPcAppElectronBuilderConfig({
     ? resolveWindowsSigningConfig(env)
     : null;
   const shouldIncludeMlxBinary = includeMlxSpeech ?? existsSync(join(macStageDir, 'imcodes-speech-mlx'));
-  const macBinaries = shouldIncludeMlxBinary
-    ? [...PC_APP_MAC_NESTED_BINARIES, PC_APP_MAC_MLX_BINARY]
-    : [...PC_APP_MAC_NESTED_BINARIES];
+  const shouldIncludeDaemonRuntime = includeDaemonRuntime ?? existsSync(join(macStageDir, 'daemon-runtime'));
+  const macBinaries = [
+    ...PC_APP_MAC_NESTED_BINARIES,
+    ...(shouldIncludeMlxBinary ? [PC_APP_MAC_MLX_BINARY] : []),
+    ...(shouldIncludeDaemonRuntime ? [PC_APP_MAC_DAEMON_RUNTIME_NODE] : []),
+  ];
+  const macX64ArchFiles = shouldIncludeDaemonRuntime
+    ? `{${PC_APP_MAC_MLX_BINARY},${PC_APP_MAC_DAEMON_RUNTIME_GLOB}}`
+    : PC_APP_MAC_MLX_BINARY;
   return {
     appId: PC_APP_BUNDLE_ID,
     productName: PC_APP_PRODUCT_NAME,
@@ -151,7 +162,7 @@ export function createPcAppElectronBuilderConfig({
         { target: 'dmg', arch: [macArch] },
         { target: 'zip', arch: [macArch] },
       ],
-      x64ArchFiles: PC_APP_MAC_MLX_BINARY,
+      x64ArchFiles: macX64ArchFiles,
       binaries: macBinaries,
       entitlements: PC_APP_MAC_ENTITLEMENTS,
       entitlementsInherit: PC_APP_MAC_ENTITLEMENTS_INHERIT,
@@ -194,6 +205,16 @@ export function createPcAppElectronBuilderConfig({
       extraResources: [
         {
           from: winStageDir,
+          to: '.',
+        },
+      ],
+    },
+    linux: {
+      icon: PC_APP_PNG_ICON,
+      target: [{ target: 'AppImage', arch: [linuxArch] }],
+      extraResources: [
+        {
+          from: linuxStageDir,
           to: '.',
         },
       ],

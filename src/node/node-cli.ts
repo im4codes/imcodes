@@ -1,0 +1,64 @@
+import { AIDESK_UI_LOG } from '../../shared/aidesk-ui-log.js';
+import { CONTROLLED_NODE_INSTALL_SUBCOMMAND } from '../../shared/controlled-node-install.js';
+import { LOCAL_PANEL_TIMING } from '../../shared/local-panel-window.js';
+
+export const NODE_CLI_USAGE = [
+  'usage: imcodes-node                              run controlled-node service or installer',
+  `       imcodes-node ${CONTROLLED_NODE_INSTALL_SUBCOMMAND} --enroll-stdin         enroll controlled node from stdin JSON`,
+  '       imcodes-node set-server-url <origin>      manage alternate server addresses',
+  '       imcodes-node port-forward <args...>       manage port-forward identity and trust',
+  '       imcodes-node --version                    print version',
+  '       imcodes-node --help                       show this help',
+].join('\n');
+
+const KNOWN_NODE_SUBCOMMANDS = new Set<string>([
+  '--version',
+  '--help',
+  '-h',
+  '--computer-use-helper',
+  '--health-watchdog',
+  'set-server-url',
+  'port-forward',
+  LOCAL_PANEL_TIMING.CLI_FLAG,
+  AIDESK_UI_LOG.CLI_FLAG,
+  '--open-local-panel',
+  CONTROLLED_NODE_INSTALL_SUBCOMMAND,
+]);
+
+export interface NodeCliPrecheckResult {
+  handled: boolean;
+  exitCode: number;
+}
+
+/**
+ * Guard `imcodes-node` against treating unsupported CLI subcommands (such as `bind`
+ * or typos) as an installer/service launch that enters `pending_setup`.
+ */
+export function handleUnsupportedNodeSubcommand(
+  argv: readonly string[],
+  io: {
+    stdout: (text: string) => void;
+    stderr: (text: string) => void;
+  },
+): NodeCliPrecheckResult {
+  const subcommand = argv[2];
+  if (subcommand === undefined) {
+    return { handled: false, exitCode: 0 };
+  }
+  if (subcommand === '--help' || subcommand === '-h') {
+    io.stdout(`${NODE_CLI_USAGE}\n`);
+    return { handled: true, exitCode: 0 };
+  }
+  if (subcommand === 'bind') {
+    io.stderr(
+      'imcodes-node: "bind" is a Coding Daemon command and is not supported by the controlled-node executable; '
+      + 'use the bundled daemon CLI (resources/daemon-runtime/bin/imcodes or bin/imcodes.cmd) or "imcodes bind".\n',
+    );
+    return { handled: true, exitCode: 2 };
+  }
+  if (!KNOWN_NODE_SUBCOMMANDS.has(subcommand)) {
+    io.stderr(`imcodes-node: unknown command "${subcommand}"\n${NODE_CLI_USAGE}\n`);
+    return { handled: true, exitCode: 2 };
+  }
+  return { handled: false, exitCode: 0 };
+}

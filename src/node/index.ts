@@ -5,6 +5,7 @@ import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_RUNTIME_ABI_PROFILE } fro
 import { CONTROLLED_NODE_INSTALL_SUBCOMMAND } from '../../shared/controlled-node-install.js';
 import type { EnrollmentBlob } from '../../shared/remote-exec.js';
 import { parseInstallSubcommandArgs, parseInstallTrustPeers, readEnrollmentBlobFromStdin } from './install-cli.js';
+import { handleUnsupportedNodeSubcommand } from './node-cli.js';
 import { controlledNodePortForwardStateDir, runPortForwardCliCommand } from '../daemon/port-forward-trust-cli.js';
 import { AIDESK_UI_LOG } from '../../shared/aidesk-ui-log.js';
 import { execFileSync } from 'node:child_process';
@@ -237,6 +238,14 @@ async function warnBeforeInstall(explicitBlob?: EnrollmentBlob | null): Promise<
 async function main(): Promise<void> {
   if (process.argv[2] === '--version') {
     process.stdout.write(`${DAEMON_VERSION}\n`);
+    return;
+  }
+  const precheck = handleUnsupportedNodeSubcommand(process.argv, {
+    stdout: (text) => { process.stdout.write(text); },
+    stderr: (text) => { process.stderr.write(text); },
+  });
+  if (precheck.handled) {
+    process.exitCode = precheck.exitCode;
     return;
   }
   if (process.argv[2] === '--computer-use-helper') {

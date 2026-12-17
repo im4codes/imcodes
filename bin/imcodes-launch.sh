@@ -45,8 +45,22 @@ resolve_self() {
 SELF_REAL="$(resolve_self)"
 PKG_ROOT="$(cd "$(dirname "$SELF_REAL")/.." 2>/dev/null && pwd)"
 ENTRY="$PKG_ROOT/dist/src/index.js"
-NODE="${IMCODES_NODE_BIN:-$(command -v node 2>/dev/null || echo /usr/bin/node)}"
-NPM="${IMCODES_NPM_BIN:-$(command -v npm 2>/dev/null || true)}"
+BUNDLED_NODE="$PKG_ROOT/../bin/node"
+BUNDLED_NPM="$PKG_ROOT/../bin/npm"
+if [ -n "${IMCODES_NODE_BIN:-}" ]; then
+  NODE="$IMCODES_NODE_BIN"
+elif [ -x "$BUNDLED_NODE" ]; then
+  NODE="$BUNDLED_NODE"
+else
+  NODE="$(command -v node 2>/dev/null || echo /usr/bin/node)"
+fi
+if [ -n "${IMCODES_NPM_BIN:-}" ]; then
+  NPM="$IMCODES_NPM_BIN"
+elif [ -x "$BUNDLED_NPM" ]; then
+  NPM="$BUNDLED_NPM"
+else
+  NPM="$(command -v npm 2>/dev/null || true)"
+fi
 # IMCODES_HOME is the state directory itself (the daemon's resolveImcodesHome); default is $HOME/.imcodes.
 STATE_DIR="${IMCODES_HOME:-$HOME/.imcodes}"
 REPAIR_LOG="${IMCODES_LAUNCH_REPAIR_LOG:-$STATE_DIR/launch-repair.log}"

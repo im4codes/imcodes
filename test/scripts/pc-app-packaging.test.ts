@@ -36,6 +36,8 @@ import {
   DEFAULT_PC_APP_UPDATE_URL,
   PC_APP_AFTER_SIGN_HOOK,
   PC_APP_BUNDLE_ID,
+  PC_APP_MAC_DAEMON_RUNTIME_GLOB,
+  PC_APP_MAC_DAEMON_RUNTIME_NODE,
   PC_APP_MAC_ICON,
   PC_APP_MAC_LPROJ_DIR,
   PC_APP_MAC_MLX_BINARY,
@@ -58,6 +60,7 @@ import {
   buildWindowsSpeechHelper,
   DEFAULT_SPEECH_MLX_PKG_DIR,
   fetchVerifiedEdgeArtifactsForPcApp,
+  mergeUniversalMacosDaemonRuntime,
   parseBuildPcAppArgs,
   renderMacosPcAppDistributionXml,
   renderMacosPcAppPostinstallScript,
@@ -66,6 +69,8 @@ import {
   runBuildPcApp,
   stagePcAppResources,
   updateMacosLatestYamlWithPkg,
+  verifyPackagedDaemonRuntime,
+  verifyPackagedLinuxDir,
   verifyPackagedMacosApp,
   verifyPackagedWindowsDir,
 } from '../../scripts/build-pc-app.mjs';
@@ -480,6 +485,7 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
             return Buffer.alloc(0);
           },
           ensureBuiltNodeExeFn: () => winExe,
+          ensureBuiltDaemonRuntimeFn: () => null,
           buildWindowsSpeechHelperFn: () => ({ binPath: winSpeechExe, runtimeDlls: [] }),
           electronBuilderBuildFn: async ({ config }: { config: Record<string, unknown> }) => {
             winBuildTimeline.push('electronBuilder');
@@ -1407,6 +1413,7 @@ exit 0
       {
         platform: 'darwin',
         ensureBuiltNodeExeFn: () => macExe,
+        ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => tmuxDir,
         buildMacosSpeechHelperFn: () => macSpeech,
         buildMacosSpeechMlxHelperFn: () => builtFull,
@@ -1638,6 +1645,7 @@ exit 0
         },
         writeBuildConfigFn: writeConfigSpy,
         ensureBuiltNodeExeFn: () => macExe,
+        ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => tmuxDir,
         buildMacosSpeechHelperFn: () => macSpeech,
         buildMacosSpeechMlxHelperFn: () => null,
@@ -1903,6 +1911,7 @@ exit 0
       {
         platform: 'darwin',
         ensureBuiltNodeExeFn: () => bundledImcodes,
+        ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => resDir,
         buildMacosSpeechHelperFn: () => bundledSpeech,
         buildMacosSpeechMlxHelperFn: (args: { arch: string; requireMlx: boolean }) => {
@@ -1971,6 +1980,7 @@ exit 0
       {
         platform: 'darwin',
         ensureBuiltNodeExeFn: () => bundledImcodes,
+        ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => resDir,
         buildMacosSpeechHelperFn: () => bundledSpeech,
         buildMacosSpeechMlxHelperFn: (args: { arch: string; requireMlx: boolean }) => {
@@ -3117,6 +3127,7 @@ exit 0
       {
         platform: 'darwin',
         ensureBuiltNodeExeFn: () => darBin,
+        ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => darTmux,
         buildMacosSpeechHelperFn: () => darSpeech,
         buildMacosSpeechMlxHelperFn: () => null,
@@ -3292,5 +3303,157 @@ exit 0
       { encoding: 'utf8' },
     );
     expect(stdout).toContain('BUILD_PC_APP_NATIVE_IMPORT_OK');
+  });
+
+  it('stages, merges (macOS universal), configures electron-builder, and smoke-verifies bundled daemon-runtime across win32, darwin, and linux', () => {
+    const work = makeTempDir('imcodes-pc-daemon-runtime-');
+
+    const createDaemonRuntimeFixture = (dir: string, osKind: 'win32' | 'darwin' | 'linux', extraTag = '') => {
+      mkdirSync(join(dir, 'bin'), { recursive: true });
+      mkdirSync(join(dir, 'package', 'dist', 'src'), { recursive: true });
+      writeFileSync(join(dir, 'package', 'package.json'), '{"name":"imcodes","version":"0.1.0"}\n');
+      writeFileSync(join(dir, 'package', 'dist', 'src', 'index.js'), '// entry\n');
+      if (osKind === 'win32') {
+        writeFileSync(join(dir, 'node.exe'), 'MZ-node');
+        writeFileSync(join(dir, 'bin', 'imcodes.cmd'), '@ECHO off\r\necho 0.1.0\r\n');
+      } else {
+        writeFileSync(join(dir, 'bin', 'node'), `#!/bin/sh\necho node-${extraTag}\n`, { mode: 0o755 });
+        writeFileSync(
+          join(dir, 'bin', 'imcodes'),
+          '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "0.1.0"; elif [ "$1" = "bind" ] && [ "$2" = "--help" ]; then echo "Usage: imcodes bind <url>"; else exit 2; fi\n',
+          { mode: 0o755 },
+        );
+      }
+      return dir;
+    };
+
+    const parsedWin = parseBuildPcAppArgs([
+      '--platform', 'win32',
+      '--daemon-runtime-dir', join(work, 'dr-win'),
+      '--require-daemon-runtime',
+    ]);
+    expect(parsedWin.requireDaemonRuntime).toBe(true);
+    expect(parsedWin.daemonRuntimeDir).toBe(resolve(join(work, 'dr-win')));
+
+    const parsedMac = parseBuildPcAppArgs([
+      '--platform', 'darwin',
+      '--arch', 'universal',
+      '--daemon-runtime-dir', join(work, 'dr-arm64'),
+      '--daemon-runtime-x64-dir', join(work, 'dr-x64'),
+      '--require-daemon-runtime',
+    ]);
+    expect(parsedMac.daemonRuntimeX64Dir).toBe(resolve(join(work, 'dr-x64')));
+
+    const parsedLinux = parseBuildPcAppArgs(['--platform', 'linux', '--require-daemon-runtime']);
+    expect(parsedLinux.platform).toBe('linux');
+    expect(parsedLinux.requireDaemonRuntime).toBe(true);
+
+    const winDaemon = join(work, 'imcodes-node.exe');
+    writeFileSync(winDaemon, 'MZ-node-exe');
+    expect(() =>
+      stagePcAppResources({
+        platform: 'win32',
+        nodeExePath: winDaemon,
+        requireDaemonRuntime: true,
+        stageDir: join(work, 'stage-win-missing'),
+      }),
+    ).toThrow(/--require-daemon-runtime/);
+
+    const drWin = createDaemonRuntimeFixture(join(work, 'dr-win'), 'win32');
+    const stagedWin = stagePcAppResources({
+      platform: 'win32',
+      nodeExePath: winDaemon,
+      daemonRuntimeDir: drWin,
+      requireDaemonRuntime: true,
+      stageDir: join(work, 'stage-win'),
+    });
+    expect(existsSync(join(stagedWin.stageDir, 'daemon-runtime', 'bin', 'imcodes.cmd'))).toBe(true);
+    expect(existsSync(join(stagedWin.stageDir, 'daemon-runtime', 'node.exe'))).toBe(true);
+
+    const drLinux = createDaemonRuntimeFixture(join(work, 'dr-linux'), 'linux');
+    const linuxNodeExe = join(work, 'imcodes-linux');
+    writeFileSync(linuxNodeExe, '#!/bin/sh\necho 0.1.0\n', { mode: 0o755 });
+    const stagedLinux = stagePcAppResources({
+      platform: 'linux',
+      nodeExePath: linuxNodeExe,
+      daemonRuntimeDir: drLinux,
+      requireDaemonRuntime: true,
+      stageDir: join(work, 'stage-linux'),
+    });
+    expect(existsSync(join(stagedLinux.stageDir, 'daemon-runtime', 'bin', 'imcodes'))).toBe(true);
+
+    const macStageWithRuntime = join(work, 'stage-mac-cfg');
+    createDaemonRuntimeFixture(join(macStageWithRuntime, 'daemon-runtime'), 'darwin');
+    const macCfg = createPcAppElectronBuilderConfig({
+      platform: 'darwin',
+      macArch: 'universal',
+      macStageDir: macStageWithRuntime,
+      env: {},
+    });
+    expect(macCfg.mac.binaries).toContain(PC_APP_MAC_DAEMON_RUNTIME_NODE);
+    expect(macCfg.mac.x64ArchFiles).toContain(PC_APP_MAC_DAEMON_RUNTIME_GLOB);
+    expect(macCfg.linux.extraResources).toBeDefined();
+
+    const armDir = createDaemonRuntimeFixture(join(work, 'uni-arm64'), 'darwin', 'arm64');
+    const x64Dir = createDaemonRuntimeFixture(join(work, 'uni-x64'), 'darwin', 'x64');
+    writeFileSync(join(armDir, 'daemon-runtime.files.json'), '{}');
+    writeFileSync(join(x64Dir, 'daemon-runtime.files.json'), '{}');
+    mkdirSync(join(armDir, 'package', 'node_modules', 'node-pty', 'build', 'Release'), { recursive: true });
+    writeFileSync(join(armDir, 'package', 'node_modules', 'node-pty', 'build', 'Release', 'pty.node'), 'host-only');
+    mkdirSync(join(armDir, 'package', 'node_modules', '@img', 'sharp-darwin-arm64'), { recursive: true });
+    writeFileSync(join(armDir, 'package', 'node_modules', '@img', 'sharp-darwin-arm64', 'lib.node'), 'arm64-addon');
+    mkdirSync(join(x64Dir, 'package', 'node_modules', '@img', 'sharp-darwin-x64'), { recursive: true });
+    writeFileSync(join(x64Dir, 'package', 'node_modules', '@img', 'sharp-darwin-x64', 'lib.node'), 'x64-addon');
+    writeFileSync(join(armDir, 'bin', 'node'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x01]), { mode: 0o755 });
+    writeFileSync(join(x64Dir, 'bin', 'node'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x02]), { mode: 0o755 });
+    const uniCalls: Array<{ cmd: string; args: string[] }> = [];
+    const mergedUniDir = mergeUniversalMacosDaemonRuntime({
+      arm64Dir: armDir,
+      x64Dir,
+      outDir: join(work, 'uni-merged'),
+      execFn: (cmd: string, args: string[]) => {
+        uniCalls.push({ cmd, args });
+        if (cmd === 'lipo') {
+          const outIdx = args.indexOf('-output');
+          writeFileSync(args[outIdx + 1]!, Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00]), { mode: 0o755 });
+        }
+        return Buffer.alloc(0);
+      },
+      env: {},
+    });
+    expect(existsSync(join(mergedUniDir, 'package', 'node_modules', '@img', 'sharp-darwin-arm64', 'lib.node'))).toBe(true);
+    expect(existsSync(join(mergedUniDir, 'package', 'node_modules', '@img', 'sharp-darwin-x64', 'lib.node'))).toBe(true);
+    expect(existsSync(join(mergedUniDir, 'package', 'node_modules', 'node-pty', 'build'))).toBe(false);
+    expect(existsSync(join(mergedUniDir, 'daemon-runtime.files.json'))).toBe(false);
+    expect(uniCalls.some((c) => c.cmd === 'lipo' && c.args.includes('-create'))).toBe(true);
+    expect(uniCalls.some((c) => c.cmd === 'codesign')).toBe(true);
+
+    const linuxAppDir = join(work, 'linux-unpacked');
+    mkdirSync(join(linuxAppDir, 'resources'), { recursive: true });
+    cpSync(join(stagedLinux.stageDir, 'imcodes'), join(linuxAppDir, 'resources', 'imcodes'));
+    chmodSync(join(linuxAppDir, 'resources', 'imcodes'), 0o755);
+    cpSync(join(stagedLinux.stageDir, 'daemon-runtime'), join(linuxAppDir, 'resources', 'daemon-runtime'), { recursive: true });
+    const linuxVerified = verifyPackagedLinuxDir(linuxAppDir, { requireDaemonRuntime: true });
+    expect(linuxVerified.daemonVersion).toBe('0.1.0');
+    expect(linuxVerified.daemonRuntime?.cliVersion).toBe('0.1.0');
+    expect(linuxVerified.daemonRuntime?.bindHelpVerified).toBe(true);
+
+    const badResDir = join(work, 'bad-resources');
+    createDaemonRuntimeFixture(join(badResDir, 'daemon-runtime'), 'win32');
+    expect(() =>
+      verifyPackagedDaemonRuntime({
+        resourcesDir: badResDir,
+        platform: 'win32',
+        requireDaemonRuntime: true,
+        execFn: (_cmd: string, args: string[]) => (args[0] === '--version' ? '0.1.0' : 'entering pending_setup'),
+      }),
+    ).toThrow(/unexpectedly entered controlled-node flow/);
+
+    const wfRaw = readFileSync('.github/workflows/build-pc-app.yml', 'utf8');
+    expect(wfRaw).toContain('scripts/build-daemon-runtime.mjs');
+    expect(wfRaw).toContain('--daemon-runtime-dir dist-node-exe/pc-app-daemon-runtime-arm64');
+    expect(wfRaw).toContain('--daemon-runtime-x64-dir dist-node-exe/pc-app-daemon-runtime-x64');
+    expect(wfRaw).toContain('--daemon-runtime-dir dist-node-exe/pc-app-daemon-runtime-win32-x64');
+    expect(wfRaw).toContain('--require-daemon-runtime');
   });
 });

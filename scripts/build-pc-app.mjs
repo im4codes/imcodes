@@ -17,13 +17,18 @@ import { createHash } from 'node:crypto';
 import {
   accessSync,
   chmodSync,
+  closeSync,
   constants as fsConstants,
+  copyFileSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -55,9 +60,11 @@ import {
 import { buildWindowsSigningPsArgs, resolveWindowsSigningConfig } from './windows-signing-config.mjs';
 import {
   notarizeAndStaple,
+  runCodesignWithTimestampRetry,
   selectDeveloperIdSigningIdentity,
   signInstallerPackage,
 } from './macos-release-signing.mjs';
+import { resolvePlatformCommand } from './daemon-runtime-artifacts.mjs';
 import macosNodeAppConfig from '../shared/controlled-node-macos-app.json' with { type: 'json' };
 import {
   CONTROLLED_NODE_ARTIFACT_ASSETS,
@@ -96,6 +103,8 @@ export function parseBuildPcAppArgs(
     archExplicit: false,
     version: process.env.IMCODES_BUILD_VERSION?.trim() || '',
     nodeExe: '',
+    daemonRuntimeDir: '',
+    daemonRuntimeX64Dir: '',
     edgeNodeExe: '',
     edgeNodeApp: '',
     tmuxDir: '',
@@ -103,12 +112,14 @@ export function parseBuildPcAppArgs(
     stageDir: '',
     appPath: '',
     winDir: '',
+    linuxDir: '',
     installerExe: '',
     channel: '',
     r2Prefix: process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX?.trim() || process.env.R2_PREFIX?.trim() || '',
     r2BaseUrl: process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL?.trim() || '',
     fetchEdge: false,
     allowBareEdgeNode: false,
+    requireDaemonRuntime: false,
     requireEdgeNode: false,
     requireSign: false,
     requireNotarize: false,
@@ -128,6 +139,10 @@ export function parseBuildPcAppArgs(
       opts.version = String(argv[++i]).trim();
     } else if (arg === '--node-exe' && argv[i + 1]) {
       opts.nodeExe = resolve(argv[++i]);
+    } else if (arg === '--daemon-runtime-dir' && argv[i + 1]) {
+      opts.daemonRuntimeDir = resolve(argv[++i]);
+    } else if (arg === '--daemon-runtime-x64-dir' && argv[i + 1]) {
+      opts.daemonRuntimeX64Dir = resolve(argv[++i]);
     } else if (arg === '--edge-node-exe' && argv[i + 1]) {
       opts.edgeNodeExe = resolve(argv[++i]);
     } else if (arg === '--edge-node-app' && argv[i + 1]) {
@@ -152,8 +167,12 @@ export function parseBuildPcAppArgs(
       opts.appPath = resolve(argv[++i]);
     } else if (arg === '--win-dir' && argv[i + 1]) {
       opts.winDir = resolve(argv[++i]);
+    } else if (arg === '--linux-dir' && argv[i + 1]) {
+      opts.linuxDir = resolve(argv[++i]);
     } else if (arg === '--installer-exe' && argv[i + 1]) {
       opts.installerExe = resolve(argv[++i]);
+    } else if (arg === '--require-daemon-runtime') {
+      opts.requireDaemonRuntime = true;
     } else if (arg === '--require-edge-node') {
       opts.requireEdgeNode = true;
     } else if (arg === '--require-sign') {
@@ -173,11 +192,15 @@ export function parseBuildPcAppArgs(
       throw new Error(`Unknown or incomplete argument: ${arg}`);
     }
   }
-  if (opts.platform !== 'darwin' && opts.platform !== 'win32') {
-    throw new Error(`Unsupported pc-app target platform: ${opts.platform} (expected darwin or win32)`);
+  if (opts.platform !== 'darwin' && opts.platform !== 'win32' && opts.platform !== 'linux') {
+    throw new Error(`Unsupported pc-app target platform: ${opts.platform} (expected darwin, win32, or linux)`);
   }
   if (!opts.arch) {
-    opts.arch = opts.platform === 'win32' ? 'x64' : (hostArch === 'arm64' ? 'arm64' : 'x64');
+    opts.arch = opts.platform === 'win32'
+      ? 'x64'
+      : opts.platform === 'linux'
+        ? (hostArch === 'arm64' ? 'arm64' : 'x64')
+        : (hostArch === 'arm64' ? 'arm64' : 'x64');
   }
   if (!opts.stageDir) {
     opts.stageDir = join(DEFAULT_STAGE_ROOT, opts.platform);
@@ -777,14 +800,67 @@ function runWindowsSigningScript(
   );
 }
 
+function validateDaemonRuntimeLayout(daemonRuntimeDir, platform) {
+  const absDir = resolve(daemonRuntimeDir);
+  if (!existsSync(absDir) || !statSync(absDir).isDirectory()) {
+    throw new Error(`Bundled daemon-runtime directory missing at ${absDir}`);
+  }
+  const entry = join(absDir, 'package', 'dist', 'src', 'index.js');
+  if (!existsSync(entry) || !statSync(entry).isFile()) {
+    throw new Error(`Bundled daemon-runtime entry missing at ${entry}`);
+  }
+  const nodePath = platform === 'win32'
+    ? join(absDir, 'node.exe')
+    : join(absDir, 'bin', 'node');
+  if (!existsSync(nodePath) || !statSync(nodePath).isFile()) {
+    throw new Error(`Bundled daemon-runtime Node binary missing at ${nodePath}`);
+  }
+  const imcodesCli = platform === 'win32'
+    ? join(absDir, 'bin', 'imcodes.cmd')
+    : join(absDir, 'bin', 'imcodes');
+  if (!existsSync(imcodesCli) || !statSync(imcodesCli).isFile()) {
+    throw new Error(`Bundled daemon-runtime CLI wrapper missing at ${imcodesCli}`);
+  }
+  if (platform !== 'win32') {
+    accessSync(nodePath, fsConstants.X_OK);
+    accessSync(imcodesCli, fsConstants.X_OK);
+  }
+  return { absDir, entry, nodePath, imcodesCli };
+}
+
+function stageBundledDaemonRuntime({
+  platform,
+  daemonRuntimeDir,
+  requireDaemonRuntime = false,
+  absStageDir,
+}) {
+  if (!daemonRuntimeDir) {
+    if (requireDaemonRuntime) {
+      throw new Error(`Bundled daemon-runtime missing for ${platform} staging at ${absStageDir} (--require-daemon-runtime)`);
+    }
+    return null;
+  }
+  const { absDir } = validateDaemonRuntimeLayout(daemonRuntimeDir, platform);
+  const destDir = join(absStageDir, 'daemon-runtime');
+  cpSync(absDir, destDir, { recursive: true, dereference: false });
+  if (platform !== 'win32') {
+    chmodSync(join(destDir, 'bin', 'node'), 0o755);
+    chmodSync(join(destDir, 'bin', 'imcodes'), 0o755);
+  }
+  return destDir;
+}
+
 /**
- * Stage `extraResources` for macOS or Windows prior to `electron-builder` packing/signing.
- * - macOS: `imcodes`, `imcodes-speech` (when provided), optional `imcodes-speech-mlx` (+ `mlx.metallib`), `bin/tmux`, `terminfo/`, `licenses/`
- * - Windows: `imcodes.exe` (manifest reset to `asInvoker`), optional `imcodes-speech-win.exe` (+ companion `.dll`s)
+ * Stage `extraResources` for macOS, Windows, or Linux prior to `electron-builder` packing/signing.
+ * - macOS: `imcodes`, `daemon-runtime/`, `imcodes-speech` (when provided), optional `imcodes-speech-mlx` (+ `mlx.metallib`), `bin/tmux`, `terminfo/`, `licenses/`
+ * - Windows: `imcodes.exe` (manifest reset to `asInvoker`), `daemon-runtime/`, optional `imcodes-speech-win.exe` (+ companion `.dll`s)
+ * - Linux: `imcodes`, `daemon-runtime/`, optional `imcodes-speech-linux` (+ companion `.so`s)
  */
 export function stagePcAppResources({
   platform,
   nodeExePath,
+  daemonRuntimeDir,
+  requireDaemonRuntime = false,
   edgeNodeExePath,
   requireEdgeNode = false,
   tmuxDir,
@@ -846,10 +922,17 @@ export function stagePcAppResources({
     chmodSync(destTmux, 0o755);
     cpSync(layout.terminfoDir, join(absStageDir, 'terminfo'), { recursive: true });
     cpSync(layout.licensesDir, join(absStageDir, 'licenses'), { recursive: true });
+    const stagedDaemonRuntime = stageBundledDaemonRuntime({
+      platform,
+      daemonRuntimeDir,
+      requireDaemonRuntime,
+      absStageDir,
+    });
 
     return {
       stageDir: absStageDir,
       imcodesPath: destExe,
+      ...(stagedDaemonRuntime ? { daemonRuntimeDir: stagedDaemonRuntime } : {}),
       ...(destSpeech ? { speechBinPath: destSpeech } : {}),
       ...(destMlxSpeech ? { mlxSpeechBinPath: destMlxSpeech } : {}),
       tmuxBin: destTmux,
@@ -924,9 +1007,16 @@ export function stagePcAppResources({
     } else if (requireEdgeNode) {
       throw new Error(`Bundled imcodes-edge.exe missing for Windows staging at ${absStageDir} (--require-edge-node)`);
     }
+    const stagedDaemonRuntime = stageBundledDaemonRuntime({
+      platform,
+      daemonRuntimeDir,
+      requireDaemonRuntime,
+      absStageDir,
+    });
     return {
       stageDir: absStageDir,
       imcodesPath: destExe,
+      ...(stagedDaemonRuntime ? { daemonRuntimeDir: stagedDaemonRuntime } : {}),
       ...(destWinSpeech ? { winSpeechBinPath: destWinSpeech, winSpeechRuntimeDlls: stagedDlls } : {}),
       ...(stagedEdgeExe ? { edgeNodeExePath: stagedEdgeExe, localeServersIni, installEdgePs1 } : {}),
     };
@@ -962,9 +1052,16 @@ export function stagePcAppResources({
         throw new Error(`Bundled libonnxruntime.so missing for Linux staging at ${absStageDir} (--require-linux-asr)`);
       }
     }
+    const stagedDaemonRuntime = stageBundledDaemonRuntime({
+      platform,
+      daemonRuntimeDir,
+      requireDaemonRuntime,
+      absStageDir,
+    });
     return {
       stageDir: absStageDir,
       imcodesPath: destExe,
+      ...(stagedDaemonRuntime ? { daemonRuntimeDir: stagedDaemonRuntime } : {}),
       ...(destLinuxSpeech ? { linuxSpeechBinPath: destLinuxSpeech, linuxSpeechRuntimeLibs: stagedLibs } : {}),
     };
   }
@@ -972,10 +1069,97 @@ export function stagePcAppResources({
   throw new Error(`Unsupported platform for stagePcAppResources: ${platform}`);
 }
 
+const FORBIDDEN_BIND_SMOKE_MARKERS = ['pending_setup', 'requires Administrator', 'Installing IM.codes'];
+
+function runPackagedCliSmoke(cliPath, args, { platform, execFn = execFileSync, env = process.env, isolatedHome }) {
+  const smokeEnv = {
+    ...env,
+    HOME: isolatedHome,
+    ...(platform === 'win32' ? { USERPROFILE: isolatedHome } : {}),
+    IMCODES_HOME: join(isolatedHome, '.imcodes'),
+    IMCODES_MUX: platform === 'win32' ? 'conpty' : 'tmux',
+    ...(platform === 'win32' ? {} : { PATH: env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin' }),
+  };
+  let out;
+  if (platform === 'win32' && execFn === execFileSync) {
+    const resolved = resolvePlatformCommand(cliPath, args, { platform: 'win32', env: smokeEnv });
+    out = String(execFn(resolved.command, resolved.args, {
+      env: smokeEnv,
+      encoding: 'utf8',
+      stdio: 'pipe',
+      ...resolved.options,
+    }) ?? '').trim();
+  } else {
+    out = String(execFn(cliPath, args, {
+      env: smokeEnv,
+      encoding: 'utf8',
+      stdio: 'pipe',
+    }) ?? '').trim();
+  }
+  for (const marker of FORBIDDEN_BIND_SMOKE_MARKERS) {
+    if (out.includes(marker)) {
+      throw new Error(`Bundled ${cliPath} ${args.join(' ')} unexpectedly entered controlled-node flow (${marker})`);
+    }
+  }
+  return out;
+}
+
+/**
+ * Verify bundled `resources/daemon-runtime` layout and smoke-test `bin/imcodes[.cmd]`
+ * (`--version` and `bind --help` exit 0 in an isolated home without entering `installerLaunch`).
+ */
+export function verifyPackagedDaemonRuntime({
+  resourcesDir,
+  platform,
+  execFn = execFileSync,
+  env = process.env,
+  requireDaemonRuntime = false,
+}) {
+  const daemonRuntimeDir = join(resourcesDir, 'daemon-runtime');
+  if (!existsSync(daemonRuntimeDir)) {
+    if (requireDaemonRuntime) {
+      throw new Error(`Bundled daemon-runtime missing at ${daemonRuntimeDir} (--require-daemon-runtime)`);
+    }
+    return null;
+  }
+  const layout = validateDaemonRuntimeLayout(daemonRuntimeDir, platform);
+  const isolatedHome = mkdtempSync(join(tmpdir(), 'imcodes-pc-app-daemon-runtime-smoke-'));
+  try {
+    const cliVersion = runPackagedCliSmoke(layout.imcodesCli, ['--version'], {
+      platform,
+      execFn,
+      env,
+      isolatedHome,
+    });
+    if (!cliVersion) {
+      throw new Error(`Bundled daemon-runtime CLI returned empty --version output at ${layout.imcodesCli}`);
+    }
+    const bindHelp = runPackagedCliSmoke(layout.imcodesCli, ['bind', '--help'], {
+      platform,
+      execFn,
+      env,
+      isolatedHome,
+    });
+    if (!/\bbind\b/i.test(bindHelp)) {
+      throw new Error(`Bundled daemon-runtime CLI bind --help output invalid at ${layout.imcodesCli}: ${bindHelp}`);
+    }
+    return {
+      daemonRuntimeDir,
+      imcodesCli: layout.imcodesCli,
+      nodePath: layout.nodePath,
+      cliVersion,
+      bindHelpVerified: true,
+    };
+  } finally {
+    rmSync(isolatedHome, { recursive: true, force: true });
+  }
+}
+
 /**
  * Verify all V1 packaging gates inside a built macOS `.app` bundle:
  *  - Presence & executable bit of `Contents/Resources/imcodes`
  *  - Gates ①, ②, layout (`bin/tmux`, `terminfo/`, `licenses/`), and ④ via `verifyBundledTmux`
+ *  - Optional/required `Contents/Resources/daemon-runtime` layout + `--version` / `bind --help` smoke check
  *  - Gate ③ (`codesign --verify --deep --strict <app>` plus nested `bin/tmux` & `imcodes`)
  *  - Optional `xcrun stapler validate <app>` when `requireNotarized` is true
  *  - `Contents/Resources/imcodes --version` execution in an isolated env with no OCU helper (§6.2)
@@ -986,6 +1170,7 @@ export function verifyPackagedMacosApp(
     execFn = execFileSync,
     requireNotarized = false,
     requireMlx = false,
+    requireDaemonRuntime = false,
   } = {},
 ) {
   const absApp = resolve(appPath);
@@ -1041,6 +1226,12 @@ export function verifyPackagedMacosApp(
   const hasMlxMetallib = metallibInfo.isFile && metallibInfo.size > 0;
 
   const tmuxReport = verifyBundledTmux(resourcesDir, { execFn });
+  const daemonRuntime = verifyPackagedDaemonRuntime({
+    resourcesDir,
+    platform: 'darwin',
+    execFn,
+    requireDaemonRuntime,
+  });
 
   // Gate 3: verify nested Mach-O binaries explicitly, then deep-verify outer .app seal.
   execFn('codesign', ['--verify', '--strict', '--verbose=2', tmuxReport.tmuxBin], { stdio: 'pipe' });
@@ -1048,6 +1239,9 @@ export function verifyPackagedMacosApp(
   execFn('codesign', ['--verify', '--strict', '--verbose=2', bundledSpeech], { stdio: 'pipe' });
   if (hasMlxSpeech) {
     execFn('codesign', ['--verify', '--strict', '--verbose=2', bundledMlxSpeech], { stdio: 'pipe' });
+  }
+  if (daemonRuntime?.nodePath) {
+    execFn('codesign', ['--verify', '--strict', '--verbose=2', daemonRuntime.nodePath], { stdio: 'pipe' });
   }
   execFn('codesign', ['--verify', '--deep', '--strict', '--verbose=2', absApp], { stdio: 'pipe' });
 
@@ -1079,6 +1273,7 @@ export function verifyPackagedMacosApp(
     appPath: absApp,
     resourcesDir,
     imcodesPath: bundledImcodes,
+    ...(daemonRuntime ? { daemonRuntime } : {}),
     ...(hasMlxSpeech ? { mlxSpeechPath: bundledMlxSpeech } : {}),
     mlxMetallibPresent: hasMlxMetallib,
     daemonVersion,
@@ -1099,6 +1294,7 @@ export function verifyPackagedWindowsDir(
     expectedSignerSha256 = '',
     requireWinAsr = false,
     requireEdgeNode = false,
+    requireDaemonRuntime = false,
     platform = process.platform,
     execFn = execFileSync,
     env = process.env,
@@ -1213,8 +1409,19 @@ export function verifyPackagedWindowsDir(
     manifestVerified = true;
   }
 
+  const daemonRuntime = verifyPackagedDaemonRuntime({
+    resourcesDir,
+    platform: 'win32',
+    execFn,
+    env,
+    requireDaemonRuntime,
+  });
+
   const windowsSigning = resolveWindowsSigningConfig(env);
-  const extraVerifyArtifacts = bundledEdgePresent ? [bundledEdgeExe] : [];
+  const extraVerifyArtifacts = [
+    ...(bundledEdgePresent ? [bundledEdgeExe] : []),
+    ...(daemonRuntime?.nodePath ? [daemonRuntime.nodePath] : []),
+  ];
   if (windowsSigning?.mode === 'azure') {
     const toVerify = [appExe, bundledDaemon, ...extraVerifyArtifacts, ...(installerExePath ? [resolve(installerExePath)] : [])];
     for (const artifact of toVerify) {
@@ -1248,6 +1455,7 @@ export function verifyPackagedWindowsDir(
     winUnpackedDir: absWinDir,
     appExe,
     bundledDaemon,
+    ...(daemonRuntime ? { daemonRuntime } : {}),
     ...(winSpeechPresent ? { winSpeechExe } : {}),
     winSpeechPresent,
     winAsrProbeVerified,
@@ -1255,6 +1463,68 @@ export function verifyPackagedWindowsDir(
     ...(bundledEdgePresent ? { bundledEdgeExe, bundledEdgeIni, bundledEdgePs1 } : {}),
     manifestVerified,
     ...(installerExePath ? { installerExePath: resolve(installerExePath) } : {}),
+    daemonVersion,
+  };
+}
+
+/**
+ * Verify a packaged Linux unpacked directory (`resources/imcodes` + `resources/daemon-runtime/`).
+ */
+export function verifyPackagedLinuxDir(
+  linuxUnpackedDir,
+  {
+    requireDaemonRuntime = false,
+    execFn = execFileSync,
+    env = process.env,
+  } = {},
+) {
+  const absLinuxDir = resolve(linuxUnpackedDir);
+  if (!existsSync(absLinuxDir)) {
+    throw new Error(`Packaged Linux unpacked directory not found at ${absLinuxDir}`);
+  }
+  const resourcesDir = existsSync(join(absLinuxDir, 'resources'))
+    ? join(absLinuxDir, 'resources')
+    : absLinuxDir;
+  const bundledImcodes = join(resourcesDir, 'imcodes');
+  const imcodesInfo = inspectRegularFile(bundledImcodes);
+  if (!imcodesInfo.exists || !imcodesInfo.isFile) {
+    throw new Error(`Bundled Linux imcodes binary missing at ${bundledImcodes}`);
+  }
+  accessSync(bundledImcodes, fsConstants.X_OK);
+
+  const daemonRuntime = verifyPackagedDaemonRuntime({
+    resourcesDir,
+    platform: 'linux',
+    execFn,
+    env,
+    requireDaemonRuntime,
+  });
+
+  const isolatedHome = mkdtempSync(join(tmpdir(), 'imcodes-pc-app-linux-smoke-'));
+  let daemonVersion = '';
+  try {
+    daemonVersion = String(execFn(bundledImcodes, ['--version'], {
+      env: {
+        ...env,
+        HOME: isolatedHome,
+        IMCODES_HOME: join(isolatedHome, '.imcodes'),
+        PATH: env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin',
+      },
+      encoding: 'utf8',
+      stdio: 'pipe',
+    }) ?? '').trim();
+    if (!daemonVersion) {
+      throw new Error(`Bundled imcodes returned empty --version output at ${bundledImcodes}`);
+    }
+  } finally {
+    rmSync(isolatedHome, { recursive: true, force: true });
+  }
+
+  return {
+    linuxUnpackedDir: absLinuxDir,
+    resourcesDir,
+    bundledImcodes,
+    ...(daemonRuntime ? { daemonRuntime } : {}),
     daemonVersion,
   };
 }
@@ -2062,16 +2332,195 @@ async function ensureBuiltBundledTmux(opts) {
   return targetDir;
 }
 
+function isMachOBinaryHeader(filePath) {
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(4);
+    const bytesRead = readSync(fd, buf, 0, 4, 0);
+    if (bytesRead < 4) return false;
+    const magic = buf.readUInt32BE(0);
+    return magic === 0xfeedface
+      || magic === 0xfeedfacf
+      || magic === 0xcefaedfe
+      || magic === 0xcffaedfe
+      || magic === 0xcafebabe
+      || magic === 0xbebafeca;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function filesAreByteIdentical(aPath, bPath) {
+  const aStat = statSync(aPath);
+  const bStat = statSync(bPath);
+  if (aStat.size !== bStat.size) return false;
+  return Buffer.compare(readFileSync(aPath), readFileSync(bPath)) === 0;
+}
+
+function signMergedMacosMachO(filePath, { entitlementsPath, execFn = execFileSync, env = process.env } = {}) {
+  const identity = env.IMCODES_MACOS_SIGNING_IDENTITY?.trim() ?? '';
+  if (!identity) {
+    execFn('codesign', ['--force', '--sign', '-', filePath], { stdio: 'pipe' });
+    return;
+  }
+  const args = [
+    '--force',
+    '--timestamp',
+    '--options',
+    'runtime',
+    ...(entitlementsPath ? ['--entitlements', entitlementsPath] : []),
+    '--sign',
+    identity,
+    filePath,
+  ];
+  if (execFn === execFileSync) {
+    runCodesignWithTimestampRetry('codesign', args);
+  } else {
+    execFn('codesign', args, { stdio: 'pipe' });
+  }
+}
+
+/**
+ * Merge `darwin-arm64` and `darwin-x64` staged `daemon-runtime` directories into a single
+ * relocatable directory tree suitable for a macOS Universal `.app` bundle.
+ */
+export function mergeUniversalMacosDaemonRuntime({
+  arm64Dir,
+  x64Dir,
+  outDir,
+  execFn = execFileSync,
+  env = process.env,
+}) {
+  const absArm64 = resolve(arm64Dir);
+  const absX64 = resolve(x64Dir);
+  const absOut = resolve(outDir);
+  rmSync(absOut, { recursive: true, force: true });
+  cpSync(absArm64, absOut, { recursive: true, dereference: false });
+  rmSync(join(absOut, 'daemon-runtime.files.json'), { force: true });
+  rmSync(join(absOut, 'package', 'node_modules', 'node-pty', 'build'), { recursive: true, force: true });
+
+  const entitlementsPath = join(REPO_ROOT, 'native', 'macos-node', 'daemon-runtime.entitlements');
+  const walk = (srcDir, relPrefix) => {
+    for (const name of readdirSync(srcDir)) {
+      const srcChild = join(srcDir, name);
+      const lst = lstatSync(srcChild);
+      if (lst.isSymbolicLink()) {
+        throw new Error(`daemon-runtime merge refuses symbolic link: ${relPrefix ? `${relPrefix}/${name}` : name}`);
+      }
+      const relPosix = relPrefix ? `${relPrefix}/${name}` : name;
+      if (relPosix === 'daemon-runtime.files.json' || relPosix === 'package/node_modules/node-pty/build') {
+        continue;
+      }
+      const dstChild = join(absOut, ...relPosix.split('/'));
+      if (lst.isDirectory()) {
+        mkdirSync(dstChild, { recursive: true });
+        walk(srcChild, relPosix);
+        continue;
+      }
+      if (!lst.isFile()) continue;
+      if (!existsSync(dstChild)) {
+        mkdirSync(dirname(dstChild), { recursive: true });
+        copyFileSync(srcChild, dstChild);
+        chmodSync(dstChild, (lst.mode & 0o111) !== 0 ? 0o755 : 0o644);
+        continue;
+      }
+      if (filesAreByteIdentical(dstChild, srcChild)) continue;
+      if (isMachOBinaryHeader(dstChild) && isMachOBinaryHeader(srcChild)) {
+        const tmpFat = `${dstChild}.universal.tmp`;
+        execFn('lipo', ['-create', dstChild, srcChild, '-output', tmpFat], { stdio: 'pipe' });
+        renameSync(tmpFat, dstChild);
+        chmodSync(dstChild, (lst.mode & 0o111) !== 0 ? 0o755 : 0o644);
+        signMergedMacosMachO(dstChild, {
+          ...(relPosix === 'bin/node' ? { entitlementsPath } : {}),
+          execFn,
+          env,
+        });
+      }
+    }
+  };
+  walk(absX64, '');
+  validateDaemonRuntimeLayout(absOut, 'darwin');
+  return absOut;
+}
+
+function buildSingleDaemonRuntimeStage(target, stageDir, opts, { skipBuild = false, env = process.env } = {}) {
+  const args = [
+    join(REPO_ROOT, 'scripts', 'build-daemon-runtime.mjs'),
+    '--target',
+    target,
+    '--stage-dir',
+    stageDir,
+    '--keep-staging',
+  ];
+  if (opts.version) {
+    args.push('--build-version', opts.version);
+  }
+  if (skipBuild || opts.skipBuild) {
+    args.push('--skip-build');
+  }
+  execFileSync(process.execPath, args, {
+    cwd: REPO_ROOT,
+    env,
+    stdio: 'inherit',
+  });
+}
+
+function ensureBuiltDaemonRuntime(opts, deps = {}) {
+  const env = deps.env ?? process.env;
+  const execFn = deps.execFn ?? execFileSync;
+  if (opts.daemonRuntimeDir) {
+    if (opts.platform === 'darwin' && opts.arch === 'universal' && opts.daemonRuntimeX64Dir) {
+      const mergedDir = join(DEFAULT_NODE_EXE_DIR, 'pc-app-daemon-runtime-universal');
+      return mergeUniversalMacosDaemonRuntime({
+        arm64Dir: opts.daemonRuntimeDir,
+        x64Dir: opts.daemonRuntimeX64Dir,
+        outDir: mergedDir,
+        execFn,
+        env,
+      });
+    }
+    validateDaemonRuntimeLayout(opts.daemonRuntimeDir, opts.platform);
+    return opts.daemonRuntimeDir;
+  }
+
+  if (opts.platform === 'darwin' && opts.arch === 'universal') {
+    const arm64Dir = join(DEFAULT_NODE_EXE_DIR, 'pc-app-daemon-runtime-arm64');
+    const x64Dir = join(DEFAULT_NODE_EXE_DIR, 'pc-app-daemon-runtime-x64');
+    const mergedDir = join(DEFAULT_NODE_EXE_DIR, 'pc-app-daemon-runtime-universal');
+    buildSingleDaemonRuntimeStage('darwin-arm64', arm64Dir, opts, { skipBuild: Boolean(opts.skipBuild), env });
+    buildSingleDaemonRuntimeStage('darwin-x64', x64Dir, opts, { skipBuild: true, env });
+    return mergeUniversalMacosDaemonRuntime({
+      arm64Dir,
+      x64Dir,
+      outDir: mergedDir,
+      execFn,
+      env,
+    });
+  }
+
+  const target = `${opts.platform}-${opts.arch}`;
+  const stageDir = join(DEFAULT_NODE_EXE_DIR, `pc-app-daemon-runtime-${target}`);
+  buildSingleDaemonRuntimeStage(target, stageDir, opts, { skipBuild: Boolean(opts.skipBuild), env });
+  validateDaemonRuntimeLayout(stageDir, opts.platform);
+  return stageDir;
+}
+
 export async function runBuildPcApp(opts, deps = {}) {
   const hostPlatform = deps.platform ?? process.platform;
   const ensureNodeExeFn = deps.ensureBuiltNodeExeFn ?? ensureBuiltNodeExe;
+  const ensureDaemonRuntimeFn = deps.ensureBuiltDaemonRuntimeFn ?? ((buildOpts) => ensureBuiltDaemonRuntime(buildOpts, deps));
   const ensureTmuxFn = deps.ensureBuiltBundledTmuxFn ?? ensureBuiltBundledTmux;
   const buildSpeechFn = deps.buildMacosSpeechHelperFn ?? buildMacosSpeechHelper;
   const buildSpeechMlxFn = deps.buildMacosSpeechMlxHelperFn ?? buildMacosSpeechMlxHelper;
   const buildWinSpeechFn = deps.buildWindowsSpeechHelperFn ?? buildWindowsSpeechHelper;
+  const buildLinuxSpeechFn = deps.buildLinuxSpeechHelperFn ?? buildLinuxSpeechHelper;
   const stageResourcesFn = deps.stagePcAppResourcesFn ?? stagePcAppResources;
   const verifyMacAppFn = deps.verifyPackagedMacosAppFn ?? verifyPackagedMacosApp;
   const verifyWinDirFn = deps.verifyPackagedWindowsDirFn ?? verifyPackagedWindowsDir;
+  const verifyLinuxDirFn = deps.verifyPackagedLinuxDirFn ?? verifyPackagedLinuxDir;
   const execTscFn = deps.execFn ?? execFileSync;
 
   const isExplicitAppVerify = Boolean(opts.verifyOnly && opts.appPath);
@@ -2086,6 +2535,15 @@ export async function runBuildPcApp(opts, deps = {}) {
       return verifyMacAppFn(appPath, {
         requireNotarized: opts.requireNotarize,
         requireMlx: requireMlxForBuild,
+        requireDaemonRuntime: Boolean(opts.requireDaemonRuntime),
+      });
+    }
+    if (opts.platform === 'linux') {
+      const linuxDir = opts.linuxDir || join(opts.outDir, 'linux-unpacked');
+      return verifyLinuxDirFn(linuxDir, {
+        requireDaemonRuntime: Boolean(opts.requireDaemonRuntime),
+        ...(deps.execFn ? { execFn: deps.execFn } : {}),
+        ...(deps.env ? { env: deps.env } : {}),
       });
     }
     const winDir = opts.winDir || join(opts.outDir, 'win-unpacked');
@@ -2094,6 +2552,7 @@ export async function runBuildPcApp(opts, deps = {}) {
       expectedSignerSha256: process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256?.trim() ?? '',
       requireWinAsr: Boolean(opts.requireWinAsr),
       requireEdgeNode: Boolean(opts.requireEdgeNode),
+      requireDaemonRuntime: Boolean(opts.requireDaemonRuntime),
       platform: hostPlatform,
       ...(deps.execFn ? { execFn: deps.execFn } : {}),
       ...(deps.env ? { env: deps.env } : {}),
@@ -2116,6 +2575,7 @@ export async function runBuildPcApp(opts, deps = {}) {
   }
 
   const nodeExePath = ensureNodeExeFn(opts);
+  const daemonRuntimeDir = ensureDaemonRuntimeFn(opts);
   const tmuxDir = opts.platform === 'darwin' ? await ensureTmuxFn(opts) : '';
   const speechBinPath = opts.platform === 'darwin'
     ? buildSpeechFn({ arch: opts.arch })
@@ -2126,10 +2586,15 @@ export async function runBuildPcApp(opts, deps = {}) {
   const winSpeech = opts.platform === 'win32'
     ? buildWinSpeechFn({ arch: opts.arch, requireWinAsr: Boolean(opts.requireWinAsr) })
     : null;
+  const linuxSpeech = opts.platform === 'linux'
+    ? buildLinuxSpeechFn({ arch: opts.arch, requireLinuxAsr: Boolean(opts.requireLinuxAsr) })
+    : null;
 
   const staged = stageResourcesFn({
     platform: opts.platform,
     nodeExePath,
+    ...(daemonRuntimeDir ? { daemonRuntimeDir } : {}),
+    requireDaemonRuntime: Boolean(opts.requireDaemonRuntime),
     ...(opts.platform === 'win32' && opts.edgeNodeExe ? { edgeNodeExePath: opts.edgeNodeExe } : {}),
     ...(opts.platform === 'win32' && opts.requireEdgeNode ? { requireEdgeNode: true } : {}),
     tmuxDir,
@@ -2139,6 +2604,9 @@ export async function runBuildPcApp(opts, deps = {}) {
     winSpeechBinPath: winSpeech?.binPath,
     winSpeechRuntimeDlls: winSpeech?.runtimeDlls,
     requireWinAsr: opts.platform === 'win32' ? Boolean(opts.requireWinAsr) : false,
+    linuxSpeechBinPath: linuxSpeech?.binPath,
+    linuxSpeechRuntimeLibs: linuxSpeech?.runtimeLibs,
+    requireLinuxAsr: opts.platform === 'linux' ? Boolean(opts.requireLinuxAsr) : false,
     stageDir: opts.stageDir,
     hostPlatform: deps.hostPlatform ?? hostPlatform,
     ...(deps.execFn ? { execFn: deps.execFn } : {}),
@@ -2160,10 +2628,13 @@ export async function runBuildPcApp(opts, deps = {}) {
     platform: opts.platform,
     macArch: opts.platform === 'darwin' ? opts.arch : 'arm64',
     winArch: opts.platform === 'win32' ? opts.arch : 'x64',
+    linuxArch: opts.platform === 'linux' ? opts.arch : 'x64',
     outDir: opts.outDir,
     macStageDir: opts.platform === 'darwin' ? staged.stageDir : join(DEFAULT_STAGE_ROOT, 'darwin'),
     winStageDir: opts.platform === 'win32' ? staged.stageDir : join(DEFAULT_STAGE_ROOT, 'win32'),
+    linuxStageDir: opts.platform === 'linux' ? staged.stageDir : join(DEFAULT_STAGE_ROOT, 'linux'),
     includeMlxSpeech: opts.platform === 'darwin' ? Boolean(staged.mlxSpeechBinPath) : false,
+    includeDaemonRuntime: Boolean(staged.daemonRuntimeDir),
     version: opts.version || undefined,
     env: childEnv,
   });
@@ -2173,7 +2644,9 @@ export async function runBuildPcApp(opts, deps = {}) {
     const electronBuilder = require('electron-builder');
     const targets = opts.platform === 'darwin'
       ? electronBuilder.Platform.MAC.createTarget(['dmg', 'zip'], electronBuilder.archFromString(opts.arch))
-      : electronBuilder.Platform.WINDOWS.createTarget(['nsis'], electronBuilder.archFromString(opts.arch));
+      : opts.platform === 'linux'
+        ? electronBuilder.Platform.LINUX.createTarget(['AppImage'], electronBuilder.archFromString(opts.arch))
+        : electronBuilder.Platform.WINDOWS.createTarget(['nsis'], electronBuilder.archFromString(opts.arch));
     return electronBuilder.build({
       targets,
       ...buildOpts,
@@ -2194,6 +2667,7 @@ export async function runBuildPcApp(opts, deps = {}) {
     const verification = verifyMacAppFn(appPath, {
       requireNotarized: opts.requireNotarize,
       requireMlx: requireMlxForBuild,
+      requireDaemonRuntime: Boolean(opts.requireDaemonRuntime || staged.daemonRuntimeDir),
     });
     const buildPkgFn = deps.buildMacosPkgFn ?? buildMacosPcAppPkg;
     const isRealDarwinHost = process.platform === 'darwin';
@@ -2228,6 +2702,21 @@ export async function runBuildPcApp(opts, deps = {}) {
     };
   }
 
+  if (opts.platform === 'linux') {
+    const linuxUnpackedDir = opts.linuxDir || join(opts.outDir, 'linux-unpacked');
+    const verification = verifyLinuxDirFn(linuxUnpackedDir, {
+      requireDaemonRuntime: Boolean(opts.requireDaemonRuntime || staged.daemonRuntimeDir),
+      ...(deps.execFn ? { execFn: deps.execFn } : {}),
+      env: deps.env ?? childEnv,
+    });
+    return {
+      platform: 'linux',
+      arch: opts.arch,
+      artifactPaths,
+      verification,
+    };
+  }
+
   const winUnpackedDir = join(opts.outDir, 'win-unpacked');
   const installerExePath = artifactPaths.find((p) => p.endsWith('.exe'))
     ?? readdirSync(opts.outDir).filter((f) => f.endsWith('.exe')).map((f) => join(opts.outDir, f))[0];
@@ -2236,6 +2725,7 @@ export async function runBuildPcApp(opts, deps = {}) {
     expectedSignerSha256: childEnv.IMCODES_WINDOWS_SIGNING_CERT_SHA256?.trim() ?? '',
     requireWinAsr: Boolean(opts.requireWinAsr),
     requireEdgeNode: Boolean(opts.requireEdgeNode),
+    requireDaemonRuntime: Boolean(opts.requireDaemonRuntime || staged.daemonRuntimeDir),
     platform: hostPlatform,
     ...(deps.execFn ? { execFn: deps.execFn } : {}),
     env: deps.env ?? childEnv,

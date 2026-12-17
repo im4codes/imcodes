@@ -13,7 +13,7 @@ export interface BindFailurePromptOptions {
   message: string;
   checkNote?: string;
   errorText?: string;
-  manualCommand: string;
+  manualCommand?: string;
   controlledNodeNote?: string;
   copiedTarget?: 'error' | 'command' | null;
 }
@@ -30,6 +30,7 @@ export function buildBindFailurePromptDataUrl(opts: BindFailurePromptOptions): s
   const controlledNodeTitle = escapeHtml(tPcApp(locale, 'bind.failure.controlledNodeTitle'));
 
   const errorText = opts.errorText?.trim() ?? '';
+  const manualCommand = opts.manualCommand?.trim() ?? '';
   const checkBlock = opts.checkNote?.trim()
     ? `<p class="check-note">${escapeHtml(opts.checkNote.trim())}</p>`
     : '';
@@ -38,6 +39,12 @@ export function buildBindFailurePromptDataUrl(opts: BindFailurePromptOptions): s
         <div class="field-label">${errorDetailsLabel}</div>
         <pre class="code-box" data-box="error">${escapeHtml(errorText)}</pre>
       </div>`
+    : '';
+  const manualCommandBlock = manualCommand
+    ? `<details class="cmd-details">
+        <summary>${manualCommandLabel}</summary>
+        <pre class="code-box" data-box="command">${escapeHtml(manualCommand)}</pre>
+      </details>`
     : '';
   const controlledNodeBlock = opts.controlledNodeNote?.trim()
     ? `<div class="field">
@@ -48,7 +55,9 @@ export function buildBindFailurePromptDataUrl(opts: BindFailurePromptOptions): s
   const copyErrorAction = errorText
     ? `<a class="btn${opts.copiedTarget === 'error' ? ' is-copied' : ''}" data-action="copy-error" href="${BIND_FAILURE_PROMPT_ORIGIN}/copy-error">${opts.copiedTarget === 'error' ? copiedLabel : copyErrorLabel}</a>`
     : '';
-  const copyCommandAction = `<a class="btn${opts.copiedTarget === 'command' ? ' is-copied' : ''}" data-action="copy-command" href="${BIND_FAILURE_PROMPT_ORIGIN}/copy-command">${opts.copiedTarget === 'command' ? copiedLabel : copyCommandLabel}</a>`;
+  const copyCommandAction = manualCommand
+    ? `<a class="btn${opts.copiedTarget === 'command' ? ' is-copied' : ''}" data-action="copy-command" href="${BIND_FAILURE_PROMPT_ORIGIN}/copy-command">${opts.copiedTarget === 'command' ? copiedLabel : copyCommandLabel}</a>`
+    : '';
 
   const badgeColor = opts.severity === 'warning' ? '#fbbf24' : '#f87171';
   const badgeBg = opts.severity === 'warning'
@@ -140,6 +149,23 @@ export function buildBindFailurePromptDataUrl(opts: BindFailurePromptOptions): s
       letter-spacing: 0.05em;
       color: #94a3b8;
     }
+    .cmd-details {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .cmd-details > summary {
+      font-size: 11.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #94a3b8;
+      cursor: pointer;
+      user-select: none;
+    }
+    .cmd-details[open] > summary {
+      margin-bottom: 6px;
+    }
     .code-box {
       margin: 0;
       padding: 10px 12px;
@@ -221,10 +247,7 @@ export function buildBindFailurePromptDataUrl(opts: BindFailurePromptOptions): s
     <p class="msg">${escapeHtml(opts.message)}</p>
     ${checkBlock}
     ${errorBlock}
-    <div class="field">
-      <div class="field-label">${manualCommandLabel}</div>
-      <pre class="code-box" data-box="command">${escapeHtml(opts.manualCommand)}</pre>
-    </div>
+    ${manualCommandBlock}
     ${controlledNodeBlock}
     <div class="actions">
       <div class="action-group">
@@ -358,7 +381,9 @@ export function openBindFailurePrompt(
         return;
       }
       if (parsed.pathname === '/copy-command') {
-        void handleCopyAction('command', opts.manualCommand);
+        const text = opts.manualCommand?.trim();
+        if (!text) return;
+        void handleCopyAction('command', text);
         return;
       }
       if (parsed.pathname === '/retry') {

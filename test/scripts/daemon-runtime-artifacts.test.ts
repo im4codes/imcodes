@@ -24,6 +24,8 @@ import { parseNpmCmdShim } from '../../src/agent/transport-paths.js';
 import {
   DAEMON_RUNTIME_FILES_FILENAME,
   WINDOWS_ZIP_SCRIPT_PATH,
+  buildBundledImcodesPosixShWrapper,
+  buildBundledImcodesWindowsCmdWrapper,
   buildBundledWindowsCmdWrapper,
   buildWindowsZipPowerShellArgs,
   collectBundleFileEntries,
@@ -1413,5 +1415,29 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
       }
       expect(code).toBe(7);
     }
+  });
+
+  it('builds self-contained imcodes and imcodes.cmd wrappers for daemon-runtime across POSIX and Windows', () => {
+    const cmdText = buildBundledImcodesWindowsCmdWrapper();
+    expect(cmdText).toContain('IF EXIST "%~dp0..\\node.exe" GOTO :use_root_node');
+    expect(cmdText).toContain('"%~dp0..\\node.exe" "%~dp0..\\package\\dist\\src\\index.js" %*');
+    expect(cmdText.trimEnd().endsWith('EXIT /B %ERRORLEVEL%')).toBe(true);
+
+    const shText = buildBundledImcodesPosixShWrapper();
+    expect(shText).toContain('#!/bin/sh');
+    expect(shText).toContain('exec "$basedir/node" "$rootdir/package/dist/src/index.js" "$@"');
+
+    const work = mkdtempSync(join(tmpdir(), 'imcodes-wrapper-exec-'));
+    tempDirs.push(work);
+    const binDir = join(work, 'bin');
+    const entryDir = join(work, 'package', 'dist', 'src');
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(entryDir, { recursive: true });
+    writeFileSync(join(binDir, 'node'), `#!/bin/sh\necho "ENTRY=$1 ARGS=$2 $3"\n`, { mode: 0o755 });
+    writeFileSync(join(binDir, 'imcodes'), shText, { mode: 0o755 });
+    writeFileSync(join(entryDir, 'index.js'), '// entry\n');
+
+    const res = execFileSync(join(binDir, 'imcodes'), ['bind', '--help'], { encoding: 'utf8' });
+    expect(res.trim()).toBe(`ENTRY=${join(binDir, '..', 'package', 'dist', 'src', 'index.js')} ARGS=bind --help`);
   });
 });

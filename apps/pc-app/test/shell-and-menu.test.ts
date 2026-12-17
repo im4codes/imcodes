@@ -2814,6 +2814,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       },
       bindDeps: {
         imcodesHome,
+        imcodesBinPath: 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\bin\\imcodes.cmd',
         hostname: () => 'shell-win',
         probeSystemTmux: () => true,
         fetch: (async () =>
@@ -2835,7 +2836,9 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     expect(promptLoads[0]).toContain('1234567890');
     expect(promptLoads[0]).toContain('https://app.im.codes');
     expect(promptLoads[0]).toContain('spawn EACCES');
-    expect(clipboardWrites).toEqual(['imcodes bind https://app.im.codes/bind/<api-key> shell-win']);
+    expect(clipboardWrites).toEqual([
+      "& 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\bin\\imcodes.cmd' bind 'https://app.im.codes/bind/deck_sh_1' 'shell-win' --skip-controlled-node",
+    ]);
     await shell.dispose();
   });
 

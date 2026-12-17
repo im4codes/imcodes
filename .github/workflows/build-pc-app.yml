@@ -167,6 +167,22 @@ jobs:
           echo "IMCODES_MACOS_NOTARY_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
       - name: Build and verify universal bundled tmux
         run: node scripts/build-macos-bundled-tmux.mjs --out-dir dist-node-exe/bundled-tmux-macos
+      - name: Build macOS arm64 and x64 daemon-runtime bundles
+        env:
+          IMCODES_BUILD_VERSION: ${{ needs.check-shell.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/build-daemon-runtime.mjs \
+            --target darwin-arm64 \
+            --stage-dir dist-node-exe/pc-app-daemon-runtime-arm64 \
+            --keep-staging \
+            --build-version "$IMCODES_BUILD_VERSION"
+          node scripts/build-daemon-runtime.mjs \
+            --target darwin-x64 \
+            --stage-dir dist-node-exe/pc-app-daemon-runtime-x64 \
+            --keep-staging \
+            --skip-build \
+            --build-version "$IMCODES_BUILD_VERSION"
       - name: Build, sign, notarize (.app + .pkg), verify, and package macOS .pkg, .dmg & .zip
         env:
           IMCODES_BUILD_VERSION: ${{ needs.check-shell.outputs.version }}
@@ -182,6 +198,9 @@ jobs:
             --platform darwin \
             --arch universal \
             --version "$IMCODES_BUILD_VERSION" \
+            --daemon-runtime-dir dist-node-exe/pc-app-daemon-runtime-arm64 \
+            --daemon-runtime-x64-dir dist-node-exe/pc-app-daemon-runtime-x64 \
+            --require-daemon-runtime \
             --tmux-dir dist-node-exe/bundled-tmux-macos \
             --edge-node-app "dist-node-exe/pc-app-edge/IM.codes Node.app" \
             --require-edge-node \
@@ -299,12 +318,22 @@ jobs:
             --r2-prefix "${CONTROLLED_NODE_ARTIFACT_R2_PREFIX:-}" \
             --platform win32 \
             --out-dir dist-node-exe/pc-app-edge
+      - name: Build Windows daemon-runtime bundle
+        env:
+          IMCODES_BUILD_VERSION: ${{ needs.check-shell.outputs.version }}
+        run: |
+          node scripts/build-daemon-runtime.mjs `
+            --target win32-x64 `
+            --stage-dir dist-node-exe\pc-app-daemon-runtime-win32-x64 `
+            --keep-staging `
+            --build-version $env:IMCODES_BUILD_VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'Windows daemon-runtime build failed.' }
       - name: Build, sign, and verify Windows PC App .exe
         env:
           IMCODES_BUILD_VERSION: ${{ needs.check-shell.outputs.version }}
           IMCODES_PC_APP_UPDATE_URL: ${{ needs.check-shell.outputs.update_url }}
           IMCODES_LOCALE_DEFAULT_SERVERS: ${{ vars.IMCODES_LOCALE_DEFAULT_SERVERS || secrets.IMCODES_LOCALE_DEFAULT_SERVERS }}
-        run: node scripts/build-pc-app.mjs --platform win32 --arch x64 --version "$env:IMCODES_BUILD_VERSION" --edge-node-exe dist-node-exe/pc-app-edge/imcodes-edge.exe --require-edge-node --require-sign --require-win-asr
+        run: node scripts/build-pc-app.mjs --platform win32 --arch x64 --version "$env:IMCODES_BUILD_VERSION" --daemon-runtime-dir dist-node-exe/pc-app-daemon-runtime-win32-x64 --require-daemon-runtime --edge-node-exe dist-node-exe/pc-app-edge/imcodes-edge.exe --require-edge-node --require-sign --require-win-asr
       - name: Upload Windows PC App artifacts
         uses: actions/upload-artifact@v4
         with:
