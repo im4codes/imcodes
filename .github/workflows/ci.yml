@@ -1314,8 +1314,12 @@ jobs:
                 try {
                   execFileSync("git", ["cat-file", "-e", `${before}^{commit}`], { stdio: "ignore" });
                   execFileSync("git", ["cat-file", "-e", `${sha}^{commit}`], { stdio: "ignore" });
-                  const raw = execFileSync("git", ["diff", "--name-only", before, sha], { encoding: "utf8" });
-                  const list = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+                  const raw = execFileSync(
+                    "git",
+                    ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", before, sha],
+                    { encoding: "utf8" },
+                  );
+                  const list = raw.split("\0").filter(Boolean);
                   if (list.length > 0) {
                     changedFiles = list;
                   }
@@ -3379,10 +3383,25 @@ jobs:
     name: Publish Controlled-Node Artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [release_version, controlled-node-executables, controlled-node-compat-executable, controlled-node-edge-executables]
+    needs: [lint, typecheck, secret-scan, unit-tests, macos-unit-tests, macos-remote-desktop-tests, windows-unit-tests, windows-conpty-tests, web-tests-unit, web-tests-components, web-chat-perf, server-tests, server-db-tests, e2e-tests, edge-node-tests, release_version, controlled-node-executables, controlled-node-compat-executable, controlled-node-edge-executables]
     if: >-
       !cancelled()
       && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+      && needs.lint.result == 'success'
+      && needs.typecheck.result == 'success'
+      && needs.secret-scan.result == 'success'
+      && needs.unit-tests.result == 'success'
+      && (needs.macos-unit-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-unit-tests.result == 'skipped'))
+      && (needs.macos-remote-desktop-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-remote-desktop-tests.result == 'skipped'))
+      && (needs.windows-unit-tests.result == 'success' || (needs.release_version.outputs.run_windows_tests == 'false' && needs.windows-unit-tests.result == 'skipped'))
+      && (needs.windows-conpty-tests.result == 'success' || (needs.release_version.outputs.run_windows_tests == 'false' && needs.windows-conpty-tests.result == 'skipped'))
+      && (needs.web-tests-unit.result == 'success' || (needs.release_version.outputs.run_web_tests == 'false' && needs.web-tests-unit.result == 'skipped'))
+      && (needs.web-tests-components.result == 'success' || (needs.release_version.outputs.run_web_tests == 'false' && needs.web-tests-components.result == 'skipped'))
+      && (needs.web-chat-perf.result == 'success' || (needs.release_version.outputs.run_web_perf == 'false' && needs.web-chat-perf.result == 'skipped'))
+      && (needs.server-tests.result == 'success' || (needs.release_version.outputs.run_server_tests == 'false' && needs.server-tests.result == 'skipped'))
+      && (needs.server-db-tests.result == 'success' || (needs.release_version.outputs.run_server_tests == 'false' && needs.server-db-tests.result == 'skipped'))
+      && (needs.e2e-tests.result == 'success' || (needs.release_version.outputs.run_e2e_tests == 'false' && needs.e2e-tests.result == 'skipped'))
+      && (needs.edge-node-tests.result == 'success' || (needs.release_version.outputs.run_edge_tests == 'false' && needs.edge-node-tests.result == 'skipped'))
       && needs.release_version.result == 'success'
       && needs.release_version.outputs.controlled_node_changed == 'true'
       && needs.controlled-node-executables.result == 'success'

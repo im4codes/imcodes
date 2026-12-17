@@ -983,11 +983,27 @@ describe('headless compatibility release wiring', () => {
       };
     };
     const publishArtifactsJob = workflow.jobs['publish-controlled-node-artifacts'];
-    expect(publishArtifactsJob.needs).toEqual([
-      'release_version',
-      'controlled-node-executables',
+    expect(publishArtifactsJob.needs).not.toContain('docker');
+    expect([...publishArtifactsJob.needs].sort()).toEqual([
       'controlled-node-compat-executable',
       'controlled-node-edge-executables',
+      'controlled-node-executables',
+      'e2e-tests',
+      'edge-node-tests',
+      'lint',
+      'macos-remote-desktop-tests',
+      'macos-unit-tests',
+      'release_version',
+      'secret-scan',
+      'server-db-tests',
+      'server-tests',
+      'typecheck',
+      'unit-tests',
+      'web-chat-perf',
+      'web-tests-components',
+      'web-tests-unit',
+      'windows-conpty-tests',
+      'windows-unit-tests',
     ]);
     const publishArtifactSteps = publishArtifactsJob.steps;
     const ghReleaseStep = publishArtifactSteps.find((s) => s.name === 'Publish controlled-node artifacts GitHub Release');
@@ -1618,14 +1634,37 @@ exit 0
     expect(restoreStep?.run).toContain('node scripts/controlled-node-image-bundle.mjs verify-restored');
 
     const publishArtifactsSteps = workflow.jobs['publish-controlled-node-artifacts'].steps;
-    expect(workflow.jobs['publish-controlled-node-artifacts'].needs).toEqual([
-      'release_version',
-      'controlled-node-executables',
-      'controlled-node-compat-executable',
-      'controlled-node-edge-executables',
-    ]);
-    expect(workflow.jobs['publish-controlled-node-artifacts'].if).toContain("needs.release_version.outputs.controlled_node_changed == 'true'");
-    expect(workflow.jobs['publish-controlled-node-artifacts'].if).toContain('!cancelled()');
+    expect(workflow.jobs['publish-controlled-node-artifacts'].needs).not.toContain('docker');
+    expect(workflow.jobs['publish-controlled-node-artifacts'].needs).toEqual(
+      expect.arrayContaining([
+        'lint',
+        'typecheck',
+        'secret-scan',
+        'unit-tests',
+        'windows-unit-tests',
+        'windows-conpty-tests',
+        'web-tests-unit',
+        'web-tests-components',
+        'web-chat-perf',
+        'server-tests',
+        'server-db-tests',
+        'e2e-tests',
+        'edge-node-tests',
+        'release_version',
+        'controlled-node-executables',
+        'controlled-node-compat-executable',
+        'controlled-node-edge-executables',
+      ]),
+    );
+    const pubArtifactsIf = workflow.jobs['publish-controlled-node-artifacts'].if ?? '';
+    expect(pubArtifactsIf).toContain("needs.release_version.outputs.controlled_node_changed == 'true'");
+    expect(pubArtifactsIf).toContain('!cancelled()');
+    for (const reqJob of ['lint', 'typecheck', 'secret-scan', 'unit-tests', 'release_version', 'controlled-node-executables', 'controlled-node-compat-executable', 'controlled-node-edge-executables']) {
+      expect(pubArtifactsIf).toContain(`needs.${reqJob}.result == 'success'`);
+    }
+    for (const gatedJob of ['windows-unit-tests', 'windows-conpty-tests', 'web-tests-unit', 'web-tests-components', 'web-chat-perf', 'server-tests', 'server-db-tests', 'e2e-tests', 'edge-node-tests']) {
+      expect(pubArtifactsIf).toContain(`needs.${gatedJob}.result == 'success'`);
+    }
     const r2UploadStep = publishArtifactsSteps.find((s) => s.name === 'Sync controlled-node artifacts to R2 (optional)');
     expect(r2UploadStep?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' }}");
     const metaUploadStep = publishArtifactsSteps.find((s) => s.name === 'Upload controlled-node slim image bundle and metadata to R2 (optional)');

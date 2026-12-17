@@ -1230,6 +1230,34 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       for (const k of ALL_RUN_KEYS) {
         expect(ciRes[k], `ci.yml change must enable ${k}`).toBe('true');
       }
+
+      // 6. Non-ASCII path inside web/src/ must not get C-quoted away by git diff --name-only.
+      writeFileSync(join(repo, 'web', 'src', '中文组件.tsx'), 'export const zh = 1;\n');
+      git(['add', '.']);
+      git(['commit', '-m', 'non-ascii web path']);
+      const nonAsciiSha = git(['rev-parse', 'HEAD']);
+      const nonAsciiRes = await evalOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: ciSha, sha: nonAsciiSha });
+      expect(nonAsciiRes.run_web_tests).toBe('true');
+      expect(nonAsciiRes.run_web_perf).toBe('true');
+      expect(nonAsciiRes.run_e2e_tests).toBe('true');
+      expect(nonAsciiRes.run_docker).toBe('true');
+      expect(nonAsciiRes.run_server_tests).toBe('false');
+      expect(nonAsciiRes.run_macos_tests).toBe('false');
+
+      // 7. Cross-prefix git mv rename from server/src/ to apps/pc-app/src/ must still trigger server + E2E + docker via --no-renames -z.
+      writeFileSync(join(repo, 'server', 'src', 'legacy.ts'), 'export const legacy = 1;\n');
+      git(['add', '.']);
+      git(['commit', '-m', 'add server file before rename']);
+      const preRenameSha = git(['rev-parse', 'HEAD']);
+      git(['mv', 'server/src/legacy.ts', 'apps/pc-app/src/legacy.ts']);
+      git(['commit', '-m', 'cross-prefix rename server to pc-app']);
+      const postRenameSha = git(['rev-parse', 'HEAD']);
+      const renameRes = await evalOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: preRenameSha, sha: postRenameSha });
+      expect(renameRes.run_server_tests).toBe('true');
+      expect(renameRes.run_e2e_tests).toBe('true');
+      expect(renameRes.run_docker).toBe('true');
+      expect(renameRes.run_macos_tests).toBe('false');
+      expect(renameRes.run_web_tests).toBe('false');
     } finally {
       await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
       rmSync(dir, { recursive: true, force: true });
@@ -1243,7 +1271,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(evalSkippedGate('false', 'failure')).toBe(false);
     expect(evalSkippedGate('false', 'cancelled')).toBe(false);
 
-    for (const gatedJob of ['controlled-node-executables', 'controlled-node-edge-executables', 'docker', 'publish'] as const) {
+    for (const gatedJob of ['controlled-node-executables', 'controlled-node-edge-executables', 'publish-controlled-node-artifacts', 'docker', 'publish'] as const) {
       const expr = jobs[gatedJob]!.if ?? '';
       expect(expr).toContain('!cancelled()');
       expect(expr).toContain("(needs.macos-unit-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-unit-tests.result == 'skipped'))");
@@ -1257,13 +1285,83 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(androidIf).toContain("(needs.server-tests.result == 'success' || (needs.release_version.outputs.run_server_tests == 'false' && needs.server-tests.result == 'skipped'))");
 
     const pubArt = jobs['publish-controlled-node-artifacts']!;
-    expect(pubArt.needs).toEqual([
-      'release_version',
-      'controlled-node-executables',
+    expect(pubArt.needs).not.toContain('docker');
+    expect([...(Array.isArray(pubArt.needs) ? pubArt.needs : [])].sort()).toEqual([
       'controlled-node-compat-executable',
       'controlled-node-edge-executables',
+      'controlled-node-executables',
+      'e2e-tests',
+      'edge-node-tests',
+      'lint',
+      'macos-remote-desktop-tests',
+      'macos-unit-tests',
+      'release_version',
+      'secret-scan',
+      'server-db-tests',
+      'server-tests',
+      'typecheck',
+      'unit-tests',
+      'web-chat-perf',
+      'web-tests-components',
+      'web-tests-unit',
+      'windows-conpty-tests',
+      'windows-unit-tests',
     ]);
-    expect(pubArt.needs).not.toContain('docker');
+
+    // Evaluate publish-controlled-node-artifacts.if across production and dev gate failure/cancel/skip combinations.
+    const pubArtIf = pubArt.if ?? '';
+    const evalPublishArtifactsIf = (ctx: {
+      cancelled: boolean;
+      ref: string;
+      ctrlChanged: 'true' | 'false';
+      runFlags?: Partial<Record<'macos' | 'windows' | 'web' | 'perf' | 'server' | 'e2e' | 'edge', 'true' | 'false'>>;
+      results?: Record<string, 'success' | 'failure' | 'skipped' | 'cancelled'>;
+    }) => {
+      if (ctx.cancelled) return false;
+      if (!['refs/heads/master', 'refs/heads/main', 'refs/heads/dev'].includes(ctx.ref)) return false;
+      if (ctx.ctrlChanged !== 'true') return false;
+      const r = (job: string) => ctx.results?.[job] ?? 'success';
+      for (const req of [
+        'lint',
+        'typecheck',
+        'secret-scan',
+        'unit-tests',
+        'release_version',
+        'controlled-node-executables',
+        'controlled-node-compat-executable',
+        'controlled-node-edge-executables',
+      ]) {
+        if (r(req) !== 'success') return false;
+      }
+      const gated: Array<[string, 'macos' | 'windows' | 'web' | 'perf' | 'server' | 'e2e' | 'edge']> = [
+        ['macos-unit-tests', 'macos'],
+        ['macos-remote-desktop-tests', 'macos'],
+        ['windows-unit-tests', 'windows'],
+        ['windows-conpty-tests', 'windows'],
+        ['web-tests-unit', 'web'],
+        ['web-tests-components', 'web'],
+        ['web-chat-perf', 'perf'],
+        ['server-tests', 'server'],
+        ['server-db-tests', 'server'],
+        ['e2e-tests', 'e2e'],
+        ['edge-node-tests', 'edge'],
+      ];
+      for (const [job, flagKey] of gated) {
+        const flagVal = ctx.runFlags?.[flagKey] ?? 'true';
+        const res = r(job);
+        if (!(res === 'success' || (flagVal === 'false' && res === 'skipped'))) return false;
+      }
+      return true;
+    };
+    for (const req of ['lint', 'typecheck', 'secret-scan', 'unit-tests', 'release_version', 'controlled-node-executables', 'controlled-node-compat-executable', 'controlled-node-edge-executables']) {
+      expect(pubArtIf).toContain(`needs.${req}.result == 'success'`);
+    }
+    expect(evalPublishArtifactsIf({ cancelled: false, ref: 'refs/heads/master', ctrlChanged: 'true' })).toBe(true);
+    expect(evalPublishArtifactsIf({ cancelled: true, ref: 'refs/heads/master', ctrlChanged: 'true' })).toBe(false);
+    expect(evalPublishArtifactsIf({ cancelled: false, ref: 'refs/heads/master', ctrlChanged: 'true', results: { 'windows-unit-tests': 'failure' } })).toBe(false);
+    expect(evalPublishArtifactsIf({ cancelled: false, ref: 'refs/heads/master', ctrlChanged: 'true', results: { 'server-db-tests': 'cancelled' } })).toBe(false);
+    expect(evalPublishArtifactsIf({ cancelled: false, ref: 'refs/heads/dev', ctrlChanged: 'true', runFlags: { web: 'false', server: 'false' }, results: { 'web-tests-unit': 'skipped', 'server-tests': 'skipped' } })).toBe(true);
+    expect(evalPublishArtifactsIf({ cancelled: false, ref: 'refs/heads/dev', ctrlChanged: 'true', runFlags: { server: 'false' }, results: { 'server-tests': 'failure' } })).toBe(false);
 
     const cneSteps = jobs['controlled-node-executables']!.steps;
     const compatSteps = jobs['controlled-node-compat-executable']!.steps;
