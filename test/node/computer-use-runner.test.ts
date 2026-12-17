@@ -2737,6 +2737,81 @@ done
     });
     expect(tightCtx).toEqual({ app: 'Safari', appId: 'com.apple.Safari' });
     expect(postUidTimeouts[0]).toBeLessThanOrEqual(170);
+
+    // Deterministic regression: when remaining batch budget <= 1500ms and uidTimer / frontOut / infoOut
+    // fires 1ms early (opts.deadlineMs - Date.now() === 1 > 0), DEADLINE_EXCEEDED must still be thrown,
+    // whereas early non-deadline UID rejection or long-budget probe timeout still falls back to null.
+    let fakeNow = 1_000_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    try {
+      // 1. uidTimer fires 1ms early (deadlineMs - Date.now() === 1) with remFront = 45 <= 1500 -> DEADLINE_EXCEEDED
+      let frontCalledEarlyUid = false;
+      await expect(probeMacosLsappinfoForegroundForTest({
+        deadlineMs: fakeNow + 45,
+        isRoot: () => true,
+        resolveAquaUid: () => {
+          fakeNow = 1_000_044;
+          return new Promise(() => {});
+        },
+        execText: async () => {
+          frontCalledEarlyUid = true;
+          return { stdout: 'ASN:0x0-0x1:\n', stderr: '', timedOut: false };
+        },
+      })).rejects.toThrow(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+      expect(frontCalledEarlyUid).toBe(false);
+
+      // 2. frontOut.timedOut with remFrontNow = 45 <= 1500 and Date.now() 1ms short -> DEADLINE_EXCEEDED
+      fakeNow = 2_000_000;
+      await expect(probeMacosLsappinfoForegroundForTest({
+        deadlineMs: fakeNow + 45,
+        isRoot: () => false,
+        execText: async () => {
+          fakeNow = 2_000_044;
+          return { stdout: '', stderr: 'timed out', timedOut: true, error: 'timed out' };
+        },
+      })).rejects.toThrow(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+
+      // 3. infoOut.timedOut with remInfo = 45 <= 1500 and Date.now() 1ms short -> DEADLINE_EXCEEDED
+      fakeNow = 3_000_000;
+      await expect(probeMacosLsappinfoForegroundForTest({
+        deadlineMs: fakeNow + 45,
+        isRoot: () => false,
+        execText: async (_file, args) => {
+          if (args.includes('front')) {
+            fakeNow = 3_000_010;
+            return { stdout: 'ASN:0x0-0x1b01b:\n', stderr: '', timedOut: false };
+          }
+          fakeNow = 3_000_044;
+          return { stdout: '', stderr: 'timed out', timedOut: true, error: 'timed out' };
+        },
+      })).rejects.toThrow(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+
+      // 4. Tight batch budget (remFront = 45) but resolveAquaUid rejects immediately (not timer) -> falls back to null
+      fakeNow = 4_000_000;
+      expect(await probeMacosLsappinfoForegroundForTest({
+        deadlineMs: fakeNow + 45,
+        isRoot: () => true,
+        resolveAquaUid: async () => {
+          fakeNow = 4_000_005;
+          throw new Error('no_active_gui_session');
+        },
+        execText: async () => ({ stdout: '', stderr: '', timedOut: false }),
+      })).toBeNull();
+
+      // 5. Long batch budget (deadlineMs = now + 5000) with infoOut.timedOut -> falls back to null
+      fakeNow = 5_000_000;
+      expect(await probeMacosLsappinfoForegroundForTest({
+        deadlineMs: fakeNow + 5_000,
+        isRoot: () => false,
+        execText: async (_file, args) => {
+          if (args.includes('front')) return { stdout: 'ASN:0x0-0x1b01b:\n', stderr: '', timedOut: false };
+          fakeNow = 5_001_500;
+          return { stdout: '', stderr: 'timed out', timedOut: true, error: 'timed out' };
+        },
+      })).toBeNull();
+    } finally {
+      dateNowSpy.mockRestore();
+    }
   });
 
   it.skipIf(process.platform !== 'linux')('executes stepDelayMs and delayBeforeMs before action_batch foreground probes, tightens get_app_state probe, and supports browser_batch delays', async () => {

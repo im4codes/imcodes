@@ -531,7 +531,9 @@ export async function probeMacosLsappinfoForegroundForTest(opts: {
   let prefixArgs: string[] = [];
   if (isRoot()) {
     const uidTimeoutMs = Math.min(MACOS_LSAPPINFO_PROBE_TIMEOUT_MS, remFront);
+    const uidUsesBatchDeadline = remFront <= MACOS_LSAPPINFO_PROBE_TIMEOUT_MS;
     let uidTimer: ReturnType<typeof setTimeout> | undefined;
+    let uidDeadlineReached = false;
     let uid: number | null = null;
     try {
       const resolveFn = opts.resolveAquaUid ?? (async () => (await resolveMacosConsoleUser()).uid);
@@ -539,7 +541,12 @@ export async function probeMacosLsappinfoForegroundForTest(opts: {
         Promise.race([
           resolveFn(),
           new Promise<never>((_, reject) => {
-            uidTimer = setTimeout(() => reject(new Error('lsappinfo_uid_timeout')), uidTimeoutMs);
+            uidTimer = setTimeout(() => {
+              if (uidUsesBatchDeadline) {
+                uidDeadlineReached = true;
+              }
+              reject(new Error('lsappinfo_uid_timeout'));
+            }, uidTimeoutMs);
             uidTimer.unref?.();
           }),
         ]),
@@ -547,7 +554,7 @@ export async function probeMacosLsappinfoForegroundForTest(opts: {
       );
     } catch {
       throwIfSignalAborted(opts.signal);
-      if (opts.deadlineMs - Date.now() <= 0) {
+      if (opts.deadlineMs - Date.now() <= 0 || uidDeadlineReached) {
         throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
       }
       return null;
@@ -562,6 +569,7 @@ export async function probeMacosLsappinfoForegroundForTest(opts: {
 
   const remFrontNow = opts.deadlineMs - Date.now();
   if (remFrontNow <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+  const frontUsesBatchDeadline = remFrontNow <= MACOS_LSAPPINFO_PROBE_TIMEOUT_MS;
   const frontOut = await execFn(
     prefixCmd,
     [...prefixArgs, 'front'],
@@ -569,7 +577,7 @@ export async function probeMacosLsappinfoForegroundForTest(opts: {
     opts.signal,
   );
   throwIfSignalAborted(opts.signal);
-  if (opts.deadlineMs - Date.now() <= 0) {
+  if (opts.deadlineMs - Date.now() <= 0 || (frontOut.timedOut && frontUsesBatchDeadline)) {
     throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
   }
   if (frontOut.error) return null;
@@ -580,6 +588,7 @@ export async function probeMacosLsappinfoForegroundForTest(opts: {
 
   const remInfo = opts.deadlineMs - Date.now();
   if (remInfo <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+  const infoUsesBatchDeadline = remInfo <= MACOS_LSAPPINFO_PROBE_TIMEOUT_MS;
   const infoOut = await execFn(
     prefixCmd,
     [...prefixArgs, 'info', '-only', 'name', '-only', 'bundleID', asn],
@@ -587,7 +596,7 @@ export async function probeMacosLsappinfoForegroundForTest(opts: {
     opts.signal,
   );
   throwIfSignalAborted(opts.signal);
-  if (opts.deadlineMs - Date.now() <= 0) {
+  if (opts.deadlineMs - Date.now() <= 0 || (infoOut.timedOut && infoUsesBatchDeadline)) {
     throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
   }
   if (infoOut.error) return null;
