@@ -90,7 +90,7 @@ export function DaemonInstallGuide({
     {
       id: 'windows',
       platform: 'windows',
-      label: `${t('client_downloads.win_title')} · ${t('client_downloads.win_installer')}`,
+      label: t('client_downloads.win_installer'),
       url: downloadUrls.windows,
     },
     {
