@@ -4049,4 +4049,85 @@ describe('App Workspace Aggregate integration', () => {
     });
     view.unmount();
   }, 20_000);
+
+  it('ignores stale cross-server shared-tab markers when launching an explicit owned Workspace hash and restores that owned tab on empty reopen while keeping single-server memory isolated', async () => {
+    const now = Date.now();
+    sharedEntriesState.push({
+      id: 'entry-b',
+      shareId: 'sh-b',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      target: { kind: 'main', sessionName: 'deck_shared_b' },
+      targetLabel: 'Shared B',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_beta_brain', serverName: 'mini', label: 'Beta', project: 'beta', agentType: 'codex-sdk', addedAt: 2 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 3 },
+        ],
+      },
+      t: now,
+    }));
+
+    const {
+      readWorkspaceAggregateLastTarget,
+      writeWorkspaceAggregateLastTarget,
+      writeWorkspaceAggregateViewActive,
+    } = await import('../src/workspace-aggregate.js');
+    const { rememberSharedTab } = await import('../src/shared-tab-restore.js');
+
+    // Seed Workspace active on Alpha, single-server memory on srv-1, AND stale shared marker for srv-shared/entry-b
+    writeWorkspaceAggregateViewActive('user-ws-1', true);
+    writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_other');
+    rememberSharedTab(sharedEntriesState[0]!);
+    window.history.replaceState(null, '', '/#/srv-2/deck_beta_brain');
+    vi.resetModules();
+
+    const { App: App1 } = await import('../src/app.js');
+    const first = render(<App1 />);
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+      expect(
+        screen.getByTestId('workspace-tab-server-srv-2::deck_beta_brain').closest('[role="tab"]')?.getAttribute('aria-selected'),
+      ).toBe('true');
+    });
+    expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+      serverId: 'srv-2',
+      sessionName: 'deck_beta_brain',
+    });
+    expect(localStorage.getItem('rcc_server')).toBe('srv-1');
+    expect(localStorage.getItem('rcc_session_srv-1')).toBe('deck_alpha_other');
+
+    // Clear sessionStorage + hash and reopen -> must restore Beta (never Alpha or Shared B)
+    first.unmount();
+    cleanup();
+    sessionStorage.clear();
+    window.history.replaceState(null, '', '/');
+    vi.resetModules();
+
+    const { App: App2 } = await import('../src/app.js');
+    const second = render(<App2 />);
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+    });
+    expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+      serverId: 'srv-2',
+      sessionName: 'deck_beta_brain',
+    });
+    expect(localStorage.getItem('rcc_server')).toBe('srv-1');
+    expect(localStorage.getItem('rcc_session_srv-1')).toBe('deck_alpha_other');
+    second.unmount();
+  }, 20_000);
 });

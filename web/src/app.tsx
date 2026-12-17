@@ -11289,8 +11289,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (sharedHashRestoreStartedRef.current) return;
 
     const initial = initialHashStateRef.current;
+    const explicitHash = initialExplicitHashRef.current;
     const urlSharedEntryId = initial.sharedEntryId;
-    const remembered = initialSharedTabRestoreRef.current?.serverId === initial.serverId
+    const isExplicitOwnedHashWithoutShare = Boolean(
+      !urlSharedEntryId
+      && explicitHash.serverId
+      && ownedServerIdsRef.current.has(explicitHash.serverId),
+    );
+    const remembered = !isExplicitOwnedHashWithoutShare
+      && initialSharedTabRestoreRef.current?.serverId === initial.serverId
       ? initialSharedTabRestoreRef.current
       : null;
     if (!initial.serverId
@@ -20562,12 +20569,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       restoredAggregateScopeRef.current = serverPreferenceScope;
       return;
     }
+    const explicitHashForTakeover = initialExplicitHashRef.current;
+    const sharedStartupHandled = Boolean(
+      selectedShareTargetNavRef.current
+      || explicitHashForTakeover.sharedEntryId
+      || (
+        explicitHashForTakeover.serverId
+        && initialHashStateRef.current.sharedEntryId
+        && explicitHashForTakeover.serverId === initialHashStateRef.current.serverId
+      )
+      || (
+        !explicitHashForTakeover.serverId
+        && !lastAggregateTargetRef.current
+        && initialHashStateRef.current.sharedEntryId
+      ),
+    );
     if (
       workspaceAggregateItems.length === 0
       || manualDashboardRef.current
-      || selectedShareTargetNavRef.current
-      || initialHashStateRef.current.sharedEntryId
-      || (initialExplicitHashRef.current.serverId && initialSharedTabRestoreRef.current)
+      || sharedStartupHandled
     ) {
       restoredAggregateScopeRef.current = serverPreferenceScope;
       if (workspaceAggregateItems.length === 0) {
