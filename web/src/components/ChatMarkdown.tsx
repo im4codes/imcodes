@@ -896,10 +896,57 @@ function hasMatchingBacktickCodespan(src: string, tickStart: number): number {
   return -1;
 }
 
+function countRemainingDoubleDollarsBeforeSkillOrBreak(src: string, from: number, maxEnd: number): number {
+  let count = 0;
+  let i = from;
+  const limit = Math.min(src.length, maxEnd);
+  while (i < limit) {
+    const ch = src[i]!;
+    if (ch === '\\') {
+      if (i + 1 < limit && src[i + 1] !== '\n') {
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '\n') {
+      if (lineBreaksMath(nextLineSlice(src, i + 1))) break;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      const codeEnd = hasMatchingBacktickCodespan(src, i);
+      if (codeEnd !== -1) break;
+      while (i < limit && src[i] === '`') i += 1;
+      continue;
+    }
+    if (ch === '$' && src[i + 1] === '$') {
+      if (src.startsWith(AGENT_SKILL_REFERENCE_MARKER, i) && scanAgentSkillReferenceAt(src, i).matched) {
+        break;
+      }
+      count += 1;
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return count;
+}
+
 function isSubsequentInlineMathOpener(src: string, index: number): boolean {
-  if (index <= 0 || !/\s/.test(src[index - 1]!)) return false;
-  if (index + 2 >= src.length || /\s/.test(src[index + 2]!)) return false;
-  return findInlineMathClose(src.slice(index), 2, '$$', true, false, false) !== null;
+  if (index <= 0 || index + 2 >= src.length) return false;
+  const sub = findInlineMathClose(src.slice(index), 2, '$$', true, false, false);
+  if (sub === null) return false;
+  // Preserve clear right-flanking math closers like `$$(x)^2$$ and $$unclosed`.
+  const rightFlankingCloser = !/\s/.test(src[index - 1]!) && /\s/.test(src[index + 2]!);
+  if (rightFlankingCloser) return false;
+  const remaining = countRemainingDoubleDollarsBeforeSkillOrBreak(
+    src,
+    index + 2,
+    Math.max(index + 2 + 2048, index + sub.raw.length),
+  );
+  return remaining % 2 === 1;
 }
 
 function matchMathBlock(src: string, allowSkillOpenerLookahead = true): { raw: string; expr: string } | null {

@@ -2084,16 +2084,19 @@ describe('inline emStrong/del scan budget', () => {
       '',
       // Skill followed by a closed $$(...) formula in the same paragraph
       'Use $$(helper) to compute $$(y)^3$$.',
+      '',
+      // CJK / punctuation without whitespace before standalone or consecutive formulas, plus $$(x)^2$$ before CJK
+      '$$(docx)计算$$x^2$$，$$(review)：$$a+b$$$$c+d$$，而$$(x)^2$$计算$$y^2$$和$$(z)^2$$，$$(alpha)$$w^2$$。',
     ].join('\n');
 
     const { container } = render(<ChatMarkdown text={md} />);
 
-    // 3 block formulas: $$(x)^2$$, $$(x)+y$$, a^2+b^2; 4 inline formulas: $$(x)^2$$, $$(x)+y$$, $$z^2$$, $$(y)^3$$ => 7 total
+    // 3 block formulas: $$(x)^2$$, $$(x)+y$$, a^2+b^2; 10 inline formulas: $$(x)^2$$, $$(x)+y$$, $$z^2$$, $$(y)^3$$, $$x^2$$, $$a+b$$, $$c+d$$, $$(x)^2$$, $$y^2$$, $$(z)^2$$, $$w^2$$ => 11 inline + 3 block = 14 total
     expect(container.querySelectorAll('.chat-math-block .katex-display')).toHaveLength(3);
-    expect(container.querySelectorAll('.chat-math-inline .katex')).toHaveLength(4);
-    expect(container.querySelectorAll('.katex')).toHaveLength(7);
+    expect(container.querySelectorAll('.chat-math-inline .katex')).toHaveLength(11);
+    expect(container.querySelectorAll('.katex')).toHaveLength(14);
 
-    // Every skill marker (including adjacent $$(docx)$$(writer) and pre-math $$(review)/$$(solo)/$$(helper)) renders as a chip
+    // Every skill marker renders cleanly as a chip even adjacent to CJK/punctuation without spaces
     const chips = Array.from(container.querySelectorAll('.chat-skill-chip'));
     expect(chips.map((el) => el.textContent?.trim())).toEqual([
       'remote-host-tools',
@@ -2102,6 +2105,9 @@ describe('inline emStrong/del scan budget', () => {
       'review',
       'solo',
       'helper',
+      'docx',
+      'review',
+      'alpha',
     ]);
   });
 });
