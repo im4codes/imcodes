@@ -541,16 +541,19 @@ export function stageBundledNpmToolchain({
 }
 
 /**
- * Collect every `.exe` and `.dll` across the entire Windows `daemon-runtime` staging tree
+ * Collect every signable PE binary across a Windows `daemon-runtime` tree
  * (top-level `node.exe`, `node_modules/`, and `package/`), sorted deterministically.
+ * By default collects `.exe` and `.dll`; PC App assembly opts into `includeNodeAddons`
+ * to cover native `.node` PE modules as well.
  */
-export function collectWindowsSignablePeFiles(stageDir) {
+export function collectWindowsSignablePeFiles(stageDir, { includeNodeAddons = false } = {}) {
   const nodeExe = join(stageDir, 'node.exe');
+  const allowedExts = includeNodeAddons ? new Set(['.exe', '.dll', '.node']) : new Set(['.exe', '.dll']);
   const seen = new Set();
   const extra = [];
   for (const { path } of walkRegularFiles(stageDir)) {
     const ext = extname(path).toLowerCase();
-    if (ext !== '.exe' && ext !== '.dll') continue;
+    if (!allowedExts.has(ext)) continue;
     if (path === nodeExe) continue;
     if (!seen.has(path)) {
       seen.add(path);

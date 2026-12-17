@@ -60,6 +60,7 @@ import {
   buildPcAppNodeExeEnv,
   buildWindowsSpeechHelper,
   DEFAULT_SPEECH_MLX_PKG_DIR,
+  ensureWindowsStagedDaemonRuntimeSigned,
   fetchVerifiedDaemonRuntimeFromR2,
   fetchVerifiedEdgeArtifactsForPcApp,
   mergeUniversalMacosDaemonRuntime,
@@ -3417,6 +3418,74 @@ exit 0
     expect(existsSync(join(badShaOut, '.linux-x64.tar.gz.tmp'))).toBe(false);
     expect(existsSync(join(badShaOut, 'linux-x64'))).toBe(false);
 
+    // Independent sizeBytes mismatch counterexample (valid sha256, wrong sizeBytes) -> rejects & cleans up
+    const badSizeOut = join(work, 'bad-size');
+    await expect(
+      fetchVerifiedDaemonRuntimeFromR2({
+        channel: 'master',
+        platform: 'linux',
+        outDir: badSizeOut,
+        retryDelayMs: 0,
+        fetchFn: (async (url: string) => {
+          if (url.endsWith('release-artifacts-manifest.json')) {
+            return {
+              ok: true,
+              arrayBuffer: async () =>
+                Buffer.from(JSON.stringify({
+                  schemaVersion: 1,
+                  artifacts: {
+                    'daemon-runtime:linux:x64': {
+                      assetFilename: 'daemon-runtime-linux-x64.tar.gz',
+                      relativePath: 'daemon-runtime/daemon-runtime-linux-x64.tar.gz',
+                      sha256: linPkg.sha256,
+                      sizeBytes: linPkg.sizeBytes + 17,
+                      version: linVer,
+                    },
+                  },
+                })),
+            };
+          }
+          return makeStreamingResponse(linPkg.bytes);
+        }) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/Size mismatch/);
+    expect(existsSync(join(badSizeOut, '.linux-x64.tar.gz.tmp'))).toBe(false);
+    expect(existsSync(join(badSizeOut, 'linux-x64'))).toBe(false);
+
+    // Non-streaming archive response (missing body stream, only arrayBuffer) -> rejects without buffering
+    const noStreamOut = join(work, 'no-stream');
+    await expect(
+      fetchVerifiedDaemonRuntimeFromR2({
+        channel: 'master',
+        platform: 'linux',
+        outDir: noStreamOut,
+        retryDelayMs: 0,
+        fetchFn: (async (url: string) => {
+          if (url.endsWith('release-artifacts-manifest.json')) {
+            return {
+              ok: true,
+              arrayBuffer: async () =>
+                Buffer.from(JSON.stringify({
+                  schemaVersion: 1,
+                  artifacts: {
+                    'daemon-runtime:linux:x64': {
+                      assetFilename: 'daemon-runtime-linux-x64.tar.gz',
+                      relativePath: 'daemon-runtime/daemon-runtime-linux-x64.tar.gz',
+                      sha256: linPkg.sha256,
+                      sizeBytes: linPkg.sizeBytes,
+                      version: linVer,
+                    },
+                  },
+                })),
+            };
+          }
+          return { ok: true, arrayBuffer: async () => linPkg.bytes };
+        }) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/Response body stream missing/);
+    expect(existsSync(join(noStreamOut, '.linux-x64.tar.gz.tmp'))).toBe(false);
+    expect(existsSync(join(noStreamOut, 'linux-x64'))).toBe(false);
+
     // CLI args validation
     const fetchDrArgs = parseBuildPcAppArgs([
       '--fetch-daemon-runtime',
@@ -3626,23 +3695,36 @@ exit 0
     expect(verifiedTargets.some((p) => p.endsWith('spawn-helper'))).toBe(true);
     expect(verifiedTargets.some((p) => p.endsWith(join('daemon-runtime', 'bin', 'node')))).toBe(true);
 
-    // Windows verifyPackagedWindowsDir verifies ALL daemon-runtime .exe/.dll files and fails closed under requireSign
+    // Windows daemon-runtime PE (.exe, .dll, and native .node) backfill signing + verification under --require-sign
     const winDir = join(work, 'win-unpacked');
     const winRes = join(winDir, 'resources');
     mkdirSync(join(winRes, 'daemon-runtime', 'bin'), { recursive: true });
     mkdirSync(join(winRes, 'daemon-runtime', 'package', 'dist', 'src'), { recursive: true });
     mkdirSync(join(winRes, 'daemon-runtime', 'package', 'node_modules', 'extra'), { recursive: true });
+    mkdirSync(join(winRes, 'daemon-runtime', 'package', 'node_modules', 'node-pty', 'prebuilds', 'win32-x64'), { recursive: true });
     writeFileSync(join(winDir, 'IM.codes.exe'), 'MZ-app');
     writeFileSync(join(winRes, 'imcodes.exe'), 'MZ-daemon');
     writeFileSync(join(winRes, 'daemon-runtime', 'node.exe'), 'MZ-node');
     writeFileSync(join(winRes, 'daemon-runtime', 'package', 'dist', 'src', 'index.js'), '// entry\n');
     writeFileSync(join(winRes, 'daemon-runtime', 'bin', 'imcodes.cmd'), '@ECHO off\r\necho 2026.12.1\r\n');
-    writeFileSync(join(winRes, 'daemon-runtime', 'package', 'node_modules', 'extra', 'helper.dll'), 'MZ-dll');
+    const helperDllPath = join(winRes, 'daemon-runtime', 'package', 'node_modules', 'extra', 'helper.dll');
+    const ptyNodePath = join(winRes, 'daemon-runtime', 'package', 'node_modules', 'node-pty', 'prebuilds', 'win32-x64', 'pty.node');
+    writeFileSync(helperDllPath, 'MZ-dll');
+    writeFileSync(ptyNodePath, 'MZ-pty-node');
 
     const winExecStub = (_cmd: string, args: string[]) => {
       if (args.includes('--version')) return '2026.12.1\n';
       if (args.includes('bind')) return 'Usage: imcodes bind <url>\n';
       return '';
+    };
+    const azureWinEnv = {
+      SystemRoot: 'C:\\Windows',
+      IMCODES_WINDOWS_SIGNING_MODE: 'azure',
+      IMCODES_AZURE_SIGNING_DLIB_PATH: 'C:\\tools\\Azure.CodeSigning.Dlib.dll',
+      IMCODES_AZURE_SIGNING_METADATA_PATH: 'C:\\temp\\metadata.json',
+      AZURE_CLIENT_ID: 'cid',
+      AZURE_TENANT_ID: 'tid',
+      AZURE_CLIENT_SECRET: 'secret',
     };
 
     expect(() =>
@@ -3654,28 +3736,70 @@ exit 0
       }),
     ).toThrow(/--require-sign/);
 
+    // Counterexample: unsigned .node native addon in daemon-runtime blocks verifyPackagedWindowsDir under requireSign
+    expect(() =>
+      verifyPackagedWindowsDir(winDir, {
+        requireDaemonRuntime: true,
+        requireSign: true,
+        execFn: (_cmd: string, args: string[]) => {
+          if (args.includes('Verify') && args.includes(ptyNodePath)) {
+            throw new Error('Windows release-artifact Authenticode verification failed: NotSigned');
+          }
+          return winExecStub(_cmd, args);
+        },
+        env: azureWinEnv,
+      }),
+    ).toThrow(/Authenticode verification failed/);
+
+    // ensureWindowsStagedDaemonRuntimeSigned preserves already-signed .exe/.dll and backfill-signs unsigned .node
+    const signedBackfillSet = new Set<string>();
+    const backfillSignCalls: string[][] = [];
+    const backfillReport = ensureWindowsStagedDaemonRuntimeSigned({
+      daemonRuntimeDir: join(winRes, 'daemon-runtime'),
+      requireSign: true,
+      execFn: (_cmd: string, args: string[]) => {
+        const artifact = args[args.indexOf('-ArtifactPath') + 1]!;
+        if (args.includes('Verify')) {
+          if (artifact === ptyNodePath && !signedBackfillSet.has(artifact)) {
+            throw new Error('NotSigned');
+          }
+          return '';
+        }
+        if (args.includes('Sign')) {
+          backfillSignCalls.push(args);
+          signedBackfillSet.add(artifact);
+          return '';
+        }
+        return '';
+      },
+      env: azureWinEnv,
+    });
+    expect(backfillReport).toEqual({ signedCount: 1, preservedCount: 2, totalPeCount: 3 });
+    expect(backfillSignCalls).toHaveLength(1);
+    expect(backfillSignCalls[0]).toContain(ptyNodePath);
+
+    // After .node is signed, verifyPackagedWindowsDir verifies node.exe, helper.dll, AND pty.node
     const winVerifyArgs: string[][] = [];
     verifyPackagedWindowsDir(winDir, {
       requireDaemonRuntime: true,
       requireSign: true,
       execFn: (cmd: string, args: string[]) => {
         winVerifyArgs.push(args);
+        if (args.includes('Verify')) {
+          const artifact = args[args.indexOf('-ArtifactPath') + 1]!;
+          if (artifact === ptyNodePath && !signedBackfillSet.has(artifact)) {
+            throw new Error('NotSigned');
+          }
+        }
         return winExecStub(cmd, args);
       },
-      env: {
-        SystemRoot: 'C:\\Windows',
-        IMCODES_WINDOWS_SIGNING_MODE: 'azure',
-        IMCODES_AZURE_SIGNING_DLIB_PATH: 'C:\\tools\\Azure.CodeSigning.Dlib.dll',
-        IMCODES_AZURE_SIGNING_METADATA_PATH: 'C:\\temp\\metadata.json',
-        AZURE_CLIENT_ID: 'cid',
-        AZURE_TENANT_ID: 'tid',
-        AZURE_CLIENT_SECRET: 'secret',
-      },
+      env: azureWinEnv,
     });
     const verifiedWinPaths = winVerifyArgs
       .filter((a) => a.includes('Verify'))
       .map((a) => a[a.indexOf('-ArtifactPath') + 1]);
     expect(verifiedWinPaths).toContain(join(winRes, 'daemon-runtime', 'node.exe'));
-    expect(verifiedWinPaths).toContain(join(winRes, 'daemon-runtime', 'package', 'node_modules', 'extra', 'helper.dll'));
+    expect(verifiedWinPaths).toContain(helperDllPath);
+    expect(verifiedWinPaths).toContain(ptyNodePath);
   });
 });

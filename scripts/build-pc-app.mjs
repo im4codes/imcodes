@@ -817,6 +817,66 @@ function runWindowsSigningScript(
   );
 }
 
+/**
+ * Verify-and-backfill Windows Authenticode signatures across every PE binary
+ * (`.exe`, `.dll`, and native `.node` modules) inside staged `daemon-runtime/`.
+ * Existing valid signatures (for example `node.exe` and `.dll`s signed in `ci.yml`)
+ * are preserved untouched; unsigned/missing items (such as `.node` addons) are signed.
+ */
+export function ensureWindowsStagedDaemonRuntimeSigned({
+  daemonRuntimeDir,
+  requireSign = false,
+  execFn = execFileSync,
+  env = process.env,
+}) {
+  const windowsSigning = resolveWindowsSigningConfig(env);
+  if (!windowsSigning) {
+    if (requireSign) {
+      throw new Error(
+        'Windows release signing configuration (Azure Artifact Signing or PFX) is required for daemon-runtime signing (--require-sign)',
+      );
+    }
+    return { signedCount: 0, preservedCount: 0, totalPeCount: 0 };
+  }
+  const peFiles = collectWindowsSignablePeFiles(daemonRuntimeDir, { includeNodeAddons: true });
+  let preservedCount = 0;
+  let signedCount = 0;
+  for (const peFile of peFiles) {
+    let alreadyValid = false;
+    try {
+      runWindowsSigningScript(
+        buildWindowsSigningPsArgs({
+          mode: 'Verify',
+          artifactPath: peFile,
+          config: windowsSigning,
+        }),
+        { execFn, env, purpose: 'Windows daemon-runtime PE pre-sign verification' },
+      );
+      alreadyValid = true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('SystemRoot is required')) {
+        throw err;
+      }
+      alreadyValid = false;
+    }
+    if (alreadyValid) {
+      preservedCount += 1;
+      continue;
+    }
+    runWindowsSigningScript(
+      buildWindowsSigningPsArgs({
+        mode: 'Sign',
+        artifactPath: peFile,
+        config: windowsSigning,
+      }),
+      { execFn, env, purpose: 'Windows daemon-runtime PE signing' },
+    );
+    signedCount += 1;
+  }
+  return { signedCount, preservedCount, totalPeCount: peFiles.length };
+}
+
 export function assertBundledDaemonRuntimeLayout(daemonRuntimeDir, platform) {
   const absDir = resolve(daemonRuntimeDir);
   if (!existsSync(absDir) || !statSync(absDir).isDirectory()) {
@@ -1448,13 +1508,13 @@ export function verifyPackagedWindowsDir(
 
   const windowsSigning = resolveWindowsSigningConfig(env);
   const daemonRuntimePeFiles = daemonRuntime?.daemonRuntimeDir
-    ? collectWindowsSignablePeFiles(daemonRuntime.daemonRuntimeDir)
+    ? collectWindowsSignablePeFiles(daemonRuntime.daemonRuntimeDir, { includeNodeAddons: true })
     : [];
   const extraVerifyArtifacts = [
     ...(bundledEdgePresent ? [bundledEdgeExe] : []),
     ...daemonRuntimePeFiles,
   ];
-  const effectiveExpectedSha256 = expectedSignerSha256 || (windowsSigning?.mode === 'pfx' ? windowsSigning.sha256 : '');
+  const effectiveExpectedSha256 = expectedSignerSha256 || (windowsSigning?.mode === 'pfx' ? windowsSigning.expectedSha256 : '');
   if (windowsSigning?.mode === 'azure') {
     const toVerify = [appExe, bundledDaemon, ...extraVerifyArtifacts, ...(installerExePath ? [resolve(installerExePath)] : [])];
     for (const artifact of toVerify) {
@@ -1710,11 +1770,8 @@ async function fetchStreamToFileWithRetries(
         for await (const chunk of res.body) {
           await writeChunk(chunk);
         }
-      } else if (typeof res.arrayBuffer === 'function') {
-        const buf = Buffer.from(await res.arrayBuffer());
-        await writeChunk(buf);
       } else {
-        throw new Error(`Response body missing when fetching ${url}`);
+        throw new Error(`Response body stream missing when fetching ${url}`);
       }
 
       if (streamError) throw streamError;
@@ -2796,6 +2853,15 @@ export async function runBuildPcApp(opts, deps = {}) {
   if (opts.requireSign) process.env.IMCODES_PC_APP_REQUIRE_SIGNING = '1';
   if (opts.requireNotarize) process.env.IMCODES_PC_APP_REQUIRE_NOTARIZE = '1';
   delete process.env.IMCODES_REQUIRE_COMPUTER_USE_HELPER;
+
+  if (opts.platform === 'win32' && staged.daemonRuntimeDir) {
+    ensureWindowsStagedDaemonRuntimeSigned({
+      daemonRuntimeDir: staged.daemonRuntimeDir,
+      requireSign: Boolean(opts.requireSign),
+      execFn: execTscFn,
+      env: deps.env ?? childEnv,
+    });
+  }
 
   const config = createPcAppElectronBuilderConfig({
     platform: opts.platform,
