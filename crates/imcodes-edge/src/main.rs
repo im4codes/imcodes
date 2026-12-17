@@ -883,7 +883,7 @@ where
         anon_enroll,
         persist_trust,
         &|| Ok(false),
-        &|_| {},
+        &|_| Ok(()),
         persist_cred,
         copy_bin,
         migrate_legacy,
@@ -955,7 +955,7 @@ where
     FutAnonEnroll: Future<Output = Result<ControlledNodeCredential, String>>,
     FPersistTrust: Fn(&[(String, String)]) -> Result<(), String>,
     FStopSvc: Fn() -> Result<bool, String>,
-    FRestoreSvc: Fn(bool),
+    FRestoreSvc: Fn(bool) -> Result<(), String>,
     FPersistCred: Fn(&ControlledNodeCredential) -> Result<(), String>,
     FCopyBin: Fn() -> Result<(), String>,
     FMigrate: Fn(),
@@ -1126,7 +1126,7 @@ where
             return Err(errors.join("; "));
         }
         if stopped_existing {
-            restore_svc(true);
+            restore_svc(true)?;
         }
         Ok(())
     };
@@ -2387,7 +2387,7 @@ async fn async_main(args: Vec<String>) {
                 }
             },
             &|stopped| {
-                service::restore_existing_service_on_rollback(!no_os_register, stopped);
+                service::restore_existing_service_on_rollback(!no_os_register, stopped)
             },
             &|cred| persist_credential_and_identity(&cfg, cred),
             &|| {
@@ -5041,7 +5041,7 @@ mod tests {
                 || async { Err("unused".into()) },
                 &|_| Ok(()),
                 &|| Err("service_stop_timeout".into()),
-                &|_| {},
+                &|_| Ok(()),
                 &|_| {
                     persisted_on_stop_err.store(true, std::sync::atomic::Ordering::SeqCst);
                     Ok(())
@@ -5089,6 +5089,7 @@ mod tests {
                     if stopped {
                         service_restored_on_copy_err.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
+                    Ok(())
                 },
                 &|_| {
                     persisted_on_copy_err.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5133,6 +5134,7 @@ mod tests {
                     if stopped {
                         service_restored_on_svc_err.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
+                    Ok(())
                 },
                 &|cred| persist_credential_and_identity(&cfg, cred),
                 &|| {
@@ -5178,7 +5180,7 @@ mod tests {
                 || async { Err("unused".into()) },
                 &|_| Ok(()),
                 &|| Ok(true),
-                &|_| {},
+                &|_| Ok(()),
                 &|cred| persist_credential_and_identity(&cfg, cred),
                 &|| {
                     std::fs::write(&target_bin, b"new-edge-binary").unwrap();
@@ -5238,7 +5240,7 @@ mod tests {
                 stop_called.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(false)
             },
-            &|_| {},
+            &|_| Ok(()),
             &|_| Ok(()),
             &|| Ok(()),
             &|| {},
@@ -5302,6 +5304,7 @@ mod tests {
                 &|| Ok(true),
                 &|_| {
                     restore_svc_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
                 },
                 &|cred| persist_credential_and_identity(&cfg_rb, cred),
                 &|| {
@@ -5336,5 +5339,71 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir_rb);
         }
+
+        // 3. Old-service restart failure during rollback reports rollback_failed upstream.
+        let dir_svc_rb = std::env::temp_dir().join(format!("imcodes_svc_rb_err_{}", Uuid::new_v4()));
+        let state_svc_rb = dir_svc_rb.join("state");
+        std::fs::create_dir_all(&state_svc_rb).unwrap();
+        let cfg_svc_rb = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&state_svc_rb),
+            state_dir: state_svc_rb.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let target_bin_svc_rb = state_svc_rb.join("imcodes-edge");
+        std::fs::write(&target_bin_svc_rb, b"old-svc-bin").unwrap();
+        let old_cred_svc_rb = sample_cred();
+        persist_credential_and_identity(&cfg_svc_rb, &old_cred_svc_rb).unwrap();
+        let svc_rb_err = execute_install_with_service_lifecycle(
+            &cfg_svc_rb,
+            InstallPlatform::Windows,
+            "en",
+            false,
+            &target_bin_svc_rb,
+            &[],
+            Some(&payload),
+            None,
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| async {
+                Ok(ControlledNodeCredential {
+                    server_id: "srv_new_svc_rb".into(),
+                    server_url: "https://custom.imcodes.example".into(),
+                    ..sample_cred()
+                })
+            },
+            || async { Err("unused".into()) },
+            &|_| Ok(()),
+            &|| Ok(true),
+            &|stopped| {
+                assert!(stopped);
+                Err("schtasks_restore_start_unconfirmed".into())
+            },
+            &|cred| persist_credential_and_identity(&cfg_svc_rb, cred),
+            &|| {
+                std::fs::write(&target_bin_svc_rb, b"new-svc-bin").unwrap();
+                Ok(())
+            },
+            &|| {},
+            |_| async { Ok(false) },
+            &|| {},
+            &|| Err("schtasks_start_unconfirmed".into()),
+            |_| async { Ok(()) },
+            &|| load_credential(&cfg_svc_rb.credential_path),
+            &|_| ("PUB".into(), None),
+        )
+        .await
+        .unwrap_err();
+        assert!(svc_rb_err.raw_error.contains("schtasks_start_unconfirmed"));
+        assert!(svc_rb_err.raw_error.contains("rollback_failed"));
+        assert!(svc_rb_err.raw_error.contains("schtasks_restore_start_unconfirmed"));
+        assert_eq!(
+            load_credential(&cfg_svc_rb.credential_path).unwrap().server_id,
+            old_cred_svc_rb.server_id
+        );
+        assert_eq!(std::fs::read(&target_bin_svc_rb).unwrap(), b"old-svc-bin");
+        let _ = std::fs::remove_dir_all(&dir_svc_rb);
     }
 }
