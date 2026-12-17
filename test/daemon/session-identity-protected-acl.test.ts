@@ -194,6 +194,8 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     vi.doUnmock('../../src/daemon/transport-relay.js');
     vi.doUnmock('../../src/daemon/codex-runtime-config.js');
     vi.doUnmock('../../src/agent/session-auth-context.js');
+    vi.doUnmock('../../src/agent/runtime-context-bootstrap.js');
+    vi.doUnmock('../../src/context/materialization-coordinator.js');
     vi.doUnmock('../../src/daemon/process-send-lock.js');
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -924,6 +926,162 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     expect(singleApplied[0]).not.toContain('Secret Single Body');
   });
 
+  // Keep real session-manager import tests BEFORE tests that doMock('../../src/agent/session-manager.js')
+  // to avoid a Vitest ModuleRunner deadlock when re-evaluating circular session-manager edges after doUnmock+resetModules.
+  it('counterexample (e/f): main transport launch & applyEffectiveSessionIdentity drop protected CloudDocs on mid-initialize revocation', async () => {
+    vi.resetModules();
+    const home = makeHome('imcodes-unitb-transport-');
+    vi.stubEnv('IMCODES_HOME', home);
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const rawBody = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+      const targets = Array.isArray(rawBody?.targets)
+        ? (rawBody.targets as Array<{ sessionName: string }>).map((t) => t.sessionName)
+        : ['deck_tx_brain'];
+      return new Response(JSON.stringify({
+        allowedDocIds: ['cdoc_tx'],
+        authorizedSessionNames: targets,
+        targets: targets.map((sessionName) => ({ sessionName, authorized: true, allowedDocIds: ['cdoc_tx'] })),
+      }), { status: 200 });
+    }) as unknown as typeof fetch);
+
+    const store = new Map<string, SessionRecord>();
+    let runtimeIdentityPrompt: string | undefined;
+    const setIdentityPromptMock = vi.fn((p: string | { prompt: string | undefined } | undefined) => {
+      runtimeIdentityPrompt = typeof p === 'string' || p === undefined ? p : p.prompt;
+    });
+    const refreshIdentityPromptMock = vi.fn();
+
+    vi.doMock('../../src/store/session-store.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../../src/store/session-store.js')>();
+      return {
+        ...actual,
+        listSessions: vi.fn(() => [...store.values()]),
+        getSession: vi.fn((name: string) => store.get(name) ?? null),
+        upsertSession: vi.fn((rec: SessionRecord) => { store.set(rec.name, rec); }),
+        removeSession: vi.fn((name: string) => { store.delete(name); }),
+        updateSessionState: vi.fn(),
+      };
+    });
+    vi.doMock('../../src/agent/provider-registry.js', () => {
+      const codexProvider = { id: 'codex-sdk', connectionMode: 'local-sdk', capabilities: {} };
+      return {
+        ensureProviderConnected: vi.fn(async () => codexProvider),
+        getProvider: vi.fn(() => codexProvider),
+        connectProvider: vi.fn(async () => {}),
+        isCurrentProvider: vi.fn(() => true),
+        setProviderRegistryServerLink: vi.fn(),
+        disconnectAll: vi.fn(async () => {}),
+      };
+    });
+    vi.doMock('../../src/agent/transport-session-runtime.js', () => ({
+      TransportSessionRuntime: vi.fn().mockImplementation(() => {
+        const base: Record<string, unknown> = {
+          providerSessionId: 'psid-1',
+          initialize: vi.fn(async (cfg: { identityPrompt?: string }) => {
+            runtimeIdentityPrompt = cfg.identityPrompt;
+            const acl = await import('../../src/daemon/shared-context-acl-state.js');
+            acl.invalidateSharedMemoryAcl();
+          }),
+          setIdentityPrompt: setIdentityPromptMock,
+          refreshIdentityPrompt: refreshIdentityPromptMock,
+          setPendingHandoffConsumedHandler: vi.fn(),
+          kill: vi.fn(async () => {}),
+          onSessionInfo: vi.fn(),
+        };
+        return new Proxy(base, {
+          get(target, prop) {
+            if (prop === 'then') return undefined;
+            if (prop in target) return target[prop as string];
+            if (typeof prop === 'string') {
+              target[prop] = vi.fn();
+              return target[prop];
+            }
+            return undefined;
+          },
+        });
+      }),
+    }));
+    vi.doMock('../../src/daemon/session-resource-service.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../../src/daemon/session-resource-service.js')>();
+      return {
+        ...actual,
+        registerTransportSessionResource: vi.fn(async () => {}),
+        releaseSessionChildResources: vi.fn(async () => ({ released: 0, failed: 0 })),
+      };
+    });
+    vi.doMock('../../src/daemon/transport-relay.js', () => ({ wireProviderToRelay: vi.fn(), broadcastProviderStatus: vi.fn() }));
+    vi.doMock('../../src/daemon/timeline-emitter.js', () => ({
+      timelineEmitter: { emit: vi.fn(), on: vi.fn(() => () => {}), epoch: 0 },
+    }));
+    vi.doMock('../../src/daemon/codex-runtime-config.js', () => ({ getCodexRuntimeConfig: vi.fn(async () => ({})) }));
+    vi.doMock('../../src/agent/structured-session-bootstrap.js', () => ({ resolveStructuredSessionBootstrap: vi.fn(async (x: unknown) => x) }));
+    vi.doMock('../../src/agent/session-auth-context.js', () => ({ resolveLaunchAuthContext: vi.fn(async () => undefined) }));
+    vi.doMock('../../src/agent/runtime-context-bootstrap.js', () => ({
+      resolveTransportContextBootstrap: vi.fn(async () => ({ namespace: undefined, diagnostics: [] })),
+      buildTransportStartupMemory: vi.fn(async () => undefined),
+    }));
+    vi.doMock('../../src/context/materialization-coordinator.js', () => ({
+      materializeMasterSummary: vi.fn(async () => {}),
+    }));
+
+    const { handleSessionIdentityPush: pushInMod } = await import('../../src/daemon/session-identity-server-sync.js');
+    const { __resetSharedMemoryAclStateForTests: resetAclInMod, getSharedMemoryAclEpoch: getAclInMod } =
+      await import('../../src/daemon/shared-context-acl-state.js');
+    const {
+      captureIdentityAuthorizationSnapshot: snapInMod,
+      resetSessionIdentityResolverCacheForTests: resetResolverInMod,
+    } = await import('../../src/daemon/session-identity-resolver.js');
+    const { resetIdentityStoreCacheForTests: resetStoreInMod } = await import('../../src/daemon/session-identity-local-store.js');
+    const { applyEffectiveSessionIdentity, launchTransportSession, setSessionEventCallback, setSessionPersistCallback } =
+      await import('../../src/agent/session-manager.js');
+
+    resetAclInMod();
+    resetResolverInMod();
+    resetStoreInMod();
+    setSessionEventCallback(() => {});
+    setSessionPersistCallback(async () => {});
+
+    await pushInMod({
+      scope: 'user',
+      content: 'Transport Static\n[CloudDoc: Transport Doc | id=cdoc_tx] Transport Secret',
+      contentHash: 'h-tx',
+      revision: 1,
+      updatedAt: Date.now(),
+      aclEpoch: getAclInMod(),
+      authorizedSessionNames: ['deck_tx_brain'],
+    });
+
+    await launchTransportSession({
+      name: 'deck_tx_brain',
+      projectName: 'txproj',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      projectDir: home,
+      fresh: true,
+    });
+
+    expect(setIdentityPromptMock).toHaveBeenCalled();
+    expect(runtimeIdentityPrompt).toContain('Transport Static');
+    expect(runtimeIdentityPrompt).not.toContain('Transport Secret');
+    expect(store.get('deck_tx_brain')?.appliedIdentityHash).toBe(identityPromptHash(runtimeIdentityPrompt));
+
+    const snap = snapInMod();
+    const aclMod = await import('../../src/daemon/shared-context-acl-state.js');
+    aclMod.invalidateSharedMemoryAcl();
+    applyEffectiveSessionIdentity(
+      'deck_tx_brain',
+      'Transport Static\n[CloudDoc: Transport Doc | id=cdoc_tx] Transport Secret',
+      { refresh: true, plainPrompt: 'Transport Static', authorizationSnapshot: snap },
+    );
+    expect(runtimeIdentityPrompt).toBe('Transport Static');
+    expect(store.get('deck_tx_brain')?.appliedIdentityHash).toBe(identityPromptHash('Transport Static'));
+  });
+
   it('counterexample (e): process subsession start re-checks after postLaunch inside private writer critical section with zero temp files', async () => {
     vi.resetModules();
     const privateWrites: Array<{ session: string; text: string }> = [];
@@ -1051,154 +1209,6 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     expect(privateWrites[0]?.text).not.toContain('Top secret');
     expect(privateWrites[0]?.text).not.toContain('cdoc_sub');
     expect(upserted[0]?.appliedIdentityHash).toBe(identityPromptHash('Sub Base Rule'));
-  });
-
-  it('counterexample (e/f): main transport launch & applyEffectiveSessionIdentity drop protected CloudDocs on mid-initialize revocation', async () => {
-    vi.resetModules();
-    const home = makeHome('imcodes-unitb-transport-');
-    vi.stubEnv('IMCODES_HOME', home);
-    writeFileSync(join(home, 'server.json'), JSON.stringify({
-      workerUrl: 'https://cloud.example.test',
-      serverId: 'srv-1',
-      token: 'srv-tok',
-    }));
-    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const rawBody = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
-      const targets = Array.isArray(rawBody?.targets)
-        ? (rawBody.targets as Array<{ sessionName: string }>).map((t) => t.sessionName)
-        : ['deck_tx_brain'];
-      return new Response(JSON.stringify({
-        allowedDocIds: ['cdoc_tx'],
-        authorizedSessionNames: targets,
-        targets: targets.map((sessionName) => ({ sessionName, authorized: true, allowedDocIds: ['cdoc_tx'] })),
-      }), { status: 200 });
-    }) as unknown as typeof fetch);
-
-    const store = new Map<string, SessionRecord>();
-    let runtimeIdentityPrompt: string | undefined;
-    const setIdentityPromptMock = vi.fn((p: string | { prompt: string | undefined } | undefined) => {
-      runtimeIdentityPrompt = typeof p === 'string' || p === undefined ? p : p.prompt;
-    });
-    const refreshIdentityPromptMock = vi.fn();
-
-    vi.doMock('../../src/store/session-store.js', async (importOriginal) => {
-      const actual = await importOriginal<typeof import('../../src/store/session-store.js')>();
-      return {
-        ...actual,
-        listSessions: vi.fn(() => [...store.values()]),
-        getSession: vi.fn((name: string) => store.get(name) ?? null),
-        upsertSession: vi.fn((rec: SessionRecord) => { store.set(rec.name, rec); }),
-        removeSession: vi.fn((name: string) => { store.delete(name); }),
-        updateSessionState: vi.fn(),
-      };
-    });
-    vi.doMock('../../src/agent/provider-registry.js', async (importOriginal) => {
-      const actual = await importOriginal<typeof import('../../src/agent/provider-registry.js')>();
-      const codexProvider = { id: 'codex-sdk', connectionMode: 'local-sdk', capabilities: {} };
-      return {
-        ...actual,
-        ensureProviderConnected: vi.fn(async () => codexProvider),
-        getProvider: vi.fn(() => codexProvider),
-        connectProvider: vi.fn(async () => {}),
-        registerProviderRoute: vi.fn(),
-        unregisterProviderRoute: vi.fn(),
-      };
-    });
-    vi.doMock('../../src/agent/transport-session-runtime.js', () => ({
-      TransportSessionRuntime: vi.fn().mockImplementation(() => {
-        const base: Record<string, unknown> = {
-          providerSessionId: 'psid-1',
-          initialize: vi.fn(async (cfg: { identityPrompt?: string }) => {
-            runtimeIdentityPrompt = cfg.identityPrompt;
-            const acl = await import('../../src/daemon/shared-context-acl-state.js');
-            acl.invalidateSharedMemoryAcl();
-          }),
-          setIdentityPrompt: setIdentityPromptMock,
-          refreshIdentityPrompt: refreshIdentityPromptMock,
-          setPendingHandoffConsumedHandler: vi.fn(),
-          kill: vi.fn(async () => {}),
-          onSessionInfo: vi.fn(),
-        };
-        return new Proxy(base, {
-          get(target, prop) {
-            if (prop === 'then') return undefined;
-            if (prop in target) return target[prop as string];
-            if (typeof prop === 'string') {
-              target[prop] = vi.fn();
-              return target[prop];
-            }
-            return undefined;
-          },
-        });
-      }),
-    }));
-    vi.doMock('../../src/daemon/session-resource-service.js', async (importOriginal) => {
-      const actual = await importOriginal<typeof import('../../src/daemon/session-resource-service.js')>();
-      return {
-        ...actual,
-        registerTransportSessionResource: vi.fn(async () => {}),
-        releaseSessionChildResources: vi.fn(async () => ({ released: 0, failed: 0 })),
-      };
-    });
-    vi.doMock('../../src/daemon/transport-relay.js', () => ({ wireProviderToRelay: vi.fn(), broadcastProviderStatus: vi.fn() }));
-    vi.doMock('../../src/daemon/timeline-emitter.js', () => ({
-      timelineEmitter: { emit: vi.fn(), on: vi.fn(() => () => {}), epoch: 0 },
-    }));
-    vi.doMock('../../src/daemon/codex-runtime-config.js', () => ({ getCodexRuntimeConfig: vi.fn(async () => ({})) }));
-    vi.doMock('../../src/agent/structured-session-bootstrap.js', () => ({ resolveStructuredSessionBootstrap: vi.fn(async (x: unknown) => x) }));
-    vi.doMock('../../src/agent/session-auth-context.js', () => ({ resolveLaunchAuthContext: vi.fn(async () => undefined) }));
-
-    const { handleSessionIdentityPush: pushInMod } = await import('../../src/daemon/session-identity-server-sync.js');
-    const { __resetSharedMemoryAclStateForTests: resetAclInMod, getSharedMemoryAclEpoch: getAclInMod } =
-      await import('../../src/daemon/shared-context-acl-state.js');
-    const {
-      captureIdentityAuthorizationSnapshot: snapInMod,
-      resetSessionIdentityResolverCacheForTests: resetResolverInMod,
-    } = await import('../../src/daemon/session-identity-resolver.js');
-    const { resetIdentityStoreCacheForTests: resetStoreInMod } = await import('../../src/daemon/session-identity-local-store.js');
-    const { applyEffectiveSessionIdentity, launchTransportSession, setSessionEventCallback, setSessionPersistCallback } =
-      await import('../../src/agent/session-manager.js');
-
-    resetAclInMod();
-    resetResolverInMod();
-    resetStoreInMod();
-    setSessionEventCallback(() => {});
-    setSessionPersistCallback(async () => {});
-
-    await pushInMod({
-      scope: 'user',
-      content: 'Transport Static\n[CloudDoc: Transport Doc | id=cdoc_tx] Transport Secret',
-      contentHash: 'h-tx',
-      revision: 1,
-      updatedAt: Date.now(),
-      aclEpoch: getAclInMod(),
-      authorizedSessionNames: ['deck_tx_brain'],
-    });
-
-    await launchTransportSession({
-      name: 'deck_tx_brain',
-      projectName: 'txproj',
-      role: 'brain',
-      agentType: 'codex-sdk',
-      projectDir: home,
-      fresh: true,
-    });
-
-    expect(setIdentityPromptMock).toHaveBeenCalled();
-    expect(runtimeIdentityPrompt).toContain('Transport Static');
-    expect(runtimeIdentityPrompt).not.toContain('Transport Secret');
-    expect(store.get('deck_tx_brain')?.appliedIdentityHash).toBe(identityPromptHash(runtimeIdentityPrompt));
-
-    const snap = snapInMod();
-    const aclMod = await import('../../src/daemon/shared-context-acl-state.js');
-    aclMod.invalidateSharedMemoryAcl();
-    applyEffectiveSessionIdentity(
-      'deck_tx_brain',
-      'Transport Static\n[CloudDoc: Transport Doc | id=cdoc_tx] Transport Secret',
-      { refresh: true, plainPrompt: 'Transport Static', authorizationSnapshot: snap },
-    );
-    expect(runtimeIdentityPrompt).toBe('Transport Static');
-    expect(store.get('deck_tx_brain')?.appliedIdentityHash).toBe(identityPromptHash('Transport Static'));
   });
 
   it('Round 2 P0 1: SQLite startup cleanup runs atomically inside BEGIN IMMEDIATE so concurrent writer revisions are preserved', async () => {
