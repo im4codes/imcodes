@@ -761,6 +761,45 @@ describe('QrScannerDialog', () => {
     expect(onScannedB.mock.calls[0]?.[0]).toMatchObject({ sessionId: 'fedcba9876543210fedcba9876543210' });
     viewB.unmount();
 
+    // Subcase B2: A starts closing (pending cancel) -> B starts immediately -> A's late callback arrives after B started
+    let resolveCancelA!: () => void;
+    nativeScannerMock.cancel.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveCancelA = resolve; }));
+    let resolveScanA!: (v: unknown) => void;
+    let resolveScanB!: (v: unknown) => void;
+    nativeScannerMock.scan
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveScanA = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveScanB = resolve; }));
+    const onScannedB2 = vi.fn();
+    const viewB2 = render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScannedB2} />,
+    );
+    await waitFor(() => expect(nativeScannerMock.scan).toHaveBeenCalledTimes(3));
+    const reqA = (nativeScannerMock.scan.mock.calls[2]?.[0] as { requestId?: string })?.requestId;
+    viewB2.rerender(<QrScannerDialog open={false} expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScannedB2} />);
+    await waitFor(() => expect(nativeScannerMock.cancel).toHaveBeenCalledWith({ requestId: reqA }));
+
+    // Reopen B while A's cancel promise is still pending, then resolve A's scan late
+    viewB2.rerender(<QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScannedB2} />);
+    await waitFor(() => expect(nativeScannerMock.scan).toHaveBeenCalledTimes(4));
+    const reqB = (nativeScannerMock.scan.mock.calls[3]?.[0] as { requestId?: string })?.requestId;
+    expect(reqB).not.toBe(reqA);
+
+    resolveCancelA();
+    resolveScanA({
+      status: 'scanned',
+      value: 'imcodes://qr-auth?s=0123456789abcdef0123456789abcdef&t=AbCdEfGhIjKlMnOpQrStUvWx',
+    });
+    await Promise.resolve();
+    expect(onScannedB2).not.toHaveBeenCalled();
+
+    resolveScanB({
+      status: 'scanned',
+      value: 'imcodes://qr-auth?s=abcdef0123456789abcdef0123456789&t=MnOpQrStUvWxYzAbCdEfGhIj',
+    });
+    await waitFor(() => expect(onScannedB2).toHaveBeenCalledTimes(1));
+    expect(onScannedB2.mock.calls[0]?.[0]).toMatchObject({ sessionId: 'abcdef0123456789abcdef0123456789' });
+    viewB2.unmount();
+
     // Subcase C: unmount while scan is active cancels its requestId and ignores late resolution
     nativeScannerMock.cancel.mockClear();
     let resolveScan3!: (v: unknown) => void;
@@ -769,8 +808,8 @@ describe('QrScannerDialog', () => {
     const viewC = render(
       <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScannedC} />,
     );
-    await waitFor(() => expect(nativeScannerMock.scan).toHaveBeenCalledTimes(3));
-    const req3 = (nativeScannerMock.scan.mock.calls[2]?.[0] as { requestId?: string })?.requestId;
+    await waitFor(() => expect(nativeScannerMock.scan).toHaveBeenCalledTimes(5));
+    const req3 = (nativeScannerMock.scan.mock.calls[4]?.[0] as { requestId?: string })?.requestId;
     viewC.unmount();
     expect(nativeScannerMock.cancel).toHaveBeenCalledWith({ requestId: req3 });
     resolveScan3({
@@ -849,6 +888,88 @@ describe('QrScannerDialog', () => {
       playMock.mockImplementationOnce(async () => {
         paused = false;
         nextRvfcCb?.();
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(700);
+      expect(getUserMedia).toHaveBeenCalledTimes(2);
+      for (const track of stream2.tracks) {
+        expect(track.stop).not.toHaveBeenCalled();
+      }
+    } finally {
+      HTMLMediaElement.prototype.play = originalPlay;
+      if (originalVisibility) {
+        Object.defineProperty(document, 'visibilityState', originalVisibility);
+      } else {
+        delete (document as unknown as { visibilityState?: unknown }).visibilityState;
+      }
+    }
+  });
+
+  it('without requestVideoFrameCallback, re-pulls when play() resolves with stalled currentTime and reuses stream when currentTime advances', async () => {
+    vi.useFakeTimers();
+    const stream1 = createFakeStream();
+    const stream2 = createFakeStream();
+    const getUserMedia = vi.fn()
+      .mockResolvedValueOnce(stream1.stream)
+      .mockResolvedValueOnce(stream2.stream);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+
+    const originalPlay = HTMLMediaElement.prototype.play;
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let paused = false;
+    let currentTime = 5;
+    const playMock = vi.fn(async () => {
+      paused = false;
+    });
+    HTMLMediaElement.prototype.play = playMock as unknown as typeof HTMLMediaElement.prototype.play;
+    jsQrMock.mockReturnValue(null);
+
+    try {
+      render(
+        <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={vi.fn()} />,
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+      const video = screen.getByTestId('qr-scanner-video') as HTMLVideoElement;
+      expect((video as unknown as { requestVideoFrameCallback?: unknown }).requestVideoFrameCallback).toBeUndefined();
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 4 });
+      Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1280 });
+      Object.defineProperty(video, 'videoHeight', { configurable: true, value: 720 });
+      Object.defineProperty(video, 'paused', { configurable: true, get: () => paused });
+      Object.defineProperty(video, 'currentTime', { configurable: true, get: () => currentTime });
+      video.dispatchEvent(new Event('loadeddata'));
+      await vi.advanceTimersByTimeAsync(10);
+
+      // Counterexample: play() succeeds (paused -> false), yet currentTime stays stalled at 5 -> must re-pull stream2
+      paused = true;
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      playMock.mockClear();
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(playMock).toHaveBeenCalledTimes(1);
+      expect(paused).toBe(false);
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(620);
+      for (const track of stream1.tracks) {
+        expect(track.stop).toHaveBeenCalledTimes(1);
+      }
+      expect(getUserMedia).toHaveBeenCalledTimes(2);
+      expect(video.srcObject).toBe(stream2.stream);
+
+      // Control: on stream2 (still without requestVideoFrameCallback), play() resolves and currentTime advances -> reuse stream2
+      paused = false;
+      video.dispatchEvent(new Event('loadeddata'));
+      paused = true;
+      currentTime = 2.0;
+      playMock.mockImplementationOnce(async () => {
+        paused = false;
+        currentTime = 2.25;
+        video.dispatchEvent(new Event('timeupdate'));
       });
       document.dispatchEvent(new Event('visibilitychange'));
       await vi.advanceTimersByTimeAsync(700);

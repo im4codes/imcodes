@@ -671,12 +671,20 @@ export function QrScannerDialog({
       }
       if (video && video.paused === true) {
         const expectedSessionId = scanSessionRef.current;
-        const beforeTime = typeof video.currentTime === 'number' ? video.currentTime : 0;
+        const readVideoTime = (el: HTMLVideoElement | null): number => (
+          el && typeof el.currentTime === 'number' && Number.isFinite(el.currentTime) ? el.currentTime : 0
+        );
+        const beforeTime = readVideoTime(video);
         const hasRvfc = typeof video.requestVideoFrameCallback === 'function';
         let settled = false;
         let frameConfirmed = false;
         let rvfcId: number | undefined;
         let verifyTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const hasLiveResumedVideo = () => (
+          !video.paused && !hasEndedVideoTrack(streamRef.current) && hasVideoFrame(video)
+        );
+        const hasTimeAdvanced = () => readVideoTime(video) > beforeTime;
 
         const cleanupPauseVerify = () => {
           if (verifyTimer !== null) {
@@ -712,24 +720,28 @@ export function QrScannerDialog({
         };
 
         function onProgress() {
-          if (typeof video?.currentTime === 'number' && video.currentTime > beforeTime) {
+          if (settled || scanSessionRef.current !== expectedSessionId) return;
+          if (!hasRvfc && hasTimeAdvanced() && hasLiveResumedVideo()) {
             finishSuccess();
           }
         }
 
         if (hasRvfc) {
           rvfcId = video.requestVideoFrameCallback(() => {
+            if (settled || scanSessionRef.current !== expectedSessionId) return;
             finishSuccess();
           });
+        } else {
+          video.addEventListener('timeupdate', onProgress);
         }
-        video.addEventListener('timeupdate', onProgress);
         pauseResumeCleanupRef.current = cleanupPauseVerify;
 
         prepareVideoElement(video);
         try {
           void Promise.resolve(video.play?.())
             .then(() => {
-              if (!hasRvfc && !video.paused && !hasEndedVideoTrack(streamRef.current) && hasVideoFrame(video)) {
+              if (settled || scanSessionRef.current !== expectedSessionId) return;
+              if (!hasRvfc && hasTimeAdvanced() && hasLiveResumedVideo()) {
                 finishSuccess();
               }
             })
@@ -743,10 +755,10 @@ export function QrScannerDialog({
 
         verifyTimer = setTimeout(() => {
           if (settled || scanSessionRef.current !== expectedSessionId) return;
-          if (!frameConfirmed || video.paused || hasEndedVideoTrack(streamRef.current) || !hasVideoFrame(video)) {
-            triggerRestart();
-          } else {
+          if ((frameConfirmed || (!hasRvfc && hasTimeAdvanced())) && hasLiveResumedVideo()) {
             finishSuccess();
+          } else {
+            triggerRestart();
           }
         }, PAUSE_RESUME_VERIFY_MS);
       }

@@ -108,7 +108,7 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.resolve(NativeQrScanOutcome.cancelled.toPayload())
                 return
             }
-            guard self.activeCall == nil, self.activeController == nil else {
+            guard self.activeCall == nil, self.activeRequestId == nil, self.activeController == nil else {
                 call.reject("qr_scan_in_progress")
                 return
             }
@@ -132,11 +132,9 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
             case .notDetermined:
                 AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                     DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        if self.consumeCancelledRequestId(requestId) || self.activeRequestId != requestId {
-                            if self.activeRequestId == requestId {
-                                self.resolveActiveCall(NativeQrScanOutcome.cancelled.toPayload())
-                            }
+                        guard let self, self.activeRequestId == requestId else { return }
+                        if self.consumeCancelledRequestId(requestId) {
+                            self.resolveActiveCall(NativeQrScanOutcome.cancelled.toPayload(), requestId: requestId)
                             return
                         }
                         if granted {
@@ -149,14 +147,14 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
                                 hint: hint
                             )
                         } else {
-                            self.resolveActiveCall(["status": "denied"])
+                            self.resolveActiveCall(["status": "denied"], requestId: requestId)
                         }
                     }
                 }
             case .denied, .restricted:
-                self.resolveActiveCall(["status": "denied"])
+                self.resolveActiveCall(["status": "denied"], requestId: requestId)
             @unknown default:
-                self.resolveActiveCall(NativeQrScanOutcome.unavailable.toPayload())
+                self.resolveActiveCall(NativeQrScanOutcome.unavailable.toPayload(), requestId: requestId)
             }
         }
     }
@@ -176,7 +174,7 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
                     return
                 }
             }
-            self.cancelActiveScanOnMain()
+            self.cancelActiveScanOnMain(expectedRequestId: requestId)
             call.resolve()
         }
     }
@@ -198,17 +196,21 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
         return false
     }
 
-    private func cancelActiveScanOnMain() {
+    private func cancelActiveScanOnMain(expectedRequestId: String? = nil) {
+        guard let currentRequestId = activeRequestId else { return }
+        if let expectedRequestId, currentRequestId != expectedRequestId {
+            return
+        }
         let controller = activeController
         activeController = nil
         if let controller {
             controller.cancelFromHost()
         }
-        resolveActiveCall(NativeQrScanOutcome.cancelled.toPayload())
+        resolveActiveCall(NativeQrScanOutcome.cancelled.toPayload(), requestId: currentRequestId)
     }
 
-    private func resolveActiveCall(_ payload: [String: Any]) {
-        guard let call = activeCall else { return }
+    private func resolveActiveCall(_ payload: [String: Any], requestId: String) {
+        guard activeRequestId == requestId, let call = activeCall else { return }
         activeCall = nil
         activeRequestId = nil
         call.resolve(payload)
@@ -222,12 +224,13 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
         torchLabel: String,
         hint: String
     ) {
-        guard activeRequestId == requestId, !consumeCancelledRequestId(requestId) else {
-            resolveActiveCall(NativeQrScanOutcome.cancelled.toPayload())
+        guard activeRequestId == requestId else { return }
+        if consumeCancelledRequestId(requestId) {
+            resolveActiveCall(NativeQrScanOutcome.cancelled.toPayload(), requestId: requestId)
             return
         }
         guard let rootPresenter = bridge?.viewController else {
-            resolveActiveCall(NativeQrScanOutcome.unavailable.toPayload())
+            resolveActiveCall(NativeQrScanOutcome.unavailable.toPayload(), requestId: requestId)
             return
         }
         var topPresenter = rootPresenter
@@ -237,21 +240,25 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
         if let dismissing = topPresenter.presentedViewController, dismissing.isBeingDismissed {
             if let coordinator = dismissing.transitionCoordinator {
                 coordinator.animate(alongsideTransition: nil) { [weak self] _ in
-                    self?.presentScanner(
-                        requestId: requestId,
-                        title: title,
-                        fallbackLabel: fallbackLabel,
-                        cancelLabel: cancelLabel,
-                        torchLabel: torchLabel,
-                        hint: hint
-                    )
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.activeRequestId == requestId else { return }
+                        self.presentScanner(
+                            requestId: requestId,
+                            title: title,
+                            fallbackLabel: fallbackLabel,
+                            cancelLabel: cancelLabel,
+                            torchLabel: torchLabel,
+                            hint: hint
+                        )
+                    }
                 }
                 return
             }
-            resolveActiveCall(NativeQrScanOutcome.unavailable.toPayload())
+            resolveActiveCall(NativeQrScanOutcome.unavailable.toPayload(), requestId: requestId)
             return
         }
 
+        weak var weakScannerVC: NativeQrScannerViewController?
         let scannerVC = NativeQrScannerViewController(
             titleText: title,
             fallbackLabelText: fallbackLabel,
@@ -260,25 +267,25 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
             hintText: hint
         ) { [weak self] outcome in
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                let controller = self.activeController
-                self.activeController = nil
-                guard self.activeRequestId == requestId else {
-                    if let controller, controller.presentingViewController != nil, !controller.isBeingDismissed {
-                        controller.dismiss(animated: false)
+                guard let self, let scannerVC = weakScannerVC else { return }
+                guard self.activeRequestId == requestId, self.activeController === scannerVC else {
+                    if scannerVC.presentingViewController != nil && !scannerVC.isBeingDismissed {
+                        scannerVC.dismiss(animated: false)
                     }
                     return
                 }
+                self.activeController = nil
                 let payload = outcome.toPayload()
-                if let controller, controller.presentingViewController != nil, !controller.isBeingDismissed {
-                    controller.dismiss(animated: true) { [weak self] in
-                        self?.resolveActiveCall(payload)
+                if scannerVC.presentingViewController != nil && !scannerVC.isBeingDismissed {
+                    scannerVC.dismiss(animated: true) { [weak self] in
+                        self?.resolveActiveCall(payload, requestId: requestId)
                     }
                 } else {
-                    self.resolveActiveCall(payload)
+                    self.resolveActiveCall(payload, requestId: requestId)
                 }
             }
         }
+        weakScannerVC = scannerVC
         scannerVC.modalPresentationStyle = .fullScreen
         scannerVC.isModalInPresentation = true
         activeController = scannerVC
