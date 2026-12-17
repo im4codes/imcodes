@@ -65,7 +65,10 @@ import { isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projec
 import { taskPairAutomation } from './task-pairs/scheduler.js';
 import { brainHasConfiguredPools, describeExecutionSelection, isSessionBusy } from './task-pairs/pool.js';
 import { getCachedNonDeveloperMode } from './supervisor-defaults-cache.js';
-import { isDaemonHostConfirmedShared } from './cli-control-state.js';
+import {
+  getDaemonSharedHostConfirmedState,
+  resolveBoundHostIdentityRestricted,
+} from './cli-control-state.js';
 import { computeExecutionPoolRecommendations, PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_GUIDANCE } from './execution-pool-mcp-tools.js';
 import { loadModelTierKnowledge } from './model-tier-knowledge.js';
 import { probeExecutionPoolSdks } from './sdk-execution-pool-probe.js';
@@ -2499,7 +2502,10 @@ function createIdentitySupportHelpers(
   const identityClear = deps.clearIdentityProfile ?? clearSessionIdentityProfile;
   const resolveIsSharedHost = async (): Promise<boolean> => {
     try {
-      return Boolean(await (deps.isSharedHost ?? isDaemonHostConfirmedShared)());
+      if (deps.isSharedHost) {
+        return Boolean(await deps.isSharedHost());
+      }
+      return (await resolveBoundHostIdentityRestricted()).restricted;
     } catch {
       return true;
     }
@@ -3332,9 +3338,12 @@ function createPairSupportHelpers(
       }
 
       if (await identityHelpers.resolveIsSharedHost()) {
+        const reason = !deps.isSharedHost && getDaemonSharedHostConfirmedState() === 'unknown'
+          ? 'shared_host_unconfirmed'
+          : 'shared_host';
         return {
           collabPeers,
-          collabIdentitySync: { synced: false, peersCount: peers.length, reason: 'shared_host' },
+          collabIdentitySync: { synced: false, peersCount: peers.length, reason },
         };
       }
 

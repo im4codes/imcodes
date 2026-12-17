@@ -1,8 +1,11 @@
+import { join } from 'node:path';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import type { CliControlRuntimeStatus } from '../../shared/cli-control.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import { loadCredentials } from '../bind/bind-flow.js';
+import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
+import { isRealImcodesPath, isUnderTestRunner } from '../util/test-home-guard.js';
 import { getActiveServerLink } from './active-server-link.js';
 
 type ServerCredentials = NonNullable<Awaited<ReturnType<typeof loadCredentials>>>;
@@ -68,12 +71,72 @@ export function getDaemonCliControlRuntimeStatus(now = Date.now()): CliControlRu
   return isWithinLeaseTtl(now) ? 'active' : 'stale';
 }
 
+export type DaemonSharedHostConfirmedState = 'unknown' | 'shared' | 'unshared';
+
 export function isDaemonHostShared(): boolean {
   return sharedHostPolicy;
 }
 
 export function isDaemonHostConfirmedShared(): boolean {
   return sharedHostConfirmedState === 'shared';
+}
+
+export function getDaemonSharedHostConfirmedState(): DaemonSharedHostConfirmedState {
+  return sharedHostConfirmedState;
+}
+
+/**
+ * Resolve whether canonical (user / synced project) identity mutations must be restricted
+ * on this host:
+ * - Confirmed `'shared'`: restricted (`true`).
+ * - Confirmed `'unshared'`: allowed (`false`).
+ * - `'unknown'`:
+ *   - Unbound local machines (no `server.json` credentials) preserve existing local semantics (`false`).
+ *   - Bound machines attempt one bounded confirmation via `refreshDaemonCliControlState`
+ *     (`/api/server/:id/cli-control/daemon`) and fail closed (`true`) unless explicitly `'unshared'`.
+ */
+export async function resolveBoundHostIdentityRestricted(
+  options?: CliControlRefreshOptions & { timeoutMs?: number },
+): Promise<{ restricted: boolean; state: DaemonSharedHostConfirmedState; bound: boolean }> {
+  if (sharedHostConfirmedState === 'shared') {
+    return { restricted: true, state: 'shared', bound: true };
+  }
+  if (sharedHostConfirmedState === 'unshared') {
+    return { restricted: false, state: 'unshared', bound: true };
+  }
+  const defaultLoadCreds = async () => {
+    if (isUnderTestRunner() && isRealImcodesPath(join(resolveImcodesHome(), 'server.json'))) {
+      return null;
+    }
+    return loadCredentials();
+  };
+  const creds = await (options?.loadCreds ?? defaultLoadCreds)().catch(() => null);
+  const bound = Boolean(creds?.serverId && creds?.token && creds?.workerUrl);
+  if (!bound) {
+    return { restricted: false, state: 'unknown', bound: false };
+  }
+  const timeoutMs = options?.timeoutMs ?? 2_000;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      refreshDaemonCliControlState(options).catch(() => false),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  const latestState = getDaemonSharedHostConfirmedState();
+  if (latestState === 'unshared') {
+    return { restricted: false, state: 'unshared', bound: true };
+  }
+  return {
+    restricted: true,
+    state: latestState,
+    bound: true,
+  };
 }
 
 export function isUnsharedHostCliBypassActive(now = Date.now()): boolean {

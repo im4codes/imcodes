@@ -126,7 +126,7 @@ describe('memory MCP Streamable HTTP endpoint (/mcp)', () => {
     ]);
     getSessionMock.mockImplementation((name: string) => sessions.get(name));
 
-    const calls: Array<{ sessionName: string | null; userId: string; transport: string; tool: string; input: unknown }> = [];
+    const calls: Array<{ sessionName: string | null; userId: string; transport: string; tool: string; input: unknown; isParticipantTurn?: boolean }> = [];
     const { server, port } = await startHookServer(() => {}, {
       authorityHome,
       bindListener: listenEphemeral,
@@ -138,6 +138,7 @@ describe('memory MCP Streamable HTTP endpoint (/mcp)', () => {
           transport: caller.transport,
           tool,
           input,
+          isParticipantTurn: caller.isParticipantTurn,
         });
         return { status: 'ok', hits: [], session: caller.sessionName, user: caller.userId };
       },
@@ -246,6 +247,14 @@ describe('memory MCP Streamable HTTP endpoint (/mcp)', () => {
     expect(obsRes).toMatchObject({
       structuredContent: { status: 'ok', session: 'deck_alpha_w1', user: 'participant-9' },
     });
+    await clientA.callTool({ name: 'memory_injection_set', arguments: { enabled: false } });
+    await clientA.callTool({ name: 'session_identity_set', arguments: { identityScope: 'user', content: 'x' } });
+    await clientA.callTool({ name: 'session_identity_clear', arguments: { identityScope: 'project' } });
+    expect(calls.slice(-3)).toEqual([
+      expect.objectContaining({ sessionName: 'deck_alpha_w1', transport: 'streamable_http', tool: 'memory_injection_set', isParticipantTurn: true }),
+      expect.objectContaining({ sessionName: 'deck_alpha_w1', transport: 'streamable_http', tool: 'session_identity_set', isParticipantTurn: true }),
+      expect.objectContaining({ sessionName: 'deck_alpha_w1', transport: 'streamable_http', tool: 'session_identity_clear', isParticipantTurn: true }),
+    ]);
 
     // DELETE terminates only that MCP session.
     const del = await rawHttpRequest({

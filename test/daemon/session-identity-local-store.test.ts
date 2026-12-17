@@ -18,9 +18,15 @@ import {
   removeLocalSessionIdentityProfile,
   removeSessionIdentitiesForSession,
   resetIdentityStoreCacheForTests,
+  setSessionIdentityReportSender,
   SessionIdentityRevisionConflictError,
   SESSION_IDENTITY_METADATA_COVERING_SELECT_SQL,
 } from '../../src/daemon/session-identity-local-store.js';
+import {
+  resetDaemonCliControlState,
+  setDaemonCliControlEnabled,
+} from '../../src/daemon/cli-control-state.js';
+import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
 import { sessionIdentityMaxChars } from '../../shared/session-identity.js';
 
 const require = createRequire(import.meta.url);
@@ -34,6 +40,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  setSessionIdentityReportSender(null);
+  resetDaemonCliControlState();
   vi.useRealTimers();
   resetIdentityStoreCacheForTests();
   vi.unstubAllEnvs();
@@ -568,5 +576,40 @@ describe('daemon-local session identity store', () => {
     await writeFile(localSessionIdentityDbPath(), 'corrupted-sqlite-bytes');
     await expect(getLocalSessionIdentityProfileStrict('project', 'repo-cas')).rejects.toThrow();
     await expect(getLocalSessionIdentityProfile('project', 'repo-cas')).resolves.toBeNull();
+  });
+
+  it('suppresses USER_REPORT and canonical PROJECT_REPORT when host is confirmed shared while still reporting LOCAL_REPORT and unshared hosts', async () => {
+    vi.stubEnv('IMCODES_HOME', home);
+    const reports: Array<Record<string, unknown>> = [];
+    setSessionIdentityReportSender((report) => {
+      reports.push(report as unknown as Record<string, unknown>);
+    });
+
+    setDaemonCliControlEnabled(false, { sharedHost: true });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'shared user', source: 'mcp' });
+    await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'github.com/im4codes/imcodes',
+      content: 'shared canonical',
+      source: 'mcp',
+    });
+    await removeLocalSessionIdentityProfile('user', '');
+    await removeLocalSessionIdentityProfile('project', 'github.com/im4codes/imcodes');
+    await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: 'srv-1:deck_p_brain', content: 'local session', source: 'mcp' });
+    expect(reports.map((r) => r.type)).toEqual([SESSION_IDENTITY_WS.LOCAL_REPORT]);
+
+    reports.length = 0;
+    setDaemonCliControlEnabled(false, { sharedHost: false });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'exclusive user', source: 'mcp' });
+    await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'github.com/im4codes/imcodes',
+      content: 'exclusive canonical',
+      source: 'mcp',
+    });
+    expect(reports.map((r) => r.type)).toEqual([
+      SESSION_IDENTITY_WS.USER_REPORT,
+      SESSION_IDENTITY_WS.PROJECT_REPORT,
+    ]);
   });
 });

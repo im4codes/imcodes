@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -106,6 +106,7 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     removeSession(BRAIN);
     await flushStore();
     resetIdentityStoreCacheForTests();
+    vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
@@ -1032,7 +1033,8 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
   });
 
   it('skips canonical project topology write and PROJECT_REPORT on shared/contributed hosts while keeping collabPeers scan', async () => {
-    const projectKey = sessionIdentityProjectKey({ contextNamespace: CONTEXT_NS, project: PROJECT });
+    const canonicalNs = { scope: 'user_private' as const, userId: 'user-1', projectId: CONTEXT_NS };
+    const projectKey = sessionIdentityProjectKey({ contextNamespace: canonicalNs, project: PROJECT });
     const sentReports: Array<Record<string, unknown>> = [];
     setSessionIdentityReportSender((report) => {
       sentReports.push(report as unknown as Record<string, unknown>);
@@ -1042,8 +1044,8 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     const handlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
       sendDeps: {
         listSessions: () => [
-          makeSession(BRAIN, 'brain', '/srv-a/repo'),
-          ...ALL_EXECS.map((ex) => makeSession(ex, 'w1', '/srv-a/repo')),
+          { ...makeSession(BRAIN, 'brain', '/srv-a/repo'), contextNamespace: canonicalNs },
+          ...ALL_EXECS.map((ex) => ({ ...makeSession(ex, 'w1', '/srv-a/repo'), contextNamespace: canonicalNs })),
         ],
       },
       collabDeps: {
@@ -1077,5 +1079,78 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     expect(result.collabIdentitySync).toEqual({ synced: false, peersCount: 1, reason: 'shared_host' });
     await expect(getSessionIdentityProfile('project', projectKey)).resolves.toEqual({ status: 'ok', profile: null });
     expect(sentReports.filter((r) => r.type === SESSION_IDENTITY_WS.PROJECT_REPORT)).toEqual([]);
+  });
+
+  it('skips canonical project topology write during bound daemon startup before CLI_CONTROL_POLICY arrives, then unlocks once unshared is confirmed', async () => {
+    const canonicalNs = { scope: 'user_private' as const, userId: 'user-1', projectId: CONTEXT_NS };
+    const projectKey = sessionIdentityProjectKey({ contextNamespace: canonicalNs, project: PROJECT });
+    upsertSession({ ...makeSession(BRAIN, 'brain', '/srv-a/repo'), contextNamespace: canonicalNs });
+    writeFileSync(
+      join(home, 'server.json'),
+      JSON.stringify({ serverId: 'srv-a', token: 'tok-a', workerUrl: 'https://control.example.test' }),
+      'utf8',
+    );
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('unavailable', { status: 503 })) as unknown as typeof fetch);
+
+    const sentReports: Array<Record<string, unknown>> = [];
+    setSessionIdentityReportSender((report) => {
+      sentReports.push(report as unknown as Record<string, unknown>);
+    });
+
+    const handlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: {
+        listSessions: () => [
+          { ...makeSession(BRAIN, 'brain', '/srv-a/repo'), contextNamespace: canonicalNs },
+          ...ALL_EXECS.map((ex) => ({ ...makeSession(ex, 'w1', '/srv-a/repo'), contextNamespace: canonicalNs })),
+        ],
+      },
+      collabDeps: {
+        listTargets: vi.fn(async () => ({
+          selfServer: { serverId: 'srv-a', serverName: 'host-a', quotaSummary: makeQuotaSummary(50, 10) },
+          servers: [{
+            serverId: 'srv-b',
+            serverName: 'peer-b',
+            online: true,
+            matchesProject: true,
+            quotaSummary: makeQuotaSummary(10, 5),
+            sessions: [{ name: `deck_${PROJECT}_brain`, role: 'brain', projectDir: '/srv-b/repo', matchesProject: true }],
+          }],
+        })),
+      },
+      applyEffectiveIdentity: vi.fn().mockResolvedValue({ applied: true }),
+    });
+
+    const startupRes = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_startup_unknown_policy',
+      title: 'Startup unknown policy',
+      brief: 'Verify pair_create does not write canonical project before policy confirms unshared',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(startupRes.status).toBe('ok');
+    expect(startupRes.collabIdentitySync).toEqual({ synced: false, peersCount: 1, reason: 'shared_host_unconfirmed' });
+    await expect(getSessionIdentityProfile('project', projectKey)).resolves.toEqual({ status: 'ok', profile: null });
+    expect(sentReports.filter((r) => r.type === SESSION_IDENTITY_WS.PROJECT_REPORT)).toEqual([]);
+
+    // Once CLI_CONTROL_POLICY confirms unshared, topology sync writes canonical project normally
+    setDaemonCliControlEnabled(false, { sharedHost: false });
+    const confirmedRes = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_confirmed_unshared_policy',
+      title: 'Confirmed unshared policy',
+      brief: 'Verify pair_create writes canonical project after sharedHost=false',
+      executor: EXEC2,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(confirmedRes.status).toBe('ok');
+    expect(confirmedRes.collabIdentitySync).toEqual({ synced: true, changed: true, peersCount: 1 });
+    await expect(getSessionIdentityProfile('project', projectKey)).resolves.toMatchObject({
+      status: 'ok',
+      profile: { content: expect.stringContaining('srv-b') },
+    });
+    expect(sentReports.some((r) => r.type === SESSION_IDENTITY_WS.PROJECT_REPORT)).toBe(true);
   });
 });

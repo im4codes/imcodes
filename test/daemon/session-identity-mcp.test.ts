@@ -1,6 +1,6 @@
 import { putTaskPairFixture } from '../helpers/task-pair-fixture.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +8,9 @@ import {
   resetDaemonCliControlState,
   setDaemonCliControlEnabled,
 } from '../../src/daemon/cli-control-state.js';
+import {
+  getSessionIdentityProfile,
+} from '../../src/daemon/session-identity-mcp-client.js';
 import {
   resetIdentityStoreCacheForTests,
   setSessionIdentityReportSender,
@@ -838,6 +841,7 @@ describe('pair identity in MCP tools', () => {
       setSessionIdentityReportSender(null);
       resetDaemonCliControlState();
       resetIdentityStoreCacheForTests();
+      vi.unstubAllGlobals();
       vi.unstubAllEnvs();
       await rm(tempHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     });
@@ -1011,6 +1015,124 @@ describe('pair identity in MCP tools', () => {
         SESSION_IDENTITY_WS.USER_REPORT,
         SESSION_IDENTITY_WS.PROJECT_REPORT,
       ]);
+    });
+
+    it('fails closed on a bound machine during startup before CLI_CONTROL_POLICY arrives, and resolves via live policy confirmation', async () => {
+      const canonicalProjectId = 'github.com/im4codes/imcodes';
+      writeFileSync(
+        join(tempHome, 'server.json'),
+        JSON.stringify({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://control.example.test' }),
+        'utf8',
+      );
+      let serverPolicy: { status: number; sharedHost?: boolean } = { status: 503 };
+      vi.stubGlobal('fetch', vi.fn(async () => (
+        serverPolicy.status === 200
+          ? new Response(JSON.stringify({
+              ok: true,
+              serverId: 'srv-1',
+              enabled: false,
+              sharedHost: serverPolicy.sharedHost,
+            }), { status: 200 })
+          : new Response('unavailable', { status: serverPolicy.status })
+      )) as unknown as typeof fetch);
+
+      const sentReports: Array<Record<string, unknown>> = [];
+      setSessionIdentityReportSender((report) => {
+        sentReports.push(report as unknown as Record<string, unknown>);
+      });
+
+      const boundSessions = [
+        session({
+          name: 'deck_proj_brain',
+          role: 'brain',
+          contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProjectId },
+        }),
+      ];
+      const handlers = createMemoryMcpToolHandlers(
+        {
+          ...caller,
+          namespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProjectId },
+        },
+        {
+          sendDeps: { listSessions: () => boundSessions },
+          applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+        },
+      );
+
+      // Startup window: state='unknown' + server unreachable -> user rejected, project downgraded to local:*, 0 canonical writes & 0 reports
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'user',
+        content: 'startup window user leak',
+      })).resolves.toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+        identityScope: 'user',
+      })).resolves.toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+
+      const startupProjSet = await handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'project',
+        content: 'startup window local only',
+      }) as Record<string, unknown>;
+      expect(startupProjSet).toMatchObject({
+        status: 'ok',
+        saved: true,
+        localOverride: true,
+        sharedHostLocalOnly: true,
+        downgradedToLocalOverride: true,
+        profile: { scopeKey: `local:srv-1:${canonicalProjectId}` },
+      });
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+        identityScope: 'project',
+      })).resolves.toMatchObject({
+        status: 'ok',
+        deleted: true,
+        localOverride: true,
+        sharedHostLocalOnly: true,
+        downgradedToLocalOverride: true,
+      });
+
+      await expect(getSessionIdentityProfile('user', '')).resolves.toEqual({ status: 'ok', profile: null });
+      await expect(getSessionIdentityProfile('project', canonicalProjectId)).resolves.toEqual({ status: 'ok', profile: null });
+      expect(sentReports).toEqual([]);
+
+      // Live confirmation returns sharedHost=false -> canonical user/project writes unlock cleanly
+      serverPolicy = { status: 200, sharedHost: false };
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'user',
+        content: 'confirmed exclusive user',
+      })).resolves.toMatchObject({ status: 'ok', saved: true });
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'project',
+        content: 'confirmed exclusive project',
+      })).resolves.toMatchObject({
+        status: 'ok',
+        saved: true,
+        localOverride: false,
+        profile: { scopeKey: canonicalProjectId },
+      });
+      expect(sentReports.map((r) => r.type)).toEqual([
+        SESSION_IDENTITY_WS.USER_REPORT,
+        SESSION_IDENTITY_WS.PROJECT_REPORT,
+      ]);
+
+      // Switching back to unknown (e.g. reconnect) with server returning sharedHost=true locks canonical writes again
+      resetDaemonCliControlState();
+      sentReports.length = 0;
+      serverPolicy = { status: 200, sharedHost: true };
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'user',
+        content: 'now shared user blocked',
+      })).resolves.toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'project',
+        content: 'now shared local only',
+      })).resolves.toMatchObject({
+        status: 'ok',
+        localOverride: true,
+        sharedHostLocalOnly: true,
+        downgradedToLocalOverride: true,
+        profile: { scopeKey: `local:srv-1:${canonicalProjectId}` },
+      });
+      expect(sentReports).toEqual([]);
     });
   });
 });
