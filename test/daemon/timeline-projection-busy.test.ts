@@ -18,6 +18,7 @@ class SilentWorker {
 
 vi.mock('node:worker_threads', async (importOriginal) => ({
   ...(await importOriginal() as Record<string, unknown>),
+  parentPort: null,
   Worker: SilentWorker,
 }));
 
@@ -75,6 +76,7 @@ describe('timeline projection client: saturation is not absence', () => {
     vi.resetModules();
     vi.doMock('node:worker_threads', async (importOriginal) => ({
       ...(await importOriginal() as Record<string, unknown>),
+      parentPort: null,
       Worker: class {
         constructor() { throw new Error('worker unavailable in this environment'); }
       },

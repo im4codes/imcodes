@@ -21,7 +21,9 @@ const h = vi.hoisted(() => {
   };
 });
 
-vi.mock('node:worker_threads', () => ({
+vi.mock('node:worker_threads', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:worker_threads')>()),
+  parentPort: null,
   Worker: class extends h.FakeWorker {
     constructor() { super(); h.workers.push(this); }
   },
@@ -71,7 +73,9 @@ describe('ServerLink core-lane worker diagnostic vs disconnect isolation', () =>
     link.disconnect();
   });
 
-  it('does not invoke disconnect security cleanup on worker_diagnostic while preserving parallel turn delivery, and cleans up on real socket error', () => {
+  it('does not invoke disconnect security cleanup on worker_diagnostic while preserving parallel turn delivery, and cleans up on real socket error', async () => {
+    const workerThreads = await import('node:worker_threads');
+    expect(workerThreads.parentPort).toBeNull();
     const received: Array<Record<string, unknown>> = [];
     link.onMessage((msg) => received.push(msg as Record<string, unknown>));
     link.connect();

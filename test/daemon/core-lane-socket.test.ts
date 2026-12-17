@@ -17,7 +17,9 @@ const { FakeWorker, workers } = vi.hoisted(() => {
   return { FakeWorker, workers: [] as InstanceType<typeof FakeWorker>[] };
 });
 
-vi.mock('node:worker_threads', () => ({
+vi.mock('node:worker_threads', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:worker_threads')>()),
+  parentPort: null,
   Worker: class extends FakeWorker {
     constructor() { super(); workers.push(this); }
   },

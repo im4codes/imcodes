@@ -31,7 +31,8 @@ const h = vi.hoisted(() => {
 });
 
 vi.mock('ws', () => ({ default: h.FakeSocket }));
-vi.mock('node:worker_threads', () => ({
+vi.mock('node:worker_threads', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:worker_threads')>()),
   parentPort: { postMessage: (event: Record<string, unknown>) => { h.posted.push(event); }, on: () => {} },
   workerData: { url: 'wss://test.invalid/ws', auth: '{}', inboundInboxPath: '' },
 }));

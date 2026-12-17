@@ -36,10 +36,14 @@ async function fixture(keepDays: number | null) {
   }));
   let handler: (request: any) => Promise<void> = async () => {};
   const responses = new Map<number, any>();
-  vi.doMock('node:worker_threads', () => ({ workerData: {
-    dbPath: join(home!, 'timeline.sqlite'), stateDir: home,
-    retention: { ...HISTORY_RETENTION, configPath: path },
-  }, parentPort: { on: (_event: string, cb: typeof handler) => { handler = cb; }, postMessage: (r: any) => responses.set(r.id, r), close: vi.fn() } }));
+  vi.doMock('node:worker_threads', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('node:worker_threads')>()),
+    workerData: {
+      dbPath: join(home!, 'timeline.sqlite'), stateDir: home,
+      retention: { ...HISTORY_RETENTION, configPath: path },
+    },
+    parentPort: { on: (_event: string, cb: typeof handler) => { handler = cb; }, postMessage: (r: any) => responses.set(r.id, r), close: vi.fn() },
+  }));
   await import('../../src/daemon/timeline-projection-worker.js');
   let id = 0;
   const request = async (type: string, payload: object = {}) => {

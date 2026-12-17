@@ -145,7 +145,8 @@ describe('timeline response shaper', () => {
   });
 
   it('collects worker detail candidates only for selected history events', async () => {
-    vi.doMock('node:worker_threads', () => ({
+    vi.doMock('node:worker_threads', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('node:worker_threads')>()),
       workerData: { dbPath: '/nonexistent/timeline.sqlite' },
       parentPort: {
         on: vi.fn(),

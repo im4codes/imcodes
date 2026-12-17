@@ -123,7 +123,8 @@ describe('timeline history worker', () => {
       db.close();
     }
 
-    vi.doMock('node:worker_threads', () => ({
+    vi.doMock('node:worker_threads', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('node:worker_threads')>()),
       workerData: { dbPath },
       parentPort: {
         on: vi.fn(),
@@ -353,7 +354,8 @@ describe('timeline history worker: transient readiness failure is not absence', 
     } finally {
       db.close();
     }
-    vi.doMock('node:worker_threads', () => ({
+    vi.doMock('node:worker_threads', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('node:worker_threads')>()),
       workerData: { dbPath },
       parentPort: { on: vi.fn(), postMessage: vi.fn() },
     }));
@@ -398,7 +400,8 @@ describe('timeline history worker: transient readiness failure is not absence', 
     mkdirSync(dirname(dbPath), { recursive: true });
     const db = new DatabaseSync(dbPath);
     try { createProjectionSchema(db); } finally { db.close(); }
-    vi.doMock('node:worker_threads', () => ({
+    vi.doMock('node:worker_threads', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('node:worker_threads')>()),
       workerData: { dbPath },
       parentPort: { on: vi.fn(), postMessage: vi.fn() },
     }));

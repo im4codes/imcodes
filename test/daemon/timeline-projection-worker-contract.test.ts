@@ -95,6 +95,7 @@ describe('timeline projection worker contract', () => {
       return { ...actual, homedir: () => tempHome! };
     });
     vi.doMock('node:worker_threads', () => ({
+      ...actualWorkerThreads,
       Worker: actualWorkerThreads.Worker,
       workerData: {
         dbPath,

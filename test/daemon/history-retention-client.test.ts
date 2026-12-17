@@ -8,7 +8,11 @@ class TestWorker extends EventEmitter {
   postMessage(): void {}
   terminate(): Promise<number> { return Promise.resolve(0); }
 }
-vi.mock('node:worker_threads', () => ({ Worker: TestWorker }));
+vi.mock('node:worker_threads', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:worker_threads')>()),
+  parentPort: null,
+  Worker: TestWorker,
+}));
 vi.mock('../../src/util/logger.js', () => ({ default: { warn: vi.fn(), debug: vi.fn() } }));
 afterEach(() => { vi.useRealTimers(); vi.resetModules(); instances.length = 0; });
 
