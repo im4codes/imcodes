@@ -661,6 +661,33 @@ export function clearWorkspaceAggregateLastTarget(scope: string): void {
   safeLocalStorageRemoveItem(lastTargetStorageKey(scope));
 }
 
+export function shouldHoldWorkspaceAggregateTargetForDiscovery(params: {
+  tab: ResolvedWorkspaceAggregateTab | undefined;
+  sharedEntriesLoaded: boolean;
+  sharedDiscoveryRetryPending: boolean;
+  isKnownSharedServer: boolean;
+  blockedTargetKeys?: ReadonlySet<string>;
+  failedTarget?: { serverId: string; sessionName: string } | null;
+}): boolean {
+  const {
+    tab,
+    sharedEntriesLoaded,
+    sharedDiscoveryRetryPending,
+    isKnownSharedServer,
+    blockedTargetKeys,
+    failedTarget,
+  } = params;
+  if (!tab) return false;
+  const targetKey = workspaceAggregateItemKey(tab.serverId, tab.sessionName);
+  if (blockedTargetKeys?.has(targetKey)) return false;
+  if (failedTarget && failedTarget.serverId === tab.serverId && failedTarget.sessionName === tab.sessionName) {
+    return false;
+  }
+  const mayBeShared = tab.serverMissing || tab.isSharedIn || isKnownSharedServer;
+  if (!mayBeShared) return false;
+  return !sharedEntriesLoaded || sharedDiscoveryRetryPending;
+}
+
 export function writeWorkspaceAggregateViewActive(scope: string, active: boolean): void {
   const key = activeStorageKey(scope);
   if (active) {

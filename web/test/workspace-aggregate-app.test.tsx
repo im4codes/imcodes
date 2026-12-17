@@ -3655,4 +3655,398 @@ describe('App Workspace Aggregate integration', () => {
     });
     sixth.unmount();
   }, 30_000);
+
+  it('syncs explicit startup shared hash inside Workspace (before and after pref hydration) without polluting single-server memory and ignores stale superseded opens', async () => {
+    const now = Date.now();
+    sharedEntriesState.push({
+      id: 'entry-b',
+      shareId: 'sh-b',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      target: { kind: 'main', sessionName: 'deck_shared_b' },
+      targetLabel: 'Shared B',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 2 },
+        ],
+      },
+      t: now,
+    }));
+
+    const {
+      readWorkspaceAggregateLastTarget,
+      writeWorkspaceAggregateLastTarget,
+      writeWorkspaceAggregateViewActive,
+    } = await import('../src/workspace-aggregate.js');
+
+    // Case 1: Pre-stored Workspace active on srv-1/Alpha + stale single-server memory, open startup shared hash B
+    writeWorkspaceAggregateViewActive('user-ws-1', true);
+    writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_other');
+    window.history.replaceState(null, '', '/#/srv-shared/deck_shared_b?shared=entry-b');
+    vi.resetModules();
+
+    const { App: App1 } = await import('../src/app.js');
+    const first = render(<App1 />);
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+      expect(
+        screen.getByTestId('workspace-tab-server-srv-shared::deck_shared_b').closest('[role="tab"]')?.getAttribute('aria-selected'),
+      ).toBe('true');
+    });
+    expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+      serverId: 'srv-shared',
+      sessionName: 'deck_shared_b',
+    });
+    expect(localStorage.getItem('rcc_server')).toBe('srv-1');
+    expect(localStorage.getItem('rcc_session_srv-1')).toBe('deck_alpha_other');
+
+    // Cold kill & reopen with empty hash -> must restore deck_shared_b!
+    first.unmount();
+    cleanup();
+    sessionStorage.clear();
+    window.history.replaceState(null, '', '/');
+    vi.resetModules();
+
+    const { App: App2 } = await import('../src/app.js');
+    const second = render(<App2 />);
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+    });
+    second.unmount();
+    cleanup();
+    sessionStorage.clear();
+
+    // Case 2: Delayed /api/preferences settles AFTER /api/shares/open succeeds -> post-hydration reconciles target to B
+    writeWorkspaceAggregateViewActive('user-ws-1', true);
+    writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_other');
+    window.history.replaceState(null, '', '/#/srv-shared/deck_shared_b?shared=entry-b');
+    const prevFetch = fetchMock.getMockImplementation()!;
+    let resolveDelayedPref!: (res: Response) => void;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes(`/api/preferences/${encodeURIComponent(WORKSPACE_AGGREGATE_PREF_KEY)}`)) {
+        return await new Promise<Response>((resolve) => {
+          resolveDelayedPref = resolve;
+        });
+      }
+      return prevFetch(input, init);
+    });
+    vi.resetModules();
+
+    const { App: App3 } = await import('../src/app.js');
+    const third = render(<App3 />);
+    await waitFor(() => {
+      expect(resolveDelayedPref).toBeTypeOf('function');
+      expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+    });
+    // Single-server memory untouched while waiting for Workspace preference hydration
+    expect(localStorage.getItem('rcc_server')).toBe('srv-1');
+    expect(localStorage.getItem('rcc_session_srv-1')).toBe('deck_alpha_other');
+    expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+      serverId: 'srv-1',
+      sessionName: 'deck_alpha_brain',
+    });
+
+    act(() => {
+      resolveDelayedPref(makeJsonResponse({
+        value: JSON.stringify({
+          v: {
+            version: 1,
+            items: [
+              { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+              { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 2 },
+            ],
+          },
+          t: now,
+        }),
+      }));
+    });
+    await waitFor(() => {
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-shared',
+        sessionName: 'deck_shared_b',
+      });
+    });
+    third.unmount();
+    cleanup();
+    sessionStorage.clear();
+
+    // Case 3: Stale async shared open cannot overwrite manual switch made before resolution
+    writeWorkspaceAggregateViewActive('user-ws-1', true);
+    writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
+    window.history.replaceState(null, '', '/');
+    fetchMock.mockImplementation(prevFetch);
+    vi.resetModules();
+
+    const { App: App4 } = await import('../src/app.js');
+    const fourth = render(<App4 />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+    let resolveStaleShareOpen!: (res: Response) => void;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/shares/open')) {
+        return await new Promise<Response>((resolve) => {
+          resolveStaleShareOpen = resolve;
+        });
+      }
+      return prevFetch(input, init);
+    });
+    await act(async () => {
+      window.location.hash = '#/srv-shared/deck_shared_b?shared=entry-b';
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    await waitFor(() => {
+      expect(resolveStaleShareOpen).toBeTypeOf('function');
+    });
+    // User manually returns to tab1 before delayed shared open resolves -> supersedes B!
+    fireEvent.click((await screen.findByTestId('workspace-tab-server-srv-1::deck_alpha_brain')).closest('[role="tab"]')!);
+    await waitFor(() => {
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+      });
+    });
+    act(() => {
+      resolveStaleShareOpen(makeJsonResponse({
+        server: { id: 'srv-shared', name: 'Partner Box', status: 'online', lastHeartbeatAt: now },
+        target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_b' },
+        coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: ['sh-b'], primaryShareId: 'sh-b' },
+        sessions: [{ sessionName: 'deck_shared_b', agentType: 'claude-code', state: 'idle', title: 'Shared B' }],
+        subSessions: [],
+      }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+      serverId: 'srv-1',
+      sessionName: 'deck_alpha_brain',
+    });
+    fourth.unmount();
+  }, 30_000);
+
+  it('syncs runtime hashchange/popstate Workspace navigation across owned and shared tabs without single-server leakage and exits cleanly on non-Workspace targets', async () => {
+    const now = Date.now();
+    sharedEntriesState.push({
+      id: 'entry-b',
+      shareId: 'sh-b',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      target: { kind: 'main', sessionName: 'deck_shared_b' },
+      targetLabel: 'Shared B',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    srv1SessionsState.push(
+      { name: 'deck_alpha_outside', project_name: 'alpha-outside', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'Alpha Outside' },
+    );
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_beta_brain', serverName: 'mini', label: 'Beta', project: 'beta', agentType: 'codex-sdk', addedAt: 2 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 3 },
+        ],
+      },
+      t: now,
+    }));
+
+    const {
+      readWorkspaceAggregateLastTarget,
+      writeWorkspaceAggregateLastTarget,
+      writeWorkspaceAggregateViewActive,
+    } = await import('../src/workspace-aggregate.js');
+
+    writeWorkspaceAggregateViewActive('user-ws-1', true);
+    writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_other');
+    vi.resetModules();
+
+    const { App: App1 } = await import('../src/app.js');
+    const first = render(<App1 />);
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // 1. Runtime hashchange to owned cross-server Workspace tab (srv-2/deck_beta_brain)
+    await act(async () => {
+      window.location.hash = '#/srv-2/deck_beta_brain';
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+    });
+    expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+      serverId: 'srv-2',
+      sessionName: 'deck_beta_brain',
+    });
+    expect(localStorage.getItem('rcc_session_srv-1')).toBe('deck_alpha_other');
+    expect(localStorage.getItem('rcc_server')).toBe('srv-1');
+
+    // Kill & reopen -> restores deck_beta_brain!
+    first.unmount();
+    cleanup();
+    sessionStorage.clear();
+    window.history.replaceState(null, '', '/');
+    vi.resetModules();
+
+    const { App: App2 } = await import('../src/app.js');
+    const second = render(<App2 />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // 2. Runtime popstate to shared Workspace tab (#/srv-shared/deck_shared_b?shared=entry-b)
+    await act(async () => {
+      window.history.replaceState(null, '', '/#/srv-shared/deck_shared_b?shared=entry-b');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+    });
+    expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+      serverId: 'srv-shared',
+      sessionName: 'deck_shared_b',
+    });
+    expect(localStorage.getItem('rcc_session_srv-1')).toBe('deck_alpha_other');
+    expect(localStorage.getItem('rcc_server')).toBe('srv-1');
+
+    // Kill & reopen -> restores deck_shared_b!
+    second.unmount();
+    cleanup();
+    sessionStorage.clear();
+    window.history.replaceState(null, '', '/');
+    vi.resetModules();
+
+    const { App: App3 } = await import('../src/app.js');
+    const third = render(<App3 />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+    });
+
+    // 3. Runtime hashchange to an owned session OUTSIDE Workspace -> exits Workspace & keeps Workspace memory intact
+    await act(async () => {
+      window.location.hash = '#/srv-1/deck_alpha_outside';
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_alpha_outside').getAttribute('data-active')).toBe('true');
+    });
+    expect(localStorage.getItem('rcc_session_srv-1')).toBe('deck_alpha_outside');
+    expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+      serverId: 'srv-shared',
+      sessionName: 'deck_shared_b',
+    });
+    third.unmount();
+  }, 30_000);
+
+  it('holds remembered shared Workspace tab when first /api/shares fails with retry pending and restores it once retry succeeds', async () => {
+    const now = Date.now();
+    sharedEntriesState.push({
+      id: 'entry-b',
+      shareId: 'sh-b',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      target: { kind: 'main', sessionName: 'deck_shared_b' },
+      targetLabel: 'Shared B',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 2 },
+        ],
+      },
+      t: now,
+    }));
+
+    const {
+      readWorkspaceAggregateLastTarget,
+      writeWorkspaceAggregateLastTarget,
+      writeWorkspaceAggregateViewActive,
+    } = await import('../src/workspace-aggregate.js');
+
+    writeWorkspaceAggregateViewActive('user-ws-1', true);
+    writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-shared', sessionName: 'deck_shared_b' });
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
+
+    let shareCalls = 0;
+    const prevFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/shares')) {
+        shareCalls += 1;
+        if (shareCalls === 1) {
+          throw new TypeError('Failed to fetch');
+        }
+        return makeJsonResponse({ entries: sharedEntriesState });
+      }
+      return prevFetch(input, init);
+    });
+    vi.resetModules();
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    // First /api/shares fails -> sharedEntriesLoaded=true AND sharedDiscoveryRetryPending=true (1500ms retry pending).
+    await waitFor(() => {
+      expect(shareCalls).toBe(1);
+    });
+    // Verify over the retry window that Alpha is NEVER auto-selected and saved target stays srv-shared::deck_shared_b!
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 150));
+    });
+    expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('session-pane-deck_alpha_brain')).toBeNull();
+    expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+      serverId: 'srv-shared',
+      sessionName: 'deck_shared_b',
+    });
+
+    // Bounded retry fires at 1500ms and succeeds -> restores shared B cleanly!
+    await waitFor(() => {
+      expect(shareCalls).toBe(2);
+      expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+    }, { timeout: 5_000 });
+    expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+      serverId: 'srv-shared',
+      sessionName: 'deck_shared_b',
+    });
+    view.unmount();
+  }, 20_000);
 });

@@ -2,7 +2,10 @@
  * @vitest-environment jsdom
  */
 import { beforeEach, describe, expect, it } from 'vitest';
-import { WORKSPACE_AGGREGATE_MAX_ITEMS } from '@shared/workspace-aggregate.js';
+import {
+  WORKSPACE_AGGREGATE_LAST_TARGET_STORAGE_PREFIX,
+  WORKSPACE_AGGREGATE_MAX_ITEMS,
+} from '@shared/workspace-aggregate.js';
 import type { GlobalTaskBrainSummary } from '@shared/global-task-mode.js';
 import type { UnifiedServerItem } from '../src/unified-server-projection.js';
 import type { SessionInfo } from '../src/types.js';
@@ -26,6 +29,8 @@ import {
   resolveWorkspaceAggregateTabs,
   resolveWorkspaceAggregateTargetForSession,
   resolveWorkspaceAggregateNavigationTarget,
+  shouldHoldWorkspaceAggregateTargetForDiscovery,
+  workspaceAggregateItemKey,
   WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE,
   hashWorkspaceServerId,
   resolveWorkspaceAggregateServerColors,
@@ -994,7 +999,7 @@ describe('resolveWorkspaceAggregateNavigationTarget', () => {
       serverId: 'srv-2',
       sessionName: 'deck_beta_brain',
     });
-    localStorage.setItem('rcc_workspace_aggregate_target_v1:user-bad', '{not-json');
+    localStorage.setItem(`${WORKSPACE_AGGREGATE_LAST_TARGET_STORAGE_PREFIX}user-bad`, '{not-json');
     expect(readWorkspaceAggregateLastTarget('user-bad')).toBeNull();
 
     clearWorkspaceAggregateLastTarget('user-a');
@@ -1003,5 +1008,60 @@ describe('resolveWorkspaceAggregateNavigationTarget', () => {
       serverId: 'srv-9',
       sessionName: 'deck_omega_brain',
     });
+  });
+
+  it('holds missing/shared saved targets during initial shared discovery or bounded retry, but releases on block/failure/settled discovery', () => {
+    const [tab] = resolveWorkspaceAggregateTabs({
+      items: [{ serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner', addedAt: 1 }],
+      servers: [],
+      brains: [],
+      sharedEntries: [],
+      sharedEntriesLoaded: true,
+      serversLoaded: true,
+      activeServerId: null,
+      activeServerSessions: [],
+      activeServerSessionsLoaded: false,
+    });
+    expect(tab?.serverMissing).toBe(true);
+
+    // 1. Initial discovery not yet loaded
+    expect(shouldHoldWorkspaceAggregateTargetForDiscovery({
+      tab,
+      sharedEntriesLoaded: false,
+      sharedDiscoveryRetryPending: false,
+      isKnownSharedServer: false,
+    })).toBe(true);
+
+    // 2. First /api/shares failed -> sharedEntriesLoaded=true, retry scheduled -> STILL HOLD
+    expect(shouldHoldWorkspaceAggregateTargetForDiscovery({
+      tab,
+      sharedEntriesLoaded: true,
+      sharedDiscoveryRetryPending: true,
+      isKnownSharedServer: false,
+    })).toBe(true);
+
+    // 3. All retries exhausted -> release so fallback can proceed
+    expect(shouldHoldWorkspaceAggregateTargetForDiscovery({
+      tab,
+      sharedEntriesLoaded: true,
+      sharedDiscoveryRetryPending: false,
+      isKnownSharedServer: false,
+    })).toBe(false);
+
+    // 4. Explicit block or failure (403/denied) releases immediately even if retryPending is true
+    expect(shouldHoldWorkspaceAggregateTargetForDiscovery({
+      tab,
+      sharedEntriesLoaded: true,
+      sharedDiscoveryRetryPending: true,
+      isKnownSharedServer: true,
+      blockedTargetKeys: new Set([workspaceAggregateItemKey('srv-shared', 'deck_shared_b')]),
+    })).toBe(false);
+    expect(shouldHoldWorkspaceAggregateTargetForDiscovery({
+      tab,
+      sharedEntriesLoaded: true,
+      sharedDiscoveryRetryPending: true,
+      isKnownSharedServer: true,
+      failedTarget: { serverId: 'srv-shared', sessionName: 'deck_shared_b' },
+    })).toBe(false);
   });
 });
