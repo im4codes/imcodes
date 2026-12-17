@@ -5,7 +5,7 @@ import type { Database } from '../db/client.js';
 import { getServerById, getDbSessionByName, getDbSessionsByServer, getSubSessionById, getSubSessionsByServer, getUserPref, setUserPref, upsertDbSession, deleteDbSession, updateSessionLabel, updateProjectName, updateSession, updateSessionTransportConfigCas, updateSubSession, type DbSession } from '../db/queries.js';
 import { requireAuth } from '../security/authorization.js';
 import type { ServerRole } from '../security/authorization.js';
-import { daemonScopeFailure, isSharedOrContributedServer, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
+import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { randomHex } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -758,7 +758,7 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
     const shouldEnableOverride = body.deviceOverrideEnabled === true
       || scope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
       || downgradedFromAccount
-      || (body.deviceOverrideEnabled === undefined && scope === undefined && (accountDefaultsRestricted || serverOverride?.enabled === true));
+      || (body.deviceOverrideEnabled === undefined && scope === undefined);
 
     if (shouldEnableOverride) {
       const parsed = parseSupervisorDefaultConfig(body.defaults);
@@ -894,7 +894,6 @@ async function resolveAndPersistOwnerSupervisionDefaults(
     sessionName?: string;
     agentType?: string;
     requestedModel?: string;
-    preferServerOverride?: boolean;
   },
 ) {
   if (WsBridge.get(params.serverId).isTaskPairEngineEnvDisabled?.() === true) {
@@ -988,12 +987,10 @@ async function resolveAndPersistOwnerSupervisionDefaults(
       }
     }
 
-    const isSharedHost = await isSharedOrContributedServer(tx, params.serverId);
-    const forceDeviceOverride = Boolean(params.preferServerOverride || isSharedHost);
     const overrideDisabledDuringProbe = !latestResolution.deviceOverrideEnabled
       && (preOverride?.enabled === true
         || (latestOverrideRaw !== preOverrideRaw && latestOverride?.enabled === false));
-    if (forceDeviceOverride && overrideDisabledDuringProbe) {
+    if (overrideDisabledDuringProbe) {
       return {
         ok: false as const,
         status: 409 as const,
@@ -1011,33 +1008,11 @@ async function resolveAndPersistOwnerSupervisionDefaults(
       mode: parsedResolved.mode,
       pairEngine: parsedResolved.pairEngine,
     });
-    if (latestResolution.deviceOverrideEnabled || forceDeviceOverride) {
-      await setUserPref(
-        tx,
-        params.ownerUserId,
-        overrideKey,
-        JSON.stringify({ enabled: true, defaults: mergedDefaults }),
-      );
-      const revision = await allocateSupervisionDefaultsRevision(tx, params.ownerUserId);
-      return {
-        ok: true as const,
-        defaults: mergedDefaults,
-        autoConfigured: true,
-        wrote: true as const,
-        accountChanged: false,
-        accountDefaults: latestAccountDefaults,
-        revision,
-        beforeDefaults: latestDefaults,
-        savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
-        deviceOverrideEnabledBefore: latestResolution.deviceOverrideEnabled,
-        deviceOverrideEnabledAfter: true,
-      };
-    }
     await setUserPref(
       tx,
       params.ownerUserId,
-      SUPERVISION_USER_DEFAULT_PREF_KEY,
-      JSON.stringify(mergedDefaults),
+      overrideKey,
+      JSON.stringify({ enabled: true, defaults: mergedDefaults }),
     );
     const revision = await allocateSupervisionDefaultsRevision(tx, params.ownerUserId);
     return {
@@ -1045,13 +1020,13 @@ async function resolveAndPersistOwnerSupervisionDefaults(
       defaults: mergedDefaults,
       autoConfigured: true,
       wrote: true as const,
-      accountChanged: true,
-      accountDefaults: mergedDefaults,
+      accountChanged: false,
+      accountDefaults: latestAccountDefaults,
       revision,
-      beforeDefaults: latestAccountDefaults,
-      savedScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      beforeDefaults: latestDefaults,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
       deviceOverrideEnabledBefore: latestResolution.deviceOverrideEnabled,
-      deviceOverrideEnabledAfter: latestResolution.deviceOverrideEnabled,
+      deviceOverrideEnabledAfter: true,
     };
   });
   if (!txOutcome.ok) return txOutcome;
@@ -1117,7 +1092,6 @@ sessionMgmtRoutes.post('/:id/supervision/auto-resolve', async (c) => {
     ownerUserId: server.user_id,
     agentType: typeof body.agentType === 'string' ? body.agentType.trim() : undefined,
     requestedModel: typeof body.requestedModel === 'string' ? body.requestedModel.trim() : undefined,
-    preferServerOverride: access.membership !== 'owner' || userId !== server.user_id,
   });
   if (!resolved.ok) {
     return c.json({ ok: false, error: resolved.error, message: resolved.message }, resolved.status);
@@ -1160,7 +1134,6 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c)
     sessionName: target.sessionName,
     agentType: row.agent_type,
     requestedModel: row.active_model ?? row.requested_model ?? undefined,
-    preferServerOverride: resolvedOwner.access.membership !== 'owner' || userId !== resolvedOwner.ownerUserId,
   });
   if (!defaultsOutcome.ok) {
     return c.json({ ok: false, error: defaultsOutcome.error, message: defaultsOutcome.message }, defaultsOutcome.status);

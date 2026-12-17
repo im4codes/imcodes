@@ -759,13 +759,19 @@ describe('supervision defaults & execution pool server audit logging', () => {
     expect(autoRow.action).toBe(SUPERVISION_AUDIT_ACTIONS.DEFAULTS_AUTO_RESOLVE);
     expect(autoRow.details).toMatchObject({
       actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.AUTO_RESOLVE,
-      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      deviceOverrideEnabledAfter: true,
       source: {
         route: '/api/server/srv-1/supervision/auto-resolve',
         sourceServerId: 'srv-1',
         agentType: 'claude-code-sdk',
         requestedModel: 'opus',
       },
+    });
+    expect(prefsStore.has(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)).toBe(false);
+    expect(JSON.parse(prefsStore.get(`owner-1:${supervisorServerOverridePrefKey('srv-1')}`)!)).toMatchObject({
+      enabled: true,
+      defaults: { model: 'sonnet' },
     });
   });
 

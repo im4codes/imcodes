@@ -817,11 +817,16 @@ export function SessionSettingsDialog({
     scopeKey: string;
     enabled: boolean;
   } | null>(null);
+  const [editedAccountScope, setEditedAccountScope] = useState<{
+    scopeKey: string;
+    enabled: boolean;
+  } | null>(null);
   const [downgradeNotice, setDowngradeNotice] = useState('');
 
   useEffect(() => {
     setEditedExecutionPools((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
     setEditedDeviceOverride((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
+    setEditedAccountScope((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
     setDowngradeNotice('');
     setError('');
   }, [defaultsScopeKey]);
@@ -835,6 +840,9 @@ export function SessionSettingsDialog({
     ? editedDeviceOverride.enabled
     : serverDeviceOverrideEnabled;
   const canEditAccountDefaults = !supervisorDefaultsLoadedOk || supervisorDefaultsPref.canEditAccountDefaults;
+  const explicitAccountScope = canEditAccountDefaults
+    && editedAccountScope?.scopeKey === defaultsScopeKey
+    && editedAccountScope.enabled;
   const accountDefaultsReadOnly = !activeDeviceOverrideEnabled && !canEditAccountDefaults;
 
   const authoritativeScopeDefaults = useMemo<SupervisionRuntimeDraft | null>(() => {
@@ -899,11 +907,21 @@ export function SessionSettingsDialog({
   const handleToggleDeviceOverride = (nextEnabled: boolean): void => {
     if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || saving) return;
     setEditedDeviceOverride({ scopeKey: defaultsScopeKey, enabled: nextEnabled });
+    setEditedAccountScope(null);
     if (nextEnabled) {
       const nextPools = supervisorDefaultsPref.deviceDefaults?.executionPools
         ?? supervisorDefaultsExecutionPools;
       setEditedExecutionPools({ scopeKey: defaultsScopeKey, pools: nextPools });
     } else {
+      setEditedExecutionPools(null);
+    }
+  };
+
+  const handleToggleExplicitAccountScope = (nextEnabled: boolean): void => {
+    if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || !canEditAccountDefaults || saving) return;
+    setEditedAccountScope({ scopeKey: defaultsScopeKey, enabled: nextEnabled });
+    if (nextEnabled) {
+      setEditedDeviceOverride({ scopeKey: defaultsScopeKey, enabled: false });
       setEditedExecutionPools(null);
     }
   };
@@ -1051,9 +1069,10 @@ export function SessionSettingsDialog({
           if (!draftSupervisorDefaults) {
             throw new Error(t('session.supervision.defaultsLoadFailed'));
           }
+          const saveAsDevice = activeDeviceOverrideEnabled || !explicitAccountScope;
           savedDefaultsState = await supervisorDefaultsPref.saveState(draftSupervisorDefaults, {
-            deviceOverrideEnabled: activeDeviceOverrideEnabled,
-            scope: activeDeviceOverrideEnabled ? 'device' : 'account',
+            deviceOverrideEnabled: saveAsDevice,
+            scope: saveAsDevice ? 'device' : 'account',
           });
         }
       }
@@ -1061,6 +1080,7 @@ export function SessionSettingsDialog({
       if (accountUpdateDowngraded) {
         setEditedExecutionPools(null);
         setEditedDeviceOverride(null);
+        setEditedAccountScope(null);
         setDowngradeNotice(
           savedDefaultsState?.accountUpdateFailureReason === SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
             ? t('session.supervision.accountUpdateDowngradedParticipant')
@@ -1175,6 +1195,28 @@ export function SessionSettingsDialog({
                 </div>
               </span>
             </label>
+            {canEditAccountDefaults && (
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', cursor: (saving || !supervisorDefaultsLoadedOk) ? 'default' : 'pointer' }}>
+                <input
+                  type="checkbox"
+                  data-testid="edit-account-defaults-toggle"
+                  checked={explicitAccountScope}
+                  disabled={saving || !supervisorDefaultsLoadedOk}
+                  onChange={(e) => {
+                    const nextEnabled = (e.target as HTMLInputElement).checked;
+                    handleToggleExplicitAccountScope(nextEnabled);
+                  }}
+                />
+                <span>
+                  <span>{t('session.supervision.editAccountDefaultsToggle')}</span>
+                  {explicitAccountScope && (
+                    <div class="session-settings-field-help" style={{ marginTop: 2 }}>
+                      {t('session.supervision.editAccountDefaultsHelp')}
+                    </div>
+                  )}
+                </span>
+              </label>
+            )}
           </div>
         )}
 

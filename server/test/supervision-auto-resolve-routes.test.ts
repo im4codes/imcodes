@@ -196,9 +196,13 @@ describe('POST supervision/auto-resolve routes', () => {
     expect(body.ok).toBe(true);
     expect(body.autoConfigured).toBe(true);
     expect(body.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.SUPERVISED_AUDIT);
-    const savedPref = JSON.parse(mockSetUserPref.mock.calls[0]![3] as string) as { backend: string; model: string };
-    expect(savedPref.backend).toBe('claude-code-sdk');
-    expect(savedPref.model).toBe('sonnet');
+    const savedOverride = JSON.parse(mockSetUserPref.mock.calls[0]![3] as string) as {
+      enabled: boolean;
+      defaults: { backend: string; model: string };
+    };
+    expect(savedOverride.enabled).toBe(true);
+    expect(savedOverride.defaults.backend).toBe('claude-code-sdk');
+    expect(savedOverride.defaults.model).toBe('sonnet');
     expect(sendMachineConfigRequestMock).toHaveBeenCalledWith(
       expect.objectContaining({
         type: SUPERVISION_AUTO_RESOLVE_MSG.REQUEST,
@@ -207,6 +211,12 @@ describe('POST supervision/auto-resolve routes', () => {
       10_000,
     );
     expect(mockSetUserPref).toHaveBeenCalledWith(
+      mockDb,
+      'owner-user',
+      'supervision.server_override:srv-1',
+      expect.any(String),
+    );
+    expect(mockSetUserPref).not.toHaveBeenCalledWith(
       mockDb,
       'owner-user',
       SUPERVISION_USER_DEFAULT_PREF_KEY,
@@ -841,7 +851,7 @@ describe('POST supervision/auto-resolve routes', () => {
     });
   });
 
-  it('re-reads scope after delayed probe when owner disables device override mid-probe and does not re-enable it', async () => {
+  it('fails closed with 409 after delayed probe when owner disables device override mid-probe and neither re-enables it nor mutates account defaults', async () => {
     const prefs = new Map<string, string>();
     // Initially device override is enabled with unconfigured pools (`legacy_unconfigured`),
     // while account defaults are also unconfigured.
@@ -884,8 +894,7 @@ describe('POST supervision/auto-resolve routes', () => {
     expect(disableRes.status).toBe(200);
     expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({ enabled: false });
 
-    // Delayed probe returns: must write to current effective scope (account defaults),
-    // NOT flip supervision.server_override:srv-1 back to enabled: true!
+    // Delayed probe returns: must fail closed with 409 without re-enabling override or mutating account defaults!
     resolveProbe({
       type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
       requestId: 'req-delayed-2',
@@ -894,14 +903,47 @@ describe('POST supervision/auto-resolve routes', () => {
     });
 
     const autoRes = await pendingAutoResolve;
-    expect(autoRes.status).toBe(200);
-    await expect(autoRes.json()).resolves.toMatchObject({
+    expect(autoRes.status).toBe(409);
+    await expect(autoRes.json()).resolves.toMatchObject({ error: 'supervision_scope_changed' });
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({ enabled: false });
+    expect(prefs.has(SUPERVISION_USER_DEFAULT_PREF_KEY)).toBe(false);
+  });
+
+  it('writes exclusive-owner auto-resolve to server override and never mutates account defaults', async () => {
+    const prefs = new Map<string, string>();
+    mockGetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string) => prefs.get(key) ?? null);
+    mockSetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string, value: string) => {
+      prefs.set(key, value);
+    });
+    mockDb.query.mockResolvedValue([]);
+    mockResolveHttpShareAccess.mockResolvedValue({
+      actor: { kind: 'owner', effectiveActorRole: 'owner' },
+      membership: 'owner',
+    });
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId: 'req-unshared-owner-1',
+      ok: true,
+      defaults: makeConfiguredDefaults(),
+    });
+    const app = buildApp();
+
+    const res = await app.request('/api/server/srv-1/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agentType: 'claude-code-sdk' }),
+    });
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
       ok: true,
       autoConfigured: true,
       defaults: expect.objectContaining({ model: 'sonnet' }),
     });
-    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({ enabled: false });
-    expect(JSON.parse(prefs.get(SUPERVISION_USER_DEFAULT_PREF_KEY)!)).toMatchObject({ model: 'sonnet' });
+    expect(prefs.has(SUPERVISION_USER_DEFAULT_PREF_KEY)).toBe(false);
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({
+      enabled: true,
+      defaults: { model: 'sonnet' },
+    });
   });
 
   it('fails closed with 409 when a share participant probe started with override enabled and owner disables it mid-probe', async () => {

@@ -1789,6 +1789,50 @@ describe('session-mgmt persistence routes', () => {
     expect(pureDisableBody.accountUpdateFailed).toBeUndefined();
   });
 
+  it('defaults omitted scope and deviceOverrideEnabled on PUT defaults to device override even for an exclusive owner', async () => {
+    mockGetServerById.mockResolvedValue({ id: 'srv-1', user_id: 'user-1' });
+    mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+      membership: 'owner',
+      actor: { kind: 'server-member', effectiveActorRole: 'server-manager' },
+    });
+    const prefs = new Map<string, string>();
+    prefs.set('supervision.user_default', JSON.stringify({
+      backend: 'claude-code-sdk',
+      model: 'sonnet',
+      timeoutMs: 30_000,
+    }));
+    mockGetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string) => prefs.get(key) ?? null);
+    mockSetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string, value: string) => {
+      prefs.set(key, value);
+    });
+    const app = await buildApp();
+
+    const res = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        defaults: { backend: 'codex-sdk', model: 'gpt-6-luna', timeoutMs: 42_000 },
+      }),
+    });
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      ok: true,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: true,
+      defaults: expect.objectContaining({ backend: 'codex-sdk', model: 'gpt-6-luna' }),
+      accountDefaults: expect.objectContaining({ backend: 'claude-code-sdk', model: 'sonnet' }),
+    });
+    expect(JSON.parse(prefs.get('supervision.user_default')!)).toMatchObject({
+      backend: 'claude-code-sdk',
+      model: 'sonnet',
+    });
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({
+      enabled: true,
+      defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' },
+    });
+  });
+
   it('keeps owner frontend session defaults writable across lock wait even if host becomes shared mid-flight', async () => {
     mockGetServerById.mockResolvedValue({ id: 'srv-1', user_id: 'user-1' });
     mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
