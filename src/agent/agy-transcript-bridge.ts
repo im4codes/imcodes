@@ -1,4 +1,4 @@
-import { watch, type FSWatcher, createReadStream, statSync } from 'node:fs';
+import { watch, watchFile, unwatchFile, type FSWatcher, createReadStream, statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -69,6 +69,23 @@ export class AgyTranscriptBridge {
   private latestUsage?: AgyStepUsage;
   private watched?: { dir: string; ino: number; dev: number };
   private fileWatched?: { ino: number; dev: number };
+  private statFallbackArmed = false;
+  private readonly emittedRunningGenericSteps = new Set<number>();
+  private readonly onStatChange = (
+    curr: { ctimeMs: number; mtimeMs: number; size: number; ino: number; nlink: number },
+    prev: { ctimeMs: number; mtimeMs: number; size: number; ino: number; nlink: number },
+  ): void => {
+    if (this.closed) return;
+    if (
+      curr.ctimeMs !== prev.ctimeMs
+      || curr.mtimeMs !== prev.mtimeMs
+      || curr.size !== prev.size
+      || curr.ino !== prev.ino
+      || curr.nlink !== prev.nlink
+    ) {
+      this.schedule();
+    }
+  };
 
   constructor(readonly file: string, private readonly onRow: (row: AgyTranscriptRow, cursor?: AgyTranscriptCursor) => void) {}
   get isClosed(): boolean { return this.closed; }
@@ -135,6 +152,27 @@ export class AgyTranscriptBridge {
     if (!this.closed) this.ensurePendingFileProbe();
   }
 
+  private armStatFallback(): void {
+    if (this.closed || this.statFallbackArmed) return;
+    this.statFallbackArmed = true;
+    watchFile(this.file, { persistent: false, interval: 150 }, this.onStatChange);
+  }
+
+  private disarmStatFallback(): void {
+    if (!this.statFallbackArmed) return;
+    this.statFallbackArmed = false;
+    unwatchFile(this.file, this.onStatChange);
+  }
+
+  private trackRunningGenericStep(stepIndex: number): void {
+    if (this.emittedRunningGenericSteps.has(stepIndex)) return;
+    if (this.emittedRunningGenericSteps.size >= 64) {
+      const oldest = this.emittedRunningGenericSteps.values().next().value;
+      if (oldest !== undefined) this.emittedRunningGenericSteps.delete(oldest);
+    }
+    this.emittedRunningGenericSteps.add(stepIndex);
+  }
+
   private async armFile(): Promise<boolean> {
     if (this.closed) return false;
     let info: Awaited<ReturnType<typeof stat>>;
@@ -153,6 +191,7 @@ export class AgyTranscriptBridge {
     let dev = Number(info.dev);
     if (this.fileWatcher && this.fileWatched?.ino === ino && this.fileWatched.dev === dev) {
       this.stopPendingFileProbe();
+      this.disarmStatFallback();
       return false;
     }
     this.closeFileWatcher();
@@ -176,14 +215,20 @@ export class AgyTranscriptBridge {
           }
           if (!sameFile) {
             this.closeFileWatcher();
+            if (!this.closed && !this.watcher) {
+              this.armStatFallback();
+            }
           }
         }
         this.schedule();
       });
       watcher.on('error', () => {
-        if (this.fileWatcher === watcher) {
-          this.closeFileWatcher();
+        if (this.closed || this.fileWatcher !== watcher) return;
+        this.closeFileWatcher();
+        if (!this.closed && !this.watcher) {
+          this.armStatFallback();
         }
+        this.schedule();
       });
       try {
         const after = statSync(this.file);
@@ -199,9 +244,13 @@ export class AgyTranscriptBridge {
       this.fileWatcher = watcher;
       this.fileWatched = { ino, dev };
       this.stopPendingFileProbe();
+      this.disarmStatFallback();
       return true;
     } catch {
       this.closeFileWatcher();
+      if (!this.closed && !this.watcher) {
+        this.armStatFallback();
+      }
       return false;
     }
   }
@@ -220,6 +269,7 @@ export class AgyTranscriptBridge {
       if (this.closed || !identity) return;
       if (dir !== target) this.closeFileWatcher();
       if (dir === this.watched?.dir && Number(identity.ino) === this.watched.ino && Number(identity.dev) === this.watched.dev) {
+        this.disarmStatFallback();
         if (dir === target) await this.armFile();
         return;
       }
@@ -234,15 +284,29 @@ export class AgyTranscriptBridge {
           },
         );
         this.watcher = watcher;
+        this.disarmStatFallback();
         watcher.on('error', () => {
-          if (this.watcher === watcher) {
-            this.watcher.close();
-            this.watcher = undefined;
-            this.watched = undefined;
+          if (this.closed || this.watcher !== watcher) return;
+          this.watcher.close();
+          this.watcher = undefined;
+          this.watched = undefined;
+          if (!this.closed && !this.fileWatcher) {
+            this.armStatFallback();
           }
+          this.schedule();
         });
         this.schedule();
-      } catch { this.watcher = undefined; this.watched = undefined; return; }
+      } catch {
+        this.watcher = undefined;
+        this.watched = undefined;
+        if (dir === target) {
+          await this.armFile();
+        }
+        if (!this.closed && !this.watcher && !this.fileWatcher) {
+          this.armStatFallback();
+        }
+        return;
+      }
       if (dir === target) {
         await this.armFile();
         return;
@@ -298,36 +362,74 @@ export class AgyTranscriptBridge {
       if (this.inode === undefined || this.dev !== dev || this.inode !== ino) {
         this.truncationEpoch = 0;
         this.offset = 0; this.parsedBytes = 0; this.partial = ''; this.decoder = new StringDecoder('utf8');
+        this.emittedRunningGenericSteps.clear();
       } else if (size < this.offset) {
         this.truncationEpoch += 1;
         this.offset = 0; this.parsedBytes = 0; this.partial = ''; this.decoder = new StringDecoder('utf8');
+        this.emittedRunningGenericSteps.clear();
       }
       this.dev = dev;
       this.inode = ino;
       if (size <= this.offset) return;
       const incarnation = `${dev}:${ino}:${this.truncationEpoch}`;
       const end = size;
+      let trailingRunningOffset: number | undefined;
       for await (const bytes of createReadStream(this.file, { start: this.offset, end: end - 1, highWaterMark: 64 * 1024 })) {
         if (this.closed) return;
         this.partial += this.decoder.write(bytes as Buffer);
         let lineEnd: number;
         while ((lineEnd = this.partial.indexOf('\n')) >= 0) {
           const line = this.partial.slice(0, lineEnd); this.partial = this.partial.slice(lineEnd + 1);
-          const rowByteEnd = this.parsedBytes + Buffer.byteLength(line, 'utf8') + 1;
+          const rowByteStart = this.parsedBytes;
+          const rowByteEnd = rowByteStart + Buffer.byteLength(line, 'utf8') + 1;
           this.parsedBytes = rowByteEnd;
           let row: AgyTranscriptRow;
           try { row = JSON.parse(line) as AgyTranscriptRow; } catch { continue; }
-          if (!Number.isSafeInteger(row.step_index) || row.step_index <= this.lastStep) continue;
+          if (!Number.isSafeInteger(row.step_index)) continue;
           const normalizedStatus = typeof row.status === 'string' ? row.status.trim().toUpperCase() : '';
           const allowTerminalErrorOrCancel = (
             row.type === 'SYSTEM_ERROR'
             || row.type === 'GENERIC'
           ) && isAgyTranscriptFailureStatus(normalizedStatus);
+          const isTrackedRunningGenericCompletion = row.type === 'GENERIC'
+            && row.step_index <= this.lastStep
+            && this.emittedRunningGenericSteps.has(row.step_index)
+            && (normalizedStatus === 'DONE' || allowTerminalErrorOrCancel);
+          if (row.step_index <= this.lastStep && !isTrackedRunningGenericCompletion) {
+            if (
+              row.type === 'GENERIC'
+              && normalizedStatus === 'RUNNING'
+              && this.emittedRunningGenericSteps.has(row.step_index)
+              && trailingRunningOffset === undefined
+            ) {
+              trailingRunningOffset = rowByteStart;
+            }
+            continue;
+          }
           const allowRunningBackgroundTask = row.type === 'GENERIC'
             && normalizedStatus === 'RUNNING'
             && BACKGROUND_TASK_RUNNING_RE.test(row.content ?? '');
-          if (normalizedStatus !== 'DONE' && !allowRunningBackgroundTask && !allowTerminalErrorOrCancel) continue;
-          this.lastStep = row.step_index;
+          if (normalizedStatus !== 'DONE' && !allowRunningBackgroundTask && !allowTerminalErrorOrCancel) {
+            if (normalizedStatus === 'RUNNING' && trailingRunningOffset === undefined) {
+              trailingRunningOffset = rowByteStart;
+            }
+            continue;
+          }
+          if (isTrackedRunningGenericCompletion) {
+            this.emittedRunningGenericSteps.delete(row.step_index);
+            trailingRunningOffset = undefined;
+          } else if (allowRunningBackgroundTask) {
+            this.trackRunningGenericStep(row.step_index);
+            if (trailingRunningOffset === undefined) {
+              trailingRunningOffset = rowByteStart;
+            }
+          } else {
+            trailingRunningOffset = undefined;
+            for (const step of this.emittedRunningGenericSteps) {
+              if (step < row.step_index) this.emittedRunningGenericSteps.delete(step);
+            }
+          }
+          this.lastStep = Math.max(this.lastStep, row.step_index);
           if (isAgyCompactionTranscriptRow(row)) {
             this.latestUsage = undefined;
           } else if (
@@ -345,7 +447,14 @@ export class AgyTranscriptBridge {
           if (!this.closed && !baseline) this.onRow(row, { incarnation, byteOffset: rowByteEnd });
         }
       }
-      this.offset = end;
+      if (trailingRunningOffset !== undefined) {
+        this.offset = trailingRunningOffset;
+        this.parsedBytes = trailingRunningOffset;
+        this.partial = '';
+        this.decoder = new StringDecoder('utf8');
+      } else {
+        this.offset = end;
+      }
     } catch {
       // Missing during creation/rotation is retried only on a filesystem event
       // or explicit native boundary; no timer retry and no invented output.
@@ -356,6 +465,7 @@ export class AgyTranscriptBridge {
     this.stopPendingFileProbe();
     this.watcher?.close(); this.watcher = undefined; this.watched = undefined;
     this.closeFileWatcher();
+    this.disarmStatFallback();
     if (this.timer) clearTimeout(this.timer); this.timer = undefined;
   }
 }

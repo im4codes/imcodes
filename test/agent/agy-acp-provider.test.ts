@@ -7673,7 +7673,9 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
 
     const baseTime = Date.now();
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseTime);
-    const liveLog = path.join(root, 'live-vitest.log');
+    let statSpy: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      const liveLog = path.join(root, 'live-vitest.log');
     const secondLog = path.join(root, 'second-task.log');
     const missingLog = path.join(root, 'missing.log');
     const futureLog = path.join(root, 'future-skew.log');
@@ -7729,7 +7731,7 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
       toolInput: { CommandLine: 'npm run test:unit:macos', WaitMsBeforeAsync: 500 },
       toolStatus: 'complete',
     });
-    const statSpy = vi.spyOn(fs, 'statSync');
+    statSpy = vi.spyOn(fs, 'statSync');
     const initialSnap = provider.getActiveWorkSnapshot(id, { sampleBackgroundProgress: true });
     expect(statSpy).toHaveBeenCalledTimes(1);
     expect(initialSnap?.lastBackgroundProgressAt).toBeLessThanOrEqual(baseTime);
@@ -7775,6 +7777,7 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     expect(runtime.getDiagnosticSnapshot(t25).lastBackgroundProgressAt).toBe(t25);
     expect(provider.getActiveWorkSnapshot(id)?.lastBackgroundProgressAt).toBe(t25);
     statSpy.mockRestore();
+    statSpy = undefined;
 
     // 4. Multiple concurrent tasks: task-live freezes, secondLog advances -> latest progress stays fresh;
     //    once all stop advancing, lastBackgroundProgressAt freezes at the last advance.
@@ -7800,6 +7803,10 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     const t60 = baseTime + 60 * 60_000;
     nowSpy.mockReturnValue(t60);
     expect(runtime.getDiagnosticSnapshot(t60, { sampleBackgroundProgress: true }).lastBackgroundProgressAt).toBe(t32);
+    } finally {
+      statSpy?.mockRestore();
+      nowSpy.mockRestore();
+    }
   });
 
   it('auto-retries cold start once via session/resume when model catalog failed to load on session/new', async () => {
@@ -10338,5 +10345,55 @@ rl.on('line', (line) => {
     } finally {
       await runtime.kill();
     }
+  });
+
+  it('attributes G2 interactiveResume when G1 settled early prose before reactive ask_question and G1 settles last', async () => {
+    const { provider: p1, requests: req1 } = await setup('absorbed-steering-early-prose-reactive-ask');
+    const id1 = await route(p1, 'deck_test_agy_early_prose_g2');
+    const done1 = vi.fn(), errors1 = vi.fn();
+    p1.onComplete(done1);
+    p1.onError(errors1);
+    await p1.send(id1, 'initial task');
+    await vi.waitFor(() => expect((p1 as any).sessions.get(id1).agyForeground?.authoritative).toBe(true), { timeout: 5000 });
+    await vi.waitFor(() => expect((p1 as any).sessions.get(id1).agyForeground?.hasInteractiveContinuation()).toBe(true), { timeout: 5000 });
+    expect(await p1.notifyActiveDelegation(id1, notification('B', 'Proceed'))).toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    await vi.waitFor(() => expect(done1.mock.calls.length + errors1.mock.calls.length).toBeGreaterThanOrEqual(1), { timeout: 5000 });
+    expect(errors1).not.toHaveBeenCalled();
+    expect(done1).toHaveBeenCalledTimes(1);
+    expect(done1.mock.calls[0][1].content).toBe('G2-RESUMED-AFTER-EARLY-PROSE');
+    expect((await req1()).filter((r) => r.method === 'session/prompt')).toHaveLength(2);
+  });
+
+  it('recovers late transcript flush via final settleOwnedAcpPrompt flush() before deadline error', async () => {
+    const { provider: p2, root: root2 } = await setup('native-child-no-owned-output');
+    const id2 = await route(p2, 'deck_test_agy_final_flush_recovery');
+    const done2 = vi.fn(), errors2 = vi.fn();
+    p2.onComplete(done2);
+    p2.onError(errors2);
+    const { AgyForegroundOwnership } = await import('../../src/agent/agy-foreground-ownership.js');
+    const customOwner = new AgyForegroundOwnership(30);
+    const state2 = (p2 as any).sessions.get(id2);
+    state2.agyForeground = customOwner;
+    const origOutput = customOwner.output.bind(customOwner);
+    let injected = false;
+    customOwner.output = async (gen: number) => {
+      const out = await origOutput(gen);
+      if (!out && !injected) {
+        injected = true;
+        const file2 = path.join(root2, '.gemini/antigravity-cli/brain', state2.acpSessionId, '.system_generated/logs/transcript_full.jsonl');
+        await appendFile(file2, JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'LATE-FLUSH-RECOVERED',
+        }) + '\n');
+      }
+      return out;
+    };
+    await p2.send(id2, 'launch');
+    await vi.waitFor(() => expect(done2.mock.calls.length + errors2.mock.calls.length).toBeGreaterThanOrEqual(1), { timeout: 5000 });
+    expect(errors2).not.toHaveBeenCalled();
+    expect(done2).toHaveBeenCalledTimes(1);
+    expect(done2.mock.calls[0][1].content).toBe('LATE-FLUSH-RECOVERED');
   });
 });

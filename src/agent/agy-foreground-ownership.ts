@@ -580,13 +580,19 @@ export class AgyForegroundOwnership {
 
   resolveAggregateGeneration(fallbackGeneration: number): number {
     const leader = this.currentTurnBoundLeader();
-    if (leader && this.prompts.has(leader.generation)) {
-      return leader.generation;
+    const candidate = leader && this.prompts.has(leader.generation)
+      ? leader.generation
+      : (this.lastBoundGeneration > 0 && this.prompts.has(this.lastBoundGeneration)
+        ? this.lastBoundGeneration
+        : fallbackGeneration);
+    const resume = this.activeInteractiveResume();
+    if (resume && this.prompts.has(resume.generation)) {
+      const resolvedPrompt = this.prompts.get(candidate);
+      if (!resolvedPrompt || resolvedPrompt.output) {
+        return resume.generation;
+      }
     }
-    if (this.lastBoundGeneration > 0 && this.prompts.has(this.lastBoundGeneration)) {
-      return this.lastBoundGeneration;
-    }
-    return fallbackGeneration;
+    return candidate;
   }
 
   private matchConcatenatedPrompts(

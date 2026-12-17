@@ -1742,4 +1742,46 @@ describe('AG captured native foreground ownership', () => {
       expect((await owner.output(1))?.content, nonEnvelope).toBe('Continued cleanly');
     }
   });
+
+  it('attributes G2 interactiveResume via resolveAggregateGeneration when G1 already settled early prose before reactive ask_question and G1 settles last', async () => {
+    const owner = new AgyForegroundOwnership(50);
+    owner.beginTurn();
+    owner.register(1, 'start multi-step workflow', false, 50);
+    owner.observe(row(10, 'USER_INPUT', '<USER_REQUEST>start multi-step workflow</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    // G1 emits interim prose without tool calls, resolving G1.output early while G1 RPC stays open.
+    expect(owner.observe(row(11, 'PLANNER_RESPONSE', 'Interim prose output'), 150)).toBe(true);
+    expect((await owner.output(1))?.step_index).toBe(11);
+
+    // Reactive wakeup emits ask_question after G1.output already resolved, setting interactiveAnchor.
+    owner.observe(ask(12, 'Should I proceed with G2?'), 200);
+    expect(owner.hasInteractiveContinuation()).toBe(true);
+
+    // G2 is registered via shared turn continuation (deliverActiveAcpPrompt), creating interactiveResume for G2.
+    owner.register(2, 'Yes, proceed', true, 200);
+    expect(owner.hasInteractiveContinuation()).toBe(false);
+
+    // Even when G2 settles before binding and G1 settles last (fallbackGeneration=1), resolveAggregateGeneration(1) selects G2.
+    const target = owner.resolveAggregateGeneration(1);
+    expect(target).toBe(2);
+    expect(owner.settle(target)).toBeUndefined();
+
+    // Native answer continuation lands after step 12 without needing a new USER_INPUT and attributes to G2.
+    expect(owner.observe(row(13, 'PLANNER_RESPONSE', 'G2 resumed final answer'), 260)).toBe(true);
+    const out = await owner.output(target);
+    expect(out?.step_index).toBe(13);
+    expect(out?.content).toBe('G2 resumed final answer');
+    owner.releaseTurn();
+
+    // Existing G1 -> G2 companion/out-of-order absorption remains unchanged when G1 is incomplete without interactiveResume.
+    const absorbed = new AgyForegroundOwnership(50);
+    absorbed.beginTurn();
+    absorbed.register(1, 'first', false, 50);
+    absorbed.observe(row(20, 'USER_INPUT', '<USER_REQUEST>first</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    absorbed.register(2, 'companion', true, 120);
+    expect(absorbed.hasBoundSuccessor(2)).toBe(false);
+    expect(absorbed.resolveAggregateGeneration(2)).toBe(1);
+    absorbed.observe(row(21, 'PLANNER_RESPONSE', 'shared completion'), 180);
+    expect((await absorbed.output(1))?.content).toBe('shared completion');
+    absorbed.releaseTurn();
+  });
 });
