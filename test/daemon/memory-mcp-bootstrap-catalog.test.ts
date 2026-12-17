@@ -76,7 +76,7 @@ describe('memory MCP bootstrap catalog', () => {
     expect(catalog.static_full.map((tool) => tool.name)).toEqual(expect.arrayContaining(pairDecisionTools));
   });
 
-  it('keeps pair_create and ask_user contracts and deduplicated static_full size within 73 KB raw / 62.5 KB authored budgets', () => {
+  it('keeps pair_create and ask_user contracts and deduplicated static_full size within 74 KB raw / 63.5 KB authored budgets', () => {
     const pairCreate = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.PAIR_CREATE) as {
       description?: string;
       inputSchema?: { required?: string[]; properties?: { title?: { minLength?: number }; auditor?: { description?: string }; executionPool?: { description?: string } } };
@@ -101,10 +101,10 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
-    // Measured after adding lazy group:collab tools (collab_list_targets, collab_list_tasks, collab_send, collab_session_history):
-    // 72,304 bytes raw / 61,788 bytes authored (keeping dynamic bootstrap unchanged at ~25.3 KB <= 34 KB).
-    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(73_000);
-    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(62_500);
+    // Measured after expanding computer_use_call / computer_use_docs descriptions with element-tree & topic guidance:
+    // 73,570 bytes raw / 62,962 bytes authored (keeping dynamic bootstrap unchanged at ~25.3 KB <= 34 KB).
+    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(74_000);
+    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(63_500);
     const dynamicNames = catalog.dynamic.map((tool) => tool.name);
     const staticNames = catalog.static_full.map((tool) => tool.name);
     for (const collabTool of [

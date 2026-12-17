@@ -247,6 +247,13 @@ describe('memory MCP shared contracts', () => {
     expect(exec).toContain('record only the task dispatch and bounded outcome facts');
     expect(ocu).toContain('Do not use GUI OCU for a shell/CLI/executable request');
     expect(ocu).toContain('does not mean the machine is unauthorized or uncontrollable');
+    expect(ocu).toContain('accessibility_tree');
+    expect(ocu).toContain('get_app_state');
+    expect(ocu).toContain('browser_snapshot');
+    expect(ocu).toContain('computer_use_docs');
+    const docsDesc = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS].description;
+    expect(docsDesc).toContain('overview');
+    expect(docsDesc).toContain('safety');
   });
 
   it('documents scoped send target discovery and self-target rejection', () => {

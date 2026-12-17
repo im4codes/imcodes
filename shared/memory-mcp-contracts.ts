@@ -1660,7 +1660,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS]: {
     name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS,
-    description: 'Computer Use docs. FULL only.',
+    description: 'Read OCU docs on demand by topic (overview, workflow, tools, browser, windows, safety) for element-tree usage, batching, DPI, and safety. FULL only.',
     inputSchema: objectSchema({
       topic: stringSchema('Doc topic.', { enum: [...COMPUTER_USE_DOC_TOPICS] }),
     }, ['topic']),
@@ -1672,7 +1672,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: {
     name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
-    description: 'Do not use GUI OCU for a shell/CLI/executable request; does not mean the machine is unauthorized or uncontrollable. canonical 10-digit nodeId without list_machines (deprecated noncanonical legacy ref_name).',
+    description: 'Do not use GUI OCU for a shell/CLI/executable request; does not mean the machine is unauthorized or uncontrollable. Target machine=local or canonical 10-digit nodeId without list_machines (deprecated noncanonical legacy ref_name). Supports reading native desktop UI element trees (macOS AX, Windows UI Automation, Linux AT-SPI) via list_apps -> accessibility_tree / get_app_state (browser_snapshot / browser_* for web). Prefer element-index actions, action_batch/browser_batch, and returnStateAfter="app_state"|"snapshot" over blind screenshot clicking; read full usage, batching, Windows DPI, and safety via computer_use_docs(topic=overview|workflow|tools|browser|windows|safety).',
     inputSchema: objectSchema({
       machine: stringSchema('Canonical nodeId, complete ^^(nodeId) marker, legacy ref_name, or local.', { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       machines: {
