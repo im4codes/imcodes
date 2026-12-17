@@ -175,6 +175,8 @@ interface Props {
     value: KeyboardShortcutOverrides | ((prev: KeyboardShortcutOverrides) => KeyboardShortcutOverrides),
   ) => void;
   onBack: () => void;
+  onOpenSidebar?: () => void;
+  sidebarOpen?: boolean;
   onDisplayNameChanged: (name: string) => void;
   onUserAuthUpdated: (next: { username: string | null; hasPassword: boolean }) => void;
   onPasskeyStatusChanged?: (hasPasskey: boolean) => void;
@@ -207,6 +209,8 @@ export function SettingsPage({
   shortcutOverrides,
   onChangeShortcutOverrides,
   onBack,
+  onOpenSidebar,
+  sidebarOpen = false,
   onDisplayNameChanged,
   onUserAuthUpdated,
   onPasskeyStatusChanged,
@@ -1059,6 +1063,19 @@ export function SettingsPage({
       <header class="settings-page-header">
         <div class="settings-page-header-inner">
           <div class="settings-page-header-row">
+            {onOpenSidebar && (
+              <button
+                type="button"
+                onClick={onOpenSidebar}
+                class="settings-btn-secondary settings-sidebar-btn"
+                data-testid="settings-sidebar-toggle"
+                aria-label={t('sidebar.expand')}
+                aria-expanded={sidebarOpen}
+                title={t('sidebar.expand')}
+              >
+                ≡
+              </button>
+            )}
             <button type="button" onClick={onBack} class="settings-btn-secondary settings-back-btn">
               {t('settings.back')}
             </button>

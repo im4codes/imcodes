@@ -787,9 +787,14 @@ vi.mock('../src/pages/RepoPage.js', () => ({
   ),
 }));
 vi.mock('../src/pages/SettingsPage.js', () => ({
-  SettingsPage: ({ onBack, onDisplayNameChanged, onUserAuthUpdated, onChangeShortcutOverrides }: any) => (
+  SettingsPage: ({ onBack, onOpenSidebar, onDisplayNameChanged, onUserAuthUpdated, onChangeShortcutOverrides }: any) => (
     <div>
       settings-page
+      {onOpenSidebar && (
+        <button type="button" data-testid="settings-sidebar-toggle" onClick={onOpenSidebar}>
+          settings-sidebar
+        </button>
+      )}
       <button onClick={() => onDisplayNameChanged?.('Grace')}>settings-display</button>
       <button onClick={() => onUserAuthUpdated?.({ username: 'grace', hasPassword: false })}>settings-auth</button>
       <button onClick={() => onChangeShortcutOverrides?.({ tabNext: 'Alt+ArrowRight', serverNext: 'Alt+ArrowDown' })}>
@@ -854,7 +859,7 @@ vi.mock('../src/pages/CronManager.js', () => ({
 }));
 
 vi.mock('../src/components/ServerIconBar.js', () => ({
-  ServerIconBar: ({ servers, returnHintServerId, pinnedServerIds, foldedServerIds, foldedOpen, onToggleFolded, onSelectServer, onOpenSharedEntry, onSettings, onAdmin, onHome, onAddServer, onToggleSidebar, onServerContextMenu }: any) => (
+  ServerIconBar: ({ servers, returnHintServerId, pinnedServerIds, foldedServerIds, foldedOpen, onToggleFolded, onSelectServer, onOpenSharedEntry, onSettings, onAdmin, onHome, onAddServer, onToggleSidebar, onServerContextMenu, onSelectWorkspaceAggregate }: any) => (
     <div data-testid="server-icon-bar" data-return-hint-server-id={returnHintServerId ?? ''}>
       server-icon-bar
       <button onClick={onSettings}>server-settings</button>
@@ -863,6 +868,9 @@ vi.mock('../src/components/ServerIconBar.js', () => ({
       {onAddServer && <button data-testid="server-icon-add-api-key" onClick={onAddServer}>+</button>}
       <button onClick={onToggleSidebar}>server-toggle-sidebar</button>
       <button onClick={() => onSelectServer?.(servers?.[0]?.id, servers?.[0]?.name)}>server-select</button>
+      {onSelectWorkspaceAggregate && (
+        <button data-testid="server-icon-workspace" onClick={onSelectWorkspaceAggregate}>workspace.title</button>
+      )}
       {servers?.some((server: any) => foldedServerIds?.has(server.id)) && (
         <button data-testid="desktop-fold-toggle" onClick={onToggleFolded} />
       )}
@@ -5973,6 +5981,240 @@ describe('App shell', () => {
       } finally {
         Object.defineProperty(navigator, 'userAgent', { configurable: true, value: origUA });
       }
+    }, 30_000);
+
+    it('shows Workspace Aggregate first and lets mobile/desktop sidebars return to Workspace Aggregate or servers from Home and Settings even when mobile_hide_server_bar is default/restricted', async () => {
+      const originalUA = navigator.userAgent;
+      const origGetItem = Storage.prototype.getItem;
+      const installMultiServerApi = () => {
+        apiFetchMock.mockImplementation(async (path: string) => {
+          if (path === '/api/auth/user/me') return { id: 'user-1' };
+          if (path === '/api/server') {
+            const base = serverList().servers[0];
+            return { servers: [base, { ...base, id: 'srv-2', name: 'Bravo Server' }] };
+          }
+          if (path === '/api/server/srv-1/sessions') return sessionList();
+          if (path === '/api/server/srv-2/sessions') {
+            return {
+              sessions: [{
+                name: 'deck_beta_brain',
+                project_name: 'beta',
+                role: 'brain',
+                agent_type: 'claude-code',
+                state: 'running',
+              }],
+            };
+          }
+          if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+          return { entries: [] };
+        });
+      };
+      const seedAggregatePref = () => {
+        syncedPrefs.enabled = true;
+        const aggPrefPayload = JSON.stringify({
+          v: {
+            version: 1,
+            items: [{
+              serverId: 'srv-2',
+              sessionName: 'deck_beta_brain',
+              serverName: 'Bravo Server',
+              label: 'Beta',
+              project: 'beta',
+              agentType: 'claude-code',
+              addedAt: 1,
+            }],
+          },
+          t: Date.now(),
+        });
+        syncedPrefs.get.mockImplementation(async (key: string) => (
+          key === WORKSPACE_AGGREGATE_PREF_KEY ? { value: aggPrefPayload } : null
+        ));
+        localStorage.setItem(`rcc_sync_user-1:${WORKSPACE_AGGREGATE_PREF_KEY}`, aggPrefPayload);
+      };
+
+      // 1. Mobile: Home + Settings with default unset mobile_hide_server_bar + SecurityError storage boundary
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+      try {
+        seedLogin('srv-1');
+        seedAggregatePref();
+        installMultiServerApi();
+        const getItemSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key: string) {
+          if (key === 'mobile_hide_server_bar') throw new DOMException('SecurityError', 'SecurityError');
+          return origGetItem.call(this, key);
+        });
+
+        const { App } = await importApp();
+        const mobileView = render(<App />);
+        await expectActive('deck_alpha_brain');
+
+        // Go to Home (manualDashboard=true): mobile sidebar shows Workspace Aggregate FIRST + servers even without toggling ≡
+        fireEvent.click(mobileView.container.querySelector('.mobile-sidebar-toggle')!);
+        await waitFor(() => expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeTruthy());
+        fireEvent.click(mobileView.container.querySelector('.mobile-sidebar-header button[title="Home"]')!);
+        await waitFor(() => expect(screen.getByTestId('dashboard-page-root')).toBeTruthy());
+
+        fireEvent.click(mobileView.container.querySelector('.mobile-dashboard-menu-button')!);
+        await waitFor(() => expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeTruthy());
+
+        const homeSwitcherChildren = Array.from(
+          mobileView.container.querySelectorAll('.mobile-sidebar-body [data-testid="mobile-sidebar-workspace-entry"], .mobile-sidebar-body .server-item'),
+        );
+        expect(homeSwitcherChildren.length).toBeGreaterThanOrEqual(3);
+        expect(homeSwitcherChildren[0]!.getAttribute('data-testid')).toBe('mobile-sidebar-workspace-entry');
+        expect(homeSwitcherChildren[1]!.textContent).toContain('Alpha Server');
+
+        // Returning to Workspace Aggregate exits Home and closes drawer
+        fireEvent.click(mobileView.getByTestId('mobile-sidebar-workspace-entry'));
+        await waitFor(() => {
+          expect(screen.queryByTestId('dashboard-page-root')).toBeNull();
+          expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeNull();
+          expect(mobileView.container.querySelector('.mobile-server-btn.is-workspace-active')).toBeTruthy();
+        });
+        await expectActive('deck_beta_brain');
+
+        // Back to Home -> return directly to Alpha Server (exits Workspace Aggregate + Home)
+        fireEvent.click(mobileView.container.querySelector('.mobile-sidebar-toggle')!);
+        await waitFor(() => expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeTruthy());
+        fireEvent.click(mobileView.container.querySelector('.mobile-sidebar-header button[title="Home"]')!);
+        await waitFor(() => expect(screen.getByTestId('dashboard-page-root')).toBeTruthy());
+
+        fireEvent.click(mobileView.container.querySelector('.mobile-dashboard-menu-button')!);
+        await waitFor(() => expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeTruthy());
+        const alphaFromHome = Array.from(mobileView.container.querySelectorAll('.mobile-sidebar-body .server-item'))
+          .find((el) => el.textContent?.includes('Alpha Server')) as HTMLButtonElement;
+        fireEvent.click(alphaFromHome);
+        await waitFor(() => expect(screen.queryByTestId('dashboard-page-root')).toBeNull());
+        await expectActive('deck_alpha_brain');
+
+        // Open Settings while on active server srv-1 -> Settings exposes mobile sidebar toggle layered cleanly under sidebar overlay
+        fireEvent.click(mobileView.container.querySelector('.mobile-sidebar-toggle')!);
+        await waitFor(() => expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeTruthy());
+        fireEvent.click(mobileView.container.querySelector('.mobile-sidebar-header button[title="Settings"]')!);
+        await waitFor(() => expect(screen.getByTestId('settings-page-overlay')).toBeTruthy());
+        expect(Number(screen.getByTestId('settings-page-overlay').style.zIndex)).toBeLessThan(9998);
+        expect(screen.getByTestId('settings-page-overlay').style.left).toBe('0px');
+
+        fireEvent.click(screen.getByTestId('settings-sidebar-toggle'));
+        await waitFor(() => expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeTruthy());
+        const settingsSwitcherChildren = Array.from(
+          mobileView.container.querySelectorAll('.mobile-sidebar-body [data-testid="mobile-sidebar-workspace-entry"], .mobile-sidebar-body .server-item'),
+        );
+        expect(settingsSwitcherChildren[0]!.getAttribute('data-testid')).toBe('mobile-sidebar-workspace-entry');
+
+        // Boundary: clicking the SAME active server srv-1 from Settings must close Settings & return cleanly (no alreadyOnOwnedServer trap)
+        const sameAlphaFromSettings = Array.from(mobileView.container.querySelectorAll('.mobile-sidebar-body .server-item'))
+          .find((el) => el.textContent?.includes('Alpha Server')) as HTMLButtonElement;
+        fireEvent.click(sameAlphaFromSettings);
+        await waitFor(() => {
+          expect(screen.queryByTestId('settings-page-overlay')).toBeNull();
+          expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeNull();
+        });
+        await expectActive('deck_alpha_brain');
+
+        // Open Settings again -> click Workspace Aggregate entry -> closes Settings & enters Workspace Aggregate
+        fireEvent.click(mobileView.container.querySelector('.mobile-sidebar-toggle')!);
+        await waitFor(() => expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeTruthy());
+        fireEvent.click(mobileView.container.querySelector('.mobile-sidebar-header button[title="Settings"]')!);
+        await waitFor(() => expect(screen.getByTestId('settings-page-overlay')).toBeTruthy());
+        fireEvent.click(screen.getByTestId('settings-sidebar-toggle'));
+        await waitFor(() => expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeTruthy());
+        fireEvent.click(mobileView.getByTestId('mobile-sidebar-workspace-entry'));
+        await waitFor(() => {
+          expect(screen.queryByTestId('settings-page-overlay')).toBeNull();
+          expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeNull();
+          expect(mobileView.container.querySelector('.mobile-server-btn.is-workspace-active')).toBeTruthy();
+        });
+        await expectActive('deck_beta_brain');
+
+        getItemSpy.mockRestore();
+        mobileView.unmount();
+      } finally {
+        Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUA });
+      }
+    }, 30_000);
+
+    it('keeps desktop ServerIconBar uncovered beside Settings with Workspace Aggregate first and returns cleanly from Home and Settings', async () => {
+      seedLogin('srv-1');
+      syncedPrefs.enabled = true;
+      const aggPrefPayload = JSON.stringify({
+        v: {
+          version: 1,
+          items: [{
+            serverId: 'srv-2',
+            sessionName: 'deck_beta_brain',
+            serverName: 'Bravo Server',
+            label: 'Beta',
+            project: 'beta',
+            agentType: 'claude-code',
+            addedAt: 1,
+          }],
+        },
+        t: Date.now(),
+      });
+      syncedPrefs.get.mockImplementation(async (key: string) => (
+        key === WORKSPACE_AGGREGATE_PREF_KEY ? { value: aggPrefPayload } : null
+      ));
+      localStorage.setItem(`rcc_sync_user-1:${WORKSPACE_AGGREGATE_PREF_KEY}`, aggPrefPayload);
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') {
+          const base = serverList().servers[0];
+          return { servers: [base, { ...base, id: 'srv-2', name: 'Bravo Server' }] };
+        }
+        if (path === '/api/server/srv-1/sessions') return sessionList();
+        if (path === '/api/server/srv-2/sessions') {
+          return {
+            sessions: [{
+              name: 'deck_beta_brain',
+              project_name: 'beta',
+              role: 'brain',
+              agent_type: 'claude-code',
+              state: 'running',
+            }],
+          };
+        }
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return { entries: [] };
+      });
+
+      const { App } = await importApp();
+      const desktopView = render(<App />);
+      await expectActive('deck_alpha_brain');
+
+      const barNavItems = Array.from(
+        desktopView.container.querySelectorAll('[data-testid="server-icon-bar"] [data-testid="server-icon-workspace"], [data-testid="server-icon-bar"] [data-testid^="server-icon-srv-"]'),
+      );
+      expect(barNavItems.length).toBeGreaterThanOrEqual(3);
+      expect(barNavItems[0]!.getAttribute('data-testid')).toBe('server-icon-workspace');
+      expect(barNavItems[1]!.getAttribute('data-testid')).toBe('server-icon-srv-1');
+
+      // Open Settings -> desktop overlay leaves 48px ServerIconBar uncovered; clicking same srv-1 closes Settings
+      fireEvent.click(screen.getByText('server-settings'));
+      const desktopSettingsOverlay = await screen.findByTestId('settings-page-overlay');
+      expect(desktopSettingsOverlay.style.left).toBe('calc(48px + var(--sal, 0px))');
+      expect(screen.queryByTestId('settings-sidebar-toggle')).toBeNull();
+
+      fireEvent.click(screen.getByTestId('server-icon-srv-1'));
+      await waitFor(() => expect(screen.queryByTestId('settings-page-overlay')).toBeNull());
+      await expectActive('deck_alpha_brain');
+
+      // Open Settings -> click Workspace Aggregate -> closes Settings & enters Workspace Aggregate
+      fireEvent.click(screen.getByText('server-settings'));
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('settings-page-overlay')).toBeNull();
+        expect(desktopView.container.querySelector('[data-testid="sidebar-workspace-entry"]')?.classList.contains('active')).toBe(true);
+      });
+      await expectActive('deck_beta_brain');
+
+      // Go Home -> click server from desktop ServerIconBar -> exits Home
+      fireEvent.click(screen.getByText('server-home'));
+      await waitFor(() => expect(screen.getByTestId('dashboard-page-root')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('server-icon-srv-1'));
+      await waitFor(() => expect(screen.queryByTestId('dashboard-page-root')).toBeNull());
+      await expectActive('deck_alpha_brain');
+      desktopView.unmount();
     }, 30_000);
 
     it('defaults mobile server dropdown to Servers on every open and connects direct remote desktop nodes from the Remote tab', async () => {

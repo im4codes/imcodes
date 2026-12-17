@@ -816,4 +816,45 @@ describe('SettingsPage', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('renders mobile sidebar toggle in header only when onOpenSidebar is provided and keeps back button on desktop', () => {
+    const onOpenSidebar = vi.fn();
+    const desktopView = render(
+      <SettingsPage
+        displayName="Alice"
+        username="alice"
+        hasPassword={true}
+        serverUrl="https://app.im.codes"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+    expect(desktopView.container.querySelector('[data-testid="settings-sidebar-toggle"]')).toBeNull();
+    const firstDesktopButton = desktopView.container.querySelector('.settings-page-header-row button');
+    expect(firstDesktopButton?.classList.contains('settings-back-btn')).toBe(true);
+    desktopView.unmount();
+
+    const mobileView = render(
+      <SettingsPage
+        displayName="Alice"
+        username="alice"
+        hasPassword={true}
+        serverUrl="https://app.im.codes"
+        onBack={vi.fn()}
+        onOpenSidebar={onOpenSidebar}
+        sidebarOpen={true}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+    const toggleBtn = mobileView.getByTestId('settings-sidebar-toggle') as HTMLButtonElement;
+    expect(toggleBtn.getAttribute('aria-label')).toBe('sidebar.expand');
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(toggleBtn.classList.contains('settings-btn-secondary')).toBe(true);
+    expect(toggleBtn.classList.contains('settings-sidebar-btn')).toBe(true);
+    fireEvent.click(toggleBtn);
+    expect(onOpenSidebar).toHaveBeenCalledTimes(1);
+    mobileView.unmount();
+  });
 });

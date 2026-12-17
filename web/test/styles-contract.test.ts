@@ -1053,6 +1053,13 @@ describe('styles.css regression contracts', () => {
       .find((rule) => /position:\s*fixed/.test(rule));
     expect(previewRule).toBeDefined();
     expect(previewRule).toMatch(/z-index:\s*var\(--mobile-fullscreen-preview-z\)/);
+
+    const openMobileSidebarRule = css.match(/\.layout-mobile\s*>\s*\.mobile-sidebar-overlay\.open\s*\{[^}]*\}/);
+    expect(openMobileSidebarRule).not.toBeNull();
+    expect(openMobileSidebarRule![0]).toMatch(/z-index:\s*9998/);
+
+    const settingsSidebarBtnRule = css.match(/\.settings-sidebar-btn\s*\{[^}]*\}/);
+    expect(settingsSidebarBtnRule).not.toBeNull();
   });
 
   it('sub-session close-all control stays a narrow strip at the left of the row', () => {

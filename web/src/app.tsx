@@ -6750,6 +6750,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [showEnterpriseConsole, setShowEnterpriseConsole] = useState(false);
   const showEnterpriseConsoleRef = useRef(showEnterpriseConsole);
   showEnterpriseConsoleRef.current = showEnterpriseConsole;
+  const dismissAppLevelNavigationOverlays = useCallback(() => {
+    setShowDownloadsModal(false);
+    setShowSettingsPage(false);
+    setSettingsFocusTarget(null);
+    setShowUsageSummaryPage(false);
+    setShowAdminPage(false);
+    setShowEnterpriseConsole(false);
+  }, []);
   const openCcPresetManager = useCallback(() => setShowCcPresetManager(true), []);
   const [showSharedContextManagement, setShowSharedContextManagement] = useState(false);
   const [controlledNodesDeepLink, setControlledNodesDeepLink] = useState<{
@@ -10668,6 +10676,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
       selectedSharedEntryIdRef.current = entry.id;
       setSelectedSharedEntryId(entry.id);
+      dismissAppLevelNavigationOverlays();
       setManualDashboard(false);
       dashboardReturnWorkspaceRef.current = null;
       const openedScope = { serverId: opened.server.id, accountUserId: entry.accountUserId ?? null };
@@ -11187,7 +11196,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setOpeningSharedEntryId(null);
       }
     }
-  }, [bringSubToFront, clearFailedPendingSharedNav, clearPendingMainChatScroll, clearPendingSubChatScroll, clearSubSessionMaximized, doesSharedEntryCoverNavTarget, exitRevokedSharedServer, getKnownSubSessionsForServer, hydrateSharedSubSessions, migratePendingSharedNavEntry, persistActiveSessionBeforeLeave, probeAndOpenSharedSubSession, refreshSharedEntries, resetServerScopedOverlaysAndTargets, resolvedSelectedServerName, resolveNavigationSubSession, scheduleSubChatScrollToBottom, selectedServerId, selectedShareTarget, servers, setActiveSession, setOpenSubIds, setSubSessionMaximized, sharedReturnServer, trans, unpinSubSessionPanel]);
+  }, [bringSubToFront, clearFailedPendingSharedNav, clearPendingMainChatScroll, clearPendingSubChatScroll, clearSubSessionMaximized, dismissAppLevelNavigationOverlays, doesSharedEntryCoverNavTarget, exitRevokedSharedServer, getKnownSubSessionsForServer, hydrateSharedSubSessions, migratePendingSharedNavEntry, persistActiveSessionBeforeLeave, probeAndOpenSharedSubSession, refreshSharedEntries, resetServerScopedOverlaysAndTargets, resolvedSelectedServerName, resolveNavigationSubSession, scheduleSubChatScrollToBottom, selectedServerId, selectedShareTarget, servers, setActiveSession, setOpenSubIds, setSubSessionMaximized, sharedReturnServer, trans, unpinSubSessionPanel]);
   handleOpenSharedEntryLatestRef.current = handleOpenSharedEntry;
 
   const openSharedServerEntryPreferringLast = useCallback((entry: SharedEntrySummary) => {
@@ -16166,6 +16175,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     flushPendingTimelineSnapshotWrites();
     prewarmServerTimeline(serverId, options?.targetSessionName);
     setMobileFoldedOpen(false);
+    dismissAppLevelNavigationOverlays();
     setManualDashboard(false);
     dashboardReturnWorkspaceRef.current = null;
     // Save current active session for the server we're leaving BEFORE clearing
@@ -16270,7 +16280,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       writeSafeHashState(serverId, null, null);
     }
-  }, [isIncognitoMainSessionName, persistActiveSessionBeforeLeave, prewarmServerTimeline, resetServerScopedStateForSwitch, setActiveSession, writeSafeHashState]);
+  }, [dismissAppLevelNavigationOverlays, isIncognitoMainSessionName, persistActiveSessionBeforeLeave, prewarmServerTimeline, resetServerScopedStateForSwitch, setActiveSession, writeSafeHashState]);
 
   const switchToOwnedServerInApp = useCallback((
     serverId: string,
@@ -16327,6 +16337,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setOpeningSharedEntryId(null);
     autoEntryRunRef.current++;
     setMobileSidebarOpen(false);
+    dismissAppLevelNavigationOverlays();
     closeMobileServerMenu();
     setServerCtxMenu(null);
 
@@ -16379,7 +16390,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ...options,
       skipLeavePersist: Boolean(options?.skipLeavePersist || wasAggregateView),
     });
-  }, [manualDashboard, recordExplicitMainSessionChoice, selectedShareTarget, selectedSharedEntryId, setActiveSession, setAggregateViewActive, switchToOwnedServerInApp, writeSafeHashState]);
+  }, [dismissAppLevelNavigationOverlays, manualDashboard, recordExplicitMainSessionChoice, selectedShareTarget, selectedSharedEntryId, setActiveSession, setAggregateViewActive, switchToOwnedServerInApp, writeSafeHashState]);
   handleSelectServerRef.current = handleSelectServer;
 
   const handleSelectServerForShare = useCallback((
@@ -18729,6 +18740,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const handleBackToDashboard = useCallback(() => {
     const wasAggregateView = aggregateViewActiveRef.current;
+    dismissAppLevelNavigationOverlays();
     bumpWorkspaceExternalSyncEpoch();
     pendingAggregateTargetRef.current = null;
     setAggregateViewActive(false);
@@ -18809,7 +18821,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setActiveSession(null, { remember: false, keepSubWindows: true });
     setRequestedDashboardTab(null);
     closeMobileServerMenu();
-  }, [closeMobileServerMenu, persistActiveSessionBeforeLeave, resetServerScopedOverlaysAndTargets, setActiveSession]);
+  }, [closeMobileServerMenu, dismissAppLevelNavigationOverlays, persistActiveSessionBeforeLeave, resetServerScopedOverlaysAndTargets, setActiveSession]);
 
   const canStopProjectForCurrentShare = !selectedShareTarget || (
     selectedShareTarget.kind === 'server'
@@ -19693,11 +19705,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   returnToMainWindowRef.current = returnToMainWindow;
   const openDashboardTab = useCallback((tab: DashboardTab) => {
     setShowWorkspacePicker(false);
-    setShowDownloadsModal(false);
-    setShowSettingsPage(false);
-    setShowUsageSummaryPage(false);
-    setShowAdminPage(false);
-    setShowEnterpriseConsole(false);
+    dismissAppLevelNavigationOverlays();
     closeControlledNodes();
     setShowCloudDocs(false);
     setShowTaskMode(false);
@@ -19712,7 +19720,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     closeSidebar();
     requestedDashboardTabNonceRef.current += 1;
     setRequestedDashboardTab({ tab, nonce: requestedDashboardTabNonceRef.current });
-  }, [closeControlledNodes, closeSidebar, handleBackToDashboard]);
+  }, [closeControlledNodes, closeSidebar, dismissAppLevelNavigationOverlays, handleBackToDashboard]);
   const handleOpenApiKeys = useCallback(() => {
     openDashboardTab('keys');
   }, [openDashboardTab]);
@@ -20126,6 +20134,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const enterWorkspaceAggregateView = useCallback(() => {
     setMobileSidebarOpen(false);
+    dismissAppLevelNavigationOverlays();
     closeMobileServerMenu();
     setServerCtxMenu(null);
     setShowTaskMode(false);
@@ -20156,7 +20165,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (target && !target.serverMissing) {
       selectAggregateTabRef.current(target);
     }
-  }, [closeMobileServerMenu, setAggregateViewActive, setRememberedAggregateTarget]);
+  }, [closeMobileServerMenu, dismissAppLevelNavigationOverlays, setAggregateViewActive, setRememberedAggregateTarget]);
 
   const handleRemoveWorkspaceAggregateTab = useCallback((tab: ResolvedWorkspaceAggregateTab) => {
     bumpWorkspaceExternalSyncEpoch();
@@ -24942,7 +24951,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     aria-label={trans('ccPreset.managerTitle')}
                   >BYOK</button>
                 )}
-                {(unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && (
+                {!(manualDashboard || showSettingsPage || !selectedServerId) && (unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && (
                   <button
                     class={`mobile-sidebar-hdr-btn${mobileHideServerBar ? '' : ' active'}`}
                     onClick={() => {
@@ -24965,8 +24974,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             </div>
             <div class="mobile-sidebar-body">
               <ErrorBoundary>
-              {/* Server switcher — collapsible via sidebar toggle */}
-              {(aggregateViewActive || workspaceAggregateItems.length > 0 || unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && !mobileHideServerBar && (
+              {/* Server switcher — always shown on Home/Settings when targets exist; collapsible inside active server */}
+              {(aggregateViewActive || workspaceAggregateItems.length > 0 || unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && (!mobileHideServerBar || manualDashboard || showSettingsPage || !selectedServerId) && (
                 <div style={{ padding: '8px 12px', borderBottom: '1px solid var(--light-border-soft, rgba(255, 255, 255, 0.08))' }}>
                   {renderWorkspaceSidebarItem('mobile-sidebar-workspace-entry', true)}
                   {unfoldedServers.map(renderMobileSidebarServer)}
@@ -24982,6 +24991,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     onOpen={(entry) => {
                       armServerSwitchFocusGuardRef.current({ exitingDashboard: manualDashboardRef.current, serverId: entry.serverId });
                       void handleOpenSharedEntry(entry);
+                      closeSidebar();
                     }}
                     onRefresh={() => void refreshSharedEntries()}
                     onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
@@ -25270,9 +25280,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         <div
           data-testid="settings-page-overlay"
           style={{
-            position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', flexDirection: 'column',
-            width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))', minHeight: 0, boxSizing: 'border-box',
-            background: 'var(--light-bg, #080b10)', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
+            position: 'fixed',
+            top: 0,
+            right: 0,
+            bottom: 0,
+            left: isMobile ? 0 : 'calc(48px + var(--sal, 0px))',
+            zIndex: 9995,
+            display: 'flex',
+            flexDirection: 'column',
+            width: isMobile ? 'var(--imcodes-ui-vw, 100%)' : 'calc(var(--imcodes-ui-vw, 100%) - 48px - var(--sal, 0px))',
+            height: 'var(--vvh, var(--imcodes-ui-dvh))',
+            maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))',
+            minHeight: 0,
+            boxSizing: 'border-box',
+            background: 'var(--light-bg, #080b10)',
+            paddingTop: 'var(--sat, 0px)',
+            overflow: 'hidden',
           }}
         >
           <SettingsPage
@@ -25288,6 +25311,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             focusTarget={settingsFocusTarget}
             shortcutOverrides={shortcutOverrides}
             onChangeShortcutOverrides={setShortcutOverrides}
+            onOpenSidebar={isMobile ? toggleMobileSidebar : undefined}
+            sidebarOpen={mobileSidebarOpen}
             onBack={() => {
               setShowSettingsPage(false);
               setSettingsFocusTarget(null);
