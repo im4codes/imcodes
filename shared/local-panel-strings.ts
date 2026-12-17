@@ -57,6 +57,8 @@ export const LOCAL_PANEL_STRING_KEYS = [
   'localPwRemoteLockedHint', 'allowRemoteLockedHint', 'localPwErrorRemoteLocked',
   'consentTitle', 'consentRequester', 'consentMode', 'consentModeView', 'consentModeControl',
   'consentRemaining', 'consentAllow', 'consentDeny', 'consentExpired',
+  'switchServerBtn', 'settingsServerLabel', 'settingsServerCurrent', 'settingsServerHelp',
+  'switchServerConfirmTitle', 'switchServerConfirmText', 'switchServerSuccess', 'switchServerFailed',
 ] as const;
 export type LocalPanelStringKey = (typeof LOCAL_PANEL_STRING_KEYS)[number];
 export type LocalPanelStrings = Readonly<Record<LocalPanelStringKey, string>>;
@@ -220,6 +222,14 @@ const en: LocalPanelStrings = {
   claimQrExpired: 'QR code expired. Refresh to generate a new one.',
   claimQrFailed: 'Could not create claim QR code. Please try again.',
   claimQrSuccess: 'Device linked to your account!',
+  switchServerBtn: 'Open Rebind Portal',
+  settingsServerLabel: 'Target Server URL',
+  settingsServerCurrent: 'Current server: {{url}}',
+  settingsServerHelp: 'Switching servers requires signing in on the target server (or PC App → Rebind) and approving the OS administrator / UAC prompt.',
+  switchServerConfirmTitle: 'Open target server to rebind?',
+  switchServerConfirmText: '{{url}} will open in your browser. Your current server remains unchanged until you approve the OS administrator prompt.',
+  switchServerSuccess: 'Opened {{url}}. Sign in and approve the OS administrator prompt (or use PC App) to finish switching servers.',
+  switchServerFailed: 'Could not open that server URL. Check the URL and try again.',
 };
 
 const zhCN: LocalPanelStrings = {
@@ -370,6 +380,14 @@ const zhCN: LocalPanelStrings = {
   claimQrExpired: '二维码已过期，请刷新重新生成。',
   claimQrFailed: '生成认领二维码失败，请重试。',
   claimQrSuccess: '已成功认领并绑定到你的账号！',
+  switchServerBtn: '前往授权换绑',
+  settingsServerLabel: '目标服务器地址',
+  settingsServerCurrent: '当前绑定服务器：{{url}}',
+  settingsServerHelp: '跨服换绑需在目标服务器登录后执行管理员安装命令（或在电脑版中点击一键提权换绑）并确认系统 UAC/管理员授权。',
+  switchServerConfirmTitle: '打开目标服务器进行授权换绑？',
+  switchServerConfirmText: '将在浏览器中打开 {{url}}；在你通过系统管理员/UAC 授权完成换绑前，当前服务器配置保持不变。',
+  switchServerSuccess: '已打开 {{url}}，请登录后按提示完成系统管理员授权换绑。',
+  switchServerFailed: '无法打开目标服务器，请检查地址后重试。',
 };
 
 const zhTW: LocalPanelStrings = {
@@ -520,6 +538,14 @@ const zhTW: LocalPanelStrings = {
   claimQrExpired: 'QR Code 已過期，請重新整理產生新的條碼。',
   claimQrFailed: '產生認領 QR Code 失敗，請再試一次。',
   claimQrSuccess: '已成功認領並綁定到你的帳號！',
+  switchServerBtn: '前往授權換綁',
+  settingsServerLabel: '目標伺服器網址',
+  settingsServerCurrent: '目前綁定伺服器：{{url}}',
+  settingsServerHelp: '跨服換綁需在目標伺服器登入後執行管理員安裝指令（或在電腦版點擊一鍵提權換綁），並確認系統 UAC/管理員授權。',
+  switchServerConfirmTitle: '開啟目標伺服器進行授權換綁？',
+  switchServerConfirmText: '將在瀏覽器中開啟 {{url}}；在你透過系統管理員/UAC 授權完成換綁前，目前伺服器設定保持不變。',
+  switchServerSuccess: '已開啟 {{url}}，請登入後依提示完成系統管理員授權換綁。',
+  switchServerFailed: '無法開啟目標伺服器，請檢查網址後重試。',
 };
 
 const es: LocalPanelStrings = {
@@ -670,6 +696,14 @@ const es: LocalPanelStrings = {
   claimQrExpired: 'El código QR caducó. Actualiza para generar uno nuevo.',
   claimQrFailed: 'No se pudo crear el código QR de reclamación. Inténtalo de nuevo.',
   claimQrSuccess: '¡Dispositivo vinculado a tu cuenta!',
+  switchServerBtn: 'Abrir portal de revinculación',
+  settingsServerLabel: 'URL del servidor de destino',
+  settingsServerCurrent: 'Servidor actual: {{url}}',
+  settingsServerHelp: 'Cambiar de servidor requiere iniciar sesión en el servidor de destino (o usar Revincular en la app de escritorio) y aprobar el aviso de administrador del sistema / UAC.',
+  switchServerConfirmTitle: '¿Abrir servidor de destino para revincular?',
+  switchServerConfirmText: 'Se abrirá {{url}} en el navegador. El servidor actual no cambiará hasta que apruebes la autorización de administrador del sistema.',
+  switchServerSuccess: 'Se abrió {{url}}. Inicia sesión y aprueba el aviso de administrador para completar el cambio.',
+  switchServerFailed: 'No se pudo abrir esa URL. Revisa la dirección e inténtalo de nuevo.',
 };
 
 const ru: LocalPanelStrings = {
@@ -820,6 +854,14 @@ const ru: LocalPanelStrings = {
   claimQrExpired: 'Срок действия QR-кода истёк. Обновите его.',
   claimQrFailed: 'Не удалось создать QR-код привязки. Повторите попытку.',
   claimQrSuccess: 'Устройство привязано к вашему аккаунту!',
+  switchServerBtn: 'Открыть страницу перепривязки',
+  settingsServerLabel: 'Адрес целевого сервера',
+  settingsServerCurrent: 'Текущий сервер: {{url}}',
+  settingsServerHelp: 'Для смены сервера войдите на целевом сервере (или используйте «Перепривязать» в приложении для ПК) и подтвердите запрос прав администратора ОС / UAC.',
+  switchServerConfirmTitle: 'Открыть целевой сервер для перепривязки?',
+  switchServerConfirmText: 'В браузере откроется {{url}}. Текущий сервер не изменится, пока вы не подтвердите запрос прав администратора ОС.',
+  switchServerSuccess: 'Открыт адрес {{url}}. Войдите и подтвердите права администратора ОС для переключения сервера.',
+  switchServerFailed: 'Не удалось открыть адрес сервера. Проверьте URL и повторите попытку.',
 };
 
 const ja: LocalPanelStrings = {
@@ -970,6 +1012,14 @@ const ja: LocalPanelStrings = {
   claimQrExpired: 'QR コードが期限切れです。更新して再生成してください。',
   claimQrFailed: '紐付け用 QR コードを作成できませんでした。再試行してください。',
   claimQrSuccess: 'アカウントに紐付けられました！',
+  switchServerBtn: '認証済み再連携を開く',
+  settingsServerLabel: '接続先サーバー URL',
+  settingsServerCurrent: '現在のサーバー: {{url}}',
+  settingsServerHelp: 'サーバーを切り替えるには、移行先サーバーにサインイン（または PC アプリで再連携）し、OS の管理者 / UAC 許可を承認してください。',
+  switchServerConfirmTitle: '移行先サーバーを開いて再連携しますか？',
+  switchServerConfirmText: 'ブラウザで {{url}} を開きます。OS 管理者権限の許可が完了するまで、現在のサーバー設定は変更されません。',
+  switchServerSuccess: '{{url}} を開きました。サインイン後に OS 管理者許可で再連携を完了してください。',
+  switchServerFailed: 'サーバー URL を開けませんでした。URL を確認して再試行してください。',
 };
 
 const ko: LocalPanelStrings = {
@@ -1120,6 +1170,14 @@ const ko: LocalPanelStrings = {
   claimQrExpired: 'QR 코드가 만료되었습니다. 새로고침하여 다시 생성하세요.',
   claimQrFailed: '연결 QR 코드를 생성하지 못했습니다. 다시 시도해 주세요.',
   claimQrSuccess: '기기가 계정에 연결되었습니다!',
+  switchServerBtn: '인증된 재연결 열기',
+  settingsServerLabel: '대상 서버 URL',
+  settingsServerCurrent: '현재 서버: {{url}}',
+  settingsServerHelp: '서버를 전환하려면 대상 서버에 로그인하거나(또는 PC 앱의 다시 연결 사용) OS 관리자 / UAC 권한 요청을 승인해야 합니다.',
+  switchServerConfirmTitle: '대상 서버를 열어 재연결할까요?',
+  switchServerConfirmText: '브라우저에서 {{url}}을(를) 엽니다. OS 관리자 승인을 완료하기 전까지 현재 서버 설정은 변경되지 않습니다.',
+  switchServerSuccess: '{{url}}을(를) 열었습니다. 로그인 후 OS 관리자 승인으로 서버 전환을 완료하세요.',
+  switchServerFailed: '해당 서버 URL을 열지 못했습니다. URL을 확인하고 다시 시도하세요.',
 };
 
 export const LOCAL_PANEL_STRINGS: Readonly<Record<UiLocale, LocalPanelStrings>> = {

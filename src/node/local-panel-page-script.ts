@@ -826,6 +826,66 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     }
   }
 
+  var settingsServerEdited = false;
+  var settingsServerBusy = false;
+  var settingsServerError = '';
+  function renderSettingsServer() {
+    var form = $('settingsServerForm');
+    if (!form) return;
+    var curEl = $('settingsServerCurrent');
+    var inputEl = $('settingsServerInput');
+    var errEl = $('settingsServerErr');
+    var btnEl = $('settingsServerBtn');
+    var claimSrv = $('claimBannerServer');
+    var serverUrl = state && state.serverUrl ? state.serverUrl : '';
+    if (curEl) {
+      curEl.textContent = serverUrl ? T('settingsServerCurrent', { url: serverUrl }) : '';
+      curEl.hidden = !serverUrl;
+    }
+    if (claimSrv) {
+      claimSrv.textContent = serverUrl ? T('settingsServerCurrent', { url: serverUrl }) : '';
+      claimSrv.hidden = !serverUrl;
+    }
+    if (inputEl && !settingsServerEdited && serverUrl) {
+      inputEl.value = serverUrl;
+    }
+    var locked = isRemoteControlLocked();
+    var busy = settingsServerBusy || locked || offline;
+    if (inputEl) inputEl.disabled = Boolean(busy);
+    if (btnEl) btnEl.disabled = Boolean(busy);
+    if (errEl) {
+      var errMsg = settingsServerError
+        ? T(settingsServerError === 'invalid_server_url' ? 'setupRelayInvalid' : settingsServerError === 'remote_control_locked' ? 'localPwErrorRemoteLocked' : 'switchServerFailed')
+        : (locked ? T('localPwRemoteLockedHint') : '');
+      errEl.textContent = errMsg;
+      errEl.hidden = !errMsg;
+    }
+  }
+  function submitOpenRebindPortal(targetUrl) {
+    if (settingsServerBusy || isRemoteControlLocked()) return;
+    settingsServerBusy = true;
+    settingsServerError = '';
+    renderSettingsServer();
+    var reloading = false;
+    post(B.actionPath, { action: B.actions.OPEN_REBIND_PORTAL, serverUrl: targetUrl }).then(function (response) {
+      if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
+      if (response.ok) {
+        settingsServerEdited = false;
+        toast(T('switchServerSuccess', { url: targetUrl }));
+        return null;
+      }
+      return response.json().catch(function () { return null; }).then(function (data) {
+        settingsServerError = data && data.error ? data.error : 'open_rebind_portal_failed';
+      });
+    }).catch(function () {
+      settingsServerError = 'open_rebind_portal_failed';
+    }).then(function () {
+      settingsServerBusy = false;
+      if (reloading) return;
+      return load();
+    });
+  }
+
   function renderAll() {
     renderSetup();
     renderClaimCard();
@@ -835,6 +895,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     renderDaemon();
     renderConnections();
     renderTraffic();
+    renderSettingsServer();
     renderConsentModal();
   }
   function hasActiveDom() {
@@ -1038,9 +1099,14 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
   }
   function ask(action, id) {
     pendingAction = { action: action, id: id };
-    var single = action === B.actions.DISCONNECT;
-    $('confirmTitle').textContent = T(single ? 'disconnectTitle' : 'stopTitle');
-    $('confirmText').textContent = T(single ? 'disconnectText' : 'stopText');
+    if (action === B.actions.OPEN_REBIND_PORTAL) {
+      $('confirmTitle').textContent = T('switchServerConfirmTitle');
+      $('confirmText').textContent = T('switchServerConfirmText', { url: id });
+    } else {
+      var single = action === B.actions.DISCONNECT;
+      $('confirmTitle').textContent = T(single ? 'disconnectTitle' : 'stopTitle');
+      $('confirmText').textContent = T(single ? 'disconnectText' : 'stopText');
+    }
     lastFocus = document.activeElement;
     $('modal').hidden = false;
     $('cancel').focus();
@@ -1430,7 +1496,12 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     $('confirmAction').onclick = function () {
       var chosen = pendingAction;
       closeModal();
-      if (chosen && !isRemoteBusy()) remoteAct(chosen.action, chosen.id);
+      if (!chosen) return;
+      if (chosen.action === B.actions.OPEN_REBIND_PORTAL) {
+        submitOpenRebindPortal(chosen.id);
+      } else if (!isRemoteBusy()) {
+        remoteAct(chosen.action, chosen.id);
+      }
     };
     $('modal').addEventListener('mousedown', function (event) { if (event.target === $('modal')) closeModal(); });
     $('daemonStart').onclick = function () { if (!isDaemonBusy()) daemonAct(B.daemonActions.START); };
@@ -1682,6 +1753,33 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
           claimQrBusy = false;
           return load();
         });
+      };
+    }
+    if ($('claimSwitchServerBtn')) {
+      $('claimSwitchServerBtn').onclick = function () {
+        showPage('settings');
+        if ($('settingsServerInput')) $('settingsServerInput').focus();
+      };
+    }
+    if ($('settingsServerInput')) {
+      $('settingsServerInput').oninput = function () {
+        settingsServerEdited = true;
+        settingsServerError = '';
+        renderSettingsServer();
+      };
+    }
+    if ($('settingsServerForm')) {
+      $('settingsServerForm').onsubmit = function (event) {
+        event.preventDefault();
+        if (settingsServerBusy || isRemoteControlLocked()) return;
+        var raw = String($('settingsServerInput').value || '').trim();
+        if (!isValidHttpUrl(raw)) {
+          settingsServerError = 'invalid_server_url';
+          renderSettingsServer();
+          $('settingsServerInput').focus();
+          return;
+        }
+        ask(B.actions.OPEN_REBIND_PORTAL, raw);
       };
     }
     $('langSelect').onchange = function (event) {

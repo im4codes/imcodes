@@ -15,6 +15,7 @@ import {
   REMOTE_DESKTOP_LOCAL_DAEMON_RUNTIME_SOURCE,
   REMOTE_DESKTOP_LOCAL_MANAGEMENT,
   REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION,
+  REMOTE_DESKTOP_LOCAL_REBIND_ACTION,
 } from '../../shared/remote-desktop-local-management.js';
 import { uiLocaleEmbedSource } from '../../shared/ui-locale.js';
 import { LOCAL_PANEL_PAGE_CSS } from './local-panel-page-style.js';
@@ -80,7 +81,7 @@ function pageBody(): string {
 </div>
 </section>
 <section class="page" data-page="home" aria-live="off">
-<div class="banner" id="claimBanner" role="status" hidden>${ICON.alert}<div class="grow"><b data-t="claimBannerTitle"></b><p data-t="claimBannerText"></p></div></div>
+<div class="banner" id="claimBanner" role="status" hidden>${ICON.alert}<div class="grow"><b data-t="claimBannerTitle"></b><p data-t="claimBannerText"></p><p class="meta" id="claimBannerServer" hidden style="margin:4px 0 0"></p></div><button class="btn small" id="claimSwitchServerBtn" type="button" data-t="switchServerBtn"></button></div>
 <div class="banner" id="pausedBanner" role="status" hidden>${ICON.pause}<div class="grow"><b data-t="pausedTitle"></b><p data-t="pausedText"></p></div><button class="btn primary" id="resume" type="button" data-t="resume"></button></div>
 <div class="banner offline" id="offlineBanner" role="alert" hidden>${ICON.alert}<div class="grow"><b data-t="offlineTitle"></b><p data-t="offlineText"></p></div></div>
 <div class="banner offline" id="serverBanner" role="status" hidden>${ICON.alert}<div class="grow"><b data-t="serverTitle"></b><p id="serverText"></p></div></div>
@@ -137,7 +138,12 @@ function pageBody(): string {
 <div class="list" id="trafficHistory"></div></section>
 <section class="page" data-page="settings" hidden><h1 class="about-brand" data-t="settingsTitle"></h1>
 <div class="form"><div class="field"><label for="langSelect" data-t="language"></label><select id="langSelect"></select><span class="hint" data-t="languageHelp"></span></div>
-<p class="hint" data-t="appearanceNote" style="margin:0;color:var(--muted)"></p></div></section>
+<p class="hint" data-t="appearanceNote" style="margin:0;color:var(--muted)"></p>
+<form class="setup-manual" id="settingsServerForm" style="margin-top:8px">
+<div class="field"><label for="settingsServerInput" data-t="settingsServerLabel"></label><span class="hint" id="settingsServerCurrent" style="margin:0"></span><input id="settingsServerInput" type="url" autocomplete="off" spellcheck="false" data-t-placeholder="setupRelayPlaceholder"><span class="hint" data-t="settingsServerHelp"></span></div>
+<p class="daemon-hint daemon-err" id="settingsServerErr" hidden></p>
+<div class="actions"><button class="btn primary" id="settingsServerBtn" type="submit" data-t="switchServerBtn"></button></div>
+</form></div></section>
 <section class="page" data-page="about" hidden><h1 class="about-brand">${LOCAL_PANEL_WINDOW_TITLE}</h1>
 <dl class="kv"><dt data-t="version"></dt><dd id="aboutVersion"></dd><dt data-t="myId"></dt><dd id="aboutId"></dd><dt data-t="thisComputer"></dt><dd id="aboutDevice"></dd></dl></section>
 <div class="footer"><span>${LOCAL_PANEL_WINDOW_TITLE}</span></div>
@@ -163,7 +169,7 @@ export function renderLocalPanelPage(input: LocalPanelPageInput): string {
     settingsPath: REMOTE_DESKTOP_LOCAL_MANAGEMENT.OPEN_SETTINGS_PATH,
     csrfHeader: REMOTE_DESKTOP_LOCAL_MANAGEMENT.CSRF_HEADER,
     langKey: LOCAL_PANEL_LANGUAGE_STORAGE_KEY,
-    actions: { ...REMOTE_DESKTOP_LOCAL_ACTION, ...REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION },
+    actions: { ...REMOTE_DESKTOP_LOCAL_ACTION, ...REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION, ...REMOTE_DESKTOP_LOCAL_REBIND_ACTION },
     setupActions: DESKTOP_SETUP_LOCAL_ACTION,
     setupSteps: DESKTOP_SETUP_STEP,
     daemonActions: REMOTE_DESKTOP_LOCAL_DAEMON_ACTION,

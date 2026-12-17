@@ -49,6 +49,10 @@ export const REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION = Object.freeze({
   QR_CLAIM_CANCEL: 'qr_claim_cancel',
 } as const);
 
+export const REMOTE_DESKTOP_LOCAL_REBIND_ACTION = Object.freeze({
+  OPEN_REBIND_PORTAL: 'open_rebind_portal',
+} as const);
+
 /** Service-owned host → native worker status; never accepted from the server. */
 export const REMOTE_DESKTOP_LOCAL_WORKER_MSG = Object.freeze({
   ACCESS_STATE: 'local_access_state',
