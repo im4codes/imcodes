@@ -548,23 +548,96 @@ describe('AG native transcript event bridge',()=>{
    await b.flush();
    expect(events[4]).toMatchObject({row:{step_index:13,type:'GENERIC',status:'DONE',content:'Tool finished cleanly with full summary'}});
 
-   // If a later USER_INPUT commits past an earlier RUNNING row, offset advances past it cleanly without re-reading old lines.
+   // Superseded in-flight GENERIC rows (background task and ordinary pending GENERIC/ask_question)
+   // followed by a committed USER_INPUT DONE must still deliver their terminal transitions once across
+   // equal-size, larger-size, smaller-size same-inode overwrites and inode rotation without spinning.
    const afterBg=afterCancel+doneBg;
-   const supersededRunning=JSON.stringify({step_index:14,type:'GENERIC',status:'RUNNING',content:'stale pending'})+'\n';
-   const committedInput=JSON.stringify({step_index:15,type:'USER_INPUT',status:'DONE',source:'USER_EXPLICIT',content:'next prompt'})+'\n';
-   await writeFile(file,afterBg+supersededRunning+committedInput);
+   const supersededBgRunning=JSON.stringify({step_index:14,type:'GENERIC',status:'RUNNING',content:'Tool is running as a background task with task id: bg-14'})+'\n';
+   const supersededAskRunning=JSON.stringify({step_index:15,type:'GENERIC',status:'RUNNING',content:'awaiting choice...'})+'\n';
+   const committedInput=JSON.stringify({step_index:16,type:'USER_INPUT',status:'DONE',source:'USER_EXPLICIT',content:'next prompt'})+'\n';
+   await writeFile(file,afterBg+supersededBgRunning+supersededAskRunning+committedInput);
    await b.flush();
-   expect(events.map(e=>[e.row.step_index,e.row.status])).toEqual([
-     [10,'DONE'],
-     [11,'DONE'],
-     [12,'CANCELED'],
-     [13,'RUNNING'],
-     [13,'DONE'],
-     [15,'DONE'],
+   expect(events.map(e=>[e.row.step_index,e.row.type,e.row.status])).toEqual([
+     [10,'USER_INPUT','DONE'],
+     [11,'PLANNER_RESPONSE','DONE'],
+     [12,'GENERIC','CANCELED'],
+     [13,'GENERIC','RUNNING'],
+     [13,'GENERIC','DONE'],
+     [14,'GENERIC','RUNNING'],
+     [16,'USER_INPUT','DONE'],
    ]);
-   const readsAfterCommit=streamGate.reads;
+
+   // Unchanged-file flushes do not duplicate step 14 RUNNING, replay step 16, or schedule spin loops.
+   const eventsBeforeNoop=events.length;
    await b.flush();
-   expect(streamGate.reads).toBe(readsAfterCommit);
+   await new Promise(r=>setTimeout(r,80));
+   expect(events).toHaveLength(eventsBeforeNoop);
+
+   // Equal-size same-inode overwrite of step 14 background task RUNNING -> DONE (pad content to exact byte match).
+   const eqBase=JSON.stringify({step_index:14,type:'GENERIC',status:'DONE',content:'bg14 '})+'\n';
+   const targetLen=Buffer.byteLength(supersededBgRunning,'utf8');
+   const eqContent='bg14 '+'x'.repeat(Math.max(0,targetLen-Buffer.byteLength(eqBase,'utf8')));
+   const eqBgDone=JSON.stringify({step_index:14,type:'GENERIC',status:'DONE',content:eqContent})+'\n';
+   expect(Buffer.byteLength(eqBgDone,'utf8')).toBe(targetLen);
+   await writeFile(file,afterBg+eqBgDone+supersededAskRunning+committedInput);
+   expect(statSync(file).ino).toBe(origIno);
+   await b.flush();
+   expect(events[eventsBeforeNoop]).toMatchObject({
+     row:{step_index:14,type:'GENERIC',status:'DONE',content:eqContent},
+   });
+
+   // Larger-size same-inode overwrite of step 15 ordinary GENERIC RUNNING -> DONE.
+   const largerAskDone=JSON.stringify({step_index:15,type:'GENERIC',status:'DONE',content:'User answered option A with extensive follow-up details'})+'\n';
+   await writeFile(file,afterBg+eqBgDone+largerAskDone+committedInput);
+   expect(statSync(file).ino).toBe(origIno);
+   await b.flush();
+   expect(events[eventsBeforeNoop+1]).toMatchObject({
+     row:{step_index:15,type:'GENERIC',status:'DONE',content:'User answered option A with extensive follow-up details'},
+   });
+
+   // Open GENERIC RUNNING step before USER_INPUT also survives smaller same-inode truncation AND inode rotation,
+   // while PLANNER_RESPONSE RUNNING -> ERROR/CANCELED remains excluded by allowTerminalErrorOrCancel.
+   const committedBlock=afterBg+eqBgDone+largerAskDone+committedInput;
+   const openBg17=JSON.stringify({step_index:17,type:'GENERIC',status:'RUNNING',content:'Tool is running as a background task with task id: bg-17 pad-1234567890'})+'\n';
+   const plannerRunning18=JSON.stringify({step_index:18,type:'PLANNER_RESPONSE',status:'RUNNING',content:'thinking'})+'\n';
+   const committed19=JSON.stringify({step_index:19,type:'USER_INPUT',status:'DONE',source:'USER_EXPLICIT',content:'after 17'})+'\n';
+   await writeFile(file,committedBlock+openBg17+plannerRunning18+committed19);
+   await b.flush();
+   expect(events.slice(eventsBeforeNoop+2).map(e=>[e.row.step_index,e.row.type,e.row.status])).toEqual([
+     [17,'GENERIC','RUNNING'],
+     [19,'USER_INPUT','DONE'],
+   ]);
+
+   // Smaller same-inode truncation updating step 17 -> DONE while step 18 PLANNER_RESPONSE -> ERROR is excluded.
+   const smallerDone17=JSON.stringify({step_index:17,type:'GENERIC',status:'DONE',content:'ok'})+'\n';
+   const plannerErr18=JSON.stringify({step_index:18,type:'PLANNER_RESPONSE',status:'ERROR',content:'filtered'})+'\n';
+   const smallerPayload=committedBlock+smallerDone17+plannerErr18+committed19;
+   await truncate(file,Buffer.byteLength(smallerPayload,'utf8'));
+   await writeFile(file,smallerPayload);
+   expect(statSync(file).ino).toBe(origIno);
+   await b.flush();
+   expect(events.slice(eventsBeforeNoop+4).map(e=>[e.row.step_index,e.row.type,e.row.status])).toEqual([
+     [17,'GENERIC','DONE'],
+   ]);
+
+   // Inode rotation: open step 20 GENERIC RUNNING + committed step 21 -> rotated new inode updates step 20 -> CANCELED.
+   const openAsk20=JSON.stringify({step_index:20,type:'GENERIC',status:'RUNNING',content:'ask 20'})+'\n';
+   const committed21=JSON.stringify({step_index:21,type:'USER_INPUT',status:'DONE',source:'USER_EXPLICIT',content:'after 20'})+'\n';
+   await writeFile(file,smallerPayload+openAsk20+committed21);
+   await b.flush();
+   expect(events[events.length-1]).toMatchObject({row:{step_index:21,type:'USER_INPUT',status:'DONE'}});
+
+   await rename(file,file+'.rot');
+   const rotatedCancel20=JSON.stringify({step_index:20,type:'GENERIC',status:'CANCELED',content:'user canceled 20'})+'\n';
+   await writeFile(file,smallerPayload+rotatedCancel20+committed21);
+   expect(statSync(file).ino).not.toBe(origIno);
+   await b.flush();
+   expect(events[events.length-1]).toMatchObject({row:{step_index:20,type:'GENERIC',status:'CANCELED',content:'user canceled 20'}});
+
+   // Once no GENERIC RUNNING steps remain open, repeated flushes perform zero stream reads.
+   const readsAfterAllClosed=streamGate.reads;
+   await b.flush();
+   expect(streamGate.reads).toBe(readsAfterAllClosed);
  });
 
 });

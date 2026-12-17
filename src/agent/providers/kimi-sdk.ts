@@ -2395,13 +2395,18 @@ export class KimiSdkProvider implements TransportProvider {
     }
     if (row.type === 'GENERIC' && (row.content || row.status !== 'RUNNING')) {
       const matched = matchAgyGenericRowToNativeTool(state, row);
-      if (row.status !== 'RUNNING' && isNewTranscriptRow) {
+      const isKnownGenericCompletion = Boolean(cursor?.trackedGenericCompletion);
+      if (row.status !== 'RUNNING' && (isNewTranscriptRow || isKnownGenericCompletion)) {
         const isCancelStatus = isAgyTranscriptCancelStatus(row.status);
         const isFailureStatus = isAgyTranscriptFailureStatus(row.status);
-        if (matched && isAgyInteractiveToolCall(matched.orderEntry.name, matched.orderEntry.input)) {
+        if (
+          matched
+          && isAgyInteractiveToolCall(matched.orderEntry.name, matched.orderEntry.input)
+          && (!state.agyPendingNativeQuestion || matched.orderEntry.step >= state.agyPendingNativeQuestion.stepIndex)
+        ) {
           state.agyPendingNativeQuestion = undefined;
           if (isFailureStatus && !state.agyForeground?.isBehindContinuationWatermark(cursor)) {
-            state.agyForeground?.clearInteractiveAnchor();
+            state.agyForeground?.clearInteractiveAnchor(row.step_index);
           }
           if (isCancelStatus && state.agyReactive) {
             setAgyReactive(state, false);
@@ -2414,7 +2419,7 @@ export class KimiSdkProvider implements TransportProvider {
         ) {
           state.agyPendingNativeQuestion = undefined;
           if (isFailureStatus && !state.agyForeground?.isBehindContinuationWatermark(cursor)) {
-            state.agyForeground?.clearInteractiveAnchor();
+            state.agyForeground?.clearInteractiveAnchor(row.step_index);
           }
           if (
             isCancelStatus
@@ -4222,26 +4227,26 @@ export class KimiSdkProvider implements TransportProvider {
           if (isStandaloneUsageLimit && !settledNow && !owner.hasBoundSuccessor(targetGeneration)) {
             throw this.classifyAgyUnattributedFailure(suppressedText);
           }
-          let output = await owner.output(targetGeneration);
+          const output = await owner.output(
+            targetGeneration,
+            this.id === AGY_SDK_PROVIDER_ID && state.acpSessionId
+              ? async () => {
+                  this.assertCurrentSession(sessionId, state);
+                  if (state.cancelled || !state.activePromptGenerations?.has(generation) || state.activePromptGenerations.size > 1) return;
+                  await state.agyBridges?.get(state.acpSessionId!)?.flush();
+                  this.assertCurrentSession(sessionId, state);
+                }
+              : undefined,
+          );
           this.assertCurrentSession(sessionId,state);
           if (!state.activePromptGenerations?.has(generation)) return;
           if (state.activePromptGenerations.size > 1) break;
           if (owner.hasBoundSuccessor(targetGeneration)) {
-            targetGeneration = owner.resolveAggregateGeneration(targetGeneration);
-            continue;
-          }
-          if (!output && !owner.getTerminalError(targetGeneration) && state.acpSessionId) {
-            await state.agyBridges?.get(state.acpSessionId)?.flush();
-            this.assertCurrentSession(sessionId, state);
-            if (state.cancelled || !state.activePromptGenerations?.has(generation)) return;
-            if (state.activePromptGenerations.size > 1) break;
-            if (owner.hasBoundSuccessor(targetGeneration)) {
-              targetGeneration = owner.resolveAggregateGeneration(targetGeneration);
-            } else {
-              const nextTarget = owner.resolveAggregateGeneration(targetGeneration);
-              if (nextTarget !== targetGeneration) targetGeneration = nextTarget;
+            const nextGeneration = owner.resolveAggregateGeneration(targetGeneration);
+            if (nextGeneration > targetGeneration) {
+              targetGeneration = nextGeneration;
+              continue;
             }
-            output = owner.settle(targetGeneration);
           }
           if (!output) {
             const terminalError = owner.getTerminalError(targetGeneration);
