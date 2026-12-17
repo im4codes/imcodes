@@ -1,4 +1,4 @@
-﻿# IM.codes daemon — Windows one-click installer
+# IM.codes daemon — Windows one-click installer
 #
 #   Quick install (latest):
 #     irm https://im.codes/install.ps1 | iex

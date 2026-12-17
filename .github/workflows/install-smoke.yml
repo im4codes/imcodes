@@ -116,11 +116,18 @@ jobs:
       - name: PowerShell parse check (install.ps1)
         shell: pwsh
         run: |
+          $path = (Resolve-Path 'landing/install.ps1').Path
+          $bytes = [System.IO.File]::ReadAllBytes($path)
+          if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            Write-Error 'landing/install.ps1 must NOT contain a UTF-8 BOM (breaks irm | iex in Windows PowerShell 5.1)'
+            exit 1
+          }
+          $rawText = [System.Text.Encoding]::UTF8.GetString($bytes)
           $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path 'landing/install.ps1').Path, [ref]$null, [ref]$errors) | Out-Null
+          [System.Management.Automation.Language.Parser]::ParseInput(
+            $rawText, [ref]$null, [ref]$errors) | Out-Null
           if ($errors -and $errors.Count -gt 0) {
             $errors | ForEach-Object { Write-Error $_.Message }
             exit 1
           }
-          Write-Host 'install.ps1 parses cleanly'
+          Write-Host 'install.ps1 has no UTF-8 BOM and parses cleanly via ParseInput'

@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   INSTALLER_MIRROR_NPM_REGISTRY,
@@ -114,5 +117,14 @@ describe('version policy constants stay in sync with the scripts', () => {
   it('min/default majors', () => {
     expect(INSTALLER_NODE_MIN_MAJOR).toBe(22);
     expect(INSTALLER_NODE_DEFAULT_MAJOR).toBe(24);
+  });
+});
+
+describe('landing/install.ps1 encoding', () => {
+  it('does not start with a UTF-8 BOM (breaks irm | iex in Windows PowerShell 5.1)', () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const bytes = readFileSync(resolve(repoRoot, 'landing/install.ps1'));
+    const hasUtf8Bom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+    expect(hasUtf8Bom).toBe(false);
   });
 });
