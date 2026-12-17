@@ -165,8 +165,25 @@ jobs:
           printf '%s' "$IMCODES_MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$KEY_PATH"
           chmod 600 "$KEY_PATH"
           echo "IMCODES_MACOS_NOTARY_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+      - name: Cache universal bundled tmux and source archives
+        id: bundled_tmux_cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            dist-node-exe/bundled-tmux-macos
+            ~/.cache/imcodes-tmux-src
+          key: bundled-tmux-${{ runner.os }}-${{ hashFiles('scripts/build-macos-bundled-tmux.mjs') }}
       - name: Build and verify universal bundled tmux
-        run: node scripts/build-macos-bundled-tmux.mjs --out-dir dist-node-exe/bundled-tmux-macos
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.bundled_tmux_cache.outputs.cache-hit }}" = "true" ]; then
+            if node scripts/build-macos-bundled-tmux.mjs --verify-only --out-dir dist-node-exe/bundled-tmux-macos; then
+              exit 0
+            fi
+            echo "Cached bundled-tmux-macos failed verification; rebuilding from scratch." >&2
+            rm -rf dist-node-exe/bundled-tmux-macos
+          fi
+          node scripts/build-macos-bundled-tmux.mjs --out-dir dist-node-exe/bundled-tmux-macos --src-cache "$HOME/.cache/imcodes-tmux-src"
       - name: Build macOS arm64 and x64 daemon-runtime bundles
         env:
           IMCODES_BUILD_VERSION: ${{ needs.check-shell.outputs.version }}

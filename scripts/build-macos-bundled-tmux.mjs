@@ -71,6 +71,7 @@ export const BUNDLED_TMUX_SOURCES = Object.freeze({
     filename: 'ncurses-6.5.tar.gz',
     extractedDir: 'ncurses-6.5',
     urls: Object.freeze([
+      'https://invisible-island.net/archives/ncurses/ncurses-6.5.tar.gz',
       'https://ftp.gnu.org/gnu/ncurses/ncurses-6.5.tar.gz',
       'https://ftpmirror.gnu.org/ncurses/ncurses-6.5.tar.gz',
     ]),
@@ -392,7 +393,27 @@ export function verifyBundledTmux(
   };
 }
 
-async function downloadWithPinnedSha256(source, cacheDir) {
+function formatDownloadError(err) {
+  if (!(err instanceof Error)) return String(err);
+  const cause = err.cause;
+  if (!cause) return err.message;
+  const causeCode = typeof cause === 'object' && cause !== null && 'code' in cause ? String(cause.code) : '';
+  const causeMsg = cause instanceof Error
+    ? cause.message
+    : typeof cause === 'object' && cause !== null && 'message' in cause
+      ? String(cause.message)
+      : String(cause);
+  const detail = [causeCode, causeMsg].filter(Boolean).join(': ');
+  return detail ? `${err.message} (${detail})` : err.message;
+}
+
+export async function downloadWithPinnedSha256(source, cacheDir, options = {}) {
+  const {
+    fetchFn = fetch,
+    maxAttemptsPerUrl = 3,
+    timeoutMs = 60_000,
+    retryDelayMs = 1_000,
+  } = options;
   mkdirSync(cacheDir, { recursive: true });
   const archivePath = join(cacheDir, source.filename);
   if (existsSync(archivePath)) {
@@ -404,30 +425,45 @@ async function downloadWithPinnedSha256(source, cacheDir) {
     }
   }
 
-  let lastError;
+  const failures = [];
   for (const url of source.urls) {
-    const tmpPath = `${archivePath}.${process.pid}.tmp`;
-    try {
-      const response = await fetch(url, { redirect: 'follow' });
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status} downloading ${url}`);
+    for (let attempt = 1; attempt <= maxAttemptsPerUrl; attempt += 1) {
+      const tmpPath = `${archivePath}.${process.pid}.${attempt}.tmp`;
+      try {
+        const response = await fetchFn(url, {
+          redirect: 'follow',
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status} downloading ${url}`);
+        }
+        const buf = Buffer.from(await response.arrayBuffer());
+        const actual = sha256Buffer(buf);
+        if (actual !== source.sha256) {
+          const mismatch = new Error(
+            `SHA-256 mismatch from ${url}: expected ${source.sha256}, got ${actual}`,
+          );
+          mismatch.sha256Mismatch = true;
+          throw mismatch;
+        }
+        writeFileSync(tmpPath, buf);
+        renameSync(tmpPath, archivePath);
+        return archivePath;
+      } catch (err) {
+        rmSync(tmpPath, { force: true });
+        failures.push(`${url} (attempt ${attempt}/${maxAttemptsPerUrl}): ${formatDownloadError(err)}`);
+        if (err && typeof err === 'object' && err.sha256Mismatch) {
+          break;
+        }
+        if (attempt < maxAttemptsPerUrl && retryDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
+        }
       }
-      const buf = Buffer.from(await response.arrayBuffer());
-      const actual = sha256Buffer(buf);
-      if (actual !== source.sha256) {
-        throw new Error(
-          `SHA-256 mismatch from ${url}: expected ${source.sha256}, got ${actual}`,
-        );
-      }
-      writeFileSync(tmpPath, buf);
-      renameSync(tmpPath, archivePath);
-      return archivePath;
-    } catch (err) {
-      rmSync(tmpPath, { force: true });
-      lastError = err;
     }
   }
-  throw lastError ?? new Error(`Failed to download ${source.filename}`);
+  throw new Error(
+    `Failed to download ${source.filename} after trying ${source.urls.length} mirror(s):\n${failures.map((f) => `  - ${f}`).join('\n')}`,
+  );
 }
 
 function runTool(cmd, args, opts = {}) {

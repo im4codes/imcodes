@@ -16,6 +16,7 @@ import {
   BUNDLED_TMUX_REQUIRED_ARCHS,
   BUNDLED_TMUX_REQUIRED_TERMS,
   BUNDLED_TMUX_SOURCES,
+  downloadWithPinnedSha256,
   parseBuildBundledTmuxArgs,
   runTerminfoSessionGate,
   validateBundledTmuxLayout,
@@ -264,5 +265,125 @@ describe('build-macos-bundled-tmux manifest and verification gates', () => {
       'ncurses-MIT.txt',
       'tmux-ISC.txt',
     ]);
+  });
+
+  it('includes invisible-island.net as primary mirror for ncurses-6.5', () => {
+    expect(BUNDLED_TMUX_SOURCES.ncurses.urls[0]).toBe(
+      'https://invisible-island.net/archives/ncurses/ncurses-6.5.tar.gz',
+    );
+    expect(BUNDLED_TMUX_SOURCES.ncurses.urls).toContain(
+      'https://ftp.gnu.org/gnu/ncurses/ncurses-6.5.tar.gz',
+    );
+  });
+
+  it('retries transient fetch failures on the same mirror and succeeds', async () => {
+    const cacheDir = makeTempDir();
+    const payload = Buffer.from('good-tarball-payload');
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    const source = {
+      filename: 'pkg-1.0.tar.gz',
+      sha256,
+      urls: ['https://mirror-a.example/pkg-1.0.tar.gz'],
+    };
+    let calls = 0;
+    const fetchFn = vi.fn(async () => {
+      calls += 1;
+      if (calls < 3) {
+        throw new TypeError('fetch failed', {
+          cause: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+        });
+      }
+      return new Response(payload, { status: 200 });
+    });
+
+    const out = await downloadWithPinnedSha256(source, cacheDir, {
+      fetchFn,
+      maxAttemptsPerUrl: 3,
+      retryDelayMs: 0,
+    });
+    expect(out).toBe(join(cacheDir, 'pkg-1.0.tar.gz'));
+    expect(calls).toBe(3);
+  });
+
+  it('falls back to second mirror after first mirror fails or mismatches SHA-256', async () => {
+    const cacheDir = makeTempDir();
+    const goodPayload = Buffer.from('valid-mirror-b');
+    const sha256 = createHash('sha256').update(goodPayload).digest('hex');
+    const source = {
+      filename: 'pkg-2.0.tar.gz',
+      sha256,
+      urls: [
+        'https://bad-sha.example/pkg-2.0.tar.gz',
+        'https://mirror-b.example/pkg-2.0.tar.gz',
+      ],
+    };
+    const seenUrls: string[] = [];
+    const fetchFn = vi.fn(async (url: string) => {
+      seenUrls.push(url);
+      if (url.includes('bad-sha')) {
+        return new Response(Buffer.from('corrupt-payload'), { status: 200 });
+      }
+      return new Response(goodPayload, { status: 200 });
+    });
+
+    const out = await downloadWithPinnedSha256(source, cacheDir, {
+      fetchFn,
+      maxAttemptsPerUrl: 3,
+      retryDelayMs: 0,
+    });
+    expect(out).toBe(join(cacheDir, 'pkg-2.0.tar.gz'));
+    // SHA-256 mismatch switches immediately without retrying the same bad mirror.
+    expect(seenUrls).toEqual([
+      'https://bad-sha.example/pkg-2.0.tar.gz',
+      'https://mirror-b.example/pkg-2.0.tar.gz',
+    ]);
+  });
+
+  it('reports all attempted URLs and cause details when every mirror fails', async () => {
+    const cacheDir = makeTempDir();
+    const source = {
+      filename: 'pkg-3.0.tar.gz',
+      sha256: 'a'.repeat(64),
+      urls: [
+        'https://mirror-1.example/pkg-3.0.tar.gz',
+        'https://mirror-2.example/pkg-3.0.tar.gz',
+      ],
+    };
+    const fetchFn = vi.fn(async (url: string) => {
+      if (url.includes('mirror-1')) {
+        throw new TypeError('fetch failed', {
+          cause: Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+        });
+      }
+      return new Response('nope', { status: 503 });
+    });
+
+    await expect(
+      downloadWithPinnedSha256(source, cacheDir, {
+        fetchFn,
+        maxAttemptsPerUrl: 2,
+        retryDelayMs: 0,
+      }),
+    ).rejects.toThrow(
+      /Failed to download pkg-3\.0\.tar\.gz after trying 2 mirror\(s\)[\s\S]*mirror-1\.example.*ETIMEDOUT[\s\S]*mirror-2\.example.*HTTP 503/,
+    );
+  });
+
+  it('reuses a validated local cached tarball without calling fetch', async () => {
+    const cacheDir = makeTempDir();
+    const payload = Buffer.from('already-cached-tarball');
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    const cachedPath = join(cacheDir, 'pkg-cached.tar.gz');
+    writeFileSync(cachedPath, payload);
+    const source = {
+      filename: 'pkg-cached.tar.gz',
+      sha256,
+      urls: ['https://mirror.example/pkg-cached.tar.gz'],
+    };
+    const fetchFn = vi.fn();
+
+    const out = await downloadWithPinnedSha256(source, cacheDir, { fetchFn });
+    expect(out).toBe(cachedPath);
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 });
