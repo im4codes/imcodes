@@ -1104,6 +1104,19 @@ function runPackagedCliSmoke(cliPath, args, { platform, execFn = execFileSync, e
   return out;
 }
 
+function verifyTopLevelBindHelpSmoke(bundledImcodes, { platform, execFn, env, isolatedHome }) {
+  const bindHelp = runPackagedCliSmoke(bundledImcodes, ['bind', '--help'], {
+    platform,
+    execFn,
+    env,
+    isolatedHome,
+  });
+  if (!/\bbind\b/i.test(bindHelp)) {
+    throw new Error(`Bundled ${bundledImcodes} bind --help output invalid: ${bindHelp}`);
+  }
+  return bindHelp;
+}
+
 /**
  * Verify bundled `resources/daemon-runtime` layout and smoke-test `bin/imcodes[.cmd]`
  * (`--version` and `bind --help` exit 0 in an isolated home without entering `installerLaunch`).
@@ -1265,6 +1278,9 @@ export function verifyPackagedMacosApp(
     if (!daemonVersion) {
       throw new Error(`Bundled imcodes returned empty --version output at ${bundledImcodes}`);
     }
+    if (daemonRuntime) {
+      verifyTopLevelBindHelpSmoke(bundledImcodes, { platform: 'darwin', execFn, env: process.env, isolatedHome });
+    }
   } finally {
     rmSync(isolatedHome, { recursive: true, force: true });
   }
@@ -1416,6 +1432,14 @@ export function verifyPackagedWindowsDir(
     env,
     requireDaemonRuntime,
   });
+  if (platform === 'win32' && daemonRuntime) {
+    const bindSmokeHome = mkdtempSync(join(tmpdir(), 'imcodes-pc-app-win-bind-smoke-'));
+    try {
+      verifyTopLevelBindHelpSmoke(bundledDaemon, { platform: 'win32', execFn, env, isolatedHome: bindSmokeHome });
+    } finally {
+      rmSync(bindSmokeHome, { recursive: true, force: true });
+    }
+  }
 
   const windowsSigning = resolveWindowsSigningConfig(env);
   const extraVerifyArtifacts = [
@@ -1515,6 +1539,9 @@ export function verifyPackagedLinuxDir(
     }) ?? '').trim();
     if (!daemonVersion) {
       throw new Error(`Bundled imcodes returned empty --version output at ${bundledImcodes}`);
+    }
+    if (daemonRuntime) {
+      verifyTopLevelBindHelpSmoke(bundledImcodes, { platform: 'linux', execFn, env, isolatedHome });
     }
   } finally {
     rmSync(isolatedHome, { recursive: true, force: true });

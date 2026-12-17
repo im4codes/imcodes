@@ -4261,4 +4261,84 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     expect(html).not.toContain('data-action="copy-command"');
     expect(html).toContain('data-action="retry"');
   });
+
+  it('spawns bundled daemon-runtime node directly (bypassing cmd.exe/sh wrappers) and stops slow writer on timeout without late server.json write', async () => {
+    // 1. Simulated win32 daemon-runtime layout: bin/imcodes.cmd resolves directly to node.exe + package/dist/src/index.js
+    const simWinRuntime = path.join(tempRoot, 'sim-win-runtime');
+    const simWinCmd = path.join(simWinRuntime, 'bin', 'imcodes.cmd');
+    const simWinNode = path.join(simWinRuntime, 'node.exe');
+    const simWinEntry = path.join(simWinRuntime, 'package', 'dist', 'src', 'index.js');
+    mkdirSync(path.dirname(simWinCmd), { recursive: true });
+    mkdirSync(path.dirname(simWinEntry), { recursive: true });
+    writeFileSync(simWinCmd, '@echo off\r\n', 'utf8');
+    writeFileSync(simWinNode, 'MZ-fake', 'utf8');
+    writeFileSync(simWinEntry, '// entry\n', 'utf8');
+
+    const spawnCalls: Array<{ file: string; args: readonly string[] }> = [];
+    const simRes = await defaultRunCli(
+      simWinCmd,
+      ['bind', 'https://app.im.codes/bind/deck_x', 'win-host', '--skip-controlled-node'],
+      {
+        platform: 'win32',
+        env: {},
+        timeoutMs: 5_000,
+        spawnImpl: ((file: string, args: readonly string[]) => {
+          spawnCalls.push({ file, args });
+          const child = Object.assign(new EventEmitter(), {
+            stdout: new EventEmitter(),
+            stderr: new EventEmitter(),
+            kill: vi.fn(),
+          });
+          queueMicrotask(() => child.emit('close', 0, null));
+          return child as never;
+        }) as never,
+      },
+    );
+    expect(simRes.status).toBe(0);
+    expect(spawnCalls).toEqual([
+      {
+        file: simWinNode,
+        args: [simWinEntry, 'bind', 'https://app.im.codes/bind/deck_x', 'win-host', '--skip-controlled-node'],
+      },
+    ]);
+
+    // 2. Real slow child process timeout counterexample: writer waits 250ms before writing server.json;
+    // timeout at 60ms must kill the actual node writer so server.json never appears even after 400ms.
+    const realRuntimeDir = path.join(tempRoot, 'real-timeout-runtime');
+    const realNode = path.join(realRuntimeDir, 'bin', 'node');
+    const realCli = path.join(realRuntimeDir, 'bin', 'imcodes');
+    const realEntry = path.join(realRuntimeDir, 'package', 'dist', 'src', 'index.js');
+    const lateHome = path.join(tempRoot, 'late-timeout-home');
+    const lateServerJson = path.join(lateHome, 'server.json');
+    mkdirSync(path.dirname(realNode), { recursive: true });
+    mkdirSync(path.dirname(realEntry), { recursive: true });
+    mkdirSync(lateHome, { recursive: true });
+    const { symlinkSync } = await import('node:fs');
+    symlinkSync(process.execPath, realNode);
+    writeFileSync(realCli, '#!/bin/sh\necho wrapper\n', { mode: 0o755 });
+    writeFileSync(
+      realEntry,
+      `import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+setTimeout(() => {
+  writeFileSync(join(process.env.IMCODES_HOME, 'server.json'), JSON.stringify({ late: true }));
+}, 250);
+setInterval(() => {}, 1000);
+`,
+      'utf8',
+    );
+
+    const timeoutRes = await defaultRunCli(
+      realCli,
+      ['bind', 'https://app.im.codes/bind/deck_timeout', 'slow-host', '--skip-controlled-node'],
+      {
+        platform: process.platform === 'win32' ? 'linux' : process.platform,
+        env: { ...process.env, IMCODES_HOME: lateHome, PATH: '' },
+        timeoutMs: 60,
+      },
+    );
+    expect(timeoutRes.timedOut).toBe(true);
+    await new Promise((r) => setTimeout(r, 350));
+    expect(existsSync(lateServerJson)).toBe(false);
+  });
 });

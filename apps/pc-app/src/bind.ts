@@ -101,6 +101,7 @@ export interface CliRunOptions {
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
   platform?: NodeJS.Platform;
+  existsSync?: (filePath: string) => boolean;
   retryDelaysMs?: readonly number[];
   sleep?: (ms: number) => Promise<void>;
   spawnImpl?: typeof spawn;
@@ -236,12 +237,56 @@ function quoteWindowsCmdToken(token: string): string {
   return `"${token}"`;
 }
 
+export function resolveBundledDaemonRuntimeDirectTarget(
+  command: string,
+  platform: NodeJS.Platform,
+  checkExists: (filePath: string) => boolean = existsSync,
+): { nodePath: string; entryPath: string } | null {
+  const pathOps = platform === 'win32' && !command.includes('/') ? path.win32 : path;
+  const cmdBase = pathOps.basename(command).toLowerCase();
+  const cmdDir = pathOps.dirname(command);
+  const candidateRoots: string[] = [];
+
+  if (
+    (cmdBase === 'imcodes.cmd' || cmdBase === 'imcodes')
+    && pathOps.basename(cmdDir).toLowerCase() === 'bin'
+  ) {
+    candidateRoots.push(pathOps.dirname(cmdDir));
+  }
+  if (cmdBase === 'imcodes.exe' || cmdBase === 'imcodes') {
+    candidateRoots.push(pathOps.join(cmdDir, 'daemon-runtime'));
+  }
+
+  for (const runtimeRoot of candidateRoots) {
+    const entryPath = pathOps.join(runtimeRoot, 'package', 'dist', 'src', 'index.js');
+    if (!checkExists(entryPath)) continue;
+    const nodeCandidates = platform === 'win32'
+      ? [pathOps.join(runtimeRoot, 'node.exe'), pathOps.join(runtimeRoot, 'bin', 'node.exe')]
+      : [pathOps.join(runtimeRoot, 'bin', 'node')];
+    for (const nodePath of nodeCandidates) {
+      if (checkExists(nodePath)) {
+        return { nodePath, entryPath };
+      }
+    }
+  }
+  return null;
+}
+
 function resolveCliSpawnInvocation(
   command: string,
   args: readonly string[],
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
-): { file: string; args: string[]; windowsVerbatimArguments?: boolean } {
+  checkExists: (filePath: string) => boolean = existsSync,
+): { file: string; args: string[]; windowsVerbatimArguments?: boolean; usedCmdWrapper: boolean } {
+  const directRuntime = resolveBundledDaemonRuntimeDirectTarget(command, platform, checkExists);
+  if (directRuntime) {
+    return {
+      file: directRuntime.nodePath,
+      args: [directRuntime.entryPath, ...args],
+      usedCmdWrapper: false,
+    };
+  }
   if (platform === 'win32' && /\.(?:cmd|bat)$/iu.test(command)) {
     const comspec = env.ComSpec?.trim() || env.COMSPEC?.trim() || 'cmd.exe';
     const cmdLine = [command, ...args].map(quoteWindowsCmdToken).join(' ');
@@ -249,9 +294,10 @@ function resolveCliSpawnInvocation(
       file: comspec,
       args: ['/d', '/s', '/c', `"${cmdLine}"`],
       windowsVerbatimArguments: true,
+      usedCmdWrapper: true,
     };
   }
-  return { file: command, args: [...args] };
+  return { file: command, args: [...args], usedCmdWrapper: false };
 }
 
 function isCommandResolvableOnPath(
@@ -492,10 +538,11 @@ async function runCliOnce(
 ): Promise<CliRunResult> {
   const effectivePlatform = options.platform ?? process.platform;
   const spawnFn = options.spawnImpl ?? spawn;
+  const checkExists = options.existsSync ?? existsSync;
   return await new Promise<CliRunResult>((resolve) => {
-    let invocation: { file: string; args: string[]; windowsVerbatimArguments?: boolean };
+    let invocation: { file: string; args: string[]; windowsVerbatimArguments?: boolean; usedCmdWrapper: boolean };
     try {
-      invocation = resolveCliSpawnInvocation(command, args, effectivePlatform, options.env);
+      invocation = resolveCliSpawnInvocation(command, args, effectivePlatform, options.env, checkExists);
     } catch (err) {
       resolve({
         status: null,
@@ -535,13 +582,39 @@ async function runCliOnce(
     let stderr = '';
     let timedOut = false;
     let settled = false;
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
 
     const timer = setTimeout(() => {
       timedOut = true;
+      if (
+        effectivePlatform === 'win32'
+        && invocation.usedCmdWrapper
+        && spawnFn === spawn
+        && typeof child.pid === 'number'
+      ) {
+        try {
+          spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+        } catch {
+          // Best-effort process tree termination when custom .cmd wrapper was used.
+        }
+      }
       try {
         child.kill('SIGTERM');
       } catch {
         // Ignore already-exited child.
+      }
+      forceKillTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ignore already-exited child.
+        }
+      }, 500);
+      if (typeof forceKillTimer.unref === 'function') {
+        forceKillTimer.unref();
       }
     }, options.timeoutMs);
 
@@ -558,6 +631,7 @@ async function runCliOnce(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
       resolve({
         status: null,
         signal: null,
@@ -572,6 +646,7 @@ async function runCliOnce(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
       resolve({
         status,
         signal,
@@ -1464,6 +1539,7 @@ export class BindCoordinator {
         env: preparedEnv,
         timeoutMs: this.cliTimeoutMs,
         platform: this.deps.platform,
+        existsSync: this.checkExists,
         ...(this.deps.spawnRetryDelaysMs ? { retryDelaysMs: this.deps.spawnRetryDelaysMs } : {}),
         ...(this.deps.sleep ? { sleep: this.deps.sleep } : {}),
         ...(this.deps.spawnImpl ? { spawnImpl: this.deps.spawnImpl } : {}),

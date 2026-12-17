@@ -3372,7 +3372,11 @@ exit 0
 
     const drLinux = createDaemonRuntimeFixture(join(work, 'dr-linux'), 'linux');
     const linuxNodeExe = join(work, 'imcodes-linux');
-    writeFileSync(linuxNodeExe, '#!/bin/sh\necho 0.1.0\n', { mode: 0o755 });
+    writeFileSync(
+      linuxNodeExe,
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "0.1.0"; elif [ "$1" = "bind" ] && [ "$2" = "--help" ]; then echo "Usage: imcodes bind <url>"; else exit 2; fi\n',
+      { mode: 0o755 },
+    );
     const stagedLinux = stagePcAppResources({
       platform: 'linux',
       nodeExePath: linuxNodeExe,
@@ -3448,6 +3452,14 @@ exit 0
         execFn: (_cmd: string, args: string[]) => (args[0] === '--version' ? '0.1.0' : 'entering pending_setup'),
       }),
     ).toThrow(/unexpectedly entered controlled-node flow/);
+
+    const badTopLinuxDir = join(work, 'bad-top-linux-unpacked');
+    mkdirSync(join(badTopLinuxDir, 'resources'), { recursive: true });
+    writeFileSync(join(badTopLinuxDir, 'resources', 'imcodes'), '#!/bin/sh\necho "entering pending_setup"\n', { mode: 0o755 });
+    cpSync(join(stagedLinux.stageDir, 'daemon-runtime'), join(badTopLinuxDir, 'resources', 'daemon-runtime'), { recursive: true });
+    expect(() => verifyPackagedLinuxDir(badTopLinuxDir, { requireDaemonRuntime: true })).toThrow(
+      /unexpectedly entered controlled-node flow/,
+    );
 
     const wfRaw = readFileSync('.github/workflows/build-pc-app.yml', 'utf8');
     expect(wfRaw).toContain('scripts/build-daemon-runtime.mjs');

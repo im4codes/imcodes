@@ -8,7 +8,7 @@ import { parseInstallSubcommandArgs, parseInstallTrustPeers, readEnrollmentBlobF
 import { handleUnsupportedNodeSubcommand } from './node-cli.js';
 import { controlledNodePortForwardStateDir, runPortForwardCliCommand } from '../daemon/port-forward-trust-cli.js';
 import { AIDESK_UI_LOG } from '../../shared/aidesk-ui-log.js';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { bootstrapControlledNodeWithDisposition, defaultBootstrapDeps, journalPathFor, markServiceHealthy } from './bootstrap.js';
 import { runComputerUseIpcHelper } from './computer-use-ipc.js';
 import { createMacosRemoteDesktopProductionDependencies } from './macos-remote-desktop-production.js';
@@ -244,6 +244,47 @@ async function main(): Promise<void> {
     stdout: (text) => { process.stdout.write(text); },
     stderr: (text) => { process.stderr.write(text); },
   });
+  if (precheck.forwardToDaemonRuntime) {
+    const { nodePath, entryPath, args } = precheck.forwardToDaemonRuntime;
+    const forwardArgs = args[0] === 'bind'
+      && !args.includes('--help')
+      && !args.includes('-h')
+      && !args.includes('--skip-controlled-node')
+      && !args.includes('--no-controlled-node')
+      ? [...args, '--skip-controlled-node']
+      : args;
+    process.exitCode = await new Promise<number>((resolve) => {
+      const child = spawn(nodePath, [entryPath, ...forwardArgs], {
+        stdio: 'inherit',
+        ...(process.platform === 'win32' ? { windowsHide: true } : {}),
+      });
+      const forwardSignal = (sig: NodeJS.Signals) => {
+        try {
+          child.kill(sig);
+        } catch {
+          // Ignore if child already exited.
+        }
+      };
+      const onSigInt = () => forwardSignal('SIGINT');
+      const onSigTerm = () => forwardSignal('SIGTERM');
+      process.on('SIGINT', onSigInt);
+      process.on('SIGTERM', onSigTerm);
+      const cleanup = () => {
+        process.off('SIGINT', onSigInt);
+        process.off('SIGTERM', onSigTerm);
+      };
+      child.on('error', (err) => {
+        cleanup();
+        process.stderr.write(`imcodes-node: failed to launch bundled daemon CLI: ${err.message}\n`);
+        resolve(1);
+      });
+      child.on('close', (code, signal) => {
+        cleanup();
+        resolve(code ?? (signal ? 1 : 0));
+      });
+    });
+    return;
+  }
   if (precheck.handled) {
     process.exitCode = precheck.exitCode;
     return;

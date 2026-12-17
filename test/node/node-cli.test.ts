@@ -1,11 +1,15 @@
 import { build } from 'esbuild';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { rawTextImportsPlugin } from '../../scripts/esbuild-raw-text-plugin.mjs';
-import { NODE_CLI_USAGE, handleUnsupportedNodeSubcommand } from '../../src/node/node-cli.js';
+import {
+  NODE_CLI_USAGE,
+  handleUnsupportedNodeSubcommand,
+  resolveSiblingDaemonRuntime,
+} from '../../src/node/node-cli.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -29,12 +33,12 @@ describe('imcodes-node CLI subcommand guard', () => {
     const bindHelp = runPrecheck(['bind', '--help']);
     expect(bindHelp.handled).toBe(true);
     expect(bindHelp.exitCode).toBe(2);
-    expect(bindHelp.err).toContain('not supported by the controlled-node executable');
+    expect(bindHelp.err).toContain('not supported by the standalone controlled-node executable');
 
     const bindCmd = runPrecheck(['bind', 'https://app.im.codes/bind/deck_test', 'winbox']);
     expect(bindCmd.handled).toBe(true);
     expect(bindCmd.exitCode).toBe(2);
-    expect(bindCmd.err).toContain('not supported by the controlled-node executable');
+    expect(bindCmd.err).toContain('not supported by the standalone controlled-node executable');
 
     const unknown = runPrecheck(['frobnicate', '--flag']);
     expect(unknown.handled).toBe(true);
@@ -101,5 +105,60 @@ describe('imcodes-node CLI subcommand guard', () => {
     });
     expect(helpRes.status).toBe(0);
     expect(helpRes.stdout).toContain('usage: imcodes-node');
+
+    // Packaged layout: place sibling daemon-runtime next to the top-level binary/entry.
+    // Even with empty PATH, top-level `bind --help` and `bind <url> <host>` must forward
+    // cleanly, preserve exit codes, inject `--skip-controlled-node` for bind, and never enter pending_setup.
+    const runtimeDir = join(work, 'daemon-runtime');
+    mkdirSync(join(runtimeDir, 'bin'), { recursive: true });
+    mkdirSync(join(runtimeDir, 'package', 'dist', 'src'), { recursive: true });
+    symlinkSync(process.execPath, join(runtimeDir, 'bin', 'node'));
+    writeFileSync(
+      join(runtimeDir, 'package', 'dist', 'src', 'index.js'),
+      `const args = process.argv.slice(2);
+if (args[0] === 'bind' && args.includes('--help')) {
+  console.log('Usage: imcodes bind [options] <url> [device-name]');
+  process.exit(0);
+}
+if (args[0] === 'bind' && args[1]?.includes('fail-exit-7')) {
+  console.error('simulated bind failure');
+  process.exit(7);
+}
+if (args[0] === 'bind') {
+  console.log('FORWARDED_ARGS=' + JSON.stringify(args));
+  process.exit(0);
+}
+process.exit(2);
+`,
+      'utf8',
+    );
+    expect(resolveSiblingDaemonRuntime({ execPath: process.execPath, argv1: outFile })).toEqual({
+      nodePath: join(runtimeDir, 'bin', 'node'),
+      entryPath: join(runtimeDir, 'package', 'dist', 'src', 'index.js'),
+    });
+
+    const fwdHelp = spawnSync(process.execPath, [outFile, 'bind', '--help'], {
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: { ...env, PATH: '' },
+    });
+    expect(fwdHelp.status).toBe(0);
+    expect(fwdHelp.stdout).toContain('Usage: imcodes bind');
+
+    const fwdBind = spawnSync(process.execPath, [outFile, 'bind', 'https://app.im.codes/bind/deck_k', 'host1'], {
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: { ...env, PATH: '' },
+    });
+    expect(fwdBind.status).toBe(0);
+    expect(fwdBind.stdout.trim()).toBe('FORWARDED_ARGS=["bind","https://app.im.codes/bind/deck_k","host1","--skip-controlled-node"]');
+
+    const fwdFail = spawnSync(process.execPath, [outFile, 'bind', 'https://app.im.codes/bind/fail-exit-7', 'host1'], {
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: { ...env, PATH: '' },
+    });
+    expect(fwdFail.status).toBe(7);
+    expect(fwdFail.stderr).toContain('simulated bind failure');
   });
 });
