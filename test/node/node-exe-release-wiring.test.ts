@@ -964,8 +964,9 @@ describe('headless compatibility release wiring', () => {
   it('publishes controlled-node artifacts without aws s3 sync --delete and sets no-cache on R2 syncs', () => {
     const workflow = parseYaml(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
       jobs: {
-        docker: {
+        'publish-controlled-node-artifacts': {
           env: Record<string, string>;
+          needs: string[];
           steps: Array<{
             name?: string;
             uses?: string;
@@ -981,10 +982,17 @@ describe('headless compatibility release wiring', () => {
         };
       };
     };
-    const dockerSteps = workflow.jobs.docker.steps;
-    const ghReleaseStep = dockerSteps.find((s) => s.name === 'Publish controlled-node artifacts GitHub Release');
+    const publishArtifactsJob = workflow.jobs['publish-controlled-node-artifacts'];
+    expect(publishArtifactsJob.needs).toEqual([
+      'release_version',
+      'controlled-node-executables',
+      'controlled-node-compat-executable',
+      'controlled-node-edge-executables',
+    ]);
+    const publishArtifactSteps = publishArtifactsJob.steps;
+    const ghReleaseStep = publishArtifactSteps.find((s) => s.name === 'Publish controlled-node artifacts GitHub Release');
     expect(ghReleaseStep?.uses).toBe('softprops/action-gh-release@v2');
-    expect(workflow.jobs.docker.env.CONTROLLED_NODE_RELEASE_TAG).toBe('controlled-node-v${{ needs.release_version.outputs.app_version }}');
+    expect(publishArtifactsJob.env.CONTROLLED_NODE_RELEASE_TAG).toBe('controlled-node-v${{ needs.release_version.outputs.app_version }}');
     expect(ghReleaseStep?.with).toMatchObject({
       tag_name: '${{ env.CONTROLLED_NODE_RELEASE_TAG }}',
       draft: true,
@@ -993,12 +1001,12 @@ describe('headless compatibility release wiring', () => {
     });
     expect(ghReleaseStep?.with).not.toHaveProperty('files');
 
-    const r2Step = dockerSteps.find((s) => s.name === 'Sync controlled-node artifacts to R2 (optional)');
-    const assetStep = dockerSteps.find((s) => s.name === 'Upload and verify controlled-node GitHub Release assets');
+    const r2Step = publishArtifactSteps.find((s) => s.name === 'Sync controlled-node artifacts to R2 (optional)');
+    const assetStep = publishArtifactSteps.find((s) => s.name === 'Upload and verify controlled-node GitHub Release assets');
     expect(r2Step?.run).toBeTruthy();
     expect(assetStep?.run).toBeTruthy();
-    expect(dockerSteps.indexOf(r2Step!)).toBeLessThan(dockerSteps.indexOf(ghReleaseStep!));
-    expect(dockerSteps.indexOf(ghReleaseStep!)).toBeLessThan(dockerSteps.indexOf(assetStep!));
+    expect(publishArtifactSteps.indexOf(r2Step!)).toBeLessThan(publishArtifactSteps.indexOf(ghReleaseStep!));
+    expect(publishArtifactSteps.indexOf(ghReleaseStep!)).toBeLessThan(publishArtifactSteps.indexOf(assetStep!));
     expect(r2Step?.id).toBe('controlled_node_r2');
     expect(ghReleaseStep?.id).toBe('controlled_node_release');
     expect(ghReleaseStep?.if).toBe("${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' && (steps.controlled_node_r2.outcome == 'success' || steps.controlled_node_r2.outcome == 'failure') }}");
@@ -1046,7 +1054,7 @@ describe('headless compatibility release wiring', () => {
     { version: '2026.12.8392', mode: 'missing' },
   ])('handles controlled-node release uploads for $version ($mode)', ({ version, mode }) => {
     const workflow = parseYaml(readFileSync('.github/workflows/ci.yml', 'utf8'));
-    const uploadStep = workflow.jobs.docker.steps.find(
+    const uploadStep = workflow.jobs['publish-controlled-node-artifacts'].steps.find(
       (step: { name?: string }) => step.name === 'Upload and verify controlled-node GitHub Release assets',
     );
     expect(uploadStep?.run).toBeTruthy();
@@ -1171,11 +1179,11 @@ describe('headless compatibility release wiring', () => {
   it('retries transient InvalidPart failures, preserves prefix siblings, protects subpaths, and verifies head-object parity on R2 publish', async () => {
     const workflow = parseYaml(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
       jobs: {
-        docker: { steps: Array<{ name?: string; run?: string }> };
+        'publish-controlled-node-artifacts': { steps: Array<{ name?: string; run?: string }> };
         'android-release': { steps: Array<{ name?: string; run?: string }> };
       };
     };
-    const controlledRun = workflow.jobs.docker.steps.find(
+    const controlledRun = workflow.jobs['publish-controlled-node-artifacts'].steps.find(
       (s) => s.name === 'Sync controlled-node artifacts to R2 (optional)',
     )?.run;
     const androidRun = workflow.jobs['android-release'].steps.find(
@@ -1525,6 +1533,11 @@ exit 0
           if?: string;
           steps: Array<{ name?: string; id?: string; if?: string; run?: string }>;
         };
+        'publish-controlled-node-artifacts': {
+          if?: string;
+          needs?: string[];
+          steps: Array<{ name?: string; id?: string; if?: string; run?: string }>;
+        };
         'android-release': {
           if?: string;
           steps: Array<{ name?: string; run?: string }>;
@@ -1604,15 +1617,24 @@ exit 0
     expect(restoreStep?.run).toContain('--manifest-only');
     expect(restoreStep?.run).toContain('node scripts/controlled-node-image-bundle.mjs verify-restored');
 
-    const r2UploadStep = dockerSteps.find((s) => s.name === 'Sync controlled-node artifacts to R2 (optional)');
+    const publishArtifactsSteps = workflow.jobs['publish-controlled-node-artifacts'].steps;
+    expect(workflow.jobs['publish-controlled-node-artifacts'].needs).toEqual([
+      'release_version',
+      'controlled-node-executables',
+      'controlled-node-compat-executable',
+      'controlled-node-edge-executables',
+    ]);
+    expect(workflow.jobs['publish-controlled-node-artifacts'].if).toContain("needs.release_version.outputs.controlled_node_changed == 'true'");
+    expect(workflow.jobs['publish-controlled-node-artifacts'].if).toContain('!cancelled()');
+    const r2UploadStep = publishArtifactsSteps.find((s) => s.name === 'Sync controlled-node artifacts to R2 (optional)');
     expect(r2UploadStep?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' }}");
-    const metaUploadStep = dockerSteps.find((s) => s.name === 'Upload controlled-node slim image bundle and metadata to R2 (optional)');
+    const metaUploadStep = publishArtifactsSteps.find((s) => s.name === 'Upload controlled-node slim image bundle and metadata to R2 (optional)');
     expect(metaUploadStep?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' && steps.controlled_node_r2.outcome == 'success' }}");
     expect(metaUploadStep?.run).toContain('controlled-node-image-bundle.tar.gz');
     expect(metaUploadStep?.run).toContain('controlled-node-meta.json');
 
-    const ghReleaseStep = dockerSteps.find((s) => s.name === 'Publish controlled-node artifacts GitHub Release');
-    const ghAssetStep = dockerSteps.find((s) => s.name === 'Upload and verify controlled-node GitHub Release assets');
+    const ghReleaseStep = publishArtifactsSteps.find((s) => s.name === 'Publish controlled-node artifacts GitHub Release');
+    const ghAssetStep = publishArtifactsSteps.find((s) => s.name === 'Upload and verify controlled-node GitHub Release assets');
     const evaluatePublishPlan = (opts: {
       cancelled: boolean;
       upstreamSuccess: boolean;

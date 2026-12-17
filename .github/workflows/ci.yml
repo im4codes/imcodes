@@ -137,6 +137,8 @@ jobs:
 
   preview-dist-smoke:
     name: Preview Dist Smoke
+    needs: [release_version]
+    if: needs.release_version.outputs.run_preview_smoke == 'true'
     runs-on: ubuntu-latest
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 1 min, max 1.1).
     timeout-minutes: 10
@@ -151,6 +153,8 @@ jobs:
 
   embedding-real-tests:
     name: Embedding Integration Tests
+    needs: [release_version]
+    if: needs.release_version.outputs.run_embedding_tests == 'true'
     runs-on: ubuntu-latest
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 1 min, max 1.0; downloads a model).
     timeout-minutes: 15
@@ -179,6 +183,8 @@ jobs:
   macos-unit-tests:
     name: Unit Tests (macOS, shard ${{ matrix.shard }}/2)
     # Run Wave 1 macOS tests on Apple Silicon (macos-15) for faster execution and 3-way parallelism.
+    needs: [release_version]
+    if: needs.release_version.outputs.run_macos_tests == 'true'
     runs-on: macos-15
     # Run both core shards in parallel with macos-remote-desktop-tests (3 concurrent macos-15 ARM64 VMs in Wave 1), leaving headroom under GitHub's 5-runner repo cap.
     timeout-minutes: 45
@@ -225,6 +231,8 @@ jobs:
     name: Remote Desktop Unit Tests (macOS)
     # Isolates the heavy C++/ObjC++/Swift native-compiling macOS remote-desktop specs
     # from general daemon unit shards without requiring Homebrew tmux.
+    needs: [release_version]
+    if: needs.release_version.outputs.run_macos_tests == 'true'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -370,6 +378,8 @@ jobs:
 
   windows-unit-tests:
     name: Unit Tests (Windows)
+    needs: [release_version]
+    if: needs.release_version.outputs.run_windows_tests == 'true'
     runs-on: windows-latest
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2 min, max 2.7).
     timeout-minutes: 20
@@ -404,6 +414,8 @@ jobs:
 
   aidesk-panel-host-windows:
     name: aiDesk panel window host (Windows build)
+    needs: [release_version]
+    if: needs.release_version.outputs.run_windows_ui_tests == 'true'
     runs-on: windows-latest
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 1.6 min, max 2.2).
     timeout-minutes: 20
@@ -427,6 +439,8 @@ jobs:
 
   windows-conpty-tests:
     name: Unit Tests (Windows ConPTY)
+    needs: [release_version]
+    if: needs.release_version.outputs.run_windows_tests == 'true'
     runs-on: windows-latest
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 1.7 min, max 2.8).
     timeout-minutes: 20
@@ -486,6 +500,8 @@ jobs:
 
   web-tests-unit:
     name: Web Tests (Unit)
+    needs: [release_version]
+    if: needs.release_version.outputs.run_web_tests == 'true'
     runs-on: ubuntu-latest
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 3 min, max 3.3).
     timeout-minutes: 15
@@ -501,6 +517,8 @@ jobs:
 
   web-tests-components:
     name: Web Tests (Components)
+    needs: [release_version]
+    if: needs.release_version.outputs.run_web_tests == 'true'
     runs-on: ubuntu-latest
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2 min, max 2.1).
     timeout-minutes: 15
@@ -517,6 +535,8 @@ jobs:
   web-chat-perf:
     name: Web Chat Timeline Perf Guard
     # Playwright install-deps does not support ubuntu-26.04 package names yet; unpin when Playwright supports it.
+    needs: [release_version]
+    if: needs.release_version.outputs.run_web_perf == 'true'
     runs-on: ubuntu-24.04
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2-3 min; Chromium headless shell cached; cold-cache install accommodates ~123 MB at 101 kB/s plus 20m apt step + 15m prep/test headroom).
     timeout-minutes: 90
@@ -576,6 +596,8 @@ jobs:
 
   server-tests:
     name: Server Unit Tests
+    needs: [release_version]
+    if: needs.release_version.outputs.run_server_tests == 'true'
     runs-on: ubuntu-latest
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2.3 min, max 2.7).
     timeout-minutes: 15
@@ -603,6 +625,8 @@ jobs:
 
   server-db-tests:
     name: Server DB Integration Tests
+    needs: [release_version]
+    if: needs.release_version.outputs.run_server_tests == 'true'
     runs-on: ubuntu-latest
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2 min, max 2.4; the image pull and the tests are each retried).
     timeout-minutes: 25
@@ -658,6 +682,8 @@ jobs:
   e2e-tests:
     name: E2E Tests
     # Playwright install-deps does not support ubuntu-26.04 package names yet; unpin when Playwright supports it.
+    needs: [release_version]
+    if: needs.release_version.outputs.run_e2e_tests == 'true'
     runs-on: ubuntu-24.04
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2.2 min, max 2.7; Chromium headless shell cached; cold-cache install accommodates ~123 MB at 101 kB/s plus 20m apt step + 15m prep/test headroom).
     timeout-minutes: 90
@@ -797,6 +823,8 @@ jobs:
 
   edge-node-tests:
     name: Edge Controlled-Node Tests (Rust + TS Integration)
+    needs: [release_version]
+    if: needs.release_version.outputs.run_edge_tests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -945,17 +973,18 @@ jobs:
       && needs.typecheck.result == 'success'
       && needs.secret-scan.result == 'success'
       && needs.unit-tests.result == 'success'
-      && needs.macos-unit-tests.result == 'success'
-      && needs.macos-remote-desktop-tests.result == 'success'
-      && needs.windows-unit-tests.result == 'success'
-      && needs.windows-conpty-tests.result == 'success'
-      && needs.web-tests-unit.result == 'success'
-      && needs.web-tests-components.result == 'success'
-      && needs.web-chat-perf.result == 'success'
-      && needs.server-tests.result == 'success'
-      && needs.server-db-tests.result == 'success'
-      && needs.e2e-tests.result == 'success'
+      && (needs.macos-unit-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-unit-tests.result == 'skipped'))
+      && (needs.macos-remote-desktop-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-remote-desktop-tests.result == 'skipped'))
+      && (needs.windows-unit-tests.result == 'success' || (needs.release_version.outputs.run_windows_tests == 'false' && needs.windows-unit-tests.result == 'skipped'))
+      && (needs.windows-conpty-tests.result == 'success' || (needs.release_version.outputs.run_windows_tests == 'false' && needs.windows-conpty-tests.result == 'skipped'))
+      && (needs.web-tests-unit.result == 'success' || (needs.release_version.outputs.run_web_tests == 'false' && needs.web-tests-unit.result == 'skipped'))
+      && (needs.web-tests-components.result == 'success' || (needs.release_version.outputs.run_web_tests == 'false' && needs.web-tests-components.result == 'skipped'))
+      && (needs.web-chat-perf.result == 'success' || (needs.release_version.outputs.run_web_perf == 'false' && needs.web-chat-perf.result == 'skipped'))
+      && (needs.server-tests.result == 'success' || (needs.release_version.outputs.run_server_tests == 'false' && needs.server-tests.result == 'skipped'))
+      && (needs.server-db-tests.result == 'success' || (needs.release_version.outputs.run_server_tests == 'false' && needs.server-db-tests.result == 'skipped'))
+      && (needs.e2e-tests.result == 'success' || (needs.release_version.outputs.run_e2e_tests == 'false' && needs.e2e-tests.result == 'skipped'))
       && needs.release_version.result == 'success'
+      && needs.release_version.outputs.run_npm_publish == 'true'
       && (needs.controlled-node-edge-executables.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-edge-executables.result == 'skipped'))
     permissions:
       id-token: write
@@ -1173,7 +1202,6 @@ jobs:
 
   release_version:
     name: Resolve release version
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 0.2 min).
     timeout-minutes: 5
@@ -1188,6 +1216,18 @@ jobs:
       controlled_node_bundle_sha256: ${{ steps.version.outputs.controlled_node_bundle_sha256 }}
       android_changed: ${{ steps.version.outputs.android_changed }}
       android_input_hash: ${{ steps.version.outputs.android_input_hash }}
+      run_macos_tests: ${{ steps.version.outputs.run_macos_tests }}
+      run_windows_tests: ${{ steps.version.outputs.run_windows_tests }}
+      run_windows_ui_tests: ${{ steps.version.outputs.run_windows_ui_tests }}
+      run_edge_tests: ${{ steps.version.outputs.run_edge_tests }}
+      run_web_tests: ${{ steps.version.outputs.run_web_tests }}
+      run_web_perf: ${{ steps.version.outputs.run_web_perf }}
+      run_server_tests: ${{ steps.version.outputs.run_server_tests }}
+      run_e2e_tests: ${{ steps.version.outputs.run_e2e_tests }}
+      run_preview_smoke: ${{ steps.version.outputs.run_preview_smoke }}
+      run_embedding_tests: ${{ steps.version.outputs.run_embedding_tests }}
+      run_docker: ${{ steps.version.outputs.run_docker }}
+      run_npm_publish: ${{ steps.version.outputs.run_npm_publish }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1250,6 +1290,7 @@ jobs:
           ANDROID_COMPARE_JSON="$ANDROID_COMPARE_JSON" \
           node -e '
             const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
             const ctrl = JSON.parse(process.env.CTRL_COMPARE_JSON);
             const andr = JSON.parse(process.env.ANDROID_COMPARE_JSON);
             const force = process.env.GITHUB_EVENT_NAME === "workflow_dispatch"
@@ -1259,6 +1300,168 @@ jobs:
               ctrlChanged = true;
             }
             const andrChanged = force ? true : Boolean(andr.changed);
+
+            // Conservative dev-push-only path gating. Any non-dev push, PR, workflow_dispatch,
+            // zero/missing/unreachable before SHA, or git diff error fails open to "true".
+            const isDevPush =
+              process.env.GITHUB_EVENT_NAME === "push"
+              && process.env.GITHUB_REF === "refs/heads/dev";
+            let changedFiles = null;
+            if (isDevPush) {
+              const before = (process.env.GITHUB_EVENT_BEFORE || "").trim();
+              const sha = (process.env.GITHUB_SHA || "").trim();
+              if (/^[0-9a-f]{40}$/i.test(before) && !/^0+$/.test(before) && /^[0-9a-f]{40}$/i.test(sha)) {
+                try {
+                  execFileSync("git", ["cat-file", "-e", `${before}^{commit}`], { stdio: "ignore" });
+                  execFileSync("git", ["cat-file", "-e", `${sha}^{commit}`], { stdio: "ignore" });
+                  const raw = execFileSync("git", ["diff", "--name-only", before, sha], { encoding: "utf8" });
+                  const list = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+                  if (list.length > 0) {
+                    changedFiles = list;
+                  }
+                } catch {
+                  changedFiles = null;
+                }
+              }
+            }
+
+            const anyChanged = (pred) => (changedFiles === null ? true : changedFiles.some(pred));
+            const isCiInfra = (p) => p === ".github/workflows/ci.yml" || p.startsWith(".github/actions/");
+            const isRootConfig = (p) =>
+              p === "package.json"
+              || p === "package-lock.json"
+              || p === "tsconfig.json"
+              || p === "vitest.config.ts";
+            const isShared = (p) => p.startsWith("shared/") || p.startsWith("src/shared/");
+
+            const runMacosTests = anyChanged((p) =>
+              isCiInfra(p)
+              || isRootConfig(p)
+              || isShared(p)
+              || p === "vitest.macos.config.ts"
+              || p.startsWith("src/")
+              || p.startsWith("bin/")
+              || p.startsWith("config/")
+              || p.startsWith("native/")
+              || p.startsWith("scripts/")
+              || (p.startsWith("test/") && !p.startsWith("test/e2e/") && !p.startsWith("test/integration/")));
+            const runWindowsTests = anyChanged((p) =>
+              isCiInfra(p)
+              || isRootConfig(p)
+              || isShared(p)
+              || p.startsWith("src/")
+              || p.startsWith("bin/")
+              || p.startsWith("config/")
+              || p.startsWith("native/")
+              || p.startsWith("scripts/")
+              || (p.startsWith("test/") && !p.startsWith("test/e2e/") && !p.startsWith("test/integration/")));
+            const runWindowsUiTests = anyChanged((p) =>
+              isCiInfra(p)
+              || isRootConfig(p)
+              || isShared(p)
+              || p.startsWith("native/aidesk-panel-host-windows/")
+              || p === "scripts/aidesk-ui-artifact.mjs"
+              || p.startsWith("test/spec/aidesk-")
+              || p.startsWith(".github/actions/build-aidesk-ui/"));
+            const runEdgeTests = anyChanged((p) =>
+              isCiInfra(p)
+              || isRootConfig(p)
+              || isShared(p)
+              || p.startsWith("crates/")
+              || p === "Cargo.toml"
+              || p === "Cargo.lock"
+              || p.startsWith(".cargo/")
+              || p === "vitest.edge.config.ts"
+              || p.startsWith("src/node/")
+              || p.startsWith("src/daemon/")
+              || p.startsWith("scripts/build-edge-node")
+              || p.startsWith("scripts/ci-")
+              || p.startsWith("test/edge/")
+              || p.startsWith("test/node/"));
+            const runWebTests = anyChanged((p) =>
+              isCiInfra(p)
+              || isRootConfig(p)
+              || isShared(p)
+              || p.startsWith("web/"));
+            const runWebPerf = anyChanged((p) =>
+              isCiInfra(p)
+              || isRootConfig(p)
+              || isShared(p)
+              || p === "vitest.perf.config.ts"
+              || p.startsWith("web/src/")
+              || p.startsWith("web/e2e/")
+              || p === "web/package.json"
+              || p === "web/package-lock.json"
+              || p === "web/vite.config.ts"
+              || p === "web/tsconfig.json"
+              || p === "web/playwright.config.ts"
+              || p === "web/index.html");
+            const runServerTests = anyChanged((p) =>
+              isCiInfra(p)
+              || isRootConfig(p)
+              || isShared(p)
+              || p === "vitest.integration.config.ts"
+              || p.startsWith("server/")
+              || p.startsWith("src/"));
+            const runE2eTests = anyChanged((p) =>
+              isCiInfra(p)
+              || isRootConfig(p)
+              || isShared(p)
+              || p.startsWith("src/")
+              || p.startsWith("server/")
+              || p.startsWith("web/src/")
+              || p === "web/package.json"
+              || p === "web/package-lock.json"
+              || p.startsWith("test/e2e/")
+              || p.startsWith("scripts/")
+              || p.startsWith("bin/")
+              || p.startsWith("config/"));
+            const runPreviewSmoke = anyChanged((p) =>
+              isCiInfra(p)
+              || isRootConfig(p)
+              || isShared(p)
+              || p.startsWith("src/")
+              || p === "scripts/run-preview-dist-smoke.mjs"
+              || p.startsWith("scripts/copy-")
+              || p === "scripts/build-manifest.mjs"
+              || p === "scripts/mark-bin-executable.mjs"
+              || p.startsWith("test/daemon/file-preview-"));
+            const runEmbeddingTests = anyChanged((p) =>
+              isCiInfra(p)
+              || isRootConfig(p)
+              || p.startsWith("src/context/")
+              || p === "shared/embedding-config.ts"
+              || p.startsWith("test/context/"));
+            const runDocker = ctrlChanged || anyChanged((p) =>
+              isCiInfra(p)
+              || p === "package.json"
+              || p === "package-lock.json"
+              || p === ".dockerignore"
+              || p.startsWith("server/")
+              || p.startsWith("web/")
+              || p.startsWith("src/repo/")
+              || p === "src/agent/repository-identity-service.ts"
+              || p.startsWith("src/shared/")
+              || p.startsWith("shared/")
+              || p.startsWith("landing/")
+              || p.startsWith("deploy/")
+              || p === "scripts/node-exe-artifacts.mjs"
+              || p === "scripts/remote-desktop-worker-artifacts.mjs"
+              || p === "scripts/controlled-node-image-bundle.mjs"
+              || p === "scripts/daemon-runtime-artifacts.mjs"
+              || p === "scripts/aidesk-ui-artifact.mjs"
+              || p === "scripts/windows-transition-archive.mjs"
+              || p === "scripts/generate-controlled-node-manifest.mjs");
+            const runNpmPublish = ctrlChanged || anyChanged((p) =>
+              isCiInfra(p)
+              || isRootConfig(p)
+              || p === ".npmignore"
+              || p.startsWith("src/")
+              || p.startsWith("shared/")
+              || p.startsWith("bin/")
+              || p.startsWith("config/")
+              || p.startsWith("scripts/"));
+
             const lines = [
               `app_version=${process.env.APP_VERSION}`,
               `controlled_node_matrix=${process.env.CONTROLLED_NODE_MATRIX}`,
@@ -1270,6 +1473,18 @@ jobs:
               `controlled_node_bundle_sha256=${ctrlChanged ? "" : ctrl.remoteBundleSha256}`,
               `android_changed=${String(andrChanged)}`,
               `android_input_hash=${andr.localHash || ""}`,
+              `run_macos_tests=${String(runMacosTests)}`,
+              `run_windows_tests=${String(runWindowsTests)}`,
+              `run_windows_ui_tests=${String(runWindowsUiTests)}`,
+              `run_edge_tests=${String(runEdgeTests)}`,
+              `run_web_tests=${String(runWebTests)}`,
+              `run_web_perf=${String(runWebPerf)}`,
+              `run_server_tests=${String(runServerTests)}`,
+              `run_e2e_tests=${String(runE2eTests)}`,
+              `run_preview_smoke=${String(runPreviewSmoke)}`,
+              `run_embedding_tests=${String(runEmbeddingTests)}`,
+              `run_docker=${String(runDocker)}`,
+              `run_npm_publish=${String(runNpmPublish)}`,
             ];
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join("\n")}\n`);
           '
@@ -1277,7 +1492,13 @@ jobs:
   controlled-node-executables:
     name: Controlled Node Executable (${{ matrix.key }})
     needs: [release_version, macos-unit-tests, macos-remote-desktop-tests]
-    if: (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && needs.release_version.outputs.controlled_node_changed == 'true'
+    if: >-
+      !cancelled()
+      && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+      && needs.release_version.result == 'success'
+      && needs.release_version.outputs.controlled_node_changed == 'true'
+      && (needs.macos-unit-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-unit-tests.result == 'skipped'))
+      && (needs.macos-remote-desktop-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-remote-desktop-tests.result == 'skipped'))
     runs-on: ${{ matrix.runner }}
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2-8 min; the Windows leg may wait up to 250 min for the SDK producer (--wait-seconds 15000), then builds for up to 30).
     timeout-minutes: 330
@@ -1306,6 +1527,14 @@ jobs:
         run: ./scripts/ci-npm-ci.sh .
       - name: Verify thin-node dependency boundary
         run: npm run check:node-exe-deps
+      - name: Restore Node SEA runtime cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/imcodes-node-exe-cache
+          key: node-exe-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-node-exe.mjs', 'scripts/build-daemon-runtime.mjs', 'shared/controlled-node-abi-profiles.json') }}-v1
+      - name: Configure Node SEA runtime cache directory
+        shell: bash
+        run: echo "NODE_EXE_CACHE=${{ runner.temp }}/imcodes-node-exe-cache" >> "$GITHUB_ENV"
       - name: Setup Azure Artifact Signing
         if: runner.os == 'Windows'
         uses: ./.github/actions/setup-azure-artifact-signing
@@ -1351,12 +1580,23 @@ jobs:
           windows-signing-mode: ${{ env.IMCODES_WINDOWS_SIGNING_MODE }}
           azure-signing-dlib-path: ${{ env.IMCODES_AZURE_SIGNING_DLIB_PATH }}
           azure-signing-metadata-path: ${{ env.IMCODES_AZURE_SIGNING_METADATA_PATH }}
+      - name: Restore macOS 12+ legacy OpenComputerUse helper cache
+        id: ocu_legacy_cache
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ocu-legacy
+          key: ocu-legacy-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/macos-open-computer-use/**', 'scripts/build-macos-legacy-open-computer-use.mjs') }}-v1
       - name: Build macOS 12+ legacy OpenComputerUse helper
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           LEGACY_BIN="$RUNNER_TEMP/ocu-legacy/OpenComputerUseLegacy"
-          node scripts/build-macos-legacy-open-computer-use.mjs --out "$LEGACY_BIN"
+          if [ ! -x "$LEGACY_BIN" ]; then
+            node scripts/build-macos-legacy-open-computer-use.mjs --out "$LEGACY_BIN"
+          else
+            echo "Using cached OpenComputerUseLegacy: $LEGACY_BIN"
+          fi
           echo "IMCODES_MACOS_LEGACY_OCU_BINARY=$LEGACY_BIN" >> "$GITHUB_ENV"
           echo "IMCODES_REQUIRE_MACOS_LEGACY_OCU=1" >> "$GITHUB_ENV"
       - name: Build controlled-node executable
@@ -1886,6 +2126,7 @@ jobs:
           if [ "$rc" -ne 0 ]; then
             exit "$rc"
           fi
+          smoke_pids=()
           for MAC_ARCH in arm64 x64; do
             (
               set -euo pipefail
@@ -1976,8 +2217,16 @@ jobs:
                 '
               fi
               rm -rf "$EXPAND_DIR"
-            )
+            ) &
+            smoke_pids+=("$!")
           done
+          smoke_rc=0
+          for pid in "${smoke_pids[@]}"; do
+            wait "$pid" || smoke_rc=1
+          done
+          if [ "$smoke_rc" -ne 0 ]; then
+            exit "$smoke_rc"
+          fi
           if [ "$HAS_INSTALLER_CERT" -eq 1 ]; then
             # Sign sequentially against the shared temporary keychain, then notarize both architectures in parallel.
             for MAC_ARCH in arm64 x64; do
@@ -2263,7 +2512,7 @@ jobs:
   controlled-node-compat-executable:
     name: Controlled Node Executable (Linux x64 glibc 2.17, headless)
     needs: [release_version]
-    if: (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && needs.release_version.outputs.controlled_node_changed == 'true'
+    if: (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && needs.release_version.result == 'success' && needs.release_version.outputs.controlled_node_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -2275,6 +2524,14 @@ jobs:
       - name: Install dependencies
         shell: bash
         run: ./scripts/ci-npm-ci.sh .
+      - name: Restore Node SEA runtime cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/imcodes-node-exe-cache
+          key: node-exe-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-node-exe.mjs', 'scripts/build-daemon-runtime.mjs', 'shared/controlled-node-abi-profiles.json') }}-v1
+      - name: Configure Node SEA runtime cache directory
+        shell: bash
+        run: echo "NODE_EXE_CACHE=${{ runner.temp }}/imcodes-node-exe-cache" >> "$GITHUB_ENV"
       - name: Build headless compatibility artifact
         id: compat
         uses: ./.github/actions/build-controlled-node-compat
@@ -2293,7 +2550,13 @@ jobs:
   controlled-node-edge-executables:
     name: Edge Controlled-Node Executables (${{ matrix.target }})
     needs: [release_version, macos-unit-tests, macos-remote-desktop-tests]
-    if: (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && needs.release_version.outputs.controlled_node_changed == 'true'
+    if: >-
+      !cancelled()
+      && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+      && needs.release_version.result == 'success'
+      && needs.release_version.outputs.controlled_node_changed == 'true'
+      && (needs.macos-unit-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-unit-tests.result == 'skipped'))
+      && (needs.macos-remote-desktop-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-remote-desktop-tests.result == 'skipped'))
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     env:
@@ -2453,18 +2716,19 @@ jobs:
       && needs.typecheck.result == 'success'
       && needs.secret-scan.result == 'success'
       && needs.unit-tests.result == 'success'
-      && needs.macos-unit-tests.result == 'success'
-      && needs.macos-remote-desktop-tests.result == 'success'
-      && needs.windows-unit-tests.result == 'success'
-      && needs.windows-conpty-tests.result == 'success'
-      && needs.web-tests-unit.result == 'success'
-      && needs.web-tests-components.result == 'success'
-      && needs.web-chat-perf.result == 'success'
-      && needs.server-tests.result == 'success'
-      && needs.server-db-tests.result == 'success'
-      && needs.e2e-tests.result == 'success'
-      && needs.edge-node-tests.result == 'success'
+      && (needs.macos-unit-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-unit-tests.result == 'skipped'))
+      && (needs.macos-remote-desktop-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-remote-desktop-tests.result == 'skipped'))
+      && (needs.windows-unit-tests.result == 'success' || (needs.release_version.outputs.run_windows_tests == 'false' && needs.windows-unit-tests.result == 'skipped'))
+      && (needs.windows-conpty-tests.result == 'success' || (needs.release_version.outputs.run_windows_tests == 'false' && needs.windows-conpty-tests.result == 'skipped'))
+      && (needs.web-tests-unit.result == 'success' || (needs.release_version.outputs.run_web_tests == 'false' && needs.web-tests-unit.result == 'skipped'))
+      && (needs.web-tests-components.result == 'success' || (needs.release_version.outputs.run_web_tests == 'false' && needs.web-tests-components.result == 'skipped'))
+      && (needs.web-chat-perf.result == 'success' || (needs.release_version.outputs.run_web_perf == 'false' && needs.web-chat-perf.result == 'skipped'))
+      && (needs.server-tests.result == 'success' || (needs.release_version.outputs.run_server_tests == 'false' && needs.server-tests.result == 'skipped'))
+      && (needs.server-db-tests.result == 'success' || (needs.release_version.outputs.run_server_tests == 'false' && needs.server-db-tests.result == 'skipped'))
+      && (needs.e2e-tests.result == 'success' || (needs.release_version.outputs.run_e2e_tests == 'false' && needs.e2e-tests.result == 'skipped'))
+      && (needs.edge-node-tests.result == 'success' || (needs.release_version.outputs.run_edge_tests == 'false' && needs.edge-node-tests.result == 'skipped'))
       && needs.release_version.result == 'success'
+      && needs.release_version.outputs.run_docker == 'true'
       && (needs.controlled-node-executables.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-executables.result == 'skipped'))
       && (needs.controlled-node-compat-executable.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-compat-executable.result == 'skipped'))
       && (needs.controlled-node-edge-executables.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-edge-executables.result == 'skipped'))
@@ -2895,73 +3159,62 @@ jobs:
           # before any image provenance or migration checks run.
           test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' imcodes-smoke:test)" = "${{ github.sha }}"
           test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' imcodes-smoke:test)" = "${{ needs.release_version.outputs.app_version }}"
-          docker run --rm --entrypoint test imcodes-smoke:test \
-            -f /app/dist/server/src/db/migrations/099_controlled_node_worker_refresh_status.sql
-          # The persisted status columns and refresh bridge use the
-          # `controlled_worker_refresh_*` schema name (the migration filename
-          # retains the historical `controlled_node_worker` prefix).  Check
-          # the actual runtime symbol rather than the filename prefix; the
-          # previous `controlled_node_worker_refresh` needle made every
-          # otherwise-valid image fail this smoke gate before publication.
-          docker run --rm --entrypoint sh imcodes-smoke:test -lc \
-            "grep -R -q 'controlled_worker_refresh_' /app/dist/server/src"
-          # Override entrypoint to run an import-only check inside the actual
-          # production image. index.ts has an isMain guard so the import
-          # resolves all static deps (including all routes/* modules) without
-          # binding ports or hitting the database. Any ERR_MODULE_NOT_FOUND or
-          # other top-level eval failure surfaces here, before the image ships.
-          docker run --rm --entrypoint node imcodes-smoke:test \
-            -e "import('./dist/server/src/index.js').then(() => { console.log('OK: image loads cleanly'); process.exit(0); }).catch(e => { console.error('FAIL:', e.message); console.error(e.stack); process.exit(1); })"
+          # Container 1: filesystem/binary/manifest verifiers in a single shell invocation.
           docker run --rm \
             -e GITHUB_SHA="${{ needs.release_version.outputs.controlled_node_commit }}" \
             -e IMCODES_BUILD_VERSION="${{ needs.release_version.outputs.controlled_node_version }}" \
-            --entrypoint node imcodes-smoke:test \
-            scripts/node-exe-artifacts.mjs verify-set /app/controlled-node-executables \
-            imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217
-          docker run --rm --entrypoint test imcodes-smoke:test -s /app/controlled-node-executables/release-artifacts-manifest.json
-          docker run --rm --entrypoint node imcodes-smoke:test -e \
-            "const fs=require('node:fs'); const p=JSON.parse(fs.readFileSync('/app/controlled-node-executables/release-provenance.json','utf8')); if(p.sourceCommit!=='${{ needs.release_version.outputs.controlled_node_commit }}'||p.appVersion!=='${{ needs.release_version.outputs.controlled_node_version }}') throw new Error('release provenance mismatch'); console.log('release provenance verified:',p.sourceCommit,p.appVersion)"
-          # Every target, named. This verifier defaults to the WINDOWS target
-          # when none is given, so this final gate -- the last check before the
-          # image ships -- passed on an image containing no macOS component set
-          # at all.
-          docker run --rm --entrypoint node imcodes-smoke:test \
-            scripts/remote-desktop-worker-artifacts.mjs verify \
-            /app/controlled-node-executables "${{ needs.release_version.outputs.controlled_node_version }}" win32 x64
-          for f in aidesk-local-ui.exe aidesk-local-ui.manifest.json THIRD-PARTY-NOTICES.txt; do
-            docker run --rm --entrypoint test imcodes-smoke:test -s "/app/controlled-node-executables/aidesk-local-ui/win32-x64/$f"
-          done
-          for arch in arm64 x64; do
-            docker run --rm --entrypoint node imcodes-smoke:test \
-              scripts/remote-desktop-worker-artifacts.mjs verify \
-              /app/controlled-node-executables "${{ needs.release_version.outputs.controlled_node_version }}" darwin "$arch"
-          done
-          # Linux: worker + manifest, exact entries, executable bit, strict manifest, size, sha256 and release version.
-          docker run --rm --entrypoint node imcodes-smoke:test \
-            scripts/remote-desktop-worker-artifacts.mjs verify \
-            /app/controlled-node-executables "${{ needs.release_version.outputs.controlled_node_version }}" linux x64
-          # Verify desktop release manifests & daemon-runtime manifests are shipped in image, while full installers & daemon-runtime archives are excluded.
+            --entrypoint sh imcodes-smoke:test -lc '
+              set -eu
+              test -f /app/dist/server/src/db/migrations/099_controlled_node_worker_refresh_status.sql
+              grep -R -q "controlled_worker_refresh_" /app/dist/server/src
+              node scripts/node-exe-artifacts.mjs verify-set /app/controlled-node-executables \
+                imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217
+              test -s /app/controlled-node-executables/release-artifacts-manifest.json
+              node scripts/remote-desktop-worker-artifacts.mjs verify \
+                /app/controlled-node-executables "${{ needs.release_version.outputs.controlled_node_version }}" win32 x64
+              for f in aidesk-local-ui.exe aidesk-local-ui.manifest.json THIRD-PARTY-NOTICES.txt; do
+                test -s "/app/controlled-node-executables/aidesk-local-ui/win32-x64/$f"
+              done
+              for arch in arm64 x64; do
+                node scripts/remote-desktop-worker-artifacts.mjs verify \
+                  /app/controlled-node-executables "${{ needs.release_version.outputs.controlled_node_version }}" darwin "$arch"
+              done
+              node scripts/remote-desktop-worker-artifacts.mjs verify \
+                /app/controlled-node-executables "${{ needs.release_version.outputs.controlled_node_version }}" linux x64
+            '
+          # Container 2: consolidated Node runtime import, release provenance, desktop/daemon-runtime manifests, and windows-transition checks.
           docker run --rm \
             -e IMCODES_BUILD_VERSION="${{ needs.release_version.outputs.controlled_node_version }}" \
             -e SOURCE_COMMIT="${{ needs.release_version.outputs.controlled_node_commit }}" \
             --entrypoint node imcodes-smoke:test -e "
             const fs = require('node:fs');
             const path = require('node:path');
-            const root = '/app/controlled-node-executables';
-            if (fs.existsSync(path.join(root, 'installers'))) {
-              throw new Error('full desktop installers must not be baked into server Docker image');
-            }
-            const drDir = path.join(root, 'daemon-runtime');
-            if (fs.existsSync(drDir)) {
-              for (const entry of fs.readdirSync(drDir)) {
-                if (entry.endsWith('.tar.gz') || entry.endsWith('.zip')) {
-                  throw new Error('daemon-runtime archive must not be baked into server Docker image: ' + entry);
-                }
-              }
-            }
-            import('/app/dist/shared/desktop-release-manifest.js').then((mod) => {
+            (async () => {
+              await import('./dist/server/src/index.js');
+              console.log('OK: image loads cleanly');
+
               const expectedVer = process.env.IMCODES_BUILD_VERSION;
               const expectedSha = process.env.SOURCE_COMMIT;
+              const root = '/app/controlled-node-executables';
+              const prov = JSON.parse(fs.readFileSync(path.join(root, 'release-provenance.json'), 'utf8'));
+              if (prov.sourceCommit !== expectedSha || prov.appVersion !== expectedVer) {
+                throw new Error('release provenance mismatch');
+              }
+              console.log('release provenance verified:', prov.sourceCommit, prov.appVersion);
+
+              if (fs.existsSync(path.join(root, 'installers'))) {
+                throw new Error('full desktop installers must not be baked into server Docker image');
+              }
+              const drDir = path.join(root, 'daemon-runtime');
+              if (fs.existsSync(drDir)) {
+                for (const entry of fs.readdirSync(drDir)) {
+                  if (entry.endsWith('.tar.gz') || entry.endsWith('.zip')) {
+                    throw new Error('daemon-runtime archive must not be baked into server Docker image: ' + entry);
+                  }
+                }
+              }
+
+              const mod = await import('/app/dist/shared/desktop-release-manifest.js');
               const releaseArtifacts = JSON.parse(fs.readFileSync(path.join(root, 'release-artifacts-manifest.json'), 'utf8'));
               const targets = ['linux-x64', 'darwin-arm64', 'darwin-x64', 'win32-x64'];
               for (const t of targets) {
@@ -2989,27 +3242,23 @@ jobs:
                 if (!merged.targets[t]) throw new Error('merged manifest missing target: ' + t);
               }
               console.log('Verified desktop-release*.manifest.json, daemon-runtime manifests, release-artifacts-manifest.json, and archive/installers exclusion in image');
-            }).catch((err) => { console.error(err); process.exit(1); });
-            "
-          docker run --rm --entrypoint node imcodes-smoke:test -e "
-            const fs = require('node:fs');
-            const path = require('node:path');
-            const root = '/app/controlled-node-executables/windows-transition';
-            const pinned = JSON.parse(fs.readFileSync('/app/dist/shared/windows-transition-release.json', 'utf8'));
-            for (const [relPath, spec] of Object.entries(pinned.files)) {
-              const p = path.join(root, ...relPath.split('/'));
-              const st = fs.lstatSync(p);
-              if (!st.isFile() || st.isSymbolicLink() || st.size !== spec.sizeBytes) {
-                throw new Error('windows-transition file missing/size mismatch: ' + relPath);
+
+              const wtRoot = '/app/controlled-node-executables/windows-transition';
+              const pinned = JSON.parse(fs.readFileSync('/app/dist/shared/windows-transition-release.json', 'utf8'));
+              for (const [relPath, spec] of Object.entries(pinned.files)) {
+                const p = path.join(wtRoot, ...relPath.split('/'));
+                const st = fs.lstatSync(p);
+                if (!st.isFile() || st.isSymbolicLink() || st.size !== spec.sizeBytes) {
+                  throw new Error('windows-transition file missing/size mismatch: ' + relPath);
+                }
               }
-            }
-            import('/app/dist/server/src/services/windows-controlled-node-transition.js').then(async (mod) => {
-              const cfg = mod.parseWindowsTransitionConfig({});
+              const wtMod = await import('/app/dist/server/src/services/windows-controlled-node-transition.js');
+              const cfg = wtMod.parseWindowsTransitionConfig({});
               if (!cfg.enabled || cfg.configInvalid || cfg.minVersion !== pinned.minVersion || cfg.targetVersion !== pinned.targetVersion) {
                 throw new Error('invalid default windows transition config: ' + JSON.stringify(cfg));
               }
               const winSpec = pinned.files['imcodes-node.exe'];
-              const res = await mod.verifyWindowsTransitionalBundle(root, pinned.targetVersion, {
+              const res = await wtMod.verifyWindowsTransitionalBundle(wtRoot, pinned.targetVersion, {
                 abiProfile: 'modern',
                 version: pinned.version,
                 sha256: winSpec.sha256,
@@ -3020,7 +3269,8 @@ jobs:
                 throw new Error('verifyWindowsTransitionalBundle failed inside image: ' + JSON.stringify(res));
               }
               console.log('Verified baked windows-transition bundle inside image:', pinned.version);
-            }).catch((err) => { console.error(err); process.exit(1); });
+              process.exit(0);
+            })().catch((err) => { console.error(err); process.exit(1); });
             "
 
       - name: Push verified image
@@ -3034,8 +3284,15 @@ jobs:
             tag="${tag%"${tag##*[![:space:]]}"}"
             [ -n "$tag" ] || continue
             pushed_tags+=("$tag")
+          done
+          if [ "${#pushed_tags[@]}" -eq 0 ]; then
+            echo "No Docker tags resolved for push" >&2
+            exit 1
+          fi
+          push_local_tag() {
+            local tag="$1"
             docker tag imcodes-smoke:test "$tag"
-            pushed=0
+            local pushed=0
             for attempt in 1 2 3; do
               if docker push "$tag"; then
                 pushed=1
@@ -3046,22 +3303,36 @@ jobs:
                 sleep $((attempt * 5))
               fi
             done
-            if [ "$pushed" -ne 1 ]; then
-              echo "docker push failed for ${tag} after 3 attempts" >&2
-              exit 1
-            fi
-          done
-          if [ "${#pushed_tags[@]}" -eq 0 ]; then
-            echo "No Docker tags resolved for push" >&2
+            [ "$pushed" -eq 1 ]
+          }
+          first_tag="${pushed_tags[0]}"
+          if ! push_local_tag "$first_tag"; then
+            echo "docker push failed for ${first_tag} after 3 attempts" >&2
             exit 1
           fi
-          first_tag="${pushed_tags[0]}"
           digest="$(docker inspect --format '{{range .RepoDigests}}{{.}}{{"\n"}}{{end}}' "$first_tag" \
             | awk -v repo="${IMAGE}@" 'index($0, repo) == 1 { sub(/^.*@/, ""); print; exit }')"
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "Failed to resolve pushed image digest from RepoDigests for ${first_tag}: '${digest}'" >&2
             exit 1
           fi
+          for tag in "${pushed_tags[@]:1}"; do
+            tagged=0
+            for attempt in 1 2; do
+              if docker buildx imagetools create -t "$tag" "${IMAGE}@${digest}"; then
+                tagged=1
+                break
+              fi
+              sleep $((attempt * 2))
+            done
+            if [ "$tagged" -ne 1 ]; then
+              echo "::warning::imagetools create failed for ${tag}; falling back to docker push" >&2
+              if ! push_local_tag "$tag"; then
+                echo "docker push failed for ${tag} after 3 attempts" >&2
+                exit 1
+              fi
+            fi
+          done
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
 
       - name: Write immutable release metadata
@@ -3102,6 +3373,165 @@ jobs:
             git push origin "$GIT_TAG"
           fi
 
+  # ── Publish controlled-node R2 & GitHub Release artifacts (parallel with docker) ──
+
+  publish-controlled-node-artifacts:
+    name: Publish Controlled-Node Artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [release_version, controlled-node-executables, controlled-node-compat-executable, controlled-node-edge-executables]
+    if: >-
+      !cancelled()
+      && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+      && needs.release_version.result == 'success'
+      && needs.release_version.outputs.controlled_node_changed == 'true'
+      && needs.controlled-node-executables.result == 'success'
+      && needs.controlled-node-compat-executable.result == 'success'
+      && needs.controlled-node-edge-executables.result == 'success'
+    permissions:
+      contents: write
+    env:
+      CONTROLLED_NODE_RELEASE_TAG: controlled-node-v${{ needs.release_version.outputs.app_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION_PRIMARY }}
+      - name: Download controlled-node executables
+        uses: actions/download-artifact@v4
+        with:
+          pattern: controlled-node-*
+          path: server/controlled-node-artifacts
+          merge-multiple: true
+      - name: Restore executable bits actions/download-artifact drops
+        run: |
+          set -euo pipefail
+          find server/controlled-node-artifacts -type f \
+            ! -name '*.json' ! -name '*.zip' ! -name '*.dmg' ! -name '*.dll' ! -name '*.cat' \
+            ! -name '*.deb' ! -name '*.pkg' ! -name '*.iss' ! -name '*.ps1' ! -name '*.cmd' ! -name '*.txt' \
+            ! -name '*.tar.gz' \
+            -exec chmod +x {} +
+      - name: Verify controlled-node executable set
+        env:
+          IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          node scripts/node-exe-artifacts.mjs verify-set server/controlled-node-artifacts \
+            imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217
+      - name: Verify native artifacts came from this exact source revision
+        env:
+          RELEASE_COMMIT: ${{ github.sha }}
+          RELEASE_VERSION: ${{ needs.release_version.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          glibc217_id="$(node -p "require('./shared/controlled-node-abi-profiles.json').GLIBC217.id")"
+          platforms=(linux macos windows "$glibc217_id")
+          for platform in "${platforms[@]}"; do
+            marker="server/controlled-node-artifacts/source-commit-${platform}.txt"
+            [ -f "$marker" ] || { echo "::error::missing $marker" >&2; exit 1; }
+            actual="$(tr -d '\r\n' < "$marker")"
+            [ "$actual" = "$RELEASE_COMMIT" ] || {
+              echo "::error::${platform} artifact was built from ${actual}, expected ${RELEASE_COMMIT}" >&2
+              exit 1
+            }
+          done
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const crypto = require('node:crypto');
+          const root = 'server/controlled-node-artifacts';
+          const files = [];
+          function visit(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) visit(full);
+              else if (entry.name.endsWith('.manifest.json')) {
+                files.push({
+                  path: path.relative(root, full).replaceAll(path.sep, '/'),
+                  sha256: crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex'),
+                });
+              }
+            }
+          }
+          visit(root);
+          files.sort((a, b) => a.path.localeCompare(b.path));
+          if (files.length < 5) throw new Error(`expected all platform manifests, found ${files.length}`);
+          fs.writeFileSync(path.join(root, 'release-provenance.json'), `${JSON.stringify({
+            schemaVersion: 1,
+            sourceCommit: process.env.RELEASE_COMMIT,
+            appVersion: process.env.RELEASE_VERSION,
+            manifestFiles: files,
+          }, null, 2)}\n`);
+          NODE
+      - name: Verify remote-desktop worker artifacts for every target
+        env:
+          IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          node scripts/remote-desktop-worker-artifacts.mjs verify \
+            server/controlled-node-artifacts "$IMCODES_BUILD_VERSION" win32 x64
+          node scripts/aidesk-ui-artifact.mjs verify \
+            server/controlled-node-artifacts/aidesk-local-ui/win32-x64 win32 x64 "$IMCODES_BUILD_VERSION"
+          test -s server/controlled-node-artifacts/aidesk-local-ui/win32-x64/THIRD-PARTY-NOTICES.txt
+          for arch in arm64 x64; do
+            node scripts/remote-desktop-worker-artifacts.mjs verify \
+              server/controlled-node-artifacts "$IMCODES_BUILD_VERSION" darwin "$arch"
+          done
+          node scripts/remote-desktop-worker-artifacts.mjs verify \
+            server/controlled-node-artifacts "$IMCODES_BUILD_VERSION" linux x64
+      - name: Verify daemon-runtime bundles for every desktop target
+        env:
+          IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          targets=(linux-x64 darwin-arm64 darwin-x64 win32-x64)
+          for target in "${targets[@]}"; do
+            node scripts/daemon-runtime-artifacts.mjs verify \
+              "server/controlled-node-artifacts/daemon-runtime/daemon-runtime-${target}.manifest.json" \
+              --expected-version "$IMCODES_BUILD_VERSION"
+          done
+      - name: Generate controlled-node release artifacts manifest and stage flat release assets
+        env:
+          IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          node scripts/generate-controlled-node-manifest.mjs \
+            server/controlled-node-artifacts \
+            --version "$IMCODES_BUILD_VERSION" \
+            --stage-dir dist-controlled-node-release
+          files=(
+            "desktop-release.manifest.json"
+            "desktop-release-linux-x64.manifest.json"
+            "desktop-release-darwin-arm64.manifest.json"
+            "desktop-release-darwin-x64.manifest.json"
+            "desktop-release-win32-x64.manifest.json"
+            "imcodes-desktop-${IMCODES_BUILD_VERSION}-linux-amd64.deb"
+            "imcodes-desktop-${IMCODES_BUILD_VERSION}-linux-x64.sh"
+            "imcodes-desktop-${IMCODES_BUILD_VERSION}-darwin-arm64.pkg"
+            "imcodes-desktop-${IMCODES_BUILD_VERSION}-darwin-x64.pkg"
+            "imcodes-desktop-${IMCODES_BUILD_VERSION}-win32-x64.exe"
+          )
+          for f in "${files[@]}"; do
+            test -s "dist-controlled-node-release/$f"
+          done
+          test -s "server/controlled-node-artifacts/desktop-release.manifest.json"
+      - name: Package slim controlled-node image bundle
+        id: slim_bundle
+        run: |
+          set -euo pipefail
+          BUNDLE_JSON="$(node scripts/controlled-node-image-bundle.mjs package \
+            --artifacts-dir server/controlled-node-artifacts \
+            --out controlled-node-image-bundle.tar.gz)"
+          echo "Packaged slim bundle: $BUNDLE_JSON"
+          BUNDLE_JSON="$BUNDLE_JSON" node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(process.env.BUNDLE_JSON);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+              `bundle_path=${data.bundlePath}`,
+              `bundle_sha256=${data.sha256}`,
+              `bundle_size_bytes=${data.sizeBytes}`,
+            ].join("\n") + "\n");
+          '
       - name: Sync controlled-node artifacts to R2 (optional)
         id: controlled_node_r2
         if: ${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' }}
@@ -3293,7 +3723,17 @@ jobs:
     timeout-minutes: 30
     needs: [lint, typecheck, secret-scan, unit-tests, web-tests-unit, web-tests-components, server-tests, e2e-tests, release_version]
     if: >-
-      (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/dev')
+      !cancelled()
+      && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/dev')
+      && needs.lint.result == 'success'
+      && needs.typecheck.result == 'success'
+      && needs.secret-scan.result == 'success'
+      && needs.unit-tests.result == 'success'
+      && needs.release_version.result == 'success'
+      && (needs.web-tests-unit.result == 'success' || (needs.release_version.outputs.run_web_tests == 'false' && needs.web-tests-unit.result == 'skipped'))
+      && (needs.web-tests-components.result == 'success' || (needs.release_version.outputs.run_web_tests == 'false' && needs.web-tests-components.result == 'skipped'))
+      && (needs.server-tests.result == 'success' || (needs.release_version.outputs.run_server_tests == 'false' && needs.server-tests.result == 'skipped'))
+      && (needs.e2e-tests.result == 'success' || (needs.release_version.outputs.run_e2e_tests == 'false' && needs.e2e-tests.result == 'skipped'))
       && (github.event_name == 'workflow_dispatch' || needs.release_version.outputs.android_changed == 'true')
     permissions:
       contents: write

@@ -726,11 +726,12 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     const hasParallelWave1Start = (wfJobs: Record<string, { needs?: string | string[] }>) => {
       const unitNeeds = asNeeds(wfJobs['macos-unit-tests']?.needs);
       const rdNeeds = asNeeds(wfJobs['macos-remote-desktop-tests']?.needs);
-      return unitNeeds.length === 0 && rdNeeds.length === 0;
+      const allowedWave1Deps = (deps: string[]) => deps.every((dep) => dep === 'release_version');
+      return allowedWave1Deps(unitNeeds) && allowedWave1Deps(rdNeeds);
     };
     expect(hasParallelWave1Start(jobs)).toBe(true);
-    expect(asNeeds(macUnit.needs)).toEqual([]);
-    expect(asNeeds(macRdTests.needs)).toEqual([]);
+    expect(asNeeds(macUnit.needs)).toEqual(['release_version']);
+    expect(asNeeds(macRdTests.needs)).toEqual(['release_version']);
     // Counterexample: serializing macos-unit-tests behind macos-remote-desktop-tests still yields an acyclic graph,
     // so only an explicit Wave-1 needs check catches the lost simultaneous 3-VM start.
     expect(hasParallelWave1Start({
@@ -1043,8 +1044,243 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
     const macPkgRun = cneSteps.find((s) => (s.name ?? '').includes('macOS .pkg installer'))?.run ?? '';
     expect(macPkgRun).toContain('build_pids+=("$!")');
+    expect(macPkgRun).toContain('smoke_pids+=("$!")');
     expect(macPkgRun).toContain('notary_pids+=("$!")');
     expect(macPkgRun.indexOf('sign-pkg "$PKG"')).toBeLessThan(macPkgRun.indexOf('notarize "$PKG"'));
+  });
+
+  it('computes dev-only path gating flags fail-open in release_version, gates downstream jobs safely, and parallelizes R2/GH release with consolidated Docker smoke', async () => {
+    const workflow = ci();
+    const jobs = workflow.jobs;
+    const versionStep = jobs.release_version!.steps.find((s) => (s as { id?: string }).id === 'version');
+    expect(versionStep?.run).toBeTruthy();
+
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-ci-path-gate-'));
+    let remoteCtrlHash = '';
+    const server = createServer((req, res) => {
+      if (req.url === '/ctrl/meta.json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          schemaVersion: 1,
+          inputHash: remoteCtrlHash,
+          version: '2026.12.1-dev.1',
+          sourceCommit: 'b'.repeat(40),
+          bundleFilename: 'controlled-node-image-bundle.tar.gz',
+          bundleSha256: 'c'.repeat(64),
+          bundleSizeBytes: 12345,
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolvePromise) => server.listen(0, '127.0.0.1', () => resolvePromise()));
+    const addr = server.address();
+    const baseUrl = typeof addr === 'object' && addr ? `http://127.0.0.1:${addr.port}` : '';
+
+    try {
+      const repo = join(dir, 'repo');
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      mkdirSync(join(repo, 'shared'), { recursive: true });
+      mkdirSync(join(repo, 'web', 'src'), { recursive: true });
+      mkdirSync(join(repo, 'web', 'test'), { recursive: true });
+      mkdirSync(join(repo, 'server', 'src'), { recursive: true });
+      mkdirSync(join(repo, 'apps', 'pc-app', 'src'), { recursive: true });
+      mkdirSync(join(repo, 'scripts'), { recursive: true });
+      mkdirSync(join(repo, '.github', 'workflows'), { recursive: true });
+      copyFileSync(join(REPO_ROOT, 'scripts', 'controlled-node-inputs-hash.mjs'), join(repo, 'scripts', 'controlled-node-inputs-hash.mjs'));
+      copyFileSync(join(REPO_ROOT, 'scripts', 'android-inputs-hash.mjs'), join(repo, 'scripts', 'android-inputs-hash.mjs'));
+
+      const git = (args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+      git(['init']);
+      git(['config', 'user.email', 'test@example.com']);
+      git(['config', 'user.name', 'Test']);
+      writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+      writeFileSync(join(repo, 'shared', 's.ts'), 'export const s = 1;\n');
+      writeFileSync(join(repo, 'web', 'src', 'app.tsx'), 'export const w = 1;\n');
+      writeFileSync(join(repo, 'web', 'test', 'app.test.ts'), 'export const wt = 1;\n');
+      writeFileSync(join(repo, 'server', 'src', 'index.ts'), 'export const sv = 1;\n');
+      writeFileSync(join(repo, 'apps', 'pc-app', 'src', 'main.ts'), 'export const pc = 1;\n');
+      writeFileSync(join(repo, '.github', 'workflows', 'ci.yml'), 'name: CI\n');
+      git(['add', '.']);
+      git(['commit', '-m', 'base']);
+      const baseSha = git(['rev-parse', 'HEAD']);
+      const { computeControlledNodeInputsHash } = await import('../scripts/controlled-node-inputs-hash.mjs');
+      remoteCtrlHash = computeControlledNodeInputsHash({ repoRoot: repo });
+
+      const evalOutputs = async (params: { ref: string; eventName: string; before: string; sha: string }) => {
+        const out = join(dir, `out-${Math.random().toString(36).slice(2)}.txt`);
+        writeFileSync(out, '');
+        await execFile('bash', ['--noprofile', '--norc', '-c', versionStep!.run!], {
+          cwd: repo,
+          env: {
+            ...process.env,
+            GITHUB_ACTIONS: '',
+            GITHUB_REF: params.ref,
+            GITHUB_EVENT_NAME: params.eventName,
+            GITHUB_EVENT_BEFORE: params.before,
+            GITHUB_SHA: params.sha,
+            GITHUB_RUN_NUMBER: '42',
+            GITHUB_OUTPUT: out,
+            CONTROLLED_NODE_COMPARE_URL_OVERRIDE: `${baseUrl}/ctrl/meta.json`,
+            ANDROID_COMPARE_URL_OVERRIDE: `${baseUrl}/missing-android.json`,
+          },
+        });
+        const outputs: Record<string, string> = {};
+        for (const line of readFileSync(out, 'utf8').trim().split('\n')) {
+          const eq = line.indexOf('=');
+          if (eq > 0) outputs[line.slice(0, eq)] = line.slice(eq + 1);
+        }
+        return outputs;
+      };
+
+      const ALL_RUN_KEYS = [
+        'run_macos_tests',
+        'run_windows_tests',
+        'run_windows_ui_tests',
+        'run_edge_tests',
+        'run_web_tests',
+        'run_web_perf',
+        'run_server_tests',
+        'run_e2e_tests',
+        'run_preview_smoke',
+        'run_embedding_tests',
+        'run_docker',
+        'run_npm_publish',
+      ] as const;
+
+      // 1. web/src/-only dev push skips OS/Edge/Server/Preview/Embedding/npm publish while running Web/Perf/E2E/Docker.
+      writeFileSync(join(repo, 'web', 'src', 'app.tsx'), 'export const w = 2;\n');
+      git(['add', '.']);
+      git(['commit', '-m', 'web src change']);
+      const webSrcSha = git(['rev-parse', 'HEAD']);
+      const webSrcRes = await evalOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: baseSha, sha: webSrcSha });
+      expect(webSrcRes.run_web_tests).toBe('true');
+      expect(webSrcRes.run_web_perf).toBe('true');
+      expect(webSrcRes.run_e2e_tests).toBe('true');
+      expect(webSrcRes.run_docker).toBe('true');
+      expect(webSrcRes.run_macos_tests).toBe('false');
+      expect(webSrcRes.run_windows_tests).toBe('false');
+      expect(webSrcRes.run_windows_ui_tests).toBe('false');
+      expect(webSrcRes.run_edge_tests).toBe('false');
+      expect(webSrcRes.run_server_tests).toBe('false');
+      expect(webSrcRes.run_preview_smoke).toBe('false');
+      expect(webSrcRes.run_embedding_tests).toBe('false');
+      expect(webSrcRes.run_npm_publish).toBe('false');
+
+      // 2. apps/pc-app/-only dev push skips all optional heavy suites and Docker/npm publish.
+      writeFileSync(join(repo, 'apps', 'pc-app', 'src', 'main.ts'), 'export const pc = 2;\n');
+      git(['add', '.']);
+      git(['commit', '-m', 'pc-app only']);
+      const pcAppSha = git(['rev-parse', 'HEAD']);
+      const pcAppRes = await evalOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: webSrcSha, sha: pcAppSha });
+      for (const k of ALL_RUN_KEYS) {
+        expect(pcAppRes[k], `pc-app-only should set ${k}=false`).toBe('false');
+      }
+
+      // 3. server/-only dev push runs Server + E2E + Docker while skipping OS/Edge/Web/Perf/npm publish.
+      writeFileSync(join(repo, 'server', 'src', 'index.ts'), 'export const sv = 2;\n');
+      git(['add', '.']);
+      git(['commit', '-m', 'server only']);
+      const serverSha = git(['rev-parse', 'HEAD']);
+      const serverRes = await evalOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: pcAppSha, sha: serverSha });
+      expect(serverRes.run_server_tests).toBe('true');
+      expect(serverRes.run_e2e_tests).toBe('true');
+      expect(serverRes.run_docker).toBe('true');
+      expect(serverRes.run_macos_tests).toBe('false');
+      expect(serverRes.run_windows_tests).toBe('false');
+      expect(serverRes.run_windows_ui_tests).toBe('false');
+      expect(serverRes.run_edge_tests).toBe('false');
+      expect(serverRes.run_web_tests).toBe('false');
+      expect(serverRes.run_web_perf).toBe('false');
+      expect(serverRes.run_preview_smoke).toBe('false');
+      expect(serverRes.run_embedding_tests).toBe('false');
+      expect(serverRes.run_npm_publish).toBe('false');
+
+      // 4. Fail-open on unreachable before SHA, zero before SHA, master push, workflow_dispatch, and pull_request.
+      for (const scenario of [
+        { ref: 'refs/heads/dev', eventName: 'push', before: 'd'.repeat(40), sha: serverSha },
+        { ref: 'refs/heads/dev', eventName: 'push', before: '0'.repeat(40), sha: serverSha },
+        { ref: 'refs/heads/master', eventName: 'push', before: pcAppSha, sha: serverSha },
+        { ref: 'refs/heads/main', eventName: 'push', before: pcAppSha, sha: serverSha },
+        { ref: 'refs/heads/dev', eventName: 'workflow_dispatch', before: pcAppSha, sha: serverSha },
+        { ref: 'refs/pull/42/merge', eventName: 'pull_request', before: pcAppSha, sha: serverSha },
+      ]) {
+        const res = await evalOutputs(scenario);
+        for (const k of ALL_RUN_KEYS) {
+          expect(res[k], `${scenario.eventName}@${scenario.ref} (${scenario.before.slice(0, 6)}) must fail-open ${k}=true`).toBe('true');
+        }
+      }
+
+      // 5. shared/ change and ci.yml change conservatively enable all affected suites.
+      writeFileSync(join(repo, 'shared', 's.ts'), 'export const s = 2;\n');
+      git(['add', '.']);
+      git(['commit', '-m', 'shared change']);
+      const sharedSha = git(['rev-parse', 'HEAD']);
+      const sharedRes = await evalOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: serverSha, sha: sharedSha });
+      for (const k of ['run_macos_tests', 'run_windows_tests', 'run_windows_ui_tests', 'run_edge_tests', 'run_web_tests', 'run_web_perf', 'run_server_tests', 'run_e2e_tests', 'run_preview_smoke', 'run_docker', 'run_npm_publish'] as const) {
+        expect(sharedRes[k], `shared change should enable ${k}`).toBe('true');
+      }
+
+      writeFileSync(join(repo, '.github', 'workflows', 'ci.yml'), 'name: CI updated\n');
+      git(['add', '.']);
+      git(['commit', '-m', 'ci.yml change']);
+      const ciSha = git(['rev-parse', 'HEAD']);
+      const ciRes = await evalOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: sharedSha, sha: ciSha });
+      for (const k of ALL_RUN_KEYS) {
+        expect(ciRes[k], `ci.yml change must enable ${k}`).toBe('true');
+      }
+    } finally {
+      await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 6. Verify skipped-safe fail-closed job if: conditions, parallel publish job, caches, and Docker consolidations.
+    const evalSkippedGate = (runFlag: 'true' | 'false', depResult: 'success' | 'skipped' | 'failure' | 'cancelled') =>
+      depResult === 'success' || (runFlag === 'false' && depResult === 'skipped');
+    expect(evalSkippedGate('false', 'skipped')).toBe(true);
+    expect(evalSkippedGate('true', 'skipped')).toBe(false);
+    expect(evalSkippedGate('false', 'failure')).toBe(false);
+    expect(evalSkippedGate('false', 'cancelled')).toBe(false);
+
+    for (const gatedJob of ['controlled-node-executables', 'controlled-node-edge-executables', 'docker', 'publish'] as const) {
+      const expr = jobs[gatedJob]!.if ?? '';
+      expect(expr).toContain('!cancelled()');
+      expect(expr).toContain("(needs.macos-unit-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-unit-tests.result == 'skipped'))");
+      expect(expr).toContain("(needs.macos-remote-desktop-tests.result == 'success' || (needs.release_version.outputs.run_macos_tests == 'false' && needs.macos-remote-desktop-tests.result == 'skipped'))");
+      expect(expr).not.toContain('always()');
+    }
+
+    const androidIf = jobs['android-release']!.if ?? '';
+    expect(androidIf).toContain('!cancelled()');
+    expect(androidIf).toContain("(needs.web-tests-unit.result == 'success' || (needs.release_version.outputs.run_web_tests == 'false' && needs.web-tests-unit.result == 'skipped'))");
+    expect(androidIf).toContain("(needs.server-tests.result == 'success' || (needs.release_version.outputs.run_server_tests == 'false' && needs.server-tests.result == 'skipped'))");
+
+    const pubArt = jobs['publish-controlled-node-artifacts']!;
+    expect(pubArt.needs).toEqual([
+      'release_version',
+      'controlled-node-executables',
+      'controlled-node-compat-executable',
+      'controlled-node-edge-executables',
+    ]);
+    expect(pubArt.needs).not.toContain('docker');
+
+    const cneSteps = jobs['controlled-node-executables']!.steps;
+    const compatSteps = jobs['controlled-node-compat-executable']!.steps;
+    expect(cneSteps.some((s) => s.uses === 'actions/cache@v4' && String(s.with?.path ?? '').includes('imcodes-node-exe-cache'))).toBe(true);
+    expect(cneSteps.some((s) => (s.run ?? '').includes('NODE_EXE_CACHE='))).toBe(true);
+    expect(compatSteps.some((s) => s.uses === 'actions/cache@v4' && String(s.with?.path ?? '').includes('imcodes-node-exe-cache'))).toBe(true);
+    expect(compatSteps.some((s) => (s.run ?? '').includes('NODE_EXE_CACHE='))).toBe(true);
+    expect(cneSteps.some((s) => s.uses === 'actions/cache@v4' && String(s.with?.path ?? '').includes('ocu-legacy'))).toBe(true);
+
+    const dockerSmokeRun = jobs.docker!.steps.find((s) => s.name === 'Container startup smoke test')?.run ?? '';
+    const dockerRunCount = (dockerSmokeRun.match(/docker run --rm\b/gu) ?? []).length;
+    expect(dockerRunCount).toBeGreaterThanOrEqual(1);
+    expect(dockerRunCount).toBeLessThanOrEqual(2);
+
+    const dockerPushRun = jobs.docker!.steps.find((s) => s.name === 'Push verified image')?.run ?? '';
+    expect(dockerPushRun).toContain('docker buildx imagetools create -t "$tag" "${IMAGE}@${digest}"');
+    expect(dockerPushRun).toContain('docker push "$tag"');
   });
 
   it('computes release_version.outputs.android_changed fail-open while skipping android-release on unrelated dev pushes', async () => {
