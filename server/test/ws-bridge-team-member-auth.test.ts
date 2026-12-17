@@ -372,7 +372,9 @@ describe('WsBridge team member vs admin vs owner authorization', () => {
     expect(internalBridge.standardGroupBrowserRoles.get(raceWs as never)).toBe('admin');
 
     let resolveFirstRole!: (role: 'admin' | 'member' | null) => void;
+    let rejectFirstRole!: (err: Error) => void;
     let resolveSecondRole!: (role: 'admin' | 'member' | null) => void;
+    let rejectSecondRole!: (err: Error) => void;
     let roleCallIndex = 0;
 
     const controlledDb = {
@@ -382,9 +384,14 @@ describe('WsBridge team member vs admin vs owner authorization', () => {
         if (normalized.includes('from machine_groups') && normalized.includes('join team_members')) {
           roleCallIndex += 1;
           const idx = roleCallIndex;
-          const role = await new Promise<'admin' | 'member' | null>((resolve) => {
-            if (idx === 1) resolveFirstRole = resolve;
-            else resolveSecondRole = resolve;
+          const role = await new Promise<'admin' | 'member' | null>((resolve, reject) => {
+            if (idx === 1) {
+              resolveFirstRole = resolve;
+              rejectFirstRole = reject;
+            } else {
+              resolveSecondRole = resolve;
+              rejectSecondRole = reject;
+            }
           });
           return role ? ({ role } as T) : null;
         }
@@ -462,9 +469,44 @@ describe('WsBridge team member vs admin vs owner authorization', () => {
     expect(raceWs.closed).toBe(false);
     expect(internalBridge.standardGroupBrowserRoles.get(raceWs as never)).toBe('member');
 
-    // Disconnect clears epoch tracking cleanly
-    raceWs.close();
+    // Verify stale query rejection AFTER newer revalidation succeeds neither closes socket nor fails latest state
+    roleCallIndex = 0;
+    const staleThrowing = bridge.revalidateStandardBrowserSockets('race-user', controlledDb);
     await flushAsync();
+    const newerSuccess = bridge.revalidateStandardBrowserSockets('race-user', controlledDb);
+    await flushAsync();
+
+    resolveSecondRole('member');
+    await newerSuccess;
+    expect(raceWs.closed).toBe(false);
+    expect(internalBridge.standardGroupBrowserRoles.get(raceWs as never)).toBe('member');
+
+    rejectFirstRole(new Error('stale_db_timeout'));
+    await expect(staleThrowing).resolves.toBeUndefined();
+    expect(raceWs.closed).toBe(false);
+    expect(internalBridge.standardGroupBrowserRoles.get(raceWs as never)).toBe('member');
+
+    // Ordinary collaboration continues to work after stale rejection is ignored
+    daemon.sent.length = 0;
+    raceWs.emit('message', JSON.stringify({
+      type: 'session.send',
+      sessionName: 'deck_proj_brain',
+      text: 'still alive after stale error',
+      commandId: 'race-send-2',
+    }));
+    await flushAsync();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(daemon.sentJson.some((m) => m.type === 'session.send' && m.commandId === 'race-send-2')).toBe(true);
+
+    // Latest query failure still fails closed and closes candidate sockets
+    roleCallIndex = 0;
+    const latestFailing = bridge.revalidateStandardBrowserSockets('race-user', controlledDb);
+    await flushAsync();
+    rejectFirstRole(new Error('latest_db_failure'));
+    await expect(latestFailing).rejects.toThrow('latest_db_failure');
+    expect(raceWs.closed).toBe(true);
+    expect(raceWs.closeCode).toBe(1008);
+    expect(raceWs.closeReason).toBe('machine_group_revalidation_failed');
     expect(internalBridge.standardGroupLatestRevalidationEpochByUser.has('race-user')).toBe(false);
   });
 

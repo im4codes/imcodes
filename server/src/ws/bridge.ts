@@ -10159,13 +10159,17 @@ export class WsBridge {
       try {
         access = await resolveServerWebSocketAccess(activeDb, this.serverId, uid);
       } catch (err) {
-        logger.warn({ err, serverId: this.serverId, userId: uid }, 'Standard browser WS revalidation failed; fencing candidate sockets');
-        if (firstFailure === null) firstFailure = err;
-        for (const entry of candidates) {
-          if (entry.userId !== uid) continue;
-          if (this.browserUserIds.get(entry.ws) !== uid) continue;
-          this.cleanupBrowserSocket(entry.ws);
-          try { entry.ws.close(1008, 'machine_group_revalidation_failed'); } catch { /* ignore */ }
+        if (this.standardGroupLatestRevalidationEpochByUser.get(uid) === requestEpoch) {
+          logger.warn({ err, serverId: this.serverId, userId: uid }, 'Standard browser WS revalidation failed; fencing candidate sockets');
+          if (firstFailure === null) firstFailure = err;
+          for (const entry of candidates) {
+            if (entry.userId !== uid) continue;
+            if (!this.browserSockets.has(entry.ws)) continue;
+            if (this.browserUserIds.get(entry.ws) !== uid) continue;
+            if ((this.standardGroupSocketRoleEpochs.get(entry.ws) ?? 0) > requestEpoch) continue;
+            this.cleanupBrowserSocket(entry.ws);
+            try { entry.ws.close(1008, 'machine_group_revalidation_failed'); } catch { /* ignore */ }
+          }
         }
         continue;
       } finally {
