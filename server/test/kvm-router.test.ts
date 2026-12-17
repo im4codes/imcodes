@@ -990,14 +990,18 @@ describe('WsBridge AIKVM integration', () => {
       expect(router.activeViewerCount()).toBe(1);
       sendAllowed = true;
 
-      // 2c) Failed STOP send on live Edge keeps retryable cleanup, deletes viewer route (no frames pushed), and delivers STOP on retry
+      // 2c) Failed STOP send on live Edge keeps retryable cleanup, deletes viewer route (no frames pushed),
+      //     survives repeated send failure, and delivers STOP cleanly on retry (with requestId + Edge receipt, without requestId, and at full capacity)
       const retryWs = new MockWs();
       await router.handleBrowser(retryWs as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v-retry-stop', requestId: 'req-retry-start' });
       const retryViewerId = daemonSent.findLast((d) => d.msg.type === KVM_MSG.START)?.msg.viewerId as string;
       sendAllowed = false;
       daemonSent.length = 0;
+      browserSent.set(retryWs, []);
       await router.handleBrowser(retryWs as never, 'owner-1', { type: KVM_MSG.STOP, viewerId: 'v-retry-stop', requestId: 'req-retry-stop' });
       expect(router.activeViewerCount()).toBe(1);
+      expect(browserSent.get(retryWs)?.some((m) => m.requestId === 'req-retry-stop' && m.error === KVM_ERROR.OFFLINE)).toBe(true);
+      // Frames for stopped viewer MUST NOT be delivered
       browserSent.set(retryWs, []);
       router.handleDaemon({
         type: KVM_MSG.FRAME,
@@ -1008,11 +1012,43 @@ describe('WsBridge AIKVM integration', () => {
         data: Buffer.from([1, 2, 3]).toString('base64'),
       }, 3);
       expect(browserSent.get(retryWs)).toEqual([]);
+      // Retry fails a 2nd time -> browser gets OFFLINE, retryable cleanup stays alive
+      browserSent.set(retryWs, []);
+      await router.handleBrowser(retryWs as never, 'owner-1', { type: KVM_MSG.STOP, viewerId: 'v-retry-stop', requestId: 'req-retry-stop-fail2' });
+      expect(browserSent.get(retryWs)?.some((m) => m.requestId === 'req-retry-stop-fail2' && m.error === KVM_ERROR.OFFLINE)).toBe(true);
+      // Recover sendAllowed -> retry with requestId forwards STOP ONCE with serverRequestId, and Edge receipt restores client requestId (never INVALID_REQUEST)
       sendAllowed = true;
-      await router.handleBrowser(retryWs as never, 'owner-1', { type: KVM_MSG.STOP, viewerId: 'v-retry-stop', requestId: 'req-retry-stop-2' });
-      expect(daemonSent.some((d) => d.msg.type === KVM_MSG.STOP && d.msg.viewerId === retryViewerId)).toBe(true);
+      daemonSent.length = 0;
+      browserSent.set(retryWs, []);
+      await router.handleBrowser(retryWs as never, 'owner-1', { type: KVM_MSG.STOP, viewerId: 'v-retry-stop', requestId: 'req-retry-stop-ok' });
+      const retryStops = daemonSent.filter((d) => d.msg.type === KVM_MSG.STOP && d.msg.viewerId === retryViewerId);
+      expect(retryStops).toHaveLength(1);
+      expect(typeof retryStops[0]?.msg.requestId).toBe('string');
+      expect(browserSent.get(retryWs)?.some((m) => m.error === KVM_ERROR.INVALID_REQUEST)).toBe(false);
+      router.handleDaemon({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.STOPPED,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID, KVM_CAPABILITY.MSD, KVM_CAPABILITY.ATX],
+        requestId: retryStops[0]!.msg.requestId,
+      }, 3);
+      expect(browserSent.get(retryWs)?.some((m) => m.requestId === 'req-retry-stop-ok' && m.state === KVM_STREAM_STATE.STOPPED && !m.error)).toBe(true);
 
-      // 3) Fill pendingWsRequests to MAX_PENDING_WS_REQUESTS (256), then verify renegotiate START fails RATE_LIMITED without losing route AND STOP with requestId forwards kvm.stop without RATE_LIMITED
+      // Retry without requestId after a failed STOP -> Edge receives STOP once and browser gets clean STOPPED (no INVALID_REQUEST / RATE_LIMITED)
+      await router.handleBrowser(retryWs as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v-retry-noid', requestId: 'req-retry-noid-start' });
+      const retryNoIdViewerId = daemonSent.findLast((d) => d.msg.type === KVM_MSG.START)?.msg.viewerId as string;
+      sendAllowed = false;
+      await router.handleBrowser(retryWs as never, 'owner-1', { type: KVM_MSG.STOP, viewerId: 'v-retry-noid' });
+      sendAllowed = true;
+      daemonSent.length = 0;
+      browserSent.set(retryWs, []);
+      await router.handleBrowser(retryWs as never, 'owner-1', { type: KVM_MSG.STOP, viewerId: 'v-retry-noid' });
+      expect(daemonSent.filter((d) => d.msg.type === KVM_MSG.STOP && d.msg.viewerId === retryNoIdViewerId)).toHaveLength(1);
+      expect(browserSent.get(retryWs)?.some((m) => m.error === KVM_ERROR.INVALID_REQUEST || m.error === KVM_ERROR.RATE_LIMITED)).toBe(false);
+      expect(browserSent.get(retryWs)?.some((m) => m.state === KVM_STREAM_STATE.STOPPED && !m.error)).toBe(true);
+
+      // Retry with requestId when pendingWsRequests is FULL (256) -> Edge receives STOP without requestId and browser gets clean STOPPED with original requestId
+      await router.handleBrowser(retryWs as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v-retry-full', requestId: 'req-retry-full-start' });
+      const retryFullViewerId = daemonSent.findLast((d) => d.msg.type === KVM_MSG.START)?.msg.viewerId as string;
       const fillerWs = new MockWs();
       for (let i = 0; i < KVM_LIMITS.MAX_PENDING_WS_REQUESTS; i += 1) {
         await router.handleBrowser(fillerWs as never, 'owner-1', {
@@ -1021,6 +1057,18 @@ describe('WsBridge AIKVM integration', () => {
           requestId: `fill-${i}`,
         });
       }
+      sendAllowed = false;
+      await router.handleBrowser(retryWs as never, 'owner-1', { type: KVM_MSG.STOP, viewerId: 'v-retry-full', requestId: 'req-retry-full-1' });
+      sendAllowed = true;
+      daemonSent.length = 0;
+      browserSent.set(retryWs, []);
+      await router.handleBrowser(retryWs as never, 'owner-1', { type: KVM_MSG.STOP, viewerId: 'v-retry-full', requestId: 'req-retry-full-ok' });
+      const fullRetryStops = daemonSent.filter((d) => d.msg.type === KVM_MSG.STOP && d.msg.viewerId === retryFullViewerId);
+      expect(fullRetryStops).toHaveLength(1);
+      expect(fullRetryStops[0]?.msg.requestId).toBeUndefined();
+      expect(browserSent.get(retryWs)?.some((m) => m.requestId === 'req-retry-full-ok' && m.state === KVM_STREAM_STATE.STOPPED && !m.error)).toBe(true);
+
+      // 3) Verify renegotiate START fails RATE_LIMITED when pendingWsRequests is full without losing route, AND STOP with requestId forwards kvm.stop cleanly
       daemonSent.length = 0;
       browserSent.set(ws, []);
       await router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v-gen2', codec: KVM_VIDEO_CODEC.MJPEG, requestId: 'req-reneg-full' });

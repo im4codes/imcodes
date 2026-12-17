@@ -599,7 +599,9 @@ export class KvmRouter {
     }
 
     const msg = validated.value;
-    this.flushPendingDaemonStops();
+    if (msg.type !== KVM_MSG.STOP) {
+      this.flushPendingDaemonStops();
+    }
     if (msg.type === KVM_MSG.STOP) {
       const socketViewers = this.viewersBySocket.get(socket);
       const route = socketViewers?.get(msg.viewerId);
@@ -609,6 +611,9 @@ export class KvmRouter {
           if (this.globalEpoch !== ctx.entryGlobalEpoch
             || !this.hooks.daemonAvailable()
             || this.hooks.daemonGeneration() !== retryStopEntry.daemonGeneration) {
+            if (this.hooks.daemonGeneration() !== retryStopEntry.daemonGeneration || this.globalEpoch !== ctx.entryGlobalEpoch) {
+              this.pendingDaemonStops.delete(retryStopEntry);
+            }
             this.sendStateError(socket, KVM_STREAM_STATE.STOPPED, KVM_ERROR.OFFLINE, 'controlled node is offline', msg.requestId);
             return;
           }
@@ -629,11 +634,13 @@ export class KvmRouter {
             return;
           }
           this.pendingDaemonStops.delete(retryStopEntry);
+          this.flushPendingDaemonStops();
           if (!serverRequestId) {
             this.sendCleanStoppedState(socket, msg.requestId);
           }
           return;
         }
+        this.flushPendingDaemonStops();
         const cancelledStartSeq = this.cancelledPendingStarts.get(socket)?.get(msg.viewerId);
         if (cancelledStartSeq !== undefined && cancelledStartSeq < ctx.arrivalSeq) {
           this.cancelledPendingStarts.get(socket)?.delete(msg.viewerId);
@@ -693,8 +700,11 @@ export class KvmRouter {
           });
         }
         this.sendStateError(socket, KVM_STREAM_STATE.STOPPED, KVM_ERROR.OFFLINE, 'failed to forward kvm.stop', msg.requestId);
-      } else if (!serverRequestId) {
-        this.sendCleanStoppedState(socket, msg.requestId);
+      } else {
+        this.flushPendingDaemonStops();
+        if (!serverRequestId) {
+          this.sendCleanStoppedState(socket, msg.requestId);
+        }
       }
       return;
     }
