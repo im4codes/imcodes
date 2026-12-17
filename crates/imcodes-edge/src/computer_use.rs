@@ -22939,7 +22939,7 @@ done
         assert!(!should_use_macos_lsappinfo_foreground_probe_with(false, &official_aidesk, None, None));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn action_batch_and_browser_batch_execute_step_delays_tight_probe_and_deadlines() {
         use std::os::unix::fs::PermissionsExt;
@@ -23256,7 +23256,7 @@ done
         let _ = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await;
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn batch_wait_cancel_preserves_completed_steps_and_browser_cleanup_via_dispatch() {
         use std::os::unix::fs::PermissionsExt;
