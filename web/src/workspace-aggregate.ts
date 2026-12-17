@@ -1,5 +1,6 @@
 import {
   WORKSPACE_AGGREGATE_ACTIVE_STORAGE_PREFIX,
+  WORKSPACE_AGGREGATE_LAST_TARGET_STORAGE_PREFIX,
   WORKSPACE_AGGREGATE_MAX_ITEMS,
   WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID,
 } from '@shared/workspace-aggregate.js';
@@ -8,7 +9,11 @@ import type { SharedEntrySummary } from './api.js';
 import type { SubSession } from './hooks/useSubSessions.js';
 import { formatSessionTabLabel } from './format-label.js';
 import { getServerPresence, type UnifiedServerItem } from './unified-server-projection.js';
-import { safeLocalStorageSetItem, safeLocalStorageRemoveItem } from './local-storage-quota.js';
+import {
+  safeCriticalLocalStorageSetItem,
+  safeLocalStorageSetItem,
+  safeLocalStorageRemoveItem,
+} from './local-storage-quota.js';
 import { isSubSessionName, isWorkerSessionName } from './session-list-merge.js';
 import {
   filterActiveSharedEntriesForServer,
@@ -604,6 +609,56 @@ export function readWorkspaceAggregateViewActive(scope: string): boolean {
   } catch {
     return false;
   }
+}
+
+export interface WorkspaceAggregateTarget {
+  serverId: string;
+  sessionName: string;
+}
+
+function lastTargetStorageKey(scope: string): string {
+  return `${WORKSPACE_AGGREGATE_LAST_TARGET_STORAGE_PREFIX}${encodeURIComponent(scope || 'anonymous')}`;
+}
+
+export function readWorkspaceAggregateLastTarget(scope: string): WorkspaceAggregateTarget | null {
+  try {
+    const raw = localStorage.getItem(lastTargetStorageKey(scope));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<WorkspaceAggregateTarget> | null;
+    const serverId = typeof parsed?.serverId === 'string' ? parsed.serverId.trim() : '';
+    const sessionName = typeof parsed?.sessionName === 'string' ? parsed.sessionName.trim() : '';
+    if (!serverId || !isWorkspaceAggregateEligibleSessionName(sessionName)) {
+      return null;
+    }
+    return { serverId, sessionName };
+  } catch {
+    return null;
+  }
+}
+
+export function writeWorkspaceAggregateLastTarget(
+  scope: string,
+  target: WorkspaceAggregateTarget | null,
+): void {
+  const key = lastTargetStorageKey(scope);
+  if (!target) {
+    safeLocalStorageRemoveItem(key);
+    return;
+  }
+  const serverId = target.serverId.trim();
+  const sessionName = target.sessionName.trim();
+  if (!serverId || !isWorkspaceAggregateEligibleSessionName(sessionName)) {
+    return;
+  }
+  safeCriticalLocalStorageSetItem(
+    key,
+    JSON.stringify({ serverId, sessionName }),
+    { preferredServerId: serverId },
+  );
+}
+
+export function clearWorkspaceAggregateLastTarget(scope: string): void {
+  safeLocalStorageRemoveItem(lastTargetStorageKey(scope));
 }
 
 export function writeWorkspaceAggregateViewActive(scope: string, active: boolean): void {

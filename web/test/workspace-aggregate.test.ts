@@ -10,6 +10,7 @@ import { resolveSharedEntryForWorkspaceSession } from '../src/shared-server-tabs
 import {
   DEFAULT_WORKSPACE_AGGREGATE_PREFERENCE,
   addWorkspaceAggregateItem,
+  clearWorkspaceAggregateLastTarget,
   decodeWorkspaceAggregateTabId,
   encodeWorkspaceAggregateTabId,
   formatWorkspaceAggregateServerBadge,
@@ -18,6 +19,7 @@ import {
   isWorkspaceAggregateEligibleSessionName,
   normalizeWorkspaceAggregateItems,
   normalizeWorkspaceAggregatePreference,
+  readWorkspaceAggregateLastTarget,
   readWorkspaceAggregateViewActive,
   removeWorkspaceAggregateItem,
   reorderWorkspaceAggregateItems,
@@ -28,6 +30,7 @@ import {
   hashWorkspaceServerId,
   resolveWorkspaceAggregateServerColors,
   toggleWorkspaceAggregateItem,
+  writeWorkspaceAggregateLastTarget,
   writeWorkspaceAggregateViewActive,
 } from '../src/workspace-aggregate.js';
 
@@ -968,5 +971,37 @@ describe('resolveWorkspaceAggregateNavigationTarget', () => {
       activeMainSessionName: 'deck_alpha_brain',
       preferWorkspaceAggregate: false,
     })).toBeNull();
+  });
+
+  it('persists, isolates by user scope, validates, and clears last active Workspace aggregate target', () => {
+    expect(readWorkspaceAggregateLastTarget('user-a')).toBeNull();
+
+    writeWorkspaceAggregateLastTarget('user-a', { serverId: 'srv-2', sessionName: 'deck_beta_brain' });
+    writeWorkspaceAggregateLastTarget('user-b', { serverId: 'srv-9', sessionName: 'deck_omega_brain' });
+
+    expect(readWorkspaceAggregateLastTarget('user-a')).toEqual({
+      serverId: 'srv-2',
+      sessionName: 'deck_beta_brain',
+    });
+    expect(readWorkspaceAggregateLastTarget('user-b')).toEqual({
+      serverId: 'srv-9',
+      sessionName: 'deck_omega_brain',
+    });
+
+    // Rejects invalid / sub-session names and malformed JSON without throwing
+    writeWorkspaceAggregateLastTarget('user-a', { serverId: 'srv-2', sessionName: 'deck_sub_child1' });
+    expect(readWorkspaceAggregateLastTarget('user-a')).toEqual({
+      serverId: 'srv-2',
+      sessionName: 'deck_beta_brain',
+    });
+    localStorage.setItem('rcc_workspace_aggregate_target_v1:user-bad', '{not-json');
+    expect(readWorkspaceAggregateLastTarget('user-bad')).toBeNull();
+
+    clearWorkspaceAggregateLastTarget('user-a');
+    expect(readWorkspaceAggregateLastTarget('user-a')).toBeNull();
+    expect(readWorkspaceAggregateLastTarget('user-b')).toEqual({
+      serverId: 'srv-9',
+      sessionName: 'deck_omega_brain',
+    });
   });
 });
