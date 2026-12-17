@@ -38,7 +38,7 @@ import {
   resolveEffectiveProjectName,
   resolveRuntimeScope,
 } from '../../shared/session-scope.js';
-import { isExecutionClone } from './execution-clone.js';
+import { isExecutionClone } from '../../shared/execution-clone.js';
 import type { SessionRecord } from '../store/session-store.js';
 import { isUnrecoverableAgySession } from '../../shared/agy-agent.js';
 

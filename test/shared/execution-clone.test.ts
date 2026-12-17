@@ -23,6 +23,7 @@ import {
   defaultDedicatedExecutionRoutingPreference,
   executionTemplatePrefKey,
   genericExecutionCloneParentRunId,
+  isExecutionClone,
   isExecutionCloneParentStage,
   parseDedicatedExecutionRoutingPreference,
   serializeDedicatedExecutionRoutingPreference,
@@ -39,6 +40,11 @@ describe('execution-clone shared constants', () => {
   it('pins the kind discriminant and timeline event name', () => {
     expect(EXECUTION_CLONE_KIND).toBe('execution_clone');
     expect(EXECUTION_CLONE_TIMELINE.TERMINAL).toBe('execution_clone.terminal');
+    expect(isExecutionClone(undefined)).toBe(false);
+    expect(isExecutionClone(null)).toBe(false);
+    expect(isExecutionClone({})).toBe(false);
+    expect(isExecutionClone({ executionCloneMetadata: { kind: 'other' } })).toBe(false);
+    expect(isExecutionClone({ executionCloneMetadata: { kind: EXECUTION_CLONE_KIND } })).toBe(true);
   });
 
   it('derives the generic execution parent run id from the command id', () => {

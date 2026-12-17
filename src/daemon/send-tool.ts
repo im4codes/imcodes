@@ -144,6 +144,7 @@ import {
   EXECUTION_CLONE_TERMINAL_REASONS,
   EXECUTION_CLONE_CAPABILITY_V1,
   defaultDedicatedExecutionRoutingPreference,
+  isExecutionClone,
   isExecutionCloneParentStage,
   type ExecutionCloneErrorCode,
   type ExecutionCloneParentStage,
@@ -170,7 +171,6 @@ import {
 } from './supervision-state-store.js';
 import { getSession, listSessions } from '../store/session-store.js';
 import { resolveAuthoritativeBrainIdentity } from './supervision-brain-authority.js';
-import { isExecutionClone } from './execution-clone.js';
 import {
   createDelegationReplyAuthority,
   expireDelegationReplyAuthority,

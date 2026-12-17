@@ -42,12 +42,14 @@ const { cloneMocks, FakeExecutionCloneError } = vi.hoisted(() => {
   };
 });
 
-// Only the SIDE-EFFECTING surface is mocked. `isExecutionClone` is a pure
-// predicate that the authorized-candidate resolver depends on, and stubbing it
-// would make the "hidden clone is never offered" assertion test the stub rather
-// than the rule.
-vi.mock('../../src/daemon/execution-clone.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../src/daemon/execution-clone.js')>()),
+// Only the SIDE-EFFECTING surface is mocked. `isExecutionClone` lives in
+// `../../shared/execution-clone.js` as a pure side-effect-free predicate that
+// `authorizedDelegationCandidates` calls directly — so no `importOriginal()`
+// is needed (which previously triggered eager evaluation across the
+// `execution-clone -> subsession-manager -> session-manager -> command-handler
+// -> p2p-orchestrator -> execution-clone-orchestration` cycle and left
+// `createExecutionClone` bound to the unmocked real implementation).
+vi.mock('../../src/daemon/execution-clone.js', () => ({
   createExecutionClone: cloneMocks.createExecutionClone,
   destroyExecutionClone: cloneMocks.destroyExecutionClone,
   countActiveExecutionClones: cloneMocks.countActiveExecutionClones,

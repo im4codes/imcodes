@@ -21,6 +21,18 @@ export const EXECUTION_CLONE_CAPABILITY_V1 = 'execution-clone:v1' as const;
 /** Discriminant `kind` marking a sub-session record as an execution clone. */
 export const EXECUTION_CLONE_KIND = 'execution_clone' as const;
 
+/** Minimal structural session record accepted by {@link isExecutionClone}. */
+export interface ExecutionCloneDetectableRecord {
+  executionCloneMetadata?: { kind?: unknown } | null;
+}
+
+/** True iff the record is an execution-clone sub-session. */
+export function isExecutionClone(
+  record: ExecutionCloneDetectableRecord | null | undefined,
+): boolean {
+  return record?.executionCloneMetadata?.kind === EXECUTION_CLONE_KIND;
+}
+
 /** Stable parent-run prefix for generic composer-triggered execution clones. */
 export const GENERIC_EXECUTION_CLONE_PARENT_RUN_PREFIX = 'generic-execution-' as const;
 

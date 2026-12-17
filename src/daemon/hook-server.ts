@@ -57,7 +57,7 @@ import {
   type CliControlVerifyResult,
 } from './cli-control-state.js';
 import { isDiscoverableInterAgentSession, resolveEffectiveProjectName } from '../../shared/session-scope.js';
-import { isExecutionClone } from './execution-clone.js';
+import { isExecutionClone } from '../../shared/execution-clone.js';
 import { dispatchHookSend } from './send-tool.js';
 import { SEND_COMMAND_HOOK_PATH, validateSendCommandRequest } from '../../shared/send-command-mode.js';
 import { crossProjectRejectionHintCli } from '../../shared/cross-project-send.js';

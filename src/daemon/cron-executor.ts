@@ -65,7 +65,7 @@ import {
   DELEGATION_ADMISSION_REASONS,
   evaluateDelegationAdmission,
 } from './delegation-admission.js';
-import { isExecutionClone } from './execution-clone.js';
+import { isExecutionClone } from '../../shared/execution-clone.js';
 import { resolveEffectiveProjectName } from '../../shared/session-scope.js';
 import { createSendDispatchId, createSendMessageId } from '../../shared/send-message-id.js';
 import { normalizeCronSendActionForInterval } from '../../shared/cron-types.js';

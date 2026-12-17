@@ -19,6 +19,7 @@
 import logger from '../util/logger.js';
 import { getSession, listSessions, type SessionRecord } from '../store/session-store.js';
 import { resolveEffectiveProjectName } from '../../shared/session-scope.js';
+import { isExecutionClone } from '../../shared/execution-clone.js';
 import type { TaskPairCreatedSessionMetadata } from '../../shared/task-pair.js';
 import {
   SESSION_CLOSE_AUTHORITY,
@@ -128,10 +129,6 @@ export function readCreationMarker(record: SessionRecord): TaskPairCreatedSessio
   const marker = record.pairCreatedMetadata as Partial<TaskPairCreatedSessionMetadata> | null | undefined;
   if (!marker || marker.autoCreated !== true || typeof marker.createdBy !== 'string' || !marker.createdBy) return undefined;
   return marker as TaskPairCreatedSessionMetadata;
-}
-
-function isExecutionClone(record: SessionRecord): boolean {
-  return Boolean((record as SessionRecord & { executionCloneMetadata?: unknown }).executionCloneMetadata);
 }
 
 // ---- policy ------------------------------------------------------------------------------------------------------------------------

@@ -25,6 +25,7 @@ import {
   EXECUTION_CLONE_KIND,
   EXECUTION_CLONE_ERROR_CODES,
   EXECUTION_CLONE_TIMELINE,
+  isExecutionClone,
   parseDedicatedExecutionRoutingPreference,
   type ExecutionCloneErrorCode,
   type ExecutionCloneMetadata,
@@ -115,10 +116,8 @@ export class ExecutionCloneError extends Error {
 
 // ── Detection + counting ────────────────────────────────────────────────────
 
-/** True iff the record is an execution-clone sub-session. */
-export function isExecutionClone(record: SessionRecord | undefined): boolean {
-  return record?.executionCloneMetadata?.kind === EXECUTION_CLONE_KIND;
-}
+/** Re-exported from `shared/execution-clone.ts` for existing daemon callers and tests. */
+export { isExecutionClone };
 
 /**
  * Count the RUNNING execution clones for `parentRunId` — only `cleanupState ===
