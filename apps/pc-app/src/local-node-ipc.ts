@@ -931,6 +931,17 @@ export function createPcAppLocalNodeController(
       && normalizeHttpOrigin(deps.getCurrentTrustedOrigin()) === initiatedOrigin
     );
 
+    const hasAnyCandidateIdentityFile = (): boolean =>
+      getCandidatePaths().some((candidatePath) => {
+        try {
+          return existsSync(candidatePath);
+        } catch {
+          return false;
+        }
+      });
+    const wasCrossServerRebind = getStatusForOrigin(initiatedOrigin).boundToDifferentServer;
+    const hadIdentityFileBeforeInstall = hasAnyCandidateIdentityFile();
+
     installing = true;
     notifyChanged();
     let manualOutcome: PcAppLocalNodeAutoClaimOutcome | undefined;
@@ -1196,7 +1207,7 @@ export function createPcAppLocalNodeController(
           return { ok: false, errorCode: 'untrusted_origin' };
         }
         const current = getStatusForOrigin(initiatedOrigin);
-        if (current.nodeId) {
+        if (current.nodeId && current.identityServerOrigin === initiatedOrigin) {
           await triggerMacosOnboarding();
           return { ok: true, nodeId: current.nodeId, localBoundServerId: current.localBoundServerId };
         }
@@ -1208,8 +1219,19 @@ export function createPcAppLocalNodeController(
         return { ok: false, errorCode: 'untrusted_origin' };
       }
       const finalStatus = getStatusForOrigin(initiatedOrigin);
-      if (!finalStatus.nodeId && (finalStatus.boundToDifferentServer || (finalStatus.identityServerOrigin && finalStatus.identityServerOrigin !== initiatedOrigin))) {
-        return { ok: false, errorCode: 'install_failed' };
+      const hasValidTargetIdentity = Boolean(
+        finalStatus.nodeId && finalStatus.identityServerOrigin === initiatedOrigin,
+      );
+      if (!hasValidTargetIdentity) {
+        if (
+          wasCrossServerRebind
+          || hadIdentityFileBeforeInstall
+          || finalStatus.boundToDifferentServer
+          || (finalStatus.identityServerOrigin && finalStatus.identityServerOrigin !== initiatedOrigin)
+          || hasAnyCandidateIdentityFile()
+        ) {
+          return { ok: false, errorCode: 'install_failed' };
+        }
       }
       await triggerMacosOnboarding();
       return { ok: true, nodeId: finalStatus.nodeId, localBoundServerId: finalStatus.localBoundServerId };

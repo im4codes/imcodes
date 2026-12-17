@@ -1305,4 +1305,77 @@ describe('PC App local controlled-node IPC', () => {
 
     expect(await ctrl.installThisComputer()).toEqual({ ok: false, errorCode: 'install_failed' });
   });
+
+  it('returns install_failed on cross-server rebind when old identity disappears or corrupts, and succeeds on delayed disk write', async () => {
+    const installScript = '#!/bin/sh\necho done\n';
+    const installScriptSha256 = createHash('sha256').update(installScript).digest('hex');
+    const makeRebindFetch = () => vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'usr_1' }), { status: 200 });
+      if (url.endsWith('/api/enroll/v2/ticket')) {
+        return new Response(JSON.stringify({ installCode: '01ABCD239998', installScriptSha256 }), { status: 200 });
+      }
+      if (url.endsWith('/i/01ABCD239998')) return new Response(installScript, { status: 200 });
+      return new Response('', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    // 1. Old identity disappears during rebind and new identity is never written before poll timeout.
+    const dirMissing = makeTempDir('pc-app-localnode-rebind-deleted-');
+    const idMissing = join(dirMissing, 'public-identity.json');
+    writeFileSync(idMissing, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://other.example' }));
+    const ctrlMissing = createPcAppLocalNodeController(makeDeps({
+      platform: 'linux',
+      arch: 'x64',
+      tempRoot: dirMissing,
+      identityPaths: [idMissing],
+      isRoot: () => true,
+      fetchImpl: makeRebindFetch(),
+      runCommand: async () => {
+        rmSync(idMissing, { force: true });
+      },
+    }));
+    expect(await ctrlMissing.installThisComputer()).toEqual({ ok: false, errorCode: 'install_failed' });
+
+    // 2. Identity file on disk becomes corrupt JSON during rebind.
+    const dirCorrupt = makeTempDir('pc-app-localnode-rebind-corrupt-');
+    const idCorrupt = join(dirCorrupt, 'public-identity.json');
+    writeFileSync(idCorrupt, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://other.example' }));
+    const ctrlCorrupt = createPcAppLocalNodeController(makeDeps({
+      platform: 'linux',
+      arch: 'x64',
+      tempRoot: dirCorrupt,
+      identityPaths: [idCorrupt],
+      isRoot: () => true,
+      fetchImpl: makeRebindFetch(),
+      runCommand: async () => {
+        writeFileSync(idCorrupt, '{corrupt-json');
+      },
+    }));
+    expect(await ctrlCorrupt.installThisComputer()).toEqual({ ok: false, errorCode: 'install_failed' });
+
+    // 3. Delayed disk write succeeds within poll attempts when targeting initiatedOrigin.
+    const dirDelayed = makeTempDir('pc-app-localnode-rebind-delayed-');
+    const idDelayed = join(dirDelayed, 'public-identity.json');
+    writeFileSync(idDelayed, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://other.example' }));
+    const ctrlDelayed = createPcAppLocalNodeController(makeDeps({
+      platform: 'linux',
+      arch: 'x64',
+      tempRoot: dirDelayed,
+      identityPaths: [idDelayed],
+      isRoot: () => true,
+      pollAttempts: 4,
+      pollIntervalMs: 15,
+      fetchImpl: makeRebindFetch(),
+      runCommand: async () => {
+        setTimeout(() => {
+          writeFileSync(idDelayed, JSON.stringify({ version: 1, nodeId: '7777666655', serverUrl: 'https://im.example' }));
+        }, 12);
+      },
+    }));
+    expect(await ctrlDelayed.installThisComputer()).toEqual({
+      ok: true,
+      nodeId: '7777666655',
+      localBoundServerId: 'srv-local-host',
+    });
+  });
 });

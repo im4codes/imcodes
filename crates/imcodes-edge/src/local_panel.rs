@@ -214,7 +214,7 @@ pub trait LocalPanelCallbacks: Send + Sync {
         Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
     }
 
-    fn switch_server(&self, _server_url: &str) -> BoxFuture<'_, Result<(), String>> {
+    fn open_rebind_portal(&self, _server_url: &str) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
     }
 }
@@ -966,12 +966,8 @@ pub struct EdgeLocalPanelCallbacks {
     macos_extras: Arc<MacosLocalPanelExtrasProvider>,
     coding_daemon: Arc<CodingDaemonStatusProvider>,
     #[cfg(test)]
-    switch_server_hook: Option<
-        Arc<
-            dyn Fn(String) -> BoxFuture<'static, Result<ControlledNodeCredential, String>>
-                + Send
-                + Sync,
-        >,
+    open_rebind_portal_hook: Option<
+        Arc<dyn Fn(String) -> BoxFuture<'static, Result<(), String>> + Send + Sync>,
     >,
 }
 
@@ -995,7 +991,7 @@ impl EdgeLocalPanelCallbacks {
             macos_extras: Arc::new(MacosLocalPanelExtrasProvider::production()),
             coding_daemon,
             #[cfg(test)]
-            switch_server_hook: None,
+            open_rebind_portal_hook: None,
         }
     }
 
@@ -1046,14 +1042,11 @@ impl EdgeLocalPanelCallbacks {
     }
 
     #[cfg(test)]
-    pub fn with_switch_server_hook<F>(mut self, hook: F) -> Self
+    pub fn with_open_rebind_portal_hook<F>(mut self, hook: F) -> Self
     where
-        F: Fn(String) -> BoxFuture<'static, Result<ControlledNodeCredential, String>>
-            + Send
-            + Sync
-            + 'static,
+        F: Fn(String) -> BoxFuture<'static, Result<(), String>> + Send + Sync + 'static,
     {
-        self.switch_server_hook = Some(Arc::new(hook));
+        self.open_rebind_portal_hook = Some(Arc::new(hook));
         self
     }
 }
@@ -1395,13 +1388,12 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
         })
     }
 
-    fn switch_server(&self, server_url: &str) -> BoxFuture<'_, Result<(), String>> {
+    fn open_rebind_portal(&self, server_url: &str) -> BoxFuture<'_, Result<String, String>> {
         let raw_url = server_url.to_string();
         let bridge = Arc::clone(&self.bridge);
-        let qr_claim = Arc::clone(&self.qr_claim);
-        let cred_sync = self.cred_sync.clone();
+        let has_cred_sync = self.cred_sync.is_some();
         #[cfg(test)]
-        let test_hook = self.switch_server_hook.clone();
+        let test_hook = self.open_rebind_portal_hook.clone();
         Box::pin(async move {
             let origin = crate::enrollment::normalize_server_origin(&raw_url)
                 .map_err(|_| "invalid_server_url".to_string())?;
@@ -1409,54 +1401,20 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
             if !snap.connections.is_empty() {
                 return Err("remote_control_locked".to_string());
             }
-            let Some(sync) = cred_sync else {
+            if !has_cred_sync {
                 return Err("unsupported_in_edge_build".to_string());
-            };
-            let _enroll_lock =
-                crate::instance_lock::acquire_credential_enroll_lock(&sync.cfg.credential_path)
+            }
+            #[cfg(test)]
+            if let Some(ref hook) = test_hook {
+                hook(origin.clone())
                     .await
-                    .map_err(|_| "switch_server_failed".to_string())?;
-            let mut next_cred = {
-                #[cfg(test)]
-                {
-                    if let Some(ref hook) = test_hook {
-                        hook(origin.clone())
-                            .await
-                            .map_err(|_| "switch_server_failed".to_string())?
-                    } else {
-                        crate::enrollment::anonymous_enroll(&origin, None, None, None)
-                            .await
-                            .map_err(|_| "switch_server_failed".to_string())?
-                    }
-                }
-                #[cfg(not(test))]
-                {
-                    crate::enrollment::anonymous_enroll(&origin, None, None, None)
-                        .await
-                        .map_err(|_| "switch_server_failed".to_string())?
-                }
-            };
-            {
-                let cguard = sync.cred_shared.lock().await;
-                if next_cred.bound_user.is_none() {
-                    next_cred.bound_user = cguard
-                        .bound_user
-                        .clone()
-                        .or_else(crate::enrollment::resolve_binding_user_for_enrollment);
-                }
+                    .map_err(|_| "open_rebind_portal_failed".to_string())?;
+                return Ok(origin);
             }
-            crate::enrollment::persist_credential_and_identity(&sync.cfg, &next_cred)
-                .map_err(|_| "switch_server_failed".to_string())?;
-            {
-                let mut qguard = qr_claim.lock().await;
-                *qguard = EdgeQrClaimRuntime::default();
-            }
-            {
-                let mut cguard = sync.cred_shared.lock().await;
-                *cguard = next_cred.clone();
-            }
-            let _ = sync.cred_watch_tx.send(next_cred);
-            Ok(())
+            crate::local_panel_window::open_default_desktop_browser(&origin)
+                .await
+                .map(|()| origin)
+                .map_err(|_| "open_rebind_portal_failed".to_string())
         })
     }
 
@@ -2862,7 +2820,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
                 reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
             }
         },
-        "switch_server" => {
+        "open_rebind_portal" => {
             if snapshot_has_active_control(&state.callbacks.status().await) {
                 reply_json(
                     &mut stream,
@@ -2881,14 +2839,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
                 .await;
                 return;
             };
-            match state.callbacks.switch_server(server_url).await {
-                Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
+            match state.callbacks.open_rebind_portal(server_url).await {
+                Ok(url) => reply_json(&mut stream, 200, &json!({ "ok": true, "url": url })).await,
                 Err(err) => {
                     let safe = match err.as_str() {
                         "invalid_server_url" => "invalid_server_url",
                         "remote_control_locked" => "remote_control_locked",
                         "unsupported_in_edge_build" => "unsupported_in_edge_build",
-                        _ => "switch_server_failed",
+                        _ => "open_rebind_portal_failed",
                     };
                     let status = match safe {
                         "invalid_server_url" => 400,
@@ -5369,13 +5327,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edge_local_panel_exposes_server_url_and_switches_server_cleanly() {
+    async fn edge_local_panel_exposes_server_url_and_guides_rebind_without_writing_credentials() {
         let dir = std::env::temp_dir().join(format!(
             "imcodes_panel_switch_{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let cfg = EdgeConfig {
+        let cfg = crate::config::EdgeConfig {
             credential_path: crate::config::default_credential_path(&dir),
             state_dir: dir.clone(),
             binary_path: None,
@@ -5408,26 +5366,16 @@ mod tests {
                 Arc::clone(&cred_shared),
             ),
         );
+        let opened_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let opened_urls_hook = Arc::clone(&opened_urls);
         let callbacks = Arc::new(
             EdgeLocalPanelCallbacks::new(dir.clone(), cred_rx.clone(), bridge, ws_rx)
                 .with_cred_sync(cfg.clone(), Arc::clone(&cred_shared), cred_tx)
-                .with_switch_server_hook(|origin| {
+                .with_open_rebind_portal_hook(move |origin| {
+                    let opened_urls_hook = Arc::clone(&opened_urls_hook);
                     Box::pin(async move {
-                        Ok(ControlledNodeCredential {
-                            version: 2,
-                            server_id: "srv_switched_new".into(),
-                            server_url: origin,
-                            node_id: Some("9988776655".into()),
-                            token: "new-secret-tok".into(),
-                            install_id: "inst_new".into(),
-                            abi_profile: "edge".into(),
-                            node_role: "controlled".into(),
-                            ref_name: None,
-                            display_name: Some("Edge Node".into()),
-                            enrolled_at: None,
-                            bound_user: None,
-                            claim_state: Some("unclaimed".into()),
-                        })
+                        opened_urls_hook.lock().await.push(origin);
+                        Ok(())
                     })
                 }),
         );
@@ -5462,8 +5410,22 @@ mod tests {
         let state_before_json: Value = serde_json::from_str(&state_before).unwrap();
         assert_eq!(state_before_json["serverUrl"], "https://app.im.codes");
 
+        // Direct credential-overwrite action must remain closed.
+        let legacy_direct = r#"{"action":"switch_server","serverUrl":"https://custom.imcodes.example"}"#;
+        let (code, _, legacy_body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{legacy_direct}",
+                legacy_direct.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(legacy_body.contains("invalid_action"));
+        assert!(opened_urls.lock().await.is_empty());
+
         // Invalid URL -> 400
-        let bad_req = r#"{"action":"switch_server","serverUrl":"ftp://invalid"}"#;
+        let bad_req = r#"{"action":"open_rebind_portal","serverUrl":"ftp://invalid"}"#;
         let (code, _, bad_body) = send_raw_http(
             addr,
             &format!(
@@ -5474,9 +5436,10 @@ mod tests {
         .await;
         assert_eq!(code, 400);
         assert!(bad_body.contains("invalid_server_url"));
+        assert!(opened_urls.lock().await.is_empty());
 
-        // Valid custom server switch -> overwrites credential.json, public-identity.json, cred_watch, and state
-        let ok_req = r#"{"action":"switch_server","serverUrl":"https://custom.imcodes.example/path"}"#;
+        // Valid target server -> opens authorized rebind entry in browser WITHOUT mutating disk or in-memory credentials.
+        let ok_req = r#"{"action":"open_rebind_portal","serverUrl":"https://custom.imcodes.example/path"}"#;
         let (code, _, ok_body) = send_raw_http(
             addr,
             &format!(
@@ -5486,6 +5449,7 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200, "{ok_body}");
+        assert_eq!(*opened_urls.lock().await, vec!["https://custom.imcodes.example"]);
 
         let (code, _, state_after) = send_raw_http(
             addr,
@@ -5494,17 +5458,16 @@ mod tests {
         .await;
         assert_eq!(code, 200);
         let state_after_json: Value = serde_json::from_str(&state_after).unwrap();
-        assert_eq!(state_after_json["serverUrl"], "https://custom.imcodes.example");
-        assert_eq!(state_after_json["publicNodeId"], "9988776655");
-        assert_eq!(cred_rx.borrow().server_url, "https://custom.imcodes.example");
-        assert_eq!(cred_rx.borrow().bound_user.as_deref(), Some("k"));
+        assert_eq!(state_after_json["serverUrl"], "https://app.im.codes");
+        assert_eq!(state_after_json["publicNodeId"], "1122334455");
+        assert_eq!(cred_rx.borrow().server_url, "https://app.im.codes");
 
         let disk_cred = crate::enrollment::load_credential(&cfg.credential_path).unwrap();
-        assert_eq!(disk_cred.server_id, "srv_switched_new");
-        assert_eq!(disk_cred.server_url, "https://custom.imcodes.example");
+        assert_eq!(disk_cred.server_id, "srv_default_old");
+        assert_eq!(disk_cred.server_url, "https://app.im.codes");
         let disk_pub: Value = serde_json::from_slice(&std::fs::read(cfg.public_identity_path()).unwrap()).unwrap();
-        assert_eq!(disk_pub["nodeId"], "9988776655");
-        assert_eq!(disk_pub["serverUrl"], "https://custom.imcodes.example");
+        assert_eq!(disk_pub["nodeId"], "1122334455");
+        assert_eq!(disk_pub["serverUrl"], "https://app.im.codes");
 
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

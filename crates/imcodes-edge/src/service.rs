@@ -2681,18 +2681,135 @@ fn install_macos_service_launchd_with(
     }
 }
 
-/// Stops any running controlled-node service before overwriting its executable binary on install
-/// so locked executables (Windows) can be replaced cleanly.
-pub fn stop_existing_service_before_install(register_with_os: bool) {
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsTaskQueryState {
+    NotFound,
+    Stopped,
+    Running,
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_windows_schtasks_query_state(stdout: &str, stderr: &str, success: bool) -> WindowsTaskQueryState {
+    if !success {
+        return WindowsTaskQueryState::NotFound;
+    }
+    let combined = format!("{stdout}\n{stderr}");
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if let Some((_, val)) = trimmed.split_once(':') {
+            let v = val.trim().to_ascii_lowercase();
+            if trimmed.to_ascii_lowercase().starts_with("status") {
+                if v == "running" {
+                    return WindowsTaskQueryState::Running;
+                }
+                return WindowsTaskQueryState::Stopped;
+            }
+        }
+    }
+    WindowsTaskQueryState::Stopped
+}
+
+#[allow(dead_code)]
+pub(crate) fn stop_windows_service_before_install_with<FQuery, FEnd, FSleep>(
+    query_fn: &mut FQuery,
+    end_fn: &mut FEnd,
+    sleep_fn: &mut FSleep,
+    max_polls: usize,
+) -> Result<bool, String>
+where
+    FQuery: FnMut() -> Result<WindowsTaskQueryState, String>,
+    FEnd: FnMut() -> Result<(), String>,
+    FSleep: FnMut(),
+{
+    match query_fn()? {
+        WindowsTaskQueryState::NotFound | WindowsTaskQueryState::Stopped => return Ok(false),
+        WindowsTaskQueryState::Running => {}
+    }
+
+    if let Err(err) = end_fn() {
+        // Re-check once in case the task exited right as /End ran.
+        match query_fn()? {
+            WindowsTaskQueryState::NotFound | WindowsTaskQueryState::Stopped => return Ok(true),
+            WindowsTaskQueryState::Running => {
+                return Err(format!("service_stop_failed:{err}"));
+            }
+        }
+    }
+
+    for _ in 0..max_polls {
+        match query_fn()? {
+            WindowsTaskQueryState::NotFound | WindowsTaskQueryState::Stopped => return Ok(true),
+            WindowsTaskQueryState::Running => sleep_fn(),
+        }
+    }
+
+    match query_fn()? {
+        WindowsTaskQueryState::NotFound | WindowsTaskQueryState::Stopped => Ok(true),
+        WindowsTaskQueryState::Running => Err("service_stop_timeout".to_string()),
+    }
+}
+
+/// Stops any running controlled-node service before overwriting its executable binary or
+/// credentials on install so locked executables (Windows) can be replaced cleanly.
+/// Returns `Ok(true)` if an active service was stopped (so rollback knows to restart it),
+/// `Ok(false)` if no running service needed stopping.
+pub fn stop_existing_service_before_install(register_with_os: bool) -> Result<bool, String> {
     if !register_with_os {
+        return Ok(false);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return stop_windows_service_before_install_with(
+            &mut || {
+                let out = std::process::Command::new("schtasks")
+                    .args(["/Query", "/TN", SERVICE_WINDOWS_TASK, "/FO", "LIST"])
+                    .output()
+                    .map_err(|e| format!("schtasks_query:{e}"))?;
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                Ok(parse_windows_schtasks_query_state(&stdout, &stderr, out.status.success()))
+            },
+            &mut || {
+                let out = std::process::Command::new("schtasks")
+                    .args(["/End", "/TN", SERVICE_WINDOWS_TASK])
+                    .output()
+                    .map_err(|e| format!("schtasks_end:{e}"))?;
+                if out.status.success() {
+                    Ok(())
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    Err(if stderr.is_empty() {
+                        format!("schtasks_end_status:{}", out.status)
+                    } else {
+                        stderr
+                    })
+                }
+            },
+            &mut || std::thread::sleep(std::time::Duration::from_millis(200)),
+            40,
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(false)
+    }
+}
+
+/// Best-effort restoration of a service stopped by `stop_existing_service_before_install`
+/// when a subsequent install step fails and rolls back.
+pub fn restore_existing_service_on_rollback(
+    register_with_os: bool,
+    stopped_running_service: bool,
+) {
+    if !register_with_os || !stopped_running_service {
         return;
     }
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("schtasks")
-            .args(["/End", "/TN", SERVICE_WINDOWS_TASK])
+            .args(["/Run", "/TN", SERVICE_WINDOWS_TASK])
             .status();
-        std::thread::sleep(std::time::Duration::from_millis(400));
     }
 }
 
@@ -4515,6 +4632,91 @@ printf 'MainPID=%s\\n' \"{pid}\"
                 ],
                 vec!["kickstart", "-k", "system/cc.imcodes.node.watchdog"],
             ]
+        );
+    }
+
+    #[test]
+    fn windows_stop_service_waits_for_delayed_exit_and_fails_on_timeout() {
+        // 1. Missing or already stopped task -> Ok(false), zero /End calls or sleeps.
+        let mut end_calls = 0usize;
+        let mut sleeps = 0usize;
+        assert!(!stop_windows_service_before_install_with(
+            &mut || Ok(WindowsTaskQueryState::NotFound),
+            &mut || {
+                end_calls += 1;
+                Ok(())
+            },
+            &mut || {
+                sleeps += 1;
+            },
+            5,
+        )
+        .unwrap());
+        assert_eq!(end_calls, 0);
+        assert_eq!(sleeps, 0);
+
+        assert!(!stop_windows_service_before_install_with(
+            &mut || Ok(WindowsTaskQueryState::Stopped),
+            &mut || {
+                end_calls += 1;
+                Ok(())
+            },
+            &mut || {
+                sleeps += 1;
+            },
+            5,
+        )
+        .unwrap());
+        assert_eq!(end_calls, 0);
+        assert_eq!(sleeps, 0);
+
+        // 2. Delayed stop: initial Running + 2 Running polls before Ready -> calls /End and sleeps twice -> Ok(true).
+        let mut poll_step = 0usize;
+        end_calls = 0;
+        sleeps = 0;
+        let stopped = stop_windows_service_before_install_with(
+            &mut || {
+                poll_step += 1;
+                if poll_step <= 3 {
+                    Ok(WindowsTaskQueryState::Running)
+                } else {
+                    Ok(WindowsTaskQueryState::Stopped)
+                }
+            },
+            &mut || {
+                end_calls += 1;
+                Ok(())
+            },
+            &mut || {
+                sleeps += 1;
+            },
+            5,
+        )
+        .unwrap();
+        assert!(stopped);
+        assert_eq!(end_calls, 1);
+        assert_eq!(sleeps, 2);
+
+        // 3. Stays Running past max_polls -> returns service_stop_timeout error.
+        let err = stop_windows_service_before_install_with(
+            &mut || Ok(WindowsTaskQueryState::Running),
+            &mut || Ok(()),
+            &mut || {},
+            3,
+        )
+        .unwrap_err();
+        assert_eq!(err, "service_stop_timeout");
+        assert_eq!(
+            parse_windows_schtasks_query_state("Status:       Running\r\n", "", true),
+            WindowsTaskQueryState::Running
+        );
+        assert_eq!(
+            parse_windows_schtasks_query_state("Status:       Ready\r\n", "", true),
+            WindowsTaskQueryState::Stopped
+        );
+        assert_eq!(
+            parse_windows_schtasks_query_state("", "ERROR: The system cannot find the file specified.", false),
+            WindowsTaskQueryState::NotFound
         );
     }
 }

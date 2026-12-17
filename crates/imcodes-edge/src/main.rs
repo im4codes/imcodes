@@ -720,6 +720,28 @@ where
     .await
 }
 
+fn restore_snapshot_file_atomic(path: &Path, prev_bytes: Option<&[u8]>, secret: bool) {
+    match prev_bytes {
+        Some(bytes) => {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension(format!("rollback.{}", uuid::Uuid::new_v4()));
+            if std::fs::write(&tmp, bytes).is_ok() {
+                #[cfg(unix)]
+                if secret {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_install_with_anonymous<
     FWarn,
@@ -785,6 +807,107 @@ where
     FLoadCred: Fn() -> Result<ControlledNodeCredential, String>,
     FLoadPf: Fn(&str) -> (String, Option<String>),
 {
+    execute_install_with_service_lifecycle(
+        cfg,
+        platform,
+        locale,
+        interactive_console,
+        target_bin,
+        trust_peers,
+        explicit_payload,
+        embedded_payload,
+        anonymous_server_url,
+        warn,
+        check_requires_elevation,
+        redeem,
+        anon_enroll,
+        persist_trust,
+        &|| Ok(false),
+        &|_| {},
+        persist_cred,
+        copy_bin,
+        migrate_legacy,
+        install_rd,
+        clear_lease,
+        install_svc,
+        wait_lease,
+        load_cred,
+        load_pf_identity,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_install_with_service_lifecycle<
+    FWarn,
+    FElev,
+    FRedeem,
+    FutRedeem,
+    FAnonEnroll,
+    FutAnonEnroll,
+    FPersistTrust,
+    FStopSvc,
+    FRestoreSvc,
+    FPersistCred,
+    FCopyBin,
+    FMigrate,
+    FInstallRd,
+    FutInstallRd,
+    FClearLease,
+    FInstallSvc,
+    FWaitLease,
+    FutWaitLease,
+    FLoadCred,
+    FLoadPf,
+>(
+    cfg: &EdgeConfig,
+    platform: InstallPlatform,
+    locale: &str,
+    interactive_console: bool,
+    target_bin: &Path,
+    trust_peers: &[(String, String)],
+    explicit_payload: Option<&EnrollmentPayload>,
+    embedded_payload: Option<&EnrollmentPayload>,
+    anonymous_server_url: Option<&str>,
+    warn: &mut FWarn,
+    check_requires_elevation: &FElev,
+    redeem: FRedeem,
+    anon_enroll: FAnonEnroll,
+    persist_trust: &FPersistTrust,
+    stop_svc: &FStopSvc,
+    restore_svc: &FRestoreSvc,
+    persist_cred: &FPersistCred,
+    copy_bin: &FCopyBin,
+    migrate_legacy: &FMigrate,
+    install_rd: FInstallRd,
+    clear_lease: &FClearLease,
+    install_svc: &FInstallSvc,
+    wait_lease: FWaitLease,
+    load_cred: &FLoadCred,
+    load_pf_identity: &FLoadPf,
+) -> Result<InstallOutcome, InstallError>
+where
+    FWarn: FnMut(&InstallConsentFacts<'_>) -> bool,
+    FElev: Fn() -> bool,
+    FRedeem: FnOnce(EnrollmentPayload) -> FutRedeem,
+    FutRedeem: Future<Output = Result<ControlledNodeCredential, String>>,
+    FAnonEnroll: FnOnce() -> FutAnonEnroll,
+    FutAnonEnroll: Future<Output = Result<ControlledNodeCredential, String>>,
+    FPersistTrust: Fn(&[(String, String)]) -> Result<(), String>,
+    FStopSvc: Fn() -> Result<bool, String>,
+    FRestoreSvc: Fn(bool),
+    FPersistCred: Fn(&ControlledNodeCredential) -> Result<(), String>,
+    FCopyBin: Fn() -> Result<(), String>,
+    FMigrate: Fn(),
+    FInstallRd: FnOnce(Option<ControlledNodeCredential>) -> FutInstallRd,
+    FutInstallRd: Future<Output = Result<bool, String>>,
+    FClearLease: Fn(),
+    FInstallSvc: Fn() -> Result<PathBuf, String>,
+    FWaitLease: FnOnce(u64) -> FutWaitLease,
+    FutWaitLease: Future<Output = Result<(), String>>,
+    FLoadCred: Fn() -> Result<ControlledNodeCredential, String>,
+    FLoadPf: Fn(&str) -> (String, Option<String>),
+{
     let enrollment_payload = explicit_payload.cloned().or_else(|| embedded_payload.cloned());
 
     if interactive_console
@@ -838,9 +961,11 @@ where
         println!("{}", controlled_node_install_status(locale));
     }
 
+    // 1. Prepare install materials in memory BEFORE touching existing service, binary, or credentials.
     persist_trust(trust_peers).map_err(InstallError::classified)?;
 
     let mut redeemed_cred: Option<ControlledNodeCredential> = None;
+    let mut pending_cred_write: Option<ControlledNodeCredential> = None;
     let should_redeem = explicit_payload.is_some()
         || (!cfg.credential_path.exists() && embedded_payload.is_some());
     if should_redeem {
@@ -848,33 +973,107 @@ where
             let cred = redeem(payload)
                 .await
                 .map_err(InstallError::classified)?;
-            let _enroll_lock = instance_lock::acquire_credential_enroll_lock(&cfg.credential_path)
-                .await
-                .map_err(InstallError::classified)?;
-            persist_cred(&cred)
-                .map_err(|e| InstallError::classified(format!("failed to persist credential: {e}")))?;
+            pending_cred_write = Some(cred.clone());
             redeemed_cred = Some(cred);
         }
     } else if anonymous_server_url.is_some() && !cfg.credential_path.exists() {
-        let _enroll_lock = instance_lock::acquire_credential_enroll_lock(&cfg.credential_path)
+        let cred = anon_enroll()
             .await
             .map_err(InstallError::classified)?;
-        if cfg.credential_path.exists() {
-            if let Ok(existing) = load_cred() {
-                redeemed_cred = Some(existing);
-            }
-        } else {
-            let cred = anon_enroll()
-                .await
-                .map_err(InstallError::classified)?;
-            persist_cred(&cred)
-                .map_err(|e| InstallError::classified(format!("failed to persist credential: {e}")))?;
-            redeemed_cred = Some(cred);
+        pending_cred_write = Some(cred.clone());
+        redeemed_cred = Some(cred);
+    }
+
+    let _enroll_lock = instance_lock::acquire_credential_enroll_lock(&cfg.credential_path)
+        .await
+        .map_err(InstallError::classified)?;
+
+    if anonymous_server_url.is_some() && !should_redeem && cfg.credential_path.exists() {
+        pending_cred_write = None;
+        if let Ok(existing) = load_cred() {
+            redeemed_cred = Some(existing);
         }
     }
 
-    copy_bin()
-        .map_err(|e| InstallError::classified(format!("failed to copy clean executable: {e}")))?;
+    // Snapshot previous on-disk identity and executable backup before stopping service or replacing files.
+    let prev_cred_bytes = std::fs::read(&cfg.credential_path).ok();
+    let prev_public_id_bytes = std::fs::read(cfg.public_identity_path()).ok();
+    let current_exe_path = std::env::current_exe().ok();
+    let bin_backup_path = if target_bin.is_file()
+        && current_exe_path.as_deref() != Some(target_bin)
+    {
+        let backup = cfg
+            .state_dir
+            .join(format!(".install-bin-backup.{}", uuid::Uuid::new_v4()));
+        if std::fs::create_dir_all(&cfg.state_dir).is_ok() && std::fs::copy(target_bin, &backup).is_ok() {
+            Some(backup)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let cleanup_bin_backup = |backup_opt: &Option<PathBuf>| {
+        if let Some(ref b) = backup_opt {
+            let _ = std::fs::remove_file(b);
+        }
+    };
+
+    // 2. Confirm existing service is stopped BEFORE replacing executable or credentials.
+    let stopped_existing = match stop_svc() {
+        Ok(stopped) => stopped,
+        Err(err) => {
+            cleanup_bin_backup(&bin_backup_path);
+            return Err(InstallError::classified(err));
+        }
+    };
+
+    let rollback_all = |restore_cred: bool| {
+        if restore_cred {
+            restore_snapshot_file_atomic(
+                &cfg.credential_path,
+                prev_cred_bytes.as_deref(),
+                true,
+            );
+            restore_snapshot_file_atomic(
+                &cfg.public_identity_path(),
+                prev_public_id_bytes.as_deref(),
+                false,
+            );
+        }
+        if let Some(ref backup) = bin_backup_path {
+            if backup.is_file() {
+                let restore_tmp = target_bin.with_extension(format!("rollback.{}", uuid::Uuid::new_v4()));
+                if std::fs::copy(backup, &restore_tmp).is_ok() {
+                    let _ = std::fs::rename(&restore_tmp, target_bin);
+                }
+            }
+            let _ = std::fs::remove_file(backup);
+        }
+        if stopped_existing {
+            restore_svc(true);
+        }
+    };
+
+    // 3. Replace executable before overwriting credentials.
+    if let Err(e) = copy_bin() {
+        rollback_all(false);
+        return Err(InstallError::classified(format!(
+            "failed to copy clean executable: {e}"
+        )));
+    }
+
+    // 4. Persist new credential after binary replacement succeeds.
+    if let Some(ref cred) = pending_cred_write {
+        if let Err(e) = persist_cred(cred) {
+            rollback_all(true);
+            return Err(InstallError::classified(format!(
+                "failed to persist credential: {e}"
+            )));
+        }
+    }
+
     migrate_legacy();
 
     let rd_cred = if redeemed_cred.is_some() {
@@ -891,8 +1090,16 @@ where
     let not_before_ms = now_epoch_ms();
     clear_lease();
 
-    let service_path = install_svc()
-        .map_err(|e| InstallError::classified(format!("service installation failed: {e}")))?;
+    let service_path = match install_svc() {
+        Ok(p) => p,
+        Err(e) => {
+            rollback_all(true);
+            return Err(InstallError::classified(format!(
+                "service installation failed: {e}"
+            )));
+        }
+    };
+    cleanup_bin_backup(&bin_backup_path);
 
     if should_wait_for_online_lease(interactive_console, platform) {
         wait_lease(not_before_ms)
@@ -2055,7 +2262,7 @@ async fn async_main(args: Vec<String>) {
             .or(embedded_payload.as_ref())
             .and_then(|p| p.with_remote_desktop);
         let anon_url_for_enroll = resolved_anon_url.clone();
-        let outcome = execute_install_with_anonymous(
+        let outcome = execute_install_with_service_lifecycle(
             &cfg,
             platform,
             &locale,
@@ -2094,10 +2301,19 @@ async fn async_main(args: Vec<String>) {
                 Ok(cred)
             },
             &|peers| persist_trust_peers(&cfg.state_dir, peers),
+            &|| {
+                if target_bin != current_exe {
+                    service::stop_existing_service_before_install(!no_os_register)
+                } else {
+                    Ok(false)
+                }
+            },
+            &|stopped| {
+                service::restore_existing_service_on_rollback(!no_os_register, stopped);
+            },
             &|cred| persist_credential_and_identity(&cfg, cred),
             &|| {
                 if target_bin != current_exe {
-                    service::stop_existing_service_before_install(!no_os_register);
                     if cfg!(target_os = "macos") {
                         crate::service::install_macos_node_app_bundle(
                             &current_exe,
@@ -2915,7 +3131,7 @@ mod tests {
         let payload = sample_payload();
         let events = std::sync::Mutex::new(Vec::<&'static str>::new());
 
-        // 1. Order check & success in JSON mode: redeem -> persist_cred -> copy_bin -> install_rd (receives cred) -> install_svc
+        // 1. Order check & success in JSON mode: redeem -> copy_bin -> persist_cred -> install_rd (receives cred) -> install_svc
         let out_ok = execute_install_with(
             &cfg,
             InstallPlatform::Darwin,
@@ -2959,7 +3175,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             *events.lock().unwrap(),
-            vec!["redeem", "persist_cred", "copy_bin", "install_rd", "install_svc"]
+            vec!["redeem", "copy_bin", "persist_cred", "install_rd", "install_svc"]
         );
         assert_eq!(
             out_ok,
@@ -4663,6 +4879,246 @@ mod tests {
             .unwrap();
             assert_eq!(pub_id["nodeId"], "2222222222");
             assert_eq!(pub_id["serverUrl"], "https://custom.imcodes.example");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn install_lifecycle_rolls_back_credentials_binary_and_service_on_stop_copy_or_svc_failure_and_allows_retry() {
+        for initial_claim_state in ["unclaimed", "claimed"] {
+            let dir = std::env::temp_dir().join(format!(
+                "imcodes_rebind_rollback_{}_{}",
+                initial_claim_state,
+                Uuid::new_v4()
+            ));
+            let state_dir = dir.join("state");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let cfg = EdgeConfig {
+                credential_path: crate::config::default_credential_path(&state_dir),
+                state_dir: state_dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            };
+            let target_bin = state_dir.join("imcodes-edge");
+            std::fs::write(&target_bin, b"old-edge-binary").unwrap();
+
+            let old_cred = ControlledNodeCredential {
+                version: 2,
+                server_id: "srv_old_rb".into(),
+                server_url: "https://app.im.codes".into(),
+                node_id: Some("1111111111".into()),
+                token: "old-tok".into(),
+                install_id: "inst-old".into(),
+                abi_profile: crate::config::ABI_PROFILE_EDGE.into(),
+                node_role: "controlled".into(),
+                ref_name: None,
+                display_name: Some("Old Box".into()),
+                enrolled_at: Some(1_700_000_000_000),
+                bound_user: Some("alice".into()),
+                claim_state: Some(initial_claim_state.into()),
+            };
+            persist_credential_and_identity(&cfg, &old_cred).unwrap();
+
+            let payload = EnrollmentPayload {
+                server_url: "https://custom.imcodes.example".into(),
+                enroll_token: "tok_rebind_rb".into(),
+                owner_name: Some("bob".into()),
+                abi_profile: Some(crate::config::ABI_PROFILE_EDGE.into()),
+                with_remote_desktop: None,
+            };
+            let make_new_cred = |p: EnrollmentPayload| ControlledNodeCredential {
+                version: 2,
+                server_id: "srv_new_rb".into(),
+                server_url: p.server_url,
+                node_id: Some("2222222222".into()),
+                token: "new-tok".into(),
+                install_id: "inst-new".into(),
+                abi_profile: crate::config::ABI_PROFILE_EDGE.into(),
+                node_role: "controlled".into(),
+                ref_name: None,
+                display_name: Some("New Box".into()),
+                enrolled_at: Some(1_700_000_100_000),
+                bound_user: Some("bob".into()),
+                claim_state: Some("claimed".into()),
+            };
+
+            // Case 1: Old service stop times out -> copy_bin and persist_cred must NOT run; identity intact.
+            let copied_on_stop_err = std::sync::atomic::AtomicBool::new(false);
+            let persisted_on_stop_err = std::sync::atomic::AtomicBool::new(false);
+            let stop_err = execute_install_with_service_lifecycle(
+                &cfg,
+                InstallPlatform::Windows,
+                "en",
+                false,
+                &target_bin,
+                &[],
+                Some(&payload),
+                None,
+                None,
+                &mut |_| true,
+                &|| false,
+                |p| async move { Ok(make_new_cred(p)) },
+                || async { Err("unused".into()) },
+                &|_| Ok(()),
+                &|| Err("service_stop_timeout".into()),
+                &|_| {},
+                &|_| {
+                    persisted_on_stop_err.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+                &|| {
+                    copied_on_stop_err.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+                &|| {},
+                |_| async { Ok(false) },
+                &|| {},
+                &|| Ok(state_dir.join("svc")),
+                |_| async { Ok(()) },
+                &|| load_credential(&cfg.credential_path),
+                &|_| ("PUB".into(), None),
+            )
+            .await
+            .unwrap_err();
+            assert!(stop_err.raw_error.contains("service_stop_timeout"));
+            assert!(!copied_on_stop_err.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(!persisted_on_stop_err.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(load_credential(&cfg.credential_path).unwrap().server_id, "srv_old_rb");
+            assert_eq!(std::fs::read(&target_bin).unwrap(), b"old-edge-binary");
+
+            // Case 2: copy_bin fails after old service stopped -> persist_cred skipped, old service restarted, old cred preserved.
+            let service_restored_on_copy_err = std::sync::atomic::AtomicBool::new(false);
+            let persisted_on_copy_err = std::sync::atomic::AtomicBool::new(false);
+            let copy_err = execute_install_with_service_lifecycle(
+                &cfg,
+                InstallPlatform::Windows,
+                "en",
+                false,
+                &target_bin,
+                &[],
+                Some(&payload),
+                None,
+                None,
+                &mut |_| true,
+                &|| false,
+                |p| async move { Ok(make_new_cred(p)) },
+                || async { Err("unused".into()) },
+                &|_| Ok(()),
+                &|| Ok(true),
+                &|stopped| {
+                    if stopped {
+                        service_restored_on_copy_err.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                },
+                &|_| {
+                    persisted_on_copy_err.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+                &|| Err("access_denied".into()),
+                &|| {},
+                |_| async { Ok(false) },
+                &|| {},
+                &|| Ok(state_dir.join("svc")),
+                |_| async { Ok(()) },
+                &|| load_credential(&cfg.credential_path),
+                &|_| ("PUB".into(), None),
+            )
+            .await
+            .unwrap_err();
+            assert!(copy_err.raw_error.contains("access_denied"));
+            assert!(!persisted_on_copy_err.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(service_restored_on_copy_err.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(load_credential(&cfg.credential_path).unwrap().server_id, "srv_old_rb");
+            assert_eq!(std::fs::read(&target_bin).unwrap(), b"old-edge-binary");
+
+            // Case 3: install_svc fails after copy_bin + persist_cred -> rolls back cred, public-identity, binary, and restarts old service.
+            let service_restored_on_svc_err = std::sync::atomic::AtomicBool::new(false);
+            let svc_err = execute_install_with_service_lifecycle(
+                &cfg,
+                InstallPlatform::Windows,
+                "en",
+                false,
+                &target_bin,
+                &[],
+                Some(&payload),
+                None,
+                None,
+                &mut |_| true,
+                &|| false,
+                |p| async move { Ok(make_new_cred(p)) },
+                || async { Err("unused".into()) },
+                &|_| Ok(()),
+                &|| Ok(true),
+                &|stopped| {
+                    if stopped {
+                        service_restored_on_svc_err.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                },
+                &|cred| persist_credential_and_identity(&cfg, cred),
+                &|| {
+                    std::fs::write(&target_bin, b"new-edge-binary").unwrap();
+                    Ok(())
+                },
+                &|| {},
+                |_| async { Ok(false) },
+                &|| {},
+                &|| Err("schtasks_failed".into()),
+                |_| async { Ok(()) },
+                &|| load_credential(&cfg.credential_path),
+                &|_| ("PUB".into(), None),
+            )
+            .await
+            .unwrap_err();
+            assert!(svc_err.raw_error.contains("schtasks_failed"));
+            assert!(service_restored_on_svc_err.load(std::sync::atomic::Ordering::SeqCst));
+            let rolled_cred = load_credential(&cfg.credential_path).unwrap();
+            assert_eq!(rolled_cred.server_id, "srv_old_rb");
+            assert_eq!(rolled_cred.claim_state.as_deref(), Some(initial_claim_state));
+            let rolled_pub: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(cfg.public_identity_path()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(rolled_pub["serverUrl"], "https://app.im.codes");
+            assert_eq!(std::fs::read(&target_bin).unwrap(), b"old-edge-binary");
+
+            // Case 4: Clean retry succeeds completely and writes new server credential + binary.
+            let retry_out = execute_install_with_service_lifecycle(
+                &cfg,
+                InstallPlatform::Windows,
+                "en",
+                false,
+                &target_bin,
+                &[],
+                Some(&payload),
+                None,
+                None,
+                &mut |_| true,
+                &|| false,
+                |p| async move { Ok(make_new_cred(p)) },
+                || async { Err("unused".into()) },
+                &|_| Ok(()),
+                &|| Ok(true),
+                &|_| {},
+                &|cred| persist_credential_and_identity(&cfg, cred),
+                &|| {
+                    std::fs::write(&target_bin, b"new-edge-binary").unwrap();
+                    Ok(())
+                },
+                &|| {},
+                |_| async { Ok(false) },
+                &|| {},
+                &|| Ok(state_dir.join("svc")),
+                |_| async { Ok(()) },
+                &|| load_credential(&cfg.credential_path),
+                &|_| ("PUB".into(), None),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(retry_out, InstallOutcome::CompletedJson { has_confirmed_credential: true, .. }));
+            assert_eq!(load_credential(&cfg.credential_path).unwrap().server_id, "srv_new_rb");
+            assert_eq!(std::fs::read(&target_bin).unwrap(), b"new-edge-binary");
 
             let _ = std::fs::remove_dir_all(&dir);
         }

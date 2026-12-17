@@ -1107,6 +1107,77 @@ async fn sleep_or_shutdown(rx: &mut watch::Receiver<bool>, dur: Duration) -> boo
     }
 }
 
+fn cred_target_tuple(cred: &ControlledNodeCredential) -> (String, String, String) {
+    (
+        cred.server_id.clone(),
+        cred.server_url.clone(),
+        cred.token.clone(),
+    )
+}
+
+fn cred_target_changed(
+    rx: Option<&watch::Receiver<ControlledNodeCredential>>,
+    current: &(String, String, String),
+) -> bool {
+    rx.is_some_and(|r| {
+        let b = r.borrow();
+        (&b.server_id, &b.server_url, &b.token) != (&current.0, &current.1, &current.2)
+    })
+}
+
+async fn wait_cred_target_change(
+    mut rx: Option<&mut watch::Receiver<ControlledNodeCredential>>,
+    current: &(String, String, String),
+) {
+    loop {
+        let Some(r) = rx.as_deref_mut() else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        {
+            let b = r.borrow_and_update();
+            if (&b.server_id, &b.server_url, &b.token) != (&current.0, &current.1, &current.2) {
+                return;
+            }
+        }
+        if r.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
+    }
+}
+
+enum SleepWake {
+    Timeout,
+    Shutdown,
+    CredChanged,
+}
+
+async fn sleep_or_shutdown_or_cred_change(
+    shutdown_rx: &mut watch::Receiver<bool>,
+    cred_rx: Option<&mut watch::Receiver<ControlledNodeCredential>>,
+    current_target: &(String, String, String),
+    dur: Duration,
+) -> SleepWake {
+    if *shutdown_rx.borrow_and_update() {
+        return SleepWake::Shutdown;
+    }
+    if cred_target_changed(cred_rx.as_deref(), current_target) {
+        return SleepWake::CredChanged;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => {
+            if *shutdown_rx.borrow_and_update() {
+                SleepWake::Shutdown
+            } else {
+                SleepWake::Timeout
+            }
+        }
+        _ = wait_for_shutdown(shutdown_rx) => SleepWake::Shutdown,
+        _ = wait_cred_target_change(cred_rx, current_target) => SleepWake::CredChanged,
+    }
+}
+
 async fn close_all_terminals_checked(tm: &MachineTerminalManager, reason: &str) {
     let remaining = tm.close_all(reason).await;
     if remaining > 0 {
@@ -1174,6 +1245,8 @@ async fn run_connected_ws_loop<S, R, SE, RE>(
     shutdown_rx: &mut watch::Receiver<bool>,
     shutdown_tx: &watch::Sender<bool>,
     cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
+    initial_cred_target: (String, String, String),
+    mut cred_target_rx: Option<watch::Receiver<ControlledNodeCredential>>,
     ws_state_tx: Option<&watch::Sender<String>>,
     server_conn_tx: Option<&watch::Sender<Option<ServerConnectionWarning>>>,
     auth_tx: &watch::Sender<bool>,
@@ -1206,11 +1279,6 @@ where
     let mut authority_revoked = false;
     let mut failure_reason: Option<&'static str> = None;
     let mut credential_target_changed = false;
-    let initial_cred_target = {
-        let g = cred_shared.lock().await;
-        (g.server_id.clone(), g.server_url.clone(), g.token.clone())
-    };
-    let mut cred_target_rx = cred_watch_tx.map(|tx| tx.subscribe());
     let mut cap_watch = bridge.capability_watch();
     let mut kvm_cap_watch = kvm_plugin.capability_watch();
     let mut fence_watch = bridge.upgrade_fence_watch();
@@ -1333,6 +1401,14 @@ where
             is_shutdown = true;
             break;
         }
+        if cred_target_changed(cred_target_rx.as_ref(), &initial_cred_target)
+            || cred_target_tuple(&*cred_shared.lock().await) != initial_cred_target
+        {
+            eprintln!("imcodes-edge: credential target changed before loop, reconnecting WS client");
+            credential_target_changed = true;
+            let _ = auth_tx.send(false);
+            break;
+        }
         tokio::select! {
             biased;
             changed = shutdown_rx.changed() => {
@@ -1399,24 +1475,11 @@ where
                     }
                 }
             }
-            cred_changed = async {
-                match cred_target_rx.as_mut() {
-                    Some(rx) => rx.changed().await.is_ok(),
-                    None => std::future::pending::<bool>().await,
-                }
-            } => {
-                if cred_changed {
-                    let next_target = cred_target_rx.as_ref().map(|rx| {
-                        let b = rx.borrow();
-                        (b.server_id.clone(), b.server_url.clone(), b.token.clone())
-                    });
-                    if next_target.as_ref().is_some_and(|t| t != &initial_cred_target) {
-                        eprintln!("imcodes-edge: credential target changed, reconnecting WS client");
-                        credential_target_changed = true;
-                        let _ = auth_tx.send(false);
-                        break;
-                    }
-                }
+            _ = wait_cred_target_change(cred_target_rx.as_mut(), &initial_cred_target) => {
+                eprintln!("imcodes-edge: credential target changed, reconnecting WS client");
+                credential_target_changed = true;
+                let _ = auth_tx.send(false);
+                break;
             }
             _ = hb_interval.tick() => {
                 let _ = write_liveness_lease(cfg);
@@ -1627,7 +1690,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
     let terminal_manager = Arc::new(MachineTerminalManager::with_bound_user(
         initial_cred.bound_user.clone(),
     ));
-    let file_state = Arc::new(
+    let mut file_state = Arc::new(
         FileTransferState::new(
             initial_cred.server_id.clone(),
             initial_cred.server_url.clone(),
@@ -1654,7 +1717,22 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
             let _ = tx.send("connecting".to_string());
         }
 
+        let mut dial_cred_rx = cred_watch_tx.as_ref().map(|tx| tx.subscribe());
         let cred_snapshot = cred_shared.lock().await.clone();
+        let dial_cred_target = cred_target_tuple(&cred_snapshot);
+        if file_state.server_id != cred_snapshot.server_id
+            || file_state.server_url != cred_snapshot.server_url
+            || file_state.bound_user != cred_snapshot.bound_user
+        {
+            file_state = Arc::new(
+                FileTransferState::new(
+                    cred_snapshot.server_id.clone(),
+                    cred_snapshot.server_url.clone(),
+                    cfg.clone(),
+                )
+                .with_bound_user(cred_snapshot.bound_user.clone()),
+            );
+        }
         let conn_target = sanitize_server_connection_target(&cred_snapshot.server_url);
         let ws_url = match build_ws_url(&cred_snapshot.server_url, &cred_snapshot.server_id) {
             Ok(u) => u,
@@ -1667,9 +1745,23 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                         SERVER_CONN_REASON_OTHER,
                     );
                 }
-                if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms)).await {
-                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
-                        .await;
+                match sleep_or_shutdown_or_cred_change(
+                    &mut shutdown_rx,
+                    dial_cred_rx.as_mut(),
+                    &dial_cred_target,
+                    Duration::from_millis(backoff_ms),
+                )
+                .await
+                {
+                    SleepWake::Shutdown => {
+                        return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
+                            .await;
+                    }
+                    SleepWake::CredChanged => {
+                        backoff_ms = INITIAL_BACKOFF_MS;
+                        continue;
+                    }
+                    SleepWake::Timeout => {}
                 }
                 backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                 continue;
@@ -1678,18 +1770,31 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
 
         let _ = write_liveness_lease(&cfg);
 
+        enum DialStepOutcome<T> {
+            Ready(T),
+            Shutdown,
+            CredChanged,
+        }
+
         let connect_res = tokio::select! {
             res = tokio::time::timeout(
                 Duration::from_millis(WS_CONNECT_TIMEOUT_MS),
                 tokio_tungstenite::connect_async(&ws_url),
-            ) => res,
-            _ = wait_for_shutdown(&mut shutdown_rx) => {
-                return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin).await;
-            }
+            ) => DialStepOutcome::Ready(res),
+            _ = wait_for_shutdown(&mut shutdown_rx) => DialStepOutcome::Shutdown,
+            _ = wait_cred_target_change(dial_cred_rx.as_mut(), &dial_cred_target) => DialStepOutcome::CredChanged,
         };
 
         match connect_res {
-            Ok(Ok((ws_stream, _))) => {
+            DialStepOutcome::Shutdown => {
+                return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin).await;
+            }
+            DialStepOutcome::CredChanged => {
+                eprintln!("imcodes-edge: credential target changed during WS connect, restarting dial");
+                backoff_ms = INITIAL_BACKOFF_MS;
+                continue;
+            }
+            DialStepOutcome::Ready(Ok(Ok((ws_stream, _)))) => {
                 let (mut ws_sink, ws_read) = ws_stream.split();
                 let (out_tx, out_rx) = mpsc::unbounded_channel::<Value>();
                 let (pty_out_tx, pty_out_rx) = mpsc::unbounded_channel::<MeteredTerminalFrame>();
@@ -1704,16 +1809,30 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     Ok(m) => m,
                     Err(e) => {
                         eprintln!("imcodes-edge: failed to initialize port-forward manager: {e}");
-                        if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms)).await {
-                            return finish_shutdown(
-                                &bridge,
-                                &exec_worker,
-                                &computer_use,
-                                &terminal_manager,
-                                &upgrader,
-                                &kvm_plugin,
-                            )
-                            .await;
+                        match sleep_or_shutdown_or_cred_change(
+                            &mut shutdown_rx,
+                            dial_cred_rx.as_mut(),
+                            &dial_cred_target,
+                            Duration::from_millis(backoff_ms),
+                        )
+                        .await
+                        {
+                            SleepWake::Shutdown => {
+                                return finish_shutdown(
+                                    &bridge,
+                                    &exec_worker,
+                                    &computer_use,
+                                    &terminal_manager,
+                                    &upgrader,
+                                    &kvm_plugin,
+                                )
+                                .await;
+                            }
+                            SleepWake::CredChanged => {
+                                backoff_ms = INITIAL_BACKOFF_MS;
+                                continue;
+                            }
+                            SleepWake::Timeout => {}
                         }
                         backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                         continue;
@@ -1722,18 +1841,26 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                 let sent_caps = build_advertised_capabilities_with_kvm(bridge.as_ref(), Some(kvm_plugin.as_ref()));
                 let auth_frame = build_auth_frame_with_kvm(&cred_snapshot, bridge.as_ref(), Some(kvm_plugin.as_ref()));
                 let auth_send_res = tokio::select! {
-                    res = ws_sink.send(Message::Text(auth_frame.to_string().into())) => Some(res),
-                    _ = wait_for_shutdown(&mut shutdown_rx) => None,
+                    res = ws_sink.send(Message::Text(auth_frame.to_string().into())) => DialStepOutcome::Ready(res),
+                    _ = wait_for_shutdown(&mut shutdown_rx) => DialStepOutcome::Shutdown,
+                    _ = wait_cred_target_change(dial_cred_rx.as_mut(), &dial_cred_target) => DialStepOutcome::CredChanged,
                 };
                 match auth_send_res {
-                    None => {
+                    DialStepOutcome::Shutdown => {
                         let _ = auth_tx.send(false);
                         bridge.on_disconnected();
                         pf_manager.close_all("shutdown").await;
                         return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                             .await;
                     }
-                    Some(Err(err)) => {
+                    DialStepOutcome::CredChanged => {
+                        let _ = auth_tx.send(false);
+                        bridge.on_disconnected();
+                        pf_manager.close_all("cred_changed").await;
+                        backoff_ms = INITIAL_BACKOFF_MS;
+                        continue;
+                    }
+                    DialStepOutcome::Ready(Err(err)) => {
                         let _ = auth_tx.send(false);
                         if !*shutdown_rx.borrow() {
                             publish_server_connection_warning(
@@ -1746,41 +1873,61 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                         exec_worker.cancel_all().await;
                         terminal_manager.detach_transport("ws_disconnected").await;
                         pf_manager.close_all("ws_disconnected").await;
-                        if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms))
-                            .await
+                        match sleep_or_shutdown_or_cred_change(
+                            &mut shutdown_rx,
+                            dial_cred_rx.as_mut(),
+                            &dial_cred_target,
+                            Duration::from_millis(backoff_ms),
+                        )
+                        .await
                         {
-                            return finish_shutdown(
-                                &bridge,
-                                &exec_worker,
-                                &computer_use,
-                                &terminal_manager,
-                                &upgrader,
-                                &kvm_plugin,
-                            )
-                            .await;
+                            SleepWake::Shutdown => {
+                                return finish_shutdown(
+                                    &bridge,
+                                    &exec_worker,
+                                    &computer_use,
+                                    &terminal_manager,
+                                    &upgrader,
+                                    &kvm_plugin,
+                                )
+                                .await;
+                            }
+                            SleepWake::CredChanged => {
+                                backoff_ms = INITIAL_BACKOFF_MS;
+                                continue;
+                            }
+                            SleepWake::Timeout => {}
                         }
                         backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                         continue;
                     }
-                    Some(Ok(())) => {}
+                    DialStepOutcome::Ready(Ok(())) => {}
                 }
 
                 // Send initial heartbeat immediately after auth so server can issue
                 // heartbeat_ack without a 5-second unauthenticated startup window.
                 let _ = write_liveness_lease(&cfg);
                 let hb_send_res = tokio::select! {
-                    res = ws_sink.send(Message::Text(build_heartbeat_frame_for(bridge.as_ref()).to_string().into())) => Some(res),
-                    _ = wait_for_shutdown(&mut shutdown_rx) => None,
+                    res = ws_sink.send(Message::Text(build_heartbeat_frame_for(bridge.as_ref()).to_string().into())) => DialStepOutcome::Ready(res),
+                    _ = wait_for_shutdown(&mut shutdown_rx) => DialStepOutcome::Shutdown,
+                    _ = wait_cred_target_change(dial_cred_rx.as_mut(), &dial_cred_target) => DialStepOutcome::CredChanged,
                 };
                 match hb_send_res {
-                    None => {
+                    DialStepOutcome::Shutdown => {
                         let _ = auth_tx.send(false);
                         bridge.on_disconnected();
                         pf_manager.close_all("shutdown").await;
                         return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                             .await;
                     }
-                    Some(Err(err)) => {
+                    DialStepOutcome::CredChanged => {
+                        let _ = auth_tx.send(false);
+                        bridge.on_disconnected();
+                        pf_manager.close_all("cred_changed").await;
+                        backoff_ms = INITIAL_BACKOFF_MS;
+                        continue;
+                    }
+                    DialStepOutcome::Ready(Err(err)) => {
                         let _ = auth_tx.send(false);
                         if !*shutdown_rx.borrow() {
                             publish_server_connection_warning(
@@ -1793,15 +1940,37 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                         exec_worker.cancel_all().await;
                         terminal_manager.detach_transport("ws_disconnected").await;
                         pf_manager.close_all("ws_disconnected").await;
-                        if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms))
-                            .await
+                        match sleep_or_shutdown_or_cred_change(
+                            &mut shutdown_rx,
+                            dial_cred_rx.as_mut(),
+                            &dial_cred_target,
+                            Duration::from_millis(backoff_ms),
+                        )
+                        .await
                         {
-                            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin).await;
+                            SleepWake::Shutdown => {
+                                return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin).await;
+                            }
+                            SleepWake::CredChanged => {
+                                backoff_ms = INITIAL_BACKOFF_MS;
+                                continue;
+                            }
+                            SleepWake::Timeout => {}
                         }
                         backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                         continue;
                     }
-                    Some(Ok(())) => {}
+                    DialStepOutcome::Ready(Ok(())) => {}
+                }
+
+                if cred_target_changed(dial_cred_rx.as_ref(), &dial_cred_target)
+                    || cred_target_tuple(&*cred_shared.lock().await) != dial_cred_target
+                {
+                    let _ = auth_tx.send(false);
+                    bridge.on_disconnected();
+                    pf_manager.close_all("cred_changed").await;
+                    backoff_ms = INITIAL_BACKOFF_MS;
+                    continue;
                 }
 
                 let (permanent_close, authority_revoked, failure_reason, credential_changed) = match run_connected_ws_loop(
@@ -1820,6 +1989,8 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     &mut shutdown_rx,
                     &shutdown_tx,
                     cred_watch_tx.as_ref(),
+                    dial_cred_target.clone(),
+                    dial_cred_rx.clone(),
                     ws_state_tx.as_ref(),
                     server_conn_tx.as_ref(),
                     &auth_tx,
@@ -1892,7 +2063,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     continue;
                 }
             }
-            Err(_) => {
+            DialStepOutcome::Ready(Err(_)) => {
                 if should_exit_superseded_exe(&upgrader) {
                     eprintln!(
                         "imcodes-edge: current executable is superseded (.upgrade-old / deleted) on ws connect timeout; exiting WS loop"
@@ -1918,14 +2089,28 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     "imcodes-edge: ws connect timed out after {}ms",
                     WS_CONNECT_TIMEOUT_MS
                 );
-                if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(sleep_ms)).await {
-                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
-                        .await;
+                match sleep_or_shutdown_or_cred_change(
+                    &mut shutdown_rx,
+                    dial_cred_rx.as_mut(),
+                    &dial_cred_target,
+                    Duration::from_millis(sleep_ms),
+                )
+                .await
+                {
+                    SleepWake::Shutdown => {
+                        return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
+                            .await;
+                    }
+                    SleepWake::CredChanged => {
+                        backoff_ms = INITIAL_BACKOFF_MS;
+                        continue;
+                    }
+                    SleepWake::Timeout => {}
                 }
                 backoff_ms = next_backoff;
                 continue;
             }
-            Ok(Err(err)) => {
+            DialStepOutcome::Ready(Ok(Err(err))) => {
                 if should_exit_superseded_exe(&upgrader) {
                     eprintln!(
                         "imcodes-edge: current executable is superseded (.upgrade-old / deleted) on ws connect failure; exiting WS loop"
@@ -1960,9 +2145,23 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                 } else {
                     eprintln!("imcodes-edge: ws connect failed: {err}");
                 }
-                if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(sleep_ms)).await {
-                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
-                        .await;
+                match sleep_or_shutdown_or_cred_change(
+                    &mut shutdown_rx,
+                    dial_cred_rx.as_mut(),
+                    &dial_cred_target,
+                    Duration::from_millis(sleep_ms),
+                )
+                .await
+                {
+                    SleepWake::Shutdown => {
+                        return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
+                            .await;
+                    }
+                    SleepWake::CredChanged => {
+                        backoff_ms = INITIAL_BACKOFF_MS;
+                        continue;
+                    }
+                    SleepWake::Timeout => {}
                 }
                 backoff_ms = next_backoff;
                 continue;
@@ -1977,8 +2176,22 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
         let jitter_pct = 75 + (nanos % 51) as u64;
         let (sleep_ms, next_backoff) =
             compute_ws_connect_failure_backoff(backoff_ms, false, None, jitter_pct);
-        if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(sleep_ms)).await {
-            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin).await;
+        match sleep_or_shutdown_or_cred_change(
+            &mut shutdown_rx,
+            dial_cred_rx.as_mut(),
+            &dial_cred_target,
+            Duration::from_millis(sleep_ms),
+        )
+        .await
+        {
+            SleepWake::Shutdown => {
+                return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin).await;
+            }
+            SleepWake::CredChanged => {
+                backoff_ms = INITIAL_BACKOFF_MS;
+                continue;
+            }
+            SleepWake::Timeout => {}
         }
         backoff_ms = next_backoff;
     }
@@ -4653,6 +4866,12 @@ Connection: close\r\n\r\n"
                 &mut shutdown_rx,
                 &shutdown_tx_for_task,
                 None,
+                (
+                    "srv_pausable_1".to_string(),
+                    format!("http://{addr}"),
+                    "tok".to_string(),
+                ),
+                None,
                 None,
                 None,
                 &auth_tx,
@@ -6691,6 +6910,192 @@ Connection: close\r\n\r\n"
             .unwrap();
         assert_eq!(exit, ConnectionExitReason::Shutdown);
         assert_eq!(server_conn_rx.borrow().clone(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cred_change_during_handshake_aborts_old_dial_and_rebuilds_file_transfer_for_new_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_ws_rebind_hs_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+
+        let listener_old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_old = listener_old.local_addr().unwrap();
+        let listener_new = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_new = listener_new.local_addr().unwrap();
+
+        let old_cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_old_hs".into(),
+            server_url: format!("http://{addr_old}"),
+            node_id: Some("5287571492".into()),
+            token: "tok_old_hs".into(),
+            install_id: "inst_old".into(),
+            abi_profile: ABI_PROFILE_EDGE.into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: Some("alice".into()),
+            claim_state: Some("claimed".into()),
+        };
+        let new_cred = ControlledNodeCredential {
+            server_id: "srv_new_hs".into(),
+            server_url: format!("http://{addr_new}"),
+            token: "tok_new_hs".into(),
+            install_id: "inst_new".into(),
+            ..old_cred.clone()
+        };
+
+        let cred_shared = Arc::new(Mutex::new(old_cred.clone()));
+        let (cred_tx, _cred_rx) = watch::channel(old_cred.clone());
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ws_state_tx, mut ws_state_rx) = watch::channel("disconnected".to_string());
+
+        let loop_handle = tokio::spawn(run_ws_loop_with_heartbeat(
+            cfg.clone(),
+            Arc::clone(&cred_shared),
+            bridge,
+            shutdown_rx,
+            shutdown_tx.clone(),
+            Some(cred_tx.clone()),
+            Some(ws_state_tx),
+            None,
+            60_000,
+            None,
+        ));
+
+        // 1. Accept TCP connection on old server and hold during WS handshake before sending 101.
+        let (mut tcp_old, _) = tokio::time::timeout(Duration::from_secs(3), listener_old.accept())
+            .await
+            .expect("accept old handshake")
+            .unwrap();
+        let mut req_buf = vec![0u8; 512];
+        let _ = tokio::time::timeout(Duration::from_secs(2), tcp_old.read(&mut req_buf)).await;
+
+        // While old handshake is still mid-flight, switch credentials to the new server.
+        {
+            let mut g = cred_shared.lock().await;
+            *g = new_cred.clone();
+        }
+        let _ = cred_tx.send(new_cred.clone());
+
+        // 2. Client must drop the unfinished old handshake and immediately dial & auth to the new server.
+        let (tcp_new, _) = tokio::time::timeout(Duration::from_secs(3), listener_new.accept())
+            .await
+            .expect("accept new server after mid-handshake switch")
+            .unwrap();
+        let mut ws_new = tokio_tungstenite::accept_async(tcp_new).await.unwrap();
+        let auth_msg = ws_new.next().await.unwrap().unwrap();
+        let auth_json: Value = serde_json::from_str(auth_msg.to_text().unwrap()).unwrap();
+        assert_eq!(auth_json["type"], "auth");
+        assert_eq!(auth_json["token"], "tok_new_hs");
+
+        let _hb = ws_new.next().await.unwrap().unwrap();
+        ws_new
+            .send(Message::Text(
+                json!({
+                    "type": "heartbeat_ack",
+                    "abiProfile": ABI_PROFILE_EDGE,
+                    "serverId": "srv_new_hs",
+                    "nodeId": "5287571492",
+                    "daemonVersion": DAEMON_VERSION,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while *ws_state_rx.borrow() != "connected" {
+                ws_state_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("connected to new server");
+
+        // 3. Rebuilt FileTransferState must reject old server downloadUrl origin and accept new server origin.
+        ws_new
+            .send(Message::Text(
+                json!({
+                    "type": "file.upload_fetch",
+                    "uploadId": "up_old_origin",
+                    "downloadUrl": format!("http://{addr_old}/api/file-transfer/download/old"),
+                    "size": 10,
+                    "sessionName": "s1",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let err_msg = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(Ok(Message::Text(txt))) = ws_new.next().await {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    if v["type"] == "file.upload_error" && v["uploadId"] == "up_old_origin" {
+                        return v;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("expected disallowed_origin for old server URL");
+        assert_eq!(err_msg["message"], "disallowed_origin");
+
+        // Send upload targeting new server origin -> passes origin validation and hits listener_new's second TCP socket.
+        let new_file_http_accept = tokio::spawn(async move {
+            let (mut sock, _) = tokio::time::timeout(Duration::from_secs(3), listener_new.accept())
+                .await
+                .expect("accept file transfer HTTP download on new server")
+                .unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                .await;
+            req
+        });
+
+        ws_new
+            .send(Message::Text(
+                json!({
+                    "type": "file.upload_fetch",
+                    "uploadId": "up_new_origin",
+                    "downloadUrl": format!("http://{addr_new}/api/file-transfer/download/new"),
+                    "size": 5,
+                    "sessionName": "s1",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let seen_http_req = new_file_http_accept.await.unwrap();
+        assert!(seen_http_req.contains("/api/file-transfer/download/new"));
+
+        drop(tcp_old);
+        let _ = shutdown_tx.send(true);
+        let exit = tokio::time::timeout(Duration::from_secs(3), loop_handle)
+            .await
+            .expect("shutdown join timeout")
+            .unwrap();
+        assert_eq!(exit, ConnectionExitReason::Shutdown);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
