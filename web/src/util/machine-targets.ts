@@ -13,6 +13,7 @@ export interface PinnedMachineEntry {
   online: boolean | null;
   needsInstall: boolean;
   boundToDifferentServer: boolean;
+  canRebindToCurrentServer: boolean;
   identityServerOrigin: string | null;
   unsupportedPlatform: boolean;
   agentServerName: string | null;
@@ -73,6 +74,12 @@ export function buildPinnedMachineEntries(
       && !boundToDifferentServer
       && (thisStatus?.canInstallThisComputer ?? false),
   );
+  const thisCanRebind = Boolean(
+    input.isPcApp
+      && !thisNodeId
+      && boundToDifferentServer
+      && (thisStatus?.canInstallThisComputer ?? false),
+  );
   const thisUnsupported = Boolean(
     input.isPcApp
       && !thisNodeId
@@ -100,6 +107,7 @@ export function buildPinnedMachineEntries(
       online: mergedMachine?.online ?? null,
       needsInstall: mergedNodeId ? false : thisNeedsInstall,
       boundToDifferentServer,
+      canRebindToCurrentServer: mergedNodeId ? false : thisCanRebind,
       identityServerOrigin: thisStatus?.identityServerOrigin ?? null,
       unsupportedPlatform: mergedNodeId ? false : thisUnsupported,
       agentServerName,
@@ -114,6 +122,7 @@ export function buildPinnedMachineEntries(
         online: thisMachine?.online ?? null,
         needsInstall: thisNeedsInstall,
         boundToDifferentServer,
+        canRebindToCurrentServer: thisCanRebind,
         identityServerOrigin: thisStatus?.identityServerOrigin ?? null,
         unsupportedPlatform: thisUnsupported,
         agentServerName: null,
@@ -128,6 +137,7 @@ export function buildPinnedMachineEntries(
         online: agentLinkedMachine?.online ?? null,
         needsInstall: false,
         boundToDifferentServer: false,
+        canRebindToCurrentServer: false,
         identityServerOrigin: null,
         unsupportedPlatform: false,
         agentServerName,

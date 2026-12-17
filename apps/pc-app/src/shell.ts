@@ -752,6 +752,52 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     await bind.triggerManualBind();
   };
 
+  const handleRebindLocalNode = async () => {
+    const origin = controller.currentTrustedOrigin();
+    const status = localNodeController.getStatus();
+    if (!origin || !status.canInstallThisComputer || status.installing) {
+      return;
+    }
+    if (status.boundToDifferentServer && mainWindow && !mainWindow.isDestroyed()) {
+      const { response } = await deps.showMessageBox(mainWindow, {
+        type: 'question',
+        title: tPcApp(activeLocale, 'menu.server.localNodeRebindDialog.title'),
+        message: tPcApp(activeLocale, 'menu.server.localNodeRebindDialog.message', {
+          fromOrigin: status.identityServerOrigin ?? '',
+          toOrigin: origin,
+        }),
+        buttons: [
+          tPcApp(activeLocale, 'menu.server.localNodeRebindDialog.cancel'),
+          tPcApp(activeLocale, 'menu.server.localNodeRebindDialog.confirm'),
+        ],
+        defaultId: 1,
+        cancelId: 0,
+      });
+      if (response !== 1) {
+        return;
+      }
+    }
+    const res = await localNodeController.installThisComputer();
+    rebuildMenu();
+    if (!res.ok && mainWindow && !mainWindow.isDestroyed()) {
+      const detailKey = res.errorCode === 'not_authenticated'
+        ? 'menu.server.localNodeError.notAuthenticated'
+        : res.errorCode === 'elevation_declined'
+          ? 'menu.server.localNodeError.elevationDeclined'
+          : res.errorCode === 'admin_required'
+            ? 'menu.server.localNodeError.adminRequired'
+            : 'menu.server.localNodeError.failed';
+      await deps.showMessageBox(mainWindow, {
+        type: 'warning',
+        title: tPcApp(activeLocale, 'menu.server.localNodeError.title'),
+        message: tPcApp(activeLocale, detailKey),
+        buttons: [tPcApp(activeLocale, 'menu.server.localNodeError.ok')],
+        defaultId: 0,
+        cancelId: 0,
+      });
+    }
+  };
+
   const handleClearSession = async () => {
     const origin = controller.currentTrustedOrigin();
     if (origin) {
@@ -858,6 +904,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       onToggleDevTools: handleToggleDevTools,
       onClearSession: () => void handleClearSession(),
       onBindFallback: () => void handleBindFallback(),
+      localNodeStatus: localNodeControllerRef?.getStatus() ?? null,
+      onRebindLocalNode: () => void handleRebindLocalNode(),
       onOpenDocs: () => void openExternalSafely(DOCS_HELP_URL),
       onOpenSettings: deps.onOpenSettings ?? handleOpenSettings,
       onCheckForUpdates: deps.onCheckForUpdates,
@@ -1040,6 +1088,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       if (mainWindow && !mainWindow.isDestroyed() && controller.currentTrustedOrigin()) {
         mainWindow.webContents.send?.(channel, payload);
       }
+    },
+    onStatusChanged: () => {
+      rebuildMenu();
     },
     ...(deps.localNodeDeps ?? {}),
   });

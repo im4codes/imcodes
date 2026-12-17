@@ -1153,6 +1153,7 @@ enum ConnectedLoopOutcome {
         permanent_close: Option<ConnectionExitReason>,
         authority_revoked: bool,
         failure_reason: Option<&'static str>,
+        credential_changed: bool,
     },
 }
 
@@ -1204,6 +1205,12 @@ where
     let mut permanent_close: Option<ConnectionExitReason> = None;
     let mut authority_revoked = false;
     let mut failure_reason: Option<&'static str> = None;
+    let mut credential_target_changed = false;
+    let initial_cred_target = {
+        let g = cred_shared.lock().await;
+        (g.server_id.clone(), g.server_url.clone(), g.token.clone())
+    };
+    let mut cred_target_rx = cred_watch_tx.map(|tx| tx.subscribe());
     let mut cap_watch = bridge.capability_watch();
     let mut kvm_cap_watch = kvm_plugin.capability_watch();
     let mut fence_watch = bridge.upgrade_fence_watch();
@@ -1392,6 +1399,25 @@ where
                     }
                 }
             }
+            cred_changed = async {
+                match cred_target_rx.as_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending::<bool>().await,
+                }
+            } => {
+                if cred_changed {
+                    let next_target = cred_target_rx.as_ref().map(|rx| {
+                        let b = rx.borrow();
+                        (b.server_id.clone(), b.server_url.clone(), b.token.clone())
+                    });
+                    if next_target.as_ref().is_some_and(|t| t != &initial_cred_target) {
+                        eprintln!("imcodes-edge: credential target changed, reconnecting WS client");
+                        credential_target_changed = true;
+                        let _ = auth_tx.send(false);
+                        break;
+                    }
+                }
+            }
             _ = hb_interval.tick() => {
                 let _ = write_liveness_lease(cfg);
                 if last_superseded_check.elapsed() >= SUPERSEDED_EXE_CHECK_INTERVAL {
@@ -1535,6 +1561,7 @@ where
             permanent_close,
             authority_revoked,
             failure_reason,
+            credential_changed: credential_target_changed,
         }
     }
 }
@@ -1777,7 +1804,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     Some(Ok(())) => {}
                 }
 
-                let (permanent_close, authority_revoked, failure_reason) = match run_connected_ws_loop(
+                let (permanent_close, authority_revoked, failure_reason, credential_changed) = match run_connected_ws_loop(
                     ws_sink,
                     ws_read,
                     &cfg,
@@ -1818,7 +1845,8 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                         permanent_close,
                         authority_revoked,
                         failure_reason,
-                    } => (permanent_close, authority_revoked, failure_reason),
+                        credential_changed,
+                    } => (permanent_close, authority_revoked, failure_reason, credential_changed),
                 };
 
                 let _ = auth_tx.send(false);
@@ -1858,6 +1886,10 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     bridge.shutdown();
                     kvm_plugin.shutdown().await;
                     return exit;
+                }
+                if credential_changed {
+                    backoff_ms = INITIAL_BACKOFF_MS;
+                    continue;
                 }
             }
             Err(_) => {

@@ -53,9 +53,7 @@ import {
   resolveMacosSigningOptions,
 } from '../apps/pc-app/electron-builder.config.mjs';
 import {
-  writeLocaleServersIni,
   writePcAppBuildConfig,
-  writeWindowsEdgeInstallPs1,
 } from '../apps/pc-app/scripts/write-build-config.mjs';
 import { buildWindowsSigningPsArgs, resolveWindowsSigningConfig } from './windows-signing-config.mjs';
 import {
@@ -989,8 +987,6 @@ export function stagePcAppResources({
       assertRequiredWinAsrDlls(stagedDlls, absStageDir);
     }
     let stagedEdgeExe = null;
-    let localeServersIni = null;
-    let installEdgePs1 = null;
     if (edgeNodeExePath) {
       const edgeInfo = inspectRegularFile(edgeNodeExePath);
       if (!edgeInfo.isFile || edgeInfo.size === 0) {
@@ -1000,10 +996,6 @@ export function stagePcAppResources({
       mkdirSync(controlledNodeDir, { recursive: true });
       stagedEdgeExe = join(controlledNodeDir, 'imcodes-edge.exe');
       cpSync(edgeNodeExePath, stagedEdgeExe);
-      localeServersIni = join(controlledNodeDir, 'locale-servers.ini');
-      writeLocaleServersIni({ env, outFile: localeServersIni });
-      installEdgePs1 = join(controlledNodeDir, 'install-edge.ps1');
-      writeWindowsEdgeInstallPs1({ outFile: installEdgePs1 });
     } else if (requireEdgeNode) {
       throw new Error(`Bundled imcodes-edge.exe missing for Windows staging at ${absStageDir} (--require-edge-node)`);
     }
@@ -1018,7 +1010,7 @@ export function stagePcAppResources({
       imcodesPath: destExe,
       ...(stagedDaemonRuntime ? { daemonRuntimeDir: stagedDaemonRuntime } : {}),
       ...(destWinSpeech ? { winSpeechBinPath: destWinSpeech, winSpeechRuntimeDlls: stagedDlls } : {}),
-      ...(stagedEdgeExe ? { edgeNodeExePath: stagedEdgeExe, localeServersIni, installEdgePs1 } : {}),
+      ...(stagedEdgeExe ? { edgeNodeExePath: stagedEdgeExe } : {}),
     };
   }
 
@@ -1346,22 +1338,10 @@ export function verifyPackagedWindowsDir(
   }
 
   const bundledEdgeExe = join(resourcesDir, 'controlled-node', 'imcodes-edge.exe');
-  const bundledEdgeIni = join(resourcesDir, 'controlled-node', 'locale-servers.ini');
-  const bundledEdgePs1 = join(resourcesDir, 'controlled-node', 'install-edge.ps1');
   const bundledEdgeInfo = inspectRegularFile(bundledEdgeExe);
   const bundledEdgePresent = bundledEdgeInfo.isFile && bundledEdgeInfo.size > 0;
   if (requireEdgeNode && !bundledEdgePresent) {
     throw new Error(`Bundled controlled-node imcodes-edge.exe missing at ${bundledEdgeExe} (--require-edge-node)`);
-  }
-  if (bundledEdgePresent) {
-    const iniInfo = inspectRegularFile(bundledEdgeIni);
-    if (!iniInfo.isFile || iniInfo.size === 0) {
-      throw new Error(`Bundled controlled-node locale-servers.ini missing at ${bundledEdgeIni}`);
-    }
-    const ps1Info = inspectRegularFile(bundledEdgePs1);
-    if (!ps1Info.isFile || ps1Info.size === 0) {
-      throw new Error(`Bundled controlled-node install-edge.ps1 missing at ${bundledEdgePs1}`);
-    }
   }
 
   let daemonVersion = null;
@@ -1484,7 +1464,7 @@ export function verifyPackagedWindowsDir(
     winSpeechPresent,
     winAsrProbeVerified,
     bundledEdgePresent,
-    ...(bundledEdgePresent ? { bundledEdgeExe, bundledEdgeIni, bundledEdgePs1 } : {}),
+    ...(bundledEdgePresent ? { bundledEdgeExe } : {}),
     manifestVerified,
     ...(installerExePath ? { installerExePath: resolve(installerExePath) } : {}),
     daemonVersion,
@@ -1761,250 +1741,9 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
 }
 
 export function renderMacosPcAppPostinstallScript() {
+  // Intentionally do not auto-enroll or pre-bind the controlled node during .pkg installation;
+  // users choose their server and explicitly authorize controlled-node binding from PC App / Web UI.
   return `#!/bin/sh
-DIR="$(CDPATH= cd -- "\${0%/*}" && pwd)"
-EDGE_BIN=""
-if [ -x "$DIR/controlled-node/${macosNodeAppConfig.macosAppName}/Contents/MacOS/${macosNodeAppConfig.executableName}" ]; then
-  EDGE_BIN="$DIR/controlled-node/${macosNodeAppConfig.macosAppName}/Contents/MacOS/${macosNodeAppConfig.executableName}"
-elif [ -x "$DIR/controlled-node/imcodes-edge-macos" ]; then
-  EDGE_BIN="$DIR/controlled-node/imcodes-edge-macos"
-else
-  exit 0
-fi
-
-ROOT_PREFIX="\${IMCODES_ISOLATED_ROOT:-}"
-LIB_DIR="$ROOT_PREFIX/Library"
-APP_SUPPORT_DIR="$LIB_DIR/Application Support"
-IMCODES_SUPPORT_DIR="$APP_SUPPORT_DIR/IM.codes"
-STATE_DIR="$IMCODES_SUPPORT_DIR/pc-app"
-PENDING_MARKER="$STATE_DIR/edge-install.pending"
-CALLER_UID="$(id -u 2>/dev/null || echo 1)"
-
-read_uid_mode() {
-  p="$1"
-  out="$(stat -c '%u:%a' "$p" 2>/dev/null || stat -f '%u:%Lp' "$p" 2>/dev/null || true)"
-  [ -n "$out" ] || return 1
-  printf '%s\\n' "$out"
-}
-
-is_protected_node() {
-  p="$1"
-  allow_group_write="$2"
-  expect_type="$3"
-  [ -e "$p" ] && [ ! -L "$p" ] || return 1
-  if [ "$expect_type" = "dir" ]; then
-    [ -d "$p" ] || return 1
-  elif [ "$expect_type" = "file" ]; then
-    [ -f "$p" ] || return 1
-  fi
-  um="$(read_uid_mode "$p")" || return 1
-  p_uid="\${um%%:*}"
-  p_mode="\${um#*:}"
-  case "$p_mode" in
-    ?) p_mode="000$p_mode" ;;
-    ??) p_mode="00$p_mode" ;;
-    ???) p_mode="0$p_mode" ;;
-  esac
-  if [ "$CALLER_UID" = "0" ] && [ "$p_uid" != "0" ]; then
-    return 1
-  fi
-  case "$p_mode" in
-    *[2367]) return 1 ;;
-  esac
-  if [ "$allow_group_write" != "1" ]; then
-    g_part="\${p_mode%?}"
-    case "$g_part" in
-      *[2367]) return 1 ;;
-    esac
-  fi
-  return 0
-}
-
-pending_marker_trusted() {
-  if [ -e "$LIB_DIR" ]; then
-    is_protected_node "$LIB_DIR" 1 dir || return 1
-  fi
-  is_protected_node "$APP_SUPPORT_DIR" 1 dir || return 1
-  is_protected_node "$IMCODES_SUPPORT_DIR" 0 dir || return 1
-  is_protected_node "$STATE_DIR" 0 dir || return 1
-  is_protected_node "$PENDING_MARKER" 0 file || return 1
-  return 0
-}
-
-HAS_CRED=0
-if [ -f "$ROOT_PREFIX/etc/imcodes/node/credential.json" ] \
-  || [ -f "$ROOT_PREFIX/Library/Application Support/imcodes-node/credential.json" ] \
-  || [ -f "$ROOT_PREFIX/Library/Application Support/IM.codes/node/credential.json" ]; then
-  HAS_CRED=1
-fi
-if [ "$HAS_CRED" -eq 1 ]; then
-  if ! pending_marker_trusted; then
-    echo "[IM.codes pkg postinstall] existing controlled-node credential detected; skipping node installation" >&2
-    exit 0
-  fi
-fi
-
-# Verify parent system directory is protected and persist the pending marker BEFORE launching Edge.
-# If creating the directory or persisting/verifying the marker fails, skip Edge cleanly.
-if [ -e "$LIB_DIR" ]; then
-  if ! is_protected_node "$LIB_DIR" 1 dir; then
-    echo "[IM.codes pkg postinstall] unsafe Library directory; skipping controlled-node installation" >&2
-    exit 0
-  fi
-fi
-if [ ! -e "$APP_SUPPORT_DIR" ]; then
-  mkdir -p "$APP_SUPPORT_DIR" 2>/dev/null || {
-    echo "[IM.codes pkg postinstall] failed to create Application Support directory; skipping controlled-node installation" >&2
-    exit 0
-  }
-  chmod 0755 "$APP_SUPPORT_DIR" 2>/dev/null || true
-fi
-if ! is_protected_node "$APP_SUPPORT_DIR" 1 dir; then
-  echo "[IM.codes pkg postinstall] unsafe Application Support directory; skipping controlled-node installation" >&2
-  exit 0
-fi
-
-for protected_sub in "$IMCODES_SUPPORT_DIR" "$STATE_DIR"; do
-  if [ -L "$protected_sub" ] || { [ -e "$protected_sub" ] && [ ! -d "$protected_sub" ]; }; then
-    echo "[IM.codes pkg postinstall] unsafe pending state directory; skipping controlled-node installation" >&2
-    exit 0
-  fi
-  if [ ! -d "$protected_sub" ]; then
-    mkdir "$protected_sub" 2>/dev/null || {
-      echo "[IM.codes pkg postinstall] failed to create pending state directory; skipping controlled-node installation" >&2
-      exit 0
-    }
-    chmod 0755 "$protected_sub" 2>/dev/null || {
-      echo "[IM.codes pkg postinstall] failed to secure pending state directory; skipping controlled-node installation" >&2
-      exit 0
-    }
-  fi
-  if ! is_protected_node "$protected_sub" 0 dir; then
-    echo "[IM.codes pkg postinstall] untrusted pending state directory permissions or owner; skipping controlled-node installation" >&2
-    exit 0
-  fi
-done
-
-if [ -L "$PENDING_MARKER" ] || { [ -e "$PENDING_MARKER" ] && [ ! -f "$PENDING_MARKER" ]; }; then
-  echo "[IM.codes pkg postinstall] unsafe pending marker path; skipping controlled-node installation" >&2
-  exit 0
-fi
-if ! printf 'pending\\n' > "$PENDING_MARKER" 2>/dev/null; then
-  echo "[IM.codes pkg postinstall] failed to write pending marker; skipping controlled-node installation" >&2
-  exit 0
-fi
-chmod 0644 "$PENDING_MARKER" 2>/dev/null || {
-  echo "[IM.codes pkg postinstall] failed to secure pending marker; skipping controlled-node installation" >&2
-  exit 0
-}
-if ! pending_marker_trusted; then
-  echo "[IM.codes pkg postinstall] failed to verify protected pending marker; skipping controlled-node installation" >&2
-  exit 0
-fi
-
-read_apple_lang_tag() {
-  plist="$1"
-  [ -r "$plist" ] || return 1
-  if command -v defaults >/dev/null 2>&1; then
-    tag="$(defaults read "$plist" AppleLanguages 2>/dev/null | sed -n 's/^[[:space:]]*"\\{0,1\\}\\([A-Za-z][A-Za-z0-9_-]*\\)"\\{0,1\\}[,[:space:]]*$/\\1/p' | head -n 1)"
-    if [ -n "$tag" ]; then
-      printf '%s\\n' "$tag"
-      return 0
-    fi
-    tag="$(defaults read "$plist" AppleLocale 2>/dev/null | tr -d '[:space:]')"
-    if [ -n "$tag" ]; then
-      printf '%s\\n' "$tag"
-      return 0
-    fi
-  fi
-  return 1
-}
-
-RAW_LOCALE=""
-CONSOLE_USER=""
-if command -v stat >/dev/null 2>&1 && [ -e /dev/console ]; then
-  CONSOLE_USER="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
-fi
-if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
-  RAW_LOCALE="$(read_apple_lang_tag "$ROOT_PREFIX/Users/$CONSOLE_USER/Library/Preferences/.GlobalPreferences.plist" || true)"
-fi
-if [ -z "$RAW_LOCALE" ]; then
-  RAW_LOCALE="$(read_apple_lang_tag "$ROOT_PREFIX/Library/Preferences/.GlobalPreferences.plist" || true)"
-fi
-if [ -z "$RAW_LOCALE" ]; then
-  RAW_LOCALE="\${LC_ALL:-\${LANG:-}}"
-  RAW_LOCALE="\${RAW_LOCALE%%.*}"
-fi
-RAW_LOCALE="\${RAW_LOCALE%%@*}"
-
-NORM_LOCALE="$(printf '%s' "$RAW_LOCALE" | tr '[:upper:]_' '[:lower:]-')"
-INI_FILE="$DIR/controlled-node/locale-servers.ini"
-SERVER_URL="https://app.im.codes"
-if [ -r "$INI_FILE" ]; then
-  RESOLVED="$(awk -F= -v tag="$NORM_LOCALE" '
-    BEGIN { def=""; exact=""; two=""; prim=""; }
-    /^\\[servers\\]/ { in_sec=1; next }
-    /^\\[/ { in_sec=0; next }
-    in_sec && NF >= 2 {
-      k=$1; sub(/^[[:space:]]+/, "", k); sub(/[[:space:]]+$/, "", k);
-      v=substr($0, index($0, "=") + 1); sub(/^[[:space:]]+/, "", v); sub(/[[:space:]]+$/, "", v);
-      if (k == "default") def=v;
-      if (tag != "") {
-        if (k == tag) exact=v;
-        n=split(tag, parts, "-");
-        if (n >= 2 && length(parts[1]) > 0 && length(parts[2]) > 0 && k == (parts[1] "-" parts[2])) two=v;
-        if (n >= 1 && length(parts[1]) > 0 && k == parts[1]) prim=v;
-      }
-    }
-    END {
-      if (exact != "") print exact;
-      else if (two != "") print two;
-      else if (prim != "") print prim;
-      else if (def != "") print def;
-    }
-  ' "$INI_FILE" 2>/dev/null || true)"
-  case "$RESOLVED" in
-    https://*|http://localhost:*|http://127.0.0.1:*)
-      SERVER_URL="$RESOLVED"
-      ;;
-  esac
-fi
-
-EDGE_TIMEOUT_SEC="\${IMCODES_PKG_EDGE_TIMEOUT_SEC:-30}"
-case "$EDGE_TIMEOUT_SEC" in
-  ''|*[!0-9]*|0) EDGE_TIMEOUT_SEC=30 ;;
-esac
-
-IMCODES_SKIP_POST_INSTALL_ONBOARDING=1 "$EDGE_BIN" install \\
-  --anonymous \\
-  --server-url "$SERVER_URL" \\
-  --with-remote-desktop \\
-  --json >/dev/null 2>&1 &
-EDGE_PID=$!
-
-(
-  elapsed=0
-  while [ "$elapsed" -lt "$EDGE_TIMEOUT_SEC" ]; do
-    kill -0 "$EDGE_PID" 2>/dev/null || exit 0
-    sleep 1
-    elapsed=$((elapsed + 1))
-  done
-  kill -TERM "$EDGE_PID" 2>/dev/null || true
-  sleep 1
-  kill -KILL "$EDGE_PID" 2>/dev/null || true
-) >/dev/null 2>&1 &
-WATCHDOG_PID=$!
-
-wait "$EDGE_PID" 2>/dev/null
-EDGE_RC=$?
-kill "$WATCHDOG_PID" 2>/dev/null || true
-wait "$WATCHDOG_PID" 2>/dev/null || true
-if [ "$EDGE_RC" -eq 0 ]; then
-  rm -f "$PENDING_MARKER" 2>/dev/null || true
-  rmdir "$STATE_DIR" 2>/dev/null || true
-else
-  echo "[IM.codes pkg postinstall] controlled-node setup deferred, failed, or timed out (exit=$EDGE_RC); continuing" >&2
-fi
 exit 0
 `;
 }
@@ -2176,7 +1915,6 @@ export function buildMacosPcAppPkg({
       } else {
         cpSync(resolve(edgeNodeApp), destEdgeApp, { recursive: true, dereference: false });
       }
-      writeLocaleServersIni({ env, outFile: join(controlledNodeScriptsDir, 'locale-servers.ini') });
       hasEdgeNode = true;
     } else if (hasEdgeExe) {
       if (!allowBareEdgeFallback) {
@@ -2188,7 +1926,6 @@ export function buildMacosPcAppPkg({
       const destEdgeExe = join(controlledNodeScriptsDir, 'imcodes-edge-macos');
       cpSync(resolve(edgeNodeExe), destEdgeExe);
       chmodSync(destEdgeExe, 0o755);
-      writeLocaleServersIni({ env, outFile: join(controlledNodeScriptsDir, 'locale-servers.ini') });
       hasEdgeNode = true;
     } else if (requireEdgeNode) {
       throw new Error(`Bundled ${macosNodeAppConfig.macosAppName} missing for macOS .pkg (--require-edge-node)`);

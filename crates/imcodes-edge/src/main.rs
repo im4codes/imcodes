@@ -2097,6 +2097,7 @@ async fn async_main(args: Vec<String>) {
             &|cred| persist_credential_and_identity(&cfg, cred),
             &|| {
                 if target_bin != current_exe {
+                    service::stop_existing_service_before_install(!no_os_register);
                     if cfg!(target_os = "macos") {
                         crate::service::install_macos_node_app_bundle(
                             &current_exe,
@@ -4555,5 +4556,115 @@ mod tests {
         assert_eq!(triggered, macos_privacy::OnboardingOutcome::Launched);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn install_with_explicit_payload_overwrites_claimed_and_unclaimed_foreign_credential() {
+        for initial_claim_state in ["unclaimed", "claimed"] {
+            let dir = std::env::temp_dir().join(format!(
+                "imcodes_rebind_overwrite_{}_{}",
+                initial_claim_state,
+                Uuid::new_v4()
+            ));
+            let state_dir = dir.join("state");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let cfg = EdgeConfig {
+                credential_path: crate::config::default_credential_path(&state_dir),
+                state_dir: state_dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            };
+            let target_bin = state_dir.join("imcodes-edge");
+            std::fs::write(&target_bin, b"edge-bin").unwrap();
+
+            let old_cred = ControlledNodeCredential {
+                version: 2,
+                server_id: "srv_old_default".into(),
+                server_url: "https://app.im.codes".into(),
+                node_id: Some("1111111111".into()),
+                token: "old-tok".into(),
+                install_id: "inst-old".into(),
+                abi_profile: crate::config::ABI_PROFILE_EDGE.into(),
+                node_role: "controlled".into(),
+                ref_name: None,
+                display_name: Some("Old Box".into()),
+                enrolled_at: Some(1_700_000_000_000),
+                bound_user: Some("alice".into()),
+                claim_state: Some(initial_claim_state.into()),
+            };
+            persist_credential_and_identity(&cfg, &old_cred).unwrap();
+
+            let payload = EnrollmentPayload {
+                server_url: "https://custom.imcodes.example".into(),
+                enroll_token: "tok_rebind_2".into(),
+                owner_name: Some("bob".into()),
+                abi_profile: Some(crate::config::ABI_PROFILE_EDGE.into()),
+                with_remote_desktop: None,
+            };
+            let service_restarted = std::sync::atomic::AtomicBool::new(false);
+            let outcome = execute_install_with(
+                &cfg,
+                InstallPlatform::Linux,
+                "en",
+                false,
+                &target_bin,
+                &[],
+                Some(&payload),
+                None,
+                &mut |_| true,
+                &|| false,
+                |p| async move {
+                    Ok(ControlledNodeCredential {
+                        version: 2,
+                        server_id: "srv_new_custom".into(),
+                        server_url: p.server_url,
+                        node_id: Some("2222222222".into()),
+                        token: "new-tok".into(),
+                        install_id: "inst-new".into(),
+                        abi_profile: crate::config::ABI_PROFILE_EDGE.into(),
+                        node_role: "controlled".into(),
+                        ref_name: None,
+                        display_name: Some("New Box".into()),
+                        enrolled_at: Some(1_700_000_100_000),
+                        bound_user: Some("bob".into()),
+                        claim_state: Some("claimed".into()),
+                    })
+                },
+                &|peers| persist_trust_peers(&cfg.state_dir, peers),
+                &|cred| persist_credential_and_identity(&cfg, cred),
+                &|| Ok(()),
+                &|| {},
+                |_| async { Ok(false) },
+                &|| {},
+                &|| {
+                    service_restarted.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(state_dir.join("edge-ctl.service"))
+                },
+                |_| async { Ok(()) },
+                &|| load_credential(&cfg.credential_path),
+                &|_| ("PUB".into(), None),
+            )
+            .await
+            .unwrap();
+
+            assert!(matches!(outcome, InstallOutcome::CompletedJson { has_confirmed_credential: true, .. }));
+            assert!(service_restarted.load(std::sync::atomic::Ordering::Acquire));
+
+            let loaded = load_credential(&cfg.credential_path).unwrap();
+            assert_eq!(loaded.server_id, "srv_new_custom");
+            assert_eq!(loaded.server_url, "https://custom.imcodes.example");
+            assert_eq!(loaded.node_id.as_deref(), Some("2222222222"));
+            assert_eq!(loaded.claim_state.as_deref(), Some("claimed"));
+
+            let pub_id: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(cfg.public_identity_path()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(pub_id["nodeId"], "2222222222");
+            assert_eq!(pub_id["serverUrl"], "https://custom.imcodes.example");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

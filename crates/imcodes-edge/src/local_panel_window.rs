@@ -7193,6 +7193,9 @@ mod tests {
                         local_password: None,
                         claim_state: None,
                         qr_claim: None,
+                        server_url: None,
+                        manage_url: None,
+                        share_url: None,
                     }
                 })
             }

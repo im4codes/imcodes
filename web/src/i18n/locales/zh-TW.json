@@ -92,6 +92,8 @@
     "agent_node": "Agent 節點",
     "this_computer_agent_node": "這台電腦 · Agent 節點",
     "enable_this_computer": "啟用本機控制",
+    "rebind_this_computer_cta": "點擊提權換綁到此伺服器",
+    "rebind_confirm": "本機目前已綁定到 {{fromOrigin}}，確定換綁到 {{toOrigin}} 嗎？繼續將請求管理員權限。",
     "enabling": "正在啟用…",
     "waiting_online": "已安裝，正在等待本機上線…",
     "different_server": "本機節點已綁定到其他伺服器（{{origin}}）",

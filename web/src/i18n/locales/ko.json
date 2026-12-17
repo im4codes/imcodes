@@ -92,6 +92,8 @@
     "agent_node": "Agent 노드",
     "this_computer_agent_node": "이 컴퓨터 · Agent 노드",
     "enable_this_computer": "이 컴퓨터 제어 활성화",
+    "rebind_this_computer_cta": "클릭하여 이 서버로 다시 바인딩(관리자 권한)",
+    "rebind_confirm": "이 컴퓨터는 현재 {{fromOrigin}}에 연결되어 있습니다. {{toOrigin}}(으)로 다시 바인딩하시겠습니까? 관리자 권한이 요청됩니다.",
     "enabling": "활성화 중…",
     "waiting_online": "설치 완료. 이 컴퓨터가 온라인 상태가 되기를 기다리는 중…",
     "different_server": "로컬 노드가 다른 서버에 연결되어 있습니다({{origin}})",

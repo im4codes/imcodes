@@ -2611,6 +2611,23 @@ fn install_linux_service_unit_with(
         return Err(fail_with_rollback(e, rollback_errors));
     }
 
+    if prev_new_state.active {
+        if let Err(e) = run_systemctl_cmd(systemctl_bin, is_user, &["restart", SERVICE_LINUX_UNIT]) {
+            let rollback_errors = rollback_linux_service_migration(
+                &unit_path,
+                &legacy_path,
+                prev_unit.as_deref(),
+                prev_new_state,
+                true,
+                legacy_backup.as_deref(),
+                prev_legacy_state,
+                is_user,
+                systemctl_bin,
+            );
+            return Err(fail_with_rollback(e, rollback_errors));
+        }
+    }
+
     Ok(unit_path)
 }
 
@@ -2636,6 +2653,7 @@ fn install_macos_service_launchd_with(
 ) {
     if !is_root {
         let plist_str = plist_path.to_string_lossy();
+        run_launchctl(&["unload", plist_str.as_ref()]);
         run_launchctl(&["load", "-w", plist_str.as_ref()]);
         return;
     }
@@ -2660,6 +2678,21 @@ fn install_macos_service_launchd_with(
         run_launchctl(&["bootout", &wd_target]);
         run_launchctl(&["bootstrap", "system", wd_plist_str.as_ref()]);
         run_launchctl(&["kickstart", "-k", &wd_target]);
+    }
+}
+
+/// Stops any running controlled-node service before overwriting its executable binary on install
+/// so locked executables (Windows) can be replaced cleanly.
+pub fn stop_existing_service_before_install(register_with_os: bool) {
+    if !register_with_os {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("schtasks")
+            .args(["/End", "/TN", SERVICE_WINDOWS_TASK])
+            .status();
+        std::thread::sleep(std::time::Duration::from_millis(400));
     }
 }
 
@@ -2695,6 +2728,9 @@ pub fn install_service_definition(
             if !status.success() {
                 return Err(format!("schtasks_failed:{}", status));
             }
+            let _ = std::process::Command::new("schtasks")
+                .args(["/End", "/TN", SERVICE_WINDOWS_TASK])
+                .status();
             let _ = std::process::Command::new("schtasks")
                 .args(["/Run", "/TN", SERVICE_WINDOWS_TASK])
                 .status();
@@ -3395,6 +3431,21 @@ exit 0
         assert!(calls_raw.contains("--user disable --now imcodes-node.service"));
         assert!(calls_raw.contains("--user daemon-reload"));
         assert!(calls_raw.contains("--user enable --now edge-ctl.service"));
+
+        // 2b. Re-installing while edge-ctl.service is already active MUST restart it to reload new credential.json
+        fs::write(&rust_log, "").unwrap();
+        install_linux_service_unit_with(
+            &cfg,
+            Path::new("/opt/imcodes/imcodes-edge"),
+            Some(&rust_svc_dir),
+            true,
+            true,
+            &rust_ctl,
+        )
+        .unwrap();
+        let calls_reinstall = fs::read_to_string(&rust_log).unwrap();
+        assert!(calls_reinstall.contains("--user enable --now edge-ctl.service"));
+        assert!(calls_reinstall.contains("--user restart edge-ctl.service"));
 
         // 3. Partial failure during `disable --now imcodes-node.service` (disable succeeds, stop fails)
         //    MUST compensate by re-enabling legacy unit and NOT deleting it or starting edge-ctl.service.

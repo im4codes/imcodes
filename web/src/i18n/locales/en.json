@@ -92,6 +92,8 @@
     "agent_node": "Agent Node",
     "this_computer_agent_node": "This Computer · Agent Node",
     "enable_this_computer": "Enable control for this computer",
+    "rebind_this_computer_cta": "Click to rebind to this server (admin)",
+    "rebind_confirm": "This computer is currently linked to {{fromOrigin}}. Rebind it to {{toOrigin}}? Administrator permission will be requested.",
     "enabling": "Enabling…",
     "waiting_online": "Installed; waiting for this computer to come online…",
     "different_server": "Local node linked to another server ({{origin}})",

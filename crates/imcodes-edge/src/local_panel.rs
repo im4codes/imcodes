@@ -126,6 +126,12 @@ pub struct LocalPanelState {
     pub claim_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qr_claim: Option<LocalPanelQrClaimState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manage_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -205,6 +211,10 @@ pub trait LocalPanelCallbacks: Send + Sync {
     }
 
     fn cancel_qr_claim(&self) -> BoxFuture<'_, Result<LocalPanelQrClaimState, String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
+
+    fn switch_server(&self, _server_url: &str) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
     }
 }
@@ -955,6 +965,14 @@ pub struct EdgeLocalPanelCallbacks {
     qr_poll_interval: Duration,
     macos_extras: Arc<MacosLocalPanelExtrasProvider>,
     coding_daemon: Arc<CodingDaemonStatusProvider>,
+    #[cfg(test)]
+    switch_server_hook: Option<
+        Arc<
+            dyn Fn(String) -> BoxFuture<'static, Result<ControlledNodeCredential, String>>
+                + Send
+                + Sync,
+        >,
+    >,
 }
 
 impl EdgeLocalPanelCallbacks {
@@ -976,6 +994,8 @@ impl EdgeLocalPanelCallbacks {
             qr_poll_interval: Duration::from_secs(2),
             macos_extras: Arc::new(MacosLocalPanelExtrasProvider::production()),
             coding_daemon,
+            #[cfg(test)]
+            switch_server_hook: None,
         }
     }
 
@@ -1024,6 +1044,18 @@ impl EdgeLocalPanelCallbacks {
         self.qr_poll_interval = interval;
         self
     }
+
+    #[cfg(test)]
+    pub fn with_switch_server_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(String) -> BoxFuture<'static, Result<ControlledNodeCredential, String>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.switch_server_hook = Some(Arc::new(hook));
+        self
+    }
 }
 
 impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
@@ -1063,6 +1095,19 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
             let snap = bridge.local_status_snapshot().await;
             let daemon = coding_daemon.status().await;
             let claim_state = Some(cred.normalized_claim_state().to_string());
+            let server_url = Some(cred.server_url.clone());
+            let manage_url = Some(remote_desktop_management_url(
+                &cred.server_url,
+                &public_node_id,
+                "manage",
+            ))
+            .filter(|s| !s.is_empty());
+            let share_url = Some(remote_desktop_management_url(
+                &cred.server_url,
+                &public_node_id,
+                "share",
+            ))
+            .filter(|s| !s.is_empty());
             let qr_claim_state = {
                 let mut guard = qr_claim.lock().await;
                 if !cred.is_unclaimed() {
@@ -1101,6 +1146,9 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                 local_password: snap.local_password,
                 claim_state,
                 qr_claim: qr_claim_state,
+                server_url,
+                manage_url,
+                share_url,
             }
         })
     }
@@ -1344,6 +1392,71 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                 ..EdgeQrClaimRuntime::default()
             };
             Ok(guard.to_public())
+        })
+    }
+
+    fn switch_server(&self, server_url: &str) -> BoxFuture<'_, Result<(), String>> {
+        let raw_url = server_url.to_string();
+        let bridge = Arc::clone(&self.bridge);
+        let qr_claim = Arc::clone(&self.qr_claim);
+        let cred_sync = self.cred_sync.clone();
+        #[cfg(test)]
+        let test_hook = self.switch_server_hook.clone();
+        Box::pin(async move {
+            let origin = crate::enrollment::normalize_server_origin(&raw_url)
+                .map_err(|_| "invalid_server_url".to_string())?;
+            let snap = bridge.local_status_snapshot().await;
+            if !snap.connections.is_empty() {
+                return Err("remote_control_locked".to_string());
+            }
+            let Some(sync) = cred_sync else {
+                return Err("unsupported_in_edge_build".to_string());
+            };
+            let _enroll_lock =
+                crate::instance_lock::acquire_credential_enroll_lock(&sync.cfg.credential_path)
+                    .await
+                    .map_err(|_| "switch_server_failed".to_string())?;
+            let mut next_cred = {
+                #[cfg(test)]
+                {
+                    if let Some(ref hook) = test_hook {
+                        hook(origin.clone())
+                            .await
+                            .map_err(|_| "switch_server_failed".to_string())?
+                    } else {
+                        crate::enrollment::anonymous_enroll(&origin, None, None, None)
+                            .await
+                            .map_err(|_| "switch_server_failed".to_string())?
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    crate::enrollment::anonymous_enroll(&origin, None, None, None)
+                        .await
+                        .map_err(|_| "switch_server_failed".to_string())?
+                }
+            };
+            {
+                let cguard = sync.cred_shared.lock().await;
+                if next_cred.bound_user.is_none() {
+                    next_cred.bound_user = cguard
+                        .bound_user
+                        .clone()
+                        .or_else(crate::enrollment::resolve_binding_user_for_enrollment);
+                }
+            }
+            crate::enrollment::persist_credential_and_identity(&sync.cfg, &next_cred)
+                .map_err(|_| "switch_server_failed".to_string())?;
+            {
+                let mut qguard = qr_claim.lock().await;
+                *qguard = EdgeQrClaimRuntime::default();
+            }
+            {
+                let mut cguard = sync.cred_shared.lock().await;
+                *cguard = next_cred.clone();
+            }
+            let _ = sync.cred_watch_tx.send(next_cred);
+            Ok(())
         })
     }
 
@@ -2749,6 +2862,44 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
                 reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
             }
         },
+        "switch_server" => {
+            if snapshot_has_active_control(&state.callbacks.status().await) {
+                reply_json(
+                    &mut stream,
+                    409,
+                    &json!({ "ok": false, "error": "remote_control_locked" }),
+                )
+                .await;
+                return;
+            }
+            let Some(server_url) = obj.get("serverUrl").and_then(|v| v.as_str()) else {
+                reply_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": "invalid_server_url" }),
+                )
+                .await;
+                return;
+            };
+            match state.callbacks.switch_server(server_url).await {
+                Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
+                Err(err) => {
+                    let safe = match err.as_str() {
+                        "invalid_server_url" => "invalid_server_url",
+                        "remote_control_locked" => "remote_control_locked",
+                        "unsupported_in_edge_build" => "unsupported_in_edge_build",
+                        _ => "switch_server_failed",
+                    };
+                    let status = match safe {
+                        "invalid_server_url" => 400,
+                        "remote_control_locked" => 409,
+                        "unsupported_in_edge_build" => 501,
+                        _ => 502,
+                    };
+                    reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
+                }
+            }
+        }
         _ => reply_text(&mut stream, 400, "invalid_action").await,
     }
 }
@@ -2944,6 +3095,9 @@ mod tests {
                     local_password: None,
                     claim_state: None,
                     qr_claim: None,
+                    server_url: None,
+                    manage_url: None,
+                    share_url: None,
                 }
             })
         }
@@ -3721,6 +3875,9 @@ mod tests {
                         local_password: None,
                         claim_state: None,
                         qr_claim: None,
+                        server_url: None,
+                        manage_url: None,
+                        share_url: None,
                     }
                 })
             }
@@ -3861,6 +4018,9 @@ mod tests {
                         }),
                         claim_state: None,
                         qr_claim: None,
+                        server_url: None,
+                        manage_url: None,
+                        share_url: None,
                     }
                 })
             }
@@ -4365,6 +4525,9 @@ mod tests {
                         }),
                         claim_state: None,
                         qr_claim: None,
+                        server_url: None,
+                        manage_url: None,
+                        share_url: None,
                     }
                 })
             }
@@ -5202,6 +5365,148 @@ mod tests {
         assert!(uninstalled.get("pid").is_none());
         assert!(uninstalled.get("version").is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn edge_local_panel_exposes_server_url_and_switches_server_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes_panel_switch_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let initial_cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_default_old".into(),
+            server_url: "https://app.im.codes".into(),
+            node_id: Some("1122334455".into()),
+            token: "old-secret-tok".into(),
+            install_id: "inst_old".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: Some("Edge Node".into()),
+            enrolled_at: None,
+            bound_user: Some("k".into()),
+            claim_state: Some("unclaimed".into()),
+        };
+        persist_credential_and_identity(&cfg, &initial_cred).unwrap();
+
+        let cred_shared = Arc::new(Mutex::new(initial_cred.clone()));
+        let (cred_tx, cred_rx) = watch::channel(initial_cred);
+        let (_ws_tx, ws_rx) = watch::channel("connected".to_string());
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(
+            crate::remote_desktop::bridge::EdgeRemoteDesktopBridge::new(
+                cfg.clone(),
+                Arc::clone(&cred_shared),
+            ),
+        );
+        let callbacks = Arc::new(
+            EdgeLocalPanelCallbacks::new(dir.clone(), cred_rx.clone(), bridge, ws_rx)
+                .with_cred_sync(cfg.clone(), Arc::clone(&cred_shared), cred_tx)
+                .with_switch_server_hook(|origin| {
+                    Box::pin(async move {
+                        Ok(ControlledNodeCredential {
+                            version: 2,
+                            server_id: "srv_switched_new".into(),
+                            server_url: origin,
+                            node_id: Some("9988776655".into()),
+                            token: "new-secret-tok".into(),
+                            install_id: "inst_new".into(),
+                            abi_profile: "edge".into(),
+                            node_role: "controlled".into(),
+                            ref_name: None,
+                            display_name: Some("Edge Node".into()),
+                            enrolled_at: None,
+                            bound_user: None,
+                            claim_state: Some("unclaimed".into()),
+                        })
+                    })
+                }),
+        );
+
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let server = start_local_panel(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            callbacks,
+            stop_rx,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let (code, hdrs, html) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(html.contains("settingsServerForm"));
+        assert!(html.contains("claimSwitchServerBtn"));
+        let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        let (code, _, state_before) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let state_before_json: Value = serde_json::from_str(&state_before).unwrap();
+        assert_eq!(state_before_json["serverUrl"], "https://app.im.codes");
+
+        // Invalid URL -> 400
+        let bad_req = r#"{"action":"switch_server","serverUrl":"ftp://invalid"}"#;
+        let (code, _, bad_body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{bad_req}",
+                bad_req.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(bad_body.contains("invalid_server_url"));
+
+        // Valid custom server switch -> overwrites credential.json, public-identity.json, cred_watch, and state
+        let ok_req = r#"{"action":"switch_server","serverUrl":"https://custom.imcodes.example/path"}"#;
+        let (code, _, ok_body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{ok_req}",
+                ok_req.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200, "{ok_body}");
+
+        let (code, _, state_after) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let state_after_json: Value = serde_json::from_str(&state_after).unwrap();
+        assert_eq!(state_after_json["serverUrl"], "https://custom.imcodes.example");
+        assert_eq!(state_after_json["publicNodeId"], "9988776655");
+        assert_eq!(cred_rx.borrow().server_url, "https://custom.imcodes.example");
+        assert_eq!(cred_rx.borrow().bound_user.as_deref(), Some("k"));
+
+        let disk_cred = crate::enrollment::load_credential(&cfg.credential_path).unwrap();
+        assert_eq!(disk_cred.server_id, "srv_switched_new");
+        assert_eq!(disk_cred.server_url, "https://custom.imcodes.example");
+        let disk_pub: Value = serde_json::from_slice(&std::fs::read(cfg.public_identity_path()).unwrap()).unwrap();
+        assert_eq!(disk_pub["nodeId"], "9988776655");
+        assert_eq!(disk_pub["serverUrl"], "https://custom.imcodes.example");
+
+        server.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

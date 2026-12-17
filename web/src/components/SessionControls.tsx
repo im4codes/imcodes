@@ -5200,7 +5200,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     inlineMachinePinned.pinned.forEach((entry, idx) => {
       const isMerged = entry.kind === 'this_computer_agent_node';
       const isAgent = entry.kind === 'agent_node';
-      if (entry.nodeId || ((isAgent || isMerged) && entry.agentServerName) || (entry.kind === 'this_computer' && entry.needsInstall)) {
+      if (entry.nodeId || ((isAgent || isMerged) && entry.agentServerName) || (entry.kind === 'this_computer' && (entry.needsInstall || entry.canRebindToCurrentServer))) {
         indices.push(idx);
       }
     });
@@ -7885,8 +7885,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return true;
   }, [applyComposerMachineInsert, applyTargetMachineSelection, invalidatePendingLocalNodeActivation, isLocalNodeActivationContextValid]);
 
-  const handleEnableThisComputer = useCallback(async (mode: 'target' | 'inline') => {
+  const handleEnableThisComputer = useCallback(async (mode: 'target' | 'inline', rebindFromOrigin?: string | null) => {
     if (!pcAppLocalNodeBridge?.installThisComputer) return;
+    if (
+      rebindFromOrigin !== undefined
+      && rebindFromOrigin !== null
+      && typeof window !== 'undefined'
+      && typeof window.confirm === 'function'
+    ) {
+      const toOrigin = window.location.origin;
+      if (!window.confirm(t('target_machine.rebind_confirm', { fromOrigin: rebindFromOrigin || toOrigin, toOrigin }))) {
+        return;
+      }
+    }
     const currentText = divRef.current ? readComposerElementText(divRef.current) : '';
     const inlinePrefix = mode === 'inline'
       ? (machinePickerOpenRef.current && matchInlineMachineTrigger(currentText) !== null
@@ -8060,8 +8071,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       insertAgentHostLabel(entry.agentServerName);
       return true;
     }
-    if (entry.kind === 'this_computer' && entry.needsInstall) {
-      void handleEnableThisComputer('inline');
+    if (entry.kind === 'this_computer' && (entry.needsInstall || entry.canRebindToCurrentServer)) {
+      void handleEnableThisComputer('inline', entry.canRebindToCurrentServer ? (entry.identityServerOrigin ?? '') : null);
       return true;
     }
     return false;
@@ -15031,7 +15042,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                             aria-checked={isSelected}
                             class={`menu-item target-machine-row${isSelected ? ' menu-item-active' : ''}`}
                             data-testid={`target-machine-pinned-${entry.kind}`}
-                            disabled={!canSelect && !entry.needsInstall}
+                            disabled={!canSelect && !entry.needsInstall && !entry.canRebindToCurrentServer}
                             onClick={() => {
                               if (isAgent || isMerged) {
                                 setCurrentTargetMachine(null);
@@ -15042,8 +15053,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                                   displayName: entry.displayName || rowLabel,
                                 });
                                 setTargetMachineOpen(false);
-                              } else if (entry.needsInstall) {
-                                void handleEnableThisComputer('target');
+                              } else if (entry.needsInstall || entry.canRebindToCurrentServer) {
+                                void handleEnableThisComputer('target', entry.canRebindToCurrentServer ? (entry.identityServerOrigin ?? '') : null);
                               }
                             }}
                           >
@@ -15065,31 +15076,37 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                                 </span>
                               )}
                               {subLabel && <span class="target-machine-row-sub">{subLabel}</span>}
-                              {!isMerged && entry.needsInstall && (
+                              {!isMerged && (entry.needsInstall || entry.canRebindToCurrentServer) && (
                                 <span class="target-machine-install-cta">
                                   {localNodeStatus?.installing
                                     ? t('target_machine.enabling')
                                     : pendingLocalNodeActivation
                                       ? t('target_machine.waiting_online')
-                                      : t('target_machine.enable_this_computer')}
+                                      : entry.canRebindToCurrentServer
+                                        ? t('target_machine.rebind_this_computer_cta')
+                                        : t('target_machine.enable_this_computer')}
                                 </span>
                               )}
                             </span>
                             <span class="target-machine-row-check" aria-hidden="true">{isSelected ? '✓' : ''}</span>
                           </button>
-                          {isMerged && entry.needsInstall && (
+                          {isMerged && (entry.needsInstall || entry.canRebindToCurrentServer) && (
                             <button
                               type="button"
                               class="target-machine-inline-install-btn"
                               data-testid="target-machine-enable-this-computer"
                               disabled={Boolean(localNodeStatus?.installing || pendingLocalNodeActivation)}
-                              onClick={() => { void handleEnableThisComputer('target'); }}
+                              onClick={() => {
+                                void handleEnableThisComputer('target', entry.canRebindToCurrentServer ? (entry.identityServerOrigin ?? '') : null);
+                              }}
                             >
                               {localNodeStatus?.installing
                                 ? t('target_machine.enabling')
                                 : pendingLocalNodeActivation
                                   ? t('target_machine.waiting_online')
-                                  : t('target_machine.enable_this_computer')}
+                                  : entry.canRebindToCurrentServer
+                                    ? t('target_machine.rebind_this_computer_cta')
+                                    : t('target_machine.enable_this_computer')}
                             </button>
                           )}
                           {rdMachine && (
@@ -17179,7 +17196,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                             <span style={{ fontWeight: 500, color: 'var(--light-text, #e2e8f0)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
                             <span style={aliasPickerDimStyle}>
                               {entry.boundToDifferentServer
-                                ? t('target_machine.different_server', { origin: entry.identityServerOrigin ?? '' })
+                                ? (
+                                    (entry.canRebindToCurrentServer && !isMerged)
+                                      ? (localNodeStatus?.installing
+                                        ? t('target_machine.enabling')
+                                        : pendingLocalNodeActivation
+                                          ? t('target_machine.waiting_online')
+                                          : `${t('target_machine.different_server', { origin: entry.identityServerOrigin ?? '' })} · ${t('target_machine.rebind_this_computer_cta')}`)
+                                      : t('target_machine.different_server', { origin: entry.identityServerOrigin ?? '' })
+                                  )
                                 : entry.unsupportedPlatform
                                   ? t('target_machine.unsupported_platform')
                                   : entry.nodeId
@@ -17203,7 +17228,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                             </span>
                           )}
                         </span>
-                        {isMerged && entry.needsInstall && (
+                        {isMerged && (entry.needsInstall || entry.canRebindToCurrentServer) && (
                           <button
                             type="button"
                             class="target-machine-inline-install-btn"
@@ -17212,7 +17237,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                             onMouseDown={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
-                              void handleEnableThisComputer('inline');
+                              void handleEnableThisComputer('inline', entry.canRebindToCurrentServer ? (entry.identityServerOrigin ?? '') : null);
                             }}
                             onClick={(e) => {
                               e.preventDefault();
@@ -17223,7 +17248,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                               ? t('target_machine.enabling')
                               : pendingLocalNodeActivation
                                 ? t('target_machine.waiting_online')
-                                : t('target_machine.enable_this_computer')}
+                                : entry.canRebindToCurrentServer
+                                  ? t('target_machine.rebind_this_computer_cta')
+                                  : t('target_machine.enable_this_computer')}
                           </button>
                         )}
                       </div>

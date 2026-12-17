@@ -92,6 +92,8 @@
     "agent_node": "Nodo Agent",
     "this_computer_agent_node": "Este equipo · Nodo Agent",
     "enable_this_computer": "Habilitar control para este equipo",
+    "rebind_this_computer_cta": "Haz clic para revincular a este servidor (admin)",
+    "rebind_confirm": "Este equipo está vinculado actualmente a {{fromOrigin}}. ¿Revincularlo a {{toOrigin}}? Se solicitarán permisos de administrador.",
     "enabling": "Habilitando…",
     "waiting_online": "Instalado; esperando a que este equipo se conecte…",
     "different_server": "Nodo local vinculado a otro servidor ({{origin}})",

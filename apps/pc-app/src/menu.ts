@@ -48,6 +48,14 @@ export interface AppMenuOptions {
   onToggleDevTools: () => void;
   onClearSession: () => void;
   onBindFallback: () => void;
+  localNodeStatus?: {
+    nodeId: string | null;
+    identityServerOrigin: string | null;
+    boundToDifferentServer: boolean;
+    canInstallThisComputer: boolean;
+    installing: boolean;
+  } | null;
+  onRebindLocalNode?: () => void;
   onOpenDocs: () => void;
   onOpenSettings?: () => void;
   onCheckForUpdates?: () => void;
@@ -88,6 +96,8 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
     onToggleDevTools,
     onClearSession,
     onBindFallback,
+    localNodeStatus,
+    onRebindLocalNode,
     onOpenDocs,
     onOpenSettings,
     onCheckForUpdates,
@@ -155,6 +165,23 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
           : t('menu.server.bind'),
         enabled: Boolean(activeOrigin),
         click: onBindFallback,
+      },
+      {
+        id: 'server:local-node-bind',
+        label: localNodeStatus?.installing
+          ? t('menu.server.localNodeInstalling')
+          : localNodeStatus?.boundToDifferentServer
+            ? t('menu.server.localNodeRebind', { origin: localNodeStatus.identityServerOrigin ?? '' })
+            : localNodeStatus?.nodeId
+              ? t('menu.server.localNodeBound', { nodeId: localNodeStatus.nodeId })
+              : t('menu.server.localNodeBind'),
+        enabled: Boolean(
+          activeOrigin
+          && !localNodeStatus?.installing
+          && (localNodeStatus?.canInstallThisComputer ?? false)
+          && onRebindLocalNode,
+        ),
+        click: () => onRebindLocalNode?.(),
       },
       {
         id: 'server:clear-session',

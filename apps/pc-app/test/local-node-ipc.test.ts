@@ -1235,4 +1235,74 @@ describe('PC App local controlled-node IPC', () => {
       ]);
     }
   });
+
+  it('embeds WindowsBuiltInRole Administrator check before -Verb RunAs fallback in Windows launcher wrapper', async () => {
+    const dir = makeTempDir('pc-app-localnode-win-admin-');
+    const idPath = join(dir, 'public-identity.json');
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'usr_1' }), { status: 200 });
+      if (url.endsWith('/api/enroll/v2/ticket')) {
+        const installScriptSha256 = createHash('sha256').update('Invoke-ImcodesInstall -Code "01ABCD234500"').digest('hex');
+        return new Response(JSON.stringify({ installCode: '01ABCD234500', installScriptSha256 }), { status: 200 });
+      }
+      if (url.endsWith('/i/01ABCD234500')) return new Response('Invoke-ImcodesInstall -Code "01ABCD234500"', { status: 200 });
+      return new Response('', { status: 404 });
+    });
+
+    const wrapperCalls: string[] = [];
+    const ctrl = createPcAppLocalNodeController(makeDeps({
+      platform: 'win32',
+      arch: 'x64',
+      tempRoot: dir,
+      identityPaths: [idPath],
+      isRoot: () => false,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      runCommand: async (_file, args) => {
+        const decoded = Buffer.from(args[args.length - 1]!, 'base64').toString('utf16le');
+        wrapperCalls.push(decoded);
+        writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '9988776655', serverUrl: 'https://im.example' }));
+      },
+    }));
+
+    expect(await ctrl.installThisComputer()).toEqual({
+      ok: true,
+      nodeId: '9988776655',
+      localBoundServerId: 'srv-local-host',
+    });
+    expect(wrapperCalls[0]).toContain('WindowsBuiltInRole]::Administrator');
+    expect(wrapperCalls[0]).toContain('IsInRole(');
+    expect(wrapperCalls[0]).toContain('-Verb RunAs -WindowStyle Hidden -PassThru -Wait');
+  });
+
+  it('returns install_failed after cross-server rebind polling completes if identity still points to the old server', async () => {
+    const dir = makeTempDir('pc-app-localnode-rebind-stale-');
+    const idPath = join(dir, 'public-identity.json');
+    writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://other.example' }));
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'usr_1' }), { status: 200 });
+      if (url.endsWith('/api/enroll/v2/ticket')) {
+        const installScriptSha256 = createHash('sha256').update('#!/bin/sh\necho done\n').digest('hex');
+        return new Response(JSON.stringify({ installCode: '01ABCD239999', installScriptSha256 }), { status: 200 });
+      }
+      if (url.endsWith('/i/01ABCD239999')) return new Response('#!/bin/sh\necho done\n', { status: 200 });
+      return new Response('', { status: 404 });
+    });
+
+    const ctrl = createPcAppLocalNodeController(makeDeps({
+      platform: 'linux',
+      arch: 'x64',
+      tempRoot: dir,
+      identityPaths: [idPath],
+      isRoot: () => true,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      runCommand: async () => {
+        // Simulates installer returning 0 without updating public-identity.json to https://im.example
+      },
+    }));
+
+    expect(await ctrl.installThisComputer()).toEqual({ ok: false, errorCode: 'install_failed' });
+  });
 });

@@ -1399,4 +1399,95 @@ describe('Target Machine button & pinned entries', () => {
       expect(editor.textContent).toContain('^^(1000000101)-(Build Alpha)');
     });
   });
+
+  it('unlocks This Computer cross-server rebind in Target Machine dropdown and inline ^ picker after explicit confirmation', async () => {
+    const installThisComputer = vi.fn(async () => ({
+      ok: true as const,
+      nodeId: '1000000099',
+      localBoundServerId: 'srv-self',
+    }));
+    const getStatus = vi.fn(async () => ({
+      currentOrigin: 'https://im.example',
+      nodeId: null,
+      identityServerOrigin: 'https://old.example',
+      boundToDifferentServer: true,
+      localBoundServerId: null,
+      canInstallThisComputer: true,
+      installing: false,
+    }));
+    const selfOnlineMachine: MachineListItem = {
+      serverId: 'srv-self',
+      nodeId: '1000000099',
+      refName: 'this-pc',
+      displayName: 'Rebound PC',
+      os: 'win32',
+      online: true,
+      execEnabled: true,
+    };
+    activeMachines = [...groupedMachines, selfOnlineMachine];
+    refetchMachinesSpy = vi.fn(async () => activeMachines);
+
+    (window as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      localNode: {
+        getStatus,
+        installThisComputer,
+        onChanged: () => () => {},
+      },
+    };
+
+    const originalConfirm = window.confirm;
+    const confirmMock = vi.fn()
+      .mockReturnValueOnce(false) // Cancel first dropdown click
+      .mockReturnValueOnce(true)  // Confirm second dropdown click
+      .mockReturnValueOnce(true); // Confirm inline ^ click
+    window.confirm = confirmMock;
+
+    try {
+      const { container, editor } = renderControls({
+        activeSession: { name: 'deck_rebind_test', runtimeType: 'transport', agentType: 'claude-code' },
+        serverId: 'srv-1',
+        serverName: 'Remote Agent',
+      });
+      await waitFor(() => expect(getStatus).toHaveBeenCalled());
+
+      const targetBtn = container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement;
+      const menu = await openTargetMachineMenu(targetBtn);
+      const pinnedBtn = menu.querySelector('[data-testid="target-machine-pinned-this_computer"]') as HTMLButtonElement;
+      expect(pinnedBtn).toBeTruthy();
+      expect(pinnedBtn.disabled).toBe(false);
+      expect(pinnedBtn.textContent).toContain('target_machine.different_server');
+      expect(pinnedBtn.textContent).toContain('target_machine.rebind_this_computer_cta');
+
+      // Cancelling confirmation leaves installThisComputer untouched
+      fireEvent.click(pinnedBtn);
+      expect(confirmMock).toHaveBeenCalledTimes(1);
+      expect(confirmMock.mock.calls[0]?.[0]).toBe('target_machine.rebind_confirm');
+      expect(installThisComputer).not.toHaveBeenCalled();
+
+      // Confirming invokes elevated installThisComputer
+      fireEvent.click(pinnedBtn);
+      await waitFor(() => {
+        expect(installThisComputer).toHaveBeenCalledTimes(1);
+      });
+      fireEvent.keyDown(document, { key: 'Escape' });
+
+      // Inline ^ picker also exposes clickable rebind row
+      editor.focus();
+      typeInto(editor, 'run ^');
+      const inlineBtn = await waitFor(() => {
+        const el = container.querySelector('[data-testid="controls-machine-pinned-this_computer"]');
+        expect(el).toBeTruthy();
+        return el!;
+      });
+      expect(inlineBtn.textContent).toContain('target_machine.different_server');
+      expect(inlineBtn.textContent).toContain('target_machine.rebind_this_computer_cta');
+      fireEvent.mouseDown(inlineBtn);
+      await waitFor(() => {
+        expect(installThisComputer).toHaveBeenCalledTimes(2);
+      });
+    } finally {
+      window.confirm = originalConfirm;
+    }
+  });
 });

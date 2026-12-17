@@ -92,6 +92,8 @@
     "agent_node": "Agent ノード",
     "this_computer_agent_node": "このコンピュータ · Agent ノード",
     "enable_this_computer": "このコンピュータの制御を有効化",
+    "rebind_this_computer_cta": "クリックしてこのサーバーに再バインド（管理者権限）",
+    "rebind_confirm": "このコンピュータは現在 {{fromOrigin}} にバインドされています。{{toOrigin}} に再バインドしますか？管理者権限が要求されます。",
     "enabling": "有効化中…",
     "waiting_online": "インストール完了。このコンピュータがオンラインになるのを待っています…",
     "different_server": "ローカルノードは別のサーバーにリンクされています（{{origin}}）",

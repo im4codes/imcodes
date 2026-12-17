@@ -3850,4 +3850,82 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     expect(shellLinuxNoHelper.voice.getSpeechModelStatusSync().localAsrSupported).toBe(false);
     await shellLinuxNoHelper.dispose();
   });
+
+  it('exposes controlled-node bind/rebind menu item in Server menu and confirms before elevating on boundToDifferentServer', async () => {
+    const dir = mkdtempSync(path.join(tempDir, 'menu-rebind-'));
+    const idPath = path.join(dir, 'public-identity.json');
+    writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '1122334455', serverUrl: 'https://other.imcodes.test' }));
+
+    let latestMenu: MenuItemOptionsLike[] = [];
+    const runCommand = vi.fn(async () => {
+      writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '9988776655', serverUrl: 'https://target.imcodes.test' }));
+    });
+    const showMessageBox = vi
+      .fn()
+      .mockResolvedValueOnce({ response: 0 }) // Cancel first
+      .mockResolvedValueOnce({ response: 1 }); // Confirm second
+
+    const shell = createPcAppShell({
+      platform: 'linux',
+      appName: 'IM.codes',
+      userDataDir: dir,
+      createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences }),
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: (template) => {
+        latestMenu = template;
+      },
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox,
+      localNodeDeps: {
+        arch: 'x64',
+        identityPaths: [idPath],
+        isRoot: () => true,
+        pollAttempts: 2,
+        pollIntervalMs: 0,
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'usr_1' }), { status: 200 });
+          if (url.endsWith('/api/enroll/v2/ticket')) {
+            const installScriptSha256 = createHash('sha256').update('#!/bin/sh\necho ok\n').digest('hex');
+            return new Response(JSON.stringify({ installCode: '01CAFE123456', installScriptSha256 }), { status: 200 });
+          }
+          if (url.endsWith('/i/01CAFE123456')) return new Response('#!/bin/sh\necho ok\n', { status: 200 });
+          return new Response('', { status: 404 });
+        }) as unknown as typeof fetch,
+        runCommand,
+      },
+    });
+    const fakeSess = {
+      cookies: {
+        on: () => {},
+        get: async ({ name }: { name: string }) => [
+          { name, value: `${name}-val`, domain: 'target.imcodes.test', path: '/' },
+        ],
+      },
+    };
+    await shell.ensureWindow();
+    const win = shell.getMainWindow() as unknown as { webContents: { session: unknown } };
+    win.webContents.session = fakeSess;
+
+    await shell.addAndSelectServer('https://target.imcodes.test', 'Target');
+    const rebindItem = findMenuItem(latestMenu, 'server:local-node-bind');
+    expect(rebindItem?.enabled).toBe(true);
+    expect(rebindItem?.label).toContain('https://other.imcodes.test');
+
+    // Cancel confirmation dialog -> no runCommand invocation
+    rebindItem?.click?.();
+    await vi.waitFor(() => {
+      expect(showMessageBox).toHaveBeenCalledTimes(1);
+    });
+    expect(runCommand).not.toHaveBeenCalled();
+
+    // Confirm rebind -> runs elevated installer, updates menu label to bound nodeId
+    rebindItem?.click?.();
+    await vi.waitFor(() => {
+      expect(runCommand).toHaveBeenCalledTimes(1);
+      expect(findMenuItem(latestMenu, 'server:local-node-bind')?.label).toContain('9988776655');
+    });
+    await shell.dispose();
+  });
 });

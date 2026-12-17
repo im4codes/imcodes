@@ -296,6 +296,29 @@ describe('target machine send extra & pinned entries', () => {
     });
     expect(webOnly.pinned.map((e) => e.kind)).toEqual(['agent_node']);
     expect(webOnly.pinned[0]).toMatchObject({ nodeId: '1000000001', displayName: 'My PC' });
+
+    const crossServer = buildPinnedMachineEntries({
+      isPcApp: true,
+      localNodeStatus: {
+        currentOrigin: 'https://im.example',
+        nodeId: null,
+        identityServerOrigin: 'https://other.example',
+        boundToDifferentServer: true,
+        localBoundServerId: null,
+        canInstallThisComputer: true,
+        installing: false,
+      },
+      serverId: 'host-srv-remote',
+      serverName: 'Remote Linux',
+      machines: [mOther],
+    });
+    expect(crossServer.pinned[0]).toMatchObject({
+      kind: 'this_computer',
+      boundToDifferentServer: true,
+      needsInstall: false,
+      canRebindToCurrentServer: true,
+      identityServerOrigin: 'https://other.example',
+    });
   });
 });
 

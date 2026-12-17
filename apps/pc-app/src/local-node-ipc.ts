@@ -111,6 +111,7 @@ export interface PcAppLocalNodeControllerDeps {
   getLocalBoundServerId: (origin: string | null) => string | null;
   getSessionCookies: (origin: string) => Promise<{ sessionValue: string | null; csrfValue: string | null }>;
   sendToRenderer?: (channel: string, payload: unknown) => void;
+  onStatusChanged?: (status: PcAppLocalNodeStatus) => void;
   platform?: NodeJS.Platform;
   arch?: string;
   env?: NodeJS.ProcessEnv;
@@ -333,6 +334,9 @@ async function runElevatedInstallScript(
       '$script = $env:IMCODES_NODE_INSTALL_SCRIPT',
       'if ([string]::IsNullOrWhiteSpace($ps) -or [string]::IsNullOrWhiteSpace($script)) { exit 2 }',
       'if (-not (Test-Path -LiteralPath $script)) { exit 2 }',
+      '$id = [Security.Principal.WindowsIdentity]::GetCurrent()',
+      '$pr = New-Object Security.Principal.WindowsPrincipal($id)',
+      'if ($pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { & $ps -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File $script -ImcodesNonInteractive; exit $LASTEXITCODE }',
       '$argLine = \'-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "\' + $script + \'" -ImcodesNonInteractive\'',
       '$p = Start-Process -FilePath $ps -ArgumentList $argLine -Verb RunAs -WindowStyle Hidden -PassThru -Wait',
       'if (-not $p) { exit 1 }',
@@ -544,8 +548,10 @@ export function createPcAppLocalNodeController(
 
   const notifyChanged = (): void => {
     try {
+      const status = getStatus();
+      deps.onStatusChanged?.(status);
       if (deps.getCurrentTrustedOrigin()) {
-        deps.sendToRenderer?.(PC_APP_LOCAL_NODE_CHANNELS.changed, getStatus());
+        deps.sendToRenderer?.(PC_APP_LOCAL_NODE_CHANNELS.changed, status);
       }
     } catch {
       // Best-effort UI notification.
@@ -1202,6 +1208,9 @@ export function createPcAppLocalNodeController(
         return { ok: false, errorCode: 'untrusted_origin' };
       }
       const finalStatus = getStatusForOrigin(initiatedOrigin);
+      if (!finalStatus.nodeId && (finalStatus.boundToDifferentServer || (finalStatus.identityServerOrigin && finalStatus.identityServerOrigin !== initiatedOrigin))) {
+        return { ok: false, errorCode: 'install_failed' };
+      }
       await triggerMacosOnboarding();
       return { ok: true, nodeId: finalStatus.nodeId, localBoundServerId: finalStatus.localBoundServerId };
     } finally {
