@@ -15,7 +15,6 @@ import {
 
 export const APP_THEME_EVENT = 'imcodes:appThemeChanged';
 export const SYSTEM_LIGHT_MEDIA_QUERY = '(prefers-color-scheme: light)';
-export type AppThemeChangeSource = 'user' | 'remote';
 
 export const DARK_TERMINAL_THEME: Readonly<ITheme> = Object.freeze({
   background: '#0f0f13',
@@ -148,11 +147,8 @@ export function applyAppTheme(
   return resolved;
 }
 
-/** Persist and apply a new theme mode, broadcasting a custom event with update source to all active hooks. */
-export function writeAppThemeMode(
-  mode: AppThemeMode,
-  source: AppThemeChangeSource = 'user',
-): AppThemeMode {
+/** Persist and apply a new theme mode, broadcasting a custom event to all active hooks. */
+export function writeAppThemeMode(mode: AppThemeMode): AppThemeMode {
   const normalized = normalizeAppThemeMode(mode);
   try {
     globalThis.localStorage?.setItem(APP_THEME_STORAGE_KEY, normalized);
@@ -161,7 +157,7 @@ export function writeAppThemeMode(
   }
   applyAppTheme(normalized);
   try {
-    globalThis.dispatchEvent?.(new CustomEvent(APP_THEME_EVENT, { detail: { mode: normalized, source } }));
+    globalThis.dispatchEvent?.(new CustomEvent(APP_THEME_EVENT, { detail: { mode: normalized } }));
   } catch {
     // Ignore environments without CustomEvent dispatch support.
   }
@@ -244,7 +240,7 @@ export function useAppTheme(): {
   }, []);
 
   const setMode = useCallback((next: AppThemeMode) => {
-    const written = writeAppThemeMode(next, 'user');
+    const written = writeAppThemeMode(next);
     setModeState(written);
   }, []);
 

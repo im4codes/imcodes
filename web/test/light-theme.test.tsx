@@ -327,8 +327,12 @@ describe('global light theme infrastructure & isolation', () => {
     }
   });
 
-  it('keeps theme local and ignores remote app_theme preferences', async () => {
+  it('keeps theme local, supports same-device storage/media/PC-bridge sync, and ignores remote app_theme preferences', async () => {
     const mm = installMatchMediaStub(false);
+    const pcSyncTheme = vi.fn();
+    (globalThis as {
+      __IMCODES_PC_APP__?: { theme?: { syncTheme?: (mode: string, resolved: string) => void } };
+    }).__IMCODES_PC_APP__ = { theme: { syncTheme: pcSyncTheme } };
     apiSpies.getUserPref.mockResolvedValue(JSON.stringify({ v: 'dark', t: 9000 }));
     window.localStorage.setItem(APP_THEME_STORAGE_KEY, 'light');
 
@@ -349,22 +353,52 @@ describe('global light theme infrastructure & isolation', () => {
         expect(screen.getByTestId('sync-mode').textContent).toBe('light:light');
       });
       expect(document.documentElement.dataset.theme).toBe('light');
+      expect(pcSyncTheme).toHaveBeenLastCalledWith('light', 'light');
       expect(apiSpies.getUserPref).not.toHaveBeenCalled();
       expect(apiSpies.saveUserPref).not.toHaveBeenCalled();
 
-      // Explicit local selection persists locally and still does not access preference APIs.
+      // Window focus must not pull or overwrite local theme from remote preferences.
+      act(() => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      expect(screen.getByTestId('sync-mode').textContent).toBe('light:light');
+      expect(document.documentElement.dataset.theme).toBe('light');
+      expect(apiSpies.getUserPref).not.toHaveBeenCalled();
+      expect(apiSpies.saveUserPref).not.toHaveBeenCalled();
+
+      // Explicit local selections (dark / light / system) persist only locally.
       fireEvent.click(screen.getByRole('button', { name: 'Aa' }));
       fireEvent.click(screen.getByTestId('theme-mode-dark'));
       expect(window.localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe('dark');
       expect(screen.getByTestId('sync-mode').textContent).toBe('dark:dark');
-      expect(apiSpies.getUserPref).not.toHaveBeenCalled();
-      expect(apiSpies.saveUserPref).not.toHaveBeenCalled();
+      expect(pcSyncTheme).toHaveBeenLastCalledWith('dark', 'dark');
+
+      fireEvent.click(screen.getByTestId('theme-mode-system'));
+      expect(window.localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe('system');
+      expect(screen.getByTestId('sync-mode').textContent).toBe('system:dark');
+      act(() => {
+        mm.emitChange(true);
+      });
+      expect(screen.getByTestId('sync-mode').textContent).toBe('system:light');
+      expect(pcSyncTheme).toHaveBeenLastCalledWith('system', 'light');
+
+      // Same-device cross-tab storage event updates theme locally without remote pref calls.
+      act(() => {
+        window.localStorage.setItem(APP_THEME_STORAGE_KEY, 'dark');
+        window.dispatchEvent(
+          new StorageEvent('storage', { key: APP_THEME_STORAGE_KEY, newValue: 'dark' }),
+        );
+      });
+      expect(screen.getByTestId('sync-mode').textContent).toBe('dark:dark');
+      expect(document.documentElement.dataset.theme).toBe('dark');
 
       fireEvent.click(screen.getByTestId('theme-mode-light'));
       expect(window.localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe('light');
+      expect(screen.getByTestId('sync-mode').textContent).toBe('light:light');
       expect(apiSpies.getUserPref).not.toHaveBeenCalled();
       expect(apiSpies.saveUserPref).not.toHaveBeenCalled();
     } finally {
+      delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
       mm.restore();
     }
   });
