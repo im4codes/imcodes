@@ -174,4 +174,17 @@ describe('@capgo/capacitor-updater Android OTA reload patch', () => {
     );
     expect(readFileSync(iosPath, 'utf8')).not.toContain('TimeUnit.MILLISECONDS');
   });
+
+  it('gates Android release assembly on the patched Capgo updater Robolectric tests', () => {
+    const workflow = readFileSync(join(WEB_ROOT, '..', '.github/workflows/ci.yml'), 'utf8');
+    const androidJob = workflow.slice(workflow.indexOf('  android-release:'));
+    const speechTest = androidJob.indexOf('./gradlew :imcodes-streaming-speech:testDebugUnitTest');
+    const capgoTest = androidJob.indexOf('./gradlew :capgo-capacitor-updater:testDebugUnitTest');
+    const assembly = androidJob.indexOf('./gradlew assembleWithFcmRelease');
+
+    expect(speechTest).toBeGreaterThanOrEqual(0);
+    expect(capgoTest).toBeGreaterThan(speechTest);
+    expect(assembly).toBeGreaterThan(capgoTest);
+    expect(androidJob).toMatch(/\.\/gradlew :imcodes-streaming-speech:testDebugUnitTest --no-daemon --stacktrace\s*\n\s*# Gate both release flavors on patched Capgo OTA reload Robolectric tests\.\s*\n\s*\.\.\/\.\.\/scripts\/ci-retry\.sh 2 240 \.\/gradlew :capgo-capacitor-updater:testDebugUnitTest --no-daemon --stacktrace\s*\n/);
+  });
 });

@@ -3399,6 +3399,8 @@ jobs:
             cd android
             # Gate both release flavors on native speech lifecycle/permission tests.
             ../../scripts/ci-retry.sh 2 180 ./gradlew :imcodes-streaming-speech:testDebugUnitTest --no-daemon --stacktrace
+            # Gate both release flavors on patched Capgo OTA reload Robolectric tests.
+            ../../scripts/ci-retry.sh 2 240 ./gradlew :capgo-capacitor-updater:testDebugUnitTest --no-daemon --stacktrace
             for attempt in 1 2 3; do
               if timeout --kill-after=15 600 ./gradlew assembleWithFcmRelease bundleWithFcmRelease --no-daemon --stacktrace; then
                 exit 0
