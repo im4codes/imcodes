@@ -1,0 +1,533 @@
+diff --git a/node_modules/@capgo/capacitor-updater/android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java b/node_modules/@capgo/capacitor-updater/android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java
+index a29dc45..0049d60 100644
+--- a/node_modules/@capgo/capacitor-updater/android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java
++++ b/node_modules/@capgo/capacitor-updater/android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java
+@@ -61,6 +61,7 @@ import java.util.concurrent.Phaser;
+ import java.util.concurrent.Semaphore;
+ import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.TimeoutException;
++import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.concurrent.atomic.AtomicReference;
+ // Removed OkHttpClient and Protocol imports - using shared client in DownloadService instead
+ import org.json.JSONArray;
+@@ -130,6 +131,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
+ 
+     //  private static final CountDownLatch semaphoreReady = new CountDownLatch(1);
+     private static final Phaser semaphoreReady = new Phaser(1);
++    private static final AtomicInteger pendingSemaphoreCount = new AtomicInteger(0);
+ 
+     // Lock to ensure cleanup completes before downloads start
+     private final Object cleanupLock = new Object();
+@@ -481,27 +483,58 @@ public class CapacitorUpdaterPlugin extends Plugin {
+     }
+ 
+     private void semaphoreWait(Number waitTime) {
++        if (waitTime == null || waitTime.longValue() <= 0 || semaphoreReady.isTerminated()) {
++            return;
++        }
++        final int phase = semaphoreReady.getPhase();
++        if (pendingSemaphoreCount.get() <= 0) {
++            return;
++        }
+         try {
+-            semaphoreReady.awaitAdvanceInterruptibly(semaphoreReady.getPhase(), waitTime.longValue(), TimeUnit.SECONDS);
+-            logger.info("semaphoreReady count " + semaphoreReady.getPhase());
++            semaphoreReady.awaitAdvanceInterruptibly(phase, waitTime.longValue(), TimeUnit.MILLISECONDS);
++            if (logger != null) {
++                logger.info("semaphoreReady count " + semaphoreReady.getPhase());
++            }
+         } catch (InterruptedException e) {
+-            logger.info("semaphoreWait InterruptedException");
++            if (logger != null) {
++                logger.info("semaphoreWait InterruptedException");
++            }
+             Thread.currentThread().interrupt(); // Restore interrupted status
+         } catch (TimeoutException e) {
+-            logger.error("Semaphore timeout: " + e.getMessage());
++            if (logger != null) {
++                logger.error("Semaphore timeout: " + e.getMessage());
++            }
+             // Don't throw runtime exception, just log and continue
+         }
+     }
+ 
+     private void semaphoreUp() {
+-        logger.info("semaphoreUp");
+-        semaphoreReady.register();
++        if (logger != null) {
++            logger.info("semaphoreUp");
++        }
++        if (!semaphoreReady.isTerminated()) {
++            semaphoreReady.register();
++            pendingSemaphoreCount.incrementAndGet();
++        }
+     }
+ 
+     private void semaphoreDown() {
+-        logger.info("semaphoreDown");
+-        logger.info("semaphoreDown count " + semaphoreReady.getPhase());
+-        semaphoreReady.arriveAndDeregister();
++        if (logger != null) {
++            logger.info("semaphoreDown");
++            logger.info("semaphoreDown count " + semaphoreReady.getPhase());
++        }
++        while (true) {
++            int current = pendingSemaphoreCount.get();
++            if (current <= 0) {
++                return;
++            }
++            if (pendingSemaphoreCount.compareAndSet(current, current - 1)) {
++                if (!semaphoreReady.isTerminated()) {
++                    semaphoreReady.arriveAndDeregister();
++                }
++                return;
++            }
++        }
+     }
+ 
+     private void sendReadyToJs(final BundleInfo current, final String msg) {
+@@ -1231,12 +1264,34 @@ public class CapacitorUpdaterPlugin extends Plugin {
+     }
+ 
+     protected boolean _reload() {
++        if (this.implementation == null || this.bridge == null) {
++            if (logger != null) {
++                logger.warn("Bridge or implementation is null, skipping reload");
++            }
++            return false;
++        }
+         final String path = this.implementation.getCurrentBundlePath();
++        final android.webkit.WebView webView = this.bridge.getWebView();
+         if (this.keepUrlPathAfterReload) {
+             this.syncKeepUrlPathFlag(true);
+         }
+-        this.semaphoreUp();
+-        logger.info("Reloading: " + path);
++        if (logger != null) {
++            logger.info("Reloading: " + path);
++        }
++
++        if (webView == null) {
++            if (this.bridge.getLocalServer() != null) {
++                if (this.implementation.isUsingBuiltin()) {
++                    this.bridge.getLocalServer().hostAssets(path);
++                } else {
++                    this.bridge.getLocalServer().hostFiles(path);
++                }
++            }
++            if (logger != null) {
++                logger.warn("WebView is null, skipping WebView loadUrl during reload");
++            }
++            return false;
++        }
+ 
+         AtomicReference<URL> url = new AtomicReference<>();
+         if (this.keepUrlPathAfterReload) {
+@@ -1291,10 +1346,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
+                 finalUrl = new URL(this.bridge.getAppUrl());
+                 finalUrl = new URL(finalUrl.getProtocol(), finalUrl.getHost(), finalUrl.getPort(), url.get().getPath());
+                 URL finalUrl1 = finalUrl;
+-                this.bridge.getWebView().post(() -> {
+-                    this.bridge.getWebView().loadUrl(finalUrl1.toString());
+-                    if (!this.keepUrlPathAfterReload) {
+-                        this.bridge.getWebView().clearHistory();
++                webView.post(() -> {
++                    if (this.bridge != null && this.bridge.getWebView() != null) {
++                        this.bridge.getWebView().loadUrl(finalUrl1.toString());
+                     }
+                 });
+             } catch (MalformedURLException e) {
+@@ -1312,13 +1366,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
+             } else {
+                 this.bridge.setServerBasePath(path);
+             }
+-            if (this.bridge != null && this.bridge.getWebView() != null) {
+-                this.bridge.getWebView().post(() -> {
+-                    if (this.bridge.getWebView() != null) {
+-                        this.bridge.getWebView().loadUrl(this.bridge.getAppUrl());
+-                        if (!this.keepUrlPathAfterReload) {
+-                            this.bridge.getWebView().clearHistory();
+-                        }
++            if (!this.keepUrlPathAfterReload) {
++                webView.post(() -> {
++                    if (this.bridge != null && this.bridge.getWebView() != null) {
++                        this.bridge.getWebView().clearHistory();
+                     }
+                 });
+             }
+@@ -1327,14 +1378,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
+         this.checkAppReady();
+         this.notifyListeners("appReloaded", new JSObject());
+ 
+-        // Wait for the reload to complete (until notifyAppReady is called)
+-        try {
+-            this.semaphoreWait(this.appReadyTimeout);
+-        } catch (Exception e) {
+-            logger.error("Error waiting for app ready: " + e.getMessage());
+-            return false;
+-        }
+-
+         return true;
+     }
+ 
+diff --git a/new/node_modules/@capgo/capacitor-updater/android/src/test/java/ee/forgr/capacitor_updater/CapacitorUpdaterPluginReloadTest.java b/node_modules/@capgo/capacitor-updater/android/src/test/java/ee/forgr/capacitor_updater/CapacitorUpdaterPluginReloadTest.java
+new file mode 100644
+index 0000000..1e621c4
+--- /dev/null
++++ b/node_modules/@capgo/capacitor-updater/android/src/test/java/ee/forgr/capacitor_updater/CapacitorUpdaterPluginReloadTest.java
+@@ -0,0 +1,355 @@
++package ee.forgr.capacitor_updater;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.anyBoolean;
++import static org.mockito.ArgumentMatchers.anyString;
++import static org.mockito.Mockito.doAnswer;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.times;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.Looper;
++import android.webkit.WebView;
++import com.getcapacitor.Bridge;
++import com.getcapacitor.JSObject;
++import com.getcapacitor.PluginCall;
++import com.getcapacitor.WebViewLocalServer;
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.Phaser;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.atomic.AtomicInteger;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 34, manifest = Config.NONE)
++public class CapacitorUpdaterPluginReloadTest {
++
++    private HandlerThread pluginThread;
++    private Handler taskHandler;
++
++    @Before
++    public void setUp() throws Exception {
++        pluginThread = new HandlerThread("CapacitorPlugins");
++        pluginThread.start();
++        taskHandler = new Handler(pluginThread.getLooper());
++        resetSemaphoreState();
++    }
++
++    @After
++    public void tearDown() throws Exception {
++        resetSemaphoreState();
++        if (pluginThread != null) {
++            pluginThread.quitSafely();
++        }
++    }
++
++    private static void resetSemaphoreState() throws Exception {
++        Field phaserField = CapacitorUpdaterPlugin.class.getDeclaredField("semaphoreReady");
++        phaserField.setAccessible(true);
++        Phaser phaser = (Phaser) phaserField.get(null);
++        try {
++            Field countField = CapacitorUpdaterPlugin.class.getDeclaredField("pendingSemaphoreCount");
++            countField.setAccessible(true);
++            AtomicInteger count = (AtomicInteger) countField.get(null);
++            while (count.get() > 0) {
++                count.decrementAndGet();
++                if (!phaser.isTerminated()) {
++                    phaser.arriveAndDeregister();
++                }
++            }
++        } catch (NoSuchFieldException ignored) {
++            while (!phaser.isTerminated() && phaser.getRegisteredParties() > 1) {
++                phaser.arriveAndDeregister();
++            }
++        }
++    }
++
++    private static void setField(Object target, String name, Object value) throws Exception {
++        Class<?> cls = target.getClass();
++        while (cls != null) {
++            try {
++                Field f = cls.getDeclaredField(name);
++                f.setAccessible(true);
++                f.set(target, value);
++                return;
++            } catch (NoSuchFieldException ignored) {
++                cls = cls.getSuperclass();
++            }
++        }
++        throw new NoSuchFieldException(name);
++    }
++
++    private static CapacitorUpdaterPlugin createPlugin(
++        CapgoUpdater updater,
++        Bridge bridge,
++        int appReadyTimeoutMs,
++        boolean keepUrlPathAfterReload
++    ) throws Exception {
++        CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
++        plugin.implementation = updater;
++        setField(plugin, "bridge", bridge);
++        setField(plugin, "logger", new Logger("CapgoUpdaterTest", new Logger.Options(false)));
++        setField(plugin, "appReadyTimeout", appReadyTimeoutMs);
++        setField(plugin, "keepUrlPathAfterReload", keepUrlPathAfterReload);
++        setField(plugin, "autoDeleteFailed", true);
++        setField(plugin, "autoDeletePrevious", true);
++        return plugin;
++    }
++
++    @Test
++    public void setAndReloadDoNotBlockCapacitorPluginsHandlerThreadAndAllowImmediateNotifyAppReady() throws Exception {
++        CapgoUpdater updater = mock(CapgoUpdater.class);
++        Bridge bridge = mock(Bridge.class);
++        WebView webView = mock(WebView.class);
++        WebViewLocalServer localServer = mock(WebViewLocalServer.class);
++
++        BundleInfo pendingBundle = new BundleInfo(
++            "bundle-2",
++            "2",
++            BundleStatus.PENDING,
++            "2026-12-17T00:00:00.000Z",
++            "sha"
++        );
++        when(updater.set("bundle-2")).thenReturn(true);
++        when(updater.getCurrentBundlePath()).thenReturn("/data/user/0/com.im.codes/files/bundles/bundle-2");
++        when(updater.isUsingBuiltin()).thenReturn(false);
++        when(updater.getCurrentBundle()).thenReturn(pendingBundle);
++
++        when(bridge.getWebView()).thenReturn(webView);
++        when(bridge.getLocalServer()).thenReturn(localServer);
++        when(bridge.getAppUrl()).thenReturn("https://localhost");
++
++        List<Runnable> postedRunnables = new ArrayList<>();
++        when(webView.post(any(Runnable.class))).thenAnswer(inv -> {
++            Runnable r = inv.getArgument(0);
++            postedRunnables.add(r);
++            return true;
++        });
++
++        CapacitorUpdaterPlugin plugin = createPlugin(updater, bridge, 30000, false);
++
++        PluginCall setCall = mock(PluginCall.class);
++        when(setCall.getString("id")).thenReturn("bundle-2");
++        CountDownLatch setDone = new CountDownLatch(1);
++        doAnswer(inv -> {
++            setDone.countDown();
++            return null;
++        }).when(setCall).resolve();
++
++        PluginCall readyCall = mock(PluginCall.class);
++        CountDownLatch readyDone = new CountDownLatch(1);
++        doAnswer(inv -> {
++            readyDone.countDown();
++            return null;
++        }).when(readyCall).resolve(any(JSObject.class));
++
++        taskHandler.post(() -> plugin.set(setCall));
++        assertTrue("set() must not deadlock CapacitorPlugins HandlerThread", setDone.await(2, TimeUnit.SECONDS));
++
++        taskHandler.post(() -> plugin.notifyAppReady(readyCall));
++        assertTrue("notifyAppReady() must execute immediately on CapacitorPlugins HandlerThread", readyDone.await(2, TimeUnit.SECONDS));
++
++        verify(updater).setSuccess(pendingBundle, true);
++        verify(bridge, times(1)).setServerBasePath("/data/user/0/com.im.codes/files/bundles/bundle-2");
++        verify(webView, never()).loadUrl(anyString());
++
++        assertEquals(1, postedRunnables.size());
++        postedRunnables.get(0).run();
++        verify(webView, times(1)).clearHistory();
++        verify(webView, never()).loadUrl(anyString());
++    }
++
++    @Test
++    public void resetOnHandlerThreadReturnsWithoutDeadlockAndUsesAssetPathForBuiltin() throws Exception {
++        CapgoUpdater updater = mock(CapgoUpdater.class);
++        Bridge bridge = mock(Bridge.class);
++        WebView webView = mock(WebView.class);
++
++        BundleInfo builtin = new BundleInfo(BundleInfo.ID_BUILTIN, "", BundleStatus.SUCCESS, BundleInfo.DOWNLOADED_BUILTIN, "");
++        when(updater.getFallbackBundle()).thenReturn(builtin);
++        when(updater.getCurrentBundlePath()).thenReturn("public");
++        when(updater.isUsingBuiltin()).thenReturn(true);
++        when(bridge.getWebView()).thenReturn(webView);
++        when(webView.post(any(Runnable.class))).thenReturn(true);
++
++        CapacitorUpdaterPlugin plugin = createPlugin(updater, bridge, 30000, false);
++        PluginCall resetCall = mock(PluginCall.class);
++        when(resetCall.getBoolean("toLastSuccessful", false)).thenReturn(true);
++        CountDownLatch resetDone = new CountDownLatch(1);
++        doAnswer(inv -> {
++            resetDone.countDown();
++            return null;
++        }).when(resetCall).resolve();
++
++        taskHandler.post(() -> plugin.reset(resetCall));
++        assertTrue("reset() must not block CapacitorPlugins HandlerThread", resetDone.await(2, TimeUnit.SECONDS));
++        verify(bridge, times(1)).setServerAssetPath("public");
++        verify(webView, never()).loadUrl(anyString());
++    }
++
++    @Test
++    public void keepUrlPathAfterReloadPreservesSingleLoadAndHandlesNullBridgeOrWebViewSafely() throws Exception {
++        CapgoUpdater updater = mock(CapgoUpdater.class);
++        when(updater.getCurrentBundlePath()).thenReturn("/bundles/b3");
++        when(updater.isUsingBuiltin()).thenReturn(false);
++
++        Bridge bridge = mock(Bridge.class);
++        WebView webView = mock(WebView.class);
++        WebViewLocalServer localServer = mock(WebViewLocalServer.class);
++        when(bridge.getWebView()).thenReturn(webView);
++        when(bridge.getLocalServer()).thenReturn(localServer);
++        when(bridge.getAppUrl()).thenReturn("https://localhost");
++        when(webView.getUrl()).thenReturn("https://localhost/project/demo");
++        doAnswer(inv -> {
++            ((Runnable) inv.getArgument(0)).run();
++            return true;
++        }).when(bridge).executeOnMainThread(any(Runnable.class));
++        doAnswer(inv -> {
++            ((Runnable) inv.getArgument(0)).run();
++            return true;
++        }).when(webView).post(any(Runnable.class));
++
++        CapacitorUpdaterPlugin keepUrlPlugin = createPlugin(updater, bridge, 10000, true);
++        assertTrue(keepUrlPlugin._reload());
++        verify(localServer, times(1)).hostFiles("/bundles/b3");
++        verify(bridge, never()).setServerBasePath(anyString());
++        verify(webView, times(1)).loadUrl("https://localhost/project/demo");
++
++        // Null WebView on keepUrlPath=false and keepUrlPath=true must not throw NPE
++        Bridge nullWebViewBridge = mock(Bridge.class);
++        WebViewLocalServer fallbackServer = mock(WebViewLocalServer.class);
++        when(nullWebViewBridge.getWebView()).thenReturn(null);
++        when(nullWebViewBridge.getLocalServer()).thenReturn(fallbackServer);
++
++        assertFalse(createPlugin(updater, nullWebViewBridge, 10000, false)._reload());
++        assertFalse(createPlugin(updater, nullWebViewBridge, 10000, true)._reload());
++        verify(fallbackServer, times(2)).hostFiles("/bundles/b3");
++        verify(nullWebViewBridge, never()).setServerBasePath(anyString());
++
++        // Null Bridge must not throw NPE
++        assertFalse(createPlugin(updater, null, 10000, false)._reload());
++        assertFalse(createPlugin(updater, null, 10000, true)._reload());
++    }
++
++    @Test
++    public void semaphoreWaitUsesMillisecondsInsteadOfSeconds() throws Exception {
++        CapgoUpdater updater = mock(CapgoUpdater.class);
++        Bridge bridge = mock(Bridge.class);
++        CapacitorUpdaterPlugin plugin = createPlugin(updater, bridge, 150, false);
++
++        Method up = CapacitorUpdaterPlugin.class.getDeclaredMethod("semaphoreUp");
++        Method waitMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("semaphoreWait", Number.class);
++        Method down = CapacitorUpdaterPlugin.class.getDeclaredMethod("semaphoreDown");
++        up.setAccessible(true);
++        waitMethod.setAccessible(true);
++        down.setAccessible(true);
++
++        up.invoke(plugin);
++        CountDownLatch finished = new CountDownLatch(1);
++        long startNs = System.nanoTime();
++        Thread waiter = new Thread(() -> {
++            try {
++                waitMethod.invoke(plugin, 120);
++                finished.countDown();
++            } catch (Exception ignored) {
++                // Propagated via finished latch remaining non-zero
++            }
++        });
++        waiter.setDaemon(true);
++        waiter.start();
++        boolean completedInTime;
++        try {
++            completedInTime = finished.await(2, TimeUnit.SECONDS);
++        } finally {
++            down.invoke(plugin);
++            waiter.interrupt();
++            waiter.join(1000);
++        }
++        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
++        assertTrue("semaphoreWait(120) must use milliseconds (< 2000ms), took " + elapsedMs + "ms", completedInTime);
++    }
++
++    @Test
++    public void coldBootRepeatedNotifyAppReadyNeverTerminatesSemaphoreReady() throws Exception {
++        CapgoUpdater updater = mock(CapgoUpdater.class);
++        Bridge bridge = mock(Bridge.class);
++        BundleInfo builtin = new BundleInfo(BundleInfo.ID_BUILTIN, "", BundleStatus.SUCCESS, BundleInfo.DOWNLOADED_BUILTIN, "");
++        when(updater.getCurrentBundle()).thenReturn(builtin);
++
++        CapacitorUpdaterPlugin plugin = createPlugin(updater, bridge, 30000, false);
++        for (int i = 0; i < 3; i++) {
++            PluginCall call = mock(PluginCall.class);
++            plugin.notifyAppReady(call);
++            verify(call, times(1)).resolve(any(JSObject.class));
++        }
++
++        Field phaserField = CapacitorUpdaterPlugin.class.getDeclaredField("semaphoreReady");
++        phaserField.setAccessible(true);
++        Phaser phaser = (Phaser) phaserField.get(null);
++        assertFalse("Cold-boot notifyAppReady() must never terminate semaphoreReady Phaser", phaser.isTerminated());
++        assertEquals(1, phaser.getRegisteredParties());
++    }
++
++    @Test
++    public void unhealthyBundleFailingToCallNotifyAppReadyStillRollsBackAfterTimeout() throws Exception {
++        CapgoUpdater updater = mock(CapgoUpdater.class);
++        Bridge bridge = mock(Bridge.class);
++        WebView webView = mock(WebView.class);
++
++        BundleInfo brokenBundle = new BundleInfo(
++            "broken-9",
++            "9",
++            BundleStatus.PENDING,
++            "2026-12-17T00:00:00.000Z",
++            "sha"
++        );
++        BundleInfo builtin = new BundleInfo(BundleInfo.ID_BUILTIN, "", BundleStatus.SUCCESS, BundleInfo.DOWNLOADED_BUILTIN, "");
++        AtomicBoolean reverted = new AtomicBoolean(false);
++
++        when(updater.getCurrentBundle()).thenAnswer(inv -> reverted.get() ? builtin : brokenBundle);
++        when(updater.getCurrentBundlePath()).thenAnswer(inv -> reverted.get() ? "public" : "/bundles/broken-9");
++        when(updater.isUsingBuiltin()).thenAnswer(inv -> reverted.get());
++        when(updater.getFallbackBundle()).thenReturn(builtin);
++        doAnswer(inv -> {
++            reverted.set(true);
++            return null;
++        }).when(updater).reset();
++        when(updater.delete("broken-9", false)).thenReturn(true);
++
++        when(bridge.getWebView()).thenReturn(webView);
++        when(webView.post(any(Runnable.class))).thenReturn(true);
++
++        CapacitorUpdaterPlugin plugin = createPlugin(updater, bridge, 120, false);
++        CountDownLatch rollbackLatch = new CountDownLatch(1);
++        doAnswer(inv -> {
++            rollbackLatch.countDown();
++            return null;
++        }).when(updater).setError(brokenBundle);
++
++        assertTrue(plugin._reload());
++        assertTrue("DeferredNotifyAppReadyCheck must invoke checkRevert when notifyAppReady() is never called", rollbackLatch.await(3, TimeUnit.SECONDS));
++        // Allow _reset(true) and delete() to finish cleanly
++        Thread.sleep(150);
++        verify(updater, times(1)).setError(brokenBundle);
++        verify(updater, times(1)).reset();
++        verify(updater, times(1)).delete("broken-9", false);
++        verify(bridge, times(1)).setServerAssetPath("public");
++    }
++}
