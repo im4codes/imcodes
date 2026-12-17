@@ -689,13 +689,33 @@ pub fn is_running_under_linux_systemd() -> bool {
 pub struct SystemdTransientScopeConfig {
     pub is_user: bool,
     pub expand_environment_no: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub exec_properties: ExecScopeProperties,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum ExecScopeProperties {
+    AccountingAndSlice,
+    SliceOnly,
+    AccountingOnly,
+    ScopeOnly,
+}
+
+impl ExecScopeProperties {
+    fn uses_slice(self) -> bool {
+        matches!(self, Self::AccountingAndSlice | Self::SliceOnly)
+    }
+
+    fn memory_accounting(self) -> bool {
+        matches!(self, Self::AccountingAndSlice | Self::AccountingOnly)
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const ENV_DISABLE_SYSTEMD_SCOPE: &str = "IMCODES_EDGE_DISABLE_SYSTEMD_SCOPE";
 pub const EXEC_SYSTEMD_SLICE: &str = "imcodes-exec.slice";
 pub const EXEC_SCOPE_PREFIX: &str = "imcodes-exec-";
-pub const EXEC_SLICE_MEMORY_MAX_PERCENT: u64 = 80;
 pub const MAX_LIVE_EXEC_SCOPES: usize = 16;
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -750,16 +770,26 @@ pub fn is_valid_exec_scope_unit_name(unit: &str) -> bool {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn exec_scope_extra_args(unit_name: &str) -> Vec<String> {
-    vec![
-        format!("--unit={unit_name}"),
-        format!("--slice={EXEC_SYSTEMD_SLICE}"),
-        "--description=imcodes-exec".to_string(),
-        "-p".to_string(),
-        "MemoryAccounting=yes".to_string(),
-        "-p".to_string(),
-        format!("MemoryMax={EXEC_SLICE_MEMORY_MAX_PERCENT}%"),
-    ]
+fn exec_scope_memory_properties(properties: ExecScopeProperties) -> Vec<String> {
+    let mut args = Vec::new();
+    if properties.memory_accounting() {
+        args.push("MemoryAccounting=yes".to_string());
+    }
+    args
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn exec_scope_extra_args(unit_name: &str, properties: ExecScopeProperties) -> Vec<String> {
+    let mut args = vec![format!("--unit={unit_name}")];
+    if properties.uses_slice() {
+        args.push(format!("--slice={EXEC_SYSTEMD_SLICE}"));
+    }
+    args.push("--description=imcodes-exec".to_string());
+    for property in exec_scope_memory_properties(properties) {
+        args.push("-p".to_string());
+        args.push(property);
+    }
+    args
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -922,6 +952,28 @@ fn run_probe_command_with_timeout(
 }
 
 #[cfg(target_os = "linux")]
+fn probe_systemd_scope_variant(
+    systemd_run_bin: &Path,
+    cfg: &SystemdTransientScopeConfig,
+    extra_args: &[String],
+    budget: Duration,
+) -> SystemdProbeOutcome {
+    let mut cmd = std::process::Command::new(systemd_run_bin);
+    cmd.args(systemd_transient_scope_args(cfg))
+        .args(extra_args)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf %s \"$1\"",
+            "_",
+            SYSTEMD_SCOPE_PROBE_LITERAL,
+        ])
+        .env(SYSTEMD_SCOPE_PROBE_ENV_KEY, "EXPANDED");
+    run_probe_command_with_timeout(&mut cmd, budget, SYSTEMD_SCOPE_PROBE_LITERAL.as_bytes())
+}
+
+#[cfg(target_os = "linux")]
 fn init_systemd_transient_scope_with<U, F>(
     disable_env: bool,
     total_budget: Duration,
@@ -948,6 +1000,7 @@ where
         SystemdProbeOutcome::Matched => Some(SystemdTransientScopeConfig {
             is_user,
             expand_environment_no: true,
+            exec_properties: ExecScopeProperties::AccountingAndSlice,
         }),
         SystemdProbeOutcome::TimedOut => None,
         SystemdProbeOutcome::MismatchOrFailed => {
@@ -959,6 +1012,7 @@ where
                 SystemdProbeOutcome::Matched => Some(SystemdTransientScopeConfig {
                     is_user,
                     expand_environment_no: false,
+                    exec_properties: ExecScopeProperties::AccountingAndSlice,
                 }),
                 SystemdProbeOutcome::MismatchOrFailed | SystemdProbeOutcome::TimedOut => None,
             }
@@ -1007,27 +1061,76 @@ pub fn systemd_transient_scope_config() -> Option<&'static SystemdTransientScope
                     let cfg = SystemdTransientScopeConfig {
                         is_user,
                         expand_environment_no,
+                        exec_properties: ExecScopeProperties::AccountingAndSlice,
                     };
-                    let mut cmd = std::process::Command::new(trusted_systemd_run_path());
-                    cmd.args(systemd_transient_scope_args(&cfg))
-                        .args([
-                            "--",
-                            "/bin/sh",
-                            "-c",
-                            "printf %s \"$1\"",
-                            "_",
-                            SYSTEMD_SCOPE_PROBE_LITERAL,
-                        ])
-                        .env(SYSTEMD_SCOPE_PROBE_ENV_KEY, "EXPANDED");
-                    run_probe_command_with_timeout(
-                        &mut cmd,
-                        remaining,
-                        SYSTEMD_SCOPE_PROBE_LITERAL.as_bytes(),
-                    )
+                    probe_systemd_scope_variant(Path::new(trusted_systemd_run_path()), &cfg, &[], remaining)
                 },
             )
         })
         .as_ref()
+}
+
+#[cfg(target_os = "linux")]
+static EXEC_SYSTEMD_SCOPE_CONFIG: std::sync::OnceLock<Option<SystemdTransientScopeConfig>> =
+    std::sync::OnceLock::new();
+
+/// Cache both successful degradation and disabled scopes. Only harmless probe
+/// payloads are retried; a user command is never retried after a spawn failure.
+#[cfg(target_os = "linux")]
+pub(crate) fn cached_exec_systemd_scope_config_with<'a>(
+    cache: &'a std::sync::OnceLock<Option<SystemdTransientScopeConfig>>,
+    systemd_run_bin: &Path,
+    total_budget: Duration,
+    base_scope: impl FnOnce() -> Option<SystemdTransientScopeConfig>,
+) -> Option<&'a SystemdTransientScopeConfig> {
+    cache
+        .get_or_init(|| {
+            if total_budget.is_zero() {
+                return None;
+            }
+            let deadline = std::time::Instant::now() + total_budget;
+            let mut cfg = base_scope()?;
+            let unit = format!(
+                "imcodes-scope-probe-{}.scope",
+                uuid::Uuid::new_v4().simple()
+            );
+            for properties in [
+                ExecScopeProperties::AccountingAndSlice,
+                ExecScopeProperties::SliceOnly,
+                ExecScopeProperties::AccountingOnly,
+                ExecScopeProperties::ScopeOnly,
+            ] {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                cfg.exec_properties = properties;
+                let extra_args = exec_scope_extra_args(&unit, properties);
+                match probe_systemd_scope_variant(systemd_run_bin, &cfg, &extra_args, remaining) {
+                    SystemdProbeOutcome::Matched => return Some(cfg),
+                    SystemdProbeOutcome::TimedOut => return None,
+                    SystemdProbeOutcome::MismatchOrFailed => {}
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+#[cfg(target_os = "linux")]
+pub fn exec_systemd_scope_config() -> Option<&'static SystemdTransientScopeConfig> {
+    cached_exec_systemd_scope_config_with(
+        &EXEC_SYSTEMD_SCOPE_CONFIG,
+        Path::new(trusted_systemd_run_path()),
+        SYSTEMD_SCOPE_PROBE_TIMEOUT,
+        || systemd_transient_scope_config().cloned(),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn exec_systemd_scope_config() -> Option<&'static SystemdTransientScopeConfig> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -1036,35 +1139,65 @@ static EXEC_SLICE_LIMITS_APPLIED: std::sync::Once = std::sync::Once::new();
 #[cfg(target_os = "linux")]
 pub fn ensure_exec_systemd_slice_limits(cfg: &SystemdTransientScopeConfig) {
     EXEC_SLICE_LIMITS_APPLIED.call_once(|| {
-        let mem_max = format!("MemoryMax={EXEC_SLICE_MEMORY_MAX_PERCENT}%");
-        let mut cmd = std::process::Command::new("systemctl");
+        apply_exec_systemd_slice_limits_with(cfg, Path::new("systemctl"), Duration::from_secs(2));
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_memory_max_is_finite(stdout: &[u8]) -> bool {
+    let value = parse_systemctl_show_property(stdout, "MemoryMax");
+    if let Some(percent) = value.strip_suffix('%') {
+        return percent.parse::<u64>().is_ok_and(|n| n <= 100);
+    }
+    value.parse::<u64>().is_ok_and(|n| n != u64::MAX)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_exec_systemd_slice_limits_with(
+    cfg: &SystemdTransientScopeConfig,
+    systemctl_bin: &Path,
+    timeout: Duration,
+) {
+    let mut query = std::process::Command::new(systemctl_bin);
+    if cfg.is_user {
+        query.arg("--user");
+    }
+    // Read the property itself instead of guessing a systemd version. Older
+    // managers without MemoryMax return no finite value, so never receive it.
+    query.args(["show", "-p", "MemoryMax", EXEC_SYSTEMD_SLICE]);
+    let clear_old_cap = match run_command_stdout_with_timeout(&mut query, timeout) {
+        SystemdCommandOutput::Ok(buf) => systemd_memory_max_is_finite(&buf),
+        _ => false,
+    };
+    let mut properties = if cfg.exec_properties.uses_slice() {
+        exec_scope_memory_properties(cfg.exec_properties)
+    } else {
+        Vec::new()
+    };
+    if clear_old_cap {
+        // Only lift an existing cap installed by an earlier edge version.
+        properties.push("MemoryMax=infinity".to_string());
+    }
+    if properties.is_empty() {
+        return;
+    }
+    for runtime in [true, false] {
+        let mut cmd = std::process::Command::new(systemctl_bin);
         if cfg.is_user {
             cmd.arg("--user");
         }
-        cmd.args([
-            "set-property",
-            "--runtime",
-            EXEC_SYSTEMD_SLICE,
-            "MemoryAccounting=yes",
-            &mem_max,
-        ]);
-        if matches!(
-            run_command_stdout_with_timeout(&mut cmd, Duration::from_secs(2)),
+        cmd.arg("set-property");
+        if runtime {
+            cmd.arg("--runtime");
+        }
+        cmd.arg(EXEC_SYSTEMD_SLICE).args(&properties);
+        if !matches!(
+            run_command_stdout_with_timeout(&mut cmd, timeout),
             SystemdCommandOutput::Failed
         ) {
-            let mut fallback = std::process::Command::new("systemctl");
-            if cfg.is_user {
-                fallback.arg("--user");
-            }
-            fallback.args([
-                "set-property",
-                EXEC_SYSTEMD_SLICE,
-                "MemoryAccounting=yes",
-                &mem_max,
-            ]);
-            let _ = run_command_stdout_with_timeout(&mut fallback, Duration::from_secs(2));
+            break;
         }
-    });
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1270,11 +1403,11 @@ pub async fn query_exec_systemd_state_async(
 }
 
 #[cfg(target_os = "linux")]
-pub async fn systemd_transient_scope_config_async() -> Option<&'static SystemdTransientScopeConfig> {
-    if let Some(cached) = SYSTEMD_TRANSIENT_SCOPE_CONFIG.get() {
+pub async fn exec_systemd_scope_config_async() -> Option<&'static SystemdTransientScopeConfig> {
+    if let Some(cached) = EXEC_SYSTEMD_SCOPE_CONFIG.get() {
         return cached.as_ref();
     }
-    tokio::task::spawn_blocking(systemd_transient_scope_config)
+    tokio::task::spawn_blocking(exec_systemd_scope_config)
         .await
         .ok()
         .flatten()
@@ -1288,7 +1421,7 @@ pub fn systemd_transient_scope_config() -> Option<&'static SystemdTransientScope
 
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code)]
-pub async fn systemd_transient_scope_config_async() -> Option<&'static SystemdTransientScopeConfig> {
+pub async fn exec_systemd_scope_config_async() -> Option<&'static SystemdTransientScopeConfig> {
     None
 }
 
@@ -2630,6 +2763,120 @@ pub fn install_service_definition(
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct MockSystemdRun {
+    pub bin: PathBuf,
+    dir: PathBuf,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl MockSystemdRun {
+    pub fn new(mode: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("imcodes_sd219_ctl_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join(format!("systemd-run-{mode}"));
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+printf '%s\n' CALL >> "$0.log"
+is_show=0
+is_set=0
+for arg in "$@"; do
+    printf '%s\n' "$arg" >> "$0.log"
+    [ "$arg" = show ] && is_show=1
+    [ "$arg" = set-property ] && is_set=1
+    case "$0:$arg" in
+        *systemd-run-219:--expand-environment=no) exit 1 ;;
+        *systemd-run-219:MemoryMax=*) echo 'Unknown assignment MemoryMax=80%.' >&2; exit 1 ;;
+        *systemd-run-no-accounting:MemoryAccounting=*) exit 1 ;;
+        *systemd-run-no-slice:--slice=*) exit 1 ;;
+        *systemd-run-scope-only:--slice=*|*systemd-run-scope-only:MemoryAccounting=*) exit 1 ;;
+        *systemd-run-disabled:--unit=*) exit 1 ;;
+        *systemd-run-old-runtime:--runtime) exit 1 ;;
+    esac
+done
+if [ "$is_show" = 1 ]; then
+    if [ -f "$0.state" ]; then
+        printf 'MemoryMax=%s\n' "$(cat "$0.state")"
+        exit 0
+    fi
+    case "$0" in
+        *systemd-run-219) exit 0 ;;
+        *systemd-run-old-percent|*systemd-run-old-runtime) echo 'MemoryMax=80%' ;;
+        *systemd-run-old-bytes) echo 'MemoryMax=134217728' ;;
+        *systemd-run-show-timeout) exec /bin/sleep 30 ;;
+        *) echo 'MemoryMax=infinity' ;;
+    esac
+    exit 0
+fi
+if [ "$is_set" = 1 ]; then
+    for arg in "$@"; do
+        [ "$arg" = MemoryMax=infinity ] && echo infinity > "$0.state"
+    done
+    exit 0
+fi
+case "$0" in *systemd-run-timeout) exec /bin/sleep 30 ;; esac
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = -- ]; then
+        shift
+        exec "$@"
+    fi
+    shift
+done
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        Self { bin, dir }
+    }
+
+    pub fn calls(&self) -> Vec<Vec<String>> {
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        for line in fs::read_to_string(self.bin.with_extension("log"))
+            .unwrap_or_default()
+            .lines()
+        {
+            if line == "CALL" {
+                calls.push(Vec::new());
+            } else if let Some(args) = calls.last_mut() {
+                args.push(line.to_string());
+            }
+        }
+        calls
+    }
+
+    pub fn config<'a>(
+        &self,
+        cache: &'a std::sync::OnceLock<Option<SystemdTransientScopeConfig>>,
+        budget: Duration,
+    ) -> Option<&'a SystemdTransientScopeConfig> {
+        cached_exec_systemd_scope_config_with(cache, &self.bin, budget, || {
+            init_systemd_transient_scope_with(
+                false,
+                budget,
+                |_| Some(("edge-ctl.service".to_string(), false)),
+                |is_user, expand_environment_no, remaining| {
+                    let cfg = SystemdTransientScopeConfig {
+                        is_user,
+                        expand_environment_no,
+                        exec_properties: ExecScopeProperties::AccountingAndSlice,
+                    };
+                    probe_systemd_scope_variant(&self.bin, &cfg, &[], remaining)
+                },
+            )
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for MockSystemdRun {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3395,6 +3642,268 @@ exit 0
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_scope_capabilities_are_cached_and_never_impose_memory_max() {
+        for (mode, expected, expected_calls) in [
+            ("modern", Some(ExecScopeProperties::AccountingAndSlice), 2),
+            ("219", Some(ExecScopeProperties::AccountingAndSlice), 3),
+            ("no-accounting", Some(ExecScopeProperties::SliceOnly), 3),
+            ("no-slice", Some(ExecScopeProperties::AccountingOnly), 4),
+            ("scope-only", Some(ExecScopeProperties::ScopeOnly), 5),
+            ("disabled", None, 5),
+        ] {
+            let mock = MockSystemdRun::new(mode);
+            let cache = std::sync::OnceLock::new();
+            let cfg = mock.config(&cache, Duration::from_secs(2));
+            assert_eq!(cfg.map(|c| c.exec_properties), expected, "{mode}");
+            if let Some(cfg) = cfg {
+                assert_eq!(cfg.expand_environment_no, mode != "219", "{mode}");
+                let args = exec_scope_extra_args("imcodes-exec-compat.scope", cfg.exec_properties);
+                assert!(args.contains(&"--unit=imcodes-exec-compat.scope".to_string()));
+                assert!(args.contains(&"--description=imcodes-exec".to_string()));
+                assert_eq!(
+                    args.iter().any(|a| a.starts_with("--slice=")),
+                    cfg.exec_properties.uses_slice()
+                );
+                assert_eq!(
+                    args.iter().any(|a| a == "MemoryAccounting=yes"),
+                    cfg.exec_properties.memory_accounting()
+                );
+            }
+            let calls = mock.calls();
+            assert_eq!(calls.len(), expected_calls, "{mode}: {calls:?}");
+            assert!(calls
+                .iter()
+                .flatten()
+                .all(|arg| !arg.starts_with("MemoryMax=")));
+            for unit in calls
+                .iter()
+                .flatten()
+                .filter_map(|arg| arg.strip_prefix("--unit="))
+            {
+                assert!(
+                    !is_valid_exec_scope_unit_name(unit),
+                    "probes must not count as live exec workloads"
+                );
+            }
+            for _ in 0..100 {
+                let cached = cached_exec_systemd_scope_config_with(
+                    &cache,
+                    &mock.bin,
+                    Duration::from_secs(2),
+                    || panic!("cached detection must not repeat discovery"),
+                );
+                assert_eq!(cached, cfg);
+            }
+            assert_eq!(mock.calls(), calls, "no per-exec probe subprocesses");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_scope_capability_cache_serializes_concurrent_initialization() {
+        let mock = MockSystemdRun::new("modern");
+        let cache = std::sync::OnceLock::new();
+        let discoveries = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| {
+                    let cfg = cached_exec_systemd_scope_config_with(
+                        &cache,
+                        &mock.bin,
+                        Duration::from_secs(2),
+                        || {
+                            discoveries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Some(SystemdTransientScopeConfig {
+                                is_user: true,
+                                expand_environment_no: true,
+                                exec_properties: ExecScopeProperties::AccountingAndSlice,
+                            })
+                        },
+                    )
+                    .unwrap();
+                    assert!(cfg.is_user);
+                });
+            }
+        });
+        assert_eq!(discoveries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(mock.calls().len(), 1);
+        assert!(mock.calls()[0].contains(&"--user".to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_scope_probe_timeout_and_disabled_result_are_cached() {
+        let mock = MockSystemdRun::new("timeout");
+        let cache = std::sync::OnceLock::new();
+        let start = std::time::Instant::now();
+        assert!(cached_exec_systemd_scope_config_with(
+            &cache,
+            &mock.bin,
+            Duration::from_millis(120),
+            || Some(SystemdTransientScopeConfig {
+                is_user: false,
+                expand_environment_no: true,
+                exec_properties: ExecScopeProperties::AccountingAndSlice,
+            }),
+        )
+        .is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            mock.calls().len(),
+            1,
+            "timeout must not start another fallback"
+        );
+        assert!(cached_exec_systemd_scope_config_with(
+            &cache,
+            &mock.bin,
+            Duration::from_secs(1),
+            || panic!("disabled is cached"),
+        )
+        .is_none());
+        assert_eq!(mock.calls().len(), 1);
+
+        let zero_cache = std::sync::OnceLock::new();
+        assert!(cached_exec_systemd_scope_config_with(
+            &zero_cache,
+            &mock.bin,
+            Duration::ZERO,
+            || panic!("zero budget must not discover"),
+        )
+        .is_none());
+        let absent_cache = std::sync::OnceLock::new();
+        assert!(cached_exec_systemd_scope_config_with(
+            &absent_cache,
+            &mock.bin,
+            Duration::from_secs(1),
+            || None,
+        )
+        .is_none());
+        assert_eq!(mock.calls().len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_memory_max_parser_only_accepts_confirmed_finite_values() {
+        for finite in [
+            "MemoryMax=80%\n",
+            "MemoryMax=134217728\n",
+            "0",
+            "MemoryMax=100%",
+        ] {
+            assert!(systemd_memory_max_is_finite(finite.as_bytes()), "{finite}");
+        }
+        for unlimited in [
+            "",
+            "MemoryMax=",
+            "infinity",
+            "MemoryMax=infinity\n",
+            "max",
+            "-1",
+            "18446744073709551615",
+            "[not set]",
+            "unknown property",
+            "MemoryMax=101%",
+            "MemoryCurrent=123",
+        ] {
+            assert!(
+                !systemd_memory_max_is_finite(unlimited.as_bytes()),
+                "{unlimited}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_slice_settings_only_account_and_lift_confirmed_legacy_caps() {
+        for (mode, properties, clears, expected_calls) in [
+            ("modern", ExecScopeProperties::AccountingAndSlice, false, 2),
+            ("219", ExecScopeProperties::AccountingAndSlice, false, 2),
+            (
+                "old-percent",
+                ExecScopeProperties::AccountingAndSlice,
+                true,
+                2,
+            ),
+            (
+                "old-bytes",
+                ExecScopeProperties::AccountingAndSlice,
+                true,
+                2,
+            ),
+            (
+                "old-runtime",
+                ExecScopeProperties::AccountingAndSlice,
+                true,
+                3,
+            ),
+            ("no-accounting", ExecScopeProperties::SliceOnly, false, 1),
+            ("no-slice", ExecScopeProperties::AccountingOnly, false, 1),
+            ("scope-only", ExecScopeProperties::ScopeOnly, false, 1),
+            ("old-percent", ExecScopeProperties::ScopeOnly, true, 2),
+        ] {
+            let mock = MockSystemdRun::new(mode);
+            let cfg = SystemdTransientScopeConfig {
+                is_user: true,
+                expand_environment_no: false,
+                exec_properties: properties,
+            };
+            apply_exec_systemd_slice_limits_with(&cfg, &mock.bin, Duration::from_millis(200));
+            let calls = mock.calls();
+            assert_eq!(calls.len(), expected_calls, "{mode}: {calls:?}");
+            assert!(calls
+                .iter()
+                .all(|args| args.first().map(String::as_str) == Some("--user")));
+            let assignments: Vec<_> = calls
+                .iter()
+                .flatten()
+                .filter(|arg| arg.starts_with("MemoryMax="))
+                .collect();
+            assert_eq!(!assignments.is_empty(), clears, "{mode}");
+            assert!(assignments
+                .iter()
+                .all(|arg| arg.as_str() == "MemoryMax=infinity"));
+            if !properties.uses_slice() || !properties.memory_accounting() {
+                assert!(calls
+                    .iter()
+                    .flatten()
+                    .all(|arg| arg != "MemoryAccounting=yes"));
+            }
+            if clears {
+                apply_exec_systemd_slice_limits_with(&cfg, &mock.bin, Duration::from_millis(200));
+                let repeated = mock.calls();
+                assert!(
+                    repeated[calls.len()..]
+                        .iter()
+                        .flatten()
+                        .all(|arg| !arg.starts_with("MemoryMax=")),
+                    "infinity is not a finite cap; retries do not rewrite it"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_slice_cleanup_query_timeout_is_bounded_and_never_guesses_a_cap() {
+        let mock = MockSystemdRun::new("show-timeout");
+        let cfg = SystemdTransientScopeConfig {
+            is_user: false,
+            expand_environment_no: false,
+            exec_properties: ExecScopeProperties::ScopeOnly,
+        };
+        let start = std::time::Instant::now();
+        apply_exec_systemd_slice_limits_with(&cfg, &mock.bin, Duration::from_millis(100));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(mock.calls().len(), 1);
+        assert!(mock
+            .calls()
+            .iter()
+            .flatten()
+            .all(|arg| !arg.starts_with("MemoryMax=")));
+    }
+
     #[test]
     fn transient_scope_wrapper_adds_systemd_run_flags_and_preserves_none_fallback() {
         let orig_args = vec!["-c".to_string(), "echo ok".to_string()];
@@ -3408,6 +3917,7 @@ exit 0
                 Some(&SystemdTransientScopeConfig {
                     is_user: false,
                     expand_environment_no: true,
+                    exec_properties: ExecScopeProperties::AccountingAndSlice,
                 }),
                 "bash",
                 &orig_args,
@@ -3433,6 +3943,7 @@ exit 0
                 Some(&SystemdTransientScopeConfig {
                     is_user: true,
                     expand_environment_no: false,
+                    exec_properties: ExecScopeProperties::AccountingAndSlice,
                 }),
                 "/bin/sh",
                 &orig_args,
@@ -3490,6 +4001,7 @@ exit 0
                 Some(SystemdTransientScopeConfig {
                     is_user: true,
                     expand_environment_no: true,
+                    exec_properties: ExecScopeProperties::AccountingAndSlice,
                 })
             );
             // Older systemd (<254) rejects --expand-environment=no; falls back only if unflagged invocation preserves literals.
@@ -3510,6 +4022,7 @@ exit 0
                 Some(SystemdTransientScopeConfig {
                     is_user: false,
                     expand_environment_no: false,
+                    exec_properties: ExecScopeProperties::AccountingAndSlice,
                 })
             );
             // If neither --expand-environment=no nor fallback preserves literals safely, fall back to None.
@@ -3715,15 +4228,13 @@ exit 0
         assert!(!is_valid_exec_scope_unit_name("session-1.scope"));
 
         assert_eq!(
-            exec_scope_extra_args("imcodes-exec-abc.scope"),
+            exec_scope_extra_args("imcodes-exec-abc.scope", ExecScopeProperties::AccountingAndSlice),
             vec![
                 "--unit=imcodes-exec-abc.scope",
                 "--slice=imcodes-exec.slice",
                 "--description=imcodes-exec",
                 "-p",
                 "MemoryAccounting=yes",
-                "-p",
-                "MemoryMax=80%",
             ]
         );
 

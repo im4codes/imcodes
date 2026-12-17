@@ -472,7 +472,7 @@ impl MachineExecWorker {
                 return Some(cfg.clone());
             }
         }
-        crate::service::systemd_transient_scope_config_async().await.cloned()
+        crate::service::exec_systemd_scope_config_async().await.cloned()
     }
 
     async fn probe_environment(
@@ -1203,7 +1203,7 @@ fn wrap_unix_exec_scoped_command(
 
 #[cfg(test)]
 fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<Command, String> {
-    let scope = crate::service::systemd_transient_scope_config();
+    let scope = crate::service::exec_systemd_scope_config();
     let unit = scope.map(|_| crate::service::format_exec_scope_unit_name("test"));
     build_shell_command_with_scope(shell, command, cwd, scope, unit.as_deref())
 }
@@ -1276,7 +1276,7 @@ fn build_shell_command_with_user(
         )
         .map_err(|(code, msg)| format!("{code}:{msg}"))?;
         let mut extra_scope_args: Vec<String> = match (scope, scope_unit) {
-            (Some(_), Some(unit)) => crate::service::exec_scope_extra_args(unit),
+            (Some(cfg), Some(unit)) => crate::service::exec_scope_extra_args(unit, cfg.exec_properties),
             _ => Vec::new(),
         };
         let (priv_scope_args, delegate_priv_drop) =
@@ -3036,12 +3036,77 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn build_shell_command_executes_capless_scopes_on_systemd_219_and_degraded_hosts() {
+        use crate::service::{ExecScopeProperties, MockSystemdRun};
+        for (mode, properties) in [
+            ("modern", Some(ExecScopeProperties::AccountingAndSlice)),
+            ("219", Some(ExecScopeProperties::AccountingAndSlice)),
+            ("no-accounting", Some(ExecScopeProperties::SliceOnly)),
+            ("no-slice", Some(ExecScopeProperties::AccountingOnly)),
+            ("scope-only", Some(ExecScopeProperties::ScopeOnly)),
+            ("disabled", None),
+        ] {
+            let mock = MockSystemdRun::new(mode);
+            let cache = std::sync::OnceLock::new();
+            let cfg = mock.config(&cache, Duration::from_secs(2));
+            assert_eq!(cfg.map(|c| c.exec_properties), properties, "{mode}");
+            let unit = crate::service::format_exec_scope_unit_name(&format!("compat-{mode}"));
+            let mut cmd =
+                build_shell_command_with_scope("sh", "printf exec-compat-ok", None, cfg, Some(&unit))
+                    .unwrap();
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.iter().all(|arg| !arg.starts_with("MemoryMax=")),
+                "{mode}: {args:?}"
+            );
+            if let Some(cfg) = cfg {
+                assert_eq!(
+                    cmd.as_std().get_program(),
+                    crate::service::trusted_systemd_run_path()
+                );
+                assert!(args.contains(&format!("--unit={unit}")));
+                assert!(crate::service::is_valid_exec_scope_unit_name(&unit));
+                assert_eq!(
+                    args.iter().any(|a| a == "MemoryAccounting=yes"),
+                    matches!(
+                        cfg.exec_properties,
+                        ExecScopeProperties::AccountingAndSlice | ExecScopeProperties::AccountingOnly
+                    )
+                );
+                let output = Command::new(&mock.bin).args(&args).output().await.unwrap();
+                assert!(
+                    output.status.success(),
+                    "{mode}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(output.stdout, b"exec-compat-ok");
+            } else {
+                assert!(!args.iter().any(|a| a.starts_with("--unit=")));
+                let output = cmd.output().await.unwrap();
+                assert!(output.status.success());
+                assert_eq!(output.stdout, b"exec-compat-ok");
+            }
+            assert!(mock
+                .calls()
+                .iter()
+                .flatten()
+                .all(|arg| !arg.starts_with("MemoryMax=")));
+        }
+    }
+
     #[cfg(not(windows))]
     #[tokio::test]
     async fn build_shell_command_wraps_with_systemd_scope_and_isolates_cgroup_and_pgid_kill() {
         let sys = crate::service::SystemdTransientScopeConfig {
             is_user: false,
             expand_environment_no: true,
+            exec_properties: crate::service::ExecScopeProperties::AccountingAndSlice,
         };
         let sys_cmd = build_shell_command_with_scope(
             "bash",
@@ -3069,8 +3134,6 @@ mod tests {
                 "--description=imcodes-exec",
                 "-p",
                 "MemoryAccounting=yes",
-                "-p",
-                "MemoryMax=80%",
                 "--",
                 "bash",
                 "-l",
@@ -3082,6 +3145,7 @@ mod tests {
         let usr = crate::service::SystemdTransientScopeConfig {
             is_user: true,
             expand_environment_no: true,
+            exec_properties: crate::service::ExecScopeProperties::AccountingAndSlice,
         };
         let usr_cmd = build_shell_command_with_scope(
             "sh",
@@ -3110,8 +3174,6 @@ mod tests {
                 "--description=imcodes-exec",
                 "-p",
                 "MemoryAccounting=yes",
-                "-p",
-                "MemoryMax=80%",
                 "--",
                 "sh",
                 "-l",
@@ -3173,7 +3235,10 @@ mod tests {
             |d| d == "/home/testuser",
         )
         .unwrap();
-        let mut full_scope_args = crate::service::exec_scope_extra_args("imcodes-exec-k1.scope");
+        let mut full_scope_args = crate::service::exec_scope_extra_args(
+            "imcodes-exec-k1.scope",
+            crate::service::ExecScopeProperties::AccountingAndSlice,
+        );
         full_scope_args.extend(scope_args);
         let delegated_cmd = wrap_unix_exec_scoped_command(
             "bash",
@@ -3431,6 +3496,7 @@ mod tests {
                 force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
                     is_user: true,
                     expand_environment_no: true,
+                    exec_properties: crate::service::ExecScopeProperties::AccountingAndSlice,
                 }),
                 host_total_ram_bytes: Some(16 * 1024 * 1024 * 1024),
                 host_available_ram_bytes: Some(8 * 1024 * 1024 * 1024),
@@ -3667,6 +3733,7 @@ mod tests {
             force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
                 is_user: true,
                 expand_environment_no: true,
+                exec_properties: crate::service::ExecScopeProperties::AccountingAndSlice,
             }),
             stopped_units: stopped_units.clone(),
             scope_stop_succeeds: Some(scope_stop_succeeds.clone()),
@@ -3774,6 +3841,7 @@ mod tests {
             force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
                 is_user: true,
                 expand_environment_no: true,
+                exec_properties: crate::service::ExecScopeProperties::AccountingAndSlice,
             }),
             ..Default::default()
         });
@@ -3867,6 +3935,7 @@ mod tests {
             force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
                 is_user: true,
                 expand_environment_no: true,
+                exec_properties: crate::service::ExecScopeProperties::AccountingAndSlice,
             }),
             scope_stop_gate: Some(scope_stop_gate),
             ..Default::default()
@@ -3966,6 +4035,7 @@ mod tests {
             force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
                 is_user: true,
                 expand_environment_no: true,
+                exec_properties: crate::service::ExecScopeProperties::AccountingAndSlice,
             }),
             scope_stop_succeeds: Some(fg_stop_succeeds.clone()),
             ..Default::default()
@@ -4042,6 +4112,7 @@ mod tests {
             force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
                 is_user: true,
                 expand_environment_no: true,
+                exec_properties: crate::service::ExecScopeProperties::AccountingAndSlice,
             }),
             use_real_systemd: true,
             ..Default::default()

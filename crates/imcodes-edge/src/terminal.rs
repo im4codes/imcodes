@@ -7973,10 +7973,12 @@ mod tests {
         let sys_scope = crate::service::SystemdTransientScopeConfig {
             is_user: false,
             expand_environment_no: true,
+            exec_properties: crate::service::ExecScopeProperties::AccountingAndSlice,
         };
         let user_scope = crate::service::SystemdTransientScopeConfig {
             is_user: true,
             expand_environment_no: true,
+            exec_properties: crate::service::ExecScopeProperties::AccountingAndSlice,
         };
 
         assert_eq!(
