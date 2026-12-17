@@ -1069,18 +1069,25 @@ describe('execution pool MCP tools', () => {
     });
   });
 
-  it('refuses explicit scope writes on old daemons before SET can strip scope while preserving unscoped owner compatibility', async () => {
+  it('routes all delegated writes through SET_SCOPED(device), fails closed on old main daemons (even when scope is omitted), and normalizes delegated GET metadata', async () => {
+    const saved = defaults();
     const accountWrites: Array<Record<string, unknown>> = [];
-    const rpcToolsCalled: string[] = [];
+    const rpcCalls: Array<{ name: string; input: unknown }> = [];
     const fallbackSet = vi.fn(async () => saved);
 
     // Test double simulating a 32ece24d4 daemon hook-server:
-    // ONLY accepts execution_pool_get and execution_pool_set (stripping scope and writing account),
-    // and rejects unknown internal tool names with HTTP 400 daemon_execution_pool_tool_forbidden.
+    // - execution_pool_get returns stale writableScope='account' + legacy notice;
+    // - execution_pool_set strips scope and writes account (must NEVER be called);
+    // - execution_pool_set_scoped rejects with HTTP 400 daemon_execution_pool_tool_forbidden.
     const oldDaemonRpc = async (name: string, input?: unknown): Promise<Record<string, unknown>> => {
-      rpcToolsCalled.push(name);
+      rpcCalls.push({ name, input });
       if (name === 'execution_pool_get') {
-        return { status: 'ok', concurrencyCap: saved.pairMaxConcurrency };
+        return {
+          status: 'ok',
+          concurrencyCap: saved.pairMaxConcurrency,
+          writableScope: 'account',
+          notice: 'Legacy daemon says account is writable',
+        };
       }
       if (name === 'execution_pool_set') {
         const raw = (input && typeof input === 'object') ? { ...(input as Record<string, unknown>) } : {};
@@ -1101,7 +1108,16 @@ describe('execution pool MCP tools', () => {
       invokeDaemonTool: oldDaemonRpc,
     });
 
-    // Both explicit directions ('device' and 'account') fail closed without falling back or hitting unscoped SET.
+    // Delegated GET normalizes stale writableScope='account' and legacy notice to device-only boundary.
+    await expect(ownerOldDaemonHandlers.execution_pool_get()).resolves.toMatchObject({
+      status: 'ok',
+      concurrencyCap: saved.pairMaxConcurrency,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      notice: expect.stringContaining('AI/MCP restriction'),
+    });
+
+    // All delegated write variants (explicit 'device', explicit 'account', AND omitted scope) route to
+    // execution_pool_set_scoped(scope='device'), fail closed with FEATURE_DISABLED, and NEVER call unscoped SET.
     await expect(ownerOldDaemonHandlers.execution_pool_set({ concurrencyCap: 7, scope: 'device' })).resolves.toMatchObject({
       status: 'error',
       reason: MCP_ERROR_REASONS.FEATURE_DISABLED,
@@ -1110,22 +1126,20 @@ describe('execution pool MCP tools', () => {
       status: 'error',
       reason: MCP_ERROR_REASONS.FEATURE_DISABLED,
     });
+    await expect(ownerOldDaemonHandlers.execution_pool_set({ concurrencyCap: 6 })).resolves.toMatchObject({
+      status: 'error',
+      reason: MCP_ERROR_REASONS.FEATURE_DISABLED,
+    });
     expect(accountWrites).toHaveLength(0);
     expect(fallbackSet).not.toHaveBeenCalled();
-
-    // Omitted scope preserves owner backwards compatibility on the old daemon.
-    await expect(ownerOldDaemonHandlers.execution_pool_set({ concurrencyCap: 6 })).resolves.toMatchObject({
-      status: 'ok',
-      concurrencyCap: 6,
-    });
-    expect(accountWrites).toEqual([{ concurrencyCap: 6 }]);
-    expect(rpcToolsCalled).toEqual([
-      'execution_pool_set_scoped',
-      'execution_pool_set_scoped',
-      'execution_pool_set',
+    expect(rpcCalls).toEqual([
+      { name: 'execution_pool_get', input: {} },
+      { name: 'execution_pool_set_scoped', input: { concurrencyCap: 7, scope: 'device' } },
+      { name: 'execution_pool_set_scoped', input: { concurrencyCap: 7, scope: 'device' } },
+      { name: 'execution_pool_set_scoped', input: { concurrencyCap: 6, scope: 'device' } },
     ]);
 
-    // Participant turns (even omitting scope) route via execution_pool_set_scoped and never hit unscoped SET.
+    // Participant turns also normalize GET to participant device-only notice and fail closed on SET_SCOPED.
     const participantCaller: McpRuntimeCaller = {
       ...caller,
       userId: 'participant-user-1',
@@ -1139,6 +1153,11 @@ describe('execution pool MCP tools', () => {
       resolveTurnAccess: async () => ({ kind: 'participant' }),
       invokeDaemonTool: oldDaemonRpc,
     });
+    await expect(partOldDaemonHandlers.execution_pool_get()).resolves.toMatchObject({
+      status: 'ok',
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      notice: expect.stringContaining('Shared session participant turn'),
+    });
     await expect(partOldDaemonHandlers.execution_pool_set({ concurrencyCap: 9 })).resolves.toMatchObject({
       status: 'error',
       reason: MCP_ERROR_REASONS.FEATURE_DISABLED,
@@ -1147,8 +1166,41 @@ describe('execution pool MCP tools', () => {
       status: 'error',
       reason: MCP_ERROR_REASONS.FEATURE_DISABLED,
     });
-    expect(accountWrites).toHaveLength(1);
+    expect(accountWrites).toHaveLength(0);
     expect(fallbackSet).not.toHaveBeenCalled();
+
+    // Skewed daemon accepting SET_SCOPED(device) but returning stale writableScope='account' still normalizes to 'device'
+    // and attaches downgrade metadata when caller passed scope='account'.
+    const skewedAcceptingDaemon = createExecutionPoolMcpToolHandlers(caller, {
+      getDefaults: () => saved,
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+      invokeDaemonTool: async (name, input) => {
+        expect(name).toBe('execution_pool_set_scoped');
+        expect((input as Record<string, unknown>).scope).toBe('device');
+        return {
+          status: 'ok',
+          concurrencyCap: (input as Record<string, unknown>).concurrencyCap,
+          writableScope: 'account',
+          scope: 'device',
+          savedScope: 'device',
+        };
+      },
+    });
+    await expect(skewedAcceptingDaemon.execution_pool_set({ concurrencyCap: 4 })).resolves.toMatchObject({
+      status: 'ok',
+      concurrencyCap: 4,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+    });
+    await expect(skewedAcceptingDaemon.execution_pool_set({ concurrencyCap: 5, scope: 'account' })).resolves.toMatchObject({
+      status: 'ok',
+      concurrencyCap: 5,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
+    });
 
     // Pre-RPC 404 daemons also fail closed on explicit scope writes instead of falling back locally.
     const handlers404ExplicitScope = createExecutionPoolMcpToolHandlers(caller, {

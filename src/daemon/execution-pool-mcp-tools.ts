@@ -368,6 +368,12 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     return { kind: 'other', message };
   };
 
+  const deviceOnlyGetNotice = (turnAccessKind: 'owner' | 'participant'): string => (
+    turnAccessKind === 'participant'
+      ? 'Shared session participant turn: execution_pool_set writes only this machine\'s device-local override (scope="device") and never changes account-wide defaults.'
+      : 'AI/MCP restriction: execution_pool_set writes only this machine\'s device-local override (scope="device") and never changes account-wide defaults (use the web/app settings page for account-wide changes).'
+  );
+
   const invokeGetThroughDaemon = async (localFallback: () => Promise<ToolResult>): Promise<ToolResult> => {
     if (!authorized()) {
       return error('execution pool reads require the project Brain/owner session', MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
@@ -378,7 +384,15 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     }
     if (!deps.invokeDaemonTool) return localFallback();
     try {
-      return await deps.invokeDaemonTool(EXECUTION_POOL_MCP_TOOLS.GET, {});
+      const rpcResult = await deps.invokeDaemonTool(EXECUTION_POOL_MCP_TOOLS.GET, {});
+      if (rpcResult.status === 'ok') {
+        return {
+          ...rpcResult,
+          writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+          notice: deviceOnlyGetNotice(turnAccess.kind),
+        };
+      }
+      return rpcResult;
     } catch (err) {
       const classified = classifyExecutionPoolError(err);
       if (classified.kind === 'legacy_404' || classified.kind === 'unreachable_or_timeout') {
@@ -402,39 +416,43 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     const parsed = validateExecutionPoolMcpPatch(input);
     if ('error' in parsed) return error(parsed.error);
     const downgradedFromAccount = parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
-    const explicitOrParticipantScope = (turnAccess.kind === 'participant' || parsed.scope !== undefined)
-      ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
-      : undefined;
-    const useScopedDaemonRpc = explicitOrParticipantScope !== undefined;
+    const targetScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
     if (!deps.invokeDaemonTool) return localFallback();
     try {
-      let rpcResult: ToolResult;
-      if (useScopedDaemonRpc) {
-        const scopedInput = input && typeof input === 'object' && !Array.isArray(input)
-          ? { ...(input as Record<string, unknown>), scope: explicitOrParticipantScope }
-          : { scope: explicitOrParticipantScope };
-        rpcResult = await deps.invokeDaemonTool(EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED, scopedInput);
-      } else {
-        rpcResult = await deps.invokeDaemonTool(EXECUTION_POOL_MCP_TOOLS.SET, input);
-      }
-      if (downgradedFromAccount && rpcResult.status === 'ok' && rpcResult.accountUpdateFailed !== true) {
-        const reason = turnAccess.kind === 'participant'
-          ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
-          : DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
+      // Every delegated write (including omitted scope) must explicitly route through SET_SCOPED(device)
+      // so version-skewed main daemons can never strip scope or dispatch to an account-write branch.
+      const scopedInput = input && typeof input === 'object' && !Array.isArray(input)
+        ? { ...(input as Record<string, unknown>), scope: targetScope }
+        : { scope: targetScope };
+      const rpcResult = await deps.invokeDaemonTool(EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED, scopedInput);
+      if (rpcResult.status === 'ok') {
+        if (downgradedFromAccount && rpcResult.accountUpdateFailed !== true) {
+          const reason = turnAccess.kind === 'participant'
+            ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+            : DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
+          return {
+            ...rpcResult,
+            writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+            accountUpdateFailed: true,
+            downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+            accountUpdateFailureReason: reason,
+            notice: formatAccountDefaultsDowngradeNotice(reason),
+          };
+        }
         return {
           ...rpcResult,
-          accountUpdateFailed: true,
-          downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
-          accountUpdateFailureReason: reason,
-          notice: formatAccountDefaultsDowngradeNotice(reason),
+          writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
         };
       }
       return rpcResult;
     } catch (err) {
       const classified = classifyExecutionPoolError(err);
-      if (useScopedDaemonRpc && (classified.kind === 'unsupported_daemon_rpc' || classified.kind === 'legacy_404')) {
+      if (
+        classified.kind === 'unsupported_daemon_rpc'
+        || (classified.kind === 'legacy_404' && (parsed.scope !== undefined || turnAccess.kind === 'participant'))
+      ) {
         return error(
-          `running main daemon does not support explicit scope="${explicitOrParticipantScope}" execution pool writes (${classified.message}); upgrade or restart the main daemon first`,
+          `running main daemon does not support explicit scope="${targetScope}" execution pool writes (${classified.message}); upgrade or restart the main daemon first`,
           MCP_ERROR_REASONS.FEATURE_DISABLED,
         );
       }
@@ -481,9 +499,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     ]);
     const meta = deps.getDefaultsMeta?.(caller) ?? null;
     const writableScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
-    const getNotice = turnAccess.kind === 'participant'
-      ? 'Shared session participant turn: execution_pool_set writes only this machine\'s device-local override (scope="device") and never changes account-wide defaults.'
-      : 'AI/MCP restriction: execution_pool_set writes only this machine\'s device-local override (scope="device") and never changes account-wide defaults (use the web/app settings page for account-wide changes).';
+    const getNotice = deviceOnlyGetNotice(turnAccess.kind);
     return poolOutput(defaults, context.probe, context.knowledge, {
       ...(meta?.scope ? { scope: meta.scope } : {}),
       ...(meta?.deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: meta.deviceOverrideEnabled } : {}),
