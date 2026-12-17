@@ -21,7 +21,6 @@ import {
   readAppThemeMode,
   SYSTEM_LIGHT_MEDIA_QUERY,
   useAppTheme,
-  useAppThemeSync,
   writeAppThemeMode,
 } from '../src/theme.js';
 import { DEFAULT_CHAT_FONT, FontPrefsDropdown } from '../src/components/FontPrefsDropdown.js';
@@ -328,18 +327,14 @@ describe('global light theme infrastructure & isolation', () => {
     }
   });
 
-  it('converges on initial remote hydration and subsequent remote updates without stale PUT writebacks', async () => {
+  it('keeps theme local and ignores remote app_theme preferences', async () => {
     const mm = installMatchMediaStub(false);
-    let remoteStep = 0;
-    apiSpies.getUserPref.mockImplementation(async () => {
-      if (remoteStep === 0) return JSON.stringify({ v: 'light', t: 5000 });
-      return JSON.stringify({ v: 'dark', t: 9000 });
-    });
+    apiSpies.getUserPref.mockResolvedValue(JSON.stringify({ v: 'dark', t: 9000 }));
+    window.localStorage.setItem(APP_THEME_STORAGE_KEY, 'light');
 
     try {
       function SyncHarness() {
         const { mode, resolved } = useAppTheme();
-        useAppThemeSync('user-1', 'user-1');
         return (
           <div>
             <span data-testid="sync-mode">{`${mode}:${resolved}`}</span>
@@ -350,32 +345,26 @@ describe('global light theme infrastructure & isolation', () => {
 
       render(<SyncHarness />);
 
-      // Initial hydration pulls remote 'light' -> converges without writing stale 'system' back
       await waitFor(() => {
         expect(screen.getByTestId('sync-mode').textContent).toBe('light:light');
       });
       expect(document.documentElement.dataset.theme).toBe('light');
+      expect(apiSpies.getUserPref).not.toHaveBeenCalled();
       expect(apiSpies.saveUserPref).not.toHaveBeenCalled();
 
-      // Subsequent remote update on focus pushes 'dark' -> converges without writing stale 'light' back
-      remoteStep = 1;
-      act(() => {
-        window.dispatchEvent(new Event('focus'));
-      });
-      await waitFor(() => {
-        expect(screen.getByTestId('sync-mode').textContent).toBe('dark:dark');
-      });
-      expect(document.documentElement.dataset.theme).toBe('dark');
+      // Explicit local selection persists locally and still does not access preference APIs.
+      fireEvent.click(screen.getByRole('button', { name: 'Aa' }));
+      fireEvent.click(screen.getByTestId('theme-mode-dark'));
+      expect(window.localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe('dark');
+      expect(screen.getByTestId('sync-mode').textContent).toBe('dark:dark');
+      expect(apiSpies.getUserPref).not.toHaveBeenCalled();
       expect(apiSpies.saveUserPref).not.toHaveBeenCalled();
 
-      // Explicit user selection DOES persist to synced prefs
       fireEvent.click(screen.getByRole('button', { name: 'Aa' }));
       fireEvent.click(screen.getByTestId('theme-mode-light'));
-      await waitFor(() => {
-        expect(apiSpies.saveUserPref).toHaveBeenCalledTimes(1);
-      });
-      expect(apiSpies.saveUserPref.mock.calls[0]?.[0]).toBe('app_theme');
-      expect(JSON.parse(String(apiSpies.saveUserPref.mock.calls[0]?.[1]))).toMatchObject({ v: 'light' });
+      expect(window.localStorage.getItem(APP_THEME_STORAGE_KEY)).toBe('light');
+      expect(apiSpies.getUserPref).not.toHaveBeenCalled();
+      expect(apiSpies.saveUserPref).not.toHaveBeenCalled();
     } finally {
       mm.restore();
     }
