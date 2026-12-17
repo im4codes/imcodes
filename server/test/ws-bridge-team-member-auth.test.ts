@@ -171,6 +171,12 @@ describe('WsBridge team member vs admin vs owner authorization', () => {
         requestId: 'req-tc',
       },
       {
+        type: DAEMON_COMMAND_TYPES.SESSION_EXECUTION_CLONES,
+        sessionName: 'deck_proj_brain',
+        text: 'clone worker',
+        requestId: 'req-exec-clones',
+      },
+      {
         type: 'subsession.start',
         id: 'incog123',
         sessionType: 'claude-code-sdk',
@@ -237,11 +243,25 @@ describe('WsBridge team member vs admin vs owner authorization', () => {
       sessionName: 'deck_proj_brain',
       commandId: 'cmd-priv-1',
     }));
+    memberWs.emit('message', JSON.stringify({
+      type: DAEMON_COMMAND_TYPES.SESSION_EXECUTION_CLONES,
+      sessionName: 'deck_proj_brain',
+      text: 'clone worker',
+      commandId: 'cmd-priv-clones-1',
+    }));
     await flushAsync();
     expect(daemon.sentJson).toEqual([]);
     expect(memberWs.sentJson).toContainEqual({
       type: 'command.ack',
       commandId: 'cmd-priv-1',
+      session: 'deck_proj_brain',
+      sessionName: 'deck_proj_brain',
+      status: 'error',
+      error: ADMIN_OR_OWNER_REQUIRED_REASON,
+    });
+    expect(memberWs.sentJson).toContainEqual({
+      type: 'command.ack',
+      commandId: 'cmd-priv-clones-1',
       session: 'deck_proj_brain',
       sessionName: 'deck_proj_brain',
       status: 'error',
@@ -336,6 +356,116 @@ describe('WsBridge team member vs admin vs owner authorization', () => {
     await flushAsync();
     expect(internalBridge.standardGroupBrowserSockets.has(dynamicWs as never)).toBe(false);
     expect(internalBridge.standardGroupBrowserRoles.has(dynamicWs as never)).toBe(false);
+  });
+
+  it('prevents stale out-of-order concurrent revalidateStandardBrowserSockets from reverting member demotion back to admin', async () => {
+    const { bridge, daemon, db } = await setupAuthenticatedBridge({ 'race-user': 'admin' });
+    const raceWs = new MockWs();
+    bridge.handleBrowserConnection(raceWs as never, 'race-user', db, false, false, 0, true, undefined, 'admin');
+    await flushAsync();
+
+    const internalBridge = bridge as unknown as {
+      standardGroupBrowserSockets: Set<WebSocket>;
+      standardGroupBrowserRoles: Map<WebSocket, 'admin' | 'member'>;
+      standardGroupLatestRevalidationEpochByUser: Map<string, number>;
+    };
+    expect(internalBridge.standardGroupBrowserRoles.get(raceWs as never)).toBe('admin');
+
+    let resolveFirstRole!: (role: 'admin' | 'member' | null) => void;
+    let resolveSecondRole!: (role: 'admin' | 'member' | null) => void;
+    let roleCallIndex = 0;
+
+    const controlledDb = {
+      ...db,
+      queryOne: async <T = unknown>(sql: string, params: unknown[] = []) => {
+        const normalized = sql.toLowerCase().replace(/\s+/g, ' ').trim();
+        if (normalized.includes('from machine_groups') && normalized.includes('join team_members')) {
+          roleCallIndex += 1;
+          const idx = roleCallIndex;
+          const role = await new Promise<'admin' | 'member' | null>((resolve) => {
+            if (idx === 1) resolveFirstRole = resolve;
+            else resolveSecondRole = resolve;
+          });
+          return role ? ({ role } as T) : null;
+        }
+        return db.queryOne<T>(sql, params);
+      },
+    } as unknown as Database;
+
+    // Launch revalidation #1 (reads stale admin) and #2 (reads fresh member) concurrently
+    const reval1 = bridge.revalidateStandardBrowserSockets('race-user', controlledDb);
+    await flushAsync();
+    const reval2 = bridge.revalidateStandardBrowserSockets('race-user', controlledDb);
+    await flushAsync();
+
+    // Newer revalidation #2 resolves FIRST with 'member'
+    resolveSecondRole('member');
+    await reval2;
+    expect(internalBridge.standardGroupBrowserRoles.get(raceWs as never)).toBe('member');
+
+    // Older revalidation #1 resolves SECOND with stale 'admin' — must NOT overwrite 'member'
+    resolveFirstRole('admin');
+    await reval1;
+    expect(internalBridge.standardGroupBrowserRoles.get(raceWs as never)).toBe('member');
+
+    // Privileged control frames remain blocked while ordinary collaboration still works
+    raceWs.sent.length = 0;
+    daemon.sent.length = 0;
+    raceWs.emit('message', JSON.stringify({ type: 'session.start', project: 'proj' }));
+    raceWs.emit('message', JSON.stringify({
+      type: DAEMON_COMMAND_TYPES.SESSION_EXECUTION_CLONES,
+      sessionName: 'deck_proj_brain',
+      text: 'clone',
+      commandId: 'race-clone-1',
+    }));
+    raceWs.emit('message', JSON.stringify({ type: 'ping', id: 7 }));
+    raceWs.emit('message', JSON.stringify({
+      type: 'session.send',
+      sessionName: 'deck_proj_brain',
+      text: 'allowed collab send',
+      commandId: 'race-send-1',
+    }));
+    await flushAsync();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(daemon.sentJson.some((m) => m.type === 'session.start')).toBe(false);
+    expect(daemon.sentJson.some((m) => m.type === DAEMON_COMMAND_TYPES.SESSION_EXECUTION_CLONES)).toBe(false);
+    expect(daemon.sentJson.some((m) => m.type === 'session.send' && m.commandId === 'race-send-1')).toBe(true);
+    expect(raceWs.sentJson).toContainEqual({ type: 'pong', id: 7 });
+    expect(raceWs.sentJson).toContainEqual(expect.objectContaining({
+      type: 'error',
+      code: ADMIN_OR_OWNER_REQUIRED_REASON,
+      originalType: 'session.start',
+    }));
+    expect(raceWs.sentJson).toContainEqual({
+      type: 'command.ack',
+      commandId: 'race-clone-1',
+      session: 'deck_proj_brain',
+      sessionName: 'deck_proj_brain',
+      status: 'error',
+      error: ADMIN_OR_OWNER_REQUIRED_REASON,
+    });
+
+    // Also verify stale null (revoked) resolution cannot close socket when newer revalidation already started
+    roleCallIndex = 0;
+    const revokingStale = bridge.revalidateStandardBrowserSockets('race-user', controlledDb);
+    await flushAsync();
+    const newerValid = bridge.revalidateStandardBrowserSockets('race-user', controlledDb);
+    await flushAsync();
+
+    resolveFirstRole(null);
+    await revokingStale;
+    expect(raceWs.closed).toBe(false);
+
+    resolveSecondRole('member');
+    await newerValid;
+    expect(raceWs.closed).toBe(false);
+    expect(internalBridge.standardGroupBrowserRoles.get(raceWs as never)).toBe('member');
+
+    // Disconnect clears epoch tracking cleanly
+    raceWs.close();
+    await flushAsync();
+    expect(internalBridge.standardGroupLatestRevalidationEpochByUser.has('race-user')).toBe(false);
   });
 
   it('passes team role through setupWebSocketUpgrade so admin retains WS session.start while member is blocked', async () => {

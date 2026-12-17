@@ -875,6 +875,7 @@ const STANDARD_GROUP_MEMBER_FORBIDDEN_COMMANDS: ReadonlySet<string> = new Set([
   'session.rename',
   'session.relabel',
   DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
+  DAEMON_COMMAND_TYPES.SESSION_EXECUTION_CLONES,
 ]);
 
 const STANDARD_GROUP_MEMBER_ALLOWED_SUBSESSION_READ_COMMANDS: ReadonlySet<string> = new Set([
@@ -3975,6 +3976,11 @@ export class WsBridge {
   private standardGroupBrowserSockets = new Set<WebSocket>();
   /** Resolved team role for each standard-group socket ('admin' | 'member'). */
   private standardGroupBrowserRoles = new Map<WebSocket, 'admin' | 'member'>();
+  /** Monotonic fence for standard-group role assignment and concurrent revalidations. */
+  private standardGroupRevalidationSeq = 0;
+  private standardGroupLatestRevalidationEpochByUser = new Map<string, number>();
+  private standardGroupRevalidationsInFlightByUser = new Map<string, number>();
+  private standardGroupSocketRoleEpochs = new Map<WebSocket, number>();
   private readonly controlledBrowserReads: ControlledBrowserReadGate;
   /** browser socket → live share-scoped authorization state */
   private browserShareStates = new Map<WebSocket, ShareScopedSocketState>();
@@ -10133,7 +10139,8 @@ export class WsBridge {
     for (const ws of this.browserSockets) {
       if (this.browserShareStates.has(ws)) continue;
       if (this.controlledTargetBrowserSockets.has(ws)) continue;
-      const socketUserId = this.browserUserIds.get(ws)?.trim();
+      const rawSocketUserId = this.browserUserIds.get(ws);
+      const socketUserId = typeof rawSocketUserId === 'string' ? rawSocketUserId.trim() : '';
       if (!socketUserId) continue;
       if (userId && socketUserId !== userId) continue;
       candidates.push({ ws, userId: socketUserId });
@@ -10142,6 +10149,12 @@ export class WsBridge {
     const uniqueUsers = [...new Set(candidates.map((entry) => entry.userId))];
     let firstFailure: unknown = null;
     for (const uid of uniqueUsers) {
+      const requestEpoch = ++this.standardGroupRevalidationSeq;
+      this.standardGroupLatestRevalidationEpochByUser.set(uid, requestEpoch);
+      this.standardGroupRevalidationsInFlightByUser.set(
+        uid,
+        (this.standardGroupRevalidationsInFlightByUser.get(uid) ?? 0) + 1,
+      );
       let access: Awaited<ReturnType<typeof resolveServerWebSocketAccess>>;
       try {
         access = await resolveServerWebSocketAccess(activeDb, this.serverId, uid);
@@ -10155,12 +10168,26 @@ export class WsBridge {
           try { entry.ws.close(1008, 'machine_group_revalidation_failed'); } catch { /* ignore */ }
         }
         continue;
+      } finally {
+        const remaining = (this.standardGroupRevalidationsInFlightByUser.get(uid) ?? 1) - 1;
+        if (remaining <= 0) {
+          this.standardGroupRevalidationsInFlightByUser.delete(uid);
+          this.pruneStandardGroupRevalidationTrackingIfIdle(uid);
+        } else {
+          this.standardGroupRevalidationsInFlightByUser.set(uid, remaining);
+        }
+      }
+      if (this.standardGroupLatestRevalidationEpochByUser.get(uid) !== requestEpoch) {
+        continue;
       }
       if (access) {
         if (access.kind === 'standard') {
           for (const entry of candidates) {
             if (entry.userId !== uid) continue;
+            if (!this.browserSockets.has(entry.ws)) continue;
             if (this.browserUserIds.get(entry.ws) !== uid) continue;
+            if ((this.standardGroupSocketRoleEpochs.get(entry.ws) ?? 0) > requestEpoch) continue;
+            this.standardGroupSocketRoleEpochs.set(entry.ws, requestEpoch);
             if (access.role === 'owner') {
               this.standardGroupBrowserSockets.delete(entry.ws);
               this.standardGroupBrowserRoles.delete(entry.ws);
@@ -10174,7 +10201,9 @@ export class WsBridge {
       }
       for (const entry of candidates) {
         if (entry.userId !== uid) continue;
+        if (!this.browserSockets.has(entry.ws)) continue;
         if (this.browserUserIds.get(entry.ws) !== uid) continue;
+        if ((this.standardGroupSocketRoleEpochs.get(entry.ws) ?? 0) > requestEpoch) continue;
         this.cleanupBrowserSocket(entry.ws);
         try { entry.ws.close(1008, 'machine_group_revoked'); } catch { /* ignore */ }
       }
@@ -10360,6 +10389,8 @@ export class WsBridge {
     if (companion) {
       this.browserCompanionProvenance.set(ws, companion);
     }
+    const connectEpoch = ++this.standardGroupRevalidationSeq;
+    this.standardGroupSocketRoleEpochs.set(ws, connectEpoch);
     if (isStandardGroupSocket) {
       this.standardGroupBrowserSockets.add(ws);
       this.standardGroupBrowserRoles.set(ws, standardGroupRole === 'admin' ? 'admin' : 'member');
@@ -16541,8 +16572,12 @@ export class WsBridge {
     this.controlledTargetBrowserSockets.delete(ws);
     this.standardGroupBrowserSockets.delete(ws);
     this.standardGroupBrowserRoles.delete(ws);
+    this.standardGroupSocketRoleEpochs.delete(ws);
     this.controlledBrowserReads.remove(ws);
     this.browserShareStates.delete(ws);
+    if (socketUserId) {
+      this.pruneStandardGroupRevalidationTrackingIfIdle(socketUserId);
+    }
     this.syncShareSweepRegistration();
     const sessions = this.browserSubscriptions.get(ws);
     if (sessions) {
@@ -21694,6 +21729,19 @@ export class WsBridge {
   private isStandardGroupMemberBrowserSocket(ws: WebSocket): boolean {
     return this.standardGroupBrowserSockets.has(ws)
       && this.standardGroupBrowserRoles.get(ws) !== 'admin';
+  }
+
+  private pruneStandardGroupRevalidationTrackingIfIdle(userId: string): void {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return;
+    if ((this.standardGroupRevalidationsInFlightByUser.get(cleanUserId) ?? 0) > 0) return;
+    for (const ws of this.browserSockets) {
+      if (this.browserShareStates.has(ws)) continue;
+      if (this.controlledTargetBrowserSockets.has(ws)) continue;
+      const wsUserId = this.browserUserIds.get(ws);
+      if (typeof wsUserId === 'string' && wsUserId.trim() === cleanUserId) return;
+    }
+    this.standardGroupLatestRevalidationEpochByUser.delete(cleanUserId);
   }
 
   private isStandardGroupMemberForbiddenCommand(type: string): boolean {
