@@ -1,6 +1,7 @@
 import {
   buildLiveActivityProjection,
   cleanLiveActivityServerName,
+  findFirstNonQueuedLiveActivityItem,
   MAX_LIVE_ACTIVITY_LABEL_LENGTH,
   MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH,
   normalizeLiveActivityCount,
@@ -947,7 +948,7 @@ async function buildContentStateForUser(
 
   const activeLabel = cleanLabel(projection.attentionItem?.label)
     ?? cleanLabel(runningMain[0]?.label ?? runningMain[0]?.project ?? runningMain[0]?.name)
-    ?? cleanLabel(projection.activeItems[0]?.label)
+    ?? cleanLabel(findFirstNonQueuedLiveActivityItem(projection.activeItems)?.label)
     ?? (pushEventAllowedInContentState ? cleanLabel(pushEvent?.title) : undefined);
 
   const urgentPrompt = pushEventAllowedInContentState && isUrgentPromptEventType(pushEvent?.type)
@@ -1021,9 +1022,10 @@ async function buildContentStateForUser(
   const startRunningMainLabel = !startAttentionLabel
     ? cleanLabel(runningMain[0]?.label ?? runningMain[0]?.project ?? runningMain[0]?.name)
     : undefined;
-  const startFirstActiveLabel = !startAttentionLabel && !startRunningMainLabel
-    ? cleanLabel(alertProjection.activeItems[0]?.label)
+  const startFirstActiveItem = !startAttentionLabel && !startRunningMainLabel
+    ? findFirstNonQueuedLiveActivityItem(alertProjection.activeItems)
     : undefined;
+  const startFirstActiveLabel = cleanLabel(startFirstActiveItem?.label);
   const startPushEventLabel =
     !startAttentionLabel && !startRunningMainLabel && !startFirstActiveLabel && pushEventAllowedInContentState && attentionAlert
       ? cleanLabel(pushEvent?.title)
@@ -1038,7 +1040,7 @@ async function buildContentStateForUser(
     : startRunningMainLabel
       ? cleanLiveActivityServerName(runningMain[0]?.serverId ? serverNamesById.get(runningMain[0].serverId) : undefined)
       : startFirstActiveLabel
-        ? alertProjection.activeItems[0]?.serverName
+        ? startFirstActiveItem?.serverName
         : startPushEventLabel
           ? cleanLiveActivityServerName(pushEvent?.data?.serverName ?? (pushEvent?.serverId ? serverNamesById.get(pushEvent.serverId) : undefined))
           : undefined;

@@ -1236,4 +1236,83 @@ describe('App Live Activity server switch regression', () => {
       else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     }
   }, 20_000);
+
+  it('skips paused/queued tasks in activeLabel fallback while retaining queued items in activeItems', async () => {
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') {
+        return { id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-a', name: 'Alpha Box', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Beta Box', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-a/sessions' || path === '/api/server/srv-b/sessions') {
+        return { sessions: [] };
+      }
+      return {};
+    });
+
+    globalTaskStateRef.current = {
+      ...globalTaskStateRef.current,
+      tasks: [
+        {
+          serverId: 'srv-a',
+          serverName: 'Alpha Box',
+          serverOnline: true,
+          projectName: 'QueuedProj',
+          brainSession: 'deck_queued_brain',
+          taskId: 'tsk_paused_web',
+          title: 'Paused Web Job',
+          status: 'paused',
+          round: 1,
+          liveSummary: 'Waiting on dependency',
+          isTerminal: false,
+          needsAttention: false,
+          startedAt: 1_700_000_000_000,
+        },
+      ],
+      brains: [
+        {
+          serverId: 'srv-a',
+          serverName: 'Alpha Box',
+          serverOnline: true,
+          sessionName: 'deck_a_brain',
+          projectName: 'Alpha',
+          label: 'Alpha Brain',
+          state: 'idle',
+          agentType: 'claude-code-sdk',
+        },
+      ],
+    };
+
+    render(<App />);
+
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-a')).toBe(true), { timeout: 5000 });
+    const wsA = wsInstances.filter((w) => w.serverId === 'srv-a').at(-1)!;
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    act(() => {
+      wsA.emitMessage({ type: 'session_list', sessions: [] });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_550);
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalled();
+    const latestPayload = updateLiveActivitySpy.mock.calls.at(-1)![0] as Record<string, unknown>;
+    expect(latestPayload).toMatchObject({
+      runningCount: 0,
+      waitingCount: 0,
+      activeItems: [
+        expect.objectContaining({
+          label: 'Paused Web Job',
+          stage: 'queued',
+        }),
+      ],
+    });
+    expect(latestPayload.activeLabel).toBeUndefined();
+  }, 20_000);
 });

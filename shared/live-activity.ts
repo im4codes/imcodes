@@ -1209,6 +1209,16 @@ export function buildLiveActivityProjection(
   };
 }
 
+/**
+ * Finds the first active Live Activity item eligible for `activeLabel` fallback.
+ * Skips paused/queued (`stage === 'queued'`) tasks so their titles never masquerade as running labels.
+ */
+export function findFirstNonQueuedLiveActivityItem(
+  items: ReadonlyArray<LiveActivityItem>,
+): LiveActivityItem | undefined {
+  return items.find((item) => item.stage !== LIVE_ACTIVITY_STAGE_QUEUED && Boolean(item.label.trim()));
+}
+
 export interface LiveActivitySwitchTrackerSnapshot {
   serverId: string | null;
   runningCount: number;

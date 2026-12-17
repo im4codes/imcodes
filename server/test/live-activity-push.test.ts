@@ -106,6 +106,11 @@ import { generateKeyPairSync } from 'node:crypto';
 import { WsBridge } from '../src/ws/bridge.js';
 import { TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
 import { SUPERVISION_TASK_CONSOLE_MSG } from '../../shared/supervision-task-console.js';
+import {
+  findFirstNonQueuedLiveActivityItem,
+  LIVE_ACTIVITY_STAGE_ACTIVE,
+  LIVE_ACTIVITY_STAGE_QUEUED,
+} from '../../shared/live-activity.js';
 
 const VALID_TOKEN_64 = 'a1b2c3d4'.repeat(8);
 const VALID_TOKEN_160 = '0f1e2d3c4b5a6978'.repeat(10);
@@ -7592,5 +7597,176 @@ describe('Live Activity remote push & registration', () => {
       daemonWs.close();
       vi.unstubAllGlobals();
     }
+  });
+
+  it('skips paused/queued tasks in activeLabel and startActiveLabel fallback when sessions are idle', async () => {
+    // Direct helper verification: skips queued items and picks the first non-queued item
+    expect(findFirstNonQueuedLiveActivityItem([
+      { label: 'Paused Only', serverName: 'Mac', state: 'waiting', stage: LIVE_ACTIVITY_STAGE_QUEUED, progress: 0 },
+    ])).toBeUndefined();
+    expect(findFirstNonQueuedLiveActivityItem([
+      { label: 'Paused First', serverName: 'Mac', state: 'waiting', stage: LIVE_ACTIVITY_STAGE_QUEUED, progress: 0 },
+      { label: 'Active Next', serverName: 'Mac 2', state: 'running', stage: LIVE_ACTIVITY_STAGE_ACTIVE, progress: 0.5 },
+    ])).toMatchObject({ label: 'Active Next', serverName: 'Mac 2' });
+
+    const calls = makeFakeHttp2Client([{ status: 200 }, { status: 200 }, { status: 200 }]);
+    const env = {
+      DB: mockDb,
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: generateTestApnsKey(),
+      APNS_BUNDLE_ID: 'com.im.codes',
+      APNS_ENV: 'development',
+    } as any;
+
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [
+        { server: { id: 'srv-1', name: 'Main Mac', status: 'online' } },
+        { server: { id: 'srv-paused', name: 'Paused Box', status: 'online' } },
+      ],
+      earliestExpiresAt: null,
+    });
+
+    const pausedOnlySnapshot = {
+      tasks: [
+        {
+          serverId: 'srv-paused',
+          serverName: 'Paused Box',
+          serverOnline: true,
+          projectName: 'QueuedProj',
+          brainSession: 'deck_queued_brain',
+          taskId: 'tsk_paused_only',
+          title: 'Paused Nightly Job',
+          status: 'paused',
+          round: 1,
+          liveSummary: 'Waiting on dependency',
+          isTerminal: false,
+          needsAttention: false,
+          startedAt: 1_700_000_000_000,
+        },
+      ],
+      brains: [
+        {
+          serverId: 'srv-1',
+          serverName: 'Main Mac',
+          serverOnline: true,
+          sessionName: 'deck_app_brain',
+          projectName: 'App',
+          label: 'Main',
+          state: 'idle',
+          agentType: 'claude-code-sdk',
+        },
+      ],
+      servers: [
+        { id: 'srv-1', name: 'Main Mac', online: true },
+        { id: 'srv-paused', name: 'Paused Box', online: true },
+      ],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: 1_700_000_050_000,
+    };
+
+    // 1. Update token on TASK_COMPLETE with all sessions idle + paused task:
+    //    activeItems retains queued task, but activeLabel falls back to pushEvent.title (never paused title)
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(pausedOnlySnapshot);
+    mockDb.query.mockResolvedValueOnce([
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1', 'srv-paused'],
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      },
+    ]);
+    const completeRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-paused-complete',
+      nowMs: 1_700_000_050_000,
+      pushEvent: {
+        userId: 'user-paused-complete',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        title: 'Finished Main Task',
+        body: 'All checks passed',
+        data: { serverId: 'srv-1', serverName: 'Main Mac' },
+        attachAlert: true,
+      },
+    });
+    expect(completeRes).toEqual({ dispatched: 1, alertDelivered: true });
+    const updateAps = calls[0]!.body.aps as Record<string, any>;
+    expect(updateAps['content-state'].runningCount).toBe(0);
+    expect(updateAps['content-state'].waitingCount).toBe(0);
+    expect(updateAps['content-state'].activeItems).toEqual([
+      expect.objectContaining({
+        label: 'Paused Nightly Job',
+        stage: LIVE_ACTIVITY_STAGE_QUEUED,
+      }),
+    ]);
+    expect(updateAps['content-state'].activeLabel).toBe('Finished Main Task');
+
+    // 2. Update token without pushEvent with only paused task + idle sessions:
+    //    activeItems retains queued task, activeLabel stays undefined
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(pausedOnlySnapshot);
+    mockDb.query.mockResolvedValueOnce([
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1', 'srv-paused'],
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      },
+    ]);
+    const refreshRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-paused-refresh',
+      nowMs: 1_700_000_055_000,
+    });
+    expect(refreshRes).toEqual({ dispatched: 1, alertDelivered: false });
+    const refreshAps = calls[1]!.body.aps as Record<string, any>;
+    expect(refreshAps['content-state'].activeItems).toEqual([
+      expect.objectContaining({
+        label: 'Paused Nightly Job',
+        stage: LIVE_ACTIVITY_STAGE_QUEUED,
+      }),
+    ]);
+    expect(refreshAps['content-state'].activeLabel).toBeUndefined();
+
+    // 3. push_to_start token on TASK_COMPLETE with only paused task + idle sessions:
+    //    startActiveLabel and startServerName do NOT fall back to the queued task or its server
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(pausedOnlySnapshot);
+    mockDb.query.mockResolvedValueOnce([
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1', 'srv-paused'],
+        token: VALID_TOKEN_160,
+        token_kind: 'push_to_start',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      },
+    ]);
+    const startRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-paused-start',
+      nowMs: 1_700_000_060_000,
+      pushEvent: {
+        userId: 'user-paused-start',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        title: 'Finished Main Task',
+        body: 'All checks passed',
+        data: { serverId: 'srv-1', serverName: 'Main Mac' },
+        attachAlert: true,
+      },
+    });
+    expect(startRes).toEqual({ dispatched: 1, alertDelivered: true });
+    const startAps = calls[2]!.body.aps as Record<string, any>;
+    expect(startAps.event).toBe('start');
+    expect(startAps['content-state'].activeItems).toEqual([
+      expect.objectContaining({
+        label: 'Paused Nightly Job',
+        stage: LIVE_ACTIVITY_STAGE_QUEUED,
+      }),
+    ]);
+    expect(startAps['content-state'].activeLabel).toBe('Finished Main Task');
+    expect(JSON.stringify(startAps.alert)).not.toContain('Paused Nightly Job');
+    expect(JSON.stringify(startAps.alert)).not.toContain('Paused Box');
   });
 });

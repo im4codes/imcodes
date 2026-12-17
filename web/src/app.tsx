@@ -739,6 +739,7 @@ import {
 } from './services/share-receiver.js';
 import {
   buildLiveActivityProjection,
+  findFirstNonQueuedLiveActivityItem,
   mergeCrossServerActiveBrains,
   normalizeLiveActivityCount,
   shouldSuppressLiveActivityCompletionAlert,
@@ -22271,7 +22272,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || activeInfo?.label?.trim()
       || activeInfo?.project?.trim()
       || activeInfo?.name
-      || projection.activeItems[0]?.label
+      || findFirstNonQueuedLiveActivityItem(projection.activeItems)?.label
       || undefined;
     const activeItems = projection.activeItems;
     const focusedServerId = sid || undefined;
