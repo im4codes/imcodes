@@ -10325,7 +10325,7 @@ describe('WsBridge', () => {
       );
       expect(cronUpdateCall?.[0]).toContain("SET status = 'skipped_busy'");
       expect(cronUpdateCall?.[0]).toContain('WHERE id = $2');
-      expect(cronUpdateCall?.[0]).toContain("AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy')");
+      expect(cronUpdateCall?.[0]).toContain("AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy', 'skipped_ok')");
       expect(cronUpdateCall?.[1]).toEqual(['busy', 'exec-1', 'job-1']);
     });
 
@@ -10354,7 +10354,7 @@ describe('WsBridge', () => {
       await flushAsync();
 
       expect(execSpy).toHaveBeenCalledWith(
-        "UPDATE cron_executions SET detail = $1 WHERE id = $3 AND job_id = $4 AND job_id IN (SELECT id FROM cron_jobs WHERE server_id = $2) AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled') AND status NOT IN ('awaiting_retry', 'error', 'skipped_busy') AND (receipt_state IS NULL OR receipt_state <> 'uncertain')",
+        "UPDATE cron_executions SET detail = $1 WHERE id = $3 AND job_id = $4 AND job_id IN (SELECT id FROM cron_jobs WHERE server_id = $2) AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled') AND status NOT IN ('awaiting_retry', 'error', 'skipped_busy', 'skipped_ok') AND (receipt_state IS NULL OR receipt_state <> 'uncertain')",
         ['主人开始今日任务执行并检查结果完成。', serverId, 'exec-stream', 'job-stream'],
       );
       expect(execSpy).toHaveBeenCalledWith(
