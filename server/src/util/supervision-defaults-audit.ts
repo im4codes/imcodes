@@ -8,8 +8,10 @@ import {
 } from './audit-request-metadata.js';
 import {
   SUPERVISION_MODE,
+  type SupervisionAccountDefaultsFailureReason,
   type SupervisorDefaultConfig,
   type SupervisorDefaultsEffectiveScope,
+  type SupervisorDefaultsWritableScope,
 } from '../../../shared/supervision-config.js';
 import {
   supervisionExecutionConfigRole,
@@ -265,6 +267,8 @@ export interface RecordSupervisionDefaultsAuditParams {
   deviceOverrideEnabledBefore?: boolean;
   deviceOverrideEnabledAfter?: boolean;
   sourceServerId?: string;
+  downgradedFromScope?: SupervisorDefaultsWritableScope;
+  accountUpdateFailureReason?: SupervisionAccountDefaultsFailureReason;
   auditSource?: SupervisionDefaultsAuditSource;
   triggerContext?: {
     sessionName?: string;
@@ -308,6 +312,8 @@ export async function recordSupervisionDefaultsAudit(
 
   const details: Record<string, unknown> = {
     scope: params.scope,
+    ...(params.downgradedFromScope ? { downgradedFromScope: params.downgradedFromScope } : {}),
+    ...(params.accountUpdateFailureReason ? { accountUpdateFailureReason: params.accountUpdateFailureReason } : {}),
     ...(params.revision !== undefined ? { revision: params.revision } : {}),
     actorKind: params.actorKind,
     ...(params.actorUserId ? { actorUserId: params.actorUserId } : {}),

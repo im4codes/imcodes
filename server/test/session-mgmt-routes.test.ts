@@ -3,6 +3,10 @@ import { Hono } from 'hono';
 import { ASK_ANSWER_COMMAND, ASK_ANSWER_MAX_BYTES } from '../../shared/ask-answer.js';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import {
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+} from '../../shared/supervision-config.js';
+import {
   WORKER_SESSION_SNAPSHOT_INCOMPLETE_REASON,
   WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT,
 } from '../../shared/worker-session-snapshot.js';
@@ -1526,8 +1530,9 @@ describe('session-mgmt persistence routes', () => {
     expect(mockGetUserPref).toHaveBeenCalledWith(mockDb, 'owner-user', 'supervision.user_default');
     expect(mockGetUserPref).toHaveBeenCalledWith(mockDb, 'owner-user', 'supervision.server_override:srv-1');
 
-    // Participant attempting to overwrite account-level defaults is rejected before any DB write.
-    const accountDeny = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
+    // Participant attempting to overwrite account-level defaults is downgraded to device override
+    // with explicit account-update failure notice and never mutates supervision.user_default.
+    const accountDowngrade = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1538,8 +1543,31 @@ describe('session-mgmt persistence routes', () => {
         },
       }),
     });
-    expect(accountDeny.status).toBe(403);
-    expect(mockSetUserPref).not.toHaveBeenCalled();
+    expect(accountDowngrade.status).toBe(200);
+    await expect(accountDowngrade.json()).resolves.toMatchObject({
+      ok: true,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
+    });
+    expect(mockSetUserPref).toHaveBeenCalledWith(
+      mockDb,
+      'owner-user',
+      'supervision.server_override:srv-1',
+      expect.any(String),
+    );
+    expect(mockSetUserPref).not.toHaveBeenCalledWith(
+      mockDb,
+      'owner-user',
+      'supervision.user_default',
+      expect.any(String),
+    );
+    mockSetUserPref.mockClear();
+    sendToDaemonMock.mockClear();
 
     const write = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
       method: 'PUT',
@@ -1661,6 +1689,118 @@ describe('session-mgmt persistence routes', () => {
       defaults: expect.objectContaining({ backend: 'claude-code-sdk', model: 'sonnet' }),
       deviceDefaults: expect.objectContaining({ backend: 'codex-sdk', model: 'gpt-6-luna' }),
     });
+  });
+
+  it('restricts shared-host owner session defaults: canEditAccountDefaults=false, downgrades account writes to device override with notice, and allows clean device override toggle', async () => {
+    mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+      actor: { kind: 'owner', effectiveActorRole: 'owner' },
+    });
+    mockDbQuery.mockResolvedValue([{ shared: true }]);
+    const prefs = new Map<string, string>();
+    const initialAccount = {
+      backend: 'claude-code-sdk',
+      model: 'sonnet',
+      timeoutMs: 30_000,
+    };
+    prefs.set('supervision.user_default', JSON.stringify(initialAccount));
+    mockGetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string) => prefs.get(key) ?? null);
+    mockSetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string, value: string) => {
+      prefs.set(key, value);
+    });
+    const app = await buildApp();
+
+    const getRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults');
+    expect(getRes.status).toBe(200);
+    await expect(getRes.json()).resolves.toMatchObject({
+      canEditAccountDefaults: false,
+      effectiveScope: 'account',
+      deviceOverrideEnabled: false,
+    });
+
+    // Explicit scope='account' downgrades to device override with failure notice; global user_default stays untouched.
+    const accountRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        scope: 'account',
+        defaults: { backend: 'codex-sdk', model: 'gpt-6-sol', timeoutMs: 40_000 },
+      }),
+    });
+    expect(accountRes.status).toBe(200);
+    await expect(accountRes.json()).resolves.toMatchObject({
+      ok: true,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
+      defaults: expect.objectContaining({ backend: 'codex-sdk', model: 'gpt-6-sol' }),
+    });
+    expect(JSON.parse(prefs.get('supervision.user_default')!)).toMatchObject(initialAccount);
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({
+      enabled: true,
+      defaults: { backend: 'codex-sdk', model: 'gpt-6-sol' },
+    });
+
+    // deviceOverrideEnabled=false carrying explicit defaults also downgrades to device override with failure notice.
+    const disableWithDefaultsRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceOverrideEnabled: false,
+        defaults: { backend: 'codex-sdk', model: 'gpt-6-luna', timeoutMs: 42_000 },
+      }),
+    });
+    expect(disableWithDefaultsRes.status).toBe(200);
+    await expect(disableWithDefaultsRes.json()).resolves.toMatchObject({
+      ok: true,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
+      defaults: expect.objectContaining({ model: 'gpt-6-luna' }),
+    });
+    expect(JSON.parse(prefs.get('supervision.user_default')!)).toMatchObject(initialAccount);
+
+    // Pure disable without defaults turns off local override cleanly without touching user_default or failing account update.
+    const pureDisableRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceOverrideEnabled: false }),
+    });
+    expect(pureDisableRes.status).toBe(200);
+    const pureDisableBody = await pureDisableRes.json() as Record<string, unknown>;
+    expect(pureDisableBody).toMatchObject({
+      ok: true,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: false,
+      defaults: expect.objectContaining({ backend: 'claude-code-sdk', model: 'sonnet' }),
+    });
+    expect(pureDisableBody.accountUpdateFailed).toBeUndefined();
+    expect(JSON.parse(prefs.get('supervision.user_default')!)).toMatchObject(initialAccount);
+
+    // Omitted scope writes local device override cleanly without accountUpdateFailed.
+    const omitScopeRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaults: { backend: 'codex-sdk', model: 'gpt-6-sol' } }),
+    });
+    expect(omitScopeRes.status).toBe(200);
+    const omitScopeBody = await omitScopeRes.json() as Record<string, unknown>;
+    expect(omitScopeBody).toMatchObject({
+      ok: true,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+    });
+    expect(omitScopeBody.accountUpdateFailed).toBeUndefined();
+    expect(JSON.parse(prefs.get('supervision.user_default')!)).toMatchObject(initialAccount);
   });
 
   it('denies single-session participants PROJECT/USER identity while allowing whole-server participants PROJECT identity and denying USER identity', async () => {

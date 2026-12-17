@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import {
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
@@ -217,25 +218,40 @@ describe('daemon supervision defaults participant device-override routes', () =>
     expect(mockSendToDaemon).toHaveBeenCalledTimes(2);
     expect(mockSendToDaemon.mock.calls[1]?.[0]).toBe('srv-shared');
 
-    // 4. Participant explicit scope='account' MUST be rejected 403 and leave both prefs untouched
-    const forbiddenAccount = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+    // 4. Participant explicit scope='account' downgrades to device override with failure notice
+    //    and leaves owner account defaults untouched.
+    const downgradedConfig = { ...makeConfig('gpt-6-sol', 'both'), pairMaxConcurrency: 5 };
+    const downgradedAccount = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
       method: 'PUT',
       headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_part_1', 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        defaults: makeConfig('opus', 'both'),
+        defaults: downgradedConfig,
         scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
       }),
     });
-    expect(forbiddenAccount.status).toBe(403);
-    expect(await forbiddenAccount.json()).toMatchObject({
-      error: 'forbidden',
-      reason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+    expect(downgradedAccount.status).toBe(200);
+    const downgradedAccountBody = await downgradedAccount.json() as Record<string, unknown>;
+    expect(downgradedAccountBody).toMatchObject({
+      ok: true,
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      deviceOverrideEnabled: true,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+      accountUpdateFailed: true,
+      downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      accountUpdateFailureReason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
+      defaults: { model: 'gpt-6-sol', pairMaxConcurrency: 5 },
     });
+    expect(downgradedAccountBody).not.toHaveProperty('accountDefaults');
     expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(accountDefaults);
     expect(JSON.parse(prefsStore.get(`owner-1:${supervisorServerOverridePrefKey('srv-shared')}`)!)).toEqual({
       enabled: true,
-      defaults: deviceDefaults2,
+      defaults: downgradedConfig,
     });
+    expect(mockSendToDaemon).toHaveBeenCalledTimes(3);
+    expect(mockSendToDaemon.mock.calls[2]?.[0]).toBe('srv-shared');
 
     // 5. Real concurrency conflict still returns 409 supervision_conflict
     const conflictRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
@@ -250,13 +266,15 @@ describe('daemon supervision defaults participant device-override routes', () =>
     expect(conflictRes.status).toBe(409);
     expect(await conflictRes.json()).toMatchObject({
       error: 'supervision_conflict',
-      revision: 2,
+      revision: 3,
       scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
     });
   });
 
-  it('preserves shared-host absent/invalid 403 rejections and supports owner explicit scope=device vs default account', async () => {
+  it('preserves shared-host absent/invalid 403 rejections and restricts shared-host owner daemon writes to device override (downgrading scope=account)', async () => {
     const app = await buildTestApp();
+    const initialAccount = makeConfig('claude-sonnet', 'both');
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(initialAccount));
 
     // Absent authority on shared host with CLI control disabled -> 403
     mockResolveSharedMachineAuthority.mockResolvedValueOnce({ kind: 'absent' });
@@ -283,9 +301,104 @@ describe('daemon supervision defaults participant device-override routes', () =>
     });
     expect(invalidScope.status).toBe(400);
 
-    // Owner without scope writes account defaults and fans out to srv-other
-    const ownerAccount = makeConfig('gpt-6-luna', 'both');
+    // Owner GET on shared host returns writableScope='device', supportedScopes=['device'], and hides accountDefaults.
     mockResolveSharedMachineAuthority.mockResolvedValue({ kind: 'owner', actorUserId: 'owner-1' });
+    const sharedGetRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner' },
+    });
+    expect(sharedGetRes.status).toBe(200);
+    const sharedGetBody = await sharedGetRes.json() as Record<string, unknown>;
+    expect(sharedGetBody).toMatchObject({
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      deviceOverrideEnabled: false,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+      revision: 0,
+    });
+    expect(sharedGetBody).not.toHaveProperty('accountDefaults');
+
+    // Owner on shared host omitting scope writes device override only and never mutates accountDefaults or fans out to srv-other.
+    const ownerOmitted = makeConfig('gpt-6-luna', 'both');
+    const ownerOmitPut = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaults: ownerOmitted }),
+    });
+    expect(ownerOmitPut.status).toBe(200);
+    const ownerOmitBody = await ownerOmitPut.json() as Record<string, unknown>;
+    expect(ownerOmitBody).toMatchObject({
+      ok: true,
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      deviceOverrideEnabled: true,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+      defaults: { model: 'gpt-6-luna' },
+    });
+    expect(ownerOmitBody).not.toHaveProperty('accountDefaults');
+    expect(ownerOmitBody.accountUpdateFailed).toBeUndefined();
+    expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(initialAccount);
+    expect(JSON.parse(prefsStore.get(`owner-1:${supervisorServerOverridePrefKey('srv-shared')}`)!)).toEqual({
+      enabled: true,
+      defaults: ownerOmitted,
+    });
+    expect(mockSendToDaemon.mock.calls.map((c) => c[0])).toEqual(['srv-shared']);
+
+    // Owner on shared host with explicit scope='account' downgrades to device override with failure notice,
+    // never mutates account defaults, and never fans out to srv-other.
+    mockSendToDaemon.mockClear();
+    const ownerDowngraded = makeConfig('gpt-6-sol', 'executor');
+    const ownerDowngradePut = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaults: ownerDowngraded, scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT }),
+    });
+    expect(ownerDowngradePut.status).toBe(200);
+    const ownerDowngradeBody = await ownerDowngradePut.json() as Record<string, unknown>;
+    expect(ownerDowngradeBody).toMatchObject({
+      ok: true,
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      deviceOverrideEnabled: true,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+      accountUpdateFailed: true,
+      downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
+      defaults: { model: 'gpt-6-sol' },
+    });
+    expect(ownerDowngradeBody).not.toHaveProperty('accountDefaults');
+    expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(initialAccount);
+    expect(JSON.parse(prefsStore.get(`owner-1:${supervisorServerOverridePrefKey('srv-shared')}`)!)).toEqual({
+      enabled: true,
+      defaults: ownerDowngraded,
+    });
+    expect(mockSendToDaemon.mock.calls.map((c) => c[0])).toEqual(['srv-shared']);
+
+    // 409 conflict on shared host hides accountDefaults and preserves device-only supportedScopes.
+    const conflictShared = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaults: ownerDowngraded, expectedRevision: 0 }),
+    });
+    expect(conflictShared.status).toBe(409);
+    const conflictSharedBody = await conflictShared.json() as Record<string, unknown>;
+    expect(conflictSharedBody).toMatchObject({
+      error: 'supervision_conflict',
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+    });
+    expect(conflictSharedBody).not.toHaveProperty('accountDefaults');
+  });
+
+  it('allows non-shared owner daemon to update account defaults vs explicit scope=device without regressing account writes', async () => {
+    mockIsSharedOrContributedServer.mockResolvedValue(false);
+    mockResolveSharedMachineAuthority.mockResolvedValue({ kind: 'owner', actorUserId: 'owner-1' });
+    const app = await buildTestApp();
+
+    // Non-shared owner without scope writes account defaults and fans out to srv-other.
+    const ownerAccount = makeConfig('gpt-6-luna', 'both');
     const ownerAccountPut = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
       method: 'PUT',
       headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
@@ -297,11 +410,12 @@ describe('daemon supervision defaults participant device-override routes', () =>
       scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
       deviceOverrideEnabled: false,
       writableScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.ACCOUNT, SUPERVISION_DEFAULTS_SCOPE.DEVICE],
     });
     expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(ownerAccount);
     expect(mockSendToDaemon.mock.calls.map((c) => c[0])).toEqual(['srv-shared', 'srv-other']);
 
-    // Owner with explicit scope='device' updates only srv-shared override and preserves account defaults
+    // Non-shared owner with explicit scope='device' updates only srv-shared override and preserves account defaults.
     mockSendToDaemon.mockClear();
     const ownerDevice = makeConfig('gpt-6-sol', 'executor');
     const ownerDevicePut = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
@@ -324,7 +438,8 @@ describe('daemon supervision defaults participant device-override routes', () =>
     expect(mockSendToDaemon.mock.calls.map((c) => c[0])).toEqual(['srv-shared']);
   });
 
-  it('owner PUT with explicit scope="account" while device override is enabled updates account without leaking device override or overwriting local cache', async () => {
+  it('non-shared owner PUT with explicit scope="account" while device override is enabled updates account without leaking device override or overwriting local cache', async () => {
+    mockIsSharedOrContributedServer.mockResolvedValue(false);
     const accountInitial = { ...makeConfig('gpt-6-luna', 'both'), pairMaxConcurrency: 2 };
     const deviceInitial = { ...makeConfig('gpt-6-sol', 'executor'), pairMaxConcurrency: 2 };
     prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(accountInitial));

@@ -122,10 +122,12 @@ import { sanitizePostgresJson, PostgresJsonSafetyError } from '../../../shared/p
 import { sanitizeNonPersonalContentObject, sanitizeSharedText } from '../../../shared/shared-memory-sanitization.js';
 import logger from '../util/logger.js';
 import {
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
   SUPERVISION_WRITABLE_SCOPES,
+  formatAccountDefaultsDowngradeNotice,
   normalizeSupervisorDefaultConfig,
   parseSupervisorDefaultConfig,
   resolveEffectiveSupervisorDefaults,
@@ -1724,15 +1726,17 @@ serverRoutes.get('/:id/supervision/user-defaults/daemon', async (c) => {
     readEffectiveServerSupervisionDefaults(tx, serverRow.userId, serverId)
   ));
   const isParticipant = access.authority.kind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT;
-  const writableScope = isParticipant
+  const isSharedHost = await isSharedOrContributedServer(c.env.DB, serverId);
+  const daemonAccountWriteRestricted = isParticipant || isSharedHost;
+  const writableScope = daemonAccountWriteRestricted
     ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
     : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
-  const supportedScopes = isParticipant
+  const supportedScopes = daemonAccountWriteRestricted
     ? [SUPERVISION_DEFAULTS_SCOPE.DEVICE]
     : [...SUPERVISION_WRITABLE_SCOPES];
   return c.json({
     defaults: resolution.defaults,
-    ...(isParticipant ? {} : { accountDefaults: resolution.accountDefaults }),
+    ...(daemonAccountWriteRestricted ? {} : { accountDefaults: resolution.accountDefaults }),
     nonDeveloperMode: resolution.nonDeveloperMode,
     deviceOverrideEnabled: resolution.deviceOverrideEnabled,
     scope: resolution.effectiveScope,
@@ -1780,11 +1784,15 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     requestedScope = body.scope;
   }
   const isParticipant = access.authority.kind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT;
-  if (isParticipant && requestedScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT) {
-    return c.json({ error: 'forbidden', reason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON }, 403);
-  }
-  const writableScope = isParticipant ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
-  const supportedScopes = isParticipant
+  const isSharedHost = await isSharedOrContributedServer(c.env.DB, serverId);
+  const daemonAccountWriteRestricted = isParticipant || isSharedHost;
+  const accountUpdateFailureReason = isParticipant
+    ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+    : SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
+  const downgradedFromAccount = daemonAccountWriteRestricted
+    && requestedScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+  const writableScope = daemonAccountWriteRestricted ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+  const supportedScopes = daemonAccountWriteRestricted
     ? [SUPERVISION_DEFAULTS_SCOPE.DEVICE]
     : [...SUPERVISION_WRITABLE_SCOPES];
   const defaults = normalizeSupervisorDefaultConfig(parsed);
@@ -1805,7 +1813,7 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
         revision: currentRevision,
       };
     }
-    const writeDeviceOverride = isParticipant
+    const writeDeviceOverride = daemonAccountWriteRestricted
       || requestedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
       || (requestedScope === undefined && current.deviceOverrideEnabled);
     if (writeDeviceOverride) {
@@ -1857,9 +1865,10 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
       error: 'supervision_conflict',
       message: 'Supervision defaults or effective scope changed concurrently; re-read before updating.',
       defaults: committed.defaults,
-      ...(isParticipant ? {} : { accountDefaults: committed.accountDefaults }),
+      ...(daemonAccountWriteRestricted ? {} : { accountDefaults: committed.accountDefaults }),
       deviceOverrideEnabled: committed.deviceOverrideEnabled,
       scope: committed.scope,
+      writableScope,
       supportedScopes,
       revision: committed.revision,
     }, 409);
@@ -1884,6 +1893,12 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     deviceOverrideEnabledBefore: committed.deviceOverrideEnabledBefore,
     deviceOverrideEnabledAfter: committed.deviceOverrideEnabled,
     sourceServerId: serverId,
+    ...(downgradedFromAccount
+      ? {
+          downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+          accountUpdateFailureReason,
+        }
+      : {}),
     ...(auditSource ? { auditSource } : {}),
   });
   await dispatchSupervisionDefaultsPush(c.env.DB, authed.auth.userId, {
@@ -1900,7 +1915,7 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
   return c.json({
     ok: true,
     defaults: committed.effectiveDefaults,
-    ...(isParticipant ? {} : { accountDefaults: committed.accountDefaults }),
+    ...(daemonAccountWriteRestricted ? {} : { accountDefaults: committed.accountDefaults }),
     nonDeveloperMode: committed.nonDeveloperMode,
     deviceOverrideEnabled: committed.deviceOverrideEnabled,
     scope: committed.scope,
@@ -1909,6 +1924,14 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     writableScope,
     supportedScopes,
     revision: committed.revision,
+    ...(downgradedFromAccount
+      ? {
+          accountUpdateFailed: true,
+          downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+          accountUpdateFailureReason,
+          notice: formatAccountDefaultsDowngradeNotice(accountUpdateFailureReason),
+        }
+      : {}),
   });
 });
 

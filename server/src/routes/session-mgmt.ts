@@ -5,7 +5,7 @@ import type { Database } from '../db/client.js';
 import { getServerById, getDbSessionByName, getDbSessionsByServer, getSubSessionById, getSubSessionsByServer, getUserPref, setUserPref, upsertDbSession, deleteDbSession, updateSessionLabel, updateProjectName, updateSession, updateSessionTransportConfigCas, updateSubSession, type DbSession } from '../db/queries.js';
 import { requireAuth } from '../security/authorization.js';
 import type { ServerRole } from '../security/authorization.js';
-import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
+import { daemonScopeFailure, isSharedOrContributedServer, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { randomHex } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -115,10 +115,12 @@ import {
   parseSupervisorServerOverrideJson,
   parseSessionSupervisionSnapshot,
   resolveEffectiveSupervisorDefaults,
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_MODE,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
+  formatAccountDefaultsDowngradeNotice,
   supervisorServerOverridePrefKey,
   type SessionSupervisionSnapshot,
   evaluateAutomaticSupervisionEnablement,
@@ -692,12 +694,13 @@ sessionMgmtRoutes.get('/:id/sessions/:name/supervision/defaults', async (c) => {
     resolved.ownerUserId,
     supervisorServerOverridePrefKey(serverId),
   );
+  const isSharedHost = await isSharedOrContributedServer(c.env.DB, serverId);
   const accountDefaults = parseSupervisorDefaultsJson(rawAccount);
   const serverOverride = parseSupervisorServerOverrideJson(rawOverride);
   const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
   return c.json({
     ...resolution,
-    canEditAccountDefaults: resolved.access.actor.kind !== 'share',
+    canEditAccountDefaults: resolved.access.actor.kind !== 'share' && !isSharedHost,
   });
 });
 
@@ -733,10 +736,16 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
   }
 
   const isShareParticipant = resolved.access.actor.kind === 'share';
+  const isSharedHost = await isSharedOrContributedServer(c.env.DB, serverId);
+  const accountDefaultsWriteRestricted = isShareParticipant || isSharedHost;
   const hasExplicitDefaults = body.defaults !== undefined && body.defaults !== null;
-  if (isShareParticipant && (scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT || (body.deviceOverrideEnabled === false && hasExplicitDefaults))) {
-    return c.json({ error: 'forbidden', reason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON }, 403);
-  }
+  const attemptedAccountDefaultsMutation =
+    (scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled !== false)
+    || (body.deviceOverrideEnabled === false && hasExplicitDefaults);
+  const downgradedFromAccount = accountDefaultsWriteRestricted && attemptedAccountDefaultsMutation;
+  const accountUpdateFailureReason = isShareParticipant
+    ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+    : SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
 
   const overrideKey = supervisorServerOverridePrefKey(serverId);
   const outcome = await withOwnerSupervisionPrefsTransaction(c.env.DB, resolved.ownerUserId, async (tx) => {
@@ -749,8 +758,9 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
     let accountChanged = false;
 
     const shouldEnableOverride = body.deviceOverrideEnabled === true
-      || scope === 'device'
-      || (body.deviceOverrideEnabled === undefined && scope === undefined && (isShareParticipant || serverOverride?.enabled === true));
+      || scope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
+      || downgradedFromAccount
+      || (body.deviceOverrideEnabled === undefined && scope === undefined && (accountDefaultsWriteRestricted || serverOverride?.enabled === true));
 
     if (shouldEnableOverride) {
       const parsed = parseSupervisorDefaultConfig(body.defaults);
@@ -844,6 +854,12 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
     deviceOverrideEnabledBefore: outcome.beforeResolution.deviceOverrideEnabled,
     deviceOverrideEnabledAfter: outcome.resolution.deviceOverrideEnabled,
     sourceServerId: serverId,
+    ...(downgradedFromAccount
+      ? {
+          downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+          accountUpdateFailureReason,
+        }
+      : {}),
   });
   // Push committed state over the authenticated WS/PG NOTIFY channels so
   // shared hosts and remote pods update immediately without stale queue replay.
@@ -860,7 +876,15 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
   return c.json({
     ok: true,
     ...outcome.resolution,
-    canEditAccountDefaults: !isShareParticipant,
+    canEditAccountDefaults: !accountDefaultsWriteRestricted,
+    ...(downgradedFromAccount
+      ? {
+          accountUpdateFailed: true,
+          downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+          accountUpdateFailureReason,
+          notice: formatAccountDefaultsDowngradeNotice(accountUpdateFailureReason),
+        }
+      : {}),
   });
 });
 
@@ -966,10 +990,12 @@ async function resolveAndPersistOwnerSupervisionDefaults(
       }
     }
 
+    const isSharedHost = await isSharedOrContributedServer(tx, params.serverId);
+    const forceDeviceOverride = Boolean(params.preferServerOverride || isSharedHost);
     const overrideDisabledDuringProbe = !latestResolution.deviceOverrideEnabled
       && (preOverride?.enabled === true
         || (latestOverrideRaw !== preOverrideRaw && latestOverride?.enabled === false));
-    if (params.preferServerOverride && overrideDisabledDuringProbe) {
+    if (forceDeviceOverride && overrideDisabledDuringProbe) {
       return {
         ok: false as const,
         status: 409 as const,
@@ -987,7 +1013,7 @@ async function resolveAndPersistOwnerSupervisionDefaults(
       mode: parsedResolved.mode,
       pairEngine: parsedResolved.pairEngine,
     });
-    if (latestResolution.deviceOverrideEnabled || params.preferServerOverride) {
+    if (latestResolution.deviceOverrideEnabled || forceDeviceOverride) {
       await setUserPref(
         tx,
         params.ownerUserId,

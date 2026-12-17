@@ -924,4 +924,40 @@ describe('POST supervision/auto-resolve routes', () => {
     expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({ enabled: false });
     expect(prefs.has(SUPERVISION_USER_DEFAULT_PREF_KEY)).toBe(false);
   });
+
+  it('writes owner auto-resolve to server override and never mutates account defaults on shared/contributed servers', async () => {
+    const prefs = new Map<string, string>();
+    mockGetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string) => prefs.get(key) ?? null);
+    mockSetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string, value: string) => {
+      prefs.set(key, value);
+    });
+    mockDb.query.mockResolvedValue([{ shared: true }] as never);
+    mockResolveHttpShareAccess.mockResolvedValue({
+      actor: { kind: 'owner', effectiveActorRole: 'owner' },
+    });
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId: 'req-shared-owner-1',
+      ok: true,
+      defaults: makeConfiguredDefaults(),
+    });
+    const app = buildApp();
+
+    const res = await app.request('/api/server/srv-1/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agentType: 'claude-code-sdk' }),
+    });
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      ok: true,
+      autoConfigured: true,
+      defaults: expect.objectContaining({ model: 'sonnet' }),
+    });
+    expect(prefs.has(SUPERVISION_USER_DEFAULT_PREF_KEY)).toBe(false);
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({
+      enabled: true,
+      defaults: { model: 'sonnet' },
+    });
+  });
 });

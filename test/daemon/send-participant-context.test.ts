@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRecord } from '../../src/store/session-store.js';
+import { SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON } from '../../shared/supervision-config.js';
 
 const mocks = vi.hoisted(() => ({
   sessions: new Map<string, unknown>(),
@@ -379,8 +380,20 @@ describe('dispatch of a participant-stamped message', () => {
       auditSource: { toolName: 'execution_pool_set', sourceSessionName: 'deck_proj_brain', sourceProjectName: 'proj' },
     });
     expect(await verifiedParticipantHandlers.execution_pool_set({ concurrencyCap: 4, scope: 'account' })).toMatchObject({
-      status: 'error',
-      reason: 'scope_forbidden',
+      status: 'ok',
+      concurrencyCap: 4,
+      scope: 'device',
+      savedScope: 'device',
+      deviceOverrideEnabled: true,
+      writableScope: 'device',
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
+    });
+    expect(httpSetOpts.at(-1)).toEqual({
+      scope: 'device',
+      auditSource: { toolName: 'execution_pool_set', sourceSessionName: 'deck_proj_brain', sourceProjectName: 'proj' },
     });
 
     // Authenticated label caller uses canonical callerRecord.name when looking up participant turn permissions

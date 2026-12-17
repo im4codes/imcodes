@@ -10,6 +10,7 @@ import {
 } from '../../shared/supervision-audit.js';
 import { SUPERVISION_AUTO_RESOLVE_MSG } from '../../shared/supervision-auto-resolve.js';
 import {
+  SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_MODE,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
@@ -25,7 +26,7 @@ const auditState = {
   actorUserId: 'owner-1',
   shareKind: 'owner' as 'owner' | 'share',
   shareRole: 'owner' as 'owner' | 'participant',
-  daemonAuthorityKind: 'owner' as 'owner' | 'participant' | 'absent',
+  daemonAuthorityKind: 'owner' as 'owner' | 'participant' | 'absent' | 'invalid',
 };
 const loggerInfoCalls: Array<{ payload: unknown; msg?: string }> = [];
 const loggerErrorCalls: Array<{ payload: unknown; msg?: string }> = [];
@@ -78,7 +79,9 @@ vi.mock('../src/share/shared-machine-authority.js', () => ({
       ? { kind: 'participant', actorUserId: 'participant-1' }
       : auditState.daemonAuthorityKind === 'owner'
         ? { kind: 'owner', actorUserId: 'owner-1' }
-        : { kind: 'absent' }
+        : auditState.daemonAuthorityKind === 'invalid'
+          ? { kind: 'invalid' }
+          : { kind: 'absent' }
   )),
 }));
 
@@ -568,9 +571,23 @@ describe('supervision defaults & execution pool server audit logging', () => {
     );
     expect(badRes.status).toBe(400);
 
-    // 403 participant targeting account scope must NOT emit audit log.
-    auditState.daemonAuthorityKind = 'participant';
+    // 403 invalid machine authority must NOT emit audit log.
+    auditState.daemonAuthorityKind = 'invalid';
     const forbiddenRes = await app.request(
+      '/api/server/srv-1/supervision/user-defaults/daemon',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', [SHARED_MACHINE_AUTHORITY_HEADER]: 'forged' },
+        body: JSON.stringify({ defaults: cfg1, scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT }),
+      },
+      { DB: db, JWT_SIGNING_KEY: 'secret' },
+    );
+    expect(forbiddenRes.status).toBe(403);
+    expect(auditInserts).toHaveLength(countBeforeError);
+
+    // Participant targeting account scope downgrades to device scope and records downgrade metadata in audit log.
+    auditState.daemonAuthorityKind = 'participant';
+    const downgradedRes = await app.request(
       '/api/server/srv-1/supervision/user-defaults/daemon',
       {
         method: 'PUT',
@@ -579,8 +596,14 @@ describe('supervision defaults & execution pool server audit logging', () => {
       },
       { DB: db, JWT_SIGNING_KEY: 'secret' },
     );
-    expect(forbiddenRes.status).toBe(403);
-    expect(auditInserts).toHaveLength(countBeforeError);
+    expect(downgradedRes.status).toBe(200);
+    const downgradeRow = parseLastAuditRow();
+    expect(downgradeRow.details).toMatchObject({
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      accountUpdateFailureReason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.SHARE_PARTICIPANT,
+    });
 
     // Legacy daemon without auditSource writing device scope as participant succeeds and records actorKind='share_participant'.
     const deviceCfg = makePoolConfig({ model: 'gpt-6-sol', concurrency: 2 });
@@ -600,7 +623,7 @@ describe('supervision defaults & execution pool server audit logging', () => {
       scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
       actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.SHARE_PARTICIPANT,
       actorUserId: 'participant-1',
-      deviceOverrideEnabledBefore: false,
+      deviceOverrideEnabledBefore: true,
       deviceOverrideEnabledAfter: true,
       before: { model: 'gpt-6-luna' },
       after: { model: 'gpt-6-sol', pairMaxConcurrency: 2 },

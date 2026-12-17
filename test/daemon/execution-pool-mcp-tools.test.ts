@@ -27,7 +27,11 @@ import { bindProcessSharedMachineActivity, clearProcessSharedMachineAuthoritiesF
 import { SHARED_MACHINE_ACTIVITY_KIND, SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
-import { SUPERVISION_DEFAULTS_SCOPE } from '../../shared/supervision-config.js';
+import {
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  SUPERVISION_DEFAULTS_SCOPE,
+} from '../../shared/supervision-config.js';
 
 const tmpKnowledgeDirs: string[] = [];
 function makeKnowledgeFile(): string {
@@ -553,13 +557,43 @@ describe('execution pool MCP tools', () => {
         expect(JSON.stringify(remoteAccountDefaults)).toBe(accountSnapshotBeforeParticipant);
       }
 
-      // Participant explicitly requesting scope='account' is rejected with SCOPE_FORBIDDEN before hitting server.
-      const beforeAccountRefusal = fetchDefaults.mock.calls.length;
-      await expect(client.callTool({
-        name: 'execution_pool_set',
-        arguments: { concurrencyCap: 3, scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT },
-      })).resolves.toMatchObject(forbidden);
-      expect(fetchDefaults).toHaveBeenCalledTimes(beforeAccountRefusal);
+      // Participant explicitly requesting scope='account' downgrades to scope='device' with failure notice
+      // on daemon RPC (never mutating owner account defaults); legacy 404 daemon hook still fails closed.
+      if (path === 'daemon RPC') {
+        await expect(client.callTool({
+          name: 'execution_pool_set',
+          arguments: { concurrencyCap: 3, scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT },
+        })).resolves.toMatchObject({
+          structuredContent: {
+            status: 'ok',
+            configured: true,
+            concurrencyCap: 3,
+            scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+            savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+            deviceOverrideEnabled: true,
+            writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+            accountUpdateFailed: true,
+            downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+            accountUpdateFailureReason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+            notice: expect.stringContaining('device-local override'),
+          },
+        });
+        expect(JSON.stringify(remoteAccountDefaults)).toBe(accountSnapshotBeforeParticipant);
+      } else {
+        const beforeLegacyRefusal = fetchDefaults.mock.calls.length;
+        await expect(client.callTool({
+          name: 'execution_pool_set',
+          arguments: { concurrencyCap: 3, scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT },
+        })).resolves.toMatchObject({
+          structuredContent: {
+            status: 'error',
+            reason: MCP_ERROR_REASONS.FEATURE_DISABLED,
+            message: expect.stringContaining('upgrade or restart'),
+          },
+        });
+        expect(fetchDefaults).toHaveBeenCalledTimes(beforeLegacyRefusal);
+        expect(JSON.stringify(remoteAccountDefaults)).toBe(accountSnapshotBeforeParticipant);
+      }
 
       // Mixed owner+participant window loses authority and fails closed.
       bindProcessSharedMachineActivity(rpcSessionName, identity, {
@@ -786,9 +820,76 @@ describe('execution pool MCP tools', () => {
       },
     });
     await expect(participantHandlers.execution_pool_set({ concurrencyCap: 3, scope: 'account' })).resolves.toMatchObject({
-      status: 'error',
-      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+      status: 'ok',
+      concurrencyCap: 3,
+      scope: 'device',
+      savedScope: 'device',
+      deviceOverrideEnabled: true,
+      writableScope: 'device',
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
     });
+    expect(seenSetOpts.at(-1)).toEqual({
+      scope: 'device',
+      auditSource: {
+        toolName: 'execution_pool_set',
+        sourceSessionName: 'deck_brain',
+        sourceProjectName: 'p',
+      },
+    });
+
+    // 1b. Shared-host owner turn (writableScope='device'): GET notices device-local restriction,
+    //     omitted scope saves to device, explicit scope='account' downgrades to device with failure notice.
+    const sharedOwnerHandlers = createExecutionPoolMcpToolHandlers(caller, {
+      getDefaults: () => saved,
+      getDefaultsMeta: () => ({ scope: 'account', deviceOverrideEnabled: false, writableScope: 'device' }),
+      setDefaultsWithResult: async (_caller, mutate, opts) => {
+        seenSetOpts.push(opts);
+        saved = mutate(saved);
+        return {
+          defaults: saved,
+          effectiveDefaults: saved,
+          scope: 'device',
+          savedScope: 'device',
+          deviceOverrideEnabled: true,
+          writableScope: 'device',
+          supportedScopes: ['device'],
+        };
+      },
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+    });
+    await expect(sharedOwnerHandlers.execution_pool_get()).resolves.toMatchObject({
+      status: 'ok',
+      writableScope: 'device',
+      notice: expect.stringContaining('device-local override'),
+    });
+    const sharedOwnerAccountRes = await sharedOwnerHandlers.execution_pool_set({ concurrencyCap: 4, scope: 'account' });
+    expect(sharedOwnerAccountRes).toMatchObject({
+      status: 'ok',
+      concurrencyCap: 4,
+      scope: 'device',
+      savedScope: 'device',
+      deviceOverrideEnabled: true,
+      writableScope: 'device',
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
+    });
+    expect(seenSetOpts.at(-1)?.scope).toBe('device');
+    const sharedOwnerOmitRes = await sharedOwnerHandlers.execution_pool_set({ concurrencyCap: 5 });
+    expect(sharedOwnerOmitRes).toMatchObject({
+      status: 'ok',
+      concurrencyCap: 5,
+      scope: 'device',
+      savedScope: 'device',
+      writableScope: 'device',
+      notice: expect.stringContaining('device-local override'),
+    });
+    expect(sharedOwnerOmitRes.accountUpdateFailed).toBeUndefined();
 
     // 2. External CLI / ambiguous participant / forbidden turn access -> both GET and SET rejected
     const forbiddenHandlers = createExecutionPoolMcpToolHandlers(

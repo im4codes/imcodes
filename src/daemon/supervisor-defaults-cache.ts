@@ -37,7 +37,10 @@ import logger from '../util/logger.js';
 import { loadCredentials } from '../bind/bind-flow.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 import {
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
+  formatAccountDefaultsDowngradeNotice,
+  isSupervisionAccountDefaultsRestrictionReason,
   normalizeSupervisorDefaultConfig,
   parseSupervisorDefaultConfig,
   type SessionSupervisionSnapshot,
@@ -192,6 +195,10 @@ export interface SupervisorDefaultsUpdateResult {
   deviceOverrideEnabled?: boolean;
   writableScope?: SupervisorDefaultsWritableScope;
   supportedScopes?: readonly SupervisorDefaultsWritableScope[];
+  accountUpdateFailed?: boolean;
+  downgradedFromScope?: SupervisorDefaultsWritableScope;
+  accountUpdateFailureReason?: string;
+  notice?: string;
 }
 
 function parseSupportedWritableScopes(raw: unknown): SupervisorDefaultsWritableScope[] | undefined {
@@ -442,11 +449,15 @@ export async function updateSupervisorDefaultsCacheWithResult(
     const signal = AbortSignal.timeout(SUPERVISOR_DEFAULTS_UPDATE_TIMEOUT_MS);
     const maxAttempts = typeof update === 'function' ? 4 : 1;
     let lastConflictBody: { defaults?: Partial<SupervisorDefaultConfig> | null; revision?: unknown } | null = null;
+    let effectiveRequestScope: SupervisorDefaultsWritableScope | undefined = options.scope;
+    let downgradedReason: string | undefined;
+    let fallback403Retried = false;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       let value: SupervisorDefaultConfig;
       let expectedRevision: number | null = null;
       let expectedScope: 'account' | 'device' | null = null;
-      if (typeof update === 'function' || options.scope !== undefined) {
+      let attemptScope = effectiveRequestScope;
+      if (typeof update === 'function' || attemptScope !== undefined) {
         const getResponse = await withSharedMachineAuthorityRetry(
           {
             initialAuthority: currentAuthority,
@@ -475,24 +486,33 @@ export async function updateSupervisorDefaultsCacheWithResult(
           scope?: unknown;
           supportedScopes?: unknown;
         };
-        if (options.scope !== undefined) {
+        if (attemptScope !== undefined) {
           const supportedScopes = parseSupportedWritableScopes(body.supportedScopes);
           if (!supportedScopes) {
             throw new SupervisorDefaultsUnsupportedScopeError(
-              `server does not support explicit scope="${options.scope}" supervision defaults updates; upgrade the server or omit scope`,
+              `server does not support explicit scope="${attemptScope}" supervision defaults updates; upgrade the server or omit scope`,
             );
           }
-          if (!supportedScopes.includes(options.scope)) {
-            throw new SupervisorDefaultsAuthorityError(
-              `supervision defaults scope="${options.scope}" is not permitted for this session`,
-            );
+          if (!supportedScopes.includes(attemptScope)) {
+            if (
+              attemptScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+              && supportedScopes.includes(SUPERVISION_DEFAULTS_SCOPE.DEVICE)
+            ) {
+              attemptScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+              effectiveRequestScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+              downgradedReason = downgradedReason ?? SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
+            } else {
+              throw new SupervisorDefaultsAuthorityError(
+                `supervision defaults scope="${attemptScope}" is not permitted for this session`,
+              );
+            }
           }
         }
         expectedRevision = parseRevision(body.revision);
         expectedScope = body.scope === 'account' || body.scope === 'device' ? body.scope : null;
         if (typeof update === 'function') {
           let mergeBase: Partial<SupervisorDefaultConfig> | null | undefined;
-          if (options.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT) {
+          if (attemptScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT) {
             if (Object.prototype.hasOwnProperty.call(body, 'accountDefaults')) {
               mergeBase = body.accountDefaults ?? null;
             } else if (body.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled !== true) {
@@ -504,7 +524,7 @@ export async function updateSupervisorDefaultsCacheWithResult(
                 'server did not provide accountDefaults for explicit scope="account" update',
               );
             }
-          } else if (options.scope === SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
+          } else if (attemptScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
             mergeBase = Object.prototype.hasOwnProperty.call(body, 'deviceDefaults')
               && body.deviceOverrideEnabled === true
               ? (body.deviceDefaults ?? body.defaults ?? null)
@@ -520,17 +540,17 @@ export async function updateSupervisorDefaultsCacheWithResult(
         value = update;
       }
       // Recheck the live turn before a write that follows a read.
-      const latestAuthority = (typeof update === 'function' || options.scope !== undefined)
+      const latestAuthority = (typeof update === 'function' || attemptScope !== undefined)
         ? await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority)
         : currentAuthority;
       const seqBeforePut = pushedDefaultsSeq;
       const putPayload: Record<string, unknown> = { defaults: value };
       if (expectedRevision !== null) putPayload.expectedRevision = expectedRevision;
       if (expectedScope !== null) putPayload.expectedScope = expectedScope;
-      if (options.scope !== undefined) putPayload.scope = options.scope;
+      if (attemptScope !== undefined) putPayload.scope = attemptScope;
       const sanitizedAuditSource = sanitizeSupervisionDefaultsAuditSource(options.auditSource);
       if (sanitizedAuditSource) putPayload.auditSource = sanitizedAuditSource;
-      const response = await withSharedMachineAuthorityRetry(
+      let response = await withSharedMachineAuthorityRetry(
         {
           initialAuthority: latestAuthority,
           loadSharedMachineAuthority: options.loadSharedMachineAuthority,
@@ -553,6 +573,47 @@ export async function updateSupervisorDefaultsCacheWithResult(
           };
         },
       );
+      if (response.status === 403 && !fallback403Retried && attemptScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT) {
+        const errBody = await response.clone().json().catch(() => null) as { reason?: unknown } | null;
+        if (isSupervisionAccountDefaultsRestrictionReason(errBody?.reason)) {
+          fallback403Retried = true;
+          effectiveRequestScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+          downgradedReason = errBody.reason;
+          if (typeof update === 'function') {
+            currentAuthority = await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
+            attempt--;
+            continue;
+          }
+          attemptScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+          const retryPayload: Record<string, unknown> = {
+            ...putPayload,
+            scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+          };
+          response = await withSharedMachineAuthorityRetry(
+            {
+              initialAuthority: latestAuthority,
+              loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+              refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+            },
+            async (authority) => {
+              const headers = daemonServerAuthHeaders(
+                { ...creds, sharedMachineAuthority: authority },
+                { 'Content-Type': 'application/json' },
+              );
+              const res = await fetch(endpoint, {
+                method: 'PUT',
+                signal,
+                headers,
+                body: JSON.stringify(retryPayload),
+              });
+              return {
+                result: res,
+                authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
+              };
+            },
+          );
+        }
+      }
       rejectScopeRefusal(response);
       if (response.status === 409 && typeof update === 'function') {
         lastConflictBody = await response.json().catch(() => null) as {
@@ -581,17 +642,38 @@ export async function updateSupervisorDefaultsCacheWithResult(
         deviceOverrideEnabled?: unknown;
         writableScope?: unknown;
         supportedScopes?: unknown;
+        accountUpdateFailed?: unknown;
+        downgradedFromScope?: unknown;
+        accountUpdateFailureReason?: unknown;
+        notice?: unknown;
       };
       const putMeta = parseSupervisorDefaultsMetadata(body);
-      if (options.scope !== undefined && putMeta?.savedScope && putMeta.savedScope !== options.scope) {
+      const serverDowngraded = body.accountUpdateFailed === true
+        && body.downgradedFromScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+      if (attemptScope !== undefined && putMeta?.savedScope && putMeta.savedScope !== attemptScope && !serverDowngraded) {
         throw new SupervisorDefaultsUnsupportedScopeError(
-          `server saved scope="${putMeta.savedScope}" instead of requested scope="${options.scope}"`,
+          `server saved scope="${putMeta.savedScope}" instead of requested scope="${attemptScope}"`,
         );
       }
+      const downgradedFromAccount = serverDowngraded
+        || (options.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && attemptScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE);
+      const failureReason = typeof body.accountUpdateFailureReason === 'string' && body.accountUpdateFailureReason.trim()
+        ? body.accountUpdateFailureReason.trim()
+        : (downgradedFromAccount ? downgradedReason : undefined);
+      const downgradeFields: Partial<SupervisorDefaultsUpdateResult> = downgradedFromAccount
+        ? {
+            accountUpdateFailed: true,
+            downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+            ...(failureReason ? { accountUpdateFailureReason: failureReason } : {}),
+            notice: typeof body.notice === 'string' && body.notice.trim()
+              ? body.notice.trim()
+              : formatAccountDefaultsDowngradeNotice(failureReason),
+          }
+        : {};
       const nextEffective = normalizeSupervisorDefaultConfig(body.defaults ?? value);
       const savedResult = body.savedDefaults !== undefined
         ? normalizeSupervisorDefaultConfig(body.savedDefaults)
-        : (options.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled === true
+        : (attemptScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled === true && !downgradedFromAccount
             ? normalizeSupervisorDefaultConfig(value)
             : nextEffective);
       const putRev = parseRevision(body.revision);
@@ -614,14 +696,20 @@ export async function updateSupervisorDefaultsCacheWithResult(
         commitCachedNonDeveloperMode(
           deferred.nonDeveloperMode !== undefined ? deferred.nonDeveloperMode : body.nonDeveloperMode === true,
         );
-        if (options.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled === true) {
+        if (attemptScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled === true && !downgradedFromAccount) {
           return {
             defaults: savedResult,
             effectiveDefaults: deferred.defaults,
             ...(putMeta ?? {}),
+            ...downgradeFields,
           };
         }
-        return { defaults: deferred.defaults, effectiveDefaults: deferred.defaults };
+        return {
+          defaults: deferred.defaults,
+          effectiveDefaults: deferred.defaults,
+          ...(putMeta ?? {}),
+          ...downgradeFields,
+        };
       }
       deferredPushedDefaults = null;
       commitCachedSupervisorDefaults(nextEffective, putRev, putMeta);
@@ -630,6 +718,7 @@ export async function updateSupervisorDefaultsCacheWithResult(
         defaults: savedResult,
         effectiveDefaults: nextEffective,
         ...(putMeta ?? {}),
+        ...downgradeFields,
       };
     }
     return null;

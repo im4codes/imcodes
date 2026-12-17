@@ -2,6 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
+import {
+  SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  SUPERVISION_DEFAULTS_SCOPE,
+} from '../../shared/supervision-config.js';
 
 const mockResolveServerRole = vi.fn<() => Promise<'owner' | 'admin' | 'member' | 'none'>>();
 const mockResolveServerMembershipRole = vi.fn<() => Promise<'owner' | 'admin' | 'member' | 'none'>>();
@@ -235,12 +239,19 @@ describe('participant owner-parity vs share-invite denial', () => {
     const daemonDefaultsAccountPutRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
       method: 'PUT',
       headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'part-jwt', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ defaults: {}, scope: 'account' }),
+      body: JSON.stringify({ defaults: {}, scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT }),
     });
-    expect(daemonDefaultsAccountPutRes.status).toBe(403);
+    expect(daemonDefaultsAccountPutRes.status).toBe(200);
     expect(await daemonDefaultsAccountPutRes.json()).toMatchObject({
-      error: 'forbidden',
-      reason: 'shared_participant_account_defaults_forbidden',
+      ok: true,
+      deviceOverrideEnabled: true,
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      accountUpdateFailed: true,
+      downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      accountUpdateFailureReason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
     });
 
     for (const [method, path, body] of [

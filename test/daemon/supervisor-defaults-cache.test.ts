@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildSupervisionExecutionCapabilityId, DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS } from '../../shared/supervision-execution-pool.js';
-import { normalizeSessionSupervisionSnapshot, normalizeSupervisorDefaultConfig, SUPERVISION_MODE } from '../../shared/supervision-config.js';
+import {
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  SUPERVISION_MODE,
+  normalizeSessionSupervisionSnapshot,
+  normalizeSupervisorDefaultConfig,
+} from '../../shared/supervision-config.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 
 const loadCredentialsMock = vi.fn();
@@ -826,6 +832,126 @@ describe('supervisor defaults cache', () => {
         sourceSessionName: 'deck_app_brain',
         sourceProjectName: 'imcodes',
       });
+    });
+
+    it('downgrades explicit scope="account" to scope="device" when server only permits device writes and reports accountUpdateFailed + notice', async () => {
+      const accountConfig = normalizeSupervisorDefaultConfig({
+        backend: 'codex-sdk',
+        model: 'account-model',
+        pairMaxConcurrency: 2,
+      });
+      const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+        if (init?.method === 'GET') {
+          return Response.json({
+            defaults: accountConfig,
+            deviceOverrideEnabled: false,
+            scope: 'account',
+            writableScope: 'device',
+            supportedScopes: ['device'],
+            revision: 5,
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { defaults?: Record<string, unknown>; scope?: string };
+        return Response.json({
+          ok: true,
+          defaults: body.defaults,
+          savedDefaults: body.defaults,
+          scope: 'device',
+          savedScope: 'device',
+          deviceOverrideEnabled: true,
+          writableScope: 'device',
+          supportedScopes: ['device'],
+          revision: 6,
+        });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const res = await updateSupervisorDefaultsCacheWithResult(
+        (current) => ({ ...current, pairMaxConcurrency: 9 }),
+        { scope: 'account' },
+      );
+      expect(res).toMatchObject({
+        defaults: { backend: 'codex-sdk', model: 'account-model', pairMaxConcurrency: 9 },
+        effectiveDefaults: { backend: 'codex-sdk', model: 'account-model', pairMaxConcurrency: 9 },
+        scope: 'device',
+        savedScope: 'device',
+        deviceOverrideEnabled: true,
+        writableScope: 'device',
+        accountUpdateFailed: true,
+        downgradedFromScope: 'account',
+        accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+        notice: expect.stringContaining('device-local override'),
+      });
+      const putCall = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT');
+      expect(JSON.parse(String(putCall?.[1]?.body ?? '{}')).scope).toBe('device');
+      expect(getCachedSupervisorDefaults()).toMatchObject({ pairMaxConcurrency: 9 });
+    });
+
+    it('retries with scope="device" when an older server rejects scope="account" with 403 restriction reason, while still rejecting auth 403', async () => {
+      const accountConfig = normalizeSupervisorDefaultConfig({
+        backend: 'codex-sdk',
+        model: 'account-model',
+        pairMaxConcurrency: 2,
+      });
+      const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+        if (init?.method === 'GET') {
+          return Response.json({
+            defaults: accountConfig,
+            accountDefaults: accountConfig,
+            deviceOverrideEnabled: false,
+            scope: 'account',
+            writableScope: 'account',
+            supportedScopes: ['account', 'device'],
+            revision: 3,
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { defaults?: Record<string, unknown>; scope?: string };
+        if (body.scope === 'account') {
+          return Response.json({
+            error: 'forbidden',
+            reason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+          }, { status: 403 });
+        }
+        return Response.json({
+          ok: true,
+          defaults: body.defaults,
+          savedDefaults: body.defaults,
+          scope: 'device',
+          savedScope: 'device',
+          deviceOverrideEnabled: true,
+          writableScope: 'device',
+          supportedScopes: ['device'],
+          revision: 4,
+        });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const res = await updateSupervisorDefaultsCacheWithResult(
+        (current) => ({ ...current, pairMaxConcurrency: 7 }),
+        { scope: 'account' },
+      );
+      expect(res).toMatchObject({
+        defaults: { pairMaxConcurrency: 7 },
+        savedScope: 'device',
+        accountUpdateFailed: true,
+        downgradedFromScope: 'account',
+        accountUpdateFailureReason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+        notice: expect.stringContaining('device-local override'),
+      });
+      const putScopes = fetchMock.mock.calls
+        .filter(([, init]) => init?.method === 'PUT')
+        .map(([, init]) => (JSON.parse(String(init?.body ?? '{}')) as { scope?: string }).scope);
+      expect(putScopes).toEqual(['account', 'device']);
+
+      // Unrelated auth 403 (e.g. shared_host_daemon_authority_required) still fails closed.
+      const auth403Fetch = vi.fn(async () => Response.json({
+        error: 'forbidden',
+        reason: 'shared_host_daemon_authority_required',
+      }, { status: 403 }));
+      vi.stubGlobal('fetch', auth403Fetch);
+      await expect(
+        updateSupervisorDefaultsCacheWithResult((current) => ({ ...current, pairMaxConcurrency: 3 }), { scope: 'account' }),
+      ).rejects.toBeInstanceOf(SupervisorDefaultsAuthorityError);
     });
   });
 });
