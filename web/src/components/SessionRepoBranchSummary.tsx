@@ -29,6 +29,7 @@ export function SessionRepoBranchSummary({ sessionId, projectDir, serverId, onOp
         alignItems: 'center',
         minWidth: 0,
         maxWidth: '100%',
+        overflow: 'hidden',
       }}
     >
       <button
@@ -43,7 +44,9 @@ export function SessionRepoBranchSummary({ sessionId, projectDir, serverId, onOp
           alignItems: 'center',
           gap: 5,
           minWidth: 0,
-          maxWidth: 180,
+          maxWidth: 'min(180px, 100%)',
+          boxSizing: 'border-box',
+          overflow: 'hidden',
           height: 24,
           padding: '0 8px',
           borderRadius: 6,
