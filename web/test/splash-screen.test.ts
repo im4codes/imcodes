@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
 
 describe('startup splash screen contract', () => {
@@ -271,6 +272,84 @@ describe('startup splash screen contract', () => {
     expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-beam::after\s*\{[^}]*#f5c451/);
     expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-scan\s*\{[^}]*rgba\(245,\s*196,\s*81/);
     expect(appSource).toContain("window.localStorage.setItem('imcodes_pro_theme_unlocked', proThemeUnlocked ? '1' : '0')");
+  });
+
+  it('keeps the Capacitor androidBridge intact when inline scripts run in browser global scope', () => {
+    const headScript = indexHtml.match(/<script>\s*([\s\S]*?)<\/script>\s*<\/head>/)?.[1] ?? '';
+    const bodyScript = indexHtml.match(/<div id="splash">[\s\S]*?<\/div>\s*<script>\s*([\s\S]*?)<\/script>/)?.[1] ?? '';
+    expect(headScript).toContain('splash-skip');
+    expect(bodyScript).toContain("getElementById('splash')");
+
+    function runGlobalScripts(warmRestore: boolean) {
+      const classes = new Set<string>();
+      const dataset: Record<string, string> = {};
+      let splashRemoved = false;
+      let consumePending = warmRestore;
+      const originalBridge = { postMessage: () => 'native bridge intact' };
+      const document = {
+        documentElement: {
+          classList: {
+            add: (name: string) => classes.add(name),
+            contains: (name: string) => classes.has(name),
+          },
+          dataset,
+        },
+        querySelector: () => null,
+        getElementById: (id: string) => (
+          id === 'splash' && !splashRemoved
+            ? { remove: () => { splashRemoved = true; } }
+            : null
+        ),
+      };
+      const sandbox: Record<string, unknown> = {
+        document,
+        navigator: { userAgent: 'Mozilla/5.0 Android' },
+        Capacitor: { isNativePlatform: () => true },
+        androidBridge: originalBridge,
+        __imcodesAndroidSplashBridge: warmRestore
+          ? {
+              consumeWarmRestore: () => {
+                if (!consumePending) return false;
+                consumePending = false;
+                return true;
+              },
+            }
+          : undefined,
+        localStorage: { getItem: () => null },
+        sessionStorage: { getItem: () => null, setItem: () => {} },
+        performance: { now: () => 42, getEntriesByType: () => [] },
+        matchMedia: () => ({ matches: false }),
+      };
+      sandbox.window = sandbox;
+      const initialGlobals = new Set(Object.keys(sandbox));
+
+      vm.runInNewContext(headScript, sandbox);
+      vm.runInNewContext(bodyScript, sandbox);
+
+      const unexpectedGlobals = Object.keys(sandbox).filter((key) => (
+        !initialGlobals.has(key)
+        && key !== '__imcodesSplashFirstPaintMs'
+        && key !== '__imcodesSplashWarmRestore'
+      ));
+      return { sandbox, originalBridge, classes, dataset, splashRemoved, unexpectedGlobals, consumePending };
+    }
+
+    const coldLaunch = runGlobalScripts(false);
+    expect(coldLaunch.sandbox.androidBridge).toBe(coldLaunch.originalBridge);
+    expect((coldLaunch.sandbox.androidBridge as { postMessage: () => string }).postMessage()).toBe('native bridge intact');
+    expect(coldLaunch.unexpectedGlobals).toEqual([]);
+    expect(coldLaunch.classes.has('splash-skip')).toBe(false);
+    expect(coldLaunch.splashRemoved).toBe(false);
+
+    const warmRestore = runGlobalScripts(true);
+    expect(warmRestore.sandbox.androidBridge).toBe(warmRestore.originalBridge);
+    expect((warmRestore.sandbox.androidBridge as { postMessage: () => string }).postMessage()).toBe('native bridge intact');
+    expect(warmRestore.unexpectedGlobals).toEqual([]);
+    expect(warmRestore.consumePending).toBe(false);
+    expect(warmRestore.classes.has('splash-skip')).toBe(true);
+    expect(warmRestore.dataset.imcodesSplashSkip).toBe('1');
+    expect(warmRestore.sandbox.__imcodesSplashWarmRestore).toBe(true);
+    expect(warmRestore.splashRemoved).toBe(true);
   });
 
   it('hides and removes #splash synchronously before first paint for warm restores, reloads, and non-mobile shells without breaking Android single-consume bridge', async () => {

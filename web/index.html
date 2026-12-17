@@ -393,6 +393,7 @@
       }
     </style>
     <script>
+      (function () {
       try {
         var win = window;
         var perf = win && win.performance;
@@ -452,8 +453,8 @@
         } catch (e) {}
         if (!nativeWarmRestore) {
           try {
-            var androidBridge = w && w.__imcodesAndroidSplashBridge;
-            if (androidBridge && typeof androidBridge.consumeWarmRestore === 'function' && androidBridge.consumeWarmRestore() === true) {
+            var splashBridge = w && w.__imcodesAndroidSplashBridge;
+            if (splashBridge && typeof splashBridge.consumeWarmRestore === 'function' && splashBridge.consumeWarmRestore() === true) {
               nativeWarmRestore = true;
               try { w.__imcodesSplashWarmRestore = true; } catch (e) {}
             }
@@ -488,6 +489,7 @@
           }
         }
       } catch (e) {}
+      })();
     </script>
   </head>
   <body>
@@ -546,12 +548,14 @@
       <div class="splash-beam"></div>
     </div>
     <script>
+      (function () {
       try {
         if (document.documentElement && document.documentElement.classList && document.documentElement.classList.contains('splash-skip')) {
           var splashEl = document.getElementById('splash');
           if (splashEl && typeof splashEl.remove === 'function') splashEl.remove();
         }
       } catch (e) {}
+      })();
     </script>
     <div id="app"></div>
     <script type="module" src="/src/remote-desktop-invite-bootstrap-entry.ts"></script>
