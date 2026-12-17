@@ -470,6 +470,54 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each(['missing-slot', 'background-expiry'] as const)('native password login handles %s without a silent wedge', async (scenario) => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    await import('../src/native.js').then((n) => n.setServerUrl('https://native.example'));
+    const bio = await import('../src/biometric-auth-v3.js');
+    const promotion = scenario === 'missing-slot' ? vi.spyOn(bio, 'switchActiveAccount').mockResolvedValue(null) : null;
+    let releaseLogin!: () => void;
+    const pendingLogin = new Promise<void>((resolve) => { releaseLogin = resolve; });
+    let loginStarted = false;
+    fetchMock.mockImplementation(async (url: string) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      if (path === '/api/auth/oauth/config') return makeJsonResponse({ github: false, google: false });
+      if (path === '/api/auth/email/config') return makeJsonResponse({ enabled: false });
+      if (path === '/api/auth/password/login') {
+        loginStarted = true;
+        await pendingLogin;
+        return makeJsonResponse({ ok: true, userId: 'user-new', apiKey: 'key-new', keyId: 'kid-new' });
+      }
+      if (path === '/api/test-expiry') return makeJsonResponse({ error: 'unauthorized' }, 401);
+      if (path === '/api/auth/refresh') return makeJsonResponse({ error: 'unauthorized' }, 401);
+      if (path === '/api/auth/user/me') return makeJsonResponse({ id: 'user-new' });
+      if (path === '/api/server') return makeJsonResponse({ servers: [] });
+      return makeJsonResponse({ ok: true, value: null });
+    });
+    try {
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      fireEvent.click(await screen.findByRole('button', { name: 'login.password_signin' }));
+      fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'alice' } });
+      fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'SecretPass1!' } });
+      fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
+      await waitFor(() => expect(loginStarted).toBe(true));
+      if (scenario === 'background-expiry') {
+        const { apiFetch } = await import('../src/api.js');
+        await act(async () => { await apiFetch('/api/test-expiry').catch(() => {}); });
+      }
+      await act(async () => releaseLogin());
+      if (scenario === 'missing-slot') {
+        await screen.findByText('login.network_error');
+        expect(screen.getByRole('button', { name: 'login.signin' }).hasAttribute('disabled')).toBe(false);
+        expect(localStorage.getItem('rcc_auth')).toBeNull();
+        expect(promotion).toHaveBeenCalledTimes(1);
+      } else {
+        await waitFor(() => expect(JSON.parse(localStorage.getItem('rcc_auth') ?? '{}').userId).toBe('user-new'));
+      }
+    } finally { releaseLogin(); promotion?.mockRestore(); }
+  }, 15_000);
+
   it('succeeds on 1st native login click despite stale no-credential / revoked push & Live Activity targets and transient /me reset (plus autofill DOM fallback)', async () => {
     nativeState.isNative = true;
     nativeState.platform = 'ios';

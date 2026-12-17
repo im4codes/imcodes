@@ -158,6 +158,8 @@ describe('LoginPage native auth nonce exchange', () => {
     resolveExchange({ apiKey: 'must-not-store', userId: 'stale-user', keyId: 'stale-key' });
 
     await waitFor(() => expect(finish).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole('button', { name: 'common.loading' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'login.passkey_signin' }).hasAttribute('disabled')).toBe(false);
     expect(storeAuthKeyMock).not.toHaveBeenCalled();
     expect(configureApiKeyMock).not.toHaveBeenCalled();
     expect(storeAuthKeyIdMock).not.toHaveBeenCalled();
@@ -922,6 +924,33 @@ describe('LoginPage completionMode', () => {
     expect(screen.getByRole('alert').textContent).toBe('login.passkey_unsupported');
     expect(passkeyRegisterBeginMock).not.toHaveBeenCalled();
     partialView.unmount();
+  });
+
+  it.each(['login', 'register'] as const)('releases invalidated web passkey %s prompt and watchdog', async (mode) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.stubGlobal('isSecureContext', true);
+    let current = true;
+    let resolveCeremony!: (value: unknown) => void;
+    passkeyLoginBeginMock.mockResolvedValue({ challengeId: 'invalidated-login' });
+    passkeyRegisterBeginMock.mockResolvedValue({ challengeId: 'invalidated-register' });
+    const ceremony = mode === 'login' ? startAuthenticationMock : startRegistrationMock;
+    ceremony.mockImplementationOnce(() => new Promise((resolve) => { resolveCeremony = resolve; }));
+    const onLogin = vi.fn();
+    render(<LoginPage completionMode="callback" initialMode={mode === 'login' ? 'buttons' : 'register'} onLogin={onLogin}
+      beginAuthAttempt={() => ({ isCurrent: () => current, finish: () => {} })} />);
+    if (mode === 'register') fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Alice' } });
+    fireEvent.click(screen.getByRole('button', { name: mode === 'login' ? 'login.passkey_signin' : 'login.passkey_register_btn' }));
+    await waitFor(() => expect(ceremony).toHaveBeenCalledTimes(1));
+    vi.advanceTimersByTime(7000);
+    await screen.findByTestId('passkey-slow-prompt-notice');
+    current = false;
+    resolveCeremony({ id: 'stale' });
+    await waitFor(() => expect(screen.queryByTestId('passkey-cancel-pending')).toBeNull());
+    expect(screen.queryByTestId('passkey-slow-prompt-notice')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'common.loading' })).toBeNull();
+    expect(onLogin).not.toHaveBeenCalled();
+    expect(passkeyLoginCompleteMock).not.toHaveBeenCalled();
+    expect(passkeyRegisterCompleteMock).not.toHaveBeenCalled();
   });
 
   it('shows localized slow-prompt notice when web passkey login or registration stays pending and cleans up on settle/unmount', async () => {

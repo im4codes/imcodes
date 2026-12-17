@@ -2252,7 +2252,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!storedKey || !attempt.isCurrent()) return;
       configureApiKey(storedKey);
       try {
-        const user = await apiFetch<{ id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>('/api/auth/user/me');
+        const user = await apiFetch<{ id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>('/api/auth/user/me', { skipAuthExpired: true });
         if (!attempt.isCurrent()) return;
         const authState: AuthState = { userId: user.id, baseUrl: url };
         authMutationGenerationRef.current += 1;
@@ -4191,11 +4191,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Registered once so any apiFetch 401 after refresh failure lands here.
   useEffect(() => {
     onAuthExpired((reason?: string) => {
+      if (!authRef.current && activeAuthAttemptSettlementsRef.current.size > 0) return;
       if (
-        !isNative()
-        && !authRef.current
-        && activeAuthAttemptSettlementsRef.current.size === 0
+        !authRef.current
         && !hasStoredWebAuth()
+        && !getApiKey()
         && authCredentialCleanupCountRef.current === 0
       ) {
         return;
@@ -18597,7 +18597,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
         // Phase 2: promote saved slot to active and commit runtime auth inside the same lock.
         const promoted = await switchActiveAccount(targetServerUrl, me.id);
-        if (!isCurrentNativeContext() || !promoted) return;
+        if (!isCurrentNativeContext()) return;
+        if (!promoted) throw new ApiError(503, JSON.stringify({ error: AUTH_ERROR_CODES.ACCOUNT_STORAGE_UNAVAILABLE }));
 
         if (isAddAccountSwitch) {
           resetVolatileSessionState();

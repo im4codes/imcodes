@@ -36,6 +36,7 @@ vi.mock('../../src/api/qr-auth.js', () => ({
   exchangeQrAuth: (...args: unknown[]) => exchangeQrAuthMock(...args),
 }));
 
+import * as api from '../../src/api.js';
 import { LoginPage } from '../../src/pages/LoginPage.js';
 
 describe('LoginPage QR login flow', () => {
@@ -50,6 +51,42 @@ describe('LoginPage QR login flow', () => {
     cleanup();
     vi.useRealTimers();
     delete (window as unknown as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+  });
+
+  it('renders a single QR entry in password mode', () => {
+    render(<LoginPage initialMode="password" emailAuthEnabled={false} oauthProviders={{ github: false, google: false }} />);
+    expect(screen.getAllByTestId('login-qr-btn')).toHaveLength(1);
+  });
+
+  it.each(['response', 'commit'] as const)('releases native password UI after external invalidation at %s', async (stage) => {
+    vi.useRealTimers();
+    nativeState.value = true;
+    let current = true;
+    let resolve!: (value: Awaited<ReturnType<typeof api.passwordLogin>>) => void;
+    let finishCommit!: () => void;
+    const response = { ok: true, userId: 'user', apiKey: 'key', keyId: 'kid' };
+    const login = vi.spyOn(api, 'passwordLogin').mockImplementation(() => new Promise((r) => { resolve = r; }));
+    const commit = vi.fn(() => new Promise<void>((r) => { finishCommit = r; }));
+    const finish = vi.fn();
+    try {
+      render(<LoginPage initialMode="password" serverUrl="https://native.example" emailAuthEnabled={false}
+        oauthProviders={{ github: false, google: false }} onCommitNativeLogin={commit}
+        beginAuthAttempt={() => ({ isCurrent: () => current, finish })} />);
+      fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'alice' } });
+      fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'SecretPass1!' } });
+      fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
+      expect(screen.getByRole('button', { name: 'common.loading' }).hasAttribute('disabled')).toBe(true);
+      if (stage === 'response') current = false;
+      await act(async () => resolve(response));
+      if (stage === 'commit') {
+        await waitFor(() => expect(commit).toHaveBeenCalledTimes(1));
+        current = false;
+        await act(async () => finishCommit());
+      }
+      await waitFor(() => expect(screen.getByRole('button', { name: 'login.signin' }).hasAttribute('disabled')).toBe(false));
+      expect(finish).toHaveBeenCalledTimes(1);
+      expect(commit).toHaveBeenCalledTimes(stage === 'commit' ? 1 : 0);
+    } finally { login.mockRestore(); }
   });
 
   it('renders uqr SVG with 5-minute countdown and completes Web & PC App browser-cookie login', async () => {

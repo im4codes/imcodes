@@ -615,6 +615,16 @@ export function LoginPage({
     return wrapped;
   };
 
+  // UI ownership survives external auth-generation invalidation. Only a newer
+  // local ceremony may retain the busy indicator after this one settles.
+  const settleAuthAttempt = (attempt: LoginAuthAttempt) => {
+    attempt.finish();
+    if (!mountedRef.current || (activeLoginAttemptRef.current && activeLoginAttemptRef.current !== attempt)) return;
+    clearPasskeySlowWatchdog(true, attempt);
+    setPasskeyPromptPending(false);
+    setLoading(false);
+  };
+
   useEffect(() => {
     const explicitGithub = oauthProvidersProp?.github;
     const explicitGoogle = oauthProvidersProp?.google;
@@ -834,8 +844,7 @@ export function LoginPage({
             setError(t(classifyPasskeyError(err, 'login.passkey_error')));
           }
         } finally {
-          attempt.finish();
-          if (attempt.isCurrent()) setLoading(false);
+          settleAuthAttempt(attempt);
         }
       } catch {
         // Cold-launch recovery is best-effort and unavailable on iOS/web.
@@ -874,8 +883,7 @@ export function LoginPage({
         setError(t(classifyPasskeyError(err, 'login.passkey_error')));
       }
     } finally {
-      attempt.finish();
-      if (attempt.isCurrent()) setLoading(false);
+      settleAuthAttempt(attempt);
     }
   };
 
@@ -939,8 +947,7 @@ export function LoginPage({
       }
     } finally {
       desktopPasskeyInFlightRef.current = false;
-      attempt.finish();
-      if (attempt.isCurrent()) setLoading(false);
+      settleAuthAttempt(attempt);
     }
   };
 
@@ -984,14 +991,8 @@ export function LoginPage({
         setError(t(classifyPasskeyError(err, 'login.passkey_error')));
       }
     } finally {
-      const stillCurrent = attempt.isCurrent();
       if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
-      attempt.finish();
-      if (stillCurrent) {
-        clearPasskeySlowWatchdog(true, attempt);
-        setPasskeyPromptPending(false);
-        setLoading(false);
-      }
+      settleAuthAttempt(attempt);
     }
   };
 
@@ -1029,14 +1030,8 @@ export function LoginPage({
       if (!attempt.isCurrent()) return;
       setError(t(classifyPasskeyError(err, 'login.passkey_error')));
     } finally {
-      const stillCurrent = attempt.isCurrent();
       if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
-      attempt.finish();
-      if (stillCurrent) {
-        clearPasskeySlowWatchdog(true, attempt);
-        setPasskeyPromptPending(false);
-        setLoading(false);
-      }
+      settleAuthAttempt(attempt);
     }
   };
 
@@ -1086,8 +1081,7 @@ export function LoginPage({
       if (!attempt.isCurrent()) return;
       setError(authErrorMessage(err));
     } finally {
-      attempt.finish();
-      if (attempt.isCurrent()) setLoading(false);
+      settleAuthAttempt(attempt);
     }
   };
 
@@ -1186,8 +1180,7 @@ export function LoginPage({
         setError(authErrorMessage(err));
       }
     } finally {
-      attempt.finish();
-      if (attempt.isCurrent()) setLoading(false);
+      settleAuthAttempt(attempt);
     }
   };
 
@@ -1231,8 +1224,7 @@ export function LoginPage({
       if (!attempt.isCurrent()) return;
       setError(authErrorMessage(err));
     } finally {
-      attempt.finish();
-      if (attempt.isCurrent()) setLoading(false);
+      settleAuthAttempt(attempt);
     }
   };
 
@@ -1322,8 +1314,7 @@ export function LoginPage({
       if (!attempt.isCurrent()) return;
       setError(authErrorMessage(err, { mapOldPasswordError: true }));
     } finally {
-      attempt.finish();
-      if (attempt.isCurrent()) setLoading(false);
+      settleAuthAttempt(attempt);
     }
   };
 
@@ -1844,28 +1835,6 @@ export function LoginPage({
               disabled={loading}
             >
               {t('login.password_register')}
-            </button>
-            <button
-              type="button"
-              class="btn btn-secondary"
-              data-testid="login-qr-btn"
-              style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
-              onClick={() => {
-                if (pendingPasskeyRef.current) {
-                  cancelPendingPasskeyCeremony({ nextMode: 'qr' });
-                } else {
-                  setMode('qr');
-                  setError(null);
-                }
-              }}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                <rect x="3" y="3" width="7" height="7" rx="1" />
-                <rect x="14" y="3" width="7" height="7" rx="1" />
-                <rect x="3" y="14" width="7" height="7" rx="1" />
-                <path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z" />
-              </svg>
-              {t('login.qr_signin')}
             </button>
 
             <button

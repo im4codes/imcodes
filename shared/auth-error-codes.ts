@@ -7,6 +7,7 @@ export const AUTH_ERROR_CODES = {
   INVALID_OLD_PASSWORD: 'invalid_old_password',
   ACCOUNT_PENDING: 'account_pending',
   ACCOUNT_DISABLED: 'account_disabled',
+  ACCOUNT_STORAGE_UNAVAILABLE: 'account_storage_unavailable',
   REGISTRATION_DISABLED: 'registration_disabled',
   INVALID_USERNAME_FORMAT: 'invalid_username_format',
   USERNAME_TAKEN: 'username_taken',
