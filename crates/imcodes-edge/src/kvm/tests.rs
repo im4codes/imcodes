@@ -3887,18 +3887,30 @@ async fn real_system_ffmpeg_probe_skips_unavailable_hw_encoders() {
 }
 
 #[cfg(unix)]
-fn write_mock_ffmpeg_script(
-    path: &std::path::Path,
-    pid_file: &std::path::Path,
-    feed_log: &std::path::Path,
-    stall_flag: &std::path::Path,
-    swallow_flag: &std::path::Path,
-    crash_flag: &std::path::Path,
-    delay_flag: &std::path::Path,
-) {
+struct MockFfmpegScriptOptions<'a> {
+    path: &'a std::path::Path,
+    pid_file: Option<&'a std::path::Path>,
+    feed_log: &'a std::path::Path,
+    stall_flag: Option<&'a std::path::Path>,
+    swallow_flag: &'a std::path::Path,
+    crash_flag: Option<&'a std::path::Path>,
+    delay_flag: Option<&'a std::path::Path>,
+    slow_eof_flag: Option<&'a std::path::Path>,
+    eof_flag: Option<&'a std::path::Path>,
+}
+
+#[cfg(unix)]
+fn shell_single_quote_opt(path: Option<&std::path::Path>) -> String {
+    match path {
+        Some(p) => format!("'{}'", p.to_string_lossy().replace('\'', "'\"'\"'")),
+        None => "''".to_string(),
+    }
+}
+
+#[cfg(unix)]
+fn write_mock_ffmpeg_script_with_options(opts: MockFfmpegScriptOptions<'_>) {
     use std::os::unix::fs::PermissionsExt;
-    let script = format!(
-        r#"#!/bin/sh
+    let template = r#"#!/bin/sh
 case " $* " in
   *" -encoders "*)
     printf "Encoders:\n V..... libx264              libx264 H.264\n"
@@ -3912,49 +3924,167 @@ case " $* " in
     exit 0
     ;;
 esac
-echo "$$" > "{pid}"
-if [ -f "{stall}" ]; then
+export MOCK_PID_FILE=__PID_FILE__
+export MOCK_FEED_LOG=__FEED_LOG__
+export MOCK_STALL_FLAG=__STALL_FLAG__
+export MOCK_SWALLOW_FLAG=__SWALLOW_FLAG__
+export MOCK_CRASH_FLAG=__CRASH_FLAG__
+export MOCK_DELAY_FLAG=__DELAY_FLAG__
+export MOCK_SLOW_EOF_FLAG=__SLOW_EOF_FLAG__
+export MOCK_EOF_FLAG=__EOF_FLAG__
+if [ -n "$MOCK_PID_FILE" ]; then
+  echo "$$" > "$MOCK_PID_FILE"
+fi
+if [ -n "$MOCK_STALL_FLAG" ] && [ -f "$MOCK_STALL_FLAG" ]; then
   exec sleep 30
 fi
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '
+import os, sys, time
+
+feed_log = os.environ["MOCK_FEED_LOG"]
+stall_flag = os.environ.get("MOCK_STALL_FLAG") or ""
+swallow_flag = os.environ.get("MOCK_SWALLOW_FLAG") or ""
+crash_flag = os.environ.get("MOCK_CRASH_FLAG") or ""
+delay_flag = os.environ.get("MOCK_DELAY_FLAG") or ""
+slow_eof_flag = os.environ.get("MOCK_SLOW_EOF_FLAG") or ""
+eof_flag = os.environ.get("MOCK_EOF_FLAG") or ""
+
+FLV_INIT = (
+    b"\x46\x4c\x56\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+    b"\x09\x00\x00\x18\x00\x00\x00\x00\x00\x00\x00\x17\x00\x00\x00\x00\x01\x42\x00\x1f\xff\xe1\x00\x04\x67\x42\x00\x1f\x01\x00\x04\x68\xce\x3c\x80\x00\x00\x00\x23"
+    b"\x09\x00\x00\x0d\x00\x00\x00\x00\x00\x00\x00\x17\x01\x00\x00\x00\x00\x00\x00\x04\x65\x88\x84\x21\x00\x00\x00\x18"
+)
+FLV_DELTA = b"\x09\x00\x00\x0d\x00\x00\x00\x00\x00\x00\x00\x27\x01\x00\x00\x00\x00\x00\x00\x04\x41\x9a\x22\x11\x00\x00\x00\x18"
+
+def read_exact(stream, total):
+    remaining = total
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            return False
+        remaining -= len(chunk)
+    return True
+
+stdin = sys.stdin.buffer
+stdout = sys.stdout.buffer
+idx = 0
+while True:
+    line = stdin.readline()
+    if not line:
+        break
+    clean = line.rstrip(b"\r\n")
+    if clean.lower().startswith(b"content-length:"):
+        length = int(clean.split(b":", 1)[1].strip())
+        blank = stdin.readline()
+        if not blank:
+            break
+        if not read_exact(stdin, length + 2):
+            break
+        with open(feed_log, "a") as fl:
+            fl.write("frame\n")
+            fl.flush()
+        idx += 1
+        if swallow_flag and os.path.exists(swallow_flag):
+            continue
+        if delay_flag and os.path.exists(delay_flag):
+            time.sleep(0.15)
+        try:
+            if idx == 1:
+                stdout.write(FLV_INIT)
+                stdout.flush()
+            elif crash_flag and os.path.exists(crash_flag):
+                sys.exit(1)
+            elif not (stall_flag and os.path.exists(stall_flag)):
+                stdout.write(FLV_DELTA)
+                stdout.flush()
+        except BrokenPipeError:
+            sys.exit(0)
+
+if slow_eof_flag and os.path.exists(slow_eof_flag):
+    if eof_flag:
+        open(eof_flag, "a").close()
+    time.sleep(0.35)
+sys.exit(0)
+'
+fi
+cr=$(printf '\r')
 idx=0
 while IFS= read -r line; do
-  clean=$(printf '%s' "$line" | tr -d '\r')
+  clean=${line%"$cr"}
   case "$clean" in
     Content-Length:*)
-      len=$(printf '%s' "$clean" | sed 's/Content-Length:[[:space:]]*//')
-      IFS= read -r _blank
+      len=${clean#Content-Length:}
+      while :; do
+        case "$len" in
+          ' '*|'	'*) len=${len#?} ;;
+          *) break ;;
+        esac
+      done
+      IFS= read -r _blank || break
       dd bs=1 count=$((len + 2)) >/dev/null 2>&1 || break
-      printf 'frame\n' >> "{log}"
+      printf 'frame\n' >> "$MOCK_FEED_LOG"
       idx=$((idx + 1))
-      if [ -f "{swallow}" ]; then
+      if [ -n "$MOCK_SWALLOW_FLAG" ] && [ -f "$MOCK_SWALLOW_FLAG" ]; then
         continue
       fi
-      if [ -f "{delay}" ]; then
+      if [ -n "$MOCK_DELAY_FLAG" ] && [ -f "$MOCK_DELAY_FLAG" ]; then
         sleep 0.15
       fi
       if [ "$idx" -eq 1 ]; then
         printf '\106\114\126\001\001\000\000\000\011\000\000\000\000'
         printf '\011\000\000\030\000\000\000\000\000\000\000\027\000\000\000\000\001\102\000\037\377\341\000\004\147\102\000\037\001\000\004\150\316\074\200\000\000\000\043'
         printf '\011\000\000\015\000\000\000\000\000\000\000\027\001\000\000\000\000\000\000\004\145\210\204\041\000\000\000\030'
-      elif [ -f "{crash}" ]; then
+      elif [ -n "$MOCK_CRASH_FLAG" ] && [ -f "$MOCK_CRASH_FLAG" ]; then
         exit 1
-      elif [ ! -f "{stall}" ]; then
+      elif [ -z "$MOCK_STALL_FLAG" ] || [ ! -f "$MOCK_STALL_FLAG" ]; then
         printf '\011\000\000\015\000\000\000\000\000\000\000\047\001\000\000\000\000\000\000\004\101\232\042\021\000\000\000\030'
       fi
       ;;
   esac
 done
+if [ -n "$MOCK_SLOW_EOF_FLAG" ] && [ -f "$MOCK_SLOW_EOF_FLAG" ]; then
+  if [ -n "$MOCK_EOF_FLAG" ]; then
+    touch "$MOCK_EOF_FLAG"
+  fi
+  sleep 0.35
+fi
 exit 0
-"#,
-        pid = pid_file.display(),
-        stall = stall_flag.display(),
-        swallow = swallow_flag.display(),
-        crash = crash_flag.display(),
-        delay = delay_flag.display(),
-        log = feed_log.display(),
-    );
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+"#;
+    let script = template
+        .replace("__PID_FILE__", &shell_single_quote_opt(opts.pid_file))
+        .replace("__FEED_LOG__", &shell_single_quote_opt(Some(opts.feed_log)))
+        .replace("__STALL_FLAG__", &shell_single_quote_opt(opts.stall_flag))
+        .replace("__SWALLOW_FLAG__", &shell_single_quote_opt(Some(opts.swallow_flag)))
+        .replace("__CRASH_FLAG__", &shell_single_quote_opt(opts.crash_flag))
+        .replace("__DELAY_FLAG__", &shell_single_quote_opt(opts.delay_flag))
+        .replace("__SLOW_EOF_FLAG__", &shell_single_quote_opt(opts.slow_eof_flag))
+        .replace("__EOF_FLAG__", &shell_single_quote_opt(opts.eof_flag));
+    std::fs::write(opts.path, script).unwrap();
+    std::fs::set_permissions(opts.path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn write_mock_ffmpeg_script(
+    path: &std::path::Path,
+    pid_file: &std::path::Path,
+    feed_log: &std::path::Path,
+    stall_flag: &std::path::Path,
+    swallow_flag: &std::path::Path,
+    crash_flag: &std::path::Path,
+    delay_flag: &std::path::Path,
+) {
+    write_mock_ffmpeg_script_with_options(MockFfmpegScriptOptions {
+        path,
+        pid_file: Some(pid_file),
+        feed_log,
+        stall_flag: Some(stall_flag),
+        swallow_flag,
+        crash_flag: Some(crash_flag),
+        delay_flag: Some(delay_flag),
+        slow_eof_flag: None,
+        eof_flag: None,
+    });
 }
 
 struct SequenceMockDriver {
@@ -5428,8 +5558,6 @@ async fn in_flight_frames_retain_oldest_at_16_cap_and_pin_stall_deadline() {
 #[cfg(unix)]
 #[tokio::test]
 async fn concurrent_stop_and_start_during_slow_ffmpeg_shutdown_does_not_trip_new_session_to_mjpeg() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = std::env::temp_dir().join(format!("imcodes-kvm-superseded-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let mock_ffmpeg = dir.join("mock-ffmpeg-slow-eof");
@@ -5440,56 +5568,17 @@ async fn concurrent_stop_and_start_during_slow_ffmpeg_shutdown_does_not_trip_new
     std::fs::write(&slow_eof_flag, "1").unwrap();
     std::fs::write(&swallow_flag, "1").unwrap();
 
-    let script = format!(
-        r#"#!/bin/sh
-case " $* " in
-  *" -encoders "*)
-    printf "Encoders:\n V..... libx264              libx264 H.264\n"
-    exit 0
-    ;;
-  *"imcodes_smoke_probe"*|*" -frames:v 1 "*)
-    head -c 24576 >/dev/null 2>&1 || cat >/dev/null
-    printf '\106\114\126\001\001\000\000\000\011\000\000\000\000'
-    printf '\011\000\000\030\000\000\000\000\000\000\000\027\000\000\000\000\001\102\000\037\377\341\000\004\147\102\000\037\001\000\004\150\316\074\200\000\000\000\043'
-    printf '\011\000\000\015\000\000\000\000\000\000\000\027\001\000\000\000\000\000\000\004\145\210\204\041\000\000\000\030'
-    exit 0
-    ;;
-esac
-idx=0
-while IFS= read -r line; do
-  clean=$(printf '%s' "$line" | tr -d '\r')
-  case "$clean" in
-    Content-Length:*)
-      len=$(printf '%s' "$clean" | sed 's/Content-Length:[[:space:]]*//')
-      IFS= read -r _blank
-      dd bs=1 count=$((len + 2)) >/dev/null 2>&1 || break
-      idx=$((idx + 1))
-      printf 'frame\n' >> "{feed_log}"
-      if [ ! -f "{swallow_flag}" ]; then
-        if [ "$idx" -eq 1 ]; then
-          printf '\106\114\126\001\001\000\000\000\011\000\000\000\000'
-          printf '\011\000\000\030\000\000\000\000\000\000\000\027\000\000\000\000\001\102\000\037\377\341\000\004\147\102\000\037\001\000\004\150\316\074\200\000\000\000\043'
-          printf '\011\000\000\015\000\000\000\000\000\000\000\027\001\000\000\000\000\000\000\004\145\210\204\041\000\000\000\030'
-        else
-          printf '\011\000\000\015\000\000\000\000\000\000\000\047\001\000\000\000\000\000\000\004\101\232\042\021\000\000\000\030'
-        fi
-      fi
-      ;;
-  esac
-done
-if [ -f "{slow_eof_flag}" ]; then
-  touch "{eof_flag}"
-  sleep 0.35
-fi
-exit 0
-"#,
-        feed_log = feed_log.display(),
-        swallow_flag = swallow_flag.display(),
-        slow_eof_flag = slow_eof_flag.display(),
-        eof_flag = eof_flag.display(),
-    );
-    std::fs::write(&mock_ffmpeg, script).unwrap();
-    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_mock_ffmpeg_script_with_options(MockFfmpegScriptOptions {
+        path: &mock_ffmpeg,
+        pid_file: None,
+        feed_log: &feed_log,
+        stall_flag: None,
+        swallow_flag: &swallow_flag,
+        crash_flag: None,
+        delay_flag: None,
+        slow_eof_flag: Some(&slow_eof_flag),
+        eof_flag: Some(&eof_flag),
+    });
 
     let base_f = minimal_jpeg_with_dimensions(1280, 720);
     let mut frames = Vec::new();
@@ -6652,5 +6741,116 @@ sys.exit(proc.returncode or 0)
     assert!(r < 40 && g > 200 && b > 200, "decoded post-boundary IDR must be pure cyan, got ({r}, {g}, {b})");
 
     plugin.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mock_ffmpeg_script_handles_chunked_frames_and_posix_fallback_without_python3() {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-mocksh-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock_ffmpeg = dir.join("mock-ffmpeg");
+    let pid_file = dir.join("ffmpeg.pid");
+    let feed_log = dir.join("feeds.log");
+    let stall_flag = dir.join("stall.flag");
+    let swallow_flag = dir.join("swallow.flag");
+    let crash_flag = dir.join("crash.flag");
+    let delay_flag = dir.join("delay.flag");
+    write_mock_ffmpeg_script(
+        &mock_ffmpeg,
+        &pid_file,
+        &feed_log,
+        &stall_flag,
+        &swallow_flag,
+        &crash_flag,
+        &delay_flag,
+    );
+
+    // Build an isolated PATH without python3 so the POSIX /bin/sh fallback is directly exercised.
+    let no_py_bin = dir.join("no-py-bin");
+    std::fs::create_dir_all(&no_py_bin).unwrap();
+    for tool in ["sh", "dd", "sleep", "touch", "head", "cat"] {
+        let found = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join(tool))
+                    .find(|cand| cand.is_file())
+            });
+        if let Some(src) = found {
+            let _ = symlink(src, no_py_bin.join(tool));
+        }
+    }
+
+    let send_chunked_frames = |path_override: Option<&std::path::Path>, count: usize| {
+        let _ = std::fs::remove_file(&feed_log);
+        std::fs::write(&swallow_flag, "1").unwrap();
+        let mut cmd = std::process::Command::new(&mock_ffmpeg);
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(bin_dir) = path_override {
+            cmd.env("PATH", bin_dir);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for idx in 0..count {
+            let body = vec![(idx as u8).wrapping_add(1); 128 + idx * 7];
+            let hdr = format!(
+                "--ffmpegframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            // Deliberately split header and body writes to exercise partial/short pipe reads.
+            let split_hdr = hdr.len() / 2;
+            stdin.write_all(&hdr.as_bytes()[..split_hdr]).unwrap();
+            stdin.flush().unwrap();
+            stdin.write_all(&hdr.as_bytes()[split_hdr..]).unwrap();
+            let split_body = body.len() / 3;
+            stdin.write_all(&body[..split_body]).unwrap();
+            stdin.flush().unwrap();
+            stdin.write_all(&body[split_body..]).unwrap();
+            stdin.write_all(b"\r\n").unwrap();
+            stdin.flush().unwrap();
+        }
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let lines = std::fs::read_to_string(&feed_log).unwrap_or_default().lines().count();
+        assert_eq!(lines, count, "all {count} chunked frames must be logged");
+    };
+
+    // 1. Default PATH (uses python3 single-process reader when available)
+    send_chunked_frames(None, 24);
+    // 2. PATH without python3 (verifies zero-tr/zero-sed POSIX /bin/sh fallback)
+    send_chunked_frames(Some(&no_py_bin), 8);
+
+    // 3. Also verify FLV init + delta stdout output under non-swallow POSIX /bin/sh fallback
+    let _ = std::fs::remove_file(&swallow_flag);
+    let _ = std::fs::remove_file(&feed_log);
+    let mut cmd = std::process::Command::new(&mock_ffmpeg);
+    cmd.env("PATH", &no_py_bin)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for _ in 0..2 {
+            let body = [0xffu8, 0xd8u8, 0xffu8, 0xd9u8];
+            let hdr = format!(
+                "--ffmpegframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stdin.write_all(hdr.as_bytes()).unwrap();
+            stdin.write_all(&body).unwrap();
+            stdin.write_all(b"\r\n").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stdout.starts_with(b"FLV"), "expected FLV header from fallback");
+    assert!(out.stdout.len() > 80, "expected FLV init + delta payload, got {} bytes", out.stdout.len());
+
     let _ = std::fs::remove_dir_all(&dir);
 }
