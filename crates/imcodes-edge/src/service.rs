@@ -1134,12 +1134,15 @@ pub fn exec_systemd_scope_config() -> Option<&'static SystemdTransientScopeConfi
 }
 
 #[cfg(target_os = "linux")]
+const EXEC_SLICE_UPDATE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
 static EXEC_SLICE_LIMITS_APPLIED: std::sync::Once = std::sync::Once::new();
 
 #[cfg(target_os = "linux")]
 pub fn ensure_exec_systemd_slice_limits(cfg: &SystemdTransientScopeConfig) {
     EXEC_SLICE_LIMITS_APPLIED.call_once(|| {
-        apply_exec_systemd_slice_limits_with(cfg, Path::new("systemctl"), Duration::from_secs(2));
+        apply_exec_systemd_slice_limits_with(cfg, Path::new("systemctl"), EXEC_SLICE_UPDATE_TIMEOUT);
     });
 }
 
@@ -3849,7 +3852,7 @@ exit 0
                 expand_environment_no: false,
                 exec_properties: properties,
             };
-            apply_exec_systemd_slice_limits_with(&cfg, &mock.bin, Duration::from_millis(200));
+            apply_exec_systemd_slice_limits_with(&cfg, &mock.bin, EXEC_SLICE_UPDATE_TIMEOUT);
             let calls = mock.calls();
             assert_eq!(calls.len(), expected_calls, "{mode}: {calls:?}");
             assert!(calls
@@ -3871,7 +3874,7 @@ exit 0
                     .all(|arg| arg != "MemoryAccounting=yes"));
             }
             if clears {
-                apply_exec_systemd_slice_limits_with(&cfg, &mock.bin, Duration::from_millis(200));
+                apply_exec_systemd_slice_limits_with(&cfg, &mock.bin, EXEC_SLICE_UPDATE_TIMEOUT);
                 let repeated = mock.calls();
                 assert!(
                     repeated[calls.len()..]
