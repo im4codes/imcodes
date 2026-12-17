@@ -23,7 +23,7 @@ enum NativeQrScanOutcome {
 }
 
 /// Lightweight zero-dependency AVFoundation QR scanner plugin for iOS.
-/// Automatically falls back gracefully on unsupported hosts (Mac Catalyst / isiOSAppOnMac / camera-less devices).
+/// Automatically falls back gracefully on unsupported hosts (Mac Catalyst / isiOSAppOnMac / camera-less / front-only devices).
 @objc(NativeQrScannerPlugin)
 public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "NativeQrScannerPlugin"
@@ -31,19 +31,20 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
     public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "isSupported", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "scan", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "cancel", returnType: CAPPluginReturnPromise),
     ]
 
     private var activeCall: CAPPluginCall?
+    private var activeRequestId: String?
     private weak var activeController: NativeQrScannerViewController?
+    private var cancelledRequestIds: [String] = []
 
     deinit {
         let controller = activeController
         activeController = nil
         if let controller {
             DispatchQueue.main.async {
-                if controller.presentingViewController != nil && !controller.isBeingDismissed {
-                    controller.dismiss(animated: false)
-                }
+                controller.cancelFromHost()
             }
         }
     }
@@ -59,16 +60,30 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
         #endif
     }
 
-    private static func canUseHardwareScanner() -> Bool {
+    static func selectBackCameraDevice() -> AVCaptureDevice? {
         if isMacDesktopHost {
-            return false
+            return nil
         }
         #if targetEnvironment(simulator)
-        return false
+        return nil
         #else
-        return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) != nil
-            || AVCaptureDevice.default(for: .video) != nil
+        return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+            ?? AVCaptureDevice.DiscoverySession(
+                deviceTypes: [
+                    .builtInWideAngleCamera,
+                    .builtInUltraWideCamera,
+                    .builtInDualCamera,
+                    .builtInTripleCamera,
+                    .builtInDualWideCamera,
+                ],
+                mediaType: .video,
+                position: .back
+            ).devices.first
         #endif
+    }
+
+    private static func canUseHardwareScanner() -> Bool {
+        selectBackCameraDevice() != nil
     }
 
     @objc func isSupported(_ call: CAPPluginCall) {
@@ -76,6 +91,8 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func scan(_ call: CAPPluginCall) {
+        let rawRequestId = call.getString("requestId")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestId = (rawRequestId?.isEmpty == false ? rawRequestId : nil) ?? UUID().uuidString
         let title = call.getString("title") ?? "Scan QR Code"
         let fallbackLabel = call.getString("fallbackLabel") ?? "Photo / Manual"
         let cancelLabel = call.getString("cancelLabel") ?? "Close"
@@ -85,6 +102,10 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
         DispatchQueue.main.async { [weak self] in
             guard let self else {
                 call.resolve(NativeQrScanOutcome.unavailable.toPayload())
+                return
+            }
+            if self.consumeCancelledRequestId(requestId) {
+                call.resolve(NativeQrScanOutcome.cancelled.toPayload())
                 return
             }
             guard self.activeCall == nil, self.activeController == nil else {
@@ -97,9 +118,11 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
             }
 
             self.activeCall = call
+            self.activeRequestId = requestId
             switch AVCaptureDevice.authorizationStatus(for: .video) {
             case .authorized:
                 self.presentScanner(
+                    requestId: requestId,
                     title: title,
                     fallbackLabel: fallbackLabel,
                     cancelLabel: cancelLabel,
@@ -110,8 +133,15 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
                 AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
+                        if self.consumeCancelledRequestId(requestId) || self.activeRequestId != requestId {
+                            if self.activeRequestId == requestId {
+                                self.resolveActiveCall(NativeQrScanOutcome.cancelled.toPayload())
+                            }
+                            return
+                        }
                         if granted {
                             self.presentScanner(
+                                requestId: requestId,
                                 title: title,
                                 fallbackLabel: fallbackLabel,
                                 cancelLabel: cancelLabel,
@@ -131,19 +161,71 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    @objc func cancel(_ call: CAPPluginCall) {
+        let rawRequestId = call.getString("requestId")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestId = rawRequestId?.isEmpty == false ? rawRequestId : nil
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                call.resolve()
+                return
+            }
+            if let requestId {
+                self.recordCancelledRequestId(requestId)
+                if self.activeRequestId != requestId {
+                    call.resolve()
+                    return
+                }
+            }
+            self.cancelActiveScanOnMain()
+            call.resolve()
+        }
+    }
+
+    private func recordCancelledRequestId(_ requestId: String) {
+        if !cancelledRequestIds.contains(requestId) {
+            cancelledRequestIds.append(requestId)
+            if cancelledRequestIds.count > 32 {
+                cancelledRequestIds.removeFirst(cancelledRequestIds.count - 32)
+            }
+        }
+    }
+
+    private func consumeCancelledRequestId(_ requestId: String) -> Bool {
+        if let index = cancelledRequestIds.firstIndex(of: requestId) {
+            cancelledRequestIds.remove(at: index)
+            return true
+        }
+        return false
+    }
+
+    private func cancelActiveScanOnMain() {
+        let controller = activeController
+        activeController = nil
+        if let controller {
+            controller.cancelFromHost()
+        }
+        resolveActiveCall(NativeQrScanOutcome.cancelled.toPayload())
+    }
+
     private func resolveActiveCall(_ payload: [String: Any]) {
         guard let call = activeCall else { return }
         activeCall = nil
+        activeRequestId = nil
         call.resolve(payload)
     }
 
     private func presentScanner(
+        requestId: String,
         title: String,
         fallbackLabel: String,
         cancelLabel: String,
         torchLabel: String,
         hint: String
     ) {
+        guard activeRequestId == requestId, !consumeCancelledRequestId(requestId) else {
+            resolveActiveCall(NativeQrScanOutcome.cancelled.toPayload())
+            return
+        }
         guard let rootPresenter = bridge?.viewController else {
             resolveActiveCall(NativeQrScanOutcome.unavailable.toPayload())
             return
@@ -151,6 +233,23 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
         var topPresenter = rootPresenter
         while let presented = topPresenter.presentedViewController, !presented.isBeingDismissed {
             topPresenter = presented
+        }
+        if let dismissing = topPresenter.presentedViewController, dismissing.isBeingDismissed {
+            if let coordinator = dismissing.transitionCoordinator {
+                coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+                    self?.presentScanner(
+                        requestId: requestId,
+                        title: title,
+                        fallbackLabel: fallbackLabel,
+                        cancelLabel: cancelLabel,
+                        torchLabel: torchLabel,
+                        hint: hint
+                    )
+                }
+                return
+            }
+            resolveActiveCall(NativeQrScanOutcome.unavailable.toPayload())
+            return
         }
 
         let scannerVC = NativeQrScannerViewController(
@@ -164,6 +263,12 @@ public class NativeQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
                 guard let self else { return }
                 let controller = self.activeController
                 self.activeController = nil
+                guard self.activeRequestId == requestId else {
+                    if let controller, controller.presentingViewController != nil, !controller.isBeingDismissed {
+                        controller.dismiss(animated: false)
+                    }
+                    return
+                }
                 let payload = outcome.toPayload()
                 if let controller, controller.presentingViewController != nil, !controller.isBeingDismissed {
                     controller.dismiss(animated: true) { [weak self] in
@@ -290,6 +395,21 @@ private final class NativeQrScannerViewController: UIViewController, AVCaptureMe
         super.viewDidDisappear(animated)
         if isBeingDismissed && !hasFinished {
             finish(with: .cancelled)
+        }
+    }
+
+    func cancelFromHost() {
+        guard !hasFinished else {
+            if presentingViewController != nil && !isBeingDismissed {
+                dismiss(animated: false)
+            }
+            return
+        }
+        hasFinished = true
+        removeObservers()
+        stopSessionAndTorch()
+        if presentingViewController != nil && !isBeingDismissed {
+            dismiss(animated: false)
         }
     }
 
@@ -463,8 +583,7 @@ private final class NativeQrScannerViewController: UIViewController, AVCaptureMe
             captureSession.sessionPreset = .high
         }
 
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-            ?? AVCaptureDevice.default(for: .video) else {
+        guard let device = NativeQrScannerPlugin.selectBackCameraDevice() else {
             return false
         }
         videoDevice = device

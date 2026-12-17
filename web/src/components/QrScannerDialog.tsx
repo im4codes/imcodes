@@ -35,6 +35,7 @@ const INVALID_DUPLICATE_COOLDOWN_MS = 1500;
 const FIRST_FRAME_POLL_MS = 100;
 const FIRST_FRAME_PLAY_RETRY_MS = 1500;
 const FIRST_FRAME_STREAM_RETRY_MS = 1800;
+const PAUSE_RESUME_VERIFY_MS = 600;
 
 const PREFERRED_CAMERA_CONSTRAINTS: MediaStreamConstraints = {
   video: {
@@ -253,6 +254,8 @@ export function QrScannerDialog({
   const playRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionCleanupRef = useRef<(() => void) | null>(null);
+  const pauseResumeCleanupRef = useRef<(() => void) | null>(null);
+  const nativeAbortRef = useRef<AbortController | null>(null);
   const scanSessionRef = useRef(0);
   const dialogInstanceRef = useRef(0);
   const lastInvalidRef = useRef<{ raw: string; at: number } | null>(null);
@@ -287,10 +290,15 @@ export function QrScannerDialog({
     const extraCleanup = sessionCleanupRef.current;
     sessionCleanupRef.current = null;
     extraCleanup?.();
+    const pauseCleanup = pauseResumeCleanupRef.current;
+    pauseResumeCleanupRef.current = null;
+    pauseCleanup?.();
   }, []);
 
   const stopCamera = useCallback(() => {
     scanSessionRef.current += 1;
+    nativeAbortRef.current?.abort();
+    nativeAbortRef.current = null;
     clearTimersAndListeners();
     const stream = streamRef.current;
     streamRef.current = null;
@@ -335,6 +343,7 @@ export function QrScannerDialog({
   // Phase 1: decide whether to launch iOS native AVFoundation scanner or WebView scanner.
   useEffect(() => {
     dialogInstanceRef.current += 1;
+    setDecodingImage(false);
     if (!open) {
       permissionDeniedRef.current = false;
       nativeUnavailableRef.current = false;
@@ -358,7 +367,8 @@ export function QrScannerDialog({
       return;
     }
 
-    let cancelled = false;
+    const abortController = new AbortController();
+    nativeAbortRef.current = abortController;
     setLaunchPhase('native');
     setCameraState('idle');
 
@@ -369,9 +379,17 @@ export function QrScannerDialog({
         cancelLabel: tRef.current('common.close'),
         torchLabel: tRef.current('qr_auth.scanner.native_torch'),
         hint: tRef.current('qr_auth.scanner.native_hint'),
+        signal: abortController.signal,
       });
-      if (cancelled || dialogInstanceRef.current !== dialogId || scanSessionRef.current !== nativeSessionId) {
+      if (
+        abortController.signal.aborted
+        || dialogInstanceRef.current !== dialogId
+        || scanSessionRef.current !== nativeSessionId
+      ) {
         return;
+      }
+      if (nativeAbortRef.current === abortController) {
+        nativeAbortRef.current = null;
       }
       if (nativeRes.status === 'scanned') {
         if (!handleDecodedString(nativeRes.value, false)) {
@@ -402,7 +420,10 @@ export function QrScannerDialog({
 
     void runNative();
     return () => {
-      cancelled = true;
+      abortController.abort();
+      if (nativeAbortRef.current === abortController) {
+        nativeAbortRef.current = null;
+      }
     };
   }, [open, nativeAttemptNonce, handleDecodedString, stopCamera]);
 
@@ -637,16 +658,105 @@ export function QrScannerDialog({
     const onVisibilityChange = () => {
       if (document.visibilityState !== 'visible') return;
       if (permissionDeniedRef.current) return;
+      pauseResumeCleanupRef.current?.();
+      pauseResumeCleanupRef.current = null;
       const currentStream = streamRef.current;
-      const needsRecovery = !currentStream
+      const video = videoRef.current;
+      const needsImmediateRecovery = !currentStream
         || hasEndedVideoTrack(currentStream)
-        || !hasVideoFrame(videoRef.current);
-      if (needsRecovery) {
+        || !hasVideoFrame(video);
+      if (needsImmediateRecovery) {
         setWebRetryNonce((n) => n + 1);
+        return;
+      }
+      if (video && video.paused === true) {
+        const expectedSessionId = scanSessionRef.current;
+        const beforeTime = typeof video.currentTime === 'number' ? video.currentTime : 0;
+        const hasRvfc = typeof video.requestVideoFrameCallback === 'function';
+        let settled = false;
+        let frameConfirmed = false;
+        let rvfcId: number | undefined;
+        let verifyTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const cleanupPauseVerify = () => {
+          if (verifyTimer !== null) {
+            clearTimeout(verifyTimer);
+            verifyTimer = null;
+          }
+          if (rvfcId !== undefined && typeof video.cancelVideoFrameCallback === 'function') {
+            try {
+              video.cancelVideoFrameCallback(rvfcId);
+            } catch {
+              // Ignore cancel errors on detached elements.
+            }
+            rvfcId = undefined;
+          }
+          video.removeEventListener('timeupdate', onProgress);
+          if (pauseResumeCleanupRef.current === cleanupPauseVerify) {
+            pauseResumeCleanupRef.current = null;
+          }
+        };
+
+        const finishSuccess = () => {
+          if (settled) return;
+          settled = true;
+          frameConfirmed = true;
+          cleanupPauseVerify();
+        };
+
+        const triggerRestart = () => {
+          if (settled || scanSessionRef.current !== expectedSessionId) return;
+          settled = true;
+          cleanupPauseVerify();
+          setWebRetryNonce((n) => n + 1);
+        };
+
+        function onProgress() {
+          if (typeof video?.currentTime === 'number' && video.currentTime > beforeTime) {
+            finishSuccess();
+          }
+        }
+
+        if (hasRvfc) {
+          rvfcId = video.requestVideoFrameCallback(() => {
+            finishSuccess();
+          });
+        }
+        video.addEventListener('timeupdate', onProgress);
+        pauseResumeCleanupRef.current = cleanupPauseVerify;
+
+        prepareVideoElement(video);
+        try {
+          void Promise.resolve(video.play?.())
+            .then(() => {
+              if (!hasRvfc && !video.paused && !hasEndedVideoTrack(streamRef.current) && hasVideoFrame(video)) {
+                finishSuccess();
+              }
+            })
+            .catch(() => {
+              triggerRestart();
+            });
+        } catch {
+          triggerRestart();
+          return;
+        }
+
+        verifyTimer = setTimeout(() => {
+          if (settled || scanSessionRef.current !== expectedSessionId) return;
+          if (!frameConfirmed || video.paused || hasEndedVideoTrack(streamRef.current) || !hasVideoFrame(video)) {
+            triggerRestart();
+          } else {
+            finishSuccess();
+          }
+        }, PAUSE_RESUME_VERIFY_MS);
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      pauseResumeCleanupRef.current?.();
+      pauseResumeCleanupRef.current = null;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [open, launchPhase]);
 
   useEffect(() => {

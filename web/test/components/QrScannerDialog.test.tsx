@@ -10,6 +10,7 @@ const { jsQrMock, nativeScannerMock } = vi.hoisted(() => ({
   nativeScannerMock: {
     isSupported: vi.fn(),
     scan: vi.fn(),
+    cancel: vi.fn(async () => undefined),
   },
 }));
 
@@ -690,5 +691,219 @@ describe('QrScannerDialog', () => {
     await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2));
     expect(nativeScannerMock.isSupported).not.toHaveBeenCalled();
     view6.unmount();
+  });
+
+  it('cancels pending native probe/scan by requestId on close, reopen, and unmount while ignoring late results', async () => {
+    (globalThis as unknown as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'NativeQrScanner',
+    };
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: vi.fn() },
+    });
+
+    // Subcase A: closing while isSupported() is pending prevents scan() from ever starting
+    let resolveSupport!: (v: { supported: boolean }) => void;
+    nativeScannerMock.isSupported.mockImplementationOnce(
+      () => new Promise<{ supported: boolean }>((resolve) => { resolveSupport = resolve; }),
+    );
+    const viewA = render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={vi.fn()} />,
+    );
+    await waitFor(() => expect(nativeScannerMock.isSupported).toHaveBeenCalledTimes(1));
+    viewA.rerender(<QrScannerDialog open={false} expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={vi.fn()} />);
+    resolveSupport({ supported: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(nativeScannerMock.scan).not.toHaveBeenCalled();
+    viewA.unmount();
+
+    // Subcase B: close and fast reopen while scan() is pending cancels request1 and uses distinct request2
+    nativeScannerMock.isSupported.mockResolvedValue({ supported: true });
+    let resolveScan1!: (v: unknown) => void;
+    let resolveScan2!: (v: unknown) => void;
+    nativeScannerMock.scan
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveScan1 = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveScan2 = resolve; }));
+
+    const onScannedB = vi.fn();
+    const viewB = render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScannedB} />,
+    );
+    await waitFor(() => expect(nativeScannerMock.scan).toHaveBeenCalledTimes(1));
+    const req1 = (nativeScannerMock.scan.mock.calls[0]?.[0] as { requestId?: string })?.requestId;
+    expect(typeof req1).toBe('string');
+
+    viewB.rerender(<QrScannerDialog open={false} expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScannedB} />);
+    await waitFor(() => expect(nativeScannerMock.cancel).toHaveBeenCalledWith({ requestId: req1 }));
+
+    viewB.rerender(<QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScannedB} />);
+    await waitFor(() => expect(nativeScannerMock.scan).toHaveBeenCalledTimes(2));
+    const req2 = (nativeScannerMock.scan.mock.calls[1]?.[0] as { requestId?: string })?.requestId;
+    expect(typeof req2).toBe('string');
+    expect(req2).not.toBe(req1);
+
+    // Late resolution of req1 must be ignored; req2 result succeeds
+    resolveScan1({
+      status: 'scanned',
+      value: 'imcodes://qr-auth?s=0123456789abcdef0123456789abcdef&t=AbCdEfGhIjKlMnOpQrStUvWx',
+    });
+    await Promise.resolve();
+    expect(onScannedB).not.toHaveBeenCalled();
+
+    resolveScan2({
+      status: 'scanned',
+      value: 'imcodes://qr-auth?s=fedcba9876543210fedcba9876543210&t=ZyXwVuTsRqPoNmLkJiHgFeDc',
+    });
+    await waitFor(() => expect(onScannedB).toHaveBeenCalledTimes(1));
+    expect(onScannedB.mock.calls[0]?.[0]).toMatchObject({ sessionId: 'fedcba9876543210fedcba9876543210' });
+    viewB.unmount();
+
+    // Subcase C: unmount while scan is active cancels its requestId and ignores late resolution
+    nativeScannerMock.cancel.mockClear();
+    let resolveScan3!: (v: unknown) => void;
+    nativeScannerMock.scan.mockImplementationOnce(() => new Promise((resolve) => { resolveScan3 = resolve; }));
+    const onScannedC = vi.fn();
+    const viewC = render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScannedC} />,
+    );
+    await waitFor(() => expect(nativeScannerMock.scan).toHaveBeenCalledTimes(3));
+    const req3 = (nativeScannerMock.scan.mock.calls[2]?.[0] as { requestId?: string })?.requestId;
+    viewC.unmount();
+    expect(nativeScannerMock.cancel).toHaveBeenCalledWith({ requestId: req3 });
+    resolveScan3({
+      status: 'scanned',
+      value: 'imcodes://qr-auth?s=0123456789abcdef0123456789abcdef&t=AbCdEfGhIjKlMnOpQrStUvWx',
+    });
+    await Promise.resolve();
+    expect(onScannedC).not.toHaveBeenCalled();
+  });
+
+  it('recovers paused video retaining stale frame on foreground return (re-pull on failed frame confirm, reuse on healthy resume)', async () => {
+    vi.useFakeTimers();
+    const stream1 = createFakeStream();
+    const stream2 = createFakeStream();
+    const getUserMedia = vi.fn()
+      .mockResolvedValueOnce(stream1.stream)
+      .mockResolvedValueOnce(stream2.stream);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+
+    const originalPlay = HTMLMediaElement.prototype.play;
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let paused = false;
+    let nextRvfcCb: (() => void) | null = null;
+    const playMock = vi.fn(async () => undefined);
+    HTMLMediaElement.prototype.play = playMock as unknown as typeof HTMLMediaElement.prototype.play;
+    jsQrMock.mockReturnValue(null);
+
+    try {
+      render(
+        <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={vi.fn()} />,
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+      const video = screen.getByTestId('qr-scanner-video') as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: () => void) => number;
+        cancelVideoFrameCallback?: (id: number) => void;
+      };
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 4 });
+      Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1280 });
+      Object.defineProperty(video, 'videoHeight', { configurable: true, value: 720 });
+      Object.defineProperty(video, 'paused', { configurable: true, get: () => paused });
+      video.requestVideoFrameCallback = vi.fn((cb: () => void) => {
+        nextRvfcCb = cb;
+        return 1;
+      });
+      video.cancelVideoFrameCallback = vi.fn();
+      video.dispatchEvent(new Event('loadeddata'));
+      await vi.advanceTimersByTimeAsync(10);
+
+      // Simulate returning to foreground while track is still 'live' and dimensions stay non-zero,
+      // yet video is paused retaining stale frame and play() fails to deliver any new video frame.
+      paused = true;
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      playMock.mockClear();
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(playMock).toHaveBeenCalledTimes(1);
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+      // After bounded verification window (600ms) with no new frame -> stops stream1 and re-pulls stream2
+      await vi.advanceTimersByTimeAsync(620);
+      for (const track of stream1.tracks) {
+        expect(track.stop).toHaveBeenCalledTimes(1);
+      }
+      expect(getUserMedia).toHaveBeenCalledTimes(2);
+      expect(video.srcObject).toBe(stream2.stream);
+
+      // Now simulate healthy foreground resume on stream2: play() unpauses and requestVideoFrameCallback fires
+      paused = false;
+      video.dispatchEvent(new Event('loadeddata'));
+      paused = true;
+      playMock.mockImplementationOnce(async () => {
+        paused = false;
+        nextRvfcCb?.();
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(700);
+      expect(getUserMedia).toHaveBeenCalledTimes(2);
+      for (const track of stream2.tracks) {
+        expect(track.stop).not.toHaveBeenCalled();
+      }
+    } finally {
+      HTMLMediaElement.prototype.play = originalPlay;
+      if (originalVisibility) {
+        Object.defineProperty(document, 'visibilityState', originalVisibility);
+      } else {
+        delete (document as unknown as { visibilityState?: unknown }).visibilityState;
+      }
+    }
+  });
+
+  it('resets decodingImage when closed and reopened mid-image-decode so upload button remains usable', async () => {
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined });
+    let resolveBitmap!: (bmp: ImageBitmap) => void;
+    const closeStaleBitmap = vi.fn();
+    globalThis.createImageBitmap = vi.fn(
+      () => new Promise<ImageBitmap>((resolve) => { resolveBitmap = resolve; }),
+    ) as unknown as typeof createImageBitmap;
+
+    const onScanned = vi.fn();
+    const view = render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScanned} />,
+    );
+    await waitFor(() => expect(screen.getByTestId('qr-scanner-upload-btn')).toBeTruthy());
+
+    const fileInput = screen.getByTestId('qr-scanner-file-input') as HTMLInputElement;
+    const file = new File(['png'], 'qr.png', { type: 'image/png' });
+    Object.defineProperty(fileInput, 'files', { configurable: true, writable: true, value: [file] });
+    fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+
+    await waitFor(() => expect((screen.getByTestId('qr-scanner-upload-btn') as HTMLButtonElement).disabled).toBe(true));
+
+    // Close and immediately reopen while stale decode is still in flight
+    view.rerender(<QrScannerDialog open={false} expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScanned} />);
+    view.rerender(<QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScanned} />);
+
+    await waitFor(() => expect(screen.getByTestId('qr-scanner-upload-btn')).toBeTruthy());
+    expect((screen.getByTestId('qr-scanner-upload-btn') as HTMLButtonElement).disabled).toBe(false);
+
+    // When stale decode finishes later, it must clean up bitmap and ignore result without blocking new dialog
+    jsQrMock.mockReturnValueOnce({
+      data: 'imcodes://qr-auth?s=0123456789abcdef0123456789abcdef&t=AbCdEfGhIjKlMnOpQrStUvWx',
+    });
+    resolveBitmap({ width: 200, height: 200, close: closeStaleBitmap } as unknown as ImageBitmap);
+    await Promise.resolve();
+    await Promise.resolve();
+    await waitFor(() => expect(closeStaleBitmap).toHaveBeenCalledTimes(1));
+    expect(onScanned).not.toHaveBeenCalled();
+    expect((screen.getByTestId('qr-scanner-upload-btn') as HTMLButtonElement).disabled).toBe(false);
+    view.unmount();
   });
 });
