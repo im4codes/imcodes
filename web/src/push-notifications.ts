@@ -1495,7 +1495,9 @@ function resultIsDeterministic4xx(status: number): boolean {
 function enqueueLiveActivitySync(fn: () => Promise<void>): Promise<void> {
   const next = liveActivitySyncQueue.catch(() => undefined).then(fn);
   liveActivitySyncQueue = next.catch(() => undefined);
-  return next;
+  // Include queued work and its pre-dispatch storage reads in the same drain
+  // as the eventual HTTP registration, even before that request exists.
+  return trackInFlightPushRegistration(next);
 }
 
 async function syncNativeProLiveActivityTokenPayload(
@@ -1633,12 +1635,26 @@ async function initNativeProLiveActivityTokenSync(
   let latestUpdateSeq = 0;
   let latestPushToStartSeq = 0;
   let latestGetterReqSeq = 0;
+  const pendingGetterCancellations = new Set<() => void>();
 
-  const syncAuthoritativeGetterSnapshot = async (): Promise<void> => {
+  // Admission must be visible before awaiting the optional getter. Tracking
+  // only registerSingleLiveActivityToken leaves an empty-drain window here.
+  const syncAuthoritativeGetterSnapshot = (): Promise<void> => trackInFlightPushRegistration((async () => {
     if (generation !== nativePushGeneration) return;
     const reqSeq = ++latestGetterReqSeq;
     const getterStartSeq = ++observedSeq;
-    const snapshotTokens = await getNativeProLiveActivityPushTokens(liveActivitySyncTimeoutMs);
+    let cancelGetter!: () => void;
+    const cancelled = new Promise<null>((resolve) => { cancelGetter = () => resolve(null); });
+    pendingGetterCancellations.add(cancelGetter);
+    let snapshotTokens: NormalizedNativeProLiveActivityTokens | null;
+    try {
+      snapshotTokens = await Promise.race([
+        getNativeProLiveActivityPushTokens(liveActivitySyncTimeoutMs),
+        cancelled,
+      ]);
+    } finally {
+      pendingGetterCancellations.delete(cancelGetter);
+    }
     if (generation !== nativePushGeneration || reqSeq !== latestGetterReqSeq) return;
 
     const preferredLocale = resolveAppPreferredLiveActivityLocale({
@@ -1666,7 +1682,7 @@ async function initNativeProLiveActivityTokenSync(
       return;
     }
     await syncNativeProLiveActivityTokenPayload(filtered, apiKey, serverUrl, generation, explicitUserId);
-  };
+  })());
 
   activeLiveActivityLocaleResync = syncAuthoritativeGetterSnapshot;
 
@@ -1697,6 +1713,10 @@ async function initNativeProLiveActivityTokenSync(
     window.addEventListener('imcodes:languageChanged', onLanguageChanged);
   }
   const dispose = () => {
+    // Once retired, these getters cannot write. Release their drain ownership
+    // immediately so an optional hung bridge cannot delay an account switch.
+    for (const cancel of pendingGetterCancellations) cancel();
+    pendingGetterCancellations.clear();
     if (activeLiveActivityLocaleResync === syncAuthoritativeGetterSnapshot) {
       activeLiveActivityLocaleResync = null;
     }

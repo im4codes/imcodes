@@ -797,6 +797,114 @@ describe('push device token registration', () => {
     expect(clearAuth).toHaveBeenCalledTimes(2);
   });
 
+  it('retires a pending optional getter without waiting for its timeout or committing its late token', async () => {
+    vi.useFakeTimers();
+    let release!: (value: Record<string, unknown>) => void;
+    const getterGate = new Promise<Record<string, unknown>>((resolve) => { release = resolve; });
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: { ImcodesPro: { getLiveActivityPushTokens: vi.fn(() => getterGate) } },
+    };
+    const push = await import('../src/push-notifications.js');
+    let stop: Promise<void> | undefined;
+    try {
+      await push.initPushNotifications('key-retired', 'https://retired.im.codes', 'user-retired');
+      let stopped = false;
+      stop = push.stopAndroidBackgroundPushOnLogout().then(() => { stopped = true; });
+      // Flush ready work only: neither the getter nor the drain deadline fires.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stopped).toBe(true);
+      release({ updateToken: 'f'.repeat(64) });
+      await stop;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      release({});
+      await stop;
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('drains rejected registration work without producing a detached rejection', async () => {
+    const registry = await import('../src/push-token-registry.js');
+    const error = new Error('injected registration failure');
+    const task = registry.trackInFlightPushRegistration(Promise.reject(error));
+    await expect(task).rejects.toBe(error);
+    await registry.waitForInFlightPushRegistrations();
+  });
+
+  it.each(['initial getter', 'locale getter', 'token event'] as const)('drains the entire Live Activity pipeline admitted by %s', async (stage) => {
+    const token = 'd'.repeat(64);
+    const serverUrl = 'https://pipeline.im.codes';
+    let releaseGetter!: (value: Record<string, unknown> | null) => void;
+    const getterGate = new Promise<Record<string, unknown> | null>((resolve) => { releaseGetter = resolve; });
+    let tokenListener!: (payload: Record<string, unknown>) => void;
+    const getter = vi.fn(() => stage === 'initial getter' ? getterGate : Promise.resolve(null));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })));
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPushTokens: getter,
+          addListener: vi.fn(async (_event: string, cb: (payload: Record<string, unknown>) => void) => {
+            tokenListener = cb;
+            return { remove: vi.fn(async () => undefined) };
+          }),
+        },
+      },
+    };
+    const push = await import('../src/push-notifications.js');
+    const registry = await import('../src/push-token-registry.js');
+    let releaseTargets: (() => void) | undefined;
+    let targetsSpy: ReturnType<typeof vi.spyOn> | undefined;
+    let resync: Promise<void> | undefined;
+    try {
+      await push.initPushNotifications('key-pipeline', serverUrl, 'user-pipeline');
+      expect(pushRegisterMock).toHaveBeenCalledTimes(1);
+      expect(getter).toHaveBeenCalledTimes(1);
+      if (stage !== 'initial getter') await registry.waitForInFlightPushRegistrations();
+      if (stage === 'locale getter') {
+        getter.mockImplementationOnce(() => getterGate);
+        resync = push.resyncNativeProLiveActivityLocale();
+        expect(getter).toHaveBeenCalledTimes(2);
+      } else if (stage === 'token event') {
+        const original = registry.getRegisteredLiveActivityTargets;
+        let entered!: () => void;
+        const enteredTargets = new Promise<void>((resolve) => { entered = resolve; });
+        const targetGate = new Promise<void>((resolve) => { releaseTargets = resolve; });
+        targetsSpy = vi.spyOn(registry, 'getRegisteredLiveActivityTargets').mockImplementationOnce(async (...args) => {
+          entered();
+          await targetGate;
+          return original(...args);
+        });
+        tokenListener({ updateToken: token, bundleId: 'com.im.codes' });
+        await enteredTargets;
+      }
+      let drained = false;
+      const drain = registry.waitForInFlightPushRegistrations().then(() => { drained = true; });
+      // APNs must keep progressing independently while the optional LA getter
+      // or pre-dispatch storage read remains held behind an explicit barrier.
+      await pushListeners.registration({ value: 'apns-pipeline' });
+      expect(drained).toBe(false);
+      releaseGetter({ updateToken: token, bundleId: 'com.im.codes' });
+      releaseTargets?.();
+      await Promise.all([drain, resync]);
+      const targets = await registry.getRegisteredLiveActivityTargets(serverUrl, 'user-pipeline');
+      expect(targets.some((target) => target.token === token && target.confirmed)).toBe(true);
+    } finally {
+      releaseGetter(null);
+      releaseTargets?.();
+      targetsSpy?.mockRestore();
+      await push.stopAndroidBackgroundPushOnLogout();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('registers ActivityKit Live Activity tokens via ImcodesPro on iOS and unregisters them on account switch', async () => {
     const updateTok = 'a'.repeat(64);
     const ptsTok = 'b'.repeat(128);

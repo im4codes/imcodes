@@ -475,6 +475,9 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     nativeState.platform = 'ios';
     await import('../src/native.js').then((n) => n.setServerUrl('https://native.example'));
     const bio = await import('../src/biometric-auth-v3.js');
+    const push = await import('../src/push-notifications.js');
+    const initPush = vi.spyOn(push, 'initPushNotifications');
+    let view: ReturnType<typeof render> | undefined;
     const promotion = scenario === 'missing-slot' ? vi.spyOn(bio, 'switchActiveAccount').mockResolvedValue(null) : null;
     let releaseLogin!: () => void;
     const pendingLogin = new Promise<void>((resolve) => { releaseLogin = resolve; });
@@ -499,7 +502,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     });
     try {
       const { App } = await import('../src/app.js');
-      render(<App />);
+      view = render(<App />);
       fireEvent.click(await screen.findByRole('button', { name: 'login.password_signin' }));
       fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'alice' } });
       fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'SecretPass1!' } });
@@ -520,7 +523,16 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
       } else {
         await waitFor(() => expect(JSON.parse(localStorage.getItem('rcc_auth') ?? '{}').userId).toBe('user-new'));
       }
-    } finally { releaseLogin(); promotion?.mockRestore(); }
+    } finally {
+      releaseLogin();
+      view?.unmount();
+      // Unmount cancels not-yet-admitted App effects. Drain any push startup
+      // that already began, then retire its generation before resetModules.
+      await Promise.allSettled(initPush.mock.results.map((result) => result.type === 'return' ? result.value : undefined));
+      await push.stopAndroidBackgroundPushOnLogout();
+      initPush.mockRestore();
+      promotion?.mockRestore();
+    }
   }, 15_000);
 
   it('succeeds on 1st native login click despite stale no-credential / revoked push & Live Activity targets and transient /me reset (plus autofill DOM fallback)', async () => {

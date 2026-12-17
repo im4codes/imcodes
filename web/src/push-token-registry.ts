@@ -881,9 +881,10 @@ function targetBucketKey(serverUrl: string, userId?: string | null): string | nu
 
 export function trackInFlightPushRegistration(promise: Promise<void>): Promise<void> {
   inFlightPushRegisters.add(promise);
-  void promise.finally(() => {
-    inFlightPushRegisters.delete(promise);
-  });
+  const release = () => { inFlightPushRegisters.delete(promise); };
+  // Observe both outcomes without creating an unhandled rejected finally()
+  // promise; callers still receive the original task and its rejection.
+  void promise.then(release, release);
   return promise;
 }
 
