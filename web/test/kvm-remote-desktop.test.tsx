@@ -1320,4 +1320,132 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
     await waitFor(() => expect(getByText('fresh.iso')).toBeTruthy());
     expect(refreshBtn.disabled).toBe(false);
   });
+
+  it('drops delayed H.264 output from earlier arrival order once a newer fallback JPEG has been presented in the same playback generation', async () => {
+    const drawnSources: Array<'jpeg' | 'h264'> = [];
+    const drawImage = vi.fn((drawable: { __kind?: 'jpeg' | 'h264' }) => {
+      drawnSources.push(drawable.__kind ?? 'jpeg');
+    });
+    (globalThis as { createImageBitmap?: unknown }).createImageBitmap = vi.fn().mockResolvedValue({
+      __kind: 'jpeg',
+      width: 640,
+      height: 360,
+      close: vi.fn(),
+    });
+
+    const decodeTimestamps: number[] = [];
+    let decoderInit: {
+      output: (frame: { __kind?: 'h264'; timestamp?: number; close: () => void; displayWidth?: number; displayHeight?: number }) => void;
+      error: (err: Error) => void;
+    } | null = null;
+    class MockVideoDecoder {
+      static isConfigSupported = vi.fn().mockResolvedValue({ supported: true });
+      state = 'configured';
+      constructor(init: typeof decoderInit) { decoderInit = init; }
+      configure() {}
+      decode(chunk: { timestamp: number }) { decodeTimestamps.push(chunk.timestamp); }
+      close() { this.state = 'closed'; }
+    }
+    class MockEncodedVideoChunk {
+      constructor(public init: { type: string; timestamp: number; data: Uint8Array }) {}
+      get type() { return this.init.type; }
+      get timestamp() { return this.init.timestamp; }
+    }
+    (globalThis as { VideoDecoder?: unknown }).VideoDecoder = MockVideoDecoder;
+    (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = MockEncodedVideoChunk;
+
+    const canvas = document.createElement('canvas');
+    vi.spyOn(canvas, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+
+    const sockets: FakeWebSocket[] = [];
+    const client = new KvmRemoteDesktopClient({
+      serverId: 'srv_kvm_r3_bidi_order',
+      initialCapabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264],
+      initialCodec: KVM_VIDEO_CODEC.H264,
+      fetchTicket: async () => 't-bidi',
+      createSocket: (url) => {
+        const s = new FakeWebSocket(url);
+        sockets.push(s);
+        return s as unknown as WebSocket;
+      },
+    });
+    client.attachCanvas(canvas);
+    client.start();
+    await waitFor(() => expect(sockets.length).toBe(1));
+    sockets[0]!.triggerOpen();
+
+    // Case A: seq=1 H.264 IDR arrives and decodes (no state change yet!), then seq=2 JPEG arrives & renders, THEN delayed seq=1 H.264 output fires
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.H264,
+      codec: KVM_VIDEO_CODEC.H264,
+      seq: 1,
+      width: 640,
+      height: 360,
+      keyframe: true,
+      timestampMs: 100,
+      data: toBase64(new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88])),
+    });
+    await waitFor(() => expect(decodeTimestamps).toHaveLength(1));
+
+    // Sole newer JPEG arrives without trailing frames
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.JPEG,
+      codec: KVM_VIDEO_CODEC.MJPEG,
+      seq: 2,
+      width: 800,
+      height: 600,
+      timestampMs: 150,
+      data: toBase64(new Uint8Array([0xff, 0xd8, 0xff, 0xd9])),
+    });
+    await waitFor(() => expect(drawImage).toHaveBeenCalledTimes(1));
+    expect(client.current().activeCodec).toBe(KVM_VIDEO_CODEC.MJPEG);
+
+    // Delayed H.264 output from seq=1 fires with matching timestamp -> MUST be closed, NOT drawn, and MUST NOT flip activeCodec back to h264
+    const staleH264Close = vi.fn();
+    decoderInit!.output({ __kind: 'h264', timestamp: decodeTimestamps[0], close: staleH264Close, displayWidth: 640, displayHeight: 360 });
+    expect(staleH264Close).toHaveBeenCalledTimes(1);
+    expect(drawImage).toHaveBeenCalledTimes(1);
+    expect(drawnSources).toEqual(['jpeg']);
+    expect(client.current().activeCodec).toBe(KVM_VIDEO_CODEC.MJPEG);
+
+    // Case B: Streaming state announces fallback to mjpeg while an H.264 frame was pending -> next JPEG renders cleanly and old H.264 output cannot draw
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.H264,
+      codec: KVM_VIDEO_CODEC.H264,
+      seq: 3,
+      width: 640,
+      height: 360,
+      keyframe: true,
+      timestampMs: 200,
+      data: toBase64(new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88])),
+    });
+    await waitFor(() => expect(decodeTimestamps).toHaveLength(2));
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      codec: KVM_VIDEO_CODEC.MJPEG,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264],
+    });
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.JPEG,
+      codec: KVM_VIDEO_CODEC.MJPEG,
+      seq: 4,
+      width: 800,
+      height: 600,
+      timestampMs: 250,
+      data: toBase64(new Uint8Array([0xff, 0xd8, 0xff, 0xd9])),
+    });
+    await waitFor(() => expect(drawImage).toHaveBeenCalledTimes(2));
+    const staleAfterStateClose = vi.fn();
+    decoderInit!.output({ __kind: 'h264', timestamp: decodeTimestamps[1], close: staleAfterStateClose, displayWidth: 640, displayHeight: 360 });
+    expect(staleAfterStateClose).toHaveBeenCalledTimes(1);
+    expect(drawImage).toHaveBeenCalledTimes(2);
+    expect(client.current().activeCodec).toBe(KVM_VIDEO_CODEC.MJPEG);
+
+    client.dispose();
+  });
 });

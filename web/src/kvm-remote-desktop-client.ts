@@ -190,13 +190,23 @@ export class KvmRemoteDesktopClient {
   private decoder: VideoDecoder | null = null;
   private decoderCodec: string | null = null;
   private playbackGeneration = 0;
+  private h264Generation = 0;
   private activeDrainId = 0;
   private currentDrainToken: number | null = null;
   private activeDrainPlaybackGen: number | null = null;
+  private activeDrainH264Gen: number | null = null;
   private framePresentationOrder = 0;
   private lastPresentedOrder = 0;
   private awaitingKeyframe = true;
-  private pendingDecodeQueue: Array<{ bytes: Uint8Array; keyframe: boolean; timestampMs: number; gen: number }> = [];
+  private pendingDecodeQueue: Array<{
+    bytes: Uint8Array;
+    keyframe: boolean;
+    timestampMs: number;
+    gen: number;
+    h264Gen: number;
+    order: number;
+  }> = [];
+  private readonly decoderSubmittedFrames = new WeakMap<VideoDecoder, Array<{ timestampUs: number; order: number }>>();
   private jpegRenderBusy = false;
   private pendingJpegFrame: { msg: KvmFrameMessage; gen: number; order: number } | null = null;
 
@@ -738,6 +748,13 @@ export class KvmRemoteDesktopClient {
     if (msg.state === KVM_STREAM_STATE.STOPPED || msg.state === KVM_STREAM_STATE.ERROR) {
       this.resetDecoder();
       this.awaitingKeyframe = true;
+    } else if (
+      h264Removed
+      || (msg.state === KVM_STREAM_STATE.STREAMING
+        && msg.codec === KVM_VIDEO_CODEC.MJPEG
+        && (this.decoder || this.pendingDecodeQueue.length > 0 || this.currentDrainToken !== null))
+    ) {
+      this.resetH264Decoder();
     }
 
     this.updateSnapshot({
@@ -798,7 +815,7 @@ export class KvmRemoteDesktopClient {
   private async renderJpegFrame(msg: KvmFrameMessage, gen: number, order: number): Promise<void> {
     this.jpegRenderBusy = true;
     try {
-      if (this.disposed || gen !== this.playbackGeneration || order < this.lastPresentedOrder || this.manualDisconnected) return;
+      if (this.disposed || gen !== this.playbackGeneration || order <= this.lastPresentedOrder || this.manualDisconnected) return;
       const bytes = decodeBase64Bytes(msg.data);
       const blob = new Blob([bytes.buffer as ArrayBuffer], { type: KVM_FRAME_MIME_TYPE.JPEG });
       let drawnWidth = msg.width ?? 0;
@@ -807,7 +824,7 @@ export class KvmRemoteDesktopClient {
       if (typeof createImageBitmap === 'function') {
         const bitmap = await createImageBitmap(blob);
         try {
-          if (this.disposed || gen !== this.playbackGeneration || order < this.lastPresentedOrder || this.manualDisconnected || this.snapshot.connectionState === 'error') {
+          if (this.disposed || gen !== this.playbackGeneration || order <= this.lastPresentedOrder || this.manualDisconnected || this.snapshot.connectionState === 'error') {
             return;
           }
           drawnWidth = bitmap.width || drawnWidth;
@@ -825,7 +842,7 @@ export class KvmRemoteDesktopClient {
             el.onerror = () => reject(new Error('jpeg_decode_failed'));
             el.src = url;
           });
-          if (this.disposed || gen !== this.playbackGeneration || order < this.lastPresentedOrder || this.manualDisconnected || this.snapshot.connectionState === 'error') {
+          if (this.disposed || gen !== this.playbackGeneration || order <= this.lastPresentedOrder || this.manualDisconnected || this.snapshot.connectionState === 'error') {
             return;
           }
           drawnWidth = img.naturalWidth || drawnWidth;
@@ -836,7 +853,7 @@ export class KvmRemoteDesktopClient {
         }
       }
 
-      if (this.disposed || gen !== this.playbackGeneration || order < this.lastPresentedOrder || this.manualDisconnected || this.snapshot.connectionState === 'error') {
+      if (this.disposed || gen !== this.playbackGeneration || order <= this.lastPresentedOrder || this.manualDisconnected || this.snapshot.connectionState === 'error') {
         return;
       }
       this.lastPresentedOrder = Math.max(this.lastPresentedOrder, order);
@@ -852,7 +869,7 @@ export class KvmRemoteDesktopClient {
       this.jpegRenderBusy = false;
       const queued = this.pendingJpegFrame;
       this.pendingJpegFrame = null;
-      if (queued && queued.gen === this.playbackGeneration && queued.order >= this.lastPresentedOrder && !this.disposed && !this.manualDisconnected) {
+      if (queued && queued.gen === this.playbackGeneration && queued.order > this.lastPresentedOrder && !this.disposed && !this.manualDisconnected) {
         void this.renderJpegFrame(queued.msg, queued.gen, queued.order);
       }
     }
@@ -869,17 +886,19 @@ export class KvmRemoteDesktopClient {
     if (this.awaitingKeyframe && !keyframe) {
       return;
     }
+    const order = ++this.framePresentationOrder;
     const gen = this.playbackGeneration;
+    const h264Gen = this.h264Generation;
     if (keyframe) {
       this.awaitingKeyframe = false;
-      this.pendingDecodeQueue = [{ bytes, keyframe: true, timestampMs: msg.timestampMs, gen }];
+      this.pendingDecodeQueue = [{ bytes, keyframe: true, timestampMs: msg.timestampMs, gen, h264Gen, order }];
     } else {
       if (this.pendingDecodeQueue.length >= 16) {
         this.pendingDecodeQueue = [];
         this.awaitingKeyframe = true;
         return;
       }
-      this.pendingDecodeQueue.push({ bytes, keyframe: false, timestampMs: msg.timestampMs, gen });
+      this.pendingDecodeQueue.push({ bytes, keyframe: false, timestampMs: msg.timestampMs, gen, h264Gen, order });
     }
 
     await this.drainH264Queue();
@@ -887,12 +906,18 @@ export class KvmRemoteDesktopClient {
 
   private async drainH264Queue(): Promise<void> {
     const targetPlaybackGen = this.playbackGeneration;
-    if (this.currentDrainToken !== null && this.activeDrainPlaybackGen === targetPlaybackGen) {
+    const targetH264Gen = this.h264Generation;
+    if (
+      this.currentDrainToken !== null
+      && this.activeDrainPlaybackGen === targetPlaybackGen
+      && this.activeDrainH264Gen === targetH264Gen
+    ) {
       return;
     }
     const token = ++this.activeDrainId;
     this.currentDrainToken = token;
     this.activeDrainPlaybackGen = targetPlaybackGen;
+    this.activeDrainH264Gen = targetH264Gen;
     try {
       while (
         this.currentDrainToken === token
@@ -901,15 +926,15 @@ export class KvmRemoteDesktopClient {
         && !this.manualDisconnected
       ) {
         const item = this.pendingDecodeQueue[0]!;
-        if (item.gen !== this.playbackGeneration) {
+        if (item.gen !== this.playbackGeneration || item.h264Gen !== this.h264Generation) {
           this.pendingDecodeQueue.shift();
           continue;
         }
         if (item.keyframe) {
           const detectedCodec = parseH264AvcCodecString(item.bytes) ?? this.decoderCodec ?? 'avc1.42E01F';
           if (!this.decoder || this.decoder.state === 'closed' || detectedCodec !== this.decoderCodec) {
-            const ok = await this.configureH264Decoder(detectedCodec, item.gen, token);
-            if (!ok || this.disposed || item.gen !== this.playbackGeneration || this.currentDrainToken !== token) {
+            const ok = await this.configureH264Decoder(detectedCodec, item.gen, item.h264Gen, token);
+            if (!ok || this.disposed || item.gen !== this.playbackGeneration || item.h264Gen !== this.h264Generation || this.currentDrainToken !== token) {
               break;
             }
             if (this.pendingDecodeQueue[0] !== item) {
@@ -922,26 +947,33 @@ export class KvmRemoteDesktopClient {
           continue;
         }
         this.pendingDecodeQueue.shift();
-        this.decodeH264Chunk(item.bytes, item.keyframe, item.timestampMs, item.gen);
+        this.decodeH264Chunk(item.bytes, item.keyframe, item.timestampMs, item.gen, item.h264Gen, item.order);
       }
     } finally {
       if (this.currentDrainToken === token) {
         this.currentDrainToken = null;
         this.activeDrainPlaybackGen = null;
-        if (!this.disposed && !this.manualDisconnected && this.pendingDecodeQueue.some((x) => x.gen === this.playbackGeneration)) {
+        this.activeDrainH264Gen = null;
+        if (!this.disposed && !this.manualDisconnected && this.pendingDecodeQueue.some((x) => x.gen === this.playbackGeneration && x.h264Gen === this.h264Generation)) {
           void this.drainH264Queue();
         }
       }
     }
   }
 
-  private async configureH264Decoder(codec: string, gen: number, token: number): Promise<boolean> {
+  private async configureH264Decoder(codec: string, gen: number, h264Gen: number, token: number): Promise<boolean> {
     try {
       const support = await VideoDecoder.isConfigSupported({
         codec,
         optimizeForLatency: true,
       });
-      if (this.disposed || gen !== this.playbackGeneration || this.currentDrainToken !== token || this.manualDisconnected) {
+      if (
+        this.disposed
+        || gen !== this.playbackGeneration
+        || h264Gen !== this.h264Generation
+        || this.currentDrainToken !== token
+        || this.manualDisconnected
+      ) {
         return false;
       }
       if (!support.supported) {
@@ -955,13 +987,24 @@ export class KvmRemoteDesktopClient {
           // Ignore close failure.
         }
       }
-      const nextDecoder = new VideoDecoder({
+      const submittedFrames: Array<{ timestampUs: number; order: number }> = [];
+      let nextDecoder!: VideoDecoder;
+      nextDecoder = new VideoDecoder({
         output: (videoFrame) => {
           try {
-            if (this.disposed || gen !== this.playbackGeneration || this.manualDisconnected || this.snapshot.connectionState === 'error') {
+            const frameOrder = this.consumeSubmittedH264Order(submittedFrames, videoFrame);
+            if (
+              this.disposed
+              || gen !== this.playbackGeneration
+              || h264Gen !== this.h264Generation
+              || nextDecoder !== this.decoder
+              || this.manualDisconnected
+              || this.snapshot.connectionState === 'error'
+              || frameOrder <= this.lastPresentedOrder
+            ) {
               return;
             }
-            this.lastPresentedOrder = Math.max(this.lastPresentedOrder, ++this.framePresentationOrder);
+            this.lastPresentedOrder = frameOrder;
             const w = videoFrame.displayWidth || videoFrame.codedWidth || this.snapshot.width;
             const h = videoFrame.displayHeight || videoFrame.codedHeight || this.snapshot.height;
             this.drawDrawableToCanvas(videoFrame, w, h);
@@ -971,7 +1014,7 @@ export class KvmRemoteDesktopClient {
           }
         },
         error: () => {
-          if (this.disposed || gen !== this.playbackGeneration) return;
+          if (this.disposed || gen !== this.playbackGeneration || h264Gen !== this.h264Generation || nextDecoder !== this.decoder) return;
           this.resetDecoder();
           this.triggerH264Fallback('decoder_failed');
         },
@@ -980,28 +1023,61 @@ export class KvmRemoteDesktopClient {
         codec,
         optimizeForLatency: true,
       });
+      this.decoderSubmittedFrames.set(nextDecoder, submittedFrames);
       this.decoder = nextDecoder;
       this.decoderCodec = codec;
       return true;
     } catch {
-      if (this.disposed || gen !== this.playbackGeneration || this.currentDrainToken !== token) return false;
+      if (this.disposed || gen !== this.playbackGeneration || h264Gen !== this.h264Generation || this.currentDrainToken !== token) return false;
       this.resetDecoder();
       this.triggerH264Fallback('decoder_failed');
       return false;
     }
   }
 
-  private decodeH264Chunk(bytes: Uint8Array, keyframe: boolean, timestampMs: number, gen: number): void {
-    if (gen !== this.playbackGeneration || !this.decoder || this.decoder.state !== 'configured') return;
+  private consumeSubmittedH264Order(
+    submittedFrames: Array<{ timestampUs: number; order: number }>,
+    videoFrame: VideoFrame,
+  ): number {
+    const ts = (videoFrame as unknown as { timestamp?: unknown }).timestamp;
+    if (typeof ts === 'number' && Number.isFinite(ts)) {
+      const idx = submittedFrames.findIndex((entry) => entry.timestampUs === ts);
+      if (idx >= 0) {
+        const matched = submittedFrames[idx]!;
+        submittedFrames.splice(0, idx + 1);
+        return matched.order;
+      }
+      return this.lastPresentedOrder;
+    }
+    return submittedFrames.shift()?.order ?? this.lastPresentedOrder;
+  }
+
+  private decodeH264Chunk(
+    bytes: Uint8Array,
+    keyframe: boolean,
+    timestampMs: number,
+    gen: number,
+    h264Gen: number,
+    order: number,
+  ): void {
+    if (gen !== this.playbackGeneration || h264Gen !== this.h264Generation || !this.decoder || this.decoder.state !== 'configured') return;
+    const timestampUs = Math.max(0, Math.round(timestampMs * 1_000));
+    const submittedFrames = this.decoderSubmittedFrames.get(this.decoder);
+    if (submittedFrames) {
+      if (submittedFrames.length >= 64) {
+        submittedFrames.shift();
+      }
+      submittedFrames.push({ timestampUs, order });
+    }
     try {
       const chunk = new EncodedVideoChunk({
         type: keyframe ? 'key' : 'delta',
-        timestamp: Math.max(0, Math.round(timestampMs * 1_000)),
+        timestamp: timestampUs,
         data: bytes,
       });
       this.decoder.decode(chunk);
     } catch {
-      if (gen !== this.playbackGeneration) return;
+      if (gen !== this.playbackGeneration || h264Gen !== this.h264Generation) return;
       this.awaitingKeyframe = true;
       this.resetDecoder();
       this.triggerH264Fallback('decoder_failed');
@@ -1021,12 +1097,13 @@ export class KvmRemoteDesktopClient {
     }
   }
 
-  private resetDecoder(): void {
-    this.playbackGeneration += 1;
+  private resetH264Decoder(): void {
+    this.h264Generation += 1;
+    this.awaitingKeyframe = true;
     this.currentDrainToken = null;
     this.activeDrainPlaybackGen = null;
+    this.activeDrainH264Gen = null;
     this.pendingDecodeQueue = [];
-    this.pendingJpegFrame = null;
     if (this.decoder) {
       try {
         if (this.decoder.state !== 'closed') this.decoder.close();
@@ -1036,6 +1113,12 @@ export class KvmRemoteDesktopClient {
       this.decoder = null;
     }
     this.decoderCodec = null;
+  }
+
+  private resetDecoder(): void {
+    this.playbackGeneration += 1;
+    this.pendingJpegFrame = null;
+    this.resetH264Decoder();
   }
 
   private drawDrawableToCanvas(

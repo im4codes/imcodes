@@ -73,8 +73,17 @@ interface KvmViewerRoute {
   userId: string;
   socket: WebSocket;
   daemonGeneration: number;
+  globalEpoch: number;
+  userRevokeEpoch: number;
   awaitingKeyframe: boolean;
   lastAuthorizedAt: number;
+}
+
+interface PendingDaemonStop {
+  serverViewerId: string;
+  clientViewerId: string;
+  socket: WebSocket;
+  daemonGeneration: number;
 }
 
 interface KvmSocketAuthEntry {
@@ -116,10 +125,13 @@ export class KvmRouter {
   private readonly cancelledPendingStarts = new WeakMap<WebSocket, Map<string, number>>();
   private readonly socketAuthCache = new WeakMap<WebSocket, Map<string, KvmSocketAuthEntry>>();
   private readonly userRevokeEpochs = new Map<string, number>();
+  private readonly latestRevalidateSeqByUser = new Map<string, number>();
   private readonly inFlightDirectAuth = new Map<string, Promise<KvmAdmissionOutcome>>();
+  private readonly pendingDaemonStops = new Set<PendingDaemonStop>();
   private currentDaemonGeneration = 0;
   private globalEpoch = 0;
   private nextControlSeq = 0;
+  private nextRevalidateSeq = 0;
   private liveCapabilities: KvmCapability[] | null = null;
   private lastState: KvmStateMessage | null = null;
   private droppedFrames = 0;
@@ -153,6 +165,11 @@ export class KvmRouter {
     this.lastState = null;
     this.liveCapabilities = null;
     this.inFlightDirectAuth.clear();
+    for (const entry of this.pendingDaemonStops) {
+      if (entry.daemonGeneration !== generation) {
+        this.pendingDaemonStops.delete(entry);
+      }
+    }
     this.clearPendingHttpRequests();
     this.clearPendingWsRequests(KVM_ERROR.OFFLINE, 'controlled node connection replaced');
     if (changed) {
@@ -166,6 +183,11 @@ export class KvmRouter {
     this.lastState = null;
     this.liveCapabilities = null;
     this.inFlightDirectAuth.clear();
+    for (const entry of this.pendingDaemonStops) {
+      if (entry.daemonGeneration === generation) {
+        this.pendingDaemonStops.delete(entry);
+      }
+    }
     this.clearPendingHttpRequests();
     this.clearPendingWsRequests(KVM_ERROR.OFFLINE, 'controlled node disconnected');
     const routes = [...this.viewersByServerId.values()];
@@ -197,13 +219,25 @@ export class KvmRouter {
     const canStopDaemon = this.hooks.daemonAvailable()
       && reason !== KVM_ERROR.OFFLINE;
     const gen = this.currentDaemonGeneration;
+    this.flushPendingDaemonStops();
+    if (!canStopDaemon) {
+      this.pendingDaemonStops.clear();
+    }
     const notifiedSockets = new Set<WebSocket>();
     for (const route of routes) {
       if (canStopDaemon && route.daemonGeneration === gen) {
-        this.hooks.sendDaemon(
+        const sent = this.hooks.sendDaemon(
           { type: KVM_MSG.STOP, viewerId: route.serverViewerId },
           gen,
         );
+        if (!sent && this.hooks.daemonAvailable() && this.hooks.daemonGeneration() === gen) {
+          this.pendingDaemonStops.add({
+            serverViewerId: route.serverViewerId,
+            clientViewerId: route.clientViewerId,
+            socket: route.socket,
+            daemonGeneration: gen,
+          });
+        }
       }
       if (notifiedSockets.has(route.socket)) continue;
       notifiedSockets.add(route.socket);
@@ -227,28 +261,69 @@ export class KvmRouter {
       }
     }
     const socketViewers = this.viewersBySocket.get(socket);
-    if (!socketViewers) return;
-    this.viewersBySocket.delete(socket);
     const canStopDaemon = this.hooks.daemonAvailable();
     const gen = this.currentDaemonGeneration;
-    for (const route of socketViewers.values()) {
-      this.viewersByServerId.delete(route.serverViewerId);
-      if (canStopDaemon && route.daemonGeneration === gen) {
-        this.hooks.sendDaemon(
-          { type: KVM_MSG.STOP, viewerId: route.serverViewerId },
-          gen,
-        );
+    if (socketViewers) {
+      this.viewersBySocket.delete(socket);
+      for (const route of socketViewers.values()) {
+        if (this.viewersByServerId.get(route.serverViewerId) === route) {
+          this.viewersByServerId.delete(route.serverViewerId);
+        }
+        if (canStopDaemon && route.daemonGeneration === gen) {
+          const sent = this.hooks.sendDaemon(
+            { type: KVM_MSG.STOP, viewerId: route.serverViewerId },
+            gen,
+          );
+          if (!sent && this.hooks.daemonAvailable() && this.hooks.daemonGeneration() === gen) {
+            this.pendingDaemonStops.add({
+              serverViewerId: route.serverViewerId,
+              clientViewerId: route.clientViewerId,
+              socket: route.socket,
+              daemonGeneration: gen,
+            });
+          }
+        }
       }
     }
+    this.flushPendingDaemonStops();
   }
 
   async revalidateUser(userId?: string): Promise<void> {
-    const targets = [...this.viewersByServerId.values()].filter(
-      (route) => !userId || route.userId === userId,
-    );
-    if (targets.length === 0) {
+    const startGlobalEpoch = this.globalEpoch;
+    const startDaemonGeneration = this.currentDaemonGeneration;
+    const targetsByUser = new Map<string, Array<{
+      route: KvmViewerRoute;
+      entrySocketEpoch: number;
+      entryGlobalEpoch: number;
+      entryUserRevokeEpoch: number;
+      entryDaemonGeneration: number;
+    }>>();
+
+    for (const route of this.viewersByServerId.values()) {
+      if (userId && route.userId !== userId) continue;
+      let list = targetsByUser.get(route.userId);
+      if (!list) {
+        list = [];
+        targetsByUser.set(route.userId, list);
+      }
+      list.push({
+        route,
+        entrySocketEpoch: this.getSocketEpoch(route.socket),
+        entryGlobalEpoch: route.globalEpoch,
+        entryUserRevokeEpoch: route.userRevokeEpoch,
+        entryDaemonGeneration: route.daemonGeneration,
+      });
+    }
+
+    if (targetsByUser.size === 0) {
       if (userId) {
+        const revalSeq = ++this.nextRevalidateSeq;
+        this.latestRevalidateSeqByUser.set(userId, revalSeq);
+        const startRevokeEpoch = this.getUserRevokeEpoch(userId);
         const outcome = await this.evaluateDirectOperatorAccess(userId, KVM_MSG.START);
+        if (this.latestRevalidateSeqByUser.get(userId) !== revalSeq) return;
+        if (this.globalEpoch !== startGlobalEpoch || this.currentDaemonGeneration !== startDaemonGeneration) return;
+        if (this.getUserRevokeEpoch(userId) !== startRevokeEpoch) return;
         if (!outcome.allowed) {
           this.bumpUserRevokeEpoch(userId);
         }
@@ -256,27 +331,69 @@ export class KvmRouter {
       return;
     }
 
-    const resultsByUser = new Map<string, KvmAdmissionOutcome>();
-    for (const route of targets) {
-      let outcome = resultsByUser.get(route.userId);
-      if (!outcome) {
-        outcome = await this.evaluateDirectOperatorAccess(route.userId, KVM_MSG.START);
-        resultsByUser.set(route.userId, outcome);
-      }
+    const checks = new Map<string, {
+      revalSeq: number;
+      startRevokeEpoch: number;
+      promise: Promise<KvmAdmissionOutcome>;
+    }>();
+    for (const uid of targetsByUser.keys()) {
+      const revalSeq = ++this.nextRevalidateSeq;
+      this.latestRevalidateSeqByUser.set(uid, revalSeq);
+      checks.set(uid, {
+        revalSeq,
+        startRevokeEpoch: this.getUserRevokeEpoch(uid),
+        promise: this.evaluateDirectOperatorAccess(uid, KVM_MSG.START),
+      });
+    }
+
+    for (const [uid, items] of targetsByUser) {
+      const check = checks.get(uid)!;
+      const outcome = await check.promise;
+      if (this.latestRevalidateSeqByUser.get(uid) !== check.revalSeq) continue;
+      if (this.globalEpoch !== startGlobalEpoch || this.currentDaemonGeneration !== startDaemonGeneration) continue;
+      if (this.getUserRevokeEpoch(uid) !== check.startRevokeEpoch) continue;
+
       if (!outcome.allowed) {
-        this.bumpUserRevokeEpoch(route.userId);
-        this.socketAuthCache.get(route.socket)?.delete(route.userId);
-        this.revokeViewerRoute(route, outcome.code);
+        this.bumpUserRevokeEpoch(uid);
+        for (const item of items) {
+          const { route } = item;
+          if (!this.isSocketInvalidated(route.socket, item.entrySocketEpoch)) {
+            this.socketAuthCache.get(route.socket)?.delete(uid);
+          }
+          if (route.daemonGeneration !== item.entryDaemonGeneration
+            || route.daemonGeneration !== this.currentDaemonGeneration
+            || route.globalEpoch !== item.entryGlobalEpoch
+            || route.userRevokeEpoch !== item.entryUserRevokeEpoch) {
+            continue;
+          }
+          const activeByServer = this.viewersByServerId.get(route.serverViewerId);
+          const activeBySocket = this.viewersBySocket.get(route.socket)?.get(route.clientViewerId);
+          if (activeByServer !== route || activeBySocket !== route) continue;
+          this.revokeViewerRoute(route, outcome.code);
+        }
       } else {
-        route.lastAuthorizedAt = Date.now();
-        this.setSocketAuthTime(
-          route.socket,
-          route.userId,
-          route.lastAuthorizedAt,
-          route.daemonGeneration,
-          this.globalEpoch,
-          this.getUserRevokeEpoch(route.userId),
-        );
+        for (const item of items) {
+          const { route } = item;
+          if (this.isSocketInvalidated(route.socket, item.entrySocketEpoch)) continue;
+          if (route.daemonGeneration !== item.entryDaemonGeneration
+            || route.daemonGeneration !== this.currentDaemonGeneration
+            || route.globalEpoch !== item.entryGlobalEpoch
+            || route.userRevokeEpoch !== item.entryUserRevokeEpoch) {
+            continue;
+          }
+          const activeByServer = this.viewersByServerId.get(route.serverViewerId);
+          const activeBySocket = this.viewersBySocket.get(route.socket)?.get(route.clientViewerId);
+          if (activeByServer !== route || activeBySocket !== route) continue;
+          route.lastAuthorizedAt = Date.now();
+          this.setSocketAuthTime(
+            route.socket,
+            uid,
+            route.lastAuthorizedAt,
+            item.entryDaemonGeneration,
+            startGlobalEpoch,
+            check.startRevokeEpoch,
+          );
+        }
       }
     }
   }
@@ -482,10 +599,41 @@ export class KvmRouter {
     }
 
     const msg = validated.value;
+    this.flushPendingDaemonStops();
     if (msg.type === KVM_MSG.STOP) {
       const socketViewers = this.viewersBySocket.get(socket);
       const route = socketViewers?.get(msg.viewerId);
       if (!route) {
+        const retryStopEntry = this.findPendingDaemonStop(socket, msg.viewerId, ctx.entryDaemonGeneration);
+        if (retryStopEntry) {
+          if (this.globalEpoch !== ctx.entryGlobalEpoch
+            || !this.hooks.daemonAvailable()
+            || this.hooks.daemonGeneration() !== retryStopEntry.daemonGeneration) {
+            this.sendStateError(socket, KVM_STREAM_STATE.STOPPED, KVM_ERROR.OFFLINE, 'controlled node is offline', msg.requestId);
+            return;
+          }
+          const serverRequestId = msg.requestId
+            ? this.trackPendingWsRequest(socket, userId, msg, msg.viewerId, retryStopEntry.daemonGeneration)
+            : undefined;
+          const sent = this.hooks.sendDaemon(
+            {
+              type: KVM_MSG.STOP,
+              viewerId: retryStopEntry.serverViewerId,
+              ...(serverRequestId ? { requestId: serverRequestId } : {}),
+            },
+            retryStopEntry.daemonGeneration,
+          );
+          if (!sent) {
+            if (serverRequestId) this.pendingWsRequests.delete(serverRequestId);
+            this.sendStateError(socket, KVM_STREAM_STATE.STOPPED, KVM_ERROR.OFFLINE, 'failed to forward kvm.stop', msg.requestId);
+            return;
+          }
+          this.pendingDaemonStops.delete(retryStopEntry);
+          if (!serverRequestId) {
+            this.sendCleanStoppedState(socket, msg.requestId);
+          }
+          return;
+        }
         const cancelledStartSeq = this.cancelledPendingStarts.get(socket)?.get(msg.viewerId);
         if (cancelledStartSeq !== undefined && cancelledStartSeq < ctx.arrivalSeq) {
           this.cancelledPendingStarts.get(socket)?.delete(msg.viewerId);
@@ -518,9 +666,14 @@ export class KvmRouter {
         this.sendStateError(socket, KVM_STREAM_STATE.STOPPED, KVM_ERROR.OFFLINE, 'controlled node is offline', msg.requestId);
         return;
       }
-      // STOP cleanup must never be blocked by pendingWsRequests capacity: if full, still send STOP without requestId.
+      // STOP cleanup must never be blocked by pendingWsRequests capacity:
+      // 1) no msg.requestId -> forward without requestId, never emit RATE_LIMITED;
+      // 2) msg.requestId + slot available -> forward with serverRequestId;
+      // 3) msg.requestId + table full -> forward without requestId and report clean STOPPED (never RATE_LIMITED).
       const generation = route.daemonGeneration;
-      const serverRequestId = this.trackPendingWsRequest(socket, userId, msg, msg.viewerId, generation);
+      const serverRequestId = msg.requestId
+        ? this.trackPendingWsRequest(socket, userId, msg, msg.viewerId, generation)
+        : undefined;
       const sent = this.hooks.sendDaemon(
         {
           type: KVM_MSG.STOP,
@@ -531,9 +684,17 @@ export class KvmRouter {
       );
       if (!sent) {
         if (serverRequestId) this.pendingWsRequests.delete(serverRequestId);
+        if (this.hooks.daemonAvailable() && this.hooks.daemonGeneration() === generation) {
+          this.pendingDaemonStops.add({
+            serverViewerId: route.serverViewerId,
+            clientViewerId: route.clientViewerId,
+            socket,
+            daemonGeneration: generation,
+          });
+        }
         this.sendStateError(socket, KVM_STREAM_STATE.STOPPED, KVM_ERROR.OFFLINE, 'failed to forward kvm.stop', msg.requestId);
       } else if (!serverRequestId) {
-        this.sendStateError(socket, KVM_STREAM_STATE.STOPPED, KVM_ERROR.RATE_LIMITED, 'KVM viewer stopped (request queue full)', msg.requestId);
+        this.sendCleanStoppedState(socket, msg.requestId);
       }
       return;
     }
@@ -574,11 +735,19 @@ export class KvmRouter {
         generation,
         ctx.entryGlobalEpoch,
         ctx.entryUserRevokeEpoch,
-      ) ?? (activeViewer && activeViewer.daemonGeneration === generation ? activeViewer.lastAuthorizedAt : 0);
+      ) ?? (
+        activeViewer
+        && activeViewer.daemonGeneration === generation
+        && activeViewer.globalEpoch === ctx.entryGlobalEpoch
+        && activeViewer.userRevokeEpoch === ctx.entryUserRevokeEpoch
+          ? activeViewer.lastAuthorizedAt
+          : 0
+      );
       if ((now - cachedAuthAt) >= HID_AUTH_RECHECK_INTERVAL_MS) {
         const outcome = await this.evaluateDirectOperatorAccessCoalesced(
           userId,
           msg.type,
+          generation,
           ctx.entryGlobalEpoch,
           ctx.entryUserRevokeEpoch,
         );
@@ -725,6 +894,8 @@ export class KvmRouter {
       const priorSnapshot = existingRoute
         ? {
             daemonGeneration: existingRoute.daemonGeneration,
+            globalEpoch: existingRoute.globalEpoch,
+            userRevokeEpoch: existingRoute.userRevokeEpoch,
             awaitingKeyframe: existingRoute.awaitingKeyframe,
             lastAuthorizedAt: existingRoute.lastAuthorizedAt,
           }
@@ -739,6 +910,8 @@ export class KvmRouter {
           userId,
           socket,
           daemonGeneration: generation,
+          globalEpoch: ctx.entryGlobalEpoch,
+          userRevokeEpoch: ctx.entryUserRevokeEpoch,
           awaitingKeyframe: true,
           lastAuthorizedAt: Date.now(),
         };
@@ -751,6 +924,8 @@ export class KvmRouter {
       } else {
         route = existingRoute;
         route.daemonGeneration = generation;
+        route.globalEpoch = ctx.entryGlobalEpoch;
+        route.userRevokeEpoch = ctx.entryUserRevokeEpoch;
         route.awaitingKeyframe = true;
         route.lastAuthorizedAt = Date.now();
       }
@@ -769,6 +944,8 @@ export class KvmRouter {
           this.deleteViewerRoute(route);
         } else if (priorSnapshot) {
           route.daemonGeneration = priorSnapshot.daemonGeneration;
+          route.globalEpoch = priorSnapshot.globalEpoch;
+          route.userRevokeEpoch = priorSnapshot.userRevokeEpoch;
           route.awaitingKeyframe = priorSnapshot.awaitingKeyframe;
           route.lastAuthorizedAt = priorSnapshot.lastAuthorizedAt;
         }
@@ -799,6 +976,7 @@ export class KvmRouter {
   }
 
   private handleDaemonState(msg: KvmStateMessage, reqId?: string): void {
+    this.flushPendingDaemonStops();
     const cleanState: KvmStateMessage = { ...msg };
     delete cleanState.requestId;
     this.lastState = cleanState;
@@ -878,10 +1056,18 @@ export class KvmRouter {
   private revokeViewerRoute(route: KvmViewerRoute, reason: KvmErrorCode): void {
     this.deleteViewerRoute(route);
     if (this.hooks.daemonAvailable() && route.daemonGeneration === this.currentDaemonGeneration) {
-      this.hooks.sendDaemon(
+      const sent = this.hooks.sendDaemon(
         { type: KVM_MSG.STOP, viewerId: route.serverViewerId },
         this.currentDaemonGeneration,
       );
+      if (!sent && this.hooks.daemonAvailable() && this.hooks.daemonGeneration() === this.currentDaemonGeneration) {
+        this.pendingDaemonStops.add({
+          serverViewerId: route.serverViewerId,
+          clientViewerId: route.clientViewerId,
+          socket: route.socket,
+          daemonGeneration: this.currentDaemonGeneration,
+        });
+      }
     }
     this.sendStateError(
       route.socket,
@@ -892,12 +1078,64 @@ export class KvmRouter {
   }
 
   private deleteViewerRoute(route: KvmViewerRoute): void {
-    this.viewersByServerId.delete(route.serverViewerId);
+    if (this.viewersByServerId.get(route.serverViewerId) === route) {
+      this.viewersByServerId.delete(route.serverViewerId);
+    }
     const map = this.viewersBySocket.get(route.socket);
-    if (map) {
+    if (map && map.get(route.clientViewerId) === route) {
       map.delete(route.clientViewerId);
       if (map.size === 0) this.viewersBySocket.delete(route.socket);
     }
+  }
+
+  private findPendingDaemonStop(
+    socket: WebSocket,
+    clientViewerId: string,
+    daemonGeneration: number,
+  ): PendingDaemonStop | null {
+    for (const entry of this.pendingDaemonStops) {
+      if (entry.socket === socket
+        && entry.clientViewerId === clientViewerId
+        && entry.daemonGeneration === daemonGeneration) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  private flushPendingDaemonStops(): void {
+    if (this.pendingDaemonStops.size === 0) return;
+    const gen = this.currentDaemonGeneration;
+    const available = this.hooks.daemonAvailable();
+    for (const entry of [...this.pendingDaemonStops]) {
+      if (entry.daemonGeneration !== gen) {
+        this.pendingDaemonStops.delete(entry);
+        continue;
+      }
+      if (!available) continue;
+      const sent = this.hooks.sendDaemon(
+        { type: KVM_MSG.STOP, viewerId: entry.serverViewerId },
+        gen,
+      );
+      if (sent) {
+        this.pendingDaemonStops.delete(entry);
+      } else {
+        break;
+      }
+    }
+  }
+
+  private sendCleanStoppedState(socket: WebSocket, requestId?: string): void {
+    if (this.droppedSockets.has(socket)) return;
+    const readyState = (socket as unknown as { readyState?: number }).readyState;
+    if (typeof readyState === 'number' && readyState !== 1) return;
+    const reply: KvmStateMessage = {
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STOPPED,
+      capabilities: this.effectiveCapabilities(),
+      ...(requestId ? { requestId } : {}),
+    };
+    this.hooks.sendBrowser(socket, reply as unknown as Record<string, unknown>);
   }
 
   private findActiveViewerForSocket(socket: WebSocket, userId: string): KvmViewerRoute | null {
@@ -1042,10 +1280,11 @@ export class KvmRouter {
   private evaluateDirectOperatorAccessCoalesced(
     userId: string,
     msgType: string,
+    daemonGeneration: number,
     globalEpoch: number,
     userRevokeEpoch: number,
   ): Promise<KvmAdmissionOutcome> {
-    const key = `${userId}:${globalEpoch}:${userRevokeEpoch}`;
+    const key = `${userId}:${daemonGeneration}:${globalEpoch}:${userRevokeEpoch}`;
     const existing = this.inFlightDirectAuth.get(key);
     if (existing) return existing;
     const promise = this.evaluateDirectOperatorAccess(userId, msgType)
