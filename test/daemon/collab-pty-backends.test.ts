@@ -123,6 +123,7 @@ import {
 } from '../../src/daemon/collab-inbound.js';
 import { registerPane, unregisterPane, weztermSendText } from '../../src/agent/wezterm.js';
 import { rustPtyHost } from '../../src/daemon/rust-pty-host.js';
+import { timelineStore } from '../../src/daemon/timeline-store.js';
 import { clearAllResend } from '../../src/daemon/transport-resend-queue.js';
 import { flushStore, removeSession, upsertSession } from '../../src/store/session-store.js';
 import type { CollabDeliverPayload } from '../../shared/cross-server-collab.js';
@@ -132,20 +133,22 @@ describe('cross-server collab Option A pre-write rollback across real tmux and r
   const createdSessions: string[] = [];
   const originalImcodesHome = process.env.IMCODES_HOME;
 
-  afterEach(() => {
+  afterEach(async () => {
     mocks.reset();
     resetCollabInboundStateForTests();
     clearAllResend();
     for (const s of createdSessions.splice(0)) {
       removeSession(s);
     }
+    await timelineStore.flushAll(5_000);
+    await flushStore();
     if (originalImcodesHome === undefined) {
       delete process.env.IMCODES_HOME;
     } else {
       process.env.IMCODES_HOME = originalImcodesHome;
     }
     for (const dir of tempDirs.splice(0)) {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
     vi.restoreAllMocks();
   });

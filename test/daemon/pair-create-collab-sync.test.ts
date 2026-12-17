@@ -27,7 +27,7 @@ import { setTaskPairDeliveryDepsForTests } from '../../src/daemon/task-pairs/del
 import { setPairIdentityRefreshDepsForTests } from '../../src/daemon/task-pairs/pair-identity-refresh.js';
 import { taskPairAutomation } from '../../src/daemon/task-pairs/scheduler.js';
 import { getTaskPairStore, setTaskPairStoreForTests, TaskPairStore } from '../../src/daemon/task-pairs/store.js';
-import { removeSession, upsertSession, type SessionRecord } from '../../src/store/session-store.js';
+import { flushStore, removeSession, upsertSession, type SessionRecord } from '../../src/store/session-store.js';
 import type { CollabListTargetsResponse } from '../../src/daemon/collab-client.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 
@@ -97,9 +97,10 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     setTaskPairStoreForTests(undefined);
     for (const ex of ALL_EXECS) removeSession(ex);
     removeSession(BRAIN);
+    await flushStore();
     resetIdentityStoreCacheForTests();
     vi.unstubAllEnvs();
-    await rm(home, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   it('publishes multi-machine 7d quota balancing, 4-scope preference hierarchy, pair whiteboard, and memory loop in supervision contracts', () => {

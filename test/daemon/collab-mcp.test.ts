@@ -94,7 +94,7 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
   const createdSessions: string[] = [];
   const originalImcodesHome = process.env.IMCODES_HOME;
 
-  afterEach(() => {
+  afterEach(async () => {
     resetCollabInboundStateForTests();
     cancelPendingCollabDrainRetry();
     clearAllResend();
@@ -102,13 +102,15 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     for (const s of createdSessions.splice(0)) {
       removeSession(s);
     }
+    await timelineStore.flushAll(5_000);
+    await flushStore();
     if (originalImcodesHome === undefined) {
       delete process.env.IMCODES_HOME;
     } else {
       process.env.IMCODES_HOME = originalImcodesHome;
     }
     for (const dir of tempDirs.splice(0)) {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
     vi.restoreAllMocks();
   });
