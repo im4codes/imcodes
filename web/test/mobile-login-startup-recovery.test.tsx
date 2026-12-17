@@ -826,7 +826,9 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
       await vi.advanceTimersByTimeAsync(100);
     });
     expect(document.getElementById('splash')).toBeNull();
-    expect(screen.getByTestId('dashboard-page')).toBeTruthy();
+    // Cached UI stays usable while credentials are unavailable; inventory must not issue anonymous requests.
+    expect(document.querySelector('.layout')).toBeTruthy();
+    expect(fetchCalls.some((call) => new URL(call.url).pathname === '/api/server')).toBe(false);
 
     // Now simulate 401 on foreground visibility resume while bgPushStop hangs -> cleanup gate failsafe must still release to LoginPage
     meExpired = true;
@@ -908,7 +910,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     // Account switch remains strictly blocked on old user's HTTP 500 push teardown failure
     expect(await screen.findByText('login.network_error', {}, { timeout: 5_000 })).toBeTruthy();
     // Old user's session stays intact under the add-account modal overlay without flipping active identity to user-new
-    expect(screen.getByTestId('dashboard-page')).toBeTruthy();
+    expect(await screen.findByTestId('dashboard-page')).toBeTruthy();
     expect(localStorage.getItem('rcc_auth')).toContain('user-old');
   }, 15_000);
 

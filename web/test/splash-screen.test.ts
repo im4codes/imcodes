@@ -59,7 +59,7 @@ describe('startup splash screen contract', () => {
     expect(splashEffect).toContain('timing.minPaintMs - elapsedMs');
     expect(splashEffect).toContain('timing.exitMs');
 
-    expect(indexHtml).toContain('html.splash-skip #splash { display: none !important; }');
+    expect(indexHtml).not.toContain('html.splash-skip #splash');
 
     // iOS WKWebContent termination recovery + Jetsam warm-launch detection inject warm restore atDocumentStart before initial load
     expect(appDelegateSource).toContain('class IMCodesBridgeViewController: CAPBridgeViewController');
@@ -116,9 +116,20 @@ describe('startup splash screen contract', () => {
     expect(handleSelectServerMatch?.[0]).not.toContain('window.location.reload()');
   });
 
+  it('uses a dynamic light mobile native surface while preserving the Mac host surface', () => {
+    const swift = readFileSync(resolve(__dirname, '../ios/App/App/AppDelegate.swift'), 'utf8');
+    const appearance = swift.slice(swift.indexOf('private func configureMacHostAppearance'), swift.indexOf('private func captureResumeSnapshotIfNeeded'));
+    expect(appearance).toContain('Self.currentMacHostFlags().isMacDesktop');
+    expect(appearance).toContain('? Self.macHostBackgroundColor');
+    expect(appearance).toContain('UIColor { traits in');
+    expect(appearance).toContain('traits.userInterfaceStyle == .dark');
+    expect(appearance).toContain('UIColor(red: 248 / 255, green: 250 / 255, blue: 252 / 255, alpha: 1)');
+    expect(appearance).toContain('targetWebView.underPageBackgroundColor = bg');
+  });
+
   it('waits for startup readiness before beginning the splash exit', () => {
     expect(appSource).toContain('The HTML splash masks JS/native startup work');
-    expect(appSource).toMatch(/if \(!nativeReady && !nativeCallback\) return/);
+    expect(appSource).toMatch(/if \(!nativeUiReady && !nativeCallback\) return/);
     expect(appSource).toMatch(/const timer = setTimeout\(startExit,\s*remainingMs\)/);
   });
 
@@ -277,8 +288,8 @@ describe('startup splash screen contract', () => {
   it('keeps the Capacitor androidBridge intact when inline scripts run in browser global scope', () => {
     const headScript = indexHtml.match(/<script>\s*([\s\S]*?)<\/script>\s*<\/head>/)?.[1] ?? '';
     const bodyScript = indexHtml.match(/<div id="splash">[\s\S]*?<\/div>\s*<script>\s*([\s\S]*?)<\/script>/)?.[1] ?? '';
-    expect(headScript).toContain('splash-skip');
-    expect(bodyScript).toContain("getElementById('splash')");
+    expect(headScript).not.toContain('splash-skip');
+    expect(bodyScript).toBe('');
 
     function runGlobalScripts(warmRestore: boolean) {
       const classes = new Set<string>();
@@ -346,22 +357,21 @@ describe('startup splash screen contract', () => {
     expect((warmRestore.sandbox.androidBridge as { postMessage: () => string }).postMessage()).toBe('native bridge intact');
     expect(warmRestore.unexpectedGlobals).toEqual([]);
     expect(warmRestore.consumePending).toBe(false);
-    expect(warmRestore.classes.has('splash-skip')).toBe(true);
-    expect(warmRestore.dataset.imcodesSplashSkip).toBe('1');
+    expect(warmRestore.classes.has('splash-skip')).toBe(false);
+    expect(warmRestore.dataset.imcodesSplashSkip).toBeUndefined();
     expect(warmRestore.sandbox.__imcodesSplashWarmRestore).toBe(true);
-    expect(warmRestore.splashRemoved).toBe(true);
+    expect(warmRestore.splashRemoved).toBe(false);
   });
 
-  it('hides and removes #splash synchronously before first paint for warm restores, reloads, and non-mobile shells without breaking Android single-consume bridge', async () => {
+  it('retains the logo before UI commit on every entry while preserving warm restore timing', async () => {
     const { resolveSplashExitTiming } = await import('../src/html-splash.js');
     const headScriptMatch = indexHtml.match(/<script>\s*([\s\S]*?)<\/script>\s*<\/head>/);
     const bodyScriptMatch = indexHtml.match(/<div id="splash">[\s\S]*?<\/div>\s*<script>\s*([\s\S]*?)<\/script>/);
     const headScript = headScriptMatch?.[1] ?? '';
     const bodyScript = bodyScriptMatch?.[1] ?? '';
-    expect(headScript).toContain('splash-skip');
-    expect(bodyScript).toContain("getElementById('splash')");
-    expect(indexHtml.indexOf('html.splash-skip #splash')).toBeLessThan(indexHtml.indexOf('<div id="splash">'));
-    expect(indexHtml.indexOf(bodyScript)).toBeLessThan(indexHtml.indexOf('/src/main.tsx'));
+    expect(headScript).not.toContain('splash-skip');
+    expect(bodyScript).toBe('');
+    expect(indexHtml).not.toContain('splashEl.remove');
 
     function runPrePaintScripts(opts: {
       isNativeCap?: boolean;
@@ -463,11 +473,11 @@ describe('startup splash screen contract', () => {
     expect(coldMobile.splashRemoved).toBe(false);
     expect(coldMobile.datasetSkip).toBeUndefined();
 
-    // 2. iOS Jetsam / WebContent warm restore -> 0ms pre-paint skip & remove before main.tsx
+    // 2. iOS Jetsam recovery retains the cover and carries immediate-exit timing to App.
     const iosWarm = runPrePaintScripts({ isNativeCap: true, warmRestore: true, navType: 'navigate' });
-    expect(iosWarm.skipped).toBe(true);
-    expect(iosWarm.splashRemoved).toBe(true);
-    expect(iosWarm.datasetSkip).toBe('1');
+    expect(iosWarm.skipped).toBe(false);
+    expect(iosWarm.splashRemoved).toBe(false);
+    expect(iosWarm.datasetSkip).toBeUndefined();
     expect(iosWarm.fakeWindow.__imcodesSplashWarmRestore).toBe(true);
     expect(resolveSplashExitTiming({
       isNativeMobile: true,
@@ -478,8 +488,8 @@ describe('startup splash screen contract', () => {
 
     // 3. Android single-consume SplashBridge -> cached so html-splash.ts also sees warm restore (no 2000ms race!)
     const androidWarm = runPrePaintScripts({ isNativeCap: true, androidConsumeOnce: true, navType: 'navigate' });
-    expect(androidWarm.skipped).toBe(true);
-    expect(androidWarm.splashRemoved).toBe(true);
+    expect(androidWarm.skipped).toBe(false);
+    expect(androidWarm.splashRemoved).toBe(false);
     expect(androidWarm.androidPending).toBe(false);
     expect(androidWarm.fakeWindow.__imcodesSplashWarmRestore).toBe(true);
     expect(resolveSplashExitTiming({
@@ -488,25 +498,25 @@ describe('startup splash screen contract', () => {
       doc: androidWarm.fakeDocument as never,
     })).toEqual({ minPaintMs: 0, exitMs: 0, immediate: true });
 
-    // 4. Mobile intra-session reload & navigation reload -> skip immediately
+    // 4. Reloads retain the cover until UI commits.
     const sessionReload = runPrePaintScripts({ isNativeCap: true, sessionColdBooted: '1', navType: 'navigate' });
-    expect(sessionReload.skipped).toBe(true);
-    expect(sessionReload.splashRemoved).toBe(true);
+    expect(sessionReload.skipped).toBe(false);
+    expect(sessionReload.splashRemoved).toBe(false);
     const navReload = runPrePaintScripts({ isNativeCap: true, navType: 'reload' });
-    expect(navReload.skipped).toBe(true);
-    expect(navReload.splashRemoved).toBe(true);
+    expect(navReload.skipped).toBe(false);
+    expect(navReload.splashRemoved).toBe(false);
 
-    // 5. Web browser, Mac Desktop, Electron PC App -> skip immediately before first paint
-    expect(runPrePaintScripts({ isNativeCap: false }).splashRemoved).toBe(true);
-    expect(runPrePaintScripts({ isNativeCap: true, isMacDesktop: true }).splashRemoved).toBe(true);
-    expect(runPrePaintScripts({ isNativeCap: false, imcodesDesktop: true }).splashRemoved).toBe(true);
+    // 5. Desktop entries also retain the cover before UI commits.
+    expect(runPrePaintScripts({ isNativeCap: false }).splashRemoved).toBe(false);
+    expect(runPrePaintScripts({ isNativeCap: true, isMacDesktop: true }).splashRemoved).toBe(false);
+    expect(runPrePaintScripts({ isNativeCap: false, imcodesDesktop: true }).splashRemoved).toBe(false);
 
     // 6. Restricted storage/dataset getters -> never throw, degrade gracefully
     const restrictedCold = runPrePaintScripts({ isNativeCap: true, throwStorage: true, throwDataset: true });
     expect(restrictedCold.skipped).toBe(false);
     expect(restrictedCold.splashRemoved).toBe(false);
     const restrictedWarm = runPrePaintScripts({ isNativeCap: true, warmRestore: true, throwStorage: true, throwDataset: true });
-    expect(restrictedWarm.skipped).toBe(true);
-    expect(restrictedWarm.splashRemoved).toBe(true);
+    expect(restrictedWarm.skipped).toBe(false);
+    expect(restrictedWarm.splashRemoved).toBe(false);
   });
 });

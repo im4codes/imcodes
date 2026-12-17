@@ -65,6 +65,7 @@ vi.mock('../src/api.js', async () => {
 });
 
 vi.mock('../src/native.js', () => ({
+  getCachedServerUrlSync: () => localStorage.getItem('deck_server_url'),
   clearServerUrl: async () => undefined,
   getServerUrl: async () => null,
   isNative: () => false,

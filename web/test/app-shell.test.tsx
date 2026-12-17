@@ -296,6 +296,7 @@ vi.mock('../src/api.js', () => {
 vi.mock('../src/native.js', () => ({
   clearServerUrl: (...args: unknown[]) => clearServerUrlMock(...args),
   getServerUrl: (...args: unknown[]) => getServerUrlMock(...args),
+  getCachedServerUrlSync: () => localStorage.getItem('deck_server_url'),
   isNative: vi.fn(() => nativeState.value),
 }));
 
@@ -2084,11 +2085,19 @@ beforeEach(() => {
   clearServerUrlMock.mockResolvedValue(undefined);
   configureApiKeyMock.mockReset();
   getAuthKeyMock.mockReset();
-  getAuthKeyMock.mockResolvedValue(null);
+  // Authenticated native fixtures must include a credential, just like a real saved account.
+  getAuthKeyMock.mockImplementation(async (serverUrl?: string) => {
+    const raw = localStorage.getItem('rcc_auth');
+    const auth = raw ? JSON.parse(raw) as { baseUrl?: string; userId?: string } : null;
+    return auth?.userId && auth.baseUrl === serverUrl ? 'native-cached-test-key' : null;
+  });
   getAuthKeyIdMock.mockReset();
   getAuthKeyIdMock.mockResolvedValue(null);
   getServerUrlMock.mockReset();
-  getServerUrlMock.mockResolvedValue(null);
+  getServerUrlMock.mockImplementation(async () => {
+    const raw = localStorage.getItem('rcc_auth');
+    return raw ? (JSON.parse(raw) as { baseUrl?: string }).baseUrl ?? null : null;
+  });
   initializeServerScopedAuthMock.mockReset();
   initializeServerScopedAuthMock.mockResolvedValue(undefined);
   listManagedSharesForServerMock.mockReset();
@@ -3209,7 +3218,7 @@ describe('App shell', () => {
     nativeState.value = true;
     getServerUrlMock.mockResolvedValue('https://old-server.example');
     getAuthKeyMock.mockImplementation(async (serverUrl?: string) => (
-      serverUrl === 'https://new-server.example' ? 'new-server-key' : null
+      serverUrl === 'https://new-server.example' ? 'new-server-key' : 'old-server-key'
     ));
     localStorage.setItem('rcc_auth', JSON.stringify({
       userId: 'old-user',
@@ -17491,7 +17500,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       fireEvent.click(quickConnectBtns[quickConnectBtns.length - 1]!);
       expect(openSpy).not.toHaveBeenCalled();
 
-      const overlay = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+      const overlay = await waitFor(() => {
+        const element = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+        expect(element).not.toBeNull();
+        return element;
+      });
       expect(overlay).toBeTruthy();
       expect(Number(overlay.style.zIndex)).toBeGreaterThanOrEqual(20000);
       expect(window.location.pathname).toBe('/');
@@ -17505,7 +17518,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       const wall = await screen.findByTestId('remote-desktop-wall');
       fireEvent.click(screen.getByRole('button', { name: 'remote-desktop-wall-connect-by-id' }));
       expect(openSpy).not.toHaveBeenCalled();
-      const wallOverlay = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+      const wallOverlay = await waitFor(() => {
+        const element = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+        expect(element).not.toBeNull();
+        return element;
+      });
       expect(wallOverlay).toBeTruthy();
       expect(Number(wallOverlay.style.zIndex)).toBeGreaterThan(Number((wall as HTMLElement).style.zIndex || 7000));
       fireEvent.click(wallOverlay.querySelector('.remote-desktop-guest-exit') as HTMLButtonElement);
@@ -17521,7 +17538,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       const panelFloating = panelConnectBtn.closest('.floating-panel') as HTMLElement | null;
       fireEvent.click(panelConnectBtn);
       expect(openSpy).not.toHaveBeenCalled();
-      const panelOverlay = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+      const panelOverlay = await waitFor(() => {
+        const element = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+        expect(element).not.toBeNull();
+        return element;
+      });
       expect(panelOverlay).toBeTruthy();
       if (panelFloating?.style.zIndex) {
         expect(Number(panelOverlay.style.zIndex)).toBeGreaterThan(Number(panelFloating.style.zIndex));
@@ -17579,7 +17600,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => expect(wsInstances.length).toBe(1));
       const quickBtns1 = await screen.findAllByTestId('controlled-node-quick-connect-by-id');
       fireEvent.click(quickBtns1[quickBtns1.length - 1]!);
-      const overlay1 = view1.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+      const overlay1 = await waitFor(() => {
+        const element = view1.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+        expect(element).not.toBeNull();
+        return element;
+      });
       fireEvent.input(overlay1.querySelector('input[inputmode="numeric"]') as HTMLInputElement, { target: { value: '5987654321' } });
       fireEvent.input(overlay1.querySelector('input[type="password"]') as HTMLInputElement, { target: { value: 'secret-password-123' } });
       fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
@@ -17608,7 +17633,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => expect(wsInstances.length).toBeGreaterThan(wsBeforeView2));
       const quickBtns2 = await screen.findAllByTestId('controlled-node-quick-connect-by-id');
       fireEvent.click(quickBtns2[quickBtns2.length - 1]!);
-      const overlay2 = view2.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+      const overlay2 = await waitFor(() => {
+        const element = view2.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+        expect(element).not.toBeNull();
+        return element;
+      });
       fireEvent.input(overlay2.querySelector('input[inputmode="numeric"]') as HTMLInputElement, { target: { value: '5123456789' } });
       fireEvent.input(overlay2.querySelector('input[type="password"]') as HTMLInputElement, { target: { value: 'secret-password-123' } });
       fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
@@ -17639,7 +17668,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => expect(wsInstances.length).toBeGreaterThan(wsBeforeView3));
       const quickBtns3 = await screen.findAllByTestId('controlled-node-quick-connect-by-id');
       fireEvent.click(quickBtns3[quickBtns3.length - 1]!);
-      const overlay3 = view3.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+      const overlay3 = await waitFor(() => {
+        const element = view3.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+        expect(element).not.toBeNull();
+        return element;
+      });
       fireEvent.input(overlay3.querySelector('input[inputmode="numeric"]') as HTMLInputElement, { target: { value: '5123456789' } });
       fireEvent.input(overlay3.querySelector('input[type="password"]') as HTMLInputElement, { target: { value: 'secret-password-123' } });
       fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
@@ -22424,7 +22457,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       // 2d) Connect by ID floats above elevated AI Desk and closes back to AI Desk.
       const cnBeforeGuestZ = Number(screen.getByTestId('floating-panel-controlled-nodes').style.zIndex);
       fireEvent.click(screen.getByText('controlled-nodes-connect-by-id'));
-      const guestOverlay = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+      const guestOverlay = await waitFor(() => {
+        const element = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+        expect(element).not.toBeNull();
+        return element;
+      });
       expect(guestOverlay).toBeTruthy();
       expect(Number(guestOverlay.style.zIndex)).toBeGreaterThan(cnBeforeGuestZ);
       fireEvent.click(guestOverlay.querySelector('.remote-desktop-guest-exit') as HTMLButtonElement);
@@ -22502,7 +22539,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     await waitFor(() => expect(Number((wall as HTMLElement).style.zIndex)).toBeGreaterThan(aiDeskZ()));
 
     fireEvent.click(screen.getByText('controlled-nodes-connect-by-id'));
-    const guestOverlay = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+    const guestOverlay = await waitFor(() => {
+        const element = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+        expect(element).not.toBeNull();
+        return element;
+      });
     expect(guestOverlay).toBeTruthy();
     expect(Number(guestOverlay.style.zIndex)).toBeGreaterThan(Number((wall as HTMLElement).style.zIndex));
   }, 20_000);
@@ -27434,6 +27475,46 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 15000);
 
+  it('commits cached native UI before removing a warm logo while Preferences is still pending', async () => {
+    nativeState.value = true;
+    localStorage.setItem('deck_server_url', 'https://native.example.com');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    writeCachedServerSessions('srv-1', [{ name: 'deck_alpha_brain', project: 'Alpha', role: 'brain', agentType: 'codex-sdk', state: 'idle' } as any]);
+    let resolveUrl!: (url: string) => void;
+    getServerUrlMock.mockImplementation(() => new Promise<string>((resolve) => { resolveUrl = resolve; }));
+    (window as Window & { __imcodesSplashWarmRestore?: boolean }).__imcodesSplashWarmRestore = true;
+    const splash = document.createElement('div');
+    splash.id = 'splash';
+    document.body.appendChild(splash);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    let childrenAtRemoval = 0;
+    const originalRemove = splash.remove.bind(splash);
+    splash.remove = () => { childrenAtRemoval = container.childElementCount; originalRemove(); };
+    vi.useFakeTimers();
+    const { App } = await importApp();
+    const view = render(<App />, { container });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(container.childElementCount).toBeGreaterThan(0);
+      expect(document.getElementById('splash')).toBeNull();
+      expect(childrenAtRemoval).toBeGreaterThan(0);
+      expect(getAuthKeyMock).not.toHaveBeenCalled();
+      expect(configureApiKeyMock).not.toHaveBeenCalled();
+      expect(apiFetchMock.mock.calls.filter(([path]) => path === '/api/server')).toHaveLength(0);
+      expect(wsInstances).toHaveLength(0);
+      view.unmount();
+      await act(async () => { resolveUrl('https://native.example.com'); await Promise.resolve(); });
+      expect(getAuthKeyMock).not.toHaveBeenCalled();
+    } finally {
+      view.unmount(); container.remove(); splash.remove();
+      delete (window as Window & { __imcodesSplashWarmRestore?: boolean }).__imcodesSplashWarmRestore;
+      vi.useRealTimers();
+    }
+  }, 15000);
+
   it('removes the HTML splash immediately (0ms) on desktop Web when nativeReady is already true', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     const splash = document.createElement('div');
@@ -27528,6 +27609,23 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       splash.remove();
       nativeState.value = false;
     }
+  }, 15000);
+
+  it('clears cached identity when the native credential is missing without opening a socket', async () => {
+    nativeState.value = true;
+    localStorage.setItem('deck_server_url', 'https://native.example.com');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue(null);
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      expect(await screen.findByRole('button', { name: 'login-page' })).toBeTruthy();
+      expect(localStorage.getItem('rcc_auth')).toBeNull();
+      expect(configureApiKeyMock).not.toHaveBeenCalled();
+      expect(clearApiKeyMock).toHaveBeenCalled();
+      expect(wsInstances).toHaveLength(0);
+    } finally { view.unmount(); }
   }, 15000);
 
   it('clears stale native auth and lands on LoginPage when startup /me returns 401', async () => {

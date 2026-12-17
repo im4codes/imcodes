@@ -57,9 +57,11 @@ const AUTH_SCOPE_MIGRATION_COMPLETE = 'deck_auth_scope_migration_complete_v1';
  */
 export async function initializeServerScopedAuth(serverUrl?: string | null): Promise<void> {
   let drainTarget: string | null | undefined = serverUrl;
+  let alreadyMigrated = false;
   try {
     const completeRes = await readStoredValueWithStatus(AUTH_SCOPE_MIGRATION_COMPLETE);
-    if (completeRes.status === 'unavailable' || completeRes.value) return;
+    alreadyMigrated = completeRes.status === 'ok' && Boolean(completeRes.value);
+    if (completeRes.status === 'unavailable' || alreadyMigrated) return;
 
     const ownerRes = await readStoredValueWithStatus(AUTH_SCOPE_MIGRATION_OWNER);
     if (ownerRes.status === 'unavailable') return;
@@ -99,7 +101,13 @@ export async function initializeServerScopedAuth(serverUrl?: string | null): Pro
     await removeStoredValue(AUTH_SCOPE_MIGRATION_OWNER);
   } finally {
     if (drainTarget) {
-      await drainPendingAccountCleanups(drainTarget).catch(() => {});
+      if (alreadyMigrated) {
+        // Postpone recovery housekeeping until the startup credential read can run.
+        const target = drainTarget;
+        setTimeout(() => { void drainPendingAccountCleanups(target).catch(() => {}); }, 0);
+      } else {
+        await drainPendingAccountCleanups(drainTarget).catch(() => {});
+      }
     }
   }
 }

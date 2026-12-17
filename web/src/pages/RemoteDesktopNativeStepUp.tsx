@@ -6,7 +6,8 @@ import {
   normalizeCredentialOptions,
 } from '../api/remote-desktop-access.js';
 
-export const REMOTE_DESKTOP_NATIVE_STEP_UP_PATH = '/remote-desktop/native-step-up';
+import { REMOTE_DESKTOP_NATIVE_STEP_UP_PATH } from '@shared/remote-desktop-access.js';
+export { REMOTE_DESKTOP_NATIVE_STEP_UP_PATH };
 
 const CHALLENGE_ID_RE = /^[A-Za-z0-9_-]{43}$/;
 

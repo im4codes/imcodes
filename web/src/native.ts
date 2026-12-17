@@ -116,6 +116,11 @@ export async function getServerUrlWithStatus(
   }
 }
 
+/** Synchronous mirror for the first UI frame; never supplies credentials. */
+export function getCachedServerUrlSync(): string | null {
+  return normalizeServerUrl(readLocalStorageValue(PREFS_SERVER_URL_KEY));
+}
+
 /** Returns null on native when no URL has been saved yet (first launch). */
 export async function getServerUrl(): Promise<string | null> {
   const res = await getServerUrlWithStatus();

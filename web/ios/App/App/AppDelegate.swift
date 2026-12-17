@@ -641,7 +641,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     private func configureMacHostAppearance(webView: WKWebView? = nil) {
-        let bg = Self.macHostBackgroundColor
+        let bg: UIColor = Self.currentMacHostFlags().isMacDesktop
+            ? Self.macHostBackgroundColor
+            : UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? Self.macHostBackgroundColor
+                    : UIColor(red: 248 / 255, green: 250 / 255, blue: 252 / 255, alpha: 1)
+            }
         window?.backgroundColor = bg
         if let rootVC = window?.rootViewController {
             rootVC.view.backgroundColor = bg

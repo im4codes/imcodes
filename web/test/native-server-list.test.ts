@@ -31,6 +31,19 @@ describe('native server URL list', () => {
     vi.stubGlobal('Capacitor', { isNativePlatform: () => true });
   });
 
+  it('reads a normalized cached URL synchronously and safely handles restricted storage', async () => {
+    const { getCachedServerUrlSync } = await import('../src/native.js');
+    for (const [raw, expected] of [
+      [' https://CACHE.example/ ', 'https://cache.example'],
+      ['invalid', null], ['', null], ['http://untrusted.example', null],
+    ]) {
+      localStorage.setItem('deck_server_url', raw!);
+      expect(getCachedServerUrlSync()).toBe(expected);
+    }
+    const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('restricted'); });
+    try { expect(getCachedServerUrlSync()).toBeNull(); } finally { read.mockRestore(); }
+  });
+
   it('merges the built-in relay, current server, saved list, and local mirror', async () => {
     const { DEFAULT_SERVER_URL, getServerList } = await import('../src/native.js');
     preferenceState.store.set('deck_server_url', 'https://current.example/');

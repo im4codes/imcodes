@@ -1,12 +1,6 @@
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import en from './locales/en.json';
-import zhCN from './locales/zh-CN.json';
-import zhTW from './locales/zh-TW.json';
-import es from './locales/es.json';
-import ru from './locales/ru.json';
-import ja from './locales/ja.json';
-import ko from './locales/ko.json';
 import { systemLanguagesOf, UI_LOCALE_FOLLOW_SYSTEM, uiLocaleFromPreference } from '@shared/ui-locale.js';
 import { installTranslationCache } from './translation-cache.js';
 import {
@@ -26,7 +20,7 @@ const savedLang = (() => {
   try { return localStorage.getItem(UI_LANG_STORAGE_KEY) ?? undefined; } catch { return undefined; }
 })();
 
-const initialUiLocale = uiLocaleFromPreference(
+export const initialUiLocale = uiLocaleFromPreference(
   savedLang,
   systemLanguagesOf(typeof navigator === 'undefined' ? null : navigator),
 );
@@ -36,17 +30,48 @@ i18n
   .init({
     resources: {
       en: { translation: en },
-      'zh-CN': { translation: zhCN },
-      'zh-TW': { translation: zhTW },
-      es: { translation: es },
-      ru: { translation: ru },
-      ja: { translation: ja },
-      ko: { translation: ko },
     },
     lng: initialUiLocale,
     fallbackLng: 'en',
     interpolation: { escapeValue: false },
   });
+
+const localeLoaders: Record<string, () => Promise<{ default: typeof en }>> = {
+  'zh-CN': () => import('./locales/zh-CN.json'),
+  'zh-TW': () => import('./locales/zh-TW.json'),
+  es: () => import('./locales/es.json'),
+  ru: () => import('./locales/ru.json'),
+  ja: () => import('./locales/ja.json'),
+  ko: () => import('./locales/ko.json'),
+};
+const pendingLocales = new Map<string, Promise<void>>();
+
+export function ensureLocaleLoaded(lng: string): Promise<void> {
+  if (i18n.hasResourceBundle(lng, 'translation')) return Promise.resolve();
+  const loader = Object.prototype.hasOwnProperty.call(localeLoaders, lng) ? localeLoaders[lng] : undefined;
+  if (!loader) return Promise.resolve();
+  const pending = pendingLocales.get(lng);
+  if (pending) return pending;
+  const loading = loader().then(({ default: translation }) => {
+    i18n.addResourceBundle(lng, 'translation', translation);
+  }).finally(() => pendingLocales.delete(lng));
+  pendingLocales.set(lng, loading);
+  return loading;
+}
+
+// Every caller, including settings and cross-window/system changes, uses the
+// same load-before-switch boundary. Latest requested language wins slow imports.
+const changeLanguage = i18n.changeLanguage.bind(i18n);
+let languageRequest = 0;
+i18n.changeLanguage = (lng, callback) => {
+  const request = ++languageRequest;
+  if (!lng || i18n.hasResourceBundle(lng, 'translation')) return changeLanguage(lng, callback);
+  return ensureLocaleLoaded(lng).catch(() => {}).then(() => {
+    if (request !== languageRequest) return i18n.t.bind(i18n);
+    return changeLanguage(i18n.hasResourceBundle(lng, 'translation') ? lng : 'en', callback);
+  });
+};
+export const initialLocaleReady = i18n.changeLanguage(initialUiLocale);
 
 enterprisePlugin.registerI18n?.(i18n);
 installTranslationCache(i18n);
@@ -65,9 +90,8 @@ export function syncSystemLanguageOnChange(): void {
   try {
     if (readStoredUiLocalePreference() !== UI_LOCALE_FOLLOW_SYSTEM) return;
     const detected = detectUiLanguage();
-    if (i18n.language !== detected) {
-      void i18n.changeLanguage(detected);
-    }
+    // Also cancel an outstanding import when the resolved language is unchanged.
+    void i18n.changeLanguage(detected);
   } catch {
     // Ignore restricted window/storage environments.
   }
@@ -77,7 +101,7 @@ export function syncLanguagePreferenceFromStorage(e: StorageEvent): void {
   try {
     if (e.key !== null && e.key !== UI_LANG_STORAGE_KEY) return;
     const nextPref = resolveUiLocalePreferenceFromStorageEvent(e);
-    applyUiLocalePreference(nextPref, i18n, { persist: false, forceChange: false });
+    applyUiLocalePreference(nextPref, i18n, { persist: false, forceChange: true });
   } catch {
     // Ignore restricted window/storage environments.
   }

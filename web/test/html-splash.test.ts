@@ -269,7 +269,7 @@ describe('resolveSplashExitTiming', () => {
     });
   });
 
-  it('returns 0ms immediate exit when pre-paint index.html already marked imcodesSplashSkip=1 or splash-skip', () => {
+  it('keeps legacy splash-skip markers compatible with immediate post-commit exit', () => {
     const storage = createMemoryStorage();
     const withDataset = resolveSplashExitTiming({
       isNativeMobile: true,

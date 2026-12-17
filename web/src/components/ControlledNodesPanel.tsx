@@ -104,7 +104,7 @@ import { useMachines } from '../hooks/useMachines.js';
 import { isNative } from '../native.js';
 import { ShareSessionDialog } from './ShareSessionDialog.js';
 import { LinuxDesktopManualInstallDialog } from './LinuxDesktopManualInstallDialog.js';
-import { RemoteDesktopGuestAccess } from './RemoteDesktopGuestAccess.js';
+import { RemoteDesktopGuestAccess } from './remote-desktop-guest-lazy.js';
 import { REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY } from '@shared/remote-desktop-install.js';
 import type { MachineListItem } from '../api/machines.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';

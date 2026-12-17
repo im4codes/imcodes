@@ -6,6 +6,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
 import { GLOBAL_TASK_MODE_MSG } from '@shared/global-task-mode.js';
 
+// These native routing fixtures represent a signed-in device with a saved key.
+vi.mock('../src/biometric-auth.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/biometric-auth.js')>(),
+  getAuthKey: vi.fn(async () => 'native-routing-test-key'),
+}));
+
 const {
   nativeState,
   wsInstances,
@@ -126,6 +132,7 @@ vi.mock('@capacitor/status-bar', () => ({ StatusBar: { setStyle: vi.fn(), setBac
 vi.mock('@capacitor/splash-screen', () => ({ SplashScreen: { hide: vi.fn() } }));
 
 vi.mock('../src/native.js', () => ({
+  getCachedServerUrlSync: () => localStorage.getItem('deck_server_url'),
   clearServerUrl: vi.fn(async () => { nativeState.serverUrl = null; }),
   getServerUrl: vi.fn(async () => nativeState.serverUrl),
   isNative: vi.fn(() => nativeState.isNative),

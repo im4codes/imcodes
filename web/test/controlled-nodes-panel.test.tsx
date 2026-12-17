@@ -2463,8 +2463,11 @@ it('opens connect-by-id and saved remote devices in-app without window.open on m
   });
   fireEvent.click(fallbackSaved);
   expect(openSpy).not.toHaveBeenCalled();
-  const overlay = document.body.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
-  expect(overlay).not.toBeNull();
+  const overlay = await waitFor(() => {
+    const element = document.body.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+    expect(element).not.toBeNull();
+    return element;
+  });
   const idInput = overlay.querySelector('input[inputmode="numeric"]') as HTMLInputElement;
   expect(idInput.value).toBe('5123456789');
 

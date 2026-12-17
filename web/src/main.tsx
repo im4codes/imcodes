@@ -1,16 +1,6 @@
 import { render } from 'preact';
 import { marked } from 'marked';
 import { App } from './app.js';
-import { CloudDocsPanel } from './components/CloudDocsPanel.js';
-import { DownloadTransferCenter } from './components/DownloadTransferCenter.js';
-import { MachineTerminalStandalone } from './components/MachineTerminalStandalone.js';
-import { RemoteDesktopStandalone } from './components/RemoteDesktopStandalone.js';
-import { RemoteDesktopWallStandalone } from './components/RemoteDesktopWallStandalone.js';
-import { RemoteDesktopGuestAccess } from './components/RemoteDesktopGuestAccess.js';
-import {
-  REMOTE_DESKTOP_NATIVE_STEP_UP_PATH,
-  RemoteDesktopNativeStepUp,
-} from './pages/RemoteDesktopNativeStepUp.js';
 import { applyNativePlatformClasses, NATIVE_HOST_EVENT } from './native-platform.js';
 import { initGlobalFontScale } from './global-font.js';
 import { initAppTheme } from './theme.js';
@@ -32,7 +22,9 @@ import './styles.css';
 import './styles-light.css';
 import 'katex/dist/katex.min.css';
 import './components/global-task-mode-brief.css';
-import './i18n/index.js';
+import { initialLocaleReady } from './i18n/index.js';
+import { dismissHtmlSplashForDirectEntry } from './html-splash.js';
+import { REMOTE_DESKTOP_NATIVE_STEP_UP_PATH } from '@shared/remote-desktop-access.js';
 // Bundled programmer webfonts (OFL 1.1). JetBrains Mono is the default;
 // Cascadia Mono is available in the chat font picker even when it is not
 // installed on the user's machine. Only regular + bold weights are loaded
@@ -78,50 +70,65 @@ const remoteDesktopGuestEntry = window.__IMCODES_REMOTE_DESKTOP_INVITE_REQUESTED
   || window.location.pathname === '/remote-desktop/access';
 const cloudDocsStandaloneEntry = isCloudDocsStandaloneWindow();
 const machineTerminalParams = readMachineTerminalWindowParams();
-if (remoteDesktopNativeStepUpEntry) {
-  render(<RemoteDesktopNativeStepUp />, document.getElementById('app')!);
-} else if (remoteDesktopGuestEntry) {
-  document.documentElement.classList.add('remote-desktop-standalone-root');
-  render(
-    <RemoteDesktopGuestAccess bootstrap={window.__IMCODES_REMOTE_DESKTOP_INVITE_BOOTSTRAP__} />,
-    document.getElementById('app')!,
-  );
-} else if (remoteDesktopServerId || remoteDesktopWallEntry) {
-  hydrateStandaloneAuthFromStorage();
-  document.documentElement.classList.add('remote-desktop-standalone-root');
-  render(
-    remoteDesktopWallEntry
-      ? <RemoteDesktopWallStandalone />
-      : <RemoteDesktopStandalone serverId={remoteDesktopServerId!} />,
-    document.getElementById('app')!,
-  );
-} else if (cloudDocsStandaloneEntry) {
-  hydrateStandaloneAuthFromStorage();
-  const cloudDocsParams = readCloudDocsWindowParams();
-  document.documentElement.classList.add('cloud-docs-standalone-root');
-  render(
-    <>
-      <CloudDocsPanel
-        standalone
-        initialTab={cloudDocsParams.tab}
-        initialFolderId={cloudDocsParams.folderId ?? null}
-        initialDocId={cloudDocsParams.docId ?? null}
-      />
-      <DownloadTransferCenter />
-    </>,
-    document.getElementById('app')!,
-  );
-} else if (machineTerminalParams) {
-  hydrateStandaloneAuthFromStorage();
-  document.documentElement.classList.add('machine-terminal-standalone-root');
-  render(
-    <MachineTerminalStandalone
-      serverId={machineTerminalParams.serverId}
-      initialShell={machineTerminalParams.shell}
-      accountUserId={machineTerminalParams.accountUserId}
-    />,
-    document.getElementById('app')!,
-  );
-} else {
-  render(<App />, document.getElementById('app')!);
+async function mountApp(): Promise<void> {
+  await initialLocaleReady;
+  if (remoteDesktopNativeStepUpEntry) {
+    const { RemoteDesktopNativeStepUp } = await import('./pages/RemoteDesktopNativeStepUp.js');
+    render(<RemoteDesktopNativeStepUp />, document.getElementById('app')!);
+  } else if (remoteDesktopGuestEntry) {
+    const { RemoteDesktopGuestAccess } = await import('./components/RemoteDesktopGuestAccess.js');
+    document.documentElement.classList.add('remote-desktop-standalone-root');
+    render(
+      <RemoteDesktopGuestAccess bootstrap={window.__IMCODES_REMOTE_DESKTOP_INVITE_BOOTSTRAP__} />,
+      document.getElementById('app')!,
+    );
+  } else if (remoteDesktopServerId || remoteDesktopWallEntry) {
+    const Entry = remoteDesktopWallEntry
+      ? (await import('./components/RemoteDesktopWallStandalone.js')).RemoteDesktopWallStandalone
+      : (await import('./components/RemoteDesktopStandalone.js')).RemoteDesktopStandalone;
+    hydrateStandaloneAuthFromStorage();
+    document.documentElement.classList.add('remote-desktop-standalone-root');
+    render(
+      <Entry serverId={remoteDesktopServerId!} />,
+      document.getElementById('app')!,
+    );
+  } else if (cloudDocsStandaloneEntry) {
+    const [{ CloudDocsPanel }, { DownloadTransferCenter }] = await Promise.all([
+      import('./components/CloudDocsPanel.js'), import('./components/DownloadTransferCenter.js'),
+    ]);
+    hydrateStandaloneAuthFromStorage();
+    const cloudDocsParams = readCloudDocsWindowParams();
+    document.documentElement.classList.add('cloud-docs-standalone-root');
+    render(
+      <>
+        <CloudDocsPanel
+          standalone
+          initialTab={cloudDocsParams.tab}
+          initialFolderId={cloudDocsParams.folderId ?? null}
+          initialDocId={cloudDocsParams.docId ?? null}
+        />
+        <DownloadTransferCenter />
+      </>,
+      document.getElementById('app')!,
+    );
+  } else if (machineTerminalParams) {
+    const { MachineTerminalStandalone } = await import('./components/MachineTerminalStandalone.js');
+    hydrateStandaloneAuthFromStorage();
+    document.documentElement.classList.add('machine-terminal-standalone-root');
+    render(
+      <MachineTerminalStandalone
+        serverId={machineTerminalParams.serverId}
+        initialShell={machineTerminalParams.shell}
+        accountUserId={machineTerminalParams.accountUserId}
+      />,
+      document.getElementById('app')!,
+    );
+  } else {
+    render(<App />, document.getElementById('app')!);
+  }
+
+  if (remoteDesktopNativeStepUpEntry || remoteDesktopGuestEntry || remoteDesktopServerId || remoteDesktopWallEntry || cloudDocsStandaloneEntry || machineTerminalParams) {
+    dismissHtmlSplashForDirectEntry();
+  }
 }
+void mountApp();

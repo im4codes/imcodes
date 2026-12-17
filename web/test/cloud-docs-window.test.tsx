@@ -140,7 +140,7 @@ describe('cloud-docs-window helpers & blocked notice', () => {
       const actual = await vi.importActual<typeof import('preact')>('preact');
       return { ...actual, render: renderSpy };
     });
-    vi.doMock('../src/i18n/index.js', () => ({}));
+    vi.doMock('../src/i18n/index.js', () => ({ initialLocaleReady: Promise.resolve() }));
     vi.doMock('../src/styles.css', () => ({}));
     vi.doMock('../src/app.js', () => ({ App: () => null }));
     vi.doMock('../src/components/CloudDocsPanel.js', () => ({ CloudDocsPanel: () => null }));
@@ -158,6 +158,7 @@ describe('cloud-docs-window helpers & blocked notice', () => {
     window.history.replaceState({}, '', '/?cloudDocs=1&cloudDocsTab=shared&cloudDocsFolder=fld-9&cloudDocsDoc=doc-7');
 
     await import('../src/main.js');
+    await vi.dynamicImportSettled();
 
     expect(document.documentElement.classList.contains('cloud-docs-standalone-root')).toBe(true);
     expect(renderSpy).toHaveBeenCalledTimes(1);

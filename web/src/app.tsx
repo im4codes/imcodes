@@ -1,3 +1,4 @@
+import { holdNativeStartupRequests } from './native-startup-requests.js';
 import { R2RelayToggle } from './components/R2RelayToggle.js';
 import { OpenSpecAutoStopConfirmDialog } from './components/OpenSpecAutoStopConfirmDialog.js';
 import { isPresetCompatibleCrossSdkSwitch } from './components/quick-sdk-model.js';
@@ -139,7 +140,7 @@ import {
   SupervisionTaskPairSnapshotBridge,
   supervisionTaskConsolePreferenceBounds,
 } from './components/SupervisionTaskConsole.js';
-import { CloudDocsGlyphIcon, CloudDocsPanel } from './components/CloudDocsPanel.js';
+import { CloudDocsGlyphIcon } from './components/CloudDocsGlyphIcon.js';
 import { GlobalTaskModeView, TaskModeGlyphIcon } from './components/GlobalTaskModeView.js';
 import {
   brainKey,
@@ -424,7 +425,7 @@ import {
 } from './machine-terminal-close-deliverer.js';
 import { RemoteDesktopWorkspace } from './components/RemoteDesktopWorkspace.js';
 import { RemoteDesktopWall, REMOTE_DESKTOP_WALL_WINDOW_ID } from './components/RemoteDesktopWall.js';
-import { RemoteDesktopGuestAccess } from './components/RemoteDesktopGuestAccess.js';
+import { RemoteDesktopGuestAccess } from './components/remote-desktop-guest-lazy.js';
 import { RemoteDesktopConnectionManager, remoteDesktopHostKey } from './remote-desktop-connection-manager.js';
 import { openRemoteDesktopWallWindow } from './remote-desktop-window.js';
 import {
@@ -460,7 +461,6 @@ import { ContextDiagnosticsPanel } from './components/ContextDiagnosticsPanel.js
 import { NewUserGuide, type NewUserGuideStep } from './components/NewUserGuide.js';
 import { TeamDiscussionGuide } from './components/TeamDiscussionGuide.js';
 import { FeatureAnnouncementHost } from './components/FeatureAnnouncement.js';
-import { DownloadTransferCenter } from './components/DownloadTransferCenter.js';
 import { PcAppUpdateBanner } from './components/PcAppUpdateBanner.js';
 import { AndroidUpdateBanner } from './components/AndroidUpdateBanner.js';
 import { ServerSwitchWatermark } from './components/ServerSwitchWatermark.js';
@@ -632,7 +632,7 @@ import { fetchAuthAccounts, switchAuthAccount, logoutAuthAccount, syncWebCookieU
 import { runTimelineAccountCleanup } from './timeline-account-cleanup.js';
 import { AccountSwitcher } from './components/AccountSwitcher.js';
 import { MAX_MULTI_ACCOUNTS, type CompanionAccountInfo, type SavedAccountInfo } from '@shared/multi-account.js';
-import { isNative, getServerUrl, clearServerUrl } from './native.js';
+import { isNative, getServerUrl, getCachedServerUrlSync, clearServerUrl } from './native.js';
 import { raceWithTimeout } from './util/async-timeout.js';
 import { normalizeServerUrl } from './util/server-url.js';
 import { recordPerfRender } from './perf-render-debug.js';
@@ -1026,6 +1026,8 @@ async function prepareNativeLogoutPushAndKeyRevocation(opts: {
   return { failed: false, pendingItems: [] };
 }
 
+const CloudDocsPanel = lazy(() => lazyImportWithAppUpdateNotice(() => import('./components/CloudDocsPanel.js')).then((m) => ({ default: m.CloudDocsPanel })));
+const DownloadTransferCenter = lazy(() => lazyImportWithAppUpdateNotice(() => import('./components/DownloadTransferCenter.js')).then((m) => ({ default: m.DownloadTransferCenter })));
 const DashboardPage = lazy(() => lazyImportWithAppUpdateNotice(() => import('./pages/DashboardPage.js')).then((m) => ({ default: m.DashboardPage })));
 const DiscussionsPage = lazy(() => lazyImportWithAppUpdateNotice(() => import('./pages/DiscussionsPage.js')).then((m) => ({ default: m.DiscussionsPage })));
 const UsageSummaryPage = lazy(() => lazyImportWithAppUpdateNotice(() => import('./pages/UsageSummaryPage.js')).then((m) => ({ default: m.UsageSummaryPage })));
@@ -1718,6 +1720,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     applyUiScale(uiScale);
   }, [uiScale]);
+  const [releaseNativeStartupRequests] = useState(() => (
+    isNative() ? holdNativeStartupRequests() : () => {}
+  ));
   const [auth, setAuth] = useState<AuthState | null>(() => {
     try {
       const raw = localStorage.getItem('rcc_auth');
@@ -1859,6 +1864,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return release;
   }, []);
   const beginAuthAttempt = useCallback(() => {
+    releaseNativeStartupRequests();
     // Explicit user authentication outranks startup verification and every
     // older login attempt. Claim a generation at admission time rather than
     // at success: an already pending /me response must not be able to commit
@@ -2218,7 +2224,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [holdAuthCredentialCleanupGate]);
 
   // Native: server URL state and readiness flag
-  const [nativeServerUrl, setNativeServerUrl] = useState<string | null>(null);
+  const [cachedNativeUrl] = useState(() => {
+    const url = isNative() ? getCachedServerUrlSync() : null;
+    if (!url || auth?.baseUrl !== url || !auth.userId) return null;
+    configureApi(url);
+    configureExpectedUserId(auth.userId);
+    setFileRelayUser(auth.userId);
+    return url;
+  });
+  const [nativeServerUrl, setNativeServerUrl] = useState<string | null>(cachedNativeUrl);
   const nativeServerUrlRef = useRef<string | null>(null);
   nativeServerUrlRef.current = nativeServerUrl;
   const nativeResolvedServerUrlRef = useRef<string | null>(null);
@@ -2226,7 +2240,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [nativeReady, setNativeReady] = useState(!isNative()); // web is immediately ready
   const nativeReadyRef = useRef(nativeReady);
   nativeReadyRef.current = nativeReady;
+  const [nativeProbeDone, setNativeProbeDone] = useState(!isNative());
+  const nativeUiReady = nativeProbeDone || Boolean(cachedNativeUrl);
   const [splashDone, setSplashDone] = useState(false);
+  // Commit real UI below the cover before removing it, including immediate exits.
+  useLayoutEffect(() => {
+    if (nativeUiReady && splashDone) document.getElementById('splash')?.remove();
+  }, [nativeUiReady, splashDone]);
 
   const connectNativeServer = useCallback(async (url: string) => {
     const releaseCleanupGate = holdAuthCredentialCleanupGate();
@@ -2266,6 +2286,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setServerHttpFileRelayEnabled(user.httpFileRelayEnabled !== false);
         localStorage.setItem('rcc_auth', JSON.stringify(authState));
         setAuth(authState);
+        setNativeReady(true);
       } catch (err) {
         // A network outage must not destroy a still-valid saved session. Only
         // the selected server's authoritative 401 invalidates its credentials.
@@ -3758,9 +3779,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!isNative()) return;
     const NATIVE_STARTUP_ME_TIMEOUT_MS = 1500;
     const NATIVE_STARTUP_HARD_TIMEOUT_MS = 4500;
-    const authGeneration = authMutationGenerationRef.current;
+    let cancelled = false;
+    let authGeneration = authMutationGenerationRef.current;
     const isCurrentAuthGeneration = () => (
-      authGeneration === authMutationGenerationRef.current
+      !cancelled && appMountedRef.current && authGeneration === authMutationGenerationRef.current
     );
     // Set status bar to match app background
     syncNativeStatusBar(resolveAppTheme(readAppThemeMode(), getSystemPrefersLight()));
@@ -3773,6 +3795,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }).catch(() => {});
     let nativeReadyMarked = false;
+    let startupTokenConfigured = false;
     let startupFailsafeTimer: ReturnType<typeof setTimeout> | null = null;
     const clearStartupFailsafe = () => {
       if (startupFailsafeTimer !== null) {
@@ -3781,16 +3804,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     };
     const markNativeReady = () => {
+      if (cancelled) return;
       clearStartupFailsafe();
+      releaseNativeStartupRequests();
       if (nativeReadyMarked) return;
       nativeReadyMarked = true;
       nativeServerUrlLoadedRef.current = true;
-      if (appMountedRef.current) setNativeReady(true);
+      if (appMountedRef.current) {
+        setNativeProbeDone(true);
+        if (isCurrentAuthGeneration() && (!authRef.current || startupTokenConfigured)) setNativeReady(true);
+      }
       // Hide native splash screen immediately without extra native fade-out delay
       import('@capacitor/splash-screen').then(({ SplashScreen }) => SplashScreen.hide({ fadeOutDuration: 0 })).catch(() => {});
     };
     startupFailsafeTimer = setTimeout(() => {
       startupFailsafeTimer = null;
+      if (!isCurrentAuthGeneration()) return;
       if (!nativeServerUrlLoadedRef.current) {
         let fallbackUrl: string | null = null;
         try {
@@ -3804,11 +3833,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           configureApi(fallbackUrl);
         }
       }
-      markNativeReady();
+      // Only trusted cached UI can bypass an unfinished native probe.
+      // First installs and mismatched caches keep the logo, never a premature login.
+      if (appMountedRef.current && cachedNativeUrl) setNativeProbeDone(true);
     }, NATIVE_STARTUP_HARD_TIMEOUT_MS);
     (async () => {
       try {
         const url = await getServerUrl();
+        if (!isCurrentAuthGeneration()) return;
         nativeResolvedServerUrlRef.current = url;
         nativeServerUrlLoadedRef.current = true;
         nativeServerUrlRef.current = url;
@@ -3822,6 +3854,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const storedKey = url ? await getAuthKey(url) : null;
         if (storedKey && isCurrentAuthGeneration()) {
           configureApiKey(storedKey);
+          startupTokenConfigured = true;
           const cachedAuth = authRef.current;
           const cachedUserId = cachedAuth && cachedAuth.baseUrl === url && cachedAuth.userId
             ? cachedAuth.userId
@@ -3848,6 +3881,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               const authState: AuthState = { userId: user.id, baseUrl: url! };
               if (!authRef.current || authRef.current.userId !== user.id || authRef.current.baseUrl !== url) {
                 authMutationGenerationRef.current += 1;
+                authGeneration = authMutationGenerationRef.current;
                 loginCommitGenerationRef.current += 1;
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
@@ -3907,6 +3941,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           } else {
             await verifyStartupMe();
           }
+        } else if (isCurrentAuthGeneration() && authRef.current) {
+          await clearAuthState('native_startup_missing_key', { credentialServerUrl: url });
         }
       } catch (e) {
         console.error('[native] init error:', e);
@@ -3915,10 +3951,37 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     })();
     return () => {
+      cancelled = true;
       clearStartupFailsafe();
+      releaseNativeStartupRequests();
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // A cached shell can admit an account action before startup finishes. Once
+  // that action settles, reconcile its surviving identity instead of letting a
+  // stale startup result strand authenticated networking in the pending state.
+  useEffect(() => {
+    if (!isNative() || !nativeProbeDone || nativeReady || !auth) return;
+    let cancelled = false;
+    const expected = auth;
+    void (async () => {
+      await Promise.all([...activeAuthAttemptSettlementsRef.current]);
+      if (cancelled || authRef.current?.userId !== expected.userId || authRef.current?.baseUrl !== expected.baseUrl) return;
+      const generation = authMutationGenerationRef.current;
+      const key = await getAuthKey(expected.baseUrl);
+      if (cancelled || generation !== authMutationGenerationRef.current || activeAuthAttemptSettlementsRef.current.size > 0) return;
+      if (key) {
+        configureApiKey(key);
+        configureExpectedUserId(expected.userId);
+        setFileRelayUser(expected.userId);
+        setNativeReady(true);
+      } else {
+        await clearAuthState('native_startup_missing_key', { credentialServerUrl: expected.baseUrl });
+      }
+    })().catch(() => {});
+    return () => { cancelled = true; };
+  }, [auth, authCredentialCleanupPending, clearAuthState, nativeProbeDone, nativeReady]);
 
   const splashTimingRef = useRef<SplashExitTiming | null>(null);
 
@@ -3944,9 +4007,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     const timing = ensureTiming();
-    if (!nativeReady && !nativeCallback) return;
+    if (!nativeUiReady && !nativeCallback) return;
     if (nativeCallback || timing.immediate) {
-      splash.remove();
       setSplashDone(true);
       return;
     }
@@ -3959,7 +4021,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     let exitTimer: ReturnType<typeof setTimeout> | undefined;
     const startExit = () => {
       splash.classList.add('splash-exit');
-      exitTimer = setTimeout(() => { splash.remove(); setSplashDone(true); }, timing.exitMs);
+      exitTimer = setTimeout(() => { setSplashDone(true); }, timing.exitMs);
     };
     if (remainingMs === 0) {
       startExit();
@@ -3972,11 +4034,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       clearTimeout(timer);
       if (exitTimer) clearTimeout(exitTimer);
     };
-  }, [nativeReady]);
+  }, [nativeUiReady]);
 
   // Native: init push notifications after login
   useEffect(() => {
-    if (!auth || !isNative()) return;
+    if (!auth || !isNative() || !nativeReady) return;
     let cancelled = false;
     const expectedAuth = { userId: auth.userId, baseUrl: auth.baseUrl };
     const expectedGeneration = authMutationGenerationRef.current;
@@ -3989,7 +4051,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return () => {
       cancelled = true;
     };
-  }, [auth]);
+  }, [auth, nativeReady]);
 
   // Native: clear server-side push badge whenever the app becomes visible with
   // a valid auth context. AppDelegate also tries via JS bridge, but that can
@@ -15595,6 +15657,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
         configureApi(targetServerUrl);
         configureApiKey(creds.apiKey);
+        setNativeReady(true);
         configureExpectedUserId(me.id);
         setFileRelayUser(me.id);
         setServerR2RelayEnabled(me.r2RelayEnabled === true);
@@ -18614,6 +18677,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     lastAccountSyncMetaRef.current = null;
         configureApi(targetServerUrl);
         configureApiKey(submission.apiKey);
+        setNativeReady(true);
         configureExpectedUserId(me.id);
         setFileRelayUser(me.id);
         setServerR2RelayEnabled(submission.r2RelayEnabled ?? me.r2RelayEnabled === true);
@@ -18726,7 +18790,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   }, [nativeProSettled, proThemeUnlocked, waitingForEnterpriseSplashSync]);
 
-  if (!nativeReady || !splashDone) {
+  if (!nativeUiReady) {
     return null; // Wait for startup readiness while the HTML splash remains visible
   }
 
@@ -24898,6 +24962,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           geometryRequest={cloudDocsGeometryRequest}
           hideTitleBar={isMobile && cloudDocsPreviewActive}
         >
+          <Suspense fallback={null}>
           <CloudDocsPanel
             docRequest={cloudDocsRequest}
             onQuoteDoc={handleQuoteCloudDoc}
@@ -24908,6 +24973,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onPreviewActiveChange={setCloudDocsPreviewActive}
             onCloseMobilePanel={isMobile ? () => setShowCloudDocs(false) : undefined}
           />
+          </Suspense>
         </FloatingPanel>
       )}
 
@@ -25900,7 +25966,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         </div>
       )}
 
-      <DownloadTransferCenter />
+      <Suspense fallback={null}><DownloadTransferCenter /></Suspense>
 
       <CapabilityOperationNotice serverId={selectedServerId} />
 

@@ -30,7 +30,6 @@
         transition: opacity 0.08s ease, visibility 0.08s ease;
       }
       #splash.splash-exit { opacity: 0; visibility: hidden; pointer-events: none; }
-      html.splash-skip #splash { display: none !important; }
 
       /* Scanline overlay */
       #splash::before {
@@ -461,33 +460,6 @@
           } catch (e) {}
         }
 
-        var sessionColdBooted = false;
-        try {
-          var ss = w && w.sessionStorage;
-          sessionColdBooted = !!(ss && ss.getItem('imcodes_splash_cold_booted') === '1');
-        } catch (e) {}
-
-        var isNavReload = false;
-        try {
-          var p = w && w.performance;
-          var entries = p && typeof p.getEntriesByType === 'function' ? p.getEntriesByType('navigation') : null;
-          isNavReload = !!(entries && entries[0] && entries[0].type === 'reload');
-        } catch (e) {}
-
-        if (!isNativeMobile || nativeWarmRestore || sessionColdBooted || isNavReload) {
-          if (isNativeMobile) {
-            try {
-              var ssSet = w && w.sessionStorage;
-              if (ssSet && typeof ssSet.setItem === 'function') ssSet.setItem('imcodes_splash_cold_booted', '1');
-            } catch (e) {}
-          }
-          if (docEl && docEl.classList && typeof docEl.classList.add === 'function') {
-            docEl.classList.add('splash-skip');
-          }
-          if (docEl && docEl.dataset) {
-            docEl.dataset.imcodesSplashSkip = '1';
-          }
-        }
       } catch (e) {}
       })();
     </script>
@@ -547,16 +519,6 @@
       <div class="splash-pro-pill" aria-hidden="true">PRO</div>
       <div class="splash-beam"></div>
     </div>
-    <script>
-      (function () {
-      try {
-        if (document.documentElement && document.documentElement.classList && document.documentElement.classList.contains('splash-skip')) {
-          var splashEl = document.getElementById('splash');
-          if (splashEl && typeof splashEl.remove === 'function') splashEl.remove();
-        }
-      } catch (e) {}
-      })();
-    </script>
     <div id="app"></div>
     <script type="module" src="/src/remote-desktop-invite-bootstrap-entry.ts"></script>
     <script type="module" src="/src/main.tsx"></script>

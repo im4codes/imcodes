@@ -174,6 +174,7 @@ vi.mock('../src/api.js', async (importOriginal) => {
 });
 
 vi.mock('../src/native.js', () => ({
+  getCachedServerUrlSync: () => localStorage.getItem('deck_server_url'),
   isNative: () => false,
   getPlatform: () => 'web',
   setupSafeArea: vi.fn(),

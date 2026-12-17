@@ -38,6 +38,7 @@ describe('web i18n follow-system & languagechange sync', () => {
     localStorage.setItem('imcodes_lang', UI_LOCALE_FOLLOW_SYSTEM);
 
     const mod = await import('../src/i18n/index.js');
+    await mod.initialLocaleReady;
     expect(mod.default.language).toBe('zh-CN');
     expect(document.documentElement.lang).toBe('zh-CN');
     expect(document.cookie).toContain('imcodes_lang=zh-CN');
@@ -66,6 +67,7 @@ describe('web i18n follow-system & languagechange sync', () => {
     localStorage.setItem('imcodes_lang', 'xx-INVALID');
 
     const mod = await import('../src/i18n/index.js');
+    await mod.initialLocaleReady;
     expect(mod.default.language).toBe('zh-TW');
     expect(document.documentElement.lang).toBe('zh-TW');
   });
@@ -80,6 +82,7 @@ describe('web i18n follow-system & languagechange sync', () => {
   it('applies cross-tab storage set, remove, and clear events to i18n, html.lang, and cookie', async () => {
     setBrowserLanguages(['en-US']);
     const mod = await import('../src/i18n/index.js');
+    await mod.initialLocaleReady;
     expect(mod.default.language).toBe('en');
     expect(document.documentElement.lang).toBe('en');
 

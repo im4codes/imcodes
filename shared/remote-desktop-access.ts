@@ -2010,3 +2010,5 @@ export function validateRemoteDesktopAttendedDirectRequest(
   }
   return ok<RemoteDesktopAttendedDirectRequest>(value);
 }
+
+export const REMOTE_DESKTOP_NATIVE_STEP_UP_PATH = '/remote-desktop/native-step-up';

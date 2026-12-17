@@ -109,6 +109,7 @@ vi.mock('@capacitor/status-bar', () => ({
 vi.mock('@capacitor/splash-screen', () => ({ SplashScreen: { hide: vi.fn(async () => undefined) } }));
 
 vi.mock('../src/native.js', () => ({
+  getCachedServerUrlSync: () => localStorage.getItem('deck_server_url'),
   clearServerUrl: vi.fn(async () => { nativeState.serverUrl = null; }),
   getServerUrl: vi.fn(async () => nativeState.serverUrl),
   isNative: vi.fn(() => nativeState.isNative),

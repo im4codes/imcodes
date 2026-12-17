@@ -1,3 +1,4 @@
+import { getNativeStartupRequests } from './native-startup-requests.js';
 import {
   DOWNLOAD_TRANSFER_ROUTE,
   DOWNLOAD_TRANSFER_STATUS,
@@ -2234,6 +2235,16 @@ async function apiFetchInner<T = unknown>(
   opts: ApiRequestInit = {},
   internalOpts: { heldAuthCookieQueue: boolean; cookieEpoch?: number },
 ): Promise<T> {
+  const pending = getNativeStartupRequests();
+  if (pending && !opts.bearerToken?.trim() && !isPreAuthAnonymousPath(path)) {
+    const baseUrl = _baseUrl;
+    const expectedUserId = _expectedUserId;
+    await pending;
+    throwIfAborted(opts.signal);
+    if (!_apiKey || baseUrl !== _baseUrl || expectedUserId !== _expectedUserId) {
+      throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
+  }
   const startBaseUrl = _baseUrl;
   const primaryExpectedUserId = _expectedUserId;
   const startExpectedUserId = opts.expectedUserId !== undefined ? opts.expectedUserId : _expectedUserId;
