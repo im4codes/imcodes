@@ -34,6 +34,9 @@ export const CRON_PRECHECK_DEFAULTS = {
   MAX_TRIGGER_ITEMS: 20,
   MAX_TRIGGER_ITEM_CHARS: 500,
   MAX_REGEX_CHARS: 500,
+  REGEX_TIMEOUT_MS: 500,
+  REGEX_MAX_CONCURRENT: 4,
+  ACCEPTED_LEASE_BUDGET_MS: 1_080_000,
   MAX_CONCURRENT_SCRIPTS: 8,
 } as const;
 
@@ -435,7 +438,7 @@ export function validateCronScriptPreCheck(raw: unknown): CronPreCheckValidation
   };
 }
 
-function combinePreCheckOutput(runResult: CronPreCheckRunResult): string {
+export function combinePreCheckOutput(runResult: CronPreCheckRunResult): string {
   if (runResult.stdout.length > 0 && runResult.stderr.length > 0) {
     return `${runResult.stdout}\n${runResult.stderr}`;
   }
@@ -445,6 +448,7 @@ function combinePreCheckOutput(runResult: CronPreCheckRunResult): string {
 export function evaluateCronPreCheckResult(
   preCheck: CronScriptPreCheck,
   runResult: CronPreCheckRunResult,
+  options?: { skipRegex?: boolean },
 ): { triggered: boolean; matchedRules: string[] } {
   const t = preCheck.triggerOn;
   const nonZeroExit: boolean = typeof t.nonZeroExit === 'boolean' ? t.nonZeroExit : true;
@@ -473,7 +477,7 @@ export function evaluateCronPreCheckResult(
       }
     }
   }
-  if (typeof t.outputRegex === 'string' && t.outputRegex.length > 0) {
+  if (!options?.skipRegex && typeof t.outputRegex === 'string' && t.outputRegex.length > 0) {
     try {
       if (new RegExp(t.outputRegex).test(combined)) {
         matchedRules.push('outputRegex');

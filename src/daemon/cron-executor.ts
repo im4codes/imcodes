@@ -6,6 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { chmod, mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../shared/chat-message-origin.js';
 import type {
   CronCommandAction,
@@ -18,6 +19,7 @@ import type {
 import {
   buildCompactCronControlRef,
   buildCronRunTimelineProjection,
+  combinePreCheckOutput,
   CRON_CONTROL_PROTOCOL,
   CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
   CRON_EXECUTION_STATUS_SKIPPED_OK,
@@ -187,10 +189,26 @@ let cronPreCheckLogDirOverride: string | null = null;
 let activeCronHookPort = 51913;
 let cronHookPortOverride: number | null = null;
 let preCheckCallbackSweepTimer: ReturnType<typeof setInterval> | null = null;
+let maxConcurrentScriptsForPreCheck: number = CRON_PRECHECK_DEFAULTS.MAX_CONCURRENT_SCRIPTS;
+let acceptedLeaseBudgetMsForPreCheck: number = CRON_PRECHECK_DEFAULTS.ACCEPTED_LEASE_BUDGET_MS;
+let regexTimeoutMsForPreCheck: number = CRON_PRECHECK_DEFAULTS.REGEX_TIMEOUT_MS;
+
+interface PreCheckSemaphoreWaiter {
+  grant: () => void;
+}
 
 const activePreCheckJobs = new Set<string>();
 let activePreCheckScripts = 0;
-const preCheckSemaphoreWaiters: Array<() => void> = [];
+const preCheckSemaphoreWaiters: PreCheckSemaphoreWaiter[] = [];
+let activeRegexWorkers = 0;
+const regexWorkerWaiters: Array<() => void> = [];
+
+class CronPreCheckQueueTimeoutError extends Error {
+  constructor(waitBudgetMs: number) {
+    super(`precheck_queue_timeout: concurrency slots saturated past ${waitBudgetMs}ms lease budget`);
+    this.name = 'CronPreCheckQueueTimeoutError';
+  }
+}
 
 export function __setCronSendDispatcherForTests(dispatcher: CronSendDispatcher | null): void {
   cronSendDispatcherOverride = dispatcher;
@@ -218,6 +236,14 @@ export function __setCronHookPortForTests(port: number | null): void {
   cronHookPortOverride = port;
 }
 
+export function __setCronPreCheckQueueLimitsForTests(
+  limits: { maxConcurrent?: number; leaseBudgetMs?: number; regexTimeoutMs?: number } | null,
+): void {
+  maxConcurrentScriptsForPreCheck = limits?.maxConcurrent ?? CRON_PRECHECK_DEFAULTS.MAX_CONCURRENT_SCRIPTS;
+  acceptedLeaseBudgetMsForPreCheck = limits?.leaseBudgetMs ?? CRON_PRECHECK_DEFAULTS.ACCEPTED_LEASE_BUDGET_MS;
+  regexTimeoutMsForPreCheck = limits?.regexTimeoutMs ?? CRON_PRECHECK_DEFAULTS.REGEX_TIMEOUT_MS;
+}
+
 export function setActiveCronHookPort(port: number): void {
   if (Number.isInteger(port) && port > 0) {
     activeCronHookPort = port;
@@ -232,9 +258,122 @@ function hashCronCallbackToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
-async function withCronPreCheckSlot<T>(fn: () => Promise<T>): Promise<T> {
-  if (activePreCheckScripts >= CRON_PRECHECK_DEFAULTS.MAX_CONCURRENT_SCRIPTS) {
-    await new Promise<void>((resolve) => preCheckSemaphoreWaiters.push(resolve));
+const REGEX_WORKER_CODE = `
+const { parentPort, workerData } = require('node:worker_threads');
+try {
+  const re = new RegExp(workerData.pattern);
+  parentPort.postMessage(Boolean(re.test(workerData.text)));
+} catch {
+  parentPort.postMessage(false);
+}
+`;
+
+async function withRegexWorkerSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeRegexWorkers >= CRON_PRECHECK_DEFAULTS.REGEX_MAX_CONCURRENT) {
+    await new Promise<void>((resolve) => regexWorkerWaiters.push(resolve));
+  }
+  activeRegexWorkers += 1;
+  try {
+    return await fn();
+  } finally {
+    activeRegexWorkers = Math.max(0, activeRegexWorkers - 1);
+    const next = regexWorkerWaiters.shift();
+    if (next) next();
+  }
+}
+
+async function matchRegexInBoundedWorker(
+  pattern: string,
+  text: string,
+  timeoutMs = regexTimeoutMsForPreCheck,
+): Promise<boolean> {
+  return withRegexWorkerSlot(() => new Promise<boolean>((resolve) => {
+    let settled = false;
+    let worker: Worker;
+    try {
+      worker = new Worker(REGEX_WORKER_CODE, {
+        eval: true,
+        workerData: { pattern, text },
+        resourceLimits: { maxOldGenerationSizeMb: 32 },
+      });
+      worker.unref();
+    } catch (err) {
+      logger.warn({ err }, 'Cron: failed to spawn preCheck regex worker');
+      resolve(false);
+      return;
+    }
+
+    const settle = (matched: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(matched);
+    };
+
+    const timer = setTimeout(() => {
+      logger.warn({ timeoutMs, patternLength: pattern.length }, 'Cron: preCheck outputRegex evaluation timed out in worker');
+      settle(false);
+      void worker.terminate().catch(() => {});
+    }, timeoutMs);
+    timer.unref?.();
+
+    worker.once('message', (matched: unknown) => {
+      settle(matched === true);
+    });
+    worker.once('error', (err) => {
+      logger.warn({ err }, 'Cron: preCheck outputRegex worker errored');
+      settle(false);
+    });
+    worker.once('exit', () => {
+      settle(false);
+    });
+  }));
+}
+
+async function evaluateDaemonPreCheckResult(
+  preCheck: CronScriptPreCheck,
+  runResult: CronPreCheckRunResult,
+): Promise<{ triggered: boolean; matchedRules: string[] }> {
+  const base = evaluateCronPreCheckResult(preCheck, runResult, { skipRegex: true });
+  const matchedRules = [...base.matchedRules];
+  if (typeof preCheck.triggerOn.outputRegex === 'string' && preCheck.triggerOn.outputRegex.length > 0) {
+    const combined = combinePreCheckOutput(runResult);
+    const matched = await matchRegexInBoundedWorker(preCheck.triggerOn.outputRegex, combined);
+    if (matched) {
+      matchedRules.push('outputRegex');
+    }
+  }
+  return {
+    triggered: matchedRules.length > 0,
+    matchedRules,
+  };
+}
+
+async function withCronPreCheckSlot<T>(maxQueueWaitMs: number, fn: () => Promise<T>): Promise<T> {
+  if (activePreCheckScripts >= maxConcurrentScriptsForPreCheck) {
+    if (maxQueueWaitMs <= 0) {
+      throw new CronPreCheckQueueTimeoutError(maxQueueWaitMs);
+    }
+    await new Promise<void>((resolve, reject) => {
+      let done = false;
+      const waiter: PreCheckSemaphoreWaiter = {
+        grant: () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve();
+        },
+      };
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        const idx = preCheckSemaphoreWaiters.indexOf(waiter);
+        if (idx >= 0) preCheckSemaphoreWaiters.splice(idx, 1);
+        reject(new CronPreCheckQueueTimeoutError(maxQueueWaitMs));
+      }, maxQueueWaitMs);
+      timer.unref?.();
+      preCheckSemaphoreWaiters.push(waiter);
+    });
   }
   activePreCheckScripts += 1;
   try {
@@ -242,7 +381,7 @@ async function withCronPreCheckSlot<T>(fn: () => Promise<T>): Promise<T> {
   } finally {
     activePreCheckScripts = Math.max(0, activePreCheckScripts - 1);
     const next = preCheckSemaphoreWaiters.shift();
-    if (next) next();
+    if (next) next.grant();
   }
 }
 
@@ -562,7 +701,7 @@ async function checkCommandTargetBusy(
   name: string,
   jobId: string,
   executionId: string | undefined,
-  serverLink: ServerLink,
+  serverLink: ServerLink | null,
 ): Promise<boolean> {
   if (action.onlyWhenIdle === true && session.runtimeType === 'transport') {
     const rt = getTransportRuntime(name);
@@ -570,12 +709,16 @@ async function checkCommandTargetBusy(
     const hasPendingQuestion = typeof (rt as { hasPendingAskQuestion?: () => boolean } | undefined)?.hasPendingAskQuestion === 'function'
       && Boolean((rt as { hasPendingAskQuestion: () => boolean }).hasPendingAskQuestion());
     if ((status && status !== 'idle') || hasPendingQuestion) {
-      reportSkippedBusy(
-        serverLink,
-        jobId,
-        executionId,
-        `Cron target session is busy: ${name} (${hasPendingQuestion ? 'pending_question' : status})`,
-      );
+      if (serverLink) {
+        reportSkippedBusy(
+          serverLink,
+          jobId,
+          executionId,
+          `Cron target session is busy: ${name} (${hasPendingQuestion ? 'pending_question' : status})`,
+        );
+      } else {
+        logger.info({ jobId, sessionName: name, status }, 'Cron: callback target session busy, skipping');
+      }
       return true;
     }
     return false;
@@ -585,12 +728,14 @@ async function checkCommandTargetBusy(
       const status = await detectStatusAsync(name, session.agentType as AgentType);
       if (BUSY_STATES.has(status)) {
         logger.info({ jobId, sessionName: name, status }, 'Cron: session busy, skipping');
-        reportSkippedBusy(
-          serverLink,
-          jobId,
-          executionId,
-          `Cron target session is busy: ${name} (${status})`,
-        );
+        if (serverLink) {
+          reportSkippedBusy(
+            serverLink,
+            jobId,
+            executionId,
+            `Cron target session is busy: ${name} (${status})`,
+          );
+        }
         return true;
       }
     } catch (err) {
@@ -612,7 +757,7 @@ async function deliverCronCommandAction(params: {
   sharedActor?: SharedActorEnvelope;
   sharedMachineAuthority?: string;
   ownerMachineAuthority?: string;
-}): Promise<void> {
+}): Promise<boolean> {
   const {
     msg,
     action,
@@ -632,7 +777,7 @@ async function deliverCronCommandAction(params: {
     if (!control.ok) {
       logger.error({ jobId, sessionName: name, reason: control.reason }, 'Cron: invalid registered control state');
       if (serverLink) reportCronFailure(serverLink, jobId, executionId, `Cron registered control rejected: ${control.reason}`);
-      return;
+      return false;
     }
   }
   logger.info({ jobId, jobName, sessionName: name, command: action.command.slice(0, 80) }, 'Cron: sending command');
@@ -650,7 +795,7 @@ async function deliverCronCommandAction(params: {
       } catch (err) {
         logger.error({ jobId, sessionName: name, err }, 'Cron: transport runtime restore failed');
         if (serverLink) reportCronFailure(serverLink, jobId, executionId, `Cron transport runtime restore failed for ${name}: ${formatErr(err)}`);
-        return;
+        return false;
       }
     }
     if (runtime) {
@@ -719,16 +864,17 @@ async function deliverCronCommandAction(params: {
         : null;
       try {
         await dispatchAttempt(1);
+        return true;
       } catch (err) {
         collector?.cancel();
         logger.error({ jobId, sessionName: name, err }, 'Cron: transport send failed');
         if (serverLink) reportCronFailure(serverLink, jobId, executionId, `Cron transport send failed for ${name}: ${formatErr(err)}`);
-        return;
+        return false;
       }
     } else {
       logger.warn({ jobId, sessionName: name }, 'Cron: transport runtime unavailable after restore');
       if (serverLink) reportCronFailure(serverLink, jobId, executionId, `Cron transport runtime unavailable after restore for ${name}`);
-      return;
+      return false;
     }
   } else {
     const collector = serverLink ? collectCommandResult(name, jobId, executionId, serverLink) : null;
@@ -768,11 +914,12 @@ async function deliverCronCommandAction(params: {
       if (serverLink && executionId) {
         getTransportQueueStore().markCronDispatchDelivered?.(jobId, executionId);
       }
+      return true;
     } catch (error) {
       collector?.cancel();
       logger.error({ jobId, sessionName: name, error }, 'Cron: process session send failed');
       if (serverLink) reportCronFailure(serverLink, jobId, executionId, `Cron process session send failed for ${name}: ${formatErr(error)}`);
-      return;
+      return false;
     } finally {
       authorityBinding?.settle();
     }
@@ -811,40 +958,46 @@ async function runPreCheckAndDeliver(params: {
       IMCODES_CRON_JOB_ID: jobId,
       IMCODES_CRON_EXECUTION_ID: executionId ?? '',
     };
+    const effectiveScriptTimeoutMs = Math.max(
+      CRON_PRECHECK_DEFAULTS.MIN_TIMEOUT_MS,
+      Math.min(CRON_PRECHECK_DEFAULTS.MAX_TIMEOUT_MS, preCheck.timeoutMs ?? CRON_PRECHECK_DEFAULTS.TIMEOUT_MS),
+    );
+    const maxQueueWaitMs = Math.max(0, acceptedLeaseBudgetMsForPreCheck - effectiveScriptTimeoutMs);
     let callbackTimeoutMs = 0;
 
-    if (preCheck.asyncCallback) {
-      const rawToken = randomBytes(32).toString('hex');
-      pendingTokenHash = hashCronCallbackToken(rawToken);
-      callbackTimeoutMs = preCheck.callbackTimeoutMs ?? CRON_PRECHECK_DEFAULTS.CALLBACK_TIMEOUT_MS;
-      const now = Date.now();
-      getTransportQueueStore().registerCronPreCheckCallback({
-        tokenHash: pendingTokenHash,
-        serverId: msg.serverId,
-        jobId,
-        jobName,
-        executionId: executionId ?? null,
-        projectName: msg.projectName,
-        targetRole: msg.targetRole,
-        targetSessionName: name,
-        completionPolicy: msg.completionPolicy ?? null,
-        onlyWhenIdle: action.onlyWhenIdle ?? null,
-        actionJson: JSON.stringify(action),
-        createdAt: now,
-        expiresAt: now + callbackTimeoutMs,
-      });
-      scriptEnv.IMCODES_CRON_CALLBACK_URL = `http://127.0.0.1:${getCronPreCheckHookPort()}${CRON_PRECHECK_CALLBACK_PATH}`;
-      scriptEnv.IMCODES_CRON_CALLBACK_TOKEN = rawToken;
-    }
+    const runResult = await withCronPreCheckSlot(maxQueueWaitMs, async () => {
+      if (preCheck.asyncCallback) {
+        // Register the callback token only after a slot is granted so queue delay does not burn TTL.
+        const rawToken = randomBytes(32).toString('hex');
+        pendingTokenHash = hashCronCallbackToken(rawToken);
+        callbackTimeoutMs = preCheck.callbackTimeoutMs ?? CRON_PRECHECK_DEFAULTS.CALLBACK_TIMEOUT_MS;
+        const now = Date.now();
+        getTransportQueueStore().registerCronPreCheckCallback({
+          tokenHash: pendingTokenHash,
+          serverId: msg.serverId,
+          jobId,
+          jobName,
+          executionId: executionId ?? null,
+          projectName: msg.projectName,
+          targetRole: msg.targetRole,
+          targetSessionName: name,
+          completionPolicy: msg.completionPolicy ?? null,
+          onlyWhenIdle: action.onlyWhenIdle ?? null,
+          actionJson: JSON.stringify(action),
+          createdAt: now,
+          expiresAt: now + callbackTimeoutMs,
+        });
+        scriptEnv.IMCODES_CRON_CALLBACK_URL = `http://127.0.0.1:${getCronPreCheckHookPort()}${CRON_PRECHECK_CALLBACK_PATH}`;
+        scriptEnv.IMCODES_CRON_CALLBACK_TOKEN = rawToken;
+      }
 
-    const runResult = await withCronPreCheckSlot(() =>
-      runCronPreCheckScript(preCheck, {
+      return runCronPreCheckScript(preCheck, {
         jobId,
         executionId,
         defaultCwd: session.projectDir || undefined,
         env: scriptEnv,
-      }),
-    );
+      });
+    });
 
     if (preCheck.asyncCallback) {
       if (!runResult.timedOut && runResult.exitCode === 0) {
@@ -867,7 +1020,7 @@ async function runPreCheckAndDeliver(params: {
         getTransportQueueStore().invalidateCronPreCheckCallback(pendingTokenHash);
         pendingTokenHash = null;
       }
-      const launcherEval = evaluateCronPreCheckResult(preCheck, runResult);
+      const launcherEval = await evaluateDaemonPreCheckResult(preCheck, runResult);
       const matchedRules = launcherEval.matchedRules.length > 0
         ? launcherEval.matchedRules
         : [runResult.timedOut ? 'timeout' : 'nonZeroExit'];
@@ -909,7 +1062,7 @@ async function runPreCheckAndDeliver(params: {
       return;
     }
 
-    const evalResult = evaluateCronPreCheckResult(preCheck, runResult);
+    const evalResult = await evaluateDaemonPreCheckResult(preCheck, runResult);
     if (!evalResult.triggered) {
       const exitStr = runResult.exitCode === null ? 'null' : String(runResult.exitCode);
       reportSkippedOk(
@@ -1073,6 +1226,22 @@ async function deliverStoredPreCheckAlert(
     return { delivered: false, logFilePath, reason: 'target_session_not_found' };
   }
 
+  const effectiveAction: CronCommandAction = {
+    ...action,
+    ...(record.onlyWhenIdle !== null ? { onlyWhenIdle: record.onlyWhenIdle } : {}),
+  };
+
+  if (await checkCommandTargetBusy(
+    effectiveAction,
+    session,
+    record.targetSessionName,
+    record.jobId,
+    record.executionId ?? undefined,
+    null,
+  )) {
+    return { delivered: false, logFilePath, reason: 'target_busy' };
+  }
+
   const renderedCommand = renderCronPreCheckCommand(
     action.command,
     runResult,
@@ -1080,8 +1249,7 @@ async function deliverStoredPreCheckAlert(
     logFilePath,
   );
   const renderedAction: CronCommandAction = {
-    ...action,
-    ...(record.onlyWhenIdle !== null ? { onlyWhenIdle: record.onlyWhenIdle } : {}),
+    ...effectiveAction,
     command: renderedCommand,
   };
   const renderedMsg: CronDispatchMessage = {
@@ -1099,7 +1267,7 @@ async function deliverStoredPreCheckAlert(
     action: renderedAction,
   };
 
-  await deliverCronCommandAction({
+  const delivered = await deliverCronCommandAction({
     msg: renderedMsg,
     action: renderedAction,
     session,
@@ -1109,7 +1277,11 @@ async function deliverStoredPreCheckAlert(
     jobName: record.jobName,
     serverLink: null,
   });
-  return { delivered: true, logFilePath };
+  return {
+    delivered,
+    logFilePath,
+    ...(!delivered ? { reason: 'delivery_failed' } : {}),
+  };
 }
 
 export async function handleCronPreCheckCallbackRequest(params: {
@@ -1117,7 +1289,7 @@ export async function handleCronPreCheckCallbackRequest(params: {
   payload: unknown;
   now?: number;
 }): Promise<
-  | { ok: true; status: 200; triggered: boolean; delivered: boolean; logFile?: string; statusLabel?: string }
+  | { ok: true; status: 200; triggered: boolean; delivered: boolean; reason?: string; logFile?: string; statusLabel?: string }
   | { ok: false; status: 400 | 401 | 500; error: string }
 > {
   const now = params.now ?? Date.now();
@@ -1157,7 +1329,7 @@ export async function handleCronPreCheckCallbackRequest(params: {
     return { ok: false, status: 500, error: 'stored_callback_precheck_invalid' };
   }
 
-  const evalResult = evaluateCronPreCheckResult(validatedPreCheck.value, parsedRun.value);
+  const evalResult = await evaluateDaemonPreCheckResult(validatedPreCheck.value, parsedRun.value);
   if (!evalResult.triggered) {
     return {
       ok: true,
@@ -1168,7 +1340,7 @@ export async function handleCronPreCheckCallbackRequest(params: {
     };
   }
 
-  const delivered = await deliverStoredPreCheckAlert(
+  const outcome = await deliverStoredPreCheckAlert(
     record,
     action,
     parsedRun.value,
@@ -1178,8 +1350,9 @@ export async function handleCronPreCheckCallbackRequest(params: {
     ok: true,
     status: 200,
     triggered: true,
-    delivered: delivered.delivered,
-    ...(delivered.logFilePath ? { logFile: delivered.logFilePath } : {}),
+    delivered: outcome.delivered,
+    ...(outcome.reason ? { reason: outcome.reason } : {}),
+    ...(outcome.logFilePath ? { logFile: outcome.logFilePath } : {}),
   };
 }
 
@@ -1201,8 +1374,8 @@ export async function sweepExpiredCronPreCheckCallbacks(now = Date.now()): Promi
         stderr: 'Async preCheck callback timed out before reporting completion',
         truncated: false,
       };
-      await deliverStoredPreCheckAlert(row, action, runResult, ['timeout']);
-      alerted += 1;
+      const outcome = await deliverStoredPreCheckAlert(row, action, runResult, ['timeout']);
+      if (outcome.delivered) alerted += 1;
     } catch (err) {
       logger.warn({ jobId: row.jobId, executionId: row.executionId, err }, 'Cron: failed to process expired preCheck callback');
     }

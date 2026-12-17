@@ -42,14 +42,17 @@ vi.mock('../../src/util/logger.js', () => ({
 import {
   __setCronHookPortForTests,
   __setCronPreCheckLogDirForTests,
+  __setCronPreCheckQueueLimitsForTests,
   __setCronPreCheckRunnerForTests,
   __setCronProcessCommandSenderForTests,
   executeCronJob,
+  handleCronPreCheckCallbackRequest,
   sweepExpiredCronPreCheckCallbacks,
 } from '../../src/daemon/cron-executor.js';
 import { closeHookServer, startHookServer } from '../../src/daemon/hook-server.js';
 import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
 import { getSession, listSessions } from '../../src/store/session-store.js';
+import { getTransportRuntime } from '../../src/agent/session-manager.js';
 import { detectStatusAsync } from '../../src/agent/detect.js';
 import {
   CRON_EXECUTION_STATUS_SKIPPED_OK,
@@ -68,6 +71,7 @@ import {
 const mockGetSession = vi.mocked(getSession);
 const mockListSessions = vi.mocked(listSessions);
 const mockDetectStatusAsync = vi.mocked(detectStatusAsync);
+const mockGetTransportRuntime = vi.mocked(getTransportRuntime);
 
 async function waitFor<T>(predicate: () => T | undefined | null | false, timeoutMs = 4000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -104,6 +108,8 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
     __setCronPreCheckLogDirForTests(logRoot);
     __setCronPreCheckRunnerForTests(null);
     __setCronHookPortForTests(null);
+    __setCronPreCheckQueueLimitsForTests(null);
+    mockGetTransportRuntime.mockReset();
     sentResults = [];
     sentCommands = [];
     __setCronProcessCommandSenderForTests(async (sess, text) => {
@@ -128,6 +134,8 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
     __setCronPreCheckLogDirForTests(null);
     __setCronProcessCommandSenderForTests(null);
     __setCronHookPortForTests(null);
+    __setCronPreCheckQueueLimitsForTests(null);
+    vi.useRealTimers();
     resetTransportQueueStoreForTests();
     delete process.env.IMCODES_HOME;
     rmSync(tempDir, { recursive: true, force: true });
@@ -622,6 +630,375 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
       expect(sharedUpdate).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('evaluates outputRegex in a bounded off-thread worker so pathological ReDoS never blocks main dispatches', async () => {
+    __setCronPreCheckQueueLimitsForTests({ regexTimeoutMs: 180 });
+    const evilInput = `${'a'.repeat(35)}!`;
+    __setCronPreCheckRunnerForTests(async () => ({
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 10,
+      stdout: evilInput,
+      stderr: '',
+    }));
+
+    const startDispatches = Date.now();
+    await executeCronJob({
+      type: CRON_MSG.DISPATCH,
+      serverId: 'srv-1',
+      jobId: 'job-redos',
+      jobName: 'ReDoS Check',
+      executionId: 'exec-redos-1',
+      projectName: 'proj',
+      targetRole: 'brain',
+      action: {
+        type: 'command',
+        command: 'Alert ReDoS',
+        preCheck: {
+          script: 'echo',
+          triggerOn: { nonZeroExit: false, timeout: false, outputRegex: '^(a+)+$' },
+        },
+      },
+    }, mockServerLink as never);
+
+    // Dispatch a normal job immediately while worker runs the catastrophic regex — must stay unblocked
+    await executeCronJob({
+      type: CRON_MSG.DISPATCH,
+      serverId: 'srv-1',
+      jobId: 'job-concurrent-ok',
+      jobName: 'Concurrent Job',
+      executionId: 'exec-conc-1',
+      projectName: 'proj',
+      targetRole: 'brain',
+      action: { type: 'command', command: 'fast concurrent ping' },
+    }, mockServerLink as never);
+    expect(Date.now() - startDispatches).toBeLessThan(100);
+    expect(sentCommands).toEqual([{ sessionName: 'deck_proj_brain', text: 'fast concurrent ping' }]);
+
+    // Bounded worker terminates catastrophic regex cleanly -> treated as non-match (skipped_ok)
+    const redosSettled = await waitFor(() =>
+      sentResults.find((r) => r.jobId === 'job-redos' && r.status === CRON_EXECUTION_STATUS_SKIPPED_OK),
+    );
+    expect(redosSettled).toBeDefined();
+
+    // Callback path also isolates slow regex without blocking concurrent dispatches AND still matches fast valid regex
+    const tokenSlow = 'tok-redos-cb';
+    const tokenFast = 'tok-fast-cb';
+    const hash = async (tok: string) => {
+      const { createHash } = await import('node:crypto');
+      return createHash('sha256').update(tok).digest('hex');
+    };
+    getTransportQueueStore().registerCronPreCheckCallback({
+      tokenHash: await hash(tokenSlow),
+      serverId: 'srv-1',
+      jobId: 'job-cb-redos',
+      jobName: 'CB ReDoS',
+      executionId: 'exec-cb-redos',
+      projectName: 'proj',
+      targetRole: 'brain',
+      targetSessionName: 'deck_proj_brain',
+      onlyWhenIdle: true,
+      actionJson: JSON.stringify({
+        type: 'command',
+        command: 'Alert slow cb',
+        preCheck: { script: 'x', asyncCallback: true, triggerOn: { nonZeroExit: false, timeout: false, outputRegex: '^(a+)+$' } },
+      }),
+      expiresAt: Date.now() + 60_000,
+    });
+    getTransportQueueStore().registerCronPreCheckCallback({
+      tokenHash: await hash(tokenFast),
+      serverId: 'srv-1',
+      jobId: 'job-cb-fast',
+      jobName: 'CB Fast',
+      executionId: 'exec-cb-fast',
+      projectName: 'proj',
+      targetRole: 'brain',
+      targetSessionName: 'deck_proj_brain',
+      onlyWhenIdle: true,
+      actionJson: JSON.stringify({
+        type: 'command',
+        command: 'Alert fast cb rules={{matchedRules}}',
+        preCheck: { script: 'x', asyncCallback: true, triggerOn: { nonZeroExit: false, timeout: false, outputRegex: 'panic:\\s+oom' } },
+      }),
+      expiresAt: Date.now() + 60_000,
+    });
+
+    const slowCbPromise = handleCronPreCheckCallbackRequest({
+      token: tokenSlow,
+      payload: { exitCode: 0, stdout: evilInput },
+    });
+    // Concurrently run another fast dispatch while callback regex worker is executing
+    const pingStart = Date.now();
+    await executeCronJob({
+      type: CRON_MSG.DISPATCH,
+      serverId: 'srv-1',
+      jobId: 'job-during-cb-regex',
+      jobName: 'Ping',
+      executionId: 'exec-ping',
+      projectName: 'proj',
+      targetRole: 'brain',
+      action: { type: 'command', command: 'unblocked during cb' },
+    }, mockServerLink as never);
+    expect(Date.now() - pingStart).toBeLessThan(100);
+
+    expect(await slowCbPromise).toMatchObject({ ok: true, status: 200, triggered: false, delivered: false });
+    expect(await handleCronPreCheckCallbackRequest({
+      token: tokenFast,
+      payload: { exitCode: 0, stdout: 'kernel panic: oom' },
+    })).toMatchObject({ ok: true, status: 200, triggered: true, delivered: true });
+    expect(sentCommands.at(-1)!.text).toContain('Alert fast cb rules=outputRegex');
+  });
+
+  it('enforces onlyWhenIdle and reports accurate delivered status on callback and expiry sweep failures', async () => {
+    const { createHash } = await import('node:crypto');
+    const hash = (tok: string) => createHash('sha256').update(tok).digest('hex');
+
+    // 1. Busy process target with onlyWhenIdle=true skips delivery on callback
+    mockDetectStatusAsync.mockResolvedValue('tool_running');
+    getTransportQueueStore().registerCronPreCheckCallback({
+      tokenHash: hash('tok-busy-proc'),
+      serverId: 'srv-1',
+      jobId: 'job-busy-proc',
+      jobName: 'Busy Proc',
+      executionId: 'exec-busy-proc',
+      projectName: 'proj',
+      targetRole: 'brain',
+      targetSessionName: 'deck_proj_brain',
+      onlyWhenIdle: true,
+      actionJson: JSON.stringify({
+        type: 'command',
+        command: 'Should skip busy proc',
+        onlyWhenIdle: true,
+        preCheck: { script: 'x', asyncCallback: true, triggerOn: { nonZeroExit: true } },
+      }),
+      expiresAt: Date.now() + 60_000,
+    });
+    const busyProcRes = await handleCronPreCheckCallbackRequest({
+      token: 'tok-busy-proc',
+      payload: { exitCode: 1, stderr: 'boom' },
+    });
+    expect(busyProcRes).toMatchObject({ ok: true, status: 200, triggered: true, delivered: false, reason: 'target_busy' });
+    expect(sentCommands).toHaveLength(0);
+
+    // 2. Busy transport target with onlyWhenIdle=true skips delivery on BOTH callback & expiry sweep
+    const transportSendMock = vi.fn().mockResolvedValue('sent');
+    mockGetSession.mockImplementation((name) => (
+      name === 'deck_proj_brain'
+        ? {
+            name: 'deck_proj_brain',
+            projectName: 'proj',
+            role: 'brain',
+            agentType: 'claude-code-sdk',
+            state: 'running',
+            projectDir: tempDir,
+            runtimeType: 'transport',
+          } as ReturnType<typeof getSession>
+        : null
+    ));
+    mockGetTransportRuntime.mockReturnValue({
+      providerSessionId: 'ps-1',
+      getStatus: () => 'streaming',
+      send: transportSendMock,
+    } as never);
+
+    getTransportQueueStore().registerCronPreCheckCallback({
+      tokenHash: hash('tok-busy-tr'),
+      serverId: 'srv-1',
+      jobId: 'job-busy-tr',
+      jobName: 'Busy Transport',
+      executionId: 'exec-busy-tr',
+      projectName: 'proj',
+      targetRole: 'brain',
+      targetSessionName: 'deck_proj_brain',
+      onlyWhenIdle: true,
+      actionJson: JSON.stringify({
+        type: 'command',
+        command: 'Should skip busy transport',
+        onlyWhenIdle: true,
+        preCheck: { script: 'x', asyncCallback: true, triggerOn: { nonZeroExit: true, timeout: true } },
+      }),
+      expiresAt: Date.now() + 60_000,
+    });
+    const busyTrRes = await handleCronPreCheckCallbackRequest({
+      token: 'tok-busy-tr',
+      payload: { exitCode: 2 },
+    });
+    expect(busyTrRes).toMatchObject({ ok: true, triggered: true, delivered: false, reason: 'target_busy' });
+    expect(transportSendMock).not.toHaveBeenCalled();
+
+    // Expiry sweep must also skip busy target when onlyWhenIdle=true
+    getTransportQueueStore().registerCronPreCheckCallback({
+      tokenHash: hash('tok-sweep-busy'),
+      serverId: 'srv-1',
+      jobId: 'job-sweep-busy',
+      jobName: 'Sweep Busy',
+      executionId: 'exec-sweep-busy',
+      projectName: 'proj',
+      targetRole: 'brain',
+      targetSessionName: 'deck_proj_brain',
+      onlyWhenIdle: true,
+      actionJson: JSON.stringify({
+        type: 'command',
+        command: 'Sweep should skip busy',
+        onlyWhenIdle: true,
+        preCheck: { script: 'x', asyncCallback: true, triggerOn: { timeout: true } },
+      }),
+      createdAt: 1_000,
+      expiresAt: 2_000,
+    });
+    expect(await sweepExpiredCronPreCheckCallbacks(5_000)).toBe(0);
+    expect(transportSendMock).not.toHaveBeenCalled();
+
+    // 3. When idle but transport send throws, delivered must be false (not misrepresented as true)
+    mockGetTransportRuntime.mockReturnValue({
+      providerSessionId: 'ps-1',
+      getStatus: () => 'idle',
+      send: vi.fn().mockRejectedValue(new Error('transport disconnected')),
+    } as never);
+    getTransportQueueStore().registerCronPreCheckCallback({
+      tokenHash: hash('tok-send-fail'),
+      serverId: 'srv-1',
+      jobId: 'job-send-fail',
+      jobName: 'Send Fail',
+      executionId: 'exec-send-fail',
+      projectName: 'proj',
+      targetRole: 'brain',
+      targetSessionName: 'deck_proj_brain',
+      onlyWhenIdle: true,
+      actionJson: JSON.stringify({
+        type: 'command',
+        command: 'Fail send',
+        onlyWhenIdle: true,
+        preCheck: { script: 'x', asyncCallback: true, triggerOn: { nonZeroExit: true } },
+      }),
+      expiresAt: Date.now() + 60_000,
+    });
+    const sendFailRes = await handleCronPreCheckCallbackRequest({
+      token: 'tok-send-fail',
+      payload: { exitCode: 1 },
+    });
+    expect(sendFailRes).toMatchObject({ ok: true, status: 200, triggered: true, delivered: false, reason: 'delivery_failed' });
+  });
+
+  it('bounds saturated semaphore queue wait within the 20m accepted lease and defers callback token TTL until slot acquisition', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseNow = 1_700_000_000_000;
+      vi.setSystemTime(baseNow);
+      // Production bounds: 8 concurrent slots, 18m (1_080_000ms) queue+run budget inside 20m lease
+      const resolvers: Array<(res: { exitCode: number; timedOut: boolean; durationMs: number; stdout: string; stderr: string }) => void> = [];
+      const startedJobs: Array<{ jobId: string; startedAt: number; env?: Record<string, string> }> = [];
+      __setCronPreCheckRunnerForTests((_preCheck, ctx) => {
+        startedJobs.push({ jobId: ctx.jobId, startedAt: Date.now(), env: ctx.env });
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      });
+
+      // Saturate all 8 concurrency slots with 15-minute (900_000ms) scripts
+      for (let i = 1; i <= 8; i++) {
+        await executeCronJob({
+          type: CRON_MSG.DISPATCH,
+          serverId: 'srv-1',
+          jobId: `job-sat-${i}`,
+          jobName: `Sat ${i}`,
+          executionId: `exec-sat-${i}`,
+          projectName: 'proj',
+          targetRole: 'brain',
+          action: {
+            type: 'command',
+            command: 'Alert',
+            preCheck: { script: 'long-check', timeoutMs: 900_000, triggerOn: { nonZeroExit: true } },
+          },
+        }, mockServerLink as never);
+      }
+      expect(startedJobs).toHaveLength(8);
+
+      // Queue 9th 15-minute job: maxQueueWaitMs = 1_080_000 - 900_000 = 180_000ms (3 min)
+      await executeCronJob({
+        type: CRON_MSG.DISPATCH,
+        serverId: 'srv-1',
+        jobId: 'job-sat-9',
+        jobName: 'Sat 9',
+        executionId: 'exec-sat-9',
+        projectName: 'proj',
+        targetRole: 'brain',
+        action: {
+          type: 'command',
+          command: 'Alert 9',
+          preCheck: { script: 'long-check', timeoutMs: 900_000, triggerOn: { nonZeroExit: true } },
+        },
+      }, mockServerLink as never);
+      expect(startedJobs).toHaveLength(8);
+
+      // Advance 180_000ms (still well within 20m = 1_200_000ms lease) -> 9th job settles cleanly as queue timeout error
+      await vi.advanceTimersByTimeAsync(180_001);
+      expect(sentResults).toContainEqual(expect.objectContaining({
+        jobId: 'job-sat-9',
+        executionId: 'exec-sat-9',
+        status: 'error',
+      }));
+      expect(startedJobs).toHaveLength(8);
+
+      // Now also queue an asyncCallback job with shortest callbackTimeoutMs (60_000ms) behind the full queue
+      await executeCronJob({
+        type: CRON_MSG.DISPATCH,
+        serverId: 'srv-1',
+        jobId: 'job-cb-queued',
+        jobName: 'CB Queued',
+        executionId: 'exec-cb-q',
+        projectName: 'proj',
+        targetRole: 'brain',
+        action: {
+          type: 'command',
+          command: 'Alert queued cb',
+          preCheck: {
+            script: 'launch',
+            timeoutMs: 60_000,
+            asyncCallback: true,
+            callbackTimeoutMs: 60_000,
+            triggerOn: { nonZeroExit: true },
+          },
+        },
+      }, mockServerLink as never);
+
+      // Wait 90_000ms (> 60_000ms callback TTL!) while job-cb-queued is STILL waiting in queue:
+      // Token must NOT exist yet and sweep must find nothing!
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(startedJobs.find((j) => j.jobId === 'job-cb-queued')).toBeUndefined();
+      expect(await sweepExpiredCronPreCheckCallbacks(Date.now())).toBe(0);
+
+      // Release one saturated slot -> job-cb-queued starts at t = +270_000ms and registers a fresh 60_000ms token!
+      resolvers.shift()!({ exitCode: 0, timedOut: false, durationMs: 100, stdout: 'ok', stderr: '' });
+      await vi.advanceTimersByTimeAsync(0);
+      const cbStarted = startedJobs.find((j) => j.jobId === 'job-cb-queued');
+      expect(cbStarted).toBeDefined();
+      const cbToken = cbStarted!.env!.IMCODES_CRON_CALLBACK_TOKEN!;
+      expect(cbToken).toMatch(/^[0-9a-f]{64}$/);
+
+      // Launcher exits 0 cleanly
+      const cbLauncherResolver = resolvers.pop()!;
+      cbLauncherResolver({ exitCode: 0, timedOut: false, durationMs: 10, stdout: 'launched', stderr: '' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 30_000ms after slot acquisition (even though 300s passed since original dispatch > 60s), token is STILL valid!
+      await vi.advanceTimersByTimeAsync(30_000);
+      const cbOutcome = await handleCronPreCheckCallbackRequest({
+        token: cbToken,
+        payload: { exitCode: 0, stdout: 'done healthy' },
+        now: Date.now(),
+      });
+      expect(cbOutcome).toMatchObject({ ok: true, status: 200, triggered: false, delivered: false });
+
+      // Drain remaining active slots cleanly before resetting fake timers
+      for (const r of resolvers) {
+        r({ exitCode: 0, timedOut: false, durationMs: 10, stdout: 'ok', stderr: '' });
+      }
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
