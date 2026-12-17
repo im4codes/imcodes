@@ -178,7 +178,7 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
         '</head>',
         () => `<style>${stylesCss}\n${lightCss}</style></head>`,
       );
-      const runCase = async (vp: { width: number; height: number; mobile: boolean; branch: string; withTasks: boolean }) => {
+      const runCase = async (vp: { width: number; height: number; mobile: boolean; branch: string; taskCount: 0 | 2 | 3 | 4 }) => {
         const context = await browser.newContext({
           viewport: { width: vp.width, height: vp.height },
           hasTouch: vp.mobile,
@@ -191,7 +191,7 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
           await page.goto('https://imcodes.test/');
           await page.addScriptTag({ content: bundleCode });
 
-          const taskPairEvents = [
+          const allTaskPairEvents = [
             {
               eventId: 'tp-work-1',
               type: TASK_PAIR_TIMELINE_EVENT,
@@ -219,6 +219,32 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
                 updatedAt: 1700000000002,
               },
             },
+            {
+              eventId: 'tp-queued-1',
+              type: TASK_PAIR_TIMELINE_EVENT,
+              ts: 1700000000003,
+              payload: {
+                taskId: 'tsk_queued_1',
+                title: 'Queued task',
+                toStatus: 'queued',
+                executor: 'exec-3',
+                deliveryRound: 1,
+                updatedAt: 1700000000003,
+              },
+            },
+            {
+              eventId: 'tp-brain-1',
+              type: TASK_PAIR_TIMELINE_EVENT,
+              ts: 1700000000004,
+              payload: {
+                taskId: 'tsk_brain_1',
+                title: 'Decision task',
+                toStatus: 'awaiting_brain_decision',
+                executor: 'exec-4',
+                deliveryRound: 1,
+                updatedAt: 1700000000004,
+              },
+            },
           ];
 
           await page.evaluate(
@@ -229,7 +255,7 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             {
               mobile: vp.mobile,
               branch: vp.branch,
-              events: vp.withTasks ? taskPairEvents : [],
+              events: allTaskPairEvents.slice(0, vp.taskCount),
               storageKey: APP_THEME_STORAGE_KEY,
             },
           );
@@ -241,7 +267,7 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             undefined,
             { timeout: 5_000 },
           );
-          if (vp.withTasks) {
+          if (vp.taskCount > 0) {
             await page.waitForSelector('.task-pair-status-panel', { timeout: 5_000 });
             const needsCollapse = await page.evaluate(() => {
               const p = document.querySelector('.task-pair-status-panel');
@@ -301,15 +327,16 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
                 files: hitOk('.chat-top-actions > .chat-panel-toggle:last-child'),
               },
             };
-          }, vp.withTasks);
+          }, vp.taskCount > 0);
 
-          const label = `${vp.width}x${vp.height} mobile=${vp.mobile} tasks=${vp.withTasks} branch=${vp.branch}`;
+          const label = `${vp.width}x${vp.height} mobile=${vp.mobile} tasks=${vp.taskCount} branch=${vp.branch}`;
           expect(metrics.theme, label).toBe('light');
           expect(metrics.themeText, label).toBe('');
           expect(metrics.hasSvg, label).toBe(true);
 
           expect(metrics.aa, label).not.toBeNull();
           expect(metrics.themeBtn, label).not.toBeNull();
+          expect(metrics.branchWrap, label).not.toBeNull();
           expect(metrics.branchBtn, label).not.toBeNull();
           expect(metrics.branchIcon, label).not.toBeNull();
           expect(metrics.pins, label).not.toBeNull();
@@ -319,6 +346,10 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
 
           expect(metrics.aa!.right, `${label}: aa->theme`).toBeLessThanOrEqual(metrics.themeBtn!.left + 0.5);
           expect(metrics.themeBtn!.right, `${label}: theme->branch`).toBeLessThanOrEqual(metrics.branchBtn!.left + 0.5);
+          expect(metrics.branchWrap!.width, `${label}: branchWrap visible min width`).toBeGreaterThanOrEqual(19.5);
+          expect(metrics.branchBtn!.width, `${label}: branchBtn visible min width`).toBeGreaterThanOrEqual(19.5);
+          expect(metrics.branchIcon!.left, `${label}: branchIcon left inside branchWrap`).toBeGreaterThanOrEqual(metrics.branchWrap!.left - 0.5);
+          expect(metrics.branchIcon!.right, `${label}: branchIcon right inside branchWrap`).toBeLessThanOrEqual(metrics.branchWrap!.right + 0.5);
           expect(metrics.branchIcon!.right, `${label}: branchIcon inside branchBtn`).toBeLessThanOrEqual(metrics.branchBtn!.right + 0.5);
           expect(metrics.branchBtn!.right, `${label}: branch->pins`).toBeLessThanOrEqual(metrics.pins!.left + 0.5);
           expect(metrics.branchIcon!.right, `${label}: branchIcon->pins`).toBeLessThanOrEqual(metrics.pins!.left + 0.5);
@@ -326,7 +357,7 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
           expect(metrics.usage!.right, `${label}: usage->tts`).toBeLessThanOrEqual(metrics.tts!.left + 0.5);
           expect(metrics.tts!.right, `${label}: tts->topActions`).toBeLessThanOrEqual(metrics.topActions!.left + 0.5);
 
-          if (vp.withTasks) {
+          if (vp.taskCount > 0) {
             expect(metrics.taskStrip, label).not.toBeNull();
             expect(metrics.stripIsMobile, label).toBe(vp.mobile);
             expect(metrics.tts!.right, `${label}: tts->taskStrip`).toBeLessThanOrEqual(metrics.taskStrip!.left + 0.5);
@@ -361,12 +392,14 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
         }
       };
 
-      const viewports = [
-        { width: 320, height: 844, mobile: true, branch: 'dev', withTasks: false },
-        { width: 320, height: 844, mobile: true, branch: 'dev', withTasks: true },
-        { width: 360, height: 844, mobile: true, branch: 'dev', withTasks: true },
-        { width: 375, height: 844, mobile: true, branch: 'feature/very-long-branch-name-overflow-check', withTasks: true },
-        { width: 1024, height: 900, mobile: false, branch: 'dev', withTasks: true },
+      const viewports: Array<{ width: number; height: number; mobile: boolean; branch: string; taskCount: 0 | 2 | 3 | 4 }> = [
+        { width: 320, height: 844, mobile: true, branch: 'dev', taskCount: 0 },
+        { width: 320, height: 844, mobile: true, branch: 'dev', taskCount: 2 },
+        { width: 320, height: 844, mobile: true, branch: 'dev', taskCount: 3 },
+        { width: 320, height: 844, mobile: true, branch: 'dev', taskCount: 4 },
+        { width: 360, height: 844, mobile: true, branch: 'dev', taskCount: 4 },
+        { width: 375, height: 844, mobile: true, branch: 'feature/very-long-branch-name-overflow-check', taskCount: 3 },
+        { width: 1024, height: 900, mobile: false, branch: 'dev', taskCount: 4 },
       ];
 
       for (const vp of viewports) {
