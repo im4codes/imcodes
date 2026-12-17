@@ -6,6 +6,29 @@ export const API_KEY_SCOPES = [API_KEY_SCOPE_FULL, API_KEY_SCOPE_BIND_ONLY] as c
 
 export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
 
+export const BIND_ROUTE_PREFIX = '/api/bind' as const;
+export const EPHEMERAL_BIND_TOKEN_SUBROUTE = '/ephemeral-token' as const;
+export const EPHEMERAL_BIND_TOKEN_ROUTE = `${BIND_ROUTE_PREFIX}${EPHEMERAL_BIND_TOKEN_SUBROUTE}` as const;
+export const EPHEMERAL_BIND_TOKEN_TTL_SECONDS = 10 * 60;
+export const USER_API_KEYS_ROUTE = '/api/auth/user/me/keys' as const;
+
+export function userApiKeyBindCredentialRoute(keyId: string): string {
+  return `${USER_API_KEYS_ROUTE}/${encodeURIComponent(keyId)}/bind-credential`;
+}
+
+export interface ApiKeyBindCandidate {
+  revokedAt: number | null;
+  graceExpiresAt?: number | null;
+  canCopyBindCommand?: boolean;
+}
+
+/** Return true when a listed API key can supply its decrypted bind-only credential on demand. */
+export function isApiKeyCopyEligible(key: ApiKeyBindCandidate, now = Date.now()): boolean {
+  if (key.revokedAt) return false;
+  if (key.graceExpiresAt != null && key.graceExpiresAt <= now) return false;
+  return Boolean(key.canCopyBindCommand);
+}
+
 export function isApiKeyScope(value: unknown): value is ApiKeyScope {
   return value === API_KEY_SCOPE_FULL || value === API_KEY_SCOPE_BIND_ONLY;
 }

@@ -128,10 +128,112 @@ describe('GettingStarted and shared bind command contract', () => {
     );
     expect(screen.getByText('getting_started.existing_key_note')).toBeTruthy();
     expect(screen.getByText('api_key.bind_template_replace_hint')).toBeTruthy();
+    expect(apiFetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/bind-credential'));
     fireEvent.click(screen.getByRole('button', { name: 'api_key.copy_install_unix' }));
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith('curl -fsSL https://im.codes/install.sh | bash');
     fireEvent.click(screen.getByRole('button', { name: 'api_key.copy_npm_install' }));
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith('npm install -g imcodes');
+  });
+
+  it('automatically resolves an active canCopyBindCommand bind_only key via bind-credential without minting a new key', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ baseUrl: 'https://self.example.com' }));
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me/keys/k-bind-1/bind-credential') {
+        return { id: 'k-bind-1', apiKey: 'deck_reused_bind_1' };
+      }
+      return { servers: [] };
+    });
+
+    render(
+      <GettingStarted
+        keys={[
+          { id: 'k-full', label: 'mobile', createdAt: 1_700_000_002_000, revokedAt: null, scope: 'full', canCopyBindCommand: false },
+          { id: 'k-bind-1', label: 'PC App · box', createdAt: 1_700_000_001_000, revokedAt: null, scope: 'bind_only', canCopyBindCommand: true },
+        ]}
+        onKeyCreated={vi.fn()}
+        onDeviceAppeared={vi.fn()}
+      />,
+    );
+
+    const expectedBindUrl = 'https://self.example.com/bind/deck_reused_bind_1';
+    await waitFor(() => {
+      expect(screen.getByText(`imcodes bind ${expectedBindUrl}`)).toBeTruthy();
+    });
+    expect(screen.getByText(`curl -fsSL https://im.codes/install.sh | bash && imcodes bind ${expectedBindUrl}`)).toBeTruthy();
+    expect(screen.queryByText('getting_started.existing_key_note')).toBeNull();
+    expect(apiFetchMock).toHaveBeenCalledWith('/api/auth/user/me/keys/k-bind-1/bind-credential');
+    expect(apiFetchMock).not.toHaveBeenCalledWith('/api/auth/user/me/keys', expect.anything());
+  });
+
+  it('handles bind-credential failures, key changes, and unmounts safely without stale state overwrites', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ baseUrl: 'https://self.example.com' }));
+
+    // 1. Failure falls back gracefully to existing_key_note
+    apiFetchMock.mockRejectedValueOnce(new Error('500 failed'));
+    const failRender = render(
+      <GettingStarted
+        keys={[{ id: 'k-err', label: 'err', createdAt: 1_700_000_000_000, revokedAt: null, scope: 'bind_only', canCopyBindCommand: true }]}
+        onKeyCreated={vi.fn()}
+        onDeviceAppeared={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(apiFetchMock).toHaveBeenCalledWith('/api/auth/user/me/keys/k-err/bind-credential');
+    });
+    expect(screen.getByText('getting_started.existing_key_note')).toBeTruthy();
+    failRender.unmount();
+
+    // 2. Race/change keys while bind-credential is in flight: stale k-1 response does NOT overwrite k-2 or revoked state
+    apiFetchMock.mockReset();
+    let resolveK1!: (value: { id: string; apiKey: string }) => void;
+    let resolveK2!: (value: { id: string; apiKey: string }) => void;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me/keys/k-1/bind-credential') {
+        return new Promise((resolve) => { resolveK1 = resolve; });
+      }
+      if (path === '/api/auth/user/me/keys/k-2/bind-credential') {
+        return new Promise((resolve) => { resolveK2 = resolve; });
+      }
+      return Promise.resolve({ servers: [] });
+    });
+
+    const raceRender = render(
+      <GettingStarted
+        keys={[{ id: 'k-1', label: 'first', createdAt: 1_700_000_000_000, revokedAt: null, scope: 'bind_only', canCopyBindCommand: true }]}
+        onKeyCreated={vi.fn()}
+        onDeviceAppeared={vi.fn()}
+      />,
+    );
+
+    raceRender.rerender(
+      <GettingStarted
+        keys={[{ id: 'k-2', label: 'second', createdAt: 1_700_000_001_000, revokedAt: null, scope: 'bind_only', canCopyBindCommand: true }]}
+        onKeyCreated={vi.fn()}
+        onDeviceAppeared={vi.fn()}
+      />,
+    );
+
+    // Resolve k-2 first, then stale k-1 later
+    resolveK2({ id: 'k-2', apiKey: 'deck_k2_fresh' });
+    await waitFor(() => {
+      expect(screen.getByText('imcodes bind https://self.example.com/bind/deck_k2_fresh')).toBeTruthy();
+    });
+
+    resolveK1({ id: 'k-1', apiKey: 'deck_k1_stale' });
+    await Promise.resolve();
+    expect(screen.queryByText(/deck_k1_stale/)).toBeNull();
+    expect(screen.getByText('imcodes bind https://self.example.com/bind/deck_k2_fresh')).toBeTruthy();
+
+    // Unmount while a new key fetch is in-flight does not throw
+    apiFetchMock.mockImplementationOnce(() => new Promise(() => {}));
+    raceRender.rerender(
+      <GettingStarted
+        keys={[{ id: 'k-3', label: 'third', createdAt: 1_700_000_002_000, revokedAt: null, scope: 'bind_only', canCopyBindCommand: true }]}
+        onKeyCreated={vi.fn()}
+        onDeviceAppeared={vi.fn()}
+      />,
+    );
+    raceRender.unmount();
   });
 
   it('fills generated bind URL across all 4 CLI/npm commands with copy actions and clipboard fallback hint', async () => {

@@ -9,7 +9,9 @@
 import {
   ACCOUNT_SESSION_JWT_TYPE,
   COMPANION_ACCOUNT_SESSION_JWT_TYPE,
+  EPHEMERAL_BIND_JWT_TYPE,
 } from '../../../shared/auth-token-types.js';
+import { EPHEMERAL_BIND_TOKEN_TTL_SECONDS } from '../../../shared/api-key-bind.js';
 import type { CompanionAccountSource } from '../../../shared/multi-account.js';
 
 export interface CompanionAccountSessionJwtPayload extends Record<string, unknown> {
@@ -20,6 +22,15 @@ export interface CompanionAccountSessionJwtPayload extends Record<string, unknow
   slotFamilyHash?: string;
   iat?: number;
   parentIat?: number;
+}
+
+export interface EphemeralBindJwtPayload extends Record<string, unknown> {
+  sub: string;
+  type: typeof EPHEMERAL_BIND_JWT_TYPE;
+  sva: number;
+  jti: string;
+  iat: number;
+  exp: number;
 }
 
 export function isAccountSessionJwt(payload: Record<string, unknown> | null | undefined): payload is Record<string, unknown> & { sub: string } {
@@ -36,6 +47,21 @@ export function isCompanionAccountSessionJwt(
   if (payload.sub === payload.parentSub) return false;
   if (payload.source !== 'slot' && payload.source !== 'plugin') return false;
   if (payload.source === 'slot' && (typeof payload.slotFamilyHash !== 'string' || !payload.slotFamilyHash)) {
+    return false;
+  }
+  return true;
+}
+
+export function isEphemeralBindJwt(
+  payload: Record<string, unknown> | null | undefined,
+): payload is EphemeralBindJwtPayload {
+  if (!payload || payload.type !== EPHEMERAL_BIND_JWT_TYPE) return false;
+  if (typeof payload.sub !== 'string' || !payload.sub) return false;
+  if (typeof payload.jti !== 'string' || !payload.jti) return false;
+  if (typeof payload.sva !== 'number' || !Number.isFinite(payload.sva) || payload.sva < 0) return false;
+  if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat)) return false;
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) return false;
+  if (payload.exp < payload.iat || payload.exp - payload.iat > EPHEMERAL_BIND_TOKEN_TTL_SECONDS) {
     return false;
   }
   return true;

@@ -109,6 +109,7 @@ import { githubAuthRoutes } from './routes/github-auth.js';
 import { googleAuthRoutes } from './routes/google-auth.js';
 import { adminRoutes } from './routes/admin.js';
 import { bindRoutes } from './routes/bind.js';
+import { BIND_ROUTE_PREFIX } from '../../shared/api-key-bind.js';
 import { downloadsRoutes } from './routes/downloads.js';
 import { enrollRoutes, runEnrollmentRetention } from './routes/enroll.js';
 import { qrAuthRoutes } from './routes/qr-auth.js';
@@ -944,7 +945,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api/auth', authRoutes);
   app.route('/api/auth/github', githubAuthRoutes);
   app.route('/api/auth/google', googleAuthRoutes);
-  app.route('/api/bind', bindRoutes);
+  app.route(BIND_ROUTE_PREFIX, bindRoutes);
   app.route('/api/downloads', downloadsRoutes);
   app.route('/api/enroll', enrollRoutes);
   app.route('/api/qr-auth', qrAuthRoutes);

@@ -12,7 +12,18 @@ import { buildApp } from '../src/index.js';
 import type { Env } from '../src/env.js';
 import type { Database } from '../src/db/client.js';
 import { randomHex, sha256Hex, signJwt } from '../src/security/crypto.js';
-import { BIND_ONLY_KEY_SCOPE_REFUSAL } from '../src/security/authorization.js';
+import {
+  BIND_ONLY_KEY_SCOPE_REFUSAL,
+  COMPANION_CREDENTIAL_REFUSAL,
+} from '../src/security/authorization.js';
+import { nextSessionValidAfter } from '../src/security/user-status.js';
+import { COOKIE_SESSION, COOKIE_CSRF, HEADER_CSRF } from '../../shared/cookie-names.js';
+import {
+  EPHEMERAL_BIND_TOKEN_ROUTE,
+  EPHEMERAL_BIND_TOKEN_TTL_SECONDS,
+} from '../../shared/api-key-bind.js';
+import { EPHEMERAL_BIND_JWT_TYPE } from '../../shared/auth-token-types.js';
+import { DAEMON_TOKEN_ROUTE_NOT_ALLOWED as DAEMON_CREDENTIAL_REFUSAL } from '../../shared/daemon-token-routes.js';
 import {
   decryptBindOnlyApiKey,
   encryptBindOnlyApiKey,
@@ -28,7 +39,7 @@ import {
   PUSH_PLATFORM_ANDROID_JPUSH,
   PUSH_PLATFORM_IOS,
 } from '../../shared/push-notifications.js';
-import { activeUserAnswer } from './helpers/user-status.js';
+import { activeUserAnswer, isUserAccessQuery } from './helpers/user-status.js';
 
 interface KeyRecord {
   id: string;
@@ -122,11 +133,30 @@ function makeTestDb() {
 
   const db: Database = {
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
+      const s = normalize(sql);
+      if (isUserAccessQuery(sql)) {
+        const u = users.get(params[0] as string);
+        if (u) {
+          return {
+            status: u.status,
+            sessions_valid_after: u.sessions_valid_after,
+            password_must_change: u.password_must_change,
+          } as T;
+        }
+        // Only fall back to activeUserAnswer for fixture userIds not registered in users map
+      }
+      if (s.includes('from servers where id = $1') && !s.includes('user_id = $2')) {
+        const sv = servers.get(params[0] as string);
+        if (!sv) return null;
+        return {
+          ...sv,
+          owner_status: users.get(sv.user_id)?.status ?? 'active',
+        } as unknown as T;
+      }
       {
         const activeUser = activeUserAnswer(sql);
         if (activeUser) return activeUser as T;
       }
-      const s = normalize(sql);
 
       if (s.includes('pg_advisory_xact_lock')) {
         return { locked: true } as T;
@@ -207,7 +237,7 @@ function makeTestDb() {
         return { node_id } as T;
       }
 
-      if (s.includes('from users') && s.includes('where id = $1')) {
+      if (s.includes('from users where id = $1')) {
         const u = users.get(params[0] as string);
         if (!u) return null;
         return {
@@ -1275,5 +1305,247 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
     });
     expect(directReplay.status).toBe(200);
     expect(desktopSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('mints CSRF-protected ephemeral bind JWTs with zero api_keys rows, allows bind routes, and fails closed elsewhere and after sva/disable', async () => {
+    const { db, users, apiKeys, servers } = makeTestDb();
+    const env = makeEnv(db, {
+      NODE_ENV: 'production',
+      SERVER_URL: 'https://app.im.codes',
+      ALLOWED_ORIGINS: 'https://app.im.codes',
+    });
+    const app = buildApp(env);
+
+    users.set('u-1', {
+      id: 'u-1',
+      username: 'alice',
+      display_name: 'Alice',
+      status: 'active',
+      role: 'owner',
+      password_must_change: false,
+      sessions_valid_after: 0,
+      push_notification_types: null,
+      push_enabled_server_ids: null,
+      badge_count: 0,
+      created_at: Date.now(),
+    });
+    const jwt1 = authJwtForUser('u-1', env);
+    const csrfToken = 'csrf-ephemeral-1';
+
+    // 1. CSRF enforcement on cookie-authenticated POST /api/bind/ephemeral-token
+    const missingCsrfRes = await app.request(EPHEMERAL_BIND_TOKEN_ROUTE, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://app.im.codes',
+        Cookie: `${COOKIE_SESSION}=${jwt1}; ${COOKIE_CSRF}=${csrfToken}`,
+      },
+    });
+    expect(missingCsrfRes.status).toBe(403);
+    expect(await missingCsrfRes.json()).toMatchObject({ error: 'csrf_rejected', reason: 'token_mismatch' });
+
+    const badOriginRes = await app.request(EPHEMERAL_BIND_TOKEN_ROUTE, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example.com',
+        Cookie: `${COOKIE_SESSION}=${jwt1}; ${COOKIE_CSRF}=${csrfToken}`,
+        [HEADER_CSRF]: csrfToken,
+      },
+    });
+    expect(badOriginRes.status).toBe(403);
+    expect(await badOriginRes.json()).toMatchObject({ error: 'csrf_rejected', reason: 'invalid_origin' });
+
+    // Unauthenticated call -> 401
+    const unauthRes = await app.request(EPHEMERAL_BIND_TOKEN_ROUTE, { method: 'POST' });
+    expect(unauthRes.status).toBe(401);
+
+    // 2. Valid cookie + Origin + CSRF passes and creates ZERO api_keys rows
+    const mintRes = await app.request(EPHEMERAL_BIND_TOKEN_ROUTE, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://app.im.codes',
+        Cookie: `${COOKIE_SESSION}=${jwt1}; ${COOKIE_CSRF}=${csrfToken}`,
+        [HEADER_CSRF]: csrfToken,
+        'Content-Type': 'application/json',
+      },
+      body: '{}',
+    });
+    expect(mintRes.status).toBe(201);
+    expect(mintRes.headers.get('cache-control')).toContain('no-store');
+    expect(apiKeys.size).toBe(0);
+
+    const mintJson = await mintRes.json() as { token: string; expiresAt: number; bindUrl: string };
+    expect(typeof mintJson.token).toBe('string');
+    expect(mintJson.token.includes('/')).toBe(false);
+    expect(mintJson.bindUrl).toBe(`https://app.im.codes/bind/${mintJson.token}`);
+    expect(new URL(mintJson.bindUrl).pathname.split('/').filter(Boolean)).toEqual(['bind', mintJson.token]);
+    expect(mintJson.expiresAt).toBeGreaterThan(Date.now());
+    expect(mintJson.expiresAt - Date.now()).toBeLessThanOrEqual(EPHEMERAL_BIND_TOKEN_TTL_SECONDS * 1000 + 2_000);
+
+    // 3. Ephemeral bind token cannot mint another ephemeral bind token or use non-bind routes (403 bind_only_key_scope)
+    const selfMintRes = await app.request(EPHEMERAL_BIND_TOKEN_ROUTE, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mintJson.token}` },
+    });
+    expect(selfMintRes.status).toBe(403);
+    expect(await selfMintRes.json()).toMatchObject({ error: 'forbidden', reason: BIND_ONLY_KEY_SCOPE_REFUSAL });
+
+    // bind_only API key also cannot mint ephemeral bind tokens
+    const bindKeyRes = await app.request('/api/auth/user/me/keys', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt1}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'persistent-bind', scope: 'bind_only' }),
+    });
+    const { apiKey: persistentBindKey } = await bindKeyRes.json() as { apiKey: string };
+    const bindOnlyMintRes = await app.request(EPHEMERAL_BIND_TOKEN_ROUTE, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${persistentBindKey}` },
+    });
+    expect(bindOnlyMintRes.status).toBe(403);
+    expect(await bindOnlyMintRes.json()).toMatchObject({ error: 'forbidden', reason: BIND_ONLY_KEY_SCOPE_REFUSAL });
+
+    // 4. Ephemeral bind token works end-to-end on bind/direct, bind/rebind, machines/*, enroll/v2/ticket, and user/me
+    const meRes = await app.request('/api/auth/user/me', {
+      headers: { Authorization: `Bearer ${mintJson.token}` },
+    });
+    expect(meRes.status).toBe(200);
+    expect((await meRes.json() as { id: string }).id).toBe('u-1');
+
+    const directRes = await app.request('/api/bind/direct', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mintJson.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverName: 'ephemeral-box' }),
+    });
+    expect(directRes.status).toBe(201);
+    const { serverId, token: daemonToken } = await directRes.json() as { serverId: string; token: string };
+    expect(servers.get(serverId)?.bound_with_key_id).toBeNull();
+
+    // Daemon credential is refused on POST /api/bind/ephemeral-token
+    const daemonMintRes = await app.request(EPHEMERAL_BIND_TOKEN_ROUTE, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${daemonToken}`,
+        'X-Server-Id': serverId,
+      },
+    });
+    expect(daemonMintRes.status).toBe(403);
+    expect(await daemonMintRes.json()).toMatchObject({ error: 'forbidden', reason: DAEMON_CREDENTIAL_REFUSAL });
+
+    const rebindRes = await app.request('/api/bind/rebind', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mintJson.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverId, serverName: 'ephemeral-box-v2' }),
+    });
+    expect(rebindRes.status).toBe(200);
+
+    const machinesRes = await app.request('/api/machines', {
+      headers: { Authorization: `Bearer ${mintJson.token}` },
+    });
+    expect(machinesRes.status).toBe(200);
+
+    const ticketRes = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${mintJson.token}`,
+        'Content-Type': 'application/json',
+        'X-IMCodes-Expected-User-Id': 'u-1',
+        Origin: 'https://app.im.codes',
+      },
+      body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64', hostServerId: serverId }),
+    });
+    expect(ticketRes.status).not.toBe(403);
+
+    // 5. Ephemeral bind token fails closed on non-bind routes
+    for (const [path, init] of [
+      ['/api/server', undefined],
+      ['/api/auth/user/me/keys', undefined],
+      ['/api/auth/user/me/keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }],
+      ['/api/auth/ws-ticket', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ serverId }) }],
+      ['/api/cloud-docs', undefined],
+      ['/api/auth/accounts', undefined],
+    ] as Array<[string, RequestInit?]>) {
+      const headers = new Headers(init?.headers);
+      headers.set('Authorization', `Bearer ${mintJson.token}`);
+      const res = await app.request(path, { ...init, headers });
+      expect(res.status, `expected 403 for ${path}`).toBe(403);
+      expect(await res.json()).toMatchObject({ error: 'forbidden', reason: BIND_ONLY_KEY_SCOPE_REFUSAL });
+    }
+
+    // 6. Security rejections: tampered, expired, oversized exp, bumped sva, disabled user
+    const tampered = `${mintJson.token.slice(0, -4)}AAAA`;
+    expect((await app.request('/api/bind/direct', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tampered}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverName: 'bad-sig' }),
+    })).status).toBe(401);
+
+    const expiredJwt = signJwt(
+      {
+        type: EPHEMERAL_BIND_JWT_TYPE,
+        sub: 'u-1',
+        sva: 0,
+        jti: randomHex(16),
+        iat: Math.floor(Date.now() / 1000) - 1200,
+        exp: Math.floor(Date.now() / 1000) - 10,
+      },
+      env.JWT_SIGNING_KEY,
+    );
+    expect((await app.request('/api/bind/direct', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${expiredJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverName: 'expired' }),
+    })).status).toBe(401);
+
+    const oversizedExpJwt = signJwt(
+      {
+        type: EPHEMERAL_BIND_JWT_TYPE,
+        sub: 'u-1',
+        sva: 0,
+        jti: randomHex(16),
+        iat: Math.floor(Date.now() / 1000),
+        exp: Math.floor(Date.now() / 1000) + EPHEMERAL_BIND_TOKEN_TTL_SECONDS + 3600,
+      },
+      env.JWT_SIGNING_KEY,
+    );
+    expect((await app.request('/api/bind/direct', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${oversizedExpJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverName: 'oversized' }),
+    })).status).toBe(401);
+
+    // Bump sessions_valid_after -> previously minted ephemeral token is rejected
+    users.get('u-1')!.sessions_valid_after = nextSessionValidAfter(0);
+    const svaRejected = await app.request('/api/bind/direct', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mintJson.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverName: 'after-sva' }),
+    });
+    expect(svaRejected.status).toBe(403);
+
+    // Newly minted token after sva bump works again
+    const freshJwt1 = signJwt(
+      { sub: 'u-1', role: 'owner', type: 'web', iat: Math.ceil(users.get('u-1')!.sessions_valid_after / 1000) },
+      env.JWT_SIGNING_KEY,
+      3600,
+    );
+    const freshMintRes = await app.request(EPHEMERAL_BIND_TOKEN_ROUTE, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freshJwt1}` },
+    });
+    expect(freshMintRes.status).toBe(201);
+    const { token: freshEphemeral } = await freshMintRes.json() as { token: string };
+    expect((await app.request('/api/bind/direct', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freshEphemeral}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverName: 'after-refresh' }),
+    })).status).toBe(201);
+
+    // Disable user -> ephemeral token immediately fails closed
+    users.get('u-1')!.status = 'disabled';
+    const disabledRes = await app.request('/api/bind/direct', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freshEphemeral}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverName: 'disabled' }),
+    });
+    expect(disabledRes.status).toBe(403);
   });
 });

@@ -11,7 +11,11 @@ import {
   COOKIE_SESSION as SHARED_COOKIE_SESSION,
   HEADER_CSRF as SHARED_HEADER_CSRF,
 } from '../../../shared/cookie-names.js';
-import { API_KEY_SCOPE_BIND_ONLY as SHARED_API_KEY_SCOPE_BIND_ONLY } from '../../../shared/api-key-bind.js';
+import {
+  API_KEY_SCOPE_BIND_ONLY as SHARED_API_KEY_SCOPE_BIND_ONLY,
+  EPHEMERAL_BIND_TOKEN_ROUTE as SHARED_EPHEMERAL_BIND_TOKEN_ROUTE,
+  USER_API_KEYS_ROUTE as SHARED_USER_API_KEYS_ROUTE,
+} from '../../../shared/api-key-bind.js';
 // @ts-expect-error ESM script module
 import { writePcAppBuildConfig } from '../scripts/write-build-config.mjs';
 import {
@@ -35,6 +39,8 @@ import {
 } from '../src/bind.js';
 import {
   getApiKeyScopeBindOnly,
+  getEphemeralBindTokenRoute,
+  getUserApiKeysRoute,
   resetSharedApiKeyBindCacheForTests,
 } from '../src/shared-api-key-bind.js';
 import {
@@ -46,6 +52,23 @@ import type { MenuItemOptionsLike } from '../src/menu.js';
 import { MAIN_WINDOW_WEB_PREFERENCES } from '../src/security.js';
 import type { PromptWindowFactory, PromptWindowLike } from '../src/server-prompt.js';
 import { createPcAppShell, type ShellWindowLike } from '../src/shell.js';
+
+function wrapLegacyMintFetch(
+  handler: (url: string, init?: RequestInit) => Promise<Response> | Response,
+): typeof globalThis.fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const pathname = new URL(url).pathname;
+    if (
+      pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE ||
+      (pathname === SHARED_USER_API_KEYS_ROUTE && method === 'GET')
+    ) {
+      return new Response(null, { status: 404 });
+    }
+    return await handler(url, init);
+  }) as typeof globalThis.fetch;
+}
 
 function createFakeCookies(initial: Record<string, CookieLike[]> = {}): CookiesChangeEventLike & {
   emitChanged: (cookie: CookieLike, removed: boolean, cause?: unknown) => void;
@@ -166,16 +189,24 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
 
     resetSharedApiKeyBindCacheForTests();
     expect(getApiKeyScopeBindOnly()).toBe(SHARED_API_KEY_SCOPE_BIND_ONLY);
+    expect(getEphemeralBindTokenRoute()).toBe(SHARED_EPHEMERAL_BIND_TOKEN_ROUTE);
+    expect(getUserApiKeysRoute()).toBe(SHARED_USER_API_KEYS_ROUTE);
 
     const bindSource = readFileSync(path.resolve(import.meta.dirname, '../src/bind.ts'), 'utf8');
     const sharedLoaderSource = readFileSync(
       path.resolve(import.meta.dirname, '../src/shared-api-key-bind.ts'),
       'utf8',
     );
-    expect(bindSource).not.toContain(`'${SHARED_API_KEY_SCOPE_BIND_ONLY}'`);
-    expect(bindSource).not.toContain(`"${SHARED_API_KEY_SCOPE_BIND_ONLY}"`);
-    expect(sharedLoaderSource).not.toContain(`'${SHARED_API_KEY_SCOPE_BIND_ONLY}'`);
-    expect(sharedLoaderSource).not.toContain(`"${SHARED_API_KEY_SCOPE_BIND_ONLY}"`);
+    for (const secretLiteral of [
+      SHARED_API_KEY_SCOPE_BIND_ONLY,
+      SHARED_EPHEMERAL_BIND_TOKEN_ROUTE,
+      SHARED_USER_API_KEYS_ROUTE,
+    ]) {
+      expect(bindSource).not.toContain(`'${secretLiteral}'`);
+      expect(bindSource).not.toContain(`"${secretLiteral}"`);
+      expect(sharedLoaderSource).not.toContain(`'${secretLiteral}'`);
+      expect(sharedLoaderSource).not.toContain(`"${secretLiteral}"`);
+    }
 
     const buildRoot = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-bind-artifact-'));
     try {
@@ -185,6 +216,8 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       expect(existsSync(generatedJsonPath)).toBe(true);
       expect(JSON.parse(readFileSync(generatedJsonPath, 'utf8'))).toEqual({
         API_KEY_SCOPE_BIND_ONLY: SHARED_API_KEY_SCOPE_BIND_ONLY,
+        EPHEMERAL_BIND_TOKEN_ROUTE: SHARED_EPHEMERAL_BIND_TOKEN_ROUTE,
+        USER_API_KEYS_ROUTE: SHARED_USER_API_KEYS_ROUTE,
       });
       // Packaged Electron ASAR has no shared/ directory — verify standalone resolution from the generated artifact.
       expect(
@@ -272,13 +305,13 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         hostname: () => 'studio-mac',
         env: { PATH: '/usr/bin:/bin' },
         probeSystemTmux: () => true,
-        fetch: (async (url: string | URL | Request, init?: RequestInit) => {
-          fetchCalls.push({ url: String(url), init });
+        fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+          fetchCalls.push({ url, init });
           return new Response(JSON.stringify({ id: 'key_123', apiKey: 'deck_secret_abc' }), {
             status: 201,
             headers: { 'content-type': 'application/json' },
           });
-        }) as typeof globalThis.fetch,
+        }),
         runCli: async (cmd, args, opts): Promise<CliRunResult> => {
           cliCalls.push({ cmd, args, env: opts.env });
           writeFileSync(
@@ -362,7 +395,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         imcodesHome,
         resourcesPath,
         plistPath,
-        fetch: fetchSpy as unknown as typeof globalThis.fetch,
+        fetch: wrapLegacyMintFetch(fetchSpy),
       },
     });
 
@@ -422,7 +455,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       showMessageBox: async () => ({ response: 0 }),
       showNotification: () => {},
       probeSystemTmux: () => true,
-      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+      fetch: wrapLegacyMintFetch(fetchSpy),
       runCli: cliSpy,
     });
     coord.attachCookies(delayedCookies);
@@ -484,10 +517,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         plistPath,
         hostname: () => 'mac-nav',
         probeSystemTmux: () => true,
-        fetch: (async () =>
+        fetch: wrapLegacyMintFetch(async () =>
           new Response(JSON.stringify({ id: 'k_nav', apiKey: 'deck_nav' }), {
             status: 201,
-          })) as typeof globalThis.fetch,
+          })),
         runCli: cliSpy,
       },
     });
@@ -556,7 +589,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         hostname: () => 'NewBox',
         env: { PATH: '/usr/bin:/bin' },
         probeSystemTmux: () => false, // Also verify bundled tmux runs on Replace path!
-        fetch: fetchSpy as unknown as typeof globalThis.fetch,
+        fetch: wrapLegacyMintFetch(fetchSpy),
         runCli: cliSpy,
       },
     });
@@ -644,14 +677,14 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const coord = createCoord({
         shownBoxes,
         env: { PATH: '' },
-        fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        fetchImpl: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
           const method = init?.method ?? 'GET';
-          calls.push({ method, url: String(url) });
+          calls.push({ method, url });
           if (method === 'POST') {
             return new Response(JSON.stringify({ id: 'key_revoke_1', apiKey: 'deck_ok_1' }), { status: 201 });
           }
           return new Response(null, { status: 204 });
-        }) as typeof globalThis.fetch,
+        }),
         runCli: async () => ({
           status: 1,
           signal: null,
@@ -680,11 +713,11 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const coord = createCoord({
         shownBoxes,
         env: { PATH: '' },
-        fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
-          calls.push({ method: init?.method ?? 'GET', url: String(url) });
+        fetchImpl: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+          calls.push({ method: init?.method ?? 'GET', url });
           if (mode === 'throw') throw new Error('socket hang up');
           return new Response(JSON.stringify({ id: '', apiKey: 'bad_prefix' }), { status: 201 });
-        }) as typeof globalThis.fetch,
+        }),
       });
       const out = await coord.maybeBind('https://err.im.codes', cookies);
       expect(out.status).toBe('failed');
@@ -700,10 +733,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const coord = createCoord({
         shownBoxes,
         env: { PATH: '' },
-        fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
-          calls.push({ method: init?.method ?? 'GET', url: String(url) });
+        fetchImpl: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+          calls.push({ method: init?.method ?? 'GET', url });
           return new Response('unauthorized', { status: 401 });
-        }) as typeof globalThis.fetch,
+        }),
       });
       const out = await coord.maybeBind('https://err.im.codes', cookies);
       expect(out.status).toBe('failed');
@@ -718,10 +751,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const coord = createCoord({
         shownBoxes,
         env: { PATH: '' },
-        fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
-          calls.push({ method: init?.method ?? 'GET', url: String(url) });
+        fetchImpl: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+          calls.push({ method: init?.method ?? 'GET', url });
           return new Response(JSON.stringify({ id: 'key_timeout', apiKey: 'deck_t1' }), { status: 201 });
-        }) as typeof globalThis.fetch,
+        }),
         runCli: async () => ({
           status: null,
           signal: 'SIGTERM',
@@ -744,10 +777,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const coord = createCoord({
         shownBoxes,
         env: { PATH: '' },
-        fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
-          calls.push({ method: init?.method ?? 'GET', url: String(url) });
+        fetchImpl: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+          calls.push({ method: init?.method ?? 'GET', url });
           return new Response(JSON.stringify({ id: 'key_present', apiKey: 'deck_p1' }), { status: 201 });
-        }) as typeof globalThis.fetch,
+        }),
         runCli: async () => {
           writeFileSync(
             path.join(imcodesHome, 'server.json'),
@@ -777,10 +810,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const coord = createCoord({
         shownBoxes,
         env: { PATH: '' },
-        fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
-          calls.push({ method: init?.method ?? 'GET', url: String(url) });
+        fetchImpl: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+          calls.push({ method: init?.method ?? 'GET', url });
           return new Response(JSON.stringify({ id: 'key_enoent', apiKey: 'deck_enoent_1' }), { status: 201 });
-        }) as typeof globalThis.fetch,
+        }),
         runCli: async () => ({
           status: null,
           signal: null,
@@ -807,10 +840,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const coord = createCoord({
         shownBoxes,
         env: { PATH: '' },
-        fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
-          calls.push({ method: init?.method ?? 'GET', url: String(url) });
+        fetchImpl: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+          calls.push({ method: init?.method ?? 'GET', url });
           return new Response(JSON.stringify({ id: 'key_null_status', apiKey: 'deck_null_1' }), { status: 201 });
-        }) as typeof globalThis.fetch,
+        }),
         runCli: async () => ({
           status: null,
           signal: null,
@@ -1004,7 +1037,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       },
       showNotification: () => {},
       probeSystemTmux: () => true,
-      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+      fetch: wrapLegacyMintFetch(fetchSpy),
       runCli: cliSpy,
     });
     coord.attachCookies(cookies);
@@ -1066,14 +1099,14 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       },
       showNotification: (n) => notifications.push(n),
       probeSystemTmux: () => true,
-      fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+      fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
         const method = init?.method ?? 'GET';
-        fetchCalls.push({ method, url: String(url) });
+        fetchCalls.push({ method, url });
         if (method === 'POST') {
           return new Response(JSON.stringify({ id: 'k_spawn', apiKey: 'deck_spawn_1' }), { status: 201 });
         }
         return new Response(null, { status: 204 });
-      }) as typeof globalThis.fetch,
+      }),
     });
     const failOutcome = await coordFail.maybeBind('https://spawn.im.codes', cookies);
     expect(failOutcome.status).toBe('failed');
@@ -1098,8 +1131,8 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       showMessageBox: async () => ({ response: 0 }),
       showNotification: (n) => notifications.push(n),
       probeSystemTmux: () => true,
-      fetch: (async () =>
-        new Response(JSON.stringify({ id: 'k_spawn_ok', apiKey: 'deck_spawn_ok' }), { status: 201 })) as typeof globalThis.fetch,
+      fetch: wrapLegacyMintFetch(async () =>
+        new Response(JSON.stringify({ id: 'k_spawn_ok', apiKey: 'deck_spawn_ok' }), { status: 201 })),
     });
     const okOutcome = await coordOk.maybeBind('https://spawn.im.codes', cookies);
     expect(okOutcome.status).toBe('bound');
@@ -1197,7 +1230,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         plistPath,
         hostname: () => 'M3',
         probeSystemTmux: () => true,
-        fetch: fetchSpy as unknown as typeof globalThis.fetch,
+        fetch: wrapLegacyMintFetch(fetchSpy),
         runCli: cliSpy,
       },
     });
@@ -1552,10 +1585,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       },
       showNotification: (n) => notifications.push(n),
       probeSystemTmux: () => true,
-      fetch: (async (url: string | URL | Request, init?: RequestInit) => {
-        fetchCalls.push({ url: String(url), init });
+      fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+        fetchCalls.push({ url, init });
         return new Response(JSON.stringify({ id: 'k_order', apiKey: 'deck_order_1' }), { status: 201 });
-      }) as typeof globalThis.fetch,
+      }),
       runCli: async () => ({ status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' }),
     });
     coord.attachCookies(cookies);
@@ -1954,10 +1987,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         });
         return child as never;
       }) as never,
-      fetch: (async (url: string | URL | Request, init?: RequestInit) => {
-        fetchCalls.push({ method: init?.method ?? 'GET', url: String(url) });
+      fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+        fetchCalls.push({ method: init?.method ?? 'GET', url });
         return new Response(JSON.stringify({ id: 'k_win', apiKey: 'deck_win_1' }), { status: 201 });
-      }) as typeof globalThis.fetch,
+      }),
     });
 
     const outExhaust = await coordExhaust.maybeBind('https://app.im.codes', cookies);
@@ -2164,10 +2197,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         };
       },
       probeSystemTmux: () => true,
-      fetch: (async () =>
+      fetch: wrapLegacyMintFetch(async () =>
         new Response(JSON.stringify({ id: `k_${cliAttempt}`, apiKey: `deck_retry_${cliAttempt}` }), {
           status: 201,
-        })) as typeof globalThis.fetch,
+        })),
       runCli: async () => {
         cliAttempt += 1;
         if (cliAttempt === 1) {
@@ -2210,8 +2243,8 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         };
       },
       probeSystemTmux: () => true,
-      fetch: (async () =>
-        new Response(JSON.stringify({ id: 'k_lo', apiKey: 'deck_lo' }), { status: 201 })) as typeof globalThis.fetch,
+      fetch: wrapLegacyMintFetch(async () =>
+        new Response(JSON.stringify({ id: 'k_lo', apiKey: 'deck_lo' }), { status: 201 })),
       runCli: async () => ({ status: 1, signal: null, timedOut: false, stdout: '', stderr: 'fail' }),
     });
     const logoutPromise = coordLogout.maybeBind('https://app.im.codes', cookies);
@@ -2243,8 +2276,8 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         serverUrl: 'https://app.im.codes',
       }),
       probeSystemTmux: () => true,
-      fetch: (async () =>
-        new Response(JSON.stringify({ id: 'k_fb', apiKey: 'deck_fb' }), { status: 201 })) as typeof globalThis.fetch,
+      fetch: wrapLegacyMintFetch(async () =>
+        new Response(JSON.stringify({ id: 'k_fb', apiKey: 'deck_fb' }), { status: 201 })),
       runCli: async () => ({ status: 1, signal: null, timedOut: false, stdout: '', stderr: 'fallback err' }),
     });
     const fbOutcome = await coordFallback.maybeBind('https://app.im.codes', cookies);
@@ -2423,11 +2456,11 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             });
             return child as never;
           }) as never,
-          fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+          fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
             const method = init?.method ?? 'GET';
-            fetchCalls.push({ method, url: String(url) });
+            fetchCalls.push({ method, url });
             return new Response(JSON.stringify({ id: 'key_single_1', apiKey: 'deck_single_1' }), { status: 201 });
-          }) as typeof globalThis.fetch,
+          }),
         });
 
         const reuseOutcome = await coordReuse.maybeBind('https://app.im.codes', cookies);
@@ -2472,8 +2505,8 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             throw new Error('promptSpy must not run');
           }) as PromptWindowFactory,
           probeSystemTmux: () => true,
-          fetch: (async () =>
-            new Response(JSON.stringify({ id: 'k_race', apiKey: 'deck_race' }), { status: 201 })) as typeof globalThis.fetch,
+          fetch: wrapLegacyMintFetch(async () =>
+            new Response(JSON.stringify({ id: 'k_race', apiKey: 'deck_race' }), { status: 201 })),
           runCli: async () => {
             cliStarted();
             return await new Promise<CliRunResult>((resolve) => {
@@ -2638,10 +2671,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             });
             return child as never;
           }) as never,
-          fetch: (async (url: string | URL | Request, init?: RequestInit) => {
-            fetchCalls.push({ method: init?.method ?? 'GET', url: String(url) });
+          fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+            fetchCalls.push({ method: init?.method ?? 'GET', url });
             return new Response(JSON.stringify({ id: 'key_replace_1', apiKey: 'deck_replace_1' }), { status: 201 });
-          }) as typeof globalThis.fetch,
+          }),
         });
 
         const res = await coord.maybeBind('https://app.im.codes', cookies);
@@ -2728,15 +2761,15 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             });
             return child as never;
           }) as never,
-          fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+          fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
             const headers = (init?.headers ?? {}) as Record<string, string>;
             fetchCalls.push({
               method: init?.method ?? 'GET',
-              url: String(url),
+              url,
               cookie: headers.cookie ?? '',
             });
             return new Response(JSON.stringify({ id: 'key_same_1', apiKey: 'deck_same_1' }), { status: 201 });
-          }) as typeof globalThis.fetch,
+          }),
         });
         coord.attachCookies(cookies);
 
@@ -2843,7 +2876,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             });
             return child as never;
           }) as never,
-          fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+          fetch: wrapLegacyMintFetch(async (_url: string, init?: RequestInit) => {
             if ((init?.method ?? 'GET').toUpperCase() === 'DELETE') {
               return new Response(null, { status: 204 });
             }
@@ -2855,7 +2888,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
               JSON.stringify({ id: `key_${idx}`, apiKey: `deck_acct_${idx}` }),
               { status: 201 },
             );
-          }) as typeof globalThis.fetch,
+          }),
         });
         coord.attachCookies(cookies);
 
@@ -2963,7 +2996,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             });
             return child as never;
           }) as never,
-          fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+          fetch: wrapLegacyMintFetch(async (_url: string, init?: RequestInit) => {
             if ((init?.method ?? 'GET').toUpperCase() === 'DELETE') {
               return new Response(null, { status: 204 });
             }
@@ -2974,7 +3007,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
               JSON.stringify({ id: `ks_${idx}`, apiKey: `deck_s_${idx}` }),
               { status: 201 },
             );
-          }) as typeof globalThis.fetch,
+          }),
         });
 
         const pending = coord.maybeBind('https://app.im.codes', cookies);
@@ -3035,7 +3068,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
               resolveTmux = r;
             });
           },
-          fetch: fetchSpy as unknown as typeof globalThis.fetch,
+          fetch: wrapLegacyMintFetch(fetchSpy),
           spawnImpl: spawnSpy as never,
         });
 
@@ -3096,9 +3129,9 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
           }) as PromptWindowFactory,
           probeSystemTmux: () => true,
           spawnImpl: spawnSpy as never,
-          fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+          fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
             const method = init?.method ?? 'GET';
-            fetchCalls.push({ method, url: String(url) });
+            fetchCalls.push({ method, url });
             if (method === 'POST') {
               mintStarted();
               return await new Promise<Response>((r) => {
@@ -3106,7 +3139,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
               });
             }
             return new Response('{}', { status: 200 });
-          }) as typeof globalThis.fetch,
+          }),
         });
 
         const pending = coord.maybeBind('https://app.im.codes', cookies);
@@ -3188,8 +3221,8 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             });
             return child as never;
           }) as never,
-          fetch: (async () =>
-            new Response(JSON.stringify({ id: 'k_sleep', apiKey: 'deck_sleep' }), { status: 201 })) as typeof globalThis.fetch,
+          fetch: wrapLegacyMintFetch(async () =>
+            new Response(JSON.stringify({ id: 'k_sleep', apiKey: 'deck_sleep' }), { status: 201 })),
         });
 
         const pending = coord.maybeBind('https://app.im.codes', cookies);
@@ -3305,11 +3338,11 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             });
             return child as never;
           }) as never,
-          fetch: (async (url: string | URL | Request, init?: RequestInit) => {
-            fetchCalls.push({ method: init?.method ?? 'GET', url: String(url) });
+          fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+            fetchCalls.push({ method: init?.method ?? 'GET', url });
             const idx = fetchCalls.length;
             return new Response(JSON.stringify({ id: `k_ps_${idx}`, apiKey: `deck_ps_${idx}` }), { status: 201 });
-          }) as typeof globalThis.fetch,
+          }),
         });
 
         const out = await coord.maybeBind('https://app.im.codes', cookies);
@@ -3372,11 +3405,11 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             }
             return { status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' };
           },
-          fetch: (async (url: string | URL | Request, init?: RequestInit) => {
-            fetchCalls.push({ method: init?.method ?? 'GET', url: String(url) });
+          fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+            fetchCalls.push({ method: init?.method ?? 'GET', url });
             const idx = fetchCalls.length;
             return new Response(JSON.stringify({ id: `k_unk_${idx}`, apiKey: `deck_unk_${idx}` }), { status: 201 });
-          }) as typeof globalThis.fetch,
+          }),
         });
 
         const out = await coord.maybeBind('https://app.im.codes', cookies);
@@ -3498,7 +3531,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             });
             return child as never;
           }) as never,
-          fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+          fetch: wrapLegacyMintFetch(async (_url: string, init?: RequestInit) => {
             if ((init?.method ?? 'GET').toUpperCase() === 'DELETE') {
               return new Response(null, { status: 204 });
             }
@@ -3509,7 +3542,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
               JSON.stringify({ id: `k_g_${idx}`, apiKey: `deck_g_${idx}` }),
               { status: 201 },
             );
-          }) as typeof globalThis.fetch,
+          }),
         });
         coord.attachCookies(gatedCookies);
 
@@ -3635,13 +3668,13 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             });
             return child as never;
           }) as never,
-          fetch: (async () => {
+          fetch: wrapLegacyMintFetch(async () => {
             const idx = spawnedKeys.length + 1;
             return new Response(
               JSON.stringify({ id: `k_sl_${idx}`, apiKey: `deck_sl_${idx}` }),
               { status: 201 },
             );
-          }) as typeof globalThis.fetch,
+          }),
         });
         coord.attachCookies(sleepCookies);
 
@@ -3712,16 +3745,16 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             throw new Error('promptSpy must not run');
           }) as PromptWindowFactory,
           probeSystemTmux: () => true,
-          fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+          fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
             const method = init?.method ?? 'GET';
-            fetchCalls.push({ method, url: String(url) });
+            fetchCalls.push({ method, url });
             if (method === 'POST') {
               return new Response(JSON.stringify({ id: 'k_launched_rev', apiKey: 'deck_launched_rev' }), {
                 status: 201,
               });
             }
             return new Response(null, { status: 204 });
-          }) as typeof globalThis.fetch,
+          }),
           runCli: async () => {
             cliStarted();
             return await new Promise<CliRunResult>((resolve) => {
@@ -3790,11 +3823,11 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
           stateChanged += 1;
         },
         probeSystemTmux: () => true,
-        fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+        fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
           const method = init?.method ?? 'GET';
           fetchCalls.push({
             method,
-            url: String(url),
+            url,
             ...(typeof init?.body === 'string' ? { body: init.body } : {}),
           });
           if (method === 'POST') {
@@ -3806,7 +3839,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             return new Response(JSON.stringify({ error: 'internal_error' }), { status: 500 });
           }
           throw new Error('network_down');
-        }) as typeof globalThis.fetch,
+        }),
         runCli: async () => ({ status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' }),
       });
 
@@ -3825,7 +3858,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     }
   });
 
-  it('does not block bind completion, state updates, or notifications when DELETE revocation hangs or throws synchronously', async () => {
+  it('emits state updates and notifications immediately while awaiting bounded DELETE cleanup on legacy mint fallback', async () => {
     const origin = 'https://app.im.codes';
     const cookies = createFakeCookies({
       [origin]: [
@@ -3834,7 +3867,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       ],
     });
 
-    // 1. Controlled unfinished DELETE must never block bind completion / onStateChanged / showNotification.
+    // 1. In-flight DELETE never delays onStateChanged / showNotification, while maybeBind awaits bounded DELETE cleanup.
     let resolvePendingDelete!: (res: Response) => void;
     let deleteSettled = false;
     let deleteSignal: AbortSignal | undefined;
@@ -3862,11 +3895,11 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         stateChanged += 1;
       },
       probeSystemTmux: () => true,
-      fetch: ((url: string | URL | Request, init?: RequestInit) => {
+      fetch: wrapLegacyMintFetch((url: string, init?: RequestInit) => {
         const method = init?.method ?? 'GET';
         fetchCalls.push({
           method,
-          url: String(url),
+          url,
           headers: init?.headers as Record<string, string> | undefined,
         });
         if (method === 'POST') {
@@ -3881,7 +3914,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             resolve(res);
           };
         });
-      }) as typeof globalThis.fetch,
+      }),
       runCli: async () => {
         writeFileSync(
           path.join(imcodesHome, 'server.json'),
@@ -3897,23 +3930,24 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       },
     });
 
-    const outcome = await coord.maybeBind(origin, cookies);
-    expect(outcome).toEqual({ status: 'bound' });
-    // Bind resolved, state refreshed, and notification emitted BEFORE the hanging DELETE settles.
+    const outcomePromise = coord.maybeBind(origin, cookies);
+    await vi.waitFor(() => {
+      expect(stateChanged).toBe(1);
+      expect(notifications).toHaveLength(1);
+      expect(deleteSignal).toBeInstanceOf(AbortSignal);
+    });
+    // State refresh & notification fired immediately BEFORE the hanging DELETE settles.
     expect(deleteSettled).toBe(false);
-    expect(stateChanged).toBe(1);
-    expect(notifications).toHaveLength(1);
     expect(fetchCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
       `POST ${origin}/api/auth/user/me/keys`,
       `DELETE ${origin}/api/auth/user/me/keys/key_hang_1`,
     ]);
     expect(fetchCalls[1]?.headers?.[HEADER_CSRF]).toBe('csrf-hanging-delete');
-    expect(deleteSignal).toBeInstanceOf(AbortSignal);
     expect(deleteSignal?.aborted).toBe(false);
 
-    // Settling the background DELETE later produces no duplicate updates or notifications.
+    // Settling the awaited DELETE completes maybeBind cleanly without duplicate updates or notifications.
     resolvePendingDelete(new Response(null, { status: 204 }));
-    await Promise.resolve();
+    await expect(outcomePromise).resolves.toEqual({ status: 'bound' });
     expect(deleteSettled).toBe(true);
     expect(stateChanged).toBe(1);
     expect(notifications).toHaveLength(1);
@@ -3938,14 +3972,14 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         syncStateChanged += 1;
       },
       probeSystemTmux: () => true,
-      fetch: ((_url: string | URL | Request, init?: RequestInit) => {
+      fetch: wrapLegacyMintFetch((_url: string, init?: RequestInit) => {
         if ((init?.method ?? 'GET') === 'POST') {
           return Promise.resolve(
             new Response(JSON.stringify({ id: 'key_sync_1', apiKey: 'deck_sync_1' }), { status: 201 }),
           );
         }
         throw new Error('sync_fetch_boom');
-      }) as typeof globalThis.fetch,
+      }),
       runCli: async () => ({ status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' }),
     });
 
@@ -3953,7 +3987,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     expect(syncStateChanged).toBe(1);
     expect(syncNotifications).toHaveLength(1);
 
-    // 3. Disposing while a background DELETE is still hanging aborts its AbortController cleanly.
+    // 3. Disposing while a DELETE is hanging aborts its AbortController and resolves cleanly.
     let disposeSignal: AbortSignal | undefined;
     const disposeCoord = new BindCoordinator({
       platform: 'linux',
@@ -3969,22 +4003,66 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       showMessageBox: async () => ({ response: 0 }),
       showNotification: () => {},
       probeSystemTmux: () => true,
-      fetch: ((_url: string | URL | Request, init?: RequestInit) => {
+      fetch: wrapLegacyMintFetch((_url: string, init?: RequestInit) => {
         if ((init?.method ?? 'GET') === 'POST') {
           return Promise.resolve(
             new Response(JSON.stringify({ id: 'key_disp_1', apiKey: 'deck_disp_1' }), { status: 201 }),
           );
         }
         disposeSignal = init?.signal ?? undefined;
-        return new Promise<Response>(() => {});
-      }) as typeof globalThis.fetch,
+        return new Promise<Response>((_resolve, reject) => {
+          disposeSignal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          }, { once: true });
+        });
+      }),
       runCli: async () => ({ status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' }),
     });
 
-    await expect(disposeCoord.maybeBind(origin, cookies)).resolves.toEqual({ status: 'bound' });
+    const disposeOutcomePromise = disposeCoord.maybeBind(origin, cookies);
+    await vi.waitFor(() => {
+      expect(disposeSignal).toBeInstanceOf(AbortSignal);
+    });
     expect(disposeSignal?.aborted).toBe(false);
     disposeCoord.dispose();
     expect(disposeSignal?.aborted).toBe(true);
+    await expect(disposeOutcomePromise).resolves.toEqual({ status: 'bound' });
+
+    // 4. Bounded mintTimeoutMs aborts a hanging DELETE and completes cleanly.
+    let timeoutSignal: AbortSignal | undefined;
+    const timeoutCoord = new BindCoordinator({
+      platform: 'linux',
+      imcodesHome: path.join(tempRoot, 'home-timeout-hang-delete'),
+      resourcesPath,
+      plistPath,
+      mintTimeoutMs: 40,
+      hostname: () => 'linux-timeout-hang',
+      getCurrentTrustedOrigin: () => origin,
+      onDidNavigateTrustedOrigin: () => () => {},
+      createPromptWindow: (() => {
+        throw new Error('unused');
+      }) as PromptWindowFactory,
+      showMessageBox: async () => ({ response: 0 }),
+      showNotification: () => {},
+      probeSystemTmux: () => true,
+      fetch: wrapLegacyMintFetch((_url: string, init?: RequestInit) => {
+        if ((init?.method ?? 'GET') === 'POST') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ id: 'key_to_1', apiKey: 'deck_to_1' }), { status: 201 }),
+          );
+        }
+        timeoutSignal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          timeoutSignal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          }, { once: true });
+        });
+      }),
+      runCli: async () => ({ status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' }),
+    });
+
+    await expect(timeoutCoord.maybeBind(origin, cookies)).resolves.toEqual({ status: 'bound' });
+    expect(timeoutSignal?.aborted).toBe(true);
   });
 
   it('retains reusable bind_only key on pre-launch failure and revokes it once retry succeeds', async () => {
@@ -4027,18 +4105,18 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       showNotification: () => {},
       probeSystemTmux: () => true,
       spawnRetryDelaysMs: [],
-      fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+      fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
         const method = init?.method ?? 'GET';
         fetchCalls.push({
           method,
-          url: String(url),
+          url,
           ...(typeof init?.body === 'string' ? { body: init.body } : {}),
         });
         if (method === 'POST') {
           return new Response(JSON.stringify({ id: 'key_retry_1', apiKey: 'deck_retry_1' }), { status: 201 });
         }
         return new Response(null, { status: 204 });
-      }) as typeof globalThis.fetch,
+      }),
       spawnImpl: ((_cmd: string, _args: readonly string[]) => {
         attempt += 1;
         const child = Object.assign(new EventEmitter(), {
@@ -4143,12 +4221,12 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       showMessageBox: async () => ({ response: 1 }),
       showNotification: () => {},
       probeSystemTmux: () => true,
-      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+      fetch: wrapLegacyMintFetch(async (_url: string, init?: RequestInit) => {
         if (init?.method === 'POST') {
           return new Response(JSON.stringify({ id: 'key_redact_1', apiKey: 'deck_secret_leak_check' }), { status: 201 });
         }
         return new Response(null, { status: 204 });
-      }) as typeof globalThis.fetch,
+      }),
       runCli: async (_cmd, args) => {
         cliArgsSeen.push([...args]);
         return {
@@ -4218,12 +4296,12 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       showMessageBox: async () => ({ response: 1 }),
       showNotification: () => {},
       probeSystemTmux: () => true,
-      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+      fetch: wrapLegacyMintFetch(async (_url: string, init?: RequestInit) => {
         if (init?.method === 'POST') {
           return new Response(JSON.stringify({ id: 'key_ps_1', apiKey: 'deck_ps_secret_1' }), { status: 201 });
         }
         return new Response(null, { status: 204 });
-      }) as typeof globalThis.fetch,
+      }),
       runCli: async () => ({
         status: null,
         signal: null,
@@ -4340,5 +4418,196 @@ setInterval(() => {}, 1000);
     expect(timeoutRes.timedOut).toBe(true);
     await new Promise((r) => setTimeout(r, 350));
     expect(existsSync(lateServerJson)).toBe(false);
+  });
+
+  it('uses POST /api/bind/ephemeral-token by default across repeated binds/rebinds with zero api_keys operations and production CSRF', async () => {
+    const origin = 'https://app.im.codes';
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('/api/*', async (c, next) => {
+      c.env = {
+        NODE_ENV: 'production',
+        SERVER_URL: origin,
+        ALLOWED_ORIGINS: origin,
+      } as unknown as Env;
+      await next();
+    });
+    app.use('/api/*', csrfMiddleware());
+
+    const observed: Array<{ method: string; path: string }> = [];
+    let ephemeralSeq = 0;
+    app.post(SHARED_EPHEMERAL_BIND_TOKEN_ROUTE, () => {
+      ephemeralSeq += 1;
+      observed.push({ method: 'POST', path: SHARED_EPHEMERAL_BIND_TOKEN_ROUTE });
+      return Response.json(
+        {
+          token: `eyJephemeral_${ephemeralSeq}`,
+          expiresAt: Date.now() + 600_000,
+          bindUrl: `${origin}/bind/eyJephemeral_${ephemeralSeq}`,
+        },
+        { status: 201 },
+      );
+    });
+    app.all(`${SHARED_USER_API_KEYS_ROUTE}*`, (c) => {
+      observed.push({ method: c.req.method, path: new URL(c.req.url).pathname });
+      throw new Error('api_keys endpoint must never be called when ephemeral-token succeeds');
+    });
+
+    const cookies = createFakeCookies({
+      [origin]: [
+        { name: COOKIE_SESSION, value: 'jwt-ephemeral-1' },
+        { name: COOKIE_CSRF, value: 'csrf-ephemeral-1' },
+      ],
+    });
+    const cliArgs: string[][] = [];
+    const coord = new BindCoordinator({
+      platform: 'linux',
+      imcodesHome: path.join(tempRoot, 'home-ephemeral-repeat'),
+      resourcesPath,
+      plistPath,
+      hostname: () => 'DESKTOP-72T7QQ1',
+      getCurrentTrustedOrigin: () => origin,
+      onDidNavigateTrustedOrigin: () => () => {},
+      showMessageBox: async () => ({ response: 1 }),
+      showNotification: () => {},
+      probeSystemTmux: () => true,
+      fetch: ((input: string | URL | Request, init?: RequestInit) =>
+        app.request(String(input), init)) as typeof globalThis.fetch,
+      runCli: async (_cmd, args) => {
+        cliArgs.push([...args]);
+        return { status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' };
+      },
+    });
+
+    // Repeated binds/rebinds/reinstalls all use ephemeral tokens -> zero api_keys operations!
+    for (let i = 0; i < 3; i += 1) {
+      const outcome = await coord.triggerManualBind(cookies);
+      expect(outcome).toEqual({ status: 'bound' });
+    }
+    expect(observed).toEqual([
+      { method: 'POST', path: SHARED_EPHEMERAL_BIND_TOKEN_ROUTE },
+      { method: 'POST', path: SHARED_EPHEMERAL_BIND_TOKEN_ROUTE },
+      { method: 'POST', path: SHARED_EPHEMERAL_BIND_TOKEN_ROUTE },
+    ]);
+    expect(cliArgs).toEqual([
+      ['bind', `${origin}/bind/eyJephemeral_1`, 'DESKTOP-72T7QQ1', '--skip-controlled-node'],
+      ['bind', `${origin}/bind/eyJephemeral_2`, 'DESKTOP-72T7QQ1', '--skip-controlled-node'],
+      ['bind', `${origin}/bind/eyJephemeral_3`, 'DESKTOP-72T7QQ1', '--skip-controlled-node'],
+    ]);
+
+    // Deterministic CLI failure with ephemeral token also never calls DELETE and still redacts secret from stderr.
+    const failCoord = new BindCoordinator({
+      platform: 'linux',
+      imcodesHome: path.join(tempRoot, 'home-ephemeral-fail'),
+      resourcesPath,
+      plistPath,
+      hostname: () => 'DESKTOP-72T7QQ1',
+      getCurrentTrustedOrigin: () => origin,
+      onDidNavigateTrustedOrigin: () => () => {},
+      showMessageBox: async () => ({ response: 0 }),
+      showNotification: () => {},
+      probeSystemTmux: () => true,
+      fetch: ((input: string | URL | Request, init?: RequestInit) =>
+        app.request(String(input), init)) as typeof globalThis.fetch,
+      runCli: async (_cmd, args) => ({
+        status: 1,
+        signal: null,
+        timedOut: false,
+        stdout: '',
+        stderr: `bind failed for ${args[1]}`,
+      }),
+    });
+    const failOut = await failCoord.maybeBind(origin, cookies);
+    expect(failOut.status).toBe('failed');
+    expect(failOut.error?.kind).toBe('cli_failed_revoked');
+    expect(failOut.error?.stderr).toContain('[REDACTED]');
+    expect(failOut.error?.stderr).not.toContain('eyJephemeral_');
+    expect(observed).toHaveLength(4); // no DELETE call
+  });
+
+  it('falls back on 404/405/501 to reuse an active canCopyBindCommand bind_only key without minting or revoking it', async () => {
+    const origin = 'https://legacy.im.codes';
+    const cookies = createFakeCookies({
+      [origin]: [
+        { name: COOKIE_SESSION, value: 'jwt-legacy-1' },
+        { name: COOKIE_CSRF, value: 'csrf-legacy-1' },
+      ],
+    });
+
+    for (const unsupportedStatus of [404, 405, 501] as const) {
+      const fetchCalls: Array<{ method: string; url: string }> = [];
+      const cliArgs: string[][] = [];
+      let cliShouldFail = false;
+
+      const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const pathname = new URL(url).pathname;
+        fetchCalls.push({ method, url: pathname });
+        if (pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE) {
+          return new Response(null, { status: unsupportedStatus });
+        }
+        if (pathname === SHARED_USER_API_KEYS_ROUTE && method === 'GET') {
+          return Response.json({
+            keys: [
+              { id: 'k-revoked', label: 'PC App · my-box', revokedAt: Date.now() - 1000, scope: 'bind_only', canCopyBindCommand: true },
+              { id: 'k-expired-grace', label: 'PC App · my-box', revokedAt: null, graceExpiresAt: Date.now() - 1000, scope: 'bind_only', canCopyBindCommand: true },
+              { id: 'k-full', label: 'mobile', revokedAt: null, scope: 'full', canCopyBindCommand: false },
+              { id: 'k-other-bind', label: 'web-setup', revokedAt: null, scope: 'bind_only', canCopyBindCommand: true },
+              { id: 'k-host-bind', label: 'PC App · my-box', revokedAt: null, scope: 'bind_only', canCopyBindCommand: true },
+            ],
+          });
+        }
+        if (pathname === `${SHARED_USER_API_KEYS_ROUTE}/k-host-bind/bind-credential` && method === 'GET') {
+          return Response.json({
+            id: 'k-host-bind',
+            apiKey: 'deck_reused_legacy_1',
+            bindUrl: `${origin}/bind/deck_reused_legacy_1`,
+          });
+        }
+        throw new Error(`Unexpected ${method} ${pathname} — must never mint or delete shared key`);
+      }) as typeof globalThis.fetch;
+
+      const coord = new BindCoordinator({
+        platform: 'linux',
+        imcodesHome: path.join(tempRoot, `home-legacy-reuse-${unsupportedStatus}`),
+        resourcesPath,
+        plistPath,
+        hostname: () => 'my-box',
+        getCurrentTrustedOrigin: () => origin,
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async () => ({ response: 0 }),
+        showNotification: () => {},
+        probeSystemTmux: () => true,
+        fetch: fetchImpl,
+        runCli: async (_cmd, args) => {
+          cliArgs.push([...args]);
+          if (cliShouldFail) {
+            return { status: 1, signal: null, timedOut: false, stdout: '', stderr: 'cli failed' };
+          }
+          return { status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' };
+        },
+      });
+
+      const okOut = await coord.maybeBind(origin, cookies);
+      expect(okOut).toEqual({ status: 'bound' });
+      expect(cliArgs[0]).toEqual(['bind', `${origin}/bind/deck_reused_legacy_1`, 'my-box', '--skip-controlled-node']);
+      expect(fetchCalls).toEqual([
+        { method: 'POST', url: SHARED_EPHEMERAL_BIND_TOKEN_ROUTE },
+        { method: 'GET', url: SHARED_USER_API_KEYS_ROUTE },
+        { method: 'GET', url: `${SHARED_USER_API_KEYS_ROUTE}/k-host-bind/bind-credential` },
+      ]);
+
+      // Even if CLI fails deterministically, the reused shared key is NOT revoked/deleted!
+      cliShouldFail = true;
+      fetchCalls.length = 0;
+      const failOut = await coord.triggerManualBind(cookies);
+      expect(failOut.status).toBe('failed');
+      expect(failOut.error?.kind).toBe('cli_failed_revoked');
+      expect(fetchCalls).toEqual([
+        { method: 'POST', url: SHARED_EPHEMERAL_BIND_TOKEN_ROUTE },
+        { method: 'GET', url: SHARED_USER_API_KEYS_ROUTE },
+        { method: 'GET', url: `${SHARED_USER_API_KEYS_ROUTE}/k-host-bind/bind-credential` },
+      ]);
+    }
   });
 });

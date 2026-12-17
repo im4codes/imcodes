@@ -7,10 +7,18 @@ import { fileURLToPath } from 'node:url';
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SHARED_API_KEY_BIND_JSON_PATH = path.join(THIS_DIR, 'shared-api-key-bind.json');
 
-let cachedScopeBindOnly: string | null = null;
+export interface SharedApiKeyBindValues {
+  API_KEY_SCOPE_BIND_ONLY: string;
+  EPHEMERAL_BIND_TOKEN_ROUTE: string;
+  USER_API_KEYS_ROUTE: string;
+}
+
+let cachedValues: SharedApiKeyBindValues | null = null;
 
 interface SharedApiKeyBindJsonPayload {
   API_KEY_SCOPE_BIND_ONLY?: unknown;
+  EPHEMERAL_BIND_TOKEN_ROUTE?: unknown;
+  USER_API_KEYS_ROUTE?: unknown;
 }
 
 export interface ResolveSharedApiKeyBindOptions {
@@ -34,18 +42,41 @@ function resolveSharedApiKeyBindSourcePath(explicitPath?: string): string | null
   return candidates.find((candidate) => existsSync(candidate)) ?? null;
 }
 
-function validateNonEmptyScope(value: unknown, sourceLabel: string): string {
+function validateNonEmptyString(value: unknown, fieldName: string, sourceLabel: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
-    throw new Error(`Invalid API_KEY_SCOPE_BIND_ONLY value in ${sourceLabel}`);
+    throw new Error(`Invalid ${fieldName} value in ${sourceLabel}`);
   }
   return value;
 }
 
+function parseSharedApiKeyBindPayload(
+  payload: SharedApiKeyBindJsonPayload | null | undefined,
+  sourceLabel: string,
+): SharedApiKeyBindValues {
+  return {
+    API_KEY_SCOPE_BIND_ONLY: validateNonEmptyString(
+      payload?.API_KEY_SCOPE_BIND_ONLY,
+      'API_KEY_SCOPE_BIND_ONLY',
+      sourceLabel,
+    ),
+    EPHEMERAL_BIND_TOKEN_ROUTE: validateNonEmptyString(
+      payload?.EPHEMERAL_BIND_TOKEN_ROUTE,
+      'EPHEMERAL_BIND_TOKEN_ROUTE',
+      sourceLabel,
+    ),
+    USER_API_KEYS_ROUTE: validateNonEmptyString(
+      payload?.USER_API_KEYS_ROUTE,
+      'USER_API_KEYS_ROUTE',
+      sourceLabel,
+    ),
+  };
+}
+
 /**
- * Compile and load `API_KEY_SCOPE_BIND_ONLY` directly from `shared/api-key-bind.ts`
+ * Compile and load shared API key & bind constants directly from `shared/api-key-bind.ts`
  * so `apps/pc-app` keeps `shared/api-key-bind.ts` as the single source of truth.
  */
-export function loadApiKeyScopeBindOnlyFromSharedTs(sharedSourcePath?: string): string {
+export function loadSharedApiKeyBindFromSharedTs(sharedSourcePath?: string): SharedApiKeyBindValues {
   const sourcePath = resolveSharedApiKeyBindSourcePath(sharedSourcePath);
   if (!sourcePath) {
     throw new Error('Unable to locate shared/api-key-bind.ts');
@@ -72,55 +103,68 @@ export function loadApiKeyScopeBindOnlyFromSharedTs(sharedSourcePath?: string): 
     }
     const tempPkgPath = path.join(tempDir, 'package.json');
     writeFileSync(tempPkgPath, JSON.stringify({ type: 'commonjs' }), 'utf8');
-    const loaded = createRequire(tempPkgPath)(`./${path.basename(compiledEntry)}`) as {
-      API_KEY_SCOPE_BIND_ONLY?: unknown;
-    };
-    return validateNonEmptyScope(loaded?.API_KEY_SCOPE_BIND_ONLY, sourcePath);
+    const loaded = createRequire(tempPkgPath)(`./${path.basename(compiledEntry)}`) as SharedApiKeyBindJsonPayload;
+    return parseSharedApiKeyBindPayload(loaded, sourcePath);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
+export function loadApiKeyScopeBindOnlyFromSharedTs(sharedSourcePath?: string): string {
+  return loadSharedApiKeyBindFromSharedTs(sharedSourcePath).API_KEY_SCOPE_BIND_ONLY;
+}
+
 /**
  * Emit `shared-api-key-bind.json` into `dist/src/` during PC App build so packaged
- * Electron bundles resolve the shared constant without `shared/` or `typescript`.
+ * Electron bundles resolve the shared constants without `shared/` or `typescript`.
  */
 export function writePcAppSharedApiKeyBindJson({
   outFile = path.resolve(THIS_DIR, '..', 'dist', 'src', 'shared-api-key-bind.json'),
   sharedSourcePath,
-}: WriteSharedApiKeyBindOptions = {}): { API_KEY_SCOPE_BIND_ONLY: string } {
-  const scope = loadApiKeyScopeBindOnlyFromSharedTs(sharedSourcePath);
-  const payload = { API_KEY_SCOPE_BIND_ONLY: scope };
+}: WriteSharedApiKeyBindOptions = {}): SharedApiKeyBindValues {
+  const payload = loadSharedApiKeyBindFromSharedTs(sharedSourcePath);
   mkdirSync(path.dirname(outFile), { recursive: true });
   writeFileSync(outFile, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   return payload;
 }
 
 /**
- * Resolve `API_KEY_SCOPE_BIND_ONLY` from the generated build artifact (`dist/src/shared-api-key-bind.json`)
+ * Resolve shared API key / bind constants from `dist/src/shared-api-key-bind.json`
  * when packaged/built, or directly from `shared/api-key-bind.ts` when running unbuilt source.
  */
-export function getApiKeyScopeBindOnly(options?: ResolveSharedApiKeyBindOptions): string {
+export function getSharedApiKeyBindValues(options?: ResolveSharedApiKeyBindOptions): SharedApiKeyBindValues {
   const hasOverrides = Boolean(options?.generatedJsonPath || options?.sharedSourcePath);
-  if (!hasOverrides && cachedScopeBindOnly) {
-    return cachedScopeBindOnly;
+  if (!hasOverrides && cachedValues) {
+    return cachedValues;
   }
 
   const jsonPath = options?.generatedJsonPath ?? DEFAULT_SHARED_API_KEY_BIND_JSON_PATH;
-  let resolved: string;
+  let resolved: SharedApiKeyBindValues;
   if (existsSync(jsonPath)) {
     const parsed = JSON.parse(readFileSync(jsonPath, 'utf8')) as SharedApiKeyBindJsonPayload;
-    resolved = validateNonEmptyScope(parsed?.API_KEY_SCOPE_BIND_ONLY, jsonPath);
+    resolved = parseSharedApiKeyBindPayload(parsed, jsonPath);
   } else {
-    resolved = loadApiKeyScopeBindOnlyFromSharedTs(options?.sharedSourcePath);
+    resolved = loadSharedApiKeyBindFromSharedTs(options?.sharedSourcePath);
   }
 
   if (!hasOverrides) {
-    cachedScopeBindOnly = resolved;
+    cachedValues = resolved;
   }
   return resolved;
 }
 
+export function getApiKeyScopeBindOnly(options?: ResolveSharedApiKeyBindOptions): string {
+  return getSharedApiKeyBindValues(options).API_KEY_SCOPE_BIND_ONLY;
+}
+
+export function getEphemeralBindTokenRoute(options?: ResolveSharedApiKeyBindOptions): string {
+  return getSharedApiKeyBindValues(options).EPHEMERAL_BIND_TOKEN_ROUTE;
+}
+
+export function getUserApiKeysRoute(options?: ResolveSharedApiKeyBindOptions): string {
+  return getSharedApiKeyBindValues(options).USER_API_KEYS_ROUTE;
+}
+
 export function resetSharedApiKeyBindCacheForTests(): void {
-  cachedScopeBindOnly = null;
+  cachedValues = null;
 }

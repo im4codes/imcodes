@@ -776,6 +776,7 @@ describe('Companion account tokens & real-time isolated authorization', () => {
       ['DELETE', '/api/auth/passkey/credentials/cred_1'],
       ['POST', '/api/bind/direct', { serverId: 'srv_b' }],
       ['POST', '/api/bind/rebind', { serverId: 'srv_b' }],
+      ['POST', '/api/bind/ephemeral-token', {}],
       ['POST', '/api/enroll/v2/direct', {}],
       ['GET', '/api/admin/users'],
     ];

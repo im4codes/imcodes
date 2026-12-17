@@ -1,12 +1,18 @@
 import { Hono } from 'hono';
 import type { Env } from '../env.js';
-import { randomHex, sha256Hex } from '../security/crypto.js';
+import { randomHex, sha256Hex, signJwt } from '../security/crypto.js';
 import { createServer, getServerById, updateServerToken, withTransaction } from '../db/queries.js';
 import { logAudit } from '../security/audit.js';
 import { scheduleDeviceBindNotification } from '../services/device-bind-notification.js';
 import { requireAuth } from '../security/authorization.js';
 import { rateLimiter } from '../security/lockout.js';
-import { activeUserExistsSql } from '../security/user-status.js';
+import { activeUserExistsSql, alignedSessionIssuedAt, loadUserAccess } from '../security/user-status.js';
+import { isUserStatusActive } from '../../../shared/user-status.js';
+import {
+  EPHEMERAL_BIND_TOKEN_SUBROUTE,
+  EPHEMERAL_BIND_TOKEN_TTL_SECONDS,
+} from '../../../shared/api-key-bind.js';
+import { EPHEMERAL_BIND_JWT_TYPE } from '../../../shared/auth-token-types.js';
 import { WsBridge } from '../ws/bridge.js';
 import { NODE_ROLE, NODE_ROLE_REFUSAL } from '../../../shared/remote-exec.js';
 import { z } from 'zod';
@@ -72,6 +78,43 @@ bindRoutes.post('/confirm', async (c) => {
   });
 
   return c.json({ serverId, token: rawToken });
+});
+
+// POST /api/bind/ephemeral-token — mint short-lived bind credential without writing to api_keys
+bindRoutes.post(EPHEMERAL_BIND_TOKEN_SUBROUTE, requireAuth({ refuseDaemonCredential: true, refuseCompanionCredential: true }), async (c) => {
+  if (!c.env.JWT_SIGNING_KEY) {
+    return c.json({ error: 'server_misconfigured' }, 500);
+  }
+  const userId = c.get('userId' as never) as string;
+  const access = await loadUserAccess(c.env.DB, userId);
+  if (!access || !isUserStatusActive(access.status)) {
+    return c.json({ error: 'unauthorized' }, 401);
+  }
+
+  const nowMs = Date.now();
+  const iat = alignedSessionIssuedAt(access.sessionsValidAfter, nowMs);
+  const exp = iat + EPHEMERAL_BIND_TOKEN_TTL_SECONDS;
+  const token = signJwt(
+    {
+      type: EPHEMERAL_BIND_JWT_TYPE,
+      sub: userId,
+      sva: access.sessionsValidAfter,
+      jti: randomHex(16),
+      iat,
+      exp,
+    },
+    c.env.JWT_SIGNING_KEY,
+    EPHEMERAL_BIND_TOKEN_TTL_SECONDS,
+  );
+  const rawServerUrl = typeof c.env.SERVER_URL === 'string' ? c.env.SERVER_URL.trim() : '';
+  const baseUrl = (rawServerUrl || new URL(c.req.url).origin).replace(/\/+$/, '');
+  c.header('Cache-Control', 'no-store');
+  c.header('Pragma', 'no-cache');
+  return c.json({
+    token,
+    expiresAt: exp * 1000,
+    bindUrl: `${baseUrl}/bind/${token}`,
+  }, 201);
 });
 
 // POST /api/bind/direct — single-step bind for web-authenticated users (API key already in hand)

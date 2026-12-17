@@ -1,6 +1,12 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import { API_KEY_SCOPE_BIND_ONLY, buildDaemonBindCommands } from '@shared/api-key-bind.js';
+import {
+  API_KEY_SCOPE_BIND_ONLY,
+  buildDaemonBindCommands,
+  isApiKeyCopyEligible,
+  USER_API_KEYS_ROUTE,
+  userApiKeyBindCredentialRoute,
+} from '@shared/api-key-bind.js';
 import { apiFetch, getApiBaseUrl } from '../api.js';
 import type { ApiKeyInfo } from './ApiKeyManager.js';
 import { DaemonInstallGuide } from './DaemonInstallGuide.js';
@@ -13,14 +19,39 @@ interface Props {
 
 export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) {
   const { t } = useTranslation();
-  const existingKey = keys.find((k) => !k.revokedAt);
-  const [apiKey, setApiKey] = useState<string | null>(null);
+  const reusableKey = keys.find((k) => isApiKeyCopyEligible(k));
+  const existingKey = reusableKey ?? keys.find((k) => !k.revokedAt);
+  const [generatedApiKey, setGeneratedApiKey] = useState<string | null>(null);
+  const [resolvedBindKey, setResolvedBindKey] = useState<{ keyId: string; apiKey: string } | null>(null);
   const [generating, setGenerating] = useState(false);
   const [copiedTarget, setCopiedTarget] = useState<string | null>(null);
   const [copyFallback, setCopyFallback] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  const apiKey = generatedApiKey
+    ?? (resolvedBindKey && reusableKey && resolvedBindKey.keyId === reusableKey.id ? resolvedBindKey.apiKey : null);
   const hasBindUrl = !!(apiKey || existingKey);
+
+  // Automatically resolve an existing active bind_only key on demand instead of generating another key.
+  useEffect(() => {
+    if (!reusableKey || generatedApiKey) return;
+    if (resolvedBindKey?.keyId === reusableKey.id) return;
+    let cancelled = false;
+    const keyId = reusableKey.id;
+    void apiFetch<{ id?: string; apiKey?: string }>(userApiKeyBindCredentialRoute(keyId))
+      .then((res) => {
+        if (cancelled) return;
+        if (typeof res?.apiKey === 'string' && res.apiKey.length > 0) {
+          setResolvedBindKey({ keyId, apiKey: res.apiKey });
+        }
+      })
+      .catch(() => {
+        // Fall back gracefully to existing_key_note if decryption/retrieval fails.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reusableKey?.id, generatedApiKey, resolvedBindKey?.keyId]);
 
   // Poll for devices once we have a key
   useEffect(() => {
@@ -38,11 +69,11 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
     setGenerating(true);
     setCopyFallback(false);
     try {
-      const res = await apiFetch<{ apiKey: string }>('/api/auth/user/me/keys', {
+      const res = await apiFetch<{ apiKey: string }>(USER_API_KEYS_ROUTE, {
         method: 'POST',
         body: JSON.stringify({ label: 'first-key', scope: API_KEY_SCOPE_BIND_ONLY }),
       });
-      setApiKey(res.apiKey);
+      setGeneratedApiKey(res.apiKey);
       onKeyCreated();
     } catch (err) {
       console.error('Failed to generate key:', err);

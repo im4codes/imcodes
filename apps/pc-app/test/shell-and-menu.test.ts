@@ -2817,8 +2817,12 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
         imcodesBinPath: 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\bin\\imcodes.cmd',
         hostname: () => 'shell-win',
         probeSystemTmux: () => true,
-        fetch: (async () =>
-          new Response(JSON.stringify({ id: 'k_sh', apiKey: 'deck_sh_1' }), { status: 201 })) as typeof globalThis.fetch,
+        fetch: (async (url: string | URL | Request) => {
+          if (new URL(String(url)).pathname === '/api/bind/ephemeral-token') {
+            return new Response(JSON.stringify({ token: 'eyJ_shell_1', expiresAt: Date.now() + 600_000 }), { status: 201 });
+          }
+          return new Response(JSON.stringify({ id: 'k_sh', apiKey: 'deck_sh_1' }), { status: 201 });
+        }) as typeof globalThis.fetch,
         runCli: async () => ({
           status: null,
           signal: null,
@@ -2837,7 +2841,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     expect(promptLoads[0]).toContain('https://app.im.codes');
     expect(promptLoads[0]).toContain('spawn EACCES');
     expect(clipboardWrites).toEqual([
-      "& 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\bin\\imcodes.cmd' bind 'https://app.im.codes/bind/deck_sh_1' 'shell-win' --skip-controlled-node",
+      "& 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\bin\\imcodes.cmd' bind 'https://app.im.codes/bind/eyJ_shell_1' 'shell-win' --skip-controlled-node",
     ]);
     await shell.dispose();
   });

@@ -22,7 +22,9 @@ import { resolveEffectiveShareCoverage } from '../db/tab-sharing.js';
 import {
   isAccountSessionJwt,
   isCompanionAccountSessionJwt,
+  isEphemeralBindJwt,
   type CompanionAccountSessionJwtPayload,
+  type EphemeralBindJwtPayload,
 } from './account-session-jwt.js';
 import type { CompanionAccountSource } from '../../../shared/multi-account.js';
 import { verifyCompanionAuthorization } from './companion-ws.js';
@@ -334,6 +336,36 @@ async function resolveCompanionTokenUser(
   };
 }
 
+async function resolveEphemeralBindTokenUser(
+  db: Database,
+  payload: EphemeralBindJwtPayload,
+  reqPath?: string,
+  reqMethod = 'GET',
+): Promise<AuthResolution> {
+  const access = await loadUserAccess(db, payload.sub);
+  if (!access) return { auth: null, denied: userStatusDenialCode(USER_STATUS.DISABLED) };
+  if (!isUserStatusActive(access.status)) return { auth: null, denied: userStatusDenialCode(access.status) };
+  if (access.sessionsValidAfter > payload.sva) {
+    return { auth: null, denied: userStatusDenialCode(USER_STATUS.DISABLED) };
+  }
+  const decision = evaluateUserAccess(access, payload.iat);
+  if (!decision.ok) return { auth: null, denied: decision.code };
+  const auth: AuthContext = {
+    userId: payload.sub,
+    role: 'member',
+    credentialKind: 'api_key',
+    apiKeyScope: API_KEY_SCOPE_BIND_ONLY,
+    issuedAt: payload.iat,
+    sva: access.sessionsValidAfter,
+  };
+  if (access.passwordMustChange) {
+    if (!reqPath || !isAllowedPasswordMustChangeRoute(reqMethod, reqPath)) {
+      return { auth: null, denied: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED, passwordMustChangeAuth: auth };
+    }
+  }
+  return { auth };
+}
+
 /**
  * Resolve only the Authorization bearer supplied by the request.
  *
@@ -352,7 +384,7 @@ export async function resolveBearerOutcome(
   c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
   options?: ResolveAuthOptions,
 ): Promise<AuthResolution> {
-  return applyChangedClientIdentity(c, await computeBearerOutcome(c), options);
+  return applyResolutionOptions(c, await computeBearerOutcome(c), options);
 }
 
 async function computeBearerOutcome(
@@ -444,6 +476,9 @@ async function computeBearerOutcome(
   }
   if (isCompanionAccountSessionJwt(payload)) {
     return resolveCompanionTokenUser(c.env.DB, payload);
+  }
+  if (isEphemeralBindJwt(payload)) {
+    return resolveEphemeralBindTokenUser(c.env.DB, payload, c.req.path, c.req.method);
   }
   return { auth: null }; // special-purpose tokens (tickets, machine authority, capability blobs) are not logins
 }

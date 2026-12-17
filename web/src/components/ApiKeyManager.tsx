@@ -3,7 +3,10 @@ import { useTranslation } from 'react-i18next';
 import {
   API_KEY_SCOPE_BIND_ONLY,
   buildDaemonBindCommands,
+  isApiKeyCopyEligible,
   normalizeApiKeyScope,
+  USER_API_KEYS_ROUTE,
+  userApiKeyBindCredentialRoute,
   type ApiKeyScope,
   type DaemonBindCommands,
 } from '@shared/api-key-bind.js';
@@ -22,12 +25,6 @@ export interface ApiKeyInfo {
   graceExpiresAt?: number | null;
   scope?: ApiKeyScope;
   canCopyBindCommand?: boolean;
-}
-
-function isApiKeyCopyEligible(key: ApiKeyInfo, now = Date.now()): boolean {
-  if (key.revokedAt) return false;
-  if (key.graceExpiresAt != null && key.graceExpiresAt <= now) return false;
-  return Boolean(key.canCopyBindCommand);
 }
 
 interface Props {
@@ -195,7 +192,7 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
       const body = newLabel.trim()
         ? { label: newLabel.trim(), scope: API_KEY_SCOPE_BIND_ONLY }
         : { scope: API_KEY_SCOPE_BIND_ONLY };
-      const res = await apiFetch<{ id: string; apiKey: string }>('/api/auth/user/me/keys', {
+      const res = await apiFetch<{ id: string; apiKey: string }>(USER_API_KEYS_ROUTE, {
         method: 'POST',
         body: JSON.stringify(body),
       });
@@ -217,7 +214,7 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
     if (!revokeTarget) return;
     setRevokeError(null);
     try {
-      await apiFetch(`/api/auth/user/me/keys/${revokeTarget.id}`, { method: 'DELETE' });
+      await apiFetch(`${USER_API_KEYS_ROUTE}/${revokeTarget.id}`, { method: 'DELETE' });
       if (revealedBind?.keyId === revokeTarget.id) setRevealedBind(null);
       setRevokeTarget(null);
       onKeysChanged();
@@ -252,7 +249,7 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
     setRowCopyError(null);
     try {
       const res = await apiFetch<{ id: string; apiKey: string; bindUrl?: string }>(
-        `/api/auth/user/me/keys/${encodeURIComponent(key.id)}/bind-credential`,
+        userApiKeyBindCredentialRoute(key.id),
       );
       const base = getApiBaseUrl();
       const resolvedUrl = base ? `${base}/bind/${res.apiKey}` : (res.bindUrl ?? '');

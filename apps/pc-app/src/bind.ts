@@ -7,7 +7,11 @@ import { normalizePcAppLocale, tPcApp, type PcAppLocale } from './i18n.js';
 import type { LocalNodePublicIdentity } from './local-node-ipc.js';
 import type { PromptWindowFactory } from './server-prompt.js';
 import { normalizeServerOrigin } from './servers.js';
-import { getApiKeyScopeBindOnly } from './shared-api-key-bind.js';
+import {
+  getApiKeyScopeBindOnly,
+  getEphemeralBindTokenRoute,
+  getUserApiKeysRoute,
+} from './shared-api-key-bind.js';
 
 /** Matches shared/cookie-names.ts constants without breaking pc-app's rootDir. */
 export const COOKIE_SESSION = 'rcc_session';
@@ -25,6 +29,22 @@ export interface ServerCredentials {
 export interface BoundServerSummary {
   serverName: string;
   workerUrl: string;
+}
+
+interface BindCredential {
+  secret: string;
+  keyId?: string;
+  ownsKeyRow: boolean;
+  expiresAt?: number;
+}
+
+const EPHEMERAL_RETRY_MIN_REMAINING_MS = 30_000;
+
+function isReusableCredentialValid(credential: BindCredential, now = Date.now()): boolean {
+  if (credential.expiresAt != null && credential.expiresAt - now <= EPHEMERAL_RETRY_MIN_REMAINING_MS) {
+    return false;
+  }
+  return true;
 }
 
 export interface CookieLike {
@@ -1250,8 +1270,7 @@ export class BindCoordinator {
         origin: string;
         epoch: number;
         sessionValue: string;
-        id: string;
-        apiKey: string;
+        credential: BindCredential;
       } | null = null;
       while (true) {
         const epochAtAttempt = this.clearEpochs.get(origin) ?? 0;
@@ -1381,8 +1400,9 @@ export class BindCoordinator {
             reusableKey &&
             reusableKey.origin === targetOrigin &&
             reusableKey.epoch === epochAtAttempt &&
-            isSameAccountSession(reusableKey.sessionValue, authoritative.value)
-              ? { id: reusableKey.id, apiKey: reusableKey.apiKey }
+            isSameAccountSession(reusableKey.sessionValue, authoritative.value) &&
+            isReusableCredentialValid(reusableKey.credential)
+              ? reusableKey.credential
               : null;
           reusableKey = null;
 
@@ -1407,7 +1427,7 @@ export class BindCoordinator {
               origin: targetOrigin,
               epoch: epochAtAttempt,
               sessionValue: authoritative.value,
-              ...bindResult.reusableKey,
+              credential: bindResult.reusableKey,
             };
             throw bindResult.error;
           }
@@ -1489,10 +1509,10 @@ export class BindCoordinator {
     origin: string,
     sessionValue: string,
     csrfValue: string,
-    reusableKey: { id: string; apiKey: string } | null,
+    reusableKey: BindCredential | null,
     isActive?: () => boolean,
     waitUntilSessionActive?: () => Promise<boolean>,
-  ): Promise<{ aborted?: boolean; error?: BindError; reusableKey?: { id: string; apiKey: string } }> {
+  ): Promise<{ aborted?: boolean; error?: BindError; reusableKey?: BindCredential }> {
     if (!sessionValue || !csrfValue) {
       throw new BindError('mint_key_unknown', 'Missing authentication cookies');
     }
@@ -1514,11 +1534,12 @@ export class BindCoordinator {
       return { aborted: true };
     }
 
-    const mintedFresh = !reusableKey;
-    const { id: keyId, apiKey } =
-      reusableKey ?? (await this.mintBindKey(origin, sessionValue, csrfValue, host));
+    const credential =
+      reusableKey ?? (await this.acquireBindCredential(origin, sessionValue, csrfValue, host));
+    const apiKey = credential.secret;
+    const keyId = credential.keyId;
     if (!(await ensureSessionReady())) {
-      if (mintedFresh && !this.disposed) {
+      if (credential.ownsKeyRow && keyId && !this.disposed) {
         await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
       }
       return { aborted: true };
@@ -1548,16 +1569,13 @@ export class BindCoordinator {
       },
     );
     if (result.abortedBeforeLaunch) {
-      if (mintedFresh && !this.disposed) {
+      if (credential.ownsKeyRow && keyId && !this.disposed) {
         await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
       }
       return { aborted: true };
     }
 
     if (result.status === 0 && !result.timedOut && !result.signal && !result.error) {
-      // One-time bind_only key is no longer needed once imcodes bind persists ~/.imcodes/server.json.
-      // Start best-effort revocation without awaiting so slow/hanging DELETE never delays bind completion or notification.
-      void this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
       const updated = readServerJsonOrNull(this.imcodesHome, {
         existsSync: this.checkExists,
         readFileSync: this.readFile,
@@ -1569,6 +1587,10 @@ export class BindCoordinator {
           title: tPcApp(this.locale, 'bind.success.title'),
           body: tPcApp(this.locale, 'bind.success.body', { serverName }),
         });
+      }
+      // On legacy servers where a one-time bind_only key was minted, await bounded cleanup after notifying.
+      if (credential.ownsKeyRow && keyId) {
+        await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
       }
       return {};
     }
@@ -1591,11 +1613,13 @@ export class BindCoordinator {
     const deterministicNotCommitted = normalNonZeroExit && !serverJsonPresent;
 
     if (deterministicNotCommitted) {
-      await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
+      if (credential.ownsKeyRow && keyId) {
+        await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
+      }
       throw new BindError(
         'cli_failed_revoked',
         stderrText || `imcodes bind exited with status ${String(result.status)}`,
-        { keyId, stderr: stderrText },
+        { ...(keyId ? { keyId } : {}), stderr: stderrText },
       );
     }
 
@@ -1623,22 +1647,39 @@ export class BindCoordinator {
     const bindError = new BindError(
       'cli_failed_uncertain',
       stderrText ? `${uncertainReason}: ${stderrText}` : uncertainReason,
-      { keyId, ...(manualCommand ? { manualCommand } : {}), stderr: stderrText },
+      { ...(keyId ? { keyId } : {}), ...(manualCommand ? { manualCommand } : {}), stderr: stderrText },
     );
 
     if (preLaunchNotStarted) {
-      return { error: bindError, reusableKey: { id: keyId, apiKey } };
+      return { error: bindError, reusableKey: credential };
     }
     throw bindError;
   }
 
-  private async mintBindKey(
+  private async acquireBindCredential(
     origin: string,
     sessionValue: string,
     csrfValue: string,
     host: string,
-  ): Promise<{ id: string; apiKey: string }> {
-    const bindOnlyScope = getApiKeyScopeBindOnly();
+  ): Promise<BindCredential> {
+    const ephemeral = await this.tryMintEphemeralBindToken(origin, sessionValue, csrfValue);
+    if (ephemeral) {
+      return ephemeral;
+    }
+    const reused = await this.tryReuseExistingBindKey(origin, sessionValue, csrfValue, host);
+    if (reused) {
+      return reused;
+    }
+    const minted = await this.mintBindKey(origin, sessionValue, csrfValue, host);
+    return { secret: minted.apiKey, keyId: minted.id, ownsKeyRow: true };
+  }
+
+  private async tryMintEphemeralBindToken(
+    origin: string,
+    sessionValue: string,
+    csrfValue: string,
+  ): Promise<BindCredential | null> {
+    const route = getEphemeralBindTokenRoute();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.mintTimeoutMs);
     const { requestOrigin, headers } = buildAuthenticatedCsrfHeaders(
@@ -1649,7 +1690,181 @@ export class BindCoordinator {
     );
     let response: Response;
     try {
-      response = await this.fetchImpl(`${requestOrigin}/api/auth/user/me/keys`, {
+      response = await this.fetchImpl(`${requestOrigin}${route}`, {
+        method: 'POST',
+        headers,
+        body: '{}',
+        signal: controller.signal,
+      });
+    } catch (err) {
+      throw new BindError(
+        'mint_key_unknown',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (response.status === 404 || response.status === 405 || response.status === 501) {
+      return null;
+    }
+
+    if (response.status !== 200 && response.status !== 201) {
+      throw new BindError(
+        'mint_key_rejected',
+        `Ephemeral bind token rejected with HTTP ${response.status}`,
+      );
+    }
+
+    const body = (await response.json().catch(() => null)) as
+      | { token?: unknown; expiresAt?: unknown }
+      | null;
+    if (
+      !body ||
+      typeof body.token !== 'string' ||
+      body.token.length === 0 ||
+      /[\s/]/u.test(body.token)
+    ) {
+      throw new BindError(
+        'mint_key_unknown',
+        'Unexpected response shape from ephemeral bind token endpoint',
+      );
+    }
+
+    return {
+      secret: body.token,
+      ownsKeyRow: false,
+      ...(typeof body.expiresAt === 'number' && Number.isFinite(body.expiresAt)
+        ? { expiresAt: body.expiresAt }
+        : {}),
+    };
+  }
+
+  private async tryReuseExistingBindKey(
+    origin: string,
+    sessionValue: string,
+    csrfValue: string,
+    host: string,
+  ): Promise<BindCredential | null> {
+    const keysRoute = getUserApiKeysRoute();
+    const bindOnlyScope = getApiKeyScopeBindOnly();
+    const listController = new AbortController();
+    const listTimer = setTimeout(() => listController.abort(), this.mintTimeoutMs);
+    const { requestOrigin, headers } = buildAuthenticatedCsrfHeaders(origin, sessionValue, csrfValue);
+    let listRes: Response;
+    try {
+      listRes = await this.fetchImpl(`${requestOrigin}${keysRoute}`, {
+        method: 'GET',
+        headers,
+        signal: listController.signal,
+      });
+    } catch (err) {
+      throw new BindError(
+        'mint_key_unknown',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      clearTimeout(listTimer);
+    }
+
+    if (listRes.status === 401 || listRes.status === 403) {
+      throw new BindError(
+        'mint_key_rejected',
+        `API key listing rejected with HTTP ${listRes.status}`,
+      );
+    }
+    if (listRes.status !== 200) {
+      return null;
+    }
+
+    const listBody = (await listRes.json().catch(() => null)) as
+      | { keys?: unknown }
+      | null;
+    if (!listBody || !Array.isArray(listBody.keys)) {
+      return null;
+    }
+
+    const now = Date.now();
+    const preferredLabel = `PC App · ${host}`;
+    const candidates = listBody.keys.filter((item): item is { id: string; label?: string | null } => {
+      if (!item || typeof item !== 'object') return false;
+      const k = item as Record<string, unknown>;
+      if (typeof k.id !== 'string' || k.id.length === 0) return false;
+      if (k.revokedAt) return false;
+      if (k.graceExpiresAt != null && (typeof k.graceExpiresAt !== 'number' || k.graceExpiresAt <= now)) {
+        return false;
+      }
+      if (k.canCopyBindCommand !== true) return false;
+      if (k.scope !== undefined && k.scope !== bindOnlyScope) return false;
+      return true;
+    });
+    const selected = candidates.find((k) => k.label === preferredLabel) ?? candidates[0];
+    if (!selected) {
+      return null;
+    }
+
+    const credController = new AbortController();
+    const credTimer = setTimeout(() => credController.abort(), this.mintTimeoutMs);
+    let credRes: Response;
+    try {
+      credRes = await this.fetchImpl(
+        `${requestOrigin}${keysRoute}/${encodeURIComponent(selected.id)}/bind-credential`,
+        {
+          method: 'GET',
+          headers,
+          signal: credController.signal,
+        },
+      );
+    } catch (err) {
+      throw new BindError(
+        'mint_key_unknown',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      clearTimeout(credTimer);
+    }
+
+    if (credRes.status !== 200) {
+      return null;
+    }
+    const credBody = (await credRes.json().catch(() => null)) as
+      | { apiKey?: unknown }
+      | null;
+    if (
+      !credBody ||
+      typeof credBody.apiKey !== 'string' ||
+      credBody.apiKey.length === 0 ||
+      /[\s/]/u.test(credBody.apiKey)
+    ) {
+      return null;
+    }
+
+    return {
+      secret: credBody.apiKey,
+      keyId: selected.id,
+      ownsKeyRow: false,
+    };
+  }
+
+  private async mintBindKey(
+    origin: string,
+    sessionValue: string,
+    csrfValue: string,
+    host: string,
+  ): Promise<{ id: string; apiKey: string }> {
+    const bindOnlyScope = getApiKeyScopeBindOnly();
+    const keysRoute = getUserApiKeysRoute();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.mintTimeoutMs);
+    const { requestOrigin, headers } = buildAuthenticatedCsrfHeaders(
+      origin,
+      sessionValue,
+      csrfValue,
+      { 'content-type': 'application/json' },
+    );
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${requestOrigin}${keysRoute}`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ label: `PC App · ${host}`, scope: bindOnlyScope }),
@@ -1697,8 +1912,9 @@ export class BindCoordinator {
       (timer as { unref: () => void }).unref();
     }
     try {
+      const keysRoute = getUserApiKeysRoute();
       const { requestOrigin, headers } = buildAuthenticatedCsrfHeaders(origin, sessionValue, csrfValue);
-      await this.fetchImpl(`${requestOrigin}/api/auth/user/me/keys/${encodeURIComponent(keyId)}`, {
+      await this.fetchImpl(`${requestOrigin}${keysRoute}/${encodeURIComponent(keyId)}`, {
         method: 'DELETE',
         headers,
         signal: controller.signal,
