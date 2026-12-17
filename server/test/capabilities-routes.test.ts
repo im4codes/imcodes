@@ -5,12 +5,15 @@ import {
   CAPABILITY_AUTHORITY_STATE,
   CAPABILITY_BLOB_TOKEN_HEADER,
   CAPABILITY_CONFIRMATION_DECISION,
+  CAPABILITY_ERROR,
   CAPABILITY_KIND,
   CAPABILITY_MANAGE_ACTION,
   CAPABILITY_SCOPE,
   CAPABILITY_SOURCE_KIND,
   CAPABILITY_STATE,
 } from '../../shared/capability-management.js';
+import { OWNER_MACHINE_AUTHORITY_TYPE, SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { issueOwnerMachineAuthority } from '../src/share/shared-machine-authority.js';
 import type { Env } from '../src/env.js';
 import type { CapabilityItemView, CapabilityOperationView } from '../src/db/capabilities.js';
 
@@ -182,12 +185,45 @@ function capability(overrides: Partial<CapabilityItemView> = {}): CapabilityItem
   };
 }
 
-async function makeApp() {
+async function makeApp(options?: { sharedServers?: Set<string>; cliControlServers?: Set<string> }) {
   const { capabilityRoutes } = await import('../src/routes/capabilities.js');
+  const db = options ? {
+    query: async (sql: string, params: unknown[] = []) => {
+      const normalized = sql.toLowerCase().replace(/\s+/g, ' ');
+      if (normalized.includes('from server_shares ss join servers s')) {
+        return [{ shared: false }];
+      }
+      if (normalized.includes('as shared')) {
+        return [{ shared: Boolean(options.sharedServers?.has(String(params[0] ?? ''))) }];
+      }
+      return [];
+    },
+    queryOne: async (sql: string, params: unknown[] = []) => {
+      const normalized = sql.toLowerCase().replace(/\s+/g, ' ');
+      if (normalized.includes('select s.user_id, u.status as user_status from servers s')) {
+        return { user_id: 'owner-1', user_status: 'active' };
+      }
+      if (normalized.includes('cli_control_enabled') && normalized.includes('from servers')) {
+        const serverId = String(params[0] ?? '');
+        return {
+          id: serverId,
+          user_id: 'owner-1',
+          node_role: 'full',
+          revoked_at: null,
+          cli_control_enabled: Boolean(options.cliControlServers?.has(serverId)),
+          owner_status: 'active',
+        };
+      }
+      if (normalized.includes('from users')) {
+        return { id: String(params[0] ?? 'owner-1'), status: 'active' };
+      }
+      return null;
+    },
+  } : {};
   const app = new Hono<{ Bindings: Env }>();
   app.use('*', async (c, next) => {
     if (!c.env) (c as unknown as { env: Env }).env = {} as Env;
-    Object.assign(c.env, { DB: {}, JWT_SIGNING_KEY: 'test-key' });
+    Object.assign(c.env, { DB: db, JWT_SIGNING_KEY: 'test-key' });
     await next();
   });
   app.route('/api', capabilityRoutes);
@@ -852,5 +888,310 @@ describe('capability owner routes', () => {
       headers: { [CAPABILITY_BLOB_TOKEN_HEADER]: 'stolen-grant' },
     });
     expect(unauthenticated.status).toBe(403);
+  });
+
+  it('preserves unshared owner_daemon cross-server/account capabilities while confining restricted shared-host owner_daemon to local same-server writes', async () => {
+    // 1. Unshared owner_daemon: retains account scope, cross-server install/manage/cancel, and DELETE_CREDENTIALS.
+    const unsharedApp = await makeApp({ sharedServers: new Set() });
+    createOperationMock.mockResolvedValue({ operation: operation(), created: true });
+    const unsharedCrossInstall = await unsharedApp.request('/api/capabilities/install?serverId=server-2', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-auth-server': 'server-1' },
+      body: JSON.stringify({
+        kind: CAPABILITY_KIND.SKILL,
+        source: { kind: CAPABILITY_SOURCE_KIND.INLINE, inlineFiles: { 'SKILL.md': 'ok' } },
+        scope: CAPABILITY_SCOPE.ACCOUNT,
+        idempotencyKey: 'unshared-cross-install',
+      }),
+    });
+    expect(unsharedCrossInstall.status).toBe(202);
+
+    const accountCap = capability();
+    resolveManageTargetMock.mockResolvedValue({ status: 'ok', item: accountCap, binding: accountCap.bindings[0] });
+    manageCapabilityMock.mockResolvedValue({
+      status: 'ok',
+      item: capability({ lifecycleState: CAPABILITY_STATE.DISABLED, revision: 3 }),
+      accountRevision: 9,
+      synchronized: true,
+    });
+    expect((await unsharedApp.request('/api/capabilities/capability-1/manage?serverId=server-2', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-auth-server': 'server-1' },
+      body: JSON.stringify({
+        action: CAPABILITY_MANAGE_ACTION.DISABLE,
+        bindingId: 'binding-1',
+        expectedRevision: 2,
+        scope: CAPABILITY_SCOPE.ACCOUNT,
+      }),
+    })).status).toBe(200);
+    expect((await unsharedApp.request('/api/capabilities/capability-1/manage', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-auth-server': 'server-1' },
+      body: JSON.stringify({
+        action: CAPABILITY_MANAGE_ACTION.DELETE_CREDENTIALS,
+        expectedRevision: 2,
+        userIntent: 'delete creds on unshared host',
+      }),
+    })).status).toBe(200);
+
+    getOperationMock.mockResolvedValue(operation({
+      state: 'auditing',
+      revision: 3,
+      requestSummary: { targetServerId: 'server-2', scope: CAPABILITY_SCOPE.ACCOUNT, kind: CAPABILITY_KIND.SKILL },
+    }));
+    cancelOperationMock.mockResolvedValue({
+      status: 'ok',
+      operation: operation({ state: 'cancelled', revision: 4 }),
+    });
+    expect((await unsharedApp.request('/api/capabilities/operations/operation-1/cancel', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-auth-server': 'server-1' },
+      body: JSON.stringify({ revision: 3 }),
+    })).status).toBe(200);
+
+    // 2. Shared host owner_daemon (tested both with owner turn-grant and with cli_control_enabled):
+    //    must reject cross-server installs, non-local scopes, foreign machines[], account/foreign manage,
+    //    DELETE_CREDENTIALS, and non-local/cross-server cancels while allowing local same-server ops.
+    vi.clearAllMocks();
+    canAcceptCapabilityOperationMock.mockReturnValue(true);
+    dispatchCapabilityInstallMock.mockReturnValue(true);
+    dispatchCapabilityCancellationMock.mockReturnValue(true);
+    dispatchCapabilityManageMock.mockResolvedValue({
+      requestId: 'req-local-1',
+      capabilityId: 'capability-1',
+      bindingId: 'binding-local-1',
+      action: CAPABILITY_MANAGE_ACTION.DISABLE,
+      expectedRevision: 2,
+      authorityRevision: 3,
+      phase: 'applied',
+      ok: true,
+    });
+    const sharedApp = await makeApp({
+      sharedServers: new Set(['server-1']),
+      cliControlServers: new Set(['server-1']),
+    });
+    const ownerTurnToken = issueOwnerMachineAuthority({
+      type: OWNER_MACHINE_AUTHORITY_TYPE,
+      sub: 'owner-1',
+      sourceServerId: 'server-1',
+      sessionName: 'deck_p_brain',
+      projectName: 'p',
+      actionId: 'act-cap-1',
+    });
+
+    const callerHeaderVariants: Record<string, string>[] = [
+      { 'x-test-auth-server': 'server-1', [SHARED_MACHINE_AUTHORITY_HEADER]: ownerTurnToken },
+      { 'x-test-auth-server': 'server-1' },
+    ];
+
+    for (const authHdrs of callerHeaderVariants) {
+      // Cross-server install rejected (403)
+      const crossInstall = await sharedApp.request('/api/capabilities/install?serverId=server-2', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...authHdrs },
+        body: JSON.stringify({
+          kind: CAPABILITY_KIND.SKILL,
+          source: { kind: CAPABILITY_SOURCE_KIND.INLINE, inlineFiles: { 'SKILL.md': 'ok' } },
+          scope: CAPABILITY_SCOPE.LOCAL,
+          idempotencyKey: 'shared-cross-install',
+        }),
+      });
+      expect(crossInstall.status).toBe(403);
+      expect(await crossInstall.json()).toMatchObject({ reason: CAPABILITY_ERROR.FORBIDDEN });
+
+      // Account / Project / Session scope install rejected (403)
+      for (const forbiddenBody of [
+        { scope: CAPABILITY_SCOPE.ACCOUNT },
+        { scope: CAPABILITY_SCOPE.PROJECT, scopeId: 'proj-1' },
+        { scope: CAPABILITY_SCOPE.SESSION, scopeId: 'sess-1' },
+        { scope: CAPABILITY_SCOPE.LOCAL, machines: ['server-2'] },
+      ]) {
+        const res = await sharedApp.request('/api/capabilities/install?serverId=server-1', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...authHdrs },
+          body: JSON.stringify({
+            kind: CAPABILITY_KIND.SKILL,
+            source: { kind: CAPABILITY_SOURCE_KIND.INLINE, inlineFiles: { 'SKILL.md': 'ok' } },
+            idempotencyKey: `shared-forbidden-${forbiddenBody.scope}`,
+            ...forbiddenBody,
+          }),
+        });
+        expect(res.status).toBe(403);
+        expect(await res.json()).toMatchObject({ reason: CAPABILITY_ERROR.FORBIDDEN });
+      }
+      expect(createOperationMock).not.toHaveBeenCalled();
+
+      // Manage: cross-server query, DELETE_CREDENTIALS, account scope, account binding, and foreign local binding all rejected (403)
+      expect((await sharedApp.request('/api/capabilities/capability-1/manage?serverId=server-2', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...authHdrs },
+        body: JSON.stringify({ action: CAPABILITY_MANAGE_ACTION.DISABLE, bindingId: 'binding-local-2', expectedRevision: 2 }),
+      })).status).toBe(403);
+
+      expect((await sharedApp.request('/api/capabilities/capability-1/manage', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...authHdrs },
+        body: JSON.stringify({
+          action: CAPABILITY_MANAGE_ACTION.DELETE_CREDENTIALS,
+          expectedRevision: 2,
+          userIntent: 'delete creds on shared host',
+        }),
+      })).status).toBe(403);
+
+      expect((await sharedApp.request('/api/capabilities/capability-1/manage?serverId=server-1', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...authHdrs },
+        body: JSON.stringify({
+          action: CAPABILITY_MANAGE_ACTION.DISABLE,
+          bindingId: 'binding-1',
+          expectedRevision: 2,
+          scope: CAPABILITY_SCOPE.ACCOUNT,
+        }),
+      })).status).toBe(403);
+
+      resolveManageTargetMock.mockResolvedValueOnce({ status: 'ok', item: accountCap, binding: accountCap.bindings[0] });
+      expect((await sharedApp.request('/api/capabilities/capability-1/manage?serverId=server-1', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...authHdrs },
+        body: JSON.stringify({ action: CAPABILITY_MANAGE_ACTION.DISABLE, bindingId: 'binding-1', expectedRevision: 2 }),
+      })).status).toBe(403);
+
+      const foreignLocalBinding = {
+        ...accountCap.bindings[0]!,
+        id: 'binding-local-2',
+        scope: CAPABILITY_SCOPE.LOCAL,
+        serverId: 'server-2',
+      };
+      resolveManageTargetMock.mockResolvedValueOnce({
+        status: 'ok',
+        item: capability({ bindings: [foreignLocalBinding] }),
+        binding: foreignLocalBinding,
+      });
+      expect((await sharedApp.request('/api/capabilities/capability-1/manage', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...authHdrs },
+        body: JSON.stringify({ action: CAPABILITY_MANAGE_ACTION.DISABLE, bindingId: 'binding-local-2', expectedRevision: 2 }),
+      })).status).toBe(403);
+      expect(reserveLocalManageMock).not.toHaveBeenCalled();
+      expect(manageCapabilityMock).not.toHaveBeenCalled();
+
+      // Cancel: account op and other-server local op rejected (403)
+      getOperationMock.mockResolvedValueOnce(operation({
+        state: 'auditing',
+        revision: 3,
+        requestSummary: { targetServerId: 'server-1', scope: CAPABILITY_SCOPE.ACCOUNT, kind: CAPABILITY_KIND.SKILL },
+      }));
+      expect((await sharedApp.request('/api/capabilities/operations/operation-1/cancel', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...authHdrs },
+        body: JSON.stringify({ revision: 3 }),
+      })).status).toBe(403);
+
+      getOperationMock.mockResolvedValueOnce(operation({
+        state: 'auditing',
+        revision: 3,
+        requestSummary: { targetServerId: 'server-2', scope: CAPABILITY_SCOPE.LOCAL, kind: CAPABILITY_KIND.SKILL },
+      }));
+      expect((await sharedApp.request('/api/capabilities/operations/operation-1/cancel', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...authHdrs },
+        body: JSON.stringify({ revision: 3 }),
+      })).status).toBe(403);
+      expect(cancelOperationMock).not.toHaveBeenCalled();
+    }
+
+    // Shared host owner_daemon CAN install, manage, and cancel LOCAL operations on its own serverId
+    createOperationMock.mockResolvedValueOnce({
+      operation: operation({
+        requestSummary: { targetServerId: 'server-1', scope: CAPABILITY_SCOPE.LOCAL, kind: CAPABILITY_KIND.SKILL },
+      }),
+      created: true,
+    });
+    const allowedLocalInstall = await sharedApp.request('/api/capabilities/install?serverId=server-1', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-test-auth-server': 'server-1',
+        [SHARED_MACHINE_AUTHORITY_HEADER]: ownerTurnToken,
+      },
+      body: JSON.stringify({
+        kind: CAPABILITY_KIND.SKILL,
+        source: { kind: CAPABILITY_SOURCE_KIND.INLINE, inlineFiles: { 'SKILL.md': 'ok' } },
+        scope: CAPABILITY_SCOPE.LOCAL,
+        machines: ['server-1'],
+        idempotencyKey: 'shared-local-install',
+      }),
+    });
+    expect(allowedLocalInstall.status).toBe(202);
+
+    const ownLocalBinding = {
+      ...accountCap.bindings[0]!,
+      id: 'binding-local-1',
+      scope: CAPABILITY_SCOPE.LOCAL,
+      serverId: 'server-1',
+    };
+    resolveManageTargetMock.mockResolvedValueOnce({
+      status: 'ok',
+      item: capability({ bindings: [ownLocalBinding] }),
+      binding: ownLocalBinding,
+    });
+    reserveLocalManageMock.mockResolvedValueOnce({
+      status: 'ok',
+      request: { requestId: 'req-local-1', phase: 'prepare_sent', authorityRevision: 3, authorization: null },
+    });
+    manageCapabilityMock.mockResolvedValueOnce({
+      status: 'ok',
+      item: capability({ lifecycleState: CAPABILITY_STATE.DISABLED, revision: 3, bindings: [ownLocalBinding] }),
+      accountRevision: 0,
+      synchronized: false,
+    });
+    const allowedLocalManage = await sharedApp.request('/api/capabilities/capability-1/manage?serverId=server-1', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-test-auth-server': 'server-1',
+        [SHARED_MACHINE_AUTHORITY_HEADER]: ownerTurnToken,
+      },
+      body: JSON.stringify({
+        action: CAPABILITY_MANAGE_ACTION.DISABLE,
+        bindingId: 'binding-local-1',
+        expectedRevision: 2,
+        scope: CAPABILITY_SCOPE.LOCAL,
+      }),
+    });
+    expect(allowedLocalManage.status).toBe(200);
+
+    getOperationMock.mockResolvedValueOnce(operation({
+      state: 'auditing',
+      revision: 3,
+      requestSummary: { targetServerId: 'server-1', scope: CAPABILITY_SCOPE.LOCAL, kind: CAPABILITY_KIND.SKILL },
+    }));
+    cancelOperationMock.mockResolvedValueOnce({
+      status: 'ok',
+      operation: operation({ state: 'cancelled', revision: 4 }),
+    });
+    const allowedLocalCancel = await sharedApp.request('/api/capabilities/operations/operation-1/cancel', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-test-auth-server': 'server-1',
+        [SHARED_MACHINE_AUTHORITY_HEADER]: ownerTurnToken,
+      },
+      body: JSON.stringify({ revision: 3 }),
+    });
+    expect(allowedLocalCancel.status).toBe(200);
+
+    // Interactive browser user (no x-test-auth-server header) retains full account access
+    createOperationMock.mockResolvedValueOnce({ operation: operation(), created: true });
+    expect((await sharedApp.request('/api/capabilities/install?serverId=server-2', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        kind: CAPABILITY_KIND.SKILL,
+        source: { kind: CAPABILITY_SOURCE_KIND.INLINE, inlineFiles: { 'SKILL.md': 'ok' } },
+        scope: CAPABILITY_SCOPE.ACCOUNT,
+        idempotencyKey: 'browser-account-install',
+      }),
+    })).status).toBe(202);
   });
 });

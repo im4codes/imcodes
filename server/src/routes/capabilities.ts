@@ -57,7 +57,7 @@ import {
   updateCapabilityOperation,
 } from '../db/capabilities.js';
 import { requireAuth, requireOwner } from '../security/authorization.js';
-import { resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
+import { resolveDaemonCallerAuthority, type DaemonCallerAuthority } from '../security/daemon-scope.js';
 import { sha256Hex } from '../security/crypto.js';
 import {
   toCapabilityOperationWire,
@@ -100,6 +100,12 @@ function requiredOpaqueId(value: string | undefined): string | null {
 
 function errorBody(reason: string): { status: 'error'; reason: string; error: string } {
   return { status: 'error', reason, error: reason };
+}
+
+function isRestrictedSharedHostDaemon(
+  authority: Exclude<DaemonCallerAuthority, { ok: false }>,
+): authority is Extract<DaemonCallerAuthority, { ok: true; kind: 'owner_daemon' }> {
+  return authority.kind === 'owner_daemon' && authority.restrictedSharedHost;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -342,6 +348,9 @@ capabilityRoutes.post('/capabilities/install', requireOwner(), async (c) => {
     allowOwnerCrossServer: true,
   });
   if (!authority.ok) return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
+  if (isRestrictedSharedHostDaemon(authority) && serverId !== authority.sourceServerId) {
+    return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
+  }
   const body = await c.req.json<CapabilityInstallRequest>().catch(() => null);
   if (!body || !isPlainRecord(body) || !isPlainRecord(body.source)) {
     return c.json(errorBody(CAPABILITY_ERROR.INVALID_INPUT), 400);
@@ -350,6 +359,11 @@ capabilityRoutes.post('/capabilities/install', requireOwner(), async (c) => {
   if (validationError || (body.source.kind === CAPABILITY_SOURCE_KIND.URL
     && !isCapabilityCredentialFreeHttpsUrl(body.source.value))) {
     return c.json(errorBody(CAPABILITY_ERROR.INVALID_INPUT), 400);
+  }
+  if (isRestrictedSharedHostDaemon(authority)
+    && (body.scope !== CAPABILITY_SCOPE.LOCAL
+      || (Array.isArray(body.machines) && body.machines.some((machineId) => machineId !== authority.sourceServerId)))) {
+    return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
   }
   if (body.capabilityId) {
     const updateTargetId = requiredOpaqueId(body.capabilityId);
@@ -365,6 +379,11 @@ capabilityRoutes.post('/capabilities/install', requireOwner(), async (c) => {
       return c.json(errorBody(CAPABILITY_ERROR.CONFLICT), 409);
     }
     const updateBinding = updateTarget.bindings.find((binding) => binding.id === body.bindingId);
+    if (isRestrictedSharedHostDaemon(authority)
+      && updateBinding
+      && (updateBinding.scope !== CAPABILITY_SCOPE.LOCAL || updateBinding.serverId !== authority.sourceServerId)) {
+      return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
+    }
     const requestedScopeId = body.scopeId ?? null;
     const bindingScopeId = updateBinding?.projectKey
       ?? updateBinding?.sessionKey
@@ -538,6 +557,19 @@ capabilityRoutes.post('/capabilities/operations/:operationId/cancel', requireOwn
     operationId,
   });
   if (!current) return c.json(errorBody(CAPABILITY_ERROR.NOT_FOUND), 404);
+  if (isRestrictedSharedHostDaemon(authority)) {
+    const opTargetServerId = requiredOpaqueId(
+      typeof current.requestSummary.targetServerId === 'string'
+        ? current.requestSummary.targetServerId
+        : undefined,
+    );
+    const opScope = typeof current.requestSummary.scope === 'string'
+      ? current.requestSummary.scope
+      : undefined;
+    if (opScope !== CAPABILITY_SCOPE.LOCAL || opTargetServerId !== authority.sourceServerId) {
+      return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
+    }
+  }
   const result = await cancelCapabilityOperation(c.env.DB, {
     ownerUserId: ownerId(c),
     operationId,
@@ -572,6 +604,9 @@ capabilityRoutes.post('/capabilities/:capabilityId/manage', requireOwner(), asyn
     ...(targetServerId ? { targetServerId, allowOwnerCrossServer: true } : {}),
   });
   if (!authority.ok) return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
+  if (isRestrictedSharedHostDaemon(authority) && targetServerId && targetServerId !== authority.sourceServerId) {
+    return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
+  }
   const capabilityId = requiredOpaqueId(c.req.param('capabilityId'));
   if (!capabilityId) return c.json(errorBody(CAPABILITY_ERROR.INVALID_INPUT), 400);
   const body = await c.req.json<CapabilityManageRequest & { expectedRevision?: number }>().catch(() => null);
@@ -586,6 +621,11 @@ capabilityRoutes.post('/capabilities/:capabilityId/manage', requireOwner(), asyn
       || body.action === CAPABILITY_MANAGE_ACTION.DELETE_CREDENTIALS)
     && !body.userIntent?.trim()) {
     return c.json(errorBody(CAPABILITY_ERROR.INVALID_INPUT), 400);
+  }
+  if (isRestrictedSharedHostDaemon(authority)
+    && (body.action === CAPABILITY_MANAGE_ACTION.DELETE_CREDENTIALS
+      || (body.scope !== undefined && body.scope !== CAPABILITY_SCOPE.LOCAL))) {
+    return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
   }
   const scope = body.scope;
   const needsBinding = body.action !== CAPABILITY_MANAGE_ACTION.DELETE_CREDENTIALS;
@@ -602,6 +642,12 @@ capabilityRoutes.post('/capabilities/:capabilityId/manage', requireOwner(), asyn
     return c.json(errorBody(CAPABILITY_ERROR.NOT_FOUND), 404);
   }
   if (target?.status === 'ambiguous_binding') {
+    if (isRestrictedSharedHostDaemon(authority)
+      && !target.bindings.some((binding) => (
+        binding.scope === CAPABILITY_SCOPE.LOCAL && binding.serverId === authority.sourceServerId
+      ))) {
+      return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
+    }
     const current = await getCapability(c.env.DB, { ownerUserId: ownerId(c), itemId: capabilityId });
     if (!current) return c.json(errorBody(CAPABILITY_ERROR.NOT_FOUND), 404);
     return c.json({
@@ -616,6 +662,12 @@ capabilityRoutes.post('/capabilities/:capabilityId/manage', requireOwner(), asyn
         scopeId: binding.projectKey ?? binding.sessionKey ?? binding.serverId ?? undefined,
       })),
     }, 409);
+  }
+  if (isRestrictedSharedHostDaemon(authority)
+    && (target?.status !== 'ok'
+      || target.binding.scope !== CAPABILITY_SCOPE.LOCAL
+      || target.binding.serverId !== authority.sourceServerId)) {
+    return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
   }
   let localRequestId: string | null = null;
   if (target?.status === 'ok' && target.binding.scope === CAPABILITY_SCOPE.LOCAL) {

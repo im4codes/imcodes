@@ -11,8 +11,13 @@ import { Hono } from 'hono';
 import type { Env } from '../env.js';
 import { getUserPref } from '../db/queries.js';
 import { requireAuth } from '../security/authorization.js';
-import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
+import {
+  daemonScopeFailure,
+  resolveDaemonCallerAuthority,
+  type DaemonCallerAuthority,
+} from '../security/daemon-scope.js';
 import { SERVER_ID_HEADER } from '../../../shared/http-header-names.js';
+import { SHARED_HOST_SCOPE_FORBIDDEN_REASON } from '../../../shared/shared-machine-authority.js';
 import {
   VOICE_HOTWORDS_CAPACITY_ERRORS,
   VOICE_HOTWORDS_MAX_CLOCK_SKEW_MS,
@@ -41,12 +46,19 @@ import {
   type VoiceHotwordsSource,
 } from '../../../shared/voice-hotwords.js';
 
-export const voiceHotwordsRoutes = new Hono<{ Bindings: Env; Variables: { userId: string } }>();
+export const voiceHotwordsRoutes = new Hono<{
+  Bindings: Env;
+  Variables: {
+    userId: string;
+    daemonCallerAuthority?: Extract<DaemonCallerAuthority, { ok: true }>;
+  };
+}>();
 
 voiceHotwordsRoutes.use('/*', requireAuth());
 voiceHotwordsRoutes.use('/*', async (c, next) => {
   const authority = await resolveDaemonCallerAuthority(c, { denyParticipant: true });
   if (!authority.ok) return daemonScopeFailure(c, authority);
+  c.set('daemonCallerAuthority', authority);
   await next();
   return;
 });
@@ -507,6 +519,17 @@ voiceHotwordsRoutes.put('/', async (c) => {
       return c.json({ error: err.code }, err.status);
     }
     throw err;
+  }
+
+  const authority = c.get('daemonCallerAuthority');
+  if (authority?.kind === 'owner_daemon' && authority.restrictedSharedHost) {
+    const hasCrossServerProject = Object.keys(plan.projects).some((key) => {
+      const decoded = decodeVoiceHotwordProjectKey(key);
+      return Boolean(decoded?.serverId && decoded.serverId !== authority.sourceServerId);
+    });
+    if (plan.user !== undefined || plan.shareWithOthers !== undefined || hasCrossServerProject) {
+      return c.json({ error: 'forbidden', reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON }, 403);
+    }
   }
 
   const source: VoiceHotwordsSource = c.req.header(SERVER_ID_HEADER) ? 'mcp' : 'web';

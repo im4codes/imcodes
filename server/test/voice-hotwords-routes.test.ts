@@ -6,7 +6,13 @@ import type { Database } from '../src/db/client.js';
 import { signJwt } from '../src/security/crypto.js';
 import { COOKIE_CSRF, COOKIE_SESSION, HEADER_CSRF } from '../../shared/cookie-names.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER, SHARED_MACHINE_AUTHORITY_TYPE } from '../../shared/shared-machine-authority.js';
+import {
+  OWNER_MACHINE_AUTHORITY_TYPE,
+  SHARED_HOST_SCOPE_FORBIDDEN_REASON,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  SHARED_MACHINE_AUTHORITY_TYPE,
+} from '../../shared/shared-machine-authority.js';
+import { issueOwnerMachineAuthority } from '../src/share/shared-machine-authority.js';
 import {
   VOICE_HOTWORDS_API_PATH,
   VOICE_HOTWORDS_MAX_PROJECTS,
@@ -24,6 +30,8 @@ const sha256 = (value: string) => createHash('sha256').update(value).digest('hex
 interface MakeMemDbOptions {
   enforceAdvisoryLock?: boolean;
   onFirstPrefRead?: (userId: string) => Promise<void> | void;
+  sharedServers?: Set<string>;
+  cliControlServers?: Set<string>;
 }
 
 function makeMemDb(options: MakeMemDbOptions = {}): {
@@ -38,25 +46,42 @@ function makeMemDb(options: MakeMemDbOptions = {}): {
 
   const keyFor = (userId: string, key: string) => `${userId}:${key}`;
   const db = {
-    query: async <T = unknown>(sql: string): Promise<T[]> => {
+    query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
       const activeUser = activeUserAnswer(sql);
       if (activeUser) return [activeUser as T];
+      const normalized = sql.toLowerCase().replace(/\s+/g, ' ');
+      if (normalized.includes('from server_shares ss join servers s')) {
+        return [{ shared: false }] as T[];
+      }
+      if (normalized.includes('as shared')) {
+        const serverId = String(params[0] ?? '');
+        return [{ shared: Boolean(options.sharedServers?.has(serverId)) }] as T[];
+      }
       return [];
     },
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
       const activeUser = activeUserAnswer(sql);
       if (activeUser) return activeUser as T;
       const s = sql.toLowerCase().replace(/\s+/g, ' ');
-      if (s.includes('from servers where id')) {
-        if (params[0] === 'srv-1') {
+      if (s.includes('select s.user_id, u.status as user_status from servers s')) {
+        const serverId = String(params[0] ?? '');
+        if (serverId === 'srv-1' || serverId === 'srv-2') {
+          return { user_id: 'user-1', user_status: 'active' } as T;
+        }
+        return null;
+      }
+      if (s.includes('from servers')) {
+        const serverId = String(params[0] ?? '');
+        if (serverId === 'srv-1' || serverId === 'srv-2') {
           return {
-            id: 'srv-1',
+            id: serverId,
             user_id: 'user-1',
             token_hash: sha256(DAEMON_TOKEN),
             status: 'active',
             node_role: 'full',
             revoked_at: null,
             owner_status: 'active',
+            cli_control_enabled: Boolean(options.cliControlServers?.has(serverId)),
           } as T;
         }
         return null;
@@ -651,5 +676,146 @@ describe('/api/voice-hotwords routes and reserved preference key', () => {
       headers: cookieHeaders('user-1', true),
       body: JSON.stringify({ scope: 'user', raw: 'x', writeId: 'bad\nwrite' }),
     })).status).toBe(400);
+  });
+
+  it('preserves unshared owner_daemon global/share writes while blocking shared-host user/shareWithOthers/cross-server writes and allowing pure local project writes', async () => {
+    // 1. Unshared owner_daemon: user, shareWithOthers, and cross-server project writes succeed.
+    const unsharedMem = makeMemDb();
+    const unsharedApp = buildApp(makeEnv(unsharedMem.db));
+    expect((await unsharedApp.request(VOICE_HOTWORDS_API_PATH, {
+      method: 'PUT',
+      headers: daemonHeaders,
+      body: JSON.stringify({ scope: 'user', raw: 'UnsharedGlobal' }),
+    })).status).toBe(200);
+    expect((await unsharedApp.request(VOICE_HOTWORDS_API_PATH, {
+      method: 'PUT',
+      headers: daemonHeaders,
+      body: JSON.stringify({ scope: 'share', enabled: true }),
+    })).status).toBe(200);
+    expect((await unsharedApp.request(VOICE_HOTWORDS_API_PATH, {
+      method: 'PUT',
+      headers: daemonHeaders,
+      body: JSON.stringify({ scope: 'project', serverId: 'srv-2', projectName: 'other', raw: 'CrossUnshared' }),
+    })).status).toBe(200);
+
+    // 2. Shared owner_daemon (both with owner turn-grant and with cli_control_enabled):
+    //    must reject user, shareWithOthers, mixed sync payloads, and cross-server project keys atomically,
+    //    while allowing pure project writes for the same server and keeping interactive browser access intact.
+    const sharedMem = makeMemDb({
+      sharedServers: new Set(['srv-1']),
+      cliControlServers: new Set(['srv-1']),
+    });
+    const sharedApp = buildApp(makeEnv(sharedMem.db));
+    const ownerTurnToken = issueOwnerMachineAuthority({
+      type: OWNER_MACHINE_AUTHORITY_TYPE,
+      sub: 'user-1',
+      sourceServerId: 'srv-1',
+      sessionName: 'deck_codedeck_brain',
+      projectName: 'codedeck',
+      actionId: 'act-voice-1',
+    });
+    const sharedOwnerDaemonHeaders = {
+      ...daemonHeaders,
+      [SHARED_MACHINE_AUTHORITY_HEADER]: ownerTurnToken,
+    };
+
+    // Seed initial baseline from interactive browser user
+    expect((await sharedApp.request(VOICE_HOTWORDS_API_PATH, {
+      method: 'PUT',
+      headers: cookieHeaders('user-1', true),
+      body: JSON.stringify({
+        scope: 'sync',
+        user: { raw: 'BrowserSeedUser' },
+        projects: { 'srv:srv-1::codedeck': { raw: 'BrowserSeedProj' } },
+        shareWithOthers: { enabled: true },
+      }),
+    })).status).toBe(200);
+
+    for (const callerHeaders of [sharedOwnerDaemonHeaders, daemonHeaders]) {
+      const userWrite = await sharedApp.request(VOICE_HOTWORDS_API_PATH, {
+        method: 'PUT',
+        headers: callerHeaders,
+        body: JSON.stringify({ scope: 'user', raw: 'SharedDaemonGlobalTamper' }),
+      });
+      expect(userWrite.status).toBe(403);
+      expect(await userWrite.json()).toEqual({ error: 'forbidden', reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON });
+
+      const shareWrite = await sharedApp.request(VOICE_HOTWORDS_API_PATH, {
+        method: 'PUT',
+        headers: callerHeaders,
+        body: JSON.stringify({ scope: 'share', enabled: false }),
+      });
+      expect(shareWrite.status).toBe(403);
+      expect(await shareWrite.json()).toEqual({ error: 'forbidden', reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON });
+
+      // Mixed sync payload with both projects and user MUST reject atomically (no partial project write!)
+      const mixedUser = await sharedApp.request(VOICE_HOTWORDS_API_PATH, {
+        method: 'PUT',
+        headers: callerHeaders,
+        body: JSON.stringify({
+          scope: 'sync',
+          user: { raw: 'TamperUser' },
+          projects: { 'srv:srv-1::codedeck': { raw: 'PartialProjShouldNotPersist' } },
+        }),
+      });
+      expect(mixedUser.status).toBe(403);
+      expect(await mixedUser.json()).toEqual({ error: 'forbidden', reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON });
+
+      // Mixed projects + shareWithOthers MUST also reject atomically
+      const mixedShare = await sharedApp.request(VOICE_HOTWORDS_API_PATH, {
+        method: 'PUT',
+        headers: callerHeaders,
+        body: JSON.stringify({
+          projects: { 'srv:srv-1::codedeck': { raw: 'PartialProjShareShouldNotPersist' } },
+          shareWithOthers: { enabled: false },
+        }),
+      });
+      expect(mixedShare.status).toBe(403);
+      expect(await mixedShare.json()).toEqual({ error: 'forbidden', reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON });
+
+      // Cross-server project target rejected on shared host
+      const crossServerProj = await sharedApp.request(VOICE_HOTWORDS_API_PATH, {
+        method: 'PUT',
+        headers: callerHeaders,
+        body: JSON.stringify({ scope: 'project', serverId: 'srv-2', projectName: 'codedeck', raw: 'CrossHostProj' }),
+      });
+      expect(crossServerProj.status).toBe(403);
+      expect(await crossServerProj.json()).toEqual({ error: 'forbidden', reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON });
+    }
+
+    // Confirm zero partial writes occurred
+    const checkAfterRejects = await sharedApp.request(`${VOICE_HOTWORDS_API_PATH}?serverId=srv-1&projectName=codedeck`, {
+      headers: cookieHeaders('user-1'),
+    });
+    expect(checkAfterRejects.status).toBe(200);
+    const checkJson = await checkAfterRejects.json() as {
+      record: { user: { raw: string }; shareWithOthers: { enabled: boolean } };
+      project: { raw: string };
+    };
+    expect(checkJson.record.user.raw).toBe('BrowserSeedUser');
+    expect(checkJson.record.shareWithOthers.enabled).toBe(true);
+    expect(checkJson.project.raw).toBe('BrowserSeedProj');
+
+    // Pure local project write on shared host succeeds (both with owner turn-grant and cli_control_enabled)
+    const localProj = await sharedApp.request(VOICE_HOTWORDS_API_PATH, {
+      method: 'PUT',
+      headers: sharedOwnerDaemonHeaders,
+      body: JSON.stringify({
+        scope: 'project',
+        serverId: 'srv-1',
+        projectName: 'codedeck',
+        raw: 'LocalProjectHotword',
+      }),
+    });
+    expect(localProj.status).toBe(200);
+    expect((await localProj.json() as { project: { raw: string } }).project.raw).toBe('LocalProjectHotword');
+
+    // Interactive browser user continues to have full user/share access
+    const browserUserEdit = await sharedApp.request(VOICE_HOTWORDS_API_PATH, {
+      method: 'PUT',
+      headers: cookieHeaders('user-1', true),
+      body: JSON.stringify({ scope: 'user', raw: 'BrowserUpdatedUser' }),
+    });
+    expect(browserUserEdit.status).toBe(200);
   });
 });

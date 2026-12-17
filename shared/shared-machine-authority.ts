@@ -29,6 +29,8 @@ export const TURN_AUTHORITY_INVALIDATED_REASON = 'turn_authority_invalidated' as
 export const PERMISSION_DENIED_REASON = 'permission_denied' as const;
 /** Explicit HTTP 403 `reason` when a shared/group-contributed daemon calls without required per-turn authority. */
 export const SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON = 'shared_host_daemon_authority_required' as const;
+/** Explicit HTTP 403 `reason` when a shared/group-contributed daemon attempts an account-wide or cross-host write. */
+export const SHARED_HOST_SCOPE_FORBIDDEN_REASON = 'shared_host_scope_forbidden' as const;
 /** Explicit HTTP 403 `reason` when daemon-scope rejects a turn grant token (invalid/expired/superseded). */
 export const SHARED_MACHINE_AUTHORITY_INVALID_REASON = 'shared_machine_authority_invalid' as const;
 /** Explicit HTTP 403 `reason` when cloud-docs rejects an invalid turn grant token. */

@@ -398,36 +398,36 @@ verificationMachineRoutes.post('/:id/verification', async (c) => {
     ? body.status as (typeof VERIFICATION_MACHINE_STATUS_LIST)[number]
     : null;
   if (!status) return c.json({ error: 'verification_machine_status_invalid' }, 400);
-  const userId = c.get('userId' as never) as string;
-  const existing = await getVerificationMachine(c.env.DB, userId, id);
+  const actorUserId = c.get('effectiveActorUserId') ?? (c.get('userId' as never) as string);
+  const hostOwnerUserId = c.get('userId' as never) as string;
+  const existing = await getVerificationMachine(c.env.DB, actorUserId, id);
   if (!existing) return c.json({ error: 'verification_machine_not_found' }, 404);
   if (existing.kind === VERIFICATION_MACHINE_KINDS.CONTROLLED_NODE) {
-    const targetServerId = await resolveMachineTargetServerId(c.env.DB, existing.target);
-    const cliPolicy = await resolveHostCliControlPolicy(c.env.DB, {
-      sourceServerId: authServerId,
-      sourceOwnerUserId: userId,
-      authorityKind: c.get('authorityKind'),
-      now: Date.now(),
+    const now = Date.now();
+    const cliPolicy = await resolveRouteHostCliPolicy(
+      c.env.DB,
+      authServerId,
+      hostOwnerUserId,
+      c.get('authorityKind'),
+      now,
+    );
+    const targetCheck = await authorizeControlledProfileTarget(c.env.DB, existing.target, {
+      userId: actorUserId,
+      authServerId,
+      cliPolicy,
+      now,
+      enforceOperateAccess: true,
     });
-    if (cliPolicy.enabled) {
-      if (!targetServerId || !(await isControlledTargetWithinHostCliControlPolicy(c.env.DB, cliPolicy, targetServerId))) {
-        return c.json({ error: 'verification_machine_target_unauthorized' }, 403);
-      }
-    } else if (
-      targetServerId
-      && await isPrivateDeviceBlockedForActorOnSource(c.env.DB, {
-        sourceServerId: authServerId,
-        actingUserId: userId,
-        targetServerId,
-        now: Date.now(),
-      })
-    ) {
-      return c.json({ error: 'private_device_blocked_for_host', reason: 'private_device_blocked_for_host' }, 403);
+    if (!targetCheck.ok) {
+      return c.json(
+        { error: targetCheck.error, ...(targetCheck.reason ? { reason: targetCheck.reason } : {}) },
+        targetCheck.status,
+      );
     }
   }
   const profile = await recordVerificationMachineStatus(
     c.env.DB,
-    userId,
+    actorUserId,
     id,
     status,
   );
