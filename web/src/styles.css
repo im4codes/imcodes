@@ -26045,6 +26045,8 @@ button.quick-agent-delegation-preset.active {
     .chat-titlebar .chat-theme-toggle-btn { width: 20px; min-width: 20px; }
     .chat-titlebar .session-repo-branch-summary { padding-inline: 3px !important; gap: 2px !important; }
     .chat-titlebar .message-pins-summary { padding-inline: 3px; }
+    .chat-titlebar .chat-tts-settings-btn,
+    .chat-titlebar:has(> .task-pair-status-panel.is-mobile.is-collapsed) .chat-tts-settings-btn { padding-inline: 1px; width: 15px; min-width: 15px; }
     .chat-titlebar > .task-pair-status-panel.is-mobile.is-collapsed .task-pair-status-mobile-label {
       max-width: 54px;
     }
