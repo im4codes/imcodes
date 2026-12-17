@@ -4,6 +4,7 @@ use crate::kvm::{KvmPlugin, KVM_ERROR_KVM_UNAVAILABLE, KVM_OCU_TOOL_KVM_ATX, KVM
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
+use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 #[cfg(target_os = "linux")]
@@ -238,6 +239,8 @@ pub const COMPUTER_USE_ACTION_BATCH_MAX_STEPS: usize = 12;
 pub const COMPUTER_USE_BROWSER_BATCH_MAX_STEPS: usize = 16;
 pub const COMPUTER_USE_BATCH_SLEEP_MIN_MS: u64 = 10;
 pub const COMPUTER_USE_BATCH_SLEEP_MAX_MS: u64 = 2_000;
+pub const COMPUTER_USE_BATCH_STEP_DELAY_MIN_MS: u64 = 0;
+pub const COMPUTER_USE_BATCH_STEP_DELAY_MAX_MS: u64 = 10_000;
 pub const COMPUTER_USE_BROWSER_WAIT_MIN_MS: u64 = 100;
 pub const COMPUTER_USE_BROWSER_WAIT_MAX_MS: u64 = 10_000;
 pub const COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS: u64 = 3_000;
@@ -351,25 +354,91 @@ fn validate_sleep_ms(step: &Map<String, Value>, step_args: &Map<String, Value>) 
     Ok(ms)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StepDelayRange {
+    min_ms: u64,
+    max_ms: u64,
+}
+
+fn parse_step_delay_spec(raw: &Value) -> Option<StepDelayRange> {
+    if let Some(ms) = raw.as_u64() {
+        if !(COMPUTER_USE_BATCH_STEP_DELAY_MIN_MS..=COMPUTER_USE_BATCH_STEP_DELAY_MAX_MS).contains(&ms)
+        {
+            return None;
+        }
+        return Some(StepDelayRange {
+            min_ms: ms,
+            max_ms: ms,
+        });
+    }
+    if let Some(arr) = raw.as_array() {
+        if arr.len() != 2 {
+            return None;
+        }
+        let min_ms = arr[0].as_u64()?;
+        let max_ms = arr[1].as_u64()?;
+        if min_ms < COMPUTER_USE_BATCH_STEP_DELAY_MIN_MS
+            || max_ms > COMPUTER_USE_BATCH_STEP_DELAY_MAX_MS
+            || min_ms > max_ms
+        {
+            return None;
+        }
+        return Some(StepDelayRange { min_ms, max_ms });
+    }
+    None
+}
+
+fn resolve_batch_step_delay_range(
+    step_idx: usize,
+    step_tool: &str,
+    prev_step_tool: Option<&str>,
+    step_delay_before_ms: Option<&Value>,
+    top_level_step_delay_ms: Option<&Value>,
+) -> Option<StepDelayRange> {
+    if let Some(raw) = step_delay_before_ms {
+        return parse_step_delay_spec(raw);
+    }
+    if step_idx == 0 {
+        return None;
+    }
+    if step_tool == "sleep" || prev_step_tool == Some("sleep") {
+        return None;
+    }
+    top_level_step_delay_ms.and_then(parse_step_delay_spec)
+}
+
+fn sample_step_delay_ms(range: Option<StepDelayRange>) -> u64 {
+    let Some(r) = range else {
+        return 0;
+    };
+    if r.min_ms == 0 && r.max_ms == 0 {
+        return 0;
+    }
+    if r.min_ms == r.max_ms {
+        return r.min_ms;
+    }
+    rand::thread_rng().gen_range(r.min_ms..=r.max_ms)
+}
+
 fn validate_computer_use_arguments(
     tool: &str,
     args: &Map<String, Value>,
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
     if tool == "unlock_screen" {
         if !args.is_empty() {
-            return Err("invalid_unlock_arguments");
+            return Err("invalid_unlock_arguments".to_string());
         }
         return Ok(());
     }
     if let Some(raw_mode) = args.get("returnStateAfter") {
         if !(is_action_tool(tool) || tool == "action_batch") {
-            return Err("invalid_returnStateAfter");
+            return Err("invalid_returnStateAfter".to_string());
         }
         if !matches!(
             raw_mode.as_str(),
             Some("none" | "app_state" | "snapshot")
         ) {
-            return Err("invalid_returnStateAfter");
+            return Err("invalid_returnStateAfter".to_string());
         }
     }
     if let Some(raw_snap) = args.get("returnSnapshotAfter") {
@@ -384,95 +453,105 @@ fn validate_computer_use_arguments(
                 | "browser_batch"
         );
         if !allowed || !raw_snap.is_boolean() {
-            return Err("invalid_returnSnapshotAfter");
+            return Err("invalid_returnSnapshotAfter".to_string());
         }
     }
     if let Some(v) = args.get("includeImage") {
         if !v.is_boolean() {
-            return Err("invalid_includeImage");
+            return Err("invalid_includeImage".to_string());
         }
     }
     if let Some(v) = args.get("includeState") {
         if !v.is_boolean() {
-            return Err("invalid_includeState");
+            return Err("invalid_includeState".to_string());
         }
     }
     if let Some(v) = args.get("imageFormat") {
         if !matches!(v.as_str(), Some("jpeg" | "png" | "webp")) {
-            return Err("invalid_imageFormat");
+            return Err("invalid_imageFormat".to_string());
         }
     }
     if let Some(v) = args.get("imageQuality") {
         let valid = v.as_f64().is_some_and(|n| n.is_finite() && (1.0..=100.0).contains(&n));
         if !valid {
-            return Err("invalid_imageQuality");
+            return Err("invalid_imageQuality".to_string());
         }
     }
     if let Some(v) = args.get("imageMaxWidth") {
         let valid = v.as_f64().is_some_and(|n| n.is_finite() && (320.0..=3840.0).contains(&n));
         if !valid {
-            return Err("invalid_imageMaxWidth");
+            return Err("invalid_imageMaxWidth".to_string());
         }
     }
     if let Some(v) = args.get("maxNodes") {
         let valid = v.as_i64().is_some_and(|n| (1..=COMPUTER_USE_STATE_MAX_NODES).contains(&n));
         if !valid {
-            return Err("invalid_maxNodes");
+            return Err("invalid_maxNodes".to_string());
         }
     }
     if let Some(v) = args.get("maxDepth") {
         let valid = v.as_i64().is_some_and(|n| (1..=COMPUTER_USE_STATE_MAX_DEPTH).contains(&n));
         if !valid {
-            return Err("invalid_maxDepth");
+            return Err("invalid_maxDepth".to_string());
         }
     }
 
     if tool == "action_batch" {
         if let Some(v) = args.get("stopOnWindowChange") {
             if !v.is_boolean() {
-                return Err("invalid_stopOnWindowChange");
+                return Err("invalid_stopOnWindowChange".to_string());
             }
         }
         for key in ["expectedApp", "expectedWindowTitle", "app"] {
             if let Some(v) = args.get(key) {
                 if !v.as_str().is_some_and(|s| !s.trim().is_empty()) {
-                    return Err("invalid_arguments");
+                    return Err("invalid_arguments".to_string());
                 }
             }
         }
+        if let Some(v) = args.get("stepDelayMs") {
+            if parse_step_delay_spec(v).is_none() {
+                return Err("invalid_stepDelayMs".to_string());
+            }
+        }
         let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
-            return Err("invalid_steps");
+            return Err("invalid_steps".to_string());
         };
         if steps.is_empty() || steps.len() > COMPUTER_USE_ACTION_BATCH_MAX_STEPS {
-            return Err("invalid_steps");
+            return Err("invalid_steps".to_string());
         }
-        for step_val in steps {
+        for (idx, step_val) in steps.iter().enumerate() {
             let Some(step) = step_val.as_object() else {
-                return Err("invalid_step");
+                return Err("invalid_step".to_string());
             };
+            if let Some(v) = step.get("delayBeforeMs") {
+                if parse_step_delay_spec(v).is_none() {
+                    return Err(format!("invalid_delayBeforeMs:{idx}"));
+                }
+            }
             let Some(step_tool) = step.get("tool").and_then(|v| v.as_str()) else {
-                return Err("invalid_step_tool");
+                return Err("invalid_step_tool".to_string());
             };
             if !is_action_batch_step_tool(step_tool) {
-                return Err("invalid_step_tool");
+                return Err("invalid_step_tool".to_string());
             }
             let empty = Map::new();
             let step_args = match step.get("arguments") {
                 None => &empty,
                 Some(Value::Object(m)) => m,
-                Some(_) => return Err("invalid_step_arguments"),
+                Some(_) => return Err("invalid_step_arguments".to_string()),
             };
             if step_tool == "sleep" {
-                let _ = validate_sleep_ms(step, step_args)?;
+                let _ = validate_sleep_ms(step, step_args).map_err(str::to_string)?;
             } else if step_tool == "drag" {
                 if let Some(d_val) = step_args.get("duration_ms") {
                     let Some(d) = d_val.as_i64() else {
-                        return Err("invalid_drag_duration_ms");
+                        return Err("invalid_drag_duration_ms".to_string());
                     };
                     if !(COMPUTER_USE_DRAG_DURATION_MIN_MS..=COMPUTER_USE_DRAG_DURATION_MAX_MS)
                         .contains(&d)
                     {
-                        return Err("invalid_drag_duration_ms");
+                        return Err("invalid_drag_duration_ms".to_string());
                     }
                 }
             }
@@ -481,71 +560,81 @@ fn validate_computer_use_arguments(
         for key in ["cdpEndpoint", "url"] {
             if let Some(v) = args.get(key) {
                 if !v.as_str().is_some_and(|s| !s.trim().is_empty()) {
-                    return Err("invalid_arguments");
+                    return Err("invalid_arguments".to_string());
                 }
             }
         }
+        if let Some(v) = args.get("stepDelayMs") {
+            if parse_step_delay_spec(v).is_none() {
+                return Err("invalid_stepDelayMs".to_string());
+            }
+        }
         let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
-            return Err("invalid_steps");
+            return Err("invalid_steps".to_string());
         };
         if steps.is_empty() || steps.len() > COMPUTER_USE_BROWSER_BATCH_MAX_STEPS {
-            return Err("invalid_steps");
+            return Err("invalid_steps".to_string());
         }
-        for step_val in steps {
+        for (idx, step_val) in steps.iter().enumerate() {
             let Some(step) = step_val.as_object() else {
-                return Err("invalid_step");
+                return Err("invalid_step".to_string());
             };
+            if let Some(v) = step.get("delayBeforeMs") {
+                if parse_step_delay_spec(v).is_none() {
+                    return Err(format!("invalid_delayBeforeMs:{idx}"));
+                }
+            }
             let Some(step_tool) = step.get("tool").and_then(|v| v.as_str()) else {
-                return Err("invalid_step_tool");
+                return Err("invalid_step_tool".to_string());
             };
             if !is_browser_batch_step_tool(step_tool) {
-                return Err("invalid_step_tool");
+                return Err("invalid_step_tool".to_string());
             }
             let empty = Map::new();
             let step_args = match step.get("arguments") {
                 None => &empty,
                 Some(Value::Object(m)) => m,
-                Some(_) => return Err("invalid_step_arguments"),
+                Some(_) => return Err("invalid_step_arguments".to_string()),
             };
             match step_tool {
                 "sleep" => {
-                    let _ = validate_sleep_ms(step, step_args)?;
+                    let _ = validate_sleep_ms(step, step_args).map_err(str::to_string)?;
                 }
                 "browser_wait_for" => {
                     if optional_nonempty_str(step_args, "selector").is_none()
                         && optional_nonempty_str(step_args, "text").is_none()
                     {
-                        return Err("invalid_wait_target");
+                        return Err("invalid_wait_target".to_string());
                     }
                     if let Some(wt_val) = step_args.get("timeoutMs") {
                         let Some(wt) = wt_val.as_u64() else {
-                            return Err("invalid_wait_timeoutMs");
+                            return Err("invalid_wait_timeoutMs".to_string());
                         };
                         if !(COMPUTER_USE_BROWSER_WAIT_MIN_MS..=COMPUTER_USE_BROWSER_WAIT_MAX_MS)
                             .contains(&wt)
                         {
-                            return Err("invalid_wait_timeoutMs");
+                            return Err("invalid_wait_timeoutMs".to_string());
                         }
                     }
                     if let Some(pi_val) = step_args.get("pollIntervalMs") {
                         let Some(pi) = pi_val.as_u64() else {
-                            return Err("invalid_wait_pollIntervalMs");
+                            return Err("invalid_wait_pollIntervalMs".to_string());
                         };
                         if !(25..=1_000).contains(&pi) {
-                            return Err("invalid_wait_pollIntervalMs");
+                            return Err("invalid_wait_pollIntervalMs".to_string());
                         }
                     }
                 }
                 "browser_navigate" => {
                     if optional_nonempty_str(step_args, "url").is_none() {
-                        return Err("invalid_step_url");
+                        return Err("invalid_step_url".to_string());
                     }
                 }
                 "browser_click" => {
                     if optional_nonempty_str(step_args, "selector").is_none()
                         && optional_nonempty_str(step_args, "text").is_none()
                     {
-                        return Err("invalid_step_target");
+                        return Err("invalid_step_target".to_string());
                     }
                 }
                 "browser_fill" => {
@@ -553,20 +642,20 @@ fn validate_computer_use_arguments(
                         || (optional_nonempty_str(step_args, "selector").is_none()
                             && optional_nonempty_str(step_args, "text").is_none())
                     {
-                        return Err("invalid_step_fill");
+                        return Err("invalid_step_fill".to_string());
                     }
                 }
                 "browser_press" => {
                     if optional_nonempty_str(step_args, "key").is_none() {
-                        return Err("invalid_step_key");
+                        return Err("invalid_step_key".to_string());
                     }
                 }
                 "browser_evaluate" => {
                     if optional_nonempty_str(step_args, "script").is_none() {
-                        return Err("invalid_step_script");
+                        return Err("invalid_step_script".to_string());
                     }
                 }
-                _ => return Err("invalid_step_tool"),
+                _ => return Err("invalid_step_tool".to_string()),
             }
         }
     }
@@ -733,9 +822,9 @@ impl ComputerUseResultPayload {
 
 pub fn validate_computer_use_frame(
     raw: &Value,
-) -> Result<ValidatedComputerUseRequest, (Option<String>, String, &'static str)> {
+) -> Result<ValidatedComputerUseRequest, (Option<String>, String, String)> {
     let Some(obj) = raw.as_object() else {
-        return Err((None, String::new(), "not_object"));
+        return Err((None, String::new(), "not_object".to_string()));
     };
     let cid = obj
         .get("correlationId")
@@ -756,17 +845,17 @@ pub fn validate_computer_use_frame(
             key.as_str(),
             "type" | "correlationId" | "tool" | "arguments" | "timeoutMs" | "resourceOwner"
         ) {
-            return Err((cid, raw_tool, "unknown_field"));
+            return Err((cid, raw_tool, "unknown_field".to_string()));
         }
     }
     if obj.get("type").and_then(|v| v.as_str()) != Some(COMPUTER_USE_MSG) {
-        return Err((cid, raw_tool, "invalid_type"));
+        return Err((cid, raw_tool, "invalid_type".to_string()));
     }
     let Some(correlation_id) = cid.clone() else {
-        return Err((None, raw_tool, "invalid_correlationId"));
+        return Err((None, raw_tool, "invalid_correlationId".to_string()));
     };
     if !is_computer_use_tool(&raw_tool) {
-        return Err((Some(correlation_id), raw_tool, "invalid_tool"));
+        return Err((Some(correlation_id), raw_tool, "invalid_tool".to_string()));
     }
 
     let arguments = match obj.get("arguments") {
@@ -774,11 +863,11 @@ pub fn validate_computer_use_frame(
         Some(Value::Object(map)) => {
             let serialized = serde_json::to_string(map).unwrap_or_default();
             if serialized.len() > COMPUTER_USE_MAX_ARGUMENT_BYTES {
-                return Err((Some(correlation_id), raw_tool, "arguments_too_large"));
+                return Err((Some(correlation_id), raw_tool, "arguments_too_large".to_string()));
             }
             map.clone()
         }
-        Some(_) => return Err((Some(correlation_id), raw_tool, "invalid_arguments")),
+        Some(_) => return Err((Some(correlation_id), raw_tool, "invalid_arguments".to_string())),
     };
     if let Err(err_code) = validate_computer_use_arguments(&raw_tool, &arguments) {
         return Err((Some(correlation_id), raw_tool, err_code));
@@ -789,10 +878,10 @@ pub fn validate_computer_use_frame(
         None => default_timeout_ms_for(&raw_tool),
         Some(v) => {
             let Some(n) = v.as_u64() else {
-                return Err((Some(correlation_id), raw_tool, "invalid_timeoutMs"));
+                return Err((Some(correlation_id), raw_tool, "invalid_timeoutMs".to_string()));
             };
             if n < COMPUTER_USE_MIN_TIMEOUT_MS || n > max_t {
-                return Err((Some(correlation_id), raw_tool, "invalid_timeoutMs"));
+                return Err((Some(correlation_id), raw_tool, "invalid_timeoutMs".to_string()));
             }
             n
         }
@@ -800,7 +889,7 @@ pub fn validate_computer_use_frame(
 
     let owner_key = match owner_key_from_frame(obj.get("resourceOwner")) {
         Ok(k) => k,
-        Err(err_code) => return Err((Some(correlation_id), raw_tool, err_code)),
+        Err(err_code) => return Err((Some(correlation_id), raw_tool, err_code.to_string())),
     };
 
     Ok(ValidatedComputerUseRequest {
@@ -6351,6 +6440,31 @@ impl BrowserController {
                 break;
             };
             let step_tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            let prev_step_tool = idx
+                .checked_sub(1)
+                .and_then(|prev_idx| steps.get(prev_idx))
+                .and_then(|v| v.as_object())
+                .and_then(|s| s.get("tool"))
+                .and_then(|v| v.as_str());
+            let step_delay_ms = sample_step_delay_ms(resolve_batch_step_delay_range(
+                idx,
+                step_tool,
+                prev_step_tool,
+                step.get("delayBeforeMs"),
+                args.get("stepDelayMs"),
+            ));
+            if step_delay_ms > 0 {
+                let rem = remaining_until(deadline);
+                if rem < Duration::from_millis(step_delay_ms) {
+                    tokio::time::sleep(rem).await;
+                    stopped_early = true;
+                    timed_out = true;
+                    stop_reason = Some("browser_timeout".to_string());
+                    failed_step_index = Some(idx);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(step_delay_ms)).await;
+            }
             let empty_map = Map::new();
             let step_args = step
                 .get("arguments")
@@ -11635,6 +11749,265 @@ async fn fetch_trailing_app_state(
         .await
 }
 
+#[cfg(target_os = "macos")]
+const MACOS_LSAPPINFO_PATH: &str = "/usr/bin/lsappinfo";
+#[cfg(target_os = "macos")]
+const MACOS_LSAPPINFO_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn is_lsappinfo_placeholder(raw: &str) -> bool {
+    let t = raw.trim();
+    t.is_empty() || t == "!!none" || (t.starts_with('[') && t.ends_with(']'))
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_macos_lsappinfo_foreground(text: &str) -> Option<ForegroundContext> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    let mut display_name: Option<String> = None;
+    let mut plain_name: Option<String> = None;
+    let mut bundle_name: Option<String> = None;
+    let mut bundle_id: Option<String> = None;
+
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        // Parse key (either "key" or bare key up to '=' or whitespace)
+        let key: String = if bytes[pos] == b'"' {
+            pos += 1;
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'"' {
+                pos += 1;
+            }
+            let k = trimmed[start..pos].to_string();
+            if pos < bytes.len() && bytes[pos] == b'"' {
+                pos += 1;
+            }
+            k
+        } else {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'=' && !bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            trimmed[start..pos].to_string()
+        };
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'=' {
+            continue;
+        }
+        pos += 1; // skip '='
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let val: String = if bytes[pos] == b'"' {
+            pos += 1;
+            let mut out = String::new();
+            while pos < bytes.len() {
+                if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                    let next_char = trimmed[pos + 1..].chars().next()?;
+                    out.push(next_char);
+                    pos += 1 + next_char.len_utf8();
+                } else if bytes[pos] == b'"' {
+                    pos += 1;
+                    break;
+                } else {
+                    let ch = trimmed[pos..].chars().next()?;
+                    out.push(ch);
+                    pos += ch.len_utf8();
+                }
+            }
+            out
+        } else if bytes[pos] == b'[' {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b']' {
+                pos += 1;
+            }
+            if pos < bytes.len() {
+                pos += 1;
+            }
+            trimmed[start..pos].to_string()
+        } else {
+            let start = pos;
+            while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            trimmed[start..pos].to_string()
+        };
+
+        if is_lsappinfo_placeholder(&val) {
+            continue;
+        }
+        let clean_val = val.trim().to_string();
+        match key.as_str() {
+            "LSDisplayName" => {
+                if display_name.is_none() {
+                    display_name = Some(clean_val);
+                }
+            }
+            "name" | "AppName" => {
+                if plain_name.is_none() {
+                    plain_name = Some(clean_val);
+                }
+            }
+            "CFBundleName" => {
+                if bundle_name.is_none() {
+                    bundle_name = Some(clean_val);
+                }
+            }
+            "bundleID" | "CFBundleIdentifier" => {
+                if bundle_id.is_none() {
+                    bundle_id = Some(clean_val);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let app = display_name.or(plain_name).or(bundle_name)?;
+    Some(ForegroundContext {
+        app: Some(app),
+        app_id: bundle_id,
+        window_title: None,
+    })
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn should_use_macos_lsappinfo_foreground_probe_with(
+    is_macos: bool,
+    binary: &Path,
+    explicit_exe: Option<&str>,
+    explicit_dir: Option<&str>,
+) -> bool {
+    if !is_macos {
+        return false;
+    }
+    if explicit_exe.is_some_and(|s| !s.trim().is_empty())
+        || explicit_dir.is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    is_macos_disclaimed_ocu_target(binary)
+}
+
+fn should_use_macos_lsappinfo_foreground_probe(binary: &Path) -> bool {
+    let exe_env = std::env::var("IMCODES_COMPUTER_USE_EXE").ok();
+    let dir_env = std::env::var("IMCODES_COMPUTER_USE_HELPER_DIR").ok();
+    should_use_macos_lsappinfo_foreground_probe_with(
+        cfg!(target_os = "macos"),
+        binary,
+        exe_env.as_deref(),
+        dir_env.as_deref(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+async fn run_lsappinfo_command_bounded(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<Option<String>, (String, bool)> {
+    if timeout.is_zero() {
+        return Err(("deadline_exceeded".to_string(), false));
+    }
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::select! {
+        _ = wait_cancel_changed(cancel_rx) => return Err(("authority_revoked".to_string(), false)),
+        res = tokio::time::timeout(timeout, cmd.output()) => match res {
+            Ok(Ok(out)) if out.status.success() => out,
+            _ => return Ok(None),
+        }
+    };
+    Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+}
+
+#[cfg(target_os = "macos")]
+async fn probe_macos_lsappinfo_foreground(
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<Option<ForegroundContext>, (String, bool)> {
+    let Ok(identity) = resolve_macos_execution_identity().await else {
+        return Ok(None);
+    };
+    let (program, prefix_args): (&str, Vec<String>) = match identity {
+        MacosExecutionIdentity::RootAqua(aqua) => (
+            MACOS_LAUNCHCTL_PATH,
+            vec![
+                "asuser".to_string(),
+                aqua.uid.to_string(),
+                MACOS_LSAPPINFO_PATH.to_string(),
+            ],
+        ),
+        MacosExecutionIdentity::NonRootCurrentUser => (MACOS_LSAPPINFO_PATH, Vec::new()),
+    };
+
+    let mut front_args = prefix_args.clone();
+    front_args.push("front".to_string());
+    let Some(front_out) = run_lsappinfo_command_bounded(
+        program,
+        &front_args,
+        remaining_until(deadline).min(MACOS_LSAPPINFO_PROBE_TIMEOUT),
+        cancel_rx,
+    )
+    .await? else {
+        return Ok(None);
+    };
+    let asn = front_out.trim();
+    if asn.is_empty()
+        || !asn.starts_with("ASN:")
+        || asn.chars().any(char::is_whitespace)
+        || asn.contains('\0')
+    {
+        return Ok(None);
+    }
+
+    let mut info_args = prefix_args;
+    info_args.extend([
+        "info".to_string(),
+        "-only".to_string(),
+        "name".to_string(),
+        "-only".to_string(),
+        "bundleID".to_string(),
+        asn.to_string(),
+    ]);
+    let Some(info_out) = run_lsappinfo_command_bounded(
+        program,
+        &info_args,
+        remaining_until(deadline).min(MACOS_LSAPPINFO_PROBE_TIMEOUT),
+        cancel_rx,
+    )
+    .await? else {
+        return Ok(None);
+    };
+    Ok(parse_macos_lsappinfo_foreground(&info_out))
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn probe_macos_lsappinfo_foreground(
+    _deadline: Instant,
+    _cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<Option<ForegroundContext>, (String, bool)> {
+    Ok(None)
+}
+
 async fn probe_foreground_context(
     client: &mut OcuMcpClient,
     need_window_title: bool,
@@ -11644,22 +12017,35 @@ async fn probe_foreground_context(
     if remaining_until(deadline).is_zero() {
         return Err(("deadline_exceeded".to_string(), false));
     }
-    let list_res = tokio::select! {
-        res = client.request("tools/call", json!({ "name": "list_apps", "arguments": {} }), deadline) => res.map_err(|e| (e, true))?,
-        _ = wait_cancel_changed(cancel_rx) => return Err(("authority_revoked".to_string(), false)),
+    let fast_ctx = if should_use_macos_lsappinfo_foreground_probe(&client.binary) {
+        probe_macos_lsappinfo_foreground(deadline, cancel_rx).await?
+    } else {
+        None
     };
-    if list_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
-        let msg = extract_mcp_text(&list_res);
-        let detail = if msg.trim().is_empty() {
-            "list_apps_failed".to_string()
-        } else {
-            msg.trim().chars().take(120).collect()
-        };
-        return Err((format!("foreground_probe_failed:{detail}"), false));
-    }
-    let mut ctx = parse_foreground_from_list_apps(&extract_mcp_text(&list_res));
+    let mut ctx = match fast_ctx {
+        Some(c) => c,
+        None => {
+            if remaining_until(deadline).is_zero() {
+                return Err(("deadline_exceeded".to_string(), false));
+            }
+            let list_res = tokio::select! {
+                res = client.request("tools/call", json!({ "name": "list_apps", "arguments": {} }), deadline) => res.map_err(|e| (e, true))?,
+                _ = wait_cancel_changed(cancel_rx) => return Err(("authority_revoked".to_string(), false)),
+            };
+            if list_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                let msg = extract_mcp_text(&list_res);
+                let detail = if msg.trim().is_empty() {
+                    "list_apps_failed".to_string()
+                } else {
+                    msg.trim().chars().take(120).collect()
+                };
+                return Err((format!("foreground_probe_failed:{detail}"), false));
+            }
+            parse_foreground_from_list_apps(&extract_mcp_text(&list_res))
+        }
+    };
     // Never treat an unverified target app as foreground; only query get_app_state for the
-    // foreground app actually reported by list_apps.
+    // foreground app actually reported by lsappinfo/list_apps.
     if need_window_title && ctx.window_title.is_none() {
         if let Some(active_app) = ctx.app.as_deref() {
             if remaining_until(deadline).is_zero() {
@@ -11672,9 +12058,9 @@ async fn probe_foreground_context(
                         "name": "get_app_state",
                         "arguments": {
                             "app": active_app,
-                            "text_limit": 400,
-                            "max_tree_nodes": 30,
-                            "max_tree_depth": 5,
+                            "text_limit": 200,
+                            "max_tree_nodes": 5,
+                            "max_tree_depth": 2,
                         }
                     }),
                     deadline,
@@ -11827,6 +12213,37 @@ async fn run_ocu_action_batch(
             stop_reason = Some(format!("step_failed:{idx}:invalid_step_tool"));
             failed_step_index = Some(idx);
             break;
+        }
+        let prev_step_tool = idx
+            .checked_sub(1)
+            .and_then(|prev_idx| steps.get(prev_idx))
+            .and_then(|v| v.as_object())
+            .and_then(|s| s.get("tool"))
+            .and_then(|v| v.as_str());
+        let step_delay_ms = sample_step_delay_ms(resolve_batch_step_delay_range(
+            idx,
+            step_tool,
+            prev_step_tool,
+            step.get("delayBeforeMs"),
+            args.get("stepDelayMs"),
+        ));
+        if step_delay_ms > 0 {
+            let rem = remaining_until(deadline);
+            if rem < Duration::from_millis(step_delay_ms) {
+                tokio::select! {
+                    _ = tokio::time::sleep(rem) => {}
+                    _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+                }
+                stopped_early = true;
+                timed_out = true;
+                stop_reason = Some("deadline_exceeded".to_string());
+                failed_step_index = Some(idx);
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(step_delay_ms)) => {}
+                _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+            }
         }
         let empty_map = Map::new();
         let raw_step_args = step
@@ -19540,7 +19957,10 @@ done
 
         let mut bad_q = Map::new();
         bad_q.insert("imageQuality".to_string(), json!(101));
-        assert_eq!(validate_computer_use_arguments("action_batch", &bad_q), Err("invalid_imageQuality"));
+        assert_eq!(
+            validate_computer_use_arguments("action_batch", &bad_q),
+            Err("invalid_imageQuality".to_string())
+        );
 
         let mut ok_nodes_500 = Map::new();
         ok_nodes_500.insert("maxNodes".to_string(), json!(500));
@@ -19558,11 +19978,17 @@ done
 
         let mut bad_nodes = Map::new();
         bad_nodes.insert("maxNodes".to_string(), json!(1501));
-        assert_eq!(validate_computer_use_arguments("get_app_state", &bad_nodes), Err("invalid_maxNodes"));
+        assert_eq!(
+            validate_computer_use_arguments("get_app_state", &bad_nodes),
+            Err("invalid_maxNodes".to_string())
+        );
 
         let mut bad_depth = Map::new();
         bad_depth.insert("maxDepth".to_string(), json!(81));
-        assert_eq!(validate_computer_use_arguments("get_app_state", &bad_depth), Err("invalid_maxDepth"));
+        assert_eq!(
+            validate_computer_use_arguments("get_app_state", &bad_depth),
+            Err("invalid_maxDepth".to_string())
+        );
     }
 
     #[tokio::test]
@@ -20251,7 +20677,7 @@ done
         bad.insert("password".to_string(), json!("secret"));
         assert_eq!(
             validate_computer_use_arguments("unlock_screen", &bad),
-            Err("invalid_unlock_arguments")
+            Err("invalid_unlock_arguments".to_string())
         );
 
         assert_eq!(
@@ -22094,5 +22520,452 @@ done
         assert!(exits[0]["clientId"].as_str().is_some());
         assert_ne!(exits[0]["clientId"], exits[1]["clientId"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_step_delay_validation_resolution_sampling_and_lsappinfo_parsing() {
+        // 1. Validation for stepDelayMs & delayBeforeMs on action_batch and browser_batch
+        let ok_action = json!({
+            "type": "computer.use",
+            "correlationId": "corr_delay_ok_ab",
+            "tool": "action_batch",
+            "arguments": {
+                "stepDelayMs": [40, 120],
+                "steps": [
+                    { "tool": "click", "arguments": { "x": 1, "y": 1 }, "delayBeforeMs": 0 },
+                    { "tool": "click", "arguments": { "x": 2, "y": 2 }, "delayBeforeMs": 250 },
+                    { "tool": "sleep", "arguments": { "ms": 20 } }
+                ]
+            }
+        });
+        assert!(validate_computer_use_frame(&ok_action).is_ok());
+
+        let ok_browser = json!({
+            "type": "computer.use",
+            "correlationId": "corr_delay_ok_bb",
+            "tool": "browser_batch",
+            "arguments": {
+                "stepDelayMs": 10000,
+                "steps": [
+                    { "tool": "browser_click", "arguments": { "selector": "#ok" }, "delayBeforeMs": [0, 10000] }
+                ]
+            }
+        });
+        assert!(validate_computer_use_frame(&ok_browser).is_ok());
+
+        for bad_val in [
+            json!(-1),
+            json!(10_001),
+            json!(12.5),
+            json!(null),
+            json!("100"),
+            json!([]),
+            json!([100]),
+            json!([100, 200, 300]),
+            json!([200, 100]),
+            json!([0, 10_001]),
+        ] {
+            let bad_top = json!({
+                "type": "computer.use",
+                "correlationId": "corr_delay_bad_top",
+                "tool": "action_batch",
+                "arguments": {
+                    "stepDelayMs": bad_val,
+                    "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }]
+                }
+            });
+            assert_eq!(validate_computer_use_frame(&bad_top).unwrap_err().2, "invalid_stepDelayMs");
+
+            let bad_step = json!({
+                "type": "computer.use",
+                "correlationId": "corr_delay_bad_step",
+                "tool": "browser_batch",
+                "arguments": {
+                    "steps": [
+                        { "tool": "browser_press", "arguments": { "key": "Tab" } },
+                        { "tool": "browser_press", "arguments": { "key": "Enter" }, "delayBeforeMs": bad_val }
+                    ]
+                }
+            });
+            assert_eq!(validate_computer_use_frame(&bad_step).unwrap_err().2, "invalid_delayBeforeMs:1");
+        }
+
+        // 2. Resolution precedence & range sampling
+        let top = json!(200);
+        let zero = json!(0);
+        let explicit = json!([40, 80]);
+        assert_eq!(resolve_batch_step_delay_range(0, "click", None, None, Some(&top)), None);
+        assert_eq!(
+            resolve_batch_step_delay_range(0, "click", None, Some(&explicit), Some(&top)),
+            Some(StepDelayRange { min_ms: 40, max_ms: 80 })
+        );
+        assert_eq!(
+            resolve_batch_step_delay_range(1, "click", Some("click"), Some(&zero), Some(&top)),
+            Some(StepDelayRange { min_ms: 0, max_ms: 0 })
+        );
+        assert_eq!(resolve_batch_step_delay_range(1, "sleep", Some("click"), None, Some(&top)), None);
+        assert_eq!(resolve_batch_step_delay_range(2, "click", Some("sleep"), None, Some(&top)), None);
+        assert_eq!(
+            resolve_batch_step_delay_range(2, "click", Some("sleep"), Some(&explicit), Some(&top)),
+            Some(StepDelayRange { min_ms: 40, max_ms: 80 })
+        );
+        assert_eq!(sample_step_delay_ms(None), 0);
+        assert_eq!(sample_step_delay_ms(Some(StepDelayRange { min_ms: 0, max_ms: 0 })), 0);
+        assert_eq!(sample_step_delay_ms(Some(StepDelayRange { min_ms: 55, max_ms: 55 })), 55);
+        for _ in 0..20 {
+            let s = sample_step_delay_ms(Some(StepDelayRange { min_ms: 40, max_ms: 80 }));
+            assert!((40..=80).contains(&s));
+        }
+
+        // 3. macOS lsappinfo parser & helper gating
+        let parsed = parse_macos_lsappinfo_foreground(
+            r#" !cgsConnection "LSDisplayName"="Google Chrome" "CFBundleName"="Chrome" "bundleID"="com.google.Chrome" Arch=!!none "#,
+        )
+        .expect("must parse Chrome from lsappinfo output");
+        assert_eq!(parsed.app.as_deref(), Some("Google Chrome"));
+        assert_eq!(parsed.app_id.as_deref(), Some("com.google.Chrome"));
+
+        let parsed_fallback = parse_macos_lsappinfo_foreground(
+            r#"name="Finder" CFBundleIdentifier="com.apple.finder""#,
+        )
+        .expect("must parse Finder");
+        assert_eq!(parsed_fallback.app.as_deref(), Some("Finder"));
+        assert_eq!(parsed_fallback.app_id.as_deref(), Some("com.apple.finder"));
+
+        let parsed_escaped = parse_macos_lsappinfo_foreground(
+            r#""LSDisplayName"="Test \"App\"" bundleID=[ NULL ]"#,
+        )
+        .expect("must parse escaped quotes");
+        assert_eq!(parsed_escaped.app.as_deref(), Some("Test \"App\""));
+        assert_eq!(parsed_escaped.app_id, None);
+
+        assert!(parse_macos_lsappinfo_foreground(r#"name=!!none "bundleID"="com.only.id""#).is_none());
+        assert!(parse_macos_lsappinfo_foreground("").is_none());
+
+        let official_aidesk = PathBuf::from(format!(
+            "/Library/Application Support/imcodes-node/{MACOS_AIDESK_APP_NAME}/Contents/MacOS/{MACOS_AIDESK_EXECUTABLE}"
+        ));
+        let official_ocu = PathBuf::from(format!(
+            "/Library/Application Support/imcodes-node/{MACOS_COMPUTER_USE_APP_NAME}/Contents/MacOS/{MACOS_COMPUTER_USE_EXECUTABLE}"
+        ));
+        assert!(should_use_macos_lsappinfo_foreground_probe_with(true, &official_aidesk, None, None));
+        assert!(should_use_macos_lsappinfo_foreground_probe_with(true, &official_ocu, Some("  "), None));
+        assert!(!should_use_macos_lsappinfo_foreground_probe_with(true, &official_aidesk, Some("/tmp/ocu"), None));
+        assert!(!should_use_macos_lsappinfo_foreground_probe_with(true, &official_aidesk, None, Some("/tmp/dir")));
+        assert!(!should_use_macos_lsappinfo_foreground_probe_with(true, Path::new("/tmp/open-computer-use"), None, None));
+        assert!(!should_use_macos_lsappinfo_foreground_probe_with(false, &official_aidesk, None, None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn action_batch_and_browser_batch_execute_step_delays_tight_probe_and_deadlines() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+
+        let dir = std::env::temp_dir().join(format!("imcodes-cu-delay-rust-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("events.log");
+        let lmode_file = dir.join("lmode.txt");
+        let stub = dir.join("fake-ocu-delay.sh");
+        let script = format!(
+            r#"#!/bin/sh
+LOG="{log}"
+LMODE="{lmode}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"fake-delay-ocu","version":"1.0"}}}}}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      tool=$(printf '%s' "$line" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+      ts=$(python3 -c 'import time;print(int(time.time()*1000))' 2>/dev/null || perl -MTime::HiRes=time -e 'printf "%d\n", time*1000')
+      printf '%s|%s|%s\n' "$ts" "$tool" "$line" >> "$LOG"
+      lmode=$(cat "$LMODE" 2>/dev/null || echo "normal")
+      if [ "$tool" = "list_apps" ]; then
+        if [ "$lmode" = "no_title" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"Notes\\"}}"}}]}}}}\n' "$id"
+        else
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Inbox\\"}}"}}]}}}}\n' "$id"
+        fi
+      elif [ "$tool" = "get_app_state" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"App: Notes\\nWindow: Inbox\\n[0] button \\"OK\\""}}]}}}}\n' "$id"
+      else
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"ok"}}]}}}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#,
+            log = log_file.display(),
+            lmode = lmode_file.display()
+        );
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev = std::env::var_os("IMCODES_COMPUTER_USE_EXE");
+        std::env::set_var("IMCODES_COMPUTER_USE_EXE", &stub);
+
+        let mut mgr_inner = ComputerUseManager::new();
+        mgr_inner.test_allow_headless_linux_ocu = true;
+        let mgr = Arc::new(mgr_inner);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // 1. Tightened get_app_state probe params when list_apps has no windowTitle
+        std::fs::write(&lmode_file, "no_title").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_tight_probe",
+                "tool": "action_batch",
+                "arguments": {
+                    "returnStateAfter": "none",
+                    "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let tight_res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(tight_res["ok"], true, "{tight_res}");
+        let tight_log = std::fs::read_to_string(&log_file).unwrap();
+        let state_line = tight_log.lines().find(|l| l.contains("|get_app_state|")).unwrap();
+        assert!(state_line.contains("\"text_limit\":200"), "{state_line}");
+        assert!(state_line.contains("\"max_tree_nodes\":5"), "{state_line}");
+        assert!(state_line.contains("\"max_tree_depth\":2"), "{state_line}");
+
+        // 2. stepDelayMs + delayBeforeMs timing order (delay precedes foreground probe) & sleep interaction
+        std::fs::write(&lmode_file, "normal").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_delay_order",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "Notes",
+                    "stepDelayMs": 90,
+                    "returnStateAfter": "none",
+                    "steps": [
+                        { "tool": "click", "arguments": { "x": 1, "y": 1 } },
+                        { "tool": "click", "arguments": { "x": 2, "y": 2 }, "delayBeforeMs": 0 },
+                        { "tool": "sleep", "arguments": { "ms": 20 } },
+                        { "tool": "click", "arguments": { "x": 3, "y": 3 } },
+                        { "tool": "click", "arguments": { "x": 4, "y": 4 }, "delayBeforeMs": 80 }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let order_res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(order_res["ok"], true, "{order_res}");
+        let order_log = std::fs::read_to_string(&log_file).unwrap();
+        let events: Vec<(i64, String)> = order_log
+            .lines()
+            .filter_map(|l| {
+                let mut parts = l.splitn(3, '|');
+                let ts = parts.next()?.parse::<i64>().ok()?;
+                let tool = parts.next()?.to_string();
+                Some((ts, tool))
+            })
+            .collect();
+        let clicks: Vec<i64> = events.iter().filter(|e| e.1 == "click").map(|e| e.0).collect();
+        let probes: Vec<i64> = events.iter().filter(|e| e.1 == "list_apps").map(|e| e.0).collect();
+        assert_eq!(clicks.len(), 4);
+        assert_eq!(probes.len(), 5);
+        assert!(probes[4] - clicks[2] >= 65, "delayBeforeMs must precede step 4 list_apps probe: {events:?}");
+        assert!(probes[1] - clicks[0] < 65, "delayBeforeMs=0 must override stepDelayMs=90: {events:?}");
+
+        // 3. Deadline expiration during stepDelayMs
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_delay_deadline",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "Notes",
+                    "returnStateAfter": "none",
+                    "steps": [
+                        { "tool": "click", "arguments": { "x": 1, "y": 1 } },
+                        { "tool": "click", "arguments": { "x": 2, "y": 2 }, "delayBeforeMs": [1500, 1500] }
+                    ]
+                },
+                "timeoutMs": 1000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let dl_res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(dl_res["ok"], false, "{dl_res}");
+        assert_eq!(dl_res["timedOut"], true, "{dl_res}");
+        let dl_summary: Value = serde_json::from_str(dl_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dl_summary["completedSteps"], 1);
+        assert_eq!(dl_summary["failedStepIndex"], 1);
+
+        if let Some(p) = prev {
+            std::env::set_var("IMCODES_COMPUTER_USE_EXE", p);
+        } else {
+            std::env::remove_var("IMCODES_COMPUTER_USE_EXE");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 4. browser_batch stepDelayMs + delayBeforeMs + deadline cutoff over local CDP WS
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_ep = format!("ws://{ws_addr}/devtools/page/bb-delay");
+        let eval_times: Arc<std::sync::Mutex<Vec<Instant>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let eval_times_srv = Arc::clone(&eval_times);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = ws_listener.accept().await {
+                let eval_times_conn = Arc::clone(&eval_times_srv);
+                tokio::spawn(async move {
+                    let mut ws = accept_async(stream).await.unwrap();
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let Message::Text(txt) = msg {
+                            let req: Value = serde_json::from_str(&txt).unwrap();
+                            let id = req["id"].as_u64().unwrap();
+                            let method = req["method"].as_str().unwrap_or("");
+                            if method == "Page.navigate" {
+                                let _ = ws.send(Message::Text(json!({ "id": id, "result": { "frameId": "f1" } }).to_string().into())).await;
+                                let _ = ws.send(Message::Text(json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1 } }).to_string().into())).await;
+                                continue;
+                            }
+                            if method == "Runtime.evaluate" {
+                                eval_times_conn.lock().unwrap().push(Instant::now());
+                            }
+                            let expr = req["params"]["expression"].as_str().unwrap_or("");
+                            let reply = if method == "Runtime.evaluate" && expr == "navigator.userAgent" {
+                                json!({ "id": id, "result": { "result": { "value": "Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36" } } })
+                            } else if method == "Runtime.evaluate" && expr == "location.href" {
+                                json!({ "id": id, "result": { "result": { "value": "about:blank" } } })
+                            } else if method == "Runtime.evaluate" {
+                                json!({ "id": id, "result": { "result": { "value": true } } })
+                            } else {
+                                json!({ "id": id, "result": {} })
+                            };
+                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                        }
+                    }
+                });
+            }
+        });
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_base = format!("http://{}", http_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = http_listener.accept().await {
+                let ws_ep = ws_ep.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/json/version") {
+                        json!({ "User-Agent": "HeadlessChrome/130.0.0.0" })
+                    } else {
+                        json!({ "webSocketDebuggerUrl": ws_ep })
+                    };
+                    let body_str = serde_json::to_string(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_delay_open",
+                "tool": "browser_open",
+                "arguments": { "cdpEndpoint": http_base, "url": "https://bb-delay.test/", "returnSnapshotAfter": false },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let bb_open = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(bb_open["ok"], true, "{bb_open}");
+
+        eval_times.lock().unwrap().clear();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_delay_run",
+                "tool": "browser_batch",
+                "arguments": {
+                    "returnSnapshotAfter": false,
+                    "stepDelayMs": 90,
+                    "steps": [
+                        { "tool": "browser_click", "arguments": { "selector": "#s0" } },
+                        { "tool": "browser_click", "arguments": { "selector": "#s1" }, "delayBeforeMs": 0 },
+                        { "tool": "sleep", "arguments": { "ms": 20 } },
+                        { "tool": "browser_click", "arguments": { "selector": "#s3" } },
+                        { "tool": "browser_click", "arguments": { "selector": "#s4" }, "delayBeforeMs": 80 }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let bb_run = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(bb_run["ok"], true, "{bb_run}");
+        let ts_list = eval_times.lock().unwrap().clone();
+        assert_eq!(ts_list.len(), 4);
+        assert!(ts_list[1].duration_since(ts_list[0]) < Duration::from_millis(65));
+        assert!(ts_list[3].duration_since(ts_list[2]) >= Duration::from_millis(65));
+
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_delay_timeout",
+                "tool": "browser_batch",
+                "arguments": {
+                    "returnSnapshotAfter": false,
+                    "steps": [
+                        { "tool": "browser_click", "arguments": { "selector": "#s0" } },
+                        { "tool": "browser_click", "arguments": { "selector": "#s1" }, "delayBeforeMs": 1500 }
+                    ]
+                },
+                "timeoutMs": 1000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let bb_to = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(bb_to["ok"], false, "{bb_to}");
+        assert_eq!(bb_to["timedOut"], true, "{bb_to}");
+        assert!(bb_to["error"].as_str().unwrap().contains("browser_timeout"), "{bb_to}");
+
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_delay_close",
+                "tool": "browser_close",
+                "arguments": {},
+                "timeoutMs": 2000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await;
     }
 }

@@ -2593,4 +2593,339 @@ done
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('parses and gates macOS lsappinfo lightweight foreground probes with transparent fallback', async () => {
+    const {
+      parseMacosLsappinfoForegroundForTest,
+      probeMacosLsappinfoForegroundForTest,
+      shouldUseMacosLsappinfoForegroundProbeForTest,
+    } = await import('../../src/node/computer-use-runner.js');
+
+    expect(parseMacosLsappinfoForegroundForTest(
+      ' "LSDisplayName"="Google Chrome" "CFBundleName"="Chrome" "bundleID"="com.google.Chrome" ',
+    )).toEqual({ app: 'Google Chrome', appId: 'com.google.Chrome' });
+    expect(parseMacosLsappinfoForegroundForTest(
+      'name="Finder" CFBundleIdentifier="com.apple.finder"',
+    )).toEqual({ app: 'Finder', appId: 'com.apple.finder' });
+    expect(parseMacosLsappinfoForegroundForTest(
+      '"LSDisplayName"="My \\"Quoted\\" App" bundleID=!!none',
+    )).toEqual({ app: 'My "Quoted" App' });
+    expect(parseMacosLsappinfoForegroundForTest(
+      'name=[ NULL ] "CFBundleName"=!!none "bundleID"="com.example.empty"',
+    )).toBeNull();
+
+    const officialAidesk = '/Library/Application Support/imcodes-node/aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent';
+    const officialOcu = '/Library/Application Support/imcodes-node/Open Computer Use.app/Contents/MacOS/OpenComputerUse';
+    expect(shouldUseMacosLsappinfoForegroundProbeForTest({ platform: 'darwin', binary: officialAidesk, env: {} })).toBe(true);
+    expect(shouldUseMacosLsappinfoForegroundProbeForTest({ platform: 'darwin', binary: officialOcu, env: {} })).toBe(true);
+    expect(shouldUseMacosLsappinfoForegroundProbeForTest({
+      platform: 'darwin',
+      binary: officialAidesk,
+      env: { IMCODES_COMPUTER_USE_EXE: '/tmp/fake-ocu' },
+    })).toBe(false);
+    expect(shouldUseMacosLsappinfoForegroundProbeForTest({
+      platform: 'darwin',
+      binary: officialAidesk,
+      env: { IMCODES_COMPUTER_USE_HELPER_DIR: '/tmp/fake-dir' },
+    })).toBe(false);
+    expect(shouldUseMacosLsappinfoForegroundProbeForTest({ platform: 'darwin', binary: '/tmp/open-computer-use', env: {} })).toBe(false);
+    expect(shouldUseMacosLsappinfoForegroundProbeForTest({ platform: 'linux', binary: officialAidesk, env: {} })).toBe(false);
+
+    // RootAqua uses launchctl asuser <uid> /usr/bin/lsappinfo
+    const rootCalls: Array<{ file: string; args: string[]; timeoutMs: number }> = [];
+    const rootCtx = await probeMacosLsappinfoForegroundForTest({
+      deadlineMs: Date.now() + 5_000,
+      isRoot: () => true,
+      resolveAquaUid: async () => 501,
+      execText: async (file, args, timeoutMs) => {
+        rootCalls.push({ file, args, timeoutMs });
+        if (args.includes('front')) return { stdout: 'ASN:0x0-0x1b01b:\n', stderr: '', timedOut: false };
+        return { stdout: '"LSDisplayName"="Safari" "bundleID"="com.apple.Safari"', stderr: '', timedOut: false };
+      },
+    });
+    expect(rootCtx).toEqual({ app: 'Safari', appId: 'com.apple.Safari' });
+    expect(rootCalls).toHaveLength(2);
+    expect(rootCalls[0]).toMatchObject({ file: '/bin/launchctl', args: ['asuser', '501', '/usr/bin/lsappinfo', 'front'] });
+    expect(rootCalls[1]).toMatchObject({
+      file: '/bin/launchctl',
+      args: ['asuser', '501', '/usr/bin/lsappinfo', 'info', '-only', 'name', '-only', 'bundleID', 'ASN:0x0-0x1b01b:'],
+    });
+    expect(rootCalls[0]!.timeoutMs).toBeLessThanOrEqual(1_500);
+
+    // Fallback returns null cleanly on error/timeout/invalid ASN
+    expect(await probeMacosLsappinfoForegroundForTest({
+      deadlineMs: Date.now() + 5_000,
+      isRoot: () => false,
+      execText: async () => ({ stdout: '', stderr: 'timed out', timedOut: true, error: 'timed out' }),
+    })).toBeNull();
+    expect(await probeMacosLsappinfoForegroundForTest({
+      deadlineMs: Date.now() + 5_000,
+      isRoot: () => false,
+      execText: async () => ({ stdout: 'bad-token\n', stderr: '', timedOut: false }),
+    })).toBeNull();
+    const ac = new AbortController();
+    ac.abort();
+    await expect(probeMacosLsappinfoForegroundForTest({
+      deadlineMs: Date.now() + 5_000,
+      signal: ac.signal,
+      isRoot: () => false,
+      execText: async () => ({ stdout: 'ASN:0x0-0x1:\n', stderr: '', timedOut: false }),
+    })).rejects.toThrow('aborted');
+  });
+
+  it.skipIf(process.platform !== 'linux')('executes stepDelayMs and delayBeforeMs before action_batch foreground probes, tightens get_app_state probe, and supports browser_batch delays', async () => {
+    const http = await import('node:http');
+    const { WebSocketServer } = await import('ws');
+    const { runComputerUseTool, closeComputerUseRuntimeForProcessExit } = await import('../../src/node/computer-use-runner.js');
+
+    // 1. action_batch stub recording millisecond-resolution call timestamps & exact tool arguments
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-cu-delay-ab-'));
+    const logFile = join(dir, 'events.log');
+    const lmodeFile = join(dir, 'lmode.txt');
+    const stub = join(dir, 'fake-ocu-delay.sh');
+    writeFileSync(stub, `#!/bin/sh
+LOG="${logFile}"
+LMODE="${lmodeFile}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake-delay-ocu","version":"1.0"}}}\\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      tool=$(printf '%s' "$line" | sed -n 's/.*"name":"\\([^"]*\\)".*/\\1/p')
+      ts=$(node -e 'process.stdout.write(String(Date.now()))')
+      printf '%s|%s|%s\\n' "$ts" "$tool" "$line" >> "$LOG"
+      lmode=$(cat "$LMODE" 2>/dev/null || echo "normal")
+      if [ "$tool" = "list_apps" ]; then
+        if [ "$lmode" = "no_title" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"activeApp\\":\\"Notes\\"}"}]}}\\n' "$id"
+        else
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Inbox\\"}"}]}}\\n' "$id"
+        fi
+      elif [ "$tool" = "get_app_state" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"App: Notes\\\\nWindow: Inbox\\\\n[0] button \\"OK\\""}]}}\\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}]}}\\n' "$id"
+      fi
+      ;;
+  esac
+done
+`);
+    chmodSync(stub, 0o755);
+
+    const prevExe = process.env.IMCODES_COMPUTER_USE_EXE;
+    process.env.IMCODES_COMPUTER_USE_EXE = stub;
+    await closeComputerUseRuntimeForProcessExit();
+
+    try {
+      // Verify tightened get_app_state probe params when list_apps lacks windowTitle
+      writeFileSync(lmodeFile, 'no_title');
+      writeFileSync(logFile, '');
+      const tightRes = await runComputerUseTool({
+        correlationId: 'corr_tight_probe',
+        tool: 'action_batch',
+        arguments: {
+          returnStateAfter: 'none',
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(tightRes.ok).toBe(true);
+      const tightLog = readFileSync(logFile, 'utf8').split('\n').filter(Boolean);
+      const probeStateLine = tightLog.find((l) => l.includes('|get_app_state|'));
+      expect(probeStateLine).toBeDefined();
+      expect(probeStateLine).toContain('"text_limit":200');
+      expect(probeStateLine).toContain('"max_tree_nodes":5');
+      expect(probeStateLine).toContain('"max_tree_depth":2');
+
+      // Verify stepDelayMs + delayBeforeMs ordering (delay happens BEFORE step probe) & sleep interaction
+      writeFileSync(lmodeFile, 'normal');
+      writeFileSync(logFile, '');
+      const batchRes = await runComputerUseTool({
+        correlationId: 'corr_delay_order',
+        tool: 'action_batch',
+        arguments: {
+          app: 'Notes',
+          stepDelayMs: 90,
+          returnStateAfter: 'none',
+          steps: [
+            { tool: 'click', arguments: { x: 1, y: 1 } },
+            { tool: 'click', arguments: { x: 2, y: 2 }, delayBeforeMs: 0 },
+            { tool: 'sleep', arguments: { ms: 20 } },
+            { tool: 'click', arguments: { x: 3, y: 3 } },
+            { tool: 'click', arguments: { x: 4, y: 4 }, delayBeforeMs: 80 },
+          ],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(batchRes.ok).toBe(true);
+      const summary = JSON.parse(batchRes.content[0]!.text!) as { completedSteps: number; stoppedEarly: boolean };
+      expect(summary.completedSteps).toBe(5);
+      expect(summary.stoppedEarly).toBe(false);
+
+      const events = readFileSync(logFile, 'utf8').trim().split('\n').map((line) => {
+        const [tsStr, tool] = line.split('|');
+        return { ts: Number(tsStr), tool: tool! };
+      });
+      const clickEvents = events.filter((e) => e.tool === 'click');
+      const listEvents = events.filter((e) => e.tool === 'list_apps');
+      expect(clickEvents).toHaveLength(4);
+      expect(listEvents).toHaveLength(5);
+      // Step 4 had delayBeforeMs=80 BEFORE its list_apps foreground probe!
+      const step3ClickTs = clickEvents[2]!.ts;
+      const step4ProbeTs = listEvents[4]!.ts;
+      expect(step4ProbeTs - step3ClickTs).toBeGreaterThanOrEqual(65);
+      // Step 1 had delayBeforeMs=0 overriding stepDelayMs=90 -> ran promptly after step 0
+      expect(listEvents[1]!.ts - clickEvents[0]!.ts).toBeLessThan(65);
+
+      // Randomized stepDelayMs + deadline exhaustion during delay
+      writeFileSync(logFile, '');
+      const dlRes = await runComputerUseTool({
+        correlationId: 'corr_delay_deadline',
+        tool: 'action_batch',
+        arguments: {
+          app: 'Notes',
+          returnStateAfter: 'none',
+          steps: [
+            { tool: 'click', arguments: { x: 1, y: 1 } },
+            { tool: 'click', arguments: { x: 2, y: 2 }, delayBeforeMs: [1500, 1500] },
+          ],
+        },
+        timeoutMs: 1_000,
+      });
+      expect(dlRes.ok).toBe(false);
+      expect(dlRes.timedOut).toBe(true);
+      const dlSummary = JSON.parse(dlRes.content[0]!.text!) as { completedSteps: number; failedStepIndex: number };
+      expect(dlSummary.completedSteps).toBe(1);
+      expect(dlSummary.failedStepIndex).toBe(1);
+
+      // AbortSignal during stepDelayMs
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 40);
+      const tAbort = Date.now();
+      const abortRes = await runComputerUseTool({
+        correlationId: 'corr_delay_abort',
+        tool: 'action_batch',
+        arguments: {
+          app: 'Notes',
+          returnStateAfter: 'none',
+          steps: [
+            { tool: 'click', arguments: { x: 1, y: 1 } },
+            { tool: 'click', arguments: { x: 2, y: 2 }, delayBeforeMs: 2_000 },
+          ],
+        },
+        timeoutMs: 5_000,
+      }, { signal: ac.signal });
+      expect(abortRes.ok).toBe(false);
+      expect(Date.now() - tAbort).toBeLessThan(800);
+      expect(abortRes.error).toContain('aborted');
+    } finally {
+      if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
+      else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
+      await closeComputerUseRuntimeForProcessExit();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 2. browser_batch stepDelayMs / delayBeforeMs / deadline / abort coverage
+    const cdpTimes: Array<{ method: string; ts: number }> = [];
+    let wsEndpoint = '';
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ 'User-Agent': 'HeadlessChrome/130.0.0.0' }));
+        return;
+      }
+      if (req.url?.startsWith('/json/new')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ webSocketDebuggerUrl: wsEndpoint }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const wss = new WebSocketServer({ noServer: true });
+    server.on('upgrade', (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    });
+    wss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const req = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
+        cdpTimes.push({ method: req.method, ts: Date.now() });
+        if (req.method === 'Page.navigate') {
+          ws.send(JSON.stringify({ id: req.id, result: { frameId: 'f1', loaderId: 'l1' } }));
+          ws.send(JSON.stringify({ method: 'Page.loadEventFired', params: { timestamp: 1 } }));
+          return;
+        }
+        if (req.method === 'Runtime.evaluate') {
+          const expr = String(req.params?.expression ?? '');
+          const value = expr === 'navigator.userAgent'
+            ? 'Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36'
+            : expr === 'location.href'
+              ? 'about:blank'
+              : true;
+          ws.send(JSON.stringify({ id: req.id, result: { result: { value } } }));
+          return;
+        }
+        ws.send(JSON.stringify({ id: req.id, result: {} }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    wsEndpoint = `ws://127.0.0.1:${port}/devtools/page/delay`;
+
+    try {
+      const open = await runComputerUseTool({
+        correlationId: 'corr_bb_delay_open',
+        tool: 'browser_open',
+        arguments: { cdpEndpoint: `http://127.0.0.1:${port}`, url: 'https://delay.test/', returnSnapshotAfter: false },
+        timeoutMs: 3_000,
+      });
+      expect(open.ok).toBe(true);
+
+      cdpTimes.length = 0;
+      const bbRes = await runComputerUseTool({
+        correlationId: 'corr_bb_delay_run',
+        tool: 'browser_batch',
+        arguments: {
+          returnSnapshotAfter: false,
+          stepDelayMs: 90,
+          steps: [
+            { tool: 'browser_click', arguments: { selector: '#s0' } },
+            { tool: 'browser_click', arguments: { selector: '#s1' }, delayBeforeMs: 0 },
+            { tool: 'sleep', arguments: { ms: 20 } },
+            { tool: 'browser_click', arguments: { selector: '#s3' } },
+            { tool: 'browser_click', arguments: { selector: '#s4' }, delayBeforeMs: 80 },
+          ],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(bbRes.ok).toBe(true);
+      expect(cdpTimes.filter((e) => e.method === 'Runtime.evaluate')).toHaveLength(4);
+      const evals = cdpTimes.filter((e) => e.method === 'Runtime.evaluate');
+      expect(evals[1]!.ts - evals[0]!.ts).toBeLessThan(65);
+      expect(evals[3]!.ts - evals[2]!.ts).toBeGreaterThanOrEqual(65);
+
+      const bbTimeout = await runComputerUseTool({
+        correlationId: 'corr_bb_delay_timeout',
+        tool: 'browser_batch',
+        arguments: {
+          returnSnapshotAfter: false,
+          steps: [
+            { tool: 'browser_click', arguments: { selector: '#s0' } },
+            { tool: 'browser_click', arguments: { selector: '#s1' }, delayBeforeMs: 1_500 },
+          ],
+        },
+        timeoutMs: 1_000,
+      });
+      expect(bbTimeout.ok).toBe(false);
+      expect(bbTimeout.timedOut).toBe(true);
+      expect(bbTimeout.error).toContain('browser_timeout');
+      await runComputerUseTool({ correlationId: 'corr_bb_delay_close', tool: 'browser_close', arguments: {}, timeoutMs: 2_000 });
+    } finally {
+      for (const client of wss.clients) client.terminate();
+      wss.close();
+      server.close();
+    }
+  });
 });

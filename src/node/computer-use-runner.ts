@@ -30,6 +30,8 @@ import {
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
+  resolveComputerUseBatchStepDelayRange,
+  sampleComputerUseStepDelayMs,
   validateComputerUseArguments,
   type ComputerUseContentItem,
   type ComputerUseRequest,
@@ -439,6 +441,142 @@ function throwIfSignalAborted(signal?: AbortSignal, message = 'aborted'): void {
   if (signal?.aborted) {
     throw new Error(message);
   }
+}
+
+const MACOS_LSAPPINFO_PATH = '/usr/bin/lsappinfo';
+const MACOS_LSAPPINFO_PROBE_TIMEOUT_MS = 1_500;
+
+function isOfficialMacosOcuHelperBinary(binary: string): boolean {
+  if (!binary) return false;
+  return binary.endsWith(MACOS_AIDESK_APP_EXECUTABLE) || binary.endsWith(MACOS_OPEN_COMPUTER_USE_APP_EXECUTABLE);
+}
+
+export function shouldUseMacosLsappinfoForegroundProbeForTest(opts: {
+  platform: NodeJS.Platform;
+  binary: string;
+  env?: NodeJS.ProcessEnv;
+}): boolean {
+  if (opts.platform !== 'darwin') return false;
+  const env = opts.env ?? {};
+  if (env.IMCODES_COMPUTER_USE_EXE?.trim() || env.IMCODES_COMPUTER_USE_HELPER_DIR?.trim()) {
+    return false;
+  }
+  return isOfficialMacosOcuHelperBinary(opts.binary);
+}
+
+export function parseMacosLsappinfoForegroundForTest(text: string): ForegroundContext | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  let displayName: string | undefined;
+  let plainName: string | undefined;
+  let bundleName: string | undefined;
+  let bundleId: string | undefined;
+
+  const isPlaceholder = (val: string): boolean => {
+    const t = val.trim();
+    return !t || t === '!!none' || /^\[.*\]$/u.test(t);
+  };
+
+  const re = /(?:^|\s)"?([A-Za-z0-9_]+)"?\s*=\s*(?:"((?:\\.|[^"])*)"|(\[[^\]]*\])|([^\s"]+))/gu;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(trimmed)) !== null) {
+    const key = match[1] ?? '';
+    const rawVal = match[2] !== undefined ? match[2].replace(/\\(["\\])/gu, '$1') : (match[3] ?? match[4] ?? '');
+    if (isPlaceholder(rawVal)) continue;
+    const val = rawVal.trim();
+    switch (key) {
+      case 'LSDisplayName':
+        displayName ??= val;
+        break;
+      case 'name':
+      case 'AppName':
+        plainName ??= val;
+        break;
+      case 'CFBundleName':
+        bundleName ??= val;
+        break;
+      case 'bundleID':
+      case 'CFBundleIdentifier':
+        bundleId ??= val;
+        break;
+      default:
+        break;
+    }
+  }
+
+  const app = displayName ?? plainName ?? bundleName;
+  if (!app) return null;
+  return {
+    app,
+    ...(bundleId ? { appId: bundleId } : {}),
+  };
+}
+
+export async function probeMacosLsappinfoForegroundForTest(opts: {
+  deadlineMs: number;
+  signal?: AbortSignal;
+  isRoot?: () => boolean;
+  resolveAquaUid?: () => Promise<number | null>;
+  execText?: (file: string, args: string[], timeoutMs: number, signal?: AbortSignal) => Promise<ExecOutcome>;
+}): Promise<ForegroundContext | null> {
+  throwIfSignalAborted(opts.signal);
+  const remFront = opts.deadlineMs - Date.now();
+  if (remFront <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+
+  const execFn = opts.execText ?? ((file, args, timeoutMs, sig) => execFileBounded(file, args, timeoutMs, undefined, sig));
+  const isRoot = opts.isRoot ?? (() => typeof process.getuid === 'function' && process.getuid() === 0);
+
+  let prefixCmd = MACOS_LSAPPINFO_PATH;
+  let prefixArgs: string[] = [];
+  if (isRoot()) {
+    const uid = await (opts.resolveAquaUid ?? (async () => (await resolveMacosUserSession())?.uid ?? null))();
+    if (uid === null) return null;
+    prefixCmd = MACOS_LAUNCHCTL_PATH;
+    prefixArgs = ['asuser', String(uid), MACOS_LSAPPINFO_PATH];
+  }
+
+  const frontOut = await execFn(
+    prefixCmd,
+    [...prefixArgs, 'front'],
+    Math.min(MACOS_LSAPPINFO_PROBE_TIMEOUT_MS, remFront),
+    opts.signal,
+  );
+  throwIfSignalAborted(opts.signal);
+  if (frontOut.error) return null;
+  const asn = frontOut.stdout.trim();
+  if (!asn || /[\s\0]/u.test(asn) || !asn.startsWith('ASN:')) {
+    return null;
+  }
+
+  const remInfo = opts.deadlineMs - Date.now();
+  if (remInfo <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+  const infoOut = await execFn(
+    prefixCmd,
+    [...prefixArgs, 'info', '-only', 'name', '-only', 'bundleID', asn],
+    Math.min(MACOS_LSAPPINFO_PROBE_TIMEOUT_MS, remInfo),
+    opts.signal,
+  );
+  throwIfSignalAborted(opts.signal);
+  if (infoOut.error) return null;
+  return parseMacosLsappinfoForegroundForTest(infoOut.stdout);
+}
+
+async function waitBatchStepDelay(
+  delayMs: number,
+  deadlineMs: number,
+  signal?: AbortSignal,
+): Promise<'ok' | 'aborted' | 'deadline'> {
+  if (signal?.aborted) return 'aborted';
+  if (delayMs <= 0) return 'ok';
+  const remMs = deadlineMs - Date.now();
+  if (remMs <= 0) return 'deadline';
+  try {
+    await sleepCancellable(Math.min(delayMs, remMs), signal);
+  } catch {
+    return 'aborted';
+  }
+  if (remMs < delayMs || deadlineMs - Date.now() <= 0) return 'deadline';
+  return 'ok';
 }
 
 function sleepCancellable(ms: number, signal?: AbortSignal, abortMessage = 'aborted'): Promise<void> {
@@ -3370,6 +3508,31 @@ class BrowserUseController {
       }
       const step = steps[idx]!;
       const stepTool = String(step.tool ?? '');
+      const prevStepTool = idx > 0 ? String(steps[idx - 1]?.tool ?? '') : undefined;
+      const stepDelayRange = resolveComputerUseBatchStepDelayRange({
+        stepIndex: idx,
+        stepTool,
+        prevStepTool,
+        stepDelayBeforeMs: step.delayBeforeMs,
+        topLevelStepDelayMs: args.stepDelayMs,
+      });
+      const stepDelayMs = sampleComputerUseStepDelayMs(stepDelayRange);
+      if (stepDelayMs > 0) {
+        const waitStatus = await waitBatchStepDelay(stepDelayMs, deadlineMs, signal);
+        if (waitStatus === 'aborted') {
+          stoppedEarly = true;
+          stopReason = `step_failed:${idx}:aborted`;
+          failedStepIndex = idx;
+          break;
+        }
+        if (waitStatus === 'deadline') {
+          stoppedEarly = true;
+          timedOut = true;
+          stopReason = 'browser_timeout';
+          failedStepIndex = idx;
+          break;
+        }
+      }
       const stepArgs = (step.arguments && typeof step.arguments === 'object' && !Array.isArray(step.arguments)
         ? step.arguments
         : {}) as Record<string, unknown>;
@@ -4508,20 +4671,34 @@ async function runActionBatchTool(
     throwIfSignalAborted(signal);
     const rem = deadlineMs - Date.now();
     if (rem <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
-    const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, rem, owner, { deadlineMs, signal });
-    if (listRaw && typeof listRaw === 'object' && !Array.isArray(listRaw) && (listRaw as { isError?: unknown }).isError) {
-      const detail = extractMcpTextItems(listRaw).trim().slice(0, 120) || 'list_apps_failed';
-      throw new Error(`foreground_probe_failed:${detail}`);
+    let ctx: ForegroundContext | null = null;
+    if (process.platform === 'darwin'
+      && !process.env.IMCODES_COMPUTER_USE_EXE?.trim()
+      && !process.env.IMCODES_COMPUTER_USE_HELPER_DIR?.trim()) {
+      const candidateBin = mcpClientBinary || await resolveOpenComputerUseBinary().catch(() => '');
+      if (shouldUseMacosLsappinfoForegroundProbeForTest({ platform: process.platform, binary: candidateBin, env: process.env })) {
+        ctx = await probeMacosLsappinfoForegroundForTest({ deadlineMs, signal });
+      }
     }
-    const ctx = parseForegroundContextFromListApps(extractMcpTextItems(listRaw));
-    // Never substitute target/expected app if list_apps did not verify an active foreground app.
+    if (!ctx) {
+      throwIfSignalAborted(signal);
+      const remList = deadlineMs - Date.now();
+      if (remList <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+      const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, remList, owner, { deadlineMs, signal });
+      if (listRaw && typeof listRaw === 'object' && !Array.isArray(listRaw) && (listRaw as { isError?: unknown }).isError) {
+        const detail = extractMcpTextItems(listRaw).trim().slice(0, 120) || 'list_apps_failed';
+        throw new Error(`foreground_probe_failed:${detail}`);
+      }
+      ctx = parseForegroundContextFromListApps(extractMcpTextItems(listRaw));
+    }
+    // Never substitute target/expected app if foreground probe did not verify an active foreground app.
     if (needWindowTitle && !ctx.windowTitle && ctx.app) {
       throwIfSignalAborted(signal);
       const remState = deadlineMs - Date.now();
       if (remState <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
       const stateRaw = await callOpenComputerUseMcpTool(
         'get_app_state',
-        { app: ctx.app, text_limit: 400, max_tree_nodes: 30, max_tree_depth: 5 },
+        { app: ctx.app, text_limit: 200, max_tree_nodes: 5, max_tree_depth: 2 },
         remState,
         owner,
         { deadlineMs, signal },
@@ -4582,6 +4759,31 @@ async function runActionBatchTool(
     }
     const step = steps[idx]!;
     const stepTool = String(step.tool ?? '');
+    const prevStepTool = idx > 0 ? String(steps[idx - 1]?.tool ?? '') : undefined;
+    const stepDelayRange = resolveComputerUseBatchStepDelayRange({
+      stepIndex: idx,
+      stepTool,
+      prevStepTool,
+      stepDelayBeforeMs: step.delayBeforeMs,
+      topLevelStepDelayMs: argsObject.stepDelayMs,
+    });
+    const stepDelayMs = sampleComputerUseStepDelayMs(stepDelayRange);
+    if (stepDelayMs > 0) {
+      const waitStatus = await waitBatchStepDelay(stepDelayMs, deadlineMs, signal);
+      if (waitStatus === 'aborted') {
+        stoppedEarly = true;
+        stopReason = `step_failed:${idx}:aborted`;
+        failedStepIndex = idx;
+        break;
+      }
+      if (waitStatus === 'deadline') {
+        stoppedEarly = true;
+        timedOut = true;
+        stopReason = TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED;
+        failedStepIndex = idx;
+        break;
+      }
+    }
     const rawStepArgs = (step.arguments && typeof step.arguments === 'object' && !Array.isArray(step.arguments)
       ? step.arguments
       : {}) as Record<string, unknown>;

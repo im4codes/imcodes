@@ -2,11 +2,17 @@ import { describe, expect, it } from 'vitest';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import {
+  COMPUTER_USE_BATCH_STEP_DELAY_MAX_MS,
+  COMPUTER_USE_BATCH_STEP_DELAY_MIN_MS,
   COMPUTER_USE_DOC_TOPICS,
   COMPUTER_USE_MAX_IMAGE_BASE64_BYTES,
   COMPUTER_USE_TOOLS,
   computerUseDocs,
   isReadOnlyComputerUseTool,
+  parseComputerUseStepDelaySpec,
+  resolveComputerUseBatchStepDelayRange,
+  sampleComputerUseStepDelayMs,
+  validateComputerUseArguments,
   validateComputerUseFrame,
   validateComputerUseResultFrame,
 } from '../../shared/computer-use.js';
@@ -430,5 +436,127 @@ describe('computer use protocol', () => {
     expect(workflow).toContain('list_apps({}) -> accessibility_tree({ app })');
     expect(workflow).toContain('machines: ["<nodeId1>", "<nodeId2>"]');
     expect(workflow).toContain('browser_wait_for');
+  });
+
+  it('validates and resolves stepDelayMs and steps[].delayBeforeMs consistently for action_batch and browser_batch', () => {
+    expect(COMPUTER_USE_BATCH_STEP_DELAY_MIN_MS).toBe(0);
+    expect(COMPUTER_USE_BATCH_STEP_DELAY_MAX_MS).toBe(10_000);
+
+    expect(parseComputerUseStepDelaySpec(0)).toEqual({ minMs: 0, maxMs: 0 });
+    expect(parseComputerUseStepDelaySpec(120)).toEqual({ minMs: 120, maxMs: 120 });
+    expect(parseComputerUseStepDelaySpec(10_000)).toEqual({ minMs: 10_000, maxMs: 10_000 });
+    expect(parseComputerUseStepDelaySpec([0, 0])).toEqual({ minMs: 0, maxMs: 0 });
+    expect(parseComputerUseStepDelaySpec([80, 250])).toEqual({ minMs: 80, maxMs: 250 });
+    expect(parseComputerUseStepDelaySpec([10_000, 10_000])).toEqual({ minMs: 10_000, maxMs: 10_000 });
+
+    for (const bad of [
+      null,
+      '100',
+      true,
+      -1,
+      10_001,
+      12.5,
+      Number.NaN,
+      [],
+      [100],
+      [100, 200, 300],
+      [250, 80],
+      [-1, 50],
+      [0, 10_001],
+      [10.5, 20],
+    ]) {
+      expect(parseComputerUseStepDelaySpec(bad)).toBeNull();
+    }
+
+    // Precedence: delayBeforeMs overrides stepDelayMs (even 0 or step 0 or around sleep);
+    // step 0 ignores top-level stepDelayMs; sleep and post-sleep skip automatic top-level stepDelayMs.
+    expect(resolveComputerUseBatchStepDelayRange({
+      stepIndex: 0,
+      stepTool: 'click',
+      topLevelStepDelayMs: 150,
+    })).toBeNull();
+    expect(resolveComputerUseBatchStepDelayRange({
+      stepIndex: 0,
+      stepTool: 'click',
+      stepDelayBeforeMs: [30, 60],
+      topLevelStepDelayMs: 150,
+    })).toEqual({ minMs: 30, maxMs: 60 });
+    expect(resolveComputerUseBatchStepDelayRange({
+      stepIndex: 1,
+      stepTool: 'click',
+      prevStepTool: 'click',
+      stepDelayBeforeMs: 0,
+      topLevelStepDelayMs: 200,
+    })).toEqual({ minMs: 0, maxMs: 0 });
+    expect(resolveComputerUseBatchStepDelayRange({
+      stepIndex: 1,
+      stepTool: 'sleep',
+      prevStepTool: 'click',
+      topLevelStepDelayMs: 200,
+    })).toBeNull();
+    expect(resolveComputerUseBatchStepDelayRange({
+      stepIndex: 2,
+      stepTool: 'click',
+      prevStepTool: 'sleep',
+      topLevelStepDelayMs: 200,
+    })).toBeNull();
+    expect(resolveComputerUseBatchStepDelayRange({
+      stepIndex: 2,
+      stepTool: 'click',
+      prevStepTool: 'sleep',
+      stepDelayBeforeMs: 40,
+      topLevelStepDelayMs: 200,
+    })).toEqual({ minMs: 40, maxMs: 40 });
+    expect(resolveComputerUseBatchStepDelayRange({
+      stepIndex: 1,
+      stepTool: 'click',
+      prevStepTool: 'click',
+      topLevelStepDelayMs: [50, 120],
+    })).toEqual({ minMs: 50, maxMs: 120 });
+
+    expect(sampleComputerUseStepDelayMs(null)).toBe(0);
+    expect(sampleComputerUseStepDelayMs({ minMs: 0, maxMs: 0 })).toBe(0);
+    expect(sampleComputerUseStepDelayMs({ minMs: 75, maxMs: 75 })).toBe(75);
+    expect(sampleComputerUseStepDelayMs({ minMs: 100, maxMs: 110 }, () => 0)).toBe(100);
+    expect(sampleComputerUseStepDelayMs({ minMs: 100, maxMs: 110 }, () => 0.999999)).toBe(110);
+
+    expect(validateComputerUseArguments('action_batch', {
+      stepDelayMs: [50, 150],
+      steps: [
+        { tool: 'click', arguments: { x: 1, y: 1 }, delayBeforeMs: 25 },
+        { tool: 'click', arguments: { x: 2, y: 2 }, delayBeforeMs: 0 },
+      ],
+    })).toMatchObject({ ok: true });
+    expect(validateComputerUseArguments('browser_batch', {
+      stepDelayMs: 100,
+      steps: [
+        { tool: 'browser_click', arguments: { selector: '#a' }, delayBeforeMs: [10, 40] },
+        { tool: 'browser_press', arguments: { key: 'Tab' } },
+      ],
+    })).toMatchObject({ ok: true });
+
+    expect(validateComputerUseArguments('action_batch', {
+      stepDelayMs: -5,
+      steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+    })).toMatchObject({ ok: false, error: 'invalid_stepDelayMs' });
+    expect(validateComputerUseArguments('action_batch', {
+      steps: [
+        { tool: 'click', arguments: { x: 1, y: 1 } },
+        { tool: 'click', arguments: { x: 2, y: 2 }, delayBeforeMs: [300, 100] },
+      ],
+    })).toMatchObject({ ok: false, error: 'invalid_delayBeforeMs:1' });
+    expect(validateComputerUseArguments('browser_batch', {
+      stepDelayMs: 10_001,
+      steps: [{ tool: 'browser_press', arguments: { key: 'Tab' } }],
+    })).toMatchObject({ ok: false, error: 'invalid_stepDelayMs' });
+    expect(validateComputerUseArguments('browser_batch', {
+      steps: [{ tool: 'browser_press', arguments: { key: 'Tab' }, delayBeforeMs: 'fast' }],
+    })).toMatchObject({ ok: false, error: 'invalid_delayBeforeMs:0' });
+
+    expect(computerUseDocs('tools')).toContain('stepDelayMs');
+    expect(computerUseDocs('tools')).toContain('delayBeforeMs');
+    expect(computerUseDocs('workflow')).toContain('stepDelayMs');
+    expect(computerUseDocs('browser')).toContain('stepDelayMs');
+    expect(computerUseDocs('browser')).toContain('delayBeforeMs');
   });
 });
