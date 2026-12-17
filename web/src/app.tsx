@@ -4191,14 +4191,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Registered once so any apiFetch 401 after refresh failure lands here.
   useEffect(() => {
     onAuthExpired((reason?: string) => {
-      if (!authRef.current && activeAuthAttemptSettlementsRef.current.size > 0) return;
-      if (
-        !authRef.current
-        && !hasStoredWebAuth()
-        && !getApiKey()
-        && authCredentialCleanupCountRef.current === 0
-      ) {
-        return;
+      if (!authRef.current) {
+        const native = isNative();
+        if (native && activeAuthAttemptSettlementsRef.current.size > 0) return;
+        if (
+          (native || activeAuthAttemptSettlementsRef.current.size === 0)
+          && !hasStoredWebAuth()
+          && (!native || !getApiKey())
+          && authCredentialCleanupCountRef.current === 0
+        ) return;
       }
       void clearAuthState(reason ?? 'expired', {
         credentialServerUrl: authRef.current?.baseUrl ?? nativeServerUrlRef.current,
