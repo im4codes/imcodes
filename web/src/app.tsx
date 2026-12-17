@@ -2286,6 +2286,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setServerHttpFileRelayEnabled(user.httpFileRelayEnabled !== false);
         localStorage.setItem('rcc_auth', JSON.stringify(authState));
         setAuth(authState);
+        releaseNativeStartupRequests();
         setNativeReady(true);
       } catch (err) {
         // A network outage must not destroy a still-valid saved session. Only
@@ -2306,7 +2307,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       attempt.finish();
       releaseCleanupGate();
     }
-  }, [beginAuthAttempt, holdAuthCredentialCleanupGate]);
+  }, [beginAuthAttempt, holdAuthCredentialCleanupGate, releaseNativeStartupRequests]);
 
   const [servers, setServers] = useState<ServerInfo[]>([]);
   const serversRef = useRef<ServerInfo[]>(servers);
@@ -3942,6 +3943,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             await verifyStartupMe();
           }
         } else if (isCurrentAuthGeneration() && authRef.current) {
+          releaseNativeStartupRequests();
           await clearAuthState('native_startup_missing_key', { credentialServerUrl: url });
         }
       } catch (e) {
@@ -3975,13 +3977,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         configureApiKey(key);
         configureExpectedUserId(expected.userId);
         setFileRelayUser(expected.userId);
+        releaseNativeStartupRequests();
         setNativeReady(true);
       } else {
+        releaseNativeStartupRequests();
         await clearAuthState('native_startup_missing_key', { credentialServerUrl: expected.baseUrl });
       }
     })().catch(() => {});
     return () => { cancelled = true; };
-  }, [auth, authCredentialCleanupPending, clearAuthState, nativeProbeDone, nativeReady]);
+  }, [auth, authCredentialCleanupPending, clearAuthState, nativeProbeDone, nativeReady, releaseNativeStartupRequests]);
 
   const splashTimingRef = useRef<SplashExitTiming | null>(null);
 
@@ -15657,6 +15661,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
         configureApi(targetServerUrl);
         configureApiKey(creds.apiKey);
+        releaseNativeStartupRequests();
         setNativeReady(true);
         configureExpectedUserId(me.id);
         setFileRelayUser(me.id);
@@ -15683,7 +15688,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       attempt.finish();
       setSwitchingUserId(null);
     }
-  }, [beginAuthAttempt, onRemountAccountRoot, refreshSavedAccounts, resetVolatileSessionState, trans]);
+  }, [beginAuthAttempt, onRemountAccountRoot, refreshSavedAccounts, releaseNativeStartupRequests, resetVolatileSessionState, trans]);
 
   const handleSignOutAccount = useCallback(async (targetUserId: string) => {
     const activeUserId = authRef.current?.userId ?? null;
@@ -18677,6 +18682,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     lastAccountSyncMetaRef.current = null;
         configureApi(targetServerUrl);
         configureApiKey(submission.apiKey);
+        releaseNativeStartupRequests();
         setNativeReady(true);
         configureExpectedUserId(me.id);
         setFileRelayUser(me.id);
@@ -18701,6 +18707,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     beginAuthAttempt,
     onRemountAccountRoot,
     refreshSavedAccounts,
+    releaseNativeStartupRequests,
     resetVolatileSessionState,
     trans,
   ]);

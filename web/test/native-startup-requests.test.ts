@@ -30,6 +30,30 @@ describe('cached native UI request barrier', () => {
     expect(new Headers(init.headers).get('Authorization')).toBe('Bearer key-1');
   });
 
+  it('releases idempotently without a retired startup clearing the next startup barrier', async () => {
+    const api = await import('../src/api.js');
+    const gate = await import('../src/native-startup-requests.js');
+    api.configure('https://startup.example');
+    api.configureExpectedUserId('user-1');
+    const retire = gate.holdNativeStartupRequests();
+    retire();
+    retire();
+    expect(gate.getNativeStartupRequests()).toBeNull();
+    const release = gate.holdNativeStartupRequests();
+    const current = gate.getNativeStartupRequests();
+    const request = api.apiFetch('/api/server');
+    retire();
+    await Promise.resolve();
+    expect(gate.getNativeStartupRequests()).toBe(current);
+    expect(fetch).not.toHaveBeenCalled();
+    api.configureApiKey('key-1');
+    release();
+    release();
+    await request;
+    expect(gate.getNativeStartupRequests()).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['missing key', 'changed server', 'changed account', 'aborted'])(
     'never sends a queued request with %s', async (scenario) => {
       const api = await import('../src/api.js');

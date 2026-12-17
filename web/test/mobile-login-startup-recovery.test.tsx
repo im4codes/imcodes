@@ -470,6 +470,59 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each(['present', 'missing'] as const)('releases the startup barrier after the 4500ms recovery probe with a %s key', async (keyState) => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    const serverUrl = 'https://native.example';
+    await import('../src/native.js').then((native) => native.setServerUrl(serverUrl));
+    const bio = await import('../src/biometric-auth.js');
+    await bio.storeAccountCredentials({ serverUrl, userId: 'recovery-user', apiKey: 'recovery-key', keyId: 'recovery-key-id' });
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'recovery-user', baseUrl: serverUrl }));
+    let releaseProbe!: () => void;
+    const probe = vi.spyOn(bio, 'initializeServerScopedAuth').mockImplementation(() => new Promise<void>((resolve) => { releaseProbe = resolve; }));
+    const readKey = vi.spyOn(bio, 'getAuthKey');
+    if (keyState === 'missing') readKey.mockResolvedValue(null);
+    fetchMock.mockImplementation(async (url: string) => {
+      const path = new URL(url, serverUrl).pathname;
+      if (path === '/api/server') return makeJsonResponse({ servers: [] });
+      if (path === '/api/auth/user/me') return makeJsonResponse({ id: 'recovery-user', username: 'recovery' });
+      return makeJsonResponse({ value: null, servers: {}, machines: [] });
+    });
+    const barrier = await import('../src/native-startup-requests.js');
+    vi.useFakeTimers();
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(4499); });
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(readKey).not.toHaveBeenCalled();
+      expect(barrier.getNativeStartupRequests()).not.toBeNull();
+      expect(fetchCalls.filter((call) => new URL(call.url).pathname === '/api/server')).toHaveLength(0);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(251); });
+      await vi.dynamicImportSettled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(readKey).toHaveBeenCalled();
+      expect(barrier.getNativeStartupRequests()).toBeNull();
+      const inventoryRequests = fetchCalls.filter((call) => new URL(call.url).pathname === '/api/server');
+      if (keyState === 'present') {
+        expect(inventoryRequests.length).toBeGreaterThan(0);
+        expect(inventoryRequests.every((call) => call.headers.authorization === 'Bearer recovery-key')).toBe(true);
+        expect(screen.getByTestId('dashboard-page')).toBeTruthy();
+      } else {
+        expect(inventoryRequests).toHaveLength(0);
+        expect(localStorage.getItem('rcc_auth')).toBeNull();
+        expect(screen.getByRole('button', { name: 'login.password_signin' })).toBeTruthy();
+      }
+    } finally {
+      view.unmount();
+      releaseProbe();
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      probe.mockRestore();
+      readKey.mockRestore();
+    }
+  }, 15000);
+
   it.each(['missing-slot', 'background-expiry'] as const)('native password login handles %s without a silent wedge', async (scenario) => {
     nativeState.isNative = true;
     nativeState.platform = 'ios';
