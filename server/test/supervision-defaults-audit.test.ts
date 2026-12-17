@@ -285,11 +285,79 @@ describe('supervision defaults & execution pool server audit logging', () => {
     expect(diff.before?.customInstructionsLength).toBe('SECRET_PROMPT_TOKEN_123'.length);
     expect(diff.before?.primaryPool[0]).toEqual({
       agentType: 'codex-sdk',
+      providerFamily: 'openai',
+      runtimeType: 'transport',
       model: 'gpt-6-luna',
       role: 'both',
       enabled: true,
       priority: 0,
     });
+
+    // Same-length customInstructions edit still triggers a diff without leaking text.
+    const sameLenChanged = diffSupervisionDefaultsForAudit(
+      makePoolConfig({ model: 'gpt-6-luna', customInstructions: 'AAA_SECRET_1' }),
+      makePoolConfig({ model: 'gpt-6-luna', customInstructions: 'BBB_SECRET_2' }),
+    );
+    expect(sameLenChanged.changedFields).toContain('customInstructions');
+    expect(JSON.stringify(sameLenChanged)).not.toContain('AAA_SECRET_1');
+    expect(JSON.stringify(sameLenChanged)).not.toContain('BBB_SECRET_2');
+
+    // Equal-count replacement past MAX_POOL_ENTRIES_IN_AUDIT (index >= 32) still surfaces in changedFields + omittedPoolChanges while preserving snapshot cap.
+    const makeEntry = (idx: number) => {
+      const cfg = {
+        agentType: 'codex-sdk' as const,
+        providerFamily: 'openai',
+        runtimeType: 'transport' as const,
+        model: `gpt-model-${idx}`,
+      };
+      return { ...cfg, role: 'both' as const, capabilityId: buildSupervisionExecutionCapabilityId(cfg) };
+    };
+    const pool35Before = Array.from({ length: 35 }, (_, idx) => makeEntry(idx));
+    const pool35After = Array.from({ length: 35 }, (_, idx) => makeEntry(idx === 33 ? 999 : idx));
+    const baseTail = makePoolConfig({ model: 'gpt-6-luna' });
+    const tailBefore = {
+      ...baseTail,
+      executionPools: {
+        ...baseTail.executionPools,
+        primaryDevelopmentPool: { ...baseTail.executionPools.primaryDevelopmentPool, configs: pool35Before },
+      },
+    };
+    const tailAfter = {
+      ...baseTail,
+      executionPools: {
+        ...baseTail.executionPools,
+        primaryDevelopmentPool: { ...baseTail.executionPools.primaryDevelopmentPool, configs: pool35After },
+      },
+    };
+    const tailDiff = diffSupervisionDefaultsForAudit(tailBefore, tailAfter);
+    expect(tailDiff.before?.primaryPool).toHaveLength(32);
+    expect(tailDiff.after?.primaryPool).toHaveLength(32);
+    expect(tailDiff.before?.primaryPoolCount).toBe(35);
+    expect(tailDiff.after?.primaryPoolCount).toBe(35);
+    expect(tailDiff.before?.primaryPoolOmittedCount).toBe(3);
+    expect(tailDiff.changedFields).toContain('primaryPool');
+    expect(tailDiff.omittedPoolChanges).toEqual(['primaryPool']);
+
+    // Mutating only a non-maxConcurrency control field (leaseMs) still surfaces in changedFields.
+    const controlsBefore = makePoolConfig({ model: 'gpt-6-luna', concurrency: 4 });
+    const controlsAfter = {
+      ...controlsBefore,
+      executionPools: {
+        ...controlsBefore.executionPools,
+        primaryDevelopmentPool: {
+          ...controlsBefore.executionPools.primaryDevelopmentPool,
+          controls: {
+            ...controlsBefore.executionPools.primaryDevelopmentPool.controls,
+            leaseMs: controlsBefore.executionPools.primaryDevelopmentPool.controls.leaseMs + 60_000,
+          },
+        },
+      },
+    };
+    const controlsDiff = diffSupervisionDefaultsForAudit(controlsBefore, controlsAfter);
+    expect(controlsDiff.changedFields).toContain('primaryPoolControls');
+    expect(controlsDiff.after?.primaryPoolControls.leaseMs).toBe(
+      controlsBefore.executionPools.primaryDevelopmentPool.controls.leaseMs + 60_000,
+    );
   });
 
   it('audits PUT and DELETE /api/preferences/supervision_user_default with before/after diff and ignores unrelated pref keys', async () => {
@@ -336,6 +404,7 @@ describe('supervision defaults & execution pool server audit logging', () => {
     expect(putRow.details).toMatchObject({
       scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
       actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.OWNER,
+      actorUserId: 'owner-1',
       revision: 1,
       before: { model: 'gpt-6-luna', pairMaxConcurrency: 3 },
       after: { model: 'gpt-6-sol', pairMaxConcurrency: 6 },
@@ -370,6 +439,7 @@ describe('supervision defaults & execution pool server audit logging', () => {
     expect(delRow.details).toMatchObject({
       scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
       actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.OWNER,
+      actorUserId: 'owner-1',
       revision: 2,
       before: { model: 'gpt-6-sol', pairMaxConcurrency: 6 },
       after: null,
@@ -416,6 +486,7 @@ describe('supervision defaults & execution pool server audit logging', () => {
     expect(row1.details).toMatchObject({
       scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
       actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.MCP,
+      actorUserId: 'owner-1',
       revision: 1,
       before: null,
       after: { model: 'gpt-6-luna', pairMaxConcurrency: 4 },
@@ -481,9 +552,11 @@ describe('supervision defaults & execution pool server audit logging', () => {
     );
     expect(partRes.status).toBe(200);
     const row2 = parseLastAuditRow();
+    expect(row2.userId).toBe('owner-1');
     expect(row2.details).toMatchObject({
       scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
       actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.SHARE_PARTICIPANT,
+      actorUserId: 'participant-1',
       deviceOverrideEnabledBefore: false,
       deviceOverrideEnabledAfter: true,
       before: { model: 'gpt-6-luna' },
@@ -522,7 +595,8 @@ describe('supervision defaults & execution pool server audit logging', () => {
       deviceOverrideEnabledAfter: true,
     });
 
-    // Owner turns off device override -> changedFields includes deviceOverrideEnabled.
+    // Owner turns off device override only (no explicit defaults) -> scope='device', before=device defaults, after=null, changedFields includes deviceOverrideEnabled.
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(makePoolConfig({ model: 'gpt-6-luna', concurrency: 4 })));
     auditState.actorUserId = 'owner-1';
     auditState.shareKind = 'owner';
     auditState.shareRole = 'owner';
@@ -538,12 +612,44 @@ describe('supervision defaults & execution pool server audit logging', () => {
     expect(putDisableOverride.status).toBe(200);
     const rowDisable = parseLastAuditRow();
     expect(rowDisable.details).toMatchObject({
-      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
       actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.OWNER,
+      actorUserId: 'owner-1',
       deviceOverrideEnabledBefore: true,
       deviceOverrideEnabledAfter: false,
+      before: { model: 'gpt-6-sol', pairMaxConcurrency: 3 },
+      after: null,
     });
     expect(rowDisable.details.changedFields).toContain('deviceOverrideEnabled');
+
+    // Re-enable device override B while account is A, then disable override AND write account = B -> must audit A -> B (not B -> B) plus deviceOverrideEnabled true -> false.
+    const accountA = makePoolConfig({ model: 'gpt-6-luna', concurrency: 4 });
+    const deviceB = makePoolConfig({ model: 'gpt-6-sol', concurrency: 9 });
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(accountA));
+    prefsStore.set(`owner-1:${supervisorServerOverridePrefKey('srv-1')}`, JSON.stringify({ enabled: true, defaults: deviceB }));
+    const putDisableWithAccountWrite = await app.request(
+      '/api/server/srv-1/sessions/deck_app_brain/supervision/defaults',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceOverrideEnabled: false, defaults: deviceB }),
+      },
+      { DB: db },
+    );
+    expect(putDisableWithAccountWrite.status).toBe(200);
+    const rowDisableAndAccount = parseLastAuditRow();
+    expect(rowDisableAndAccount.details).toMatchObject({
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.OWNER,
+      actorUserId: 'owner-1',
+      deviceOverrideEnabledBefore: true,
+      deviceOverrideEnabledAfter: false,
+      before: { model: 'gpt-6-luna', pairMaxConcurrency: 4 },
+      after: { model: 'gpt-6-sol', pairMaxConcurrency: 9 },
+    });
+    expect(rowDisableAndAccount.details.changedFields).toEqual(
+      expect.arrayContaining(['model', 'pairMaxConcurrency', 'deviceOverrideEnabled']),
+    );
 
     // Auto-resolve when already configured -> wrote === false -> NO audit row!
     const autoCfg = makePoolConfig({ backend: 'claude-code-sdk', model: 'sonnet', concurrency: 4 });

@@ -56,6 +56,10 @@ describe('audit_log retention cron and Docker/Caddy log rotation config', () => 
     expect(caddyfile).toContain('roll_size 50MiB');
     expect(caddyfile).toContain('roll_keep 10');
     expect(caddyfile).toContain('roll_keep_for 720h');
-    expect(caddyfile).toContain('format json');
+    expect(caddyfile).toContain('format filter');
+    expect(caddyfile).toContain('wrap json');
+    expect(caddyfile).toContain('request>uri regexp "\\?.*$" ""');
+    expect(caddyfile).toContain('request>headers>Authorization delete');
+    expect(caddyfile).toContain('request>headers>Cookie delete');
   }, 20_000);
 });

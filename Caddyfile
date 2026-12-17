@@ -5,7 +5,14 @@
 			roll_keep 10
 			roll_keep_for 720h
 		}
-		format json
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp "\?.*$" ""
+				request>headers>Authorization delete
+				request>headers>Cookie delete
+			}
+		}
 	}
 	@onlyoffice_static {
 		path_regexp ^/v?[0-9]+\.[0-9]+\.[0-9]+[.-][^/]+/(web-apps|sdkjs|sdkjs-plugins|fonts|dictionaries)/

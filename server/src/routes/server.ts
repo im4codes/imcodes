@@ -1864,6 +1864,10 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
       revision: committed.revision,
     }, 409);
   }
+  const actorUserId = access.authority.kind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT
+    || access.authority.kind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER
+    ? access.authority.actorUserId
+    : authed.auth.userId;
   await recordSupervisionDefaultsAudit(c.env.DB, c, {
     userId: authed.auth.userId,
     serverId,
@@ -1873,6 +1877,7 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     actorKind: isParticipant
       ? SUPERVISION_AUDIT_ACTOR_KINDS.SHARE_PARTICIPANT
       : (auditSource?.toolName ? SUPERVISION_AUDIT_ACTOR_KINDS.MCP : SUPERVISION_AUDIT_ACTOR_KINDS.DAEMON),
+    actorUserId,
     route: 'PUT /api/server/:id/supervision/user-defaults/daemon',
     before: committed.beforeForScope,
     after: committed.savedDefaults,

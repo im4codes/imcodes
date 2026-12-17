@@ -803,15 +803,18 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
 
     const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
     const revision = await allocateSupervisionDefaultsRevision(tx, resolved.ownerUserId);
-    const savedScope = shouldEnableOverride
+    const disablingOverrideOnly = !shouldEnableOverride
+      && body.deviceOverrideEnabled === false
+      && !hasExplicitDefaults;
+    const savedScope = shouldEnableOverride || disablingOverrideOnly
       ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
       : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
     const beforeForAudit = shouldEnableOverride
       ? (beforeResolution.deviceOverrideEnabled ? beforeResolution.deviceDefaults : beforeResolution.defaults)
-      : (body.deviceOverrideEnabled === false ? beforeResolution.defaults : beforeAccountDefaults);
+      : (disablingOverrideOnly ? beforeResolution.deviceDefaults : beforeAccountDefaults);
     const afterForAudit = shouldEnableOverride
       ? resolution.deviceDefaults
-      : (body.deviceOverrideEnabled === false ? resolution.defaults : accountDefaults);
+      : (disablingOverrideOnly ? null : accountDefaults);
     return {
       ok: true as const,
       resolution,
@@ -1021,7 +1024,7 @@ async function resolveAndPersistOwnerSupervisionDefaults(
       accountChanged: true,
       accountDefaults: mergedDefaults,
       revision,
-      beforeDefaults: latestDefaults,
+      beforeDefaults: latestAccountDefaults,
       savedScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
       deviceOverrideEnabledBefore: latestResolution.deviceOverrideEnabled,
       deviceOverrideEnabledAfter: latestResolution.deviceOverrideEnabled,
