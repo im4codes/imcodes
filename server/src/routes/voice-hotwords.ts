@@ -523,11 +523,11 @@ voiceHotwordsRoutes.put('/', async (c) => {
 
   const authority = c.get('daemonCallerAuthority');
   if (authority?.kind === 'owner_daemon' && authority.restrictedSharedHost) {
-    const hasCrossServerProject = Object.keys(plan.projects).some((key) => {
+    const hasInvalidProjectKey = Object.keys(plan.projects).some((key) => {
       const decoded = decodeVoiceHotwordProjectKey(key);
-      return Boolean(decoded?.serverId && decoded.serverId !== authority.sourceServerId);
+      return !decoded || decoded.serverId !== authority.sourceServerId;
     });
-    if (plan.user !== undefined || plan.shareWithOthers !== undefined || hasCrossServerProject) {
+    if (plan.user !== undefined || plan.shareWithOthers !== undefined || hasInvalidProjectKey) {
       return c.json({ error: 'forbidden', reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON }, 403);
     }
   }

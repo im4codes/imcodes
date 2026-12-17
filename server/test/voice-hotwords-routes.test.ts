@@ -697,6 +697,11 @@ describe('/api/voice-hotwords routes and reserved preference key', () => {
       headers: daemonHeaders,
       body: JSON.stringify({ scope: 'project', serverId: 'srv-2', projectName: 'other', raw: 'CrossUnshared' }),
     })).status).toBe(200);
+    expect((await unsharedApp.request(VOICE_HOTWORDS_API_PATH, {
+      method: 'PUT',
+      headers: daemonHeaders,
+      body: JSON.stringify({ scope: 'project', projectKey: 'legacy-unscoped', raw: 'UnsharedLegacyOk' }),
+    })).status).toBe(200);
 
     // 2. Shared owner_daemon (both with owner turn-grant and with cli_control_enabled):
     //    must reject user, shareWithOthers, mixed sync payloads, and cross-server project keys atomically,
@@ -781,20 +786,37 @@ describe('/api/voice-hotwords routes and reserved preference key', () => {
       });
       expect(crossServerProj.status).toBe(403);
       expect(await crossServerProj.json()).toEqual({ error: 'forbidden', reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON });
+
+      // Unscoped legacy project key (serverId: null) MUST also be rejected on shared host (single, nested, and mixed batch)
+      for (const unscopedBody of [
+        { scope: 'project', projectKey: 'codedeck', raw: 'UnscopedSingleDenied' },
+        { scope: 'project', projectName: 'codedeck', raw: 'UnscopedNameDenied' },
+        { project: { projectKey: 'codedeck', raw: 'UnscopedNestedDenied' } },
+        { scope: 'sync', projects: { codedeck: { raw: 'UnscopedMixDenied' }, 'srv:srv-1::codedeck': { raw: 'ShouldNotPersistUnscopedMix' } } },
+      ]) {
+        const unscopedRes = await sharedApp.request(VOICE_HOTWORDS_API_PATH, {
+          method: 'PUT',
+          headers: callerHeaders,
+          body: JSON.stringify(unscopedBody),
+        });
+        expect(unscopedRes.status).toBe(403);
+        expect(await unscopedRes.json()).toEqual({ error: 'forbidden', reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON });
+      }
     }
 
-    // Confirm zero partial writes occurred
+    // Confirm zero partial writes occurred (including unscoped key never created)
     const checkAfterRejects = await sharedApp.request(`${VOICE_HOTWORDS_API_PATH}?serverId=srv-1&projectName=codedeck`, {
       headers: cookieHeaders('user-1'),
     });
     expect(checkAfterRejects.status).toBe(200);
     const checkJson = await checkAfterRejects.json() as {
-      record: { user: { raw: string }; shareWithOthers: { enabled: boolean } };
+      record: { user: { raw: string }; shareWithOthers: { enabled: boolean }; projects: Record<string, { raw: string }> };
       project: { raw: string };
     };
     expect(checkJson.record.user.raw).toBe('BrowserSeedUser');
     expect(checkJson.record.shareWithOthers.enabled).toBe(true);
     expect(checkJson.project.raw).toBe('BrowserSeedProj');
+    expect(checkJson.record.projects.codedeck).toBeUndefined();
 
     // Pure local project write on shared host succeeds (both with owner turn-grant and cli_control_enabled)
     const localProj = await sharedApp.request(VOICE_HOTWORDS_API_PATH, {
@@ -810,12 +832,17 @@ describe('/api/voice-hotwords routes and reserved preference key', () => {
     expect(localProj.status).toBe(200);
     expect((await localProj.json() as { project: { raw: string } }).project.raw).toBe('LocalProjectHotword');
 
-    // Interactive browser user continues to have full user/share access
+    // Interactive browser user continues to have full user/share/unscoped access
     const browserUserEdit = await sharedApp.request(VOICE_HOTWORDS_API_PATH, {
       method: 'PUT',
       headers: cookieHeaders('user-1', true),
       body: JSON.stringify({ scope: 'user', raw: 'BrowserUpdatedUser' }),
     });
     expect(browserUserEdit.status).toBe(200);
+    expect((await sharedApp.request(VOICE_HOTWORDS_API_PATH, {
+      method: 'PUT',
+      headers: cookieHeaders('user-1', true),
+      body: JSON.stringify({ scope: 'project', projectKey: 'codedeck', raw: 'BrowserUnscopedOk' }),
+    })).status).toBe(200);
   });
 });

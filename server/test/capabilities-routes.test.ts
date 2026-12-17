@@ -1193,5 +1193,123 @@ describe('capability owner routes', () => {
         idempotencyKey: 'browser-account-install',
       }),
     })).status).toBe(202);
+
+    // 3. Shared-host blob access & upload routes:
+    //    - UPLOAD access requests pass restrictedToLocalServer: true and deny (403) when non-local
+    //    - DOWNLOAD access requests keep normal access (restrictedToLocalServer omitted)
+    //    - PUT /blobs/:versionId enforces restrictedToLocalServer on consume & restrictToLocalServerId on persist
+    vi.clearAllMocks();
+    issueBlobAccessMock.mockResolvedValueOnce(null);
+    const deniedSharedUploadAccess = await sharedApp.request('/api/capabilities/blobs/version-1/access', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-test-auth-server': 'server-1',
+        [SHARED_MACHINE_AUTHORITY_HEADER]: ownerTurnToken,
+      },
+      body: JSON.stringify({ capabilityId: 'capability-1', action: CAPABILITY_BLOB_ACTION.UPLOAD }),
+    });
+    expect(deniedSharedUploadAccess.status).toBe(403);
+    expect(issueBlobAccessMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      ownerUserId: 'owner-1',
+      serverId: 'server-1',
+      capabilityId: 'capability-1',
+      versionId: 'version-1',
+      action: CAPABILITY_BLOB_ACTION.UPLOAD,
+      restrictedToLocalServer: true,
+    }));
+
+    const bytes = Buffer.from('shared-local-pkg');
+    issueBlobAccessMock.mockResolvedValueOnce({
+      action: CAPABILITY_BLOB_ACTION.DOWNLOAD,
+      capabilityId: 'capability-1',
+      versionId: 'version-1',
+      blobDigest: 'c'.repeat(64),
+      maxBytes: bytes.byteLength,
+      expiresAt: 1000,
+      singleUseToken: 'dl-tok',
+    });
+    const allowedSharedDownloadAccess = await sharedApp.request('/api/capabilities/blobs/version-1/access', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-test-auth-server': 'server-1',
+        [SHARED_MACHINE_AUTHORITY_HEADER]: ownerTurnToken,
+      },
+      body: JSON.stringify({ capabilityId: 'capability-1', action: CAPABILITY_BLOB_ACTION.DOWNLOAD }),
+    });
+    expect(allowedSharedDownloadAccess.status).toBe(200);
+    expect(issueBlobAccessMock.mock.calls[1]?.[1]).not.toHaveProperty('restrictedToLocalServer');
+
+    // Pre-issued account upload token rejected at consume time (returns null -> 403, no failPending call)
+    consumeBlobAccessMock.mockResolvedValueOnce(null);
+    const rejectedPreIssuedUpload = await sharedApp.request('/api/capabilities/blobs/version-1', {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-test-auth-server': 'server-1',
+        [SHARED_MACHINE_AUTHORITY_HEADER]: ownerTurnToken,
+        [CAPABILITY_BLOB_TOKEN_HEADER]: 'pre-issued-account-token',
+      },
+      body: bytes,
+    });
+    expect(rejectedPreIssuedUpload.status).toBe(403);
+    expect(consumeBlobAccessMock).toHaveBeenCalledWith(expect.anything(), 'pre-issued-account-token', 'test-key', expect.objectContaining({
+      ownerUserId: 'owner-1',
+      serverId: 'server-1',
+      versionId: 'version-1',
+      action: CAPABILITY_BLOB_ACTION.UPLOAD,
+      restrictedToLocalServer: true,
+    }));
+    expect(persistBlobUploadMock).not.toHaveBeenCalled();
+    expect(failPendingByVersionMock).not.toHaveBeenCalled();
+
+    // If persist detects blocked (race after consume), returns 403 without failing owner's account operation
+    const uploadClaims = {
+      sub: 'owner-1',
+      serverId: 'server-1',
+      capabilityId: 'capability-1',
+      versionId: 'version-1',
+      blobDigest: 'c'.repeat(64),
+      maxBytes: bytes.byteLength,
+    };
+    consumeBlobAccessMock.mockResolvedValueOnce(uploadClaims);
+    persistBlobUploadMock.mockResolvedValueOnce({ stored: false, blocked: true, accountRevision: 8, authorizationOperationIds: [] });
+    const blockedOnPersist = await sharedApp.request('/api/capabilities/blobs/version-1', {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-test-auth-server': 'server-1',
+        [SHARED_MACHINE_AUTHORITY_HEADER]: ownerTurnToken,
+        [CAPABILITY_BLOB_TOKEN_HEADER]: 'raced-token',
+      },
+      body: bytes,
+    });
+    expect(blockedOnPersist.status).toBe(403);
+    expect(persistBlobUploadMock).toHaveBeenCalledWith(expect.anything(), uploadClaims, bytes, { restrictToLocalServerId: 'server-1' });
+    expect(failPendingByVersionMock).not.toHaveBeenCalled();
+    expect(dispatchPendingAuthorizationMock).not.toHaveBeenCalled();
+
+    // Shared host uploading a valid local capability completes and dispatches ONLY returned local operationIds
+    consumeBlobAccessMock.mockResolvedValueOnce(uploadClaims);
+    persistBlobUploadMock.mockResolvedValueOnce({
+      stored: true,
+      accountRevision: 9,
+      authorizationOperationIds: ['op-local-1'],
+    });
+    const allowedSharedLocalUpload = await sharedApp.request('/api/capabilities/blobs/version-1', {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-test-auth-server': 'server-1',
+        [SHARED_MACHINE_AUTHORITY_HEADER]: ownerTurnToken,
+        [CAPABILITY_BLOB_TOKEN_HEADER]: 'valid-local-token',
+      },
+      body: bytes,
+    });
+    expect(allowedSharedLocalUpload.status).toBe(200);
+    expect(persistBlobUploadMock).toHaveBeenLastCalledWith(expect.anything(), uploadClaims, bytes, { restrictToLocalServerId: 'server-1' });
+    expect(dispatchPendingAuthorizationMock).toHaveBeenCalledTimes(1);
+    expect(dispatchPendingAuthorizationMock).toHaveBeenCalledWith('owner-1', expect.anything(), 'op-local-1');
   });
 });

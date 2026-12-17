@@ -5586,9 +5586,11 @@ export class WsBridge {
     ownerUserId: string,
   ): Promise<void> {
     if (!this.capabilityBlobSigningKey) return;
+    const restrictedToLocalServer = await isSharedOrContributedServer(db, this.serverId);
     const pending = await listPendingCapabilityBlobUploads(db, {
       ownerUserId,
       serverId: this.serverId,
+      ...(restrictedToLocalServer ? { restrictedToLocalServer: true } : {}),
     });
     for (const entry of pending) {
       if (this.daemonWs !== socket || this.daemonGeneration !== expectedGeneration) return;
@@ -5600,6 +5602,7 @@ export class WsBridge {
         versionId: entry.versionId,
         action: CAPABILITY_BLOB_ACTION.UPLOAD,
         signingKey: this.capabilityBlobSigningKey,
+        ...(restrictedToLocalServer ? { restrictedToLocalServer: true } : {}),
       });
       if (access) socket.send(JSON.stringify({
         type: CAPABILITY_SYNC_MSG.BLOB_CAPABILITY,
@@ -6122,6 +6125,7 @@ export class WsBridge {
         return true;
       }
       if (activated.pendingBlob && this.capabilityBlobSigningKey) {
+        const restrictedToLocalServer = await isSharedOrContributedServer(db, this.serverId);
         const access = await issueCapabilityBlobAccess(db, {
           ownerUserId,
           serverId: this.serverId,
@@ -6129,6 +6133,7 @@ export class WsBridge {
           versionId: activated.candidate.versionId,
           action: CAPABILITY_BLOB_ACTION.UPLOAD,
           signingKey: this.capabilityBlobSigningKey,
+          ...(restrictedToLocalServer ? { restrictedToLocalServer: true } : {}),
         }).catch((error: unknown) => {
           logger.warn({ error, serverId: this.serverId, operationId }, 'Capability blob upload access failed');
           return null;

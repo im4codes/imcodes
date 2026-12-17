@@ -799,6 +799,7 @@ capabilityRoutes.post('/capabilities/blobs/:versionId/access', requireAuth(), as
   if (!versionId || !capabilityId || !action) {
     return c.json(errorBody(CAPABILITY_ERROR.INVALID_INPUT), 400);
   }
+  const restrictedSharedHost = isRestrictedSharedHostDaemon(authority);
   const access = await issueCapabilityBlobAccess(c.env.DB, {
     ownerUserId,
     serverId,
@@ -806,10 +807,16 @@ capabilityRoutes.post('/capabilities/blobs/:versionId/access', requireAuth(), as
     versionId,
     action,
     signingKey: c.env.JWT_SIGNING_KEY,
+    ...(restrictedSharedHost && action === CAPABILITY_BLOB_ACTION.UPLOAD
+      ? { restrictedToLocalServer: true }
+      : {}),
   });
-  return access
-    ? c.json({ access })
-    : c.json(errorBody(CAPABILITY_ERROR.NOT_FOUND), 404);
+  if (!access) {
+    return restrictedSharedHost && action === CAPABILITY_BLOB_ACTION.UPLOAD
+      ? c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403)
+      : c.json(errorBody(CAPABILITY_ERROR.NOT_FOUND), 404);
+  }
+  return c.json({ access });
 });
 
 capabilityRoutes.put('/capabilities/blobs/:versionId', requireAuth(), async (c) => {
@@ -820,11 +827,13 @@ capabilityRoutes.put('/capabilities/blobs/:versionId', requireAuth(), async (c) 
   const versionId = requiredOpaqueId(c.req.param('versionId'));
   const token = c.req.header(CAPABILITY_BLOB_TOKEN_HEADER)?.trim();
   if (!serverId || !versionId || !token) return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
+  const restrictedSharedHost = isRestrictedSharedHostDaemon(authority);
   const claims = await consumeCapabilityBlobAccess(c.env.DB, token, c.env.JWT_SIGNING_KEY, {
     ownerUserId,
     serverId,
     versionId,
     action: CAPABILITY_BLOB_ACTION.UPLOAD,
+    ...(restrictedSharedHost ? { restrictedToLocalServer: true } : {}),
   });
   if (!claims) return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
   const declaredLength = c.req.header('content-length');
@@ -834,19 +843,26 @@ capabilityRoutes.put('/capabilities/blobs/:versionId', requireAuth(), async (c) 
       capabilityId: claims.capabilityId,
       versionId,
       errorCode: CAPABILITY_ERROR.INTEGRITY_FAILED,
+      ...(restrictedSharedHost ? { restrictToLocalServerId: serverId } : {}),
     });
     return c.json(errorBody(CAPABILITY_ERROR.INTEGRITY_FAILED), 422);
   }
   const content = await readBoundedBinaryBody(c.req.raw.body, claims.maxBytes);
   const persisted = content
-    ? await persistCapabilityBlobUpload(c.env.DB, claims, content)
+    ? await (restrictedSharedHost
+      ? persistCapabilityBlobUpload(c.env.DB, claims, content, { restrictToLocalServerId: serverId })
+      : persistCapabilityBlobUpload(c.env.DB, claims, content))
     : null;
+  if (persisted?.blocked) {
+    return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
+  }
   if (!persisted?.stored) {
     await failCapabilityPendingActivationByVersion(c.env.DB, {
       ownerUserId,
       capabilityId: claims.capabilityId,
       versionId,
       errorCode: CAPABILITY_ERROR.INTEGRITY_FAILED,
+      ...(restrictedSharedHost ? { restrictToLocalServerId: serverId } : {}),
     });
     return c.json(errorBody(CAPABILITY_ERROR.INTEGRITY_FAILED), 422);
   }

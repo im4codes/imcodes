@@ -48,6 +48,7 @@ export async function issueCapabilityBlobAccess(
     versionId: string;
     action: CapabilityBlobAction;
     signingKey: string;
+    restrictedToLocalServer?: boolean;
     now?: number;
   },
 ): Promise<CapabilityBlobAccess | null> {
@@ -115,6 +116,7 @@ export async function consumeCapabilityBlobAccess(
     capabilityId?: string;
     versionId: string;
     action: CapabilityBlobAction;
+    restrictedToLocalServer?: boolean;
   },
 ): Promise<CapabilityBlobClaims | null> {
   const claims = verifyJwt(token, signingKey);
@@ -136,6 +138,19 @@ export async function consumeCapabilityBlobAccess(
     || claims.maxBytes > CAPABILITY_LIMITS.PACKAGE_BYTES
     || typeof claims.exp !== 'number') return null;
   const typed = claims as unknown as CapabilityBlobClaims;
+  if (expected.action === CAPABILITY_BLOB_ACTION.UPLOAD && expected.restrictedToLocalServer) {
+    const metadata = await getCapabilityVersionBlobMetadata(db, {
+      ownerUserId: expected.ownerUserId,
+      serverId: expected.serverId,
+      capabilityId: typed.capabilityId,
+      versionId: typed.versionId,
+      action: CAPABILITY_BLOB_ACTION.UPLOAD,
+      restrictedToLocalServer: true,
+    });
+    if (!metadata || metadata.blobDigest !== typed.blobDigest || metadata.blobByteSize !== typed.maxBytes) {
+      return null;
+    }
+  }
   const consumed = await consumeCapabilityBlobToken(db, {
     jti: typed.jti,
     ownerUserId: expected.ownerUserId,
@@ -152,8 +167,10 @@ export async function persistCapabilityBlobUpload(
   db: Database,
   claims: CapabilityBlobClaims,
   content: Buffer,
+  options?: { restrictToLocalServerId?: string },
 ): Promise<{
   stored: boolean;
+  blocked?: boolean;
   accountRevision: number;
   authorizationOperationIds: string[];
 } | null> {
@@ -164,6 +181,13 @@ export async function persistCapabilityBlobUpload(
     digest: claims.blobDigest,
     byteSize: claims.maxBytes,
     content,
+    ...(options?.restrictToLocalServerId
+      ? {
+          restrictToLocalServerId: options.restrictToLocalServerId,
+          capabilityId: claims.capabilityId,
+          versionId: claims.versionId,
+        }
+      : {}),
   });
 }
 

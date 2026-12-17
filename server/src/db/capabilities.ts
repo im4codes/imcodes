@@ -896,14 +896,25 @@ export async function failCapabilityPendingActivationByVersion(
     capabilityId: string;
     versionId: string;
     errorCode: CapabilityErrorCode;
+    restrictToLocalServerId?: string;
     now?: number;
   },
 ): Promise<CapabilityOperationView | null> {
-  const row = await db.queryOne<{ operation_id: string }>(`
-    SELECT operation_id
-    FROM capability_pending_activations
-    WHERE owner_user_id = $1 AND item_id = $2 AND version_id = $3
-  `, [params.ownerUserId, params.capabilityId, params.versionId]);
+  const row = params.restrictToLocalServerId
+    ? await db.queryOne<{ operation_id: string }>(`
+        SELECT pa.operation_id
+        FROM capability_pending_activations pa
+        JOIN capability_operations co
+          ON co.owner_user_id = pa.owner_user_id AND co.id = pa.operation_id
+        WHERE pa.owner_user_id = $1 AND pa.item_id = $2 AND pa.version_id = $3
+          AND co.request_summary->>'scope' = $4
+          AND co.request_summary->>'targetServerId' = $5
+      `, [params.ownerUserId, params.capabilityId, params.versionId, CAPABILITY_SCOPE.LOCAL, params.restrictToLocalServerId])
+    : await db.queryOne<{ operation_id: string }>(`
+        SELECT operation_id
+        FROM capability_pending_activations
+        WHERE owner_user_id = $1 AND item_id = $2 AND version_id = $3
+      `, [params.ownerUserId, params.capabilityId, params.versionId]);
   return row ? failCapabilityPendingActivation(db, {
     ownerUserId: params.ownerUserId,
     operationId: row.operation_id,
@@ -1937,7 +1948,7 @@ export async function listPendingCapabilityAuthorizations(
 
 export async function listPendingCapabilityBlobUploads(
   db: Database,
-  params: { ownerUserId: string; serverId: string; limit?: number },
+  params: { ownerUserId: string; serverId: string; restrictedToLocalServer?: boolean; limit?: number },
 ): Promise<Array<{ operationId: string; expectedRevision: number; capabilityId: string; versionId: string }>> {
   const rows = await db.query<{
     operation_id: string;
@@ -1954,10 +1965,17 @@ export async function listPendingCapabilityBlobUploads(
      AND cv.item_id = pa.item_id AND cv.id = pa.version_id
     WHERE pa.owner_user_id = $1 AND pa.blob_ready = FALSE AND pa.expires_at > $4
       AND co.state = 'syncing' AND co.request_summary->>'targetServerId' = $2
+      AND ($5::text IS NULL OR co.request_summary->>'scope' = $5)
       AND cv.publication_state = 'pending' AND cv.blob_digest IS NOT NULL
     ORDER BY pa.created_at, pa.operation_id
     LIMIT $3
-  `, [params.ownerUserId, params.serverId, params.limit ?? CAPABILITY_LIMITS.LIST_MAX, Date.now()]);
+  `, [
+    params.ownerUserId,
+    params.serverId,
+    params.limit ?? CAPABILITY_LIMITS.LIST_MAX,
+    Date.now(),
+    params.restrictedToLocalServer ? CAPABILITY_SCOPE.LOCAL : null,
+  ]);
   return rows.map((row) => ({
     operationId: row.operation_id,
     expectedRevision: row.operation_revision,
@@ -3277,6 +3295,7 @@ export async function getCapabilityVersionBlobMetadata(
     capabilityId: string;
     versionId: string;
     action: CapabilityBlobAction;
+    restrictedToLocalServer?: boolean;
   },
 ): Promise<{ blobDigest: string; blobByteSize: number } | null> {
   const row = await db.queryOne<{ blob_digest: string | null; blob_byte_size: number | null }>(`
@@ -3296,6 +3315,7 @@ export async function getCapabilityVersionBlobMetadata(
             AND pa.expires_at > $6
             AND co.state = 'syncing'
             AND co.request_summary->>'targetServerId' = $4
+            AND ($7::text IS NULL OR co.request_summary->>'scope' = $7)
         ))
         OR ($5 = '${CAPABILITY_BLOB_ACTION.DOWNLOAD}' AND EXISTS (
         SELECT 1
@@ -3313,7 +3333,15 @@ export async function getCapabilityVersionBlobMetadata(
           )
         ))
       )
-  `, [params.ownerUserId, params.capabilityId, params.versionId, params.serverId, params.action, Date.now()]);
+  `, [
+    params.ownerUserId,
+    params.capabilityId,
+    params.versionId,
+    params.serverId,
+    params.action,
+    Date.now(),
+    params.restrictedToLocalServer ? CAPABILITY_SCOPE.LOCAL : null,
+  ]);
   return row?.blob_digest && row.blob_byte_size
     ? { blobDigest: row.blob_digest, blobByteSize: row.blob_byte_size }
     : null;
@@ -3349,14 +3377,65 @@ export async function getCapabilityBlob(
 
 export async function storeCapabilityBlobBytes(
   db: Database,
-  params: { ownerUserId: string; digest: string; byteSize: number; content: Buffer; now?: number },
+  params: {
+    ownerUserId: string;
+    digest: string;
+    byteSize: number;
+    content: Buffer;
+    restrictToLocalServerId?: string;
+    capabilityId?: string;
+    versionId?: string;
+    now?: number;
+  },
 ): Promise<{
   stored: boolean;
+  blocked?: boolean;
   accountRevision: number;
   authorizationOperationIds: string[];
 }> {
   const now = params.now ?? Date.now();
   return db.transaction(async (tx) => {
+    if (params.restrictToLocalServerId) {
+      const eligibleLocal = await tx.queryOne<{ operation_id: string }>(`
+        SELECT pa.operation_id
+        FROM capability_pending_activations pa
+        JOIN capability_versions cv
+          ON cv.owner_user_id = pa.owner_user_id
+         AND cv.item_id = pa.item_id
+         AND cv.id = pa.version_id
+        JOIN capability_operations co
+          ON co.owner_user_id = pa.owner_user_id
+         AND co.id = pa.operation_id
+        WHERE pa.owner_user_id = $1
+          AND ($2::text IS NULL OR pa.item_id = $2)
+          AND ($3::text IS NULL OR pa.version_id = $3)
+          AND cv.blob_digest = $4
+          AND cv.publication_state = 'pending'
+          AND co.state = 'syncing'
+          AND co.artifact_digest = cv.artifact_digest
+          AND co.audit_digest = cv.audit_digest
+          AND pa.expires_at > $5
+          AND co.request_summary->>'scope' = $6
+          AND co.request_summary->>'targetServerId' = $7
+        LIMIT 1
+      `, [
+        params.ownerUserId,
+        params.capabilityId ?? null,
+        params.versionId ?? null,
+        params.digest,
+        now,
+        CAPABILITY_SCOPE.LOCAL,
+        params.restrictToLocalServerId,
+      ]);
+      if (!eligibleLocal) {
+        return {
+          stored: false,
+          blocked: true,
+          accountRevision: await currentAccountRevision(tx, params.ownerUserId),
+          authorizationOperationIds: [],
+        };
+      }
+    }
     const row = await tx.queryOne<{ digest: string }>(`
       UPDATE capability_blobs
       SET content = $4, storage_state = 'ready', updated_at = $5
@@ -3387,8 +3466,18 @@ export async function storeCapabilityBlobBytes(
         AND co.artifact_digest = cv.artifact_digest
         AND co.audit_digest = cv.audit_digest
         AND pa.expires_at > $3
+        AND ($4::text IS NULL OR (
+          co.request_summary->>'scope' = $5
+          AND co.request_summary->>'targetServerId' = $4
+        ))
       RETURNING pa.operation_id
-    `, [params.ownerUserId, params.digest, now]);
+    `, [
+      params.ownerUserId,
+      params.digest,
+      now,
+      params.restrictToLocalServerId ?? null,
+      CAPABILITY_SCOPE.LOCAL,
+    ]);
     return {
       stored: true,
       accountRevision: await currentAccountRevision(tx, params.ownerUserId),
