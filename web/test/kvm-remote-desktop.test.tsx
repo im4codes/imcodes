@@ -1081,4 +1081,243 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
     void rerender;
     void queryByText;
   });
+
+  it('presents valid JPEG frames when explicit H.264 is requested, downgrades to MJPEG on UNAVAILABLE/kvm_unavailable, unblocks sole IDR across stale config, and rejects MSD/ATX RPCs on manual reconnect', async () => {
+    // 1) Explicit H.264 request still presents valid image/jpeg frames (mixed viewer / late preview / fallback) and does not let stale async JPEG overwrite newer H.264
+    const drawImage = vi.fn();
+    let releaseSlowBitmap!: (bmp: { width: number; height: number; close: () => void }) => void;
+    const createBitmapMock = vi.fn()
+      .mockResolvedValueOnce({ width: 640, height: 360, close: vi.fn() })
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseSlowBitmap = resolve; }));
+    (globalThis as { createImageBitmap?: unknown }).createImageBitmap = createBitmapMock;
+
+    let releaseConfig1!: (val: { supported: boolean }) => void;
+    let releaseConfig2!: (val: { supported: boolean }) => void;
+    let configCall = 0;
+    const decodeCalls: Array<{ type: string; timestamp: number }> = [];
+    let decoderInit: {
+      output: (frame: { close: () => void; displayWidth?: number; displayHeight?: number }) => void;
+      error: (err: Error) => void;
+    } | null = null;
+    class MockVideoDecoder {
+      static isConfigSupported = vi.fn().mockImplementation(() => {
+        configCall += 1;
+        if (configCall === 1) return new Promise((r) => { releaseConfig1 = r; });
+        return new Promise((r) => { releaseConfig2 = r; });
+      });
+      state = 'configured';
+      constructor(init: typeof decoderInit) { decoderInit = init; }
+      configure() {}
+      decode(chunk: { type: string; timestamp: number }) { decodeCalls.push({ type: chunk.type, timestamp: chunk.timestamp }); }
+      close() { this.state = 'closed'; }
+    }
+    class MockEncodedVideoChunk {
+      constructor(public init: { type: string; timestamp: number; data: Uint8Array }) {}
+      get type() { return this.init.type; }
+      get timestamp() { return this.init.timestamp; }
+    }
+    (globalThis as { VideoDecoder?: unknown }).VideoDecoder = MockVideoDecoder;
+    (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = MockEncodedVideoChunk;
+
+    const canvas = document.createElement('canvas');
+    vi.spyOn(canvas, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+
+    const sockets: FakeWebSocket[] = [];
+    const client = new KvmRemoteDesktopClient({
+      serverId: 'srv_kvm_r2_client',
+      initialCapabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264, KVM_CAPABILITY.MSD, KVM_CAPABILITY.ATX],
+      initialCodec: KVM_VIDEO_CODEC.H264,
+      fetchTicket: async () => `t-${sockets.length}`,
+      createSocket: (url) => {
+        const s = new FakeWebSocket(url);
+        sockets.push(s);
+        return s as unknown as WebSocket;
+      },
+    });
+    client.attachCanvas(canvas);
+    client.start();
+    await waitFor(() => expect(sockets.length).toBe(1));
+    sockets[0]!.triggerOpen();
+
+    // Valid JPEG arrives while requestedCodec === H264 -> MUST present!
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.JPEG,
+      codec: KVM_VIDEO_CODEC.MJPEG,
+      seq: 1,
+      width: 640,
+      height: 360,
+      timestampMs: 100,
+      data: toBase64(new Uint8Array([0xff, 0xd8, 0xff, 0xd9])),
+    });
+    await waitFor(() => expect(client.current().firstFramePresented).toBe(true));
+    expect(drawImage).toHaveBeenCalledTimes(1);
+
+    // Slow JPEG #2 queued, then Gen 1 H.264 IDR starts config, user toggles MJPEG -> H.264, submits ONE sole IDR (no P-frames!)
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.JPEG,
+      codec: KVM_VIDEO_CODEC.MJPEG,
+      seq: 2,
+      width: 640,
+      height: 360,
+      timestampMs: 150,
+      data: toBase64(new Uint8Array([0xff, 0xd8, 0xff, 0xd9])),
+    });
+    // Start Gen 1 H.264 config
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.H264,
+      codec: KVM_VIDEO_CODEC.H264,
+      seq: 3,
+      width: 640,
+      height: 360,
+      keyframe: true,
+      timestampMs: 200,
+      data: toBase64(new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88])),
+    });
+    await waitFor(() => expect(configCall).toBe(1));
+    // Toggle MJPEG -> H264 (bumping playbackGeneration), then send ONE sole IDR
+    client.setRequestedCodec(KVM_VIDEO_CODEC.MJPEG);
+    client.setRequestedCodec(KVM_VIDEO_CODEC.H264);
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.FRAME,
+      mimeType: KVM_FRAME_MIME_TYPE.H264,
+      codec: KVM_VIDEO_CODEC.H264,
+      seq: 4,
+      width: 640,
+      height: 360,
+      keyframe: true,
+      timestampMs: 250,
+      data: toBase64(new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88])),
+    });
+    await waitFor(() => expect(configCall).toBe(2));
+    // Resolve stale Gen 1 config first, then Gen 2 config -> sole IDR must decode!
+    releaseConfig1({ supported: true });
+    releaseConfig2({ supported: true });
+    await waitFor(() => expect(decodeCalls).toHaveLength(1));
+    expect(decodeCalls[0]?.type).toBe('key');
+
+    // Emit H.264 output, then resolve old slow JPEG #2 -> old JPEG must NOT overwrite newer H.264 frame
+    decoderInit!.output({ close: vi.fn(), displayWidth: 640, displayHeight: 360 });
+    expect(drawImage).toHaveBeenCalledTimes(2);
+    releaseSlowBitmap({ width: 640, height: 360, close: vi.fn() });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(drawImage).toHaveBeenCalledTimes(2);
+
+    // 2) Manual reconnect rejects pending MSD & ATX RPCs immediately and updates connectionGeneration
+    const genBefore = client.connectionGeneration();
+    const pendingMsd = client.sendMsdAction({ action: KVM_MSD_ACTION.UPLOAD_URL, url: 'https://example.com/big.iso' });
+    const pendingAtx = client.sendAtxAction(KVM_ATX_ACTION.STATUS);
+    client.reconnect();
+    await expect(pendingMsd).rejects.toThrow(KVM_ERROR.OFFLINE);
+    await expect(pendingAtx).rejects.toThrow(KVM_ERROR.OFFLINE);
+    await waitFor(() => expect(sockets.length).toBe(2));
+    expect(client.connectionGeneration()).toBeGreaterThan(genBefore);
+    sockets[1]!.triggerOpen();
+
+    // 3) UNAVAILABLE / kvm_unavailable with MJPEG-only capabilities downgrades requestedCodec to mjpeg for retry
+    vi.useFakeTimers();
+    try {
+      sockets[1]!.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.UNAVAILABLE,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG],
+        error: KVM_ERROR.KVM_UNAVAILABLE,
+      });
+      expect(client.current().requestedCodec).toBe(KVM_VIDEO_CODEC.MJPEG);
+      await vi.advanceTimersByTimeAsync(1_100);
+      const retryStarts = sockets[1]!.sent.map((r) => JSON.parse(r)).filter((m) => m.type === KVM_MSG.START);
+      expect(retryStarts[retryStarts.length - 1]?.codec).toBe(KVM_VIDEO_CODEC.MJPEG);
+    } finally {
+      vi.useRealTimers();
+    }
+    client.dispose();
+  });
+
+  it('resets stale MSD/ATX busy and error state across manual reconnect in KvmRemoteDesktopView so old rejections never disturb new operations', async () => {
+    let rejectOldMsd!: (err: Error) => void;
+    let resolveNewMsd!: (res: unknown) => void;
+    let msdCall = 0;
+    let connGen = 1;
+    let snapListener: ((s: KvmSnapshot) => void) | undefined;
+    const baseSnap: KvmSnapshot = {
+      connectionState: 'connected',
+      streamState: KVM_STREAM_STATE.STREAMING,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.MSD, KVM_CAPABILITY.ATX],
+      hasLiveCapabilities: true,
+      backend: KVM_BACKEND.KVMD,
+      requestedCodec: KVM_VIDEO_CODEC.MJPEG,
+      width: 800,
+      height: 600,
+      fps: 15,
+      measuredFps: 15,
+      firstFramePresented: true,
+      codecFallbackReason: null,
+      error: null,
+      message: null,
+      reconnectAttempt: 0,
+    };
+
+    const mockClient = {
+      current: () => baseSnap,
+      connectionGeneration: () => connGen,
+      start: vi.fn(),
+      dispose: vi.fn(),
+      attachCanvas: vi.fn(),
+      reconnect: vi.fn(() => {
+        connGen += 1;
+        rejectOldMsd?.(new Error(KVM_ERROR.OFFLINE));
+        snapListener?.({ ...baseSnap, connectionState: 'connecting', firstFramePresented: false });
+      }),
+      setRequestedCodec: vi.fn(),
+      sendMouseMoveAbs: vi.fn(),
+      sendMouseButton: vi.fn(),
+      sendMouseWheel: vi.fn(),
+      sendKey: vi.fn(),
+      sendKeyCombo: vi.fn(),
+      sendTypeText: vi.fn().mockReturnValue(true),
+      sendReleaseAll: vi.fn(),
+      sendMsdAction: vi.fn().mockImplementation(() => {
+        msdCall += 1;
+        if (msdCall === 1) {
+          return new Promise((_res, rej) => { rejectOldMsd = rej; });
+        }
+        return new Promise((res) => { resolveNewMsd = res; });
+      }),
+      sendAtxAction: vi.fn(),
+    } as unknown as KvmRemoteDesktopClient;
+
+    const { getByText, queryByText } = render(
+      h(KvmRemoteDesktopView, {
+        machine: makeKvmMachine({ serverId: 'srv_r2_view_reconn' }),
+        standalone: true,
+        clientFactory: (deps) => {
+          snapListener = deps.onSnapshot;
+          deps.onSnapshot?.(baseSnap);
+          return mockClient;
+        },
+      }),
+    );
+
+    // Open MSD drawer (call 1 stays pending), then click Reconnect -> old RPC rejects, busy/error must stay clean
+    fireEvent.click(getByText('kvm.msd_title'));
+    expect(msdCall).toBe(1);
+    fireEvent.click(getByText('kvm.reconnect'));
+    snapListener?.(baseSnap);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(queryByText(KVM_ERROR.OFFLINE)).toBeNull();
+
+    // Start new MSD refresh on new connection -> stays busy until resolved, then updates cleanly
+    const refreshBtn = getByText('common.refresh') as HTMLButtonElement;
+    fireEvent.click(refreshBtn);
+    expect(refreshBtn.disabled).toBe(true);
+    resolveNewMsd({
+      type: KVM_MSG.MSD,
+      ok: true,
+      result: { storage: { images: ['fresh.iso'] }, drive: { connected: false } },
+    });
+    await waitFor(() => expect(getByText('fresh.iso')).toBeTruthy());
+    expect(refreshBtn.disabled).toBe(false);
+  });
 });

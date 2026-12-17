@@ -831,4 +831,119 @@ describe('WsBridge AIKVM integration', () => {
       expect(replacementDaemonWs.parsed().some((m) => m.type === KVM_MSG.START)).toBe(true);
     });
   });
+
+  it('drops warm-cache queued HID on Edge replacement, enforces cold-cache (>5s) HID auth order, and keeps STOP/renegotiate cleanup paths working when pendingWsRequests is full', async () => {
+    vi.useFakeTimers();
+    try {
+      const serverId = 'srv-kvm-r2-p0-12';
+      const { db } = makeControlledDb(serverId, { ownerId: 'owner-1', execEnabled: true, shares: {} });
+      const daemonSent: Array<{ msg: Record<string, unknown>; gen: number }> = [];
+      const browserSent = new Map<MockWs, Array<Record<string, unknown>>>();
+      let generation = 1;
+      let daemonUp = true;
+      let sendAllowed = true;
+      let releaseAuth!: () => void;
+      let authPromise: Promise<void> = Promise.resolve();
+
+      const router = new KvmRouter({
+        serverId: () => serverId,
+        database: () => db,
+        daemonAvailable: () => daemonUp,
+        daemonSupportsKvm: () => true,
+        daemonCapabilities: () => [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID, KVM_CAPABILITY.MSD, KVM_CAPABILITY.ATX],
+        daemonGeneration: () => generation,
+        sendDaemon: (msg, gen) => {
+          if (!sendAllowed || gen !== generation) return false;
+          daemonSent.push({ msg, gen });
+          return true;
+        },
+        sendBrowser: (ws, msg) => {
+          const sock = ws as unknown as MockWs;
+          const list = browserSent.get(sock) ?? [];
+          list.push(msg);
+          browserSent.set(sock, list);
+        },
+        authorizeKvmAction: async (_userId, msgType) => {
+          if (msgType === KVM_MSG.HID) {
+            await authPromise;
+          }
+          return { allowed: true };
+        },
+      });
+      router.setDaemonGeneration(generation);
+
+      const ws = new MockWs();
+      await router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v-warm', requestId: 'req-start-warm' });
+      expect(router.activeViewerCount()).toBe(1);
+
+      // 1) Warm-cache queued HID: queue move1 + move2 behind an active auth/lane, replace Edge before move2 executes -> move2 must NEVER hit gen 2
+      authPromise = new Promise<void>((r) => { releaseAuth = r; });
+      // Advance 6s so move1 enters auth wait, queue move2 behind it in socketLanes, then replace Edge while move1 is awaiting
+      await vi.advanceTimersByTimeAsync(6_000);
+      const pColdMove = router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.HID, event: KVM_HID_EVENT.MOUSE_MOVE_ABS, x: 0.1, y: 0.1, requestId: 'h-cold' });
+      const pWarmQueued = router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.HID, event: KVM_HID_EVENT.MOUSE_MOVE_ABS, x: 0.9, y: 0.9, requestId: 'h-warm-queued' });
+      generation = 2;
+      router.setDaemonGeneration(2);
+      releaseAuth();
+      await Promise.all([pColdMove, pWarmQueued]);
+      expect(daemonSent.some((d) => d.gen === 2 && d.msg.type === KVM_MSG.HID)).toBe(false);
+
+      // Re-subscribe on gen 2, verify warm cache works in-gen AND cold cache (>5s) preserves move -> press -> release order
+      await router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v-gen2', requestId: 'req-start-g2' });
+      daemonSent.length = 0;
+      await vi.advanceTimersByTimeAsync(6_000);
+      authPromise = new Promise<void>((r) => { releaseAuth = r; });
+      const pMove = router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.HID, event: KVM_HID_EVENT.MOUSE_MOVE_ABS, x: 0.4, y: 0.4 });
+      const pDown = router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.HID, event: KVM_HID_EVENT.MOUSE_BUTTON, button: 'left', state: 'pressed' });
+      const pUp = router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.HID, event: KVM_HID_EVENT.MOUSE_BUTTON, button: 'left', state: 'released' });
+      releaseAuth();
+      await Promise.all([pMove, pDown, pUp]);
+      expect(daemonSent.filter((d) => d.msg.type === KVM_MSG.HID).map((d) => `${d.msg.event}:${d.msg.state ?? ''}`)).toEqual([
+        `${KVM_HID_EVENT.MOUSE_MOVE_ABS}:`,
+        `${KVM_HID_EVENT.MOUSE_BUTTON}:pressed`,
+        `${KVM_HID_EVENT.MOUSE_BUTTON}:released`,
+      ]);
+
+      // 2) Renegotiate START fails sendDaemon -> existing viewer route must NOT be deleted so dropSocket still stops Edge
+      sendAllowed = false;
+      await router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v-gen2', codec: KVM_VIDEO_CODEC.MJPEG, requestId: 'req-reneg-fail' });
+      expect(router.activeViewerCount()).toBe(1);
+      sendAllowed = true;
+
+      // 3) Fill pendingWsRequests to MAX_PENDING_WS_REQUESTS (256), then verify renegotiate START fails RATE_LIMITED without losing route AND STOP still forwards kvm.stop!
+      const fillerWs = new MockWs();
+      for (let i = 0; i < KVM_LIMITS.MAX_PENDING_WS_REQUESTS; i += 1) {
+        await router.handleBrowser(fillerWs as never, 'owner-1', {
+          type: KVM_MSG.ATX,
+          action: KVM_ATX_ACTION.STATUS,
+          requestId: `fill-${i}`,
+        });
+      }
+      daemonSent.length = 0;
+      await router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v-gen2', codec: KVM_VIDEO_CODEC.MJPEG, requestId: 'req-reneg-full' });
+      expect(browserSent.get(ws)?.some((m) => m.requestId === 'req-reneg-full' && m.error === KVM_ERROR.RATE_LIMITED)).toBe(true);
+      expect(router.activeViewerCount()).toBe(1);
+
+      await router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.STOP, viewerId: 'v-gen2', requestId: 'req-stop-full' });
+      expect(router.activeViewerCount()).toBe(0);
+      expect(daemonSent.some((d) => d.msg.type === KVM_MSG.STOP)).toBe(true);
+
+      // Verify dropSocket stops an existing viewer even if pending map is full after failed renegotiation
+      await router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.ATX, action: KVM_ATX_ACTION.STATUS, requestId: 'reclaim-slot' });
+      // Free 1 slot via daemon response so we can start a fresh viewer, then refill slot and verify dropSocket stops Edge
+      const atxReq = daemonSent.find((d) => d.msg.type === KVM_MSG.ATX);
+      if (atxReq) {
+        router.handleDaemon({ type: KVM_MSG.ATX, action: KVM_ATX_ACTION.STATUS, ok: true, requestId: atxReq.msg.requestId }, 2);
+      }
+      router.dropSocket(fillerWs as never);
+      await router.handleBrowser(ws as never, 'owner-1', { type: KVM_MSG.START, viewerId: 'v-drop-check', requestId: 'req-drop-check' });
+      expect(router.activeViewerCount()).toBe(1);
+      daemonSent.length = 0;
+      router.dropSocket(ws as never);
+      expect(router.activeViewerCount()).toBe(0);
+      expect(daemonSent.some((d) => d.msg.type === KVM_MSG.STOP)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

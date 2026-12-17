@@ -288,6 +288,8 @@ export function KvmRemoteDesktopView({
   const ringDragRef = useRef<{ pointerId: number; startX: number; startY: number; moved: boolean; longPressTimer: ReturnType<typeof setTimeout> | null; firedRight: boolean } | null>(null);
   const virtualMouseDragRef = useRef<{ pointerId: number; lastX: number; lastY: number } | null>(null);
   const activeMousePointersRef = useRef(new Map<number, KvmMouseButton>());
+  const msdOpSeqRef = useRef(0);
+  const atxOpSeqRef = useRef(0);
 
   const fullscreen = useFullscreen(panelRef);
   const liveCaps = useMemo(
@@ -378,6 +380,12 @@ export function KvmRemoteDesktopView({
 
   useEffect(() => {
     if (!surfaceOperable) {
+      msdOpSeqRef.current += 1;
+      atxOpSeqRef.current += 1;
+      setMsdBusy(false);
+      setAtxBusy(false);
+      setMsdError(null);
+      setAtxError(null);
       setAtxMenuOpen(false);
       setAtxConfirmAction(null);
       setQuickInputOpen(false);
@@ -448,12 +456,18 @@ export function KvmRemoteDesktopView({
     if (!client || !msdAllowedByDevice) return;
     const expectedServerId = machine.serverId;
     const expectedConnGen = client.connectionGeneration?.() ?? 0;
+    const opSeq = ++msdOpSeqRef.current;
     setMsdBusy(true);
     setMsdError(null);
     setMsdErrorCode(null);
     try {
       const res = await client.sendMsdAction({ action: KVM_MSD_ACTION.LIST });
-      if (clientRef.current !== client || machine.serverId !== expectedServerId || (client.connectionGeneration?.() ?? 0) !== expectedConnGen) {
+      if (
+        msdOpSeqRef.current !== opSeq
+        || clientRef.current !== client
+        || machine.serverId !== expectedServerId
+        || (client.connectionGeneration?.() ?? 0) !== expectedConnGen
+      ) {
         return;
       }
       if (res.ok) {
@@ -465,11 +479,21 @@ export function KvmRemoteDesktopView({
           : (res.message ?? res.error ?? t('kvm.msd_failed')));
       }
     } catch (err) {
-      if (clientRef.current === client && machine.serverId === expectedServerId) {
+      if (
+        msdOpSeqRef.current === opSeq
+        && clientRef.current === client
+        && machine.serverId === expectedServerId
+        && (client.connectionGeneration?.() ?? 0) === expectedConnGen
+      ) {
         setMsdError(err instanceof Error ? err.message : t('kvm.msd_failed'));
       }
     } finally {
-      if (clientRef.current === client && machine.serverId === expectedServerId) {
+      if (
+        msdOpSeqRef.current === opSeq
+        && clientRef.current === client
+        && machine.serverId === expectedServerId
+        && (client.connectionGeneration?.() ?? 0) === expectedConnGen
+      ) {
         setMsdBusy(false);
       }
     }
@@ -485,12 +509,18 @@ export function KvmRemoteDesktopView({
     if (!client || !msdAllowedByDevice) return;
     const expectedServerId = machine.serverId;
     const expectedConnGen = client.connectionGeneration?.() ?? 0;
+    const opSeq = ++msdOpSeqRef.current;
     setMsdBusy(true);
     setMsdError(null);
     setMsdErrorCode(null);
     try {
       const res = await client.sendMsdAction(params);
-      if (clientRef.current !== client || machine.serverId !== expectedServerId || (client.connectionGeneration?.() ?? 0) !== expectedConnGen) {
+      if (
+        msdOpSeqRef.current !== opSeq
+        || clientRef.current !== client
+        || machine.serverId !== expectedServerId
+        || (client.connectionGeneration?.() ?? 0) !== expectedConnGen
+      ) {
         return;
       }
       if (res.ok) {
@@ -510,11 +540,21 @@ export function KvmRemoteDesktopView({
           : (res.message ?? res.error ?? t('kvm.msd_failed')));
       }
     } catch (err) {
-      if (clientRef.current === client && machine.serverId === expectedServerId) {
+      if (
+        msdOpSeqRef.current === opSeq
+        && clientRef.current === client
+        && machine.serverId === expectedServerId
+        && (client.connectionGeneration?.() ?? 0) === expectedConnGen
+      ) {
         setMsdError(err instanceof Error ? err.message : t('kvm.msd_failed'));
       }
     } finally {
-      if (clientRef.current === client && machine.serverId === expectedServerId) {
+      if (
+        msdOpSeqRef.current === opSeq
+        && clientRef.current === client
+        && machine.serverId === expectedServerId
+        && (client.connectionGeneration?.() ?? 0) === expectedConnGen
+      ) {
         setMsdBusy(false);
       }
     }
@@ -525,21 +565,37 @@ export function KvmRemoteDesktopView({
     if (!client || !surfaceOperable || !atxAllowedByDevice) return;
     const expectedServerId = machine.serverId;
     const expectedConnGen = client.connectionGeneration?.() ?? 0;
+    const opSeq = ++atxOpSeqRef.current;
     setAtxBusy(true);
     setAtxError(null);
     try {
       const res = await client.sendAtxAction(KVM_ATX_ACTION.STATUS);
-      if (clientRef.current !== client || machine.serverId !== expectedServerId || (client.connectionGeneration?.() ?? 0) !== expectedConnGen) {
+      if (
+        atxOpSeqRef.current !== opSeq
+        || clientRef.current !== client
+        || machine.serverId !== expectedServerId
+        || (client.connectionGeneration?.() ?? 0) !== expectedConnGen
+      ) {
         return;
       }
       if (res.ok) setAtxState(parseKvmAtxState(res.result));
       else setAtxError(res.message ?? res.error ?? t('kvm.atx_failed'));
     } catch (err) {
-      if (clientRef.current === client && machine.serverId === expectedServerId) {
+      if (
+        atxOpSeqRef.current === opSeq
+        && clientRef.current === client
+        && machine.serverId === expectedServerId
+        && (client.connectionGeneration?.() ?? 0) === expectedConnGen
+      ) {
         setAtxError(err instanceof Error ? err.message : t('kvm.atx_failed'));
       }
     } finally {
-      if (clientRef.current === client && machine.serverId === expectedServerId) {
+      if (
+        atxOpSeqRef.current === opSeq
+        && clientRef.current === client
+        && machine.serverId === expectedServerId
+        && (client.connectionGeneration?.() ?? 0) === expectedConnGen
+      ) {
         setAtxBusy(false);
       }
     }
@@ -551,12 +607,18 @@ export function KvmRemoteDesktopView({
     if (client.current().connectionState !== 'connected') return;
     const expectedServerId = machine.serverId;
     const expectedConnGen = client.connectionGeneration?.() ?? 0;
+    const opSeq = ++atxOpSeqRef.current;
     setAtxBusy(true);
     setAtxError(null);
     setAtxConfirmAction(null);
     try {
       const res = await client.sendAtxAction(action);
-      if (clientRef.current !== client || machine.serverId !== expectedServerId || (client.connectionGeneration?.() ?? 0) !== expectedConnGen) {
+      if (
+        atxOpSeqRef.current !== opSeq
+        || clientRef.current !== client
+        || machine.serverId !== expectedServerId
+        || (client.connectionGeneration?.() ?? 0) !== expectedConnGen
+      ) {
         return;
       }
       if (res.ok) {
@@ -566,11 +628,21 @@ export function KvmRemoteDesktopView({
         setAtxError(res.message ?? res.error ?? t('kvm.atx_failed'));
       }
     } catch (err) {
-      if (clientRef.current === client && machine.serverId === expectedServerId) {
+      if (
+        atxOpSeqRef.current === opSeq
+        && clientRef.current === client
+        && machine.serverId === expectedServerId
+        && (client.connectionGeneration?.() ?? 0) === expectedConnGen
+      ) {
         setAtxError(err instanceof Error ? err.message : t('kvm.atx_failed'));
       }
     } finally {
-      if (clientRef.current === client && machine.serverId === expectedServerId) {
+      if (
+        atxOpSeqRef.current === opSeq
+        && clientRef.current === client
+        && machine.serverId === expectedServerId
+        && (client.connectionGeneration?.() ?? 0) === expectedConnGen
+      ) {
         setAtxBusy(false);
       }
     }
@@ -1062,7 +1134,15 @@ export function KvmRemoteDesktopView({
             <button
               type="button"
               class="remote-desktop-files-trigger"
-              onClick={() => clientRef.current?.reconnect()}
+              onClick={() => {
+                msdOpSeqRef.current += 1;
+                atxOpSeqRef.current += 1;
+                setMsdBusy(false);
+                setAtxBusy(false);
+                setMsdError(null);
+                setAtxError(null);
+                clientRef.current?.reconnect();
+              }}
             >{t('kvm.reconnect')}</button>
 
             <span class="kvm-telemetry-pill" data-testid="kvm-telemetry">
