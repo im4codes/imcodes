@@ -412,11 +412,23 @@ describe('computer use protocol', () => {
     expect(validateComputerUseArguments('get_app_state', { maxDepth: 0 })).toMatchObject({ ok: false, error: 'invalid_maxDepth' });
 
     const overview = computerUseDocs('overview');
+    const workflow = computerUseDocs('workflow');
     const tools = computerUseDocs('tools');
     expect(overview).toContain('machines=');
     expect(overview).toContain('AXUIElement');
     expect(overview).toContain('ComputerUseRecipeV1');
     expect(tools).toContain('maxConcurrency');
     expect(tools).toContain('continueOnError');
+
+    for (const field of ['element_index', 'from_x', 'from_y', 'to_x', 'to_y', 'returnStateAfter', 'returnSnapshotAfter']) {
+      expect(tools).toContain(field);
+    }
+    expect(tools).toContain('{ app, element_index }');
+    expect(tools).toContain('{ app, element_index, value }');
+    expect(tools).toContain('machines: ["<nodeId1>", "<nodeId2>"]');
+    expect(tools).toContain('browser_wait_for');
+    expect(workflow).toContain('list_apps({}) -> accessibility_tree({ app })');
+    expect(workflow).toContain('machines: ["<nodeId1>", "<nodeId2>"]');
+    expect(workflow).toContain('browser_wait_for');
   });
 });

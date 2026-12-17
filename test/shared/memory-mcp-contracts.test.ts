@@ -251,6 +251,13 @@ describe('memory MCP shared contracts', () => {
     expect(ocu).toContain('get_app_state');
     expect(ocu).toContain('browser_snapshot');
     expect(ocu).toContain('computer_use_docs');
+    expect(ocu).toContain('action_batch/browser_batch');
+    expect(ocu).toContain('machines=[...]');
+    const ocuArgsDesc = (MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL].inputSchema.properties?.arguments as { description?: string } | undefined)?.description;
+    expect(ocuArgsDesc).toContain('element_index');
+    expect(ocuArgsDesc).toContain('from_x');
+    expect(ocuArgsDesc).toContain('to_x');
+    expect(ocuArgsDesc).toContain('steps:[{tool,arguments}]');
     const docsDesc = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS].description;
     expect(docsDesc).toContain('overview');
     expect(docsDesc).toContain('safety');
