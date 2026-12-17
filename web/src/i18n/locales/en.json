@@ -1733,7 +1733,6 @@
     "agent_type": "Agent type",
     "agent_flavor_cli": "CLI: native interface for users who prefer the original UI. Chat mode does not support streaming.",
     "agent_flavor_sdk": "SDK: supports streaming and uses a simpler UI.",
-    "qwen_provider_hint": "Need third-party Coding Plan support? Choose Claude Code SDK.",
     "qwen_provider_selected_hint": "The selected SDK can use Anthropic-compatible third-party Coding Plan providers through the API Provider presets below.",
     "custom_provider_sdk": "Custom provider SDK",
     "custom_provider_sdk_help": "Use the Codex SDK transport as the compatibility layer, then choose an API Provider preset below.",

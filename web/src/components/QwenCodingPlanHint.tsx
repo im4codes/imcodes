@@ -7,6 +7,8 @@ interface Props {
 export function QwenCodingPlanHint({ selected }: Props) {
   const { t } = useTranslation();
 
+  if (!selected) return null;
+
   return (
     <div
       style={{
@@ -20,12 +22,7 @@ export function QwenCodingPlanHint({ selected }: Props) {
         color: "var(--light-info, #bfdbfe)",
       }}
     >
-      <div>{t("new_session.qwen_provider_hint")}</div>
-      {selected && (
-        <div style={{ marginTop: 6, color: "var(--light-text, #dbeafe)" }}>
-          {t("new_session.qwen_provider_selected_hint")}
-        </div>
-      )}
+      <div>{t("new_session.qwen_provider_selected_hint")}</div>
     </div>
   );
 }

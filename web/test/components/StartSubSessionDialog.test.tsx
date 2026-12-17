@@ -167,7 +167,7 @@ describe('StartSubSessionDialog', () => {
       expect(cliBtn.style.display).toBe('none');
       expect(cliBtn.disabled).toBe(true);
     }
-    expect(screen.getByText('qwen_provider_hint')).toBeDefined();
+    expect(screen.queryByText('qwen_provider_hint')).toBeNull();
   });
 
   it('can reuse the launcher for a supervision pool without exposing unsupported session types', () => {

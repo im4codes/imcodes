@@ -221,7 +221,7 @@ describe('NewSessionDialog', () => {
       .map((el) => el.getAttribute('data-agent-type'));
     expect(sdkButtons.slice(0, 2)).toEqual([AGY_SDK_PROVIDER_ID, 'codex-sdk']);
     expect(screen.getByText('agent_flavor_sdk')).toBeDefined();
-    expect(screen.getByText('qwen_provider_hint')).toBeDefined();
+    expect(screen.queryByText('qwen_provider_hint')).toBeNull();
   });
 
   it('cancel button calls onClose', () => {
