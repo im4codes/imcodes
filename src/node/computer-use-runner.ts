@@ -560,13 +560,18 @@ export async function probeMacosLsappinfoForegroundForTest(opts: {
     prefixArgs = ['asuser', String(uid), MACOS_LSAPPINFO_PATH];
   }
 
+  const remFrontNow = opts.deadlineMs - Date.now();
+  if (remFrontNow <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
   const frontOut = await execFn(
     prefixCmd,
     [...prefixArgs, 'front'],
-    Math.min(MACOS_LSAPPINFO_PROBE_TIMEOUT_MS, remFront),
+    Math.min(MACOS_LSAPPINFO_PROBE_TIMEOUT_MS, remFrontNow),
     opts.signal,
   );
   throwIfSignalAborted(opts.signal);
+  if (opts.deadlineMs - Date.now() <= 0) {
+    throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+  }
   if (frontOut.error) return null;
   const asn = frontOut.stdout.trim();
   if (!asn || /[\s\0]/u.test(asn) || !asn.startsWith('ASN:')) {
@@ -582,6 +587,9 @@ export async function probeMacosLsappinfoForegroundForTest(opts: {
     opts.signal,
   );
   throwIfSignalAborted(opts.signal);
+  if (opts.deadlineMs - Date.now() <= 0) {
+    throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+  }
   if (infoOut.error) return null;
   return parseMacosLsappinfoForegroundForTest(infoOut.stdout);
 }

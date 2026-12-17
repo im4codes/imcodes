@@ -6836,18 +6836,8 @@ impl BrowserController {
             completed_steps += 1;
         }
 
-        let (summary_text, mut truncated) = serialize_bounded_batch_summary(
-            !stopped_early,
-            stopped_early,
-            stop_reason.as_deref(),
-            completed_steps,
-            total_steps,
-            failed_step_index,
-            None,
-            Some(&eval_outputs),
-            COMPUTER_USE_MAX_TEXT_BYTES,
-        );
-        let mut content = vec![json!({ "type": "text", "text": summary_text })];
+        let mut extra_content: Vec<Value> = Vec::new();
+        let mut snap_truncated = false;
 
         if return_snapshot_after
             && !cancelled
@@ -6860,14 +6850,33 @@ impl BrowserController {
                 _ = wait_cancel_changed(cancel_rx) => Err(()),
             };
             if let Ok(Ok(snap)) = snap_res {
-                truncated |= snap.truncated;
-                content.extend(snap.content);
+                snap_truncated |= snap.truncated;
+                extra_content = snap.content;
             } else if snap_res.is_err() {
                 cancelled = true;
+                if !stopped_early {
+                    stop_reason = Some("authority_revoked".to_string());
+                }
             }
         }
 
-        if stopped_early {
+        let is_failure = stopped_early || cancelled;
+        let (summary_text, mut truncated) = serialize_bounded_batch_summary(
+            !is_failure,
+            is_failure,
+            stop_reason.as_deref(),
+            completed_steps,
+            total_steps,
+            failed_step_index,
+            None,
+            Some(&eval_outputs),
+            COMPUTER_USE_MAX_TEXT_BYTES,
+        );
+        truncated |= snap_truncated;
+        let mut content = vec![json!({ "type": "text", "text": summary_text })];
+        content.extend(extra_content);
+
+        if is_failure {
             let err = stop_reason.unwrap_or_else(|| "browser_batch_stopped_early".to_string());
             (
                 ComputerUseResultPayload::failure_with_content(
@@ -6898,17 +6907,32 @@ async fn sleep_with_deadline_and_cancel(
         return Err(BatchWaitAbort::Cancelled);
     }
     let rem = remaining_until(deadline);
-    if rem < dur {
-        tokio::select! {
-            _ = tokio::time::sleep(rem) => Err(BatchWaitAbort::Deadline),
-            _ = wait_cancel_changed(cancel_rx) => Err(BatchWaitAbort::Cancelled),
+    if rem.is_zero() || rem < dur {
+        if !rem.is_zero() {
+            let deadline_at = tokio::time::Instant::from_std(deadline);
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline_at) => {}
+                _ = wait_cancel_changed(cancel_rx) => return Err(BatchWaitAbort::Cancelled),
+            }
         }
-    } else {
-        tokio::select! {
-            _ = tokio::time::sleep(dur) => Ok(()),
-            _ = wait_cancel_changed(cancel_rx) => Err(BatchWaitAbort::Cancelled),
-        }
+        return if cancel_rx.has_changed().unwrap_or(false) {
+            Err(BatchWaitAbort::Cancelled)
+        } else {
+            Err(BatchWaitAbort::Deadline)
+        };
     }
+    let wake_at = tokio::time::Instant::now() + dur;
+    tokio::select! {
+        _ = tokio::time::sleep_until(wake_at) => {}
+        _ = wait_cancel_changed(cancel_rx) => return Err(BatchWaitAbort::Cancelled),
+    }
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return Err(BatchWaitAbort::Cancelled);
+    }
+    if remaining_until(deadline).is_zero() {
+        return Err(BatchWaitAbort::Deadline);
+    }
+    Ok(())
 }
 
 fn remaining_until(deadline: Instant) -> Duration {
@@ -12690,22 +12714,25 @@ async fn run_ocu_action_batch(
                     }
                 }
                 Err((err, broken)) => {
-                    if err == "authority_revoked" {
-                        return Err(err);
-                    }
                     client_broken |= broken;
+                    if err == "authority_revoked" {
+                        cancelled = true;
+                        if !stopped_early {
+                            stop_reason = Some("authority_revoked".to_string());
+                        }
+                    }
                 }
                 _ => {}
             }
         }
-        if !client_broken && remaining_until(deadline) > Duration::from_millis(100) {
+        if !cancelled && !client_broken && remaining_until(deadline) > Duration::from_millis(100) {
             let target_app = latest_ctx.app.as_deref().or(batch_app);
             let state_res = tokio::select! {
-                res = fetch_trailing_app_state(client, target_app, args, deadline) => res,
-                _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+                res = fetch_trailing_app_state(client, target_app, args, deadline) => Ok(res),
+                _ = wait_cancel_changed(cancel_rx) => Err(()),
             };
             match state_res {
-                Ok(raw_state) => {
+                Ok(Ok(raw_state)) => {
                     if latest_ctx.window_title.is_none() || !stopped_early {
                         let parsed_post = parse_foreground_from_app_state(&extract_mcp_text(&raw_state));
                         if parsed_post.app.is_some() {
@@ -12717,16 +12744,47 @@ async fn run_ocu_action_batch(
                     }
                     post_state_raw = Some(raw_state);
                 }
-                Err(_) => {
+                Ok(Err(_)) => {
                     client_broken = true;
+                }
+                Err(()) => {
+                    cancelled = true;
+                    client_broken = true;
+                    if !stopped_early {
+                        stop_reason = Some("authority_revoked".to_string());
+                    }
                 }
             }
         }
     }
 
+    let mut extra_content: Vec<Value> = Vec::new();
+    let mut state_truncated = false;
+    if !cancelled {
+        if let Some(raw_state) = post_state_raw {
+            let mut norm_args = args.clone();
+            if return_state_after == "snapshot" {
+                norm_args.insert("includeImage".to_string(), json!(true));
+            }
+            norm_args.insert("includeState".to_string(), json!(true));
+            let mut state_payload = normalize_ocu_result("get_app_state", &norm_args, &raw_state);
+            compress_desktop_images_if_needed(&mut state_payload, &norm_args, deadline, cancel_rx).await;
+            if cancel_rx.has_changed().unwrap_or(false) {
+                cancelled = true;
+                if !stopped_early {
+                    stop_reason = Some("authority_revoked".to_string());
+                }
+            } else if state_payload.ok {
+                state_truncated |= state_payload.truncated;
+                extra_content = state_payload.content;
+            }
+        }
+    }
+
+    let is_failure = stopped_early || cancelled;
     let (summary_text, mut truncated) = serialize_bounded_batch_summary(
-        !stopped_early,
-        stopped_early,
+        !is_failure,
+        is_failure,
         stop_reason.as_deref(),
         completed_steps,
         total_steps,
@@ -12735,23 +12793,11 @@ async fn run_ocu_action_batch(
         None,
         COMPUTER_USE_MAX_TEXT_BYTES,
     );
+    truncated |= state_truncated;
     let mut content = vec![json!({ "type": "text", "text": summary_text })];
+    content.extend(extra_content);
 
-    if let Some(raw_state) = post_state_raw {
-        let mut norm_args = args.clone();
-        if return_state_after == "snapshot" {
-            norm_args.insert("includeImage".to_string(), json!(true));
-        }
-        norm_args.insert("includeState".to_string(), json!(true));
-        let mut state_payload = normalize_ocu_result("get_app_state", &norm_args, &raw_state);
-        compress_desktop_images_if_needed(&mut state_payload, &norm_args, deadline, cancel_rx).await;
-        if state_payload.ok {
-            truncated |= state_payload.truncated;
-            content.extend(state_payload.content);
-        }
-    }
-
-    if stopped_early {
+    if is_failure {
         let err = stop_reason.unwrap_or_else(|| "action_batch_stopped_early".to_string());
         Ok((
             ComputerUseResultPayload::failure_with_content(err, timed_out, content, truncated),
@@ -23456,5 +23502,156 @@ done
         let snap_after = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
         assert_eq!(snap_after["ok"], false);
         assert_eq!(snap_after["error"], "browser_session_not_open");
+    }
+
+    #[tokio::test]
+    async fn sleep_with_deadline_and_cancel_rejects_expired_wakeup_and_browser_trailing_snapshot_cancel_fails_preserving_steps() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        // 1. sleep_with_deadline_and_cancel when dur == rem must return Deadline upon waking at/after deadline
+        let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
+        let dl = Instant::now() + Duration::from_millis(40);
+        let wait_res = sleep_with_deadline_and_cancel(Duration::from_millis(40), dl, &mut cancel_rx).await;
+        assert!(matches!(wait_res, Err(BatchWaitAbort::Deadline)));
+
+        // 2. browser_batch: all steps finish, cancel fires during delayed trailing snapshot ->
+        //    must return ok=false error="authority_revoked" with completedSteps=1, failedStepIndex=null, and clean up session
+        let snap_started = Arc::new(tokio::sync::Notify::new());
+        let snap_started_srv = Arc::clone(&snap_started);
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_ep = format!("ws://{ws_addr}/devtools/page/bb-snap-cancel");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = ws_listener.accept().await {
+                let notify = Arc::clone(&snap_started_srv);
+                tokio::spawn(async move {
+                    let mut ws = accept_async(stream).await.unwrap();
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let Message::Text(txt) = msg {
+                            let req: Value = serde_json::from_str(&txt).unwrap();
+                            let id = req["id"].as_u64().unwrap();
+                            let method = req["method"].as_str().unwrap_or("");
+                            if method == "Page.navigate" {
+                                let _ = ws.send(Message::Text(json!({ "id": id, "result": { "frameId": "f1" } }).to_string().into())).await;
+                                let _ = ws.send(Message::Text(json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1 } }).to_string().into())).await;
+                                continue;
+                            }
+                            let expr = req["params"]["expression"].as_str().unwrap_or("");
+                            if method == "Runtime.evaluate" && expr.contains("visibleText") && expr.contains("elements") {
+                                notify.notify_one();
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                continue;
+                            }
+                            let reply = if method == "Runtime.evaluate" && expr == "navigator.userAgent" {
+                                json!({ "id": id, "result": { "result": { "value": "Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36" } } })
+                            } else if method == "Runtime.evaluate" && expr == "location.href" {
+                                json!({ "id": id, "result": { "result": { "value": "about:blank" } } })
+                            } else if method == "Runtime.evaluate" {
+                                json!({ "id": id, "result": { "result": { "value": true } } })
+                            } else {
+                                json!({ "id": id, "result": {} })
+                            };
+                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                        }
+                    }
+                });
+            }
+        });
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_base = format!("http://{}", http_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = http_listener.accept().await {
+                let ws_ep = ws_ep.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/json/version") {
+                        json!({ "User-Agent": "HeadlessChrome/130.0.0.0" })
+                    } else {
+                        json!({ "webSocketDebuggerUrl": ws_ep })
+                    };
+                    let body_str = serde_json::to_string(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_open_tx, open_auth_rx) = watch::channel(true);
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_snap_cancel_open",
+                "tool": "browser_open",
+                "arguments": { "cdpEndpoint": http_base, "url": "https://snap-cancel.test/", "returnSnapshotAfter": false },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            open_auth_rx,
+        )
+        .await;
+        let open_res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(open_res["ok"], true, "{open_res}");
+
+        let (_bb_tx, bb_auth_rx) = watch::channel(true);
+        let mgr_bb = Arc::clone(&mgr);
+        let tx_bb = out_tx.clone();
+        let handle = tokio::spawn(async move {
+            mgr_bb
+                .dispatch(
+                    json!({
+                        "type": "computer.use",
+                        "correlationId": "corr_snap_cancel_batch",
+                        "tool": "browser_batch",
+                        "arguments": {
+                            "returnSnapshotAfter": true,
+                            "steps": [{ "tool": "browser_click", "arguments": { "selector": "#s0" } }]
+                        },
+                        "timeoutMs": 5000
+                    }),
+                    tx_bb,
+                    bb_auth_rx,
+                )
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), snap_started.notified()).await.unwrap();
+        let next_cancel = mgr.cancel_tx.borrow().wrapping_add(1);
+        let _ = mgr.cancel_tx.send(next_cancel);
+        handle.await.unwrap();
+
+        let snap_cancel_res = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(snap_cancel_res["ok"], false, "{snap_cancel_res}");
+        assert_eq!(snap_cancel_res["error"], "authority_revoked", "{snap_cancel_res}");
+        let summary: Value = serde_json::from_str(snap_cancel_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary["completedSteps"], 1, "{summary}");
+        assert_eq!(summary["totalSteps"], 1, "{summary}");
+        assert!(summary["failedStepIndex"].is_null(), "must not fabricate failedStepIndex: {summary}");
+
+        let (_after_tx, after_auth_rx) = watch::channel(true);
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_snap_cancel_after",
+                "tool": "browser_snapshot",
+                "arguments": {},
+                "timeoutMs": 2000
+            }),
+            out_tx.clone(),
+            after_auth_rx,
+        )
+        .await;
+        let after_res = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(after_res["ok"], false);
+        assert_eq!(after_res["error"], "browser_session_not_open");
     }
 }

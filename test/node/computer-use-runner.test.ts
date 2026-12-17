@@ -2701,6 +2701,39 @@ done
       resolveAquaUid: () => new Promise(() => {}),
       execText: async () => ({ stdout: '', stderr: '', timedOut: false }),
     })).rejects.toThrow('aborted');
+
+    // Recomputes remaining front budget after UID lookup and rejects if UID lookup consumed the batch deadline
+    let frontCalledAfterExpiredUid = false;
+    await expect(probeMacosLsappinfoForegroundForTest({
+      deadlineMs: Date.now() + 45,
+      isRoot: () => true,
+      resolveAquaUid: async () => {
+        await new Promise((r) => setTimeout(r, 70));
+        return 501;
+      },
+      execText: async () => {
+        frontCalledAfterExpiredUid = true;
+        return { stdout: 'ASN:0x0-0x1:\n', stderr: '', timedOut: false };
+      },
+    })).rejects.toThrow('deadline_exceeded');
+    expect(frontCalledAfterExpiredUid).toBe(false);
+
+    const postUidTimeouts: number[] = [];
+    const tightCtx = await probeMacosLsappinfoForegroundForTest({
+      deadlineMs: Date.now() + 260,
+      isRoot: () => true,
+      resolveAquaUid: async () => {
+        await new Promise((r) => setTimeout(r, 110));
+        return 501;
+      },
+      execText: async (_file, args, timeoutMs) => {
+        postUidTimeouts.push(timeoutMs);
+        if (args.includes('front')) return { stdout: 'ASN:0x0-0x1b01b:\n', stderr: '', timedOut: false };
+        return { stdout: '"LSDisplayName"="Safari" "bundleID"="com.apple.Safari"', stderr: '', timedOut: false };
+      },
+    });
+    expect(tightCtx).toEqual({ app: 'Safari', appId: 'com.apple.Safari' });
+    expect(postUidTimeouts[0]).toBeLessThanOrEqual(170);
   });
 
   it.skipIf(process.platform !== 'linux')('executes stepDelayMs and delayBeforeMs before action_batch foreground probes, tightens get_app_state probe, and supports browser_batch delays', async () => {
