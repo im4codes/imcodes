@@ -3411,20 +3411,20 @@ exit 0
       if (url.endsWith('release-artifacts-manifest.json')) {
         return { ok: true, arrayBuffer: async () => Buffer.from(JSON.stringify(manifestDoc)) };
       }
-      if (url.endsWith('daemon-runtime/daemon-runtime-darwin-arm64.tar.gz')) {
+      if (/\/(dev|master)\/daemon-runtime-darwin-arm64.tar.gz$/.test(url)) {
         if (!transientFailedOnce) {
           transientFailedOnce = true;
           return { ok: false, status: 503 };
         }
         return makeStreamingResponse(armPkg.bytes);
       }
-      if (url.endsWith('daemon-runtime/daemon-runtime-darwin-x64.tar.gz')) {
+      if (/\/(dev|master)\/daemon-runtime-darwin-x64.tar.gz$/.test(url)) {
         return makeStreamingResponse(x64Pkg.bytes);
       }
-      if (url.endsWith('daemon-runtime/daemon-runtime-win32-x64.zip')) {
+      if (/\/(dev|master)\/daemon-runtime-win32-x64.zip$/.test(url)) {
         return makeStreamingResponse(winPkg.bytes);
       }
-      if (url.endsWith('daemon-runtime/daemon-runtime-linux-x64.tar.gz')) {
+      if (/\/(dev|master)\/daemon-runtime-linux-x64.tar.gz$/.test(url)) {
         return makeStreamingResponse(linPkg.bytes);
       }
       return { ok: false, status: 404 };
@@ -3448,7 +3448,7 @@ exit 0
     expect(existsSync(join(darwinOut, '.darwin-arm64.tar.gz.tmp'))).toBe(false);
     expect(existsSync(join(darwinOut, '.darwin-x64.tar.gz.tmp'))).toBe(false);
     expect(seenUrls).toContain('https://dl.im.codes/custom/prefix/dev/release-artifacts-manifest.json');
-    expect(seenUrls).toContain('https://dl.im.codes/custom/prefix/dev/daemon-runtime/daemon-runtime-darwin-arm64.tar.gz');
+    expect(seenUrls).toContain('https://dl.im.codes/custom/prefix/dev/daemon-runtime-darwin-arm64.tar.gz');
 
     const winOut = join(work, 'out-win32');
     const winRes = await fetchVerifiedDaemonRuntimeFromR2({

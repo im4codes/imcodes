@@ -1946,7 +1946,9 @@ export async function fetchVerifiedDaemonRuntimeFromR2({
       throw new Error(`Invalid checksum metadata for manifest key ${key}`);
     }
 
-    const archiveUrl = `${channelBaseUrl}/${relPath}`;
+    // R2 stores release assets flat under `<channel>/<assetFilename>`; `relativePath` is only the
+    // CI-local staging path (e.g. `daemon-runtime/<file>`), so it must not be used to build the URL.
+    const archiveUrl = `${channelBaseUrl}/${validateSafeArtifactFilename(entry.assetFilename ?? basename(relPath))}`;
     const tmpArchivePath = join(absOutDir, `.${spec.target}.${targetMeta.archiveFormat}.tmp`);
     const extractDir = join(absOutDir, spec.target);
     try {
