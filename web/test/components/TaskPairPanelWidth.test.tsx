@@ -41,16 +41,16 @@ afterEach(() => {
 describe('desktop pair panel width', () => {
   it('drags left to grow, writes only on release and remembers across server/session remounts', () => {
     const view = mount(); const handle = separator(view.container);
-    expect(width(view.container)).toBe('300px');
+    expect(width(view.container)).toBe('240px');
     pointer(handle, 'pointerdown', 900); pointer(window, 'pointermove', 700);
-    expect(width(view.container)).toBe('500px'); expect(localStorage.getItem(TASK_PAIR_PANEL_WIDTH_KEY)).toBeNull();
+    expect(width(view.container)).toBe('440px'); expect(localStorage.getItem(TASK_PAIR_PANEL_WIDTH_KEY)).toBeNull();
     pointer(window, 'pointerup', 700);
-    expect(localStorage.getItem(TASK_PAIR_PANEL_WIDTH_KEY)).toBe('500');
-    cleanup(); const restored = mount(); expect(width(restored.container)).toBe('500px');
+    expect(localStorage.getItem(TASK_PAIR_PANEL_WIDTH_KEY)).toBe('440');
+    cleanup(); const restored = mount(); expect(width(restored.container)).toBe('440px');
     fireEvent.click(restored.container.querySelector('.task-pair-status-toggle')!);
     expect(separator(restored.container)).toBeNull(); expect(width(restored.container)).toBe('');
     fireEvent.click(restored.container.querySelector('.task-pair-status-toggle')!);
-    expect(width(restored.container)).toBe('500px');
+    expect(width(restored.container)).toBe('440px');
   });
   it('a click without dragging does not overwrite a temporarily clamped preference', () => {
     localStorage.setItem(TASK_PAIR_PANEL_WIDTH_KEY, '700'); available = 500; const view = mount();
@@ -70,24 +70,24 @@ describe('desktop pair panel width', () => {
   });
   it.each(['pointercancel', 'lostpointercapture', 'blur'])('cancels %s without persisting and ignores another pointer', (kind) => {
     const view = mount(); const handle = separator(view.container);
-    pointer(handle, 'pointerdown', 900); pointer(window, 'pointermove', 700, 2); expect(width(view.container)).toBe('300px');
-    pointer(window, 'pointermove', 700); expect(width(view.container)).toBe('500px');
+    pointer(handle, 'pointerdown', 900); pointer(window, 'pointermove', 700, 2); expect(width(view.container)).toBe('240px');
+    pointer(window, 'pointermove', 700); expect(width(view.container)).toBe('440px');
     if (kind === 'blur') act(() => { window.dispatchEvent(new Event('blur')); });
     else pointer(kind === 'lostpointercapture' ? handle : window, kind, 700);
-    expect(width(view.container)).toBe('300px'); pointer(window, 'pointerup', 600);
+    expect(width(view.container)).toBe('240px'); pointer(window, 'pointerup', 600);
     expect(localStorage.getItem(TASK_PAIR_PANEL_WIDTH_KEY)).toBeNull();
   });
   it('cleans a drag on unmount and works when storage is unavailable', () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('blocked'); });
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked'); });
     const view = mount(); pointer(separator(view.container), 'pointerdown', 900); pointer(window, 'pointerup', 700);
-    expect(width(view.container)).toBe('500px'); pointer(separator(view.container), 'pointerdown', 700);
+    expect(width(view.container)).toBe('440px'); pointer(separator(view.container), 'pointerdown', 700);
     view.unmount(); pointer(window, 'pointermove', 500); pointer(window, 'pointerup', 500);
     expect(document.querySelector('[role="separator"]')).toBeNull();
   });
   it('shares committed widths locally and handles storage events, not per-server preferences', () => {
     const a = mount(); const b = mount(); fireEvent.keyDown(separator(a.container), { key: 'ArrowLeft' });
-    expect(width(a.container)).toBe('324px'); expect(width(b.container)).toBe('324px');
+    expect(width(a.container)).toBe('264px'); expect(width(b.container)).toBe('264px');
     localStorage.setItem(TASK_PAIR_PANEL_WIDTH_KEY, '450');
     act(() => { window.dispatchEvent(new StorageEvent('storage', { key: TASK_PAIR_PANEL_WIDTH_KEY })); });
     expect(width(a.container)).toBe('450px'); expect(width(b.container)).toBe('450px');
@@ -100,14 +100,14 @@ describe('desktop pair panel width', () => {
     expect(separator(view.container)).toBeNull(); expect(width(view.container)).toBe(''); expect(localStorage.getItem(TASK_PAIR_PANEL_WIDTH_KEY)).toBe('700');
   });
   it.each(['', 'garbage', 'null', 'Infinity', '-10', '0'])('safely defaults invalid storage %j', (raw) => {
-    localStorage.setItem(TASK_PAIR_PANEL_WIDTH_KEY, raw); expect(readTaskPairPanelWidth()).toBe(300);
+    localStorage.setItem(TASK_PAIR_PANEL_WIDTH_KEY, raw); expect(readTaskPairPanelWidth()).toBe(240);
   });
   it.each([false, true])('caps sub/split windows at 40%% and keeps their local preference separate (split=%s)', (split) => {
     localStorage.setItem(TASK_PAIR_PANEL_WIDTH_KEY, '700');
     const main = mount(); const child = mount(true, split);
     if (!separator(child.container)) fireEvent.click(child.container.querySelector('.task-pair-status-toggle')!);
     expect(width(main.container)).toBe('700px');
-    expect(width(child.container)).toBe('300px');
+    expect(width(child.container)).toBe('240px');
     fireEvent.keyDown(separator(child.container), { key: 'End' });
     expect(width(child.container)).toBe('512px'); expect(width(main.container)).toBe('700px');
     expect(localStorage.getItem(TASK_PAIR_PANEL_WIDTH_KEY)).toBe('700');

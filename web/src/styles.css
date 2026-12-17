@@ -73,7 +73,7 @@ html {
      own width and every sibling's reserved space (.chat-view padding-right,
      .chat-pinned-last-sent margin-right, .chat-scroll-btn right) can never
      drift apart again. */
-  --task-pair-panel-width: 300px;
+  --task-pair-panel-width: 240px;
   /* Team progress needs readable topics/status while remaining much narrower
      than the existing sidebar or a floating panel. */
   --team-discussion-rail-width: clamp(184px, calc(var(--imcodes-ui-vw, 100vw) * 0.17), 220px);
@@ -25898,7 +25898,7 @@ button.quick-agent-delegation-preset.active {
 }
 .chat-main > .task-pair-status-panel.is-overlay:not(.is-collapsed) {
   top: 40px; right: 8px; bottom: auto; height: auto; max-height: calc(100% - 48px);
-  width: min(var(--task-pair-panel-width, 300px), calc(100% - 16px)); max-width: calc(100% - 16px);
+  width: min(var(--task-pair-panel-width, 240px), calc(100% - 16px)); max-width: calc(100% - 16px);
   z-index: 20; overflow: hidden;
   border: 1px solid var(--status-info-border, var(--chrome-accent)); border-radius: 10px;
   box-shadow: 0 8px 28px color-mix(in srgb, #000 35%, transparent);
@@ -26098,7 +26098,7 @@ button.quick-agent-delegation-preset.active {
   right: 0;
   bottom: 0;
   left: auto;
-  width: min(var(--task-pair-panel-width, 360px), 46vw);
+  width: min(var(--task-pair-panel-width, 240px), 46vw);
   max-width: 46vw;
   height: auto;
   max-height: none;
@@ -26113,17 +26113,17 @@ button.quick-agent-delegation-preset.active {
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-view,
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .chat-titlebar > .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-region > .chat-view,
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .chat-titlebar > .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-view {
-  padding-right: calc(min(var(--task-pair-panel-width, 360px), 46vw) + 12px);
+  padding-right: calc(min(var(--task-pair-panel-width, 240px), 46vw) + 12px);
 }
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-pinned-last-sent,
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .chat-titlebar > .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-pinned-last-sent {
-  margin-right: calc(min(var(--task-pair-panel-width, 360px), 46vw) + 12px);
+  margin-right: calc(min(var(--task-pair-panel-width, 240px), 46vw) + 12px);
 }
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-region > .chat-scroll-btn,
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-btn,
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .chat-titlebar > .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-region > .chat-scroll-btn,
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .chat-titlebar > .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-btn {
-  right: min(calc(min(var(--task-pair-panel-width, 360px), 46vw) + 12px), max(12px, calc(100% - 48px)));
+  right: min(calc(min(var(--task-pair-panel-width, 240px), 46vw) + 12px), max(12px, calc(100% - 48px)));
 }
 .task-pair-status-group { margin: 0 0 6px; }
 .task-pair-status-group h4 { display: flex; align-items: center; gap: 5px; margin: 6px 0 0; padding-top: 3px; border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; opacity: .78; }

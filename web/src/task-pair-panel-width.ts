@@ -5,8 +5,8 @@ import type { RefObject } from 'preact';
 import { TASK_PAIR_STATUS_PANEL_WIDTH_STORAGE_KEY as TASK_PAIR_PANEL_WIDTH_KEY, TASK_PAIR_STATUS_PANEL_SECONDARY_WIDTH_STORAGE_KEY } from '@shared/task-pair.js';
 export { TASK_PAIR_PANEL_WIDTH_KEY };
 const WIDTH_VAR = '--task-pair-panel-width';
-const DEFAULT_WIDTH = 300;
 const MIN_WIDTH = 240;
+const DEFAULT_WIDTH = MIN_WIDTH;
 const MAX_WIDTH = 720;
 
 export function taskPairPanelWidthBounds(available: number, secondary = false) {
