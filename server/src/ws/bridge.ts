@@ -852,6 +852,7 @@ import {
 } from '../db/tab-sharing.js';
 import { evaluateSharedCommandRateLimit } from '../share/share-rate-limit.js';
 import {
+  ADMIN_OR_OWNER_REQUIRED_REASON,
   SHARE_BROWSER_COMMANDS,
   SHARE_DISCUSSION_EVENTS,
   rawSubSessionIdFromDisplayName,
@@ -866,6 +867,21 @@ import type { QueueSnapshot } from '../../../shared/transport-queue-types.js';
 
 const AUTH_TIMEOUT_MS = 5000;
 const MAX_QUEUE_SIZE = 100;
+
+const STANDARD_GROUP_MEMBER_FORBIDDEN_COMMANDS: ReadonlySet<string> = new Set([
+  SHARE_BROWSER_COMMANDS.SESSION_START,
+  SHARE_BROWSER_COMMANDS.SESSION_STOP,
+  SHARE_BROWSER_COMMANDS.SESSION_RESTART,
+  'session.rename',
+  'session.relabel',
+  DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
+]);
+
+const STANDARD_GROUP_MEMBER_ALLOWED_SUBSESSION_READ_COMMANDS: ReadonlySet<string> = new Set([
+  SHARE_BROWSER_COMMANDS.SUBSESSION_LIST,
+  'subsession.read_response',
+  'subsession.detect_shells',
+]);
 export const DAEMON_QUEUE_MAX_SIZE = MAX_QUEUE_SIZE;
 export const DAEMON_DEFERRED_AUTO_BOOTSTRAP_MAX_SIZE = 200;
 export type AutoBootstrapStartOutcome = 'sent' | 'queued' | 'rejected';
@@ -3957,6 +3973,8 @@ export class WsBridge {
   private controlledTargetBrowserSockets = new Set<WebSocket>();
   /** Non-owner standard FULL sockets admitted via machine-group membership. */
   private standardGroupBrowserSockets = new Set<WebSocket>();
+  /** Resolved team role for each standard-group socket ('admin' | 'member'). */
+  private standardGroupBrowserRoles = new Map<WebSocket, 'admin' | 'member'>();
   private readonly controlledBrowserReads: ControlledBrowserReadGate;
   /** browser socket → live share-scoped authorization state */
   private browserShareStates = new Map<WebSocket, ShareScopedSocketState>();
@@ -10138,7 +10156,22 @@ export class WsBridge {
         }
         continue;
       }
-      if (access) continue;
+      if (access) {
+        if (access.kind === 'standard') {
+          for (const entry of candidates) {
+            if (entry.userId !== uid) continue;
+            if (this.browserUserIds.get(entry.ws) !== uid) continue;
+            if (access.role === 'owner') {
+              this.standardGroupBrowserSockets.delete(entry.ws);
+              this.standardGroupBrowserRoles.delete(entry.ws);
+            } else if (access.role === 'admin' || access.role === 'member') {
+              this.standardGroupBrowserSockets.add(entry.ws);
+              this.standardGroupBrowserRoles.set(entry.ws, access.role);
+            }
+          }
+        }
+        continue;
+      }
       for (const entry of candidates) {
         if (entry.userId !== uid) continue;
         if (this.browserUserIds.get(entry.ws) !== uid) continue;
@@ -10302,6 +10335,7 @@ export class WsBridge {
     sessionEpoch = 0,
     standardGroupAuthorized = false,
     companion?: CompanionCredentialRecord,
+    standardGroupRole?: 'admin' | 'member',
   ): void {
     if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED || this.daemonOwnerUserId === ANONYMOUS_USER_ID) {
       try { ws.close(1008, 'server_unclaimed'); } catch { /* ignore */ }
@@ -10328,6 +10362,7 @@ export class WsBridge {
     }
     if (isStandardGroupSocket) {
       this.standardGroupBrowserSockets.add(ws);
+      this.standardGroupBrowserRoles.set(ws, standardGroupRole === 'admin' ? 'admin' : 'member');
     }
     if (controlledTarget) {
       this.controlledTargetBrowserSockets.add(ws);
@@ -10797,6 +10832,15 @@ export class WsBridge {
           originalType: browserMessageType,
           requestId: msg.requestId,
         }));
+        return;
+      }
+
+      if (
+        this.isStandardGroupMemberBrowserSocket(ws)
+        && this.isStandardGroupMemberForbiddenCommand(browserMessageType)
+      ) {
+        logger.warn({ serverId: this.serverId, type: browserMessageType }, 'Team member attempted admin/owner-only command — rejected');
+        this.rejectStandardGroupMemberCommand(ws, msg);
         return;
       }
 
@@ -16496,6 +16540,7 @@ export class WsBridge {
     this.browserCompanionProvenance.delete(ws);
     this.controlledTargetBrowserSockets.delete(ws);
     this.standardGroupBrowserSockets.delete(ws);
+    this.standardGroupBrowserRoles.delete(ws);
     this.controlledBrowserReads.remove(ws);
     this.browserShareStates.delete(ws);
     this.syncShareSweepRegistration();
@@ -21644,6 +21689,43 @@ export class WsBridge {
       || type.startsWith('capability.')
       || type.startsWith(AGENT_SKILLS_MESSAGE_PREFIX)
       || type.startsWith(AGENT_MCP_MESSAGE_PREFIX);
+  }
+
+  private isStandardGroupMemberBrowserSocket(ws: WebSocket): boolean {
+    return this.standardGroupBrowserSockets.has(ws)
+      && this.standardGroupBrowserRoles.get(ws) !== 'admin';
+  }
+
+  private isStandardGroupMemberForbiddenCommand(type: string): boolean {
+    if (STANDARD_GROUP_MEMBER_FORBIDDEN_COMMANDS.has(type)) return true;
+    if (type.startsWith('subsession.') && !STANDARD_GROUP_MEMBER_ALLOWED_SUBSESSION_READ_COMMANDS.has(type)) {
+      return true;
+    }
+    return false;
+  }
+
+  private rejectStandardGroupMemberCommand(ws: WebSocket, msg: Record<string, unknown>): void {
+    const sessionName = commandSessionName(msg);
+    const commandId = typeof msg.commandId === 'string' ? msg.commandId.trim() : '';
+    if (commandId) {
+      safeSend(ws, JSON.stringify({
+        type: MSG_COMMAND_ACK,
+        commandId,
+        ...(sessionName ? { session: sessionName, sessionName } : {}),
+        status: 'error',
+        error: ADMIN_OR_OWNER_REQUIRED_REASON,
+      }));
+      return;
+    }
+    safeSend(ws, JSON.stringify({
+      type: 'error',
+      code: ADMIN_OR_OWNER_REQUIRED_REASON,
+      reason: ADMIN_OR_OWNER_REQUIRED_REASON,
+      error: ADMIN_OR_OWNER_REQUIRED_REASON,
+      originalType: msg.type,
+      ...(typeof msg.requestId === 'string' ? { requestId: msg.requestId } : {}),
+      ...(sessionName ? { session: sessionName, sessionName } : {}),
+    }));
   }
 
   requestTimelineHistory(params: {

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import { ASK_ANSWER_COMMAND, ASK_ANSWER_MAX_BYTES } from '../../shared/ask-answer.js';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
+import { ADMIN_OR_OWNER_REQUIRED_REASON } from '../../shared/tab-sharing.js';
 import {
   SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
@@ -3705,5 +3706,134 @@ describe('session-mgmt persistence routes', () => {
       'running',
       'brain',
     );
+  });
+
+  it('denies team member (403 admin_or_owner_required) across all session PATCH routes while preserving owner, admin, and share participant behavior', async () => {
+    const validSupervisionBody = {
+      supervision: {
+        mode: 'off',
+        backend: 'codex-sdk',
+        model: 'gpt-5.6-sol',
+        timeoutMs: 30_000,
+        promptVersion: 'supervision_decision_v1',
+        maxAutoContinueStreak: 3,
+        maxAutoContinueTotal: 10,
+      },
+    };
+    const app = await buildApp();
+
+    const patchCases = [
+      {
+        path: '/api/server/srv-1/sessions/deck_proj_brain/supervision',
+        body: validSupervisionBody,
+      },
+      {
+        path: '/api/server/srv-1/sessions/deck_proj_brain',
+        body: { label: 'Updated Label' },
+      },
+      {
+        path: '/api/server/srv-1/sessions/deck_proj_brain/rename',
+        body: { name: 'renamed-proj' },
+      },
+      {
+        path: '/api/server/srv-1/sessions/deck_proj_brain/label',
+        body: { label: 'Updated Label' },
+      },
+    ];
+
+    // 1. Ordinary team member is rejected on every PATCH route with zero DB mutations or daemon relays
+    for (const testCase of patchCases) {
+      vi.clearAllMocks();
+      mockGetDbSessionByName.mockResolvedValue({
+        name: 'deck_proj_brain',
+        role: 'brain',
+        agent_type: 'codex-sdk',
+        transport_config: null,
+      });
+      mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+        membership: 'member',
+        actor: { kind: 'server-member', effectiveActorRole: 'server-member' },
+      });
+
+      const res = await app.request(testCase.path, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(testCase.body),
+      });
+
+      expect(res.status, testCase.path).toBe(403);
+      await expect(res.json()).resolves.toEqual({
+        error: 'forbidden',
+        reason: ADMIN_OR_OWNER_REQUIRED_REASON,
+      });
+      expect(mockUpdateSession).not.toHaveBeenCalled();
+      expect(mockUpdateSubSession).not.toHaveBeenCalled();
+      expect(sendToDaemonMock).not.toHaveBeenCalled();
+    }
+
+    // 2. Team admin and owner continue to succeed on every PATCH route
+    for (const membership of ['admin', 'owner'] as const) {
+      for (const testCase of patchCases) {
+        vi.clearAllMocks();
+        mockGetDbSessionByName.mockResolvedValue({
+          name: 'deck_proj_brain',
+          role: 'brain',
+          agent_type: 'codex-sdk',
+          transport_config: null,
+        });
+        mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+          membership,
+          actor: { kind: 'server-member', effectiveActorRole: 'server-manager' },
+        });
+
+        const res = await app.request(testCase.path, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(testCase.body),
+        });
+
+        expect(res.status, `${membership} ${testCase.path}`).toBe(200);
+        expect(sendToDaemonMock).toHaveBeenCalledTimes(1);
+      }
+    }
+
+    // 3. Whole-server and concrete-session share participants retain existing behavior
+    const serverCoverage = {
+      target: { kind: 'server', serverId: 'srv-1' },
+      effectiveRole: 'participant',
+      serverParticipantAuthority: true,
+      historyCutoffAt: 0,
+      nextCoverageRecheckAt: null,
+      coveringShareIds: ['share-srv'],
+      primaryShareId: 'share-srv',
+      authorizedAt: 1_000,
+    };
+    for (const testCase of patchCases) {
+      vi.clearAllMocks();
+      mockGetDbSessionByName.mockResolvedValue({
+        name: 'deck_proj_brain',
+        role: 'brain',
+        agent_type: 'codex-sdk',
+        transport_config: null,
+      });
+      mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+        membership: 'none',
+        actor: {
+          kind: 'share',
+          effectiveActorRole: 'participant',
+          coverage: serverCoverage,
+        },
+        shareProvenance: 'server',
+      });
+
+      const res = await app.request(testCase.path, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(testCase.body),
+      });
+
+      expect(res.status, `share-participant ${testCase.path}`).toBe(200);
+      expect(sendToDaemonMock).toHaveBeenCalledTimes(1);
+    }
   });
 });

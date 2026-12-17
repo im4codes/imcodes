@@ -87,7 +87,7 @@ import {
   type SessionGroupCloneErrorCode,
 } from '../../../shared/session-group-clone.js';
 import { GIT_REMOTE_CLONE_CAPABILITY_V1 } from '../../../shared/git-remote-url.js';
-import { shareCancelDispatchDenial } from '../../../shared/tab-sharing.js';
+import { ADMIN_OR_OWNER_REQUIRED_REASON, shareCancelDispatchDenial } from '../../../shared/tab-sharing.js';
 import {
   OWNER_MACHINE_AUTHORITY_FIELD,
   SHARED_MACHINE_AUTHORITY_FIELD,
@@ -264,6 +264,32 @@ async function resolveDaemonOrAdminMemberPersistAccess(
   return { ok: true };
 }
 
+function isServerManagerMemberAccess(access: HttpShareAccess): boolean {
+  if (access.actor.kind !== 'server-member') return false;
+  if (access.membership === 'owner' || access.membership === 'admin') return true;
+  if (access.membership === 'member' || access.membership === 'none') return false;
+  return access.actor.effectiveActorRole === 'server-manager';
+}
+
+function checkCoveredSessionManagerOrParticipantAccess(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string; keyId?: string } }>,
+  access: HttpShareAccess,
+): Response | null {
+  if (access.actor.kind === 'none') {
+    return c.json({ error: 'forbidden', reason: 'not_authorized_for_server' }, 403);
+  }
+  if (access.actor.kind === 'share') {
+    if (access.actor.effectiveActorRole !== 'participant') {
+      return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
+    }
+    return null;
+  }
+  if (!isServerManagerMemberAccess(access)) {
+    return c.json({ error: 'forbidden', reason: ADMIN_OR_OWNER_REQUIRED_REASON }, 403);
+  }
+  return null;
+}
+
 /** PUT /api/server/:id/sessions/:name — upsert a session record (daemon → DB) */
 sessionMgmtRoutes.put('/:id/sessions/:name', async (c) => {
   const userId = c.get('userId' as never) as string;
@@ -367,10 +393,8 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/label', async (c) => {
   const target = shareTargetFromSessionName(serverId, sessionName);
   if (!target || target.kind === 'server') return c.json({ error: 'invalid_session' }, 400);
   const access = await resolveHttpShareAccessForCoveredSession(c.env.DB, { serverId, userId, target });
-  if (access.actor.kind === 'none') return c.json({ error: 'forbidden', reason: 'not_authorized_for_server' }, 403);
-  if (access.actor.kind === 'share' && access.actor.effectiveActorRole !== 'participant') {
-    return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
-  }
+  const denied = checkCoveredSessionManagerOrParticipantAccess(c, access);
+  if (denied) return denied;
 
   let body: { label?: string | null };
   try {
@@ -443,17 +467,8 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/supervision', async (c) => {
     : undefined;
 
   const access = await resolveHttpShareAccessForCoveredSession(c.env.DB, { serverId, userId, target });
-  if (access.actor.kind === 'none') {
-    return c.json({ error: 'forbidden', reason: 'not_authorized_for_server' }, 403);
-  }
-
-  // Both participant classes may control supervision for the covered session;
-  // viewers may not. Their configuration authority diverges below: a concrete
-  // session share is mode-only, while a whole-server participant follows the
-  // owner path. The Brain-only rule remains independent.
-  if (access.actor.kind === 'share' && access.actor.effectiveActorRole !== 'participant') {
-    return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
-  }
+  const denied = checkCoveredSessionManagerOrParticipantAccess(c, access);
+  if (denied) return denied;
 
   let row;
   let agentType: string;
@@ -1447,10 +1462,8 @@ sessionMgmtRoutes.patch('/:id/sessions/:name', async (c) => {
   const target = shareTargetFromSessionName(serverId, sessionName);
   if (!target || target.kind === 'server') return c.json({ error: 'invalid_session' }, 400);
   const access = await resolveHttpShareAccessForCoveredSession(c.env.DB, { serverId, userId, target });
-  if (access.actor.kind === 'none') return c.json({ error: 'forbidden', reason: 'not_authorized_for_server' }, 403);
-  if (access.actor.kind === 'share' && access.actor.effectiveActorRole !== 'participant') {
-    return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
-  }
+  const denied = checkCoveredSessionManagerOrParticipantAccess(c, access);
+  if (denied) return denied;
 
   let body: {
     label?: string | null;
@@ -1673,10 +1686,8 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/rename', async (c) => {
   const target = shareTargetFromSessionName(serverId, sessionName);
   if (!target || target.kind === 'server') return c.json({ error: 'invalid_session' }, 400);
   const access = await resolveHttpShareAccessForCoveredSession(c.env.DB, { serverId, userId, target });
-  if (access.actor.kind === 'none') return c.json({ error: 'forbidden', reason: 'not_authorized_for_server' }, 403);
-  if (access.actor.kind === 'share' && access.actor.effectiveActorRole !== 'participant') {
-    return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
-  }
+  const denied = checkCoveredSessionManagerOrParticipantAccess(c, access);
+  if (denied) return denied;
 
   let body: { name?: string };
   try {

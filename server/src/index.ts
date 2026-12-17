@@ -1979,7 +1979,11 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
       if (companionRecord && getAccountRevocationPodEpoch() !== authAccountPodEpoch) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
       }
-      const standardGroupAuthorized = websocketAccess.kind === 'standard' && websocketAccess.role !== 'owner';
+      const standardGroupRole: 'admin' | 'member' | undefined = websocketAccess.kind === 'standard'
+        && (websocketAccess.role === 'admin' || websocketAccess.role === 'member')
+        ? websocketAccess.role
+        : undefined;
+      const standardGroupAuthorized = standardGroupRole !== undefined;
 
       if (!WsBridge.find(serverId)?.isDaemonConnected()) {
         daemonPodRebalancer.requestDaemonRebalance(serverId, env.DB);
@@ -2006,6 +2010,7 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
           sessionsValidAfter,
           standardGroupAuthorized,
           companionRecord,
+          standardGroupRole,
         );
       });
     }

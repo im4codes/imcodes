@@ -131,6 +131,8 @@ export const SHARE_DENIAL_REASONS = [
 
 export type ShareDenialReason = (typeof SHARE_DENIAL_REASONS)[number];
 
+export const ADMIN_OR_OWNER_REQUIRED_REASON = 'admin_or_owner_required' as const;
+
 /**
  * A shared participant's cancel names the turn they saw (`observedDispatchId`)
  * so it cannot stop a different, newer one. It is refused only when the server
