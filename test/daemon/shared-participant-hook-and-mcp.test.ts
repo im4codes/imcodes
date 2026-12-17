@@ -212,16 +212,13 @@ describe('hook-server shared participant isolation', () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('scopes participant memory tool callers to actorUserId while keeping session/identity/pair/send tools at owner parity and save_preference forbidden', async () => {
+  it('scopes participant memory, identity write, and memory_injection_set callers to actorUserId while keeping read-only identity/session/pair/send tools at owner parity and save_preference forbidden', async () => {
     const ownerParityTools = [
       ['session_identity_get', {}],
-      ['session_identity_set', { identityScope: 'session', content: 'Updated role' }],
-      ['session_identity_clear', { identityScope: 'session' }],
       ['session_identity_refresh', { all: false }],
       ['session_history', { kind: 'text', limit: 10 }],
       ['send_message', { to: 'deck_shared_sub', message: 'hi sibling' }],
       ['pair_create', { title: 'Test', brief: 'Brief' }],
-      ['memory_injection_set', { enabled: false }],
     ] as const;
 
     for (const [tool, input] of ownerParityTools) {
@@ -246,6 +243,9 @@ describe('hook-server shared participant isolation', () => {
       ['update_memory', { projectionId: 'proj_1', text: 'edited' }],
       ['memory_feedback', { projectionId: 'proj_1', feedback: 'relevant' }],
       ['save_observation', { content: 'fact' }],
+      ['session_identity_set', { identityScope: 'session', content: 'Updated role' }],
+      ['session_identity_clear', { identityScope: 'session' }],
+      ['memory_injection_set', { enabled: false }],
     ] as const;
 
     for (const [tool, input] of participantScopedMemoryTools) {
