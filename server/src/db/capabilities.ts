@@ -3312,6 +3312,7 @@ export async function getCapabilityVersionBlobMetadata(
             ON co.owner_user_id = pa.owner_user_id AND co.id = pa.operation_id
           WHERE pa.owner_user_id = cv.owner_user_id
             AND pa.item_id = cv.item_id AND pa.version_id = cv.id
+            AND pa.blob_ready = FALSE
             AND pa.expires_at > $6
             AND co.state = 'syncing'
             AND co.request_summary->>'targetServerId' = $4
@@ -3436,13 +3437,21 @@ export async function storeCapabilityBlobBytes(
         };
       }
     }
-    const row = await tx.queryOne<{ digest: string }>(`
+    let row = await tx.queryOne<{ digest: string }>(`
       UPDATE capability_blobs
       SET content = $4, storage_state = 'ready', updated_at = $5
       WHERE owner_user_id = $1 AND digest = $2 AND byte_size = $3
         AND storage_state IN ('pending', 'failed')
       RETURNING digest
     `, [params.ownerUserId, params.digest, params.byteSize, params.content, now]);
+    if (!row) {
+      row = await tx.queryOne<{ digest: string }>(`
+        SELECT digest
+        FROM capability_blobs
+        WHERE owner_user_id = $1 AND digest = $2 AND byte_size = $3
+          AND storage_state = 'ready' AND content IS NOT NULL
+      `, [params.ownerUserId, params.digest, params.byteSize]);
+    }
     if (!row) {
       return {
         stored: false,
@@ -3455,6 +3464,7 @@ export async function storeCapabilityBlobBytes(
       SET blob_ready = TRUE
       FROM capability_versions cv, capability_operations co
       WHERE pa.owner_user_id = $1
+        AND pa.blob_ready = FALSE
         AND cv.owner_user_id = pa.owner_user_id
         AND cv.item_id = pa.item_id
         AND cv.id = pa.version_id

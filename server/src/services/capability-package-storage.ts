@@ -67,7 +67,7 @@ export async function issueCapabilityBlobAccess(
       digest: metadata.blobDigest,
     });
   if (!record
-    || (params.action === CAPABILITY_BLOB_ACTION.UPLOAD && record.state === 'ready')
+    || (params.action === CAPABILITY_BLOB_ACTION.UPLOAD && record.state === 'deleted')
     || (params.action === CAPABILITY_BLOB_ACTION.DOWNLOAD && record.state !== 'ready')) return null;
   const expiresAt = (params.now ?? Date.now()) + CAPABILITY_BLOB_TOKEN_TTL_SECONDS * 1000;
   const jti = randomUUID();

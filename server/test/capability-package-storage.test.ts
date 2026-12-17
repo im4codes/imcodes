@@ -159,8 +159,10 @@ describe('capability package access', () => {
       now: number;
       scopeFilter?: string | null;
       serverFilter?: string | null;
+      requireNotReady?: boolean;
     }) => pendings.filter((pa) => {
       if (pa.owner_user_id !== params.ownerUserId || pa.expires_at <= params.now) return false;
+      if (params.requireNotReady && pa.blob_ready) return false;
       if (params.capabilityId && pa.item_id !== params.capabilityId) return false;
       if (params.versionId && pa.version_id !== params.versionId) return false;
       const cv = versions.find((v) => v.owner_user_id === pa.owner_user_id && v.item_id === pa.item_id && v.id === pa.version_id);
@@ -186,6 +188,7 @@ describe('capability package access', () => {
             now,
             scopeFilter: restrictServerId ? restrictScope : null,
             serverFilter: restrictServerId,
+            requireNotReady: true,
           });
           for (const pa of matched) pa.blob_ready = true;
           return matched.map((pa) => ({ operation_id: pa.operation_id })) as T[];
@@ -209,6 +212,7 @@ describe('capability package access', () => {
             now,
             scopeFilter,
             serverFilter: serverId,
+            requireNotReady: true,
           }).length > 0;
           return (ok ? { blob_digest: cv.blob_digest, blob_byte_size: cv.blob_byte_size } : null) as T | null;
         }
@@ -237,6 +241,12 @@ describe('capability package access', () => {
           if (!rec || rec.byte_size !== byteSize || !['pending', 'failed'].includes(rec.storage_state)) return null;
           rec.content = content;
           rec.storage_state = 'ready';
+          return { digest: rec.digest } as T;
+        }
+        if (s.startsWith('SELECT digest FROM capability_blobs')) {
+          const [ownerUserId, digest, byteSize] = params as [string, string, number];
+          const rec = blobs.get(`${ownerUserId}:${digest}`);
+          if (!rec || rec.byte_size !== byteSize || rec.storage_state !== 'ready' || !rec.content) return null;
           return { digest: rec.digest } as T;
         }
         if (s.includes('SELECT revision FROM capability_account_revisions')) {
@@ -360,5 +370,79 @@ describe('capability package access', () => {
     expect(pendings.find((p) => p.operation_id === 'op-loc-1')?.blob_ready).toBe(true);
     expect(pendings.find((p) => p.operation_id === 'op-acc')?.blob_ready).toBe(false);
     expect(pendings.find((p) => p.operation_id === 'op-loc-2')?.blob_ready).toBe(false);
+
+    // Already-ready op-loc-1 cannot mint another upload token once its blob_ready is true.
+    await expect(issueCapabilityBlobAccess(db, {
+      ownerUserId: 'owner-1',
+      serverId: 'server-1',
+      capabilityId: 'cap-loc-1',
+      versionId: 'ver-loc-1',
+      action: CAPABILITY_BLOB_ACTION.UPLOAD,
+      signingKey,
+      restrictedToLocalServer: true,
+    })).resolves.toBeNull();
+
+    // 5. Shared host server-2 with an eligible local pending op sharing the SAME digest reuses the already-ready
+    //    blob after digest/size validation and advances ONLY op-loc-2 (leaving op-acc untouched).
+    const localTwoAccess = await issueCapabilityBlobAccess(db, {
+      ownerUserId: 'owner-1',
+      serverId: 'server-2',
+      capabilityId: 'cap-loc-2',
+      versionId: 'ver-loc-2',
+      action: CAPABILITY_BLOB_ACTION.UPLOAD,
+      signingKey,
+      restrictedToLocalServer: true,
+    });
+    expect(localTwoAccess).not.toBeNull();
+    const localTwoClaims = await consumeCapabilityBlobAccess(db, localTwoAccess!.singleUseToken, signingKey, {
+      ownerUserId: 'owner-1',
+      serverId: 'server-2',
+      versionId: 'ver-loc-2',
+      action: CAPABILITY_BLOB_ACTION.UPLOAD,
+      restrictedToLocalServer: true,
+    });
+    expect(localTwoClaims).not.toBeNull();
+    // Tampered bytes of same length must still fail integrity verification even when blob is already ready.
+    const tamperedBytes = Buffer.from('X'.repeat(pkgBytes.byteLength));
+    await expect(persistCapabilityBlobUpload(db, localTwoClaims!, tamperedBytes, {
+      restrictToLocalServerId: 'server-2',
+    })).resolves.toBeNull();
+    expect(pendings.find((p) => p.operation_id === 'op-loc-2')?.blob_ready).toBe(false);
+
+    const localTwoPersist = await persistCapabilityBlobUpload(db, localTwoClaims!, pkgBytes, {
+      restrictToLocalServerId: 'server-2',
+    });
+    expect(localTwoPersist).toMatchObject({
+      stored: true,
+      authorizationOperationIds: ['op-loc-2'],
+    });
+    expect(pendings.find((p) => p.operation_id === 'op-loc-2')?.blob_ready).toBe(true);
+    expect(pendings.find((p) => p.operation_id === 'op-acc')?.blob_ready).toBe(false);
+
+    // 6. Authorized unshared caller for op-acc also completes cleanly by reusing the already-ready blob.
+    const unsharedAccountAccess = await issueCapabilityBlobAccess(db, {
+      ownerUserId: 'owner-1',
+      serverId: 'server-1',
+      capabilityId: 'cap-acc',
+      versionId: 'ver-acc',
+      action: CAPABILITY_BLOB_ACTION.UPLOAD,
+      signingKey,
+      restrictedToLocalServer: false,
+    });
+    expect(unsharedAccountAccess).not.toBeNull();
+    const unsharedAccountClaims = await consumeCapabilityBlobAccess(db, unsharedAccountAccess!.singleUseToken, signingKey, {
+      ownerUserId: 'owner-1',
+      serverId: 'server-1',
+      versionId: 'ver-acc',
+      action: CAPABILITY_BLOB_ACTION.UPLOAD,
+      restrictedToLocalServer: false,
+    });
+    expect(unsharedAccountClaims).not.toBeNull();
+    const unsharedAccountPersist = await persistCapabilityBlobUpload(db, unsharedAccountClaims!, pkgBytes);
+    expect(unsharedAccountPersist).toMatchObject({
+      stored: true,
+      authorizationOperationIds: ['op-acc'],
+    });
+    expect(pendings.find((p) => p.operation_id === 'op-acc')?.blob_ready).toBe(true);
   });
 });
