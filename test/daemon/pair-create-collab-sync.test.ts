@@ -18,7 +18,12 @@ import {
   BRAIN_PAIRS_SUPERVISED_WORK,
 } from '../../src/daemon/supervision-prompts.js';
 import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
-import { resetIdentityStoreCacheForTests } from '../../src/daemon/session-identity-local-store.js';
+import {
+  resetDaemonCliControlState,
+  setDaemonCliControlEnabled,
+} from '../../src/daemon/cli-control-state.js';
+import { resetIdentityStoreCacheForTests, setSessionIdentityReportSender } from '../../src/daemon/session-identity-local-store.js';
+import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
 import {
   getSessionIdentityProfile,
   setSessionIdentityProfile,
@@ -95,6 +100,8 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     setPairIdentityRefreshDepsForTests(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
     setTaskPairStoreForTests(undefined);
+    setSessionIdentityReportSender(null);
+    resetDaemonCliControlState();
     for (const ex of ALL_EXECS) removeSession(ex);
     removeSession(BRAIN);
     await flushStore();
@@ -1022,5 +1029,53 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     const reassignSendIdx = order.findIndex((entry) => entry === `send:${EXEC5}`);
     expect(reassignApplyIdx).toBeGreaterThanOrEqual(0);
     expect(reassignSendIdx).toBeGreaterThan(reassignApplyIdx);
+  });
+
+  it('skips canonical project topology write and PROJECT_REPORT on shared/contributed hosts while keeping collabPeers scan', async () => {
+    const projectKey = sessionIdentityProjectKey({ contextNamespace: CONTEXT_NS, project: PROJECT });
+    const sentReports: Array<Record<string, unknown>> = [];
+    setSessionIdentityReportSender((report) => {
+      sentReports.push(report as unknown as Record<string, unknown>);
+    });
+    setDaemonCliControlEnabled(false, { sharedHost: true });
+
+    const handlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: {
+        listSessions: () => [
+          makeSession(BRAIN, 'brain', '/srv-a/repo'),
+          ...ALL_EXECS.map((ex) => makeSession(ex, 'w1', '/srv-a/repo')),
+        ],
+      },
+      collabDeps: {
+        listTargets: vi.fn(async () => ({
+          selfServer: { serverId: 'srv-a', serverName: 'shared-a', quotaSummary: makeQuotaSummary(50, 10) },
+          servers: [{
+            serverId: 'srv-b',
+            serverName: 'peer-b',
+            online: true,
+            matchesProject: true,
+            quotaSummary: makeQuotaSummary(10, 5),
+            sessions: [{ name: `deck_${PROJECT}_brain`, role: 'brain', projectDir: '/srv-b/repo', matchesProject: true }],
+          }],
+        })),
+      },
+      applyEffectiveIdentity: vi.fn().mockResolvedValue({ applied: true }),
+    });
+
+    const result = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_shared_collab_no_sync',
+      title: 'Shared host collab scan only',
+      brief: 'Ensure pair_create does not write canonical project on shared host',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+
+    expect(result.status).toBe('ok');
+    expect((result.collabPeers as { peers: Array<{ serverId: string }> }).peers.map((p) => p.serverId)).toEqual(['srv-b']);
+    expect(result.collabIdentitySync).toEqual({ synced: false, peersCount: 1, reason: 'shared_host' });
+    await expect(getSessionIdentityProfile('project', projectKey)).resolves.toEqual({ status: 'ok', profile: null });
+    expect(sentReports.filter((r) => r.type === SESSION_IDENTITY_WS.PROJECT_REPORT)).toEqual([]);
   });
 });

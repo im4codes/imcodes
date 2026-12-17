@@ -1,8 +1,18 @@
 import { putTaskPairFixture } from '../helpers/task-pair-fixture.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync } from 'node:fs';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  resetDaemonCliControlState,
+  setDaemonCliControlEnabled,
+} from '../../src/daemon/cli-control-state.js';
+import {
+  resetIdentityStoreCacheForTests,
+  setSessionIdentityReportSender,
+} from '../../src/daemon/session-identity-local-store.js';
+import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
@@ -811,5 +821,196 @@ describe('pair identity in MCP tools', () => {
       undefined,
       {},
     );
+  });
+
+  describe('participant-turn & shared-host session_identity isolation', () => {
+    let tempHome: string;
+
+    beforeEach(() => {
+      tempHome = mkdtempSync(join(tmpdir(), 'imcodes-identity-iso-'));
+      vi.stubEnv('IMCODES_HOME', tempHome);
+      resetIdentityStoreCacheForTests();
+      resetDaemonCliControlState();
+      setSessionIdentityReportSender(null);
+    });
+
+    afterEach(async () => {
+      setSessionIdentityReportSender(null);
+      resetDaemonCliControlState();
+      resetIdentityStoreCacheForTests();
+      vi.unstubAllEnvs();
+      await rm(tempHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    });
+
+    it('rejects participant turns for user and canonical project set/clear while allowing pair/session and localOverride', async () => {
+      const setIdentityProfile = vi.fn(async (input: {
+        scope: SessionIdentityProfile['scope']; scopeKey: string; content: string;
+      }) => ({
+        status: 'ok' as const,
+        profile: identity(input.scope, input.scopeKey, input.content),
+      }));
+      const clearIdentityProfile = vi.fn(async () => ({ status: 'ok' as const, deleted: true }));
+      const handlers = createMemoryMcpToolHandlers(
+        { ...pairCaller(BRAIN), isParticipantTurn: true, participantAuthority: 'sma.part.1' },
+        {
+          sendDeps: { listSessions: () => pairSessions },
+          setIdentityProfile: setIdentityProfile as never,
+          clearIdentityProfile: clearIdentityProfile as never,
+          getEffectiveIdentityProfiles: async () => ({ status: 'ok', profiles: [] }),
+          applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+        },
+      );
+
+      for (const scope of ['user', 'project'] as const) {
+        await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+          identityScope: scope,
+          content: 'participant overwrite attempt',
+        })).resolves.toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+
+        await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+          identityScope: scope,
+        })).resolves.toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+      }
+      expect(setIdentityProfile).not.toHaveBeenCalled();
+      expect(clearIdentityProfile).not.toHaveBeenCalled();
+
+      // Even on a shared host, participant turn without explicit localOverride must NOT downgrade & overwrite local override
+      const sharedHandlers = createMemoryMcpToolHandlers(
+        { ...pairCaller(BRAIN), isParticipantTurn: true, participantAuthority: 'sma.part.1' },
+        {
+          sendDeps: { listSessions: () => pairSessions },
+          isSharedHost: () => true,
+          setIdentityProfile: setIdentityProfile as never,
+          clearIdentityProfile: clearIdentityProfile as never,
+          getEffectiveIdentityProfiles: async () => ({ status: 'ok', profiles: [] }),
+          applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+        },
+      );
+      await expect(sharedHandlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'project',
+        content: 'blocked canonical project on shared host',
+      })).resolves.toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+      expect(setIdentityProfile).not.toHaveBeenCalled();
+
+      // Authorized session, pair, and explicit localOverride remain allowed
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'session',
+        content: 'session-local rule',
+      })).resolves.toMatchObject({ status: 'ok', saved: true });
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'pair',
+        taskId: 'task-pair-1',
+        content: 'pair consensus rule',
+      })).resolves.toMatchObject({ status: 'ok', saved: true, taskId: 'task-pair-1' });
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'project',
+        localOverride: true,
+        content: 'explicit local override',
+      })).resolves.toMatchObject({ status: 'ok', saved: true, localOverride: true });
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+        identityScope: 'session',
+      })).resolves.toMatchObject({ status: 'ok', deleted: true });
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+        identityScope: 'pair',
+        taskId: 'task-pair-1',
+      })).resolves.toMatchObject({ status: 'ok', deleted: true, taskId: 'task-pair-1' });
+    });
+
+    it('on a shared/contributed host rejects user scope with guidance, downgrades project set/clear to localOverride only, and emits zero USER_REPORT/PROJECT_REPORT', async () => {
+      const canonicalProjectId = 'github.com/im4codes/imcodes';
+      const sentReports: Array<Record<string, unknown>> = [];
+      setSessionIdentityReportSender((report) => {
+        sentReports.push(report as unknown as Record<string, unknown>);
+      });
+      setDaemonCliControlEnabled(true, { sharedHost: true });
+
+      const sharedSessions = [
+        session({
+          name: 'deck_proj_brain',
+          role: 'brain',
+          contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProjectId },
+        }),
+        session({
+          name: 'deck_proj_w1',
+          role: 'w1',
+          contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProjectId },
+        }),
+      ];
+      const handlers = createMemoryMcpToolHandlers(
+        {
+          ...caller,
+          namespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProjectId },
+        },
+        {
+          sendDeps: { listSessions: () => sharedSessions },
+          applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+        },
+      );
+
+      // user set/clear rejected with web settings / local project/session guidance
+      const userSet = await handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'user',
+        content: 'cross-machine leak',
+      }) as { status: string; reason: string; message: string };
+      expect(userSet.status).toBe('error');
+      expect(userSet.reason).toBe('scope_forbidden');
+      expect(userSet.message).toMatch(/web settings/i);
+      expect(userSet.message).toMatch(/local project\/session/i);
+
+      const userClear = await handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+        identityScope: 'user',
+      }) as { status: string; reason: string; message: string };
+      expect(userClear.status).toBe('error');
+      expect(userClear.reason).toBe('scope_forbidden');
+      expect(userClear.message).toMatch(/web settings/i);
+
+      // project set without localOverride downgrades to local:* override with notice and zero PROJECT_REPORT
+      const projSet = await handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'project',
+        content: 'shared host local rule',
+      }) as Record<string, unknown>;
+      expect(projSet).toMatchObject({
+        status: 'ok',
+        saved: true,
+        localOverride: true,
+        sharedHostLocalOnly: true,
+        downgradedToLocalOverride: true,
+        notice: expect.stringContaining('localOverride=true'),
+        profile: { scopeKey: `local:srv-1:${canonicalProjectId}` },
+      });
+
+      const projClear = await handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+        identityScope: 'project',
+      }) as Record<string, unknown>;
+      expect(projClear).toMatchObject({
+        status: 'ok',
+        deleted: true,
+        localOverride: true,
+        sharedHostLocalOnly: true,
+        downgradedToLocalOverride: true,
+        notice: expect.stringContaining('localOverride=true'),
+      });
+      expect(sentReports).toEqual([]);
+
+      // Unshared exclusive owner Brain retains canonical USER_REPORT & PROJECT_REPORT sync
+      setDaemonCliControlEnabled(true, { sharedHost: false });
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'user',
+        content: 'exclusive owner user rule',
+      })).resolves.toMatchObject({ status: 'ok', saved: true });
+      await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+        identityScope: 'project',
+        content: 'exclusive owner project rule',
+      })).resolves.toMatchObject({
+        status: 'ok',
+        saved: true,
+        localOverride: false,
+        profile: { scopeKey: canonicalProjectId },
+      });
+      expect(sentReports.map((r) => r.type)).toEqual([
+        SESSION_IDENTITY_WS.USER_REPORT,
+        SESSION_IDENTITY_WS.PROJECT_REPORT,
+      ]);
+    });
   });
 });

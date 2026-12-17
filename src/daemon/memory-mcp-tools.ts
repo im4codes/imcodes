@@ -65,6 +65,7 @@ import { isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projec
 import { taskPairAutomation } from './task-pairs/scheduler.js';
 import { brainHasConfiguredPools, describeExecutionSelection, isSessionBusy } from './task-pairs/pool.js';
 import { getCachedNonDeveloperMode } from './supervisor-defaults-cache.js';
+import { isDaemonHostConfirmedShared } from './cli-control-state.js';
 import { computeExecutionPoolRecommendations, PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_GUIDANCE } from './execution-pool-mcp-tools.js';
 import { loadModelTierKnowledge } from './model-tier-knowledge.js';
 import { probeExecutionPoolSdks } from './sdk-execution-pool-probe.js';
@@ -634,6 +635,8 @@ export interface MemoryMcpToolDeps {
   pairCollabScanTimeoutMs?: number;
   /** Test seam overriding the in-memory cache TTL (ms) for `pair_create` peer collaboration scan. */
   pairCollabScanCacheTtlMs?: number;
+  /** Test seam overriding shared/contributed host detection for identity isolation. */
+  isSharedHost?: () => boolean | Promise<boolean>;
 }
 
 /** One machine in the `list_machines` result (agent-facing, canonical-nodeId keyed). */
@@ -2494,6 +2497,13 @@ function createIdentitySupportHelpers(
   const identityGetEffective = deps.getEffectiveIdentityProfiles ?? getEffectiveSessionIdentityProfiles;
   const identitySet = deps.setIdentityProfile ?? setSessionIdentityProfile;
   const identityClear = deps.clearIdentityProfile ?? clearSessionIdentityProfile;
+  const resolveIsSharedHost = async (): Promise<boolean> => {
+    try {
+      return Boolean(await (deps.isSharedHost ?? isDaemonHostConfirmedShared)());
+    } catch {
+      return true;
+    }
+  };
   const identityApply = deps.applyEffectiveIdentity ?? (async (sessionName, prompt, options) => {
     const { applyEffectiveSessionIdentity } = await import('../agent/session-manager.js');
     return applyEffectiveSessionIdentity(sessionName, prompt, options);
@@ -2617,6 +2627,7 @@ function createIdentitySupportHelpers(
     refreshAffectedIdentities,
     refreshedTargetNames,
     defaultIdentityRefreshAll,
+    resolveIsSharedHost,
   };
 }
 
@@ -3320,6 +3331,13 @@ function createPairSupportHelpers(
         };
       }
 
+      if (await identityHelpers.resolveIsSharedHost()) {
+        return {
+          collabPeers,
+          collabIdentitySync: { synced: false, peersCount: peers.length, reason: 'shared_host' },
+        };
+      }
+
       const projectTarget = input.brainRecord ?? input.sessions.find((s) => s.projectName === input.project);
       const projectKey = projectTarget ? identityHelpers.identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, projectTarget) : '';
       if (!projectTarget || !projectKey) {
@@ -3987,6 +4005,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     identitySet,
     identityClear,
     refreshIdentityTarget,
+    resolveIsSharedHost,
   } = identityHelpers;
   const verificationList: typeof listVerificationMachineProfiles = deps.listVerificationMachines
     ?? ((projectKey, opts) => listVerificationMachineProfiles(projectKey, { ...(deps.verificationClientOptions ?? {}), ...(opts ?? {}) }));
@@ -4202,6 +4221,72 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           : { ok: false, error: refreshed.error ?? refreshed.reason ?? 'identity refresh unavailable' };
       },
     })) as unknown as Promise<ToolResult>;
+  };
+
+  const resolveNonPairIdentityMutation = async (
+    scopeValue: Exclude<SessionIdentityScope, 'pair'>,
+    rawTarget: string | undefined,
+    localOverride: boolean,
+    action: 'modify' | 'clear',
+  ): Promise<
+    | { status: 'error'; result: ToolResult }
+    | {
+      status: 'ok';
+      target: SessionRecord;
+      sharedHost: boolean;
+      effectiveLocalOverride: boolean;
+      downgradedToLocalOverride: boolean;
+    }
+  > => {
+    const resolved = await resolveIdentityTarget(rawTarget);
+    if (resolved.status === 'error') return resolved;
+    const { target } = resolved;
+    const callerRecord = (await sendSessions()).find((session) => session.name === caller.sessionName);
+    if (caller.isParticipantTurn && (
+      scopeValue === SESSION_IDENTITY_SCOPES.USER
+      || (scopeValue === SESSION_IDENTITY_SCOPES.PROJECT && !localOverride)
+    )) {
+      return {
+        status: 'error',
+        result: error(
+          MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+          `shared-session participant turns may not ${action} user or canonical project identity`,
+        ),
+      };
+    }
+    if ((scopeValue === SESSION_IDENTITY_SCOPES.USER || scopeValue === SESSION_IDENTITY_SCOPES.PROJECT)
+      && callerRecord?.role !== 'brain') {
+      return {
+        status: 'error',
+        result: error(
+          MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+          `only the project Brain may ${action === 'clear' ? 'clear' : 'change'} user/project identity defaults`,
+        ),
+      };
+    }
+    const sharedHost = await resolveIsSharedHost();
+    if (sharedHost && scopeValue === SESSION_IDENTITY_SCOPES.USER) {
+      return {
+        status: 'error',
+        result: error(
+          MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+          `user-scope identity cannot be ${action === 'clear' ? 'cleared' : 'modified'} from a shared or contributed host; update user identity in IM.codes web settings or use local project/session identity instead`,
+        ),
+      };
+    }
+    const effectiveLocalOverride = scopeValue === SESSION_IDENTITY_SCOPES.PROJECT
+      ? (localOverride || sharedHost)
+      : false;
+    const downgradedToLocalOverride = sharedHost
+      && scopeValue === SESSION_IDENTITY_SCOPES.PROJECT
+      && !localOverride;
+    return {
+      status: 'ok',
+      target,
+      sharedHost,
+      effectiveLocalOverride,
+      downgradedToLocalOverride,
+    };
   };
 
   const handlers: Record<MemoryMcpToolName, MemoryMcpToolHandler> = {
@@ -4938,6 +5023,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const args = pickAllowedMcpArgs(input, ['enabled']);
       const enabled = boolArg(args, 'enabled');
       if (enabled === undefined) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'enabled is required');
+      if (caller.isParticipantTurn) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'memory-injection settings cannot be changed during a shared-session participant turn');
+      }
       const callerRecord = (await sendSessions()).find((session) => session.name === caller.sessionName);
       if (callerRecord?.role !== 'brain') {
         return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'only the project Brain may change memory-injection settings');
@@ -5085,14 +5173,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         };
       }
 
-      const resolved = await resolveIdentityTarget(stringArg(args, 'target'));
-      if (resolved.status === 'error') return resolved.result;
-      const { target } = resolved;
-      const callerRecord = (await sendSessions()).find((session) => session.name === caller.sessionName);
-      if ((scopeValue === SESSION_IDENTITY_SCOPES.USER || scopeValue === SESSION_IDENTITY_SCOPES.PROJECT)
-        && callerRecord?.role !== 'brain') {
-        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'only the project Brain may change user/project identity defaults');
-      }
+      const mutation = await resolveNonPairIdentityMutation(scopeValue, stringArg(args, 'target'), localOverride, 'modify');
+      if (mutation.status === 'error') return mutation.result;
+      const { target, sharedHost, effectiveLocalOverride, downgradedToLocalOverride } = mutation;
       const inline = stringArg(args, 'content');
       const filePath = stringArg(args, 'filePath');
       if (Boolean(inline) === Boolean(filePath)) {
@@ -5111,7 +5194,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, err instanceof Error ? err.message : 'identity_file_invalid');
       }
       const targetScopeKey = scopeValue === SESSION_IDENTITY_SCOPES.PROJECT
-        ? identityProjectScopeKey(target, localOverride)
+        ? identityProjectScopeKey(target, effectiveLocalOverride)
         : identityScopeKey(scopeValue, target);
       const rawChunk = content;
       if (append) {
@@ -5166,7 +5249,14 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         saved: true,
         target: target.name,
         all,
-        ...(scopeValue === SESSION_IDENTITY_SCOPES.PROJECT ? { localOverride } : {}),
+        ...(scopeValue === SESSION_IDENTITY_SCOPES.PROJECT ? { localOverride: effectiveLocalOverride } : {}),
+        ...(sharedHost && scopeValue === SESSION_IDENTITY_SCOPES.PROJECT ? {
+          sharedHostLocalOnly: true,
+          downgradedToLocalOverride,
+          notice: downgradedToLocalOverride
+            ? 'Shared/contributed host detected: saved as a local host project override (localOverride=true) without cross-machine sync.'
+            : 'Shared/contributed host detected: local host project override saved without cross-machine sync.',
+        } : {}),
         profile: { ...saved.profile, content: undefined },
         written: [target.name, ...fanoutWritten],
         ...(fanoutFailed.length ? { writeFailed: fanoutFailed } : {}),
@@ -5209,16 +5299,11 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         };
       }
 
-      const resolved = await resolveIdentityTarget(stringArg(args, 'target'));
-      if (resolved.status === 'error') return resolved.result;
-      const { target } = resolved;
-      const callerRecord = (await sendSessions()).find((session) => session.name === caller.sessionName);
-      if ((scopeValue === SESSION_IDENTITY_SCOPES.USER || scopeValue === SESSION_IDENTITY_SCOPES.PROJECT)
-        && callerRecord?.role !== 'brain') {
-        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'only the project Brain may clear user/project identity defaults');
-      }
+      const mutation = await resolveNonPairIdentityMutation(scopeValue, stringArg(args, 'target'), localOverride, 'clear');
+      if (mutation.status === 'error') return mutation.result;
+      const { target, sharedHost, effectiveLocalOverride, downgradedToLocalOverride } = mutation;
       const targetScopeKey = scopeValue === SESSION_IDENTITY_SCOPES.PROJECT
-        ? identityProjectScopeKey(target, localOverride)
+        ? identityProjectScopeKey(target, effectiveLocalOverride)
         : identityScopeKey(scopeValue, target);
       const cleared = await identityClear(
         scopeValue,
@@ -5247,7 +5332,14 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         deleted: cleared.deleted,
         target: target.name,
         all,
-        ...(scopeValue === SESSION_IDENTITY_SCOPES.PROJECT ? { localOverride } : {}),
+        ...(scopeValue === SESSION_IDENTITY_SCOPES.PROJECT ? { localOverride: effectiveLocalOverride } : {}),
+        ...(sharedHost && scopeValue === SESSION_IDENTITY_SCOPES.PROJECT ? {
+          sharedHostLocalOnly: true,
+          downgradedToLocalOverride,
+          notice: downgradedToLocalOverride
+            ? 'Shared/contributed host detected: cleared only the local host project override (localOverride=true); canonical synced project identity was left untouched.'
+            : 'Shared/contributed host detected: local host project override cleared without cross-machine sync.',
+        } : {}),
         cleared: [target.name, ...fanoutDeleted],
         ...(fanoutFailed.length ? { clearFailed: fanoutFailed } : {}),
         refreshed: refreshedTargetNames(refreshed),

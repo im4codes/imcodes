@@ -31,6 +31,7 @@ let cliControlConfirmationFailed = false;
 let cliControlGeneration = 0;
 let cliControlConfirmedAt = 0;
 let sharedHostPolicy = true;
+let sharedHostConfirmedState: 'unknown' | 'shared' | 'unshared' = 'unknown';
 let sharedHostConfirmationFailed = false;
 let sharedHostConfirmedAt = 0;
 let personalSharesPresentPolicy: boolean | null = null;
@@ -69,6 +70,10 @@ export function getDaemonCliControlRuntimeStatus(now = Date.now()): CliControlRu
 
 export function isDaemonHostShared(): boolean {
   return sharedHostPolicy;
+}
+
+export function isDaemonHostConfirmedShared(): boolean {
+  return sharedHostConfirmedState === 'shared';
 }
 
 export function isUnsharedHostCliBypassActive(now = Date.now()): boolean {
@@ -119,10 +124,12 @@ export function setDaemonCliControlEnabled(
   }
   if (options?.sharedHost === false) {
     sharedHostPolicy = false;
+    sharedHostConfirmedState = 'unshared';
     sharedHostConfirmationFailed = false;
     sharedHostConfirmedAt = now;
   } else {
     sharedHostPolicy = true;
+    sharedHostConfirmedState = options?.sharedHost === true ? 'shared' : 'unknown';
     sharedHostConfirmationFailed = false;
     sharedHostConfirmedAt = 0;
   }
@@ -142,6 +149,7 @@ export function resetDaemonCliControlState(): void {
   cliControlConfirmationFailed = false;
   cliControlConfirmedAt = 0;
   sharedHostPolicy = true;
+  sharedHostConfirmedState = 'unknown';
   sharedHostConfirmationFailed = false;
   sharedHostConfirmedAt = 0;
   personalSharesPresentPolicy = null;
@@ -196,6 +204,7 @@ function runCliControlRefresh(
         cliControlConfirmationFailed = false;
         cliControlConfirmedAt = 0;
         sharedHostPolicy = true;
+        sharedHostConfirmedState = 'unknown';
         sharedHostConfirmationFailed = false;
         sharedHostConfirmedAt = 0;
         personalSharesPresentPolicy = null;
@@ -260,10 +269,12 @@ function runCliControlRefresh(
         const nextSharedHost = data.sharedHost === false ? false : true;
         if (!nextSharedHost) {
           sharedHostPolicy = false;
+          sharedHostConfirmedState = 'unshared';
           sharedHostConfirmationFailed = false;
           sharedHostConfirmedAt = now;
         } else {
           sharedHostPolicy = true;
+          sharedHostConfirmedState = typeof data.sharedHost === 'boolean' ? 'shared' : 'unknown';
           sharedHostConfirmationFailed = false;
           sharedHostConfirmedAt = 0;
         }
@@ -381,10 +392,12 @@ export async function verifyDaemonCliControlEnabledForExternalTurn(
         }
         if (!nextSharedHost) {
           sharedHostPolicy = false;
+          sharedHostConfirmedState = 'unshared';
           sharedHostConfirmationFailed = false;
           sharedHostConfirmedAt = now;
         } else {
           sharedHostPolicy = true;
+          sharedHostConfirmedState = typeof raw.sharedHost === 'boolean' ? 'shared' : 'unknown';
           sharedHostConfirmationFailed = false;
           sharedHostConfirmedAt = 0;
         }

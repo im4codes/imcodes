@@ -66,6 +66,8 @@ import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import { dispatchHookSend } from '../../src/daemon/send-tool.js';
 import { clearQueues, startHookServer } from '../../src/daemon/hook-server.js';
 import { createMemoryMcpHttpHandler } from '../../src/daemon/memory-mcp-http.js';
+import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
+import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 import {
   bindProcessSharedMachineActivity,
   bindSdkTurnOriginsAuthority,
@@ -322,6 +324,48 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       status: 200,
       body: { ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } },
     });
+
+    // 6. Real human participant turn via /memory-mcp/tool MUST carry isParticipantTurn to MEMORY_INJECTION_SET
+    //    and SESSION_IDENTITY_SET/CLEAR (blocking user/canonical project end-to-end).
+    sessionsMap.set('deck_main', {
+      name: 'deck_main',
+      projectName: 'proj',
+      role: 'brain',
+      state: 'running',
+      sessionInstanceId: 'inst-1',
+      runtimeEpoch: 'epoch-1',
+    } as typeof sessionsMap extends Map<string, infer V> ? V : never);
+    participantTurns.set('deck_main', { actorUserId: 'human-part-1', authority: 'sma.part.1' });
+
+    for (const [tool, input] of [
+      [MEMORY_MCP_TOOL_NAMES.MEMORY_INJECTION_SET, { enabled: false }],
+      [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET, { identityScope: 'user', content: 'hijack user' }],
+      [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR, { identityScope: 'project' }],
+    ] as const) {
+      invokeMemoryMcpTool.mockClear();
+      const hookRes = await postHook(port, MEMORY_MCP_DAEMON_RPC_PATH, {
+        sessionInstanceId: 'inst-1',
+        runtimeEpoch: 'epoch-1',
+        tool,
+        input,
+      }, 'deck_main');
+      expect(hookRes.status).toBe(200);
+      expect(invokeMemoryMcpTool).toHaveBeenCalledTimes(1);
+      const [forwardedCaller, forwardedTool, forwardedInput] = invokeMemoryMcpTool.mock.calls[0] as unknown as [
+        McpRuntimeCaller,
+        typeof tool,
+        Record<string, unknown>,
+      ];
+      expect(forwardedCaller.isParticipantTurn).toBe(true);
+      expect(forwardedTool).toBe(tool);
+      const realHandlers = createMemoryMcpToolHandlers(forwardedCaller, {
+        sendDeps: { listSessions: () => [sessionsMap.get('deck_main') as never] },
+      });
+      await expect(realHandlers[tool](forwardedInput)).resolves.toMatchObject({
+        status: 'error',
+        reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+      });
+    }
   });
 
   it('denies elevation when external CLI mixes with real participant or owner turn in same session or tree', async () => {

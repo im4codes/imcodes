@@ -79,4 +79,26 @@ describe('memory_injection_get / memory_injection_set MCP tools', () => {
     expect(result.reason).toBe(MCP_ERROR_REASONS.VALIDATION_FAILED);
     expect(setMemoryInjectionEnabled).not.toHaveBeenCalled();
   });
+
+  it('rejects a shared-session participant turn even when invoked on the Brain session', async () => {
+    const setMemoryInjectionEnabled = vi.fn(async () => undefined);
+    const handlers = createMemoryMcpToolHandlers(
+      { ...caller, isParticipantTurn: true, participantAuthority: 'sma.part.1' },
+      {
+        sendDeps: { listSessions: () => [session({ role: 'brain' })] },
+        setMemoryInjectionEnabled,
+      },
+    );
+
+    const result = await handlers[MEMORY_MCP_TOOL_NAMES.MEMORY_INJECTION_SET]({ enabled: false }) as {
+      status: string;
+      reason: string;
+      message: string;
+    };
+    expect(result).toMatchObject({
+      status: 'error',
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+    });
+    expect(setMemoryInjectionEnabled).not.toHaveBeenCalled();
+  });
 });

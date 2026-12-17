@@ -28,6 +28,7 @@ import {
   hookCredentialHeaders,
 } from '../../shared/hook-session-credential.js';
 import { imcodesHomeDir, readLocalDaemonServerToken, resolveHookAuthority } from './hook-port.js';
+import { isDaemonHostConfirmedShared } from './cli-control-state.js';
 import { registerMemoryProbe } from './memory-probes.js';
 
 const require = createRequire(import.meta.url);
@@ -1035,13 +1036,19 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
 
   if (!input.skipReport) {
     if (profile.scope === 'user') {
-      await dispatchReport({
-        type: SESSION_IDENTITY_WS.USER_REPORT,
-        content: truncateSessionIdentityForSync(profile.content, SESSION_IDENTITY_SCOPES.USER).content,
-        source: profile.source, sourceFile: profile.sourceFile,
-      });
+      if (!isDaemonHostConfirmedShared()) {
+        await dispatchReport({
+          type: SESSION_IDENTITY_WS.USER_REPORT,
+          content: truncateSessionIdentityForSync(profile.content, SESSION_IDENTITY_SCOPES.USER).content,
+          source: profile.source, sourceFile: profile.sourceFile,
+        });
+      }
     } else if (profile.scope === 'project') {
-      if (!isLocalProjectIdentityOverrideKey(profile.scopeKey) && isCanonicalProjectIdentityKey(profile.scopeKey)) {
+      if (
+        !isLocalProjectIdentityOverrideKey(profile.scopeKey)
+        && isCanonicalProjectIdentityKey(profile.scopeKey)
+        && !isDaemonHostConfirmedShared()
+      ) {
         await dispatchReport({
           type: SESSION_IDENTITY_WS.PROJECT_REPORT,
           scopeKey: profile.scopeKey,
@@ -1050,7 +1057,7 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
           ...(profile.sourceFile ? { sourceFile: profile.sourceFile } : {}),
         });
       }
-      // Non-canonical projects (tmp / local/...) and local:* overrides never report or sync to server.
+      // Non-canonical projects (tmp / local/...), local:* overrides, and confirmed shared hosts never report or sync to server.
     } else {
       await dispatchReport({
         type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope: profile.scope, scopeKey: profile.scopeKey,
@@ -1147,9 +1154,15 @@ export async function removeLocalSessionIdentityProfile(
   const existed = await removeLocalSessionIdentityProfileQuiet(scope, scopeKey);
   if (existed && !opts?.skipReport) {
     if (scope === 'user') {
-      await dispatchReport({ type: SESSION_IDENTITY_WS.USER_REPORT, deleted: true });
+      if (!isDaemonHostConfirmedShared()) {
+        await dispatchReport({ type: SESSION_IDENTITY_WS.USER_REPORT, deleted: true });
+      }
     } else if (scope === 'project') {
-      if (!isLocalProjectIdentityOverrideKey(scopeKey) && isCanonicalProjectIdentityKey(scopeKey)) {
+      if (
+        !isLocalProjectIdentityOverrideKey(scopeKey)
+        && isCanonicalProjectIdentityKey(scopeKey)
+        && !isDaemonHostConfirmedShared()
+      ) {
         await dispatchReport({ type: SESSION_IDENTITY_WS.PROJECT_REPORT, scopeKey, deleted: true });
       }
     } else {

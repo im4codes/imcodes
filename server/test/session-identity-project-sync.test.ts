@@ -70,6 +70,7 @@ interface ServerShareSpec {
 function makeMemDb(options: {
   ownerUserId?: string;
   serverShares?: ServerShareSpec[];
+  contributedServerIds?: string[];
   sessions?: Array<{ serverId: string; name: string }>;
   failOnMetadataUpsert?: boolean;
 } = {}) {
@@ -78,6 +79,7 @@ function makeMemDb(options: {
   const metadata = new Map<string, MetadataRow>();
   const notifications: Array<{ channel: string; payload: string }> = [];
   const serverShares = options.serverShares ?? [];
+  const contributedServerIds = new Set(options.contributedServerIds ?? []);
   const sessions = options.sessions ?? [];
   let failOnMetadataUpsert = options.failOnMetadataUpsert === true;
   const txLocks = new Map<string, Promise<void>>();
@@ -101,6 +103,11 @@ function makeMemDb(options: {
   const makeTxDb = (heldLocks: Array<() => void> | null) => ({
     query: async <T = unknown>(sql: string, params: unknown[] = []) => {
       const normalized = sql.toLowerCase().replace(/\s+/g, ' ');
+      if (normalized.includes('as shared') && normalized.includes('from server_shares')) {
+        const srvId = String(params[0] ?? '');
+        const hasShare = serverShares.some((s) => s.serverId === srvId);
+        return [{ shared: hasShare || contributedServerIds.has(srvId) }] as T[];
+      }
       if (normalized.includes('from server_shares')) {
         const [, targetUserId, serverId] = params as [number, string, string];
         return serverShares
@@ -1947,6 +1954,113 @@ describe('Cross-device shared PROJECT identity & security boundaries (server)', 
       viewerShareBrowser.close();
       serverParticipantBrowser.close();
       sessionParticipantBrowser.close();
+    }
+  });
+
+  it('rejects USER_REPORT and PROJECT_REPORT (upsert and delete) from shared or machine-group-contributed hosts while preserving unshared host sync', async () => {
+    const sharedSrvId = uid('srv-shared-report');
+    const contribSrvId = uid('srv-contrib-report');
+    const siblingSrvId = uid('srv-exclusive-sibling');
+    const mem = makeMemDb({
+      ownerUserId: 'user-1',
+      serverShares: [{
+        id: 'share-1',
+        serverId: sharedSrvId,
+        targetUserId: 'part-1',
+        role: 'participant',
+        targetKind: 'server',
+      }],
+      contributedServerIds: [contribSrvId],
+    });
+
+    const sharedDaemon = await trackConnectDaemon(sharedSrvId, mem.db, {
+      sessions: [{ name: 'deck_imcodes_brain', project: 'imcodes', projectId: CANONICAL_PROJECT }],
+    });
+    const contribDaemon = await trackConnectDaemon(contribSrvId, mem.db, {
+      sessions: [{ name: 'deck_imcodes_brain', project: 'imcodes', projectId: CANONICAL_PROJECT }],
+    });
+    const siblingDaemon = await trackConnectDaemon(siblingSrvId, mem.db, {
+      sessions: [{ name: 'deck_imcodes_brain', project: 'imcodes', projectId: CANONICAL_PROJECT }],
+    });
+
+    const ownerBrowser = new MockDaemonWs();
+    ownerBrowser.localContent.clear();
+    ownerBrowser.sent.length = 0;
+    WsBridge.get(siblingSrvId).handleBrowserConnection(ownerBrowser as never, 'user-1', mem.db);
+
+    try {
+      // Seed baseline canonical profiles from the unshared exclusive sibling daemon first
+      siblingDaemon.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.USER_REPORT,
+        content: 'Baseline exclusive user',
+        source: 'mcp',
+      })));
+      siblingDaemon.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+        scopeKey: CANONICAL_PROJECT,
+        content: 'Baseline exclusive project',
+        source: 'mcp',
+      })));
+      await flushAsync();
+
+      expect(mem.profiles.get('user-1\0user\0')?.content).toBe('Baseline exclusive user');
+      expect(mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`)?.content).toBe('Baseline exclusive project');
+
+      const resetTracking = () => {
+        siblingDaemon.sent.length = 0;
+        ownerBrowser.sent.length = 0;
+        mem.notifications.length = 0;
+      };
+
+      // Shared and contributed daemons attempting USER_REPORT / PROJECT_REPORT (upsert and delete) MUST be blocked
+      for (const blockedDaemon of [sharedDaemon, contribDaemon]) {
+        resetTracking();
+        blockedDaemon.emit('message', Buffer.from(JSON.stringify({
+          type: SESSION_IDENTITY_WS.USER_REPORT,
+          content: 'Shared host hijack user',
+          source: 'mcp',
+        })));
+        blockedDaemon.emit('message', Buffer.from(JSON.stringify({
+          type: SESSION_IDENTITY_WS.USER_REPORT,
+          deleted: true,
+          source: 'mcp',
+        })));
+        blockedDaemon.emit('message', Buffer.from(JSON.stringify({
+          type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+          scopeKey: CANONICAL_PROJECT,
+          content: 'Shared host hijack project',
+          source: 'mcp',
+        })));
+        blockedDaemon.emit('message', Buffer.from(JSON.stringify({
+          type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+          scopeKey: CANONICAL_PROJECT,
+          deleted: true,
+          source: 'mcp',
+        })));
+        await flushAsync();
+
+        expect(mem.profiles.get('user-1\0user\0')?.content).toBe('Baseline exclusive user');
+        expect(mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`)?.content).toBe('Baseline exclusive project');
+        expect(siblingDaemon.sent.filter((m) => m.type === SESSION_IDENTITY_WS.PUSH)).toHaveLength(0);
+        expect(ownerBrowser.sent.filter((m) => m.type === SESSION_IDENTITY_WS.CHANGED)).toHaveLength(0);
+        expect(mem.notifications.filter((n) => n.channel === SESSION_IDENTITY_NOTIFY_CHANNEL)).toHaveLength(0);
+      }
+
+      // Unshared exclusive sibling daemon updates still persist, notify, and broadcast normally
+      resetTracking();
+      siblingDaemon.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.USER_REPORT,
+        content: 'Updated exclusive user',
+        source: 'mcp',
+      })));
+      await flushAsync();
+      expect(mem.profiles.get('user-1\0user\0')?.content).toBe('Updated exclusive user');
+      expect(ownerBrowser.sent.filter((m) => m.type === SESSION_IDENTITY_WS.CHANGED && m.scope === 'user')).toHaveLength(1);
+    } finally {
+      ownerBrowser.close();
+      sharedDaemon.close();
+      contribDaemon.close();
+      siblingDaemon.close();
     }
   });
 });

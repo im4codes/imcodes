@@ -24063,6 +24063,10 @@ export class WsBridge {
     const userId = this.daemonOwnerUserId;
     if (!userId || !this.db) return;
     try {
+      if (await isSharedOrContributedServer(this.db, this.serverId)) {
+        logger.warn({ serverId: this.serverId, userId }, 'rejected session identity user report from shared/contributed host');
+        return;
+      }
       const plugin = getLoadedEnterpriseServerPlugin();
       const hasCompose = typeof plugin?.composeEffectiveUserIdentity === 'function';
       const hasNormalize = typeof plugin?.normalizeReportedUserIdentity === 'function';
@@ -24312,8 +24316,12 @@ export class WsBridge {
     ) {
       return;
     }
-    this.syncedCanonicalProjectKeys.add(scopeKey);
     try {
+      if (await isSharedOrContributedServer(this.db, this.serverId)) {
+        logger.warn({ serverId: this.serverId, userId, scopeKey }, 'rejected session identity project report from shared/contributed host');
+        return;
+      }
+      this.syncedCanonicalProjectKeys.add(scopeKey);
       if (msg.deleted === true) {
         const outcome = await deleteCanonicalProjectIdentityAtomic(this.db, {
           userId,

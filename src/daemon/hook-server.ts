@@ -132,6 +132,7 @@ import {
   SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
 } from '../../shared/shared-machine-authority.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
+import { isDaemonHostConfirmedShared } from './cli-control-state.js';
 import { AMBIGUOUS_PARTICIPANT_ACTOR, readSenderParticipantTurn } from './sender-participant-turn.js';
 import {
   SESSION_IDENTITY_HOOK_TOKEN_HEADER,
@@ -1914,7 +1915,9 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: 'session_identity_report_invalid' }));
           return;
         }
-        const forward = options.forwardSessionIdentityReport ?? getSessionIdentityReportSender();
+        const blockedSharedHostReport = isDaemonHostConfirmedShared()
+          && (validated.type === SESSION_IDENTITY_WS.USER_REPORT || validated.type === SESSION_IDENTITY_WS.PROJECT_REPORT);
+        const forward = blockedSharedHostReport ? null : (options.forwardSessionIdentityReport ?? getSessionIdentityReportSender());
         if (forward) {
           await forward(validated);
         }
