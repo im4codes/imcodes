@@ -82,31 +82,34 @@ export interface SupervisionDefaultsAuditDiff {
   omittedPoolChanges?: Array<'primaryPool' | 'economyPool'>;
 }
 
-function truncateSafe(value: string | undefined | null, maxLen = MAX_FIELD_STR_LEN): string {
+function cleanAuditString(value: string | undefined | null): string {
   if (typeof value !== 'string') return '';
-  const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  return value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+}
+
+function truncateSafe(value: string | undefined | null, maxLen = MAX_FIELD_STR_LEN): string {
+  const cleaned = cleanAuditString(value);
   return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
 }
 
-function summarizePoolEntry(
+function projectPoolEntry(
   entry: SupervisionExecutionConfig,
   idx: number,
+  bounded: boolean,
 ): SupervisionAuditPoolEntrySummary {
-  const ccPresetId = entry.ccPresetId ? truncateSafe(entry.ccPresetId, MAX_FIELD_STR_LEN) : '';
+  const ccPresetId = bounded
+    ? (entry.ccPresetId ? truncateSafe(entry.ccPresetId, MAX_FIELD_STR_LEN) : '')
+    : (entry.ccPresetId ? cleanAuditString(entry.ccPresetId) : '');
   return {
-    agentType: truncateSafe(entry.agentType, 64),
-    providerFamily: truncateSafe(entry.providerFamily, 64),
+    agentType: bounded ? truncateSafe(entry.agentType, 64) : cleanAuditString(entry.agentType),
+    providerFamily: bounded ? truncateSafe(entry.providerFamily, 64) : cleanAuditString(entry.providerFamily),
     runtimeType: entry.runtimeType,
-    model: truncateSafe(entry.model, MAX_FIELD_STR_LEN),
+    model: bounded ? truncateSafe(entry.model, MAX_FIELD_STR_LEN) : cleanAuditString(entry.model),
     ...(ccPresetId ? { ccPresetId } : {}),
     role: supervisionExecutionConfigRole(entry),
     enabled: true,
     priority: idx,
   };
-}
-
-function summarizePoolEntriesFull(configs: readonly SupervisionExecutionConfig[]): SupervisionAuditPoolEntrySummary[] {
-  return configs.map((entry, idx) => summarizePoolEntry(entry, idx));
 }
 
 function summarizePoolControls(
@@ -123,60 +126,68 @@ function summarizePoolControls(
   };
 }
 
-function buildAuditProjection(
-  config: SupervisorDefaultConfig | null | undefined,
-): {
-  summary: SupervisionDefaultsAuditSummary;
-  fullPrimaryPool: SupervisionAuditPoolEntrySummary[];
-  fullEconomyPool: SupervisionAuditPoolEntrySummary[];
-  customInstructionsDigest: string | null;
-} | null {
-  if (!config) return null;
+function buildCoreSummary(
+  config: SupervisorDefaultConfig,
+  bounded: boolean,
+): SupervisionDefaultsAuditSummary {
   const autoPairingEnabled = config.pairEngine === 'pairs'
     || (config.pairEngine === undefined
       && (config.mode === SUPERVISION_MODE.SUPERVISED || config.mode === SUPERVISION_MODE.SUPERVISED_AUDIT));
   const auditByDefault = config.mode === SUPERVISION_MODE.SUPERVISED_AUDIT;
   const primaryConfigs = config.executionPools?.primaryDevelopmentPool?.configs ?? [];
   const economyConfigs = config.executionPools?.economyTaskPool?.configs ?? [];
-  const fullPrimaryPool = summarizePoolEntriesFull(primaryConfigs);
-  const fullEconomyPool = summarizePoolEntriesFull(economyConfigs);
+  const fullPrimaryPool = primaryConfigs.map((entry, idx) => projectPoolEntry(entry, idx, bounded));
+  const fullEconomyPool = economyConfigs.map((entry, idx) => projectPoolEntry(entry, idx, bounded));
   const primaryPoolControls = summarizePoolControls(config.executionPools?.primaryDevelopmentPool?.controls);
   const economyPoolControls = summarizePoolControls(config.executionPools?.economyTaskPool?.controls);
+  const clean = (val: string | undefined | null, maxLen: number): string => (
+    bounded ? truncateSafe(val, maxLen) : cleanAuditString(val)
+  );
+  return {
+    mode: config.mode ?? null,
+    pairEngine: config.pairEngine ?? null,
+    pairMaxConcurrency: typeof config.pairMaxConcurrency === 'number' ? config.pairMaxConcurrency : null,
+    autoPairingEnabled,
+    auditByDefault,
+    backend: clean(config.backend, 64),
+    model: clean(config.model, MAX_FIELD_STR_LEN),
+    preset: config.preset ? clean(config.preset, MAX_FIELD_STR_LEN) : null,
+    backupBackend: config.backupBackend ? clean(config.backupBackend, 64) : null,
+    backupModel: config.backupModel ? clean(config.backupModel, MAX_FIELD_STR_LEN) : null,
+    backupPreset: config.backupPreset ? clean(config.backupPreset, MAX_FIELD_STR_LEN) : null,
+    timeoutMs: typeof config.timeoutMs === 'number' ? config.timeoutMs : null,
+    promptVersion: config.promptVersion ? clean(config.promptVersion, 64) : null,
+    maxAutoContinueStreak: typeof config.maxAutoContinueStreak === 'number' ? config.maxAutoContinueStreak : null,
+    maxAutoContinueTotal: typeof config.maxAutoContinueTotal === 'number' ? config.maxAutoContinueTotal : null,
+    executionPoolsState: config.executionPools?.state ?? 'legacy_unconfigured',
+    primaryPoolMaxConcurrency: primaryPoolControls.maxConcurrency,
+    economyPoolMaxConcurrency: economyPoolControls.maxConcurrency,
+    primaryPoolControls,
+    economyPoolControls,
+    primaryPool: bounded ? fullPrimaryPool.slice(0, MAX_POOL_ENTRIES_IN_AUDIT) : fullPrimaryPool,
+    economyPool: bounded ? fullEconomyPool.slice(0, MAX_POOL_ENTRIES_IN_AUDIT) : fullEconomyPool,
+    primaryPoolCount: fullPrimaryPool.length,
+    economyPoolCount: fullEconomyPool.length,
+    primaryPoolOmittedCount: Math.max(0, fullPrimaryPool.length - MAX_POOL_ENTRIES_IN_AUDIT),
+    economyPoolOmittedCount: Math.max(0, fullEconomyPool.length - MAX_POOL_ENTRIES_IN_AUDIT),
+    customInstructionsLength: config.customInstructions?.length ?? 0,
+  };
+}
+
+function buildAuditProjection(
+  config: SupervisorDefaultConfig | null | undefined,
+): {
+  summary: SupervisionDefaultsAuditSummary;
+  full: SupervisionDefaultsAuditSummary;
+  customInstructionsDigest: string | null;
+} | null {
+  if (!config) return null;
   const customInstructionsDigest = typeof config.customInstructions === 'string' && config.customInstructions.length > 0
     ? createHash('sha256').update(config.customInstructions).digest('hex').slice(0, 16)
     : null;
   return {
-    summary: {
-      mode: config.mode ?? null,
-      pairEngine: config.pairEngine ?? null,
-      pairMaxConcurrency: typeof config.pairMaxConcurrency === 'number' ? config.pairMaxConcurrency : null,
-      autoPairingEnabled,
-      auditByDefault,
-      backend: truncateSafe(config.backend, 64),
-      model: truncateSafe(config.model, MAX_FIELD_STR_LEN),
-      preset: config.preset ? truncateSafe(config.preset, MAX_FIELD_STR_LEN) : null,
-      backupBackend: config.backupBackend ? truncateSafe(config.backupBackend, 64) : null,
-      backupModel: config.backupModel ? truncateSafe(config.backupModel, MAX_FIELD_STR_LEN) : null,
-      backupPreset: config.backupPreset ? truncateSafe(config.backupPreset, MAX_FIELD_STR_LEN) : null,
-      timeoutMs: typeof config.timeoutMs === 'number' ? config.timeoutMs : null,
-      promptVersion: config.promptVersion ? truncateSafe(config.promptVersion, 64) : null,
-      maxAutoContinueStreak: typeof config.maxAutoContinueStreak === 'number' ? config.maxAutoContinueStreak : null,
-      maxAutoContinueTotal: typeof config.maxAutoContinueTotal === 'number' ? config.maxAutoContinueTotal : null,
-      executionPoolsState: config.executionPools?.state ?? 'legacy_unconfigured',
-      primaryPoolMaxConcurrency: primaryPoolControls.maxConcurrency,
-      economyPoolMaxConcurrency: economyPoolControls.maxConcurrency,
-      primaryPoolControls,
-      economyPoolControls,
-      primaryPool: fullPrimaryPool.slice(0, MAX_POOL_ENTRIES_IN_AUDIT),
-      economyPool: fullEconomyPool.slice(0, MAX_POOL_ENTRIES_IN_AUDIT),
-      primaryPoolCount: fullPrimaryPool.length,
-      economyPoolCount: fullEconomyPool.length,
-      primaryPoolOmittedCount: Math.max(0, fullPrimaryPool.length - MAX_POOL_ENTRIES_IN_AUDIT),
-      economyPoolOmittedCount: Math.max(0, fullEconomyPool.length - MAX_POOL_ENTRIES_IN_AUDIT),
-      customInstructionsLength: config.customInstructions?.length ?? 0,
-    },
-    fullPrimaryPool,
-    fullEconomyPool,
+    summary: buildCoreSummary(config, true),
+    full: buildCoreSummary(config, false),
     customInstructionsDigest,
   };
 }
@@ -191,8 +202,9 @@ export function summarizeSupervisionDefaultsForAudit(
 }
 
 /**
- * Compute top-level changed field names from full whitelisted projections while keeping
- * bounded before/after log snapshots and signaling omitted pool-tail changes.
+ * Compute top-level changed field names from full untruncated whitelisted projections
+ * while keeping persisted before/after snapshots length-bounded and signaling omitted
+ * pool-tail changes.
  */
 export function diffSupervisionDefaultsForAudit(
   before: SupervisorDefaultConfig | null | undefined,
@@ -202,41 +214,24 @@ export function diffSupervisionDefaultsForAudit(
   const afterProj = buildAuditProjection(after);
   const beforeSummary = beforeProj?.summary ?? null;
   const afterSummary = afterProj?.summary ?? null;
+  const beforeFull = beforeProj?.full ?? null;
+  const afterFull = afterProj?.full ?? null;
   const keys = Object.keys(afterSummary ?? beforeSummary ?? {}) as Array<keyof SupervisionDefaultsAuditSummary>;
   const changedFields: string[] = [];
   const omittedPoolChanges: Array<'primaryPool' | 'economyPool'> = [];
 
   for (const key of keys) {
-    if (key === 'primaryPool') {
-      const prevFull = beforeProj?.fullPrimaryPool;
-      const nextFull = afterProj?.fullPrimaryPool;
-      if (JSON.stringify(prevFull) !== JSON.stringify(nextFull)) {
-        changedFields.push('primaryPool');
-        const prevTail = prevFull?.slice(MAX_POOL_ENTRIES_IN_AUDIT) ?? [];
-        const nextTail = nextFull?.slice(MAX_POOL_ENTRIES_IN_AUDIT) ?? [];
-        if (JSON.stringify(prevTail) !== JSON.stringify(nextTail)) {
-          omittedPoolChanges.push('primaryPool');
-        }
-      }
-      continue;
-    }
-    if (key === 'economyPool') {
-      const prevFull = beforeProj?.fullEconomyPool;
-      const nextFull = afterProj?.fullEconomyPool;
-      if (JSON.stringify(prevFull) !== JSON.stringify(nextFull)) {
-        changedFields.push('economyPool');
-        const prevTail = prevFull?.slice(MAX_POOL_ENTRIES_IN_AUDIT) ?? [];
-        const nextTail = nextFull?.slice(MAX_POOL_ENTRIES_IN_AUDIT) ?? [];
-        if (JSON.stringify(prevTail) !== JSON.stringify(nextTail)) {
-          omittedPoolChanges.push('economyPool');
-        }
-      }
-      continue;
-    }
-    const prevVal = beforeSummary ? beforeSummary[key] : undefined;
-    const nextVal = afterSummary ? afterSummary[key] : undefined;
+    const prevVal = beforeFull ? beforeFull[key] : undefined;
+    const nextVal = afterFull ? afterFull[key] : undefined;
     if (JSON.stringify(prevVal) !== JSON.stringify(nextVal)) {
       changedFields.push(key);
+      if (key === 'primaryPool' || key === 'economyPool') {
+        const prevTail = beforeFull?.[key]?.slice(MAX_POOL_ENTRIES_IN_AUDIT) ?? [];
+        const nextTail = afterFull?.[key]?.slice(MAX_POOL_ENTRIES_IN_AUDIT) ?? [];
+        if (JSON.stringify(prevTail) !== JSON.stringify(nextTail)) {
+          omittedPoolChanges.push(key);
+        }
+      }
     }
   }
 

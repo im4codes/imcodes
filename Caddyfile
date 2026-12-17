@@ -8,9 +8,10 @@
 		format filter {
 			wrap json
 			fields {
-				request>uri regexp "\?.*$" ""
-				request>headers>Authorization delete
-				request>headers>Cookie delete
+				request>uri regexp "((?:^/i|/doc-shares/(?:external|magic-invite)|/onlyoffice/(?:script|file|callback)|/cloud-docs/download|/team/join)/)[^/?]+|\?.*$" "${1}"
+				request>headers delete
+				resp_headers>Set-Cookie delete
+				resp_headers>Location delete
 			}
 		}
 	}

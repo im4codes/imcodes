@@ -358,6 +358,49 @@ describe('supervision defaults & execution pool server audit logging', () => {
     expect(controlsDiff.after?.primaryPoolControls.leaseMs).toBe(
       controlsBefore.executionPools.primaryDevelopmentPool.controls.leaseMs + 60_000,
     );
+
+    // Long (>128 chars) normalized valid model, preset, and pool ccPresetId/model sharing an identical 128-char prefix
+    // still produce changedFields while persisted before/after snapshots stay capped at 128 chars.
+    const longPrefix = 'provider/' + 'segment-'.repeat(16); // > 128 chars
+    expect(longPrefix.length).toBeGreaterThan(128);
+    const makeLongCfg = (suffix: string) => {
+      const basePoolEntry = {
+        agentType: 'codex-sdk' as const,
+        providerFamily: 'openai',
+        runtimeType: 'transport' as const,
+        model: `${longPrefix}pool-${suffix}`,
+        ccPresetId: `${longPrefix}cc-${suffix}`,
+      };
+      return normalizeSupervisorDefaultConfig({
+        backend: 'codex-sdk',
+        model: `${longPrefix}model-${suffix}`,
+        preset: `${longPrefix}preset-${suffix}`,
+        mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+        pairMaxConcurrency: 4,
+        executionPools: {
+          state: 'configured',
+          primaryDevelopmentPool: {
+            configs: [{ ...basePoolEntry, role: 'both', capabilityId: buildSupervisionExecutionCapabilityId(basePoolEntry) }],
+            controls: { maxConcurrency: 4, maxSpawned: 30, leaseMs: 1_800_000, changeBudget: 200, auditHeadroomPerProviderFamily: 1 },
+          },
+          economyTaskPool: {
+            configs: [],
+            controls: { maxConcurrency: 2, maxSpawned: 15, leaseMs: 900_000, changeBudget: 40, auditHeadroomPerProviderFamily: 1 },
+          },
+        },
+      });
+    };
+    const longBeforeCfg = makeLongCfg('alpha');
+    const longAfterCfg = makeLongCfg('beta');
+    expect(longBeforeCfg.model.length).toBeGreaterThan(128);
+    expect(longBeforeCfg.preset?.length).toBeGreaterThan(128);
+    const longDiff = diffSupervisionDefaultsForAudit(longBeforeCfg, longAfterCfg);
+    expect(longDiff.changedFields).toEqual(expect.arrayContaining(['model', 'preset', 'primaryPool']));
+    expect(longDiff.before?.model).toHaveLength(128);
+    expect(longDiff.after?.model).toHaveLength(128);
+    expect(longDiff.before?.preset).toHaveLength(128);
+    expect(longDiff.before?.primaryPool[0].model).toHaveLength(128);
+    expect(longDiff.before?.primaryPool[0].ccPresetId).toHaveLength(128);
   });
 
   it('audits PUT and DELETE /api/preferences/supervision_user_default with before/after diff and ignores unrelated pref keys', async () => {

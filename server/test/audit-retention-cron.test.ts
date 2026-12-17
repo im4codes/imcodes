@@ -58,8 +58,9 @@ describe('audit_log retention cron and Docker/Caddy log rotation config', () => 
     expect(caddyfile).toContain('roll_keep_for 720h');
     expect(caddyfile).toContain('format filter');
     expect(caddyfile).toContain('wrap json');
-    expect(caddyfile).toContain('request>uri regexp "\\?.*$" ""');
-    expect(caddyfile).toContain('request>headers>Authorization delete');
-    expect(caddyfile).toContain('request>headers>Cookie delete');
+    expect(caddyfile).toContain('request>uri regexp "((?:^/i|/doc-shares/(?:external|magic-invite)|/onlyoffice/(?:script|file|callback)|/cloud-docs/download|/team/join)/)[^/?]+|\\?.*$" "${1}"');
+    expect(caddyfile).toContain('request>headers delete');
+    expect(caddyfile).toContain('resp_headers>Set-Cookie delete');
+    expect(caddyfile).toContain('resp_headers>Location delete');
   }, 20_000);
 });
