@@ -13,12 +13,71 @@ export const EXTERNAL_CLI_RESTRICTED_CRON_ACTION_VERSION = 1 as const;
  * Restricted external-CLI cron schedules only permit structured `send` and
  * `selfManaged: true` `command` actions (never raw arbitrary commands or P2P).
  */
+export const CRON_EXECUTION_STATUS_SKIPPED_OK = 'skipped_ok' as const;
+
+export const CRON_PRECHECK_CALLBACK_PATH = '/cron-precheck-callback' as const;
+
+export const CRON_PRECHECK_DEFAULTS = {
+  TIMEOUT_MS: 60_000,
+  MIN_TIMEOUT_MS: 1_000,
+  MAX_TIMEOUT_MS: 900_000,
+  CALLBACK_TIMEOUT_MS: 7_200_000,
+  MIN_CALLBACK_TIMEOUT_MS: 60_000,
+  MAX_CALLBACK_TIMEOUT_MS: 86_400_000,
+  MAX_CALLBACK_BODY_BYTES: 1_048_576,
+  CALLBACK_SWEEP_INTERVAL_MS: 30_000,
+  MAX_SCRIPT_CHARS: 4_000,
+  MAX_CWD_CHARS: 1_000,
+  MAX_OUTPUT_BYTES: 524_288,
+  MAX_SUMMARY_OUTPUT_CHARS: 4_000,
+  MAX_LOG_FILES_PER_JOB: 20,
+  MAX_TRIGGER_ITEMS: 20,
+  MAX_TRIGGER_ITEM_CHARS: 500,
+  MAX_REGEX_CHARS: 500,
+  MAX_CONCURRENT_SCRIPTS: 8,
+} as const;
+
+export interface CronScriptPreCheckTrigger {
+  /** Trigger when exitCode !== 0 (excluding timeout). Defaults to true. */
+  nonZeroExit?: boolean;
+  /** Trigger when exitCode matches any listed integer (-255..255). */
+  exitCodes?: number[];
+  /** Trigger when the script exceeds timeoutMs. Defaults to true. */
+  timeout?: boolean;
+  /** Trigger when trimmed combined stdout/stderr is non-empty. Defaults to false. */
+  nonEmptyOutput?: boolean;
+  /** Trigger when combined stdout/stderr includes any listed substring. */
+  outputContains?: string[];
+  /** Trigger when combined stdout/stderr matches this JS regex pattern. */
+  outputRegex?: string;
+}
+
+export interface CronScriptPreCheck {
+  script: string;
+  cwd?: string;
+  timeoutMs?: number;
+  triggerOn: CronScriptPreCheckTrigger;
+  /** When true, launcher script exits 0 after launching background work that reports via local callback. */
+  asyncCallback?: boolean;
+  /** Max wait ms for asyncCallback before daemon alerts on timeout (60_000..86_400_000, default 7_200_000). */
+  callbackTimeoutMs?: number;
+}
+
+export interface CronPreCheckRunResult {
+  exitCode: number | null;
+  timedOut: boolean;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  truncated?: boolean;
+}
+
 export function isAllowedExternalCliRestrictedCronAction(
-  action: { type?: unknown; selfManaged?: unknown } | null | undefined,
+  action: { type?: unknown; selfManaged?: unknown; preCheck?: unknown } | null | undefined,
 ): boolean {
   if (!action || typeof action !== 'object') return false;
   if (action.type === 'send') return true;
-  return action.type === 'command' && action.selfManaged === true;
+  return action.type === 'command' && action.selfManaged === true && (action.preCheck === undefined || action.preCheck === null);
 }
 
 export interface ExternalCliRestrictedPersistedCronAction {
@@ -193,6 +252,295 @@ export interface CronCommandAction {
   selfManaged?: boolean;
   /** Server-authored, restart-durable registration for the immutable control contract. */
   cronControl?: CronControlRegistration;
+  /** Optional async pre-check script that gates dispatching `command` on abnormal results. */
+  preCheck?: CronScriptPreCheck;
+}
+
+export type CronPreCheckValidationResult =
+  | { ok: true; value: CronScriptPreCheck }
+  | { ok: false; error: string };
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+export function validateCronScriptPreCheck(raw: unknown): CronPreCheckValidationResult {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: 'preCheck must be an object' };
+  }
+  if (typeof raw.script !== 'string' || raw.script.trim().length === 0) {
+    return { ok: false, error: 'preCheck.script must be a non-empty string' };
+  }
+  if (raw.script.length > CRON_PRECHECK_DEFAULTS.MAX_SCRIPT_CHARS) {
+    return { ok: false, error: `preCheck.script exceeds ${CRON_PRECHECK_DEFAULTS.MAX_SCRIPT_CHARS} characters` };
+  }
+
+  let cwd: string | undefined;
+  if (raw.cwd !== undefined) {
+    if (typeof raw.cwd !== 'string') {
+      return { ok: false, error: 'preCheck.cwd must be a string' };
+    }
+    const trimmedCwd = raw.cwd.trim();
+    if (trimmedCwd.length > 0) {
+      if (trimmedCwd.length > CRON_PRECHECK_DEFAULTS.MAX_CWD_CHARS || trimmedCwd.includes('\0')) {
+        return { ok: false, error: 'preCheck.cwd is invalid' };
+      }
+      cwd = trimmedCwd;
+    }
+  }
+
+  let timeoutMs: number | undefined;
+  if (raw.timeoutMs !== undefined) {
+    if (
+      typeof raw.timeoutMs !== 'number'
+      || !Number.isInteger(raw.timeoutMs)
+      || raw.timeoutMs < CRON_PRECHECK_DEFAULTS.MIN_TIMEOUT_MS
+      || raw.timeoutMs > CRON_PRECHECK_DEFAULTS.MAX_TIMEOUT_MS
+    ) {
+      return {
+        ok: false,
+        error: `preCheck.timeoutMs must be an integer between ${CRON_PRECHECK_DEFAULTS.MIN_TIMEOUT_MS} and ${CRON_PRECHECK_DEFAULTS.MAX_TIMEOUT_MS}`,
+      };
+    }
+    timeoutMs = raw.timeoutMs;
+  }
+
+  let asyncCallback: boolean | undefined;
+  if (raw.asyncCallback !== undefined) {
+    if (typeof raw.asyncCallback !== 'boolean') {
+      return { ok: false, error: 'preCheck.asyncCallback must be a boolean' };
+    }
+    if (raw.asyncCallback) asyncCallback = true;
+  }
+
+  let callbackTimeoutMs: number | undefined;
+  if (raw.callbackTimeoutMs !== undefined) {
+    if (
+      typeof raw.callbackTimeoutMs !== 'number'
+      || !Number.isInteger(raw.callbackTimeoutMs)
+      || raw.callbackTimeoutMs < CRON_PRECHECK_DEFAULTS.MIN_CALLBACK_TIMEOUT_MS
+      || raw.callbackTimeoutMs > CRON_PRECHECK_DEFAULTS.MAX_CALLBACK_TIMEOUT_MS
+    ) {
+      return {
+        ok: false,
+        error: `preCheck.callbackTimeoutMs must be an integer between ${CRON_PRECHECK_DEFAULTS.MIN_CALLBACK_TIMEOUT_MS} and ${CRON_PRECHECK_DEFAULTS.MAX_CALLBACK_TIMEOUT_MS}`,
+      };
+    }
+    callbackTimeoutMs = raw.callbackTimeoutMs;
+  }
+
+  if (!isPlainRecord(raw.triggerOn)) {
+    return { ok: false, error: 'preCheck.triggerOn must be an object' };
+  }
+  const t = raw.triggerOn;
+
+  for (const flag of ['nonZeroExit', 'timeout', 'nonEmptyOutput'] as const) {
+    if (t[flag] !== undefined && typeof t[flag] !== 'boolean') {
+      return { ok: false, error: `preCheck.triggerOn.${flag} must be a boolean` };
+    }
+  }
+
+  const nonZeroExit: boolean = typeof t.nonZeroExit === 'boolean' ? t.nonZeroExit : true;
+  const timeout: boolean = typeof t.timeout === 'boolean' ? t.timeout : true;
+  const nonEmptyOutput: boolean = typeof t.nonEmptyOutput === 'boolean' ? t.nonEmptyOutput : false;
+
+  let exitCodes: number[] | undefined;
+  if (t.exitCodes !== undefined) {
+    if (!Array.isArray(t.exitCodes)) {
+      return { ok: false, error: 'preCheck.triggerOn.exitCodes must be an array' };
+    }
+    if (t.exitCodes.length > CRON_PRECHECK_DEFAULTS.MAX_TRIGGER_ITEMS) {
+      return { ok: false, error: `preCheck.triggerOn.exitCodes exceeds ${CRON_PRECHECK_DEFAULTS.MAX_TRIGGER_ITEMS} items` };
+    }
+    const normalized: number[] = [];
+    for (const code of t.exitCodes) {
+      if (typeof code !== 'number' || !Number.isInteger(code) || code < -255 || code > 255) {
+        return { ok: false, error: 'preCheck.triggerOn.exitCodes must contain integers between -255 and 255' };
+      }
+      if (!normalized.includes(code)) normalized.push(code);
+    }
+    if (normalized.length > 0) exitCodes = normalized;
+  }
+
+  let outputContains: string[] | undefined;
+  if (t.outputContains !== undefined) {
+    if (!Array.isArray(t.outputContains)) {
+      return { ok: false, error: 'preCheck.triggerOn.outputContains must be an array' };
+    }
+    if (t.outputContains.length > CRON_PRECHECK_DEFAULTS.MAX_TRIGGER_ITEMS) {
+      return { ok: false, error: `preCheck.triggerOn.outputContains exceeds ${CRON_PRECHECK_DEFAULTS.MAX_TRIGGER_ITEMS} items` };
+    }
+    const normalized: string[] = [];
+    for (const item of t.outputContains) {
+      if (
+        typeof item !== 'string'
+        || item.trim().length === 0
+        || item.length > CRON_PRECHECK_DEFAULTS.MAX_TRIGGER_ITEM_CHARS
+      ) {
+        return { ok: false, error: 'preCheck.triggerOn.outputContains entries must be non-empty strings' };
+      }
+      if (!normalized.includes(item)) normalized.push(item);
+    }
+    if (normalized.length > 0) outputContains = normalized;
+  }
+
+  let outputRegex: string | undefined;
+  if (t.outputRegex !== undefined) {
+    if (typeof t.outputRegex !== 'string') {
+      return { ok: false, error: 'preCheck.triggerOn.outputRegex must be a string' };
+    }
+    if (t.outputRegex.length > 0) {
+      if (t.outputRegex.length > CRON_PRECHECK_DEFAULTS.MAX_REGEX_CHARS) {
+        return { ok: false, error: `preCheck.triggerOn.outputRegex exceeds ${CRON_PRECHECK_DEFAULTS.MAX_REGEX_CHARS} characters` };
+      }
+      try {
+        new RegExp(t.outputRegex);
+      } catch {
+        return { ok: false, error: 'preCheck.triggerOn.outputRegex is not a valid regular expression' };
+      }
+      outputRegex = t.outputRegex;
+    }
+  }
+
+  const hasAnyTrigger = nonZeroExit
+    || timeout
+    || nonEmptyOutput
+    || (exitCodes !== undefined && exitCodes.length > 0)
+    || (outputContains !== undefined && outputContains.length > 0)
+    || outputRegex !== undefined;
+
+  if (!hasAnyTrigger) {
+    return { ok: false, error: 'preCheck.triggerOn must enable at least one trigger condition' };
+  }
+
+  const triggerOn: CronScriptPreCheckTrigger = {
+    nonZeroExit,
+    timeout,
+    nonEmptyOutput,
+    ...(exitCodes ? { exitCodes } : {}),
+    ...(outputContains ? { outputContains } : {}),
+    ...(outputRegex !== undefined ? { outputRegex } : {}),
+  };
+
+  return {
+    ok: true,
+    value: {
+      script: raw.script,
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(asyncCallback ? { asyncCallback: true } : {}),
+      ...(callbackTimeoutMs !== undefined ? { callbackTimeoutMs } : {}),
+      triggerOn,
+    },
+  };
+}
+
+function combinePreCheckOutput(runResult: CronPreCheckRunResult): string {
+  if (runResult.stdout.length > 0 && runResult.stderr.length > 0) {
+    return `${runResult.stdout}\n${runResult.stderr}`;
+  }
+  return runResult.stdout || runResult.stderr || '';
+}
+
+export function evaluateCronPreCheckResult(
+  preCheck: CronScriptPreCheck,
+  runResult: CronPreCheckRunResult,
+): { triggered: boolean; matchedRules: string[] } {
+  const t = preCheck.triggerOn;
+  const nonZeroExit: boolean = typeof t.nonZeroExit === 'boolean' ? t.nonZeroExit : true;
+  const timeout: boolean = typeof t.timeout === 'boolean' ? t.timeout : true;
+  const nonEmptyOutput: boolean = typeof t.nonEmptyOutput === 'boolean' ? t.nonEmptyOutput : false;
+  const matchedRules: string[] = [];
+
+  if (timeout && runResult.timedOut) {
+    matchedRules.push('timeout');
+  }
+  if (nonZeroExit && !runResult.timedOut && runResult.exitCode !== 0) {
+    matchedRules.push('nonZeroExit');
+  }
+  if (Array.isArray(t.exitCodes) && runResult.exitCode !== null && t.exitCodes.includes(runResult.exitCode)) {
+    matchedRules.push(`exitCode:${runResult.exitCode}`);
+  }
+
+  const combined = combinePreCheckOutput(runResult);
+  if (nonEmptyOutput && combined.trim().length > 0) {
+    matchedRules.push('nonEmptyOutput');
+  }
+  if (Array.isArray(t.outputContains)) {
+    for (const needle of t.outputContains) {
+      if (needle.length > 0 && combined.includes(needle)) {
+        matchedRules.push(`outputContains:${needle}`);
+      }
+    }
+  }
+  if (typeof t.outputRegex === 'string' && t.outputRegex.length > 0) {
+    try {
+      if (new RegExp(t.outputRegex).test(combined)) {
+        matchedRules.push('outputRegex');
+      }
+    } catch {
+      // Invalid regex should never crash daemon execution.
+    }
+  }
+
+  return {
+    triggered: matchedRules.length > 0,
+    matchedRules,
+  };
+}
+
+function truncatePreCheckText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const suffix = '\n...[truncated]';
+  if (maxChars <= suffix.length) return text.slice(0, maxChars);
+  return `${text.slice(0, maxChars - suffix.length)}${suffix}`;
+}
+
+const PRECHECK_PLACEHOLDER_RE = /\{\{(exitCode|timedOut|durationMs|matchedRules|stdout|stderr|logFile)\}\}/g;
+
+export function renderCronPreCheckCommand(
+  command: string,
+  runResult: CronPreCheckRunResult,
+  matchedRules: string[],
+  logFilePath?: string,
+): string {
+  const maxChars = CRON_PRECHECK_DEFAULTS.MAX_SUMMARY_OUTPUT_CHARS;
+  const exitText = runResult.exitCode === null ? 'null' : String(runResult.exitCode);
+  const timedOutText = String(runResult.timedOut);
+  const durationText = String(runResult.durationMs);
+  const matchedText = matchedRules.join(', ');
+  const stdoutText = truncatePreCheckText(runResult.stdout.trim(), maxChars);
+  const stderrText = truncatePreCheckText(runResult.stderr.trim(), maxChars);
+  const logFileText = logFilePath ?? '';
+
+  if (PRECHECK_PLACEHOLDER_RE.test(command)) {
+    PRECHECK_PLACEHOLDER_RE.lastIndex = 0;
+    const replacements: Record<string, string> = {
+      exitCode: exitText,
+      timedOut: timedOutText,
+      durationMs: durationText,
+      matchedRules: matchedText,
+      stdout: stdoutText,
+      stderr: stderrText,
+      logFile: logFileText,
+    };
+    return command.replace(PRECHECK_PLACEHOLDER_RE, (_, key: string) => replacements[key] ?? '');
+  }
+
+  const lines = [
+    `[preCheck triggered] exit=${exitText} timedOut=${timedOutText} durationMs=${durationText} matched=${matchedText || 'none'}`,
+  ];
+  if (logFileText) {
+    lines.push(`Result file: ${logFileText}`);
+  }
+  if (stdoutText) {
+    lines.push(`stdout:\n${stdoutText}`);
+  }
+  if (stderrText) {
+    lines.push(`stderr:\n${stderrText}`);
+  }
+  const summaryBlock = truncatePreCheckText(lines.join('\n'), maxChars);
+  return `${command}\n\n${summaryBlock}`;
 }
 
 /** A participant can be identified by main-session role or direct sub-session name. */
@@ -515,7 +863,7 @@ export interface CronCommandResultMessage {
   jobId: string;
   executionId?: string;
   detail: string;
-  status?: 'manual_trigger' | 'dispatched' | 'partial' | 'skipped_busy' | 'error';
+  status?: 'manual_trigger' | 'dispatched' | 'partial' | 'skipped_busy' | typeof CRON_EXECUTION_STATUS_SKIPPED_OK | 'error';
   /** Distinguishes daemon ledger duplicates (`accepted` in-flight vs `delivered` vs `failed`). */
   ledgerState?: 'accepted' | 'delivered' | 'failed';
 }

@@ -80,7 +80,7 @@ import {
   VOICE_HOTWORDS_MCP_TOOLS,
 } from './voice-hotwords.js';
 export { VOICE_HOTWORDS_MCP_TOOLS };
-import { CRON_COMPLETION_POLICY } from './cron-types.js';
+import { CRON_COMPLETION_POLICY, CRON_PRECHECK_DEFAULTS } from './cron-types.js';
 import { AGENT_DELEGATION_PURPOSES, AGENT_DELEGATION_REPLY_RESULT_BYTES } from './agent-delegation.js';
 import {
   SUPERVISION_CI_SMOKE_STATUSES,
@@ -628,6 +628,24 @@ const SEND_MESSAGE_INPUT_SCHEMA = objectSchema({
     description: 'Route to a fresh ephemeral clone of target; returns clone.target (no broadcast).',
   },
 }, ['message']);
+
+const CRON_PRECHECK_GUIDE = 'Prefer preCheck when polling processes/logs/ports/files/builds so normal ticks suppress AI wakeups (zero tokens). Structure: { script, cwd?, timeoutMs?: 1000..900000 (default 60000), asyncCallback?: boolean, callbackTimeoutMs?: 60000..86400000 (default 7200000), triggerOn: { nonZeroExit?: true, exitCodes?: number[], timeout?: true, nonEmptyOutput?: false, outputContains?: string[], outputRegex?: string } }. Placeholders in message: {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}} (512KB full log saved on trigger). When asyncCallback=true, launcher exits 0 and background job later POSTs JSON {exitCode,timedOut,durationMs,stdout,stderr} to $IMCODES_CRON_CALLBACK_URL with header "Authorization: Bearer $IMCODES_CRON_CALLBACK_TOKEN". Owner-only.';
+
+const CRON_PRECHECK_INPUT_SCHEMA = objectSchema({
+  script: stringSchema('Local shell (POSIX /bin/sh -lc) or PowerShell check command (owner-only).'),
+  cwd: stringSchema('Optional working directory.'),
+  timeoutMs: numberSchema(`Timeout ms (${CRON_PRECHECK_DEFAULTS.MIN_TIMEOUT_MS}..${CRON_PRECHECK_DEFAULTS.MAX_TIMEOUT_MS}, default ${CRON_PRECHECK_DEFAULTS.TIMEOUT_MS} = 60s, max 15m).`),
+  asyncCallback: booleanSchema('When true, launcher starts async job & exits 0; job later POSTs JSON {exitCode,timedOut,durationMs,stdout,stderr} to $IMCODES_CRON_CALLBACK_URL with Bearer $IMCODES_CRON_CALLBACK_TOKEN.'),
+  callbackTimeoutMs: numberSchema(`Async callback wait ms (${CRON_PRECHECK_DEFAULTS.MIN_CALLBACK_TIMEOUT_MS}..${CRON_PRECHECK_DEFAULTS.MAX_CALLBACK_TIMEOUT_MS}, default ${CRON_PRECHECK_DEFAULTS.CALLBACK_TIMEOUT_MS} = 2h).`),
+  triggerOn: objectSchema({
+    nonZeroExit: booleanSchema('Trigger when exitCode != 0 (default true).'),
+    exitCodes: { type: 'array', items: numberSchema('Exit code -255..255'), description: 'Trigger on specific exit codes.' },
+    timeout: booleanSchema('Trigger on timeout (default true).'),
+    nonEmptyOutput: booleanSchema('Trigger when trimmed stdout+stderr is non-empty (default false).'),
+    outputContains: { type: 'array', items: stringSchema('Substring'), description: 'Trigger if stdout+stderr contains any substring.' },
+    outputRegex: stringSchema('Trigger if stdout+stderr matches JS regex (<=500 chars).'),
+  }),
+}, ['script', 'triggerOn']);
 
 export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, MemoryMcpToolContract>> = {
   [MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]: {
@@ -1424,28 +1442,29 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF,
-    description: `Preferred self-wakeup for current session; Identity is automatic. Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (>=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m fallback default, never polling; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`,
+    description: `Preferred self-wakeup for current session; Identity is automatic. For health/process/log/port/file/build checks, prefer preCheck script gating so normal checks wake 0 AI turns (0 tokens) and never require replying SILENT — alert only on anomaly. Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (>=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`,
     inputSchema: objectSchema({
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; >=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m keepalive default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
-      message: stringSchema('Wakeup message.'),
+      message: stringSchema('Wakeup message (supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}} when preCheck triggers; otherwise summary + Result file path is auto-appended).'),
       name: stringSchema('Optional job name.'),
       timezone: stringSchema('Optional cron timezone.'),
       expiresAt: stringSchema(`Epoch-ms or offset-ISO expiry (<= ${MEMORY_MCP_CAPS.CRON_EXPIRES_AT_MAX_DAYS}d).`),
       completionPolicy: stringSchema('recurring or bounded until_complete (self-cancel only after overall goal completes).', {
         enum: [CRON_COMPLETION_POLICY.RECURRING, CRON_COMPLETION_POLICY.UNTIL_COMPLETE],
       }),
+      preCheck: { ...CRON_PRECHECK_INPUT_SCHEMA, description: CRON_PRECHECK_GUIDE },
     }, ['cronExpr', 'message']),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF,
-    description: 'Update self-wakeup by id.',
+    description: 'Update self-wakeup by id (including preCheck script gating or null to clear preCheck; owner-only).',
     inputSchema: objectSchema({
       id: stringSchema('Job id.'),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
-      message: stringSchema('Replacement message.'),
+      message: stringSchema('Replacement message (supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}).'),
       name: stringSchema('Replacement name.'),
       timezone: stringSchema('Replacement timezone.'),
       expiresAt: stringSchema(`Epoch-ms or offset-ISO expiry (<= ${MEMORY_MCP_CAPS.CRON_EXPIRES_AT_MAX_DAYS}d).`),
@@ -1453,6 +1472,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
         enum: [CRON_COMPLETION_POLICY.RECURRING, CRON_COMPLETION_POLICY.UNTIL_COMPLETE],
       }),
       force: booleanSchema('Required when changing recurring to until_complete.'),
+      preCheck: { type: ['object', 'null'], description: `${CRON_PRECHECK_GUIDE} Pass null to clear.` },
     }, ['id']),
     outputSchema: statusSchema,
   },
@@ -1469,7 +1489,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE,
-    description: `Schedule cross-session send (else cron_create_self). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason.`,
+    description: `Schedule cross-session send (else for script pre-check waking only current session on anomaly, use cron_create_self + preCheck). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason.`,
     inputSchema: objectSchema({
       name: stringSchema('Job name.'),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),

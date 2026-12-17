@@ -191,7 +191,10 @@ import { LEGACY_DAEMON_LOCAL_USER_ID } from '../../shared/memory-namespace.js';
 import {
   CRON_COMPLETION_POLICY,
   normalizeCronCompletionPolicy,
+  validateCronScriptPreCheck,
+  type CronAction,
   type CronCompletionPolicy,
+  type CronScriptPreCheck,
 } from '../../shared/cron-types.js';
 import { EXECUTION_CLONE_KIND, EXECUTION_CLONE_PARENT_STAGES, isExecutionCloneParentStage } from '../../shared/execution-clone.js';
 import {
@@ -1726,6 +1729,7 @@ interface CronListJob {
   targetRole: string;
   targetSessionName: string | null;
   completionPolicy: CronCompletionPolicy;
+  action?: CronAction;
 }
 
 function validateAgentCronScheduleInput(options: {
@@ -1775,7 +1779,16 @@ function cronJobsFromListBody(body: unknown): CronListJob[] {
     const rawTargetSessionName = row.target_session_name ?? row.targetSessionName;
     const targetSessionName = typeof rawTargetSessionName === 'string' && rawTargetSessionName ? rawTargetSessionName : null;
     const completionPolicy = normalizeCronCompletionPolicy(row.completion_policy ?? row.completionPolicy);
-    return id && name ? [{ id, name, cronExpr, projectName, targetRole, targetSessionName, completionPolicy }] : [];
+    let action: CronAction | undefined;
+    try {
+      const rawAction = typeof row.action === 'string' ? JSON.parse(row.action) : row.action;
+      if (rawAction && typeof rawAction === 'object' && typeof (rawAction as { type?: unknown }).type === 'string') {
+        action = rawAction as CronAction;
+      }
+    } catch {
+      action = undefined;
+    }
+    return id && name ? [{ id, name, cronExpr, projectName, targetRole, targetSessionName, completionPolicy, ...(action ? { action } : {}) }] : [];
   });
 }
 
@@ -6960,7 +6973,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       })) as unknown as Promise<ToolResult>;
     },
     [MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF]: async (input) => {
-      const args = pickAllowedMcpArgs(input, ['cronExpr', 'shortIntervalReason', 'message', 'name', 'timezone', 'expiresAt', 'completionPolicy']);
+      const args = pickAllowedMcpArgs(input, ['cronExpr', 'shortIntervalReason', 'message', 'name', 'timezone', 'expiresAt', 'completionPolicy', 'preCheck']);
       const cronExpr = stringArg(args, 'cronExpr');
       const shortIntervalReason = stringArg(args, 'shortIntervalReason');
       const message = stringArg(args, 'message');
@@ -6976,6 +6989,15 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (scheduleError) return scheduleError;
       const binding = resolveCronSelfBinding(caller, deps, MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF);
       if (!isCronSelfBinding(binding)) return binding;
+      let preCheck: CronScriptPreCheck | undefined;
+      if (args.preCheck !== undefined) {
+        if (binding.scopedCaller.isParticipantTurn) {
+          return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'preCheck is only allowed for host owner sessions');
+        }
+        const validated = validateCronScriptPreCheck(args.preCheck);
+        if (!validated.ok) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, validated.error);
+        preCheck = validated.value;
+      }
       const cronOptions = cronOptionsForCaller(binding.scopedCaller, deps);
       if ('status' in cronOptions) return cronOptions;
       const result = await createSelfCron({
@@ -6989,6 +7011,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         timezone,
         expiresAt,
         completionPolicy: effectiveCompletionPolicy,
+        ...(preCheck ? { preCheck } : {}),
       }, cronOptions);
       if (result.status !== 'ok') return result as unknown as ToolResult;
       const jobId = cronResultJobId(result);
@@ -6998,12 +7021,13 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       } as unknown as ToolResult;
     },
     [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: async (input) => {
-      const args = pickAllowedMcpArgs(input, ['id', 'cronExpr', 'shortIntervalReason', 'message', 'name', 'timezone', 'expiresAt', 'completionPolicy', 'force']);
+      const args = pickAllowedMcpArgs(input, ['id', 'cronExpr', 'shortIntervalReason', 'message', 'name', 'timezone', 'expiresAt', 'completionPolicy', 'force', 'preCheck']);
       const id = stringArg(args, 'id');
       if (!id) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'id is required');
       const hasUpdate = ['cronExpr', 'message', 'name', 'timezone'].some((key) => stringArg(args, key) !== undefined)
         || args.expiresAt !== undefined
-        || args.completionPolicy !== undefined;
+        || args.completionPolicy !== undefined
+        || args.preCheck !== undefined;
       if (!hasUpdate) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'at least one update field is required');
       if (args.message !== undefined && !stringArg(args, 'message')) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'message must not be empty');
@@ -7014,6 +7038,19 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (completionPolicy === 'invalid') return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'completionPolicy must be recurring or until_complete');
       const binding = resolveCronSelfBinding(caller, deps, MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF);
       if (!isCronSelfBinding(binding)) return binding;
+      let nextPreCheck: CronScriptPreCheck | null | undefined;
+      if (args.preCheck !== undefined) {
+        if (binding.scopedCaller.isParticipantTurn) {
+          return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'preCheck is only allowed for host owner sessions');
+        }
+        if (args.preCheck === null) {
+          nextPreCheck = null;
+        } else {
+          const validated = validateCronScriptPreCheck(args.preCheck);
+          if (!validated.ok) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, validated.error);
+          nextPreCheck = validated.value;
+        }
+      }
       const cronOptions = cronOptionsForCaller(binding.scopedCaller, deps);
       if ('status' in cronOptions) return cronOptions;
       const listed = await cronList({ projectName: binding.projectName, limit: MEMORY_MCP_CAPS.CRON_LIST_MAX_LIMIT }, cronOptions);
@@ -7031,16 +7068,28 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         });
         if (scheduleError) return scheduleError;
       }
+      const existingCmd = job.action?.type === 'command' ? job.action : undefined;
+      let effectiveMessage = stringArg(args, 'message');
+      let effectivePreCheck = nextPreCheck;
+      if (nextPreCheck !== undefined && effectiveMessage === undefined) {
+        if (!existingCmd) {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'preCheck can only be set on command cron jobs');
+        }
+        effectiveMessage = existingCmd.command;
+      } else if (nextPreCheck === undefined && effectiveMessage !== undefined && existingCmd?.preCheck) {
+        effectivePreCheck = existingCmd.preCheck;
+      }
       const result = await updateSelfCron({
         id,
         projectName: binding.projectName,
         name: stringArg(args, 'name'),
         cronExpr: nextCronExpr,
         ...(shortIntervalReason !== undefined ? { shortIntervalReason } : {}),
-        message: stringArg(args, 'message'),
+        message: effectiveMessage,
         timezone: nextTimezone,
         expiresAt,
         completionPolicy,
+        ...(effectivePreCheck !== undefined ? { preCheck: effectivePreCheck } : {}),
         force: boolArg(args, 'force') === true,
       }, cronOptions);
       if (result.status !== 'ok') return result as unknown as ToolResult;
@@ -8667,7 +8716,7 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF]: z.object({
     cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason; >=20m default).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
-    message: z.string(),
+    message: z.string().describe('Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}.'),
     name: z.string().optional(),
     timezone: z.string().optional(),
     expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('Epoch-ms/ISO.'),
@@ -8675,6 +8724,21 @@ const schemas = {
       CRON_COMPLETION_POLICY.RECURRING,
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
     ]).optional(),
+    preCheck: z.object({
+      script: z.string().describe('Shell/PowerShell health check command.'),
+      cwd: z.string().optional(),
+      timeoutMs: z.number().int().min(1000).max(900000).optional().describe('1000..900000 (default 60000).'),
+      asyncCallback: z.boolean().optional().describe('Exit 0 after launching; POST JSON result to $IMCODES_CRON_CALLBACK_URL with Bearer $IMCODES_CRON_CALLBACK_TOKEN.'),
+      callbackTimeoutMs: z.number().int().min(60000).max(86400000).optional().describe('60000..86400000 (default 7200000).'),
+      triggerOn: z.object({
+        nonZeroExit: z.boolean().optional().describe('Default true.'),
+        exitCodes: z.array(z.number().int()).optional(),
+        timeout: z.boolean().optional().describe('Default true.'),
+        nonEmptyOutput: z.boolean().optional().describe('Default false.'),
+        outputContains: z.array(z.string()).optional(),
+        outputRegex: z.string().optional(),
+      }),
+    }).optional().describe('Prefer for polling/health checks: zero AI wakeups on OK; wakes only when triggerOn matches (owner-only; writes 512KB log to {{logFile}} on trigger).'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: z.object({
     id: z.string(),
@@ -8689,6 +8753,7 @@ const schemas = {
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
     ]).optional(),
     force: z.boolean().optional().describe('For recurring→until_complete.'),
+    preCheck: z.record(z.string(), z.unknown()).nullable().optional().describe('Owner-only preCheck {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} or null to clear.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_CANCEL_SELF]: z.object({
     id: z.string().optional(),

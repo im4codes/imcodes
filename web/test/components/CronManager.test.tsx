@@ -250,4 +250,110 @@ describe('CronManager shared scope permissions', () => {
     expect((within(crossServerCard).getByRole('button', { name: 'cron.edit' }) as HTMLButtonElement).disabled).toBe(true);
     expect((within(crossServerCard).getByRole('button', { name: 'cron.delete_task' }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it('supports preCheck script + asyncCallback form create/edit/clear, hides for sharedSessionName, and renders skipped_ok execution status', async () => {
+    const jobWithPreCheck = makeJob({
+      id: 'job-precheck',
+      name: 'Precheck Monitor',
+      action: JSON.stringify({
+        type: 'command',
+        command: 'Investigate {{logFile}}',
+        onlyWhenIdle: true,
+        preCheck: {
+          script: './scripts/check.sh',
+          cwd: '/srv/app',
+          timeoutMs: 120_000,
+          asyncCallback: true,
+          callbackTimeoutMs: 3_600_000,
+          triggerOn: {
+            nonZeroExit: true,
+            timeout: true,
+            nonEmptyOutput: false,
+            exitCodes: [2, 3],
+            outputContains: ['ERROR', 'FATAL'],
+            outputRegex: 'panic|OOM',
+          },
+        },
+      }),
+    });
+    apiFetchMock.mockImplementation(async (url: string) => {
+      if (url.includes('/executions')) {
+        return {
+          executions: [
+            {
+              id: 'exec-ok-1',
+              job_id: 'job-precheck',
+              status: 'skipped_ok',
+              receipt_state: 'confirmed',
+              detail: 'Check OK (exit=0, 14ms); alert suppressed',
+              created_at: 1_700_000_010_000,
+            },
+          ],
+        };
+      }
+      if (url.includes('/api/cron/job-precheck')) {
+        return { ok: true };
+      }
+      return { jobs: [jobWithPreCheck] };
+    });
+
+    const ownerRender = render(
+      <CronManager
+        serverId="srv-1"
+        projectName="proj_a"
+        sessions={sessions}
+        subSessions={subSessions}
+        onBack={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Precheck Monitor')).toBeDefined();
+    });
+
+    const card = screen.getByText('Precheck Monitor').closest('article')!;
+    fireEvent.click(within(card).getByRole('button', { name: 'cron.history' }));
+    await waitFor(() => {
+      expect(screen.getByText('cron.status_skipped_ok')).toBeDefined();
+    });
+
+    fireEvent.click(within(card).getByRole('button', { name: 'cron.edit' }));
+    expect((screen.getByDisplayValue('./scripts/check.sh') as HTMLTextAreaElement).value).toBe('./scripts/check.sh');
+    expect((screen.getByDisplayValue('120000') as HTMLInputElement).value).toBe('120000');
+    expect((screen.getByDisplayValue('3600000') as HTMLInputElement).value).toBe('3600000');
+    expect(screen.getByText('cron.precheck_async_callback_help')).toBeDefined();
+
+    // Toggling off clears preCheck when saving
+    const preCheckToggle = screen.getByLabelText(/cron\.precheck_enable/) as HTMLInputElement;
+    expect(preCheckToggle.checked).toBe(true);
+    fireEvent.click(preCheckToggle);
+    expect(preCheckToggle.checked).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'cron.save' }));
+
+    await waitFor(() => {
+      const putCall = apiFetchMock.mock.calls.find(([, init]) => (init as { method?: string } | undefined)?.method === 'PUT');
+      expect(putCall).toBeDefined();
+      const body = JSON.parse(String((putCall![1] as { body: string }).body)) as { action: { preCheck?: unknown } };
+      expect(body.action.preCheck).toBeUndefined();
+    });
+    ownerRender.unmount();
+
+    // Shared session form must hide preCheck UI
+    apiFetchMock.mockResolvedValue({ jobs: [] });
+    const sharedRender = render(
+      <CronManager
+        serverId="srv-1"
+        projectName="proj_a"
+        sessions={sessions}
+        subSessions={subSessions}
+        sharedSessionName="deck_proj_a_brain"
+        onBack={() => {}}
+      />,
+    );
+    await waitFor(() => {
+      expect(sharedRender.container.querySelector('button[title="cron.create"]')).not.toBeNull();
+    });
+    fireEvent.click(sharedRender.container.querySelector('button[title="cron.create"]')!);
+    expect(screen.queryByText('cron.precheck_enable')).toBeNull();
+  });
 });

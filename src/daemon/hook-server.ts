@@ -13,6 +13,11 @@
  * After startHookServer() resolves, `activeHookPort` holds the actual port.
  * All hook scripts and plugins read this value at write time.
  */
+import {
+  handleCronPreCheckCallbackRequest,
+  setActiveCronHookPort,
+} from './cron-executor.js';
+import { CRON_PRECHECK_CALLBACK_PATH, CRON_PRECHECK_DEFAULTS } from '../../shared/cron-types.js';
 import { isLocalHookRequest } from './hook-request-guard.js';
 import { hookClaimAllowed, hookCredentialMatches, sameHookCredential } from './hook-session-credential.js';
 import { HOOK_SESSION_CREDENTIAL_ERROR, HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
@@ -1858,6 +1863,45 @@ export async function startHookServer(
       return;
     }
 
+    if (urlPath === CRON_PRECHECK_CALLBACK_PATH && req.method === 'POST') {
+      const remoteAddr = req.socket?.remoteAddress;
+      const isLoopbackSocket = !remoteAddr
+        || remoteAddr === '127.0.0.1'
+        || remoteAddr === '::1'
+        || remoteAddr === '::ffff:127.0.0.1';
+      if (!isLoopbackSocket) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'hook_request_not_local' }));
+        return;
+      }
+      const authHeader = req.headers.authorization;
+      const authVal = (Array.isArray(authHeader) ? authHeader[0] : authHeader)?.trim() ?? '';
+      const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authVal);
+      if (!bearerMatch?.[1]) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'missing_callback_token' }));
+        return;
+      }
+      let parsedBody: unknown;
+      try {
+        const rawBody = await readBody(req, CRON_PRECHECK_DEFAULTS.MAX_CALLBACK_BODY_BYTES);
+        parsedBody = JSON.parse(rawBody || '{}');
+      } catch (err) {
+        const msg = (err as Error).message;
+        const status = msg === 'body too large' ? 413 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'invalid_json_body' }));
+        return;
+      }
+      const result = await handleCronPreCheckCallbackRequest({
+        token: bearerMatch[1],
+        payload: parsedBody,
+      });
+      res.writeHead(result.status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+      return;
+    }
+
     if (url === '/daemon/embedding' && req.method === 'POST') {
       try {
         const body = JSON.parse(await readBody(req, 256 * 1024)) as { text?: unknown; texts?: unknown };
@@ -3092,6 +3136,7 @@ export async function startHookServer(
           : port;
         boundPort = actualPort;
         activeHookPort = actualPort;
+        setActiveCronHookPort(actualPort);
         setLiveHookServerPort(server, actualPort);
         return actualPort;
       } catch (err) {

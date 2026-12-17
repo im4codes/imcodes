@@ -85,6 +85,23 @@ export function classifyQueueSweepCandidate(input: {
   return 'restore_runtime';
 }
 
+export interface CronPreCheckCallbackRecord {
+  tokenHash: string;
+  serverId: string;
+  jobId: string;
+  jobName: string;
+  executionId: string | null;
+  projectName: string;
+  targetRole: string;
+  targetSessionName: string;
+  completionPolicy: string | null;
+  onlyWhenIdle: boolean | null;
+  actionJson: string;
+  createdAt: number;
+  expiresAt: number;
+  consumedAt: number | null;
+}
+
 export interface TransportQueueStoreOptions {
   dbPath?: string;
   database?: DatabaseSyncInstance;
@@ -483,6 +500,26 @@ export class TransportQueueStore {
       );
       CREATE INDEX IF NOT EXISTS idx_provider_delivery_message_ids_updated_at
         ON provider_delivery_message_ids (updated_at);
+
+      -- One-time local callback tokens for async long-running cron preCheck scripts.
+      CREATE TABLE IF NOT EXISTS cron_precheck_callbacks (
+        token_hash TEXT PRIMARY KEY,
+        server_id TEXT NOT NULL DEFAULT '',
+        job_id TEXT NOT NULL,
+        job_name TEXT NOT NULL,
+        execution_id TEXT,
+        project_name TEXT NOT NULL,
+        target_role TEXT NOT NULL,
+        target_session_name TEXT NOT NULL,
+        completion_policy TEXT,
+        only_when_idle INTEGER,
+        action_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        consumed_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_cron_precheck_callbacks_expires_at
+        ON cron_precheck_callbacks (expires_at, consumed_at);
     `);
     this.migrateRecipientIdentityColumns();
     this.migrateSupervisionReferenceColumn();
@@ -744,6 +781,151 @@ export class TransportQueueStore {
     const executionId = executionIdInput.trim();
     if (!jobId || !executionId) return;
     this.db.prepare("DELETE FROM cron_dispatch_ledger WHERE job_id = ? AND execution_id = ? AND state = 'accepted'").run(jobId, executionId);
+  }
+
+  /** Persist a single-use async preCheck callback token binding across daemon restarts. */
+  registerCronPreCheckCallback(input: {
+    tokenHash: string;
+    serverId?: string;
+    jobId: string;
+    jobName: string;
+    executionId?: string | null;
+    projectName: string;
+    targetRole: string;
+    targetSessionName: string;
+    completionPolicy?: string | null;
+    onlyWhenIdle?: boolean | null;
+    actionJson: string;
+    createdAt?: number;
+    expiresAt: number;
+  }): void {
+    const createdAt = input.createdAt ?? Date.now();
+    const onlyWhenIdle = typeof input.onlyWhenIdle === 'boolean' ? (input.onlyWhenIdle ? 1 : 0) : null;
+    this.db.prepare(`
+      INSERT INTO cron_precheck_callbacks (
+        token_hash, server_id, job_id, job_name, execution_id, project_name, target_role,
+        target_session_name, completion_policy, only_when_idle, action_json,
+        created_at, expires_at, consumed_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+    `).run(
+      input.tokenHash,
+      input.serverId ?? '',
+      input.jobId,
+      input.jobName,
+      input.executionId ?? null,
+      input.projectName,
+      input.targetRole,
+      input.targetSessionName,
+      input.completionPolicy ?? null,
+      onlyWhenIdle,
+      input.actionJson,
+      createdAt,
+      input.expiresAt,
+    );
+  }
+
+  /** Atomically consume an active, unexpired single-use preCheck callback token. */
+  consumeCronPreCheckCallback(
+    tokenHash: string,
+    now = Date.now(),
+  ): CronPreCheckCallbackRecord | null {
+    if (!tokenHash) return null;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare(`
+        SELECT token_hash, server_id, job_id, job_name, execution_id, project_name, target_role,
+               target_session_name, completion_policy, only_when_idle, action_json,
+               created_at, expires_at, consumed_at
+          FROM cron_precheck_callbacks
+         WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?
+      `).get(tokenHash, now) as Record<string, unknown> | undefined;
+      if (!row) {
+        this.db.exec('COMMIT');
+        return null;
+      }
+      const upd = this.db.prepare(`
+        UPDATE cron_precheck_callbacks
+           SET consumed_at = ?
+         WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?
+      `).run(now, tokenHash, now);
+      this.db.exec('COMMIT');
+      if (Number(upd.changes ?? 0) !== 1) return null;
+      return this.mapCronPreCheckCallbackRow(row, now);
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** Remove/invalidate a pending callback token (e.g. launcher script failed immediately). */
+  invalidateCronPreCheckCallback(tokenHash: string): void {
+    if (!tokenHash) return;
+    this.db.prepare('DELETE FROM cron_precheck_callbacks WHERE token_hash = ?').run(tokenHash);
+  }
+
+  /** Atomically claim expired unconsumed callback registrations so timeout alerts fire at most once. */
+  claimExpiredCronPreCheckCallbacks(
+    now = Date.now(),
+    limit = 20,
+  ): CronPreCheckCallbackRecord[] {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.db.prepare(`
+        SELECT token_hash, server_id, job_id, job_name, execution_id, project_name, target_role,
+               target_session_name, completion_policy, only_when_idle, action_json,
+               created_at, expires_at, consumed_at
+          FROM cron_precheck_callbacks
+         WHERE consumed_at IS NULL AND expires_at <= ?
+         ORDER BY expires_at ASC
+         LIMIT ?
+      `).all(now, limit) as Array<Record<string, unknown>>;
+      const claimed: CronPreCheckCallbackRecord[] = [];
+      if (rows.length > 0) {
+        const markStmt = this.db.prepare(`
+          UPDATE cron_precheck_callbacks
+             SET consumed_at = ?
+           WHERE token_hash = ? AND consumed_at IS NULL
+        `);
+        for (const row of rows) {
+          const tokenHash = String(row.token_hash);
+          const res = markStmt.run(now, tokenHash);
+          if (Number(res.changes ?? 0) === 1) {
+            claimed.push(this.mapCronPreCheckCallbackRow(row, now));
+          }
+        }
+      }
+      const pruneCutoff = now - SESSION_COMMAND_LEDGER_TTL_MS;
+      this.db.prepare('DELETE FROM cron_precheck_callbacks WHERE consumed_at IS NOT NULL AND consumed_at < ?').run(pruneCutoff);
+      this.db.exec('COMMIT');
+      return claimed;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private mapCronPreCheckCallbackRow(
+    row: Record<string, unknown>,
+    consumedAt: number,
+  ): CronPreCheckCallbackRecord {
+    const rawOnlyWhenIdle = row.only_when_idle;
+    return {
+      tokenHash: String(row.token_hash),
+      serverId: typeof row.server_id === 'string' ? row.server_id : '',
+      jobId: String(row.job_id),
+      jobName: String(row.job_name),
+      executionId: typeof row.execution_id === 'string' ? row.execution_id : null,
+      projectName: String(row.project_name),
+      targetRole: String(row.target_role),
+      targetSessionName: String(row.target_session_name),
+      completionPolicy: typeof row.completion_policy === 'string' ? row.completion_policy : null,
+      onlyWhenIdle: rawOnlyWhenIdle === null || rawOnlyWhenIdle === undefined ? null : Number(rawOnlyWhenIdle) === 1,
+      actionJson: String(row.action_json),
+      createdAt: Number(row.created_at),
+      expiresAt: Number(row.expires_at),
+      consumedAt,
+    };
   }
 
   /**

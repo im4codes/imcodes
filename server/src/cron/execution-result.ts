@@ -1,6 +1,7 @@
 import type { Database } from '../db/client.js';
 import {
   CRON_COMPLETION_POLICY,
+  CRON_EXECUTION_STATUS_SKIPPED_OK,
   CRON_STATUS,
   normalizeCronCompletionPolicy,
   type CronCompletionPolicy,
@@ -121,10 +122,10 @@ export type CronWindowEvaluation =
     };
 
 const OWN_JOB = 'job_id IN (SELECT id FROM cron_jobs WHERE server_id = $SERVER)';
-const TARGETABLE_WITH_ID_PREDICATE = "status NOT IN ('pending_dispatch', 'dispatching', 'cancelled') AND status NOT IN ('awaiting_retry', 'error', 'skipped_busy') AND (receipt_state IS NULL OR receipt_state <> 'uncertain')";
+const TARGETABLE_WITH_ID_PREDICATE = `status NOT IN ('pending_dispatch', 'dispatching', 'cancelled') AND status NOT IN ('awaiting_retry', 'error', 'skipped_busy', '${CRON_EXECUTION_STATUS_SKIPPED_OK}') AND (receipt_state IS NULL OR receipt_state <> 'uncertain')`;
 // Legacy job-only receipts (no executionId) must match only statuses that prove the execution
 // actually left the server (excluding pre-send/local failures such as 'error': manual_dispatch_expired / share_revoked).
-const LEGACY_SENT_STATUS_PREDICATE = "status IN ('dispatched', 'manual_trigger', 'partial', 'skipped_busy')";
+const LEGACY_SENT_STATUS_PREDICATE = `status IN ('dispatched', 'manual_trigger', 'partial', 'skipped_busy', '${CRON_EXECUTION_STATUS_SKIPPED_OK}')`;
 
 export function parseCronOutboxDetail(raw: string | null | undefined): CronOutboxDetail {
   if (!raw || typeof raw !== 'string') return {};
@@ -372,7 +373,12 @@ export async function applyCronExecutionResult(
 
   // Handle duplicate ledger probe responses (`accepted` vs `delivered`, including legacy
   // pre-`ledgerState` duplicate-accepted receipts) without clobbering confirmed or uncertain states.
-  if (input.executionId && (effectiveLedgerState === 'accepted' || effectiveLedgerState === 'delivered') && hasQueryOne) {
+  if (
+    input.executionId
+    && (effectiveLedgerState === 'accepted' || effectiveLedgerState === 'delivered')
+    && (!input.status || input.status === 'dispatched')
+    && hasQueryOne
+  ) {
     const existing = await db.queryOne<{
       id: string;
       status: string;
@@ -397,7 +403,7 @@ export async function applyCronExecutionResult(
     if (
       existing.receipt_state === CRON_RECEIPT_STATES.CONFIRMED
       || existing.receipt_state === CRON_RECEIPT_STATES.UNCERTAIN
-      || ['cancelled', 'error', 'skipped_busy', 'awaiting_retry', 'pending_dispatch', 'dispatching'].includes(existing.status)
+      || ['cancelled', 'error', 'skipped_busy', CRON_EXECUTION_STATUS_SKIPPED_OK, 'awaiting_retry', 'pending_dispatch', 'dispatching'].includes(existing.status)
     ) {
       return { updated: false, stateChanged: false, retrying: false, expired: false };
     }
@@ -515,7 +521,7 @@ export async function applyCronExecutionResult(
       if (
         execution.receipt_state === CRON_RECEIPT_STATES.CONFIRMED
         || execution.receipt_state === CRON_RECEIPT_STATES.UNCERTAIN
-        || ['pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy'].includes(execution.status)
+        || ['pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy', CRON_EXECUTION_STATUS_SKIPPED_OK].includes(execution.status)
       ) {
         return { updated: false, stateChanged: false, retrying: false, expired: false };
       }
@@ -546,7 +552,7 @@ export async function applyCronExecutionResult(
                     claim_lease_expires_at = NULL
               WHERE id = $3
                 AND job_id = $4
-                AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy')
+                AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy', '${CRON_EXECUTION_STATUS_SKIPPED_OK}')
                 AND (receipt_state IS NULL OR receipt_state NOT IN ('confirmed', 'uncertain'))`,
             [
               CRON_RECEIPT_STATES.UNCERTAIN,
@@ -579,7 +585,7 @@ export async function applyCronExecutionResult(
                   claim_lease_expires_at = $3
             WHERE id = $4
               AND job_id = $5
-              AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy')
+              AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy', '${CRON_EXECUTION_STATUS_SKIPPED_OK}')
               AND (receipt_state IS NULL OR receipt_state NOT IN ('confirmed', 'uncertain'))`,
           [CRON_RECEIPT_STATES.ACCEPTED, safeMeta, acceptedLease, execution.id, input.jobId],
         );
@@ -632,7 +638,7 @@ export async function applyCronExecutionResult(
                     claim_lease_expires_at = $4
               WHERE id = $5
                 AND job_id = $6
-                AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy')
+                AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy', '${CRON_EXECUTION_STATUS_SKIPPED_OK}')
                 AND (receipt_state IS NULL OR receipt_state NOT IN ('confirmed', 'uncertain'))`,
             ['awaiting_retry', input.detail, nextMeta, nextRetryAt, execution.id, input.jobId],
           );
@@ -655,7 +661,7 @@ export async function applyCronExecutionResult(
                 claim_lease_expires_at = NULL
           WHERE id = $2
             AND job_id = $3
-            AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy')
+            AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy', '${CRON_EXECUTION_STATUS_SKIPPED_OK}')
             AND (receipt_state IS NULL OR receipt_state NOT IN ('confirmed', 'uncertain'))`,
         [input.detail, execution.id, input.jobId],
       );
@@ -693,7 +699,7 @@ export async function applyCronExecutionResult(
             WHERE id = (
               SELECT id FROM cron_executions
                WHERE job_id = $2
-                 AND status IN ('dispatched', 'manual_trigger', 'partial', 'skipped_busy')
+                 AND status IN ('dispatched', 'manual_trigger', 'partial', 'skipped_busy', '${CRON_EXECUTION_STATUS_SKIPPED_OK}')
                  AND (receipt_state IS NULL OR receipt_state <> 'uncertain')
                ORDER BY created_at DESC
                LIMIT 1

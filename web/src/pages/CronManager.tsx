@@ -3,12 +3,15 @@ import { createPortal } from 'preact/compat';
 import type { ComponentChildren } from 'preact';
 import { useTranslation } from 'react-i18next';
 import { apiFetch } from '../api.js';
-import type { CronAction, CronCompletionPolicy, CronJobStatus } from '@shared/cron-types';
+import type { CronAction, CronCompletionPolicy, CronJobStatus, CronScriptPreCheck } from '@shared/cron-types';
 import {
   CRON_COMPLETION_POLICY,
+  CRON_EXECUTION_STATUS_SKIPPED_OK,
+  CRON_PRECHECK_DEFAULTS,
   CRON_STATUS,
   normalizeCronCompletionPolicy,
   normalizeCronExecutionDetail,
+  validateCronScriptPreCheck,
 } from '@shared/cron-types';
 import { BUILT_IN_MODES } from '@shared/p2p-modes';
 import type { SessionInfo } from '../types.js';
@@ -316,6 +319,7 @@ function execStatusLabel(status: string, t: (key: string) => string, receiptStat
   }
   if (status === 'skipped_offline') return t('cron.status_skipped_offline');
   if (status === 'skipped_busy') return t('cron.status_skipped_busy');
+  if (status === CRON_EXECUTION_STATUS_SKIPPED_OK) return t('cron.status_skipped_ok');
   if (status === 'error') return t('cron.status_error');
   if (status === 'manual_trigger') return t('cron.status_manual_trigger');
   return status;
@@ -936,6 +940,7 @@ const execStatusColor = (status: string, receiptState?: string | null): string =
     return 'var(--light-info, #38bdf8)';
   }
   if (status === 'error') return 'var(--light-danger, #f87171)';
+  if (status === CRON_EXECUTION_STATUS_SKIPPED_OK) return 'var(--light-text-muted, #94a3b8)';
   return 'var(--light-warn, #fbbf24)';
 };
 
@@ -949,6 +954,7 @@ const execStatusRawHex = (status: string, receiptState?: string | null): string 
     return '#38bdf8';
   }
   if (status === 'error') return '#f87171';
+  if (status === CRON_EXECUTION_STATUS_SKIPPED_OK) return '#94a3b8';
   return '#fbbf24';
 };
 
@@ -1538,6 +1544,19 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
     }
     return true;
   });
+  const existingPreCheck = existingAction?.type === 'command' ? existingAction.preCheck : undefined;
+  const [preCheckEnabled, setPreCheckEnabled] = useState<boolean>(() => Boolean(existingPreCheck));
+  const [preCheckScript, setPreCheckScript] = useState<string>(() => existingPreCheck?.script ?? '');
+  const [preCheckCwd, setPreCheckCwd] = useState<string>(() => existingPreCheck?.cwd ?? '');
+  const [preCheckTimeoutMs, setPreCheckTimeoutMs] = useState<string>(() => String(existingPreCheck?.timeoutMs ?? CRON_PRECHECK_DEFAULTS.TIMEOUT_MS));
+  const [preCheckNonZeroExit, setPreCheckNonZeroExit] = useState<boolean>(() => existingPreCheck?.triggerOn.nonZeroExit ?? true);
+  const [preCheckTimeout, setPreCheckTimeout] = useState<boolean>(() => existingPreCheck?.triggerOn.timeout ?? true);
+  const [preCheckNonEmptyOutput, setPreCheckNonEmptyOutput] = useState<boolean>(() => existingPreCheck?.triggerOn.nonEmptyOutput ?? false);
+  const [preCheckExitCodesText, setPreCheckExitCodesText] = useState<string>(() => existingPreCheck?.triggerOn.exitCodes?.join(', ') ?? '');
+  const [preCheckOutputContainsText, setPreCheckOutputContainsText] = useState<string>(() => existingPreCheck?.triggerOn.outputContains?.join(', ') ?? '');
+  const [preCheckOutputRegex, setPreCheckOutputRegex] = useState<string>(() => existingPreCheck?.triggerOn.outputRegex ?? '');
+  const [preCheckAsyncCallback, setPreCheckAsyncCallback] = useState<boolean>(() => existingPreCheck?.asyncCallback === true);
+  const [preCheckCallbackTimeoutMs, setPreCheckCallbackTimeoutMs] = useState<string>(() => String(existingPreCheck?.callbackTimeoutMs ?? CRON_PRECHECK_DEFAULTS.CALLBACK_TIMEOUT_MS));
   const [expiresAt, setExpiresAt] = useState(formatDateTimeLocalInput(job?.expires_at));
   const [completionPolicy, setCompletionPolicy] = useState<CronCompletionPolicy>(
     normalizeCronCompletionPolicy(job?.completion_policy),
@@ -1567,11 +1586,67 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
     });
   };
 
+  const resetPreCheckState = () => {
+    setPreCheckScript('');
+    setPreCheckCwd('');
+    setPreCheckTimeoutMs(String(CRON_PRECHECK_DEFAULTS.TIMEOUT_MS));
+    setPreCheckNonZeroExit(true);
+    setPreCheckTimeout(true);
+    setPreCheckNonEmptyOutput(false);
+    setPreCheckExitCodesText('');
+    setPreCheckOutputContainsText('');
+    setPreCheckOutputRegex('');
+    setPreCheckAsyncCallback(false);
+    setPreCheckCallbackTimeoutMs(String(CRON_PRECHECK_DEFAULTS.CALLBACK_TIMEOUT_MS));
+  };
+
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
     if (commandTooLong) {
       setError(`Command is too long (${commandCharCount}/${CRON_COMMAND_INLINE_CHAR_LIMIT}). Write the prompt to a file and reference it directly with @/path/to/file.`);
       return;
+    }
+    let validatedPreCheck: CronScriptPreCheck | undefined;
+    if (actionType === 'command' && !sharedSessionName && preCheckEnabled) {
+      const parsedTimeoutMs = preCheckTimeoutMs.trim() ? Number(preCheckTimeoutMs.trim()) : undefined;
+      const parsedCallbackTimeoutMs = preCheckAsyncCallback && preCheckCallbackTimeoutMs.trim()
+        ? Number(preCheckCallbackTimeoutMs.trim())
+        : undefined;
+      const exitCodeTokens = preCheckExitCodesText
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      const parsedExitCodes = exitCodeTokens.map((s) => Number(s));
+      if (parsedExitCodes.some((n) => !Number.isInteger(n) || n < -255 || n > 255)) {
+        setError(t('cron.precheck_invalid_exit_codes'));
+        return;
+      }
+      const parsedContains = preCheckOutputContainsText
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+
+      const candidate = {
+        script: preCheckScript,
+        ...(preCheckCwd.trim() ? { cwd: preCheckCwd.trim() } : {}),
+        ...(parsedTimeoutMs !== undefined ? { timeoutMs: parsedTimeoutMs } : {}),
+        ...(preCheckAsyncCallback ? { asyncCallback: true } : {}),
+        ...(parsedCallbackTimeoutMs !== undefined ? { callbackTimeoutMs: parsedCallbackTimeoutMs } : {}),
+        triggerOn: {
+          nonZeroExit: preCheckNonZeroExit,
+          timeout: preCheckTimeout,
+          nonEmptyOutput: preCheckNonEmptyOutput,
+          ...(parsedExitCodes.length > 0 ? { exitCodes: parsedExitCodes } : {}),
+          ...(parsedContains.length > 0 ? { outputContains: parsedContains } : {}),
+          ...(preCheckOutputRegex.trim() ? { outputRegex: preCheckOutputRegex } : {}),
+        },
+      };
+      const checked = validateCronScriptPreCheck(candidate);
+      if (!checked.ok) {
+        setError(checked.error);
+        return;
+      }
+      validatedPreCheck = checked.value;
     }
     setSaving(true);
     setError(null);
@@ -1584,6 +1659,7 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
         type: 'command',
         command,
         onlyWhenIdle,
+        ...(validatedPreCheck ? { preCheck: validatedPreCheck } : {}),
         ...(
           completionPolicy === CRON_COMPLETION_POLICY.UNTIL_COMPLETE
           || (existingAction?.type === 'command' && existingAction.selfManaged)
@@ -1754,6 +1830,141 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
                 ? ' · Too long for inline entry. Write it to a file and reference it with @/path/to/file.'
                 : ''}
             </div>
+
+            {!sharedSessionName && (
+              <div>
+                <label class="cron-checkbox-row cron-checkbox-row--spaced">
+                  <input
+                    type="checkbox"
+                    checked={preCheckEnabled}
+                    onChange={e => {
+                      const next = (e.target as HTMLInputElement).checked;
+                      setPreCheckEnabled(next);
+                      if (!next) resetPreCheckState();
+                    }}
+                  />
+                  <span>{t('cron.precheck_enable')}</span>
+                  <span class="cron-checkbox-help">({t('cron.precheck_enable_help')})</span>
+                </label>
+
+                {preCheckEnabled && (
+                  <div class="cron-legacy-note">
+                    <label class="cron-field-label">{t('cron.precheck_script')}</label>
+                    <AutoResizeTextarea
+                      value={preCheckScript}
+                      onInput={(e: any) => setPreCheckScript(e.target.value)}
+                      placeholder={t('cron.precheck_script_placeholder')}
+                      required
+                    />
+
+                    <div class="cron-form-two-col">
+                      <div>
+                        <label class="cron-field-label">{t('cron.precheck_cwd')}</label>
+                        <input
+                          class="cron-input"
+                          value={preCheckCwd}
+                          onInput={e => setPreCheckCwd((e.target as HTMLInputElement).value)}
+                          placeholder={t('cron.precheck_cwd_placeholder')}
+                        />
+                      </div>
+                      <div>
+                        <label class="cron-field-label">{t('cron.precheck_timeout_ms')}</label>
+                        <input
+                          type="number"
+                          min={CRON_PRECHECK_DEFAULTS.MIN_TIMEOUT_MS}
+                          max={CRON_PRECHECK_DEFAULTS.MAX_TIMEOUT_MS}
+                          class="cron-input"
+                          value={preCheckTimeoutMs}
+                          onInput={e => setPreCheckTimeoutMs((e.target as HTMLInputElement).value)}
+                        />
+                      </div>
+                    </div>
+
+                    <label class="cron-field-label">{t('cron.precheck_triggers')}</label>
+                    <div class="cron-participants-grid">
+                      <label class="cron-checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={preCheckNonZeroExit}
+                          onChange={e => setPreCheckNonZeroExit((e.target as HTMLInputElement).checked)}
+                        />
+                        <span>{t('cron.precheck_trigger_nonzero')}</span>
+                      </label>
+                      <label class="cron-checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={preCheckTimeout}
+                          onChange={e => setPreCheckTimeout((e.target as HTMLInputElement).checked)}
+                        />
+                        <span>{t('cron.precheck_trigger_timeout')}</span>
+                      </label>
+                      <label class="cron-checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={preCheckNonEmptyOutput}
+                          onChange={e => setPreCheckNonEmptyOutput((e.target as HTMLInputElement).checked)}
+                        />
+                        <span>{t('cron.precheck_trigger_nonempty')}</span>
+                      </label>
+                    </div>
+
+                    <div class="cron-form-two-col">
+                      <div>
+                        <label class="cron-field-label">{t('cron.precheck_exit_codes')}</label>
+                        <input
+                          class="cron-input"
+                          value={preCheckExitCodesText}
+                          onInput={e => setPreCheckExitCodesText((e.target as HTMLInputElement).value)}
+                          placeholder={t('cron.precheck_exit_codes_placeholder')}
+                        />
+                      </div>
+                      <div>
+                        <label class="cron-field-label">{t('cron.precheck_output_contains')}</label>
+                        <input
+                          class="cron-input"
+                          value={preCheckOutputContainsText}
+                          onInput={e => setPreCheckOutputContainsText((e.target as HTMLInputElement).value)}
+                          placeholder={t('cron.precheck_output_contains_placeholder')}
+                        />
+                      </div>
+                    </div>
+
+                    <label class="cron-field-label">{t('cron.precheck_output_regex')}</label>
+                    <input
+                      class="cron-input"
+                      value={preCheckOutputRegex}
+                      onInput={e => setPreCheckOutputRegex((e.target as HTMLInputElement).value)}
+                      placeholder={t('cron.precheck_output_regex_placeholder')}
+                    />
+
+                    <label class="cron-checkbox-row cron-checkbox-row--spaced">
+                      <input
+                        type="checkbox"
+                        checked={preCheckAsyncCallback}
+                        onChange={e => setPreCheckAsyncCallback((e.target as HTMLInputElement).checked)}
+                      />
+                      <span>{t('cron.precheck_async_callback')}</span>
+                    </label>
+                    {preCheckAsyncCallback && (
+                      <>
+                        <label class="cron-field-label">{t('cron.precheck_callback_timeout_ms')}</label>
+                        <input
+                          type="number"
+                          min={CRON_PRECHECK_DEFAULTS.MIN_CALLBACK_TIMEOUT_MS}
+                          max={CRON_PRECHECK_DEFAULTS.MAX_CALLBACK_TIMEOUT_MS}
+                          class="cron-input"
+                          value={preCheckCallbackTimeoutMs}
+                          onInput={e => setPreCheckCallbackTimeoutMs((e.target as HTMLInputElement).value)}
+                        />
+                        <div class="cron-field-help">{t('cron.precheck_async_callback_help')}</div>
+                      </>
+                    )}
+
+                    <div class="cron-field-help">{t('cron.precheck_placeholders_help')}</div>
+                  </div>
+                )}
+              </div>
+            )}
           </>
         )}
 

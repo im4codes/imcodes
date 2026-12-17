@@ -26,8 +26,10 @@ import {
   normalizeCronSendActionForInterval,
   registerCronControlAction,
   unwrapCronActionForRead,
+  validateCronScriptPreCheck,
   wrapExternalCliRestrictedCronAction,
   type CronAction,
+  type CronScriptPreCheck,
 } from '../../../shared/cron-types.js';
 import {
   checkAgentShortIntervalJustification,
@@ -98,11 +100,29 @@ const cronControlRegistrationSchema = z.union([
   legacyCronControlRegistrationSchema,
 ]);
 
+const cronPreCheckSchema = z.unknown().superRefine((val, ctx) => {
+  const res = validateCronScriptPreCheck(val);
+  if (!res.ok) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: res.error });
+  }
+}).transform((val): CronScriptPreCheck => {
+  const res = validateCronScriptPreCheck(val);
+  if (!res.ok) throw new Error(res.error);
+  return res.value;
+});
+
+function actionHasCronPreCheck(
+  action: { type?: string; preCheck?: unknown } | null | undefined,
+): boolean {
+  return Boolean(action && action.type === 'command' && action.preCheck !== undefined && action.preCheck !== null);
+}
+
 const cronActionSchemaRaw = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('command'), command: z.string().min(1), selfManaged: z.boolean().optional(),
     onlyWhenIdle: z.boolean().optional(),
     cronControl: cronControlRegistrationSchema.optional(),
+    preCheck: cronPreCheckSchema.optional(),
   }),
   z.object({
     type: z.literal('send'),
@@ -704,6 +724,7 @@ async function cronScopeCoversPayload(
   }
   if (!scope.shared) return true;
   if (!payload.action) return false;
+  if (actionHasCronPreCheck(payload.action)) return false;
   if (scope.sharedTargetKind === 'server') return true;
   if (!scope.projectName) return false;
 
@@ -1031,6 +1052,12 @@ router.post('/', requireCronAuth(), async (c) => {
   if (targetEnterpriseBlock.blocked) {
     return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
   }
+  if (
+    actionHasCronPreCheck(unboundAction)
+    && (access.scope.shared || authority.kind === 'participant_daemon' || authority.actorUserId !== access.scope.ownerUserId)
+  ) {
+    return c.json({ error: 'forbidden', reason: 'cron_precheck_owner_only' }, 403);
+  }
   if (!await cronScopeCoversPayload(c, serverId, access.scope, { targetRole, targetSessionName, action }, pinnedSessionName)) {
     return c.json({ error: 'forbidden', reason: 'share-direct-surface-denied' }, 403);
   }
@@ -1204,6 +1231,12 @@ router.put('/:id', requireCronAuth(), async (c) => {
     const restrictAsExternalCli = externalCliRestricted || lockedIsExternalCli;
     if (restrictAsExternalCli && !isAllowedExternalCliRestrictedCronAction(updates.action ?? existingAction)) {
       return { kind: 'forbidden', reason: 'external_cli_cron_action_not_allowed' };
+    }
+    if (
+      actionHasCronPreCheck(updates.action ?? existingAction)
+      && (access.scope.shared || authority.kind === 'participant_daemon' || authority.actorUserId !== access.scope.ownerUserId || restrictAsExternalCli)
+    ) {
+      return { kind: 'forbidden', reason: 'cron_precheck_owner_only' };
     }
     if (!await cronScopeCoversPayload(c, lockedJob.server_id, access.scope, {
       targetRole: updates.targetRole !== undefined ? updates.targetRole : lockedJob.target_role,

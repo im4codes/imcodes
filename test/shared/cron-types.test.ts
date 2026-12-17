@@ -2,15 +2,21 @@ import { describe, expect, it } from 'vitest';
 import {
   CRON_COMPLETION_POLICY,
   CRON_CONTROL_CONTRACT,
+  CRON_EXECUTION_STATUS_SKIPPED_OK,
   CRON_MSG,
+  CRON_PRECHECK_DEFAULTS,
   LEGACY_CRON_CONTROL_CONTRACT_V1,
   buildCronRunTimelineProjection,
   buildRegisteredCronSystemContract,
   buildLegacyCronControlBlock,
+  evaluateCronPreCheckResult,
+  isAllowedExternalCliRestrictedCronAction,
   isCronExprShortInterval,
   normalizeCronExecutionDetail,
   normalizeCronSendActionForInterval,
   registerCronControlAction,
+  renderCronPreCheckCommand,
+  validateCronScriptPreCheck,
   validateRegisteredCronControlAction,
 } from '../../shared/cron-types.js';
 
@@ -220,5 +226,109 @@ describe('registered cron control state', () => {
       ok: false,
       reason: 'legacy_contract_mismatch',
     });
+  });
+});
+
+describe('cron script preCheck validation, evaluation & rendering', () => {
+  it('validates timeout bounds (1s..15m, default 60s) and callbackTimeoutMs bounds (1m..24h)', () => {
+    expect(CRON_PRECHECK_DEFAULTS.MIN_TIMEOUT_MS).toBe(1_000);
+    expect(CRON_PRECHECK_DEFAULTS.TIMEOUT_MS).toBe(60_000);
+    expect(CRON_PRECHECK_DEFAULTS.MAX_TIMEOUT_MS).toBe(900_000);
+    expect(CRON_PRECHECK_DEFAULTS.CALLBACK_TIMEOUT_MS).toBe(7_200_000);
+    expect(CRON_PRECHECK_DEFAULTS.MIN_CALLBACK_TIMEOUT_MS).toBe(60_000);
+    expect(CRON_PRECHECK_DEFAULTS.MAX_CALLBACK_TIMEOUT_MS).toBe(86_400_000);
+    expect(CRON_PRECHECK_DEFAULTS.MAX_OUTPUT_BYTES).toBe(524_288);
+
+    const minOk = validateCronScriptPreCheck({
+      script: 'echo ok',
+      timeoutMs: 1_000,
+      asyncCallback: true,
+      callbackTimeoutMs: 60_000,
+      triggerOn: {},
+    });
+    expect(minOk.ok).toBe(true);
+
+    const maxOk = validateCronScriptPreCheck({
+      script: 'echo ok',
+      timeoutMs: 900_000,
+      asyncCallback: true,
+      callbackTimeoutMs: 86_400_000,
+      triggerOn: { outputContains: ['ERR'] },
+    });
+    expect(maxOk.ok).toBe(true);
+
+    expect(validateCronScriptPreCheck({ script: 'echo', timeoutMs: 999, triggerOn: {} }).ok).toBe(false);
+    expect(validateCronScriptPreCheck({ script: 'echo', timeoutMs: 900_001, triggerOn: {} }).ok).toBe(false);
+    expect(validateCronScriptPreCheck({ script: 'echo', callbackTimeoutMs: 59_999, triggerOn: {} }).ok).toBe(false);
+    expect(validateCronScriptPreCheck({ script: 'echo', callbackTimeoutMs: 86_400_001, triggerOn: {} }).ok).toBe(false);
+    expect(validateCronScriptPreCheck({ script: 'echo', triggerOn: { outputRegex: '[invalid' } }).ok).toBe(false);
+    expect(validateCronScriptPreCheck({
+      script: 'echo',
+      triggerOn: { nonZeroExit: false, timeout: false, nonEmptyOutput: false },
+    }).ok).toBe(false);
+  });
+
+  it('rejects external_cli actions carrying preCheck', () => {
+    expect(isAllowedExternalCliRestrictedCronAction({ type: 'command', selfManaged: true })).toBe(true);
+    expect(isAllowedExternalCliRestrictedCronAction({
+      type: 'command',
+      selfManaged: true,
+      preCheck: { script: 'id', triggerOn: {} },
+    })).toBe(false);
+  });
+
+  it('evaluates abnormal trigger rules accurately without cross-firing disabled flags', () => {
+    const keywordOnly = validateCronScriptPreCheck({
+      script: 'check.sh',
+      triggerOn: { nonZeroExit: false, timeout: false, outputContains: ['ERR'] },
+    });
+    if (!keywordOnly.ok) throw new Error(keywordOnly.error);
+
+    expect(evaluateCronPreCheckResult(keywordOnly.value, {
+      exitCode: 0, timedOut: false, durationMs: 12, stdout: 'fatal ERR found', stderr: '',
+    })).toEqual({ triggered: true, matchedRules: ['outputContains:ERR'] });
+
+    expect(evaluateCronPreCheckResult(keywordOnly.value, {
+      exitCode: 1, timedOut: false, durationMs: 12, stdout: 'clean', stderr: '',
+    })).toEqual({ triggered: false, matchedRules: [] });
+
+    const codeAndRegex = validateCronScriptPreCheck({
+      script: 'check.sh',
+      triggerOn: { nonZeroExit: false, timeout: false, exitCodes: [42], nonEmptyOutput: true, outputRegex: 'panic:\\s+\\w+' },
+    });
+    if (!codeAndRegex.ok) throw new Error(codeAndRegex.error);
+    expect(evaluateCronPreCheckResult(codeAndRegex.value, {
+      exitCode: 42, timedOut: false, durationMs: 5, stdout: '', stderr: 'panic: oom',
+    })).toEqual({
+      triggered: true,
+      matchedRules: ['exitCode:42', 'nonEmptyOutput', 'outputRegex'],
+    });
+    expect(CRON_EXECUTION_STATUS_SKIPPED_OK).toBe('skipped_ok');
+  });
+
+  it('renders placeholders including {{logFile}} and truncates auto-appended summary safely', () => {
+    const hugeOut = 'X'.repeat(10_000);
+    const withPlaceholders = renderCronPreCheckCommand(
+      'Alert exit={{exitCode}} rules={{matchedRules}} log={{logFile}} out={{stdout}}',
+      { exitCode: 2, timedOut: false, durationMs: 88, stdout: hugeOut, stderr: '' },
+      ['nonZeroExit'],
+      '/tmp/test-precheck.log',
+    );
+    expect(withPlaceholders).toContain('exit=2');
+    expect(withPlaceholders).toContain('rules=nonZeroExit');
+    expect(withPlaceholders).toContain('log=/tmp/test-precheck.log');
+    expect(withPlaceholders).toContain('...[truncated]');
+    expect(withPlaceholders.length).toBeLessThan(4_500);
+
+    const autoAppended = renderCronPreCheckCommand(
+      'Investigate health check failure',
+      { exitCode: 1, timedOut: false, durationMs: 40, stdout: hugeOut, stderr: 'err line' },
+      ['nonZeroExit'],
+      '/var/lib/imcodes/cron-precheck-logs/j1/123.log',
+    );
+    expect(autoAppended).toContain('[preCheck triggered] exit=1 timedOut=false durationMs=40 matched=nonZeroExit');
+    expect(autoAppended).toContain('Result file: /var/lib/imcodes/cron-precheck-logs/j1/123.log');
+    const appendedBlock = autoAppended.split('\n\n')[1]!;
+    expect(appendedBlock.length).toBeLessThanOrEqual(CRON_PRECHECK_DEFAULTS.MAX_SUMMARY_OUTPUT_CHARS);
   });
 });

@@ -81,6 +81,7 @@ import { peerAuditService } from './peer-audit-service.js';
 import { timelineStore } from './timeline-store.js';
 import { getDefaultAckOutbox } from './ack-outbox.js';
 import { closeHookServer, drainQueue, startHookServer } from './hook-server.js';
+import { startCronPreCheckCallbackSweeper, stopCronPreCheckCallbackSweeper } from './cron-executor.js';
 import { initTempFileStore } from '../store/temp-file-store.js';
 import { setupCCHooks } from '../agent/signal.js';
 import type http from 'http';
@@ -1852,6 +1853,7 @@ export async function startup(): Promise<DaemonContext> {
     rebindOnListenerLoss: true,
   });
   hookServer = hookResult.server;
+  startCronPreCheckCallbackSweeper();
   // Rewrite all CC hook scripts with the actual port (may differ from last run)
   await setupCCHooks().catch((e) => logger.warn({ err: e }, 'CC hook setup failed'));
 
@@ -2498,6 +2500,7 @@ async function performShutdown(exitCode: number): Promise<void> {
         await closeHookServer(hookServer);
         hookServer = null;
       }
+      stopCronPreCheckCallbackSweeper();
       await cgroupValidationProbes?.stopPhase('mcp');
       logger.info({ shutdownPhase: 'mcp' }, 'Daemon shutdown phase MCP completed');
     },

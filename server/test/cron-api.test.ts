@@ -1768,4 +1768,149 @@ describe('Cron API routes', () => {
       expect(perRowSessionQueryOnes).toHaveLength(0);
     });
   });
+
+  describe('preCheck validation and owner-only isolation', () => {
+    it('accepts valid owner preCheck (including 15m timeout & 2h callback) and rejects invalid configs with 400', async () => {
+      mockResolveServerRole.mockResolvedValue('owner');
+      const okRes = await app.request('/api/cron', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Disk & build watch',
+          cronExpr: '*/15 * * * *',
+          serverId: 'srv-1',
+          projectName: 'myapp',
+          targetRole: 'brain',
+          action: {
+            type: 'command',
+            command: 'Check failure {{logFile}}',
+            preCheck: {
+              script: './scripts/check.sh',
+              timeoutMs: 900_000,
+              asyncCallback: true,
+              callbackTimeoutMs: 7_200_000,
+              triggerOn: { nonZeroExit: true, timeout: true, outputContains: ['ERR'] },
+            },
+          },
+        }),
+      });
+      expect(okRes.status).toBe(201);
+      const created = await okRes.json() as { id: string; action: { preCheck?: { timeoutMs?: number; asyncCallback?: boolean } } };
+      expect(created.action.preCheck?.timeoutMs).toBe(900_000);
+      expect(created.action.preCheck?.asyncCallback).toBe(true);
+
+      const badTimeoutRes = await app.request('/api/cron', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Too long script timeout',
+          cronExpr: '*/15 * * * *',
+          serverId: 'srv-1',
+          projectName: 'myapp',
+          targetRole: 'brain',
+          action: {
+            type: 'command',
+            command: 'Alert',
+            preCheck: { script: 'true', timeoutMs: 900_001, triggerOn: { nonZeroExit: true } },
+          },
+        }),
+      });
+      expect(badTimeoutRes.status).toBe(400);
+
+      const badTriggersRes = await app.request('/api/cron', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Dead trigger config',
+          cronExpr: '*/15 * * * *',
+          serverId: 'srv-1',
+          projectName: 'myapp',
+          targetRole: 'brain',
+          action: {
+            type: 'command',
+            command: 'Alert',
+            preCheck: { script: 'true', triggerOn: { nonZeroExit: false, timeout: false, nonEmptyOutput: false } },
+          },
+        }),
+      });
+      expect(badTriggersRes.status).toBe(400);
+    });
+
+    it('blocks shared participants from creating, modifying, listing, or calling preCheck jobs on project or server shares', async () => {
+      mockResolveServerRole.mockResolvedValue('owner');
+      const ownerCreate = await app.request('/api/cron', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Owner host script',
+          cronExpr: '*/20 * * * *',
+          serverId: 'srv-1',
+          projectName: 'myapp',
+          targetRole: 'brain',
+          action: {
+            type: 'command',
+            command: 'Investigate',
+            preCheck: { script: 'uptime', triggerOn: { nonZeroExit: true } },
+          },
+        }),
+      });
+      expect(ownerCreate.status).toBe(201);
+      const { id: ownerJobId } = await ownerCreate.json() as { id: string };
+
+      for (const targetKind of ['main', 'server'] as const) {
+        mockServerOwnerUserId = 'owner-1';
+        mockResolveServerRole.mockResolvedValue('none');
+        mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({
+          ok: false,
+          reason: 'share-direct-surface-denied',
+        });
+        mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+          membership: 'none',
+          actor: { kind: 'share', effectiveActorRole: 'participant' },
+        });
+        mockDb.sharedShares.length = 0;
+        mockDb.sharedShares.push({
+          id: `share-${targetKind}-1`,
+          server_id: 'srv-1',
+          target_kind: targetKind,
+          session_name: targetKind === 'main' ? 'deck_myapp_brain' : null,
+          role: 'participant',
+          target_user_id: 'user-1',
+          created_by: 'owner-1',
+          created_at: 1000,
+          expires_at: null,
+          revoked_at: null,
+        });
+        const sessionQuery = targetKind === 'main' ? '?sessionName=deck_myapp_brain' : '';
+        const createShared = await app.request(`/api/cron${sessionQuery}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: 'Shared guest attempt',
+            cronExpr: '*/20 * * * *',
+            serverId: 'srv-1',
+            projectName: 'myapp',
+            targetRole: 'brain',
+            action: {
+              type: 'command',
+              command: 'pwn',
+              preCheck: { script: 'cat /etc/shadow', triggerOn: { nonEmptyOutput: true } },
+            },
+          }),
+        });
+        expect(createShared.status).toBe(403);
+
+        const updateShared = await app.request(`/api/cron/${ownerJobId}${sessionQuery}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Hijacked' }),
+        });
+        expect(updateShared.status).toBe(403);
+
+        const listShared = await app.request(`/api/cron?serverId=srv-1&projectName=myapp${targetKind === 'main' ? '&sessionName=deck_myapp_brain' : ''}`);
+        expect(listShared.status).toBe(200);
+        expect(await listShared.json()).toEqual({ jobs: [] });
+      }
+    });
+  });
 });

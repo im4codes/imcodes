@@ -24,7 +24,7 @@ describe('buildCronExecutionResultUpdate', () => {
     const latest = buildCronExecutionResultUpdate({ authenticatedServerId: 'srv-A', jobId: 'job-1', detail: 'd' })!;
     expect(latest.sql).toContain('cron_jobs WHERE server_id = $2');
     expect(latest.sql).toContain('job_id = $3');
-    expect(latest.sql).toContain("status IN ('dispatched', 'manual_trigger', 'partial', 'skipped_busy')");
+    expect(latest.sql).toContain("status IN ('dispatched', 'manual_trigger', 'partial', 'skipped_busy', 'skipped_ok')");
     expect(latest.sql).not.toContain("'error'");
     expect(latest.params).toEqual(['d', 'srv-A', 'job-1']);
   });
@@ -47,9 +47,9 @@ describe('buildCronExecutionResultUpdate', () => {
       { id: 'exec-b', job_id: 'job-1', server_id: 'srv-A', status: 'error', detail: 'manual_dispatch_expired', created_at: 2000 },
     ];
     const q = buildCronExecutionResultUpdate({ authenticatedServerId: 'srv-A', jobId: 'job-1', detail: 'p2p:disc-a' })!;
-    expect(q.sql).toContain("status IN ('dispatched', 'manual_trigger', 'partial', 'skipped_busy')");
+    expect(q.sql).toContain("status IN ('dispatched', 'manual_trigger', 'partial', 'skipped_busy', 'skipped_ok')");
     // Simulate exact predicate from LEGACY_SENT_STATUS_PREDICATE:
-    const legacyEligible = new Set(['dispatched', 'manual_trigger', 'partial', 'skipped_busy']);
+    const legacyEligible = new Set(['dispatched', 'manual_trigger', 'partial', 'skipped_busy', 'skipped_ok']);
     const picked = execs
       .filter((e) => e.job_id === q.params[2] && e.server_id === q.params[1] && legacyEligible.has(e.status))
       .sort((x, y) => y.created_at - x.created_at)[0];
@@ -452,5 +452,86 @@ describe('buildCronExecutionResultUpdate', () => {
     expect(execReal.status).toBe('dispatched');
     expect(execReal.receipt_state).toBe('confirmed');
     expect(jobReal.status).toBe('expired');
+  });
+
+  it('transitions accepted preCheck execution to terminal confirmed skipped_ok, settles expiry, and blocks late overwrites', async () => {
+    const baseNow = 1_700_000_000_000;
+    const job = {
+      id: 'job-ok',
+      server_id: 'srv-A',
+      status: 'active',
+      next_run_at: baseNow + 60_000,
+      expires_at: baseNow + 30_000,
+      completion_policy: 'recurring',
+    };
+    const exec = {
+      id: 'exec-ok',
+      job_id: 'job-ok',
+      status: 'dispatched',
+      detail: 'late_catch_up' as string | null,
+      occurrence_meta: null as string | null,
+      receipt_state: 'accepted' as string | null,
+      created_at: baseNow,
+      claim_lease_expires_at: baseNow + 20 * 60_000 as number | null,
+      trigger_kind: 'scheduled',
+    };
+    const mockDb = {
+      query: async () => [],
+      exec: async () => {},
+      close: async () => {},
+      queryOne: async <T = unknown>(sql: string, params: unknown[]) => {
+        if (sql.includes('FROM cron_jobs')) return job as T;
+        if (sql.includes('FROM cron_executions')) {
+          return (params[0] === exec.id && params[1] === exec.job_id ? exec : null) as T;
+        }
+        return null;
+      },
+      execute: async (sql: string, params: unknown[]) => {
+        if (sql.startsWith('UPDATE cron_executions SET detail = $1, status = $2')) {
+          if (exec.status === 'skipped_ok' || exec.receipt_state === 'uncertain') return { changes: 0 };
+          exec.detail = String(params[0]);
+          exec.status = String(params[1]);
+          return { changes: 1 };
+        }
+        if (sql.includes('SET receipt_state = $1') && sql.includes('claim_lease_expires_at = NULL')) {
+          exec.receipt_state = String(params[0]);
+          exec.claim_lease_expires_at = null;
+          return { changes: 1 };
+        }
+        if (sql.startsWith('UPDATE cron_jobs')) {
+          job.status = String(params[0]);
+          return { changes: 1 };
+        }
+        return { changes: 0 };
+      },
+    } as unknown as Database;
+
+    const okOutcome = await applyCronExecutionResult(mockDb, {
+      authenticatedServerId: 'srv-A',
+      jobId: 'job-ok',
+      executionId: 'exec-ok',
+      status: 'skipped_ok',
+      ledgerState: 'delivered',
+      detail: 'Check OK (exit=0, 12ms); alert suppressed',
+      now: baseNow + 2_000,
+    });
+    expect(okOutcome).toEqual({ updated: true, stateChanged: true, retrying: false, expired: true });
+    expect(exec.status).toBe('skipped_ok');
+    expect(exec.receipt_state).toBe('confirmed');
+    expect(exec.claim_lease_expires_at).toBeNull();
+    expect(exec.detail).toBe('Check OK (exit=0, 12ms); alert suppressed');
+    expect(job.status).toBe('expired');
+
+    const lateDup = await applyCronExecutionResult(mockDb, {
+      authenticatedServerId: 'srv-A',
+      jobId: 'job-ok',
+      executionId: 'exec-ok',
+      status: 'dispatched',
+      ledgerState: 'delivered',
+      detail: 'late duplicate',
+      now: baseNow + 5_000,
+    });
+    expect(lateDup).toEqual({ updated: false, stateChanged: false, retrying: false, expired: false });
+    expect(exec.status).toBe('skipped_ok');
   });
 });

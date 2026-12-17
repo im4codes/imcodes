@@ -1228,7 +1228,7 @@
     },
     {
       "name": "cron_create_self",
-      "description": "Preferred self-wakeup for current session; Identity is automatic. Min 5m (>=20m fallback default, never polling; <20m needs shortIntervalReason).",
+      "description": "Preferred self-wakeup for current session; Identity is automatic. For health/process/log/port/file/build checks, prefer preCheck script gating so normal checks wake 0 AI turns (0 tokens) and never require replying SILENT — alert only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1241,7 +1241,8 @@
             "type": "string"
           },
           "message": {
-            "type": "string"
+            "type": "string",
+            "description": "Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}."
           },
           "name": {
             "type": "string"
@@ -1263,6 +1264,73 @@
               "recurring",
               "until_complete"
             ]
+          },
+          "preCheck": {
+            "description": "Prefer for polling/health checks: zero AI wakeups on OK; wakes only when triggerOn matches (owner-only; writes 512KB log to {{logFile}} on trigger).",
+            "type": "object",
+            "properties": {
+              "script": {
+                "type": "string",
+                "description": "Shell/PowerShell health check command."
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "timeoutMs": {
+                "description": "1000..900000 (default 60000).",
+                "type": "integer",
+                "minimum": 1000,
+                "maximum": 900000
+              },
+              "asyncCallback": {
+                "description": "Exit 0 after launching; POST JSON result to $IMCODES_CRON_CALLBACK_URL with Bearer $IMCODES_CRON_CALLBACK_TOKEN.",
+                "type": "boolean"
+              },
+              "callbackTimeoutMs": {
+                "description": "60000..86400000 (default 7200000).",
+                "type": "integer",
+                "minimum": 60000,
+                "maximum": 86400000
+              },
+              "triggerOn": {
+                "type": "object",
+                "properties": {
+                  "nonZeroExit": {
+                    "description": "Default true.",
+                    "type": "boolean"
+                  },
+                  "exitCodes": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "timeout": {
+                    "description": "Default true.",
+                    "type": "boolean"
+                  },
+                  "nonEmptyOutput": {
+                    "description": "Default false.",
+                    "type": "boolean"
+                  },
+                  "outputContains": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "outputRegex": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "required": [
+              "script",
+              "triggerOn"
+            ]
           }
         },
         "required": [
@@ -1277,7 +1345,7 @@
     },
     {
       "name": "cron_update_self",
-      "description": "Update self-wakeup by id.",
+      "description": "Update self-wakeup by id (including preCheck script gating or null to clear preCheck; owner-only).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1319,6 +1387,21 @@
           "force": {
             "description": "For recurring→until_complete.",
             "type": "boolean"
+          },
+          "preCheck": {
+            "description": "Owner-only preCheck {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} or null to clear.",
+            "anyOf": [
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {}
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -1358,7 +1441,7 @@
     },
     {
       "name": "cron_create",
-      "description": "Schedule cross-session send (else cron_create_self). Min 5 minutes; <20m needs shortIntervalReason.",
+      "description": "Schedule cross-session send (else for script pre-check waking only current session on anomaly, use cron_create_self + preCheck). Min 5 minutes; <20m needs shortIntervalReason.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4143,7 +4226,7 @@
     },
     {
       "name": "cron_create_self",
-      "description": "Preferred self-wakeup for current session; Identity is automatic. Min 5m (>=20m fallback default, never polling; <20m needs shortIntervalReason).",
+      "description": "Preferred self-wakeup for current session; Identity is automatic. For health/process/log/port/file/build checks, prefer preCheck script gating so normal checks wake 0 AI turns (0 tokens) and never require replying SILENT — alert only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4156,7 +4239,8 @@
             "type": "string"
           },
           "message": {
-            "type": "string"
+            "type": "string",
+            "description": "Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}."
           },
           "name": {
             "type": "string"
@@ -4178,6 +4262,73 @@
               "recurring",
               "until_complete"
             ]
+          },
+          "preCheck": {
+            "description": "Prefer for polling/health checks: zero AI wakeups on OK; wakes only when triggerOn matches (owner-only; writes 512KB log to {{logFile}} on trigger).",
+            "type": "object",
+            "properties": {
+              "script": {
+                "type": "string",
+                "description": "Shell/PowerShell health check command."
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "timeoutMs": {
+                "description": "1000..900000 (default 60000).",
+                "type": "integer",
+                "minimum": 1000,
+                "maximum": 900000
+              },
+              "asyncCallback": {
+                "description": "Exit 0 after launching; POST JSON result to $IMCODES_CRON_CALLBACK_URL with Bearer $IMCODES_CRON_CALLBACK_TOKEN.",
+                "type": "boolean"
+              },
+              "callbackTimeoutMs": {
+                "description": "60000..86400000 (default 7200000).",
+                "type": "integer",
+                "minimum": 60000,
+                "maximum": 86400000
+              },
+              "triggerOn": {
+                "type": "object",
+                "properties": {
+                  "nonZeroExit": {
+                    "description": "Default true.",
+                    "type": "boolean"
+                  },
+                  "exitCodes": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "timeout": {
+                    "description": "Default true.",
+                    "type": "boolean"
+                  },
+                  "nonEmptyOutput": {
+                    "description": "Default false.",
+                    "type": "boolean"
+                  },
+                  "outputContains": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "outputRegex": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "required": [
+              "script",
+              "triggerOn"
+            ]
           }
         },
         "required": [
@@ -4192,7 +4343,7 @@
     },
     {
       "name": "cron_update_self",
-      "description": "Update self-wakeup by id.",
+      "description": "Update self-wakeup by id (including preCheck script gating or null to clear preCheck; owner-only).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4234,6 +4385,21 @@
           "force": {
             "description": "For recurring→until_complete.",
             "type": "boolean"
+          },
+          "preCheck": {
+            "description": "Owner-only preCheck {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} or null to clear.",
+            "anyOf": [
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {}
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -4273,7 +4439,7 @@
     },
     {
       "name": "cron_create",
-      "description": "Schedule cross-session send (else cron_create_self). Min 5 minutes; <20m needs shortIntervalReason.",
+      "description": "Schedule cross-session send (else for script pre-check waking only current session on anomaly, use cron_create_self + preCheck). Min 5 minutes; <20m needs shortIntervalReason.",
       "inputSchema": {
         "type": "object",
         "properties": {

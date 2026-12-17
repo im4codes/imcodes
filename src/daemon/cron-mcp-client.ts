@@ -2,6 +2,7 @@ import {
   CRON_COMPLETION_POLICY,
   type CronAction,
   type CronCompletionPolicy,
+  type CronScriptPreCheck,
   type CronSendAction,
 } from '../../shared/cron-types.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
@@ -90,6 +91,7 @@ export interface CronCreateSelfInput {
   timezone?: string;
   expiresAt?: number | null;
   completionPolicy?: CronCompletionPolicy;
+  preCheck?: CronScriptPreCheck;
 }
 
 export interface CronUpdateSelfInput {
@@ -102,6 +104,7 @@ export interface CronUpdateSelfInput {
   timezone?: string;
   expiresAt?: number | null;
   completionPolicy?: CronCompletionPolicy;
+  preCheck?: CronScriptPreCheck | null;
   force?: boolean;
 }
 
@@ -404,6 +407,7 @@ export async function cronMcpCreateSelf(
       type: 'command',
       command: input.message,
       selfManaged: true,
+      ...(input.preCheck ? { preCheck: input.preCheck } : {}),
     })),
   }, options);
 }
@@ -438,6 +442,7 @@ export async function cronMcpUpdateSelf(
     type: 'command',
     command: input.message,
     selfManaged: true,
+    ...(input.preCheck ? { preCheck: input.preCheck } : {}),
   };
   const suffix = `/${encodeURIComponent(input.id)}${input.force ? '?force=true' : ''}`;
   return requestCron(identity.endpoint, identity.runtimeServerId, suffix, {

@@ -76,7 +76,7 @@ describe('memory MCP bootstrap catalog', () => {
     expect(catalog.static_full.map((tool) => tool.name)).toEqual(expect.arrayContaining(pairDecisionTools));
   });
 
-  it('keeps pair_create and ask_user contracts and deduplicated static_full size within 74 KB raw / 63.5 KB authored budgets', () => {
+  it('keeps pair_create and ask_user contracts and deduplicated static_full size within 76 KB raw / 65.5 KB authored budgets', () => {
     const pairCreate = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.PAIR_CREATE) as {
       description?: string;
       inputSchema?: { required?: string[]; properties?: { title?: { minLength?: number }; auditor?: { description?: string }; executionPool?: { description?: string } } };
@@ -106,10 +106,25 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
-    // Measured after expanding computer_use_call / computer_use_docs descriptions with element-tree & topic guidance:
-    // 73,570 bytes raw / 62,962 bytes authored (keeping dynamic bootstrap unchanged at ~25.3 KB <= 34 KB).
-    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(74_000);
-    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(63_500);
+    // Measured after expanding cron_create_self / cron_update_self / cron_create preCheck contracts & guidance:
+    // 75,482 bytes raw / 64,874 bytes authored (keeping dynamic bootstrap well under 34 KB at 27,176 bytes).
+    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(76_000);
+    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(65_500);
+    const cronCreateSelfCatalog = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF) as {
+      description?: string;
+      inputSchema?: { properties?: { preCheck?: { description?: string; properties?: Record<string, { description?: string }> } } };
+    } | undefined;
+    expect(cronCreateSelfCatalog?.description).toContain('preCheck');
+    expect(cronCreateSelfCatalog?.description).toContain('SILENT');
+    expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.description).toContain('{{logFile}}');
+    expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.properties?.timeoutMs?.description).toContain('900000');
+    expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.properties?.asyncCallback?.description).toContain('$IMCODES_CRON_CALLBACK_URL');
+    const cronCreateSelfContract = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF];
+    const preCheckContractDesc = (cronCreateSelfContract.inputSchema as { properties?: { preCheck?: { description?: string } } }).properties?.preCheck?.description;
+    expect(preCheckContractDesc).toContain('$IMCODES_CRON_CALLBACK_URL');
+    expect(preCheckContractDesc).toContain('IMCODES_CRON_CALLBACK_TOKEN');
+    expect(preCheckContractDesc).toContain('{{logFile}}');
+    expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.CRON_CREATE].description).toContain('cron_create_self + preCheck');
     const dynamicNames = catalog.dynamic.map((tool) => tool.name);
     const staticNames = catalog.static_full.map((tool) => tool.name);
     for (const collabTool of [
