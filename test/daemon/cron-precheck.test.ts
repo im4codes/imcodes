@@ -318,6 +318,7 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
           preCheck: { script: 'check', triggerOn: { nonZeroExit: true } },
         },
       }, mockServerLink as never);
+      await waitFor(() => sentCommands.length === i);
       await new Promise((r) => setTimeout(r, 5));
     }
 
