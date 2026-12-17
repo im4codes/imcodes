@@ -3895,6 +3895,7 @@ struct MockFfmpegScriptOptions<'a> {
     swallow_flag: &'a std::path::Path,
     crash_flag: Option<&'a std::path::Path>,
     delay_flag: Option<&'a std::path::Path>,
+    slow_frame16_flag: Option<&'a std::path::Path>,
     slow_eof_flag: Option<&'a std::path::Path>,
     eof_flag: Option<&'a std::path::Path>,
 }
@@ -3930,6 +3931,7 @@ export MOCK_STALL_FLAG=__STALL_FLAG__
 export MOCK_SWALLOW_FLAG=__SWALLOW_FLAG__
 export MOCK_CRASH_FLAG=__CRASH_FLAG__
 export MOCK_DELAY_FLAG=__DELAY_FLAG__
+export MOCK_SLOW_FRAME16_FLAG=__SLOW_FRAME16_FLAG__
 export MOCK_SLOW_EOF_FLAG=__SLOW_EOF_FLAG__
 export MOCK_EOF_FLAG=__EOF_FLAG__
 if [ -n "$MOCK_PID_FILE" ]; then
@@ -3947,6 +3949,7 @@ stall_flag = os.environ.get("MOCK_STALL_FLAG") or ""
 swallow_flag = os.environ.get("MOCK_SWALLOW_FLAG") or ""
 crash_flag = os.environ.get("MOCK_CRASH_FLAG") or ""
 delay_flag = os.environ.get("MOCK_DELAY_FLAG") or ""
+slow_frame16_flag = os.environ.get("MOCK_SLOW_FRAME16_FLAG") or ""
 slow_eof_flag = os.environ.get("MOCK_SLOW_EOF_FLAG") or ""
 eof_flag = os.environ.get("MOCK_EOF_FLAG") or ""
 
@@ -3975,16 +3978,21 @@ while True:
         break
     clean = line.rstrip(b"\r\n")
     if clean.lower().startswith(b"content-length:"):
-        length = int(clean.split(b":", 1)[1].strip())
+        try:
+            length = int(clean.split(b":", 1)[1].strip())
+        except ValueError:
+            break
         blank = stdin.readline()
         if not blank:
             break
         if not read_exact(stdin, length + 2):
             break
+        idx += 1
+        if idx == 16 and slow_frame16_flag and os.path.exists(slow_frame16_flag):
+            time.sleep(0.28)
         with open(feed_log, "a") as fl:
             fl.write("frame\n")
             fl.flush()
-        idx += 1
         if swallow_flag and os.path.exists(swallow_flag):
             continue
         if delay_flag and os.path.exists(delay_flag):
@@ -4021,10 +4029,21 @@ while IFS= read -r line; do
           *) break ;;
         esac
       done
+      case "$len" in
+        ''|*[!0-9]*) break ;;
+      esac
       IFS= read -r _blank || break
-      dd bs=1 count=$((len + 2)) >/dev/null 2>&1 || break
-      printf 'frame\n' >> "$MOCK_FEED_LOG"
+      want=$((len + 2))
+      dd_out=$(LC_ALL=C dd bs=1 count="$want" 2>&1 >/dev/null) || break
+      case "$dd_out" in
+        "${want}+0 records in"*) ;;
+        *) break ;;
+      esac
       idx=$((idx + 1))
+      if [ "$idx" -eq 16 ] && [ -n "$MOCK_SLOW_FRAME16_FLAG" ] && [ -f "$MOCK_SLOW_FRAME16_FLAG" ]; then
+        sleep 0.28
+      fi
+      printf 'frame\n' >> "$MOCK_FEED_LOG"
       if [ -n "$MOCK_SWALLOW_FLAG" ] && [ -f "$MOCK_SWALLOW_FLAG" ]; then
         continue
       fi
@@ -4058,6 +4077,7 @@ exit 0
         .replace("__SWALLOW_FLAG__", &shell_single_quote_opt(Some(opts.swallow_flag)))
         .replace("__CRASH_FLAG__", &shell_single_quote_opt(opts.crash_flag))
         .replace("__DELAY_FLAG__", &shell_single_quote_opt(opts.delay_flag))
+        .replace("__SLOW_FRAME16_FLAG__", &shell_single_quote_opt(opts.slow_frame16_flag))
         .replace("__SLOW_EOF_FLAG__", &shell_single_quote_opt(opts.slow_eof_flag))
         .replace("__EOF_FLAG__", &shell_single_quote_opt(opts.eof_flag));
     std::fs::write(opts.path, script).unwrap();
@@ -4082,9 +4102,92 @@ fn write_mock_ffmpeg_script(
         swallow_flag,
         crash_flag: Some(crash_flag),
         delay_flag: Some(delay_flag),
+        slow_frame16_flag: None,
         slow_eof_flag: None,
         eof_flag: None,
     });
+}
+
+#[cfg(unix)]
+struct GatedSequenceMockDriver {
+    inner: SequenceMockDriver,
+    feed_log: std::path::PathBuf,
+    gate_at_count: usize,
+    gate_timeout: Duration,
+}
+
+#[cfg(unix)]
+impl driver::KvmDriver for GatedSequenceMockDriver {
+    fn driver_id(&self) -> &'static str { self.inner.driver_id() }
+    fn backend_id(&self) -> String { self.inner.backend_id() }
+    fn has_explicit_configuration(&self) -> bool { self.inner.has_explicit_configuration() }
+    fn probe(&self) -> futures_util::future::BoxFuture<'_, driver::KvmProbeResult> {
+        self.inner.probe()
+    }
+    fn snapshot(&self) -> futures_util::future::BoxFuture<'_, Result<driver::KvmCapturedFrame, KvmError>> {
+        self.inner.snapshot()
+    }
+    fn start_stream(
+        &self,
+        frame_tx: mpsc::Sender<Result<driver::KvmCapturedFrame, KvmError>>,
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
+        let frames = self.inner.frames.clone();
+        let interval = self.inner.frame_interval;
+        let feed_log = self.feed_log.clone();
+        let gate_at_count = self.gate_at_count;
+        let gate_timeout = self.gate_timeout;
+        Box::pin(async move {
+            let mut sent = 0usize;
+            let mut idx = 0usize;
+            while !*stop_rx.borrow() {
+                if sent == gate_at_count {
+                    // Wait for mock ffmpeg to finish logging the 16th frame before pushing the 17th
+                    // capture that triggers in-flight cap -> proc.shutdown().
+                    let wait_deadline = tokio::time::Instant::now() + gate_timeout;
+                    while !*stop_rx.borrow() && tokio::time::Instant::now() < wait_deadline {
+                        let count = std::fs::read_to_string(&feed_log)
+                            .map(|s| s.lines().count())
+                            .unwrap_or(0);
+                        if count >= gate_at_count {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = stop_rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                        }
+                    }
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                let (f, w, h) = &frames[idx % frames.len()];
+                idx += 1;
+                if frame_tx.send(Ok(driver::KvmCapturedFrame {
+                    jpeg_bytes: f.clone(),
+                    width: Some(*w),
+                    height: Some(*h),
+                })).await.is_err() {
+                    break;
+                }
+                sent += 1;
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+            }
+            Ok(())
+        })
+    }
+    fn send_hid(&self, cmd: driver::KvmHidCommand) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
+        self.inner.send_hid(cmd)
+    }
+    fn msd(&self, req: driver::KvmMsdRequest) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
+        self.inner.msd(req)
+    }
+    fn atx(&self, req: String) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
+        self.inner.atx(req)
+    }
 }
 
 struct SequenceMockDriver {
@@ -4812,13 +4915,18 @@ async fn h264_queue_purge_late_joiner_snapshot_async_au_drop_cleanup_and_30fps_w
         f_alt.push(0x01);
         let hid_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
-            Arc::new(SequenceMockDriver {
-                frames: vec![(f1.clone(), 1280, 720), (f_alt.clone(), 1280, 720)],
-                latest_raw: f1.clone(),
-                frame_interval: Duration::from_millis(35),
-                repeat_tail: true,
-                fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                hid_count: Arc::clone(&hid_count),
+            Arc::new(GatedSequenceMockDriver {
+                inner: SequenceMockDriver {
+                    frames: vec![(f1.clone(), 1280, 720), (f_alt.clone(), 1280, 720)],
+                    latest_raw: f1.clone(),
+                    frame_interval: Duration::from_millis(35),
+                    repeat_tail: true,
+                    fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    hid_count: Arc::clone(&hid_count),
+                },
+                feed_log: feed_log.clone(),
+                gate_at_count: encoder::MAX_IN_FLIGHT_ENCODE_FRAMES,
+                gate_timeout: Duration::from_millis(750),
             }),
             encoder::KvmEncoderOptions {
                 ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
@@ -5576,6 +5684,7 @@ async fn concurrent_stop_and_start_during_slow_ffmpeg_shutdown_does_not_trip_new
         swallow_flag: &swallow_flag,
         crash_flag: None,
         delay_flag: None,
+        slow_frame16_flag: None,
         slow_eof_flag: Some(&slow_eof_flag),
         eof_flag: Some(&eof_flag),
     });
@@ -6745,10 +6854,28 @@ sys.exit(proc.returncode or 0)
 }
 
 #[cfg(unix)]
+fn create_no_python3_bin_dir(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::symlink;
+    let no_py_bin = dir.join("no-py-bin");
+    std::fs::create_dir_all(&no_py_bin).unwrap();
+    for tool in ["sh", "dd", "sleep", "touch", "head", "cat"] {
+        let found = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join(tool))
+                    .find(|cand| cand.is_file())
+            });
+        if let Some(src) = found {
+            let _ = symlink(src, no_py_bin.join(tool));
+        }
+    }
+    no_py_bin
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn mock_ffmpeg_script_handles_chunked_frames_and_posix_fallback_without_python3() {
     use std::io::Write;
-    use std::os::unix::fs::symlink;
 
     let dir = std::env::temp_dir().join(format!("imcodes-kvm-mocksh-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -6770,19 +6897,7 @@ async fn mock_ffmpeg_script_handles_chunked_frames_and_posix_fallback_without_py
     );
 
     // Build an isolated PATH without python3 so the POSIX /bin/sh fallback is directly exercised.
-    let no_py_bin = dir.join("no-py-bin");
-    std::fs::create_dir_all(&no_py_bin).unwrap();
-    for tool in ["sh", "dd", "sleep", "touch", "head", "cat"] {
-        let found = std::env::var_os("PATH")
-            .and_then(|p| {
-                std::env::split_paths(&p)
-                    .map(|d| d.join(tool))
-                    .find(|cand| cand.is_file())
-            });
-        if let Some(src) = found {
-            let _ = symlink(src, no_py_bin.join(tool));
-        }
-    }
+    let no_py_bin = create_no_python3_bin_dir(&dir);
 
     let send_chunked_frames = |path_override: Option<&std::path::Path>, count: usize| {
         let _ = std::fs::remove_file(&feed_log);
@@ -6851,6 +6966,167 @@ async fn mock_ffmpeg_script_handles_chunked_frames_and_posix_fallback_without_py
     assert!(out.status.success());
     assert!(out.stdout.starts_with(b"FLV"), "expected FLV header from fallback");
     assert!(out.stdout.len() > 80, "expected FLV init + delta payload, got {} bytes", out.stdout.len());
+
+    // 4. Counterexample for EOF mid-separator and EOF mid-body across BOTH python3 and POSIX fallback:
+    //    only the complete first frame may be logged (1 line) and encoded (80 bytes FLV init, no fake delta).
+    let assert_rejects_truncated_second_frame = |path_override: Option<&std::path::Path>, second_tail: &[u8]| {
+        let _ = std::fs::remove_file(&swallow_flag);
+        let _ = std::fs::remove_file(&feed_log);
+        let mut cmd = std::process::Command::new(&mock_ffmpeg);
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(bin_dir) = path_override {
+            cmd.env("PATH", bin_dir);
+        }
+        let mut child = cmd.spawn().unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            let body = [0xffu8, 0xd8u8, 0xffu8, 0xd9u8];
+            let hdr = format!(
+                "--ffmpegframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stdin.write_all(hdr.as_bytes()).unwrap();
+            stdin.write_all(&body).unwrap();
+            stdin.write_all(b"\r\n").unwrap();
+
+            // Second frame truncated before completing len + 2 bytes (either partial separator or partial body)
+            stdin.write_all(hdr.as_bytes()).unwrap();
+            stdin.write_all(second_tail).unwrap();
+            stdin.flush().unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let lines = std::fs::read_to_string(&feed_log).unwrap_or_default().lines().count();
+        assert_eq!(lines, 1, "truncated second frame must not be counted");
+        assert_eq!(out.stdout.len(), 80, "truncated second frame must not emit delta FLV bytes");
+    };
+
+    // Truncated in trailing CRLF separator (4B body + single \r, missing \n)
+    assert_rejects_truncated_second_frame(None, &[0xff, 0xd8, 0xff, 0xd9, b'\r']);
+    assert_rejects_truncated_second_frame(Some(&no_py_bin), &[0xff, 0xd8, 0xff, 0xd9, b'\r']);
+    // Truncated mid-body (only 2 of 4 bytes)
+    assert_rejects_truncated_second_frame(None, &[0xff, 0xd8]);
+    assert_rejects_truncated_second_frame(Some(&no_py_bin), &[0xff, 0xd8]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn h264_30fps_watchdog_waits_for_delayed_16th_frame_read_across_python3_and_posix_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-30fps-gate-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock_ffmpeg = dir.join("mock-ffmpeg");
+    let mock_ffmpeg_no_py = dir.join("mock-ffmpeg-no-py");
+    let feed_log = dir.join("feeds.log");
+    let swallow_flag = dir.join("swallow.flag");
+    let slow_frame16_flag = dir.join("slow16.flag");
+    std::fs::write(&swallow_flag, "1").unwrap();
+    std::fs::write(&slow_frame16_flag, "1").unwrap();
+
+    write_mock_ffmpeg_script_with_options(MockFfmpegScriptOptions {
+        path: &mock_ffmpeg,
+        pid_file: None,
+        feed_log: &feed_log,
+        stall_flag: None,
+        swallow_flag: &swallow_flag,
+        crash_flag: None,
+        delay_flag: None,
+        slow_frame16_flag: Some(&slow_frame16_flag),
+        slow_eof_flag: None,
+        eof_flag: None,
+    });
+
+    let no_py_bin = create_no_python3_bin_dir(&dir);
+    let wrapper = format!(
+        "#!/bin/sh\nPATH={} exec {} \"$@\"\n",
+        shell_single_quote_opt(Some(&no_py_bin)),
+        shell_single_quote_opt(Some(&mock_ffmpeg)),
+    );
+    std::fs::write(&mock_ffmpeg_no_py, wrapper).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg_no_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let f1 = minimal_jpeg_with_dimensions(1280, 720);
+    let mut f_alt = f1.clone();
+    f_alt.push(0x01);
+    let (_auth_tx, auth_rx) = watch::channel(true);
+
+    for (label, ffmpeg_bin) in [("python3", &mock_ffmpeg), ("posix-fallback", &mock_ffmpeg_no_py)] {
+        let _ = std::fs::remove_file(&feed_log);
+        let hid_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+            Arc::new(GatedSequenceMockDriver {
+                inner: SequenceMockDriver {
+                    frames: vec![(f1.clone(), 1280, 720), (f_alt.clone(), 1280, 720)],
+                    latest_raw: f1.clone(),
+                    frame_interval: Duration::from_millis(35),
+                    repeat_tail: true,
+                    fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    hid_count: Arc::clone(&hid_count),
+                },
+                feed_log: feed_log.clone(),
+                gate_at_count: encoder::MAX_IN_FLIGHT_ENCODE_FRAMES,
+                gate_timeout: Duration::from_millis(750),
+            }),
+            encoder::KvmEncoderOptions {
+                ffmpeg_path: Some(ffmpeg_bin.to_string_lossy().to_string()),
+                allow_constrained_1080p: false,
+            },
+        ));
+        plugin.video.set_host_profile_for_test(encoder::HostProfile {
+            cpu_cores: 8,
+            arch: "x64".to_string(),
+            mem_total_mib: Some(8192),
+            mem_available_mib: Some(4096),
+        });
+        plugin.video.set_encoder_caps_for_test(encoder::FfmpegCapabilities {
+            ffmpeg_bin: Some(ffmpeg_bin.to_string_lossy().to_string()),
+            selected_h264: Some(encoder::KvmEncoderBackend::FfmpegVaapi),
+            available_h264_encoders: vec![encoder::KvmEncoderBackend::FfmpegVaapi],
+            vaapi_device: Some("/dev/dri/renderD128".to_string()),
+        });
+        plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        let started_at = std::time::Instant::now();
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": format!("v-{label}"), "requestId": format!("rw-{label}"), "codec": "h264", "fps": 30 }),
+            &out_tx,
+            &auth_rx,
+        );
+        let init_st = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(init_st["fps"], json!(30), "{label}: must negotiate 30fps");
+
+        let mut fb_msg: Option<Value> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1_450);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) = timeout(Duration::from_millis(200), out_rx.recv()).await {
+                if ev.get("codec").and_then(|v| v.as_str()) == Some(KVM_VIDEO_CODEC_MJPEG) {
+                    fb_msg = Some(ev);
+                    break;
+                }
+            }
+        }
+        let elapsed = started_at.elapsed();
+        assert!(fb_msg.is_some(), "{label}: must trigger MJPEG fallback before 1.45s");
+        assert!(
+            elapsed >= Duration::from_millis(700) && elapsed < Duration::from_millis(1_450),
+            "{label}: expected gated 280ms 16th-frame delay to finish within [700ms, 1450ms), took {:?}",
+            elapsed
+        );
+        let feeds_raw = std::fs::read_to_string(&feed_log).unwrap();
+        assert_eq!(
+            feeds_raw.lines().count(),
+            encoder::MAX_IN_FLIGHT_ENCODE_FRAMES,
+            "{label}: gated driver must preserve all 16 logged frames despite >200ms 16th-frame delay"
+        );
+        plugin.shutdown().await;
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
