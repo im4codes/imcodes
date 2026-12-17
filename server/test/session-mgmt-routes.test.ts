@@ -1696,7 +1696,7 @@ describe('session-mgmt persistence routes', () => {
     });
   });
 
-  it('allows shared-host owner session defaults edits via frontend route: canEditAccountDefaults=true and scope=account updates user_default', async () => {
+  it('downgrades shared-host owner explicit scope=account writes to device override while exclusive owner scope=account writes user_default', async () => {
     mockGetServerById.mockResolvedValue({ id: 'srv-1', user_id: 'user-1' });
     mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
       membership: 'owner',
@@ -1716,15 +1716,55 @@ describe('session-mgmt persistence routes', () => {
     });
     const app = await buildApp();
 
-    const getRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults');
-    expect(getRes.status).toBe(200);
-    await expect(getRes.json()).resolves.toMatchObject({
-      canEditAccountDefaults: true,
+    const getShared = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults');
+    expect(getShared.status).toBe(200);
+    await expect(getShared.json()).resolves.toMatchObject({
+      canEditAccountDefaults: false,
       effectiveScope: 'account',
       deviceOverrideEnabled: false,
     });
 
-    // Explicit scope='account' updates global user_default cleanly for the signed-in owner even on a shared host.
+    // Shared-host owner attempting explicit scope='account' is downgraded to device override without mutating user_default.
+    const downgradedRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        scope: 'account',
+        defaults: { backend: 'codex-sdk', model: 'gpt-6-sol', timeoutMs: 40_000 },
+      }),
+    });
+    expect(downgradedRes.status).toBe(200);
+    const downgradedBody = await downgradedRes.json() as Record<string, unknown>;
+    expect(downgradedBody).toMatchObject({
+      ok: true,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('shared'),
+      defaults: expect.objectContaining({ backend: 'codex-sdk', model: 'gpt-6-sol' }),
+    });
+    expect(JSON.parse(prefs.get('supervision.user_default')!)).toMatchObject({
+      backend: 'claude-code-sdk',
+      model: 'sonnet',
+    });
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({
+      enabled: true,
+      defaults: { backend: 'codex-sdk', model: 'gpt-6-sol' },
+    });
+
+    // Exclusive (non-shared) owner explicit scope='account' succeeds and updates user_default cleanly.
+    mockDbQuery.mockResolvedValue([]);
+    const getExclusive = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults');
+    expect(getExclusive.status).toBe(200);
+    await expect(getExclusive.json()).resolves.toMatchObject({
+      canEditAccountDefaults: true,
+      effectiveScope: 'device',
+      deviceOverrideEnabled: true,
+    });
+
     const accountRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -1737,35 +1777,12 @@ describe('session-mgmt persistence routes', () => {
     const accountBody = await accountRes.json() as Record<string, unknown>;
     expect(accountBody).toMatchObject({
       ok: true,
-      deviceOverrideEnabled: false,
-      effectiveScope: 'account',
-      canEditAccountDefaults: true,
-      defaults: expect.objectContaining({ backend: 'codex-sdk', model: 'gpt-6-sol' }),
-    });
-    expect(accountBody.accountUpdateFailed).toBeUndefined();
-    expect(JSON.parse(prefs.get('supervision.user_default')!)).toMatchObject({
-      backend: 'codex-sdk',
-      model: 'gpt-6-sol',
-    });
-
-    // Enabling local override writes server_override without disturbing account defaults.
-    const enableDeviceRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        deviceOverrideEnabled: true,
-        scope: 'device',
-        defaults: { backend: 'codex-sdk', model: 'gpt-6-luna', timeoutMs: 42_000 },
-      }),
-    });
-    expect(enableDeviceRes.status).toBe(200);
-    await expect(enableDeviceRes.json()).resolves.toMatchObject({
-      ok: true,
       deviceOverrideEnabled: true,
       effectiveScope: 'device',
       canEditAccountDefaults: true,
-      defaults: expect.objectContaining({ model: 'gpt-6-luna' }),
+      accountDefaults: expect.objectContaining({ backend: 'codex-sdk', model: 'gpt-6-sol' }),
     });
+    expect(accountBody.accountUpdateFailed).toBeUndefined();
     expect(JSON.parse(prefs.get('supervision.user_default')!)).toMatchObject({
       backend: 'codex-sdk',
       model: 'gpt-6-sol',
@@ -1833,7 +1850,7 @@ describe('session-mgmt persistence routes', () => {
     });
   });
 
-  it('keeps owner frontend session defaults writable across lock wait even if host becomes shared mid-flight', async () => {
+  it('re-checks shared state inside tx and downgrades owner scope=account write when host becomes shared mid-flight', async () => {
     mockGetServerById.mockResolvedValue({ id: 'srv-1', user_id: 'user-1' });
     mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
       membership: 'owner',
@@ -1887,15 +1904,21 @@ describe('session-mgmt persistence routes', () => {
     const racedBody = await racedRes.json() as Record<string, unknown>;
     expect(racedBody).toMatchObject({
       ok: true,
-      deviceOverrideEnabled: false,
-      effectiveScope: 'account',
-      canEditAccountDefaults: true,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
       defaults: expect.objectContaining({ backend: 'codex-sdk', model: 'gpt-6-sol' }),
     });
-    expect(racedBody.accountUpdateFailed).toBeUndefined();
     expect(JSON.parse(prefs.get('supervision.user_default')!)).toMatchObject({
-      backend: 'codex-sdk',
-      model: 'gpt-6-sol',
+      backend: 'claude-code-sdk',
+      model: 'sonnet',
+    });
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({
+      enabled: true,
+      defaults: { backend: 'codex-sdk', model: 'gpt-6-sol' },
     });
   });
 

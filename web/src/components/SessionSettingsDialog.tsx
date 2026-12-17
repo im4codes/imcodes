@@ -847,12 +847,15 @@ export function SessionSettingsDialog({
 
   const authoritativeScopeDefaults = useMemo<SupervisionRuntimeDraft | null>(() => {
     if (!supervisorDefaultsLoadedOk) return null;
-    const scopedConfig = activeDeviceOverrideEnabled
-      ? (supervisorDefaultsPref.deviceDefaults ?? supervisorDefaultsPref.value)
-      : supervisorDefaultsPref.accountDefaults;
+    const scopedConfig = explicitAccountScope
+      ? supervisorDefaultsPref.accountDefaults
+      : (activeDeviceOverrideEnabled
+          ? (supervisorDefaultsPref.deviceDefaults ?? supervisorDefaultsPref.value)
+          : supervisorDefaultsPref.accountDefaults);
     return normalizeSupervisorDefaultConfig(scopedConfig);
   }, [
     activeDeviceOverrideEnabled,
+    explicitAccountScope,
     supervisorDefaultsLoadedOk,
     supervisorDefaultsPref.accountDefaults,
     supervisorDefaultsPref.deviceDefaults,
@@ -920,10 +923,7 @@ export function SessionSettingsDialog({
   const handleToggleExplicitAccountScope = (nextEnabled: boolean): void => {
     if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || !canEditAccountDefaults || saving) return;
     setEditedAccountScope({ scopeKey: defaultsScopeKey, enabled: nextEnabled });
-    if (nextEnabled) {
-      setEditedDeviceOverride({ scopeKey: defaultsScopeKey, enabled: false });
-      setEditedExecutionPools(null);
-    }
+    setEditedExecutionPools(null);
   };
 
   const draftSupervisorDefaults = useMemo<SupervisionRuntimeDraft | null>(() => {
@@ -948,9 +948,16 @@ export function SessionSettingsDialog({
     } = supervision;
     // Never replace persisted session pools with an unhydrated fallback while
     // account defaults are still pending or failed and the user hasn't edited pools.
-    const resolvedSessionExecutionPools = (activeEditedExecutionPools !== null || authoritativeScopeDefaults !== null)
-      ? supervisorDefaultsExecutionPools
-      : preservedSupervision.executionPools;
+    // Also keep active device-override pools intact on this session when editing
+    // global account defaults separately.
+    const activeDeviceDefaultsForSession = (explicitAccountScope && activeDeviceOverrideEnabled)
+      ? normalizeSupervisorDefaultConfig(supervisorDefaultsPref.deviceDefaults ?? supervisorDefaultsPref.value)
+      : null;
+    const resolvedSessionExecutionPools = activeDeviceDefaultsForSession
+      ? activeDeviceDefaultsForSession.executionPools
+      : ((activeEditedExecutionPools !== null || authoritativeScopeDefaults !== null)
+          ? supervisorDefaultsExecutionPools
+          : preservedSupervision.executionPools);
     return buildTransportConfigWithSupervision(transportConfig, {
       ...preservedSupervision,
       ...(resolvedSessionExecutionPools ? { executionPools: resolvedSessionExecutionPools } : {}),
@@ -963,12 +970,16 @@ export function SessionSettingsDialog({
         : { pairEngine: undefined, pairMaxConcurrency: undefined }),
     });
   }, [
+    activeDeviceOverrideEnabled,
     activeEditedExecutionPools,
     authoritativeScopeDefaults,
     canControlAutomaticSupervision,
+    explicitAccountScope,
     isMainSession,
     supervision,
     supervisorDefaultsExecutionPools,
+    supervisorDefaultsPref.deviceDefaults,
+    supervisorDefaultsPref.value,
     transportConfig,
   ]);
 
@@ -996,7 +1007,8 @@ export function SessionSettingsDialog({
     && activeDeviceOverrideEnabled !== serverDeviceOverrideEnabled;
   const disablingOverrideWithoutAccountEdit = deviceOverrideChanged
     && !activeDeviceOverrideEnabled
-    && activeEditedExecutionPools === null;
+    && activeEditedExecutionPools === null
+    && !explicitAccountScope;
 
   const hasGlobalDefaultsChanges = useMemo(() => {
     if (!supervisorDefaultsLoadedOk) return false;
@@ -1069,11 +1081,17 @@ export function SessionSettingsDialog({
           if (!draftSupervisorDefaults) {
             throw new Error(t('session.supervision.defaultsLoadFailed'));
           }
-          const saveAsDevice = activeDeviceOverrideEnabled || !explicitAccountScope;
-          savedDefaultsState = await supervisorDefaultsPref.saveState(draftSupervisorDefaults, {
-            deviceOverrideEnabled: saveAsDevice,
-            scope: saveAsDevice ? 'device' : 'account',
-          });
+          if (explicitAccountScope) {
+            savedDefaultsState = await supervisorDefaultsPref.saveState(draftSupervisorDefaults, {
+              scope: 'account',
+              ...(deviceOverrideChanged && !activeDeviceOverrideEnabled ? { deviceOverrideEnabled: false } : {}),
+            });
+          } else {
+            savedDefaultsState = await supervisorDefaultsPref.saveState(draftSupervisorDefaults, {
+              deviceOverrideEnabled: true,
+              scope: 'device',
+            });
+          }
         }
       }
       const accountUpdateDowngraded = savedDefaultsState?.accountUpdateFailed === true;

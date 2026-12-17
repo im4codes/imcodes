@@ -347,7 +347,7 @@ describe('SessionSettingsDialog device-level execution pool override', () => {
       'srv-1',
       'deck_proj_brain',
       expect.any(Object),
-      { deviceOverrideEnabled: false, scope: 'account' },
+      { scope: 'account' },
     );
     await waitFor(() => expect(screen.getByTestId('supervision-account-downgrade-notice')).toBeTruthy());
     expect(screen.getByTestId('supervision-account-downgrade-notice').textContent).toBe('accountUpdateDowngradedSharedHost');
@@ -523,7 +523,7 @@ describe('SessionSettingsDialog device-level execution pool override', () => {
     await waitFor(() => expect(onClose).toHaveBeenCalled());
   });
 
-  it('switches editor from active device override to account defaults when explicit account toggle is checked and saves scope=account', async () => {
+  it('keeps active device override intact when editing and saving account defaults via explicit account toggle', async () => {
     const accountDefaults = makeDefaults('gpt-5.4', 'both');
     const deviceDefaults = makeDefaults('gpt-6-luna', 'executor');
     const capabilityId = accountDefaults.executionPools!.primaryDevelopmentPool.configs[0]!.capabilityId;
@@ -536,11 +536,11 @@ describe('SessionSettingsDialog device-level execution pool override', () => {
       canEditAccountDefaults: true,
     } satisfies SessionSupervisorDefaultsState);
     saveDefaultsStateMock.mockImplementation(async (_s, _n, defaults) => ({
-      defaults,
+      defaults: deviceDefaults,
       accountDefaults: defaults,
       deviceDefaults,
-      deviceOverrideEnabled: false,
-      effectiveScope: 'account',
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
       canEditAccountDefaults: true,
     }));
 
@@ -567,21 +567,53 @@ describe('SessionSettingsDialog device-level execution pool override', () => {
     expect(toggle.checked).toBe(true);
     expect(screen.getByText(/gpt-6-luna/)).toBeTruthy();
 
+    // Selecting account edit scope without editing account defaults must NOT toggle off device override
+    // and saving must NOT write account defaults or close the existing device override.
     const accountToggle = screen.getByTestId('edit-account-defaults-toggle') as HTMLInputElement;
     fireEvent.click(accountToggle);
     expect(accountToggle.checked).toBe(true);
-    expect(toggle.checked).toBe(false);
+    expect(toggle.checked).toBe(true);
     await waitFor(() => expect(screen.getByText(/gpt-5\.4/)).toBeTruthy());
+    const saveBtn = screen.getByRole('button', { name: 'save' }) as HTMLButtonElement;
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(patchSessionMock).toHaveBeenCalledTimes(1));
+    expect(saveDefaultsStateMock).not.toHaveBeenCalled();
 
+    // Now render fresh, select account edit scope, actually edit account defaults, and save:
+    // sends scope='account' WITHOUT disabling deviceOverrideEnabled.
+    cleanup();
+    patchSessionMock.mockClear();
+    onClose.mockClear();
+    render(
+      <SupervisionSettingsDialog
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={onClose}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const toggle2 = await screen.findByTestId('device-override-toggle') as HTMLInputElement;
+    await waitFor(() => expect(toggle2.disabled).toBe(false));
+    const accountToggle2 = screen.getByTestId('edit-account-defaults-toggle') as HTMLInputElement;
+    fireEvent.click(accountToggle2);
+    await waitFor(() => expect(screen.getByText(/gpt-5\.4/)).toBeTruthy());
     const roleSelect = screen.getByTestId(`supervision-execution-pool-role-${capabilityId}`) as HTMLSelectElement;
     act(() => {
       roleSelect.value = 'auditor';
       roleSelect.dispatchEvent(new Event('change', { bubbles: true }));
     });
-
-    const saveBtn = screen.getByRole('button', { name: 'save' }) as HTMLButtonElement;
-    await waitFor(() => expect(saveBtn.disabled).toBe(false));
-    fireEvent.click(saveBtn);
+    const saveBtn2 = screen.getByRole('button', { name: 'save' }) as HTMLButtonElement;
+    await waitFor(() => expect(saveBtn2.disabled).toBe(false));
+    fireEvent.click(saveBtn2);
 
     await waitFor(() => expect(saveDefaultsStateMock).toHaveBeenCalledTimes(1));
     expect(saveDefaultsStateMock).toHaveBeenCalledWith(
@@ -594,7 +626,7 @@ describe('SessionSettingsDialog device-level execution pool override', () => {
           }),
         }),
       }),
-      { deviceOverrideEnabled: false, scope: 'account' },
+      { scope: 'account' },
     );
     await waitFor(() => expect(onClose).toHaveBeenCalled());
   });

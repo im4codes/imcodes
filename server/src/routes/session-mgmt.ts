@@ -5,7 +5,7 @@ import type { Database } from '../db/client.js';
 import { getServerById, getDbSessionByName, getDbSessionsByServer, getSubSessionById, getSubSessionsByServer, getUserPref, setUserPref, upsertDbSession, deleteDbSession, updateSessionLabel, updateProjectName, updateSession, updateSessionTransportConfigCas, updateSubSession, type DbSession } from '../db/queries.js';
 import { requireAuth } from '../security/authorization.js';
 import type { ServerRole } from '../security/authorization.js';
-import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
+import { daemonScopeFailure, isSharedOrContributedServer, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { randomHex } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -115,6 +115,7 @@ import {
   parseSupervisorServerOverrideJson,
   parseSessionSupervisionSnapshot,
   resolveEffectiveSupervisorDefaults,
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_MODE,
@@ -689,6 +690,7 @@ sessionMgmtRoutes.get('/:id/sessions/:name/supervision/defaults', async (c) => {
   const userId = c.get('userId' as never) as string;
   const isMachineOwner = resolved.access.membership === 'owner' && userId === resolved.ownerUserId;
   const serverId = c.req.param('id')!;
+  const isSharedHost = await isSharedOrContributedServer(c.env.DB, serverId);
   const rawAccount = await getUserPref(c.env.DB, resolved.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
   const rawOverride = await getUserPref(
     c.env.DB,
@@ -700,7 +702,7 @@ sessionMgmtRoutes.get('/:id/sessions/:name/supervision/defaults', async (c) => {
   const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
   return c.json({
     ...resolution,
-    canEditAccountDefaults: isMachineOwner,
+    canEditAccountDefaults: isMachineOwner && !isSharedHost,
   });
 });
 
@@ -737,16 +739,19 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
 
   const userId = c.get('userId' as never) as string;
   const isMachineOwner = resolved.access.membership === 'owner' && userId === resolved.ownerUserId;
-  const accountDefaultsRestricted = !isMachineOwner;
   const hasExplicitDefaults = body.defaults !== undefined && body.defaults !== null;
   const attemptedAccountDefaultsMutation =
     (scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled !== false)
     || (body.deviceOverrideEnabled === false && hasExplicitDefaults);
-  const downgradedFromAccount = accountDefaultsRestricted && attemptedAccountDefaultsMutation;
-  const accountUpdateFailureReason = SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
 
   const overrideKey = supervisorServerOverridePrefKey(serverId);
   const outcome = await withOwnerSupervisionPrefsTransaction(c.env.DB, resolved.ownerUserId, async (tx) => {
+    const isSharedHost = await isSharedOrContributedServer(tx, serverId);
+    const accountDefaultsWriteRestricted = !isMachineOwner || isSharedHost;
+    const downgradedFromAccount = accountDefaultsWriteRestricted && attemptedAccountDefaultsMutation;
+    const accountUpdateFailureReason = !isMachineOwner
+      ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+      : SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
     const rawAccount = await getUserPref(tx, resolved.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
     const rawOverride = await getUserPref(tx, resolved.ownerUserId, overrideKey);
     let accountDefaults = parseSupervisorDefaultsJson(rawAccount);
@@ -833,6 +838,9 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
       accountDefaults,
       accountChanged,
       revision,
+      accountDefaultsWriteRestricted,
+      downgradedFromAccount,
+      accountUpdateFailureReason,
     };
   });
   if (!outcome.ok) return outcome.response;
@@ -842,7 +850,7 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
     action: SUPERVISION_AUDIT_ACTIONS.DEFAULTS_UPDATE,
     scope: outcome.savedScope,
     revision: outcome.revision,
-    actorKind: accountDefaultsRestricted
+    actorKind: !isMachineOwner
       ? SUPERVISION_AUDIT_ACTOR_KINDS.SHARE_PARTICIPANT
       : SUPERVISION_AUDIT_ACTOR_KINDS.OWNER,
     actorUserId: userId,
@@ -852,10 +860,10 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
     deviceOverrideEnabledBefore: outcome.beforeResolution.deviceOverrideEnabled,
     deviceOverrideEnabledAfter: outcome.resolution.deviceOverrideEnabled,
     sourceServerId: serverId,
-    ...(downgradedFromAccount
+    ...(outcome.downgradedFromAccount
       ? {
           downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
-          accountUpdateFailureReason,
+          accountUpdateFailureReason: outcome.accountUpdateFailureReason,
         }
       : {}),
   });
@@ -874,13 +882,13 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
   return c.json({
     ok: true,
     ...outcome.resolution,
-    canEditAccountDefaults: isMachineOwner,
-    ...(downgradedFromAccount
+    canEditAccountDefaults: !outcome.accountDefaultsWriteRestricted,
+    ...(outcome.downgradedFromAccount
       ? {
           accountUpdateFailed: true,
           downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
-          accountUpdateFailureReason,
-          notice: formatAccountDefaultsDowngradeNotice(accountUpdateFailureReason),
+          accountUpdateFailureReason: outcome.accountUpdateFailureReason,
+          notice: formatAccountDefaultsDowngradeNotice(outcome.accountUpdateFailureReason),
         }
       : {}),
   });
