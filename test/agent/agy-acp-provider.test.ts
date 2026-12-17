@@ -9563,4 +9563,122 @@ rl.on('line', (line) => {
       await runtime.kill().catch(() => {});
     }
   });
+
+  it('completes tracked old background run_command GENERIC rewrites without consuming newer ask_question or same-batch tools', async () => {
+    for (const terminalStatus of ['DONE', 'CANCELED'] as const) {
+      const { provider, root } = await setup();
+      const id = `deck_test_agy_old_bg_preserves_question_${terminalStatus}`;
+      const runtime = new TransportSessionRuntime(provider, id);
+      await runtime.initialize({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-a' });
+      const toolEvents: ToolCallEvent[] = [];
+      provider.onToolCall((sid, evt) => { if (sid === id) toolEvents.push(evt); });
+
+      try {
+        expect(runtime.send('start bg', `bg-run-${terminalStatus}`)).toBe('sent');
+        await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+        const state = (provider as any).sessions.get(id);
+        const bridge = state.agyBridges.get(state.acpSessionId);
+        const file = path.join(root, '.gemini/antigravity-cli/brain', state.acpSessionId, '.system_generated/logs/transcript_full.jsonl');
+        await mkdir(path.dirname(file), { recursive: true });
+
+        // 1. Cross-turn: step 10 run_command -> step 11 GENERIC RUNNING background task -> step 20 ask_question.
+        const cmdPlanner = JSON.stringify({
+          step_index: 10,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: '',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test', WaitMsBeforeAsync: 500 } }],
+        }) + '\n';
+        const bgRunningText = 'Tool is running as a background task with task id: bg-old-11\nLog output:\nTask logs are available at: /tmp/bg-old-11.log';
+        const cmdBgRunning = JSON.stringify({
+          step_index: 11,
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: bgRunningText,
+        }) + '\n';
+        const askLater = JSON.stringify({
+          step_index: 20,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Need your input',
+          tool_calls: [{ name: 'ask_question', args: { question: 'Keep going?' } }],
+        }) + '\n';
+        await writeFile(file, cmdPlanner + cmdBgRunning + askLater);
+        await bridge.flush();
+        expect(state.agyBackgroundTasks.has('bg-old-11')).toBe(true);
+        expect(provider.hasPendingQuestion(id)).toBe(true);
+        expect(state.agyForeground.hasInteractiveContinuation()).toBe(true);
+        expect(state.agyNativeToolOrder.map((e: { name: string; step: number }) => [e.name, e.step])).toEqual([['ask_question', 20]]);
+
+        // Rewrite step 11 GENERIC RUNNING -> DONE/CANCELED: old job completes, ask_question@20 stays intact!
+        const cmdBgTerminal = JSON.stringify({
+          step_index: 11,
+          type: 'GENERIC',
+          status: terminalStatus,
+          content: `old job finished (${terminalStatus})`,
+        }) + '\n';
+        await writeFile(file, cmdPlanner + cmdBgTerminal + askLater);
+        await bridge.flush();
+        expect(state.agyBackgroundTasks.has('bg-old-11')).toBe(false);
+        const bgTerminalEvt = toolEvents.find((e) => e.id.includes('bg-old-11') && e.status !== 'running');
+        expect(bgTerminalEvt?.status).toBe(terminalStatus === 'DONE' ? 'complete' : 'error');
+        expect(bgTerminalEvt?.detail?.meta?.normalizedStatus).toBe(
+          terminalStatus === 'DONE' ? SDK_SUBAGENT_STATUS.COMPLETE : SDK_SUBAGENT_STATUS.INTERRUPTED,
+        );
+        expect(provider.hasPendingQuestion(id)).toBe(true);
+        expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 20 });
+        expect(state.agyForeground.hasInteractiveContinuation()).toBe(true);
+        expect(state.agyNativeToolOrder.map((e: { name: string; step: number }) => [e.name, e.step])).toEqual([['ask_question', 20]]);
+
+        // 2. Concurrent same-batch: close step 20 via USER_INPUT, then step 30 [run_command@30, ask_question@30] -> step 31 bg RUNNING -> step 31 DONE cannot steal ask_question@30.
+        const answer20 = JSON.stringify({
+          step_index: 25,
+          type: 'USER_INPUT',
+          status: 'DONE',
+          source: 'USER_EXPLICIT',
+          content: 'Keep going',
+        }) + '\n';
+        const baseSnap = cmdPlanner + cmdBgTerminal + askLater + answer20;
+        const batchPlanner = JSON.stringify({
+          step_index: 30,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: '',
+          tool_calls: [
+            { name: 'run_command', args: { CommandLine: 'npm run build', WaitMsBeforeAsync: 500 } },
+            { name: 'ask_question', args: { question: 'Confirm batch?' } },
+          ],
+        }) + '\n';
+        const batchBgRunning = JSON.stringify({
+          step_index: 31,
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: 'Tool is running as a background task with task id: bg-batch-31\nTask logs are available at: /tmp/bg-batch-31.log',
+        }) + '\n';
+        await writeFile(file, baseSnap + batchPlanner + batchBgRunning);
+        await bridge.flush();
+        expect(state.agyBackgroundTasks.has('bg-batch-31')).toBe(true);
+        expect(provider.hasPendingQuestion(id)).toBe(true);
+        expect(state.agyForeground.hasInteractiveContinuation()).toBe(true);
+        expect(state.agyNativeToolOrder.map((e: { name: string; step: number }) => [e.name, e.step])).toEqual([['ask_question', 30]]);
+
+        const batchBgDone = JSON.stringify({
+          step_index: 31,
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'batch job complete',
+        }) + '\n';
+        await writeFile(file, baseSnap + batchPlanner + batchBgDone);
+        await bridge.flush();
+        expect(state.agyBackgroundTasks.has('bg-batch-31')).toBe(false);
+        expect(toolEvents.some((e) => e.id.includes('bg-batch-31') && e.status === 'complete')).toBe(true);
+        expect(provider.hasPendingQuestion(id)).toBe(true);
+        expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 30 });
+        expect(state.agyForeground.hasInteractiveContinuation()).toBe(true);
+        expect(state.agyNativeToolOrder.map((e: { name: string; step: number }) => [e.name, e.step])).toEqual([['ask_question', 30]]);
+      } finally {
+        await runtime.kill().catch(() => {});
+      }
+    }
+  });
 });

@@ -415,6 +415,7 @@ interface KimiSdkSessionState {
   agyPendingNativeTools?: Map<string, ToolCallEvent>;
   agyConsumedNativeTools?: Set<string>;
   agyNativeToolOrder?: AgyNativeOrderEntry[];
+  agyInFlightGenericOrigins?: Map<number, { orderEntry?: AgyNativeOrderEntry; pending?: ToolCallEvent; backgroundTaskIds?: string[] }>;
   agySettledAcpToolCallIds?: Set<string>;
   agyUnmatchedAcpSettlements?: AgyUnmatchedAcpSettlement[];
   agyLastToolPlannerStep?: number;
@@ -1441,6 +1442,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyPendingNativeQuestion = undefined;
     state.agyLastNativeTranscriptStep = undefined;
     state.agyPendingNativeTools?.clear(); state.agyConsumedNativeTools?.clear();
+    state.agyInFlightGenericOrigins?.clear();
     clearAgyNativeToolOrder(state);
     state.agyRecentAcpOutputs = [];
   }
@@ -1529,7 +1531,16 @@ export class KimiSdkProvider implements TransportProvider {
   private updateAgyBackgroundTasks(
     sessionId: string,
     state: KimiSdkSessionState,
-    opts: { text?: string; isSystemMessage?: boolean; toolName?: string; toolInput?: unknown; toolStatus?: string; toolId?: string },
+    opts: {
+      text?: string;
+      isSystemMessage?: boolean;
+      toolName?: string;
+      toolInput?: unknown;
+      toolStatus?: string;
+      toolId?: string;
+      completedBackgroundTaskIds?: readonly string[];
+      isCancelled?: boolean;
+    },
   ): void {
     if (this.id !== AGY_SDK_PROVIDER_ID) return;
     const tasks = state.agyBackgroundTasks ??= new Map<string, AgyBackgroundTaskEntry>();
@@ -1556,6 +1567,21 @@ export class KimiSdkProvider implements TransportProvider {
       setAgyReactive(state, false);
       state.agyPendingNativeQuestion = undefined;
       restarted = true;
+    } else if (opts.completedBackgroundTaskIds?.length) {
+      const terminalStatus = opts.toolStatus === 'error'
+        ? (opts.isCancelled ? SDK_SUBAGENT_STATUS.INTERRUPTED : SDK_SUBAGENT_STATUS.ERROR)
+        : SDK_SUBAGENT_STATUS.COMPLETE;
+      const output = text ? (sanitizeAgyBackgroundText(stripAgyLogOutputSection(text).trim() || text) || undefined) : undefined;
+      for (const taskId of opts.completedBackgroundTaskIds) {
+        const existing = tasks.get(taskId);
+        if (!existing) continue;
+        tasks.delete(taskId);
+        this.recordAgyTerminalBackgroundTaskId(state, taskId, true);
+        this.emitAgyBackgroundTaskEvent(
+          sessionId,
+          this.buildAgyBackgroundShellToolEvent(sessionId, state, existing, terminalStatus, output),
+        );
+      }
     } else {
       if (
         !opts.isSystemMessage
@@ -2028,10 +2054,29 @@ export class KimiSdkProvider implements TransportProvider {
       }
     }
     if (row.type === 'GENERIC' && (row.content || row.status !== 'RUNNING')) {
-      const matched = matchAgyGenericRowToNativeTool(state, row);
+      const existingOrigin = state.agyInFlightGenericOrigins?.get(row.step_index);
+      const matched = existingOrigin
+        ? (existingOrigin.orderEntry ? { orderEntry: existingOrigin.orderEntry, pending: existingOrigin.pending } : undefined)
+        : matchAgyGenericRowToNativeTool(state, row);
+      if (row.status === 'RUNNING') {
+        const bgStartIds = row.content ? extractAgyBackgroundTaskStartIds(row.content) : [];
+        const origins = state.agyInFlightGenericOrigins ??= new Map();
+        if (!origins.has(row.step_index)) {
+          if (origins.size >= 64) {
+            const oldest = origins.keys().next().value;
+            if (oldest !== undefined) origins.delete(oldest);
+          }
+          origins.set(row.step_index, {
+            ...(matched ? { orderEntry: matched.orderEntry, pending: matched.pending } : {}),
+            ...(bgStartIds.length > 0 ? { backgroundTaskIds: bgStartIds } : {}),
+          });
+        }
+      } else if (existingOrigin) {
+        state.agyInFlightGenericOrigins?.delete(row.step_index);
+      }
       const isKnownGenericCompletion = Boolean(cursor?.trackedGenericCompletion);
+      const isCancelStatus = isAgyTranscriptCancelStatus(row.status);
       if (row.status !== 'RUNNING' && (isNewTranscriptRow || isKnownGenericCompletion)) {
-        const isCancelStatus = isAgyTranscriptCancelStatus(row.status);
         const isFailureStatus = isAgyTranscriptFailureStatus(row.status);
         if (
           matched
@@ -2068,13 +2113,15 @@ export class KimiSdkProvider implements TransportProvider {
       const matchedToolId = matched
         ? (matched.pending?.id ?? `${state.acpSessionId}:native-tool:${matched.orderEntry.step}:${matched.orderEntry.index}`)
         : undefined;
-      if (row.content) {
+      const completedBgIds = row.status !== 'RUNNING' ? existingOrigin?.backgroundTaskIds : undefined;
+      if (row.content || completedBgIds?.length) {
         this.updateAgyBackgroundTasks(sessionId, state, {
           text: row.content,
           toolName: matched?.orderEntry.name,
           toolInput: matched?.orderEntry.input,
           toolStatus: resolvedToolStatus,
           ...(matchedToolId ? { toolId: matchedToolId } : {}),
+          ...(completedBgIds?.length ? { completedBackgroundTaskIds: completedBgIds, isCancelled: isCancelStatus } : {}),
         });
       }
       if (matched && isAgySubagentTool(matched.orderEntry.name)) {
@@ -7044,6 +7091,8 @@ function matchAgyGenericRowToNativeTool(
 ): { orderEntry: AgyNativeOrderEntry; pending?: ToolCallEvent } | undefined {
   const order = state.agyNativeToolOrder;
   if (!order?.length) return undefined;
+  const isEligible = (entry: AgyNativeOrderEntry): boolean => entry.step < row.step_index;
+  if (!order.some(isEligible)) return undefined;
   const content = row.content ?? '';
 
   // 1. Exact non-subagent ACP output match.
@@ -7051,30 +7100,34 @@ function matchAgyGenericRowToNativeTool(
   if (recent?.length) {
     const recentIdx = recent.findIndex((item) => item.output === content);
     if (recentIdx >= 0) {
-      const matched = recent.splice(recentIdx, 1)[0];
-      let orderIdx = order.findIndex((entry) => normalizeAgyToolName(entry.name) === matched.normalizedName);
+      const matched = recent[recentIdx];
+      let orderIdx = order.findIndex((entry) => isEligible(entry) && normalizeAgyToolName(entry.name) === matched.normalizedName);
       if (orderIdx < 0 && matched.title) {
-        orderIdx = order.findIndex((entry) => doesAcpTitleMatchNativeEntry(matched.title!, entry));
+        orderIdx = order.findIndex((entry) => isEligible(entry) && doesAcpTitleMatchNativeEntry(matched.title!, entry));
       }
-      if (orderIdx >= 0) return { orderEntry: order.splice(orderIdx, 1)[0] };
+      if (orderIdx >= 0) {
+        recent.splice(recentIdx, 1);
+        return { orderEntry: order.splice(orderIdx, 1)[0] };
+      }
     }
   }
 
   // 2. Background task notice belongs to non-subagent tools, never sub-agents.
   if (row.status === 'RUNNING' || extractAgyBackgroundTaskStartIds(content).length > 0) {
     const bgIdx = order.findIndex((entry) => {
+      if (!isEligible(entry)) return false;
       const n = normalizeAgyToolName(entry.name);
       return !isAgySubagentTool(entry.name) && AGY_BACKGROUND_SPAWNING_TOOLS.has(n);
     });
     if (bgIdx >= 0) return { orderEntry: order.splice(bgIdx, 1)[0] };
-    const nonSubagentIdx = order.findIndex((entry) => !isAgySubagentTool(entry.name));
+    const nonSubagentIdx = order.findIndex((entry) => isEligible(entry) && !isAgySubagentTool(entry.name));
     return nonSubagentIdx >= 0 ? { orderEntry: order.splice(nonSubagentIdx, 1)[0] } : undefined;
   }
 
   // 3. Exact ACP pending subagent match (identical output or shared child ID).
   const evidenceChildIds = extractAgySubagentEvidenceChildIds(content);
   for (const [orderIdx, entry] of order.entries()) {
-    if (!isAgySubagentTool(entry.name)) continue;
+    if (!isEligible(entry) || !isAgySubagentTool(entry.name)) continue;
     const { pending } = findMatchingPendingSubagent(state, entry, evidenceChildIds);
     if (!pending || pending.status === 'running' || !pending.output?.trim()) continue;
     const pendingIds = extractAgySubagentEvidenceChildIds(pending.output);
@@ -7089,7 +7142,7 @@ function matchAgyGenericRowToNativeTool(
   if (evidenceChildIds.length > 0) {
     let matchedPending: ToolCallEvent | undefined;
     const eligibleIdx = order.findIndex((entry) => {
-      if (!isAgySubagentTool(entry.name)) return false;
+      if (!isEligible(entry) || !isAgySubagentTool(entry.name)) return false;
       const match = findMatchingPendingSubagent(state, entry, evidenceChildIds);
       if (match.conflicts) return false;
       matchedPending = match.pending;
@@ -7105,7 +7158,7 @@ function matchAgyGenericRowToNativeTool(
   // 5. No subagent evidence in row.content: prefer resolving an unconsumed
   // non-subagent tool in the batch so parallel MCP/bash outputs never shift
   // onto an unresolved or ACP-completed subagent call.
-  const nonSubagentIdx = order.findIndex((entry) => !isAgySubagentTool(entry.name));
+  const nonSubagentIdx = order.findIndex((entry) => isEligible(entry) && !isAgySubagentTool(entry.name));
   if (nonSubagentIdx >= 0) {
     return { orderEntry: order.splice(nonSubagentIdx, 1)[0] };
   }
@@ -7114,15 +7167,17 @@ function matchAgyGenericRowToNativeTool(
   // Never consume/overwrite an ACP-completed subagent (already has output),
   // an actively running ACP subagent, or a subagent launch call with plain prose;
   // allow only single non-launch updates (e.g. send_message 'Message sent') or error rows.
-  const first = order[0];
+  const eligibleEntries = order.filter(isEligible);
+  if (eligibleEntries.length !== 1) return undefined;
+  const first = eligibleEntries[0];
   const { pending } = findMatchingPendingSubagent(state, first);
   if (pending?.status === 'running') return undefined;
   if (pending?.output?.trim()) return undefined;
   const normalized = normalizeAgyToolName(first.name);
   const isLaunchTool = /^(invokesubagent|browsersubagent|swarm|subagent|agent)$/.test(normalized);
   if (isLaunchTool && !isAgyTranscriptFailureStatus(row.status)) return undefined;
-  if (order.length > 1) return undefined;
-  return { orderEntry: order.splice(0, 1)[0], pending };
+  const firstIdx = order.indexOf(first);
+  return { orderEntry: order.splice(firstIdx, 1)[0], pending };
 }
 
 const WORKER_SPAWN_MISSING_EXEC_RE = /(?:starting worker:.*(?:no such file or directory|enoent|executable file not found)|fork\/exec .*: (?:no such file or directory|executable file not found))/i;
