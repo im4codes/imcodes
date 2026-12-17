@@ -1467,21 +1467,30 @@ export const SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON =
 export const SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON =
   'shared_host_account_defaults_forbidden' as const;
 
+export const DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON =
+  'daemon_account_defaults_forbidden' as const;
+
 export type SupervisionAccountDefaultsFailureReason =
   | typeof SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
-  | typeof SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
+  | typeof SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+  | typeof DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
 
 export function isSupervisionAccountDefaultsRestrictionReason(
   reason: unknown,
 ): reason is SupervisionAccountDefaultsFailureReason {
   return reason === SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
-    || reason === SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
+    || reason === SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+    || reason === DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
 }
 
 export function formatAccountDefaultsDowngradeNotice(reason?: string): string {
-  return reason === SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
-    ? 'Failed to update account-wide defaults (shared session participants cannot modify owner account defaults); applied as a device-local override (scope="device") on this machine instead.'
-    : 'Failed to update account-wide defaults (only the owner on an unshared device can update account defaults); applied as a device-local override (scope="device") on this machine instead.';
+  if (reason === SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON) {
+    return 'Failed to update account-wide defaults (shared session participants cannot modify owner account defaults); applied as a device-local override (scope="device") on this machine instead.';
+  }
+  if (reason === DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON) {
+    return 'Failed to update account-wide defaults (AI/MCP/daemon can only update device-local config; account-wide defaults can only be changed from the web/app settings page); applied as a device-local override (scope="device") on this machine instead.';
+  }
+  return 'Failed to update account-wide defaults (only the owner on an unshared device can update account defaults); applied as a device-local override (scope="device") on this machine instead.';
 }
 
 export interface SupervisorServerOverrideConfig {

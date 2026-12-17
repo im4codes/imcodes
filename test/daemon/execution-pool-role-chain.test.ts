@@ -36,7 +36,7 @@ vi.mock('../../src/bind/bind-flow.js', () => ({ loadCredentials: boundary.creds 
 // their normalization and the complete daemon/cache/MCP/picker are production.
 vi.mock('../../server/src/security/authorization.js', async (original) => ({
   ...await original<object>(), requireAuth: () => async (c: any, next: () => Promise<void>) => {
-    c.set('userId', 'participant'); c.set('role', 'owner'); await next();
+    c.set('userId', boundary.actorKind === 'owner' ? 'pool-owner' : 'participant'); c.set('role', 'owner'); await next();
   },
 }));
 vi.mock('../../server/src/security/daemon-auth.js', () => ({
@@ -54,8 +54,9 @@ vi.mock('../../server/src/share/host-cli-control.js', async (original) => ({
 vi.mock('../../server/src/routes/share-http-auth.js', async (original) => ({
   ...await original<object>(),
   resolveHttpShareAccessForCoveredSession: async () => ({
+    membership: boundary.actorKind === 'owner' ? 'owner' : 'none',
     actor: boundary.actorKind === 'owner'
-      ? { kind: 'owner', effectiveActorRole: 'owner' }
+      ? { kind: 'server-member', effectiveActorRole: 'server-manager' }
       : { kind: 'share', effectiveActorRole: 'participant' },
   }),
 }));
@@ -457,17 +458,25 @@ describe('owner preference HTTP → SQLite mirror → MCP → automatic pool sel
       expect(offResult).toMatchObject({ status: 'ok', concurrencyCap: 5 });
       expect(putStatuses).toEqual([409, 200]);
 
-      // Account defaults keep model='sonnet' + sonnet pool (NOT opus device defaults!), while srv-1 override stays disabled.
+      // Daemon channel ALWAYS writes device override; account defaults remain untouched ('sonnet' without pairMaxConcurrency: 5),
+      // while srv-1 override re-read the live 'sonnet' base on 409 retry and saved pairMaxConcurrency: 5 on device override!
       const savedAccount = JSON.parse(String(await boundary.get({}, 'pool-owner', SUPERVISION_USER_DEFAULT_PREF_KEY)));
       const savedOverride = JSON.parse(String(await boundary.get({}, 'pool-owner', supervisorServerOverridePrefKey(serverId))));
-      expect(savedAccount).toMatchObject({
-        backend: 'claude-code-sdk',
-        model: 'sonnet',
-        pairMaxConcurrency: 5,
+      expect(savedAccount).toEqual(accountDefaults);
+      expect(savedOverride).toMatchObject({
+        enabled: true,
+        defaults: { backend: 'claude-code-sdk', model: 'sonnet', pairMaxConcurrency: 5 },
       });
-      expect(savedOverride).toMatchObject({ enabled: false, defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' } });
 
-      // Reverse race (OFF -> ON mid-flight): GET reads account ('sonnet'), owner enables device override ('opus') before PUT.
+      // Reset device override OFF via frontend API before testing reverse race (OFF -> ON mid-flight).
+      const resetOffRes = await app.request(endpoint, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceOverrideEnabled: false, scope: 'account' }),
+      });
+      expect(resetOffRes.status).toBe(200);
+
+      // Reverse race (OFF -> ON mid-flight): GET reads account ('sonnet'), owner enables device override ('gpt-6-luna') before PUT.
       let flippedToOn = false;
       const reverseStatuses: number[] = [];
       vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
@@ -491,7 +500,7 @@ describe('owner preference HTTP → SQLite mirror → MCP → automatic pool sel
 
       const accountAfterReverse = JSON.parse(String(await boundary.get({}, 'pool-owner', SUPERVISION_USER_DEFAULT_PREF_KEY)));
       const overrideAfterReverse = JSON.parse(String(await boundary.get({}, 'pool-owner', supervisorServerOverridePrefKey(serverId))));
-      expect(accountAfterReverse.pairMaxConcurrency).toBe(5);
+      expect(accountAfterReverse).toEqual(accountDefaults);
       expect(overrideAfterReverse).toMatchObject({
         enabled: true,
         defaults: { backend: 'codex-sdk', model: 'gpt-6-luna', pairMaxConcurrency: 6 },

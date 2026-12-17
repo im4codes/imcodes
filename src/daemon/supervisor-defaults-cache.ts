@@ -37,7 +37,7 @@ import logger from '../util/logger.js';
 import { loadCredentials } from '../bind/bind-flow.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 import {
-  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
   formatAccountDefaultsDowngradeNotice,
   isSupervisionAccountDefaultsRestrictionReason,
@@ -500,7 +500,7 @@ export async function updateSupervisorDefaultsCacheWithResult(
             ) {
               attemptScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
               effectiveRequestScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
-              downgradedReason = downgradedReason ?? SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
+              downgradedReason = downgradedReason ?? DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
             } else {
               throw new SupervisorDefaultsAuthorityError(
                 `supervision defaults scope="${attemptScope}" is not permitted for this session`,

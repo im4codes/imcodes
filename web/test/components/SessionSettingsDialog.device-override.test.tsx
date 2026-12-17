@@ -5,6 +5,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { h } from 'preact';
 import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/preact';
 import {
+  DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   normalizeSupervisorDefaultConfig,
   SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
 } from '../../../shared/supervision-config.js';
@@ -344,6 +345,103 @@ describe('SessionSettingsDialog device-level execution pool override', () => {
     );
     await waitFor(() => expect(screen.getByTestId('supervision-account-downgrade-notice')).toBeTruthy());
     expect(screen.getByTestId('supervision-account-downgrade-notice').textContent).toBe('accountUpdateDowngradedSharedHost');
+    expect(onClose).not.toHaveBeenCalled();
+    expect((screen.getByTestId('device-override-toggle') as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('renders daemon-channel accountUpdateDowngradedDaemon notice when accountUpdateFailureReason is daemon_account_defaults_forbidden', async () => {
+    const onClose = vi.fn();
+    const capabilityId = buildSupervisionExecutionCapabilityId({
+      runtimeType: 'transport',
+      agentType: 'codex-sdk',
+      providerFamily: 'openai',
+      model: 'gpt-5.4',
+    });
+    const accountDefaults = normalizeSupervisorDefaultConfig({
+      backend: 'codex-sdk',
+      model: 'gpt-5.4',
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [{
+            agentType: 'codex-sdk',
+            providerFamily: 'openai',
+            runtimeType: 'transport',
+            model: 'gpt-5.4',
+            role: 'both',
+            capabilityId,
+          }],
+        },
+        economyTaskPool: { configs: [] },
+      },
+    });
+    const updatedDevice = normalizeSupervisorDefaultConfig({
+      ...accountDefaults,
+      executionPools: {
+        ...accountDefaults.executionPools,
+        primaryDevelopmentPool: {
+          configs: [{
+            agentType: 'codex-sdk',
+            providerFamily: 'openai',
+            runtimeType: 'transport',
+            model: 'gpt-5.4',
+            role: 'auditor',
+            capabilityId,
+          }],
+        },
+      },
+    });
+    fetchDefaultsStateMock.mockResolvedValue({
+      defaults: accountDefaults,
+      accountDefaults,
+      deviceDefaults: null,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: true,
+    } satisfies SessionSupervisorDefaultsState);
+    saveDefaultsStateMock.mockResolvedValue({
+      defaults: updatedDevice,
+      accountDefaults,
+      deviceDefaults: updatedDevice,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: 'Failed to update account-wide defaults',
+    } satisfies SessionSupervisorDefaultsState);
+
+    render(
+      <SupervisionSettingsDialog
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={onClose}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('device-override-toggle')).toBeTruthy());
+    const roleSelect = screen.getByTestId(`supervision-execution-pool-role-${capabilityId}`) as HTMLSelectElement;
+    act(() => {
+      roleSelect.value = 'auditor';
+      roleSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    const saveBtn = screen.getByRole('button', { name: 'save' }) as HTMLButtonElement;
+    await waitFor(() => expect(saveBtn.disabled).toBe(false));
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(screen.getByTestId('supervision-account-downgrade-notice')).toBeTruthy());
+    expect(screen.getByTestId('supervision-account-downgrade-notice').textContent).toBe('accountUpdateDowngradedDaemon');
     expect(onClose).not.toHaveBeenCalled();
     expect((screen.getByTestId('device-override-toggle') as HTMLInputElement).checked).toBe(true);
   });

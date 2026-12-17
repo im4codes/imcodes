@@ -1036,6 +1036,7 @@
       "deviceOverrideHelpParticipant": "現在はマシン所有者のアカウント既定設定を使用中です（読み取り専用）。このデバイス用にカスタマイズするには有効にしてください。",
       "accountUpdateDowngradedSharedHost": "共有デバイスのためアカウント全体の既定設定を更新できませんでした。このマシン専用のデバイス上書き設定として保存され、有効になりました。",
       "accountUpdateDowngradedParticipant": "共有参加者のため所有者のアカウント全体の既定設定を更新できませんでした。このマシン専用のデバイス上書き設定として保存され、有効になりました。",
+      "accountUpdateDowngradedDaemon": "daemon/MCP からアカウント全体の既定設定を更新できませんでした。このマシン専用のデバイス上書き設定として保存され、有効になりました。",
       "globalPrimaryRuntime": "主ランタイム",
       "globalBackupRuntime": "予備ランタイム",
       "globalBackupHelp": "任意。主プロバイダーが利用不可、または無効な判定を返した場合に使用します。",

@@ -137,8 +137,14 @@ describe('POST supervision/auto-resolve routes', () => {
     sendMachineConfigRequestMock.mockReset();
     bridgeState.taskPairEngineEnvDisabled = false;
     mockUpdateSessionTransportConfigCas.mockResolvedValue(true);
-    mockResolveHttpShareAccess.mockResolvedValue({ actor: { kind: 'owner', userId: 'owner-user' } });
-    mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({ actor: { kind: 'owner', userId: 'owner-user' } });
+    mockResolveHttpShareAccess.mockResolvedValue({
+      membership: 'owner',
+      actor: { kind: 'server-member', effectiveActorRole: 'server-manager', userId: 'owner-user' },
+    });
+    mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+      membership: 'owner',
+      actor: { kind: 'server-member', effectiveActorRole: 'server-manager', userId: 'owner-user' },
+    });
     mockGetDbSessionByName.mockResolvedValue({
       server_id: 'srv-1',
       name: 'deck_app_brain',
@@ -732,6 +738,39 @@ describe('POST supervision/auto-resolve routes', () => {
       body: JSON.stringify({ agentType: 'claude-code-sdk' }),
     });
     expect(shareRes.status).toBe(200);
+    expect(mockSetUserPref).toHaveBeenCalledWith(
+      mockDb,
+      'owner-user',
+      'supervision.server_override:srv-1',
+      expect.any(String),
+    );
+    expect(mockSetUserPref).not.toHaveBeenCalledWith(
+      mockDb,
+      'owner-user',
+      SUPERVISION_USER_DEFAULT_PREF_KEY,
+      expect.any(String),
+    );
+
+    // Non-owner team admin/member (actor.kind='server-member', membership='admin') also writes ONLY server_override
+    // and never mutates owner-user's supervision.user_default.
+    mockSetUserPref.mockClear();
+    mockResolveHttpShareAccess.mockResolvedValueOnce({
+      membership: 'admin',
+      actor: { kind: 'server-member', effectiveActorRole: 'server-manager' },
+    });
+    mockGetUserPref.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId: 'req-member-1',
+      ok: true,
+      defaults: makeConfiguredDefaults(),
+    });
+    const memberRes = await app.request('/api/server/srv-1/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agentType: 'claude-code-sdk' }),
+    });
+    expect(memberRes.status).toBe(200);
     expect(mockSetUserPref).toHaveBeenCalledWith(
       mockDb,
       'owner-user',

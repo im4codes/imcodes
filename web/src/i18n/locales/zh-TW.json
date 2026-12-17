@@ -1036,6 +1036,7 @@
       "deviceOverrideHelpParticipant": "目前使用機器擁有者的帳號級預設配置（唯讀）；開啟覆寫後可僅針對此裝置自訂。",
       "accountUpdateDowngradedSharedHost": "修改全域帳號級預設配置失敗（目前為共享裝置，僅未共享裝置上的擁有者可修改全域）；已自動降級為本機裝置覆寫並在目前裝置生效。",
       "accountUpdateDowngradedParticipant": "修改擁有者全域帳號級預設配置失敗（共享協作者無法修改全域配置）；已自動降級為本機裝置覆寫並在目前裝置生效。",
+      "accountUpdateDowngradedDaemon": "修改全域帳號級預設配置失敗（AI/MCP/Daemon 僅允許修改本機配置）；已自動降級為本機裝置覆寫並在目前裝置生效。",
       "globalPrimaryRuntime": "主要執行環境",
       "globalBackupRuntime": "備援執行環境",
       "globalBackupHelp": "可選。主要提供者不可用或回傳無效判定時自動切換。",

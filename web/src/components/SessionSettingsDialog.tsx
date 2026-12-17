@@ -33,6 +33,7 @@ import {
   normalizeSupervisorDefaultConfig,
   readSupervisionSnapshotFromTransportConfig,
   resolveSupervisionAuditBlockingSeverities,
+  DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_MODE,
   type SessionSupervisionSnapshot,
@@ -1063,7 +1064,9 @@ export function SessionSettingsDialog({
         setDowngradeNotice(
           savedDefaultsState?.accountUpdateFailureReason === SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
             ? t('session.supervision.accountUpdateDowngradedParticipant')
-            : t('session.supervision.accountUpdateDowngradedSharedHost'),
+            : savedDefaultsState?.accountUpdateFailureReason === DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+              ? t('session.supervision.accountUpdateDowngradedDaemon')
+              : t('session.supervision.accountUpdateDowngradedSharedHost'),
         );
       }
 

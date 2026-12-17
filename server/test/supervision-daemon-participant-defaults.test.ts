@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import {
-  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
@@ -364,7 +364,7 @@ describe('daemon supervision defaults participant device-override routes', () =>
       supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
       accountUpdateFailed: true,
       downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
-      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      accountUpdateFailureReason: DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
       notice: expect.stringContaining('device-local override'),
       defaults: { model: 'gpt-6-sol' },
     });
@@ -392,28 +392,53 @@ describe('daemon supervision defaults participant device-override routes', () =>
     expect(conflictSharedBody).not.toHaveProperty('accountDefaults');
   });
 
-  it('allows non-shared owner daemon to update account defaults vs explicit scope=device without regressing account writes', async () => {
+  it('keeps non-shared owner daemon device-only while inheriting un-overridden account defaults on GET', async () => {
     mockIsSharedOrContributedServer.mockResolvedValue(false);
     mockResolveSharedMachineAuthority.mockResolvedValue({ kind: 'owner', actorUserId: 'owner-1' });
+    const initialAccount = makeConfig('gpt-5.4', 'both');
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(initialAccount));
     const app = await buildTestApp();
 
-    // Non-shared owner without scope writes account defaults and fans out to srv-other.
-    const ownerAccount = makeConfig('gpt-6-luna', 'both');
-    const ownerAccountPut = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
-      method: 'PUT',
-      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ defaults: ownerAccount }),
+    // Un-overridden non-shared host GET still inherits effective account defaults, while forcing writableScope='device' & hiding accountDefaults.
+    const getRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner' },
     });
-    expect(ownerAccountPut.status).toBe(200);
-    expect(await ownerAccountPut.json()).toMatchObject({
-      ok: true,
+    expect(getRes.status).toBe(200);
+    const getBody = await getRes.json() as Record<string, unknown>;
+    expect(getBody).toMatchObject({
       scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
       deviceOverrideEnabled: false,
-      writableScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
-      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.ACCOUNT, SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+      defaults: { model: 'gpt-5.4' },
     });
-    expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(ownerAccount);
-    expect(mockSendToDaemon.mock.calls.map((c) => c[0])).toEqual(['srv-shared', 'srv-other']);
+    expect(getBody).not.toHaveProperty('accountDefaults');
+
+    // Non-shared owner omitting scope writes device override only and never mutates account defaults or fans out to srv-other.
+    const ownerOmitted = makeConfig('gpt-6-luna', 'both');
+    const ownerOmitPut = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaults: ownerOmitted }),
+    });
+    expect(ownerOmitPut.status).toBe(200);
+    const ownerOmitBody = await ownerOmitPut.json() as Record<string, unknown>;
+    expect(ownerOmitBody).toMatchObject({
+      ok: true,
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      deviceOverrideEnabled: true,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+    });
+    expect(ownerOmitBody).not.toHaveProperty('accountDefaults');
+    expect(ownerOmitBody.accountUpdateFailed).toBeUndefined();
+    expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(initialAccount);
+    expect(JSON.parse(prefsStore.get(`owner-1:${supervisorServerOverridePrefKey('srv-shared')}`)!)).toEqual({
+      enabled: true,
+      defaults: ownerOmitted,
+    });
+    expect(mockSendToDaemon.mock.calls.map((c) => c[0])).toEqual(['srv-shared']);
 
     // Non-shared owner with explicit scope='device' updates only srv-shared override and preserves account defaults.
     mockSendToDaemon.mockClear();
@@ -427,10 +452,12 @@ describe('daemon supervision defaults participant device-override routes', () =>
     expect(await ownerDevicePut.json()).toMatchObject({
       ok: true,
       scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
       deviceOverrideEnabled: true,
-      writableScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
     });
-    expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(ownerAccount);
+    expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(initialAccount);
     expect(JSON.parse(prefsStore.get(`owner-1:${supervisorServerOverridePrefKey('srv-shared')}`)!)).toEqual({
       enabled: true,
       defaults: ownerDevice,
@@ -438,7 +465,7 @@ describe('daemon supervision defaults participant device-override routes', () =>
     expect(mockSendToDaemon.mock.calls.map((c) => c[0])).toEqual(['srv-shared']);
   });
 
-  it('non-shared owner PUT with explicit scope="account" while device override is enabled updates account without leaking device override or overwriting local cache', async () => {
+  it('non-shared owner daemon PUT with explicit scope="account" while device override is enabled downgrades to device override and preserves accountDefaults', async () => {
     mockIsSharedOrContributedServer.mockResolvedValue(false);
     const accountInitial = { ...makeConfig('gpt-6-luna', 'both'), pairMaxConcurrency: 2 };
     const deviceInitial = { ...makeConfig('gpt-6-sol', 'executor'), pairMaxConcurrency: 2 };
@@ -459,21 +486,23 @@ describe('daemon supervision defaults participant device-override routes', () =>
       accountDefaults?: { model: string; pairMaxConcurrency?: number };
       scope: string;
       deviceOverrideEnabled: boolean;
+      writableScope: string;
       supportedScopes: string[];
       revision: number;
     };
     expect(getBody.scope).toBe(SUPERVISION_DEFAULTS_SCOPE.DEVICE);
     expect(getBody.deviceOverrideEnabled).toBe(true);
-    expect(getBody.supportedScopes).toEqual([SUPERVISION_DEFAULTS_SCOPE.ACCOUNT, SUPERVISION_DEFAULTS_SCOPE.DEVICE]);
+    expect(getBody.writableScope).toBe(SUPERVISION_DEFAULTS_SCOPE.DEVICE);
+    expect(getBody.supportedScopes).toEqual([SUPERVISION_DEFAULTS_SCOPE.DEVICE]);
     expect(getBody.defaults).toMatchObject({ model: 'gpt-6-sol', pairMaxConcurrency: 2 });
-    expect(getBody.accountDefaults).toMatchObject({ model: 'gpt-6-luna', pairMaxConcurrency: 2 });
+    expect(getBody).not.toHaveProperty('accountDefaults');
 
-    const accountUpdated = { ...makeConfig('gpt-6-luna', 'both'), pairMaxConcurrency: 7 };
+    const accountAttempt = { ...makeConfig('gpt-6-luna', 'both'), pairMaxConcurrency: 7 };
     const putRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
       method: 'PUT',
       headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        defaults: accountUpdated,
+        defaults: accountAttempt,
         scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
         expectedRevision: getBody.revision,
         expectedScope: getBody.scope,
@@ -485,6 +514,11 @@ describe('daemon supervision defaults participant device-override routes', () =>
       scope: string;
       savedScope: string;
       deviceOverrideEnabled: boolean;
+      writableScope: string;
+      accountUpdateFailed?: boolean;
+      downgradedFromScope?: string;
+      accountUpdateFailureReason?: string;
+      notice?: string;
       defaults: { model: string; pairMaxConcurrency?: number };
       savedDefaults: { model: string; pairMaxConcurrency?: number };
       accountDefaults?: { model: string; pairMaxConcurrency?: number };
@@ -493,26 +527,32 @@ describe('daemon supervision defaults participant device-override routes', () =>
     expect(putBody).toMatchObject({
       ok: true,
       scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
-      savedScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
       deviceOverrideEnabled: true,
-      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.ACCOUNT, SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+      accountUpdateFailed: true,
+      downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      accountUpdateFailureReason: DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
     });
-    expect(putBody.defaults).toMatchObject({ model: 'gpt-6-sol', pairMaxConcurrency: 2 });
+    expect(putBody).not.toHaveProperty('accountDefaults');
+    expect(putBody.defaults).toMatchObject({ model: 'gpt-6-luna', pairMaxConcurrency: 7 });
     expect(putBody.savedDefaults).toMatchObject({ model: 'gpt-6-luna', pairMaxConcurrency: 7 });
-    expect(putBody.accountDefaults).toMatchObject({ model: 'gpt-6-luna', pairMaxConcurrency: 7 });
 
-    // Persisted account defaults updated to 7; persisted device override untouched at 2
-    expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(accountUpdated);
+    // Persisted account defaults untouched at 2; persisted device override updated to 7
+    expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(accountInitial);
     expect(JSON.parse(prefsStore.get(`owner-1:${supervisorServerOverridePrefKey('srv-shared')}`)!)).toEqual({
       enabled: true,
-      defaults: deviceInitial,
+      defaults: accountAttempt,
     });
 
-    // Fan-out pushes accountDefaults (7) to srv-other, while srv-shared stays at device override (2)
-    expect(mockSendToDaemon).toHaveBeenCalledTimes(2);
-    const sentByServer = new Map(mockSendToDaemon.mock.calls.map((c) => [c[0] as string, JSON.parse(c[1] as string)]));
-    expect(sentByServer.get('srv-other').defaults).toMatchObject({ model: 'gpt-6-luna', pairMaxConcurrency: 7 });
-    expect(sentByServer.get('srv-shared').defaults).toMatchObject({ model: 'gpt-6-sol', pairMaxConcurrency: 2 });
+    // Never fans out to srv-other; pushes device override to srv-shared only
+    expect(mockSendToDaemon.mock.calls.map((c) => c[0])).toEqual(['srv-shared']);
+    expect(JSON.parse(mockSendToDaemon.mock.calls[0]![1] as string).defaults).toMatchObject({
+      model: 'gpt-6-luna',
+      pairMaxConcurrency: 7,
+    });
   });
 
   it('re-checks shared state inside write transaction when host becomes shared while waiting on owner prefs lock', async () => {
@@ -565,7 +605,7 @@ describe('daemon supervision defaults participant device-override routes', () =>
       supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
       accountUpdateFailed: true,
       downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
-      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      accountUpdateFailureReason: DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
       notice: expect.stringContaining('device-local override'),
     });
     expect(racedBody).not.toHaveProperty('accountDefaults');

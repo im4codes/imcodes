@@ -1036,6 +1036,7 @@
       "deviceOverrideHelpParticipant": "Actualmente usando la configuración predeterminada de la cuenta del propietario (solo lectura). Actívala para personalizar este dispositivo.",
       "accountUpdateDowngradedSharedHost": "No se pudo actualizar la configuración global de la cuenta porque este dispositivo es compartido; los cambios se guardaron como anulación local y están activos en esta máquina.",
       "accountUpdateDowngradedParticipant": "No se pudo actualizar la configuración global de la cuenta del propietario como participante compartido; los cambios se guardaron como anulación local y están activos en esta máquina.",
+      "accountUpdateDowngradedDaemon": "No se pudo actualizar la configuración global de la cuenta desde el daemon/MCP; los cambios se guardaron como anulación local y están activos en esta máquina.",
       "globalPrimaryRuntime": "Runtime principal",
       "globalBackupRuntime": "Runtime de respaldo",
       "globalBackupHelp": "Opcional. Se usa si el proveedor principal no está disponible o devuelve una decisión no válida.",

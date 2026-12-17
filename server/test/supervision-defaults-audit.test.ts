@@ -106,15 +106,17 @@ vi.mock('../src/routes/share-http-auth.js', async () => {
   return {
     ...actual,
     resolveHttpShareAccess: vi.fn(async () => ({
+      membership: auditState.shareKind === 'share' ? 'none' : 'owner',
       actor: auditState.shareKind === 'share'
         ? { kind: 'share', effectiveActorRole: auditState.shareRole, actorUserId: auditState.actorUserId }
-        : { kind: 'owner', effectiveActorRole: 'owner', actorUserId: auditState.actorUserId },
+        : { kind: 'server-member', effectiveActorRole: 'server-manager', actorUserId: auditState.actorUserId },
       serverAccess: { role: auditState.shareKind === 'share' ? 'participant' : 'owner' },
     })),
     resolveHttpShareAccessForCoveredSession: vi.fn(async () => ({
+      membership: auditState.shareKind === 'share' ? 'none' : 'owner',
       actor: auditState.shareKind === 'share'
         ? { kind: 'share', effectiveActorRole: auditState.shareRole, actorUserId: auditState.actorUserId }
-        : { kind: 'owner', effectiveActorRole: 'owner', actorUserId: auditState.actorUserId },
+        : { kind: 'server-member', effectiveActorRole: 'server-manager', actorUserId: auditState.actorUserId },
     })),
     resolveServerMemberAccessOrShareDeny: vi.fn(async () => ({ ok: true })),
   };
@@ -530,7 +532,7 @@ describe('supervision defaults & execution pool server audit logging', () => {
       ip: '203.0.113.55',
     });
     expect(row1.details).toMatchObject({
-      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
       actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.MCP,
       actorUserId: 'owner-1',
       revision: 1,
