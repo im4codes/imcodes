@@ -12116,7 +12116,7 @@ fn parse_macos_lsappinfo_foreground(text: &str) -> Option<ForegroundContext> {
     })
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn should_use_macos_lsappinfo_foreground_probe_with(
     is_macos: bool,
     binary: &Path,
@@ -12134,15 +12134,21 @@ fn should_use_macos_lsappinfo_foreground_probe_with(
     is_macos_disclaimed_ocu_target(binary)
 }
 
+#[cfg(target_os = "macos")]
 fn should_use_macos_lsappinfo_foreground_probe(binary: &Path) -> bool {
     let exe_env = std::env::var("IMCODES_COMPUTER_USE_EXE").ok();
     let dir_env = std::env::var("IMCODES_COMPUTER_USE_HELPER_DIR").ok();
     should_use_macos_lsappinfo_foreground_probe_with(
-        cfg!(target_os = "macos"),
+        true,
         binary,
         exe_env.as_deref(),
         dir_env.as_deref(),
     )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn should_use_macos_lsappinfo_foreground_probe(_binary: &Path) -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -12176,6 +12182,8 @@ async fn probe_macos_lsappinfo_foreground(
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<Option<ForegroundContext>, (String, bool)> {
+    use crate::remote_desktop::ipc::MACOS_LAUNCHCTL_PATH;
+
     let Ok(identity) = resolve_macos_execution_identity().await else {
         return Ok(None);
     };
