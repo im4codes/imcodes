@@ -5903,6 +5903,43 @@ impl BrowserController {
         }
 
         let started_unopened = self.client.is_none();
+        if tool == "browser_batch" {
+            if self.client.as_ref().is_some_and(|c| !c.is_alive()) {
+                let state = self.take_cleanup_state();
+                cleanup_tracker.spawn(state);
+            }
+            if self.client.is_none() {
+                let start_fut = self.start_or_attach(args, deadline, bound_user, cleanup_tracker);
+                let init_res = tokio::select! {
+                    res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), start_fut) => res,
+                    _ = wait_cancel_changed(&mut cancel_rx) => {
+                        let state = self.take_cleanup_state();
+                        cleanup_tracker.spawn(state);
+                        return ComputerUseResultPayload::failure("authority_revoked", false);
+                    }
+                };
+                match init_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        let is_timeout = err.contains("timeout");
+                        let state = self.take_cleanup_state();
+                        cleanup_tracker.spawn(state);
+                        return ComputerUseResultPayload::failure(err, is_timeout);
+                    }
+                    Err(_) => {
+                        let state = self.take_cleanup_state();
+                        cleanup_tracker.spawn(state);
+                        return ComputerUseResultPayload::failure("browser_timeout", true);
+                    }
+                }
+            }
+            let (payload, cancelled) = self.run_browser_batch(args, deadline, &mut cancel_rx).await;
+            if cancelled {
+                let state = self.take_cleanup_state();
+                cleanup_tracker.spawn(state);
+            }
+            return payload;
+        }
         let fut = self.run_inner(tool, args, deadline, bound_user, cleanup_tracker);
         tokio::select! {
             res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut) => {
@@ -6086,7 +6123,6 @@ impl BrowserController {
                 }
                 Ok(payload)
             }
-            "browser_batch" => self.run_browser_batch(args, deadline).await,
             _ => Err((format!("unsupported_browser_tool:{tool}"), false)),
         }
     }
@@ -6411,12 +6447,15 @@ impl BrowserController {
         &self,
         args: &Map<String, Value>,
         deadline: Instant,
-    ) -> Result<ComputerUseResultPayload, (String, bool)> {
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> (ComputerUseResultPayload, bool) {
         let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
-            return Err(("invalid_steps".to_string(), false));
+            return (ComputerUseResultPayload::failure("invalid_steps", false), false);
         };
-        let return_snapshot_after = parse_return_snapshot_after(args, true)
-            .map_err(|e| (e.to_string(), false))?;
+        let return_snapshot_after = match parse_return_snapshot_after(args, true) {
+            Ok(v) => v,
+            Err(e) => return (ComputerUseResultPayload::failure(e, false), false),
+        };
         let total_steps = steps.len();
         let mut completed_steps: usize = 0;
         let mut stopped_early = false;
@@ -6424,8 +6463,16 @@ impl BrowserController {
         let mut failed_step_index: Option<usize> = None;
         let mut eval_outputs: Vec<Value> = Vec::new();
         let mut timed_out = false;
+        let mut cancelled = false;
 
         for (idx, step_val) in steps.iter().enumerate() {
+            if cancel_rx.has_changed().unwrap_or(false) {
+                cancelled = true;
+                stopped_early = true;
+                stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                failed_step_index = Some(idx);
+                break;
+            }
             if remaining_until(deadline).is_zero() {
                 stopped_early = true;
                 timed_out = true;
@@ -6454,16 +6501,23 @@ impl BrowserController {
                 args.get("stepDelayMs"),
             ));
             if step_delay_ms > 0 {
-                let rem = remaining_until(deadline);
-                if rem < Duration::from_millis(step_delay_ms) {
-                    tokio::time::sleep(rem).await;
-                    stopped_early = true;
-                    timed_out = true;
-                    stop_reason = Some("browser_timeout".to_string());
-                    failed_step_index = Some(idx);
-                    break;
+                match sleep_with_deadline_and_cancel(Duration::from_millis(step_delay_ms), deadline, cancel_rx).await {
+                    Ok(()) => {}
+                    Err(BatchWaitAbort::Deadline) => {
+                        stopped_early = true;
+                        timed_out = true;
+                        stop_reason = Some("browser_timeout".to_string());
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                    Err(BatchWaitAbort::Cancelled) => {
+                        cancelled = true;
+                        stopped_early = true;
+                        stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(step_delay_ms)).await;
             }
             let empty_map = Map::new();
             let step_args = step
@@ -6482,16 +6536,23 @@ impl BrowserController {
                             break;
                         }
                     };
-                    let rem = remaining_until(deadline);
-                    if rem < Duration::from_millis(ms) {
-                        tokio::time::sleep(rem).await;
-                        stopped_early = true;
-                        timed_out = true;
-                        stop_reason = Some("browser_timeout".to_string());
-                        failed_step_index = Some(idx);
-                        break;
+                    match sleep_with_deadline_and_cancel(Duration::from_millis(ms), deadline, cancel_rx).await {
+                        Ok(()) => {}
+                        Err(BatchWaitAbort::Deadline) => {
+                            stopped_early = true;
+                            timed_out = true;
+                            stop_reason = Some("browser_timeout".to_string());
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                        Err(BatchWaitAbort::Cancelled) => {
+                            cancelled = true;
+                            stopped_early = true;
+                            stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
                     }
-                    tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
                 "browser_navigate" => {
                     let Some(url) = optional_nonempty_str(step_args, "url") else {
@@ -6500,12 +6561,26 @@ impl BrowserController {
                         failed_step_index = Some(idx);
                         break;
                     };
-                    if let Err((err, to)) = self.navigate(url, deadline).await {
-                        stopped_early = true;
-                        timed_out |= to;
-                        stop_reason = Some(format!("step_failed:{idx}:{err}"));
-                        failed_step_index = Some(idx);
-                        break;
+                    let nav_res = tokio::select! {
+                        res = self.navigate(url, deadline) => Ok(res),
+                        _ = wait_cancel_changed(cancel_rx) => Err(()),
+                    };
+                    match nav_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err((err, to))) => {
+                            stopped_early = true;
+                            timed_out |= to;
+                            stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                        Err(()) => {
+                            cancelled = true;
+                            stopped_early = true;
+                            stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
                     }
                 }
                 "browser_wait_for" => {
@@ -6520,13 +6595,17 @@ impl BrowserController {
                     let check_script = browser_wait_check_script(step_args);
                     let mut matched = false;
                     loop {
-                        match self.eval_in_page(&check_script, wait_deadline).await {
-                            Ok(Value::Bool(true)) => {
+                        let eval_res = tokio::select! {
+                            res = self.eval_in_page(&check_script, wait_deadline) => Ok(res),
+                            _ = wait_cancel_changed(cancel_rx) => Err(()),
+                        };
+                        match eval_res {
+                            Ok(Ok(Value::Bool(true))) => {
                                 matched = true;
                                 break;
                             }
-                            Ok(_) => {}
-                            Err(err) => {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
                                 stopped_early = true;
                                 timed_out |= remaining_until(deadline).is_zero();
                                 if err.contains("timeout") {
@@ -6537,6 +6616,13 @@ impl BrowserController {
                                 } else {
                                     stop_reason = Some(format!("step_failed:{idx}:{err}"));
                                 }
+                                failed_step_index = Some(idx);
+                                break;
+                            }
+                            Err(()) => {
+                                cancelled = true;
+                                stopped_early = true;
+                                stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
                                 failed_step_index = Some(idx);
                                 break;
                             }
@@ -6556,7 +6642,17 @@ impl BrowserController {
                             .min(wait_deadline.saturating_duration_since(now))
                             .min(remaining_until(deadline));
                         if !sleep_for.is_zero() {
-                            tokio::time::sleep(sleep_for).await;
+                            let cancelled_sleep = tokio::select! {
+                                _ = tokio::time::sleep(sleep_for) => false,
+                                _ = wait_cancel_changed(cancel_rx) => true,
+                            };
+                            if cancelled_sleep {
+                                cancelled = true;
+                                stopped_early = true;
+                                stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                                failed_step_index = Some(idx);
+                                break;
+                            }
                         }
                     }
                     if !matched {
@@ -6565,12 +6661,26 @@ impl BrowserController {
                 }
                 "browser_click" => {
                     let script = browser_selector_script(step_args, "click");
-                    if let Err(err) = self.eval_in_page(&script, deadline).await {
-                        stopped_early = true;
-                        timed_out |= remaining_until(deadline).is_zero();
-                        stop_reason = Some(format!("step_failed:{idx}:{err}"));
-                        failed_step_index = Some(idx);
-                        break;
+                    let res = tokio::select! {
+                        r = self.eval_in_page(&script, deadline) => Ok(r),
+                        _ = wait_cancel_changed(cancel_rx) => Err(()),
+                    };
+                    match res {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            stopped_early = true;
+                            timed_out |= remaining_until(deadline).is_zero();
+                            stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                        Err(()) => {
+                            cancelled = true;
+                            stopped_early = true;
+                            stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
                     }
                 }
                 "browser_fill" => {
@@ -6581,12 +6691,26 @@ impl BrowserController {
                         break;
                     }
                     let script = browser_selector_script(step_args, "fill");
-                    if let Err(err) = self.eval_in_page(&script, deadline).await {
-                        stopped_early = true;
-                        timed_out |= remaining_until(deadline).is_zero();
-                        stop_reason = Some(format!("step_failed:{idx}:{err}"));
-                        failed_step_index = Some(idx);
-                        break;
+                    let res = tokio::select! {
+                        r = self.eval_in_page(&script, deadline) => Ok(r),
+                        _ = wait_cancel_changed(cancel_rx) => Err(()),
+                    };
+                    match res {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            stopped_early = true;
+                            timed_out |= remaining_until(deadline).is_zero();
+                            stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                        Err(()) => {
+                            cancelled = true;
+                            stopped_early = true;
+                            stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
                     }
                 }
                 "browser_press" => {
@@ -6600,12 +6724,26 @@ impl BrowserController {
                         || optional_nonempty_str(step_args, "text").is_some()
                     {
                         let script = browser_selector_script(step_args, "focus");
-                        if let Err(err) = self.eval_in_page(&script, deadline).await {
-                            stopped_early = true;
-                            timed_out |= remaining_until(deadline).is_zero();
-                            stop_reason = Some(format!("step_failed:{idx}:{err}"));
-                            failed_step_index = Some(idx);
-                            break;
+                        let focus_res = tokio::select! {
+                            r = self.eval_in_page(&script, deadline) => Ok(r),
+                            _ = wait_cancel_changed(cancel_rx) => Err(()),
+                        };
+                        match focus_res {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
+                                stopped_early = true;
+                                timed_out |= remaining_until(deadline).is_zero();
+                                stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                                failed_step_index = Some(idx);
+                                break;
+                            }
+                            Err(()) => {
+                                cancelled = true;
+                                stopped_early = true;
+                                stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                                failed_step_index = Some(idx);
+                                break;
+                            }
                         }
                     }
                     let Some(client) = self.client.as_ref() else {
@@ -6615,26 +6753,48 @@ impl BrowserController {
                         break;
                     };
                     let rem = remaining_until(deadline).min(Duration::from_secs(30));
-                    if let Err(err) = client
-                        .call("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": key }), rem)
-                        .await
-                    {
-                        stopped_early = true;
-                        timed_out |= err.contains("timeout");
-                        stop_reason = Some(format!("step_failed:{idx}:{err}"));
-                        failed_step_index = Some(idx);
-                        break;
+                    let kd_res = tokio::select! {
+                        r = client.call("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": key }), rem) => Ok(r),
+                        _ = wait_cancel_changed(cancel_rx) => Err(()),
+                    };
+                    match kd_res {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            stopped_early = true;
+                            timed_out |= err.contains("timeout");
+                            stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                        Err(()) => {
+                            cancelled = true;
+                            stopped_early = true;
+                            stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
                     }
                     let rem_up = remaining_until(deadline).min(Duration::from_secs(30));
-                    if let Err(err) = client
-                        .call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": key }), rem_up)
-                        .await
-                    {
-                        stopped_early = true;
-                        timed_out |= err.contains("timeout");
-                        stop_reason = Some(format!("step_failed:{idx}:{err}"));
-                        failed_step_index = Some(idx);
-                        break;
+                    let ku_res = tokio::select! {
+                        r = client.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": key }), rem_up) => Ok(r),
+                        _ = wait_cancel_changed(cancel_rx) => Err(()),
+                    };
+                    match ku_res {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            stopped_early = true;
+                            timed_out |= err.contains("timeout");
+                            stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                        Err(()) => {
+                            cancelled = true;
+                            stopped_early = true;
+                            stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
                     }
                 }
                 "browser_evaluate" => {
@@ -6644,12 +6804,23 @@ impl BrowserController {
                         failed_step_index = Some(idx);
                         break;
                     };
-                    match self.eval_in_page(script, deadline).await {
-                        Ok(val) => eval_outputs.push(json!({ "step": idx, "value": val })),
-                        Err(err) => {
+                    let res = tokio::select! {
+                        r = self.eval_in_page(script, deadline) => Ok(r),
+                        _ = wait_cancel_changed(cancel_rx) => Err(()),
+                    };
+                    match res {
+                        Ok(Ok(val)) => eval_outputs.push(json!({ "step": idx, "value": val })),
+                        Ok(Err(err)) => {
                             stopped_early = true;
                             timed_out |= remaining_until(deadline).is_zero();
                             stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                        Err(()) => {
+                            cancelled = true;
+                            stopped_early = true;
+                            stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
                             failed_step_index = Some(idx);
                             break;
                         }
@@ -6679,26 +6850,63 @@ impl BrowserController {
         let mut content = vec![json!({ "type": "text", "text": summary_text })];
 
         if return_snapshot_after
+            && !cancelled
             && !timed_out
             && remaining_until(deadline) > Duration::from_millis(100)
             && self.client.as_ref().is_some_and(CdpClient::is_alive)
         {
-            if let Ok(snap) = self.snapshot(args, deadline).await {
+            let snap_res = tokio::select! {
+                r = self.snapshot(args, deadline) => Ok(r),
+                _ = wait_cancel_changed(cancel_rx) => Err(()),
+            };
+            if let Ok(Ok(snap)) = snap_res {
                 truncated |= snap.truncated;
                 content.extend(snap.content);
+            } else if snap_res.is_err() {
+                cancelled = true;
             }
         }
 
         if stopped_early {
             let err = stop_reason.unwrap_or_else(|| "browser_batch_stopped_early".to_string());
-            Ok(ComputerUseResultPayload::failure_with_content(
-                err,
-                timed_out,
-                content,
-                truncated,
-            ))
+            (
+                ComputerUseResultPayload::failure_with_content(
+                    err,
+                    timed_out,
+                    content,
+                    truncated,
+                ),
+                cancelled,
+            )
         } else {
-            Ok(ComputerUseResultPayload::success(content, truncated))
+            (ComputerUseResultPayload::success(content, truncated), cancelled)
+        }
+    }
+}
+
+enum BatchWaitAbort {
+    Deadline,
+    Cancelled,
+}
+
+async fn sleep_with_deadline_and_cancel(
+    dur: Duration,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<(), BatchWaitAbort> {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return Err(BatchWaitAbort::Cancelled);
+    }
+    let rem = remaining_until(deadline);
+    if rem < dur {
+        tokio::select! {
+            _ = tokio::time::sleep(rem) => Err(BatchWaitAbort::Deadline),
+            _ = wait_cancel_changed(cancel_rx) => Err(BatchWaitAbort::Cancelled),
+        }
+    } else {
+        tokio::select! {
+            _ = tokio::time::sleep(dur) => Ok(()),
+            _ = wait_cancel_changed(cancel_rx) => Err(BatchWaitAbort::Cancelled),
         }
     }
 }
@@ -12192,8 +12400,16 @@ async fn run_ocu_action_batch(
     let mut failed_step_index: Option<usize> = None;
     let mut timed_out = false;
     let mut client_broken = false;
+    let mut cancelled = false;
 
     for (idx, step_val) in steps.iter().enumerate() {
+        if cancel_rx.has_changed().unwrap_or(false) {
+            cancelled = true;
+            stopped_early = true;
+            stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+            failed_step_index = Some(idx);
+            break;
+        }
         if remaining_until(deadline).is_zero() {
             stopped_early = true;
             timed_out = true;
@@ -12228,21 +12444,22 @@ async fn run_ocu_action_batch(
             args.get("stepDelayMs"),
         ));
         if step_delay_ms > 0 {
-            let rem = remaining_until(deadline);
-            if rem < Duration::from_millis(step_delay_ms) {
-                tokio::select! {
-                    _ = tokio::time::sleep(rem) => {}
-                    _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+            match sleep_with_deadline_and_cancel(Duration::from_millis(step_delay_ms), deadline, cancel_rx).await {
+                Ok(()) => {}
+                Err(BatchWaitAbort::Deadline) => {
+                    stopped_early = true;
+                    timed_out = true;
+                    stop_reason = Some("deadline_exceeded".to_string());
+                    failed_step_index = Some(idx);
+                    break;
                 }
-                stopped_early = true;
-                timed_out = true;
-                stop_reason = Some("deadline_exceeded".to_string());
-                failed_step_index = Some(idx);
-                break;
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(step_delay_ms)) => {}
-                _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+                Err(BatchWaitAbort::Cancelled) => {
+                    cancelled = true;
+                    stopped_early = true;
+                    stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                    failed_step_index = Some(idx);
+                    break;
+                }
             }
         }
         let empty_map = Map::new();
@@ -12275,7 +12492,12 @@ async fn run_ocu_action_batch(
                 }
                 Err((err, broken)) => {
                     if err == "authority_revoked" {
-                        return Err(err);
+                        cancelled = true;
+                        client_broken |= broken;
+                        stopped_early = true;
+                        stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                        failed_step_index = Some(idx);
+                        break;
                     }
                     client_broken |= broken;
                     stopped_early = true;
@@ -12297,21 +12519,22 @@ async fn run_ocu_action_batch(
                     break;
                 }
             };
-            let rem = remaining_until(deadline);
-            if rem < Duration::from_millis(ms) {
-                tokio::select! {
-                    _ = tokio::time::sleep(rem) => {}
-                    _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+            match sleep_with_deadline_and_cancel(Duration::from_millis(ms), deadline, cancel_rx).await {
+                Ok(()) => {}
+                Err(BatchWaitAbort::Deadline) => {
+                    stopped_early = true;
+                    timed_out = true;
+                    stop_reason = Some("deadline_exceeded".to_string());
+                    failed_step_index = Some(idx);
+                    break;
                 }
-                stopped_early = true;
-                timed_out = true;
-                stop_reason = Some("deadline_exceeded".to_string());
-                failed_step_index = Some(idx);
-                break;
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
-                _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+                Err(BatchWaitAbort::Cancelled) => {
+                    cancelled = true;
+                    stopped_early = true;
+                    stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                    failed_step_index = Some(idx);
+                    break;
+                }
             }
             completed_steps += 1;
             continue;
@@ -12402,14 +12625,19 @@ async fn run_ocu_action_batch(
                 }
                 Ok::<Value, String>(res)
             } => res,
-            _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+            _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
         };
 
         let step_res = match step_call_res {
             Ok(v) => v,
             Err(err) => {
                 if err == "authority_revoked" {
-                    return Err(err);
+                    cancelled = true;
+                    client_broken = true;
+                    stopped_early = true;
+                    stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                    failed_step_index = Some(idx);
+                    break;
                 }
                 // Preserve completedSteps so callers know 0..idx succeeded before transport/step error.
                 if !err.starts_with("window_changed")
@@ -12443,6 +12671,7 @@ async fn run_ocu_action_batch(
 
     let mut post_state_raw: Option<Value> = None;
     if return_state_after != "none"
+        && !cancelled
         && !client_broken
         && !timed_out
         && remaining_until(deadline) > Duration::from_millis(100)
@@ -22953,6 +23182,10 @@ done
         assert_eq!(bb_to["ok"], false, "{bb_to}");
         assert_eq!(bb_to["timedOut"], true, "{bb_to}");
         assert!(bb_to["error"].as_str().unwrap().contains("browser_timeout"), "{bb_to}");
+        let bb_to_summary: Value = serde_json::from_str(bb_to["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(bb_to_summary["stoppedEarly"], true, "{bb_to_summary}");
+        assert_eq!(bb_to_summary["completedSteps"], 1, "{bb_to_summary}");
+        assert_eq!(bb_to_summary["failedStepIndex"], 1, "{bb_to_summary}");
 
         mgr.dispatch(
             json!({
@@ -22967,5 +23200,261 @@ done
         )
         .await;
         let _ = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn batch_wait_cancel_preserves_completed_steps_and_browser_cleanup_via_dispatch() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+
+        let dir = std::env::temp_dir().join(format!("imcodes-cu-cancel-rust-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("calls.log");
+        let stub = dir.join("fake-ocu-cancel.sh");
+        let script = format!(
+            r#"#!/bin/sh
+LOG="{log}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"fake-cancel-ocu","version":"1.0"}}}}}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      tool=$(printf '%s' "$line" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+      printf '%s\n' "$tool" >> "$LOG"
+      if [ "$tool" = "list_apps" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Inbox\\"}}"}}]}}}}\n' "$id"
+      else
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"ok"}}]}}}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#,
+            log = log_file.display(),
+        );
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        struct EnvRestoreGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    std::env::set_var("IMCODES_COMPUTER_USE_EXE", p);
+                } else {
+                    std::env::remove_var("IMCODES_COMPUTER_USE_EXE");
+                }
+            }
+        }
+        let _env_restore = EnvRestoreGuard(std::env::var_os("IMCODES_COMPUTER_USE_EXE"));
+        std::env::set_var("IMCODES_COMPUTER_USE_EXE", &stub);
+
+        let mut mgr_inner = ComputerUseManager::new();
+        mgr_inner.test_allow_headless_linux_ocu = true;
+        let mgr = Arc::new(mgr_inner);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        // 1. action_batch: step 0 completes, cancel_all() fires while waiting on step 1 delayBeforeMs ->
+        //    preserves completedSteps=1, failedStepIndex=1
+        {
+            let (_auth_tx, auth_rx) = watch::channel(true);
+            let mgr_c = Arc::clone(&mgr);
+            let tx_c = out_tx.clone();
+            let log_c = log_file.clone();
+            let _ = std::fs::write(&log_file, "");
+            let handle = tokio::spawn(async move {
+                mgr_c
+                    .dispatch(
+                        json!({
+                            "type": "computer.use",
+                            "correlationId": "corr_ab_cancel_step1",
+                            "tool": "action_batch",
+                            "arguments": {
+                                "app": "Notes",
+                                "returnStateAfter": "none",
+                                "steps": [
+                                    { "tool": "click", "arguments": { "x": 1, "y": 1 } },
+                                    { "tool": "click", "arguments": { "x": 2, "y": 2 }, "delayBeforeMs": 2500 }
+                                ]
+                            },
+                            "timeoutMs": 5000
+                        }),
+                        tx_c,
+                        auth_rx,
+                    )
+                    .await;
+            });
+            for _ in 0..100 {
+                if std::fs::read_to_string(&log_c).unwrap_or_default().contains("click") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            mgr.cancel_all().await;
+            handle.await.unwrap();
+            let ab_res = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(ab_res["ok"], false, "{ab_res}");
+            assert!(ab_res["error"].as_str().unwrap().contains("authority_revoked"), "{ab_res}");
+            let summary: Value = serde_json::from_str(ab_res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(summary["stoppedEarly"], true, "{summary}");
+            assert_eq!(summary["completedSteps"], 1, "{summary}");
+            assert_eq!(summary["failedStepIndex"], 1, "{summary}");
+            let log_after = std::fs::read_to_string(&log_file).unwrap();
+            assert_eq!(log_after.lines().filter(|l| *l == "click").count(), 1);
+        }
+
+        drop(_env_restore);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. browser_batch: step 0 completes, cancel_tx fires while waiting on step 1 delayBeforeMs ->
+        //    preserves completedSteps=1, failedStepIndex=1 AND cleans up browser session
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_ep = format!("ws://{ws_addr}/devtools/page/bb-cancel");
+        let eval_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let eval_count_srv = Arc::clone(&eval_count);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = ws_listener.accept().await {
+                let eval_c = Arc::clone(&eval_count_srv);
+                tokio::spawn(async move {
+                    let mut ws = accept_async(stream).await.unwrap();
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let Message::Text(txt) = msg {
+                            let req: Value = serde_json::from_str(&txt).unwrap();
+                            let id = req["id"].as_u64().unwrap();
+                            let method = req["method"].as_str().unwrap_or("");
+                            if method == "Page.navigate" {
+                                let _ = ws.send(Message::Text(json!({ "id": id, "result": { "frameId": "f1" } }).to_string().into())).await;
+                                let _ = ws.send(Message::Text(json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1 } }).to_string().into())).await;
+                                continue;
+                            }
+                            let expr = req["params"]["expression"].as_str().unwrap_or("");
+                            if method == "Runtime.evaluate" && expr != "navigator.userAgent" && expr != "location.href" {
+                                eval_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let reply = if method == "Runtime.evaluate" && expr == "navigator.userAgent" {
+                                json!({ "id": id, "result": { "result": { "value": "Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36" } } })
+                            } else if method == "Runtime.evaluate" && expr == "location.href" {
+                                json!({ "id": id, "result": { "result": { "value": "about:blank" } } })
+                            } else if method == "Runtime.evaluate" {
+                                json!({ "id": id, "result": { "result": { "value": true } } })
+                            } else {
+                                json!({ "id": id, "result": {} })
+                            };
+                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                        }
+                    }
+                });
+            }
+        });
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_base = format!("http://{}", http_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = http_listener.accept().await {
+                let ws_ep = ws_ep.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/json/version") {
+                        json!({ "User-Agent": "HeadlessChrome/130.0.0.0" })
+                    } else {
+                        json!({ "webSocketDebuggerUrl": ws_ep })
+                    };
+                    let body_str = serde_json::to_string(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (_open_tx, open_auth_rx) = watch::channel(true);
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_bb_cancel_open",
+                "tool": "browser_open",
+                "arguments": { "cdpEndpoint": http_base, "url": "https://bb-cancel.test/", "returnSnapshotAfter": false },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            open_auth_rx,
+        )
+        .await;
+        let open_res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(open_res["ok"], true, "{open_res}");
+
+        eval_count.store(0, std::sync::atomic::Ordering::SeqCst);
+        let (_bb_auth_tx, bb_auth_rx) = watch::channel(true);
+        let mgr_bb = Arc::clone(&mgr);
+        let tx_bb = out_tx.clone();
+        let eval_bb = Arc::clone(&eval_count);
+        let bb_handle = tokio::spawn(async move {
+            mgr_bb
+                .dispatch(
+                    json!({
+                        "type": "computer.use",
+                        "correlationId": "corr_bb_cancel_step1",
+                        "tool": "browser_batch",
+                        "arguments": {
+                            "returnSnapshotAfter": false,
+                            "steps": [
+                                { "tool": "browser_click", "arguments": { "selector": "#s0" } },
+                                { "tool": "browser_click", "arguments": { "selector": "#s1" }, "delayBeforeMs": 2500 }
+                            ]
+                        },
+                        "timeoutMs": 5000
+                    }),
+                    tx_bb,
+                    bb_auth_rx,
+                )
+                .await;
+        });
+        for _ in 0..100 {
+            if eval_bb.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let next_cancel = mgr.cancel_tx.borrow().wrapping_add(1);
+        let _ = mgr.cancel_tx.send(next_cancel);
+        bb_handle.await.unwrap();
+        let bb_res = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(bb_res["ok"], false, "{bb_res}");
+        assert!(bb_res["error"].as_str().unwrap().contains("authority_revoked"), "{bb_res}");
+        let bb_summary: Value = serde_json::from_str(bb_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(bb_summary["stoppedEarly"], true, "{bb_summary}");
+        assert_eq!(bb_summary["completedSteps"], 1, "{bb_summary}");
+        assert_eq!(bb_summary["failedStepIndex"], 1, "{bb_summary}");
+        assert_eq!(eval_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Verify browser cleanup ran on cancel
+        let (_snap_tx, snap_auth_rx) = watch::channel(true);
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_bb_cancel_after_snap",
+                "tool": "browser_snapshot",
+                "arguments": {},
+                "timeoutMs": 2000
+            }),
+            out_tx.clone(),
+            snap_auth_rx,
+        )
+        .await;
+        let snap_after = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(snap_after["ok"], false);
+        assert_eq!(snap_after["error"], "browser_session_not_open");
     }
 }

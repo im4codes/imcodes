@@ -87,6 +87,11 @@ describe('memory MCP bootstrap catalog', () => {
     expect(pairCreate?.inputSchema?.properties?.executionPool?.description).toContain('economy');
     expect(pairCreate?.inputSchema?.properties?.executionPool?.description).toContain('primary');
     expect(pairCreate?.inputSchema?.required).toEqual(expect.arrayContaining(['title', 'brief']));
+    const computerUseCall = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL) as {
+      description?: string;
+    } | undefined;
+    expect(computerUseCall?.description).toContain('stepDelayMs');
+    expect(computerUseCall?.description).toContain('delayBeforeMs');
     const contract = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE];
     const brief = (contract.inputSchema as { properties?: { brief?: { description?: string } } }).properties?.brief;
     const title = (contract.inputSchema as { properties?: { title?: { minLength?: number } } }).properties?.title;

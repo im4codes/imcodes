@@ -60,6 +60,7 @@ import { appleDesignatedRequirement } from '../../shared/macos-code-requirement.
 import {
   MACOS_LAUNCHCTL_PATH,
   macosUserSessionLaunchctlArgs,
+  resolveMacosConsoleUser,
   resolveMacosUserSession,
   type MacosUserSession,
 } from './user-session-launcher.js';
@@ -529,7 +530,31 @@ export async function probeMacosLsappinfoForegroundForTest(opts: {
   let prefixCmd = MACOS_LSAPPINFO_PATH;
   let prefixArgs: string[] = [];
   if (isRoot()) {
-    const uid = await (opts.resolveAquaUid ?? (async () => (await resolveMacosUserSession())?.uid ?? null))();
+    const uidTimeoutMs = Math.min(MACOS_LSAPPINFO_PROBE_TIMEOUT_MS, remFront);
+    let uidTimer: ReturnType<typeof setTimeout> | undefined;
+    let uid: number | null = null;
+    try {
+      const resolveFn = opts.resolveAquaUid ?? (async () => (await resolveMacosConsoleUser()).uid);
+      uid = await raceWithAbort(
+        Promise.race([
+          resolveFn(),
+          new Promise<never>((_, reject) => {
+            uidTimer = setTimeout(() => reject(new Error('lsappinfo_uid_timeout')), uidTimeoutMs);
+            uidTimer.unref?.();
+          }),
+        ]),
+        opts.signal,
+      );
+    } catch {
+      throwIfSignalAborted(opts.signal);
+      if (opts.deadlineMs - Date.now() <= 0) {
+        throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+      }
+      return null;
+    } finally {
+      clearTimeout(uidTimer);
+    }
+    throwIfSignalAborted(opts.signal);
     if (uid === null) return null;
     prefixCmd = MACOS_LAUNCHCTL_PATH;
     prefixArgs = ['asuser', String(uid), MACOS_LSAPPINFO_PATH];
@@ -4677,7 +4702,16 @@ async function runActionBatchTool(
       && !process.env.IMCODES_COMPUTER_USE_HELPER_DIR?.trim()) {
       const candidateBin = mcpClientBinary || await resolveOpenComputerUseBinary().catch(() => '');
       if (shouldUseMacosLsappinfoForegroundProbeForTest({ platform: process.platform, binary: candidateBin, env: process.env })) {
-        ctx = await probeMacosLsappinfoForegroundForTest({ deadlineMs, signal });
+        try {
+          ctx = await probeMacosLsappinfoForegroundForTest({ deadlineMs, signal });
+        } catch (probeErr) {
+          throwIfSignalAborted(signal);
+          const msg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+          if (msg === TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED || deadlineMs - Date.now() <= 0) {
+            throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+          }
+          ctx = null;
+        }
       }
     }
     if (!ctx) {

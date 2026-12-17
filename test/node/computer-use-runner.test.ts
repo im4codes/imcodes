@@ -2671,6 +2671,36 @@ done
       isRoot: () => false,
       execText: async () => ({ stdout: 'ASN:0x0-0x1:\n', stderr: '', timedOut: false }),
     })).rejects.toThrow('aborted');
+
+    // RootAqua UID resolution failure/timeout falls back to null (allowing list_apps) instead of throwing,
+    // while real batch deadline expiration or AbortSignal abort propagates cleanly.
+    expect(await probeMacosLsappinfoForegroundForTest({
+      deadlineMs: Date.now() + 5_000,
+      isRoot: () => true,
+      resolveAquaUid: async () => { throw new Error('no_active_gui_session'); },
+      execText: async () => ({ stdout: '', stderr: '', timedOut: false }),
+    })).toBeNull();
+    expect(await probeMacosLsappinfoForegroundForTest({
+      deadlineMs: Date.now() + 5_000,
+      isRoot: () => true,
+      resolveAquaUid: () => new Promise(() => {}),
+      execText: async () => ({ stdout: '', stderr: '', timedOut: false }),
+    })).toBeNull();
+    await expect(probeMacosLsappinfoForegroundForTest({
+      deadlineMs: Date.now() + 40,
+      isRoot: () => true,
+      resolveAquaUid: () => new Promise(() => {}),
+      execText: async () => ({ stdout: '', stderr: '', timedOut: false }),
+    })).rejects.toThrow('deadline_exceeded');
+    const acUid = new AbortController();
+    setTimeout(() => acUid.abort(), 30);
+    await expect(probeMacosLsappinfoForegroundForTest({
+      deadlineMs: Date.now() + 5_000,
+      signal: acUid.signal,
+      isRoot: () => true,
+      resolveAquaUid: () => new Promise(() => {}),
+      execText: async () => ({ stdout: '', stderr: '', timedOut: false }),
+    })).rejects.toThrow('aborted');
   });
 
   it.skipIf(process.platform !== 'linux')('executes stepDelayMs and delayBeforeMs before action_batch foreground probes, tightens get_app_state probe, and supports browser_batch delays', async () => {
