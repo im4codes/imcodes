@@ -720,25 +720,85 @@ where
     .await
 }
 
-fn restore_snapshot_file_atomic(path: &Path, prev_bytes: Option<&[u8]>, secret: bool) {
+fn snapshot_optional_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("snapshot_read_failed:{}:{e}", path.display())),
+    }
+}
+
+fn snapshot_target_bin(
+    cfg: &EdgeConfig,
+    target_bin: &Path,
+    current_exe_path: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    match std::fs::symlink_metadata(target_bin) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("snapshot_bin_stat_failed:{}:{e}", target_bin.display())),
+    }
+    if current_exe_path == Some(target_bin) {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&cfg.state_dir)
+        .map_err(|e| format!("snapshot_bin_mkdir_failed:{}:{e}", cfg.state_dir.display()))?;
+    let backup = cfg
+        .state_dir
+        .join(format!(".install-bin-backup.{}", uuid::Uuid::new_v4()));
+    if let Err(e) = std::fs::copy(target_bin, &backup) {
+        let _ = std::fs::remove_file(&backup);
+        return Err(format!("snapshot_bin_copy_failed:{}:{e}", backup.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(Some(backup))
+}
+
+fn restore_snapshot_file_atomic(
+    path: &Path,
+    prev_bytes: Option<&[u8]>,
+    secret: bool,
+) -> Result<(), String> {
     match prev_bytes {
         Some(bytes) => {
             if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("restore_mkdir_failed:{}:{e}", parent.display()))?;
             }
             let tmp = path.with_extension(format!("rollback.{}", uuid::Uuid::new_v4()));
-            if std::fs::write(&tmp, bytes).is_ok() {
+            let write_res = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
                 #[cfg(unix)]
                 if secret {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
                 }
-                let _ = std::fs::rename(&tmp, path);
+                let mut f = opts.open(&tmp)?;
+                f.write_all(bytes)?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("restore_write_failed:{}:{e}", path.display()));
             }
+            if let Err(e) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("restore_rename_failed:{}:{e}", path.display()));
+            }
+            Ok(())
         }
-        None => {
-            let _ = std::fs::remove_file(path);
-        }
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("restore_remove_failed:{}:{e}", path.display())),
+        },
     }
 }
 
@@ -996,23 +1056,13 @@ where
     }
 
     // Snapshot previous on-disk identity and executable backup before stopping service or replacing files.
-    let prev_cred_bytes = std::fs::read(&cfg.credential_path).ok();
-    let prev_public_id_bytes = std::fs::read(cfg.public_identity_path()).ok();
+    // Abort immediately if an existing file cannot be read or backed up so rollback never deletes or loses originals.
+    let prev_cred_bytes = snapshot_optional_file(&cfg.credential_path).map_err(InstallError::classified)?;
+    let prev_public_id_bytes =
+        snapshot_optional_file(&cfg.public_identity_path()).map_err(InstallError::classified)?;
     let current_exe_path = std::env::current_exe().ok();
-    let bin_backup_path = if target_bin.is_file()
-        && current_exe_path.as_deref() != Some(target_bin)
-    {
-        let backup = cfg
-            .state_dir
-            .join(format!(".install-bin-backup.{}", uuid::Uuid::new_v4()));
-        if std::fs::create_dir_all(&cfg.state_dir).is_ok() && std::fs::copy(target_bin, &backup).is_ok() {
-            Some(backup)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let bin_backup_path =
+        snapshot_target_bin(cfg, target_bin, current_exe_path.as_deref()).map_err(InstallError::classified)?;
 
     let cleanup_bin_backup = |backup_opt: &Option<PathBuf>| {
         if let Some(ref b) = backup_opt {
@@ -1029,48 +1079,75 @@ where
         }
     };
 
-    let rollback_all = |restore_cred: bool| {
+    let rollback_all = |restore_cred: bool| -> Result<(), String> {
+        let mut errors = Vec::new();
         if restore_cred {
-            restore_snapshot_file_atomic(
+            if let Err(e) = restore_snapshot_file_atomic(
                 &cfg.credential_path,
                 prev_cred_bytes.as_deref(),
                 true,
-            );
-            restore_snapshot_file_atomic(
+            ) {
+                errors.push(e);
+            }
+            if let Err(e) = restore_snapshot_file_atomic(
                 &cfg.public_identity_path(),
                 prev_public_id_bytes.as_deref(),
                 false,
-            );
+            ) {
+                errors.push(e);
+            }
         }
         if let Some(ref backup) = bin_backup_path {
-            if backup.is_file() {
+            if !backup.is_file() {
+                errors.push(format!("restore_bin_backup_missing:{}", backup.display()));
+            } else {
                 let restore_tmp = target_bin.with_extension(format!("rollback.{}", uuid::Uuid::new_v4()));
-                if std::fs::copy(backup, &restore_tmp).is_ok() {
-                    let _ = std::fs::rename(&restore_tmp, target_bin);
+                let restore_res = std::fs::copy(backup, &restore_tmp)
+                    .map_err(|e| format!("restore_bin_copy_failed:{}:{e}", target_bin.display()))
+                    .and_then(|_| {
+                        std::fs::rename(&restore_tmp, target_bin).map_err(|e| {
+                            format!("restore_bin_rename_failed:{}:{e}", target_bin.display())
+                        })
+                    });
+                match restore_res {
+                    Ok(()) => {
+                        if errors.is_empty() {
+                            let _ = std::fs::remove_file(backup);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&restore_tmp);
+                        errors.push(format!("{e} (backup preserved at {})", backup.display()));
+                    }
                 }
             }
-            let _ = std::fs::remove_file(backup);
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
         }
         if stopped_existing {
             restore_svc(true);
         }
+        Ok(())
     };
 
     // 3. Replace executable before overwriting credentials.
     if let Err(e) = copy_bin() {
-        rollback_all(false);
-        return Err(InstallError::classified(format!(
-            "failed to copy clean executable: {e}"
-        )));
+        let msg = format!("failed to copy clean executable: {e}");
+        return match rollback_all(false) {
+            Ok(()) => Err(InstallError::classified(msg)),
+            Err(rb_err) => Err(InstallError::classified(format!("{msg}; rollback_failed: {rb_err}"))),
+        };
     }
 
     // 4. Persist new credential after binary replacement succeeds.
     if let Some(ref cred) = pending_cred_write {
         if let Err(e) = persist_cred(cred) {
-            rollback_all(true);
-            return Err(InstallError::classified(format!(
-                "failed to persist credential: {e}"
-            )));
+            let msg = format!("failed to persist credential: {e}");
+            return match rollback_all(true) {
+                Ok(()) => Err(InstallError::classified(msg)),
+                Err(rb_err) => Err(InstallError::classified(format!("{msg}; rollback_failed: {rb_err}"))),
+            };
         }
     }
 
@@ -1093,10 +1170,11 @@ where
     let service_path = match install_svc() {
         Ok(p) => p,
         Err(e) => {
-            rollback_all(true);
-            return Err(InstallError::classified(format!(
-                "service installation failed: {e}"
-            )));
+            let msg = format!("service installation failed: {e}");
+            return match rollback_all(true) {
+                Ok(()) => Err(InstallError::classified(msg)),
+                Err(rb_err) => Err(InstallError::classified(format!("{msg}; rollback_failed: {rb_err}"))),
+            };
         }
     };
     cleanup_bin_backup(&bin_backup_path);
@@ -5121,6 +5199,142 @@ mod tests {
             assert_eq!(std::fs::read(&target_bin).unwrap(), b"new-edge-binary");
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn install_lifecycle_aborts_on_snapshot_read_error_and_preserves_backup_if_rollback_rename_fails() {
+        // 1. Snapshot read failure (non-NotFound, e.g. directory where file is expected) aborts before stop/copy/write.
+        let dir_snap = std::env::temp_dir().join(format!("imcodes_snap_err_{}", Uuid::new_v4()));
+        let state_snap = dir_snap.join("state");
+        std::fs::create_dir_all(&state_snap).unwrap();
+        let cfg_snap = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&state_snap),
+            state_dir: state_snap.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        std::fs::create_dir_all(&cfg_snap.credential_path).unwrap(); // Reading a directory fails with EISDIR (non-NotFound).
+        let target_bin_snap = state_snap.join("imcodes-edge");
+        let payload = sample_payload();
+        let stop_called = std::sync::atomic::AtomicBool::new(false);
+        let snap_err = execute_install_with_service_lifecycle(
+            &cfg_snap,
+            InstallPlatform::Linux,
+            "en",
+            false,
+            &target_bin_snap,
+            &[],
+            Some(&payload),
+            None,
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| async { Ok(sample_cred()) },
+            || async { Err("unused".into()) },
+            &|_| Ok(()),
+            &|| {
+                stop_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(false)
+            },
+            &|_| {},
+            &|_| Ok(()),
+            &|| Ok(()),
+            &|| {},
+            |_| async { Ok(false) },
+            &|| {},
+            &|| Ok(state_snap.join("svc")),
+            |_| async { Ok(()) },
+            &|| load_credential(&cfg_snap.credential_path),
+            &|_| ("PUB".into(), None),
+        )
+        .await
+        .unwrap_err();
+        assert!(snap_err.raw_error.contains("snapshot_read_failed"));
+        assert!(!stop_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(cfg_snap.credential_path.is_dir());
+        let _ = std::fs::remove_dir_all(&dir_snap);
+
+        // 2. Rollback rename failure preserves the unique binary backup on disk and skips restarting service.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_rb = std::env::temp_dir().join(format!("imcodes_rb_rename_err_{}", Uuid::new_v4()));
+            let state_rb = dir_rb.join("state");
+            let bin_dir = dir_rb.join("bin");
+            std::fs::create_dir_all(&state_rb).unwrap();
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let cfg_rb = EdgeConfig {
+                credential_path: crate::config::default_credential_path(&state_rb),
+                state_dir: state_rb.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            };
+            let target_bin_rb = bin_dir.join("imcodes-edge");
+            std::fs::write(&target_bin_rb, b"precious-old-bin").unwrap();
+            let old_cred = sample_cred();
+            persist_credential_and_identity(&cfg_rb, &old_cred).unwrap();
+
+            let restore_svc_called = std::sync::atomic::AtomicBool::new(false);
+            let rb_err = execute_install_with_service_lifecycle(
+                &cfg_rb,
+                InstallPlatform::Windows,
+                "en",
+                false,
+                &target_bin_rb,
+                &[],
+                Some(&payload),
+                None,
+                None,
+                &mut |_| true,
+                &|| false,
+                |_| async {
+                    Ok(ControlledNodeCredential {
+                        server_id: "srv_new_rb_fail".into(),
+                        server_url: "https://custom.imcodes.example".into(),
+                        ..sample_cred()
+                    })
+                },
+                || async { Err("unused".into()) },
+                &|_| Ok(()),
+                &|| Ok(true),
+                &|_| {
+                    restore_svc_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                },
+                &|cred| persist_credential_and_identity(&cfg_rb, cred),
+                &|| {
+                    std::fs::write(&target_bin_rb, b"bad-new-bin").unwrap();
+                    Ok(())
+                },
+                &|| {},
+                |_| async { Ok(false) },
+                &|| {},
+                &|| {
+                    // Make bin_dir read-only so rollback copy/rename onto target_bin fails.
+                    std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+                    Err("schtasks_run_failed".into())
+                },
+                |_| async { Ok(()) },
+                &|| load_credential(&cfg_rb.credential_path),
+                &|_| ("PUB".into(), None),
+            )
+            .await
+            .unwrap_err();
+            let _ = std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o755));
+            assert!(rb_err.raw_error.contains("rollback_failed"));
+            assert!(rb_err.raw_error.contains("backup preserved at"));
+            assert!(!restore_svc_called.load(std::sync::atomic::Ordering::SeqCst));
+            let preserved_backups: Vec<_> = std::fs::read_dir(&state_rb)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".install-bin-backup."))
+                .collect();
+            assert_eq!(preserved_backups.len(), 1);
+            assert_eq!(std::fs::read(preserved_backups[0].path()).unwrap(), b"precious-old-bin");
+
+            let _ = std::fs::remove_dir_all(&dir_rb);
         }
     }
 }

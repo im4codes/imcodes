@@ -2690,24 +2690,75 @@ pub(crate) enum WindowsTaskQueryState {
 }
 
 #[allow(dead_code)]
-pub(crate) fn parse_windows_schtasks_query_state(stdout: &str, stderr: &str, success: bool) -> WindowsTaskQueryState {
+pub(crate) fn parse_windows_task_query_output(
+    stdout: &str,
+    stderr: &str,
+    success: bool,
+) -> Result<WindowsTaskQueryState, String> {
     if !success {
-        return WindowsTaskQueryState::NotFound;
+        let msg = stderr.trim();
+        let detail = if msg.is_empty() { stdout.trim() } else { msg };
+        return Err(if detail.is_empty() {
+            "windows_task_query_failed".to_string()
+        } else {
+            format!("windows_task_query_failed:{detail}")
+        });
     }
-    let combined = format!("{stdout}\n{stderr}");
-    for line in combined.lines() {
+    for line in stdout.lines() {
         let trimmed = line.trim();
-        if let Some((_, val)) = trimmed.split_once(':') {
-            let v = val.trim().to_ascii_lowercase();
-            if trimmed.to_ascii_lowercase().starts_with("status") {
-                if v == "running" {
-                    return WindowsTaskQueryState::Running;
-                }
-                return WindowsTaskQueryState::Stopped;
-            }
+        if trimmed == "NOT_FOUND" {
+            return Ok(WindowsTaskQueryState::NotFound);
+        }
+        if let Some(raw_state) = trimmed.strip_prefix("STATE=") {
+            return match raw_state.trim().parse::<u32>() {
+                // Task Scheduler TASK_STATE enum:
+                // 1 = Disabled, 2 = Queued, 3 = Ready, 4 = Running
+                Ok(4) | Ok(2) => Ok(WindowsTaskQueryState::Running),
+                Ok(3) | Ok(1) => Ok(WindowsTaskQueryState::Stopped),
+                _ => Err(format!("windows_task_unknown_state:{}", raw_state.trim())),
+            };
         }
     }
-    WindowsTaskQueryState::Stopped
+    Err("windows_task_unexpected_output".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_task_state_via_com(task_name: &str) -> Result<WindowsTaskQueryState, String> {
+    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let powershell_exe = PathBuf::from(&win_dir)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+try {
+  $svc = New-Object -ComObject Schedule.Service
+  $svc.Connect()
+  $taskName = [string]$env:IMCODES_WINDOWS_TASK_NAME
+  $task = $svc.GetFolder('\').GetTask($taskName.TrimStart('\'))
+  Write-Output ('STATE=' + [int]$task.State)
+} catch {
+  $hr = $_.Exception.HResult
+  if (-not $hr -and $_.Exception.InnerException) { $hr = $_.Exception.InnerException.HResult }
+  if ($hr -eq -2147024894) {
+    Write-Output 'NOT_FOUND'
+    exit 0
+  }
+  $msg = $_.Exception.Message
+  if (-not $msg) { $msg = 'schedule_query_error' }
+  [Console]::Error.WriteLine($msg)
+  exit 1
+}
+"#;
+    let out = std::process::Command::new(&powershell_exe)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("IMCODES_WINDOWS_TASK_NAME", task_name)
+        .output()
+        .map_err(|e| format!("windows_task_query_exec:{e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_windows_task_query_output(&stdout, &stderr, out.status.success())
 }
 
 #[allow(dead_code)]
@@ -2750,6 +2801,59 @@ where
     }
 }
 
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn install_windows_service_with<
+    FCreate,
+    FStop,
+    FRun,
+    FQuery,
+    FSleep,
+    FRollbackXml,
+>(
+    xml_path: PathBuf,
+    register_with_os: bool,
+    create_fn: &mut FCreate,
+    stop_fn: &mut FStop,
+    run_fn: &mut FRun,
+    query_fn: &mut FQuery,
+    sleep_fn: &mut FSleep,
+    rollback_xml_fn: &mut FRollbackXml,
+    start_confirm_polls: usize,
+) -> Result<PathBuf, String>
+where
+    FCreate: FnMut() -> Result<(), String>,
+    FStop: FnMut() -> Result<bool, String>,
+    FRun: FnMut() -> Result<(), String>,
+    FQuery: FnMut() -> Result<WindowsTaskQueryState, String>,
+    FSleep: FnMut(),
+    FRollbackXml: FnMut(),
+{
+    if !register_with_os {
+        return Ok(xml_path);
+    }
+    create_fn()?;
+    if let Err(err) = (|| -> Result<(), String> {
+        stop_fn()?;
+        run_fn()?;
+        for idx in 0..=start_confirm_polls {
+            match query_fn()? {
+                WindowsTaskQueryState::Running => return Ok(()),
+                WindowsTaskQueryState::Stopped | WindowsTaskQueryState::NotFound => {
+                    if idx < start_confirm_polls {
+                        sleep_fn();
+                    }
+                }
+            }
+        }
+        Err("schtasks_start_unconfirmed".to_string())
+    })() {
+        rollback_xml_fn();
+        return Err(err);
+    }
+    Ok(xml_path)
+}
+
 /// Stops any running controlled-node service before overwriting its executable binary or
 /// credentials on install so locked executables (Windows) can be replaced cleanly.
 /// Returns `Ok(true)` if an active service was stopped (so rollback knows to restart it),
@@ -2761,15 +2865,7 @@ pub fn stop_existing_service_before_install(register_with_os: bool) -> Result<bo
     #[cfg(target_os = "windows")]
     {
         return stop_windows_service_before_install_with(
-            &mut || {
-                let out = std::process::Command::new("schtasks")
-                    .args(["/Query", "/TN", SERVICE_WINDOWS_TASK, "/FO", "LIST"])
-                    .output()
-                    .map_err(|e| format!("schtasks_query:{e}"))?;
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                Ok(parse_windows_schtasks_query_state(&stdout, &stderr, out.status.success()))
-            },
+            &mut || query_windows_task_state_via_com(SERVICE_WINDOWS_TASK),
             &mut || {
                 let out = std::process::Command::new("schtasks")
                     .args(["/End", "/TN", SERVICE_WINDOWS_TASK])
@@ -2830,29 +2926,85 @@ pub fn install_service_definition(
         let xml_path = dir.join(format!("{SERVICE_WINDOWS_TASK}.xml"));
         let xml = render_windows_scheduled_task_xml(bin_path, &cfg.credential_path, &cfg.state_dir);
         fs::write(&xml_path, encode_utf16le_bom(&xml)).map_err(|e| format!("write_task_xml:{e}"))?;
-        if register_with_os {
-            let status = std::process::Command::new("schtasks")
-                .args([
-                    "/Create",
-                    "/TN",
-                    SERVICE_WINDOWS_TASK,
-                    "/XML",
-                    &xml_path.to_string_lossy(),
-                    "/F",
-                ])
-                .status()
-                .map_err(|e| format!("schtasks_create:{e}"))?;
-            if !status.success() {
-                return Err(format!("schtasks_failed:{}", status));
-            }
-            let _ = std::process::Command::new("schtasks")
-                .args(["/End", "/TN", SERVICE_WINDOWS_TASK])
-                .status();
-            let _ = std::process::Command::new("schtasks")
-                .args(["/Run", "/TN", SERVICE_WINDOWS_TASK])
-                .status();
-        }
-        Ok(xml_path)
+        let prev_task_xml = if register_with_os {
+            std::process::Command::new("schtasks")
+                .args(["/Query", "/XML", "/TN", SERVICE_WINDOWS_TASK])
+                .output()
+                .ok()
+                .filter(|o| o.status.success() && !o.stdout.is_empty())
+                .map(|o| o.stdout)
+        } else {
+            None
+        };
+        install_windows_service_with(
+            xml_path.clone(),
+            register_with_os,
+            &mut || {
+                let out = std::process::Command::new("schtasks")
+                    .args([
+                        "/Create",
+                        "/TN",
+                        SERVICE_WINDOWS_TASK,
+                        "/XML",
+                        &xml_path.to_string_lossy(),
+                        "/F",
+                    ])
+                    .output()
+                    .map_err(|e| format!("schtasks_create:{e}"))?;
+                if out.status.success() {
+                    Ok(())
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    Err(if stderr.is_empty() {
+                        format!("schtasks_failed:{}", out.status)
+                    } else {
+                        format!("schtasks_failed:{}:{stderr}", out.status)
+                    })
+                }
+            },
+            &mut || stop_existing_service_before_install(true),
+            &mut || {
+                let out = std::process::Command::new("schtasks")
+                    .args(["/Run", "/TN", SERVICE_WINDOWS_TASK])
+                    .output()
+                    .map_err(|e| format!("schtasks_run:{e}"))?;
+                if out.status.success() {
+                    Ok(())
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    Err(if stderr.is_empty() {
+                        format!("schtasks_run_failed:{}", out.status)
+                    } else {
+                        format!("schtasks_run_failed:{}:{stderr}", out.status)
+                    })
+                }
+            },
+            &mut || query_windows_task_state_via_com(SERVICE_WINDOWS_TASK),
+            &mut || std::thread::sleep(std::time::Duration::from_millis(150)),
+            &mut || {
+                if let Some(ref prev_bytes) = prev_task_xml {
+                    let prev_path = dir.join(format!("{SERVICE_WINDOWS_TASK}.prev.xml"));
+                    if fs::write(&prev_path, prev_bytes).is_ok() {
+                        let _ = std::process::Command::new("schtasks")
+                            .args([
+                                "/Create",
+                                "/TN",
+                                SERVICE_WINDOWS_TASK,
+                                "/XML",
+                                &prev_path.to_string_lossy(),
+                                "/F",
+                            ])
+                            .status();
+                        let _ = fs::remove_file(&prev_path);
+                    }
+                } else {
+                    let _ = std::process::Command::new("schtasks")
+                        .args(["/Delete", "/TN", SERVICE_WINDOWS_TASK, "/F"])
+                        .status();
+                }
+            },
+            20,
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -4706,17 +4858,114 @@ printf 'MainPID=%s\\n' \"{pid}\"
         )
         .unwrap_err();
         assert_eq!(err, "service_stop_timeout");
+
+        // 4. Query failures (Access denied / localized error) and poll failures abort instead of treating as NotFound/Stopped.
+        let access_err = stop_windows_service_before_install_with(
+            &mut || parse_windows_task_query_output("", "Access is denied.", false),
+            &mut || Ok(()),
+            &mut || {},
+            3,
+        )
+        .unwrap_err();
+        assert!(access_err.contains("windows_task_query_failed"));
+
+        let mut poll_fail_step = 0usize;
+        let poll_err = stop_windows_service_before_install_with(
+            &mut || {
+                poll_fail_step += 1;
+                if poll_fail_step == 1 {
+                    parse_windows_task_query_output("STATE=4\r\n", "", true)
+                } else {
+                    parse_windows_task_query_output("", "RPC server is unavailable", false)
+                }
+            },
+            &mut || Ok(()),
+            &mut || {},
+            3,
+        )
+        .unwrap_err();
+        assert!(poll_err.contains("windows_task_query_failed"));
+
+        // Numeric TASK_STATE parsing (locale-independent, works on Chinese/English/any Windows).
         assert_eq!(
-            parse_windows_schtasks_query_state("Status:       Running\r\n", "", true),
+            parse_windows_task_query_output("STATE=4\r\n", "", true).unwrap(),
             WindowsTaskQueryState::Running
         );
         assert_eq!(
-            parse_windows_schtasks_query_state("Status:       Ready\r\n", "", true),
+            parse_windows_task_query_output("STATE=2\r\n", "", true).unwrap(),
+            WindowsTaskQueryState::Running
+        );
+        assert_eq!(
+            parse_windows_task_query_output("STATE=3\r\n", "", true).unwrap(),
             WindowsTaskQueryState::Stopped
         );
         assert_eq!(
-            parse_windows_schtasks_query_state("", "ERROR: The system cannot find the file specified.", false),
+            parse_windows_task_query_output("STATE=1\r\n", "", true).unwrap(),
+            WindowsTaskQueryState::Stopped
+        );
+        assert_eq!(
+            parse_windows_task_query_output("NOT_FOUND\r\n", "", true).unwrap(),
             WindowsTaskQueryState::NotFound
         );
+        assert!(parse_windows_task_query_output("状态: 正在运行\r\n", "", true).is_err());
+        assert!(parse_windows_task_query_output("", "ERROR: Access is denied.", false).is_err());
+
+        // 5. install_windows_service_with confirms actual start and rolls back XML when /Run fails or start is unconfirmed.
+        let xml_path = PathBuf::from("C:\\ProgramData\\IM.codes\\imcodes-edge-ctl.xml");
+        let rolled_back_run_fail = std::cell::Cell::new(false);
+        let run_err = install_windows_service_with(
+            xml_path.clone(),
+            true,
+            &mut || Ok(()),
+            &mut || Ok(false),
+            &mut || Err("schtasks_run_failed:exit status 1:Access denied".into()),
+            &mut || Ok(WindowsTaskQueryState::Running),
+            &mut || {},
+            &mut || rolled_back_run_fail.set(true),
+            2,
+        )
+        .unwrap_err();
+        assert!(run_err.contains("schtasks_run_failed"));
+        assert!(rolled_back_run_fail.get());
+
+        let rolled_back_unconfirmed = std::cell::Cell::new(false);
+        let unconfirmed_err = install_windows_service_with(
+            xml_path.clone(),
+            true,
+            &mut || Ok(()),
+            &mut || Ok(false),
+            &mut || Ok(()),
+            &mut || Ok(WindowsTaskQueryState::Stopped),
+            &mut || {},
+            &mut || rolled_back_unconfirmed.set(true),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(unconfirmed_err, "schtasks_start_unconfirmed");
+        assert!(rolled_back_unconfirmed.get());
+
+        let mut start_polls = 0usize;
+        let rolled_back_ok = std::cell::Cell::new(false);
+        let ok_xml = install_windows_service_with(
+            xml_path.clone(),
+            true,
+            &mut || Ok(()),
+            &mut || Ok(false),
+            &mut || Ok(()),
+            &mut || {
+                start_polls += 1;
+                if start_polls < 2 {
+                    Ok(WindowsTaskQueryState::Stopped)
+                } else {
+                    Ok(WindowsTaskQueryState::Running)
+                }
+            },
+            &mut || {},
+            &mut || rolled_back_ok.set(true),
+            3,
+        )
+        .unwrap();
+        assert_eq!(ok_xml, xml_path);
+        assert!(!rolled_back_ok.get());
     }
 }
