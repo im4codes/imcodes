@@ -2110,4 +2110,70 @@ describe('inline emStrong/del scan budget', () => {
       'alpha',
     ]);
   });
+
+  it('disambiguates table-driven skill chips and inline/block formulas across Chinese, English, punctuation, adjacency, and padded math delimiters', () => {
+    const cases: Array<{
+      label: string;
+      text: string;
+      skills: string[];
+      annotations: string[];
+    }> = [
+      {
+        label: 'Chinese without spaces + inner-spaced formula',
+        text: '$$(docx)计算$$ x^2 $$。',
+        skills: ['docx'],
+        annotations: ['x^2'],
+      },
+      {
+        label: 'English prose + inner-spaced formula',
+        text: 'Use $$(docx) for $$ x^2 $$ here.',
+        skills: ['docx'],
+        annotations: ['x^2'],
+      },
+      {
+        label: 'Punctuation adjacent + consecutive inner-spaced formulas',
+        text: '$$(review)：$$ a + b $$$$ c + d $$！',
+        skills: ['review'],
+        annotations: ['a + b', 'c + d'],
+      },
+      {
+        label: 'Skill directly adjacent to inner-spaced formula',
+        text: '$$(alpha)$$ x^2 $$',
+        skills: ['alpha'],
+        annotations: ['x^2'],
+      },
+      {
+        label: 'Closed parenthesized formula with Chinese + inner-spaced second formula',
+        text: '$$(x)^2$$计算$$ y^2 $$。',
+        skills: [],
+        annotations: ['(x)^2', 'y^2'],
+      },
+      {
+        label: 'Closed parenthesized formula with unclosed trailing $$',
+        text: '$$(x)^2$$ and $$unclosed',
+        skills: [],
+        annotations: ['(x)^2'],
+      },
+      {
+        label: 'Standalone closed parenthesized block formula with spaces inside $$',
+        text: '$$ (x)^2 $$',
+        skills: [],
+        annotations: ['(x)^2'],
+      },
+      {
+        label: 'Skill + Chinese + unspaced consecutive formulas + skill',
+        text: '$$(docx)计算$$x^2$$和$$(review)计算$$ y^2 $$。',
+        skills: ['docx', 'review'],
+        annotations: ['x^2', 'y^2'],
+      },
+    ];
+
+    for (const tc of cases) {
+      const { container } = render(<ChatMarkdown text={tc.text} />);
+      const actualSkills = Array.from(container.querySelectorAll('.chat-skill-chip')).map((el) => el.textContent?.trim());
+      const actualAnnotations = Array.from(container.querySelectorAll('.katex annotation')).map((el) => el.textContent?.trim());
+      expect(actualSkills, tc.label).toEqual(tc.skills);
+      expect(actualAnnotations, tc.label).toEqual(tc.annotations);
+    }
+  });
 });

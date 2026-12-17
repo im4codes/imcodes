@@ -934,19 +934,29 @@ function countRemainingDoubleDollarsBeforeSkillOrBreak(src: string, from: number
   return count;
 }
 
-function isSubsequentInlineMathOpener(src: string, index: number): boolean {
+function hasMathSuffixBetweenSkillAndCloser(between: string): boolean {
+  const trimmed = between.trim();
+  if (!trimmed || /[^\x00-\x7f]/.test(trimmed)) return false;
+  return /[\\^_+=*/<>|]/.test(trimmed) || /(?:^|[\s\da-zA-Z)\]}])-(?=[\s\da-zA-Z([{])/.test(trimmed);
+}
+
+function isSubsequentInlineMathOpener(src: string, index: number, skillPrefixEnd: number): boolean {
   if (index <= 0 || index + 2 >= src.length) return false;
-  const sub = findInlineMathClose(src.slice(index), 2, '$$', true, false, false);
+  const sub = findInlineMathClose(src.slice(index), 2, '$$', true, 0, false);
   if (sub === null) return false;
-  // Preserve clear right-flanking math closers like `$$(x)^2$$ and $$unclosed`.
-  const rightFlankingCloser = !/\s/.test(src[index - 1]!) && /\s/.test(src[index + 2]!);
-  if (rightFlankingCloser) return false;
   const remaining = countRemainingDoubleDollarsBeforeSkillOrBreak(
     src,
     index + 2,
     Math.max(index + 2 + 2048, index + sub.raw.length),
   );
-  return remaining % 2 === 1;
+  if (remaining % 2 !== 1) return false;
+  // For ambiguous unclosed-tail inputs like `$$(x)^2$$ and $$unclosed`, preserve the
+  // preceding formula only when it has an explicit math suffix and a right-flanking closer.
+  const rightFlankingCloser = !/\s/.test(src[index - 1]!) && /\s/.test(src[index + 2]!);
+  if (rightFlankingCloser && hasMathSuffixBetweenSkillAndCloser(src.slice(skillPrefixEnd, index))) {
+    return false;
+  }
+  return true;
 }
 
 function matchMathBlock(src: string, allowSkillOpenerLookahead = true): { raw: string; expr: string } | null {
@@ -1061,7 +1071,7 @@ function findInlineMathClose(
   contentStart: number,
   closer: '$$' | '\\]' | '\\)' | '$',
   allowNewlines: boolean,
-  disambiguateSkillPrefix = false,
+  skillPrefixEnd = 0,
   checkNestedMathOpener = true,
 ): { raw: string; expr: string; displayMode: boolean } | null {
   let i = contentStart;
@@ -1095,7 +1105,7 @@ function findInlineMathClose(
       if (src.startsWith(AGENT_SKILL_REFERENCE_MARKER, i) && scanAgentSkillReferenceAt(src, i).matched) {
         return null;
       }
-      if (disambiguateSkillPrefix && checkNestedMathOpener && isSubsequentInlineMathOpener(src, i)) {
+      if (skillPrefixEnd > 0 && checkNestedMathOpener && isSubsequentInlineMathOpener(src, i, skillPrefixEnd)) {
         return null;
       }
       const expr = src.slice(contentStart, i).trim();
@@ -1121,15 +1131,15 @@ function findInlineMathClose(
 
 function matchMathInline(src: string): { raw: string; expr: string; displayMode: boolean } | null {
   if (src.startsWith('$$')) {
-    let hasSkillPrefix = false;
+    let skillPrefixEnd = 0;
     if (src.startsWith(AGENT_SKILL_REFERENCE_MARKER)) {
       const skillMatch = scanAgentSkillReferenceAt(src, 0);
       if (skillMatch.matched) {
         if (src.indexOf('$$', skillMatch.end) === -1) return null;
-        hasSkillPrefix = true;
+        skillPrefixEnd = skillMatch.end;
       }
     }
-    return findInlineMathClose(src, 2, '$$', true, hasSkillPrefix);
+    return findInlineMathClose(src, 2, '$$', true, skillPrefixEnd);
   }
   if (src.startsWith('\\[')) {
     return findInlineMathClose(src, 2, '\\]', true);
