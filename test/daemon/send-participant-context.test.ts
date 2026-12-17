@@ -347,7 +347,7 @@ describe('dispatch of a participant-stamped message', () => {
         economyTaskPool: { configs: [], controls: { maxConcurrency: 2 } },
       },
     } as never;
-    const httpSetOpts: Array<{ scope?: string } | undefined> = [];
+    const httpSetOpts: Array<{ scope?: string; auditSource?: { toolName: string; sourceSessionName: string; sourceProjectName: string } } | undefined> = [];
     const verifiedParticipantHandlers = createExecutionPoolMcpToolHandlers(
       {
         userId: 'owner',
@@ -374,7 +374,10 @@ describe('dispatch of a participant-stamped message', () => {
       scope: 'device',
       deviceOverrideEnabled: true,
     });
-    expect(httpSetOpts.at(-1)).toEqual({ scope: 'device' });
+    expect(httpSetOpts.at(-1)).toEqual({
+      scope: 'device',
+      auditSource: { toolName: 'execution_pool_set', sourceSessionName: 'deck_proj_brain', sourceProjectName: 'proj' },
+    });
     expect(await verifiedParticipantHandlers.execution_pool_set({ concurrencyCap: 4, scope: 'account' })).toMatchObject({
       status: 'error',
       reason: 'scope_forbidden',
