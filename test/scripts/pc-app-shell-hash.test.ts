@@ -1,13 +1,20 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const execFileAsync = promisify(execFile);
 // @ts-expect-error ESM script module
 import {
   collectPcAppShellFiles,
   comparePcAppShellHash,
+  computeBundledArtifactsHash,
   computePcAppShellHash,
+  parsePcAppShellHashArgs,
+  PC_APP_BUNDLED_ARTIFACT_KEYS,
   REPO_ROOT,
 } from '../../scripts/pc-app-shell-hash.mjs';
 
@@ -133,11 +140,177 @@ describe('pc-app-shell-hash', () => {
     expect(collectedRepo).toContain('shared/locale-default-servers.ts');
     expect(collectedRepo).toContain('shared/daemon-r2-package.ts');
     expect(collectedRepo).toContain('shared/controlled-node-macos-app.json');
+    expect(collectedRepo).toContain('shared/controlled-node-edge-targets.json');
     expect(collectedRepo).toContain('scripts/macos-release-signing.mjs');
+    expect(collectedRepo).toContain('scripts/pc-app-shell-hash.mjs');
 
     const scriptPath = resolve(REPO_ROOT, 'scripts/pc-app-shell-hash.mjs');
     const stdoutHash = execFileSync(process.execPath, [scriptPath], { encoding: 'utf8' }).trim();
     expect(stdoutHash).toMatch(/^[0-9a-f]{64}$/);
     expect(stdoutHash).toBe(computePcAppShellHash({ repoRoot: REPO_ROOT }));
+  });
+
+  it('tracks bundled R2 edge and daemon-runtime artifact hashes alongside shellSha256 and fails open when missing', async () => {
+    const root = createFixtureRepo();
+    const localHash = computePcAppShellHash({ repoRoot: root });
+    expect(PC_APP_BUNDLED_ARTIFACT_KEYS).toEqual([
+      'daemon-runtime:mac:arm64',
+      'daemon-runtime:mac:x64',
+      'daemon-runtime:win:x64',
+      'node-macos-app:mac:universal:edge',
+      'node:win:x64:edge',
+    ]);
+
+    const makeManifest = (overrides: Record<string, string> = {}) => ({
+      schemaVersion: 1,
+      artifacts: {
+        'node:win:x64:edge': { sha256: overrides['node:win:x64:edge'] ?? '1'.repeat(64) },
+        'node-macos-app:mac:universal:edge': { sha256: overrides['node-macos-app:mac:universal:edge'] ?? '2'.repeat(64) },
+        'daemon-runtime:win:x64': { sha256: overrides['daemon-runtime:win:x64'] ?? '3'.repeat(64) },
+        'daemon-runtime:mac:arm64': { sha256: overrides['daemon-runtime:mac:arm64'] ?? '4'.repeat(64) },
+        'daemon-runtime:mac:x64': { sha256: overrides['daemon-runtime:mac:x64'] ?? '5'.repeat(64) },
+        'node:linux:x64:edge': { sha256: '9'.repeat(64) },
+      },
+    });
+    const manifestA = makeManifest();
+    const bundledHashA = computeBundledArtifactsHash(manifestA);
+    expect(bundledHashA).toMatch(/^[0-9a-f]{64}$/);
+
+    // Unrelated artifact outside PC App bundle does NOT alter bundledArtifactsHash
+    const manifestUnrelated = makeManifest();
+    manifestUnrelated.artifacts['node:linux:x64:edge'].sha256 = 'f'.repeat(64);
+    expect(computeBundledArtifactsHash(manifestUnrelated)).toBe(bundledHashA);
+
+    const makeFetch = (shellMeta: Record<string, unknown> | null, manifest: unknown, manifestStatus = 200) =>
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/shell-meta.json')) {
+          return shellMeta
+            ? { ok: true, json: async () => shellMeta }
+            : { ok: false, status: 404 };
+        }
+        return manifestStatus === 200
+          ? { ok: true, json: async () => manifest }
+          : { ok: false, status: manifestStatus };
+      }) as unknown as typeof fetch;
+
+    // 1. Both shell and bundled artifacts match -> skip rebuild (changed: false)
+    const cleanSkip = await comparePcAppShellHash({
+      repoRoot: root,
+      compareUrl: 'https://dl.im.codes/dev/pc-app/shell-meta.json',
+      releaseManifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+      fetchFn: makeFetch({ shellSha256: localHash, bundledArtifactsSha256: bundledHashA }, manifestA),
+    });
+    expect(cleanSkip).toEqual({
+      changed: false,
+      localHash,
+      remoteHash: localHash,
+      bundledArtifactsHash: bundledHashA,
+      remoteBundledArtifactsHash: bundledHashA,
+    });
+
+    // 2. Shell unchanged, daemon-runtime updated in R2 -> rebuild (changed: true)
+    const manifestUpdatedRuntime = makeManifest({ 'daemon-runtime:mac:arm64': 'a'.repeat(64) });
+    const updatedRuntimeHash = computeBundledArtifactsHash(manifestUpdatedRuntime);
+    expect(updatedRuntimeHash).not.toBe(bundledHashA);
+    const runtimeChanged = await comparePcAppShellHash({
+      repoRoot: root,
+      compareUrl: 'https://dl.im.codes/dev/pc-app/shell-meta.json',
+      releaseManifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+      fetchFn: makeFetch({ shellSha256: localHash, bundledArtifactsSha256: bundledHashA }, manifestUpdatedRuntime),
+    });
+    expect(runtimeChanged).toEqual({
+      changed: true,
+      localHash,
+      remoteHash: localHash,
+      bundledArtifactsHash: updatedRuntimeHash,
+      remoteBundledArtifactsHash: bundledHashA,
+    });
+
+    // 3. Shell unchanged, Windows edge binary updated in R2 -> rebuild (changed: true)
+    const manifestUpdatedEdge = makeManifest({ 'node:win:x64:edge': 'b'.repeat(64) });
+    const edgeChanged = await comparePcAppShellHash({
+      repoRoot: root,
+      compareUrl: 'https://dl.im.codes/dev/pc-app/shell-meta.json',
+      releaseManifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+      fetchFn: makeFetch({ shellSha256: localHash, bundledArtifactsSha256: bundledHashA }, manifestUpdatedEdge),
+    });
+    expect(edgeChanged.changed).toBe(true);
+
+    // 4. Legacy shell-meta.json without bundledArtifactsSha256 -> fail open (changed: true)
+    const legacyShellMeta = await comparePcAppShellHash({
+      repoRoot: root,
+      compareUrl: 'https://dl.im.codes/dev/pc-app/shell-meta.json',
+      releaseManifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+      fetchFn: makeFetch({ shellSha256: localHash }, manifestA),
+    });
+    expect(legacyShellMeta).toEqual({
+      changed: true,
+      localHash,
+      remoteHash: localHash,
+      bundledArtifactsHash: bundledHashA,
+      remoteBundledArtifactsHash: null,
+    });
+
+    // 5. Remote release manifest unreachable or missing a required key -> fail open (changed: true)
+    const manifest404 = await comparePcAppShellHash({
+      repoRoot: root,
+      compareUrl: 'https://dl.im.codes/dev/pc-app/shell-meta.json',
+      releaseManifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+      fetchFn: makeFetch({ shellSha256: localHash, bundledArtifactsSha256: bundledHashA }, null, 404),
+    });
+    expect(manifest404).toEqual({
+      changed: true,
+      localHash,
+      remoteHash: localHash,
+      bundledArtifactsHash: null,
+      remoteBundledArtifactsHash: bundledHashA,
+    });
+
+    const incompleteManifest = makeManifest();
+    delete incompleteManifest.artifacts['daemon-runtime:win:x64' as keyof typeof incompleteManifest.artifacts];
+    expect(computeBundledArtifactsHash(incompleteManifest)).toBeNull();
+
+    // 6. CLI --release-manifest-url flag parsing and end-to-end execution
+    const parsedArgs = parsePcAppShellHashArgs([
+      '--repo-root', root,
+      '--compare-url', 'https://dl.im.codes/dev/pc-app/shell-meta.json',
+      '--release-manifest-url', 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+    ]);
+    expect(parsedArgs.releaseManifestUrl).toBe('https://dl.im.codes/dev/release-artifacts-manifest.json');
+
+    const server = createServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/shell-meta.json') {
+        res.end(JSON.stringify({ shellSha256: localHash, bundledArtifactsSha256: bundledHashA }));
+        return;
+      }
+      if (req.url === '/release-artifacts-manifest.json') {
+        res.end(JSON.stringify(manifestA));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+    try {
+      const addr = server.address() as { port: number };
+      const base = `http://127.0.0.1:${addr.port}`;
+      const scriptPath = resolve(REPO_ROOT, 'scripts/pc-app-shell-hash.mjs');
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [scriptPath, '--repo-root', root, '--compare-url', `${base}/shell-meta.json`, '--release-manifest-url', `${base}/release-artifacts-manifest.json`],
+        { encoding: 'utf8' },
+      );
+      const cliOut = JSON.parse(stdout);
+      expect(cliOut).toEqual({
+        changed: false,
+        localHash,
+        remoteHash: localHash,
+        bundledArtifactsHash: bundledHashA,
+        remoteBundledArtifactsHash: bundledHashA,
+      });
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
   });
 });

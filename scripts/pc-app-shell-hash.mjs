@@ -7,6 +7,7 @@
  * Usage:
  *   node scripts/pc-app-shell-hash.mjs
  *   node scripts/pc-app-shell-hash.mjs --compare-url https://dl.im.codes/pc-app/shell-meta.json
+ *   node scripts/pc-app-shell-hash.mjs --compare-url https://dl.im.codes/dev/pc-app/shell-meta.json --release-manifest-url https://dl.im.codes/dev/release-artifacts-manifest.json
  */
 
 import { createHash } from 'node:crypto';
@@ -14,6 +15,13 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import edgeTargets from '../shared/controlled-node-edge-targets.json' with { type: 'json' };
+import { CONTROLLED_NODE_ABI_EDGE } from '../shared/controlled-node-abi.ts';
+import {
+  CONTROLLED_NODE_ARTIFACT_ASSETS,
+  CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
+  controlledNodeReleaseArtifactEntryKey,
+} from '../shared/controlled-node-release-manifest.ts';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -34,8 +42,10 @@ export const PC_APP_SHELL_FILES = Object.freeze([
   'scripts/build-pc-app.mjs',
   'scripts/build-macos-bundled-tmux.mjs',
   'scripts/macos-release-signing.mjs',
+  'scripts/pc-app-shell-hash.mjs',
   'shared/controlled-node-abi-profiles.json',
   'shared/controlled-node-abi.ts',
+  'shared/controlled-node-edge-targets.json',
   'shared/controlled-node-macos-app.json',
   'shared/controlled-node-release-manifest.ts',
   'shared/daemon-r2-package.ts',
@@ -47,6 +57,82 @@ const IGNORED_FILE_NAMES = new Set(['.DS_Store', 'Thumbs.db']);
 
 function compareAscii(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export const PC_APP_BUNDLED_ARTIFACT_KEYS = Object.freeze([
+  controlledNodeReleaseArtifactEntryKey({
+    asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+    os: edgeTargets.WIN_X64.os,
+    arch: edgeTargets.WIN_X64.arch,
+    abiProfile: CONTROLLED_NODE_ABI_EDGE,
+  }),
+  controlledNodeReleaseArtifactEntryKey({
+    asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE_MACOS_APP,
+    os: edgeTargets.MACOS.os,
+    arch: edgeTargets.MACOS.arch,
+    abiProfile: CONTROLLED_NODE_ABI_EDGE,
+  }),
+  controlledNodeReleaseArtifactEntryKey({
+    asset: CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME,
+    os: edgeTargets.WIN_X64.os,
+    arch: edgeTargets.WIN_X64.arch,
+  }),
+  controlledNodeReleaseArtifactEntryKey({
+    asset: CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME,
+    os: edgeTargets.MACOS.os,
+    arch: edgeTargets.LINUX_ARM64.arch,
+  }),
+  controlledNodeReleaseArtifactEntryKey({
+    asset: CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME,
+    os: edgeTargets.MACOS.os,
+    arch: edgeTargets.LINUX_X64.arch,
+  }),
+].sort(compareAscii));
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function normalizeSha256Hex(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return SHA256_HEX_RE.test(trimmed) ? trimmed.toLowerCase() : null;
+}
+
+/**
+ * Compute deterministic SHA-256 over the 5 R2 artifacts bundled into PC App
+ * (Windows/macOS controlled-node edge + daemon-runtime bundles). Returns null
+ * when the manifest is malformed or missing any required entry so callers fail open.
+ */
+export function computeBundledArtifactsHash(manifest) {
+  if (
+    !manifest
+    || typeof manifest !== 'object'
+    || Array.isArray(manifest)
+    || manifest.schemaVersion !== CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION
+    || !manifest.artifacts
+    || typeof manifest.artifacts !== 'object'
+    || Array.isArray(manifest.artifacts)
+  ) {
+    return null;
+  }
+  const hash = createHash('sha256');
+  for (const key of PC_APP_BUNDLED_ARTIFACT_KEYS) {
+    const entry = manifest.artifacts[key];
+    const sha256 = normalizeSha256Hex(entry?.sha256);
+    if (!sha256) return null;
+    hash.update(key, 'utf8');
+    hash.update('\0');
+    hash.update(sha256, 'utf8');
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+async function fetchJsonWithTimeout(fetchFn, url, timeoutMs) {
+  const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined;
+  const response = await fetchFn(url, signal ? { signal } : undefined);
+  if (!response || !response.ok) return null;
+  return response.json();
 }
 
 function walkDirFiles(absRoot, relDir, out) {
@@ -107,42 +193,77 @@ export function computePcAppShellHash({ repoRoot = REPO_ROOT } = {}) {
 }
 
 /**
- * Compare the local shell SHA-256 against a remote `shell-meta.json` endpoint.
- * Fails open (`changed: true, remoteHash: null`) when the remote metadata is missing,
- * unreachable, or invalid so initial publishes and transient errors never block releases.
+ * Compare the local shell SHA-256 (and optionally R2 bundled edge/daemon-runtime
+ * artifact hashes) against remote `shell-meta.json` (and `release-artifacts-manifest.json`).
+ * Fails open (`changed: true`) when remote metadata is missing, unreachable, or
+ * invalid so initial publishes and transient errors never block releases.
  */
 export async function comparePcAppShellHash({
   repoRoot = REPO_ROOT,
   compareUrl = DEFAULT_SHELL_META_URL,
+  releaseManifestUrl = '',
   fetchFn = fetch,
   timeoutMs = 10_000,
 } = {}) {
   const localHash = computePcAppShellHash({ repoRoot });
   const trimmedUrl = typeof compareUrl === 'string' ? compareUrl.trim() : '';
+  const trimmedManifestUrl = typeof releaseManifestUrl === 'string' ? releaseManifestUrl.trim() : '';
+  const withBundledFields = (base, bundledArtifactsHash, remoteBundledArtifactsHash) => (
+    trimmedManifestUrl
+      ? { ...base, bundledArtifactsHash, remoteBundledArtifactsHash }
+      : base
+  );
+
+  let bundledArtifactsHash = null;
+  if (trimmedManifestUrl) {
+    try {
+      const manifestBody = await fetchJsonWithTimeout(fetchFn, trimmedManifestUrl, timeoutMs);
+      bundledArtifactsHash = computeBundledArtifactsHash(manifestBody);
+    } catch {
+      bundledArtifactsHash = null;
+    }
+  }
+
   if (!trimmedUrl) {
-    return { changed: true, localHash, remoteHash: null };
+    return withBundledFields(
+      { changed: true, localHash, remoteHash: null },
+      bundledArtifactsHash,
+      null,
+    );
   }
   try {
-    const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-      ? AbortSignal.timeout(timeoutMs)
-      : undefined;
-    const response = await fetchFn(trimmedUrl, signal ? { signal } : undefined);
-    if (!response || !response.ok) {
-      return { changed: true, localHash, remoteHash: null };
+    const body = await fetchJsonWithTimeout(fetchFn, trimmedUrl, timeoutMs);
+    const remoteHash = normalizeSha256Hex(body?.shellSha256);
+    const remoteBundledArtifactsHash = normalizeSha256Hex(body?.bundledArtifactsSha256);
+    if (!remoteHash) {
+      return withBundledFields(
+        { changed: true, localHash, remoteHash: null },
+        bundledArtifactsHash,
+        remoteBundledArtifactsHash,
+      );
     }
-    const body = await response.json();
-    const rawRemote = typeof body?.shellSha256 === 'string' ? body.shellSha256.trim() : '';
-    if (!/^[0-9a-f]{64}$/i.test(rawRemote)) {
-      return { changed: true, localHash, remoteHash: null };
+    if (trimmedManifestUrl) {
+      const changed = remoteHash !== localHash
+        || !bundledArtifactsHash
+        || !remoteBundledArtifactsHash
+        || remoteBundledArtifactsHash !== bundledArtifactsHash;
+      return withBundledFields(
+        { changed, localHash, remoteHash },
+        bundledArtifactsHash,
+        remoteBundledArtifactsHash,
+      );
     }
-    const remoteHash = rawRemote.toLowerCase();
     return {
       changed: remoteHash !== localHash,
       localHash,
       remoteHash,
     };
   } catch {
-    return { changed: true, localHash, remoteHash: null };
+    return withBundledFields(
+      { changed: true, localHash, remoteHash: null },
+      bundledArtifactsHash,
+      null,
+    );
   }
 }
 
@@ -150,11 +271,14 @@ export function parsePcAppShellHashArgs(argv = process.argv.slice(2)) {
   const opts = {
     repoRoot: REPO_ROOT,
     compareUrl: '',
+    releaseManifestUrl: '',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--compare-url' && argv[i + 1]) {
       opts.compareUrl = String(argv[++i]).trim();
+    } else if (arg === '--release-manifest-url' && argv[i + 1]) {
+      opts.releaseManifestUrl = String(argv[++i]).trim();
     } else if (arg === '--repo-root' && argv[i + 1]) {
       opts.repoRoot = resolve(argv[++i]);
     } else {
@@ -166,10 +290,11 @@ export function parsePcAppShellHashArgs(argv = process.argv.slice(2)) {
 
 async function main() {
   const opts = parsePcAppShellHashArgs();
-  if (opts.compareUrl) {
+  if (opts.compareUrl || opts.releaseManifestUrl) {
     const result = await comparePcAppShellHash({
       repoRoot: opts.repoRoot,
       compareUrl: opts.compareUrl,
+      releaseManifestUrl: opts.releaseManifestUrl,
     });
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;

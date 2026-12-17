@@ -1153,34 +1153,48 @@ Write-Output 'REMOVE_HELPER_OK'
     const parsed = parseYaml(raw) as {
       on: {
         workflow_dispatch?: { inputs?: { build_version?: { required?: boolean; type?: string } } };
+        workflow_run?: { workflows?: string[]; types?: string[]; branches?: string[] };
         push?: { branches?: string[]; tags?: string[]; paths?: string[] };
       };
       jobs: Record<string, {
+        if?: string;
         'timeout-minutes'?: number;
         'runs-on'?: string;
         needs?: string | string[];
         outputs?: Record<string, string>;
-        steps?: Array<{ name?: string; run?: string; env?: Record<string, string> }>;
+        steps?: Array<{ name?: string; uses?: string; with?: Record<string, string>; run?: string; env?: Record<string, string> }>;
       }>;
     };
     expect(parsed.on.workflow_dispatch?.inputs?.build_version?.required).toBe(false);
-    expect(parsed.on.push?.branches).toEqual(['master', 'dev']);
+    expect(parsed.on.workflow_run).toEqual({
+      workflows: ['CI'],
+      types: ['completed'],
+      branches: ['master', 'dev'],
+    });
+    expect(parsed.on.push?.branches).toBeUndefined();
     expect(parsed.on.push?.tags).toEqual(['pc-app-v*']);
-    expect(parsed.on.push?.paths).toContain('apps/pc-app/src/**');
-    expect(parsed.on.push?.paths).toContain('.github/workflows/build-pc-app.yml');
-    expect(parsed.on.push?.paths).not.toContain('web/**');
-    expect(parsed.on.push?.paths).not.toContain('server/**');
-    expect(parsed.on.push?.paths).not.toContain('src/**');
-    expect(parsed.on.push?.paths).not.toContain('apps/pc-app/test/**');
 
     expect(Object.keys(parsed.jobs).sort()).toEqual(['build-macos', 'build-windows', 'check-shell', 'publish-r2']);
     expect(parsed.jobs['check-shell']['runs-on']).toBe('ubuntu-latest');
+    expect(parsed.jobs['check-shell'].if).toContain("github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'");
     expect(parsed.jobs['check-shell']['timeout-minutes']).toBeGreaterThan(0);
     expect(parsed.jobs['check-shell'].outputs).toMatchObject({
       channel: '${{ steps.check.outputs.channel }}',
       r2_subpath: '${{ steps.check.outputs.r2_subpath }}',
       update_url: '${{ steps.check.outputs.update_url }}',
+      bundled_artifacts_sha256: '${{ steps.check.outputs.bundled_artifacts_sha256 }}',
+      target_sha: '${{ steps.check.outputs.target_sha }}',
     });
+    for (const jobName of ['check-shell', 'build-macos', 'build-windows'] as const) {
+      const checkoutStep = parsed.jobs[jobName].steps?.find((s) => s.uses?.startsWith('actions/checkout@'));
+      expect(checkoutStep?.with?.ref, `${jobName} checkout ref`).toBe(
+        "${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}",
+      );
+    }
+    const checkStep = parsed.jobs['check-shell'].steps?.find((s) => s.name === 'Compute shell hash and resolve build decision');
+    expect(checkStep?.run).toContain('--release-manifest-url');
+    expect(checkStep?.run).toContain('github.event.workflow_run.head_branch');
+    expect(checkStep?.run).toContain('github.event.workflow_run.head_sha');
     const macBuildStep = parsed.jobs['build-macos'].steps?.find((s) => s.name?.includes('package macOS'));
     expect(macBuildStep?.env?.IMCODES_PC_APP_UPDATE_URL).toBe('${{ needs.check-shell.outputs.update_url }}');
     expect(macBuildStep?.run).toContain('--require-mlx');
@@ -1203,6 +1217,9 @@ Write-Output 'REMOVE_HELPER_OK'
 
     const publishStep = parsed.jobs['publish-r2'].steps?.find((s) => s.name === 'Generate shell-meta.json and sync latest PC App release to R2');
     expect(publishStep?.env?.R2_SUBPATH).toBe('${{ needs.check-shell.outputs.r2_subpath }}');
+    expect(publishStep?.env?.PC_APP_BUNDLED_ARTIFACTS_SHA256).toBe('${{ needs.check-shell.outputs.bundled_artifacts_sha256 }}');
+    expect(publishStep?.env?.PC_APP_COMMIT).toBe('${{ needs.check-shell.outputs.target_sha }}');
+    expect(publishStep?.run).toContain('bundledArtifactsSha256');
     expect(publishStep?.run).toContain('AWS_REQUEST_CHECKSUM_CALCULATION="when_required"');
     expect(publishStep?.run).toContain('AWS_RESPONSE_CHECKSUM_VALIDATION="when_required"');
     expect(publishStep?.run).toContain('aws configure set default.s3.multipart_threshold 100MB');

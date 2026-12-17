@@ -758,11 +758,22 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(installSmoke.jobs['install-smoke']!.steps?.some((s) => s.if === "runner.os == 'macOS'")).toBe(true);
 
     const buildPcApp = parse(readFileSync('.github/workflows/build-pc-app.yml', 'utf8')) as {
-      on?: { push?: { branches?: string[]; paths?: string[] }; pull_request?: { paths?: string[] } };
+      on?: {
+        workflow_run?: { workflows?: string[]; types?: string[]; branches?: string[] };
+        push?: { branches?: string[]; tags?: string[]; paths?: string[] };
+        pull_request?: { paths?: string[] };
+      };
       jobs: Record<string, Job>;
     };
     const pcAppMacJob = buildPcApp.jobs['build-macos']!;
     expect(pcAppMacJob['runs-on']).toBe('macos-26');
+    expect(buildPcApp.on?.push?.branches).toBeUndefined();
+    expect(buildPcApp.on?.push?.tags).toEqual(['pc-app-v*']);
+    expect(buildPcApp.on?.workflow_run).toEqual({
+      workflows: ['CI'],
+      types: ['completed'],
+      branches: ['master', 'dev'],
+    });
 
     // Zero macos-15-intel jobs remain across .github/workflows/.
     for (const wfPath of globSync('.github/workflows/*.{yml,yaml}', { cwd: REPO_ROOT })) {
@@ -780,11 +791,11 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
     // Evaluate cross-workflow job-level concurrency groups on side macOS jobs:
     // On dev/master push ONLY, test-edge (macos-15) & install-smoke (macos-15) share Lane A,
-    // and mobile-speech (macos-26) & build-pc-app build-macos (macos-26) share Lane B,
-    // both with cancel-in-progress: false and ref+sha scoping so concurrent pushes/non-macOS matrix legs never block.
+    // mobile-speech (macos-26) runs on Lane B, and build-pc-app build-macos (macos-26) runs serially
+    // AFTER CI completes via workflow_run (never competing on push), all with cancel-in-progress: false.
     const evalJobConcurrencyGroup = (
       concurrency: JobConcurrency | undefined,
-      ctx: { eventName: string; ref: string; sha: string; runId: string; matrixOs?: string },
+      ctx: { eventName: string; ref: string; sha: string; runId: string; matrixOs?: string; headBranch?: string; headSha?: string },
     ): string | null => {
       if (!concurrency?.group || concurrency['cancel-in-progress'] !== false) return null;
       const exprMatch = concurrency.group.trim().match(/^\$\{\{\s*(.+?)\s*\}\}$/u);
@@ -800,6 +811,8 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
         'github.sha': ctx.sha,
         'github.run_id': ctx.runId,
         'matrix.os': ctx.matrixOs ?? '',
+        'github.event.workflow_run.head_branch': ctx.headBranch ?? '',
+        'github.event.workflow_run.head_sha': ctx.headSha ?? '',
       };
       const stripOuterParens = (input: string): string => {
         let s = input.trim();
@@ -874,14 +887,17 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       const speechGroup = evalJobConcurrencyGroup(mobileSpeechJob.concurrency, {
         eventName: 'push', ref, sha: sha1, runId: 'r3',
       });
-      const pcAppGroup = evalJobConcurrencyGroup(pcAppMacJob.concurrency, {
-        eventName: 'push', ref, sha: sha1, runId: 'r4',
-      });
       expect(edgeGroup).toBe(`macos-lane-edge-smoke-${ref}-${sha1}`);
       expect(smokeGroup).toBe(edgeGroup);
       expect(speechGroup).toBe(`macos-lane-app-speech-${ref}-${sha1}`);
-      expect(pcAppGroup).toBe(speechGroup);
       expect(edgeGroup).not.toBe(speechGroup);
+
+      // build-pc-app serializes macOS builds per head_branch on workflow_run after CI completes
+      const headBranch = ref.replace('refs/heads/', '');
+      const pcAppWorkflowRunGroup = evalJobConcurrencyGroup(pcAppMacJob.concurrency, {
+        eventName: 'workflow_run', ref, sha: sha1, runId: 'r4', headBranch, headSha: sha1,
+      });
+      expect(pcAppWorkflowRunGroup).toBe(`build-pc-app-macos-${headBranch}`);
 
       // Different commits isolate cleanly, and non-macOS matrix legs stay independent.
       expect(evalJobConcurrencyGroup(edgeTestJob.concurrency, {
@@ -979,7 +995,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       return ciCount + activeGroups.size + ungroupedCount;
     };
 
-    // Wave-isolated peak simultaneous macOS runners across all workflows (ci + edge + install-smoke + mobile-speech + build-pc-app):
+    // Wave-isolated peak simultaneous macOS runners across push/PR workflows (ci + edge + install-smoke + mobile-speech; build-pc-app runs serially after CI via workflow_run):
     expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'dev' })).toBe(5);
     expect(countWorstCaseConcurrentMacosRunners('wave2', { eventName: 'push', branch: 'dev' })).toBe(4);
     expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'master' })).toBe(5);
@@ -989,13 +1005,10 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'pull_request' })).toBe(5);
     expect(countWorstCaseConcurrentMacosRunners('wave2', { eventName: 'pull_request' })).toBe(3);
 
-    // Counterexamples: removing cross-workflow mutual exclusion from any single dev/master job exceeds the 5-runner cap.
+    // Counterexamples: removing cross-workflow mutual exclusion from any single Lane A dev/master job exceeds the 5-runner cap.
     expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'dev' }, { installSmoke: true })).toBe(6);
     expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'dev' }, { edgeTest: true })).toBe(6);
-    expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'dev' }, { buildPcApp: true })).toBe(6);
-    expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'dev' }, { mobileSpeech: true })).toBe(6);
-    expect(countWorstCaseConcurrentMacosRunners('wave1', { eventName: 'push', branch: 'dev' }, { installSmoke: true, buildPcApp: true })).toBe(7);
-    expect(countWorstCaseConcurrentMacosRunners('wave2', { eventName: 'push', branch: 'dev' }, { installSmoke: true, buildPcApp: true })).toBe(6);
+    expect(buildPcApp.jobs['check-shell']?.if).toContain("github.event.workflow_run.conclusion == 'success'");
 
     const cneRestoreLlvm = cneJob.steps.find((s) => s.name === 'Restore the pinned Chromium LLVM Intel host toolchain');
     const cneInstallLlvm = cneJob.steps.find((s) => s.name === 'Install the pinned Chromium LLVM Intel host toolchain');
