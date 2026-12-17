@@ -347,6 +347,8 @@ vi.mock('../src/components/P2pRingProgress.js', () => ({ P2pRingProgress: () => 
 vi.mock('../src/components/SidebarPinnedPanel.js', () => ({ SidebarPinnedPanel: () => null }));
 vi.mock('../src/components/LocalWebPreviewPanel.js', () => ({ LocalWebPreviewPanel: () => null }));
 vi.mock('../src/components/file-browser-lazy.js', () => ({ FileBrowser: () => null }));
+vi.mock('../src/components/DownloadTransferCenter.js', () => ({ DownloadTransferCenter: () => null }));
+vi.mock('../src/components/CloudDocsPanel.js', () => ({ CloudDocsPanel: () => null }));
 vi.mock('../src/components/pinnedPanelTypes.js', () => ({
   LOCAL_WEB_PREVIEW_PANEL_TYPE: 'local-web-preview',
   SHARED_CONTEXT_DIAGNOSTICS_PANEL_TYPE: 'shared-context-diagnostics',
@@ -358,6 +360,16 @@ function makeJsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { 'Content-Type': 'application/json' },
   });
+}
+
+async function flushDynamicImportsUntil(predicate: () => boolean, maxRounds = 6): Promise<void> {
+  for (let round = 0; round < maxRounds; round += 1) {
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    if (predicate()) return;
+  }
 }
 
 function headersToRecord(headers: RequestInit['headers']): Record<string, string> {
@@ -500,8 +512,9 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
       expect(fetchCalls.filter((call) => new URL(call.url).pathname === '/api/server')).toHaveLength(0);
 
       await act(async () => { await vi.advanceTimersByTimeAsync(251); });
-      await vi.dynamicImportSettled();
-      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      await flushDynamicImportsUntil(
+        () => screen.queryByTestId('dashboard-page') !== null || screen.queryByRole('button', { name: 'login.password_signin' }) !== null,
+      );
       expect(readKey).toHaveBeenCalled();
       expect(barrier.getNativeStartupRequests()).toBeNull();
       const inventoryRequests = fetchCalls.filter((call) => new URL(call.url).pathname === '/api/server');
@@ -1244,10 +1257,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
     });
-    await act(async () => {
-      await vi.dynamicImportSettled();
-      await vi.advanceTimersByTimeAsync(100);
-    });
+    await flushDynamicImportsUntil(() => screen.queryByTestId('dashboard-page') !== null);
     expect(screen.getByTestId('dashboard-page').getAttribute('data-server-count')).toBe('0');
     expect(document.querySelector('main .spinner')).toBeNull();
 
@@ -1481,10 +1491,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2_200);
     });
-    await act(async () => {
-      await vi.dynamicImportSettled();
-      await vi.advanceTimersByTimeAsync(100);
-    });
+    await flushDynamicImportsUntil(() => screen.queryByTestId('dashboard-page') !== null);
     expect(screen.getByTestId('dashboard-page')).toBeTruthy();
 
     // Trigger Log Out cleanup whose slow push unregisters exceed AUTH_CREDENTIAL_CLEANUP_FAILSAFE_MS (8_000ms)
@@ -1510,10 +1517,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2_000);
     });
-    await act(async () => {
-      await vi.dynamicImportSettled();
-      await vi.advanceTimersByTimeAsync(200);
-    });
+    await flushDynamicImportsUntil(() => screen.queryByTestId('dashboard-page') !== null);
     expect(screen.getByTestId('dashboard-page')).toBeTruthy();
 
     // Now Alice's delayed stale cleanup finishes -> Alice MUST be removed while Bob's active credentials and cold restart MUST survive intact
@@ -1539,10 +1543,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2_200);
     });
-    await act(async () => {
-      await vi.dynamicImportSettled();
-      await vi.advanceTimersByTimeAsync(100);
-    });
+    await flushDynamicImportsUntil(() => screen.queryByTestId('dashboard-page') !== null);
     expect(screen.getByTestId('dashboard-page')).toBeTruthy();
     expect(screen.getAllByText('BO').length).toBeGreaterThan(0);
     const restartedBio = await import('../src/biometric-auth.js');
@@ -2090,10 +2091,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     render(<App />);
     await act(async () => { await vi.advanceTimersByTimeAsync(4_600); });
     await act(async () => { await vi.advanceTimersByTimeAsync(2_200); });
-    await act(async () => {
-      await vi.dynamicImportSettled();
-      await vi.advanceTimersByTimeAsync(100);
-    });
+    await flushDynamicImportsUntil(() => screen.queryByTestId('dashboard-page') !== null);
     expect(screen.getByTestId('dashboard-page')).toBeTruthy();
 
     // Open AccountSwitcher -> click Sign Out All, exceeding 8s failsafe
@@ -2112,10 +2110,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'BobPass123!' } });
     fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
     await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
-    await act(async () => {
-      await vi.dynamicImportSettled();
-      await vi.advanceTimersByTimeAsync(200);
-    });
+    await flushDynamicImportsUntil(() => screen.queryByTestId('dashboard-page') !== null);
     expect(screen.getByTestId('dashboard-page')).toBeTruthy();
 
     // Now stale Sign Out All finishes -> BOTH Alice & Charlie must be removed, while Bob survives cleanly!
@@ -2135,10 +2130,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     render(<ColdSignAllApp />);
     await act(async () => { await vi.advanceTimersByTimeAsync(4_600); });
     await act(async () => { await vi.advanceTimersByTimeAsync(2_200); });
-    await act(async () => {
-      await vi.dynamicImportSettled();
-      await vi.advanceTimersByTimeAsync(100);
-    });
+    await flushDynamicImportsUntil(() => screen.queryByTestId('dashboard-page') !== null);
     expect(screen.getByTestId('dashboard-page')).toBeTruthy();
     const coldSignAllBio = await import('../src/biometric-auth.js');
     expect(await coldSignAllBio.getActiveAccountId('https://native.example')).toBe('user-bob');
@@ -2536,10 +2528,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     render(<App />);
     await act(async () => { await vi.advanceTimersByTimeAsync(4_600); });
     await act(async () => { await vi.advanceTimersByTimeAsync(2_200); });
-    await act(async () => {
-      await vi.dynamicImportSettled();
-      await vi.advanceTimersByTimeAsync(100);
-    });
+    await flushDynamicImportsUntil(() => screen.queryByTestId('dashboard-page') !== null);
     expect(screen.getByTestId('dashboard-page')).toBeTruthy();
 
     // Charlie's slot times out during captureSavedAccountSnapshots at Sign Out All click!
@@ -2558,10 +2547,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'BobPass123!' } });
     fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
     await act(async () => { await vi.advanceTimersByTimeAsync(3_800); });
-    await act(async () => {
-      await vi.dynamicImportSettled();
-      await vi.advanceTimersByTimeAsync(100);
-    });
+    await flushDynamicImportsUntil(() => screen.queryByTestId('dashboard-page') !== null);
     expect(screen.getByTestId('dashboard-page')).toBeTruthy();
 
     await act(async () => {
@@ -2775,10 +2761,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     render(<App />);
     await act(async () => { await vi.advanceTimersByTimeAsync(4_600); });
     await act(async () => { await vi.advanceTimersByTimeAsync(2_200); });
-    await act(async () => {
-      await vi.dynamicImportSettled();
-      await vi.advanceTimersByTimeAsync(100);
-    });
+    await flushDynamicImportsUntil(() => screen.queryByTestId('dashboard-page') !== null);
     expect(screen.getByTestId('dashboard-page')).toBeTruthy();
 
     // Part A: Start Sign Out All (creates cleanupOpId, then stalls on slow push unregister)

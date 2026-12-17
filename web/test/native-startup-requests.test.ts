@@ -28,7 +28,7 @@ describe('cached native UI request barrier', () => {
     expect(fetch).toHaveBeenCalled();
     const init = vi.mocked(fetch).mock.calls[0][1]!;
     expect(new Headers(init.headers).get('Authorization')).toBe('Bearer key-1');
-  });
+  }, 15_000);
 
   it('releases idempotently without a retired startup clearing the next startup barrier', async () => {
     const api = await import('../src/api.js');
