@@ -7188,6 +7188,106 @@ fn onekvm_v2_hid_binary_encoding_scaling_clamping_and_key_errors() {
     })));
 }
 
+fn find_http_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+fn parse_http_content_length(head: &str) -> usize {
+    head.lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+}
+
+async fn peek_http_request_head(stream: &tokio::net::TcpStream) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut peek = vec![0u8; 4096];
+    loop {
+        match stream.peek(&mut peek).await {
+            Ok(0) => return None,
+            Ok(n) => {
+                if find_http_header_end(&peek[..n]).is_some() {
+                    return Some(String::from_utf8_lossy(&peek[..n]).into_owned());
+                }
+                if n == peek.len() && peek.len() < 16 * 1024 {
+                    peek.resize(peek.len() * 2, 0);
+                    continue;
+                }
+                if n == peek.len() || tokio::time::Instant::now() >= deadline {
+                    return Some(String::from_utf8_lossy(&peek[..n]).into_owned());
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut expected_total: Option<usize> = None;
+    loop {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if header_end.is_none() {
+            if let Some(end) = find_http_header_end(&buf) {
+                header_end = Some(end);
+                let head = String::from_utf8_lossy(&buf[..end]);
+                expected_total = Some(end + parse_http_content_length(&head));
+            }
+        }
+        if let Some(total) = expected_total {
+            if buf.len() >= total {
+                break;
+            }
+        }
+        if buf.len() >= 64 * 1024 {
+            break;
+        }
+    }
+    if buf.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+}
+
+async fn send_http_response_and_close(
+    stream: &mut tokio::net::TcpStream,
+    headers: &[u8],
+    body: &[u8],
+) {
+    let _ = stream.write_all(headers).await;
+    if !body.is_empty() {
+        let _ = stream.write_all(body).await;
+    }
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    let mut sink = [0u8; 256];
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(rem, stream.read(&mut sink)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(_)) => continue,
+        }
+    }
+}
+
 #[tokio::test]
 async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
     use futures_util::{SinkExt, StreamExt};
@@ -7239,14 +7339,9 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
             let f1 = f1_srv.clone();
             let f2 = f2_srv.clone();
             tokio::spawn(async move {
-                let mut peek = [0u8; 4096];
-                let Ok(n) = stream.peek(&mut peek).await else {
+                let Some(head_preview) = peek_http_request_head(&stream).await else {
                     return;
                 };
-                if n == 0 {
-                    return;
-                }
-                let head_preview = String::from_utf8_lossy(&peek[..n]);
                 if (head_preview.starts_with("GET /api/ws/hid ") || head_preview.starts_with("GET /api/ws "))
                     && head_preview.to_ascii_lowercase().contains("upgrade: websocket")
                 {
@@ -7256,9 +7351,13 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                             && l.contains("one_kvm_session=tok123")
                     });
                     if !has_cookie {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                            .await;
+                        let _ = read_http_request(&mut stream).await;
+                        send_http_response_and_close(
+                            &mut stream,
+                            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                            &[],
+                        )
+                        .await;
                         return;
                     }
                     let cookie_line = head_preview
@@ -11183,10 +11282,9 @@ async fn onekvm_v2_hid_ws_disconnect_after_auth_retry_clears_positive_health_cac
             let Ok((mut stream, _)) = listener.accept().await else { break; };
             let st = Arc::clone(&st_srv);
             tokio::spawn(async move {
-                let mut peek = [0u8; 4096];
-                let Ok(n) = stream.peek(&mut peek).await else { return; };
-                if n == 0 { return; }
-                let head_p = String::from_utf8_lossy(&peek[..n]);
+                let Some(head_p) = peek_http_request_head(&stream).await else {
+                    return;
+                };
                 if head_p.starts_with("GET /api/ws/hid ") {
                     let attempt = {
                         let mut g = st.lock().unwrap();
@@ -11199,9 +11297,14 @@ async fn onekvm_v2_hid_ws_disconnect_after_auth_retry_clears_positive_health_cac
                     });
                     // Attempt 1 (initial) and Attempt 3 (Step 3 fresh 401 trigger) reject with 401.
                     if !has_refreshed_cookie || attempt == 3 {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                            .await;
+                        // Drain request and shut down gracefully so Windows Winsock delivers 401 instead of RST.
+                        let _ = read_http_request(&mut stream).await;
+                        send_http_response_and_close(
+                            &mut stream,
+                            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                            &[],
+                        )
+                        .await;
                         return;
                     }
                     // Retry with refreshed cookie: upgrade WebSocket cleanly, then immediately
@@ -11212,9 +11315,7 @@ async fn onekvm_v2_hid_ws_disconnect_after_auth_retry_clears_positive_health_cac
                     return;
                 }
 
-                let mut buf = [0u8; 4096];
-                let rn = stream.read(&mut buf).await.unwrap_or(0);
-                let head = String::from_utf8_lossy(&buf[..rn]);
+                let head = read_http_request(&mut stream).await.unwrap_or_default();
                 let mut parts = head.lines().next().unwrap_or("").split_whitespace();
                 let method = parts.next().unwrap_or("GET");
                 let path = parts.next().unwrap_or("/");
@@ -11231,12 +11332,14 @@ async fn onekvm_v2_hid_ws_disconnect_after_auth_retry_clears_positive_health_cac
                             "HTTP/1.1 200 OK\r\nConnection: close\r\nSet-Cookie: one_kvm_session=refreshed; Path=/\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                             body.len()
                         );
-                        let _ = stream.write_all(h.as_bytes()).await;
-                        let _ = stream.write_all(body).await;
+                        send_http_response_and_close(&mut stream, h.as_bytes(), body).await;
                     } else {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                            .await;
+                        send_http_response_and_close(
+                            &mut stream,
+                            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                            &[],
+                        )
+                        .await;
                     }
                     return;
                 }
@@ -11277,8 +11380,7 @@ async fn onekvm_v2_hid_ws_disconnect_after_auth_retry_clears_positive_health_cac
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                     bytes.len()
                 );
-                let _ = stream.write_all(h.as_bytes()).await;
-                let _ = stream.write_all(&bytes).await;
+                send_http_response_and_close(&mut stream, h.as_bytes(), &bytes).await;
             });
         }
     });

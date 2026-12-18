@@ -24595,7 +24595,10 @@ done
             auth_rx.clone(),
         )
         .await;
-        let res_none = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        let res_none = tokio::time::timeout(Duration::from_secs(8), out_rx.recv())
+            .await
+            .expect("timed out waiting for corr_kvm_ab_none (timeoutMs=5000)")
+            .unwrap();
         let elapsed = t0.elapsed();
         assert_eq!(res_none["ok"], true, "{res_none}");
         assert!(elapsed >= Duration::from_millis(45), "expected sleep+delays >= 45ms, got {elapsed:?}");
@@ -24622,7 +24625,10 @@ done
             auth_rx.clone(),
         )
         .await;
-        let res_none_2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        let res_none_2 = tokio::time::timeout(Duration::from_secs(8), out_rx.recv())
+            .await
+            .expect("timed out waiting for corr_kvm_ab_none_cached (timeoutMs=5000)")
+            .unwrap();
         assert_eq!(res_none_2["ok"], true, "{res_none_2}");
         assert!(!res_none_2["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
         assert_eq!(driver.snap_calls.load(Ordering::Acquire), snaps_after_first);
@@ -24659,7 +24665,10 @@ done
                 auth_rx.clone(),
             )
             .await;
-            let res_snap = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+            let res_snap = tokio::time::timeout(Duration::from_secs(8), out_rx.recv())
+                .await
+                .expect("timed out waiting for corr_kvm_ab_snap (timeoutMs=5000)")
+                .unwrap();
             assert_eq!(res_snap["ok"], true, "{res_snap}");
             let items = res_snap["content"].as_array().unwrap();
             assert!(items.iter().any(|c| c["type"] == "image" && c["mimeType"] == "image/jpeg"), "{res_snap}");
@@ -24683,7 +24692,11 @@ done
             auth_rx.clone(),
         )
         .await;
-        let res_over = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        // Windows CI spawns PowerShell to compress >2MB snapshots under timeoutMs=5000.
+        let res_over = tokio::time::timeout(Duration::from_secs(8), out_rx.recv())
+            .await
+            .expect("timed out waiting for corr_kvm_ab_oversized_snap (timeoutMs=5000)")
+            .unwrap();
         assert_eq!(res_over["ok"], true, "oversized trailing snapshot must not fail completed batch: {res_over}");
         assert!(!res_over["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
         driver.oversized_snapshot.store(false, Ordering::Release);
