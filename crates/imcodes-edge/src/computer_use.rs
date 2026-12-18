@@ -7131,9 +7131,6 @@ impl CdpClient {
     }
 
     async fn call(&self, method: &str, params: Value, timeout_dur: Duration) -> Result<Value, String> {
-        if timeout_dur.is_zero() {
-            return Err(format!("browser_cdp_timeout:{method}"));
-        }
         let (resp_tx, resp_rx) = oneshot::channel();
         self.cmd_tx
             .send(CdpCommand::Call {
@@ -30935,6 +30932,138 @@ done
             auth_rx,
         ).await;
         let _ = tokio::time::timeout(Duration::from_secs(3), bb_out_rx.recv()).await;
+    }
+
+    #[tokio::test]
+    async fn browser_press_enqueues_keyup_when_deadline_expires_after_keydown() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
+
+        fn make_fake_client() -> (CdpClient, mpsc::UnboundedReceiver<CdpCommand>) {
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let reader_task = tokio::spawn(std::future::pending::<()>());
+            (CdpClient { cmd_tx, reader_task }, cmd_rx)
+        }
+
+        fn recv_key_event(cmd_rx: &mut mpsc::UnboundedReceiver<CdpCommand>, expected_type: &str) -> oneshot::Sender<Result<Value, String>> {
+            match cmd_rx.try_recv().expect("expected queued CDP command") {
+                CdpCommand::Call { method, params, resp_tx } => {
+                    assert_eq!(method, "Input.dispatchKeyEvent");
+                    assert_eq!(params["type"], expected_type, "params={params}");
+                    assert_eq!(params["key"], "Enter", "params={params}");
+                    resp_tx
+                }
+                CdpCommand::WaitEvent { method, .. } => {
+                    panic!("unexpected WaitEvent({method}) while expecting {expected_type}");
+                }
+            }
+        }
+
+        let waker = futures_util::task::noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+
+        // 1. Single browser_press (run_inner wrapped in timeout_at, matching production dispatch)
+        let (single_client, mut single_rx) = make_fake_client();
+        let mut single_ctrl = BrowserController {
+            client: Some(single_client),
+            ..BrowserController::default()
+        };
+        let cleanup_tracker = BrowserCleanupTracker::default();
+        let mut single_args = Map::new();
+        single_args.insert("key".to_string(), json!("Enter"));
+        single_args.insert("returnSnapshotAfter".to_string(), json!(false));
+        let single_deadline = Instant::now() + Duration::from_millis(30);
+        let mut single_fut = Box::pin(tokio::time::timeout_at(
+            tokio::time::Instant::from_std(single_deadline),
+            single_ctrl.run_inner("browser_press", &single_args, single_deadline, None, &cleanup_tracker),
+        ));
+        assert!(matches!(single_fut.as_mut().poll(&mut cx), Poll::Pending));
+        let single_kd_tx = recv_key_event(&mut single_rx, "keyDown");
+        assert!(matches!(single_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        // Confirm keyDown succeeded before deadline, then wait strictly past deadline before next poll.
+        single_kd_tx.send(Ok(json!({}))).unwrap();
+        let now = Instant::now();
+        let past_single = single_deadline + Duration::from_millis(5);
+        if past_single > now {
+            tokio::time::sleep(past_single - now).await;
+        }
+        assert!(remaining_until(single_deadline).is_zero());
+        let single_poll = single_fut.as_mut().poll(&mut cx);
+        let single_ku_tx = recv_key_event(&mut single_rx, "keyUp");
+        assert!(matches!(single_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        match single_poll {
+            Poll::Ready(Ok(Err((err, _)))) => {
+                assert_eq!(err, "browser_cdp_timeout:Input.dispatchKeyEvent");
+            }
+            Poll::Ready(Err(_)) => {
+                // timeout_at elapsed is also acceptable as long as keyUp was enqueued above.
+            }
+            other => panic!("expected timeout outcome after expired keyUp, got {other:?}"),
+        }
+        drop(single_ku_tx);
+
+        // 2. Batch browser_press (run_browser_batch, rem_up == 0 after confirmed keyDown)
+        let (batch_client, mut batch_rx) = make_fake_client();
+        let batch_ctrl = BrowserController {
+            client: Some(batch_client),
+            ..BrowserController::default()
+        };
+        let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
+        let batch_args: Map<String, Value> = serde_json::from_value(json!({
+            "returnSnapshotAfter": false,
+            "retryDelayMs": 0,
+            "steps": [{
+                "tool": "browser_press",
+                "arguments": { "key": "Enter" },
+                "retries": 0
+            }]
+        }))
+        .unwrap();
+        let batch_deadline = Instant::now() + Duration::from_millis(30);
+        let mut batch_fut = Box::pin(batch_ctrl.run_browser_batch(&batch_args, batch_deadline, &mut cancel_rx));
+        assert!(matches!(batch_fut.as_mut().poll(&mut cx), Poll::Pending));
+        let batch_kd_tx = recv_key_event(&mut batch_rx, "keyDown");
+        assert!(matches!(batch_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        batch_kd_tx.send(Ok(json!({}))).unwrap();
+        let now = Instant::now();
+        let past_batch = batch_deadline + Duration::from_millis(5);
+        if past_batch > now {
+            tokio::time::sleep(past_batch - now).await;
+        }
+        assert!(remaining_until(batch_deadline).is_zero());
+        let batch_poll = batch_fut.as_mut().poll(&mut cx);
+        let batch_ku_tx = recv_key_event(&mut batch_rx, "keyUp");
+        assert!(matches!(batch_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        let (payload, cancelled) = match batch_poll {
+            Poll::Ready(res) => res,
+            Poll::Pending => tokio::time::timeout(Duration::from_secs(1), batch_fut.as_mut())
+                .await
+                .expect("batch browser_press should time out promptly after expired keyUp"),
+        };
+        assert!(!cancelled, "unexpected cancel: {payload:?}");
+        assert!(!payload.ok, "expected failure payload: {payload:?}");
+        assert!(
+            payload.error.as_deref().unwrap_or("").contains("browser_cdp_timeout:Input.dispatchKeyEvent"),
+            "unexpected batch error: {payload:?}"
+        );
+        drop(batch_ku_tx);
+
+        // 3. Zero-budget Runtime.evaluate via eval_in_cdp_client still sends 0 frames.
+        let (eval_client, mut eval_rx) = make_fake_client();
+        let eval_err = eval_in_cdp_client(&eval_client, "1 + 1", Duration::ZERO).await.unwrap_err();
+        assert_eq!(eval_err, "browser_cdp_timeout:Runtime.evaluate");
+        assert!(matches!(eval_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        // Drop pinned futures before tearing down parked fake reader tasks.
+        drop(single_fut);
+        drop(batch_fut);
+        if let Some(c) = single_ctrl.client {
+            c.close();
+        }
+        if let Some(c) = batch_ctrl.client {
+            c.close();
+        }
+        eval_client.close();
     }
 
     fn encode_16x16_luma_jpeg(block_luma: [u8; 4]) -> Vec<u8> {
