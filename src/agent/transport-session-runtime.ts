@@ -2093,6 +2093,10 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
   get supportsConfirmedModelSelection(): boolean { return typeof this.provider.applySessionModel === 'function'; }
 
+  getOpencodePreset(): import('../../shared/cc-presets.js').OpencodePresetConfig | undefined {
+    return this._lastInitConfig?.opencodePreset;
+  }
+
   async applyAgentId(agentId: string): Promise<import('../../shared/session-model-control.js').SessionModelApplied> {
     this._modelIntentRevision += 1;
     const sid = this._providerSessionId;

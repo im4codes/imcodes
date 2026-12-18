@@ -93,6 +93,7 @@ import {
   extractOpenCodePresetSecrets,
   isExpiredOpenCodeAuthError,
   isLoopbackHostname,
+  redactProviderError,
   redactSecretText,
   resolveOpenCodeCliLaunchPlan,
   stopChildProcessAndWait,
@@ -2447,9 +2448,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       const secrets = [...state.extraRedactionSecrets];
       state.extraRedactionSecrets.clear();
       this.emitStatus(state.routeId, { status: null, label: null });
-      throw error && typeof error === 'object' && 'code' in error && 'recoverable' in error
-        ? error
-        : this.normalizeError(error, 'prompt submission', sessionProviderId, secrets, state.runtimeOpenCodeApiKey);
+      throw this.normalizeError(error, 'prompt submission', sessionProviderId, secrets, state.runtimeOpenCodeApiKey);
     } finally {
       if (state.pendingAdmissionAbort === preAdmissionAbort) {
         state.pendingAdmissionAbort = null;
@@ -3569,7 +3568,11 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         }
         if (!state.busy || state.authHealInFlight || state.authHealPhase === 'preparing') return;
         if (status?.type === 'busy') this.emitStatus(state.routeId, { status: 'working', label: 'OpenCode is working…' });
-        else if (status?.type === 'retry') this.emitStatus(state.routeId, { status: 'retrying', label: safeString(status.message) ?? 'OpenCode is retrying…' });
+        else if (status?.type === 'retry') {
+          const retryMsg = safeString(status.message);
+          const safeRetryMsg = retryMsg ? redactSecretText(retryMsg, this.collectActivePresetSecrets()) : undefined;
+          this.emitStatus(state.routeId, { status: 'retrying', label: safeRetryMsg ?? 'OpenCode is retrying…' });
+        }
         return;
       }
       case 'session.compacted':
@@ -4854,8 +4857,24 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     for (const callback of this.statusCallbacks) callback(routeId, status);
   }
 
+  private collectActivePresetSecrets(
+    extraSecrets: readonly string[] = [],
+    runtimeOpenCodeApiKey?: string,
+  ): string[] {
+    const activeEnvKey = runtimeOpenCodeApiKey ?? this.getProviderActiveOpenCodeApiKey();
+    const secretSet = new Set<string>(extraSecrets);
+    if (activeEnvKey) secretSet.add(activeEnvKey);
+    for (const activeState of this.sessions.values()) {
+      for (const s of extractOpenCodePresetSecrets(activeState.runtimeConfig.env, activeState.runtimeConfig.opencodePreset)) {
+        secretSet.add(s);
+      }
+    }
+    return [...secretSet];
+  }
+
   private emitError(routeId: string, error: ProviderError): void {
-    for (const callback of this.errorCallbacks) callback(routeId, error);
+    const safeError = redactProviderError(error, this.collectActivePresetSecrets());
+    for (const callback of this.errorCallbacks) callback(routeId, safeError);
   }
 
   private isCurrent(state: OpenCodeSessionState, generation: number): boolean {
@@ -4874,19 +4893,12 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     extraSecrets: readonly string[] = [],
     runtimeOpenCodeApiKey?: string,
   ): ProviderError {
+    const activeEnvKey = runtimeOpenCodeApiKey ?? this.getProviderActiveOpenCodeApiKey();
+    const secrets = this.collectActivePresetSecrets(extraSecrets, runtimeOpenCodeApiKey);
     if (error && typeof error === 'object' && 'code' in error && 'recoverable' in error && 'message' in error) {
-      return error as ProviderError;
+      return redactProviderError(error as ProviderError, secrets);
     }
     const status = errorHttpStatus(error);
-    const activeEnvKey = runtimeOpenCodeApiKey ?? this.getProviderActiveOpenCodeApiKey();
-    const secretSet = new Set<string>(extraSecrets);
-    if (activeEnvKey) secretSet.add(activeEnvKey);
-    for (const activeState of this.sessions.values()) {
-      for (const s of extractOpenCodePresetSecrets(activeState.runtimeConfig.env, activeState.runtimeConfig.opencodePreset)) {
-        secretSet.add(s);
-      }
-    }
-    const secrets = [...secretSet];
     const message = redactSecretText(errorMessage(error), secrets);
     const lower = message.toLowerCase();
     if (lower.includes('enoent') || (lower.includes('not found') && lower.includes('opencode'))) {

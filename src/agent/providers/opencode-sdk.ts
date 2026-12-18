@@ -57,6 +57,7 @@ import {
   isEmbeddedOpenCodeRuntimeSupported,
   isRecoverableFreeLimitOnlyEmbeddedSession,
   isLoopbackHostname,
+  redactProviderError,
   redactSecretText,
   MIN_EMBEDDED_OPENCODE_NODE_MAJOR,
   parseNodeMajorVersion,
@@ -5960,7 +5961,11 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         // frames after turn settlement must not strand the footer indicator.
         if (!state.busy || state.authHealInFlight || state.authHealPhase === 'preparing') return;
         if (status?.type === 'busy') this.emitStatus(state.routeId, { status: 'working', label: 'OpenCode is working…' });
-        else if (status?.type === 'retry') this.emitStatus(state.routeId, { status: 'retrying', label: safeString(status.message) ?? 'OpenCode is retrying…' });
+        else if (status?.type === 'retry') {
+          const retryMsg = safeString(status.message);
+          const safeRetryMsg = retryMsg ? redactSecretText(retryMsg, this.collectActivePresetSecrets()) : undefined;
+          this.emitStatus(state.routeId, { status: 'retrying', label: safeRetryMsg ?? 'OpenCode is retrying…' });
+        }
         return;
       }
       case 'session.compaction.started': {
@@ -7030,7 +7035,8 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
   }
 
   private emitError(routeId: string, error: ProviderError): void {
-    for (const callback of this.errorCallbacks) callback(routeId, error);
+    const safeError = redactProviderError(error, this.collectActivePresetSecrets());
+    for (const callback of this.errorCallbacks) callback(routeId, safeError);
   }
 
   private isCurrent(state: OpenCodeSessionState, generation: number): boolean {
@@ -7053,11 +7059,12 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
   }
 
   private normalizeError(error: unknown, operation: string, extraSecrets: readonly string[] = []): ProviderError {
+    const secrets = this.collectActivePresetSecrets(extraSecrets);
     if (error && typeof error === 'object' && 'code' in error && 'recoverable' in error && 'message' in error) {
-      return error as ProviderError;
+      return redactProviderError(error as ProviderError, secrets);
     }
     const status = errorHttpStatus(error);
-    const message = redactSecretText(errorMessage(error), this.collectActivePresetSecrets(extraSecrets));
+    const message = redactSecretText(errorMessage(error), secrets);
     const lower = message.toLowerCase();
     const errorType = error && typeof error === 'object' ? safeString((error as { type?: unknown }).type)?.toLowerCase() ?? '' : '';
     const errorName = error && typeof error === 'object' ? safeString((error as { name?: unknown }).name)?.toLowerCase() ?? '' : '';

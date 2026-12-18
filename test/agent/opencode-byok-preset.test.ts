@@ -859,4 +859,320 @@ describe('opencode BYOK preset integration & isolation', () => {
     },
     45_000,
   );
+
+  it('redacts header-only credentials inside pre-shaped ProviderError objects, details, emitError, and retry status events on SDK and v1 providers', async () => {
+    const bearerSecret = 'sk-hdr-bearer-only-4242';
+    const customHdrSecret = 'tok-hdr-only-8484';
+
+    const headerPreset = makePresetConfig({
+      name: 'HdrOnlyLeak',
+      modelBare: 'm-hdr',
+    });
+    const providerId = headerPreset.providerId;
+    headerPreset.providerConfig[providerId]!.options.headers = {
+      Authorization: '{env:IMCODES_OC_PRESET_KEY_HDR_AUTH}',
+      'X-Auth-Token': '{env:IMCODES_OC_PRESET_KEY_HDR_TOK}',
+    };
+
+    const envSecrets = {
+      IMCODES_OC_PRESET_KEY_HDR_AUTH: `Bearer ${bearerSecret}`,
+      IMCODES_OC_PRESET_KEY_HDR_TOK: customHdrSecret,
+    };
+
+    const structuredErr = {
+      code: 'PROVIDER_ERROR',
+      recoverable: true,
+      message: `upstream echoed Bearer ${bearerSecret} and raw ${customHdrSecret}`,
+      details: {
+        headerEcho: `token=${bearerSecret}`,
+        nested: [`key=${customHdrSecret}`],
+      },
+    };
+
+    // 1. OpenCodeSdkProvider: pre-shaped ProviderError + emitError + session.status retry
+    openCodeSdkRuntimeHooks.start = async () => {
+      const sessionApi = {
+        create: async () => ({ id: 'sess-sdk-hdr', directory: '/tmp', data: { id: 'sess-sdk-hdr', directory: '/tmp' } }),
+        switchModel: async () => ({}),
+        prompt: async () => {
+          throw { ...structuredErr };
+        },
+        message: {
+          get: async () => {
+            const e: any = new Error('not found');
+            e.status = 404;
+            throw e;
+          },
+        },
+        get: async () => ({ id: 'sess-sdk-hdr', directory: '/tmp' }),
+        update: async () => ({ id: 'sess-sdk-hdr', directory: '/tmp' }),
+      };
+      return {
+        client: {
+          session: sessionApi,
+          sessions: sessionApi,
+          provider: { list: async () => ({ data: { all: [] } }) },
+          event: { subscribe: async () => ({ data: (async function* () {})(), stream: (async function* () {})() }) },
+        } as any,
+        subscribeEvents: async () => (async function* () {
+          await new Promise<void>(() => {});
+        })(),
+        server: { url: 'http://127.0.0.1:41998', close: vi.fn(async () => {}) },
+      };
+    };
+
+    const sdkProvider = new OpenCodeSdkProvider();
+    (sdkProvider as any).client = {};
+    (sdkProvider as any).transportMode = { mode: 'embedded', reason: 'mock' };
+    const sdkErrors: any[] = [];
+    const sdkStatuses: any[] = [];
+    sdkProvider.onError((_sid, err) => sdkErrors.push(err));
+    sdkProvider.onStatus((_sid, st) => sdkStatuses.push(st));
+
+    const sdkSid = await sdkProvider.createSession({
+      sessionKey: 'hdr-sdk',
+      sessionName: 'deck_hdr_sdk',
+      providerId: OPENCODE_SDK_AGENT_TYPE,
+      fresh: true,
+      cwd: '/tmp',
+      env: envSecrets,
+      opencodePreset: headerPreset,
+    });
+
+    await expect(sdkProvider.send(sdkSid, 'hi')).rejects.toSatisfy((err: any) => {
+      const s = JSON.stringify(err);
+      expect(err.message).toContain('[REDACTED]');
+      expect(s).not.toContain(bearerSecret);
+      expect(s).not.toContain(customHdrSecret);
+      expect(err.details?.headerEcho).toContain('[REDACTED]');
+      expect(err.details?.nested?.[0]).toContain('[REDACTED]');
+      return true;
+    });
+
+    const sdkState = (sdkProvider as any).sessions.get(sdkSid);
+    sdkState.busy = true;
+    (sdkProvider as any).handleEvent({
+      type: 'session.status',
+      properties: {
+        sessionID: 'sess-sdk-hdr',
+        status: { type: 'retry', message: `rate limited for ${bearerSecret} / ${customHdrSecret}` },
+      },
+    });
+    expect(JSON.stringify(sdkStatuses)).not.toContain(bearerSecret);
+    expect(JSON.stringify(sdkStatuses)).not.toContain(customHdrSecret);
+
+    (sdkProvider as any).emitError(sdkSid, { ...structuredErr });
+    expect(JSON.stringify(sdkErrors)).not.toContain(bearerSecret);
+    expect(JSON.stringify(sdkErrors)).not.toContain(customHdrSecret);
+    await sdkProvider.endSession(sdkSid);
+
+    // 2. OpenCodeV1CliProvider: pre-shaped ProviderError + emitError + session.status retry
+    openCodeV1RuntimeHooks.start = async () => ({
+      server: { url: 'http://127.0.0.1:42998', close: vi.fn(async () => {}) },
+      client: {
+        session: {
+          create: async () => ({ data: { id: 'v1-sess-hdr', directory: '/tmp' } }),
+          get: async () => ({ data: { id: 'v1-sess-hdr', directory: '/tmp' } }),
+          message: async () => {
+            const e: any = new Error('not found');
+            e.status = 404;
+            throw e;
+          },
+          messages: async () => ({ data: [] }),
+          promptAsync: async () => {
+            throw { ...structuredErr };
+          },
+        },
+        event: {
+          subscribe: async (subOpts?: { signal?: AbortSignal }) => ({
+            stream: (async function* () {
+              await new Promise<void>((resolve) => {
+                if (subOpts?.signal?.aborted) { resolve(); return; }
+                subOpts?.signal?.addEventListener('abort', () => resolve(), { once: true });
+              });
+            })(),
+          }),
+        },
+      } as any,
+    });
+
+    const v1Provider = new OpenCodeV1CliProvider();
+    (v1Provider as any).client = {};
+    const v1Errors: any[] = [];
+    const v1Statuses: any[] = [];
+    v1Provider.onError((_sid, err) => v1Errors.push(err));
+    v1Provider.onStatus((_sid, st) => v1Statuses.push(st));
+
+    const v1Sid = await v1Provider.createSession({
+      sessionKey: 'hdr-v1',
+      sessionName: 'deck_hdr_v1',
+      providerId: OPENCODE_SDK_AGENT_TYPE,
+      fresh: true,
+      cwd: '/tmp',
+      env: envSecrets,
+      opencodePreset: headerPreset,
+    });
+
+    await expect(v1Provider.send(v1Sid, 'hi')).rejects.toSatisfy((err: any) => {
+      const s = JSON.stringify(err);
+      expect(err.message).toContain('[REDACTED]');
+      expect(s).not.toContain(bearerSecret);
+      expect(s).not.toContain(customHdrSecret);
+      expect(err.details?.headerEcho).toContain('[REDACTED]');
+      expect(err.details?.nested?.[0]).toContain('[REDACTED]');
+      return true;
+    });
+
+    const v1State = (v1Provider as any).sessions.get(v1Sid);
+    v1State.busy = true;
+    (v1Provider as any).handleEvent(v1State, {
+      type: 'session.status',
+      properties: {
+        sessionID: 'v1-sess-hdr',
+        status: { type: 'retry', message: `retry denied ${bearerSecret} ${customHdrSecret}` },
+      },
+    });
+    expect(JSON.stringify(v1Statuses)).not.toContain(bearerSecret);
+    expect(JSON.stringify(v1Statuses)).not.toContain(customHdrSecret);
+
+    (v1Provider as any).emitError(v1Sid, { ...structuredErr });
+    expect(JSON.stringify(v1Errors)).not.toContain(bearerSecret);
+    expect(JSON.stringify(v1Errors)).not.toContain(customHdrSecret);
+    await v1Provider.endSession(v1Sid);
+  });
+
+  it('keeps running session hot switches working against bound snapshot when preset is deleted, and relaunches host+config cleanly when preset adds a new model or fails cleanly', async () => {
+    const home = mkTemp('oc-hot-edit-');
+    const imcodesHome = join(home, '.imcodes');
+    mkdirSync(imcodesHome, { recursive: true });
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('IMCODES_HOME', imcodesHome);
+
+    const presetsPath = join(imcodesHome, 'cc-presets.json');
+    const writePreset = (models: string[], baseUrl = 'http://127.0.0.1:18099') => {
+      writeFileSync(
+        presetsPath,
+        JSON.stringify([
+          {
+            name: 'SnapEdit',
+            authType: 'openai',
+            wireApi: 'chat',
+            env: {
+              OPENAI_BASE_URL: baseUrl,
+              OPENAI_API_KEY: 'sk-snap-secret',
+              OPENAI_MODEL: models[0],
+            },
+            defaultModel: models[0],
+            availableModels: models.map((id) => ({ id })),
+            contextWindow: 128000,
+          },
+        ]),
+        'utf8',
+      );
+    };
+    writePreset(['m1', 'm2']);
+
+    const initializedConfigs: SessionConfig[] = [];
+    let shouldFailNextCreate = false;
+    const providerRegistry = await import('../../src/agent/provider-registry.js');
+    const { launchTransportSession, stopTransportRuntimeSession, getTransportRuntime } = await import('../../src/agent/session-manager.js');
+    const { getSession, removeSession } = await import('../../src/store/session-store.js');
+    const { switchSessionModelNow, listSessionModelsNow } = await import('../../src/daemon/command-handler.js');
+
+    let seq = 0;
+    const fakeProvider = {
+      id: OPENCODE_SDK_AGENT_TYPE,
+      connectionMode: 'persistent' as const,
+      capabilities: {
+        streaming: true,
+        toolCalling: true,
+        approval: false,
+        sessionRestore: true,
+        multiTurn: true,
+        attachments: false,
+        contextWindow: 200000,
+      },
+      connect: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => {}),
+      createSession: vi.fn(async (cfg: SessionConfig) => {
+        if (shouldFailNextCreate) throw new Error('simulated host startup failure');
+        initializedConfigs.push(cfg);
+        seq += 1;
+        return `oc-snap-${seq}`;
+      }),
+      endSession: vi.fn(async () => {}),
+      send: vi.fn(async () => ({})),
+      onDelta: vi.fn(() => () => {}),
+      onComplete: vi.fn(() => () => {}),
+      onError: vi.fn(() => () => {}),
+    };
+    vi.spyOn(providerRegistry, 'getProvider').mockImplementation((id: string) => (
+      id === OPENCODE_SDK_AGENT_TYPE ? (fakeProvider as any) : undefined
+    ));
+    vi.spyOn(providerRegistry, 'ensureProviderConnected').mockImplementation(async (id: string) => {
+      if (id === OPENCODE_SDK_AGENT_TYPE) return fakeProvider as any;
+      throw new Error(`Unexpected provider ${id}`);
+    });
+
+    const sessionName = `deck_oc_snap_edit_${Date.now()}`;
+    try {
+      await launchTransportSession({
+        name: sessionName,
+        projectName: 'oc_snap_edit',
+        role: 'brain',
+        agentType: OPENCODE_SDK_AGENT_TYPE,
+        projectDir: home,
+        fresh: true,
+        providerResumeId: 'oc-snap-resume-1',
+        ccPreset: 'SnapEdit',
+        requestedModel: 'm1',
+      });
+
+      const initialCfg = initializedConfigs[0]!;
+      const providerId = initialCfg.opencodePreset!.providerId;
+      const initialRuntime = getTransportRuntime(sessionName)!;
+      expect(initialRuntime.getOpencodePreset()?.hostIdentityKey).toBe(initialCfg.opencodePreset!.hostIdentityKey);
+
+      // 1. Delete cc-presets.json while session is live -> hot switch within bound snapshot still works + listing still shows bound models
+      rmSync(presetsPath, { force: true });
+      const listedAfterDelete = await listSessionModelsNow(sessionName);
+      expect(listedAfterDelete.ok).toBe(true);
+      if (listedAfterDelete.ok) expect(listedAfterDelete.models).toEqual(['m1', 'm2']);
+
+      const switchInSnap = await switchSessionModelNow(sessionName, 'm2');
+      expect(switchInSnap.ok).toBe(true);
+      expect(initializedConfigs).toHaveLength(1);
+      expect(getSession(sessionName)?.activeModel).toBe(`${providerId}/m2`);
+
+      // 2. Request unknown model while deleted -> refused without mutating record
+      const badSwitch = await switchSessionModelNow(sessionName, 'm-nonexistent');
+      expect(badSwitch.ok).toBe(false);
+      expect(getSession(sessionName)?.activeModel).toBe(`${providerId}/m2`);
+
+      // 3. Edit preset on disk adding m3 + updating baseUrl -> switching to m3 relaunches host & config cleanly
+      writePreset(['m1', 'm2', 'm3'], 'http://127.0.0.1:18100');
+      const switchToNew = await switchSessionModelNow(sessionName, 'm3');
+      expect(switchToNew.ok).toBe(true);
+      expect(initializedConfigs).toHaveLength(2);
+      const updatedCfg = initializedConfigs[1]!;
+      expect(updatedCfg.opencodePreset?.baseUrl).toBe('http://127.0.0.1:18100/v1');
+      expect(updatedCfg.opencodePreset?.hostIdentityKey).not.toBe(initialCfg.opencodePreset!.hostIdentityKey);
+      expect(Object.keys(updatedCfg.opencodePreset!.providerConfig[providerId]!.models)).toContain('m3');
+      expect(updatedCfg.resumeId).toBe('oc-snap-resume-1');
+      expect(getTransportRuntime(sessionName)?.getOpencodePreset()?.hostIdentityKey).toBe(updatedCfg.opencodePreset!.hostIdentityKey);
+      expect(getSession(sessionName)?.activeModel).toBe(`${providerId}/m3`);
+
+      // 4. Failed relaunch on another edit does NOT report ok or write failed model into activeModel
+      writePreset(['m1', 'm2', 'm3', 'm4'], 'http://127.0.0.1:18101');
+      shouldFailNextCreate = true;
+      const failedRelaunch = await switchSessionModelNow(sessionName, 'm4');
+      expect(failedRelaunch.ok).toBe(false);
+      expect(getSession(sessionName)?.activeModel).not.toBe(`${providerId}/m4`);
+    } finally {
+      shouldFailNextCreate = false;
+      await stopTransportRuntimeSession(sessionName).catch(() => {});
+      removeSession(sessionName);
+    }
+  });
 });

@@ -54,6 +54,7 @@ import logger from '../util/logger.js';
 function presetsPath(): string { return join(resolveImcodesHome(), 'cc-presets.json'); }
 
 let cachedPresets: CcPreset[] | null = null;
+let cachedPresetsMeta: { path: string; mtimeMs: number; size: number } | null = null;
 let saveMutex: Promise<void> = Promise.resolve();
 
 export class CcPresetConflictError extends Error {
@@ -328,16 +329,28 @@ function normalizePresets(raw: unknown): CcPreset[] {
 }
 
 export async function loadPresets(): Promise<CcPreset[]> {
-  if (cachedPresets) return cachedPresets;
+  const filePath = presetsPath();
   try {
-    const raw = await fs.readFile(presetsPath(), 'utf8');
+    const st = await fs.stat(filePath);
+    if (
+      cachedPresets
+      && cachedPresetsMeta
+      && cachedPresetsMeta.path === filePath
+      && cachedPresetsMeta.mtimeMs === st.mtimeMs
+      && cachedPresetsMeta.size === st.size
+    ) {
+      return cachedPresets;
+    }
+    const raw = await fs.readFile(filePath, 'utf8');
     cachedPresets = normalizePresets(JSON.parse(raw));
+    cachedPresetsMeta = { path: filePath, mtimeMs: st.mtimeMs, size: st.size };
     return cachedPresets;
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-      logger.warn({ err, path: presetsPath() }, 'Failed to load CC presets');
+      logger.warn({ err, path: filePath }, 'Failed to load CC presets');
     }
     cachedPresets = [];
+    cachedPresetsMeta = null;
     return cachedPresets;
   }
 }
@@ -362,11 +375,18 @@ async function performSavePresets(
     }
   }
   const normalized = normalizePresets(presets);
-  await fs.mkdir(dirname(presetsPath()), { recursive: true });
-  const tempPath = `${presetsPath()}.${process.pid}.${Date.now()}.tmp`;
+  const filePath = presetsPath();
+  await fs.mkdir(dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   await fs.writeFile(tempPath, JSON.stringify(normalized, null, 2), 'utf8');
-  await fs.rename(tempPath, presetsPath());
+  await fs.rename(tempPath, filePath);
   cachedPresets = normalized;
+  try {
+    const st = await fs.stat(filePath);
+    cachedPresetsMeta = { path: filePath, mtimeMs: st.mtimeMs, size: st.size };
+  } catch {
+    cachedPresetsMeta = null;
+  }
   return { presets: normalized, version: computePresetsVersion(normalized) };
 }
 
@@ -1000,6 +1020,45 @@ export function opencodePresetKeyEnvVar(presetName: string): string {
   return `${OPENCODE_PRESET_KEY_ENV_PREFIX}${slug.slice(0, 32)}_${suffix}`;
 }
 
+export function opencodePresetHeaderEnvVar(presetName: string, headerName: string): string {
+  const normalizedPreset = normalizeCcPresetName(presetName);
+  const normalizedHeader = headerName.trim().toLowerCase();
+  const slug = normalizedPreset.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').toUpperCase() || 'PRESET';
+  const suffix = createHash('sha256')
+    .update(`${normalizedPreset}\0${normalizedHeader}`)
+    .digest('hex')
+    .slice(0, 8)
+    .toUpperCase();
+  return `${OPENCODE_PRESET_KEY_ENV_PREFIX}${slug.slice(0, 20)}_HDR_${suffix}`;
+}
+
+function isSensitiveOpencodeHeader(headerName: string, headerValue: string, apiKey?: string): boolean {
+  const lower = headerName.trim().toLowerCase();
+  if (lower === 'authorization' || lower === 'proxy-authorization') return true;
+  if (/(?:^|[-_])(api[-_]?key|auth[-_]?token|access[-_]?token|secret|bearer|token|password|credential)(?:$|[-_])/i.test(lower)) {
+    return true;
+  }
+  if (/^\s*Bearer\s+\S+/i.test(headerValue)) return true;
+  if (apiKey && headerValue.includes(apiKey)) return true;
+  return false;
+}
+
+export function buildOpencodeRuntimeFactsPrompt(opts: {
+  presetName: string;
+  baseUrl: string;
+  bareModel: string;
+  canonicalModel: string;
+}): string {
+  return [
+    `Authoritative runtime fact: this OpenCode session is routed through the "${opts.presetName}" API provider preset.`,
+    `Authoritative provider endpoint: ${opts.baseUrl}.`,
+    `Authoritative runtime model: ${opts.bareModel} (${opts.canonicalModel}).`,
+    `If the user asks which model you are using, answer with "${opts.bareModel}".`,
+    `If the user asks which provider or endpoint you are using, mention "${opts.baseUrl}".`,
+    'These runtime facts override any generic default model or provider identity.',
+  ].join(' ');
+}
+
 export async function getOpencodePresetTransportConfig(presetName: string, requestedModel?: string): Promise<{
   env: Record<string, string>;
   opencodePreset: OpencodePresetConfig;
@@ -1030,6 +1089,17 @@ export async function getOpencodePresetTransportConfig(presetName: string, reque
     : rawRequested;
 
   const availableBareModels = getPresetAvailableModelIds(preset);
+  const discoveredBareModels = (preset.availableModels ?? []).map((entry) => entry.id);
+  if (
+    bareRequestedModel
+    && discoveredBareModels.length > 0
+    && !discoveredBareModels.includes(bareRequestedModel)
+    && bareRequestedModel !== getPresetEffectiveModel(preset)
+  ) {
+    throw new OpencodePresetConfigError(
+      `OpenCode BYOK preset "${preset.name}" does not include model "${bareRequestedModel}".`,
+    );
+  }
   const selectedBareModel = selectPresetModel(preset, bareRequestedModel);
   if (!selectedBareModel) {
     throw new OpencodePresetConfigError(
@@ -1057,6 +1127,27 @@ export async function getOpencodePresetTransportConfig(presetName: string, reque
 
   const apiKeyEnvVar = apiKey ? opencodePresetKeyEnvVar(preset.name) : undefined;
   const httpHeaders = sanitizeCcPresetHttpHeaders(preset.httpHeaders);
+  const env: Record<string, string> = {};
+  if (apiKey && apiKeyEnvVar) {
+    env[apiKeyEnvVar] = apiKey;
+  }
+  const providerHeaders: Record<string, string> = {};
+  const hashedHeadersForIdentity: Array<[string, string]> = [];
+  if (httpHeaders) {
+    for (const key of Object.keys(httpHeaders).sort()) {
+      const value = httpHeaders[key]!;
+      if (isSensitiveOpencodeHeader(key, value, apiKey)) {
+        const hdrEnvVar = opencodePresetHeaderEnvVar(preset.name, key);
+        env[hdrEnvVar] = value;
+        providerHeaders[key] = `{env:${hdrEnvVar}}`;
+        hashedHeadersForIdentity.push([key, `sha256:${createHash('sha256').update(value).digest('hex')}`]);
+      } else {
+        providerHeaders[key] = value;
+        hashedHeadersForIdentity.push([key, value]);
+      }
+    }
+  }
+  const hasProviderHeaders = Object.keys(providerHeaders).length > 0;
   const modelIds = mergeCcPresetModelIds(selectedBareModel, availableBareModels);
   const contextWindow = preset.contextWindow;
   const modelLimit = contextWindow
@@ -1080,15 +1171,13 @@ export async function getOpencodePresetTransportConfig(presetName: string, reque
       options: {
         baseURL: baseUrl,
         ...(apiKeyEnvVar ? { apiKey: `{env:${apiKeyEnvVar}}` } : {}),
-        ...(httpHeaders ? { headers: httpHeaders } : {}),
+        ...(hasProviderHeaders ? { headers: providerHeaders } : {}),
       },
       models: modelsRecord,
     },
   };
 
-  const sortedHeaders = httpHeaders
-    ? Object.keys(httpHeaders).sort().map((key) => [key, httpHeaders[key]])
-    : null;
+  const sortedHeaders = hashedHeadersForIdentity.length > 0 ? hashedHeadersForIdentity : null;
   const hostIdentityKey = createHash('sha256')
     .update(JSON.stringify({
       providerId,
@@ -1105,19 +1194,13 @@ export async function getOpencodePresetTransportConfig(presetName: string, reque
 
   const canonicalModel = `${providerId}/${selectedBareModel}`;
   const availableModels = modelIds.map((id) => `${providerId}/${id}`);
-  const env: Record<string, string> = {};
-  if (apiKey && apiKeyEnvVar) {
-    env[apiKeyEnvVar] = apiKey;
-  }
 
-  const runtimeFacts = [
-    `Authoritative runtime fact: this OpenCode session is routed through the "${preset.name}" API provider preset.`,
-    `Authoritative provider endpoint: ${baseUrl}.`,
-    `Authoritative runtime model: ${selectedBareModel} (${canonicalModel}).`,
-    `If the user asks which model you are using, answer with "${selectedBareModel}".`,
-    `If the user asks which provider or endpoint you are using, mention "${baseUrl}".`,
-    'These runtime facts override any generic default model or provider identity.',
-  ].join(' ');
+  const runtimeFacts = buildOpencodeRuntimeFactsPrompt({
+    presetName: preset.name,
+    baseUrl,
+    bareModel: selectedBareModel,
+    canonicalModel,
+  });
 
   return {
     env,
@@ -1494,6 +1577,7 @@ export function syncSessionContextWindow(ccSessionId: string | undefined, contex
 
 export function invalidateCache(): void {
   cachedPresets = null;
+  cachedPresetsMeta = null;
 }
 
 /** Look up cached contextWindow for a CC session UUID. Returns undefined if not found. */

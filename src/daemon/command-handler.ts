@@ -4786,6 +4786,8 @@ async function applyTransportModelSwitch(
       }
     }
     let effectiveModel = requestedModel;
+    let handledWithRelaunch = false;
+    let relaunchedRecord: SessionRecord | undefined;
     if (record.ccPreset) {
       if (agentType === 'deepseek-harness') {
         const { getDshPresetTransportConfig } = await import('./cc-presets.js');
@@ -4803,22 +4805,109 @@ async function applyTransportModelSwitch(
         presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
         if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
       } else if (agentType === OPENCODE_SDK_AGENT_TYPE) {
-        const { getOpencodePresetTransportConfig } = await import('./cc-presets.js');
-        const presetConfig = await getOpencodePresetTransportConfig(record.ccPreset, requestedModel);
-        if (presetConfig.model) effectiveModel = presetConfig.model;
-        presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
-        if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
+        const { buildOpencodeRuntimeFactsPrompt, getOpencodePresetTransportConfig } = await import('./cc-presets.js');
+        const boundPreset = transportRuntime?.getOpencodePreset?.();
+        let diskConfig: Awaited<ReturnType<typeof getOpencodePresetTransportConfig>> | null = null;
+        let diskError: unknown = null;
+        try {
+          diskConfig = await getOpencodePresetTransportConfig(record.ccPreset, requestedModel);
+        } catch (err) {
+          diskError = err;
+        }
+
+        if (boundPreset) {
+          const prefix = `${boundPreset.providerId}/`;
+          const bareRequested = requestedModel.startsWith(prefix)
+            ? requestedModel.slice(prefix.length).trim()
+            : requestedModel.trim();
+          const canonicalInBound = bareRequested ? `${prefix}${bareRequested}` : '';
+          const inBoundSnapshot = Boolean(canonicalInBound) && boundPreset.availableModels.includes(canonicalInBound);
+          const boundBareModels = boundPreset.availableModels.map((id) => (
+            id.startsWith(prefix) ? id.slice(prefix.length) : id
+          ));
+
+          if (diskConfig && (!inBoundSnapshot || diskConfig.opencodePreset.hostIdentityKey !== boundPreset.hostIdentityKey)) {
+            try {
+              await relaunchSessionWithSettings(record, { requestedModel: diskConfig.model });
+            } catch (err) {
+              const latestAfterFail = getSession(sessionName);
+              if (!latestAfterFail || (record.sessionInstanceId && latestAfterFail.sessionInstanceId !== record.sessionInstanceId)) {
+                return modelOwnerChanged(sessionName);
+              }
+              const detail = err instanceof Error ? err.message : String(err);
+              return refuse(
+                SESSION_MODEL_CONTROL_ERROR.MODEL_SWITCH_FAILED,
+                `Failed to apply updated OpenCode preset configuration for model ${requestedModel}: ${detail}`,
+                DAEMON_USER_NOTICE_CODE.SESSION_INLINE_ERROR,
+                undefined,
+                detail,
+              );
+            }
+            const relaunched = getSession(sessionName);
+            if (!relaunched || relaunched.activeModel !== diskConfig.model) {
+              return refuse(
+                SESSION_MODEL_CONTROL_ERROR.MODEL_SWITCH_FAILED,
+                `OpenCode session relaunched without applying model ${diskConfig.model}`,
+                DAEMON_USER_NOTICE_CODE.SESSION_INLINE_ERROR,
+              );
+            }
+            effectiveModel = diskConfig.model;
+            presetContextWindow = relaunched.presetContextWindow ?? diskConfig.contextWindow ?? presetContextWindow;
+            handledWithRelaunch = true;
+            relaunchedRecord = { ...relaunched, updatedAt: Date.now() };
+          } else if (inBoundSnapshot) {
+            effectiveModel = canonicalInBound;
+            presetContextWindow = boundPreset.contextWindow ?? presetContextWindow;
+            if (boundPreset.presetName && boundPreset.baseUrl) {
+              transportRuntime?.setSystemPrompt?.(buildOpencodeRuntimeFactsPrompt({
+                presetName: boundPreset.presetName,
+                baseUrl: boundPreset.baseUrl,
+                bareModel: bareRequested,
+                canonicalModel: effectiveModel,
+              }));
+            }
+          } else {
+            const msg = diskError instanceof Error && diskError.message
+              ? diskError.message
+              : `Unknown OpenCode preset model for active session: ${requestedModel}`;
+            return refuse(
+              SESSION_MODEL_CONTROL_ERROR.UNKNOWN_MODEL,
+              msg,
+              DAEMON_USER_NOTICE_CODE.UNKNOWN_MODEL,
+              boundBareModels,
+            );
+          }
+        } else {
+          if (!diskConfig) {
+            const msg = diskError instanceof Error && diskError.message
+              ? diskError.message
+              : `OpenCode BYOK preset "${record.ccPreset}" is unavailable`;
+            return refuse(
+              SESSION_MODEL_CONTROL_ERROR.UNKNOWN_MODEL,
+              msg,
+              DAEMON_USER_NOTICE_CODE.UNKNOWN_MODEL,
+              [],
+            );
+          }
+          effectiveModel = diskConfig.model;
+          presetContextWindow = diskConfig.contextWindow ?? presetContextWindow;
+          if (diskConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(diskConfig.systemPrompt);
+        }
       }
     }
-    transportRuntime?.setAgentId(effectiveModel);
-    nextRecord = {
-      ...record,
-      requestedModel: effectiveModel,
-      activeModel: effectiveModel,
-      modelDisplay: effectiveModel,
-      ...(presetContextWindow ? { presetContextWindow } : {}),
-      updatedAt: Date.now(),
-    };
+    if (!handledWithRelaunch) {
+      transportRuntime?.setAgentId(effectiveModel);
+      nextRecord = {
+        ...record,
+        requestedModel: effectiveModel,
+        activeModel: effectiveModel,
+        modelDisplay: effectiveModel,
+        ...(presetContextWindow ? { presetContextWindow } : {}),
+        updatedAt: Date.now(),
+      };
+    } else {
+      nextRecord = relaunchedRecord!;
+    }
     ({ contextWindow, contextWindowSource } = resolveModelSwitchContextWindow(
       record.ccPreset ? presetContextWindow : undefined,
       effectiveModel,
@@ -4999,16 +5088,26 @@ export async function listSessionModelsNow(sessionName: string): Promise<Session
     models: [] as TransportListModelsResult['models'],
     error: err instanceof Error ? err.message : String(err),
   }));
+  const boundOpencodePreset = agentType === OPENCODE_SDK_AGENT_TYPE && record.ccPreset
+    ? getTransportRuntime(sessionName)?.getOpencodePreset?.()
+    : undefined;
+  const listedModelIds = listed.models.length > 0
+    ? listed.models.map((model) => model.id)
+    : (boundOpencodePreset?.availableModels ?? []).map((id) => (
+        id.startsWith(`${boundOpencodePreset!.providerId}/`)
+          ? id.slice(boundOpencodePreset!.providerId.length + 1)
+          : id
+      ));
   const note = agentType === 'qoder-sdk'
     ? 'Qoder model switching is proof-gated in IM.codes v1'
-    : listed.error;
+    : (listedModelIds.length > 0 ? undefined : listed.error);
   return {
     ok: true,
     sessionName,
     agentType,
     ...(currentModel ? { currentModel } : {}),
     ...(record.effort ?? getDefaultThinkingLevel(agentType) ? { currentThinking: record.effort ?? getDefaultThinkingLevel(agentType) } : {}),
-    models: listed.models.map((model) => model.id),
+    models: listedModelIds,
     thinkingLevels: [...await resolveSupportedEffortLevels(record, agentType)],
     // Providers without a validated list take any id; this is their picker list.
     acceptsAnyModel: isGenericModelSwitchAgent(agentType),

@@ -121,8 +121,39 @@ export function redactSecretText(text: string, secrets: readonly (string | undef
   return out;
 }
 
+function redactSecretValue(
+  value: unknown,
+  secrets: readonly (string | undefined)[],
+  depth = 0,
+  seen = new WeakSet<object>(),
+): unknown {
+  if (typeof value === 'string') return redactSecretText(value, secrets);
+  if (value === null || typeof value !== 'object' || depth >= 6) return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSecretValue(item, secrets, depth + 1, seen));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = redactSecretValue(v, secrets, depth + 1, seen);
+  }
+  return out;
+}
+
+export function redactProviderError(error: ProviderError, secrets: readonly (string | undefined)[]): ProviderError {
+  const scrubbedMessage = redactSecretText(error.message, secrets);
+  const scrubbedDetails = error.details !== undefined ? redactSecretValue(error.details, secrets) : undefined;
+  return {
+    ...error,
+    message: scrubbedMessage,
+    ...(scrubbedDetails !== undefined ? { details: scrubbedDetails } : {}),
+  };
+}
+
 const SENSITIVE_PRESET_HEADER_NAMES = new Set([
   'authorization',
+  'proxy-authorization',
   'x-api-key',
   'api-key',
   'x-auth-token',
@@ -146,22 +177,28 @@ export function extractOpenCodePresetSecrets(
   preset?: OpencodePresetConfig,
 ): string[] {
   const secrets = new Set<string>();
+  const addSecretCandidate = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed || /^\{env:[^}]+\}$/.test(trimmed)) return;
+    secrets.add(raw);
+    secrets.add(trimmed);
+    const bearerMatch = trimmed.match(/^Bearer\s+(.+)$/i);
+    if (bearerMatch?.[1]?.trim()) secrets.add(bearerMatch[1].trim());
+  };
   if (env) {
     for (const [key, value] of Object.entries(env)) {
       if (key.startsWith(OPENCODE_PRESET_KEY_ENV_PREFIX) && typeof value === 'string' && value.trim()) {
-        secrets.add(value);
+        addSecretCandidate(value);
       }
     }
   }
   const headers = preset?.providerConfig?.[preset.providerId]?.options?.headers;
   if (headers) {
     for (const [headerName, headerVal] of Object.entries(headers)) {
-      if (!SENSITIVE_PRESET_HEADER_NAMES.has(headerName.toLowerCase())) continue;
-      const trimmed = headerVal.trim();
-      if (!trimmed) continue;
-      secrets.add(trimmed);
-      const bearerMatch = trimmed.match(/^Bearer\s+(.+)$/i);
-      if (bearerMatch?.[1]?.trim()) secrets.add(bearerMatch[1].trim());
+      const isNamedSensitive = SENSITIVE_PRESET_HEADER_NAMES.has(headerName.toLowerCase())
+        || /(?:^|[-_])(api[-_]?key|auth[-_]?token|access[-_]?token|secret|bearer|token|password|credential)(?:$|[-_])/i.test(headerName);
+      if (!isNamedSensitive && !/^\s*Bearer\s+\S+/i.test(headerVal)) continue;
+      addSecretCandidate(headerVal);
     }
   }
   return [...secrets];

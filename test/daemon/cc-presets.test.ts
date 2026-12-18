@@ -1928,5 +1928,74 @@ experimental_bearer_token = "sk-slash-1"
         'X-Safe-Header': 'good',
       });
     });
+
+    it('keeps credential httpHeaders values out of providerConfig JSON via env indirection even without primary apiKey', async () => {
+      const { savePresets, getOpencodePresetTransportConfig } = await import('../../src/daemon/cc-presets.js');
+      const { OPENCODE_PRESET_KEY_ENV_PREFIX } = await import('../../shared/cc-presets.js');
+
+      const hdrToken = 'sk-header-only-token-9988';
+      const hdrApiKey = 'sk-x-api-key-7766';
+      const hdrCustomSecret = 'tok-custom-5544';
+      await savePresets([
+        {
+          name: 'HeaderAuthOnly',
+          authType: 'openai',
+          wireApi: 'chat',
+          env: {
+            OPENAI_BASE_URL: 'https://hdr-only.example.com/v1',
+            OPENAI_MODEL: 'hdr-model',
+          },
+          httpHeaders: {
+            Authorization: `Bearer ${hdrToken}`,
+            'X-API-Key': hdrApiKey,
+            'X-Custom-Token': hdrCustomSecret,
+            'X-Custom-Tenant': 'tenant-visible',
+          },
+          defaultModel: 'hdr-model',
+        },
+      ]);
+
+      const cfg = await getOpencodePresetTransportConfig('HeaderAuthOnly');
+      const json = JSON.stringify(cfg.opencodePreset.providerConfig);
+      expect(json).not.toContain(hdrToken);
+      expect(json).not.toContain(hdrApiKey);
+      expect(json).not.toContain(hdrCustomSecret);
+      expect(json).toContain('tenant-visible');
+
+      const headers = cfg.opencodePreset.providerConfig[cfg.opencodePreset.providerId]?.options.headers ?? {};
+      expect(headers['X-Custom-Tenant']).toBe('tenant-visible');
+      expect(headers['Authorization']).toMatch(new RegExp(`^\\{env:${OPENCODE_PRESET_KEY_ENV_PREFIX}.+\\}$`));
+      expect(headers['X-API-Key']).toMatch(new RegExp(`^\\{env:${OPENCODE_PRESET_KEY_ENV_PREFIX}.+\\}$`));
+      expect(headers['X-Custom-Token']).toMatch(new RegExp(`^\\{env:${OPENCODE_PRESET_KEY_ENV_PREFIX}.+\\}$`));
+
+      const authVar = headers['Authorization']!.slice(5, -1);
+      const apiKeyVar = headers['X-API-Key']!.slice(5, -1);
+      const customVar = headers['X-Custom-Token']!.slice(5, -1);
+      expect(cfg.env[authVar]).toBe(`Bearer ${hdrToken}`);
+      expect(cfg.env[apiKeyVar]).toBe(hdrApiKey);
+      expect(cfg.env[customVar]).toBe(hdrCustomSecret);
+
+      // Rotating a sensitive header updates hostIdentityKey
+      await savePresets([
+        {
+          name: 'HeaderAuthOnly',
+          authType: 'openai',
+          wireApi: 'chat',
+          env: {
+            OPENAI_BASE_URL: 'https://hdr-only.example.com/v1',
+            OPENAI_MODEL: 'hdr-model',
+          },
+          httpHeaders: {
+            Authorization: `Bearer ${hdrToken}-rotated`,
+            'X-API-Key': hdrApiKey,
+            'X-Custom-Token': hdrCustomSecret,
+            'X-Custom-Tenant': 'tenant-visible',
+          },
+          defaultModel: 'hdr-model',
+        },
+      ]);
+      const rotated = await getOpencodePresetTransportConfig('HeaderAuthOnly');
+      expect(rotated.opencodePreset.hostIdentityKey).not.toBe(cfg.opencodePreset.hostIdentityKey);
+    });
   });
 });
