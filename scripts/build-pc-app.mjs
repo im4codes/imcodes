@@ -1288,6 +1288,7 @@ export function verifyPackagedMacosApp(
     requireNotarized = false,
     requireMlx = false,
     requireDaemonRuntime = false,
+    requireUniversalDaemonRuntime = true,
   } = {},
 ) {
   const absApp = resolve(appPath);
@@ -1358,6 +1359,9 @@ export function verifyPackagedMacosApp(
     execFn('codesign', ['--verify', '--strict', '--verbose=2', bundledMlxSpeech], { stdio: 'pipe' });
   }
   if (daemonRuntime?.nodePath) {
+    if (requireUniversalDaemonRuntime) {
+      assertUniversalMacosDaemonRuntimeBinaries(daemonRuntime.daemonRuntimeDir, { execFn });
+    }
     execFn('codesign', ['--verify', '--strict', '--verbose=2', daemonRuntime.nodePath], { stdio: 'pipe' });
     if (daemonRuntime.opencodeCli) {
       execFn('codesign', ['--verify', '--strict', '--verbose=2', daemonRuntime.opencodeCli], { stdio: 'pipe' });
@@ -2614,6 +2618,46 @@ function readMachOArchs(filePath, execFn = execFileSync) {
   return raw.split(/\s+/u).filter(Boolean);
 }
 
+const UNIVERSAL_MACOS_REQUIRED_ARCHS = Object.freeze(['arm64', 'x86_64']);
+
+/**
+ * Enforce that bundled macOS universal runtime executables (`bin/node` and, when
+ * present, `bin/opencode`) are genuine Mach-O binaries carrying both `arm64` and `x86_64` slices.
+ */
+export function assertUniversalMacosDaemonRuntimeBinaries(runtimeDir, { execFn = execFileSync } = {}) {
+  const absDir = resolve(runtimeDir);
+  const targets = [
+    { relPath: 'bin/node', required: true },
+    { relPath: 'bin/opencode', required: false },
+  ];
+  const verified = {};
+  for (const target of targets) {
+    const binPath = join(absDir, ...target.relPath.split('/'));
+    if (!existsSync(binPath)) {
+      if (target.required) {
+        throw new Error(`Bundled macOS universal binary missing at ${binPath}`);
+      }
+      continue;
+    }
+    const info = inspectRegularFile(binPath);
+    if (!info.isFile || info.size === 0) {
+      throw new Error(`Bundled macOS universal binary is invalid or empty at ${binPath}`);
+    }
+    if (!isMachOBinaryHeader(binPath)) {
+      throw new Error(`Bundled macOS universal binary ${target.relPath} is not a Mach-O executable at ${binPath}`);
+    }
+    const archs = readMachOArchs(binPath, execFn);
+    const missing = UNIVERSAL_MACOS_REQUIRED_ARCHS.filter((arch) => !archs.includes(arch));
+    if (missing.length > 0) {
+      throw new Error(
+        `Bundled macOS universal binary ${target.relPath} is missing required architecture(s) [${missing.join(', ')}]; found [${archs.join(', ')}]`,
+      );
+    }
+    verified[target.relPath] = archs;
+  }
+  return verified;
+}
+
 function mergeMachOBinaryWithLipo(dstChild, srcChild, { execFn = execFileSync } = {}) {
   const dstArchs = readMachOArchs(dstChild, execFn);
   const srcArchs = readMachOArchs(srcChild, execFn);
@@ -2711,6 +2755,9 @@ export function mergeUniversalMacosDaemonRuntime({
   };
   walk(absX64, '');
 
+  // Enforce universal arm64 + x86_64 slices before signing so identical/single-arch inputs cannot slip through.
+  assertUniversalMacosDaemonRuntimeBinaries(absOut, { execFn });
+
   // Sign every embedded Mach-O inside-out (package addons/dylibs/spawn-helper first, bin/opencode and bin/node last with entitlements).
   for (const machOFile of collectDaemonRuntimeMachOFiles(join(absOut, 'package'), absOut)) {
     signMergedMacosMachO(machOFile, { requireSign, execFn, env });
@@ -2776,6 +2823,9 @@ function ensureBuiltDaemonRuntime(opts, deps = {}) {
       });
     }
     validateDaemonRuntimeLayout(opts.daemonRuntimeDir, opts.platform);
+    if (opts.platform === 'darwin' && opts.arch === 'universal') {
+      assertUniversalMacosDaemonRuntimeBinaries(opts.daemonRuntimeDir, { execFn });
+    }
     return opts.daemonRuntimeDir;
   }
 
@@ -2830,6 +2880,7 @@ export async function runBuildPcApp(opts, deps = {}) {
         requireNotarized: opts.requireNotarize,
         requireMlx: requireMlxForBuild,
         requireDaemonRuntime: Boolean(opts.requireDaemonRuntime),
+        requireUniversalDaemonRuntime: opts.arch === 'universal',
       });
     }
     if (opts.platform === 'linux') {
@@ -2974,6 +3025,7 @@ export async function runBuildPcApp(opts, deps = {}) {
       requireNotarized: opts.requireNotarize,
       requireMlx: requireMlxForBuild,
       requireDaemonRuntime: Boolean(opts.requireDaemonRuntime || staged.daemonRuntimeDir),
+      requireUniversalDaemonRuntime: opts.arch === 'universal',
     });
     const buildPkgFn = deps.buildMacosPkgFn ?? buildMacosPcAppPkg;
     const isRealDarwinHost = process.platform === 'darwin';

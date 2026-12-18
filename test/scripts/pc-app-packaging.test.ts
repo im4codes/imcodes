@@ -54,6 +54,7 @@ import {
 // @ts-expect-error ESM script module
 import {
   assertBundledDaemonRuntimeLayout,
+  assertUniversalMacosDaemonRuntimeBinaries,
   buildLinuxSpeechHelper,
   buildMacosPcAppPkg,
   buildMacosSpeechHelper,
@@ -3258,6 +3259,7 @@ exit 0
     writeFileSync(join(armDir, 'bin', 'node'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x01]), { mode: 0o755 });
     writeFileSync(join(x64Dir, 'bin', 'node'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x02]), { mode: 0o755 });
     const uniCalls: Array<{ cmd: string; args: string[] }> = [];
+    const uniFatPaths = new Set<string>();
     const mergedUniDir = mergeUniversalMacosDaemonRuntime({
       arm64Dir: armDir,
       x64Dir,
@@ -3265,11 +3267,14 @@ exit 0
       execFn: (cmd: string, args: string[]) => {
         uniCalls.push({ cmd, args });
         if (cmd === 'lipo' && args[0] === '-archs') {
+          if (uniFatPaths.has(args[1]!)) return 'arm64 x86_64\n';
           return args[1] === join(work, 'uni-merged', 'bin', 'node') ? 'arm64\n' : 'x86_64\n';
         }
         if (cmd === 'lipo' && args[0] === '-create') {
           const outIdx = args.indexOf('-output');
-          writeFileSync(args[outIdx + 1]!, Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00]), { mode: 0o755 });
+          const tmpOut = args[outIdx + 1]!;
+          writeFileSync(tmpOut, Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00]), { mode: 0o755 });
+          uniFatPaths.add(tmpOut.replace(/\.universal\.tmp$/u, ''));
         }
         return Buffer.alloc(0);
       },
@@ -3699,11 +3704,13 @@ exit 0
     createMacStage(armDir, 'arm64');
     createMacStage(x64Dir, 'x64');
 
+    const fatMergedTargets = new Set<string>();
     const makeLipoExec = (calls: string[][]) => (cmd: string, args: string[]) => {
       if (cmd === 'lipo') {
         calls.push(args);
         if (args[0] === '-archs') {
           const target = args[1]!;
+          if (fatMergedTargets.has(target)) return 'arm64 x86_64\n';
           if (target.endsWith('fsevents.node')) return 'arm64 x86_64\n';
           if (target.endsWith('partial.node')) {
             return target.startsWith(x64Dir) ? 'arm64 x86_64\n' : 'arm64\n';
@@ -3716,6 +3723,9 @@ exit 0
         if (args[0] === '-thin' || args[0] === '-create') {
           const outPath = args[args.indexOf('-output') + 1]!;
           writeFileSync(outPath, Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x99]), { mode: 0o755 });
+          if (args[0] === '-create') {
+            fatMergedTargets.add(outPath.replace(/\.universal\.tmp$/u, ''));
+          }
         }
       }
       return Buffer.alloc(0);
@@ -3837,7 +3847,7 @@ exit 0
     verifyPackagedMacosApp(appPath, {
       requireDaemonRuntime: true,
       execFn: (cmd: string, args: string[]) => {
-        if (cmd === '/usr/bin/lipo') return 'arm64 x86_64\n';
+        if (cmd.endsWith('lipo')) return 'arm64 x86_64\n';
         if (cmd === '/usr/bin/otool') {
           return `${join(resDir, 'bin', 'tmux')}:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)\n`;
         }
@@ -4088,7 +4098,7 @@ exit 0
     expect(liveEdge.bundledArtifactsSha256).not.toBe(fetchedEdge.bundledArtifactsSha256);
   });
 
-  it('merges universal macOS bin/opencode with lipo+codesign, configures nested mac.binaries, and verifies layout/codesign', () => {
+  it('merges universal macOS bin/opencode with lipo+codesign, configures nested mac.binaries, and verifies layout/codesign', async () => {
     const work = mkdtempSync(join(tmpdir(), 'imcodes-pcapp-oc-'));
     tempDirs.push(work);
 
@@ -4108,6 +4118,7 @@ exit 0
     const x64Dir = makeMacRuntime(join(work, 'x64'), 2, true);
     const outDir = join(work, 'universal');
     const calls: Array<{ cmd: string; args: string[] }> = [];
+    const fatPaths = new Set<string>();
 
     mergeUniversalMacosDaemonRuntime({
       arm64Dir: armDir,
@@ -4118,11 +4129,15 @@ exit 0
       execFn: (cmd: string, args: string[]) => {
         calls.push({ cmd, args });
         if (cmd === 'lipo' && args[0] === '-archs') {
-          return String(args[1]).startsWith(outDir) ? 'arm64\n' : 'x86_64\n';
+          const target = String(args[1]);
+          if (fatPaths.has(target)) return 'arm64 x86_64\n';
+          return target.startsWith(outDir) ? 'arm64\n' : 'x86_64\n';
         }
         if (cmd === 'lipo' && args[0] === '-create') {
           const outIdx = args.indexOf('-output');
-          writeFileSync(args[outIdx + 1]!, Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00]), { mode: 0o755 });
+          const tmpOut = args[outIdx + 1]!;
+          writeFileSync(tmpOut, Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00]), { mode: 0o755 });
+          fatPaths.add(tmpOut.replace(/\.universal\.tmp$/u, ''));
         }
         return Buffer.alloc(0);
       },
@@ -4135,6 +4150,108 @@ exit 0
     expect(calls.some((c) => c.cmd === 'lipo' && c.args[0] === '-create' && c.args.includes(mergedOpencode))).toBe(true);
     expect(calls.some((c) => c.cmd === 'codesign' && c.args.includes('--options') && c.args.includes('runtime') && c.args.includes(mergedOpencode))).toBe(true);
     expect(calls.some((c) => c.cmd === 'codesign' && c.args.includes('--options') && c.args.includes('runtime') && c.args.includes(mergedNode))).toBe(true);
+
+    // P0 counterexample: identical/single-arch thin bin/opencode in both slices MUST fail closed before signing
+    const sameArmSliceDir1 = makeMacRuntime(join(work, 'same-slice-arm'), 1, false);
+    const sameArmSliceDir2 = makeMacRuntime(join(work, 'same-slice-x64'), 2, false);
+    const thinArmOpencode = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x11]);
+    writeFileSync(join(sameArmSliceDir1, 'bin', 'opencode'), thinArmOpencode, { mode: 0o755 });
+    writeFileSync(join(sameArmSliceDir2, 'bin', 'opencode'), thinArmOpencode, { mode: 0o755 });
+    const thinFailCalls: Array<{ cmd: string; args: string[] }> = [];
+    const thinFailFatPaths = new Set<string>();
+    expect(() =>
+      mergeUniversalMacosDaemonRuntime({
+        arm64Dir: sameArmSliceDir1,
+        x64Dir: sameArmSliceDir2,
+        outDir: join(work, 'universal-thin-reject'),
+        requireSign: true,
+        env: { IMCODES_MACOS_SIGNING_IDENTITY: 'b'.repeat(40) },
+        execFn: (cmd: string, args: string[]) => {
+          thinFailCalls.push({ cmd, args });
+          if (cmd === 'lipo' && args[0] === '-archs') {
+            const target = String(args[1]);
+            if (target.endsWith(join('bin', 'opencode'))) return 'arm64\n';
+            if (thinFailFatPaths.has(target)) return 'arm64 x86_64\n';
+            return target.startsWith(sameArmSliceDir2) ? 'x86_64\n' : 'arm64\n';
+          }
+          if (cmd === 'lipo' && args[0] === '-create') {
+            const tmpOut = args[args.indexOf('-output') + 1]!;
+            writeFileSync(tmpOut, Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00]), { mode: 0o755 });
+            thinFailFatPaths.add(tmpOut.replace(/\.universal\.tmp$/u, ''));
+          }
+          return Buffer.alloc(0);
+        },
+      }),
+    ).toThrow(/bin\/opencode is missing required architecture\(s\) \[x86_64\]; found \[arm64\]/);
+    expect(thinFailCalls.some((c) => c.cmd === 'codesign')).toBe(false);
+
+    // Pre-merged fat inputs containing both [arm64, x86_64] in bin/opencode & bin/node pass without redundant lipo -create
+    const preFatDir1 = makeMacRuntime(join(work, 'prefat-1'), 1, true);
+    const preFatDir2 = makeMacRuntime(join(work, 'prefat-2'), 2, true);
+    const alreadyFatBytes = Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x42]);
+    writeFileSync(join(preFatDir1, 'bin', 'opencode'), alreadyFatBytes, { mode: 0o755 });
+    writeFileSync(join(preFatDir2, 'bin', 'opencode'), alreadyFatBytes, { mode: 0o755 });
+    const preFatCalls: Array<{ cmd: string; args: string[] }> = [];
+    const preFatOut = join(work, 'universal-prefat');
+    const preFatMerged = new Set<string>();
+    mergeUniversalMacosDaemonRuntime({
+      arm64Dir: preFatDir1,
+      x64Dir: preFatDir2,
+      outDir: preFatOut,
+      requireSign: true,
+      env: { IMCODES_MACOS_SIGNING_IDENTITY: 'b'.repeat(40) },
+      execFn: (cmd: string, args: string[]) => {
+        preFatCalls.push({ cmd, args });
+        if (cmd === 'lipo' && args[0] === '-archs') {
+          const target = String(args[1]);
+          if (target.endsWith(join('bin', 'opencode')) || preFatMerged.has(target)) return 'arm64 x86_64\n';
+          return target.startsWith(preFatOut) ? 'arm64\n' : 'x86_64\n';
+        }
+        if (cmd === 'lipo' && args[0] === '-create') {
+          const tmpOut = args[args.indexOf('-output') + 1]!;
+          writeFileSync(tmpOut, Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00]), { mode: 0o755 });
+          preFatMerged.add(tmpOut.replace(/\.universal\.tmp$/u, ''));
+        }
+        return Buffer.alloc(0);
+      },
+    });
+    expect(preFatCalls.some((c) => c.cmd === 'lipo' && c.args[0] === '-create' && c.args.includes(join(preFatOut, 'bin', 'opencode')))).toBe(false);
+    expect(preFatCalls.some((c) => c.cmd === 'codesign' && c.args.includes(join(preFatOut, 'bin', 'opencode')))).toBe(true);
+
+    // Prebuilt universal runtime validation rejects single-arch bin/opencode & non-Mach-O scripts
+    expect(() =>
+      assertUniversalMacosDaemonRuntimeBinaries(sameArmSliceDir1, {
+        execFn: (_cmd: string, args: string[]) => (String(args[1]).endsWith(join('bin', 'node')) ? 'arm64 x86_64\n' : 'arm64\n'),
+      }),
+    ).toThrow(/bin\/opencode is missing required architecture\(s\) \[x86_64\]/);
+    const dummyNodeExe = join(work, 'prebuilt-node-exe');
+    const dummyTmuxDir = join(work, 'prebuilt-tmux');
+    writeFileSync(dummyNodeExe, '#!/bin/sh\n', { mode: 0o755 });
+    mkdirSync(dummyTmuxDir, { recursive: true });
+    await expect(
+      runBuildPcApp(
+        {
+          platform: 'darwin',
+          arch: 'universal',
+          daemonRuntimeDir: sameArmSliceDir1,
+          stageDir: join(work, 'prebuilt-stage'),
+          outDir: join(work, 'prebuilt-out'),
+          nodeExe: dummyNodeExe,
+          tmuxDir: dummyTmuxDir,
+          skipBuild: true,
+        },
+        {
+          platform: 'darwin',
+          execFn: (cmd: string, args: string[]) => {
+            if (cmd === 'lipo' && args[0] === '-archs') {
+              return String(args[1]).endsWith(join('bin', 'node')) ? 'arm64 x86_64\n' : 'arm64\n';
+            }
+            return Buffer.alloc(0);
+          },
+          env: {},
+        },
+      ),
+    ).rejects.toThrow(/bin\/opencode is missing required architecture\(s\) \[x86_64\]/);
 
     // Asymmetric presence between arm64 and x64 slices fails closed
     const armNoOc = makeMacRuntime(join(work, 'arm64-no-oc'), 1, false);
@@ -4205,5 +4322,24 @@ exit 0
     });
     expect(verifiedApp.daemonRuntime?.opencodeCli).toBe(join(resourcesDir, 'daemon-runtime', 'bin', 'opencode'));
     expect(verifyCalls.some((c) => c.cmd === 'codesign' && c.args.includes('--verify') && c.args.includes(join(resourcesDir, 'daemon-runtime', 'bin', 'opencode')))).toBe(true);
+    expect(verifyCalls.some((c) => c.cmd === 'lipo' && c.args[0] === '-archs' && c.args[1] === join(resourcesDir, 'daemon-runtime', 'bin', 'opencode'))).toBe(true);
+
+    // verifyPackagedMacosApp rejects packaged universal .app when bin/opencode is missing x86_64 slice
+    expect(() =>
+      verifyPackagedMacosApp(appPath, {
+        requireDaemonRuntime: true,
+        execFn: (cmd: string, args: string[]) => {
+          if (cmd === 'lipo' && String(args[1]).endsWith(join('bin', 'opencode'))) return 'arm64\n';
+          if (cmd.endsWith('lipo')) return 'arm64 x86_64\n';
+          if (cmd.endsWith('codesign')) return '';
+          if (cmd.endsWith('otool')) {
+            return `${args[args.length - 1]}:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1319.0.0)\n`;
+          }
+          if (args[0] === '--version') return '0.1.2\n';
+          if (args[0] === 'bind' && args[1] === '--help') return 'Usage: imcodes bind\n';
+          return '';
+        },
+      }),
+    ).toThrow(/bin\/opencode is missing required architecture\(s\) \[x86_64\]/);
   });
 });
