@@ -1409,6 +1409,67 @@ fn set_unix_mode_if_non_symlink(path: &Path, mode: u32) {
     }
 }
 
+#[cfg(unix)]
+fn is_forbidden_system_dir(path: &Path) -> bool {
+    const FORBIDDEN_PATHS: &[&str] = &[
+        "/",
+        "/etc",
+        "/private",
+        "/private/etc",
+        "/var",
+        "/private/var",
+        "/tmp",
+        "/private/tmp",
+        "/Library",
+        "/Library/Application Support",
+        "/Users",
+        "/System",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/opt",
+        "/root",
+        "/home",
+        "/Volumes",
+        "/Applications",
+    ];
+    FORBIDDEN_PATHS.iter().any(|p| path == Path::new(p))
+}
+
+#[cfg(unix)]
+fn is_safe_macos_state_parent_candidate(parent: &Path) -> bool {
+    if parent.as_os_str().is_empty() || is_forbidden_system_dir(parent) {
+        return false;
+    }
+    let Some(name) = parent.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !matches!(name, "imcodes" | ".imcodes" | "IM.codes") {
+        return false;
+    }
+    if let Ok(canon) = fs::canonicalize(parent) {
+        if is_forbidden_system_dir(&canon) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn ensure_trusted_owned_dir_0755(dir: &Path, euid: u32) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && meta.uid() == euid
+            && (meta.mode() & 0o022) == 0
+            && (meta.mode() & 0o777) != 0o755
+        {
+            set_unix_mode_if_non_symlink(dir, 0o755);
+        }
+    }
+}
+
 fn ensure_macos_store_permissions(
     state_dir: &Path,
     store_root: &Path,
@@ -1417,17 +1478,13 @@ fn ensure_macos_store_permissions(
 ) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         let euid = unsafe { libc::geteuid() };
-        if let Ok(meta) = fs::symlink_metadata(state_dir) {
-            if !meta.file_type().is_symlink()
-                && meta.is_dir()
-                && meta.uid() == euid
-                && (meta.mode() & 0o022) == 0
-            {
-                set_unix_mode_if_non_symlink(state_dir, 0o755);
+        if let Some(state_parent) = state_dir.parent() {
+            if is_safe_macos_state_parent_candidate(state_parent) {
+                ensure_trusted_owned_dir_0755(state_parent, euid);
             }
         }
+        ensure_trusted_owned_dir_0755(state_dir, euid);
     }
     #[cfg(not(unix))]
     let _ = state_dir;
@@ -6435,6 +6492,101 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_store_permissions_upgrade_0700_imcodes_parent_and_reject_unsafe_parents() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("rd_parent_perms_{}", Uuid::new_v4()));
+        let imcodes_parent = root.join("imcodes");
+        let state_dir = imcodes_parent.join("node");
+        let store_root = state_dir
+            .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+            .join("darwin-arm64");
+        let releases_dir = store_root.join("releases");
+        let rel_dir = releases_dir.join("sha256-test");
+        fs::create_dir_all(&rel_dir).unwrap();
+        fs::set_permissions(&imcodes_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cred_file = state_dir.join("credential.json");
+        atomic_write_bytes(&cred_file, b"{}", false).unwrap();
+
+        ensure_macos_store_permissions(&state_dir, &store_root, &releases_dir, Some(&rel_dir));
+
+        assert_eq!(
+            fs::metadata(&imcodes_parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&cred_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // System-named parent dir (e.g. "etc") and explicit system paths must never be modified.
+        let etc_parent = root.join("etc");
+        let etc_state_dir = etc_parent.join("node");
+        let etc_store = etc_state_dir
+            .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+            .join("darwin-arm64");
+        let etc_releases = etc_store.join("releases");
+        fs::create_dir_all(&etc_releases).unwrap();
+        fs::set_permissions(&etc_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&etc_state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        ensure_macos_store_permissions(&etc_state_dir, &etc_store, &etc_releases, None);
+
+        assert_eq!(
+            fs::metadata(&etc_parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&etc_state_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(!is_safe_macos_state_parent_candidate(Path::new("/")));
+        assert!(!is_safe_macos_state_parent_candidate(Path::new("/etc")));
+        assert!(!is_safe_macos_state_parent_candidate(Path::new("/private/etc")));
+        assert!(!is_safe_macos_state_parent_candidate(Path::new("/tmp")));
+        assert!(!is_safe_macos_state_parent_candidate(Path::new("/Users")));
+
+        // Group/world-writable parent must not be modified.
+        fs::set_permissions(&imcodes_parent, fs::Permissions::from_mode(0o775)).unwrap();
+        ensure_macos_store_permissions(&state_dir, &store_root, &releases_dir, Some(&rel_dir));
+        assert_eq!(
+            fs::metadata(&imcodes_parent).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+
+        // Symlink parent named "imcodes" must be rejected and target left untouched.
+        let real_target = root.join("target_0700");
+        let sym_root = root.join("sym_case");
+        fs::create_dir_all(real_target.join("node")).unwrap();
+        fs::create_dir_all(&sym_root).unwrap();
+        let sym_imcodes = sym_root.join("imcodes");
+        symlink(&real_target, &sym_imcodes).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o700)).unwrap();
+        let sym_state = sym_imcodes.join("node");
+        let sym_store = sym_state
+            .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+            .join("darwin-arm64");
+        let sym_releases = sym_store.join("releases");
+        fs::create_dir_all(&sym_releases).unwrap();
+
+        ensure_macos_store_permissions(&sym_state, &sym_store, &sym_releases, None);
+
+        assert_eq!(
+            fs::metadata(&real_target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
