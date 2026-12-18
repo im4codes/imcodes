@@ -879,6 +879,14 @@ describe('opencode BYOK preset integration & isolation', () => {
       IMCODES_OC_PRESET_KEY_HDR_TOK: customHdrSecret,
     };
 
+    const sharedSibling = { siblingSecret: bearerSecret };
+    const cyclicNode: Record<string, unknown> = { label: 'root' };
+    cyclicNode.self = cyclicNode;
+    cyclicNode.leak = `cycle=${customHdrSecret}`;
+    let deepNested: Record<string, unknown> = { deepSecret: bearerSecret, [customHdrSecret]: 'secret-in-key' };
+    for (let i = 0; i < 16; i += 1) {
+      deepNested = { level: i, child: deepNested };
+    }
     const structuredErr = {
       code: 'PROVIDER_ERROR',
       recoverable: true,
@@ -886,6 +894,12 @@ describe('opencode BYOK preset integration & isolation', () => {
       details: {
         headerEcho: `token=${bearerSecret}`,
         nested: [`key=${customHdrSecret}`],
+        sharedA: sharedSibling,
+        sharedB: sharedSibling,
+        cyclic: cyclicNode,
+        deep: deepNested,
+        cause: new Error(`inner cause ${bearerSecret} ${customHdrSecret}`),
+        [bearerSecret]: 'dynamic-key-value',
       },
     };
 
@@ -946,6 +960,10 @@ describe('opencode BYOK preset integration & isolation', () => {
       expect(s).not.toContain(customHdrSecret);
       expect(err.details?.headerEcho).toContain('[REDACTED]');
       expect(err.details?.nested?.[0]).toContain('[REDACTED]');
+      expect(err.details?.sharedA?.siblingSecret).toContain('[REDACTED]');
+      expect(err.details?.sharedB?.siblingSecret).toContain('[REDACTED]');
+      expect(err.details?.cyclic?.self).toBe('[Circular]');
+      expect(err.details?.cause?.message).toContain('[REDACTED]');
       return true;
     });
 
@@ -1020,6 +1038,10 @@ describe('opencode BYOK preset integration & isolation', () => {
       expect(s).not.toContain(customHdrSecret);
       expect(err.details?.headerEcho).toContain('[REDACTED]');
       expect(err.details?.nested?.[0]).toContain('[REDACTED]');
+      expect(err.details?.sharedA?.siblingSecret).toContain('[REDACTED]');
+      expect(err.details?.sharedB?.siblingSecret).toContain('[REDACTED]');
+      expect(err.details?.cyclic?.self).toBe('[Circular]');
+      expect(err.details?.cause?.message).toContain('[REDACTED]');
       return true;
     });
 
@@ -1041,7 +1063,7 @@ describe('opencode BYOK preset integration & isolation', () => {
     await v1Provider.endSession(v1Sid);
   });
 
-  it('keeps running session hot switches working against bound snapshot when preset is deleted, and relaunches host+config cleanly when preset adds a new model or fails cleanly', async () => {
+  it('keeps running session hot switches working against bound snapshot when preset is deleted, and refuses edited out-of-snapshot switches without destroying the live runtime until explicit restart', async () => {
     const home = mkTemp('oc-hot-edit-');
     const imcodesHome = join(home, '.imcodes');
     mkdirSync(imcodesHome, { recursive: true });
@@ -1074,9 +1096,10 @@ describe('opencode BYOK preset integration & isolation', () => {
     writePreset(['m1', 'm2']);
 
     const initializedConfigs: SessionConfig[] = [];
-    let shouldFailNextCreate = false;
+    const sentMessages: string[] = [];
+    const endCalls: string[] = [];
     const providerRegistry = await import('../../src/agent/provider-registry.js');
-    const { launchTransportSession, stopTransportRuntimeSession, getTransportRuntime } = await import('../../src/agent/session-manager.js');
+    const { launchTransportSession, stopTransportRuntimeSession, getTransportRuntime, relaunchSessionWithSettings } = await import('../../src/agent/session-manager.js');
     const { getSession, removeSession } = await import('../../src/store/session-store.js');
     const { switchSessionModelNow, listSessionModelsNow } = await import('../../src/daemon/command-handler.js');
 
@@ -1096,13 +1119,17 @@ describe('opencode BYOK preset integration & isolation', () => {
       connect: vi.fn(async () => {}),
       disconnect: vi.fn(async () => {}),
       createSession: vi.fn(async (cfg: SessionConfig) => {
-        if (shouldFailNextCreate) throw new Error('simulated host startup failure');
         initializedConfigs.push(cfg);
         seq += 1;
         return `oc-snap-${seq}`;
       }),
-      endSession: vi.fn(async () => {}),
-      send: vi.fn(async () => ({})),
+      endSession: vi.fn(async (sid: string) => {
+        endCalls.push(sid);
+      }),
+      send: vi.fn(async (_sid: string, payload: unknown) => {
+        sentMessages.push(typeof payload === 'string' ? payload : JSON.stringify(payload));
+        return {};
+      }),
       onDelta: vi.fn(() => () => {}),
       onComplete: vi.fn(() => () => {}),
       onError: vi.fn(() => () => {}),
@@ -1150,27 +1177,32 @@ describe('opencode BYOK preset integration & isolation', () => {
       expect(badSwitch.ok).toBe(false);
       expect(getSession(sessionName)?.activeModel).toBe(`${providerId}/m2`);
 
-      // 3. Edit preset on disk adding m3 + updating baseUrl -> switching to m3 relaunches host & config cleanly
+      // 3. Edit preset on disk adding m3 + updating baseUrl -> hot switch to m3 refuses cleanly asking for restart
+      // AND leaves the existing runtime, providerSessionId, and activeModel intact so turns still run on m2!
       writePreset(['m1', 'm2', 'm3'], 'http://127.0.0.1:18100');
-      const switchToNew = await switchSessionModelNow(sessionName, 'm3');
-      expect(switchToNew.ok).toBe(true);
+      const blockedEditSwitch = await switchSessionModelNow(sessionName, 'm3');
+      expect(blockedEditSwitch.ok).toBe(false);
+      expect(blockedEditSwitch.error).toContain('restart');
+      expect(endCalls).toEqual([]);
+      expect(getTransportRuntime(sessionName)).toBe(initialRuntime);
+      expect(getSession(sessionName)?.providerSessionId).toBe('oc-snap-1');
+      expect(getSession(sessionName)?.activeModel).toBe(`${providerId}/m2`);
+
+      // Verify existing runtime still accepts a turn after the refused edited-preset switch
+      await fakeProvider.send('oc-snap-1', 'still alive after refused switch');
+      expect(sentMessages).toEqual(['still alive after refused switch']);
+
+      // 4. Explicit restart applies the updated preset (new hostIdentityKey, new baseUrl, m3 in providerConfig)
+      const recordBeforeRestart = getSession(sessionName)!;
+      await relaunchSessionWithSettings(recordBeforeRestart, { requestedModel: 'm3' });
       expect(initializedConfigs).toHaveLength(2);
       const updatedCfg = initializedConfigs[1]!;
       expect(updatedCfg.opencodePreset?.baseUrl).toBe('http://127.0.0.1:18100/v1');
       expect(updatedCfg.opencodePreset?.hostIdentityKey).not.toBe(initialCfg.opencodePreset!.hostIdentityKey);
       expect(Object.keys(updatedCfg.opencodePreset!.providerConfig[providerId]!.models)).toContain('m3');
-      expect(updatedCfg.resumeId).toBe('oc-snap-resume-1');
       expect(getTransportRuntime(sessionName)?.getOpencodePreset()?.hostIdentityKey).toBe(updatedCfg.opencodePreset!.hostIdentityKey);
       expect(getSession(sessionName)?.activeModel).toBe(`${providerId}/m3`);
-
-      // 4. Failed relaunch on another edit does NOT report ok or write failed model into activeModel
-      writePreset(['m1', 'm2', 'm3', 'm4'], 'http://127.0.0.1:18101');
-      shouldFailNextCreate = true;
-      const failedRelaunch = await switchSessionModelNow(sessionName, 'm4');
-      expect(failedRelaunch.ok).toBe(false);
-      expect(getSession(sessionName)?.activeModel).not.toBe(`${providerId}/m4`);
     } finally {
-      shouldFailNextCreate = false;
       await stopTransportRuntimeSession(sessionName).catch(() => {});
       removeSession(sessionName);
     }

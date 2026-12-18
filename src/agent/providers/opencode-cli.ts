@@ -125,20 +125,41 @@ function redactSecretValue(
   value: unknown,
   secrets: readonly (string | undefined)[],
   depth = 0,
-  seen = new WeakSet<object>(),
+  ancestors = new WeakSet<object>(),
 ): unknown {
   if (typeof value === 'string') return redactSecretText(value, secrets);
-  if (value === null || typeof value !== 'object' || depth >= 6) return value;
-  if (seen.has(value)) return value;
-  seen.add(value);
-  if (Array.isArray(value)) {
-    return value.map((item) => redactSecretValue(item, secrets, depth + 1, seen));
+  if (value === null || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'undefined') {
+    return value;
   }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = redactSecretValue(v, secrets, depth + 1, seen);
+  if (typeof value === 'bigint' || typeof value === 'symbol') {
+    return redactSecretText(String(value), secrets);
   }
-  return out;
+  if (typeof value !== 'object') return '[REDACTED]';
+  if (depth >= 12) return '[Truncated]';
+  if (ancestors.has(value)) return '[Circular]';
+  ancestors.add(value);
+  try {
+    if (value instanceof Error) {
+      const errObj: Record<string, unknown> = {
+        name: redactSecretText(value.name, secrets),
+        message: redactSecretText(value.message, secrets),
+      };
+      if ('cause' in value && (value as { cause?: unknown }).cause !== undefined) {
+        errObj.cause = redactSecretValue((value as { cause?: unknown }).cause, secrets, depth + 1, ancestors);
+      }
+      return errObj;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => redactSecretValue(item, secrets, depth + 1, ancestors));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[redactSecretText(k, secrets)] = redactSecretValue(v, secrets, depth + 1, ancestors);
+    }
+    return out;
+  } finally {
+    ancestors.delete(value);
+  }
 }
 
 export function redactProviderError(error: ProviderError, secrets: readonly (string | undefined)[]): ProviderError {

@@ -4786,8 +4786,6 @@ async function applyTransportModelSwitch(
       }
     }
     let effectiveModel = requestedModel;
-    let handledWithRelaunch = false;
-    let relaunchedRecord: SessionRecord | undefined;
     if (record.ccPreset) {
       if (agentType === 'deepseek-harness') {
         const { getDshPresetTransportConfig } = await import('./cc-presets.js');
@@ -4827,34 +4825,12 @@ async function applyTransportModelSwitch(
           ));
 
           if (diskConfig && (!inBoundSnapshot || diskConfig.opencodePreset.hostIdentityKey !== boundPreset.hostIdentityKey)) {
-            try {
-              await relaunchSessionWithSettings(record, { requestedModel: diskConfig.model });
-            } catch (err) {
-              const latestAfterFail = getSession(sessionName);
-              if (!latestAfterFail || (record.sessionInstanceId && latestAfterFail.sessionInstanceId !== record.sessionInstanceId)) {
-                return modelOwnerChanged(sessionName);
-              }
-              const detail = err instanceof Error ? err.message : String(err);
-              return refuse(
-                SESSION_MODEL_CONTROL_ERROR.MODEL_SWITCH_FAILED,
-                `Failed to apply updated OpenCode preset configuration for model ${requestedModel}: ${detail}`,
-                DAEMON_USER_NOTICE_CODE.SESSION_INLINE_ERROR,
-                undefined,
-                detail,
-              );
-            }
-            const relaunched = getSession(sessionName);
-            if (!relaunched || relaunched.activeModel !== diskConfig.model) {
-              return refuse(
-                SESSION_MODEL_CONTROL_ERROR.MODEL_SWITCH_FAILED,
-                `OpenCode session relaunched without applying model ${diskConfig.model}`,
-                DAEMON_USER_NOTICE_CODE.SESSION_INLINE_ERROR,
-              );
-            }
-            effectiveModel = diskConfig.model;
-            presetContextWindow = relaunched.presetContextWindow ?? diskConfig.contextWindow ?? presetContextWindow;
-            handledWithRelaunch = true;
-            relaunchedRecord = { ...relaunched, updatedAt: Date.now() };
+            return refuse(
+              SESSION_MODEL_CONTROL_ERROR.MODEL_SWITCH_FAILED,
+              `OpenCode BYOK preset "${record.ccPreset}" was updated on disk; restart this session to apply "${requestedModel}" and the updated endpoint configuration.`,
+              DAEMON_USER_NOTICE_CODE.SESSION_INLINE_ERROR,
+              boundBareModels,
+            );
           } else if (inBoundSnapshot) {
             effectiveModel = canonicalInBound;
             presetContextWindow = boundPreset.contextWindow ?? presetContextWindow;
@@ -4895,19 +4871,15 @@ async function applyTransportModelSwitch(
         }
       }
     }
-    if (!handledWithRelaunch) {
-      transportRuntime?.setAgentId(effectiveModel);
-      nextRecord = {
-        ...record,
-        requestedModel: effectiveModel,
-        activeModel: effectiveModel,
-        modelDisplay: effectiveModel,
-        ...(presetContextWindow ? { presetContextWindow } : {}),
-        updatedAt: Date.now(),
-      };
-    } else {
-      nextRecord = relaunchedRecord!;
-    }
+    transportRuntime?.setAgentId(effectiveModel);
+    nextRecord = {
+      ...record,
+      requestedModel: effectiveModel,
+      activeModel: effectiveModel,
+      modelDisplay: effectiveModel,
+      ...(presetContextWindow ? { presetContextWindow } : {}),
+      updatedAt: Date.now(),
+    };
     ({ contextWindow, contextWindowSource } = resolveModelSwitchContextWindow(
       record.ccPreset ? presetContextWindow : undefined,
       effectiveModel,
