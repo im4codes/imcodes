@@ -2735,6 +2735,63 @@ pub async fn pump_mjpeg_response(
     }
 }
 
+/// Reads the first complete JPEG frame from an MJPEG response within `timeout_dur`,
+/// dropping the response stream immediately afterward so upstream client slots never leak.
+pub async fn read_first_mjpeg_frame(
+    mut resp: Response,
+    timeout_dur: Duration,
+) -> Result<KvmCapturedFrame, KvmError> {
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let boundary = extract_multipart_boundary(content_type).unwrap_or_else(|| "frame".to_string());
+    let mut parser = MultipartMjpegParser::new(&boundary);
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(KvmError::new(
+                super::KVM_ERROR_TIMEOUT,
+                "Timed out waiting for MJPEG fallback snapshot frame",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let chunk_res = tokio::time::timeout(remaining, resp.chunk())
+            .await
+            .map_err(|_| {
+                KvmError::new(
+                    super::KVM_ERROR_TIMEOUT,
+                    "Timed out reading MJPEG fallback snapshot frame",
+                )
+            })?;
+        match chunk_res {
+            Ok(Some(chunk)) => {
+                for ev in parser.push_bytes(&chunk) {
+                    match ev {
+                        Ok(frame) => return Ok(frame),
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            Ok(None) => {
+                return Err(KvmError::new(
+                    KVM_ERROR_STREAMER_UNAVAILABLE,
+                    "MJPEG stream ended before yielding a frame",
+                ));
+            }
+            Err(_) => {
+                return Err(KvmError::new(
+                    KVM_ERROR_STREAMER_UNAVAILABLE,
+                    "MJPEG stream read failed during snapshot fallback",
+                ));
+            }
+        }
+    }
+}
+
 pub fn extract_multipart_boundary(content_type: &str) -> Option<String> {
     for part in content_type.split(';') {
         let trimmed = part.trim();

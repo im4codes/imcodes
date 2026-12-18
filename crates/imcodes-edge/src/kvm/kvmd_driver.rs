@@ -2,7 +2,13 @@ use super::driver::{
     validate_kvm_endpoint_url, KvmCapturedFrame, KvmConfig, KvmDriver, KvmHidCommand,
     KvmInputAction, KvmMsdRequest, KvmProbeResult,
 };
-use super::video::{parse_jpeg_dimensions, pump_mjpeg_response};
+use super::one_kvm_v2::{
+    build_atx_power_body, build_msd_images_subpath, classify_onekvm_msd_status,
+    extract_mounted_image_ids, extract_msd_filename_from_url, is_onekvm_v2_info_payload,
+    map_atx_http_error, map_onekvm_http_error, onekvm_msd_action_plan_requires_image,
+    parse_json_or_empty, populate_onekvm_probe, resolve_onekvm_image_id, OneKvmHidWsState,
+};
+use super::video::{parse_jpeg_dimensions, pump_mjpeg_response, read_first_mjpeg_frame};
 use super::{
     KvmError, KVM_ATX_ACTION_POWER, KVM_ATX_ACTION_POWER_LONG, KVM_ATX_ACTION_RESET,
     KVM_ATX_ACTION_STATUS, KVM_BACKEND_AUTO, KVM_BACKEND_BLIKVM, KVM_BACKEND_KVMD,
@@ -37,8 +43,19 @@ const WRITE_REMOTE_DEFAULT_MAX_DURATION: Duration = Duration::from_secs(1_800);
 const WRITE_REMOTE_MAX_LINE_BYTES: usize = 64 * 1024;
 pub(crate) const KVM_HID_PRINT_UNSUPPORTED: &str = "hid_print_unsupported";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KvmProtocol {
+    Unknown,
+    KvmdClassic,
+    OneKvmV2,
+}
+
 enum ProbeInfoOutcome {
-    Matched(String),
+    Matched {
+        backend: String,
+        protocol: KvmProtocol,
+        info: Value,
+    },
     AuthFailed(KvmError),
     Unavailable,
 }
@@ -49,6 +66,8 @@ pub struct KvmdCompatDriver {
     active_base_url: Arc<Mutex<Option<Url>>>,
     session_cookie: Arc<Mutex<Option<String>>>,
     detected_backend: Arc<RwLock<Option<String>>>,
+    protocol: Arc<RwLock<KvmProtocol>>,
+    onekvm_hid_ws: Arc<OneKvmHidWsState>,
     write_remote_idle_timeout: Duration,
     write_remote_max_duration: Duration,
 }
@@ -79,8 +98,23 @@ impl KvmdCompatDriver {
             active_base_url: Arc::new(Mutex::new(None)),
             session_cookie: Arc::new(Mutex::new(None)),
             detected_backend: Arc::new(RwLock::new(None)),
+            protocol: Arc::new(RwLock::new(KvmProtocol::Unknown)),
+            onekvm_hid_ws: Arc::new(OneKvmHidWsState::default()),
             write_remote_idle_timeout: WRITE_REMOTE_DEFAULT_IDLE_TIMEOUT,
             write_remote_max_duration: WRITE_REMOTE_DEFAULT_MAX_DURATION,
+        }
+    }
+
+    fn current_protocol(&self) -> KvmProtocol {
+        self.protocol
+            .read()
+            .map(|g| *g)
+            .unwrap_or(KvmProtocol::Unknown)
+    }
+
+    fn set_protocol(&self, proto: KvmProtocol) {
+        if let Ok(mut g) = self.protocol.write() {
+            *g = proto;
         }
     }
 
@@ -89,6 +123,39 @@ impl KvmdCompatDriver {
         self.write_remote_idle_timeout = idle;
         self.write_remote_max_duration = max;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_onekvm_hid_ws_handshake(&self) -> Result<u8, KvmError> {
+        let base = self.active_base_url().await?;
+        let cookie = self.session_cookie.lock().await.clone();
+        match self
+            .onekvm_hid_ws
+            .connect_fresh(&base, &self.config, cookie.as_deref())
+            .await
+        {
+            Ok(status) => Ok(status),
+            Err(super::one_kvm_v2::WsConnectAttemptError::AuthRequired) => {
+                self.try_cookie_login(&base).await?;
+                let refreshed = self.session_cookie.lock().await.clone();
+                self.onekvm_hid_ws
+                    .connect_fresh(&base, &self.config, refreshed.as_deref())
+                    .await
+                    .map_err(|e| match e {
+                        super::one_kvm_v2::WsConnectAttemptError::AuthRequired => KvmError::new(
+                            KVM_ERROR_AUTH_FAILED,
+                            "One-KVM HID WebSocket authentication failed",
+                        ),
+                        super::one_kvm_v2::WsConnectAttemptError::Kvm(err) => err,
+                    })
+            }
+            Err(super::one_kvm_v2::WsConnectAttemptError::Kvm(err)) => Err(err),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_disconnect_onekvm_hid_ws(&self) {
+        self.onekvm_hid_ws.disconnect().await;
     }
 
     fn candidate_urls(&self) -> Result<Vec<Url>, KvmError> {
@@ -166,6 +233,36 @@ impl KvmdCompatDriver {
             .map_err(|_| KvmError::new(KVM_ERROR_INVALID_URL, "Invalid KVM endpoint path"))
     }
 
+    async fn send_form_login(
+        &self,
+        login_url: &Url,
+        user: &str,
+        passwd: &str,
+    ) -> Result<Response, KvmError> {
+        self.http
+            .post(login_url.clone())
+            .timeout(Duration::from_millis(3_000))
+            .form(&[("user", user), ("passwd", passwd)])
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(&e))
+    }
+
+    async fn send_json_login(
+        &self,
+        login_url: &Url,
+        user: &str,
+        passwd: &str,
+    ) -> Result<Response, KvmError> {
+        self.http
+            .post(login_url.clone())
+            .timeout(Duration::from_millis(3_000))
+            .json(&json!({ "username": user, "password": passwd }))
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(&e))
+    }
+
     async fn try_cookie_login(&self, base: &Url) -> Result<(), KvmError> {
         let (Some(user), Some(passwd)) = (
             self.config.username.as_deref(),
@@ -177,20 +274,41 @@ impl KvmdCompatDriver {
             ));
         };
         let login_url = Self::build_endpoint_url(base, "/api/auth/login")?;
-        let resp = self
-            .http
-            .post(login_url)
-            .timeout(Duration::from_millis(3_000))
-            .form(&[("user", user), ("passwd", passwd)])
-            .send()
-            .await
-            .map_err(|e| map_reqwest_error(&e))?;
+        let prefer_json = match self.current_protocol() {
+            KvmProtocol::OneKvmV2 => true,
+            KvmProtocol::KvmdClassic => false,
+            KvmProtocol::Unknown => {
+                self.config.driver.trim().eq_ignore_ascii_case(KVM_BACKEND_ONEKVM)
+            }
+        };
+
+        let (resp, used_json) = if prefer_json {
+            let r = self.send_json_login(&login_url, user, passwd).await?;
+            if r.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE
+                && self.current_protocol() == KvmProtocol::Unknown
+            {
+                (self.send_form_login(&login_url, user, passwd).await?, false)
+            } else {
+                (r, true)
+            }
+        } else {
+            let r = self.send_form_login(&login_url, user, passwd).await?;
+            if r.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE
+                && self.current_protocol() == KvmProtocol::Unknown
+            {
+                (self.send_json_login(&login_url, user, passwd).await?, true)
+            } else {
+                (r, false)
+            }
+        };
+
         if !resp.status().is_success() {
             return Err(KvmError::new(
                 KVM_ERROR_AUTH_FAILED,
                 format!("KVM login rejected (status {})", resp.status().as_u16()),
             ));
         }
+
         let mut cookies = Vec::new();
         for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
             if let Ok(s) = val.to_str() {
@@ -202,11 +320,26 @@ impl KvmdCompatDriver {
                 }
             }
         }
+        if used_json {
+            if let Ok(body_val) = resp.json::<Value>().await {
+                if let Some(next) = body_val.get("next").and_then(|v| v.as_str()) {
+                    if next != "authenticated" {
+                        return Err(KvmError::new(
+                            KVM_ERROR_AUTH_FAILED,
+                            format!("KVM login incomplete (next={next})"),
+                        ));
+                    }
+                }
+            }
+        }
         if cookies.is_empty() {
             return Err(KvmError::new(
                 KVM_ERROR_AUTH_FAILED,
                 "KVM login response missing session cookie",
             ));
+        }
+        if used_json && self.current_protocol() == KvmProtocol::Unknown {
+            self.set_protocol(KvmProtocol::OneKvmV2);
         }
         let mut guard = self.session_cookie.lock().await;
         *guard = Some(cookies.join("; "));
@@ -415,6 +548,135 @@ impl KvmdCompatDriver {
         Ok(final_val.get("result").cloned().unwrap_or(final_val))
     }
 
+    async fn request_onekvm_json(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        json_body: Option<&Value>,
+        timeout: Duration,
+        context: &str,
+    ) -> Result<Value, KvmError> {
+        let body = match json_body {
+            Some(v) => Some((
+                serde_json::to_vec(v).map_err(|_| {
+                    KvmError::new(KVM_ERROR_INVALID_REQUEST, "Failed to encode JSON payload")
+                })?,
+                "application/json",
+            )),
+            None => None,
+        };
+        let resp = self
+            .request_raw(method, path_and_query, body, timeout)
+            .await?;
+        let status = resp.status();
+        let parsed = parse_json_or_empty(resp).await;
+        if !status.is_success() {
+            return Err(map_onekvm_http_error(status, parsed.as_ref(), context));
+        }
+        Ok(parsed.unwrap_or(Value::Null))
+    }
+
+    async fn read_bounded_jpeg_response(mut resp: Response) -> Result<KvmCapturedFrame, KvmError> {
+        if let Some(len) = resp.content_length() {
+            if len as usize > KVM_LIMIT_MAX_FRAME_BYTES {
+                return Err(KvmError::new(
+                    KVM_ERROR_FRAME_TOO_LARGE,
+                    "KVM snapshot exceeds max frame limit",
+                ));
+            }
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| map_reqwest_error(&e))?
+        {
+            if buf.len().saturating_add(chunk.len()) > KVM_LIMIT_MAX_FRAME_BYTES {
+                return Err(KvmError::new(
+                    KVM_ERROR_FRAME_TOO_LARGE,
+                    "KVM snapshot exceeds max frame limit",
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if buf.is_empty() {
+            return Err(KvmError::new(
+                KVM_ERROR_STREAMER_UNAVAILABLE,
+                "KVM snapshot returned empty payload",
+            ));
+        }
+        let (width, height) = parse_jpeg_dimensions(&buf).unzip();
+        Ok(KvmCapturedFrame {
+            jpeg_bytes: buf,
+            width,
+            height,
+        })
+    }
+
+    async fn open_mjpeg_stream_response(
+        &self,
+        path: &str,
+        timeout_opt: Option<Duration>,
+    ) -> Result<Response, KvmError> {
+        let base = self.active_base_url().await?;
+        let url = Self::build_endpoint_url(&base, path)?;
+        let send_once = |cookie: Option<String>| {
+            let mut req = self
+                .http
+                .get(url.clone())
+                .headers(self.auth_headers(cookie.as_deref()));
+            if let Some(t) = timeout_opt {
+                req = req.timeout(t);
+            }
+            async move { req.send().await.map_err(|e| map_reqwest_error(&e)) }
+        };
+
+        let cookie = self.session_cookie.lock().await.clone();
+        let resp = send_once(cookie).await?;
+        let resp = if resp.status() == StatusCode::UNAUTHORIZED
+            && self.config.username.is_some()
+            && self.config.password.is_some()
+        {
+            self.try_cookie_login(&base).await?;
+            let new_cookie = self.session_cookie.lock().await.clone();
+            send_once(new_cookie).await?
+        } else {
+            resp
+        };
+        if resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN {
+            return Err(KvmError::new(
+                KVM_ERROR_AUTH_FAILED,
+                "KVM streamer authentication failed",
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(KvmError::new(
+                KVM_ERROR_STREAMER_UNAVAILABLE,
+                format!("KVM streamer HTTP {}", resp.status().as_u16()),
+            ));
+        }
+        Ok(resp)
+    }
+
+    async fn ensure_protocol_if_unknown(&self) {
+        if self.current_protocol() != KvmProtocol::Unknown {
+            return;
+        }
+        if let Ok(base) = self.active_base_url().await {
+            if let ProbeInfoOutcome::Matched {
+                backend,
+                protocol,
+                ..
+            } = self.probe_info_at(&base).await
+            {
+                self.set_protocol(protocol);
+                if let Ok(mut b) = self.detected_backend.write() {
+                    *b = Some(backend);
+                }
+            }
+        }
+    }
+
     async fn probe_info_at(&self, base: &Url) -> ProbeInfoOutcome {
         let Ok(url) = Self::build_endpoint_url(base, "/api/info") else {
             return ProbeInfoOutcome::Unavailable;
@@ -466,10 +728,23 @@ impl KvmdCompatDriver {
         let Ok(val) = resp.json::<Value>().await else {
             return ProbeInfoOutcome::Unavailable;
         };
-        if !is_kvmd_info_payload(&val) {
-            return ProbeInfoOutcome::Unavailable;
+        if is_kvmd_info_payload(&val) {
+            return ProbeInfoOutcome::Matched {
+                backend: self.detect_backend_label(&val),
+                protocol: KvmProtocol::KvmdClassic,
+                info: val,
+            };
         }
-        ProbeInfoOutcome::Matched(self.detect_backend_label(&val))
+        let configured = self.config.driver.trim().to_ascii_lowercase();
+        let allows_onekvm_v2 = !matches!(configured.as_str(), KVM_BACKEND_PIKVM | KVM_BACKEND_BLIKVM);
+        if allows_onekvm_v2 && is_onekvm_v2_info_payload(&val) {
+            return ProbeInfoOutcome::Matched {
+                backend: KVM_BACKEND_ONEKVM.to_string(),
+                protocol: KvmProtocol::OneKvmV2,
+                info: val,
+            };
+        }
+        ProbeInfoOutcome::Unavailable
     }
 
     fn detect_backend_label(&self, info_val: &Value) -> String {
@@ -503,12 +778,16 @@ impl KvmdCompatDriver {
                 };
             }
         };
-        let mut matched: Option<(Url, String)> = None;
+        let mut matched: Option<(Url, String, KvmProtocol, Value)> = None;
         let mut auth_err: Option<KvmError> = None;
         for candidate in candidates {
             match self.probe_info_at(&candidate).await {
-                ProbeInfoOutcome::Matched(backend) => {
-                    matched = Some((candidate, backend));
+                ProbeInfoOutcome::Matched {
+                    backend,
+                    protocol,
+                    info,
+                } => {
+                    matched = Some((candidate, backend, protocol, info));
                     break;
                 }
                 ProbeInfoOutcome::AuthFailed(err) => {
@@ -519,8 +798,10 @@ impl KvmdCompatDriver {
                 ProbeInfoOutcome::Unavailable => {}
             }
         }
-        let Some((base, backend)) = matched else {
+        let Some((base, backend, protocol, info_val)) = matched else {
             *self.active_base_url.lock().await = None;
+            self.set_protocol(KvmProtocol::Unknown);
+            self.onekvm_hid_ws.disconnect().await;
             if let Ok(mut b) = self.detected_backend.write() {
                 *b = None;
             }
@@ -529,9 +810,43 @@ impl KvmdCompatDriver {
                 ..KvmProbeResult::default()
             };
         };
-        *self.active_base_url.lock().await = Some(base);
+        {
+            let mut active_guard = self.active_base_url.lock().await;
+            if active_guard.as_ref() != Some(&base) {
+                self.onekvm_hid_ws.disconnect().await;
+            }
+            *active_guard = Some(base);
+        }
+        self.set_protocol(protocol);
         if let Ok(mut b) = self.detected_backend.write() {
             *b = Some(backend.clone());
+        }
+
+        if protocol == KvmProtocol::OneKvmV2 {
+            let t = Duration::from_millis(1_500);
+            let stream_st = self
+                .request_onekvm_json(Method::GET, "/api/stream/status", None, t, "One-KVM stream")
+                .await
+                .ok();
+            let hid_st = self
+                .request_onekvm_json(Method::GET, "/api/hid/status", None, t, "One-KVM HID")
+                .await
+                .ok();
+            let msd_st = self
+                .request_onekvm_json(Method::GET, "/api/msd/status", None, t, "One-KVM MSD")
+                .await
+                .ok();
+            let atx_st = self
+                .request_onekvm_json(Method::GET, "/api/atx/status", None, t, "One-KVM ATX")
+                .await
+                .ok();
+            return populate_onekvm_probe(
+                &info_val,
+                stream_st.as_ref(),
+                hid_st.as_ref(),
+                msd_st.as_ref(),
+                atx_st.as_ref(),
+            );
         }
 
         let mut probed = KvmProbeResult {
@@ -596,6 +911,38 @@ impl KvmdCompatDriver {
     }
 
     async fn snapshot_impl(&self) -> Result<KvmCapturedFrame, KvmError> {
+        self.ensure_protocol_if_unknown().await;
+        if self.current_protocol() == KvmProtocol::OneKvmV2 {
+            let resp = self
+                .request_raw(
+                    Method::GET,
+                    "/api/snapshot",
+                    None,
+                    Duration::from_millis(5_000),
+                )
+                .await?;
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                return Err(KvmError::new(
+                    KVM_ERROR_AUTH_FAILED,
+                    "KVM snapshot authentication failed",
+                ));
+            }
+            if status == StatusCode::SERVICE_UNAVAILABLE || status == StatusCode::NOT_FOUND {
+                let mjpeg_resp = self
+                    .open_mjpeg_stream_response("/api/stream/mjpeg", Some(Duration::from_millis(4_000)))
+                    .await?;
+                return read_first_mjpeg_frame(mjpeg_resp, Duration::from_millis(4_000)).await;
+            }
+            if !status.is_success() {
+                return Err(KvmError::new(
+                    KVM_ERROR_HTTP_ERROR,
+                    format!("KVM snapshot HTTP {}", status.as_u16()),
+                ));
+            }
+            return Self::read_bounded_jpeg_response(resp).await;
+        }
+
         let resp = self
             .request_raw(
                 Method::GET,
@@ -623,41 +970,7 @@ impl KvmdCompatDriver {
                 format!("KVM snapshot HTTP {}", status.as_u16()),
             ));
         }
-        if let Some(len) = resp.content_length() {
-            if len as usize > KVM_LIMIT_MAX_FRAME_BYTES {
-                return Err(KvmError::new(
-                    KVM_ERROR_FRAME_TOO_LARGE,
-                    "KVM snapshot exceeds max frame limit",
-                ));
-            }
-        }
-        let mut resp = resp;
-        let mut buf = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| map_reqwest_error(&e))?
-        {
-            if buf.len().saturating_add(chunk.len()) > KVM_LIMIT_MAX_FRAME_BYTES {
-                return Err(KvmError::new(
-                    KVM_ERROR_FRAME_TOO_LARGE,
-                    "KVM snapshot exceeds max frame limit",
-                ));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        if buf.is_empty() {
-            return Err(KvmError::new(
-                KVM_ERROR_STREAMER_UNAVAILABLE,
-                "KVM snapshot returned empty payload",
-            ));
-        }
-        let (width, height) = parse_jpeg_dimensions(&buf).unzip();
-        Ok(KvmCapturedFrame {
-            jpeg_bytes: buf,
-            width,
-            height,
-        })
+        Self::read_bounded_jpeg_response(resp).await
     }
 
     async fn start_stream_impl(
@@ -665,48 +978,30 @@ impl KvmdCompatDriver {
         frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
         stop_rx: watch::Receiver<bool>,
     ) -> Result<(), KvmError> {
-        let base = self.active_base_url().await?;
-        let url = Self::build_endpoint_url(&base, "/streamer/stream")?;
-        let cookie = self.session_cookie.lock().await.clone();
-        let resp = self
-            .http
-            .get(url.clone())
-            .headers(self.auth_headers(cookie.as_deref()))
-            .send()
-            .await
-            .map_err(|e| map_reqwest_error(&e))?;
-        let resp = if resp.status() == StatusCode::UNAUTHORIZED
-            && self.config.username.is_some()
-            && self.config.password.is_some()
-        {
-            self.try_cookie_login(&base).await?;
-            let new_cookie = self.session_cookie.lock().await.clone();
-            self.http
-                .get(url)
-                .headers(self.auth_headers(new_cookie.as_deref()))
-                .send()
-                .await
-                .map_err(|e| map_reqwest_error(&e))?
+        self.ensure_protocol_if_unknown().await;
+        let stream_path = if self.current_protocol() == KvmProtocol::OneKvmV2 {
+            "/api/stream/mjpeg"
         } else {
-            resp
+            "/streamer/stream"
         };
-        if resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN {
-            return Err(KvmError::new(
-                KVM_ERROR_AUTH_FAILED,
-                "KVM streamer authentication failed",
-            ));
-        }
-        if !resp.status().is_success() {
-            return Err(KvmError::new(
-                KVM_ERROR_STREAMER_UNAVAILABLE,
-                format!("KVM streamer HTTP {}", resp.status().as_u16()),
-            ));
-        }
+        let resp = self.open_mjpeg_stream_response(stream_path, None).await?;
         pump_mjpeg_response(resp, frame_tx, stop_rx).await;
         Ok(())
     }
 
     async fn send_hid_impl(&self, cmd: KvmHidCommand) -> Result<(), KvmError> {
+        self.ensure_protocol_if_unknown().await;
+        if self.current_protocol() == KvmProtocol::OneKvmV2 {
+            let base = self.active_base_url().await?;
+            let cookie = self.session_cookie.lock().await.clone();
+            return self
+                .onekvm_hid_ws
+                .send_command_with_auth(&base, &self.config, cookie, cmd, || async {
+                    self.try_cookie_login(&base).await?;
+                    Ok(self.session_cookie.lock().await.clone())
+                })
+                .await;
+        }
         let timeout = Duration::from_millis(3_000);
         match cmd {
             KvmHidCommand::MouseMoveAbs { x, y } => {
@@ -808,6 +1103,181 @@ impl KvmdCompatDriver {
     }
 
     async fn msd_impl(&self, req: KvmMsdRequest) -> Result<Value, KvmError> {
+        self.ensure_protocol_if_unknown().await;
+        if self.current_protocol() == KvmProtocol::OneKvmV2 {
+            onekvm_msd_action_plan_requires_image(&req)?;
+            let msd_val = self
+                .request_onekvm_json(
+                    Method::GET,
+                    "/api/msd/status",
+                    None,
+                    Duration::from_millis(4_000),
+                    "One-KVM MSD",
+                )
+                .await
+                .map_err(|e| {
+                    if e.code == KVM_ERROR_MSD_NOT_FOUND || e.code == KVM_ERROR_HTTP_ERROR {
+                        KvmError::new(
+                            KVM_ERROR_MSD_UNAVAILABLE_NON_OTG,
+                            "MSD is unavailable (device is non-OTG or MSD is disabled)",
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+            let (enabled, non_otg) = classify_onekvm_msd_status(&msd_val, None);
+            if non_otg || !enabled {
+                return Err(KvmError::new(
+                    KVM_ERROR_MSD_UNAVAILABLE_NON_OTG,
+                    "MSD is unavailable on non-OTG / disabled hardware",
+                ));
+            }
+
+            return match req.action.as_str() {
+                KVM_MSD_ACTION_STATUS => Ok(msd_val),
+                KVM_MSD_ACTION_LIST => {
+                    let images = self
+                        .request_onekvm_json(
+                            Method::GET,
+                            "/api/msd/images",
+                            None,
+                            Duration::from_millis(4_000),
+                            "One-KVM MSD images",
+                        )
+                        .await?;
+                    Ok(json!({
+                        "available": true,
+                        "images": images,
+                        "state": msd_val.get("state").cloned().unwrap_or(msd_val),
+                    }))
+                }
+                KVM_MSD_ACTION_UPLOAD_URL | KVM_MSD_ACTION_BIND => {
+                    let Some(url_str) = req.url.as_deref() else {
+                        return Err(KvmError::new(KVM_ERROR_INVALID_REQUEST, "MSD url required"));
+                    };
+                    let filename = req
+                        .image
+                        .clone()
+                        .unwrap_or_else(|| extract_msd_filename_from_url(url_str));
+                    let body = json!({ "url": url_str, "filename": filename });
+                    self.request_onekvm_json(
+                        Method::POST,
+                        "/api/msd/images/download",
+                        Some(&body),
+                        Duration::from_millis(10_000),
+                        "One-KVM MSD download",
+                    )
+                    .await
+                }
+                KVM_MSD_ACTION_MOUNT => {
+                    let requested = req.image.as_deref().ok_or_else(|| {
+                        KvmError::new(KVM_ERROR_INVALID_REQUEST, "MSD image name required")
+                    })?;
+                    let images = self
+                        .request_onekvm_json(
+                            Method::GET,
+                            "/api/msd/images",
+                            None,
+                            Duration::from_millis(4_000),
+                            "One-KVM MSD images",
+                        )
+                        .await?;
+                    let image_id = resolve_onekvm_image_id(&images, requested).ok_or_else(|| {
+                        KvmError::new(
+                            KVM_ERROR_MSD_NOT_FOUND,
+                            format!("MSD image '{requested}' not found"),
+                        )
+                    })?;
+                    let cdrom = req.mode.as_deref() != Some(KVM_MSD_MODE_FLASH);
+                    let path = build_msd_images_subpath(&image_id, "/mount");
+                    let body = json!({ "cdrom": cdrom, "read_only": cdrom });
+                    self.request_onekvm_json(
+                        Method::POST,
+                        &path,
+                        Some(&body),
+                        Duration::from_millis(6_000),
+                        "One-KVM MSD mount",
+                    )
+                    .await
+                }
+                KVM_MSD_ACTION_UNMOUNT => {
+                    let target_ids = if let Some(requested) = req.image.as_deref() {
+                        let images = self
+                            .request_onekvm_json(
+                                Method::GET,
+                                "/api/msd/images",
+                                None,
+                                Duration::from_millis(4_000),
+                                "One-KVM MSD images",
+                            )
+                            .await?;
+                        let id = resolve_onekvm_image_id(&images, requested).ok_or_else(|| {
+                            KvmError::new(
+                                KVM_ERROR_MSD_NOT_FOUND,
+                                format!("MSD image '{requested}' not found"),
+                            )
+                        })?;
+                        vec![id]
+                    } else {
+                        extract_mounted_image_ids(&msd_val)
+                    };
+                    if target_ids.is_empty() {
+                        return Ok(json!({
+                            "unmounted": [],
+                            "state": msd_val.get("state").cloned().unwrap_or(msd_val),
+                        }));
+                    }
+                    let mut last_res = Value::Null;
+                    for id in &target_ids {
+                        let path = build_msd_images_subpath(id, "/mount");
+                        last_res = self
+                            .request_onekvm_json(
+                                Method::DELETE,
+                                &path,
+                                None,
+                                Duration::from_millis(5_000),
+                                "One-KVM MSD unmount",
+                            )
+                            .await?;
+                    }
+                    Ok(json!({ "unmounted": target_ids, "response": last_res }))
+                }
+                KVM_MSD_ACTION_REMOVE => {
+                    let requested = req.image.as_deref().ok_or_else(|| {
+                        KvmError::new(KVM_ERROR_INVALID_REQUEST, "MSD image name required")
+                    })?;
+                    let images = self
+                        .request_onekvm_json(
+                            Method::GET,
+                            "/api/msd/images",
+                            None,
+                            Duration::from_millis(4_000),
+                            "One-KVM MSD images",
+                        )
+                        .await?;
+                    let image_id = resolve_onekvm_image_id(&images, requested).ok_or_else(|| {
+                        KvmError::new(
+                            KVM_ERROR_MSD_NOT_FOUND,
+                            format!("MSD image '{requested}' not found"),
+                        )
+                    })?;
+                    let path = build_msd_images_subpath(&image_id, "");
+                    self.request_onekvm_json(
+                        Method::DELETE,
+                        &path,
+                        None,
+                        Duration::from_millis(5_000),
+                        "One-KVM MSD delete",
+                    )
+                    .await
+                }
+                _ => Err(KvmError::new(
+                    KVM_ERROR_INVALID_REQUEST,
+                    "Unsupported MSD action",
+                )),
+            };
+        }
+
         let msd_resp = self
             .request_raw(Method::GET, "/api/msd", None, Duration::from_millis(4_000))
             .await?;
@@ -911,6 +1381,46 @@ impl KvmdCompatDriver {
     }
 
     async fn atx_impl(&self, action: String) -> Result<Value, KvmError> {
+        self.ensure_protocol_if_unknown().await;
+        if self.current_protocol() == KvmProtocol::OneKvmV2 {
+            let state = self
+                .request_onekvm_json(
+                    Method::GET,
+                    "/api/atx/status",
+                    None,
+                    Duration::from_millis(4_000),
+                    "One-KVM ATX",
+                )
+                .await
+                .map_err(map_atx_http_error)?;
+            let avail = state.get("available").and_then(|v| v.as_bool()) == Some(true)
+                && state
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|b| !b.eq_ignore_ascii_case("none"));
+            if !avail {
+                return Err(KvmError::new(
+                    KVM_ERROR_ATX_UNAVAILABLE,
+                    "ATX hardware control is unavailable",
+                ));
+            }
+            if action == KVM_ATX_ACTION_STATUS {
+                return Ok(state);
+            }
+            let body = build_atx_power_body(&action)?;
+            let res = self
+                .request_onekvm_json(
+                    Method::POST,
+                    "/api/atx/power",
+                    Some(&body),
+                    Duration::from_millis(5_000),
+                    "One-KVM ATX power",
+                )
+                .await
+                .map_err(map_atx_http_error)?;
+            return Ok(json!({ "action": action, "response": res }));
+        }
+
         let state = self
             .request_json(Method::GET, "/api/atx", None, Duration::from_millis(4_000))
             .await

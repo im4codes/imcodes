@@ -4,6 +4,7 @@ pub mod encoder;
 pub mod hid;
 pub mod kvmd_driver;
 pub mod msd;
+pub mod one_kvm_v2;
 pub mod video;
 #[cfg(test)]
 mod tests;

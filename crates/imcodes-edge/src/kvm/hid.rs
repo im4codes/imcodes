@@ -1182,7 +1182,7 @@ impl HidWorkerInner {
     }
 }
 
-fn char_to_hid_key(ch: char) -> Option<(&'static str, bool)> {
+pub(crate) fn char_to_hid_key(ch: char) -> Option<(&'static str, bool)> {
     Some(match ch {
         'a' => ("KeyA", false),
         'b' => ("KeyB", false),

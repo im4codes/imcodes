@@ -1,4 +1,6 @@
-use super::driver::{create_kvm_driver, validate_kvm_endpoint_url, KvmConfig};
+use super::driver::{
+    create_kvm_driver, validate_kvm_endpoint_url, KvmConfig, KvmHidCommand, KvmInputAction,
+};
 use super::hid::{normalize_hid_coord, normalize_key_name};
 use super::msd::{validate_msd_image_name, validate_msd_image_url};
 use super::video::{extract_multipart_boundary, parse_jpeg_dimensions, MultipartMjpegParser};
@@ -7129,4 +7131,986 @@ async fn h264_30fps_watchdog_waits_for_delayed_16th_frame_read_across_python3_an
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn onekvm_v2_hid_binary_encoding_scaling_clamping_and_key_errors() {
+    use super::one_kvm_v2::{
+        encode_consumer_frame, encode_keyboard_frame, encode_mouse_abs_frame,
+        encode_mouse_button_frame, encode_mouse_rel_frame, encode_mouse_scroll_frame,
+        is_onekvm_v2_info_payload, resolve_usb_hid_key, scale_kvmd_abs_to_onekvm,
+    };
+
+    assert_eq!(scale_kvmd_abs_to_onekvm(-32_768), 0);
+    assert_eq!(scale_kvmd_abs_to_onekvm(0), 16_384);
+    assert_eq!(scale_kvmd_abs_to_onekvm(32_767), 32_767);
+    assert_eq!(scale_kvmd_abs_to_onekvm(-100_000), 0);
+    assert_eq!(scale_kvmd_abs_to_onekvm(100_000), 32_767);
+
+    assert_eq!(encode_mouse_abs_frame(-32_768, 32_767), [2, 1, 0, 0, 0xff, 0x7f, 0]);
+    assert_eq!(encode_mouse_rel_frame(-40_000, 40_000), [2, 0, 0x00, 0x80, 0xff, 0x7f, 0]);
+    assert_eq!(encode_mouse_scroll_frame(-300), [2, 4, 0, 0, 0, 0, 0x80]);
+    assert_eq!(encode_mouse_scroll_frame(300), [2, 4, 0, 0, 0, 0, 0x7f]);
+    assert_eq!(encode_mouse_button_frame("left", true).unwrap(), [2, 2, 0, 0, 0, 0, 0]);
+    assert_eq!(encode_mouse_button_frame("middle", false).unwrap(), [2, 3, 0, 0, 0, 0, 1]);
+    assert_eq!(encode_mouse_button_frame("right", true).unwrap(), [2, 2, 0, 0, 0, 0, 2]);
+    assert_eq!(
+        encode_mouse_button_frame("back", true).unwrap_err().code,
+        KVM_ERROR_INVALID_REQUEST
+    );
+
+    assert_eq!(encode_keyboard_frame(true, 4, 0x02), [1, 0, 4, 2]);
+    assert_eq!(encode_keyboard_frame(false, 4, 0), [1, 1, 4, 0]);
+    assert_eq!(encode_consumer_frame(0x00e9), [3, 0xe9, 0x00]);
+
+    assert_eq!(resolve_usb_hid_key("a").unwrap(), (4, 0));
+    assert_eq!(resolve_usb_hid_key("ControlLeft").unwrap(), (224, 0x01));
+    assert_eq!(resolve_usb_hid_key("ShiftRight").unwrap(), (229, 0x20));
+    assert_eq!(resolve_usb_hid_key("IntlBackslash").unwrap(), (100, 0));
+    assert_eq!(resolve_usb_hid_key("F24").unwrap(), (115, 0));
+    assert_eq!(
+        resolve_usb_hid_key("NonExistentMagicKey").unwrap_err().code,
+        KVM_ERROR_INVALID_REQUEST
+    );
+
+    // Classic kvmd and modern One-KVM payloads remain mutually exclusive.
+    assert!(!is_onekvm_v2_info_payload(&json!({
+        "ok": true,
+        "result": { "system": { "kvmd": { "version": "3.0" } } }
+    })));
+    assert!(is_onekvm_v2_info_payload(&json!({
+        "version": "0.2.9",
+        "platform": { "mode": "linux" },
+        "capabilities": { "video": { "available": true } }
+    })));
+}
+
+#[tokio::test]
+async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
+    use futures_util::{SinkExt, StreamExt};
+
+    #[derive(Default)]
+    struct MockOneKvmState {
+        snapshot_503: bool,
+        msd_unavailable: bool,
+        hid_ws_next_status: u8,
+        hid_ws_fail_connect: bool,
+        login_calls: usize,
+        auth_failures: usize,
+        ws_cookies: Vec<String>,
+        ws_frames: Vec<Vec<u8>>,
+        msd_actions: Vec<String>,
+        atx_actions: Vec<String>,
+        mjpeg_open_count: usize,
+        mjpeg_active_clients: usize,
+    }
+
+    let state = Arc::new(StdMutex::new(MockOneKvmState::default()));
+    let frame1 = minimal_jpeg_with_dimensions(1920, 1080);
+    let mut frame2 = minimal_jpeg_with_dimensions(1920, 1080);
+    frame2.push(0x01);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let srv_state = Arc::clone(&state);
+    let f1_srv = frame1.clone();
+    let f2_srv = frame2.clone();
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&srv_state);
+            let f1 = f1_srv.clone();
+            let f2 = f2_srv.clone();
+            tokio::spawn(async move {
+                let mut peek = [0u8; 4096];
+                let Ok(n) = stream.peek(&mut peek).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let head_preview = String::from_utf8_lossy(&peek[..n]);
+                if head_preview.starts_with("GET /api/ws/hid ")
+                    && head_preview.to_ascii_lowercase().contains("upgrade: websocket")
+                {
+                    let has_cookie = head_preview.lines().any(|l| {
+                        l.to_ascii_lowercase().starts_with("cookie:")
+                            && l.contains("one_kvm_session=tok123")
+                    });
+                    if !has_cookie {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let cookie_line = head_preview
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                        .unwrap_or("")
+                        .to_string();
+                    let fail_connect = {
+                        let mut g = st.lock().unwrap();
+                        g.ws_cookies.push(cookie_line);
+                        g.hid_ws_fail_connect
+                    };
+                    let Ok(mut ws_stream) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let initial_status = if fail_connect { 1u8 } else { 0u8 };
+                    let _ = ws_stream
+                        .send(tokio_tungstenite::tungstenite::Message::Binary(
+                            vec![initial_status].into(),
+                        ))
+                        .await;
+                    if fail_connect {
+                        let _ = ws_stream.close(None).await;
+                        return;
+                    }
+                    while let Some(Ok(msg)) = ws_stream.next().await {
+                        if let tokio_tungstenite::tungstenite::Message::Binary(bytes) = msg {
+                            let next_st = {
+                                let mut g = st.lock().unwrap();
+                                g.ws_frames.push(bytes.to_vec());
+                                let reply = g.hid_ws_next_status;
+                                g.hid_ws_next_status = 0;
+                                reply
+                            };
+                            if next_st != 0 {
+                                let _ = ws_stream
+                                    .send(tokio_tungstenite::tungstenite::Message::Binary(
+                                        vec![next_st].into(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let hend = loop {
+                    let Ok(r) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if r == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&chunk[..r]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let head_str = String::from_utf8_lossy(&raw[..hend]).to_string();
+                let mut lines = head_str.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+                let mut content_len = 0usize;
+                let mut content_type = String::new();
+                let mut cookie_hdr = String::new();
+                for l in lines {
+                    if let Some((k, v)) = l.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.trim().eq_ignore_ascii_case("content-type") {
+                            content_type = v.trim().to_ascii_lowercase();
+                        } else if k.trim().eq_ignore_ascii_case("cookie") {
+                            cookie_hdr = v.trim().to_string();
+                        }
+                    }
+                }
+                while raw.len() < hend + 4 + content_len {
+                    let Ok(r) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if r == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..r]);
+                }
+                let body_str = String::from_utf8_lossy(
+                    &raw[hend + 4..raw.len().min(hend + 4 + content_len)],
+                )
+                .to_string();
+
+                let authed = cookie_hdr.contains("one_kvm_session=tok123");
+                if path == "/api/auth/login" && method == "POST" {
+                    st.lock().unwrap().login_calls += 1;
+                    if !content_type.contains("application/json") {
+                        let msg = b"Expected request with Content-Type: application/json";
+                        let hdr = format!(
+                            "HTTP/1.1 415 Unsupported Media Type\r\nContent-Length: {}\r\n\r\n",
+                            msg.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(msg).await;
+                        return;
+                    }
+                    let v: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
+                    if v.get("username").and_then(|x| x.as_str()) == Some("admin")
+                        && v.get("password").and_then(|x| x.as_str()) == Some("admin")
+                    {
+                        let body = serde_json::to_vec(&json!({ "next": "authenticated" })).unwrap();
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: one_kvm_session=tok123; Path=/; HttpOnly\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    } else {
+                        st.lock().unwrap().auth_failures += 1;
+                        let body = b"{\"error\":\"invalid_credentials\"}";
+                        let hdr = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                    return;
+                }
+
+                if !authed {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                }
+
+                let (snap_503, msd_unavail) = {
+                    let g = st.lock().unwrap();
+                    (g.snapshot_503, g.msd_unavailable)
+                };
+
+                if path == "/api/stream/mjpeg" && method == "GET" {
+                    {
+                        let mut g = st.lock().unwrap();
+                        g.mjpeg_open_count += 1;
+                        g.mjpeg_active_clients += 1;
+                    }
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n";
+                    if stream.write_all(hdr.as_bytes()).await.is_ok() {
+                        for frame in [f1.clone(), f2.clone()] {
+                            let part = format!(
+                                "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                                frame.len()
+                            );
+                            if stream.write_all(part.as_bytes()).await.is_err()
+                                || stream.write_all(&frame).await.is_err()
+                                || stream.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                        let mut sink_buf = [0u8; 64];
+                        for _ in 0..40 {
+                            match timeout(Duration::from_millis(50), stream.read(&mut sink_buf)).await
+                            {
+                                Ok(Ok(0)) | Ok(Err(_)) => break,
+                                _ => {
+                                    let part = format!(
+                                        "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                                        f2.len()
+                                    );
+                                    if stream.write_all(part.as_bytes()).await.is_err()
+                                        || stream.write_all(&f2).await.is_err()
+                                        || stream.write_all(b"\r\n").await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut g = st.lock().unwrap();
+                    g.mjpeg_active_clients = g.mjpeg_active_clients.saturating_sub(1);
+                    return;
+                }
+
+                if path == "/api/snapshot" && method == "GET" {
+                    if snap_503 {
+                        let msg = b"No frame available";
+                        let hdr = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\n\r\n",
+                            msg.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(msg).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                            f1.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(&f1).await;
+                    }
+                    return;
+                }
+
+                let (status, json_body) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/info") => (
+                        200,
+                        json!({
+                            "version": "0.2.9",
+                            "initialized": true,
+                            "platform": { "mode": "linux", "otg": { "available": !msd_unavail } },
+                            "capabilities": {
+                                "video": { "available": true, "backend": "/dev/video1" },
+                                "hid": { "available": true, "backend": "Otg" },
+                                "msd": { "available": !msd_unavail },
+                                "atx": { "available": true, "backend": "Gpio" }
+                            }
+                        }),
+                    ),
+                    ("GET", "/api/stream/status") => (
+                        200,
+                        json!({ "state": "ready", "format": "MJPEG", "resolution": [1920, 1080], "clients": 0 }),
+                    ),
+                    ("GET", "/api/hid/status") => (
+                        200,
+                        json!({ "available": true, "backend": "otg", "online": true }),
+                    ),
+                    ("GET", "/api/msd/status") => (
+                        200,
+                        if msd_unavail {
+                            json!({ "available": false, "state": { "available": false } })
+                        } else {
+                            json!({
+                                "available": true,
+                                "state": {
+                                    "available": true,
+                                    "disk_mode": "single",
+                                    "mounted_media": [{ "id": "img_1", "name": "boot.iso" }]
+                                }
+                            })
+                        },
+                    ),
+                    ("GET", "/api/msd/images") => (
+                        200,
+                        json!([{ "id": "img_1", "name": "boot.iso", "size": 1024 }]),
+                    ),
+                    ("POST", "/api/msd/images/download") => {
+                        st.lock().unwrap().msd_actions.push(format!("download:{body_str}"));
+                        (200, json!({ "download_id": "dl_1" }))
+                    }
+                    ("POST", "/api/msd/images/img_1/mount") => {
+                        st.lock().unwrap().msd_actions.push(format!("mount:{body_str}"));
+                        (200, json!({ "mounted": true }))
+                    }
+                    ("DELETE", "/api/msd/images/img_1/mount") => {
+                        st.lock().unwrap().msd_actions.push("unmount:img_1".to_string());
+                        (200, json!({ "unmounted": true }))
+                    }
+                    ("DELETE", "/api/msd/images/img_1") => {
+                        st.lock().unwrap().msd_actions.push("delete:img_1".to_string());
+                        (200, json!({ "deleted": true }))
+                    }
+                    ("GET", "/api/atx/status") => (
+                        200,
+                        json!({ "available": true, "backend": "gpio", "power_status": "off" }),
+                    ),
+                    ("POST", "/api/atx/power") => {
+                        st.lock().unwrap().atx_actions.push(body_str.clone());
+                        (200, json!({ "ok": true }))
+                    }
+                    _ => (404, json!({ "error": "not_found" })),
+                };
+                let bytes = serde_json::to_vec(&json_body).unwrap();
+                let hdr = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(&bytes).await;
+            });
+        }
+    });
+
+    // 1. Test wrong password fails immediately with AUTH_FAILED (without retry flooding).
+    let mut bad_cfg = KvmConfig::with_explicit_url(&base_url);
+    bad_cfg.username = Some("admin".to_string());
+    bad_cfg.password = Some("wrong".to_string());
+    let bad_driver = create_kvm_driver(bad_cfg);
+    let bad_probe = bad_driver.probe().await;
+    assert!(!bad_probe.available);
+    assert_eq!(bad_probe.diagnostic_error.unwrap().code, KVM_ERROR_AUTH_FAILED);
+    assert_eq!(state.lock().unwrap().auth_failures, 1);
+
+    // 2. Test both driver=auto and driver=onekvm recognize modern One-KVM v2 via 415 -> JSON login fallback.
+    for drv_mode in [KVM_BACKEND_AUTO, KVM_BACKEND_ONEKVM] {
+        let mut cfg = KvmConfig::with_explicit_url(&base_url);
+        cfg.driver = drv_mode.to_string();
+        cfg.username = Some("admin".to_string());
+        cfg.password = Some("admin".to_string());
+        let driver = create_kvm_driver(cfg);
+        let probe = driver.probe().await;
+        assert!(probe.available, "mode {drv_mode} should detect modern One-KVM");
+        assert_eq!(probe.backend.as_deref(), Some(KVM_BACKEND_ONEKVM));
+        assert!(probe.video_mjpeg);
+        assert!(probe.hid);
+        assert!(probe.msd);
+        assert!(!probe.msd_non_otg);
+        assert!(probe.atx);
+    }
+
+    let mut cfg = KvmConfig::with_explicit_url(&base_url);
+    cfg.driver = KVM_BACKEND_AUTO.to_string();
+    cfg.username = Some("admin".to_string());
+    cfg.password = Some("admin".to_string());
+    let driver = create_kvm_driver(cfg);
+    assert!(driver.probe().await.available);
+
+    // 3. Video: snapshot 200 OK + 503 MJPEG fallback (closes client cleanly) + live stream
+    let snap_direct = driver.snapshot().await.unwrap();
+    assert_eq!(snap_direct.width, Some(1920));
+    assert_eq!(snap_direct.height, Some(1080));
+
+    state.lock().unwrap().snapshot_503 = true;
+    let snap_fb = driver.snapshot().await.unwrap();
+    assert_eq!(snap_fb.jpeg_bytes, frame1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(state.lock().unwrap().mjpeg_active_clients, 0, "503 snapshot fallback must drop stream client");
+    state.lock().unwrap().snapshot_503 = false;
+
+    let (ftx, mut frx) = mpsc::channel(4);
+    let (stx, srx) = watch::channel(false);
+    let d_stream = Arc::clone(&driver);
+    let st_task = tokio::spawn(async move { d_stream.start_stream(ftx, srx).await });
+    let got1 = timeout(Duration::from_secs(2), frx.recv()).await.unwrap().unwrap().unwrap();
+    let got2 = timeout(Duration::from_secs(2), frx.recv()).await.unwrap().unwrap().unwrap();
+    assert_eq!(got1.jpeg_bytes, frame1);
+    assert_eq!(got2.jpeg_bytes, frame2);
+    let _ = stx.send(true);
+    st_task.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(state.lock().unwrap().mjpeg_active_clients, 0, "stopped stream must close client");
+
+    // 4. WS Binary HID (mouse abs/rel/button/wheel, modifier+key, TypeText, and status 1/2 errors)
+    driver.send_hid(KvmHidCommand::MouseMoveAbs { x: 32_767, y: -32_768 }).await.unwrap();
+    driver.send_hid(KvmHidCommand::MouseMoveRel { dx: -10, dy: 25 }).await.unwrap();
+    driver.send_hid(KvmHidCommand::MouseButton { button: "left".to_string(), action: KvmInputAction::Click }).await.unwrap();
+    driver.send_hid(KvmHidCommand::MouseWheel { delta_x: 0, delta_y: -3 }).await.unwrap();
+    driver.send_hid(KvmHidCommand::Key { key: "ShiftLeft".to_string(), action: KvmInputAction::Pressed }).await.unwrap();
+    driver.send_hid(KvmHidCommand::Key { key: "KeyA".to_string(), action: KvmInputAction::Click }).await.unwrap();
+    driver.send_hid(KvmHidCommand::Key { key: "ShiftLeft".to_string(), action: KvmInputAction::Released }).await.unwrap();
+    driver.send_hid(KvmHidCommand::TypeText { text: "a!".to_string() }).await.unwrap();
+
+    {
+        let g = state.lock().unwrap();
+        assert!(!g.ws_cookies.is_empty());
+        assert_eq!(g.ws_frames[0], vec![2, 1, 0xff, 0x7f, 0, 0, 0]);
+        assert_eq!(g.ws_frames[1], vec![2, 0, (-10i16).to_le_bytes()[0], (-10i16).to_le_bytes()[1], 25, 0, 0]);
+        assert_eq!(g.ws_frames[2], vec![2, 2, 0, 0, 0, 0, 0]);
+        assert_eq!(g.ws_frames[3], vec![2, 3, 0, 0, 0, 0, 0]);
+        assert_eq!(g.ws_frames[4], vec![2, 4, 0, 0, 0, 0, (-3i8) as u8]);
+        assert_eq!(g.ws_frames[5], vec![1, 0, 225, 0x02]);
+        assert_eq!(g.ws_frames[6], vec![1, 0, 4, 0x02]);
+        assert_eq!(g.ws_frames[7], vec![1, 1, 4, 0x02]);
+        assert_eq!(g.ws_frames[8], vec![1, 1, 225, 0x00]);
+    }
+
+    // Server invalid packet (byte 2) surfaces KVM_ERROR_INVALID_REQUEST
+    state.lock().unwrap().hid_ws_next_status = 2;
+    let invalid_err = driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_err.code, KVM_ERROR_INVALID_REQUEST);
+
+    // Server hidUnavailable (byte 1) surfaces KVM_ERROR_KVM_UNAVAILABLE without panic
+    state.lock().unwrap().hid_ws_next_status = 1;
+    let unavail_err = driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert_eq!(unavail_err.code, KVM_ERROR_KVM_UNAVAILABLE);
+
+    // 5. MSD actions
+    let msd_st = driver
+        .msd(super::driver::KvmMsdRequest { action: "status".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap();
+    assert_eq!(msd_st["state"]["disk_mode"], json!("single"));
+    let msd_ls = driver
+        .msd(super::driver::KvmMsdRequest { action: "list".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap();
+    assert_eq!(msd_ls["images"][0]["id"], json!("img_1"));
+    driver
+        .msd(super::driver::KvmMsdRequest {
+            action: "upload_url".to_string(),
+            image: Some("boot.iso".to_string()),
+            url: Some("https://example.com/boot.iso".to_string()),
+            mode: None,
+        })
+        .await
+        .unwrap();
+    driver
+        .msd(super::driver::KvmMsdRequest {
+            action: "mount".to_string(),
+            image: Some("boot.iso".to_string()),
+            url: None,
+            mode: Some("flash".to_string()),
+        })
+        .await
+        .unwrap();
+    driver
+        .msd(super::driver::KvmMsdRequest { action: "unmount".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap();
+    driver
+        .msd(super::driver::KvmMsdRequest { action: "remove".to_string(), image: Some("boot.iso".to_string()), url: None, mode: None })
+        .await
+        .unwrap();
+    {
+        let g = state.lock().unwrap();
+        assert!(g.msd_actions.iter().any(|a| a.contains("download:") && a.contains("boot.iso")));
+        assert!(g.msd_actions.iter().any(|a| a.contains("mount:") && a.contains("\"cdrom\":false")));
+        assert!(g.msd_actions.iter().any(|a| a == "unmount:img_1"));
+        assert!(g.msd_actions.iter().any(|a| a == "delete:img_1"));
+    }
+
+    // 6. ATX actions
+    let atx_st = driver.atx("status".to_string()).await.unwrap();
+    assert_eq!(atx_st["backend"], json!("gpio"));
+    driver.atx("power".to_string()).await.unwrap();
+    driver.atx("power_long".to_string()).await.unwrap();
+    driver.atx("reset".to_string()).await.unwrap();
+    {
+        let g = state.lock().unwrap();
+        assert_eq!(g.atx_actions.len(), 3);
+        assert!(g.atx_actions[0].contains("\"short\""));
+        assert!(g.atx_actions[1].contains("\"long\""));
+        assert!(g.atx_actions[2].contains("\"reset\""));
+    }
+
+    // 7. Non-OTG / unavailable MSD surfaces KVM_ERROR_MSD_UNAVAILABLE_NON_OTG cleanly
+    state.lock().unwrap().msd_unavailable = true;
+    let re_probe = driver.probe().await;
+    assert!(!re_probe.msd);
+    assert!(re_probe.msd_non_otg);
+    let msd_err = driver
+        .msd(super::driver::KvmMsdRequest { action: "status".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap_err();
+    assert_eq!(msd_err.code, KVM_ERROR_MSD_UNAVAILABLE_NON_OTG);
+
+    // 8. SSRF policy blocks non-loopback endpoints when allow_non_loopback=false
+    let mut ssrf_cfg = KvmConfig::with_explicit_url("https://198.51.100.42");
+    ssrf_cfg.allow_non_loopback = false;
+    let ssrf_probe = create_kvm_driver(ssrf_cfg).probe().await;
+    assert!(!ssrf_probe.available);
+    assert_eq!(ssrf_probe.diagnostic_error.unwrap().code, KVM_ERROR_SSRF_BLOCKED);
+
+    server_handle.abort();
+}
+
+#[ignore = "live hardware integration test; requires IMCODES_LIVE_KVM_URL/USER/PASSWORD env"]
+#[tokio::test]
+async fn live_onekvm_end_to_end_including_h264() {
+    let url = std::env::var("IMCODES_LIVE_KVM_URL").expect("IMCODES_LIVE_KVM_URL required");
+    let user = std::env::var("IMCODES_LIVE_KVM_USER").expect("IMCODES_LIVE_KVM_USER required");
+    let passwd =
+        std::env::var("IMCODES_LIVE_KVM_PASSWORD").expect("IMCODES_LIVE_KVM_PASSWORD required");
+
+    // 1. Verify strict TLS fails on self-signed cert when allow_insecure_tls=false
+    let mut strict_cfg = KvmConfig::with_explicit_url(&url);
+    strict_cfg.allow_non_loopback = true;
+    strict_cfg.allow_insecure_tls = false;
+    strict_cfg.username = Some(user.clone());
+    strict_cfg.password = Some(passwd.clone());
+    assert!(!create_kvm_driver(strict_cfg).probe().await.available);
+
+    // 2. Verify wrong credentials return KVM_ERROR_AUTH_FAILED
+    let mut bad_cfg = KvmConfig::with_explicit_url(&url);
+    bad_cfg.allow_non_loopback = true;
+    bad_cfg.allow_insecure_tls = true;
+    bad_cfg.username = Some(user.clone());
+    bad_cfg.password = Some("definitely-wrong-password-123".to_string());
+    let bad_probe = create_kvm_driver(bad_cfg).probe().await;
+    assert!(!bad_probe.available);
+    assert_eq!(bad_probe.diagnostic_error.unwrap().code, KVM_ERROR_AUTH_FAILED);
+
+    // 3. Probe under both auto and onekvm
+    for drv_mode in [KVM_BACKEND_AUTO, KVM_BACKEND_ONEKVM] {
+        let mut cfg = KvmConfig::with_explicit_url(&url);
+        cfg.driver = drv_mode.to_string();
+        cfg.allow_non_loopback = true;
+        cfg.allow_insecure_tls = true;
+        cfg.username = Some(user.clone());
+        cfg.password = Some(passwd.clone());
+        let p = create_kvm_driver(cfg).probe().await;
+        assert!(p.available, "live One-KVM probe failed under driver={drv_mode}");
+        assert_eq!(p.backend.as_deref(), Some(KVM_BACKEND_ONEKVM));
+        assert!(p.video_mjpeg);
+        assert!(p.hid);
+        assert!(p.msd && !p.msd_non_otg);
+        assert!(p.atx);
+        println!("LIVE_PROBE[{drv_mode}]: {:?}", p.to_capability_vec());
+    }
+
+    // Main live driver session
+    let mut cfg = KvmConfig::with_explicit_url(&url);
+    cfg.driver = KVM_BACKEND_AUTO.to_string();
+    cfg.allow_non_loopback = true;
+    cfg.allow_insecure_tls = true;
+    cfg.username = Some(user.clone());
+    cfg.password = Some(passwd.clone());
+    let compat = Arc::new(super::kvmd_driver::KvmdCompatDriver::new(cfg));
+    let probed = compat.probe().await;
+    assert!(probed.available);
+
+    // 4. Snapshot check
+    let snap = compat.snapshot().await.unwrap();
+    assert!(snap.jpeg_bytes.starts_with(&[0xFF, 0xD8]) && snap.jpeg_bytes.len() > 1000);
+    println!(
+        "LIVE_SNAPSHOT: bytes={} width={:?} height={:?}",
+        snap.jpeg_bytes.len(),
+        snap.width,
+        snap.height
+    );
+
+    // 5. Raw MJPEG stream (3+ frames + clean stop)
+    let (ftx, mut frx) = mpsc::channel(8);
+    let (stx, srx) = watch::channel(false);
+    let c_stream = Arc::clone(&compat);
+    let stream_task = tokio::spawn(async move { c_stream.start_stream(ftx, srx).await });
+    let mut raw_count = 0usize;
+    while raw_count < 3 {
+        let frame = timeout(Duration::from_secs(5), frx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(frame.jpeg_bytes.starts_with(&[0xFF, 0xD8]));
+        raw_count += 1;
+    }
+    let _ = stx.send(true);
+    stream_task.await.unwrap().unwrap();
+    println!("LIVE_MJPEG_STREAM: received={raw_count} frames and stopped cleanly");
+
+    // 6. Read-only MSD (status + list) & ATX (status only - NEVER trigger power actions!)
+    let msd_st = compat
+        .msd(super::driver::KvmMsdRequest { action: "status".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap();
+    let msd_ls = compat
+        .msd(super::driver::KvmMsdRequest { action: "list".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap();
+    let atx_st = compat.atx("status".to_string()).await.unwrap();
+    println!("LIVE_MSD_STATUS: {msd_st}");
+    println!("LIVE_MSD_IMAGES: {msd_ls}");
+    println!("LIVE_ATX_STATUS: {atx_st}");
+
+    // 7. Live WSS /api/ws/hid handshake check
+    let ws_status = compat.test_onekvm_hid_ws_handshake().await.unwrap();
+    println!("LIVE_WS_HID_HANDSHAKE: initial_status_byte={ws_status}");
+    compat.test_disconnect_onekvm_hid_ws().await;
+
+    // 8. Real end-to-end H.264 pipeline via KvmPlugin + /usr/bin/ffmpeg + ffprobe verification
+    let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+        compat.clone(),
+        encoder::KvmEncoderOptions {
+            ffmpeg_path: Some("/usr/bin/ffmpeg".to_string()),
+            allow_constrained_1080p: true,
+        },
+    ));
+    let _ = plugin.probe_capabilities().await;
+    let (_auth_tx, auth_rx) = watch::channel(true);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let q = plugin.frame_queue();
+
+    // 8a. H.264 stream (SPS/PPS + IDR + delta frames + ffprobe)
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "live-h264", "requestId": "req-h264", "codec": "h264", "fps": 15 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let start_state = timeout(Duration::from_secs(5), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    println!("LIVE_H264_START_STATE: {start_state}");
+    assert_eq!(start_state.get("state").and_then(|v| v.as_str()), Some(KVM_STREAM_STATE_STREAMING));
+    assert_eq!(start_state.get("codec").and_then(|v| v.as_str()), Some(KVM_VIDEO_CODEC_H264));
+
+    let mut annexb_stream = Vec::new();
+    let mut h264_keyframes = 0usize;
+    let mut h264_deltas = 0usize;
+    let mut h264_width = 0u32;
+    let mut h264_height = 0u32;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && (h264_keyframes == 0 || h264_deltas < 2) {
+        while let Ok(st_ev) = out_rx.try_recv() {
+            println!("LIVE_H264_STATE_EVENT: {st_ev}");
+        }
+        if let Ok(Some(frame)) = timeout(Duration::from_secs(2), q.pop()).await {
+            println!(
+                "LIVE_QUEUE_FRAME: mime={} keyframe={:?} bytes={} dims={:?}x{:?}",
+                frame.mime_type.as_str(),
+                frame.keyframe,
+                frame.payload_bytes.len(),
+                frame.width,
+                frame.height
+            );
+            if frame.mime_type.as_str() == KVM_FRAME_MIME_H264 {
+                let kf = frame.keyframe.unwrap_or(false);
+                if kf {
+                    h264_keyframes += 1;
+                    h264_width = frame.width.unwrap_or(0);
+                    h264_height = frame.height.unwrap_or(0);
+                } else {
+                    h264_deltas += 1;
+                }
+                annexb_stream.extend_from_slice(&frame.payload_bytes);
+            }
+        }
+    }
+    while let Ok(st_ev) = out_rx.try_recv() {
+        println!("LIVE_H264_STATE_EVENT: {st_ev}");
+    }
+    assert!(h264_keyframes >= 1, "expected at least 1 H.264 IDR keyframe from live 1920x1080 stream");
+    assert!(
+        annexb_stream.windows(4).any(|w| w == [0, 0, 0, 1]),
+        "expected Annex-B 00 00 00 01 NAL start codes"
+    );
+
+    let tmp_h264 = std::env::temp_dir().join(format!("live-onekvm-{}.h264", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp_h264, &annexb_stream).unwrap();
+    let probe_out = std::process::Command::new("/usr/bin/ffprobe")
+        .args([
+            "-v", "error",
+            "-show_entries", "stream=codec_name,width,height",
+            "-of", "json",
+        ])
+        .arg(&tmp_h264)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&tmp_h264);
+    assert!(probe_out.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&probe_out.stderr));
+    let probe_json: Value = serde_json::from_slice(&probe_out.stdout).unwrap();
+    assert_eq!(probe_json["streams"][0]["codec_name"], json!("h264"));
+    assert_eq!(probe_json["streams"][0]["width"], json!(h264_width));
+    assert_eq!(probe_json["streams"][0]["height"], json!(h264_height));
+    assert!(h264_width >= 64 && h264_height >= 64);
+    println!(
+        "LIVE_H264_VERIFIED: keyframes={h264_keyframes} deltas={h264_deltas} bytes={} frame={h264_width}x{h264_height} ffprobe={}",
+        annexb_stream.len(),
+        probe_json["streams"][0]
+    );
+
+    // If the physical HDMI input on the test device is completely static (byte-identical JPEGs,
+    // which KvmVideoController intentionally deduplicates), also verify real P-frame delta generation
+    // using changing 1920x1080 frames derived from the live snapshot through /usr/bin/ffmpeg.
+    if h264_deltas == 0 {
+        let mut live_frames = vec![snap.jpeg_bytes.clone()];
+        let tmp_in = std::env::temp_dir().join(format!("live-snap-{}.jpg", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp_in, &snap.jpeg_bytes).unwrap();
+        for color in ["red", "lime"] {
+            let tmp_out = std::env::temp_dir().join(format!("live-mod-{color}-{}.jpg", uuid::Uuid::new_v4()));
+            let mod_res = std::process::Command::new("/usr/bin/ffmpeg")
+                .args(["-y", "-v", "error", "-i"])
+                .arg(&tmp_in)
+                .args(["-vf", &format!("drawbox=x=20:y=20:w=120:h=120:color={color}:t=fill")])
+                .arg(&tmp_out)
+                .output()
+                .unwrap();
+            assert!(mod_res.status.success(), "ffmpeg drawbox failed: {}", String::from_utf8_lossy(&mod_res.stderr));
+            live_frames.push(std::fs::read(&tmp_out).unwrap());
+            let _ = std::fs::remove_file(&tmp_out);
+        }
+        let _ = std::fs::remove_file(&tmp_in);
+
+        struct LiveDeltaDriver(Vec<Vec<u8>>);
+        impl driver::KvmDriver for LiveDeltaDriver {
+            fn driver_id(&self) -> &'static str { "live-delta-onekvm" }
+            fn backend_id(&self) -> String { KVM_BACKEND_ONEKVM.to_string() }
+            fn has_explicit_configuration(&self) -> bool { true }
+            fn probe(&self) -> futures_util::future::BoxFuture<'_, driver::KvmProbeResult> {
+                Box::pin(async {
+                    driver::KvmProbeResult {
+                        available: true,
+                        backend: Some(KVM_BACKEND_ONEKVM.to_string()),
+                        video_mjpeg: true,
+                        ..Default::default()
+                    }
+                })
+            }
+            fn snapshot(&self) -> futures_util::future::BoxFuture<'_, Result<driver::KvmCapturedFrame, KvmError>> {
+                let jpg = self.0[0].clone();
+                Box::pin(async move {
+                    Ok(driver::KvmCapturedFrame { jpeg_bytes: jpg, width: Some(1920), height: Some(1080) })
+                })
+            }
+            fn start_stream(
+                &self,
+                frame_tx: mpsc::Sender<Result<driver::KvmCapturedFrame, KvmError>>,
+                mut stop_rx: watch::Receiver<bool>,
+            ) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
+                let frames = self.0.clone();
+                Box::pin(async move {
+                    for jpg in frames {
+                        if *stop_rx.borrow() { break; }
+                        let _ = frame_tx.send(Ok(driver::KvmCapturedFrame {
+                            jpeg_bytes: jpg,
+                            width: Some(1920),
+                            height: Some(1080),
+                        })).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(160)) => {}
+                            _ = stop_rx.changed() => break,
+                        }
+                    }
+                    while !*stop_rx.borrow() {
+                        if stop_rx.changed().await.is_err() { break; }
+                    }
+                    Ok(())
+                })
+            }
+            fn send_hid(&self, _cmd: KvmHidCommand) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn msd(&self, _req: super::driver::KvmMsdRequest) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+            fn atx(&self, _action: String) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+        }
+
+        let d_plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+            Arc::new(LiveDeltaDriver(live_frames)),
+            encoder::KvmEncoderOptions {
+                ffmpeg_path: Some("/usr/bin/ffmpeg".to_string()),
+                allow_constrained_1080p: true,
+            },
+        ));
+        let _ = d_plugin.probe_capabilities().await;
+        let (_d_atx, d_arx) = watch::channel(true);
+        let (d_otx, mut d_orx) = mpsc::unbounded_channel();
+        let dq = d_plugin.frame_queue();
+        d_plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "live-delta", "requestId": "req-delta", "codec": "h264", "fps": 15 }),
+            &d_otx,
+            &d_arx,
+        );
+        let _ = timeout(Duration::from_secs(3), d_orx.recv()).await.unwrap().unwrap();
+        let mut d_buf = Vec::new();
+        let mut d_kf = 0usize;
+        let mut d_delta = 0usize;
+        let d_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < d_deadline && (d_kf == 0 || d_delta < 2) {
+            if let Ok(Some(f)) = timeout(Duration::from_secs(2), dq.pop()).await {
+                if f.mime_type.as_str() == KVM_FRAME_MIME_H264 {
+                    if f.keyframe.unwrap_or(false) { d_kf += 1; } else { d_delta += 1; }
+                    d_buf.extend_from_slice(&f.payload_bytes);
+                }
+            }
+        }
+        assert!(d_kf >= 1 && d_delta >= 2, "expected 1+ IDR and 2+ deltas on changing 1920x1080 frames (kf={d_kf}, delta={d_delta})");
+        let tmp_d = std::env::temp_dir().join(format!("live-onekvm-deltas-{}.h264", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp_d, &d_buf).unwrap();
+        let cnt_out = std::process::Command::new("/usr/bin/ffprobe")
+            .args([
+                "-v", "error", "-count_frames", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name,width,height,nb_read_frames",
+                "-of", "json",
+            ])
+            .arg(&tmp_d)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp_d);
+        assert!(cnt_out.status.success());
+        let cnt_json: Value = serde_json::from_slice(&cnt_out.stdout).unwrap();
+        assert_eq!(cnt_json["streams"][0]["codec_name"], json!("h264"));
+        assert_eq!(cnt_json["streams"][0]["width"], json!(1920));
+        assert_eq!(cnt_json["streams"][0]["height"], json!(1080));
+        d_plugin.shutdown().await;
+        println!(
+            "LIVE_DERIVED_H264_DELTAS_VERIFIED: keyframes={d_kf} deltas={d_delta} bytes={} ffprobe={}",
+            d_buf.len(),
+            cnt_json["streams"][0]
+        );
+    }
+
+    // 8b. Stop H.264 viewer, switch to MJPEG, then back to auto (H.264)
+    plugin.dispatch_command(
+        KVM_MSG_STOP,
+        &json!({ "type": KVM_MSG_STOP, "viewerId": "live-h264", "requestId": "req-stop-h264" }),
+        &out_tx,
+        &auth_rx,
+    );
+    let _ = timeout(Duration::from_secs(3), out_rx.recv()).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "live-mjpeg", "requestId": "req-mjpeg", "codec": "mjpeg", "fps": 5 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let mjpeg_state = timeout(Duration::from_secs(5), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    println!("LIVE_MJPEG_SWITCH_STATE: {mjpeg_state}");
+    assert_eq!(mjpeg_state.get("codec").and_then(|v| v.as_str()), Some(KVM_VIDEO_CODEC_MJPEG));
+
+    let mut got_mjpeg = false;
+    let m_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < m_deadline && !got_mjpeg {
+        if let Ok(Some(frame)) = timeout(Duration::from_secs(2), q.pop()).await {
+            if frame.mime_type.as_str() == KVM_FRAME_MIME_JPEG {
+                got_mjpeg = true;
+            }
+        }
+    }
+    assert!(got_mjpeg, "expected MJPEG frames after switching from H264");
+
+    plugin.dispatch_command(
+        KVM_MSG_STOP,
+        &json!({ "type": KVM_MSG_STOP, "viewerId": "live-mjpeg", "requestId": "req-stop-mjpeg" }),
+        &out_tx,
+        &auth_rx,
+    );
+    let _ = timeout(Duration::from_secs(3), out_rx.recv()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "live-auto", "requestId": "req-auto", "codec": "auto", "fps": 10 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let auto_state = timeout(Duration::from_secs(5), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    println!("LIVE_AUTO_SWITCH_STATE: {auto_state}");
+    assert_eq!(auto_state.get("codec").and_then(|v| v.as_str()), Some(KVM_VIDEO_CODEC_H264));
+
+    let mut got_auto_h264 = false;
+    let a_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < a_deadline && !got_auto_h264 {
+        if let Ok(Some(frame)) = timeout(Duration::from_secs(2), q.pop()).await {
+            if frame.mime_type.as_str() == KVM_FRAME_MIME_H264 {
+                got_auto_h264 = true;
+            }
+        }
+    }
+    assert!(got_auto_h264, "expected H264 under codec=auto on switch back");
+
+    plugin.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    println!("LIVE_H264_MJPEG_SWITCH_AND_SHUTDOWN_OK");
 }
