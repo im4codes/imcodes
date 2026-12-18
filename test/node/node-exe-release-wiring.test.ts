@@ -1392,6 +1392,61 @@ exit 0
       });
       expect(resolveInvalid.status).not.toBe(0);
 
+      // Verify built APK version metadata step handles large (>256KB) multi-line aapt2 output without SIGPIPE
+      // and fails closed if either APK has a mismatched versionCode or versionName.
+      const verifyApkStep = workflow.jobs['android-release'].steps.find((s) => s.name === 'Verify built APK version metadata')?.run;
+      expect(verifyApkStep).toBeTruthy();
+      const sdkDir = join(dir, 'android-sdk');
+      const aapt2Dir = join(sdkDir, 'build-tools/36.0.0');
+      mkdirSync(aapt2Dir, { recursive: true });
+      const aapt2Stub = join(aapt2Dir, 'aapt2');
+      writeFileSync(
+        aapt2Stub,
+        `#!/usr/bin/env bash
+set -euo pipefail
+apk="$3"
+code="\${STUB_CODE_DEFAULT:-1042}"
+name="\${STUB_NAME_DEFAULT:-1.1.1042}"
+if [[ "$apk" == *"without-fcm"* ]]; then
+  code="\${STUB_CODE_WITHOUT_FCM:-$code}"
+  name="\${STUB_NAME_WITHOUT_FCM:-$name}"
+fi
+printf "package: name='com.im.codes' versionCode='%s' versionName='%s' platformBuildVersionName='15' compileSdkVersion='36'\\n" "$code" "$name"
+pad="uses-permission: name='android.permission.INTERNET' padding-long-line-to-exceed-64kb-pipe-buffer-0123456789abcdef0123456789abcdef"
+for ((i = 0; i < 2500; i++)); do
+  printf '%s-%d\\n' "$pad" "$i"
+done
+`,
+        { mode: 0o755 },
+      );
+      const verifyBaseEnv = {
+        ...process.env,
+        ANDROID_HOME: sdkDir,
+        ANDROID_TAG: 'v1',
+        ANDROID_VERSION_CODE: '1042',
+        ANDROID_VERSION_NAME: '1.1.1042',
+      };
+      const verifyOk = spawnSync('bash', ['-c', verifyApkStep!], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: verifyBaseEnv,
+      });
+      expect(verifyOk.status, `long aapt2 output must not fail with SIGPIPE: ${verifyOk.stderr}`).toBe(0);
+
+      const verifyMismatchCode = spawnSync('bash', ['-c', verifyApkStep!], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: { ...verifyBaseEnv, STUB_CODE_WITHOUT_FCM: '2' },
+      });
+      expect(verifyMismatchCode.status).not.toBe(0);
+
+      const verifyMismatchName = spawnSync('bash', ['-c', verifyApkStep!], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: { ...verifyBaseEnv, STUB_NAME_WITHOUT_FCM: '1.1' },
+      });
+      expect(verifyMismatchName.status).not.toBe(0);
+
       // Android R2 sync retry & --cache-control contract + baked CI versionCode/versionName override.
       const androidSyncFrag = 's3 sync dist-android-release s3://bucket123/releases/dev/android --delete';
       writeFileSync(awsLog, '');

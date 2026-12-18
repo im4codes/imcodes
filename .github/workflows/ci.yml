@@ -3994,15 +3994,16 @@ jobs:
           fi
           for apk in "imcodes-with-fcm-${ANDROID_TAG}.apk" "imcodes-without-fcm-${ANDROID_TAG}.apk"; do
             badging="$("$AAPT2" dump badging "$apk")"
-            echo "$badging" | head -n 1
-            echo "$badging" | grep -q "versionCode='${ANDROID_VERSION_CODE}'" || {
+            first_line="${badging%%$'\n'*}"
+            printf '%s\n' "$first_line"
+            if [[ "$first_line" != *"versionCode='${ANDROID_VERSION_CODE}'"* ]]; then
               echo "APK ${apk} missing expected versionCode='${ANDROID_VERSION_CODE}'" >&2
               exit 1
-            }
-            echo "$badging" | grep -q "versionName='${ANDROID_VERSION_NAME}'" || {
+            fi
+            if [[ "$first_line" != *"versionName='${ANDROID_VERSION_NAME}'"* ]]; then
               echo "APK ${apk} missing expected versionName='${ANDROID_VERSION_NAME}'" >&2
               exit 1
-            }
+            fi
           done
 
       - name: Upload with-FCM APK artifact
