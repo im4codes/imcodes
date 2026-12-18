@@ -30818,7 +30818,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   });
 
-  it('enforces tiered desktop <=1050px sidebar auto-collapse and <=1300px sub-session auto-open suppression without erasing storage', async () => {
+  it('enforces tiered desktop <=1200px sidebar auto-collapse and <=1300px sub-session auto-open suppression without erasing storage', async () => {
     const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => window.setTimeout(() => cb(Date.now()), 16));
     const origInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
     const origVisualViewport = Object.getOwnPropertyDescriptor(window, 'visualViewport');
@@ -30917,7 +30917,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     ];
     useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
 
-    // 1. Initial mount at <= 1300px (1280px): sidebar stays open (>1050), sub-session does NOT auto-open and rcc_open_subs_* is preserved
+    // 1. Initial mount at <= 1300px (1280px): sidebar stays open (>1200), sub-session does NOT auto-open and rcc_open_subs_* is preserved
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
@@ -30945,18 +30945,18 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       fireEvent.click(screen.getByText('subbar-open-sub-1'));
       expect(await screen.findByTestId('sub-session-window-sub-1')).toBeTruthy();
 
-      // 2. Shrink desktop window to 1050 -> sidebar auto-collapses without persisting true; widen to 1051 via visualViewport -> reopens
+      // 2. Shrink desktop window to 1200 -> sidebar auto-collapses without persisting true; widen to 1201 via visualViewport -> reopens
       await act(async () => {
-        setWidth(1050);
+        setWidth(1200);
       });
       expect(sidebar().getAttribute('data-collapsed')).toBe('true');
       expect(saveMock).not.toHaveBeenCalledWith(true);
       await act(async () => {
-        setWidth(1051, 'visualViewport');
+        setWidth(1201, 'visualViewport');
       });
       expect(sidebar().getAttribute('data-collapsed')).toBe('false');
 
-      // 3. Narrow temporary manual open at 1024, widen >1050, then shrink <=1050 auto-collapses again
+      // 3. Narrow temporary manual open at 1024, widen >1200 (1250), then shrink <=1200 auto-collapses again
       await act(async () => {
         setWidth(1024);
       });
@@ -30964,7 +30964,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       fireEvent.click(screen.getByText('server-toggle-sidebar'));
       expect(sidebar().getAttribute('data-collapsed')).toBe('false');
       await act(async () => {
-        setWidth(1150);
+        setWidth(1250);
       });
       expect(sidebar().getAttribute('data-collapsed')).toBe('false');
       await act(async () => {
@@ -30972,7 +30972,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       });
       expect(sidebar().getAttribute('data-collapsed')).toBe('true');
 
-      // 4. Widen >1050, then manually close -> stays closed across narrow -> wide until manual open
+      // 4. Widen >1200, then manually close -> stays closed across narrow -> wide until manual open
       await act(async () => {
         setWidth(1350);
       });
@@ -31012,7 +31012,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       });
       expect(localStorage.getItem('rcc_open_subs_deck_beta_brain')).toBe(JSON.stringify(['sub-b1', 'sub-b2']));
 
-      // 6. Initial <=1050px (1024px) startup with manualCollapsed=false starts collapsed and opens >1050px
+      // 6. Initial <=1200px (1024px) startup with manualCollapsed=false starts collapsed and opens >1200px
       view.unmount();
       loadMock.mockReturnValue(false);
       saveMock.mockClear();
@@ -31022,11 +31022,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(sidebar().getAttribute('data-collapsed')).toBe('true');
       expect(saveMock).not.toHaveBeenCalledWith(true);
       await act(async () => {
-        setWidth(1051);
+        setWidth(1201);
       });
       expect(sidebar().getAttribute('data-collapsed')).toBe('false');
 
-      // 7. Initial <=1050px startup with manualCollapsed=true stays closed even when widened >1050px
+      // 7. Initial <=1200px startup with manualCollapsed=true stays closed even when widened >1200px
       view.unmount();
       loadMock.mockReturnValue(true);
       setWidth(950);

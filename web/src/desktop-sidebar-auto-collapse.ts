@@ -1,4 +1,4 @@
-export const DESKTOP_SIDEBAR_AUTO_COLLAPSE_WIDTH = 1050;
+export const DESKTOP_SIDEBAR_AUTO_COLLAPSE_WIDTH = 1200;
 export const DESKTOP_SUBSESSION_AUTO_OPEN_MAX_WIDTH = 1300;
 
 export interface DesktopSidebarState {
@@ -20,7 +20,7 @@ export function getDesktopSidebarViewportWidth(): number | undefined {
   return undefined;
 }
 
-/** Returns true only for valid non-mobile viewports at or below 1050px. */
+/** Returns true only for valid non-mobile viewports at or below 1200px. */
 export function isDesktopSidebarNarrowViewport(width: number | null | undefined, isMobile: boolean): boolean {
   if (isMobile) return false;
   if (typeof width !== 'number' || !Number.isFinite(width) || width <= 0) return false;

@@ -56,18 +56,18 @@ describe('desktop-sidebar-auto-collapse state machine', () => {
     }
   });
 
-  it('enforces exact 1050px sidebar and 1300px sub-session thresholds with safe fallback for invalid/mobile viewports', () => {
-    expect(DESKTOP_SIDEBAR_AUTO_COLLAPSE_WIDTH).toBe(1050);
+  it('enforces exact 1200px sidebar and 1300px sub-session thresholds with safe fallback for invalid/mobile viewports', () => {
+    expect(DESKTOP_SIDEBAR_AUTO_COLLAPSE_WIDTH).toBe(1200);
     expect(DESKTOP_SUBSESSION_AUTO_OPEN_MAX_WIDTH).toBe(1300);
 
-    expect(isDesktopSidebarNarrowViewport(1050, false)).toBe(true);
-    expect(isDesktopSidebarNarrowViewport(1051, false)).toBe(false);
+    expect(isDesktopSidebarNarrowViewport(1200, false)).toBe(true);
+    expect(isDesktopSidebarNarrowViewport(1201, false)).toBe(false);
     expect(isDesktopSidebarNarrowViewport(1280, false)).toBe(false);
 
     expect(shouldSuppressDesktopSubSessionAutoOpen(1300, false)).toBe(true);
     expect(shouldSuppressDesktopSubSessionAutoOpen(1301, false)).toBe(false);
-    expect(shouldSuppressDesktopSubSessionAutoOpen(1050, false)).toBe(true);
-    expect(shouldSuppressDesktopSubSessionAutoOpen(1051, false)).toBe(true);
+    expect(shouldSuppressDesktopSubSessionAutoOpen(1200, false)).toBe(true);
+    expect(shouldSuppressDesktopSubSessionAutoOpen(1201, false)).toBe(true);
 
     // Invalid/non-positive dimensions safely fall back to NOT suppressing/collapsing
     for (const invalid of [0, -100, Number.NaN, Number.POSITIVE_INFINITY, undefined, null]) {
@@ -77,7 +77,7 @@ describe('desktop-sidebar-auto-collapse state machine', () => {
 
     // Mobile device layout never triggers desktop narrow rules
     expect(isDesktopSidebarNarrowViewport(390, true)).toBe(false);
-    expect(isDesktopSidebarNarrowViewport(1050, true)).toBe(false);
+    expect(isDesktopSidebarNarrowViewport(1200, true)).toBe(false);
     expect(shouldSuppressDesktopSubSessionAutoOpen(390, true)).toBe(false);
     expect(shouldSuppressDesktopSubSessionAutoOpen(1300, true)).toBe(false);
   });
@@ -94,27 +94,27 @@ describe('desktop-sidebar-auto-collapse state machine', () => {
     expect(getDesktopSidebarViewportWidth()).toBeUndefined();
   });
 
-  it('auto-collapses open desktop sidebar at <=1050px and reopens at >1050px without polluting persisted manualCollapsed', () => {
+  it('auto-collapses open desktop sidebar at <=1200px and reopens at >1200px without polluting persisted manualCollapsed', () => {
     saveSidebarCollapsed(false);
     let state = createInitialDesktopSidebarState(loadSidebarCollapsed(), false, 1280);
     expect(isDesktopSidebarCollapsed(state, false)).toBe(false);
     expect(state.manualCollapsed).toBe(false);
 
-    state = reduceDesktopSidebarResize(state, false, 1050);
+    state = reduceDesktopSidebarResize(state, false, 1200);
     expect(isDesktopSidebarCollapsed(state, false)).toBe(true);
     expect(state.autoCollapsed).toBe(true);
     expect(state.manualCollapsed).toBe(false);
     saveSidebarCollapsed(state.manualCollapsed);
     expect(localStorage.getItem('sidebar_collapsed')).toBe('0');
 
-    // Enlarging back to 1051px automatically restores open state
-    state = reduceDesktopSidebarResize(state, false, 1051);
+    // Enlarging back to 1201px automatically restores open state
+    state = reduceDesktopSidebarResize(state, false, 1201);
     expect(isDesktopSidebarCollapsed(state, false)).toBe(false);
     expect(state.autoCollapsed).toBe(false);
     expect(state.manualCollapsed).toBe(false);
   });
 
-  it('starts collapsed when opened in a narrow desktop window (<=1050px) and auto-opens once enlarged >1050px', () => {
+  it('starts collapsed when opened in a narrow desktop window (<=1200px) and auto-opens once enlarged >1200px', () => {
     saveSidebarCollapsed(false);
     let state = createInitialDesktopSidebarState(loadSidebarCollapsed(), false, 900);
     expect(isDesktopSidebarCollapsed(state, false)).toBe(true);
@@ -122,7 +122,7 @@ describe('desktop-sidebar-auto-collapse state machine', () => {
     expect(localStorage.getItem('sidebar_collapsed')).toBe('0');
 
     // Reloading at narrow width does not persist manualCollapsed='1'
-    state = reduceDesktopSidebarResize(state, false, 1051);
+    state = reduceDesktopSidebarResize(state, false, 1201);
     expect(isDesktopSidebarCollapsed(state, false)).toBe(false);
     expect(state.autoCollapsed).toBe(false);
   });
@@ -156,8 +156,8 @@ describe('desktop-sidebar-auto-collapse state machine', () => {
     expect(isDesktopSidebarCollapsed(reopened, false)).toBe(false);
   });
 
-  it('supports temporary manual open during narrow auto-collapse, clears override at >1050px, and re-collapses on next narrow', () => {
-    let state = createInitialDesktopSidebarState(false, false, 1200);
+  it('supports temporary manual open during narrow auto-collapse, clears override at >1200px, and re-collapses on next narrow', () => {
+    let state = createInitialDesktopSidebarState(false, false, 1280);
     state = reduceDesktopSidebarResize(state, false, 900);
     expect(isDesktopSidebarCollapsed(state, false)).toBe(true);
 
@@ -173,11 +173,11 @@ describe('desktop-sidebar-auto-collapse state machine', () => {
     // Further narrow resizes preserve temporary manual open
     state = reduceDesktopSidebarResize(state, false, 780);
     expect(isDesktopSidebarCollapsed(state, false)).toBe(false);
-    state = reduceDesktopSidebarResize(state, false, 1050);
+    state = reduceDesktopSidebarResize(state, false, 1200);
     expect(isDesktopSidebarCollapsed(state, false)).toBe(false);
 
-    // Widening > 1050 clears temporary override while staying open
-    state = reduceDesktopSidebarResize(state, false, 1051);
+    // Widening > 1200 clears temporary override while staying open
+    state = reduceDesktopSidebarResize(state, false, 1201);
     expect(state).toEqual({
       manualCollapsed: false,
       autoCollapsed: false,
@@ -213,7 +213,7 @@ describe('desktop-sidebar-auto-collapse state machine', () => {
     expect(isDesktopSidebarCollapsed(state, false)).toBe(false);
 
     // Widening then re-narrowing resumes auto-collapse cleanly
-    state = reduceDesktopSidebarResize(state, false, 1200);
+    state = reduceDesktopSidebarResize(state, false, 1250);
     expect(isDesktopSidebarCollapsed(state, false)).toBe(false);
     state = reduceDesktopSidebarResize(state, false, 900);
     expect(isDesktopSidebarCollapsed(state, false)).toBe(true);
