@@ -75,6 +75,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
     private static final String PREF_VERSION_CODE = "version_code";
     private static final String PREF_INSTALL_STATE = "install_state";
     private static final String PREF_SESSION_ID = "install_session_id";
+    private static final String PREF_PENDING_ACTION_SHOWN = "pending_action_shown";
 
     private static final String EVENT_PROGRESS = "apkDownloadProgress";
     private static final String EVENT_INSTALL_STATUS = "apkInstallStatusChanged";
@@ -96,6 +97,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
     private static volatile boolean hostInForeground = false;
     private static volatile Intent pendingConfirmationIntent = null;
     private static volatile String pendingConfirmationFilePath = null;
+    private static volatile boolean writingSessionInProcess = false;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService cancelExecutor = Executors.newCachedThreadPool();
@@ -379,20 +381,35 @@ public class AndroidApkUpdaterPlugin extends Plugin {
 
         if (strategy == ApkUpdateInstallPolicy.InstallStrategy.PACKAGE_INSTALLER_UNPROMPTED) {
             ApkUpdateInstallPolicy.PersistedUpdateState existingSaved = readPersistedUpdateState(context);
-            if (existingSaved != null
-                    && existingSaved.sessionId > 0
-                    && ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING.equals(existingSaved.installState)
-                    && canonicalTarget.getPath().equals(existingSaved.filePath)
-                    && verifiedApkRecord != null
-                    && verifiedApkRecord.sha256.equalsIgnoreCase(existingSaved.sha256)
-                    && hasActivePackageInstallerSession(context, existingSaved.sessionId)) {
-                JSObject ret = new JSObject();
-                ret.put("status", "session_committed");
-                ret.put("method", "package_installer");
-                ret.put("sessionId", existingSaved.sessionId);
-                ret.put("requiresUserAction", false);
-                call.resolve(ret);
-                return;
+            if (existingSaved != null && existingSaved.sessionId > 0) {
+                PackageInstaller.SessionInfo existingInfo = getPackageInstallerSessionInfo(context, existingSaved.sessionId);
+                boolean existingSealed = isSessionSealed(existingInfo);
+                if (existingInfo != null
+                        && existingSealed
+                        && (ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING.equals(existingSaved.installState)
+                            || ApkUpdateInstallPolicy.INSTALL_STATE_WRITING_SESSION.equals(existingSaved.installState))
+                        && canonicalTarget.getPath().equals(existingSaved.filePath)
+                        && verifiedApkRecord != null
+                        && verifiedApkRecord.sha256.equalsIgnoreCase(existingSaved.sha256)) {
+                    if (!ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING.equals(existingSaved.installState)) {
+                        updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING, existingSaved.sessionId);
+                    }
+                    JSObject ret = new JSObject();
+                    ret.put("status", "session_committed");
+                    ret.put("method", "package_installer");
+                    ret.put("sessionId", existingSaved.sessionId);
+                    ret.put("requiresUserAction", false);
+                    call.resolve(ret);
+                    return;
+                }
+                if (!writingSessionInProcess
+                        && (ApkUpdateInstallPolicy.INSTALL_STATE_WRITING_SESSION.equals(existingSaved.installState)
+                            || (existingInfo != null && !existingSealed))) {
+                    abandonPackageInstallerSessionQuietly(context, existingSaved.sessionId);
+                }
+            }
+            if (!writingSessionInProcess) {
+                abandonUncommittedOwnSessionsQuietly(context);
             }
             try {
                 int sessionId = installWithPackageInstaller(context, canonicalTarget);
@@ -426,7 +443,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             return;
         }
 
-        updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, -1);
+        updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, -1, true);
         JSObject ret = new JSObject();
         ret.put("status", "installer_launched");
         ret.put("method", "action_view");
@@ -464,6 +481,9 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         if (confirmIntent != null) {
             pendingConfirmationIntent = null;
             if (launchIntent(context, confirmIntent)) {
+                ApkUpdateInstallPolicy.PersistedUpdateState currentSaved = readPersistedUpdateState(context);
+                int sid = currentSaved != null ? currentSaved.sessionId : -1;
+                updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, sid, true);
                 JSObject ret = new JSObject();
                 ret.put("status", "confirmation_launched");
                 ret.put("method", "package_installer");
@@ -486,7 +506,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                         apkFile -> verifyApkArchive(context, apkFile)
                 );
                 if (check.ok && launchActionViewInstaller(context, targetFile.getCanonicalFile())) {
-                    updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, -1);
+                    updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, -1, true);
                     JSObject ret = new JSObject();
                     ret.put("status", "confirmation_launched");
                     ret.put("method", "action_view");
@@ -542,13 +562,13 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 if (confirmIntent != null && plugin != null && plugin.launchIntentOnActivity(confirmIntent)) {
                     pendingConfirmationIntent = null;
                     pendingConfirmationFilePath = filePath;
-                    updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, callbackSessionId);
+                    updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, callbackSessionId, true);
                     emitInstallStatusEvent(plugin, "pending_user_action", true, message, filePath, false, callbackSessionId);
                     return;
                 }
                 pendingConfirmationIntent = confirmIntent;
                 pendingConfirmationFilePath = filePath;
-                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, callbackSessionId);
+                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, callbackSessionId, false);
                 emitInstallStatusEvent(plugin, "pending_user_action", false, message, filePath, false, callbackSessionId);
                 return;
 
@@ -556,7 +576,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 // Never call startActivity from backgrounded broadcast (Android 14+ BAL restriction).
                 pendingConfirmationIntent = confirmIntent;
                 pendingConfirmationFilePath = filePath;
-                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, callbackSessionId);
+                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, callbackSessionId, false);
                 emitInstallStatusEvent(plugin, "pending_user_action", false, message, filePath, false, callbackSessionId);
                 return;
 
@@ -582,7 +602,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 pendingConfirmationFilePath = filePath;
                 if (hostInForeground && plugin != null && filePath != null
                         && plugin.launchVerifiedActionViewFallback(appContext, new File(filePath))) {
-                    updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, -1);
+                    updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, -1, true);
                     emitInstallStatusEvent(plugin, "fallback_action_view", true, message, filePath, false, callbackSessionId);
                     return;
                 }
@@ -859,6 +879,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
 
         int sessionId = packageInstaller.createSession(params);
         PackageInstaller.Session session = null;
+        writingSessionInProcess = true;
         try {
             long archiveVersionCode = readArchiveVersionCode(context, canonicalTarget);
             ApkUpdateVerifier.VerifiedApkRecord record = verifiedApkRecord;
@@ -872,11 +893,11 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                         record.sizeBytes,
                         savedVersion,
                         archiveVersionCode,
-                        ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING,
+                        ApkUpdateInstallPolicy.INSTALL_STATE_WRITING_SESSION,
                         sessionId
                 );
             } else {
-                updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING, sessionId);
+                updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_WRITING_SESSION, sessionId);
             }
 
             session = packageInstaller.openSession(sessionId);
@@ -909,6 +930,9 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                     statusIntent,
                     ApkUpdateInstallPolicy.resolveStatusPendingIntentFlags(Build.VERSION.SDK_INT)
             );
+            // Persist INSTALLING only right as we commit; if killed before session.commit() returns/seals,
+            // recovery sees !isSealed() and abandons the uncommitted session rather than locking in INSTALLING.
+            updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING, sessionId);
             session.commit(statusPendingIntent.getIntentSender());
             return sessionId;
         } catch (Throwable t) {
@@ -926,6 +950,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             }
             throw t;
         } finally {
+            writingSessionInProcess = false;
             if (session != null) {
                 try {
                     session.close();
@@ -1207,15 +1232,21 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             fileValid = false;
         }
 
-        boolean activeSession = hasActivePackageInstallerSession(context, saved.sessionId);
+        PackageInstaller.SessionInfo sessionInfo = getPackageInstallerSessionInfo(context, saved.sessionId);
+        boolean activeSession = sessionInfo != null;
+        boolean sealedSession = activeSession && isSessionSealed(sessionInfo);
         ApkUpdateInstallPolicy.RecoveryAction action = ApkUpdateInstallPolicy.reconcileRecoveredState(
                 installedVersionCode,
                 saved,
                 fileValid,
                 canInstall,
-                activeSession
+                activeSession,
+                sealedSession,
+                writingSessionInProcess
         );
 
+        int recoveredSessionId = saved.sessionId;
+        boolean recoveredPendingActionShown = saved.pendingActionShown;
         final String recoveredState;
         switch (action) {
             case COMPLETED_AND_CLEAN:
@@ -1223,6 +1254,9 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 verifiedApkRecord = null;
                 pendingConfirmationIntent = null;
                 pendingConfirmationFilePath = null;
+                if (!writingSessionInProcess) {
+                    abandonUncommittedOwnSessionsQuietly(context);
+                }
                 clearPersistedUpdateState(context);
                 if (cachedFile != null) {
                     ApkUpdateVerifier.deleteQuietly(cachedFile);
@@ -1231,6 +1265,11 @@ public class AndroidApkUpdaterPlugin extends Plugin {
 
             case RECOVER_INSTALLING:
                 recoveredState = ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING;
+                if (ApkUpdateInstallPolicy.INSTALL_STATE_WRITING_SESSION.equals(saved.installState)
+                        && !writingSessionInProcess
+                        && sealedSession) {
+                    updatePersistedInstallState(context, recoveredState, saved.sessionId, false);
+                }
                 break;
 
             case RECOVER_PENDING_USER_ACTION:
@@ -1251,10 +1290,24 @@ public class AndroidApkUpdaterPlugin extends Plugin {
 
             case RECOVER_FAILED:
                 recoveredState = ApkUpdateInstallPolicy.INSTALL_STATE_FAILED;
+                if (ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING.equals(saved.installState) && !activeSession) {
+                    recoveredSessionId = -1;
+                    recoveredPendingActionShown = false;
+                    updatePersistedInstallState(context, recoveredState, -1, false);
+                }
                 break;
 
             case RECOVER_DOWNLOADED:
                 recoveredState = ApkUpdateInstallPolicy.INSTALL_STATE_DOWNLOADED;
+                if ((ApkUpdateInstallPolicy.INSTALL_STATE_WRITING_SESSION.equals(saved.installState)
+                        || ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING.equals(saved.installState))
+                        && !writingSessionInProcess) {
+                    abandonPackageInstallerSessionQuietly(context, saved.sessionId);
+                    abandonUncommittedOwnSessionsQuietly(context);
+                    recoveredSessionId = -1;
+                    recoveredPendingActionShown = false;
+                    updatePersistedInstallState(context, recoveredState, -1, false);
+                }
                 break;
 
             case NONE:
@@ -1269,9 +1322,10 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         obj.put("version", saved.version);
         obj.put("versionCode", saved.versionCode);
         obj.put("installState", recoveredState);
-        if (saved.sessionId > 0) {
-            obj.put("sessionId", saved.sessionId);
+        if (recoveredSessionId > 0) {
+            obj.put("sessionId", recoveredSessionId);
         }
+        obj.put("pendingActionShown", recoveredPendingActionShown);
         obj.put("hasPendingConfirmationIntent", pendingConfirmationIntent != null);
         return obj;
     }
@@ -1308,19 +1362,31 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 .putLong(PREF_VERSION_CODE, versionCode)
                 .putString(PREF_INSTALL_STATE, installState)
                 .putInt(PREF_SESSION_ID, sessionId)
-                .apply();
+                .putBoolean(PREF_PENDING_ACTION_SHOWN, false)
+                .commit();
     }
 
     private static void updatePersistedInstallState(Context context, String installState, int sessionId) {
+        updatePersistedInstallState(context, installState, sessionId, false);
+    }
+
+    private static void updatePersistedInstallState(
+            Context context,
+            String installState,
+            int sessionId,
+            boolean pendingActionShown
+    ) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         if (!prefs.contains(PREF_FILE_PATH)) return;
-        SharedPreferences.Editor editor = prefs.edit().putString(PREF_INSTALL_STATE, installState);
+        SharedPreferences.Editor editor = prefs.edit()
+                .putString(PREF_INSTALL_STATE, installState)
+                .putBoolean(PREF_PENDING_ACTION_SHOWN, pendingActionShown);
         if (sessionId > 0) {
             editor.putInt(PREF_SESSION_ID, sessionId);
         } else {
             editor.remove(PREF_SESSION_ID);
         }
-        editor.apply();
+        editor.commit();
     }
 
     private static ApkUpdateInstallPolicy.PersistedUpdateState readPersistedUpdateState(Context context) {
@@ -1332,6 +1398,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         long versionCode = prefs.getLong(PREF_VERSION_CODE, 0L);
         String installState = prefs.getString(PREF_INSTALL_STATE, ApkUpdateInstallPolicy.INSTALL_STATE_NONE);
         int sessionId = prefs.getInt(PREF_SESSION_ID, -1);
+        boolean pendingActionShown = prefs.getBoolean(PREF_PENDING_ACTION_SHOWN, false);
         if (filePath == null || sha256 == null || sizeBytes <= 0L || versionCode <= 0L) {
             return null;
         }
@@ -1342,13 +1409,14 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 version,
                 versionCode,
                 installState,
-                sessionId
+                sessionId,
+                pendingActionShown
         );
     }
 
     private static void clearPersistedUpdateState(Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        prefs.edit().clear().apply();
+        prefs.edit().clear().commit();
     }
 
     @SuppressWarnings("deprecation")
@@ -1372,13 +1440,52 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         return ApkUpdateInstallPolicy.isPlayStoreInstaller(sources[0], sources[1]);
     }
 
-    private static boolean hasActivePackageInstallerSession(Context context, int sessionId) {
-        if (sessionId <= 0) return false;
+    private static PackageInstaller.SessionInfo getPackageInstallerSessionInfo(Context context, int sessionId) {
+        if (sessionId <= 0) return null;
         try {
             PackageInstaller installer = context.getPackageManager().getPackageInstaller();
-            return installer.getSessionInfo(sessionId) != null;
+            return installer.getSessionInfo(sessionId);
         } catch (Exception ignored) {
-            return false;
+            return null;
+        }
+    }
+
+    private static boolean isSessionSealed(PackageInstaller.SessionInfo info) {
+        if (info == null) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                Object result = PackageInstaller.SessionInfo.class.getMethod("isSealed").invoke(info);
+                if (result instanceof Boolean) {
+                    return (Boolean) result;
+                }
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void abandonPackageInstallerSessionQuietly(Context context, int sessionId) {
+        if (sessionId <= 0) return;
+        try {
+            PackageInstaller installer = context.getPackageManager().getPackageInstaller();
+            installer.abandonSession(sessionId);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void abandonUncommittedOwnSessionsQuietly(Context context) {
+        try {
+            PackageInstaller installer = context.getPackageManager().getPackageInstaller();
+            for (PackageInstaller.SessionInfo info : installer.getMySessions()) {
+                if (info != null && !isSessionSealed(info)) {
+                    try {
+                        installer.abandonSession(info.getSessionId());
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        } catch (Exception ignored) {
         }
     }
 

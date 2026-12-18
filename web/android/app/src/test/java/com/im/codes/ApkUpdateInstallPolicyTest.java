@@ -166,18 +166,66 @@ public class ApkUpdateInstallPolicyTest {
 
     @Test
     public void reconcileRecoveredStatePreservesValidApkAcrossKillFailureCancelAndCleansAfterUpgrade() {
-        ApkUpdateInstallPolicy.PersistedUpdateState pendingV5 = new ApkUpdateInstallPolicy.PersistedUpdateState(
+        ApkUpdateInstallPolicy.PersistedUpdateState pendingUnshownV5 = new ApkUpdateInstallPolicy.PersistedUpdateState(
                 "/cache/apk-updates/imcodes-1.5.apk",
                 "a".repeat(64),
                 12345L,
                 "1.5",
                 5L,
                 ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION,
-                101
+                101,
+                false
         );
+        assertFalse(pendingUnshownV5.pendingActionShown);
         assertEquals(
                 ApkUpdateInstallPolicy.RecoveryAction.RECOVER_PENDING_USER_ACTION,
-                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, pendingV5, true, true, false)
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, pendingUnshownV5, true, true, false, false, false)
+        );
+
+        ApkUpdateInstallPolicy.PersistedUpdateState pendingShownV5 = new ApkUpdateInstallPolicy.PersistedUpdateState(
+                "/cache/apk-updates/imcodes-1.5.apk",
+                "a".repeat(64),
+                12345L,
+                "1.5",
+                5L,
+                ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION,
+                101,
+                true
+        );
+        assertTrue(pendingShownV5.pendingActionShown);
+        assertEquals(
+                ApkUpdateInstallPolicy.RecoveryAction.RECOVER_PENDING_USER_ACTION,
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, pendingShownV5, true, true, false, false, false)
+        );
+
+        ApkUpdateInstallPolicy.PersistedUpdateState writingV5 = new ApkUpdateInstallPolicy.PersistedUpdateState(
+                "/cache/apk-updates/imcodes-1.5.apk",
+                "a".repeat(64),
+                12345L,
+                "1.5",
+                5L,
+                ApkUpdateInstallPolicy.INSTALL_STATE_WRITING_SESSION,
+                105
+        );
+        // Active stream write in the live process keeps INSTALLING
+        assertEquals(
+                ApkUpdateInstallPolicy.RecoveryAction.RECOVER_INSTALLING,
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, writingV5, true, true, true, false, true)
+        );
+        // Process killed mid-write (unsealed session after restart) recovers to retryable DOWNLOADED (abandoning session)
+        assertEquals(
+                ApkUpdateInstallPolicy.RecoveryAction.RECOVER_DOWNLOADED,
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, writingV5, true, true, true, false, false)
+        );
+        // Process killed mid-write where session already vanished recovers cleanly to retryable DOWNLOADED
+        assertEquals(
+                ApkUpdateInstallPolicy.RecoveryAction.RECOVER_DOWNLOADED,
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, writingV5, true, true, false, false, false)
+        );
+        // Edge window: session already sealed before prefs healed to INSTALLING -> RECOVER_INSTALLING
+        assertEquals(
+                ApkUpdateInstallPolicy.RecoveryAction.RECOVER_INSTALLING,
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, writingV5, true, true, true, true, false)
         );
 
         ApkUpdateInstallPolicy.PersistedUpdateState installingV5 = new ApkUpdateInstallPolicy.PersistedUpdateState(
@@ -189,15 +237,20 @@ public class ApkUpdateInstallPolicyTest {
                 ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING,
                 102
         );
-        // Active PackageInstaller session prevents duplicate session creation on restart
+        // Active sealed PackageInstaller session prevents duplicate session creation on restart
         assertEquals(
                 ApkUpdateInstallPolicy.RecoveryAction.RECOVER_INSTALLING,
-                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, installingV5, true, true, true)
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, installingV5, true, true, true, true, false)
         );
-        // Vanished session degrades to manual retry without auto-re-submit loop
+        // Unsealed session (killed right before session.commit()) recovers cleanly to retryable DOWNLOADED
+        assertEquals(
+                ApkUpdateInstallPolicy.RecoveryAction.RECOVER_DOWNLOADED,
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, installingV5, true, true, true, false, false)
+        );
+        // Vanished committed session degrades to manual retry without auto-re-submit loop
         assertEquals(
                 ApkUpdateInstallPolicy.RecoveryAction.RECOVER_FAILED,
-                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, installingV5, true, true, false)
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, installingV5, true, true, false, false, false)
         );
 
         ApkUpdateInstallPolicy.PersistedUpdateState cancelledV5 = new ApkUpdateInstallPolicy.PersistedUpdateState(

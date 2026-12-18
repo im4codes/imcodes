@@ -65,6 +65,7 @@ final class ApkUpdateInstallPolicy {
     static final String INSTALL_STATE_NONE = "none";
     static final String INSTALL_STATE_DOWNLOADED = "downloaded";
     static final String INSTALL_STATE_PERMISSION_REQUIRED = "permission_required";
+    static final String INSTALL_STATE_WRITING_SESSION = "writing_session";
     static final String INSTALL_STATE_INSTALLING = "installing";
     static final String INSTALL_STATE_PENDING_USER_ACTION = "pending_user_action";
     static final String INSTALL_STATE_FALLBACK_DEFERRED = "fallback_deferred";
@@ -114,6 +115,7 @@ final class ApkUpdateInstallPolicy {
         final long versionCode;
         final String installState;
         final int sessionId;
+        final boolean pendingActionShown;
 
         PersistedUpdateState(
                 String filePath,
@@ -124,6 +126,19 @@ final class ApkUpdateInstallPolicy {
                 String installState,
                 int sessionId
         ) {
+            this(filePath, sha256, sizeBytes, version, versionCode, installState, sessionId, false);
+        }
+
+        PersistedUpdateState(
+                String filePath,
+                String sha256,
+                long sizeBytes,
+                String version,
+                long versionCode,
+                String installState,
+                int sessionId,
+                boolean pendingActionShown
+        ) {
             this.filePath = filePath;
             this.sha256 = sha256;
             this.sizeBytes = sizeBytes;
@@ -131,6 +146,7 @@ final class ApkUpdateInstallPolicy {
             this.versionCode = versionCode;
             this.installState = installState;
             this.sessionId = sessionId;
+            this.pendingActionShown = pendingActionShown;
         }
     }
 
@@ -265,6 +281,26 @@ final class ApkUpdateInstallPolicy {
             boolean canRequestPackageInstalls,
             boolean activeSystemSessionExists
     ) {
+        return reconcileRecoveredState(
+                installedVersionCode,
+                saved,
+                cachedApkStillValid,
+                canRequestPackageInstalls,
+                activeSystemSessionExists,
+                activeSystemSessionExists,
+                false
+        );
+    }
+
+    static RecoveryAction reconcileRecoveredState(
+            long installedVersionCode,
+            PersistedUpdateState saved,
+            boolean cachedApkStillValid,
+            boolean canRequestPackageInstalls,
+            boolean activeSystemSessionExists,
+            boolean activeSystemSessionSealed,
+            boolean writingInCurrentProcess
+    ) {
         if (saved == null || saved.versionCode <= 0L) {
             return RecoveryAction.NONE;
         }
@@ -274,8 +310,17 @@ final class ApkUpdateInstallPolicy {
         if (!cachedApkStillValid || saved.filePath == null || saved.filePath.trim().isEmpty()) {
             return RecoveryAction.STALE_CLEAN;
         }
+        if (INSTALL_STATE_WRITING_SESSION.equals(saved.installState)) {
+            if (writingInCurrentProcess || (activeSystemSessionExists && activeSystemSessionSealed)) {
+                return RecoveryAction.RECOVER_INSTALLING;
+            }
+            return RecoveryAction.RECOVER_DOWNLOADED;
+        }
         if (INSTALL_STATE_INSTALLING.equals(saved.installState)) {
-            return activeSystemSessionExists ? RecoveryAction.RECOVER_INSTALLING : RecoveryAction.RECOVER_FAILED;
+            if (activeSystemSessionExists) {
+                return activeSystemSessionSealed ? RecoveryAction.RECOVER_INSTALLING : RecoveryAction.RECOVER_DOWNLOADED;
+            }
+            return RecoveryAction.RECOVER_FAILED;
         }
         if (INSTALL_STATE_CANCELLED.equals(saved.installState)) {
             return RecoveryAction.RECOVER_CANCELLED;
