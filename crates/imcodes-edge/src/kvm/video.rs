@@ -2679,12 +2679,42 @@ fn emit_video_error_state(
     }
 }
 
+/// Resolves as soon as the stream stop signal is `true` or its sender has been dropped.
+pub(crate) async fn wait_stop_signal(stop_rx: &mut watch::Receiver<bool>) {
+    if *stop_rx.borrow() {
+        return;
+    }
+    while stop_rx.changed().await.is_ok() {
+        if *stop_rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn send_frame_or_stop(
+    frame_tx: &mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+    stop_rx: &mut watch::Receiver<bool>,
+    item: Result<KvmCapturedFrame, KvmError>,
+) -> bool {
+    if *stop_rx.borrow() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_stop_signal(stop_rx) => false,
+        res = frame_tx.send(item) => res.is_ok(),
+    }
+}
+
 /// Shared streaming HTTP `multipart/x-mixed-replace` MJPEG parser reused by MJPEG-based drivers.
 pub async fn pump_mjpeg_response(
     mut resp: Response,
     frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
+    if *stop_rx.borrow() {
+        return;
+    }
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -2696,10 +2726,8 @@ pub async fn pump_mjpeg_response(
     loop {
         tokio::select! {
             biased;
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    break;
-                }
+            _ = wait_stop_signal(&mut stop_rx) => {
+                break;
             }
             chunk_res = resp.chunk() => {
                 match chunk_res {
@@ -2708,13 +2736,13 @@ pub async fn pump_mjpeg_response(
                         for ev in events {
                             match ev {
                                 Ok(frame) => {
-                                    if frame_tx.send(Ok(frame)).await.is_err() {
+                                    if !send_frame_or_stop(&frame_tx, &mut stop_rx, Ok(frame)).await {
                                         return;
                                     }
                                 }
                                 Err(err) => {
                                     if err.code != KVM_ERROR_FRAME_TOO_LARGE {
-                                        let _ = frame_tx.send(Err(err)).await;
+                                        let _ = send_frame_or_stop(&frame_tx, &mut stop_rx, Err(err)).await;
                                         return;
                                     }
                                 }
@@ -2723,10 +2751,15 @@ pub async fn pump_mjpeg_response(
                     }
                     Ok(None) => break,
                     Err(_) => {
-                        let _ = frame_tx.send(Err(KvmError::new(
-                            KVM_ERROR_STREAMER_UNAVAILABLE,
-                            "MJPEG stream disconnected",
-                        ))).await;
+                        let _ = send_frame_or_stop(
+                            &frame_tx,
+                            &mut stop_rx,
+                            Err(KvmError::new(
+                                KVM_ERROR_STREAMER_UNAVAILABLE,
+                                "MJPEG stream disconnected",
+                            )),
+                        )
+                        .await;
                         break;
                     }
                 }

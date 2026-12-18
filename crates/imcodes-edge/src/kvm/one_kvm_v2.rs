@@ -18,10 +18,9 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::COOKIE;
@@ -47,8 +46,8 @@ pub const ONEKVM_HID_STATUS_UNAVAILABLE: u8 = 1;
 pub const ONEKVM_HID_STATUS_INVALID: u8 = 2;
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_millis(3_000);
-const WS_GREETING_WAIT: Duration = Duration::from_millis(80);
-const WS_ERROR_SETTLE_WAIT: Duration = Duration::from_millis(15);
+const WS_GREETING_WAIT: Duration = Duration::from_millis(1_500);
+const WS_COMMAND_BARRIER_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Recognizes modern One-KVM (`0.2.x`+) flat `/api/info` JSON (`{version, platform, capabilities}`)
 /// while never matching classic `kvmd` `{ok: true|false, result: ...}` envelopes or generic HTML/JSON.
@@ -364,7 +363,7 @@ fn insecure_ws_connector() -> Connector {
     Connector::Rustls(Arc::new(cfg))
 }
 
-fn build_hid_ws_url(base: &Url) -> Result<Url, KvmError> {
+fn build_ws_url(base: &Url, suffix_path: &str) -> Result<Url, KvmError> {
     let mut url = base.clone();
     let ws_scheme = match base.scheme().to_ascii_lowercase().as_str() {
         "http" => "ws",
@@ -379,24 +378,80 @@ fn build_hid_ws_url(base: &Url) -> Result<Url, KvmError> {
     url.set_scheme(ws_scheme)
         .map_err(|_| KvmError::new(KVM_ERROR_INVALID_URL, "Invalid WebSocket URL scheme"))?;
     let trimmed_path = url.path().trim_end_matches('/');
-    url.set_path(&format!("{trimmed_path}/api/ws/hid"));
+    url.set_path(&format!("{trimmed_path}{suffix_path}"));
     url.set_query(None);
     url.set_fragment(None);
     Ok(url)
 }
 
-type WsSink = futures_util::stream::SplitSink<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    Message,
->;
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
+
+async fn connect_authenticated_ws(
+    base: &Url,
+    config: &KvmConfig,
+    cookie: Option<&str>,
+    suffix_path: &str,
+) -> Result<(WsSink, futures_util::stream::SplitStream<WsStream>), WsConnectAttemptError> {
+    validate_kvm_endpoint_url(base.as_str(), config.allow_non_loopback, &config.allowed_hosts)
+        .map_err(WsConnectAttemptError::Kvm)?;
+    let ws_url = build_ws_url(base, suffix_path).map_err(WsConnectAttemptError::Kvm)?;
+    let mut req = ws_url.as_str().into_client_request().map_err(|_| {
+        WsConnectAttemptError::Kvm(KvmError::new(
+            KVM_ERROR_INVALID_URL,
+            "Invalid One-KVM WebSocket request",
+        ))
+    })?;
+    if let Some(c) = cookie {
+        if let Ok(val) = c.parse() {
+            req.headers_mut().insert(COOKIE, val);
+        }
+    }
+    let connector = if config.allow_insecure_tls && ws_url.scheme() == "wss" {
+        Some(insecure_ws_connector())
+    } else {
+        None
+    };
+
+    let (ws_stream, _) =
+        tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async_tls_with_config(req, None, false, connector))
+            .await
+            .map_err(|_| {
+                WsConnectAttemptError::Kvm(KvmError::new(
+                    KVM_ERROR_TIMEOUT,
+                    "Timed out connecting to One-KVM WebSocket",
+                ))
+            })?
+            .map_err(|e| match e {
+                WsError::Http(resp)
+                    if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
+                {
+                    WsConnectAttemptError::AuthRequired
+                }
+                other => WsConnectAttemptError::Kvm(KvmError::new(
+                    KVM_ERROR_KVM_UNAVAILABLE,
+                    format!("One-KVM WebSocket connect failed: {other}"),
+                )),
+            })?;
+
+    Ok(ws_stream.split())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HidWsEvent {
+    Status(u8),
+    Pong(Vec<u8>),
+    Closed,
+}
 
 pub struct OneKvmHidWsConn {
     sink: WsSink,
-    status_code: Arc<AtomicU8>,
-    closed: Arc<AtomicBool>,
-    status_notify: Arc<Notify>,
+    event_rx: mpsc::UnboundedReceiver<HidWsEvent>,
     reader_task: JoinHandle<()>,
     modifier_mask: u8,
+    ping_seq: u64,
+    closed: bool,
     pub last_connect_status: u8,
 }
 
@@ -431,12 +486,9 @@ impl OneKvmHidWsState {
         let status = conn.last_connect_status;
         if status == ONEKVM_HID_STATUS_UNAVAILABLE {
             drop(conn);
-            return Err(WsConnectAttemptError::Kvm(KvmError::new(
-                KVM_ERROR_KVM_UNAVAILABLE,
-                "One-KVM HID reports unavailable (udc_not_configured or device offline)",
-            )));
+        } else {
+            *guard = Some(conn);
         }
-        *guard = Some(conn);
         Ok(status)
     }
 
@@ -460,8 +512,21 @@ impl OneKvmHidWsState {
         Fut: futures_util::Future<Output = Result<Option<String>, KvmError>>,
     {
         let mut guard = self.conn.lock().await;
-        if let Some(ref existing) = *guard {
-            if existing.closed.load(Ordering::Acquire) {
+        if let Some(ref mut existing) = *guard {
+            let mut drop_existing = existing.closed;
+            while let Ok(ev) = existing.event_rx.try_recv() {
+                match ev {
+                    HidWsEvent::Status(ONEKVM_HID_STATUS_UNAVAILABLE) | HidWsEvent::Closed => {
+                        drop_existing = true;
+                        break;
+                    }
+                    HidWsEvent::Status(status) => {
+                        existing.last_connect_status = status;
+                    }
+                    HidWsEvent::Pong(_) => {}
+                }
+            }
+            if drop_existing {
                 guard.take();
             }
         }
@@ -503,62 +568,91 @@ impl OneKvmHidWsState {
             Ok(f) => f,
             Err(err) => return Err(err),
         };
+        if frames.is_empty() {
+            return Ok(());
+        }
 
-        for (i, frame) in frames.iter().enumerate() {
-            if conn.closed.load(Ordering::Acquire)
-                || conn.status_code.load(Ordering::Acquire) == ONEKVM_HID_STATUS_UNAVAILABLE
-            {
-                let unavailable =
-                    conn.status_code.load(Ordering::Acquire) == ONEKVM_HID_STATUS_UNAVAILABLE;
-                guard.take();
-                return Err(KvmError::new(
-                    KVM_ERROR_KVM_UNAVAILABLE,
-                    if unavailable {
-                        "One-KVM HID reports unavailable (udc_not_configured or device offline)"
-                    } else {
-                        "One-KVM HID WebSocket closed before sending frame"
-                    },
-                ));
-            }
-
-            if conn
-                .sink
-                .send(Message::Binary(frame.clone().into()))
-                .await
-                .is_err()
-                || conn.sink.flush().await.is_err()
-            {
+        for frame in &frames {
+            if conn.sink.send(Message::Binary(frame.clone().into())).await.is_err() {
+                conn.closed = true;
                 guard.take();
                 return Err(KvmError::new(
                     KVM_ERROR_KVM_UNAVAILABLE,
                     "Failed to send binary HID frame to One-KVM",
                 ));
             }
+        }
 
-            // Wait briefly on the last frame (or yield mid-burst) to catch synchronous server rejections.
-            if i + 1 == frames.len() {
-                let notified = conn.status_notify.notified();
-                let _ = tokio::time::timeout(WS_ERROR_SETTLE_WAIT, notified).await;
-            } else {
-                tokio::task::yield_now().await;
-            }
+        conn.ping_seq = conn.ping_seq.wrapping_add(1).max(1);
+        let nonce = conn.ping_seq.to_le_bytes().to_vec();
+        if conn.sink.send(Message::Ping(nonce.clone().into())).await.is_err()
+            || conn.sink.flush().await.is_err()
+        {
+            conn.closed = true;
+            guard.take();
+            return Err(KvmError::new(
+                KVM_ERROR_KVM_UNAVAILABLE,
+                "Failed to flush HID command barrier to One-KVM",
+            ));
+        }
 
-            let status = conn.status_code.swap(ONEKVM_HID_STATUS_OK, Ordering::AcqRel);
-            if status == ONEKVM_HID_STATUS_UNAVAILABLE {
+        let deadline = tokio::time::Instant::now() + WS_COMMAND_BARRIER_TIMEOUT;
+        let mut saw_invalid = false;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                conn.closed = true;
                 guard.take();
                 return Err(KvmError::new(
-                    KVM_ERROR_KVM_UNAVAILABLE,
-                    "One-KVM HID reports unavailable (udc_not_configured or device offline)",
+                    KVM_ERROR_TIMEOUT,
+                    "Timed out waiting for One-KVM HID command acknowledgement barrier",
                 ));
             }
-            if status == ONEKVM_HID_STATUS_INVALID {
-                return Err(KvmError::new(
-                    KVM_ERROR_INVALID_REQUEST,
-                    "One-KVM HID server rejected packet as invalid",
-                ));
+            let remaining = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(remaining, conn.event_rx.recv()).await {
+                Ok(Some(HidWsEvent::Status(ONEKVM_HID_STATUS_UNAVAILABLE))) => {
+                    conn.closed = true;
+                    guard.take();
+                    return Err(KvmError::new(
+                        KVM_ERROR_KVM_UNAVAILABLE,
+                        "One-KVM HID reports unavailable (udc_not_configured or device offline)",
+                    ));
+                }
+                Ok(Some(HidWsEvent::Status(ONEKVM_HID_STATUS_INVALID))) => {
+                    saw_invalid = true;
+                }
+                Ok(Some(HidWsEvent::Status(other))) => {
+                    conn.last_connect_status = other;
+                }
+                Ok(Some(HidWsEvent::Pong(payload))) => {
+                    if payload == nonce {
+                        if saw_invalid {
+                            return Err(KvmError::new(
+                                KVM_ERROR_INVALID_REQUEST,
+                                "One-KVM HID server rejected packet as invalid",
+                            ));
+                        }
+                        return Ok(());
+                    }
+                }
+                Ok(Some(HidWsEvent::Closed)) | Ok(None) => {
+                    conn.closed = true;
+                    guard.take();
+                    return Err(KvmError::new(
+                        KVM_ERROR_KVM_UNAVAILABLE,
+                        "One-KVM HID WebSocket closed before acknowledging command",
+                    ));
+                }
+                Err(_) => {
+                    conn.closed = true;
+                    guard.take();
+                    return Err(KvmError::new(
+                        KVM_ERROR_TIMEOUT,
+                        "Timed out waiting for One-KVM HID command acknowledgement barrier",
+                    ));
+                }
             }
         }
-        Ok(())
     }
 }
 
@@ -567,99 +661,222 @@ async fn open_ws_conn(
     config: &KvmConfig,
     cookie: Option<&str>,
 ) -> Result<OneKvmHidWsConn, WsConnectAttemptError> {
-    validate_kvm_endpoint_url(base.as_str(), config.allow_non_loopback, &config.allowed_hosts)
-        .map_err(WsConnectAttemptError::Kvm)?;
-    let ws_url = build_hid_ws_url(base).map_err(WsConnectAttemptError::Kvm)?;
-    let mut req = ws_url.as_str().into_client_request().map_err(|_| {
-        WsConnectAttemptError::Kvm(KvmError::new(
-            KVM_ERROR_INVALID_URL,
-            "Invalid One-KVM WebSocket request",
-        ))
-    })?;
-    if let Some(c) = cookie {
-        if let Ok(val) = c.parse() {
-            req.headers_mut().insert(COOKIE, val);
-        }
-    }
-    let connector = if config.allow_insecure_tls && ws_url.scheme() == "wss" {
-        Some(insecure_ws_connector())
-    } else {
-        None
-    };
-
-    let (ws_stream, _) =
-        tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async_tls_with_config(req, None, false, connector))
-            .await
-            .map_err(|_| {
-                WsConnectAttemptError::Kvm(KvmError::new(
-                    KVM_ERROR_TIMEOUT,
-                    "Timed out connecting to One-KVM HID WebSocket",
-                ))
-            })?
-            .map_err(|e| match e {
-                WsError::Http(resp)
-                    if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
-                {
-                    WsConnectAttemptError::AuthRequired
-                }
-                other => WsConnectAttemptError::Kvm(KvmError::new(
-                    KVM_ERROR_KVM_UNAVAILABLE,
-                    format!("One-KVM HID WebSocket connect failed: {other}"),
-                )),
-            })?;
-
-    let (sink, mut stream) = ws_stream.split();
-    let status_code = Arc::new(AtomicU8::new(ONEKVM_HID_STATUS_OK));
-    let closed = Arc::new(AtomicBool::new(false));
-    let status_notify = Arc::new(Notify::new());
-    let seen_initial = Arc::new(AtomicBool::new(false));
-
-    let r_status = Arc::clone(&status_code);
-    let r_closed = Arc::clone(&closed);
-    let r_notify = Arc::clone(&status_notify);
-    let r_seen = Arc::clone(&seen_initial);
+    let (sink, mut stream) = connect_authenticated_ws(base, config, cookie, "/api/ws/hid").await?;
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
 
     let reader_task = tokio::spawn(async move {
         while let Some(msg) = stream.next().await {
             match msg {
                 Ok(Message::Binary(data)) if !data.is_empty() => {
-                    r_status.store(data[0], Ordering::Release);
-                    r_seen.store(true, Ordering::Release);
-                    r_notify.notify_waiters();
+                    if event_tx.send(HidWsEvent::Status(data[0])).is_err() {
+                        break;
+                    }
+                }
+                Ok(Message::Pong(payload)) => {
+                    if event_tx.send(HidWsEvent::Pong(payload.to_vec())).is_err() {
+                        break;
+                    }
                 }
                 Ok(Message::Close(_)) | Err(_) => {
-                    r_closed.store(true, Ordering::Release);
-                    r_notify.notify_waiters();
+                    let _ = event_tx.send(HidWsEvent::Closed);
                     break;
                 }
                 _ => {}
             }
         }
-        r_closed.store(true, Ordering::Release);
-        r_notify.notify_waiters();
+        let _ = event_tx.send(HidWsEvent::Closed);
     });
 
-    // Wait briefly for initial status greeting (`0`=ready, `1`=unavailable).
-    if !seen_initial.load(Ordering::Acquire) && !closed.load(Ordering::Acquire) {
-        let notified = status_notify.notified();
-        let _ = tokio::time::timeout(WS_GREETING_WAIT, notified).await;
-    }
-
-    let last_connect_status = if closed.load(Ordering::Acquire) && !seen_initial.load(Ordering::Acquire) {
-        ONEKVM_HID_STATUS_UNAVAILABLE
-    } else {
-        status_code.swap(ONEKVM_HID_STATUS_OK, Ordering::AcqRel)
-    };
+    let last_connect_status =
+        match tokio::time::timeout(WS_GREETING_WAIT, event_rx.recv()).await {
+            Ok(Some(HidWsEvent::Status(byte))) => byte,
+            Ok(Some(HidWsEvent::Pong(_))) => {
+                match tokio::time::timeout(WS_GREETING_WAIT, event_rx.recv()).await {
+                    Ok(Some(HidWsEvent::Status(byte))) => byte,
+                    _ => {
+                        reader_task.abort();
+                        return Err(WsConnectAttemptError::Kvm(KvmError::new(
+                            KVM_ERROR_KVM_UNAVAILABLE,
+                            "One-KVM HID WebSocket did not send initial status frame",
+                        )));
+                    }
+                }
+            }
+            Ok(Some(HidWsEvent::Closed)) | Ok(None) | Err(_) => {
+                reader_task.abort();
+                return Err(WsConnectAttemptError::Kvm(KvmError::new(
+                    KVM_ERROR_KVM_UNAVAILABLE,
+                    "One-KVM HID WebSocket closed or timed out before initial status frame",
+                )));
+            }
+        };
 
     Ok(OneKvmHidWsConn {
         sink,
-        status_code,
-        closed,
-        status_notify,
+        event_rx,
         reader_task,
         modifier_mask: 0,
+        ping_seq: 0,
+        closed: false,
         last_connect_status,
     })
+}
+
+pub struct OneKvmMsdDownloadWatcher {
+    _sink: WsSink,
+    event_rx: mpsc::UnboundedReceiver<Option<Value>>,
+    reader_task: JoinHandle<()>,
+    buffered: Vec<Value>,
+}
+
+impl Drop for OneKvmMsdDownloadWatcher {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
+impl OneKvmMsdDownloadWatcher {
+    pub async fn connect(
+        base: &Url,
+        config: &KvmConfig,
+        cookie: Option<&str>,
+    ) -> Result<Self, WsConnectAttemptError> {
+        let (mut sink, mut stream) = connect_authenticated_ws(base, config, cookie, "/api/ws").await?;
+        let sub_msg = json!({
+            "type": "subscribe",
+            "payload": { "topics": ["msd.download_progress"] }
+        });
+        if sink
+            .send(Message::Text(sub_msg.to_string().into()))
+            .await
+            .is_err()
+            || sink.flush().await.is_err()
+        {
+            return Err(WsConnectAttemptError::Kvm(KvmError::new(
+                KVM_ERROR_HTTP_ERROR,
+                "Failed to subscribe to One-KVM MSD download progress",
+            )));
+        }
+
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let reader_task = tokio::spawn(async move {
+            while let Some(msg) = stream.next().await {
+                match msg {
+                    Ok(Message::Text(txt)) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(txt.as_str()) {
+                            if event_tx.send(Some(val)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => {
+                        let _ = event_tx.send(None);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = event_tx.send(None);
+        });
+
+        Ok(Self {
+            _sink: sink,
+            event_rx,
+            reader_task,
+            buffered: Vec::new(),
+        })
+    }
+
+    pub fn drain_pending(&mut self) {
+        while let Ok(Some(val)) = self.event_rx.try_recv() {
+            self.buffered.push(val);
+        }
+    }
+
+    pub async fn wait_for_terminal(
+        &mut self,
+        download_id: &str,
+        idle_timeout: Duration,
+        max_duration: Duration,
+    ) -> Result<Value, KvmError> {
+        self.drain_pending();
+        for ev in &self.buffered {
+            if let Some(res) = evaluate_msd_download_event(ev, download_id)? {
+                return Ok(res);
+            }
+        }
+        let total_deadline = tokio::time::Instant::now() + max_duration;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= total_deadline {
+                return Err(KvmError::new(
+                    KVM_ERROR_TIMEOUT,
+                    "One-KVM MSD download exceeded total duration budget",
+                ));
+            }
+            let wait_for = idle_timeout.min(total_deadline.saturating_duration_since(now));
+            match tokio::time::timeout(wait_for, self.event_rx.recv()).await {
+                Ok(Some(Some(ev))) => {
+                    if let Some(res) = evaluate_msd_download_event(&ev, download_id)? {
+                        return Ok(res);
+                    }
+                }
+                Ok(Some(None)) | Ok(None) => {
+                    return Err(KvmError::new(
+                        KVM_ERROR_HTTP_ERROR,
+                        "One-KVM MSD download progress stream closed before completion",
+                    ));
+                }
+                Err(_) => {
+                    return Err(KvmError::new(
+                        KVM_ERROR_TIMEOUT,
+                        "Timed out waiting for One-KVM MSD download progress",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+pub fn map_onekvm_download_failure(data: &Value) -> KvmError {
+    let code_str = data
+        .get("error_code")
+        .or_else(|| data.get("error"))
+        .or_else(|| data.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("One-KVM MSD download failed");
+    let lc = code_str.to_ascii_lowercase();
+    let err_code = if lc.contains("busy") || lc.contains("in_progress") {
+        KVM_ERROR_MSD_BUSY
+    } else if lc.contains("invalid_url") {
+        KVM_ERROR_INVALID_URL
+    } else {
+        KVM_ERROR_HTTP_ERROR
+    };
+    KvmError::new(err_code, code_str)
+}
+
+fn evaluate_msd_download_event(ev: &Value, target_id: &str) -> Result<Option<Value>, KvmError> {
+    if ev.get("event").and_then(|v| v.as_str()) != Some("msd.download_progress") {
+        return Ok(None);
+    }
+    let Some(data) = ev.get("data") else {
+        return Ok(None);
+    };
+    if data.get("download_id").and_then(|v| v.as_str()) != Some(target_id) {
+        return Ok(None);
+    }
+    match data
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "completed" => Ok(Some(data.clone())),
+        "failed" | "error" | "cancelled" | "canceled" => Err(map_onekvm_download_failure(data)),
+        _ => Ok(None),
+    }
 }
 
 fn build_frames_for_command(
@@ -990,4 +1207,134 @@ pub fn map_atx_http_error(err: KvmError) -> KvmError {
     } else {
         err
     }
+}
+
+fn parse_onekvm_led_flag(val: Option<&Value>) -> Value {
+    match val {
+        Some(Value::Bool(b)) => Value::Bool(*b),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "high" | "active" => Value::Bool(true),
+            "off" | "false" | "low" | "inactive" => Value::Bool(false),
+            _ => Value::Null,
+        },
+        _ => Value::Null,
+    }
+}
+
+/// Projects modern One-KVM ATX status onto classic `kvmd` `leds.{power,hdd}` + `enabled`
+/// while preserving all raw One-KVM status fields (`power_status`, `hdd_status`, `backend`, etc.).
+pub fn project_onekvm_atx_status(state: &Value) -> Value {
+    let mut map = state.as_object().cloned().unwrap_or_default();
+    let power_led = parse_onekvm_led_flag(state.get("power_on").or_else(|| state.get("power_status")));
+    let hdd_led = parse_onekvm_led_flag(state.get("hdd_led").or_else(|| state.get("hdd_status")));
+    map.insert("enabled".to_string(), json!(true));
+    map.insert("leds".to_string(), json!({ "power": power_led, "hdd": hdd_led }));
+    Value::Object(map)
+}
+
+fn normalize_onekvm_images_list(images_val: &Value) -> Vec<Value> {
+    let items = if let Some(arr) = images_val.as_array() {
+        arr.as_slice()
+    } else if let Some(arr) = images_val.get("images").and_then(|v| v.as_array()) {
+        arr.as_slice()
+    } else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let mut obj = item.as_object()?.clone();
+            let display_name = obj
+                .get("name")
+                .or_else(|| obj.get("filename"))
+                .or_else(|| obj.get("image"))
+                .or_else(|| obj.get("id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())?;
+            obj.entry("name".to_string()).or_insert_with(|| json!(display_name));
+            if !obj.contains_key("complete") {
+                obj.insert("complete".to_string(), json!(true));
+            }
+            Some(Value::Object(obj))
+        })
+        .collect()
+}
+
+/// Projects modern One-KVM MSD status and image list onto classic `kvmd` `drive.{connected,image,cdrom}`
+/// and `storage.images` fields while preserving raw `state.mounted_media` and multi-media metadata.
+pub fn project_onekvm_msd_response(
+    msd_status: &Value,
+    images_opt: Option<&Value>,
+    extra: Option<(&str, Value)>,
+) -> Value {
+    let state_val = msd_status
+        .get("state")
+        .cloned()
+        .unwrap_or_else(|| msd_status.clone());
+    let media_arr = state_val
+        .get("mounted_media")
+        .and_then(|v| v.as_array())
+        .or_else(|| msd_status.get("mounted_media").and_then(|v| v.as_array()));
+    let mounted_count = state_val
+        .get("mounted_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| media_arr.map(|a| a.len() as u64).unwrap_or(0));
+    let first_mounted = media_arr.and_then(|a| a.first());
+    let connected = first_mounted.is_some() || mounted_count > 0;
+
+    let active_image: Value = first_mounted
+        .and_then(|m| {
+            if let Some(s) = m.as_str() {
+                Some(json!(s))
+            } else {
+                m.get("name")
+                    .or_else(|| m.get("filename"))
+                    .or_else(|| m.get("image"))
+                    .or_else(|| m.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| json!(s))
+            }
+        })
+        .unwrap_or(Value::Null);
+
+    let cdrom = first_mounted
+        .map(|m| {
+            if let Some(b) = m.get("cdrom").and_then(|v| v.as_bool()) {
+                b
+            } else if let Some(kind) = m.get("kind").and_then(|v| v.as_str()) {
+                !kind.eq_ignore_ascii_case("drive")
+            } else {
+                m.get("mode").and_then(|v| v.as_str()) != Some(KVM_MSD_MODE_FLASH)
+            }
+        })
+        .unwrap_or(true);
+    let mode = if cdrom { KVM_MSD_MODE_CDROM } else { KVM_MSD_MODE_FLASH };
+
+    let mut out = serde_json::Map::new();
+    out.insert("enabled".to_string(), json!(true));
+    out.insert("available".to_string(), json!(true));
+    out.insert("connected".to_string(), json!(connected));
+    out.insert("image".to_string(), active_image.clone());
+    out.insert("cdrom".to_string(), json!(cdrom));
+    out.insert("mode".to_string(), json!(mode));
+    out.insert(
+        "drive".to_string(),
+        json!({
+            "connected": connected,
+            "image": active_image,
+            "cdrom": cdrom,
+            "mode": mode,
+        }),
+    );
+    out.insert("state".to_string(), state_val);
+
+    if let Some(images_val) = images_opt {
+        let norm = normalize_onekvm_images_list(images_val);
+        out.insert("images".to_string(), Value::Array(norm.clone()));
+        out.insert("storage".to_string(), json!({ "images": norm }));
+    }
+    if let Some((k, v)) = extra {
+        out.insert(k.to_string(), v);
+    }
+    Value::Object(out)
 }

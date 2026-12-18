@@ -7195,6 +7195,9 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
         msd_unavailable: bool,
         hid_ws_next_status: u8,
         hid_ws_fail_connect: bool,
+        atx_power_status: String,
+        images: Vec<Value>,
+        mounted_media: Vec<Value>,
         login_calls: usize,
         auth_failures: usize,
         ws_cookies: Vec<String>,
@@ -7205,7 +7208,12 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
         mjpeg_active_clients: usize,
     }
 
-    let state = Arc::new(StdMutex::new(MockOneKvmState::default()));
+    let state = Arc::new(StdMutex::new(MockOneKvmState {
+        atx_power_status: "off".to_string(),
+        images: vec![json!({ "id": "img_1", "name": "boot.iso", "size": 1024 })],
+        ..Default::default()
+    }));
+    let (msd_ev_tx, _) = tokio::sync::broadcast::channel::<Value>(16);
     let frame1 = minimal_jpeg_with_dimensions(1920, 1080);
     let mut frame2 = minimal_jpeg_with_dimensions(1920, 1080);
     frame2.push(0x01);
@@ -7215,6 +7223,7 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
     let base_url = format!("http://{addr}");
 
     let srv_state = Arc::clone(&state);
+    let msd_ev_srv = msd_ev_tx.clone();
     let f1_srv = frame1.clone();
     let f2_srv = frame2.clone();
     let server_handle = tokio::spawn(async move {
@@ -7223,6 +7232,7 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                 break;
             };
             let st = Arc::clone(&srv_state);
+            let msd_tx = msd_ev_srv.clone();
             let f1 = f1_srv.clone();
             let f2 = f2_srv.clone();
             tokio::spawn(async move {
@@ -7234,16 +7244,17 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                     return;
                 }
                 let head_preview = String::from_utf8_lossy(&peek[..n]);
-                if head_preview.starts_with("GET /api/ws/hid ")
+                if (head_preview.starts_with("GET /api/ws/hid ") || head_preview.starts_with("GET /api/ws "))
                     && head_preview.to_ascii_lowercase().contains("upgrade: websocket")
                 {
+                    let is_hid = head_preview.starts_with("GET /api/ws/hid ");
                     let has_cookie = head_preview.lines().any(|l| {
                         l.to_ascii_lowercase().starts_with("cookie:")
                             && l.contains("one_kvm_session=tok123")
                     });
                     if !has_cookie {
                         let _ = stream
-                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                             .await;
                         return;
                     }
@@ -7252,6 +7263,31 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                         .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
                         .unwrap_or("")
                         .to_string();
+                    if !is_hid {
+                        let mut rx = msd_tx.subscribe();
+                        let Ok(mut ws_stream) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        loop {
+                            tokio::select! {
+                                msg = ws_stream.next() => {
+                                    match msg {
+                                        Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(p))) => {
+                                            let _ = ws_stream.send(tokio_tungstenite::tungstenite::Message::Pong(p)).await;
+                                        }
+                                        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None | Some(Err(_)) => break,
+                                        _ => {}
+                                    }
+                                }
+                                ev = rx.recv() => {
+                                    if let Ok(val) = ev {
+                                        let _ = ws_stream.send(tokio_tungstenite::tungstenite::Message::Text(val.to_string().into())).await;
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
                     let fail_connect = {
                         let mut g = st.lock().unwrap();
                         g.ws_cookies.push(cookie_line);
@@ -7271,21 +7307,30 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                         return;
                     }
                     while let Some(Ok(msg)) = ws_stream.next().await {
-                        if let tokio_tungstenite::tungstenite::Message::Binary(bytes) = msg {
-                            let next_st = {
-                                let mut g = st.lock().unwrap();
-                                g.ws_frames.push(bytes.to_vec());
-                                let reply = g.hid_ws_next_status;
-                                g.hid_ws_next_status = 0;
-                                reply
-                            };
-                            if next_st != 0 {
+                        match msg {
+                            tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
+                                let next_st = {
+                                    let mut g = st.lock().unwrap();
+                                    g.ws_frames.push(bytes.to_vec());
+                                    let reply = g.hid_ws_next_status;
+                                    g.hid_ws_next_status = 0;
+                                    reply
+                                };
+                                if next_st != 0 {
+                                    let _ = ws_stream
+                                        .send(tokio_tungstenite::tungstenite::Message::Binary(
+                                            vec![next_st].into(),
+                                        ))
+                                        .await;
+                                }
+                            }
+                            tokio_tungstenite::tungstenite::Message::Ping(p) => {
                                 let _ = ws_stream
-                                    .send(tokio_tungstenite::tungstenite::Message::Binary(
-                                        vec![next_st].into(),
-                                    ))
+                                    .send(tokio_tungstenite::tungstenite::Message::Pong(p))
                                     .await;
                             }
+                            tokio_tungstenite::tungstenite::Message::Close(_) => break,
+                            _ => {}
                         }
                     }
                     return;
@@ -7345,7 +7390,7 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                     if !content_type.contains("application/json") {
                         let msg = b"Expected request with Content-Type: application/json";
                         let hdr = format!(
-                            "HTTP/1.1 415 Unsupported Media Type\r\nContent-Length: {}\r\n\r\n",
+                            "HTTP/1.1 415 Unsupported Media Type\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
                             msg.len()
                         );
                         let _ = stream.write_all(hdr.as_bytes()).await;
@@ -7353,12 +7398,12 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                         return;
                     }
                     let v: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
-                    if v.get("username").and_then(|x| x.as_str()) == Some("admin")
-                        && v.get("password").and_then(|x| x.as_str()) == Some("admin")
+                    if v.get("username").and_then(|x| x.as_str()) == Some("mock-kvm-user")
+                        && v.get("password").and_then(|x| x.as_str()) == Some("mock-kvm-pass-123")
                     {
                         let body = serde_json::to_vec(&json!({ "next": "authenticated" })).unwrap();
                         let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: one_kvm_session=tok123; Path=/; HttpOnly\r\nContent-Length: {}\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nSet-Cookie: one_kvm_session=tok123; Path=/; HttpOnly\r\nContent-Length: {}\r\n\r\n",
                             body.len()
                         );
                         let _ = stream.write_all(hdr.as_bytes()).await;
@@ -7367,7 +7412,7 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                         st.lock().unwrap().auth_failures += 1;
                         let body = b"{\"error\":\"invalid_credentials\"}";
                         let hdr = format!(
-                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                             body.len()
                         );
                         let _ = stream.write_all(hdr.as_bytes()).await;
@@ -7378,7 +7423,7 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
 
                 if !authed {
                     let _ = stream
-                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                         .await;
                     return;
                 }
@@ -7438,14 +7483,14 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                     if snap_503 {
                         let msg = b"No frame available";
                         let hdr = format!(
-                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\n\r\n",
+                            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
                             msg.len()
                         );
                         let _ = stream.write_all(hdr.as_bytes()).await;
                         let _ = stream.write_all(msg).await;
                     } else {
                         let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
                             f1.len()
                         );
                         let _ = stream.write_all(hdr.as_bytes()).await;
@@ -7477,45 +7522,74 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                         200,
                         json!({ "available": true, "backend": "otg", "online": true }),
                     ),
-                    ("GET", "/api/msd/status") => (
-                        200,
-                        if msd_unavail {
-                            json!({ "available": false, "state": { "available": false } })
-                        } else {
-                            json!({
-                                "available": true,
-                                "state": {
+                    ("GET", "/api/msd/status") => {
+                        let mounted = st.lock().unwrap().mounted_media.clone();
+                        (
+                            200,
+                            if msd_unavail {
+                                json!({ "available": false, "state": { "available": false } })
+                            } else {
+                                json!({
                                     "available": true,
-                                    "disk_mode": "single",
-                                    "mounted_media": [{ "id": "img_1", "name": "boot.iso" }]
-                                }
-                            })
-                        },
-                    ),
+                                    "state": {
+                                        "available": true,
+                                        "disk_mode": "single",
+                                        "mounted_count": mounted.len(),
+                                        "mounted_media": mounted
+                                    }
+                                })
+                            },
+                        )
+                    }
                     ("GET", "/api/msd/images") => (
                         200,
-                        json!([{ "id": "img_1", "name": "boot.iso", "size": 1024 }]),
+                        Value::Array(st.lock().unwrap().images.clone()),
                     ),
                     ("POST", "/api/msd/images/download") => {
-                        st.lock().unwrap().msd_actions.push(format!("download:{body_str}"));
-                        (200, json!({ "download_id": "dl_1" }))
+                        {
+                            let mut g = st.lock().unwrap();
+                            g.msd_actions.push(format!("download:{body_str}"));
+                            if !g.images.iter().any(|i| i.get("name").and_then(|v| v.as_str()) == Some("boot.iso")) {
+                                g.images.push(json!({ "id": "img_1", "name": "boot.iso", "size": 1024 }));
+                            }
+                        }
+                        let msd_tx_bg = msd_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            let _ = msd_tx_bg.send(json!({
+                                "event": "msd.download_progress",
+                                "data": { "download_id": "dl_1", "filename": "boot.iso", "status": "completed", "progress_pct": 100.0 }
+                            }));
+                        });
+                        (200, json!({ "download_id": "dl_1", "status": "started" }))
                     }
                     ("POST", "/api/msd/images/img_1/mount") => {
-                        st.lock().unwrap().msd_actions.push(format!("mount:{body_str}"));
+                        let req_v: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
+                        let cdrom = req_v.get("cdrom").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let mut g = st.lock().unwrap();
+                        g.msd_actions.push(format!("mount:{body_str}"));
+                        g.mounted_media = vec![json!({ "id": "img_1", "name": "boot.iso", "cdrom": cdrom })];
                         (200, json!({ "mounted": true }))
                     }
                     ("DELETE", "/api/msd/images/img_1/mount") => {
-                        st.lock().unwrap().msd_actions.push("unmount:img_1".to_string());
+                        let mut g = st.lock().unwrap();
+                        g.msd_actions.push("unmount:img_1".to_string());
+                        g.mounted_media.clear();
                         (200, json!({ "unmounted": true }))
                     }
                     ("DELETE", "/api/msd/images/img_1") => {
-                        st.lock().unwrap().msd_actions.push("delete:img_1".to_string());
+                        let mut g = st.lock().unwrap();
+                        g.msd_actions.push("delete:img_1".to_string());
+                        g.images.retain(|i| i.get("id").and_then(|v| v.as_str()) != Some("img_1"));
                         (200, json!({ "deleted": true }))
                     }
-                    ("GET", "/api/atx/status") => (
-                        200,
-                        json!({ "available": true, "backend": "gpio", "power_status": "off" }),
-                    ),
+                    ("GET", "/api/atx/status") => {
+                        let pwr = st.lock().unwrap().atx_power_status.clone();
+                        (
+                            200,
+                            json!({ "available": true, "backend": "gpio", "power_status": pwr, "hdd_status": "unknown" }),
+                        )
+                    }
                     ("POST", "/api/atx/power") => {
                         st.lock().unwrap().atx_actions.push(body_str.clone());
                         (200, json!({ "ok": true }))
@@ -7524,7 +7598,7 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                 };
                 let bytes = serde_json::to_vec(&json_body).unwrap();
                 let hdr = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    "HTTP/1.1 {status} OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                     bytes.len()
                 );
                 let _ = stream.write_all(hdr.as_bytes()).await;
@@ -7535,7 +7609,7 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
 
     // 1. Test wrong password fails immediately with AUTH_FAILED (without retry flooding).
     let mut bad_cfg = KvmConfig::with_explicit_url(&base_url);
-    bad_cfg.username = Some("admin".to_string());
+    bad_cfg.username = Some("mock-kvm-user".to_string());
     bad_cfg.password = Some("wrong".to_string());
     let bad_driver = create_kvm_driver(bad_cfg);
     let bad_probe = bad_driver.probe().await;
@@ -7547,8 +7621,8 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
     for drv_mode in [KVM_BACKEND_AUTO, KVM_BACKEND_ONEKVM] {
         let mut cfg = KvmConfig::with_explicit_url(&base_url);
         cfg.driver = drv_mode.to_string();
-        cfg.username = Some("admin".to_string());
-        cfg.password = Some("admin".to_string());
+        cfg.username = Some("mock-kvm-user".to_string());
+        cfg.password = Some("mock-kvm-pass-123".to_string());
         let driver = create_kvm_driver(cfg);
         let probe = driver.probe().await;
         assert!(probe.available, "mode {drv_mode} should detect modern One-KVM");
@@ -7562,8 +7636,8 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
 
     let mut cfg = KvmConfig::with_explicit_url(&base_url);
     cfg.driver = KVM_BACKEND_AUTO.to_string();
-    cfg.username = Some("admin".to_string());
-    cfg.password = Some("admin".to_string());
+    cfg.username = Some("mock-kvm-user".to_string());
+    cfg.password = Some("mock-kvm-pass-123".to_string());
     let driver = create_kvm_driver(cfg);
     assert!(driver.probe().await.available);
 
@@ -7632,17 +7706,19 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
         .unwrap_err();
     assert_eq!(unavail_err.code, KVM_ERROR_KVM_UNAVAILABLE);
 
-    // 5. MSD actions
+    // 5. MSD actions + classic client drive/storage projection
     let msd_st = driver
         .msd(super::driver::KvmMsdRequest { action: "status".to_string(), image: None, url: None, mode: None })
         .await
         .unwrap();
     assert_eq!(msd_st["state"]["disk_mode"], json!("single"));
+    assert_eq!(msd_st["drive"]["connected"], json!(false));
     let msd_ls = driver
         .msd(super::driver::KvmMsdRequest { action: "list".to_string(), image: None, url: None, mode: None })
         .await
         .unwrap();
     assert_eq!(msd_ls["images"][0]["id"], json!("img_1"));
+    assert_eq!(msd_ls["storage"]["images"][0]["name"], json!("boot.iso"));
     driver
         .msd(super::driver::KvmMsdRequest {
             action: "upload_url".to_string(),
@@ -7661,10 +7737,24 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
         })
         .await
         .unwrap();
+    let mounted_ls = driver
+        .msd(super::driver::KvmMsdRequest { action: "list".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap();
+    assert_eq!(mounted_ls["drive"]["connected"], json!(true));
+    assert_eq!(mounted_ls["drive"]["image"], json!("boot.iso"));
+    assert_eq!(mounted_ls["drive"]["cdrom"], json!(false));
+    assert_eq!(mounted_ls["state"]["mounted_media"][0]["name"], json!("boot.iso"));
     driver
         .msd(super::driver::KvmMsdRequest { action: "unmount".to_string(), image: None, url: None, mode: None })
         .await
         .unwrap();
+    let unmounted_ls = driver
+        .msd(super::driver::KvmMsdRequest { action: "list".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap();
+    assert_eq!(unmounted_ls["drive"]["connected"], json!(false));
+    assert_eq!(unmounted_ls["drive"]["image"], Value::Null);
     driver
         .msd(super::driver::KvmMsdRequest { action: "remove".to_string(), image: Some("boot.iso".to_string()), url: None, mode: None })
         .await
@@ -7677,9 +7767,15 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
         assert!(g.msd_actions.iter().any(|a| a == "delete:img_1"));
     }
 
-    // 6. ATX actions
+    // 6. ATX actions + leds projection across off / on / unknown
     let atx_st = driver.atx("status".to_string()).await.unwrap();
     assert_eq!(atx_st["backend"], json!("gpio"));
+    assert_eq!(atx_st["leds"]["power"], json!(false));
+    assert_eq!(atx_st["leds"]["hdd"], Value::Null);
+    state.lock().unwrap().atx_power_status = "on".to_string();
+    assert_eq!(driver.atx("status".to_string()).await.unwrap()["leds"]["power"], json!(true));
+    state.lock().unwrap().atx_power_status = "unknown".to_string();
+    assert_eq!(driver.atx("status".to_string()).await.unwrap()["leds"]["power"], Value::Null);
     driver.atx("power".to_string()).await.unwrap();
     driver.atx("power_long".to_string()).await.unwrap();
     driver.atx("reset".to_string()).await.unwrap();
@@ -7810,7 +7906,10 @@ async fn live_onekvm_end_to_end_including_h264() {
     println!("LIVE_MSD_IMAGES: {msd_ls}");
     println!("LIVE_ATX_STATUS: {atx_st}");
 
-    // 7. Live WSS /api/ws/hid handshake check
+    // 7. Live /api/hid/status (UDC state) + WSS /api/ws/hid genuine handshake byte check
+    let hid_status = compat.test_onekvm_hid_status().await.unwrap();
+    println!("LIVE_HID_STATUS: {hid_status}");
+    assert!(hid_status.get("available").and_then(|v| v.as_bool()) == Some(true));
     let ws_status = compat.test_onekvm_hid_ws_handshake().await.unwrap();
     println!("LIVE_WS_HID_HANDSHAKE: initial_status_byte={ws_status}");
     compat.test_disconnect_onekvm_hid_ws().await;
@@ -7828,7 +7927,7 @@ async fn live_onekvm_end_to_end_including_h264() {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let q = plugin.frame_queue();
 
-    // 8a. H.264 stream (SPS/PPS + IDR + delta frames + ffprobe)
+    // 8a. Live H.264 stream from live One-KVM target (SPS/PPS + IDR + real delta P-frames + ffprobe -count_frames)
     plugin.dispatch_command(
         KVM_MSG_START,
         &json!({ "type": KVM_MSG_START, "viewerId": "live-h264", "requestId": "req-h264", "codec": "h264", "fps": 15 }),
@@ -7848,12 +7947,12 @@ async fn live_onekvm_end_to_end_including_h264() {
     let mut h264_deltas = 0usize;
     let mut h264_width = 0u32;
     let mut h264_height = 0u32;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-    while tokio::time::Instant::now() < deadline && (h264_keyframes == 0 || h264_deltas < 2) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < deadline && (h264_keyframes == 0 || h264_deltas < 3) {
         while let Ok(st_ev) = out_rx.try_recv() {
             println!("LIVE_H264_STATE_EVENT: {st_ev}");
         }
-        if let Ok(Some(frame)) = timeout(Duration::from_secs(2), q.pop()).await {
+        if let Ok(Some(frame)) = timeout(Duration::from_secs(3), q.pop()).await {
             println!(
                 "LIVE_QUEUE_FRAME: mime={} keyframe={:?} bytes={} dims={:?}x{:?}",
                 frame.mime_type.as_str(),
@@ -7880,6 +7979,10 @@ async fn live_onekvm_end_to_end_including_h264() {
     }
     assert!(h264_keyframes >= 1, "expected at least 1 H.264 IDR keyframe from live 1920x1080 stream");
     assert!(
+        h264_deltas >= 3,
+        "expected >=3 real H.264 delta P-frames from live dynamic 1920x1080 stream (got {h264_deltas})"
+    );
+    assert!(
         annexb_stream.windows(4).any(|w| w == [0, 0, 0, 1]),
         "expected Annex-B 00 00 00 01 NAL start codes"
     );
@@ -7888,8 +7991,8 @@ async fn live_onekvm_end_to_end_including_h264() {
     std::fs::write(&tmp_h264, &annexb_stream).unwrap();
     let probe_out = std::process::Command::new("/usr/bin/ffprobe")
         .args([
-            "-v", "error",
-            "-show_entries", "stream=codec_name,width,height",
+            "-v", "error", "-count_frames", "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name,width,height,nb_read_frames",
             "-of", "json",
         ])
         .arg(&tmp_h264)
@@ -7899,149 +8002,19 @@ async fn live_onekvm_end_to_end_including_h264() {
     assert!(probe_out.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&probe_out.stderr));
     let probe_json: Value = serde_json::from_slice(&probe_out.stdout).unwrap();
     assert_eq!(probe_json["streams"][0]["codec_name"], json!("h264"));
-    assert_eq!(probe_json["streams"][0]["width"], json!(h264_width));
-    assert_eq!(probe_json["streams"][0]["height"], json!(h264_height));
-    assert!(h264_width >= 64 && h264_height >= 64);
+    assert_eq!(probe_json["streams"][0]["width"], json!(1920));
+    assert_eq!(probe_json["streams"][0]["height"], json!(1080));
+    let read_frames: usize = probe_json["streams"][0]["nb_read_frames"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(read_frames >= 4, "expected >=4 parsed H.264 frames in ffprobe, got {read_frames}");
     println!(
         "LIVE_H264_VERIFIED: keyframes={h264_keyframes} deltas={h264_deltas} bytes={} frame={h264_width}x{h264_height} ffprobe={}",
         annexb_stream.len(),
         probe_json["streams"][0]
     );
-
-    // If the physical HDMI input on the test device is completely static (byte-identical JPEGs,
-    // which KvmVideoController intentionally deduplicates), also verify real P-frame delta generation
-    // using changing 1920x1080 frames derived from the live snapshot through /usr/bin/ffmpeg.
-    if h264_deltas == 0 {
-        let mut live_frames = vec![snap.jpeg_bytes.clone()];
-        let tmp_in = std::env::temp_dir().join(format!("live-snap-{}.jpg", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp_in, &snap.jpeg_bytes).unwrap();
-        for color in ["red", "lime"] {
-            let tmp_out = std::env::temp_dir().join(format!("live-mod-{color}-{}.jpg", uuid::Uuid::new_v4()));
-            let mod_res = std::process::Command::new("/usr/bin/ffmpeg")
-                .args(["-y", "-v", "error", "-i"])
-                .arg(&tmp_in)
-                .args(["-vf", &format!("drawbox=x=20:y=20:w=120:h=120:color={color}:t=fill")])
-                .arg(&tmp_out)
-                .output()
-                .unwrap();
-            assert!(mod_res.status.success(), "ffmpeg drawbox failed: {}", String::from_utf8_lossy(&mod_res.stderr));
-            live_frames.push(std::fs::read(&tmp_out).unwrap());
-            let _ = std::fs::remove_file(&tmp_out);
-        }
-        let _ = std::fs::remove_file(&tmp_in);
-
-        struct LiveDeltaDriver(Vec<Vec<u8>>);
-        impl driver::KvmDriver for LiveDeltaDriver {
-            fn driver_id(&self) -> &'static str { "live-delta-onekvm" }
-            fn backend_id(&self) -> String { KVM_BACKEND_ONEKVM.to_string() }
-            fn has_explicit_configuration(&self) -> bool { true }
-            fn probe(&self) -> futures_util::future::BoxFuture<'_, driver::KvmProbeResult> {
-                Box::pin(async {
-                    driver::KvmProbeResult {
-                        available: true,
-                        backend: Some(KVM_BACKEND_ONEKVM.to_string()),
-                        video_mjpeg: true,
-                        ..Default::default()
-                    }
-                })
-            }
-            fn snapshot(&self) -> futures_util::future::BoxFuture<'_, Result<driver::KvmCapturedFrame, KvmError>> {
-                let jpg = self.0[0].clone();
-                Box::pin(async move {
-                    Ok(driver::KvmCapturedFrame { jpeg_bytes: jpg, width: Some(1920), height: Some(1080) })
-                })
-            }
-            fn start_stream(
-                &self,
-                frame_tx: mpsc::Sender<Result<driver::KvmCapturedFrame, KvmError>>,
-                mut stop_rx: watch::Receiver<bool>,
-            ) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
-                let frames = self.0.clone();
-                Box::pin(async move {
-                    for jpg in frames {
-                        if *stop_rx.borrow() { break; }
-                        let _ = frame_tx.send(Ok(driver::KvmCapturedFrame {
-                            jpeg_bytes: jpg,
-                            width: Some(1920),
-                            height: Some(1080),
-                        })).await;
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(160)) => {}
-                            _ = stop_rx.changed() => break,
-                        }
-                    }
-                    while !*stop_rx.borrow() {
-                        if stop_rx.changed().await.is_err() { break; }
-                    }
-                    Ok(())
-                })
-            }
-            fn send_hid(&self, _cmd: KvmHidCommand) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn msd(&self, _req: super::driver::KvmMsdRequest) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
-                Box::pin(async { Ok(json!({})) })
-            }
-            fn atx(&self, _action: String) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
-                Box::pin(async { Ok(json!({})) })
-            }
-        }
-
-        let d_plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
-            Arc::new(LiveDeltaDriver(live_frames)),
-            encoder::KvmEncoderOptions {
-                ffmpeg_path: Some("/usr/bin/ffmpeg".to_string()),
-                allow_constrained_1080p: true,
-            },
-        ));
-        let _ = d_plugin.probe_capabilities().await;
-        let (_d_atx, d_arx) = watch::channel(true);
-        let (d_otx, mut d_orx) = mpsc::unbounded_channel();
-        let dq = d_plugin.frame_queue();
-        d_plugin.dispatch_command(
-            KVM_MSG_START,
-            &json!({ "type": KVM_MSG_START, "viewerId": "live-delta", "requestId": "req-delta", "codec": "h264", "fps": 15 }),
-            &d_otx,
-            &d_arx,
-        );
-        let _ = timeout(Duration::from_secs(3), d_orx.recv()).await.unwrap().unwrap();
-        let mut d_buf = Vec::new();
-        let mut d_kf = 0usize;
-        let mut d_delta = 0usize;
-        let d_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        while tokio::time::Instant::now() < d_deadline && (d_kf == 0 || d_delta < 2) {
-            if let Ok(Some(f)) = timeout(Duration::from_secs(2), dq.pop()).await {
-                if f.mime_type.as_str() == KVM_FRAME_MIME_H264 {
-                    if f.keyframe.unwrap_or(false) { d_kf += 1; } else { d_delta += 1; }
-                    d_buf.extend_from_slice(&f.payload_bytes);
-                }
-            }
-        }
-        assert!(d_kf >= 1 && d_delta >= 2, "expected 1+ IDR and 2+ deltas on changing 1920x1080 frames (kf={d_kf}, delta={d_delta})");
-        let tmp_d = std::env::temp_dir().join(format!("live-onekvm-deltas-{}.h264", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp_d, &d_buf).unwrap();
-        let cnt_out = std::process::Command::new("/usr/bin/ffprobe")
-            .args([
-                "-v", "error", "-count_frames", "-select_streams", "v:0",
-                "-show_entries", "stream=codec_name,width,height,nb_read_frames",
-                "-of", "json",
-            ])
-            .arg(&tmp_d)
-            .output()
-            .unwrap();
-        let _ = std::fs::remove_file(&tmp_d);
-        assert!(cnt_out.status.success());
-        let cnt_json: Value = serde_json::from_slice(&cnt_out.stdout).unwrap();
-        assert_eq!(cnt_json["streams"][0]["codec_name"], json!("h264"));
-        assert_eq!(cnt_json["streams"][0]["width"], json!(1920));
-        assert_eq!(cnt_json["streams"][0]["height"], json!(1080));
-        d_plugin.shutdown().await;
-        println!(
-            "LIVE_DERIVED_H264_DELTAS_VERIFIED: keyframes={d_kf} deltas={d_delta} bytes={} ffprobe={}",
-            d_buf.len(),
-            cnt_json["streams"][0]
-        );
-    }
 
     // 8b. Stop H.264 viewer, switch to MJPEG, then back to auto (H.264)
     plugin.dispatch_command(
@@ -8113,4 +8086,532 @@ async fn live_onekvm_end_to_end_including_h264() {
     plugin.shutdown().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     println!("LIVE_H264_MJPEG_SWITCH_AND_SHUTDOWN_OK");
+}
+
+#[tokio::test]
+async fn onekvm_v2_explicit_driver_form_first_and_classic_kvmd_compat() {
+    // Classic form-first server that rejects JSON payloads with 403 Forbidden (never 415).
+    #[derive(Default)]
+    struct ClassicAuthLog {
+        form_logins: usize,
+        json_logins: usize,
+    }
+    let log = Arc::new(StdMutex::new(ClassicAuthLog::default()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let log_srv = Arc::clone(&log);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break; };
+            let st = Arc::clone(&log_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let hend = loop {
+                    let Ok(r) = stream.read(&mut tmp).await else { return; };
+                    if r == 0 { return; }
+                    buf.extend_from_slice(&tmp[..r]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break p; }
+                };
+                let head = String::from_utf8_lossy(&buf[..hend]).to_string();
+                let mut lines = head.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+                let mut clen = 0usize;
+                let mut ctype = String::new();
+                let mut cookie = String::new();
+                for l in lines {
+                    if let Some((k, v)) = l.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            clen = v.trim().parse().unwrap_or(0);
+                        } else if k.trim().eq_ignore_ascii_case("content-type") {
+                            ctype = v.trim().to_ascii_lowercase();
+                        } else if k.trim().eq_ignore_ascii_case("cookie") {
+                            cookie = v.trim().to_string();
+                        }
+                    }
+                }
+                while buf.len() < hend + 4 + clen {
+                    let Ok(r) = stream.read(&mut tmp).await else { return; };
+                    if r == 0 { break; }
+                    buf.extend_from_slice(&tmp[..r]);
+                }
+                let body = String::from_utf8_lossy(&buf[hend + 4..buf.len().min(hend + 4 + clen)]).to_string();
+
+                if path == "/api/auth/login" && method == "POST" {
+                    if ctype.contains("application/json") {
+                        st.lock().unwrap().json_logins += 1;
+                        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
+                        return;
+                    }
+                    st.lock().unwrap().form_logins += 1;
+                    if body.contains("user=mock-kvm-user") && body.contains("passwd=mock-kvm-pass-123") {
+                        let b = b"{\"ok\":true}";
+                        let h = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nSet-Cookie: kvmd=classic123; Path=/\r\nContent-Length: {}\r\n\r\n", b.len());
+                        let _ = stream.write_all(h.as_bytes()).await;
+                        let _ = stream.write_all(b).await;
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
+                    }
+                    return;
+                }
+                if !cookie.contains("kvmd=classic123") {
+                    let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
+                    return;
+                }
+                let payload = match path.as_str() {
+                    "/api/info" => json!({ "ok": true, "result": { "system": { "kvmd": { "version": "3.285" } } } }),
+                    "/api/streamer" | "/api/hid" | "/api/msd" | "/api/atx" => json!({ "ok": true, "result": { "enabled": true } }),
+                    _ => json!({ "ok": true, "result": {} }),
+                };
+                let bytes = serde_json::to_vec(&payload).unwrap();
+                let h = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", bytes.len());
+                let _ = stream.write_all(h.as_bytes()).await;
+                let _ = stream.write_all(&bytes).await;
+            });
+        }
+    });
+
+    // Explicit driver=onekvm against classic kvmd succeeds via form-first login (0 JSON attempts).
+    let mut cfg = KvmConfig::with_explicit_url(&base_url);
+    cfg.driver = KVM_BACKEND_ONEKVM.to_string();
+    cfg.username = Some("mock-kvm-user".to_string());
+    cfg.password = Some("mock-kvm-pass-123".to_string());
+    let probed = create_kvm_driver(cfg).probe().await;
+    assert!(probed.available);
+    assert_eq!(log.lock().unwrap().json_logins, 0);
+    assert_eq!(log.lock().unwrap().form_logins, 1);
+
+    // Wrong password submits exactly once (no fallback retry on 403).
+    let mut bad_cfg = KvmConfig::with_explicit_url(&base_url);
+    bad_cfg.driver = KVM_BACKEND_ONEKVM.to_string();
+    bad_cfg.username = Some("mock-kvm-user".to_string());
+    bad_cfg.password = Some("wrong-pass".to_string());
+    let bad_probed = create_kvm_driver(bad_cfg).probe().await;
+    assert!(!bad_probed.available);
+    assert_eq!(bad_probed.diagnostic_error.unwrap().code, KVM_ERROR_AUTH_FAILED);
+    assert_eq!(log.lock().unwrap().json_logins, 0);
+    assert_eq!(log.lock().unwrap().form_logins, 2);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn onekvm_v2_mjpeg_stop_rx_interrupts_header_wait_and_full_queue() {
+    #[derive(Default)]
+    struct StreamMockState {
+        block_headers: bool,
+        active_conns: usize,
+    }
+    let state = Arc::new(StdMutex::new(StreamMockState { block_headers: true, active_conns: 0 }));
+    let frame = minimal_jpeg_with_dimensions(640, 480);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let srv_st = Arc::clone(&state);
+    let srv_f = frame.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break; };
+            let st = Arc::clone(&srv_st);
+            let f = srv_f.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else { return; };
+                if n == 0 { return; }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                if path == "/api/info" {
+                    let b = serde_json::to_vec(&json!({
+                        "version": "0.2.9",
+                        "platform": { "mode": "linux" },
+                        "capabilities": { "video": { "available": true } }
+                    }))
+                    .unwrap();
+                    let h = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", b.len());
+                    let _ = stream.write_all(h.as_bytes()).await;
+                    let _ = stream.write_all(&b).await;
+                    return;
+                }
+                if path == "/api/stream/mjpeg" {
+                    st.lock().unwrap().active_conns += 1;
+                    let block = st.lock().unwrap().block_headers;
+                    if block {
+                        let mut sink = [0u8; 32];
+                        let _ = timeout(Duration::from_secs(5), stream.read(&mut sink)).await;
+                        st.lock().unwrap().active_conns -= 1;
+                        return;
+                    }
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n";
+                    if stream.write_all(hdr.as_bytes()).await.is_ok() {
+                        for _ in 0..4 {
+                            let part = format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", f.len());
+                            if stream.write_all(part.as_bytes()).await.is_err()
+                                || stream.write_all(&f).await.is_err()
+                                || stream.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let mut sink = [0u8; 32];
+                        let _ = timeout(Duration::from_secs(5), stream.read(&mut sink)).await;
+                    }
+                    st.lock().unwrap().active_conns -= 1;
+                }
+            });
+        }
+    });
+
+    let mut cfg = KvmConfig::with_explicit_url(&base_url);
+    cfg.driver = KVM_BACKEND_ONEKVM.to_string();
+    let driver = Arc::new(create_kvm_driver(cfg));
+    assert!(driver.probe().await.available);
+
+    // Case A: stop_rx already true on entry never opens stream.
+    let (ftx0, _frx0) = mpsc::channel(1);
+    let (_stx0, srx0) = watch::channel(true);
+    driver.start_stream(ftx0, srx0).await.unwrap();
+    assert_eq!(state.lock().unwrap().active_conns, 0);
+
+    // Case B: stop_rx signaled while HTTP response headers are blocked.
+    let (ftx1, _frx1) = mpsc::channel(1);
+    let (stx1, srx1) = watch::channel(false);
+    let d1 = Arc::clone(&driver);
+    let t1 = tokio::spawn(async move { d1.start_stream(ftx1, srx1).await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(state.lock().unwrap().active_conns, 1);
+    let _ = stx1.send(true);
+    timeout(Duration::from_millis(500), t1).await.unwrap().unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(state.lock().unwrap().active_conns, 0);
+
+    // Case C: stop_rx (via sender drop) while bounded frame_tx (cap=1) is full & receiver kept alive unread.
+    state.lock().unwrap().block_headers = false;
+    let (ftx2, _frx2_alive_unread) = mpsc::channel(1);
+    let (stx2, srx2) = watch::channel(false);
+    let d2 = Arc::clone(&driver);
+    let t2 = tokio::spawn(async move { d2.start_stream(ftx2, srx2).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(state.lock().unwrap().active_conns, 1);
+    drop(stx2);
+    timeout(Duration::from_millis(500), t2).await.unwrap().unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(state.lock().unwrap().active_conns, 0);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn onekvm_v2_hid_ws_delayed_rejection_close_and_missing_greeting_fail_closed() {
+    use futures_util::{SinkExt, StreamExt};
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        DelayedRejectBeforePong,
+        CloseWithoutPong,
+        MissingGreeting,
+    }
+    let mode = Arc::new(StdMutex::new(Mode::DelayedRejectBeforePong));
+    let next_cmd_idx = Arc::new(StdMutex::new(0usize));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let srv_mode = Arc::clone(&mode);
+    let srv_idx = Arc::clone(&next_cmd_idx);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break; };
+            let m = Arc::clone(&srv_mode);
+            let idx = Arc::clone(&srv_idx);
+            tokio::spawn(async move {
+                let mut peek = [0u8; 4096];
+                let Ok(n) = stream.peek(&mut peek).await else { return; };
+                if n == 0 { return; }
+                let head = String::from_utf8_lossy(&peek[..n]);
+                if head.starts_with("GET /api/ws/hid ") {
+                    let cur_mode = *m.lock().unwrap();
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                    if matches!(cur_mode, Mode::MissingGreeting) {
+                        // Do not send initial status frame; keep socket open briefly.
+                        tokio::time::sleep(Duration::from_millis(2_000)).await;
+                        return;
+                    }
+                    let _ = ws.send(tokio_tungstenite::tungstenite::Message::Binary(vec![0u8].into())).await;
+                    while let Some(Ok(msg)) = ws.next().await {
+                        match msg {
+                            tokio_tungstenite::tungstenite::Message::Binary(_) => {
+                                let seq = {
+                                    let mut g = idx.lock().unwrap();
+                                    *g += 1;
+                                    *g
+                                };
+                                let mode_now = *m.lock().unwrap();
+                                match mode_now {
+                                    Mode::DelayedRejectBeforePong if seq == 1 => {
+                                        // Delay 45ms (> old 15ms heuristic) then emit status=1 before Pong.
+                                        tokio::time::sleep(Duration::from_millis(45)).await;
+                                        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Binary(vec![1u8].into())).await;
+                                    }
+                                    Mode::CloseWithoutPong => {
+                                        let _ = ws.close(None).await;
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            tokio_tungstenite::tungstenite::Message::Ping(p) => {
+                                let _ = ws.send(tokio_tungstenite::tungstenite::Message::Pong(p)).await;
+                            }
+                            tokio_tungstenite::tungstenite::Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                let mut tmp = [0u8; 4096];
+                let _ = stream.read(&mut tmp).await;
+                let b = serde_json::to_vec(&json!({
+                    "version": "0.2.9",
+                    "platform": { "mode": "linux" },
+                    "capabilities": { "hid": { "available": true } }
+                }))
+                .unwrap();
+                let h = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", b.len());
+                let _ = stream.write_all(h.as_bytes()).await;
+                let _ = stream.write_all(&b).await;
+            });
+        }
+    });
+
+    let mut cfg = KvmConfig::with_explicit_url(&base_url);
+    cfg.driver = KVM_BACKEND_ONEKVM.to_string();
+    let driver = super::kvmd_driver::KvmdCompatDriver::new(cfg);
+    assert!(driver.probe().await.available);
+
+    // 1. Delayed rejection (45ms) fails the exact rejected command (never misattributed to next).
+    let err1 = driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert_eq!(err1.code, KVM_ERROR_KVM_UNAVAILABLE);
+
+    // Next command on fresh connection succeeds cleanly and measures RTT overhead.
+    let t0 = std::time::Instant::now();
+    driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("HID_WS_BARRIER_RTT_MS={elapsed_ms:.2}");
+
+    // 2. Server closes WS after binary frame before Pong -> fails closed (never false Ok).
+    *mode.lock().unwrap() = Mode::CloseWithoutPong;
+    let err_close = driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert_eq!(err_close.code, KVM_ERROR_KVM_UNAVAILABLE);
+
+    // 3. Handshake without initial status frame fails closed (never fabricates 0).
+    driver.test_disconnect_onekvm_hid_ws().await;
+    *mode.lock().unwrap() = Mode::MissingGreeting;
+    let err_greet = driver.test_onekvm_hid_ws_handshake().await.unwrap_err();
+    assert_eq!(err_greet.code, KVM_ERROR_KVM_UNAVAILABLE);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn onekvm_v2_msd_download_id_wait_early_complete_and_failure_propagation() {
+    use futures_util::{SinkExt, StreamExt};
+
+    #[derive(Clone, Copy)]
+    enum DlMode {
+        DelayedComplete,
+        EarlyCompleteBeforePostReply,
+        DelayedFailure,
+    }
+    #[derive(Default)]
+    struct DlState {
+        mode: Option<DlMode>,
+        images: Vec<Value>,
+        seq: usize,
+    }
+    let st = Arc::new(StdMutex::new(DlState {
+        mode: Some(DlMode::DelayedComplete),
+        ..Default::default()
+    }));
+    let (ev_tx, _) = tokio::sync::broadcast::channel::<Value>(16);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let srv_st = Arc::clone(&st);
+    let srv_ev = ev_tx.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break; };
+            let st_c = Arc::clone(&srv_st);
+            let ev_c = srv_ev.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut n0 = 0usize;
+                let mut peek = [0u8; 4096];
+                if let Ok(n) = stream.peek(&mut peek).await {
+                    n0 = n;
+                }
+                if n0 == 0 { return; }
+                let head_p = String::from_utf8_lossy(&peek[..n0]);
+                if head_p.starts_with("GET /api/ws ") {
+                    let mut rx = ev_c.subscribe();
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                    loop {
+                        tokio::select! {
+                            msg = ws.next() => {
+                                match msg {
+                                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None | Some(Err(_)) => break,
+                                    _ => {}
+                                }
+                            }
+                            ev = rx.recv() => {
+                                if let Ok(v) = ev {
+                                    let _ = ws.send(tokio_tungstenite::tungstenite::Message::Text(v.to_string().into())).await;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                let hend = loop {
+                    let Ok(r) = stream.read(&mut tmp).await else { return; };
+                    if r == 0 { return; }
+                    buf.extend_from_slice(&tmp[..r]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break p; }
+                };
+                let head = String::from_utf8_lossy(&buf[..hend]).to_string();
+                let req_line = head.lines().next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let (code, body_val) = match (method, path) {
+                    ("GET", "/api/info") => (
+                        200,
+                        json!({
+                            "version": "0.2.9",
+                            "platform": { "mode": "linux", "otg": { "available": true } },
+                            "capabilities": { "msd": { "available": true } }
+                        }),
+                    ),
+                    ("GET", "/api/msd/status") => (
+                        200,
+                        json!({ "available": true, "state": { "available": true, "mounted_media": [] } }),
+                    ),
+                    ("GET", "/api/msd/images") => (200, Value::Array(st_c.lock().unwrap().images.clone())),
+                    ("POST", "/api/msd/images/download") => {
+                        let (mode, dl_id) = {
+                            let mut g = st_c.lock().unwrap();
+                            g.seq += 1;
+                            (g.mode.unwrap(), format!("dl_{}", g.seq))
+                        };
+                        match mode {
+                            DlMode::DelayedComplete => {
+                                let st_bg = Arc::clone(&st_c);
+                                let ev_bg = ev_c.clone();
+                                let id_bg = dl_id.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    st_bg.lock().unwrap().images = vec![json!({ "id": "img_dl1", "name": "delayed.iso", "size": 2048 })];
+                                    let _ = ev_bg.send(json!({
+                                        "event": "msd.download_progress",
+                                        "data": { "download_id": id_bg, "status": "completed" }
+                                    }));
+                                });
+                            }
+                            DlMode::EarlyCompleteBeforePostReply => {
+                                st_c.lock().unwrap().images = vec![json!({ "id": "img_dl2", "name": "early.iso", "size": 4096 })];
+                                let _ = ev_c.send(json!({
+                                    "event": "msd.download_progress",
+                                    "data": { "download_id": dl_id, "status": "completed" }
+                                }));
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                            }
+                            DlMode::DelayedFailure => {
+                                let ev_bg = ev_c.clone();
+                                let id_bg = dl_id.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(40)).await;
+                                    let _ = ev_bg.send(json!({
+                                        "event": "msd.download_progress",
+                                        "data": { "download_id": id_bg, "status": "failed", "error_code": "MSD_REMOTE_DOWNLOAD_FAILED" }
+                                    }));
+                                });
+                            }
+                        }
+                        (200, json!({ "download_id": dl_id, "status": "started" }))
+                    }
+                    _ => (404, json!({ "error": "not_found" })),
+                };
+                let bytes = serde_json::to_vec(&body_val).unwrap();
+                let h = format!("HTTP/1.1 {code} OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", bytes.len());
+                let _ = stream.write_all(h.as_bytes()).await;
+                let _ = stream.write_all(&bytes).await;
+            });
+        }
+    });
+
+    let mut cfg = KvmConfig::with_explicit_url(&base_url);
+    cfg.driver = KVM_BACKEND_ONEKVM.to_string();
+    let driver = super::kvmd_driver::KvmdCompatDriver::new(cfg)
+        .with_write_remote_timeouts(Duration::from_secs(2), Duration::from_secs(4));
+    assert!(driver.probe().await.available);
+
+    // 1. Delayed completion waits until WS terminal event & exposes listed image.
+    let res1 = driver
+        .msd(super::driver::KvmMsdRequest {
+            action: "upload_url".to_string(),
+            image: Some("delayed.iso".to_string()),
+            url: Some("https://example.com/delayed.iso".to_string()),
+            mode: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res1["storage"]["images"][0]["name"], json!("delayed.iso"));
+
+    // 2. Early completion emitted BEFORE POST returns download_id still succeeds cleanly.
+    st.lock().unwrap().mode = Some(DlMode::EarlyCompleteBeforePostReply);
+    let res2 = driver
+        .msd(super::driver::KvmMsdRequest {
+            action: "upload_url".to_string(),
+            image: Some("early.iso".to_string()),
+            url: Some("https://example.com/early.iso".to_string()),
+            mode: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res2["storage"]["images"][0]["name"], json!("early.iso"));
+
+    // 3. Delayed failure propagates error instead of returning premature Ok.
+    st.lock().unwrap().mode = Some(DlMode::DelayedFailure);
+    let err3 = driver
+        .msd(super::driver::KvmMsdRequest {
+            action: "upload_url".to_string(),
+            image: Some("fail.iso".to_string()),
+            url: Some("https://example.com/fail.iso".to_string()),
+            mode: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err3.message.contains("MSD_REMOTE_DOWNLOAD_FAILED"));
+
+    srv.abort();
 }
