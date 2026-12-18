@@ -14,6 +14,7 @@ import {
 } from './kvm.js';
 
 export const COMPUTER_USE_ACCESSIBILITY_TREE_TOOL = 'accessibility_tree' as const;
+export const COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL = 'wait_for_screen_change' as const;
 export const COMPUTER_USE_UNLOCK_SCREEN_TOOL = 'unlock_screen' as const;
 
 export const COMPUTER_USE_TOOLS = [
@@ -21,6 +22,7 @@ export const COMPUTER_USE_TOOLS = [
   'get_app_state',
   COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
   KVM_OCU_TOOL.SCREENSHOT,
+  COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL,
   KVM_OCU_TOOL.CLICK,
   KVM_OCU_TOOL.MOVE,
   KVM_OCU_TOOL.MOUSE_DOWN,
@@ -72,6 +74,7 @@ export const COMPUTER_USE_READ_ONLY_TOOLS = [
   'get_app_state',
   COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
   KVM_OCU_TOOL.SCREENSHOT,
+  COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL,
   'browser_snapshot',
 ] as const satisfies readonly ComputerUseToolName[];
 
@@ -85,6 +88,7 @@ export const COMPUTER_USE_DOC_TOPICS = [
   'tools',
   'browser',
   'windows',
+  'kvm',
   'safety',
 ] as const;
 
@@ -124,6 +128,40 @@ export const COMPUTER_USE_BATCH_RETRY_MIN_STEP_MARGIN_MS = 100;
 export const COMPUTER_USE_BROWSER_WAIT_MIN_MS = 100;
 export const COMPUTER_USE_BROWSER_WAIT_MAX_MS = 10_000;
 export const COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS = 5_000;
+/** Bounded limits and defaults for `wait_for_screen_change` polling & pixel diffing. */
+export const COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MIN_MS = 500;
+export const COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MAX_MS = 30_000;
+export const COMPUTER_USE_WAIT_SCREEN_TIMEOUT_DEFAULT_MS = 10_000;
+export const COMPUTER_USE_WAIT_SCREEN_POLL_MIN_MS = 250;
+export const COMPUTER_USE_WAIT_SCREEN_POLL_MAX_MS = 2_000;
+export const COMPUTER_USE_WAIT_SCREEN_POLL_DEFAULT_MS = 500;
+export const COMPUTER_USE_WAIT_SCREEN_THRESHOLD_MIN = 0;
+export const COMPUTER_USE_WAIT_SCREEN_THRESHOLD_MAX = 1;
+export const COMPUTER_USE_WAIT_SCREEN_THRESHOLD_DEFAULT = 0.02;
+export const COMPUTER_USE_WAIT_SCREEN_CHANNEL_DELTA_THRESHOLD = 12;
+export const COMPUTER_USE_WAIT_SCREEN_MAX_GRID_SAMPLES = 64;
+
+export interface ComputerUseScreenRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+const SCREEN_REGION_KEYS = new Set(['x', 'y', 'width', 'height']);
+
+export function parseComputerUseScreenRegion(raw: unknown): ComputerUseScreenRegion | null {
+  if (!isRecord(raw)) return null;
+  for (const key of Object.keys(raw)) {
+    if (!SCREEN_REGION_KEYS.has(key)) return null;
+  }
+  const { x, y, width, height } = raw;
+  if (typeof x !== 'number' || !Number.isSafeInteger(x) || x < 0) return null;
+  if (typeof y !== 'number' || !Number.isSafeInteger(y) || y < 0) return null;
+  if (typeof width !== 'number' || !Number.isSafeInteger(width) || width <= 0) return null;
+  if (typeof height !== 'number' || !Number.isSafeInteger(height) || height <= 0) return null;
+  return { x, y, width, height };
+}
 export const COMPUTER_USE_ACTION_BATCH_ALLOWED_STEP_TOOLS = [
   'click',
   'perform_secondary_action',
@@ -775,6 +813,40 @@ export function validateComputerUseArguments(
         if (!isNonEmptyString(stepArgs.script)) return { ok: false, error: `invalid_step_script:${i}` };
       }
     }
+  } else if (tool === COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL) {
+    if (args.timeoutMs !== undefined) {
+      const t = args.timeoutMs;
+      if (typeof t !== 'number'
+        || !Number.isInteger(t)
+        || t < COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MIN_MS
+        || t > COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MAX_MS) {
+        return { ok: false, error: 'invalid_timeoutMs' };
+      }
+    }
+    if (args.pollIntervalMs !== undefined) {
+      const p = args.pollIntervalMs;
+      if (typeof p !== 'number'
+        || !Number.isInteger(p)
+        || p < COMPUTER_USE_WAIT_SCREEN_POLL_MIN_MS
+        || p > COMPUTER_USE_WAIT_SCREEN_POLL_MAX_MS) {
+        return { ok: false, error: 'invalid_pollIntervalMs' };
+      }
+    }
+    if (args.threshold !== undefined && args.changeThreshold !== undefined && args.threshold !== args.changeThreshold) {
+      return { ok: false, error: 'conflicting_threshold' };
+    }
+    const thresholdRaw = args.threshold !== undefined ? args.threshold : args.changeThreshold;
+    if (thresholdRaw !== undefined) {
+      if (typeof thresholdRaw !== 'number'
+        || !Number.isFinite(thresholdRaw)
+        || thresholdRaw < COMPUTER_USE_WAIT_SCREEN_THRESHOLD_MIN
+        || thresholdRaw > COMPUTER_USE_WAIT_SCREEN_THRESHOLD_MAX) {
+        return { ok: false, error: 'invalid_threshold' };
+      }
+    }
+    if (args.region !== undefined && parseComputerUseScreenRegion(args.region) === null) {
+      return { ok: false, error: 'invalid_region' };
+    }
   }
 
   return { ok: true, value: args };
@@ -981,6 +1053,7 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         '8. Dual-channel & fleet recipe pattern: capture native elements (AX/UIA/CDP) alongside compressed screenshots (returnStateAfter="snapshot" or includeImage=true with imageFormat/imageQuality/imageMaxWidth) for custom UIs or early-stop self-healing, dispatch across fleets with computer_use_call(machines=[...], maxConcurrency, continueOnError), and save proven sequences as ComputerUseRecipeV1 (tool, observationMode=elements|image|both, onEarlyStop=report|ai_heal) for cron + low-tier recovery.',
         '9. For single-step GUI actions that transition UI, pass returnStateAfter="app_state" / "snapshot" (desktop) or returnSnapshotAfter=true (browser) instead of issuing a separate observe call.',
         '10. For web pages, prefer browser_* / browser_batch tools and pull computer_use_docs topic=browser only when browser automation details are needed.',
+        `11. During BIOS/POST/OS-install/reboot waits (especially on AIKVM nodes), call ${COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL} ({ region?, timeoutMs?, pollIntervalMs?, threshold?, includeImage?: false }) instead of polling screenshot repeatedly; it returns zero image bytes while static.`,
       ].join('\n');
     case 'tools':
       return [
@@ -999,6 +1072,7 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         `GUI and browser methods keep the ${COMPUTER_USE_MIN_TIMEOUT_MS.toLocaleString('en-US')}..${COMPUTER_USE_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms timeout range; only shell_session1 permits up to ${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms (defaults to ${COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS.toLocaleString('en-US')} ms).`,
         `exec_remote accepts timeoutMs=${REMOTE_EXEC_MIN_TIMEOUT_MS}..${REMOTE_EXEC_MAX_TIMEOUT_MS} ms and rejects the unknown timeout field. Also self-limit the command inside command with the target shell/platform timeout facility (for example GNU timeout 30s command).`,
         'kvm_msd, kvm_atx: virtual mass-storage (status, list, upload_url, bind, mount, unmount, remove; cdrom/flash mode) and ATX power control (status, power, power_long, reset) on nodes advertising kvm.aikvm.v1. On kvm.aikvm.v1 nodes without a desktop helper, screenshot and mouse/keyboard actions (click, move, mouse_down, mouse_up, right_click, double_click, triple_click, middle_click, drag, scroll, type, type_text, key, press_key, hold_key) route directly through AIKVM hardware/driver control.',
+        `${COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL}: read-only wait polling the existing screenshot path until the screen (or optional {x,y,width,height} region) changes past threshold (0..1, default ${COMPUTER_USE_WAIT_SCREEN_THRESHOLD_DEFAULT}; alias changeThreshold) or timeoutMs (${COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MIN_MS}..${COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MAX_MS}, default ${COMPUTER_USE_WAIT_SCREEN_TIMEOUT_DEFAULT_MS}; pollIntervalMs ${COMPUTER_USE_WAIT_SCREEN_POLL_MIN_MS}..${COMPUTER_USE_WAIT_SCREEN_POLL_MAX_MS}, default ${COMPUTER_USE_WAIT_SCREEN_POLL_DEFAULT_MS}). Returns {ok, changed, timedOut, elapsedMs, samples, baselineHash, lastHash, diffRatio}; includeImage defaults to false (zero base64 bytes while static).`,
         `${COMPUTER_USE_UNLOCK_SCREEN_TOOL}: unlock a locked Windows or macOS controlled node using its locally stored remote-desktop auto-unlock credential (no arguments allowed; Linux returns unsupported_platform; already-unlocked hosts return alreadyUnlocked=true idempotently). Requires host CLI control + host "Allow MCP auto-unlock" checkbox + authorized group + autoUnlockConfigured=true on target; refused if unconfigured/unauthorized or when machine=local. Never ask for or pass plaintext passwords.`,
       ].join('\n');
     case 'browser':
@@ -1026,6 +1100,15 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         'Windows OCU frames and screenshots use physical pixels. At display scaling above 100%, they can be larger than DPI-virtualized dimensions reported by a DPI-unaware shell; use get_app_state frame coordinates directly rather than rescaling them from GetSystemMetrics output.',
         `The Windows coordinate click/drag fast path is per-monitor DPI-aware so its window origin and OCU local frame remain in the same physical-pixel coordinate space. Coordinate drag accepts duration_ms=${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS}.`,
         'Use exec_remote for session-0/SYSTEM commands and computer_use_call tool=shell_session1 for user-session commands.',
+      ].join('\n');
+    case 'kvm':
+      return [
+        'AIKVM BIOS / OS Install / Rescue workflow (zero target-network required):',
+        '1. Mount ISO via kvm_msd: action=status/list -> upload_url or bind (mode="cdrom" for ISO installers, "flash" for writable USB images) -> mount.',
+        '2. Reboot or power-cycle via kvm_atx: action=reset (or power / power_long for cold start/shutdown). Verify status first.',
+        '3. Enter BIOS/UEFI Boot Menu: right after reset, send repeated press_key (F2/Del for BIOS Setup; F12/F11/F8/Esc for one-time Boot Menu; F1/F10 on Lenovo/HP) using wait_for_screen_change (includeImage=false, pollIntervalMs=250..500, threshold=0.02) to catch POST/splash transitions without streaming idle frames.',
+        '4. UEFI boot selection & install waits: take one screenshot only after wait_for_screen_change reports changed=true to inspect the menu/wizard, navigate with arrow keys + Return, and loop wait_for_screen_change (optionally scoped to the progress bar/status region) during copy/reboot phases so idle screens send zero base64 images.',
+        '5. Cleanup after install/rescue completes: call kvm_msd action=unmount (and remove temporary ISO if no longer needed) so subsequent reboots boot the OS disk normally instead of re-entering the installer.',
       ].join('\n');
     case 'safety':
       return [

@@ -7,6 +7,10 @@ use futures_util::{SinkExt, StreamExt};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest as _, Sha256};
+use zune_jpeg::zune_core::colorspace::ColorSpace as JpegColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions as JpegDecoderOptions;
+use zune_jpeg::JpegDecoder;
 #[cfg(target_os = "linux")]
 use crate::remote_desktop::linux_desktop::should_enable_linux_desktop_a11y_self_heal_env;
 use crate::remote_desktop::linux_desktop::{
@@ -196,6 +200,7 @@ pub const COMPUTER_USE_TOOLS: &[&str] = &[
     "get_app_state",
     "accessibility_tree",
     "screenshot",
+    COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL,
     "click",
     "move",
     "mouse_down",
@@ -252,6 +257,458 @@ pub const COMPUTER_USE_BROWSER_WAIT_MIN_MS: u64 = 100;
 pub const COMPUTER_USE_BROWSER_WAIT_MAX_MS: u64 = 10_000;
 pub const COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS: u64 = 5_000;
 
+pub const COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL: &str = "wait_for_screen_change";
+pub const COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MIN_MS: u64 = 500;
+pub const COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MAX_MS: u64 = 30_000;
+pub const COMPUTER_USE_WAIT_SCREEN_TIMEOUT_DEFAULT_MS: u64 = 10_000;
+pub const COMPUTER_USE_WAIT_SCREEN_POLL_MIN_MS: u64 = 250;
+pub const COMPUTER_USE_WAIT_SCREEN_POLL_MAX_MS: u64 = 2_000;
+pub const COMPUTER_USE_WAIT_SCREEN_POLL_DEFAULT_MS: u64 = 500;
+pub const COMPUTER_USE_WAIT_SCREEN_THRESHOLD_MIN: f64 = 0.0;
+pub const COMPUTER_USE_WAIT_SCREEN_THRESHOLD_MAX: f64 = 1.0;
+pub const COMPUTER_USE_WAIT_SCREEN_THRESHOLD_DEFAULT: f64 = 0.02;
+pub const COMPUTER_USE_WAIT_SCREEN_CHANNEL_DELTA_THRESHOLD: u8 = 12;
+pub const COMPUTER_USE_WAIT_SCREEN_MAX_GRID_SAMPLES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScreenRegion {
+    x: u64,
+    y: u64,
+    width: u64,
+    height: u64,
+}
+
+fn parse_screen_region(raw: &Value) -> Option<ScreenRegion> {
+    let obj = raw.as_object()?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "x" | "y" | "width" | "height") {
+            return None;
+        }
+    }
+    const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+    let x = obj.get("x")?.as_u64()?;
+    let y = obj.get("y")?.as_u64()?;
+    let width = obj.get("width")?.as_u64()?;
+    let height = obj.get("height")?.as_u64()?;
+    if x > MAX_SAFE_INT || y > MAX_SAFE_INT || width == 0 || width > MAX_SAFE_INT || height == 0 || height > MAX_SAFE_INT {
+        return None;
+    }
+    Some(ScreenRegion { x, y, width, height })
+}
+
+#[derive(Debug, Clone)]
+enum ScreenFrameSample {
+    Raw { hash: String },
+    Grid {
+        hash: String,
+        width: usize,
+        height: usize,
+        samples: Vec<u8>,
+    },
+}
+
+impl ScreenFrameSample {
+    fn hash(&self) -> &str {
+        match self {
+            Self::Raw { hash } | Self::Grid { hash, .. } => hash.as_str(),
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn sample_screen_frame(
+    bytes: &[u8],
+    region: Option<ScreenRegion>,
+    threshold: f64,
+) -> Result<ScreenFrameSample, &'static str> {
+    if region.is_none() && threshold == 0.0 {
+        return Ok(ScreenFrameSample::Raw {
+            hash: sha256_hex(bytes),
+        });
+    }
+    if bytes.is_empty() {
+        return Err("unsupported_image_format_for_diff");
+    }
+    let base_options = JpegDecoderOptions::default()
+        .set_max_width(crate::kvm::KVM_LIMIT_MAX_IMAGE_DIMENSION as usize)
+        .set_max_height(crate::kvm::KVM_LIMIT_MAX_IMAGE_DIMENSION as usize);
+    let mut dec = JpegDecoder::new_with_options(bytes, base_options);
+    dec.decode_headers()
+        .map_err(|_| "unsupported_image_format_for_diff")?;
+    let info = dec.info().ok_or("unsupported_image_format_for_diff")?;
+    let width = usize::from(info.width);
+    let height = usize::from(info.height);
+    if width == 0 || height == 0 {
+        return Err("unsupported_image_format_for_diff");
+    }
+    let requested_out = match dec.get_input_colorspace() {
+        Some(JpegColorSpace::Luma) => JpegColorSpace::Luma,
+        _ => JpegColorSpace::RGB,
+    };
+    dec.set_options(base_options.jpeg_set_out_colorspace(requested_out));
+    let pixels = dec
+        .decode()
+        .map_err(|_| "unsupported_image_format_for_diff")?;
+    let actual_out = dec.get_output_colorspace().unwrap_or(requested_out);
+    let channels = match actual_out {
+        JpegColorSpace::Luma => 1usize,
+        JpegColorSpace::RGB => 3usize,
+        JpegColorSpace::RGBA => 4usize,
+        _ => return Err("unsupported_image_format_for_diff"),
+    };
+    let expected_len = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(channels))
+        .ok_or("unsupported_image_format_for_diff")?;
+    if pixels.len() < expected_len {
+        return Err("unsupported_image_format_for_diff");
+    }
+
+    let (rx, ry, rw, rh) = if let Some(r) = region {
+        let w_u64 = width as u64;
+        let h_u64 = height as u64;
+        if r.x >= w_u64
+            || r.y >= h_u64
+            || r.x.checked_add(r.width).is_none_or(|e| e > w_u64)
+            || r.y.checked_add(r.height).is_none_or(|e| e > h_u64)
+        {
+            return Err("region_out_of_bounds");
+        }
+        (r.x as usize, r.y as usize, r.width as usize, r.height as usize)
+    } else {
+        (0usize, 0usize, width, height)
+    };
+
+    let step_x = rw.div_ceil(COMPUTER_USE_WAIT_SCREEN_MAX_GRID_SAMPLES).max(1);
+    let step_y = rh.div_ceil(COMPUTER_USE_WAIT_SCREEN_MAX_GRID_SAMPLES).max(1);
+    let cols = rw.div_ceil(step_x);
+    let rows = rh.div_ceil(step_y);
+    let mut samples = Vec::with_capacity(cols.saturating_mul(rows).saturating_mul(3));
+    let mut y = ry;
+    while y < ry + rh {
+        let row_off = y * width * channels;
+        let mut x = rx;
+        while x < rx + rw {
+            let px = row_off + x * channels;
+            if channels >= 3 {
+                samples.push(pixels[px]);
+                samples.push(pixels[px + 1]);
+                samples.push(pixels[px + 2]);
+            } else {
+                let g = pixels[px];
+                samples.push(g);
+                samples.push(g);
+                samples.push(g);
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    let hash = sha256_hex(&samples);
+    Ok(ScreenFrameSample::Grid {
+        hash,
+        width,
+        height,
+        samples,
+    })
+}
+
+fn diff_screen_samples(
+    baseline: &ScreenFrameSample,
+    current: &ScreenFrameSample,
+    threshold: f64,
+) -> (bool, f64) {
+    match (baseline, current) {
+        (
+            ScreenFrameSample::Grid {
+                width: bw,
+                height: bh,
+                samples: bs,
+                ..
+            },
+            ScreenFrameSample::Grid {
+                width: cw,
+                height: ch,
+                samples: cs,
+                ..
+            },
+        ) => {
+            if bw != cw || bh != ch || bs.len() != cs.len() {
+                return (true, 1.0);
+            }
+            let total = bs.len() / 3;
+            if total == 0 {
+                return (false, 0.0);
+            }
+            let channel_delta = if threshold == 0.0 {
+                0u8
+            } else {
+                COMPUTER_USE_WAIT_SCREEN_CHANNEL_DELTA_THRESHOLD
+            };
+            let mut changed_samples = 0usize;
+            for (b_px, c_px) in bs.chunks_exact(3).zip(cs.chunks_exact(3)) {
+                let dr = b_px[0].abs_diff(c_px[0]);
+                let dg = b_px[1].abs_diff(c_px[1]);
+                let db = b_px[2].abs_diff(c_px[2]);
+                if dr.max(dg).max(db) > channel_delta {
+                    changed_samples += 1;
+                }
+            }
+            let diff_ratio = (changed_samples as f64) / (total as f64);
+            let changed = if threshold == 0.0 {
+                diff_ratio > 0.0
+            } else {
+                diff_ratio >= threshold
+            };
+            (changed, diff_ratio)
+        }
+        _ => {
+            let same = baseline.hash() == current.hash();
+            (!same, if same { 0.0 } else { 1.0 })
+        }
+    }
+}
+
+fn build_wait_screenshot_args(args: &Map<String, Value>, force_jpeg_if_unset: bool) -> Map<String, Value> {
+    let mut out = Map::new();
+    for key in ["imageFormat", "imageQuality", "imageMaxWidth", "display", "screen"] {
+        if let Some(v) = args.get(key) {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
+    if force_jpeg_if_unset && !out.contains_key("imageFormat") {
+        out.insert("imageFormat".to_string(), json!("jpeg"));
+    }
+    out
+}
+
+fn parse_wait_screen_threshold(args: &Map<String, Value>) -> Result<f64, &'static str> {
+    let t1 = args.get("threshold");
+    let t2 = args.get("changeThreshold");
+    if let (Some(v1), Some(v2)) = (t1, t2) {
+        let Some(f1) = v1.as_f64().filter(|n| n.is_finite()) else {
+            return Err("invalid_threshold");
+        };
+        let Some(f2) = v2.as_f64().filter(|n| n.is_finite()) else {
+            return Err("invalid_threshold");
+        };
+        if f1 != f2 {
+            return Err("conflicting_threshold");
+        }
+    }
+    let Some(raw) = t1.or(t2) else {
+        return Ok(COMPUTER_USE_WAIT_SCREEN_THRESHOLD_DEFAULT);
+    };
+    let Some(val) = raw.as_f64() else {
+        return Err("invalid_threshold");
+    };
+    if !val.is_finite()
+        || !(COMPUTER_USE_WAIT_SCREEN_THRESHOLD_MIN..=COMPUTER_USE_WAIT_SCREEN_THRESHOLD_MAX)
+            .contains(&val)
+    {
+        return Err("invalid_threshold");
+    }
+    Ok(val)
+}
+
+fn extract_screenshot_bytes(
+    payload: &ComputerUseResultPayload,
+) -> Result<(Vec<u8>, Value), &'static str> {
+    let Some(item) = payload
+        .content
+        .iter()
+        .find(|item| item.get("type").and_then(|v| v.as_str()) == Some("image"))
+    else {
+        return Err("missing_screenshot_image");
+    };
+    let Some(b64) = item.get("data").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return Err("missing_screenshot_image");
+    };
+    let bytes = BASE64_STANDARD
+        .decode(b64)
+        .map_err(|_| "invalid_screenshot_image")?;
+    Ok((bytes, item.clone()))
+}
+
+enum WaitScreenSleepAbort {
+    Deadline,
+    Cancelled,
+    BackendLost(&'static str),
+}
+
+async fn run_wait_for_screen_change_with<FCapture, FutCapture, FWaitLost, FutWaitLost, FIsLost>(
+    args: &Map<String, Value>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+    force_jpeg_if_unset: bool,
+    mut capture_fn: FCapture,
+    is_lost_fn: FIsLost,
+    wait_lost_fn: FWaitLost,
+) -> ComputerUseResultPayload
+where
+    FCapture: FnMut(Map<String, Value>) -> FutCapture,
+    FutCapture: std::future::Future<Output = ComputerUseResultPayload>,
+    FIsLost: Fn() -> bool,
+    FWaitLost: Fn() -> FutWaitLost,
+    FutWaitLost: std::future::Future<Output = ()>,
+{
+    let started = Instant::now();
+    let wait_timeout_ms = args
+        .get("timeoutMs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(COMPUTER_USE_WAIT_SCREEN_TIMEOUT_DEFAULT_MS);
+    let poll_interval_ms = args
+        .get("pollIntervalMs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(COMPUTER_USE_WAIT_SCREEN_POLL_DEFAULT_MS);
+    let threshold = match parse_wait_screen_threshold(args) {
+        Ok(t) => t,
+        Err(code) => return ComputerUseResultPayload::failure(code, false),
+    };
+    let include_image = args
+        .get("includeImage")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let region = match args.get("region") {
+        None => None,
+        Some(v) => match parse_screen_region(v) {
+            Some(r) => Some(r),
+            None => return ComputerUseResultPayload::failure("invalid_region", false),
+        },
+    };
+    let needs_pixel_diff = region.is_some() || threshold > 0.0;
+    let capture_args = build_wait_screenshot_args(args, force_jpeg_if_unset && needs_pixel_diff);
+    let wait_deadline = std::cmp::min(deadline, started + Duration::from_millis(wait_timeout_ms));
+
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return ComputerUseResultPayload::failure("authority_revoked", false);
+    }
+    if is_lost_fn() {
+        return ComputerUseResultPayload::failure(KVM_ERROR_KVM_UNAVAILABLE, false);
+    }
+
+    let base_payload = capture_fn(capture_args.clone()).await;
+    if !base_payload.ok {
+        return base_payload;
+    }
+    let (base_bytes, mut last_image_item) = match extract_screenshot_bytes(&base_payload) {
+        Ok(v) => v,
+        Err(code) => return ComputerUseResultPayload::failure(code, false),
+    };
+    let baseline_sample = match sample_screen_frame(&base_bytes, region, threshold) {
+        Ok(s) => s,
+        Err(code) => return ComputerUseResultPayload::failure(code, false),
+    };
+
+    let mut last_sample = baseline_sample.clone();
+    let mut samples: u64 = 1;
+    let mut changed = false;
+    let mut timed_out = false;
+    let mut diff_ratio = 0.0f64;
+
+    loop {
+        if cancel_rx.has_changed().unwrap_or(false) {
+            return ComputerUseResultPayload::failure("authority_revoked", false);
+        }
+        if is_lost_fn() {
+            return ComputerUseResultPayload::failure(KVM_ERROR_KVM_UNAVAILABLE, false);
+        }
+        let rem = remaining_until(wait_deadline);
+        if rem.is_zero() {
+            timed_out = true;
+            break;
+        }
+        let sleep_dur = std::cmp::min(Duration::from_millis(poll_interval_ms), rem);
+        let sleep_res = tokio::select! {
+            res = sleep_with_deadline_and_cancel(sleep_dur, wait_deadline, cancel_rx) => match res {
+                Ok(()) => Ok(()),
+                Err(BatchWaitAbort::Deadline) => Err(WaitScreenSleepAbort::Deadline),
+                Err(BatchWaitAbort::Cancelled) => Err(WaitScreenSleepAbort::Cancelled),
+            },
+            _ = wait_lost_fn() => Err(WaitScreenSleepAbort::BackendLost(KVM_ERROR_KVM_UNAVAILABLE)),
+        };
+        match sleep_res {
+            Ok(()) => {}
+            Err(WaitScreenSleepAbort::Deadline) => {
+                timed_out = true;
+                break;
+            }
+            Err(WaitScreenSleepAbort::Cancelled) => {
+                return ComputerUseResultPayload::failure("authority_revoked", false);
+            }
+            Err(WaitScreenSleepAbort::BackendLost(code)) => {
+                return ComputerUseResultPayload::failure(code, false);
+            }
+        }
+        if remaining_until(wait_deadline).is_zero() {
+            timed_out = true;
+            break;
+        }
+        let next_payload = capture_fn(capture_args.clone()).await;
+        if !next_payload.ok {
+            return next_payload;
+        }
+        let (next_bytes, next_image_item) = match extract_screenshot_bytes(&next_payload) {
+            Ok(v) => v,
+            Err(code) => return ComputerUseResultPayload::failure(code, false),
+        };
+        let next_sample = match sample_screen_frame(&next_bytes, region, threshold) {
+            Ok(s) => s,
+            Err(code) => return ComputerUseResultPayload::failure(code, false),
+        };
+        samples += 1;
+        last_sample = next_sample;
+        last_image_item = next_image_item;
+        let (is_changed, ratio) = diff_screen_samples(&baseline_sample, &last_sample, threshold);
+        diff_ratio = ratio;
+        if is_changed {
+            changed = true;
+            break;
+        }
+    }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let body = json!({
+        "ok": true,
+        "changed": changed,
+        "timedOut": timed_out,
+        "elapsedMs": elapsed_ms,
+        "samples": samples,
+        "baselineHash": baseline_sample.hash(),
+        "lastHash": last_sample.hash(),
+        "diffRatio": diff_ratio,
+    });
+    let mut content = vec![json!({
+        "type": "text",
+        "text": body.to_string(),
+    })];
+    let mut truncated = false;
+    if include_image {
+        let img_bytes = last_image_item
+            .get("data")
+            .and_then(|v| v.as_str())
+            .map(|s| s.len())
+            .unwrap_or(0);
+        if img_bytes <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
+            content.push(last_image_item);
+        } else {
+            truncated = true;
+        }
+    }
+    ComputerUseResultPayload {
+        ok: true,
+        content,
+        error: None,
+        timed_out: false,
+        truncated,
+    }
+}
+
 fn is_computer_use_tool(tool: &str) -> bool {
     COMPUTER_USE_TOOLS.contains(&tool)
 }
@@ -300,6 +757,7 @@ fn is_kvm_hardware_tool(tool: &str) -> bool {
 
 fn is_kvm_routable_ocu_tool(tool: &str) -> bool {
     tool == KVM_OCU_TOOL_SCREENSHOT
+        || tool == COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL
         || tool == crate::kvm::KVM_OCU_TOOL_ACCESSIBILITY_TREE
         || tool == "action_batch"
         || is_action_tool(tool)
@@ -861,6 +1319,33 @@ fn validate_computer_use_arguments(
                     }
                 }
                 _ => return Err("invalid_step_tool".to_string()),
+            }
+        }
+    } else if tool == COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL {
+        if let Some(v) = args.get("timeoutMs") {
+            let Some(t) = v.as_u64() else {
+                return Err("invalid_timeoutMs".to_string());
+            };
+            if !(COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MIN_MS..=COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MAX_MS)
+                .contains(&t)
+            {
+                return Err("invalid_timeoutMs".to_string());
+            }
+        }
+        if let Some(v) = args.get("pollIntervalMs") {
+            let Some(p) = v.as_u64() else {
+                return Err("invalid_pollIntervalMs".to_string());
+            };
+            if !(COMPUTER_USE_WAIT_SCREEN_POLL_MIN_MS..=COMPUTER_USE_WAIT_SCREEN_POLL_MAX_MS)
+                .contains(&p)
+            {
+                return Err("invalid_pollIntervalMs".to_string());
+            }
+        }
+        let _ = parse_wait_screen_threshold(args).map_err(str::to_string)?;
+        if let Some(v) = args.get("region") {
+            if parse_screen_region(v).is_none() {
+                return Err("invalid_region".to_string());
             }
         }
     }
@@ -1621,6 +2106,72 @@ impl ComputerUseManager {
                     }
                 };
             }
+            if req.tool == COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL {
+                let auth_check = auth_rx.clone();
+                let kvm_ref = self.kvm_plugin.as_ref();
+                let cancel_poll = cancel_rx.clone();
+                return run_wait_for_screen_change_with(
+                    &req.arguments,
+                    deadline,
+                    &mut cancel_rx,
+                    false,
+                    |capture_args| {
+                        let auth_c = auth_rx.clone();
+                        let cancel_c = cancel_poll.clone();
+                        async move {
+                            self.run_kvm_tool(
+                                KVM_OCU_TOOL_SCREENSHOT,
+                                &capture_args,
+                                deadline,
+                                cancel_c,
+                                auth_c,
+                                expected_kvm_conn_gen,
+                            )
+                            .await
+                        }
+                    },
+                    || {
+                        let Some(kvm) = kvm_ref else {
+                            return true;
+                        };
+                        !*auth_check.borrow()
+                            || expected_kvm_conn_gen.is_some_and(|g| g != kvm.current_conn_gen())
+                    },
+                    || async {
+                        let Some(kvm) = kvm_ref else {
+                            return;
+                        };
+                        let mut auth = auth_rx.clone();
+                        let mut conn_watch = kvm.subscribe_conn_gen();
+                        if !*auth.borrow()
+                            || expected_kvm_conn_gen.is_some_and(|g| g != *conn_watch.borrow())
+                        {
+                            return;
+                        }
+                        tokio::select! {
+                            _ = async {
+                                while *auth.borrow() {
+                                    if auth.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            } => {}
+                            _ = async {
+                                if let Some(expected) = expected_kvm_conn_gen {
+                                    while *conn_watch.borrow() == expected {
+                                        if conn_watch.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {}
+                        }
+                    },
+                )
+                .await;
+            }
             return self
                 .run_kvm_tool(
                     &req.tool,
@@ -1787,14 +2338,41 @@ impl ComputerUseManager {
                     }
                     Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
                 };
-            self.run_ocu_tool(
-                &req.tool,
-                &req.arguments,
-                &req.owner_key,
-                deadline,
-                cancel_rx,
-            )
-            .await
+            if req.tool == COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL {
+                let cancel_poll = cancel_rx.clone();
+                run_wait_for_screen_change_with(
+                    &req.arguments,
+                    deadline,
+                    &mut cancel_rx,
+                    true,
+                    |capture_args| {
+                        let cancel_c = cancel_poll.clone();
+                        let owner_key = req.owner_key.clone();
+                        async move {
+                            self.run_ocu_tool(
+                                "screenshot",
+                                &capture_args,
+                                &owner_key,
+                                deadline,
+                                cancel_c,
+                            )
+                            .await
+                        }
+                    },
+                    || false,
+                    || std::future::pending::<()>(),
+                )
+                .await
+            } else {
+                self.run_ocu_tool(
+                    &req.tool,
+                    &req.arguments,
+                    &req.owner_key,
+                    deadline,
+                    cancel_rx,
+                )
+                .await
+            }
         };
         #[cfg(target_os = "linux")]
         {
@@ -25990,5 +26568,293 @@ done
             auth_rx,
         ).await;
         let _ = tokio::time::timeout(Duration::from_secs(3), bb_out_rx.recv()).await;
+    }
+
+    fn encode_16x16_luma_jpeg(block_luma: [u8; 4]) -> Vec<u8> {
+        // Encodes a 16x16 baseline grayscale JPEG (2x2 of 8x8 MCUs) with solid DC per block.
+        // Uses DC Huffman table: cat=0 -> code 0 (1b); cat=1..=10 -> unary? We build a tiny canonical table.
+        // Simpler: use standard JPEG Annex K.3.1 luminance DC table (lengths 0,1,5,1,1,1,1,1,1,0..).
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        // DQT: all 1s so DC coefficient == (luma - 128) * 8 directly
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+        // SOF0: 8-bit, 16x16, 1 component (Luma)
+        out.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        // DHT DC table 0 (Annex K.3.1)
+        out.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x1F, 0x00,
+            0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+        ]);
+        // DHT AC table 0: only EOB (0x00) with 1-bit code 0
+        out.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x10,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00,
+        ]);
+        // SOS
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        // Bit writer with byte stuffing
+        struct Bits { buf: Vec<u8>, acc: u8, n: u8 }
+        impl Bits {
+            fn push(&mut self, val: u32, len: u8) {
+                for i in (0..len).rev() {
+                    self.acc = (self.acc << 1) | (((val >> i) & 1) as u8);
+                    self.n += 1;
+                    if self.n == 8 {
+                        self.buf.push(self.acc);
+                        if self.acc == 0xFF { self.buf.push(0x00); }
+                        self.acc = 0;
+                        self.n = 0;
+                    }
+                }
+            }
+            fn flush(&mut self) {
+                if self.n > 0 {
+                    let pad = 8 - self.n;
+                    self.push((1u32 << pad) - 1, pad);
+                }
+            }
+        }
+        let dc_code = |cat: u8| -> (u32, u8) {
+            match cat {
+                0 => (0b00, 2),
+                1 => (0b010, 3),
+                2 => (0b011, 3),
+                3 => (0b100, 3),
+                4 => (0b101, 3),
+                5 => (0b110, 3),
+                6 => (0b1110, 4),
+                7 => (0b11110, 5),
+                8 => (0b111110, 6),
+                9 => (0b1111110, 7),
+                10 => (0b11111110, 8),
+                11 => (0b111111110, 9),
+                _ => unreachable!(),
+            }
+        };
+        let mut bw = Bits { buf: Vec::new(), acc: 0, n: 0 };
+        let mut prev_dc: i32 = 0;
+        for luma in block_luma {
+            let dc = (i32::from(luma) - 128) * 8;
+            let diff = dc - prev_dc;
+            prev_dc = dc;
+            let abs = diff.unsigned_abs();
+            let cat = if abs == 0 { 0 } else { (32 - abs.leading_zeros()) as u8 };
+            let (code, clen) = dc_code(cat);
+            bw.push(code, clen);
+            if cat > 0 {
+                let mag = if diff > 0 { diff as u32 } else { (diff - 1 + (1 << cat)) as u32 };
+                bw.push(mag, cat);
+            }
+            bw.push(0, 1); // AC EOB
+        }
+        bw.flush();
+        out.extend_from_slice(&bw.buf);
+        out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        out
+    }
+
+    #[tokio::test]
+    async fn wait_for_screen_change_contract_validation_diffing_and_poll_loop() {
+        assert!(is_computer_use_tool(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL));
+        assert!(is_kvm_routable_ocu_tool(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL));
+
+        // 1. Validation accepts valid bounds and rejects invalid / conflicting / bad region
+        assert!(validate_computer_use_arguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, &Map::new()).is_ok());
+        assert!(validate_computer_use_frame(&json!({
+            "type": COMPUTER_USE_MSG,
+            "correlationId": "corr-wait-valid-01",
+            "tool": COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL,
+            "arguments": {
+                "timeoutMs": 500,
+                "pollIntervalMs": 250,
+                "threshold": 0.0,
+                "includeImage": false,
+                "region": { "x": 0, "y": 0, "width": 8, "height": 16 }
+            }
+        })).is_ok());
+        assert!(validate_computer_use_frame(&json!({
+            "type": COMPUTER_USE_MSG,
+            "correlationId": "corr-wait-valid-02",
+            "tool": COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL,
+            "arguments": {
+                "timeoutMs": 30000,
+                "pollIntervalMs": 2000,
+                "changeThreshold": 1.0,
+                "includeImage": true
+            }
+        })).is_ok());
+
+        for (bad_args, expected) in [
+            (json!({ "timeoutMs": 499 }), "invalid_timeoutMs"),
+            (json!({ "timeoutMs": 30001 }), "invalid_timeoutMs"),
+            (json!({ "timeoutMs": 500.5 }), "invalid_timeoutMs"),
+            (json!({ "pollIntervalMs": 249 }), "invalid_pollIntervalMs"),
+            (json!({ "pollIntervalMs": 2001 }), "invalid_pollIntervalMs"),
+            (json!({ "threshold": -0.01 }), "invalid_threshold"),
+            (json!({ "changeThreshold": 1.01 }), "invalid_threshold"),
+            (json!({ "threshold": 0.1, "changeThreshold": 0.2 }), "conflicting_threshold"),
+            (json!({ "region": { "x": -1, "y": 0, "width": 8, "height": 8 } }), "invalid_region"),
+            (json!({ "region": { "x": 0, "y": 0, "width": 0, "height": 8 } }), "invalid_region"),
+            (json!({ "region": { "x": 0, "y": 0, "width": 8, "height": 8, "z": 1 } }), "invalid_region"),
+            (json!({ "region": { "x": 0.5, "y": 0, "width": 8, "height": 8 } }), "invalid_region"),
+        ] {
+            let map = bad_args.as_object().unwrap();
+            let err = validate_computer_use_arguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, map).unwrap_err();
+            assert_eq!(err, expected, "args={bad_args}");
+        }
+
+        // 2. Real JPEG sampling & region / threshold / out-of-bounds checks
+        let jpeg_base = encode_16x16_luma_jpeg([40, 40, 40, 40]);
+        let jpeg_right = encode_16x16_luma_jpeg([40, 220, 40, 220]); // right half changed
+        let jpeg_noise = encode_16x16_luma_jpeg([44, 40, 40, 40]);   // delta 4 <= 12
+
+        // Fast raw-hash path works on arbitrary non-JPEG bytes when region is None & threshold == 0
+        let raw_a = sample_screen_frame(b"png-bytes-a", None, 0.0).unwrap();
+        let raw_b = sample_screen_frame(b"png-bytes-b", None, 0.0).unwrap();
+        assert_eq!(diff_screen_samples(&raw_a, &raw_a, 0.0), (false, 0.0));
+        assert_eq!(diff_screen_samples(&raw_a, &raw_b, 0.0), (true, 1.0));
+
+        // Non-JPEG fails closed when pixel diff is requested
+        assert_eq!(
+            sample_screen_frame(b"not-a-jpeg", None, 0.02).unwrap_err(),
+            "unsupported_image_format_for_diff"
+        );
+        // Out-of-bounds region fails closed
+        let oob = ScreenRegion { x: 10, y: 0, width: 8, height: 8 };
+        assert_eq!(
+            sample_screen_frame(&jpeg_base, Some(oob), 0.02).unwrap_err(),
+            "region_out_of_bounds"
+        );
+
+        let s_base_full = sample_screen_frame(&jpeg_base, None, 0.02).unwrap();
+        let s_right_full = sample_screen_frame(&jpeg_right, None, 0.02).unwrap();
+        let s_noise_full = sample_screen_frame(&jpeg_noise, None, 0.02).unwrap();
+        assert_eq!(diff_screen_samples(&s_base_full, &s_base_full, 0.02), (false, 0.0));
+        assert!(diff_screen_samples(&s_base_full, &s_right_full, 0.02).0);
+        assert_eq!(diff_screen_samples(&s_base_full, &s_noise_full, 0.02), (false, 0.0));
+
+        let left_reg = ScreenRegion { x: 0, y: 0, width: 8, height: 16 };
+        let right_reg = ScreenRegion { x: 8, y: 0, width: 8, height: 16 };
+        let s_base_left = sample_screen_frame(&jpeg_base, Some(left_reg), 0.02).unwrap();
+        let s_right_left = sample_screen_frame(&jpeg_right, Some(left_reg), 0.02).unwrap();
+        assert_eq!(diff_screen_samples(&s_base_left, &s_right_left, 0.02), (false, 0.0));
+        let s_base_right = sample_screen_frame(&jpeg_base, Some(right_reg), 0.02).unwrap();
+        let s_right_right = sample_screen_frame(&jpeg_right, Some(right_reg), 0.02).unwrap();
+        assert!(diff_screen_samples(&s_base_right, &s_right_right, 0.02).0);
+
+        // 3. Poll loop: static timeout returns changed=false with zero images
+        let mk_img_payload = |bytes: &[u8]| ComputerUseResultPayload {
+            ok: true,
+            content: vec![json!({
+                "type": "image",
+                "data": BASE64_STANDARD.encode(bytes),
+                "mimeType": "image/jpeg",
+            })],
+            error: None,
+            timed_out: false,
+            truncated: false,
+        };
+        let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let args_static = json!({ "timeoutMs": 600, "pollIntervalMs": 250 })
+            .as_object()
+            .unwrap()
+            .clone();
+        let c1 = Arc::clone(&calls);
+        let static_res = run_wait_for_screen_change_with(
+            &args_static,
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+            true,
+            |cap_args| {
+                assert_eq!(cap_args.get("imageFormat").and_then(|v| v.as_str()), Some("jpeg"));
+                c1.fetch_add(1, Ordering::AcqRel);
+                let frame = jpeg_base.clone();
+                async move { mk_img_payload(&frame) }
+            },
+            || false,
+            || std::future::pending::<()>(),
+        )
+        .await;
+        assert!(static_res.ok);
+        assert!(static_res.content.iter().all(|i| i.get("type").and_then(|v| v.as_str()) != Some("image")));
+        let static_body: Value = serde_json::from_str(static_res.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(static_body["ok"], true);
+        assert_eq!(static_body["changed"], false);
+        assert_eq!(static_body["timedOut"], true);
+        assert!(static_body["samples"].as_u64().unwrap() >= 2);
+
+        // 4. Poll loop: change triggers immediately; includeImage=true attaches latest image
+        calls.store(0, Ordering::Release);
+        let c2 = Arc::clone(&calls);
+        let args_change = json!({ "timeoutMs": 2000, "pollIntervalMs": 250, "includeImage": true })
+            .as_object()
+            .unwrap()
+            .clone();
+        let change_res = run_wait_for_screen_change_with(
+            &args_change,
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+            false,
+            |_cap_args| {
+                let n = c2.fetch_add(1, Ordering::AcqRel) + 1;
+                let frame = if n >= 2 { jpeg_right.clone() } else { jpeg_base.clone() };
+                async move { mk_img_payload(&frame) }
+            },
+            || false,
+            || std::future::pending::<()>(),
+        )
+        .await;
+        assert!(change_res.ok);
+        assert!(change_res.content.iter().any(|i| i.get("type").and_then(|v| v.as_str()) == Some("image")));
+        let change_body: Value = serde_json::from_str(change_res.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(change_body["changed"], true);
+        assert_eq!(change_body["timedOut"], false);
+        assert_eq!(change_body["samples"], 2);
+
+        // 5. Screenshot error propagates immediately (never masked as changed=false)
+        let err_res = run_wait_for_screen_change_with(
+            &args_static,
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+            false,
+            |_cap_args| async move { ComputerUseResultPayload::failure("kvm_timeout", true) },
+            || false,
+            || std::future::pending::<()>(),
+        )
+        .await;
+        assert!(!err_res.ok);
+        assert_eq!(err_res.error.as_deref(), Some("kvm_timeout"));
+        assert!(err_res.timed_out);
+
+        // 6. Cancel aborts promptly with authority_revoked
+        let (canc_tx, mut canc_rx) = watch::channel(0u64);
+        let t_canc = Instant::now();
+        let canc_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = canc_tx.send(1);
+        });
+        let canc_res = run_wait_for_screen_change_with(
+            &json!({ "timeoutMs": 5000, "pollIntervalMs": 500 }).as_object().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            &mut canc_rx,
+            false,
+            |_cap_args| {
+                let frame = jpeg_base.clone();
+                async move { mk_img_payload(&frame) }
+            },
+            || false,
+            || std::future::pending::<()>(),
+        )
+        .await;
+        canc_task.await.unwrap();
+        assert!(!canc_res.ok);
+        assert_eq!(canc_res.error.as_deref(), Some("authority_revoked"));
+        assert!(t_canc.elapsed() < Duration::from_millis(1000));
     }
 }

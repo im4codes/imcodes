@@ -1,6 +1,7 @@
 import { join, resolve } from 'node:path';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { deflateSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 import {
   verifyMacosComputerUseExecutable,
@@ -3648,6 +3649,264 @@ done
       for (const client of wss.clients) client.terminate();
       wss.close();
       server.close();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('wait_for_screen_change polls screenshot without returning images while static, supports region/threshold, and propagates errors', async () => {
+    const { runComputerUseTool, closeComputerUseRuntimeForProcessExit } = await import('../../src/node/computer-use-runner.js');
+    const crc32 = (buf: Buffer): number => {
+      let c = 0xffffffff;
+      for (let i = 0; i < buf.length; i += 1) {
+        c ^= buf[i];
+        for (let k = 0; k < 8; k += 1) {
+          c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        }
+      }
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const pngChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const t = Buffer.from(type, 'ascii');
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+      return Buffer.concat([len, t, data, crc]);
+    };
+    const makePngBase64 = (
+      width: number,
+      height: number,
+      pixelFn: (x: number, y: number) => [number, number, number],
+    ): string => {
+      const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(width, 0);
+      ihdr.writeUInt32BE(height, 4);
+      ihdr[8] = 8; // bit depth
+      ihdr[9] = 2; // RGB
+      const raw = Buffer.alloc(height * (1 + width * 3));
+      for (let y = 0; y < height; y += 1) {
+        const row = y * (1 + width * 3);
+        raw[row] = 0; // filter None
+        for (let x = 0; x < width; x += 1) {
+          const [r, g, b] = pixelFn(x, y);
+          raw[row + 1 + x * 3] = r;
+          raw[row + 1 + x * 3 + 1] = g;
+          raw[row + 1 + x * 3 + 2] = b;
+        }
+      }
+      return Buffer.concat([
+        sig,
+        pngChunk('IHDR', ihdr),
+        pngChunk('IDAT', deflateSync(raw)),
+        pngChunk('IEND', Buffer.alloc(0)),
+      ]).toString('base64');
+    };
+
+    const imgBase = makePngBase64(16, 16, () => [20, 20, 20]);
+    const imgRightHalfChanged = makePngBase64(16, 16, (x) => (x >= 8 ? [240, 240, 240] : [20, 20, 20]));
+    const imgLeftSmallNoise = makePngBase64(16, 16, (x, y) => (x === 1 && y === 1 ? [25, 25, 25] : [20, 20, 20]));
+    const imgLeftBigChange = makePngBase64(16, 16, (x, y) => (x < 4 && y < 4 ? [250, 250, 250] : [20, 20, 20]));
+
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-cu-wait-screen-'));
+    const countFile = join(dir, 'count.txt');
+    const modeFile = join(dir, 'mode.txt');
+    const fBase = join(dir, 'base.b64');
+    const fRight = join(dir, 'right.b64');
+    const fNoise = join(dir, 'noise.b64');
+    const fLeft = join(dir, 'left.b64');
+    writeFileSync(fBase, imgBase);
+    writeFileSync(fRight, imgRightHalfChanged);
+    writeFileSync(fNoise, imgLeftSmallNoise);
+    writeFileSync(fLeft, imgLeftBigChange);
+
+    const stub = join(dir, 'fake-ocu-wait-screen.sh');
+    writeFileSync(stub, `#!/bin/sh
+COUNT_FILE="${countFile}"
+MODE_FILE="${modeFile}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake-wait-ocu","version":"1.0"}}}\\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      mode=$(cat "$MODE_FILE" 2>/dev/null || echo "static")
+      c=$(cat "$COUNT_FILE" 2>/dev/null || echo "0")
+      c=$((c + 1))
+      printf '%s' "$c" > "$COUNT_FILE"
+      if [ "$mode" = "error" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"screenshot_device_lost"}]}}\\n' "$id"
+      elif [ "$mode" = "change_on_2" ] && [ "$c" -ge 2 ]; then
+        b64=$(cat "${fRight}")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}}\\n' "$id" "$b64"
+      elif [ "$mode" = "noise_on_2" ] && [ "$c" -ge 2 ]; then
+        b64=$(cat "${fNoise}")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}}\\n' "$id" "$b64"
+      elif [ "$mode" = "left_change_on_2" ] && [ "$c" -ge 2 ]; then
+        b64=$(cat "${fLeft}")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}}\\n' "$id" "$b64"
+      else
+        b64=$(cat "${fBase}")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}}\\n' "$id" "$b64"
+      fi
+      ;;
+  esac
+done
+`);
+    chmodSync(stub, 0o755);
+
+    const prevExe = process.env.IMCODES_COMPUTER_USE_EXE;
+    process.env.IMCODES_COMPUTER_USE_EXE = stub;
+    await closeComputerUseRuntimeForProcessExit();
+
+    try {
+      // 1. Static screen times out with changed:false and zero image content items
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'static');
+      const staticRes = await runComputerUseTool({
+        correlationId: 'corr_wait_static_01',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 650, pollIntervalMs: 250 },
+        timeoutMs: 5_000,
+      });
+      expect(staticRes.ok, staticRes.error).toBe(true);
+      expect(staticRes.content.some((item) => item.type === 'image')).toBe(false);
+      const staticJson = JSON.parse(staticRes.content[0]!.text!) as {
+        ok: boolean; changed: boolean; timedOut: boolean; samples: number; diffRatio: number; baselineHash: string; lastHash: string;
+      };
+      expect(staticJson).toMatchObject({ ok: true, changed: false, timedOut: true, diffRatio: 0 });
+      expect(staticJson.samples).toBeGreaterThanOrEqual(2);
+      expect(staticJson.baselineHash).toBe(staticJson.lastHash);
+
+      // 2. Real change triggers immediately; includeImage:false omits image, includeImage:true attaches it
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'change_on_2');
+      const changedNoImg = await runComputerUseTool({
+        correlationId: 'corr_wait_change_no_img',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 2_000, pollIntervalMs: 250, threshold: 0 },
+        timeoutMs: 5_000,
+      });
+      expect(changedNoImg.ok).toBe(true);
+      expect(changedNoImg.content.some((item) => item.type === 'image')).toBe(false);
+      expect(JSON.parse(changedNoImg.content[0]!.text!)).toMatchObject({
+        ok: true,
+        changed: true,
+        timedOut: false,
+        samples: 2,
+      });
+
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'change_on_2');
+      const changedWithImg = await runComputerUseTool({
+        correlationId: 'corr_wait_change_with_img',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 2_000, pollIntervalMs: 250, includeImage: true },
+        timeoutMs: 5_000,
+      });
+      expect(changedWithImg.ok).toBe(true);
+      expect(changedWithImg.content.some((item) => item.type === 'image')).toBe(true);
+      expect(JSON.parse(changedWithImg.content[0]!.text!)).toMatchObject({
+        ok: true,
+        changed: true,
+        timedOut: false,
+      });
+
+      // 3. Outside-region change is ignored; inside-region change triggers
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'change_on_2');
+      const outsideRegion = await runComputerUseTool({
+        correlationId: 'corr_wait_region_outside',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 650, pollIntervalMs: 250, region: { x: 0, y: 0, width: 8, height: 16 } },
+        timeoutMs: 5_000,
+      });
+      expect(outsideRegion.ok).toBe(true);
+      expect(outsideRegion.content.some((item) => item.type === 'image')).toBe(false);
+      expect(JSON.parse(outsideRegion.content[0]!.text!)).toMatchObject({
+        ok: true,
+        changed: false,
+        timedOut: true,
+        diffRatio: 0,
+      });
+
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'left_change_on_2');
+      const insideRegion = await runComputerUseTool({
+        correlationId: 'corr_wait_region_inside',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 2_000, pollIntervalMs: 250, region: { x: 0, y: 0, width: 8, height: 16 } },
+        timeoutMs: 5_000,
+      });
+      expect(insideRegion.ok).toBe(true);
+      expect(JSON.parse(insideRegion.content[0]!.text!)).toMatchObject({
+        ok: true,
+        changed: true,
+        timedOut: false,
+      });
+
+      // 4. Tiny single-pixel noise stays below threshold
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'noise_on_2');
+      const noiseRes = await runComputerUseTool({
+        correlationId: 'corr_wait_noise_01',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 650, pollIntervalMs: 250, threshold: 0.05 },
+        timeoutMs: 5_000,
+      });
+      expect(noiseRes.ok).toBe(true);
+      expect(JSON.parse(noiseRes.content[0]!.text!)).toMatchObject({
+        ok: true,
+        changed: false,
+        timedOut: true,
+        diffRatio: 0,
+      });
+
+      // 5. Out-of-bounds region fails closed
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'static');
+      const oobRes = await runComputerUseTool({
+        correlationId: 'corr_wait_region_oob',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 1_000, pollIntervalMs: 250, region: { x: 10, y: 0, width: 8, height: 8 } },
+        timeoutMs: 5_000,
+      });
+      expect(oobRes.ok).toBe(false);
+      expect(oobRes.error).toBe('region_out_of_bounds');
+
+      // 6. Screenshot error propagates immediately (never masked as changed:false)
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'error');
+      const errRes = await runComputerUseTool({
+        correlationId: 'corr_wait_error_01',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 2_000, pollIntervalMs: 250 },
+        timeoutMs: 5_000,
+      });
+      expect(errRes.ok).toBe(false);
+      expect(errRes.error).toContain('screenshot_device_lost');
+
+      // 7. AbortSignal exits promptly
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'static');
+      const ac = new AbortController();
+      const abortTimer = setTimeout(() => ac.abort(), 120);
+      const t0 = Date.now();
+      const abortRes = await runComputerUseTool({
+        correlationId: 'corr_wait_abort_01',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 5_000, pollIntervalMs: 500 },
+        timeoutMs: 5_000,
+      }, { signal: ac.signal });
+      clearTimeout(abortTimer);
+      expect(abortRes.ok).toBe(false);
+      expect(abortRes.error).toContain('aborted');
+      expect(Date.now() - t0).toBeLessThan(1_500);
+    } finally {
+      await closeComputerUseRuntimeForProcessExit();
+      if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
+      else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

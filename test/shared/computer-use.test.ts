@@ -14,7 +14,13 @@ import {
   COMPUTER_USE_BROWSER_WAIT_MAX_MS,
   COMPUTER_USE_DOC_TOPICS,
   COMPUTER_USE_MAX_IMAGE_BASE64_BYTES,
+  COMPUTER_USE_READ_ONLY_TOOLS,
   COMPUTER_USE_TOOLS,
+  COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL,
+  COMPUTER_USE_WAIT_SCREEN_POLL_MAX_MS,
+  COMPUTER_USE_WAIT_SCREEN_POLL_MIN_MS,
+  COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MAX_MS,
+  COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MIN_MS,
   computerUseBatchMinRetryStepMarginMs,
   computerUseDocs,
   extractLeadingBatchErrorCode,
@@ -24,6 +30,7 @@ import {
   isSafeDefaultRetryableBatchError,
   parseComputerUseBatchRetries,
   parseComputerUseRetryDelaySpec,
+  parseComputerUseScreenRegion,
   parseComputerUseStepDelaySpec,
   resolveComputerUseBatchExplicitRetries,
   resolveComputerUseBatchRetryDelayRange,
@@ -712,5 +719,82 @@ describe('computer use protocol', () => {
     expect(computerUseDocs('tools')).toContain('retryDelayMs');
     expect(computerUseDocs('workflow')).toContain('stepRetries');
     expect(computerUseDocs('workflow')).toContain('retryDelayMs');
+  });
+
+  it('defines read-only wait_for_screen_change contract, bounds, and kvm docs topic', () => {
+    expect(COMPUTER_USE_TOOLS).toContain(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL);
+    expect(COMPUTER_USE_READ_ONLY_TOOLS).toContain(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL);
+    expect(isReadOnlyComputerUseTool(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL)).toBe(true);
+    expect(COMPUTER_USE_DOC_TOPICS).toContain('kvm');
+
+    const kvmDoc = computerUseDocs('kvm');
+    expect(kvmDoc).toContain('kvm_msd');
+    expect(kvmDoc).toContain('kvm_atx');
+    expect(kvmDoc).toContain('wait_for_screen_change');
+    expect(kvmDoc).toContain('UEFI');
+    expect(kvmDoc).toContain('F2');
+    expect(kvmDoc).toContain('Del');
+    expect(kvmDoc).toContain('F12');
+    expect(kvmDoc).toContain('unmount');
+
+    expect(computerUseDocs('tools')).toContain('wait_for_screen_change');
+    expect(computerUseDocs('workflow')).toContain('wait_for_screen_change');
+
+    // Valid arguments
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, {})).toMatchObject({ ok: true });
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, {
+      timeoutMs: COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MIN_MS,
+      pollIntervalMs: COMPUTER_USE_WAIT_SCREEN_POLL_MIN_MS,
+      threshold: 0,
+      includeImage: false,
+      region: { x: 0, y: 0, width: 100, height: 80 },
+    })).toMatchObject({ ok: true });
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, {
+      timeoutMs: COMPUTER_USE_WAIT_SCREEN_TIMEOUT_MAX_MS,
+      pollIntervalMs: COMPUTER_USE_WAIT_SCREEN_POLL_MAX_MS,
+      changeThreshold: 1,
+      includeImage: true,
+    })).toMatchObject({ ok: true });
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, {
+      threshold: 0.05,
+      changeThreshold: 0.05,
+    })).toMatchObject({ ok: true });
+
+    // Invalid bounds and region edge cases
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, { timeoutMs: 499 }))
+      .toMatchObject({ ok: false, error: 'invalid_timeoutMs' });
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, { timeoutMs: 30_001 }))
+      .toMatchObject({ ok: false, error: 'invalid_timeoutMs' });
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, { timeoutMs: 500.5 }))
+      .toMatchObject({ ok: false, error: 'invalid_timeoutMs' });
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, { pollIntervalMs: 249 }))
+      .toMatchObject({ ok: false, error: 'invalid_pollIntervalMs' });
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, { pollIntervalMs: 2_001 }))
+      .toMatchObject({ ok: false, error: 'invalid_pollIntervalMs' });
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, { threshold: -0.01 }))
+      .toMatchObject({ ok: false, error: 'invalid_threshold' });
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, { changeThreshold: 1.01 }))
+      .toMatchObject({ ok: false, error: 'invalid_threshold' });
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, { threshold: Number.NaN }))
+      .toMatchObject({ ok: false, error: 'invalid_threshold' });
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, { threshold: 0.1, changeThreshold: 0.2 }))
+      .toMatchObject({ ok: false, error: 'conflicting_threshold' });
+    expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, { includeImage: 'yes' }))
+      .toMatchObject({ ok: false, error: 'invalid_includeImage' });
+
+    for (const badRegion of [
+      null,
+      [],
+      { x: -1, y: 0, width: 10, height: 10 },
+      { x: 0, y: 0, width: 0, height: 10 },
+      { x: 0, y: 0, width: 10, height: -5 },
+      { x: 0.5, y: 0, width: 10, height: 10 },
+      { x: 0, y: 0, width: 10 },
+      { x: 0, y: 0, width: 10, height: 10, extra: 1 },
+    ]) {
+      expect(parseComputerUseScreenRegion(badRegion)).toBeNull();
+      expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, { region: badRegion }))
+        .toMatchObject({ ok: false, error: 'invalid_region' });
+    }
   });
 });

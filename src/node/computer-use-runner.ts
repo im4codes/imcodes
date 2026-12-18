@@ -1,9 +1,11 @@
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { constants as fsConstants, realpathSync } from 'node:fs';
 import { access, chmod, chown, lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 as pathWin32 } from 'node:path';
+import { inflateSync } from 'node:zlib';
 import WebSocket from 'ws';
 import { attachPipeStdinErrorHandler } from '../util/child-stdin.js';
 import {
@@ -24,6 +26,12 @@ import {
   COMPUTER_USE_MAX_ARGUMENT_BYTES,
   COMPUTER_USE_MIN_TIMEOUT_MS,
   COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+  COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL,
+  COMPUTER_USE_WAIT_SCREEN_CHANNEL_DELTA_THRESHOLD,
+  COMPUTER_USE_WAIT_SCREEN_MAX_GRID_SAMPLES,
+  COMPUTER_USE_WAIT_SCREEN_POLL_DEFAULT_MS,
+  COMPUTER_USE_WAIT_SCREEN_THRESHOLD_DEFAULT,
+  COMPUTER_USE_WAIT_SCREEN_TIMEOUT_DEFAULT_MS,
   COMPUTER_USE_STATE_DEFAULT_MAX_NODES,
   COMPUTER_USE_STATE_MAX_DEPTH,
   COMPUTER_USE_STATE_MAX_NODES,
@@ -33,6 +41,7 @@ import {
   computerUseMaxTimeoutMs,
   extractLeadingBatchErrorCode,
   isCdpTimeoutBatchError,
+  parseComputerUseScreenRegion,
   resolveComputerUseBatchExplicitRetries,
   resolveComputerUseBatchRetryDelayRange,
   resolveComputerUseBatchStepDelayRange,
@@ -42,6 +51,7 @@ import {
   type ComputerUseContentItem,
   type ComputerUseRequest,
   type ComputerUseResult,
+  type ComputerUseScreenRegion,
   type ComputerUseToolName,
 } from '../../shared/computer-use.js';
 import {
@@ -5215,6 +5225,445 @@ async function runActionBatchTool(
   };
 }
 
+type DecodedScreenPixels = {
+  width: number;
+  height: number;
+  channels: number;
+  data: Buffer;
+};
+
+type ScreenFrameSample =
+  | { kind: 'raw'; hash: string }
+  | { kind: 'grid'; hash: string; width: number; height: number; samples: Uint8Array };
+
+function sha256Hex(buf: Uint8Array): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function decodePng8Bit(bytes: Buffer): DecodedScreenPixels | null {
+  const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (bytes.length < 8 || !bytes.subarray(0, 8).equals(PNG_SIG)) return null;
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = -1;
+  let interlace = 0;
+  let sawIhdr = false;
+  const idatChunks: Buffer[] = [];
+  while (offset + 8 <= bytes.length) {
+    const len = bytes.readUInt32BE(offset);
+    const type = bytes.toString('ascii', offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd + 4 > bytes.length) return null;
+    if (type === 'IHDR') {
+      if (len < 13) return null;
+      width = bytes.readUInt32BE(dataStart);
+      height = bytes.readUInt32BE(dataStart + 4);
+      bitDepth = bytes[dataStart + 8];
+      colorType = bytes[dataStart + 9];
+      interlace = bytes[dataStart + 12];
+      sawIhdr = true;
+    } else if (type === 'IDAT') {
+      idatChunks.push(bytes.subarray(dataStart, dataEnd));
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+  if (!sawIhdr || width <= 0 || height <= 0 || bitDepth !== 8 || interlace !== 0) return null;
+  let srcChannels: number;
+  switch (colorType) {
+    case 0: srcChannels = 1; break; // grayscale
+    case 2: srcChannels = 3; break; // RGB
+    case 4: srcChannels = 2; break; // grayscale + alpha
+    case 6: srcChannels = 4; break; // RGBA
+    default: return null;
+  }
+  if (idatChunks.length === 0) return null;
+  const stride = width * srcChannels;
+  let inflated: Buffer;
+  try {
+    inflated = inflateSync(Buffer.concat(idatChunks));
+  } catch {
+    return null;
+  }
+  if (inflated.length < height * (stride + 1)) return null;
+  const raw = Buffer.allocUnsafe(height * stride);
+  let inOff = 0;
+  for (let y = 0; y < height; y += 1) {
+    const filter = inflated[inOff];
+    inOff += 1;
+    const rowStart = y * stride;
+    const prevStart = (y - 1) * stride;
+    for (let x = 0; x < stride; x += 1) {
+      const val = inflated[inOff + x];
+      const left = x >= srcChannels ? raw[rowStart + x - srcChannels] : 0;
+      const up = y > 0 ? raw[prevStart + x] : 0;
+      const upLeft = (y > 0 && x >= srcChannels) ? raw[prevStart + x - srcChannels] : 0;
+      let decoded: number;
+      switch (filter) {
+        case 0: decoded = val; break;
+        case 1: decoded = (val + left) & 0xff; break;
+        case 2: decoded = (val + up) & 0xff; break;
+        case 3: decoded = (val + ((left + up) >> 1)) & 0xff; break;
+        case 4: decoded = (val + paethPredictor(left, up, upLeft)) & 0xff; break;
+        default: return null;
+      }
+      raw[rowStart + x] = decoded;
+    }
+    inOff += stride;
+  }
+  if (srcChannels === 3 || srcChannels === 4) {
+    return { width, height, channels: srcChannels, data: raw };
+  }
+  // Expand grayscale / gray+alpha to RGB for uniform sampling.
+  const rgb = Buffer.allocUnsafe(width * height * 3);
+  for (let i = 0; i < width * height; i += 1) {
+    const g = raw[i * srcChannels];
+    rgb[i * 3] = g;
+    rgb[i * 3 + 1] = g;
+    rgb[i * 3 + 2] = g;
+  }
+  return { width, height, channels: 3, data: rgb };
+}
+
+async function decodeScreenFramePixels(bytes: Buffer): Promise<DecodedScreenPixels | null> {
+  const png = decodePng8Bit(bytes);
+  if (png) return png;
+  try {
+    const sharpMod = await import('sharp');
+    const sharpFn = (sharpMod.default ?? sharpMod) as unknown as (input: Buffer) => {
+      raw: () => { toBuffer: (opts: { resolveWithObject: true }) => Promise<{ data: Buffer; info: { width: number; height: number; channels: number } }> };
+    };
+    const { data, info } = await sharpFn(bytes).raw().toBuffer({ resolveWithObject: true });
+    if (info.width > 0 && info.height > 0 && info.channels >= 1) {
+      return { width: info.width, height: info.height, channels: info.channels, data };
+    }
+  } catch {
+    // Fall through and let caller fail closed with unsupported_image_format_for_diff.
+  }
+  return null;
+}
+
+async function sampleScreenFrame(
+  bytes: Buffer,
+  region: ComputerUseScreenRegion | null,
+  threshold: number,
+): Promise<{ ok: true; sample: ScreenFrameSample } | { ok: false; error: string }> {
+  if (region === null && threshold === 0) {
+    return { ok: true, sample: { kind: 'raw', hash: sha256Hex(bytes) } };
+  }
+  const pixels = await decodeScreenFramePixels(bytes);
+  if (!pixels) {
+    return { ok: false, error: 'unsupported_image_format_for_diff' };
+  }
+  const { width, height, channels, data } = pixels;
+  let rx = 0;
+  let ry = 0;
+  let rw = width;
+  let rh = height;
+  if (region !== null) {
+    if (region.x >= width || region.y >= height || region.x + region.width > width || region.y + region.height > height) {
+      return { ok: false, error: 'region_out_of_bounds' };
+    }
+    rx = region.x;
+    ry = region.y;
+    rw = region.width;
+    rh = region.height;
+  }
+  const stepX = Math.max(1, Math.ceil(rw / COMPUTER_USE_WAIT_SCREEN_MAX_GRID_SAMPLES));
+  const stepY = Math.max(1, Math.ceil(rh / COMPUTER_USE_WAIT_SCREEN_MAX_GRID_SAMPLES));
+  const cols = Math.ceil(rw / stepX);
+  const rows = Math.ceil(rh / stepY);
+  const samples = new Uint8Array(cols * rows * 3);
+  let out = 0;
+  for (let y = ry; y < ry + rh; y += stepY) {
+    const rowOff = y * width * channels;
+    for (let x = rx; x < rx + rw; x += stepX) {
+      const px = rowOff + x * channels;
+      if (channels >= 3) {
+        samples[out] = data[px];
+        samples[out + 1] = data[px + 1];
+        samples[out + 2] = data[px + 2];
+      } else {
+        const g = data[px];
+        samples[out] = g;
+        samples[out + 1] = g;
+        samples[out + 2] = g;
+      }
+      out += 3;
+    }
+  }
+  return {
+    ok: true,
+    sample: { kind: 'grid', hash: sha256Hex(samples), width, height, samples },
+  };
+}
+
+function diffScreenSamples(
+  baseline: ScreenFrameSample,
+  current: ScreenFrameSample,
+  threshold: number,
+): { changed: boolean; diffRatio: number } {
+  if (baseline.kind === 'raw' || current.kind === 'raw') {
+    const same = baseline.hash === current.hash;
+    return { changed: !same, diffRatio: same ? 0 : 1 };
+  }
+  if (baseline.width !== current.width
+    || baseline.height !== current.height
+    || baseline.samples.length !== current.samples.length) {
+    return { changed: true, diffRatio: 1 };
+  }
+  const total = Math.floor(baseline.samples.length / 3);
+  if (total === 0) return { changed: false, diffRatio: 0 };
+  const channelDelta = threshold === 0 ? 0 : COMPUTER_USE_WAIT_SCREEN_CHANNEL_DELTA_THRESHOLD;
+  let changedSamples = 0;
+  for (let i = 0; i < baseline.samples.length; i += 3) {
+    const dr = Math.abs(baseline.samples[i] - current.samples[i]);
+    const dg = Math.abs(baseline.samples[i + 1] - current.samples[i + 1]);
+    const db = Math.abs(baseline.samples[i + 2] - current.samples[i + 2]);
+    if (Math.max(dr, dg, db) > channelDelta) {
+      changedSamples += 1;
+    }
+  }
+  const diffRatio = changedSamples / total;
+  const changed = threshold === 0 ? diffRatio > 0 : diffRatio >= threshold;
+  return { changed, diffRatio };
+}
+
+function buildWaitScreenshotArgs(argsObject: Record<string, unknown>): Record<string, unknown> {
+  // Internal capture always requests includeImage so normalizeContent retains bytes for diffing;
+  // runWaitForScreenChangeTool omits the image from its own return value unless the caller opted in.
+  const captureArgs: Record<string, unknown> = { includeImage: true };
+  for (const key of ['imageFormat', 'imageQuality', 'imageMaxWidth', 'display', 'screen']) {
+    if (argsObject[key] !== undefined) captureArgs[key] = argsObject[key];
+  }
+  return captureArgs;
+}
+
+async function runWaitForScreenChangeTool(
+  request: ComputerUseRequest,
+  argsObject: Record<string, unknown>,
+  timeoutMs: number,
+  started: number,
+  signal?: AbortSignal,
+): Promise<ComputerUseResult> {
+  const waitTimeoutMs = typeof argsObject.timeoutMs === 'number'
+    ? argsObject.timeoutMs
+    : COMPUTER_USE_WAIT_SCREEN_TIMEOUT_DEFAULT_MS;
+  const pollIntervalMs = typeof argsObject.pollIntervalMs === 'number'
+    ? argsObject.pollIntervalMs
+    : COMPUTER_USE_WAIT_SCREEN_POLL_DEFAULT_MS;
+  const thresholdRaw = argsObject.threshold !== undefined
+    ? argsObject.threshold
+    : argsObject.changeThreshold;
+  const threshold = typeof thresholdRaw === 'number'
+    ? thresholdRaw
+    : COMPUTER_USE_WAIT_SCREEN_THRESHOLD_DEFAULT;
+  const includeImage = argsObject.includeImage === true;
+  const region = argsObject.region !== undefined ? parseComputerUseScreenRegion(argsObject.region) : null;
+  if (argsObject.region !== undefined && !region) {
+    return {
+      correlationId: request.correlationId,
+      ok: false,
+      tool: request.tool,
+      content: [],
+      durationMs: Date.now() - started,
+      error: 'invalid_region',
+    };
+  }
+  const requestDeadlineMs = started + timeoutMs;
+  const waitDeadlineMs = Math.min(requestDeadlineMs, started + waitTimeoutMs);
+  const captureArgs = buildWaitScreenshotArgs(argsObject);
+
+  const captureOnce = async (): Promise<
+    | { ok: true; bytes: Buffer; imageItem: ComputerUseContentItem }
+    | { ok: false; result: ComputerUseResult }
+  > => {
+    const remMs = requestDeadlineMs - Date.now();
+    if (remMs <= 0) {
+      return {
+        ok: false,
+        result: {
+          correlationId: request.correlationId,
+          ok: false,
+          tool: request.tool,
+          content: [],
+          durationMs: Date.now() - started,
+          error: 'screenshot_timeout',
+          timedOut: true,
+        },
+      };
+    }
+    const shot = await runComputerUseTool(
+      {
+        ...request,
+        tool: 'screenshot',
+        arguments: captureArgs,
+        timeoutMs: Math.max(COMPUTER_USE_MIN_TIMEOUT_MS, remMs),
+      },
+      { signal },
+    );
+    if (!shot.ok) {
+      return {
+        ok: false,
+        result: {
+          correlationId: request.correlationId,
+          ok: false,
+          tool: request.tool,
+          content: [],
+          durationMs: Date.now() - started,
+          error: shot.error ?? 'screenshot_failed',
+          ...(shot.timedOut ? { timedOut: true } : {}),
+          ...(shot.truncated ? { truncated: true } : {}),
+        },
+      };
+    }
+    const imageItem = shot.content.find((item) => item.type === 'image');
+    if (!imageItem || imageItem.type !== 'image' || !imageItem.data) {
+      return {
+        ok: false,
+        result: {
+          correlationId: request.correlationId,
+          ok: false,
+          tool: request.tool,
+          content: [],
+          durationMs: Date.now() - started,
+          error: 'missing_screenshot_image',
+        },
+      };
+    }
+    return {
+      ok: true,
+      bytes: Buffer.from(imageItem.data, 'base64'),
+      imageItem,
+    };
+  };
+
+  const baselineCap = await captureOnce();
+  if (!baselineCap.ok) return baselineCap.result;
+  const baselineSampled = await sampleScreenFrame(baselineCap.bytes, region, threshold);
+  if (!baselineSampled.ok) {
+    return {
+      correlationId: request.correlationId,
+      ok: false,
+      tool: request.tool,
+      content: [],
+      durationMs: Date.now() - started,
+      error: baselineSampled.error,
+    };
+  }
+
+  const baselineSample = baselineSampled.sample;
+  let lastSample = baselineSample;
+  let lastImageItem: ComputerUseContentItem = baselineCap.imageItem;
+  let samples = 1;
+  let changed = false;
+  let timedOut = false;
+  let diffRatio = 0;
+
+  while (true) {
+    if (signal?.aborted) {
+      const normalized = normalizeError('aborted', request.tool);
+      return {
+        correlationId: request.correlationId,
+        ok: false,
+        tool: request.tool,
+        content: [],
+        durationMs: Date.now() - started,
+        error: normalized.error,
+        ...(normalized.truncated ? { truncated: true } : {}),
+      };
+    }
+    const remaining = waitDeadlineMs - Date.now();
+    if (remaining <= 0) {
+      timedOut = true;
+      break;
+    }
+    try {
+      await sleepCancellable(Math.min(pollIntervalMs, remaining), signal);
+    } catch {
+      const normalized = normalizeError('aborted', request.tool);
+      return {
+        correlationId: request.correlationId,
+        ok: false,
+        tool: request.tool,
+        content: [],
+        durationMs: Date.now() - started,
+        error: normalized.error,
+        ...(normalized.truncated ? { truncated: true } : {}),
+      };
+    }
+    if (Date.now() >= waitDeadlineMs) {
+      timedOut = true;
+      break;
+    }
+    const nextCap = await captureOnce();
+    if (!nextCap.ok) return nextCap.result;
+    const nextSampled = await sampleScreenFrame(nextCap.bytes, region, threshold);
+    if (!nextSampled.ok) {
+      return {
+        correlationId: request.correlationId,
+        ok: false,
+        tool: request.tool,
+        content: [],
+        durationMs: Date.now() - started,
+        error: nextSampled.error,
+      };
+    }
+    samples += 1;
+    lastSample = nextSampled.sample;
+    lastImageItem = nextCap.imageItem;
+    const diff = diffScreenSamples(baselineSample, lastSample, threshold);
+    diffRatio = diff.diffRatio;
+    if (diff.changed) {
+      changed = true;
+      break;
+    }
+  }
+
+  const elapsedMs = Date.now() - started;
+  const payload = {
+    ok: true,
+    changed,
+    timedOut,
+    elapsedMs,
+    samples,
+    baselineHash: baselineSample.hash,
+    lastHash: lastSample.hash,
+    diffRatio,
+  };
+  const content: ComputerUseContentItem[] = [{ type: 'text', text: JSON.stringify(payload) }];
+  let truncated = false;
+  if (includeImage && lastImageItem.type === 'image' && lastImageItem.data) {
+    if (utf8Bytes(lastImageItem.data) <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES) {
+      content.push(lastImageItem);
+    } else {
+      truncated = true;
+    }
+  }
+  return {
+    correlationId: request.correlationId,
+    ok: true,
+    tool: request.tool,
+    content,
+    durationMs: elapsedMs,
+    ...(truncated ? { truncated: true } : {}),
+  };
+}
+
 export async function runComputerUseTool(request: ComputerUseRequest, runContext?: { signal?: AbortSignal }): Promise<ComputerUseResult> {
   const started = Date.now();
   const signal = runContext?.signal;
@@ -5273,6 +5722,9 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
   if (request.tool === 'shell_session1') return runShellSession1(request, timeoutMs, started, signal);
   if (isBrowserUseTool(request.tool)) return runBrowserUseTool(request, timeoutMs, started, signal);
   if (request.tool === 'action_batch') return runActionBatchTool(request, argsObject, timeoutMs, started, signal);
+  if (request.tool === COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL) {
+    return runWaitForScreenChangeTool(request, argsObject, timeoutMs, started, signal);
+  }
 
   if (request.tool === 'drag' && argsObject.duration_ms !== undefined) {
     const durationMs = argsObject.duration_ms;
