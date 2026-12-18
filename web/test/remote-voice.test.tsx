@@ -80,7 +80,12 @@ import {
   finishRemoteVoiceCapturePrime,
   getActiveRemoteVoiceCapturePrimeOwnerToken,
   getRemoteVoiceState,
+  hasOnlinePrimaryRemoteProvider,
+  isPrimaryRemoteProviderInCooldown,
+  REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS,
   REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS,
+  REMOTE_VOICE_OFFLINE_COOLDOWN_MS,
+  REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS,
   acquireRemoteMicStream,
   formatMicCaptureErrorReason,
   hasGrantedWebAudioCapture,
@@ -1274,10 +1279,10 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     expect(audioFallback.closeCtx).toHaveBeenCalledTimes(1);
   });
 
-  it('resolveRemoteVoiceRoute returns immediately without blocking when cached primary is ready & idle, and refreshes in background when stale', async () => {
+  it('resolveRemoteVoiceRoute returns immediately on fresh cache and performs bounded check on stale cache', async () => {
     resetRemoteVoiceClientForTesting({
       primaryDeviceId: 'dev-mac-1',
-      fetchedAt: Date.now() - 60_000, // stale (> 5s)
+      fetchedAt: Date.now(), // fresh (<= 5s)
       providers: [
         {
           deviceId: 'dev-mac-1',
@@ -1291,17 +1296,42 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         },
       ],
     });
-    let resolveBgRefresh!: (snap: RemoteVoiceProvidersSnapshot) => void;
     apiMocks.fetchRemoteVoiceProviders.mockImplementation(
-      () => new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveBgRefresh = res; }),
+      () => new Promise<RemoteVoiceProvidersSnapshot>(() => {}),
     );
 
-    // Must return immediately without awaiting background refresh
-    const decision = await resolveRemoteVoiceRoute();
-    expect(decision).toMatchObject({ route: 'remote', targetDeviceId: 'dev-mac-1' });
-    expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(1);
-    resolveBgRefresh({ primaryDeviceId: 'dev-mac-1', canManageServerSharing: false, providers: [] });
-    await waitFor(() => expect(getRemoteVoiceState().loading).toBe(false));
+    // Fresh cache returns immediately with zero network fetches
+    const freshDecision = await resolveRemoteVoiceRoute();
+    expect(freshDecision).toMatchObject({ route: 'remote', targetDeviceId: 'dev-mac-1' });
+    expect(apiMocks.fetchRemoteVoiceProviders).not.toHaveBeenCalled();
+
+    // Stale (> 5s) cached ready provider triggers bounded 400ms verification check and degrades on timeout
+    vi.useFakeTimers();
+    try {
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-mac-1',
+        fetchedAt: Date.now() - 60_000,
+        providers: [
+          {
+            deviceId: 'dev-mac-1',
+            displayName: 'Mac Studio',
+            model: 'qwen3-1.7b',
+            modelLabel: 'Qwen3-ASR 1.7B',
+            ready: true,
+            busy: false,
+            shareScope: 'account',
+            isOwnDevice: true,
+          },
+        ],
+      });
+      apiMocks.fetchRemoteVoiceProviders.mockImplementation(() => new Promise<RemoteVoiceProvidersSnapshot>(() => {}));
+      const staleTimeoutP = resolveRemoteVoiceRoute();
+      await vi.advanceTimersByTimeAsync(REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS + 10);
+      await expect(staleTimeoutP).resolves.toEqual({ route: 'local_fallback', reason: 'provider_offline' });
+      expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
 
     // When cached primary is busy or not ready, resolveRemoteVoiceRoute MUST await bounded refresh to detect recovery
     resetRemoteVoiceClientForTesting({
@@ -2071,10 +2101,10 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     expect(results2).toEqual([{ text: '第二句不丢开头', isFinal: true }]);
   });
 
-  it('resolveRemoteVoiceRoute does not block on stale/busy cached primary and getUserMedia never blocks on hung enumerateDevices', async () => {
+  it('resolveRemoteVoiceRoute does not block on fresh/busy cached primary and getUserMedia never blocks on hung enumerateDevices', async () => {
     resetRemoteVoiceClientForTesting({
       primaryDeviceId: 'dev-mac-1',
-      fetchedAt: Date.now() - 60_000,
+      fetchedAt: Date.now(),
       providers: [
         {
           deviceId: 'dev-mac-1',
@@ -2415,6 +2445,22 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     expect(errors).toEqual(['permission_denied']);
 
     // Also verify Web Speech fallback permission/start failure (async onerror/onend and sync throw) cleans up eager listening HUD
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: 'dev-mac-1',
+      fetchedAt: Date.now(),
+      providers: [
+        {
+          deviceId: 'dev-mac-1',
+          displayName: 'Mac Studio',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          isOwnDevice: true,
+        },
+      ],
+    });
     apiMocks.fetchRemoteVoiceWsTicket.mockRejectedValueOnce(new Error('provider_offline'));
     vi.stubGlobal('Capacitor', { isNativePlatform: () => false });
     class AsyncFailingWebSpeechRecognition {
@@ -2448,6 +2494,22 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     expect(VoiceInput.isListening()).toBe(false);
     expect(webErrors).toEqual(['permission_denied']);
 
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: 'dev-mac-1',
+      fetchedAt: Date.now(),
+      providers: [
+        {
+          deviceId: 'dev-mac-1',
+          displayName: 'Mac Studio',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          isOwnDevice: true,
+        },
+      ],
+    });
     apiMocks.fetchRemoteVoiceWsTicket.mockRejectedValueOnce(new Error('provider_offline'));
     class SyncFailingWebSpeechRecognition {
       lang = '';
@@ -5512,7 +5574,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       resetRemoteVoiceClientForTesting({
         primaryDeviceId: 'pc-1',
         providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
-        fetchedAt: 0,
+        fetchedAt: Date.now(),
       });
       FakeWebSocket.instances.length = 0;
       const drainResults: Array<{ text: string; isFinal: boolean }> = [];
@@ -5989,7 +6051,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       resetRemoteVoiceClientForTesting({
         primaryDeviceId: 'pc-1',
         providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
-        fetchedAt: 0,
+        fetchedAt: Date.now(),
       });
       const viResults: Array<{ text: string; isFinal: boolean }> = [];
       const viErrors: string[] = [];
@@ -6146,7 +6208,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       resetRemoteVoiceClientForTesting({
         primaryDeviceId: 'pc-1',
         providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
-        fetchedAt: 0,
+        fetchedAt: Date.now(),
       });
       const rDelivered: Array<{ text: string; isFinal: boolean }> = [];
       const eDelivered: string[] = [];
@@ -6198,7 +6260,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       resetRemoteVoiceClientForTesting({
         primaryDeviceId: 'pc-1',
         providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
-        fetchedAt: 0,
+        fetchedAt: Date.now(),
       });
       FakeWebSocket.instances.length = 0;
       const results: Array<{ text: string; isFinal: boolean }> = [];
@@ -6244,7 +6306,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         resetRemoteVoiceClientForTesting({
           primaryDeviceId: 'pc-1',
           providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
-          fetchedAt: 0,
+          fetchedAt: Date.now(),
         });
         FakeWebSocket.instances.length = 0;
         const seamResults: Array<{ text: string; isFinal: boolean }> = [];
@@ -6345,7 +6407,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         resetRemoteVoiceClientForTesting({
           primaryDeviceId: 'pc-1',
           providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
-          fetchedAt: 0,
+          fetchedAt: Date.now(),
         });
         await probeRemoteMicPermission({ forceRefresh: true });
         FakeWebSocket.instances.length = 0;
@@ -8723,6 +8785,21 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(viListen4).toEqual([true, false]);
 
       // 4b. Post-ready NotAllowedError skips local handoff and reports the exact permission error once
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-1',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-1',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
       let rejectPerm4b!: (err: Error) => void;
       startRawPcmCapture.mockImplementationOnce(() => new Promise<void>((_res, rej) => { rejectPerm4b = rej; }));
       FakeWebSocket.instances.length = 0;
@@ -9931,14 +10008,15 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     }
   });
 
-  it('counterexample (tsk_257e75289a): gives ticket/ws_open/ws_ready independent 3000ms budgets while catching true >3000ms ws_open stalls', async () => {
+  it('enforces a single shared pre-ready timeout budget across ticket/ws_open/ws_ready while respecting explicit opts.readyTimeoutMs', async () => {
     vi.useFakeTimers();
     setupFakeWebAudio({ sampleRate: 16_000 });
     expect(REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS).toBe(3_000);
+    expect(REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS).toBe(2_000);
     FakeWebSocket.instances.length = 0;
 
     try {
-      // Case 1: 2000ms ticket + 2000ms WS open + 2000ms M3 ready (= 6000ms total) must succeed without false ws_open_timeout.
+      // Case 1: Combined 900ms ticket + 600ms WS open + 400ms ready (= 1900ms < 2000ms total) succeeds cleanly.
       let resolveTicket!: (v: { ticket: string }) => void;
       const startP = startRemoteVoiceSession({
         targetDeviceId: 'pc-1',
@@ -9946,18 +10024,18 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         onResult: vi.fn(),
         onError: vi.fn(),
       });
-      await vi.advanceTimersByTimeAsync(2_000);
-      resolveTicket({ ticket: 't-slow-phases' });
+      await vi.advanceTimersByTimeAsync(900);
+      resolveTicket({ ticket: 't-within-budget' });
       for (let i = 0; i < 5 && FakeWebSocket.instances.length === 0; i++) {
         await vi.advanceTimersByTimeAsync(0);
       }
       expect(FakeWebSocket.instances).toHaveLength(1);
       const ws1 = FakeWebSocket.instances[0]!;
 
-      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.advanceTimersByTimeAsync(600);
       ws1.emitOpen();
       const startFrame = JSON.parse(ws1.sent[0]!) as { sessionId: string };
-      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.advanceTimersByTimeAsync(400);
       ws1.emitMessage({ type: 'voice.session.ready', sessionId: startFrame.sessionId });
 
       const res1 = await startP;
@@ -9966,24 +10044,51 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         await res1.handle.stop(true);
       }
 
-      // Case 2: True >3000ms stall during ws_open after 2000ms ticket still times out with ws_open_timeout and preserves bufferedPcm.
+      // Case 2: 1000ms ticket + 1100ms ws_open (= 2100ms > 2000ms total) MUST NOT reset budget -> expires at 2000ms with ws_open_timeout.
       FakeWebSocket.instances.length = 0;
       const startStallP = startRemoteVoiceSession({
         targetDeviceId: 'pc-1',
         fetchTicket: async () => {
-          await new Promise((res) => setTimeout(res, 2_000));
+          await new Promise((res) => setTimeout(res, 1_000));
           return { ticket: 't-ws-stall' };
         },
         onResult: vi.fn(),
         onError: vi.fn(),
       });
-      await vi.advanceTimersByTimeAsync(2_100);
+      await vi.advanceTimersByTimeAsync(1_050);
       expect(FakeWebSocket.instances).toHaveLength(1);
-      await vi.advanceTimersByTimeAsync(3_100);
+      await vi.advanceTimersByTimeAsync(1_000); // cumulative 2050ms > 2000ms
       const stallRes = await startStallP;
       expect(stallRes.ok).toBe(false);
       if (!stallRes.ok) {
         expect(stallRes.reason).toBe('ws_open_timeout');
+      }
+
+      // Case 3: Explicit opts.readyTimeoutMs overrides default 2000ms budget (e.g. 6500ms allows 2000+2000+2000ms).
+      FakeWebSocket.instances.length = 0;
+      let resolveCustomTicket!: (v: { ticket: string }) => void;
+      const startCustomP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        readyTimeoutMs: 6_500,
+        fetchTicket: () => new Promise((res) => { resolveCustomTicket = res; }),
+        onResult: vi.fn(),
+        onError: vi.fn(),
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      resolveCustomTicket({ ticket: 't-custom-budget' });
+      for (let i = 0; i < 5 && FakeWebSocket.instances.length === 0; i++) {
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      const ws3 = FakeWebSocket.instances[0]!;
+      await vi.advanceTimersByTimeAsync(2_000);
+      ws3.emitOpen();
+      const s3 = JSON.parse(ws3.sent[0]!) as { sessionId: string };
+      await vi.advanceTimersByTimeAsync(2_000);
+      ws3.emitMessage({ type: 'voice.session.ready', sessionId: s3.sessionId });
+      const customRes = await startCustomP;
+      expect(customRes.ok).toBe(true);
+      if (customRes.ok) {
+        await customRes.handle.stop(true);
       }
     } finally {
       vi.useRealTimers();
@@ -10892,6 +10997,159 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       platformBridge.start.mockReset();
       resetRemoteVoiceClientForTesting();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('triggers 20s offline circuit breaker for 0ms local fallback, resists stale ready=true refresh during cooldown, auto-recovers after expiry, and clears on primary switch while excluding busy/cancel/self', async () => {
+    vi.useFakeTimers();
+    try {
+      const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+      void audio;
+      const makeSnap = (ready: boolean, busy = false, deviceId = 'pc-offline'): RemoteVoiceProvidersSnapshot => ({
+        primaryDeviceId: deviceId,
+        canManageServerSharing: false,
+        providers: [{
+          deviceId,
+          displayName: 'Offline PC',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready,
+          busy,
+          shareScope: 'account',
+          isOwnDevice: true,
+        }],
+      });
+
+      // 1. Offline/timeout failures immediately activate 20s cooldown & mark provider ready=false
+      for (const failureMode of ['provider_offline', 'provider_not_ready', 'ready_timeout', 'ws_open_timeout', 'ws_ticket_timeout'] as const) {
+        resetRemoteVoiceClientForTesting({
+          ...makeSnap(true),
+          fetchedAt: Date.now(),
+        });
+        FakeWebSocket.instances.length = 0;
+
+        let resPromise: ReturnType<typeof startRemoteVoiceSession>;
+        if (failureMode === 'ws_ticket_timeout') {
+          resPromise = startRemoteVoiceSession({
+            targetDeviceId: 'pc-offline',
+            fetchTicket: () => new Promise(() => {}),
+            onResult: vi.fn(),
+          });
+          await vi.advanceTimersByTimeAsync(REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS + 10);
+        } else if (failureMode === 'ws_open_timeout') {
+          resPromise = startRemoteVoiceSession({
+            targetDeviceId: 'pc-offline',
+            fetchTicket: async () => ({ ticket: 't-open' }),
+            onResult: vi.fn(),
+          });
+          await vi.advanceTimersByTimeAsync(REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS + 10);
+        } else if (failureMode === 'ready_timeout') {
+          resPromise = startRemoteVoiceSession({
+            targetDeviceId: 'pc-offline',
+            fetchTicket: async () => ({ ticket: 't-ready' }),
+            onResult: vi.fn(),
+          });
+          await vi.advanceTimersByTimeAsync(10);
+          FakeWebSocket.instances[0]!.emitOpen();
+          await vi.advanceTimersByTimeAsync(REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS + 10);
+        } else {
+          resPromise = startRemoteVoiceSession({
+            targetDeviceId: 'pc-offline',
+            fetchTicket: async () => ({ ticket: 't-err' }),
+            onResult: vi.fn(),
+          });
+          await vi.advanceTimersByTimeAsync(10);
+          const wsErr = FakeWebSocket.instances[0]!;
+          wsErr.emitOpen();
+          const sf = JSON.parse(wsErr.sent[0]!) as { sessionId: string };
+          wsErr.emitMessage({ type: 'voice.session.error', sessionId: sf.sessionId, code: failureMode });
+        }
+
+        const outcome = await resPromise;
+        expect(outcome.ok).toBe(false);
+        expect(getRemoteVoiceState().providers[0]?.ready).toBe(false);
+        expect(hasOnlinePrimaryRemoteProvider()).toBe(false);
+        expect(isPrimaryRemoteProviderInCooldown()).toBe(true);
+
+        // Immediate 0ms local fallback even if network fetch would hang
+        apiMocks.fetchRemoteVoiceProviders.mockImplementation(() => new Promise(() => {}));
+        const immediateRoute = await resolveRemoteVoiceRoute();
+        expect(immediateRoute).toEqual({ route: 'local_fallback', reason: 'provider_offline' });
+
+        // Server still returning stale ready=true inside 75s stale window MUST NOT lift cooldown early
+        apiMocks.fetchRemoteVoiceProviders.mockResolvedValue(makeSnap(true));
+        await refreshRemoteVoiceProviders();
+        expect(getRemoteVoiceState().providers[0]?.ready).toBe(false);
+        expect(isPrimaryRemoteProviderInCooldown()).toBe(true);
+        await expect(resolveRemoteVoiceRoute()).resolves.toEqual({ route: 'local_fallback', reason: 'provider_offline' });
+      }
+
+      // 2. Once 20s cooldown expires and server reports ready=true, resolveRemoteVoiceRoute auto-recovers remote
+      await vi.advanceTimersByTimeAsync(REMOTE_VOICE_OFFLINE_COOLDOWN_MS + 20);
+      expect(isPrimaryRemoteProviderInCooldown()).toBe(false);
+      apiMocks.fetchRemoteVoiceProviders.mockResolvedValue(makeSnap(true));
+      const recoveredRoute = await resolveRemoteVoiceRoute();
+      expect(recoveredRoute).toMatchObject({ route: 'remote', targetDeviceId: 'pc-offline' });
+      expect(getRemoteVoiceState().providers[0]?.ready).toBe(true);
+
+      // 3. Explicit user primary device selection clears cooldown immediately
+      resetRemoteVoiceClientForTesting({ ...makeSnap(true), fetchedAt: Date.now() });
+      apiMocks.fetchRemoteVoiceWsTicket.mockRejectedValueOnce(new Error('provider_offline'));
+      await startRemoteVoiceSession({ targetDeviceId: 'pc-offline', onResult: vi.fn() });
+      expect(isPrimaryRemoteProviderInCooldown()).toBe(true);
+
+      apiMocks.fetchRemoteVoiceProviders.mockResolvedValue(makeSnap(true, false, 'pc-2'));
+      await selectPrimaryRemoteVoiceProvider('pc-2');
+      await selectPrimaryRemoteVoiceProvider('pc-offline');
+      expect(isPrimaryRemoteProviderInCooldown()).toBe(false);
+      apiMocks.fetchRemoteVoiceProviders.mockResolvedValue(makeSnap(true, false, 'pc-offline'));
+      await expect(resolveRemoteVoiceRoute()).resolves.toMatchObject({ route: 'remote', targetDeviceId: 'pc-offline' });
+
+      // 4. Boundary exclusions: provider_busy, user cancel, unconfigured, self_device MUST NOT trip offline cooldown
+      resetRemoteVoiceClientForTesting({ ...makeSnap(true), fetchedAt: Date.now() });
+      FakeWebSocket.instances.length = 0;
+      const busyP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-offline',
+        maxBusyRetries: 0,
+        fetchTicket: async () => ({ ticket: 't-busy' }),
+        onResult: vi.fn(),
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      const wsBusy = FakeWebSocket.instances[0]!;
+      wsBusy.emitOpen();
+      const sBusy = JSON.parse(wsBusy.sent[0]!) as { sessionId: string };
+      wsBusy.emitMessage({ type: 'voice.session.error', sessionId: sBusy.sessionId, code: 'provider_busy' });
+      await busyP;
+      expect(isPrimaryRemoteProviderInCooldown()).toBe(false);
+      expect(hasOnlinePrimaryRemoteProvider()).toBe(true);
+
+      const abortCtrl = new AbortController();
+      const cancelP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-offline',
+        signal: abortCtrl.signal,
+        fetchTicket: () => new Promise(() => {}),
+        onResult: vi.fn(),
+      });
+      abortCtrl.abort();
+      await expect(cancelP).resolves.toMatchObject({ ok: false, cancelled: true, reason: 'cancelled' });
+      expect(isPrimaryRemoteProviderInCooldown()).toBe(false);
+
+      // unconfigured & self_device keep 0-network synchronous local route
+      apiMocks.fetchRemoteVoiceProviders.mockClear();
+      resetRemoteVoiceClientForTesting({ primaryDeviceId: null, providers: [], fetchedAt: 0 });
+      await expect(resolveRemoteVoiceRoute()).resolves.toEqual({ route: 'local', reason: 'unconfigured' });
+      setLocalPcAppRemoteDeviceIdForTesting('pc-self');
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-self',
+        providers: makeSnap(true, false, 'pc-self').providers,
+        fetchedAt: Date.now(),
+      });
+      await expect(resolveRemoteVoiceRoute()).resolves.toEqual({ route: 'local', reason: 'self_device' });
+      expect(apiMocks.fetchRemoteVoiceProviders).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      setLocalPcAppRemoteDeviceIdForTesting(null);
+      resetRemoteVoiceClientForTesting();
     }
   });
 });

@@ -40,6 +40,9 @@ function getApiBaseUrlSafe(): string {
 }
 
 export const REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS = 3_000;
+export const REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS = 2_000;
+export const REMOTE_VOICE_OFFLINE_COOLDOWN_MS = 20_000;
+export const REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS = 400;
 export const REMOTE_VOICE_CLIENT_BUSY_RETRIES = 2;
 export const REMOTE_VOICE_CLIENT_BUSY_RETRY_DELAY_MS = 250;
 export const REMOTE_VOICE_CLIENT_STOP_DRAIN_MS = 5_000;
@@ -108,6 +111,80 @@ let _refreshEpoch = 0;
 let _refreshSeq = 0;
 let _latestAppliedRefreshSeq = 0;
 const _activeRefreshTokens = new Set<symbol>();
+const _providerOfflineCooldownUntil = new Map<string, number>();
+
+const NON_OFFLINE_TERMINATION_REASONS = new Set<string>([
+  'cancelled',
+  'auth_scope_changed',
+  REMOTE_VOICE_ERROR_CODES.PROVIDER_BUSY,
+  REMOTE_VOICE_ERROR_CODES.INVALID_FRAME,
+  REMOTE_VOICE_ERROR_CODES.CHUNK_TOO_LARGE,
+  REMOTE_VOICE_ERROR_CODES.SESSION_NOT_FOUND,
+  REMOTE_VOICE_ERROR_CODES.UNAUTHORIZED,
+  'session_end',
+  'stop_drain_timeout',
+  'remote_session_ended_unexpected',
+  'remote_session_ended_empty',
+  'audio_context_unavailable',
+  'mic_unavailable',
+  'native_raw_pcm_start_failed',
+]);
+
+const OFFLINE_COOLDOWN_REASON_SET = new Set<string>([
+  REMOTE_VOICE_ERROR_CODES.PROVIDER_OFFLINE,
+  REMOTE_VOICE_ERROR_CODES.PROVIDER_NOT_READY,
+  REMOTE_VOICE_ERROR_CODES.SESSION_TIMEOUT,
+  'ws_ticket_timeout',
+  'ws_open_timeout',
+  'ready_timeout',
+  'ws_ticket_failed',
+  'ws_closed',
+  'ws_error',
+  'ws_send_failed',
+  'ws_send_stalled',
+  'ws_heartbeat_timeout',
+  'network_offline',
+]);
+
+function shouldTriggerOfflineCooldown(reason: string): boolean {
+  if (NON_OFFLINE_TERMINATION_REASONS.has(reason)) {
+    return false;
+  }
+  return OFFLINE_COOLDOWN_REASON_SET.has(reason);
+}
+
+function isProviderInOfflineCooldown(deviceId: string | null | undefined, now = Date.now()): boolean {
+  if (!deviceId) return false;
+  const until = _providerOfflineCooldownUntil.get(deviceId);
+  if (until === undefined) return false;
+  if (now >= until) {
+    _providerOfflineCooldownUntil.delete(deviceId);
+    return false;
+  }
+  return true;
+}
+
+function clearProviderOfflineCooldown(deviceId: string | null | undefined): void {
+  if (!deviceId) return;
+  _providerOfflineCooldownUntil.delete(deviceId);
+}
+
+function markProviderOfflineCooldown(deviceId: string | null | undefined, now = Date.now()): void {
+  if (!deviceId) return;
+  _providerOfflineCooldownUntil.set(deviceId, now + REMOTE_VOICE_OFFLINE_COOLDOWN_MS);
+  let changed = false;
+  const nextProviders = _state.providers.map((p) => {
+    if (p.deviceId === deviceId && p.ready) {
+      changed = true;
+      return { ...p, ready: false };
+    }
+    return p;
+  });
+  if (changed) {
+    _state = { ..._state, providers: nextProviders };
+    emitState();
+  }
+}
 const REMOTE_MIC_PERMISSION_TTL_MS = 300_000;
 let _nativeRawPcmPermissionKnownGranted: boolean | null = null;
 let _nativeRawPcmPermissionCheckedAt = 0;
@@ -404,6 +481,7 @@ export function resetRemoteVoiceClientForTesting(next?: Partial<RemoteVoiceClien
   _refreshSeq = 0;
   _latestAppliedRefreshSeq = 0;
   _activeRefreshTokens.clear();
+  _providerOfflineCooldownUntil.clear();
   _inFlightRefresh = null;
   _state = {
     ...DEFAULT_STATE,
@@ -413,18 +491,15 @@ export function resetRemoteVoiceClientForTesting(next?: Partial<RemoteVoiceClien
   emitState();
 }
 
-export async function refreshRemoteVoiceProviders(
+async function refreshRemoteVoiceProvidersInternal(
   options: { timeoutMs?: number; signal?: AbortSignal } = {},
-): Promise<RemoteVoiceClientState> {
+): Promise<{ state: RemoteVoiceClientState; ok: boolean }> {
   const fetchProvidersFn = readOptionalApiMethod('fetchRemoteVoiceProviders');
   if (!fetchProvidersFn) {
-    return getRemoteVoiceState();
+    return { state: getRemoteVoiceState(), ok: false };
   }
   if (options.signal?.aborted) {
-    return getRemoteVoiceState();
-  }
-  if (_inFlightRefresh && !options.timeoutMs && !options.signal) {
-    return _inFlightRefresh;
+    return { state: getRemoteVoiceState(), ok: false };
   }
 
   const epoch = _refreshEpoch;
@@ -469,83 +544,98 @@ export async function refreshRemoteVoiceProviders(
   _state = { ..._state, loading: true };
   emitState();
 
-  const run = (async (): Promise<RemoteVoiceClientState> => {
-    try {
-      if (epoch !== _refreshEpoch || options.signal?.aborted || callerAborted) {
-        const stillLoading = releaseRefreshToken();
-        if (epoch === _refreshEpoch && _state.loading !== stillLoading) {
-          _state = { ..._state, loading: stillLoading };
-          emitState();
-        }
-        return getRemoteVoiceState();
-      }
-      const fetchPromise = Promise.resolve(
-        fetchProvidersFn(controller ? { signal: controller.signal } : undefined),
-      );
-      void fetchPromise.catch(() => {});
-      const shouldRaceAbort = Boolean(options.signal || (typeof timeoutMs === 'number' && timeoutMs > 0));
-      const snap: RemoteVoiceProvidersSnapshot = shouldRaceAbort
-        ? await Promise.race([
-            fetchPromise,
-            new Promise<never>((_res, rej) => {
-              rejectAbortWait = rej;
-              if (options.signal?.aborted || callerAborted) {
-                rej(new Error('aborted'));
-              }
-            }),
-          ])
-        : await fetchPromise;
+  let ok = false;
+  try {
+    if (epoch !== _refreshEpoch || options.signal?.aborted || callerAborted) {
       const stillLoading = releaseRefreshToken();
-      if (epoch !== _refreshEpoch) return getRemoteVoiceState();
-      if (options.signal?.aborted || callerAborted) {
-        if (_state.loading !== stillLoading) {
-          _state = { ..._state, loading: stillLoading };
-          emitState();
-        }
-        return getRemoteVoiceState();
-      }
-      if (refreshSeq < _latestAppliedRefreshSeq) {
-        if (_state.loading !== stillLoading) {
-          _state = { ..._state, loading: stillLoading };
-          emitState();
-        }
-        return getRemoteVoiceState();
-      }
-      _latestAppliedRefreshSeq = refreshSeq;
-      _state = {
-        ..._state,
-        primaryDeviceId: snap.primaryDeviceId ?? null,
-        canManageServerSharing: Boolean(snap.canManageServerSharing),
-        canShareOwnProviderToServer: Boolean(snap.canShareOwnProviderToServer ?? snap.canManageServerSharing),
-        providers: Array.isArray(snap.providers) ? [...snap.providers] : [],
-        fetchedAt: Date.now(),
-        loading: stillLoading,
-      };
-      emitState();
-    } catch {
-      const stillLoading = releaseRefreshToken();
-      if (epoch !== _refreshEpoch) return getRemoteVoiceState();
-      if (options.signal?.aborted || callerAborted) {
-        if (_state.loading !== stillLoading) {
-          _state = { ..._state, loading: stillLoading };
-          emitState();
-        }
-        return getRemoteVoiceState();
-      }
-      _state = { ..._state, loading: stillLoading };
-      emitState();
-    } finally {
-      if (timer !== null) clearTimeout(timer);
-      options.signal?.removeEventListener('abort', onCallerAbort);
-      const stillLoading = releaseRefreshToken();
-      if (epoch === _refreshEpoch && !stillLoading && _state.loading) {
-        _state = { ..._state, loading: false };
+      if (epoch === _refreshEpoch && _state.loading !== stillLoading) {
+        _state = { ..._state, loading: stillLoading };
         emitState();
       }
+      return { state: getRemoteVoiceState(), ok: false };
     }
-    return getRemoteVoiceState();
-  })();
+    const fetchPromise = Promise.resolve(
+      fetchProvidersFn(controller ? { signal: controller.signal } : undefined),
+    );
+    void fetchPromise.catch(() => {});
+    const shouldRaceAbort = Boolean(options.signal || (typeof timeoutMs === 'number' && timeoutMs > 0));
+    const snap: RemoteVoiceProvidersSnapshot = shouldRaceAbort
+      ? await Promise.race([
+          fetchPromise,
+          new Promise<never>((_res, rej) => {
+            rejectAbortWait = rej;
+            if (options.signal?.aborted || callerAborted) {
+              rej(new Error('aborted'));
+            }
+          }),
+        ])
+      : await fetchPromise;
+    const stillLoading = releaseRefreshToken();
+    if (epoch !== _refreshEpoch) return { state: getRemoteVoiceState(), ok: false };
+    if (options.signal?.aborted || callerAborted) {
+      if (_state.loading !== stillLoading) {
+        _state = { ..._state, loading: stillLoading };
+        emitState();
+      }
+      return { state: getRemoteVoiceState(), ok: false };
+    }
+    if (refreshSeq < _latestAppliedRefreshSeq) {
+      if (_state.loading !== stillLoading) {
+        _state = { ..._state, loading: stillLoading };
+        emitState();
+      }
+      return { state: getRemoteVoiceState(), ok: true };
+    }
+    _latestAppliedRefreshSeq = refreshSeq;
+    const now = Date.now();
+    const rawProviders = Array.isArray(snap.providers) ? snap.providers : [];
+    const nextProviders = rawProviders.map((p) => (
+      isProviderInOfflineCooldown(p.deviceId, now) && p.ready
+        ? { ...p, ready: false }
+        : p
+    ));
+    _state = {
+      ..._state,
+      primaryDeviceId: snap.primaryDeviceId ?? null,
+      canManageServerSharing: Boolean(snap.canManageServerSharing),
+      canShareOwnProviderToServer: Boolean(snap.canShareOwnProviderToServer ?? snap.canManageServerSharing),
+      providers: nextProviders,
+      fetchedAt: now,
+      loading: stillLoading,
+    };
+    ok = true;
+    emitState();
+  } catch {
+    const stillLoading = releaseRefreshToken();
+    if (epoch !== _refreshEpoch) return { state: getRemoteVoiceState(), ok: false };
+    if (options.signal?.aborted || callerAborted) {
+      if (_state.loading !== stillLoading) {
+        _state = { ..._state, loading: stillLoading };
+        emitState();
+      }
+      return { state: getRemoteVoiceState(), ok: false };
+    }
+    _state = { ..._state, loading: stillLoading };
+    emitState();
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onCallerAbort);
+    const stillLoading = releaseRefreshToken();
+    if (epoch === _refreshEpoch && !stillLoading && _state.loading) {
+      _state = { ..._state, loading: false };
+      emitState();
+    }
+  }
+  return { state: getRemoteVoiceState(), ok };
+}
 
+export async function refreshRemoteVoiceProviders(
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<RemoteVoiceClientState> {
+  if (_inFlightRefresh && !options.timeoutMs && !options.signal) {
+    return _inFlightRefresh;
+  }
+  const run = refreshRemoteVoiceProvidersInternal(options).then((res) => res.state);
   if (!options.timeoutMs && !options.signal) {
     let wrapped!: Promise<RemoteVoiceClientState>;
     wrapped = run.finally(() => {
@@ -569,6 +659,8 @@ export async function selectPrimaryRemoteVoiceProvider(deviceId: string | null):
   const epoch = _refreshEpoch;
   const selectionSeq = ++_primarySelectionSeq;
   const prev = _state.primaryDeviceId;
+  clearProviderOfflineCooldown(prev);
+  clearProviderOfflineCooldown(deviceId);
   _state = { ..._state, primaryDeviceId: deviceId, fallbackNotice: null };
   emitState();
   try {
@@ -589,6 +681,8 @@ export function applyConfirmedPrimaryRemoteVoiceProvider(deviceId: string | null
   if (_state.primaryDeviceId === deviceId) {
     return;
   }
+  clearProviderOfflineCooldown(_state.primaryDeviceId);
+  clearProviderOfflineCooldown(deviceId);
   _state = { ..._state, primaryDeviceId: deviceId };
   emitState();
 }
@@ -638,22 +732,32 @@ export async function resolveRemoteVoiceRoute(
     return { route: 'local', reason: 'self_device' };
   }
 
+  const now = Date.now();
+  if (isProviderInOfflineCooldown(initial.primaryDeviceId, now)) {
+    if (now - initial.fetchedAt >= REMOTE_VOICE_CACHE_FRESH_MS && !_inFlightRefresh) {
+      void refreshRemoteVoiceProviders();
+    }
+    return { route: 'local_fallback', reason: 'provider_offline' };
+  }
+
   const cachedPrimary = initial.providers.find((p) => p.deviceId === initial.primaryDeviceId);
-  const age = Date.now() - initial.fetchedAt;
-  if (cachedPrimary && cachedPrimary.ready) {
-    if (age > REMOTE_VOICE_CACHE_FRESH_MS || cachedPrimary.busy) {
+  const age = now - initial.fetchedAt;
+  if (cachedPrimary && cachedPrimary.ready && age <= REMOTE_VOICE_CACHE_FRESH_MS) {
+    if (cachedPrimary.busy) {
       void refreshRemoteVoiceProviders();
     }
     return { route: 'remote', targetDeviceId: cachedPrimary.deviceId, provider: cachedPrimary };
   }
 
-  const needsRefresh = !cachedPrimary || !cachedPrimary.ready || age > REMOTE_VOICE_CACHE_FRESH_MS;
-  const latest = needsRefresh
-    ? await refreshRemoteVoiceProviders({
-        timeoutMs: options.timeoutMs ?? REMOTE_VOICE_FRESHNESS_TIMEOUT_MS,
-        ...(options.signal ? { signal: options.signal } : {}),
-      })
-    : initial;
+  const refreshResult = await refreshRemoteVoiceProvidersInternal({
+    timeoutMs:
+      options.timeoutMs
+      ?? (cachedPrimary && cachedPrimary.ready
+        ? REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS
+        : REMOTE_VOICE_FRESHNESS_TIMEOUT_MS),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const latest = refreshResult.state;
 
   const primaryId = latest.primaryDeviceId;
   if (!primaryId) {
@@ -662,6 +766,14 @@ export async function resolveRemoteVoiceRoute(
   const freshLocalDeviceId = getLocalPcAppRemoteDeviceId();
   if (freshLocalDeviceId && primaryId === freshLocalDeviceId) {
     return { route: 'local', reason: 'self_device' };
+  }
+
+  if (isProviderInOfflineCooldown(primaryId)) {
+    return { route: 'local_fallback', reason: 'provider_offline' };
+  }
+
+  if (!refreshResult.ok && cachedPrimary && cachedPrimary.ready) {
+    return { route: 'local_fallback', reason: 'provider_offline' };
   }
 
   const provider = latest.providers.find((p) => p.deviceId === primaryId);
@@ -682,8 +794,17 @@ export function hasOnlinePrimaryRemoteProvider(): boolean {
   if (!id) return false;
   const localId = getLocalPcAppRemoteDeviceId();
   if (localId && id === localId) return false;
+  if (isProviderInOfflineCooldown(id)) return false;
   const match = _state.providers.find((p) => p.deviceId === id);
   return Boolean(match && match.ready);
+}
+
+export function isPrimaryRemoteProviderInCooldown(): boolean {
+  const id = _state.primaryDeviceId;
+  if (!id) return false;
+  const localId = getLocalPcAppRemoteDeviceId();
+  if (localId && id === localId) return false;
+  return isProviderInOfflineCooldown(id);
 }
 
 export function installRemoteVoiceAutoRefresh(): () => void {
@@ -2170,7 +2291,7 @@ export async function startRemoteVoiceSession(
 > {
   const entryPrimeToken = opts.primeOwnerToken ?? getActiveRemoteVoiceCapturePrimeOwnerToken();
   let sessionId = makeSessionId();
-  const readyTimeoutMs = opts.readyTimeoutMs ?? REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS;
+  const readyTimeoutMs = opts.readyTimeoutMs ?? REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS;
   const maxBusyRetries = Math.max(0, opts.maxBusyRetries ?? REMOTE_VOICE_CLIENT_BUSY_RETRIES);
   const busyRetryDelayMs = Math.max(10, opts.busyRetryDelayMs ?? REMOTE_VOICE_CLIENT_BUSY_RETRY_DELAY_MS);
   const stopDrainMs = opts.stopDrainMs ?? REMOTE_VOICE_CLIENT_STOP_DRAIN_MS;
@@ -2477,7 +2598,10 @@ export async function startRemoteVoiceSession(
     }
   };
 
-  let handlePreReadyFailure!: (reason: string) => void;
+  let handlePreReadyFailure!: (
+    reason: string,
+    termOpts?: { forceCooldown?: boolean; suppressCooldown?: boolean },
+  ) => void;
   let handlePostReadyFailure!: (reason: string) => void;
 
   const failActiveTransport = (reason: string) => {
@@ -2548,7 +2672,10 @@ export async function startRemoteVoiceSession(
   };
 
   let setupFailed = false;
-  const beginTermination = (reason: string): boolean => {
+  const beginTermination = (
+    reason: string,
+    termOpts?: { forceCooldown?: boolean; suppressCooldown?: boolean },
+  ): boolean => {
     if (cancelled || terminated) return false;
     clearBusyRetryTimer();
     terminated = true;
@@ -2560,6 +2687,9 @@ export async function startRemoteVoiceSession(
     if (readyTimer !== null) {
       clearTimeout(readyTimer);
       readyTimer = null;
+    }
+    if (!termOpts?.suppressCooldown && (termOpts?.forceCooldown || shouldTriggerOfflineCooldown(reason))) {
+      markProviderOfflineCooldown(opts.targetDeviceId);
     }
     return true;
   };
@@ -2577,8 +2707,11 @@ export async function startRemoteVoiceSession(
     }
   };
 
-  handlePreReadyFailure = (reason: string) => {
-    if (!beginTermination(reason)) return;
+  handlePreReadyFailure = (
+    reason: string,
+    termOpts?: { forceCooldown?: boolean; suppressCooldown?: boolean },
+  ) => {
+    if (!beginTermination(reason, termOpts)) return;
     runAfterDrain(false, () => {
       cleanupWs();
       settleReady({ ok: false, reason });
@@ -2788,7 +2921,7 @@ export async function startRemoteVoiceSession(
     const failAudioSetup = (reason: string) => {
       if (cancelled || terminated || setupFailed || stoppedByCaller) return;
       if (!readySettled) {
-        handlePreReadyFailure(reason);
+        handlePreReadyFailure(reason, { suppressCooldown: true });
         return;
       }
       if (!readyReceived || endReceived) return;
@@ -2797,7 +2930,13 @@ export async function startRemoteVoiceSession(
           ws.send(JSON.stringify({ type: 'voice.session.abort', sessionId }));
         } catch { /* ignore */ }
       }
-      handlePostReadyFailure(reason);
+      if (!beginTermination(reason, { suppressCooldown: true })) return;
+      endReceived = true;
+      runAfterDrain(cancelled, () => {
+        cleanupWs();
+        resolveEnd?.();
+        dispatchPostReadyFailure(reason);
+      });
     };
 
     const startCapturePipeline = (micStream: MediaStream, sink: AudioFrameSink): boolean => {
@@ -3145,7 +3284,12 @@ export async function startRemoteVoiceSession(
             ? 'cancelled'
             : (terminalReason || (err instanceof Error ? err.message : 'ws_ticket_failed'));
           if (!cancelled && !terminated) {
-            handlePreReadyFailure(reason);
+            handlePreReadyFailure(reason, {
+              forceCooldown:
+                reason !== REMOTE_VOICE_ERROR_CODES.PROVIDER_BUSY
+                && reason !== REMOTE_VOICE_ERROR_CODES.UNAUTHORIZED
+                && reason !== 'auth_scope_changed',
+            });
           }
           return readyPromise.then((outcome) => ({ ok: false as const, outcome }));
         },
@@ -3200,9 +3344,6 @@ export async function startRemoteVoiceSession(
     }
 
     connectPhase = 'ws_open';
-    if (opts.readyTimeoutMs === undefined) {
-      armReadyPhaseTimer();
-    }
     const wsBase = opts.getWsBaseUrl ? opts.getWsBaseUrl() : getApiBaseUrlSafe();
     const wsUrl = `${wsBase.replace(/^http/, 'ws').replace(/\/$/, '')}${REMOTE_VOICE_WS_PATH}?ticket=${encodeURIComponent(ticketRes.ticket)}`;
     ws = opts.createSocket ? opts.createSocket(wsUrl) : new WebSocket(wsUrl);
@@ -3249,9 +3390,6 @@ export async function startRemoteVoiceSession(
     ws.addEventListener('open', () => {
       connectPhase = 'ws_ready';
       if (cancelled || terminated || !ws) return;
-      if (opts.readyTimeoutMs === undefined) {
-        armReadyPhaseTimer();
-      }
       sendVoiceSessionStart();
     });
 
@@ -3272,6 +3410,7 @@ export async function startRemoteVoiceSession(
       if (frame.type === 'voice.session.ready') {
         if (readySettled || terminated || cancelled) return;
         readyReceived = true;
+        clearProviderOfflineCooldown(opts.targetDeviceId);
         flushPcmChunks(true);
         if (terminated || cancelled) return;
         settleReady({ ok: true });
