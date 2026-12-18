@@ -9637,7 +9637,7 @@ html.pro-unlocked .login-brand-logo {
 .chat-attachment-row.chat-path-actions-badge .chat-attachment-dl-btn:hover {
   color: #e0f2fe;
 }
-.chat-event { margin: 2px 0; min-width: 0; transition: background 0.15s; border-radius: 6px; }
+.chat-event { margin: 2px 0; min-width: 0; flex-shrink: 0; transition: background 0.15s; border-radius: 6px; }
 .chat-event.chat-highlight { background: rgba(52,211,153,0.12); box-shadow: inset 0 0 0 1.5px rgba(52,211,153,0.5); }
 
 .chat-pin-located { animation: chat-pin-located-pulse 1.8s ease-out; }
@@ -9954,11 +9954,13 @@ html.pro-unlocked .login-brand-logo {
 .chat-virtual-item {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   width: 100%;
 }
 .chat-linked-event-group {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   width: 100%;
   gap: 2px;
 }
@@ -9970,6 +9972,7 @@ html.pro-unlocked .login-brand-logo {
   align-self: flex-end;
   margin-left: auto;
   margin-inline-start: auto;
+  flex-shrink: 0;
   max-width: 80%;
   width: fit-content;
   text-align: left;
@@ -10388,7 +10391,7 @@ html.pro-unlocked .login-brand-logo {
 .chat-user-footer-right .chat-user-status-pending { margin: 0; }
 /* Keep one footer flex row at narrow/zoomed widths without shrinking its font or losing time text. */
 .chat-user-footer-right .chat-bubble-time { min-width: 0; flex: 0 1 auto; white-space: normal; overflow-wrap: anywhere; }
-.chat-assistant { padding: 6px 10px; word-break: break-word; overflow-wrap: break-word; line-height: 1.5; background: #1d222b; border-radius: 8px; border: 0; }
+.chat-assistant { padding: 6px 10px; flex-shrink: 0; word-break: break-word; overflow-wrap: break-word; line-height: 1.5; background: #1d222b; border-radius: 8px; border: 0; }
 /* Consecutive assistant.text events are one visual answer. The old per-event
    margins exposed the blue chat backdrop as horizontal separator lines, and
    the per-card left border made every streamed text segment look like a new
