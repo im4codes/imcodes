@@ -5569,7 +5569,7 @@ describe('handleWebCommand transport queue behavior', () => {
     }));
   });
 
-  it('advertises Flash High as the passive Antigravity default without launching a provider', async () => {
+  it('advertises Helium High as the passive Antigravity default without launching a provider', async () => {
     getProviderMock.mockReturnValue(undefined);
     handleWebCommand({ type: 'transport.list_models', agentType: AGY_SDK_PROVIDER_ID, requestId: 'passive-agy-default' }, serverLink as any);
     await waitForAsync(() => serverLink.send.mock.calls.some((call) => (
@@ -5580,8 +5580,8 @@ describe('handleWebCommand transport queue behavior', () => {
       type: 'transport.models_response',
       agentType: AGY_SDK_PROVIDER_ID,
       requestId: 'passive-agy-default',
-      defaultModel: 'gemini-4-hydrogen-high',
-      models: expect.arrayContaining([expect.objectContaining({ id: 'gemini-4-hydrogen-high' })]),
+      defaultModel: 'gemini-helium-high',
+      models: expect.arrayContaining([expect.objectContaining({ id: 'gemini-helium-high' })]),
     }));
   });
 

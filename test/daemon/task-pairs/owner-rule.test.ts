@@ -311,9 +311,9 @@ describe('owner rule: scheduler wires an explicit executormodel=/auditormodel= t
 
 describe('requested bare backend provisioning', () => {
   it.each([
-    ['agy', 'agy-sdk', 'google', 'gemini-4-hydrogen-high'],
-    ['agy-sdk', 'agy-sdk', 'google', 'gemini-4-hydrogen-high'],
-    [' AGY-SDK ', 'agy-sdk', 'google', 'gemini-4-hydrogen-high'],
+    ['agy', 'agy-sdk', 'google', 'gemini-helium-high'],
+    ['agy-sdk', 'agy-sdk', 'google', 'gemini-helium-high'],
+    [' AGY-SDK ', 'agy-sdk', 'google', 'gemini-helium-high'],
     ['codex', 'codex-sdk', 'openai', 'gpt-6-sol'],
     ['codex-sdk', 'codex-sdk', 'openai', 'gpt-6-sol'],
     [' CODEX-SDK ', 'codex-sdk', 'openai', 'gpt-6-sol'],

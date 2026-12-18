@@ -88,6 +88,10 @@ export const PROVIDER_QUOTA_GROUP_LABEL = {
 
 /** Canonical static/fallback models for `agy-sdk` used when CLI probe is pending or unauthenticated. */
 export const AGY_FALLBACK_MODEL_IDS = [
+  'gemini-helium-high',
+  'gemini-helium-xhigh',
+  'gemini-helium-medium',
+  'gemini-helium-low',
   'gemini-4-hydrogen-high',
   'gemini-4-hydrogen-medium',
   'gemini-4-hydrogen-low',
@@ -112,19 +116,19 @@ export const AGY_FALLBACK_MODEL_IDS = [
   'gpt-oss-120b-medium',
 ] as const;
 
-export const AGY_DEFAULT_MODEL_ID = 'gemini-4-hydrogen-high' as const;
+export const AGY_DEFAULT_MODEL_ID = 'gemini-helium-high' as const;
 
 /**
- * True when `model` is an Antigravity/AGY model (gemini-4-hydrogen-*, gemini-3.8-flash-*, gemini-4-argon-*, gemini-4-carbon-*,
+ * True when `model` is an Antigravity/AGY model (gemini-helium-*, gemini-4-hydrogen-*, gemini-3.8-flash-*, gemini-4-argon-*, gemini-4-carbon-*,
  * or an explicit agy fallback/alias model id).
  */
 export function isAgyModelId(model: string | null | undefined): boolean {
   const trimmed = model?.trim().toLowerCase();
   if (!trimmed) return false;
   if (trimmed === 'agy' || trimmed === AGY_SDK_PROVIDER_ID) return true;
-  if (/^gemini-(?:4-hydrogen|4-argon|4-carbon|4-neon|3\.8-flash)(?:-(?:high|medium|low))?$/i.test(trimmed)) return true;
+  if (/^gemini-(?:helium|4-hydrogen|4-argon|4-carbon|4-neon|3\.8-flash)(?:-(?:xhigh|high|medium|low))?$/i.test(trimmed)) return true;
   if (/^gemini-(?:4|3\.8)(?:$|[-_.])/i.test(trimmed)) return true;
-  if (/^gemini-(?:flash|argon|hydrogen|carbon|neon)(?:$|[-_.])/i.test(trimmed)) return true;
+  if (/^gemini-(?:flash|argon|hydrogen|carbon|neon|helium)(?:$|[-_.])/i.test(trimmed)) return true;
   return false;
 }
 
@@ -141,6 +145,11 @@ export function normalizeAgyModelId(rawModel?: string | null): string | undefine
   if (!trimmed) return undefined;
   const lower = trimmed.toLowerCase();
   if (lower === 'agy' || lower === AGY_SDK_PROVIDER_ID) return undefined;
+
+  const heliumDisplay = /^gemini(?:\s+4)?\s+helium(?:\s*\((low|medium|high|xhigh)\))?$/i.exec(trimmed);
+  if (heliumDisplay) {
+    return `gemini-helium-${(heliumDisplay[1] ?? 'high').toLowerCase()}`;
+  }
 
   const gemini4Display = /^gemini\s+4\s+(hydrogen|carbon|argon|neon)(?:\s*\((low|medium|high)\))?$/i.exec(trimmed);
   if (gemini4Display) {
@@ -160,6 +169,11 @@ export function normalizeAgyModelId(rawModel?: string | null): string | undefine
   const gptOss = /^gpt[-\s]?oss[-\s]?120b(?:\s*\((low|medium|high)\)|-(low|medium|high))?$/i.exec(trimmed);
   if (gptOss) {
     return `gpt-oss-120b-${(gptOss[1] ?? gptOss[2] ?? 'medium').toLowerCase()}`;
+  }
+
+  const heliumCanonical = /^(gemini-helium)(?:-(low|medium|high|xhigh))?$/i.exec(trimmed);
+  if (heliumCanonical) {
+    return `${heliumCanonical[1]!.toLowerCase()}-${(heliumCanonical[2] ?? 'high').toLowerCase()}`;
   }
 
   const canonical = /^(gemini-4-(?:hydrogen|carbon|argon|neon)|gemini-3\.8-flash|claude-(?:opus|sonnet)-5-5)(?:-(low|medium|high))?$/i.exec(trimmed);

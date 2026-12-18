@@ -17,7 +17,7 @@ const models = scenario === 'legacy-flash-default'
       currentModelId: 'gemini-3.8-flash-high',
       availableModels: [
         { modelId: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash (High)' },
-        { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
+        { modelId: 'gemini-helium-high', name: 'Gemini Helium (High)' },
       ],
     }
   : (scenario === 'upstream-carbon-default' || scenario === 'resume-empty-metadata')
@@ -25,7 +25,7 @@ const models = scenario === 'legacy-flash-default'
         currentModelId: 'gemini-4-carbon-medium',
         availableModels: [
           { modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
-          { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
+          { modelId: 'gemini-helium-high', name: 'Gemini Helium (High)' },
           { modelId: 'gemini-4-argon-high', name: 'Gemini 4 Argon (High)' },
         ],
       }

@@ -1357,8 +1357,8 @@ describe('StartSubSessionDialog', () => {
     render(<StartSubSessionDialog ws={Object.assign(makeWs(), { connected: false }) as any} defaultCwd="/tmp" isProviderConnected={() => false} getRemoteSessions={() => []} refreshSessions={vi.fn()} onStart={vi.fn()} onClose={vi.fn()} />);
     fireEvent.click(screen.getByRole('button', { name: /agy_sdk/i }));
     const select = document.getElementById('sub-session-model-agy-sdk') as HTMLSelectElement;
-    await waitFor(() => expect(screen.getByRole('option', { name: 'gemini-4-hydrogen-high' })).toBeDefined());
-    expect(select.value).toBe('gemini-4-hydrogen-high');
+    await waitFor(() => expect(screen.getByRole('option', { name: 'gemini-helium-high' })).toBeDefined());
+    expect(select.value).toBe('gemini-helium-high');
   });
 
   it('replaces Antigravity sub-session fallback options with the refreshed catalog', async () => {
@@ -1422,7 +1422,7 @@ describe('StartSubSessionDialog', () => {
     });
   });
 
-  it('defaults agy-sdk sub-sessions to gemini-4-hydrogen-high over upstream carbon-medium and remembers user-selected AGY models on reopen', async () => {
+  it('defaults agy-sdk sub-sessions to gemini-helium-high over upstream carbon-medium and remembers user-selected AGY models on reopen', async () => {
     const handlers = new Set<(message: unknown) => void>();
     const ws1 = {
       ...makeWs(),
@@ -1453,7 +1453,7 @@ describe('StartSubSessionDialog', () => {
       requestId: req1?.requestId,
       models: [
         { id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
-        { id: AGY_DEFAULT_MODEL_ID, name: 'Gemini 4 Hydrogen (High)' },
+        { id: AGY_DEFAULT_MODEL_ID, name: 'Gemini Helium (High)' },
         { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
       ],
       defaultModel: 'gemini-4-carbon-medium',

@@ -1502,13 +1502,13 @@ describe('NewSessionDialog', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('grok_prerequisite_error');
   });
 
-  it('keeps Antigravity options and Hydrogen High default available offline', async () => {
+  it('keeps Antigravity options and Helium High default available offline', async () => {
     const ws = Object.assign(makeWs(), { connected: false });
     render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
     selectAgent(AGY_SDK_PROVIDER_ID);
-    expect(await screen.findByRole('option', { name: 'gemini-4-hydrogen-high' })).toBeDefined();
-    const option = screen.getByRole('option', { name: 'gemini-4-hydrogen-high' });
-    expect((option.parentElement as HTMLSelectElement).value).toBe('gemini-4-hydrogen-high');
+    expect(await screen.findByRole('option', { name: 'gemini-helium-high' })).toBeDefined();
+    const option = screen.getByRole('option', { name: 'gemini-helium-high' });
+    expect((option.parentElement as HTMLSelectElement).value).toBe('gemini-helium-high');
   });
 
   it('uses dynamically discovered agy-sdk models when starting a session', async () => {
@@ -1548,7 +1548,7 @@ describe('NewSessionDialog', () => {
     expect(localStorage.getItem('imcodes-agy-model')).toBe('gemini-2.5-pro');
   });
 
-  it('defaults agy-sdk to gemini-4-hydrogen-high over upstream carbon-medium when no preference exists, then remembers user-selected AGY models on reopen', async () => {
+  it('defaults agy-sdk to gemini-helium-high over upstream carbon-medium when no preference exists, then remembers user-selected AGY models on reopen', async () => {
     const ws1 = makeWs();
     const first = render(<NewSessionDialog ws={ws1 as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
 
@@ -1565,7 +1565,7 @@ describe('NewSessionDialog', () => {
       requestId: req1?.requestId,
       models: [
         { id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
-        { id: AGY_DEFAULT_MODEL_ID, name: 'Gemini 4 Hydrogen (High)' },
+        { id: AGY_DEFAULT_MODEL_ID, name: 'Gemini Helium (High)' },
         { id: 'gemini-4-argon-high', name: 'Gemini 4 Argon (High)' },
       ],
       defaultModel: 'gemini-4-carbon-medium',

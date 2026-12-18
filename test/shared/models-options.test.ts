@@ -70,6 +70,12 @@ describe('provider model classification', () => {
     expect(isAgyModelId(model)).toBe(true);
     expect(isAgyModelId(`gemini-carbon-${tier}`)).toBe(true);
   });
+  it.each(['xhigh', 'high', 'medium', 'low'])('includes Helium %s in both AGY catalogs', (tier) => {
+    const model = `gemini-helium-${tier}`;
+    expect(AGY_MODEL_IDS).toContain(model);
+    expect(AGY_FALLBACK_MODEL_IDS).toContain(model);
+    expect(isAgyModelId(model)).toBe(true);
+  });
 });
 
 describe('selectLatestCodexSolModel and resolveCodexAutoDefaultModel', () => {

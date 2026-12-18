@@ -45,7 +45,7 @@ const args = process.argv.slice(2);
 if (args.includes('/usage')) process.exit(0);
 if (process.env.FAKE_AGY_ARGS_FILE) fs.appendFileSync(process.env.FAKE_AGY_ARGS_FILE, JSON.stringify(args) + '\\n');
 if (args[0] === 'models') {
-  process.stdout.write('Fetching available models...\\nclaude-sonnet-5-5-low\\tClaude Sonnet 5.5 (Low)\\ngemini-4-hydrogen-high\\tGemini 4 Hydrogen (High)\\n');
+  process.stdout.write('Fetching available models...\\nclaude-sonnet-5-5-low\\tClaude Sonnet 5.5 (Low)\\ngemini-helium-high\\tGemini Helium (High)\\n');
   process.exit(0);
 }
 if (args[0] === '--help') { process.stdout.write('Usage of agy:\\n'); process.exit(0); }
@@ -245,14 +245,14 @@ describe('agy-sdk helpers', () => {
     ]);
   });
 
-  it('defaults fresh and resumed launch argv to Hydrogen High and overrides settings.json in memory without overwriting explicit models', () => {
+  it('defaults fresh and resumed launch argv to Helium High and overrides settings.json in memory without overwriting explicit models', () => {
     for (const opts of [{}, { model: '' }, { model: 'agy-sdk' }, { conversationId: 'persisted-1' }]) {
       const args = buildAgyArgs(opts);
-      expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2)).toEqual(['--model', 'gemini-4-hydrogen-high']);
+      expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2)).toEqual(['--model', 'gemini-helium-high']);
       expect(args.slice(args.indexOf('--effort'), args.indexOf('--effort') + 2)).toEqual(['--effort', 'high']);
       expect(args.slice(args.indexOf('--settings'), args.indexOf('--settings') + 2)).toEqual([
         '--settings',
-        JSON.stringify({ model: 'gemini-4-hydrogen-high' }),
+        JSON.stringify({ model: 'gemini-helium-high' }),
       ]);
       expect(JSON.parse(args[args.indexOf('--settings') + 1])).not.toHaveProperty('effort');
       expect(args.at(-1)).toBe(AGY_CLI_FLAG.PRINT_STDIN);
@@ -280,7 +280,16 @@ describe('agy-sdk helpers', () => {
     }
   });
 
-  it('normalizes AGY display names, bare families, neon tiers, and backend placeholders without touching custom ids', () => {
+  it('normalizes AGY display names, bare families, helium/neon tiers, and backend placeholders without touching custom ids', () => {
+    expect(AGY_FALLBACK_MODEL_IDS).toContain('gemini-helium-high');
+    expect(AGY_FALLBACK_MODEL_IDS).toContain('gemini-helium-xhigh');
+    expect(AGY_FALLBACK_MODEL_IDS).toContain('gemini-helium-medium');
+    expect(AGY_FALLBACK_MODEL_IDS).toContain('gemini-helium-low');
+    expect(isAgyModelId('gemini-helium-high')).toBe(true);
+    expect(isAgyModelId('gemini-helium-xhigh')).toBe(true);
+    expect(isAgyModelId('gemini-helium-medium')).toBe(true);
+    expect(isAgyModelId('gemini-helium-low')).toBe(true);
+    expect(isAgyModelId('gemini-helium')).toBe(true);
     expect(AGY_FALLBACK_MODEL_IDS).toContain('gemini-4-neon-high');
     expect(AGY_FALLBACK_MODEL_IDS).toContain('gemini-4-neon-medium');
     expect(AGY_FALLBACK_MODEL_IDS).toContain('gemini-4-neon-low');
@@ -292,8 +301,19 @@ describe('agy-sdk helpers', () => {
     expect(normalizeAgyModelId('agy')).toBeUndefined();
     expect(normalizeAgyModelId('agy-sdk')).toBeUndefined();
     expect(normalizeAgyModelId(' AGY-SDK ')).toBeUndefined();
-    expect(resolveEffectiveAgyModelId('agy-sdk')).toBe('gemini-4-hydrogen-high');
+    expect(resolveEffectiveAgyModelId('agy')).toBe('gemini-helium-high');
+    expect(resolveEffectiveAgyModelId('agy-sdk')).toBe('gemini-helium-high');
 
+    expect(normalizeAgyModelId('Gemini Helium (High)')).toBe('gemini-helium-high');
+    expect(normalizeAgyModelId('Gemini Helium (XHigh)')).toBe('gemini-helium-xhigh');
+    expect(normalizeAgyModelId('Gemini Helium (Medium)')).toBe('gemini-helium-medium');
+    expect(normalizeAgyModelId('Gemini Helium (Low)')).toBe('gemini-helium-low');
+    expect(normalizeAgyModelId('Gemini Helium')).toBe('gemini-helium-high');
+    expect(normalizeAgyModelId('Gemini 4 Helium (XHigh)')).toBe('gemini-helium-xhigh');
+    expect(normalizeAgyModelId('gemini-helium')).toBe('gemini-helium-high');
+    expect(normalizeAgyModelId('gemini-helium-xhigh')).toBe('gemini-helium-xhigh');
+    expect(normalizeAgyModelId('gemini-helium-medium')).toBe('gemini-helium-medium');
+    expect(normalizeAgyModelId('gemini-helium-low')).toBe('gemini-helium-low');
     expect(normalizeAgyModelId('Gemini 4 Hydrogen (Medium)')).toBe('gemini-4-hydrogen-medium');
     expect(normalizeAgyModelId('Gemini 4 Hydrogen')).toBe('gemini-4-hydrogen-high');
     expect(normalizeAgyModelId('Gemini 4 Neon (Low)')).toBe('gemini-4-neon-low');
@@ -316,6 +336,10 @@ describe('agy-sdk helpers', () => {
 
   it('sanitizes foreign SDK models while preserving valid AGY models and test stubs', () => {
     for (const valid of [
+      'gemini-helium-high',
+      'gemini-helium-xhigh',
+      'gemini-helium-medium',
+      'gemini-helium-low',
       'gemini-4-hydrogen-high',
       'gemini-4-neon-high',
       'gemini-4-carbon-medium',
@@ -624,7 +648,7 @@ describe('AgySdkProvider (fake agy process)', () => {
     expect(infos.some(([, i]) => typeof i.resumeId === 'string' && i.resumeId.startsWith('conv-'))).toBe(true);
     expect(launches()[0]).toContain('--dangerously-skip-permissions');
     const args = launches()[0];
-    expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2)).toEqual(['--model', 'gemini-4-hydrogen-high']);
+    expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2)).toEqual(['--model', 'gemini-helium-high']);
     expect(launches()[0]).not.toContain('--conversation');
   });
 
@@ -1107,11 +1131,11 @@ describe('AgySdkProvider (fake agy process)', () => {
     await waitFor(() => completes.length === 1);
 
     const first = launches()[0];
-    expect(first.slice(first.indexOf('--model'), first.indexOf('--model') + 2)).toEqual(['--model', 'gemini-4-hydrogen-high']);
+    expect(first.slice(first.indexOf('--model'), first.indexOf('--model') + 2)).toEqual(['--model', 'gemini-helium-high']);
     expect(first.slice(first.indexOf('--effort'), first.indexOf('--effort') + 2)).toEqual(['--effort', 'high']);
     expect(first.slice(first.indexOf('--settings'), first.indexOf('--settings') + 2)).toEqual([
       '--settings',
-      JSON.stringify({ model: 'gemini-4-hydrogen-high' }),
+      JSON.stringify({ model: 'gemini-helium-high' }),
     ]);
 
     // Bare backend name in setSessionAgentId is ignored; display name normalizes cleanly
@@ -1133,8 +1157,8 @@ describe('AgySdkProvider (fake agy process)', () => {
   it('lists models from `agy models` with caching', async () => {
     const first = await provider.listModels();
     expect(first.isAuthenticated).toBe(true);
-    expect(first.models.map((m) => m.id)).toEqual(['claude-sonnet-5-5-low', 'gemini-4-hydrogen-high']);
-    expect(first.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(first.models.map((m) => m.id)).toEqual(['claude-sonnet-5-5-low', 'gemini-helium-high']);
+    expect(first.defaultModel).toBe('gemini-helium-high');
     await provider.listModels();
     const modelProbes = readFileSync(argsFile, 'utf8').trim().split('\n').filter((l) => l.includes('"models"'));
     expect(modelProbes).toHaveLength(1);
@@ -1143,7 +1167,7 @@ describe('AgySdkProvider (fake agy process)', () => {
   });
 
   it('uses an advertised model as the catalog fallback when the preferred model is unavailable', async () => {
-    writeFileSync(path.join(dir, 'agy'), FAKE_AGY.replaceAll('gemini-4-hydrogen-high', 'gemini-4-argon-medium'));
+    writeFileSync(path.join(dir, 'agy'), FAKE_AGY.replaceAll('gemini-helium-high', 'gemini-4-argon-medium'));
     const list = await provider.listModels(true);
     expect(list.defaultModel).toBe('claude-sonnet-5-5-low');
     expect(list.models.map((model) => model.id)).toContain(list.defaultModel);
@@ -1207,7 +1231,7 @@ describe('AgySdkProvider (fake agy process)', () => {
         active: true,
         terminal: false,
         backgrounded: true,
-        model: 'gemini-4-hydrogen-high',
+        model: 'gemini-helium-high',
       },
     });
   });

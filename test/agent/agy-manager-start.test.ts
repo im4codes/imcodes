@@ -486,7 +486,7 @@ describe('AG provider-switch failure recovery', () => {
     const defaultName = names[0];
     const customName = names[1];
 
-    // 1. Fresh AGY launch without requestedModel keeps requestedModel undefined and confirms gemini-4-hydrogen-high on turn 1.
+    // 1. Fresh AGY launch without requestedModel keeps requestedModel undefined and confirms gemini-helium-high on turn 1.
     await launchTransportSession({
       name: defaultName,
       projectName: 'realproj',
@@ -502,8 +502,8 @@ describe('AG provider-switch failure recovery', () => {
     expect(defaultNativeId).toBeTruthy();
     expect(store.getSession(defaultName)).toMatchObject({
       requestedModel: undefined,
-      activeModel: 'gemini-4-hydrogen-high',
-      modelDisplay: 'gemini-4-hydrogen-high',
+      activeModel: 'gemini-helium-high',
+      modelDisplay: 'gemini-helium-high',
     });
 
     // 2. Custom AGY launch with user-selected gemini-4-argon-high.
@@ -556,8 +556,8 @@ describe('AG provider-switch failure recovery', () => {
     }]);
     expect(store.getSession(defaultName)?.requestedModel).toBeUndefined();
     expect(store.getSession(defaultName)).toMatchObject({
-      activeModel: 'gemini-4-hydrogen-high',
-      modelDisplay: 'gemini-4-hydrogen-high',
+      activeModel: 'gemini-helium-high',
+      modelDisplay: 'gemini-helium-high',
     });
     expect(store.getSession(customName)).toMatchObject({
       requestedModel: 'gemini-4-argon-high',
@@ -565,7 +565,7 @@ describe('AG provider-switch failure recovery', () => {
       modelDisplay: 'gemini-4-argon-high',
     });
 
-    // Full runtime restore across daemon restart replays gemini-4-hydrogen-high (for default)
+    // Full runtime restore across daemon restart replays gemini-helium-high (for default)
     // and gemini-4-argon-high (for user-chosen) onto new ACP processes.
     await restoreTransportSessions(AGY_SDK_PROVIDER_ID, { interSessionDelayMs: 0 });
     await send(defaultName, 'after restart default');
@@ -574,8 +574,8 @@ describe('AG provider-switch failure recovery', () => {
     expect(store.getSession(defaultName)?.requestedModel).toBeUndefined();
     expect(store.getSession(defaultName)).toMatchObject({
       providerResumeId: defaultNativeId,
-      activeModel: 'gemini-4-hydrogen-high',
-      modelDisplay: 'gemini-4-hydrogen-high',
+      activeModel: 'gemini-helium-high',
+      modelDisplay: 'gemini-helium-high',
     });
     expect(store.getSession(customName)).toMatchObject({
       providerResumeId: customNativeId,
@@ -640,8 +640,8 @@ describe('AG provider-switch failure recovery', () => {
       .map((row) => ({ sessionId: row.params.sessionId, modelId: row.params.modelId }));
     expect(setModels.some((call) => call.modelId === 'gemini-4-carbon-medium')).toBe(false);
     expect(setModels.filter((call) => call.sessionId === defaultNativeId).map((c) => c.modelId)).toEqual([
-      'gemini-4-hydrogen-high',
-      'gemini-4-hydrogen-high',
+      'gemini-helium-high',
+      'gemini-helium-high',
     ]);
     expect(setModels.filter((call) => call.sessionId === customNativeId).map((c) => c.modelId)).toEqual([
       'gemini-4-argon-high',
@@ -700,11 +700,11 @@ describe('AG provider-switch failure recovery', () => {
       await send(displaySubName, 'turn-1-neon');
       const displaySubNativeId = store.getSession(displaySubName)!.providerResumeId!;
 
-      // Initial launch already normalized requestedModel & forced gemini-4-hydrogen-high for agy-sdk
+      // Initial launch already normalized requestedModel & forced gemini-helium-high for agy-sdk
       expect(store.getSession(pollutedName)?.requestedModel).toBeUndefined();
       expect(store.getSession(pollutedName)).toMatchObject({
-        activeModel: 'gemini-4-hydrogen-high',
-        modelDisplay: 'gemini-4-hydrogen-high',
+        activeModel: 'gemini-helium-high',
+        modelDisplay: 'gemini-helium-high',
       });
       expect(store.getSession(explicitMediumName)).toMatchObject({
         requestedModel: 'gemini-4-hydrogen-medium',
@@ -759,8 +759,8 @@ describe('AG provider-switch failure recovery', () => {
 
       expect(store.getSession(pollutedName)?.requestedModel).toBeUndefined();
       expect(store.getSession(pollutedName)).toMatchObject({
-        activeModel: 'gemini-4-hydrogen-high',
-        modelDisplay: 'gemini-4-hydrogen-high',
+        activeModel: 'gemini-helium-high',
+        modelDisplay: 'gemini-helium-high',
       });
       expect(store.getSession(explicitMediumName)).toMatchObject({
         requestedModel: 'gemini-4-hydrogen-medium',
@@ -769,8 +769,8 @@ describe('AG provider-switch failure recovery', () => {
       });
       expect(store.getSession(displaySubName)?.requestedModel).toBeUndefined();
       expect(store.getSession(displaySubName)).toMatchObject({
-        activeModel: 'gemini-4-hydrogen-high',
-        modelDisplay: 'gemini-4-hydrogen-high',
+        activeModel: 'gemini-helium-high',
+        modelDisplay: 'gemini-helium-high',
       });
 
       await restoreTransportSessions(AGY_SDK_PROVIDER_ID, { interSessionDelayMs: 0 });
@@ -783,8 +783,8 @@ describe('AG provider-switch failure recovery', () => {
         .map((row) => ({ sessionId: row.params.sessionId, modelId: row.params.modelId }));
       expect(setModels.some((c) => c.modelId === 'agy-sdk')).toBe(false);
       expect(setModels.filter((c) => c.sessionId === pollutedNativeId).map((c) => c.modelId)).toEqual([
-        'gemini-4-hydrogen-high',
-        'gemini-4-hydrogen-high',
+        'gemini-helium-high',
+        'gemini-helium-high',
       ]);
       expect(setModels.filter((c) => c.sessionId === explicitMediumNativeId).map((c) => c.modelId)).toEqual([
         'gemini-4-hydrogen-medium',
@@ -792,7 +792,7 @@ describe('AG provider-switch failure recovery', () => {
       ]);
       expect(setModels.filter((c) => c.sessionId === displaySubNativeId).map((c) => c.modelId)).toEqual([
         'gemini-4-neon-medium',
-        'gemini-4-hydrogen-high',
+        'gemini-helium-high',
       ]);
     } finally {
       await stopTransportRuntimeSession(displaySubName).catch(() => {});
@@ -829,7 +829,7 @@ describe('AG provider-switch failure recovery', () => {
     expect(store.getSession(name)?.requestedModel).toBeUndefined();
     expect(store.getSession(name)?.activeModel).toBeUndefined();
     await send(name, 'after-cross-sdk-switch');
-    expect(store.getSession(name)?.activeModel).toBe('gemini-4-hydrogen-high');
+    expect(store.getSession(name)?.activeModel).toBe('gemini-helium-high');
 
     const switchedNativeId = store.getSession(name)!.providerResumeId!;
     expect(rows().filter((row) => row.method === 'session/set_model' && row.params.modelId === 'gpt-6-sol')).toHaveLength(0);
@@ -845,11 +845,11 @@ describe('AG provider-switch failure recovery', () => {
     });
     await restoreTransportSessions(AGY_SDK_PROVIDER_ID, { sessionName: name, interSessionDelayMs: 0 });
     expect(store.getSession(name)?.requestedModel).toBeUndefined();
-    expect(store.getSession(name)?.activeModel).toBe('gemini-4-hydrogen-high');
+    expect(store.getSession(name)?.activeModel).toBe('gemini-helium-high');
     await send(name, 'after-healed-restore');
     const restoredModels = rows()
       .filter((row) => row.method === 'session/set_model' && row.params.sessionId === switchedNativeId)
       .map((row) => row.params.modelId);
-    expect(restoredModels).toEqual(['gemini-4-hydrogen-high', 'gemini-4-hydrogen-high']);
+    expect(restoredModels).toEqual(['gemini-helium-high', 'gemini-helium-high']);
   });
 });

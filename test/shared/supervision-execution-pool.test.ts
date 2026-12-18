@@ -641,7 +641,7 @@ describe('automatic supervision execution-pool gate', () => {
 
 describe('bare backend model normalization', () => {
   it.each(['agy', 'agy-sdk', ' AGY-SDK ', 'AGY'])('normalizes AGY alias %s', (model) => {
-    expect(normalizeSupervisionExecutionModel('agy-sdk', model)).toBe('gemini-4-hydrogen-high');
+    expect(normalizeSupervisionExecutionModel('agy-sdk', model)).toBe('gemini-helium-high');
   });
   it.each(['codex', 'codex-sdk', ' CODEX-SDK ', 'CODEX'])('normalizes Codex alias %s', (model) => {
     for (const agentType of ['codex-sdk', 'codex']) {
@@ -658,7 +658,7 @@ describe('bare backend model normalization', () => {
     expect(normalizeSupervisionExecutionModel('agy-sdk', 'codex-sdk')).toBe('codex-sdk');
   });
   it.each([
-    ['agy-sdk', 'google', 'agy-sdk', 'gemini-4-hydrogen-high'],
+    ['agy-sdk', 'google', 'agy-sdk', 'gemini-helium-high'],
     ['codex-sdk', 'openai', 'codex-sdk', 'gpt-6-sol'],
   ])('canonicalizes persisted %s configs and capability ids', (agentType, providerFamily, model, expected) => {
     const config = normalizeSupervisionExecutionConfig({

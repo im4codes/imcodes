@@ -183,7 +183,7 @@ function normalizeCatalog(entry: CachedTransportModelCatalog | null | undefined,
     ...(typeof entry.isAuthenticated === 'boolean' ? { isAuthenticated: entry.isAuthenticated } : {}),
     // Lock AGY's default model to AGY_DEFAULT_MODEL_ID whenever it is present in
     // the catalog so an upstream currentModelId (e.g. gemini-4-carbon-medium)
-    // can never steer new sessions away from gemini-4-hydrogen-high.
+    // can never steer new sessions away from gemini-helium-high.
     ...(agentType === AGY_SDK_PROVIDER_ID
       && models.some((model) => model.id === AGY_DEFAULT_MODEL_ID)
       ? { defaultModel: AGY_DEFAULT_MODEL_ID }

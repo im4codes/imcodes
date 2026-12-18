@@ -855,13 +855,13 @@ describe('rebuildSubSessions — transport sessions are lazy', () => {
       name: 'deck_sub_codex_to_agy',
       agentType: 'agy-sdk',
       requestedModel: undefined,
-      activeModel: 'gemini-4-hydrogen-high',
+      activeModel: 'gemini-helium-high',
     });
     expect(calls[1]).toMatchObject({
       name: 'deck_sub_explicit_foreign_to_agy',
       agentType: 'agy-sdk',
       requestedModel: undefined,
-      activeModel: 'gemini-4-hydrogen-high',
+      activeModel: 'gemini-helium-high',
     });
     expect(calls[2]).toMatchObject({
       name: 'deck_sub_valid_agy',

@@ -951,7 +951,7 @@ describe('AG native ACP', () => {
     expect((await requests()).filter(row => row.method === 'session/set_model').map(row => row.params.modelId)).toEqual(['gemini-3.8-flash-low', 'gemini-3.8-flash-high', 'gemini-4-carbon-medium']);
   });
 
-  it('defaults new sessions without agentId and cached listModels defaultModel to gemini-4-hydrogen-high when supported', async () => {
+  it('defaults new sessions without agentId and cached listModels defaultModel to gemini-helium-high when supported', async () => {
     const { provider, requests } = await setup('legacy-flash-default');
     const id = 'deck_test_agy_acp_default';
     const done = vi.fn();
@@ -959,29 +959,29 @@ describe('AG native ACP', () => {
     await provider.createSession({ sessionKey: id, sessionName: id, cwd: process.cwd(), fresh: true });
     await provider.send(id, 'hello');
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1), { timeout: 5000 });
-    expect(done.mock.calls[0]?.[1].metadata.model).toBe('gemini-4-hydrogen-high');
-    expect((await requests()).filter(row => row.method === 'session/set_model').map(row => row.params.modelId)).toEqual(['gemini-4-hydrogen-high']);
-    expect((await provider.listModels()).defaultModel).toBe('gemini-4-hydrogen-high');
-    expect(provider.getCachedModels()?.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(done.mock.calls[0]?.[1].metadata.model).toBe('gemini-helium-high');
+    expect((await requests()).filter(row => row.method === 'session/set_model').map(row => row.params.modelId)).toEqual(['gemini-helium-high']);
+    expect((await provider.listModels()).defaultModel).toBe('gemini-helium-high');
+    expect(provider.getCachedModels()?.defaultModel).toBe('gemini-helium-high');
 
-    // Resumed native session without explicit agentId ALSO locks to gemini-4-hydrogen-high
+    // Resumed native session without explicit agentId ALSO locks to gemini-helium-high
     // rather than adopting upstream's unpersisted default currentModelId.
     const resumedId = 'deck_test_agy_acp_resumed';
     await provider.createSession({ sessionKey: resumedId, sessionName: resumedId, cwd: process.cwd(), resumeId: 'owned-native' });
     await provider.send(resumedId, 'resumed turn');
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(2), { timeout: 5000 });
-    expect(done.mock.calls[1]?.[1].metadata.model).toBe('gemini-4-hydrogen-high');
-    expect((await requests()).filter(row => row.method === 'session/set_model').map(row => row.params.modelId)).toEqual(['gemini-4-hydrogen-high', 'gemini-4-hydrogen-high']);
+    expect(done.mock.calls[1]?.[1].metadata.model).toBe('gemini-helium-high');
+    expect((await requests()).filter(row => row.method === 'session/set_model').map(row => row.params.modelId)).toEqual(['gemini-helium-high', 'gemini-helium-high']);
   });
 
   it('locks both newSession and resumeSession against upstream gemini-4-carbon-medium while honoring explicit agentId and fallback listModels', async () => {
     const { provider, requests } = await setup('upstream-carbon-default');
-    // Before any ACP session loads, listModels falls back to static AGY models + gemini-4-hydrogen-high default.
+    // Before any ACP session loads, listModels falls back to static AGY models + gemini-helium-high default.
     expect(provider.getCachedModels()).toBeNull();
     const preloaded = await provider.listModels();
-    expect(preloaded.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(preloaded.defaultModel).toBe('gemini-helium-high');
     expect(preloaded.isAuthenticated).toBe(true);
-    expect(preloaded.models.some(m => m.id === 'gemini-4-hydrogen-high')).toBe(true);
+    expect(preloaded.models.some(m => m.id === 'gemini-helium-high')).toBe(true);
 
     const emittedModels: Array<[string, string]> = [];
     const done = vi.fn();
@@ -990,15 +990,15 @@ describe('AG native ACP', () => {
     });
     provider.onComplete(done);
 
-    // 1) Resumed session without explicit agentId: must apply gemini-4-hydrogen-high and never emit carbon-medium.
+    // 1) Resumed session without explicit agentId: must apply gemini-helium-high and never emit carbon-medium.
     const defaultResume = 'deck_test_agy_carbon_default_resume';
     await provider.createSession({ sessionKey: defaultResume, sessionName: defaultResume, cwd: process.cwd(), resumeId: 'native-default-1' });
     expect(await provider.restoreSession(defaultResume)).toBe(true);
     await provider.send(defaultResume, 'after daemon restart');
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1), { timeout: 5000 });
-    expect(done.mock.calls[0]?.[1].metadata.model).toBe('gemini-4-hydrogen-high');
+    expect(done.mock.calls[0]?.[1].metadata.model).toBe('gemini-helium-high');
 
-    // 2) Resumed session WITH explicit user-selected model: must replay gemini-4-argon-high and never emit carbon-medium or hydrogen-high.
+    // 2) Resumed session WITH explicit user-selected model: must replay gemini-4-argon-high and never emit carbon-medium or helium-high.
     const customResume = 'deck_test_agy_carbon_custom_resume';
     await provider.createSession({ sessionKey: customResume, sessionName: customResume, cwd: process.cwd(), resumeId: 'native-custom-1', agentId: 'gemini-4-argon-high' });
     await provider.send(customResume, 'custom model turn');
@@ -1006,7 +1006,7 @@ describe('AG native ACP', () => {
     expect(done.mock.calls[1]?.[1].metadata.model).toBe('gemini-4-argon-high');
 
     expect(emittedModels.some(([, m]) => m === 'gemini-4-carbon-medium')).toBe(false);
-    expect(emittedModels.filter(([sid]) => sid === defaultResume).every(([, m]) => m === 'gemini-4-hydrogen-high')).toBe(true);
+    expect(emittedModels.filter(([sid]) => sid === defaultResume).every(([, m]) => m === 'gemini-helium-high')).toBe(true);
     expect(emittedModels.filter(([sid]) => sid === customResume).every(([, m]) => m === 'gemini-4-argon-high')).toBe(true);
 
     const setModelCalls = (await requests()).filter(row => row.method === 'session/set_model').map(row => ({
@@ -1014,19 +1014,19 @@ describe('AG native ACP', () => {
       modelId: row.params.modelId,
     }));
     expect(setModelCalls).toEqual([
-      { sessionId: 'native-default-1', modelId: 'gemini-4-hydrogen-high' },
+      { sessionId: 'native-default-1', modelId: 'gemini-helium-high' },
       { sessionId: 'native-custom-1', modelId: 'gemini-4-argon-high' },
     ]);
 
-    // 3) Cached/live listModels retains full upstream dynamic list for manual switching, with defaultModel locked to gemini-4-hydrogen-high.
+    // 3) Cached/live listModels retains full upstream dynamic list for manual switching, with defaultModel locked to gemini-helium-high.
     const postLoaded = await provider.listModels();
-    expect(postLoaded.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(postLoaded.defaultModel).toBe('gemini-helium-high');
     expect(postLoaded.models.map(m => m.id)).toEqual([
       'gemini-4-carbon-medium',
-      'gemini-4-hydrogen-high',
+      'gemini-helium-high',
       'gemini-4-argon-high',
     ]);
-    expect(provider.getCachedModels()?.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(provider.getCachedModels()?.defaultModel).toBe('gemini-helium-high');
   });
 
   it('does not submit a prompt if native model selection fails', async () => {
@@ -2909,17 +2909,17 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     const sys1 = '<imcodes-agent-identity>ID_V1</imcodes-agent-identity>';
     const sys2 = '<imcodes-agent-identity>ID_V2</imcodes-agent-identity>';
 
-    // Turn 1: initial session/new confirms default gemini-4-hydrogen-high over upstream carbon-medium.
+    // Turn 1: initial session/new confirms default gemini-helium-high over upstream carbon-medium.
     await provider.send(id, makePayload('turn-1', sys1));
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1), { timeout: 5000 });
-    expect(done.mock.calls[0]?.[1].metadata.model).toBe('gemini-4-hydrogen-high');
+    expect(done.mock.calls[0]?.[1].metadata.model).toBe('gemini-helium-high');
 
     // Turn 2: refreshSessionSystemText / updated system prompt triggers syncMetaOnLoaded session/resume
     // while state.model and state.modelRevision are unchanged.
     provider.refreshSessionSystemText(id);
     await provider.send(id, makePayload('turn-2', sys2));
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(2), { timeout: 5000 });
-    expect(done.mock.calls[1]?.[1].metadata.model).toBe('gemini-4-hydrogen-high');
+    expect(done.mock.calls[1]?.[1].metadata.model).toBe('gemini-helium-high');
 
     // Turn 3: /model switch (applySessionModel + refreshSessionSystemText, matching TransportSessionRuntime.applyAgentId)
     // followed by next turn triggering syncMetaOnLoaded session/resume.
@@ -2934,14 +2934,14 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     const reqs = await requests();
     expect(reqs.filter((r) => r.method === 'session/resume')).toHaveLength(2);
     expect(reqs.filter((r) => r.method === 'session/set_model').map((r) => r.params.modelId)).toEqual([
-      'gemini-4-hydrogen-high',
-      'gemini-4-hydrogen-high',
+      'gemini-helium-high',
+      'gemini-helium-high',
       'gemini-4-argon-high',
       'gemini-4-argon-high',
     ]);
     expect(reqs.filter((r) => r.fixture === 'completed-model').map((r) => r.model)).toEqual([
-      'gemini-4-hydrogen-high',
-      'gemini-4-hydrogen-high',
+      'gemini-helium-high',
+      'gemini-helium-high',
       'gemini-4-argon-high',
     ]);
   });
@@ -2963,27 +2963,27 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     const state = (provider as any).sessions.get(id);
     const conn = (provider as any).connectionForState(state);
     // Simulate upstream session/resume resetting native model and confirmedModel to carbon-medium
-    // while state.model remains gemini-4-hydrogen-high and state.modelRevision is unchanged.
+    // while state.model remains gemini-helium-high and state.modelRevision is unchanged.
     await (provider as any).resumeOrLoadAcpSession(id, state, conn, 'RESUMED_META');
-    expect(state.model).toBe('gemini-4-hydrogen-high');
+    expect(state.model).toBe('gemini-helium-high');
     expect(state.confirmedModel).toBe('gemini-4-carbon-medium');
 
-    expect(await provider.applySessionModel(id, 'gemini-4-hydrogen-high')).toBe(SESSION_MODEL_APPLIED.LIVE);
-    expect(state.confirmedModel).toBe('gemini-4-hydrogen-high');
+    expect(await provider.applySessionModel(id, 'gemini-helium-high')).toBe(SESSION_MODEL_APPLIED.LIVE);
+    expect(state.confirmedModel).toBe('gemini-helium-high');
 
     await provider.send(id, 'turn-2');
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(2), { timeout: 5000 });
-    expect(done.mock.calls[1]?.[1].metadata.model).toBe('gemini-4-hydrogen-high');
+    expect(done.mock.calls[1]?.[1].metadata.model).toBe('gemini-helium-high');
     expect(emittedModels).not.toContain('gemini-4-carbon-medium');
 
     const reqs = await requests();
     expect(reqs.filter((r) => r.method === 'session/set_model').map((r) => r.params.modelId)).toEqual([
-      'gemini-4-hydrogen-high',
-      'gemini-4-hydrogen-high',
+      'gemini-helium-high',
+      'gemini-helium-high',
     ]);
     expect(reqs.filter((r) => r.fixture === 'completed-model').map((r) => r.model)).toEqual([
-      'gemini-4-hydrogen-high',
-      'gemini-4-hydrogen-high',
+      'gemini-helium-high',
+      'gemini-helium-high',
     ]);
   });
 
@@ -3062,13 +3062,13 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
 
     await provider.send(id, makePayload('turn-1', '<imcodes-agent-identity>META_1</imcodes-agent-identity>'));
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1), { timeout: 5000 });
-    expect(done.mock.calls[0]?.[1].metadata.model).toBe('gemini-4-hydrogen-high');
+    expect(done.mock.calls[0]?.[1].metadata.model).toBe('gemini-helium-high');
 
     // session/resume returns {} (missing models.currentModelId): must reset confirmedModel to undefined and re-send session/set_model.
     provider.refreshSessionSystemText(id);
     await provider.send(id, makePayload('turn-2', '<imcodes-agent-identity>META_2</imcodes-agent-identity>'));
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(2), { timeout: 5000 });
-    expect(done.mock.calls[1]?.[1].metadata.model).toBe('gemini-4-hydrogen-high');
+    expect(done.mock.calls[1]?.[1].metadata.model).toBe('gemini-helium-high');
 
     // Re-calling createSession without fresh:true creates loaded:false state and must not inherit stale confirmedModel.
     await provider.createSession({ sessionKey: id, sessionName: id, cwd: process.cwd() });
@@ -3079,7 +3079,7 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
 
     await provider.send(id, makePayload('turn-3', '<imcodes-agent-identity>META_2</imcodes-agent-identity>'));
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(3), { timeout: 5000 });
-    expect(done.mock.calls[2]?.[1].metadata.model).toBe('gemini-4-hydrogen-high');
+    expect(done.mock.calls[2]?.[1].metadata.model).toBe('gemini-helium-high');
 
     // Concurrent in-flight deduplication: two simultaneous applySessionModel calls while RPC is held share 1 RPC.
     const modelHold = path.join(root, 'rpc.jsonl.model-hold');
@@ -3099,15 +3099,15 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
 
     const reqs = await requests();
     expect(reqs.filter((r) => r.method === 'session/set_model').map((r) => r.params.modelId)).toEqual([
-      'gemini-4-hydrogen-high',
-      'gemini-4-hydrogen-high',
-      'gemini-4-hydrogen-high',
+      'gemini-helium-high',
+      'gemini-helium-high',
+      'gemini-helium-high',
       'gemini-4-argon-high',
     ]);
     expect(reqs.filter((r) => r.fixture === 'completed-model').map((r) => r.model)).toEqual([
-      'gemini-4-hydrogen-high',
-      'gemini-4-hydrogen-high',
-      'gemini-4-hydrogen-high',
+      'gemini-helium-high',
+      'gemini-helium-high',
+      'gemini-helium-high',
     ]);
 
     // Shared ACP server recycle path: clears confirmedModel & modelApplyRequest and re-confirms on next turn.
@@ -3139,11 +3139,11 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
 
     await sharedProvider.send(sharedId, 'shared-2');
     await vi.waitFor(() => expect(sharedDone).toHaveBeenCalledTimes(2), { timeout: 5000 });
-    expect(sharedDone.mock.calls[1]?.[1].metadata.model).toBe('gemini-4-hydrogen-high');
+    expect(sharedDone.mock.calls[1]?.[1].metadata.model).toBe('gemini-helium-high');
     const sharedReqs = (await readFile(sharedLog, 'utf8')).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
     expect(sharedReqs.filter((r) => r.method === 'session/set_model').map((r) => r.params.modelId)).toEqual([
-      'gemini-4-hydrogen-high',
-      'gemini-4-hydrogen-high',
+      'gemini-helium-high',
+      'gemini-helium-high',
     ]);
   });
 
@@ -4891,7 +4891,7 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     });
     provider.onComplete(done);
 
-    // 1. Bare backend placeholder 'agy-sdk' falls back to AGY_DEFAULT_MODEL_ID ('gemini-4-hydrogen-high')
+    // 1. Bare backend placeholder 'agy-sdk' falls back to AGY_DEFAULT_MODEL_ID ('gemini-helium-high')
     await provider.createSession({
       sessionKey: 'deck_test_acp_norm_default',
       sessionName: 'deck_test_acp_norm_default',
@@ -4901,7 +4901,7 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     });
     await provider.send('deck_test_acp_norm_default', 'turn-1');
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1), { timeout: 5000 });
-    expect(done.mock.calls[0]?.[1].metadata.model).toBe('gemini-4-hydrogen-high');
+    expect(done.mock.calls[0]?.[1].metadata.model).toBe('gemini-helium-high');
 
     // 2. Display name normalizes to canonical slug in applySessionModel
     expect(await provider.applySessionModel('deck_test_acp_norm_default', 'Gemini 4 Hydrogen (Medium)')).toBe(SESSION_MODEL_APPLIED.LIVE);
@@ -4925,7 +4925,7 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
       .filter((r) => r.method === 'session/set_model')
       .map((r) => r.params.modelId);
     expect(setModelIds).toEqual([
-      'gemini-4-hydrogen-high',
+      'gemini-helium-high',
       'gemini-4-hydrogen-medium',
       'gemini-4-neon-high',
     ]);
@@ -7869,7 +7869,7 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     await vi.waitFor(() => expect(complete).toHaveBeenCalledTimes(1), { timeout: 5000 });
 
     const setModels = (await requests()).filter((r) => r.method === 'session/set_model').map((r) => r.params.modelId);
-    expect(setModels).toEqual(['gemini-4-hydrogen-high']);
+    expect(setModels).toEqual(['gemini-helium-high']);
     await expect(provider.applySessionModel(id, 'invalid')).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.CONFIG_ERROR });
   });
 

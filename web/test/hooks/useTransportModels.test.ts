@@ -78,7 +78,7 @@ describe('useTransportModels caching and fallbacks', () => {
     expect(fallback).not.toBeNull();
     expect(fallback?.models.length).toBeGreaterThan(0);
     expect(fallback?.models.map((m) => m.id)).toContain('gemini-4-argon-medium');
-    expect(fallback?.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(fallback?.defaultModel).toBe('gemini-helium-high');
   });
 
   it('provides static fallback models and defaultModel opus[1M] for claude-code-sdk', () => {
@@ -91,7 +91,7 @@ describe('useTransportModels caching and fallbacks', () => {
   it('initializes useTransportModels with static fallback for AGY so initial state is never empty', () => {
     const { result } = renderHook(() => useTransportModels(null, AGY_SDK_PROVIDER_ID));
     expect(result.current.models.length).toBeGreaterThan(0);
-    expect(result.current.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(result.current.defaultModel).toBe('gemini-helium-high');
     expect(result.current.models.map((m) => m.id)).toContain('gemini-4-argon-medium');
   });
 
@@ -169,7 +169,7 @@ describe('useTransportModels caching and fallbacks', () => {
     const { result } = renderHook(() => useTransportModels(null, AGY_SDK_PROVIDER_ID));
     act(() => result.current.refresh());
     expect(result.current.models.length).toBeGreaterThan(0);
-    expect(result.current.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(result.current.defaultModel).toBe('gemini-helium-high');
     expect(result.current.loading).toBe(false);
   });
 
@@ -178,7 +178,7 @@ describe('useTransportModels caching and fallbacks', () => {
     expect(result.current.models).toEqual([]);
     rerender({ agent: AGY_SDK_PROVIDER_ID });
     expect(result.current.models.length).toBeGreaterThan(0);
-    expect(result.current.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(result.current.defaultModel).toBe('gemini-helium-high');
   });
 
   it('retains models and reports errors when the live catalog dispatch throws', () => {
@@ -189,7 +189,7 @@ describe('useTransportModels caching and fallbacks', () => {
     } as unknown as WsClient;
     const { result } = renderHook(() => useTransportModels(ws, AGY_SDK_PROVIDER_ID));
     expect(result.current.models.length).toBeGreaterThan(0);
-    expect(result.current.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(result.current.defaultModel).toBe('gemini-helium-high');
     expect(result.current.error).toBe('socket went away');
     expect(result.current.loading).toBe(false);
   });
@@ -235,7 +235,7 @@ describe('useTransportModels caching and fallbacks', () => {
     } as unknown as WsClient;
     const { result } = renderHook(() => useTransportModels(ws, AGY_SDK_PROVIDER_ID));
     expect(result.current.models.length).toBeGreaterThan(0);
-    expect(result.current.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(result.current.defaultModel).toBe('gemini-helium-high');
     expect(result.current.loading).toBe(false);
     expect(result.current.error).toBe('queue_full');
   });
@@ -303,10 +303,10 @@ describe('useTransportModels caching and fallbacks', () => {
     expect(next.result.current.defaultModel).toBe('gemini-3.8-flash-high');
   });
 
-  it('forces defaultModel to gemini-4-hydrogen-high when upstream advertises gemini-4-carbon-medium alongside hydrogen-high', () => {
+  it('forces defaultModel to gemini-helium-high when upstream advertises gemini-4-carbon-medium alongside helium-high', () => {
     const upstreamModels = [
       { id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
-      { id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
+      { id: 'gemini-helium-high', name: 'Gemini Helium (High)' },
       { id: 'gemini-4-argon-high', name: 'Gemini 4 Argon (High)' },
     ];
     window.sessionStorage.setItem('imcodes:transport-models:carbon-session\0agy-sdk\0', JSON.stringify({
@@ -320,7 +320,7 @@ describe('useTransportModels caching and fallbacks', () => {
       requestTransportModels: () => 'carbon-req',
     } as unknown as WsClient;
     const { result } = renderHook(() => useTransportModels(ws, AGY_SDK_PROVIDER_ID, null, 'carbon-session'));
-    expect(result.current.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(result.current.defaultModel).toBe('gemini-helium-high');
     expect(result.current.models).toEqual(upstreamModels);
 
     act(() => listener?.({
@@ -331,7 +331,7 @@ describe('useTransportModels caching and fallbacks', () => {
       defaultModel: 'gemini-4-carbon-medium',
       isAuthenticated: true,
     }));
-    expect(result.current.defaultModel).toBe('gemini-4-hydrogen-high');
+    expect(result.current.defaultModel).toBe('gemini-helium-high');
     expect(result.current.models).toEqual(upstreamModels);
   });
 
