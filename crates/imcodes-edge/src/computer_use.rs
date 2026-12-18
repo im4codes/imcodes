@@ -12435,6 +12435,124 @@ fn windows_desktop_compress_ps_args() -> Vec<String> {
     ]
 }
 
+#[cfg(any(target_os = "macos", test))]
+struct TempScratchDirGuard(Option<PathBuf>);
+
+#[cfg(any(target_os = "macos", test))]
+impl TempScratchDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("scratch guard path still held")
+    }
+
+    async fn cleanup(mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for TempScratchDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+async fn transcode_image_with_tool_in_scratch(
+    tool_path: &Path,
+    scratch: PathBuf,
+    raw_bytes: &[u8],
+    format: &str,
+    quality: i64,
+    max_width: i64,
+    webp_degraded: bool,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DesktopCompressOutcome {
+    if remaining_until(deadline).is_zero() {
+        return DesktopCompressOutcome::DroppedTruncated;
+    }
+    let scratch_guard = TempScratchDirGuard::new(scratch);
+    if tokio::fs::create_dir_all(scratch_guard.path()).await.is_err() {
+        return DesktopCompressOutcome::DroppedTruncated;
+    }
+    let in_path = scratch_guard.path().join("in.img");
+    let outcome = if tokio::fs::write(&in_path, raw_bytes).await.is_err() {
+        DesktopCompressOutcome::DroppedTruncated
+    } else {
+        let mut probe_cmd = tokio::process::Command::new(tool_path);
+        probe_cmd.arg("-g").arg("pixelWidth").arg(&in_path);
+        let probe_res = run_bounded_transcode_command(probe_cmd, None, deadline, cancel_rx).await;
+        match probe_res {
+            Err(TranscodeAbortReason::TimedOut | TranscodeAbortReason::Canceled) => {
+                DesktopCompressOutcome::DroppedTruncated
+            }
+            _ => {
+                let width_probe = probe_res
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default();
+                let current_width = width_probe
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("pixelWidth:"))
+                    .and_then(|v| v.trim().parse::<i64>().ok());
+
+                let attempts: Vec<(&str, i64, i64)> = if format == "png" {
+                    vec![("png", quality, max_width), ("jpeg", 45, max_width.min(1280))]
+                } else {
+                    vec![("jpeg", quality, max_width), ("jpeg", quality.min(40), max_width.min(960))]
+                };
+                let mut used_fallback = webp_degraded;
+                let mut final_out: Option<DesktopCompressOutcome> = None;
+                for (fmt, q, mw) in attempts {
+                    let out_path = scratch_guard.path().join(if fmt == "png" { "out.png" } else { "out.jpg" });
+                    let mut cmd = tokio::process::Command::new(tool_path);
+                    cmd.arg("-s").arg("format").arg(fmt);
+                    if fmt == "jpeg" {
+                        cmd.arg("-s").arg("formatOptions").arg(q.to_string());
+                    }
+                    if current_width.is_some_and(|w| w > mw) {
+                        cmd.arg("--resampleWidth").arg(mw.to_string());
+                    }
+                    cmd.arg(&in_path).arg("--out").arg(&out_path);
+                    match run_bounded_transcode_command(cmd, None, deadline, cancel_rx).await {
+                        Err(TranscodeAbortReason::TimedOut | TranscodeAbortReason::Canceled) => {
+                            final_out = Some(DesktopCompressOutcome::DroppedTruncated);
+                            break;
+                        }
+                        Ok(o) if o.status.success() => {
+                            if let Ok(out_bytes) = tokio::fs::read(&out_path).await {
+                                let out_b64 = BASE64_STANDARD.encode(&out_bytes);
+                                if out_b64.len() <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
+                                    final_out = Some(DesktopCompressOutcome::Encoded {
+                                        data: out_b64,
+                                        mime: if fmt == "png" { "image/png".to_string() } else { "image/jpeg".to_string() },
+                                        truncated: used_fallback,
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    used_fallback = true;
+                }
+                final_out.unwrap_or(DesktopCompressOutcome::DroppedTruncated)
+            }
+        }
+    };
+    scratch_guard.cleanup().await;
+    outcome
+}
+
 async fn compress_desktop_image_b64(
     data: &str,
     _mime: &str,
@@ -12467,84 +12585,23 @@ async fn compress_desktop_image_b64(
 
     #[cfg(target_os = "macos")]
     {
-        if remaining_until(deadline).is_zero() {
-            return DesktopCompressOutcome::DroppedTruncated;
-        }
         let raw_bytes = match BASE64_STANDARD.decode(data) {
             Ok(b) => b,
             Err(_) => return DesktopCompressOutcome::DroppedTruncated,
         };
         let scratch = std::env::temp_dir().join(format!("imcodes-ocu-img-{}", uuid::Uuid::new_v4()));
-        if tokio::fs::create_dir_all(&scratch).await.is_err() {
-            return DesktopCompressOutcome::DroppedTruncated;
-        }
-        let in_path = scratch.join("in.img");
-        let outcome = if tokio::fs::write(&in_path, &raw_bytes).await.is_err() {
-            DesktopCompressOutcome::DroppedTruncated
-        } else {
-            let mut probe_cmd = tokio::process::Command::new("/usr/bin/sips");
-            probe_cmd.arg("-g").arg("pixelWidth").arg(&in_path);
-            let probe_res = run_bounded_transcode_command(probe_cmd, None, deadline, cancel_rx).await;
-            match probe_res {
-                Err(TranscodeAbortReason::TimedOut | TranscodeAbortReason::Canceled) => {
-                    DesktopCompressOutcome::DroppedTruncated
-                }
-                _ => {
-                    let width_probe = probe_res
-                        .ok()
-                        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                        .unwrap_or_default();
-                    let current_width = width_probe
-                        .lines()
-                        .find_map(|line| line.trim().strip_prefix("pixelWidth:"))
-                        .and_then(|v| v.trim().parse::<i64>().ok());
-
-                    let attempts: Vec<(&str, i64, i64)> = if format == "png" {
-                        vec![("png", quality, max_width), ("jpeg", 45, max_width.min(1280))]
-                    } else {
-                        vec![("jpeg", quality, max_width), ("jpeg", quality.min(40), max_width.min(960))]
-                    };
-                    let mut used_fallback = webp_degraded;
-                    let mut final_out: Option<DesktopCompressOutcome> = None;
-                    for (fmt, q, mw) in attempts {
-                        let out_path = scratch.join(if fmt == "png" { "out.png" } else { "out.jpg" });
-                        let mut cmd = tokio::process::Command::new("/usr/bin/sips");
-                        cmd.arg("-s").arg("format").arg(fmt);
-                        if fmt == "jpeg" {
-                            cmd.arg("-s").arg("formatOptions").arg(q.to_string());
-                        }
-                        if current_width.is_some_and(|w| w > mw) {
-                            cmd.arg("--resampleWidth").arg(mw.to_string());
-                        }
-                        cmd.arg(&in_path).arg("--out").arg(&out_path);
-                        match run_bounded_transcode_command(cmd, None, deadline, cancel_rx).await {
-                            Err(TranscodeAbortReason::TimedOut | TranscodeAbortReason::Canceled) => {
-                                final_out = Some(DesktopCompressOutcome::DroppedTruncated);
-                                break;
-                            }
-                            Ok(o) if o.status.success() => {
-                                if let Ok(out_bytes) = tokio::fs::read(&out_path).await {
-                                    let out_b64 = BASE64_STANDARD.encode(&out_bytes);
-                                    if out_b64.len() <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
-                                        final_out = Some(DesktopCompressOutcome::Encoded {
-                                            data: out_b64,
-                                            mime: if fmt == "png" { "image/png".to_string() } else { "image/jpeg".to_string() },
-                                            truncated: used_fallback,
-                                        });
-                                        break;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                        used_fallback = true;
-                    }
-                    final_out.unwrap_or(DesktopCompressOutcome::DroppedTruncated)
-                }
-            }
-        };
-        let _ = tokio::fs::remove_dir_all(&scratch).await;
-        return outcome;
+        return transcode_image_with_tool_in_scratch(
+            Path::new("/usr/bin/sips"),
+            scratch,
+            &raw_bytes,
+            format,
+            quality,
+            max_width,
+            webp_degraded,
+            deadline,
+            cancel_rx,
+        )
+        .await;
     }
 
     #[cfg(target_os = "windows")]
@@ -27613,5 +27670,119 @@ done
         let (pressed_keys, pressed_btns) = plugin.hid_controller().pressed_state().await;
         assert!(pressed_keys.iter().any(|k| k == "KeyA"), "pressed_keys={pressed_keys:?}");
         assert!(pressed_btns.iter().any(|b| b == "left"), "pressed_btns={pressed_btns:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_for_screen_change_cleans_transcode_scratch_dir_on_cancel_and_deadline() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let stub_dir = std::env::temp_dir().join(format!("imcodes-cu-sips-stub-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let _stub_guard = TempScratchDirGuard::new(stub_dir.clone());
+        let stub = stub_dir.join("slow-sips.sh");
+        let marker = stub_dir.join("entered.flag");
+        std::fs::write(
+            &stub,
+            format!("#!/bin/sh\ntouch '{}'\nsleep 3\n", marker.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        let png_bytes: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 16, 0, 0, 0, 16,
+            8, 2, 0, 0, 0, 144, 145, 104, 54, 0, 0, 0, 20, 73, 68, 65, 84, 120, 218, 99, 16, 33, 17,
+            48, 140, 106, 24, 213, 48, 124, 53, 0, 0, 232, 101, 60, 1, 158, 100, 172, 185, 0, 0, 0,
+            0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+
+        // Case 1: cancel drops outer wait future while slow transcoder is running after in.img write
+        let scratch_cancel = std::env::temp_dir().join(format!("imcodes-ocu-img-cancel-{}", uuid::Uuid::new_v4()));
+        let (canc_tx, mut canc_rx) = watch::channel(0u64);
+        let canc_poll = canc_rx.clone();
+        let marker_c = marker.clone();
+        let stub_c = stub.clone();
+        let scratch_c = scratch_cancel.clone();
+        let scratch_check = scratch_cancel.clone();
+        let canc_task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if marker_c.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(marker_c.exists(), "slow transcoder stub should have started");
+            assert!(scratch_check.join("in.img").exists(), "in.img should exist while transcoding");
+            let _ = canc_tx.send(1);
+        });
+        let canc_res = run_wait_for_screen_change_with(
+            &json!({ "timeoutMs": 5000, "pollIntervalMs": 250 }).as_object().unwrap(),
+            Instant::now() + Duration::from_secs(10),
+            &mut canc_rx,
+            true,
+            |_cap_args, cap_deadline| {
+                let mut rx = canc_poll.clone();
+                let s = stub_c.clone();
+                let sc = scratch_c.clone();
+                async move {
+                    let _ = transcode_image_with_tool_in_scratch(
+                        &s, sc, png_bytes, "jpeg", 60, 1280, false, cap_deadline, &mut rx,
+                    )
+                    .await;
+                    ComputerUseResultPayload::failure("unexpected", false)
+                }
+            },
+            || false,
+            || std::future::pending::<()>(),
+        )
+        .await;
+        canc_task.await.unwrap();
+        assert!(!canc_res.ok);
+        assert_eq!(canc_res.error.as_deref(), Some("authority_revoked"));
+        assert!(!scratch_cancel.join("in.img").exists(), "in.img must be cleaned on cancel");
+        assert!(!scratch_cancel.exists(), "scratch dir must be cleaned on cancel");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!scratch_cancel.exists(), "scratch dir must remain absent after cancel");
+
+        // Case 2: effective deadline drops outer wait future while slow transcoder is running
+        let _ = std::fs::remove_file(&marker);
+        let scratch_dl = std::env::temp_dir().join(format!("imcodes-ocu-img-deadline-{}", uuid::Uuid::new_v4()));
+        let (_dl_tx, mut dl_rx) = watch::channel(0u64);
+        let dl_poll = dl_rx.clone();
+        let stub_d = stub.clone();
+        let scratch_d = scratch_dl.clone();
+        let t_dl = Instant::now();
+        let dl_res = run_wait_for_screen_change_with(
+            &json!({ "timeoutMs": 500, "pollIntervalMs": 250 }).as_object().unwrap(),
+            Instant::now() + Duration::from_secs(10),
+            &mut dl_rx,
+            true,
+            |_cap_args, cap_deadline| {
+                let mut rx = dl_poll.clone();
+                let s = stub_d.clone();
+                let sc = scratch_d.clone();
+                async move {
+                    let _ = transcode_image_with_tool_in_scratch(
+                        &s, sc, png_bytes, "jpeg", 60, 1280, false, cap_deadline, &mut rx,
+                    )
+                    .await;
+                    ComputerUseResultPayload::failure("unexpected", false)
+                }
+            },
+            || false,
+            || std::future::pending::<()>(),
+        )
+        .await;
+        assert!(!dl_res.ok);
+        assert!(dl_res.timed_out);
+        assert_eq!(dl_res.error.as_deref(), Some("screenshot_timeout"));
+        assert!(t_dl.elapsed() < Duration::from_millis(1200));
+        assert!(marker.exists(), "slow transcoder stub should have started before deadline");
+        assert!(!scratch_dl.join("in.img").exists(), "in.img must be cleaned on deadline");
+        assert!(!scratch_dl.exists(), "scratch dir must be cleaned on deadline");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!scratch_dl.exists(), "scratch dir must remain absent after deadline");
     }
 }
