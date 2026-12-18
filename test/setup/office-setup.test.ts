@@ -9,6 +9,14 @@ import { parse } from 'yaml';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
+function hasDockerComposePlugin(env: NodeJS.ProcessEnv = process.env): boolean {
+  return spawnSync('docker', ['compose', 'version'], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env,
+  }).status === 0;
+}
+
 describe('Dual Office Engine (ONLYOFFICE + Collabora) deployment config', () => {
   it('defines Collabora service overlay, exposes OFFICE_ENGINE in base compose, leaves selector unset in .env.example, and preserves Caddy routes', () => {
     const baseCompose = parse(readFileSync(join(repoRoot, 'docker-compose.yml'), 'utf8')) as {
@@ -1163,9 +1171,9 @@ services:
       const unquotedMigratedContent = readFileSync(collabComposePath, 'utf8');
       expect(unquotedMigratedContent).toContain('extra_params: --o:ssl.enable=false --o:logging.file[@enable]="true" --o:welcome.enable=false');
 
-      // Verify real Compose rendering
-      const checkRealDocker = spawnSync('docker', ['info'], { encoding: 'utf8' });
-      if (checkRealDocker.status === 0) {
+      // Verify real Compose rendering when the Docker Compose plugin is available
+      const canUseRealDockerCompose = hasDockerComposePlugin();
+      if (canUseRealDockerCompose) {
         const resRender = spawnSync(
           'docker',
           ['compose', '-f', composePath, '-f', collabComposePath, 'config'],
@@ -1222,8 +1230,8 @@ services:
       const commentMigratedContent = readFileSync(collabComposePath, 'utf8');
       expect(commentMigratedContent).toContain('extra_params: "--o:ssl.enable=false --o:welcome.enable=false" # can add --o:welcome.enable=false');
 
-      // Verify real Compose rendering
-      if (checkRealDocker.status === 0) {
+      // Verify real Compose rendering when the Docker Compose plugin is available
+      if (canUseRealDockerCompose) {
         const resRender2 = spawnSync(
           'docker',
           ['compose', '-f', composePath, '-f', collabComposePath, 'config'],
@@ -1281,7 +1289,7 @@ services:
       expect(emptyValMigratedContent).toContain('extra_params: --o:welcome.enable=false # additional coolwsd arguments');
 
       // Verify real Compose rendering: rendered value must be exactly '--o:welcome.enable=false'
-      if (checkRealDocker.status === 0) {
+      if (canUseRealDockerCompose) {
         const resRender3 = spawnSync(
           'docker',
           ['compose', '-f', composePath, '-f', collabComposePath, 'config'],
@@ -1336,9 +1344,19 @@ services:
       const stubDocker = join(noComposeBin, 'docker');
       writeFileSync(
         stubDocker,
-        '#!/usr/bin/env bash\necho "docker: unknown command: docker compose" >&2\nexit 1\n',
+        `#!/usr/bin/env bash
+if [ "$1" = "info" ]; then
+  exit 0
+fi
+if [ "$1" = "compose" ]; then
+  echo "docker: unknown command: docker compose" >&2
+  exit 1
+fi
+exit 0
+`,
       );
       chmodSync(stubDocker, 0o755);
+      expect(hasDockerComposePlugin({ ...process.env, PATH: `${noComposeBin}:${process.env.PATH}` })).toBe(false);
       writeFileSync(collabComposePath, readFileSync(join(repoRoot, 'docker-compose.collabora.yml'), 'utf8'));
       const resNoComposePlugin = spawnSync(scriptPath, ['--engine=collabora', project], {
         encoding: 'utf8',
@@ -1352,40 +1370,64 @@ services:
   }, 60_000);
 
   it('validates docker compose config schema with real compose files', () => {
-    const checkDocker = spawnSync('docker', ['info'], { encoding: 'utf8' });
-    if (checkDocker.status !== 0) return;
+    if (hasDockerComposePlugin()) {
+      const res = spawnSync(
+        'docker',
+        ['compose', '-f', 'docker-compose.yml', '-f', 'docker-compose.collabora.yml', 'config'],
+        {
+          cwd: repoRoot,
+          encoding: 'utf8',
+          env: { ...process.env, DOMAIN: 'test.example.com', POSTGRES_PASSWORD: 'pw', JWT_SIGNING_KEY: 'jwt' },
+        },
+      );
+      expect(res.status, res.stderr).toBe(0);
+      const parsed = parse(res.stdout) as {
+        services: {
+          server: { environment: Record<string, string> };
+          collabora: {
+            environment: Record<string, string>;
+            volumes: Array<{ source: string; target: string; read_only: boolean }>;
+          };
+        };
+      };
+      expect(parsed.services.collabora.environment.extra_params).toContain('--o:welcome.enable=false');
+      expect(parsed.services.collabora.environment.extra_params).not.toContain('home_mode.enable');
+      const brandingCssMount = parsed.services.collabora.volumes.find(
+        (v) => v.target === '/usr/share/coolwsd/browser/dist/branding.css',
+      );
+      expect(brandingCssMount).toBeDefined();
+      expect(brandingCssMount?.read_only).toBe(true);
 
-    const res = spawnSync(
-      'docker',
-      ['compose', '-f', 'docker-compose.yml', '-f', 'docker-compose.collabora.yml', 'config'],
-      {
-        cwd: repoRoot,
-        encoding: 'utf8',
-        env: { ...process.env, DOMAIN: 'test.example.com', POSTGRES_PASSWORD: 'pw', JWT_SIGNING_KEY: 'jwt' },
-      },
-    );
-    expect(res.status, res.stderr).toBe(0);
-    const parsed = parse(res.stdout) as {
+      const brandingJsMount = parsed.services.collabora.volumes.find(
+        (v) => v.target === '/usr/share/coolwsd/browser/dist/branding.js',
+      );
+      expect(brandingJsMount).toBeDefined();
+      expect(brandingJsMount?.read_only).toBe(true);
+      return;
+    }
+
+    // Without the Docker Compose plugin, verify equivalent source-file structure and mounts.
+    const baseCompose = parse(readFileSync(join(repoRoot, 'docker-compose.yml'), 'utf8')) as {
+      services: { server: { environment: Record<string, string> } };
+    };
+    const collaboraCompose = parse(readFileSync(join(repoRoot, 'docker-compose.collabora.yml'), 'utf8')) as {
       services: {
         server: { environment: Record<string, string> };
         collabora: {
           environment: Record<string, string>;
-          volumes: Array<{ source: string; target: string; read_only: boolean }>;
+          volumes: string[];
         };
       };
     };
-    expect(parsed.services.collabora.environment.extra_params).toContain('--o:welcome.enable=false');
-    expect(parsed.services.collabora.environment.extra_params).not.toContain('home_mode.enable');
-    const brandingCssMount = parsed.services.collabora.volumes.find(
-      (v) => v.target === '/usr/share/coolwsd/browser/dist/branding.css',
+    expect(baseCompose.services.server).toBeDefined();
+    expect(collaboraCompose.services.server.environment.OFFICE_ENGINE).toBe('collabora');
+    expect(collaboraCompose.services.collabora.environment.extra_params).toContain('--o:welcome.enable=false');
+    expect(collaboraCompose.services.collabora.environment.extra_params).not.toContain('home_mode.enable');
+    expect(collaboraCompose.services.collabora.volumes).toContain(
+      './deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro',
     );
-    expect(brandingCssMount).toBeDefined();
-    expect(brandingCssMount?.read_only).toBe(true);
-
-    const brandingJsMount = parsed.services.collabora.volumes.find(
-      (v) => v.target === '/usr/share/coolwsd/browser/dist/branding.js',
+    expect(collaboraCompose.services.collabora.volumes).toContain(
+      './deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro',
     );
-    expect(brandingJsMount).toBeDefined();
-    expect(brandingJsMount?.read_only).toBe(true);
   });
 });
