@@ -212,16 +212,20 @@ let checkInFlight: Promise<AndroidApkUpdateStatus> | null = null;
 let downloadInFlight: Promise<AndroidApkUpdateStatus> | null = null;
 let installInFlight: Promise<'installer_launched' | 'session_committed' | 'permission_required' | 'deferred_to_foreground' | 'failed'> | null = null;
 let confirmInFlight: Promise<boolean> | null = null;
-let pendingActionPresentInFlight: Promise<boolean> | null = null;
+let confirmInFlightKey: string | null = null;
+let fallbackConsumeInFlight: Promise<boolean> | null = null;
 let installStatusListenerHandle: { remove: () => Promise<void> } | null = null;
 let installStatusListenerPlugin: AndroidApkUpdaterPlugin | null = null;
 let generation = 0;
 let installLifecycleSeq = 0;
+let visibilityTransitionSeq = 0;
 let installAttemptSeq = 0;
 let activeInstallAttemptSeq = 0;
+let activeAttemptPreferFallback = false;
 let lastInstallEventAttemptSeq = 0;
 let lastInstallEventStatus: AndroidApkInstallStatusEvent['status'] | null = null;
 let lastInstallEventSessionId: number | null = null;
+let queuedFallbackForAttempt: { attemptSeq: number; filePath: string; versionKey: string } | null = null;
 let downloadRequestSeq = 0;
 let activeDownloadRequestId = 0;
 let activeDownloadIsAutomatic = false;
@@ -397,11 +401,14 @@ export function setAndroidApkUpdaterPluginForTests(plugin: AndroidApkUpdaterPlug
 export function resetAndroidApkUpdaterForTests(): void {
   generation += 1;
   installLifecycleSeq += 1;
+  visibilityTransitionSeq += 1;
   installAttemptSeq += 1;
   activeInstallAttemptSeq = 0;
+  activeAttemptPreferFallback = false;
   lastInstallEventAttemptSeq = 0;
   lastInstallEventStatus = null;
   lastInstallEventSessionId = null;
+  queuedFallbackForAttempt = null;
   downloadRequestSeq += 1;
   activeDownloadRequestId = 0;
   if (activeResolveAbortController) {
@@ -420,7 +427,8 @@ export function resetAndroidApkUpdaterForTests(): void {
   downloadInFlight = null;
   installInFlight = null;
   confirmInFlight = null;
-  pendingActionPresentInFlight = null;
+  confirmInFlightKey = null;
+  fallbackConsumeInFlight = null;
   activeDownloadIsAutomatic = false;
   activeDownloadVersionKey = null;
   activeInstallVersionKey = null;
@@ -1082,6 +1090,7 @@ function handleNativeInstallStatusEvent(event: AndroidApkInstallStatusEvent): vo
   }
 
   if (event.status === 'succeeded') {
+    queuedFallbackForAttempt = null;
     downloadedSha256 = null;
     pendingRelease = null;
     activeInstallSessionId = null;
@@ -1103,6 +1112,7 @@ function handleNativeInstallStatusEvent(event: AndroidApkInstallStatusEvent): vo
     return;
   }
   if (event.status === 'pending_user_action') {
+    queuedFallbackForAttempt = null;
     if (typeof event.sessionId === 'number' && event.sessionId > 0) {
       activeInstallSessionId = event.sessionId;
     }
@@ -1126,6 +1136,7 @@ function handleNativeInstallStatusEvent(event: AndroidApkInstallStatusEvent): vo
     return;
   }
   if (event.status === 'cancelled') {
+    queuedFallbackForAttempt = null;
     activeInstallSessionId = null;
     activeInstallVersionKey = null;
     pendingUserActionNeedsPresentation = false;
@@ -1144,6 +1155,7 @@ function handleNativeInstallStatusEvent(event: AndroidApkInstallStatusEvent): vo
     return;
   }
   if (event.status === 'fallback_action_view') {
+    queuedFallbackForAttempt = null;
     activeInstallSessionId = null;
     activeInstallVersionKey = null;
     pendingUserActionNeedsPresentation = false;
@@ -1162,11 +1174,6 @@ function handleNativeInstallStatusEvent(event: AndroidApkInstallStatusEvent): vo
   }
   if (event.status === 'fallback_deferred' || (event.status === 'failed' && event.fallbackRecommended === true)) {
     activeInstallSessionId = null;
-    if (!hostInBackground && !isAndroidApkAutoInstallBlockedByForeground().blocked && filePath) {
-      pendingFallbackToForeground = false;
-      void installDownloadedAndroidApk({ automatic: true, preferFallback: true });
-      return;
-    }
     pendingFallbackToForeground = true;
     pendingUserActionNeedsPresentation = false;
     setStatus({
@@ -1178,9 +1185,25 @@ function handleNativeInstallStatusEvent(event: AndroidApkInstallStatusEvent): vo
       requiresUserConfirmation: true,
       error: null,
     });
+    if (installInFlight) {
+      // Do not re-enter installDownloadedAndroidApk synchronously while installInFlight still holds the
+      // PackageInstaller attempt lock; queue one unidirectional ACTION_VIEW fallback right after release.
+      if (!activeAttemptPreferFallback && activeInstallAttemptSeq > 0 && filePath) {
+        queuedFallbackForAttempt = {
+          attemptSeq: activeInstallAttemptSeq,
+          filePath,
+          versionKey,
+        };
+      }
+      return;
+    }
+    if (!hostInBackground && !isAndroidApkAutoInstallBlockedByForeground().blocked && filePath) {
+      void consumeForegroundPendingWorkIfIdle();
+    }
     return;
   }
   if (event.status === 'failed') {
+    queuedFallbackForAttempt = null;
     activeInstallSessionId = null;
     activeInstallVersionKey = null;
     pendingUserActionNeedsPresentation = false;
@@ -1208,6 +1231,7 @@ function applyRecoveredDownloadSnapshot(params: {
   versionKey: string;
   isRequired: boolean;
   runGen: number;
+  preCheckVisibilitySeq: number;
   currentAutoEnabled: boolean;
 }): AndroidApkUpdateStatus {
   const {
@@ -1220,12 +1244,16 @@ function applyRecoveredDownloadSnapshot(params: {
     versionKey,
     isRequired,
     runGen,
+    preCheckVisibilitySeq,
     currentAutoEnabled,
   } = params;
 
   downloadedSha256 = rec.sha256.toLowerCase();
   const recSessionId = typeof rec.sessionId === 'number' && rec.sessionId > 0 ? rec.sessionId : null;
-  const inBg = hostInBackground || appInfo.isAppInForeground === false;
+  // Explicit visibility transitions occurring after getAppInfo() started supersede stale appInfo.isAppInForeground.
+  const inBg = visibilityTransitionSeq > preCheckVisibilitySeq
+    ? hostInBackground
+    : (hostInBackground || appInfo.isAppInForeground === false);
 
   if (rec.installState === 'installing') {
     activeInstallSessionId = recSessionId;
@@ -1312,10 +1340,9 @@ function applyRecoveredDownloadSnapshot(params: {
       requiredUpdate: isRequired,
     });
     if (!inBg && currentAutoEnabled && !isAndroidApkAutoInstallBlockedByForeground().blocked) {
-      pendingFallbackToForeground = false;
       queueMicrotask(() => {
         if (runGen === generation) {
-          void installDownloadedAndroidApk({ automatic: true, preferFallback: true });
+          void consumeForegroundPendingWorkIfIdle();
         }
       });
     }
@@ -1354,7 +1381,7 @@ function applyRecoveredDownloadSnapshot(params: {
     if (needsPresentation && !inBg && !isAndroidApkAutoInstallBlockedByForeground().blocked) {
       queueMicrotask(() => {
         if (runGen === generation) {
-          void presentPendingUserActionIfNeeded();
+          void consumeForegroundPendingWorkIfIdle();
         }
       });
     }
@@ -1433,6 +1460,7 @@ export async function checkForAndroidApkUpdates(
 
   const runGen = generation;
   const preCheckLifecycleSeq = installLifecycleSeq;
+  const preCheckVisibilitySeq = visibilityTransitionSeq;
   checkInFlight = (async (): Promise<AndroidApkUpdateStatus> => {
     const plugin = await getUpdaterPlugin();
     if (!plugin) {
@@ -1506,6 +1534,7 @@ export async function checkForAndroidApkUpdates(
             versionKey,
             isRequired: requiredUpdateFlag,
             runGen,
+            preCheckVisibilitySeq,
             currentAutoEnabled: isAndroidAutoUpdateEnabled(),
           });
         }
@@ -1598,6 +1627,7 @@ export async function checkForAndroidApkUpdates(
         versionKey,
         isRequired,
         runGen,
+        preCheckVisibilitySeq,
         currentAutoEnabled,
       });
     }
@@ -2053,11 +2083,14 @@ export async function installDownloadedAndroidApk(
 
   // Claim single-flight synchronously BEFORE any await so concurrent lifecycle handlers cannot race.
   const runGen = generation;
+  const preferFallback = options?.preferFallback === true;
   const attemptSeq = ++installAttemptSeq;
   activeInstallAttemptSeq = attemptSeq;
+  activeAttemptPreferFallback = preferFallback;
   lastInstallEventAttemptSeq = 0;
   lastInstallEventStatus = null;
   lastInstallEventSessionId = null;
+  queuedFallbackForAttempt = null;
   activeInstallSessionId = null;
   confirmedPendingActionKeys.delete(getPendingActionSessionKey(versionKey, null));
   installLifecycleSeq += 1;
@@ -2067,6 +2100,34 @@ export async function installDownloadedAndroidApk(
   const runInstallPromise = (async (): Promise<
     'installer_launched' | 'session_committed' | 'permission_required' | 'deferred_to_foreground' | 'failed'
   > => {
+    const consumeQueuedFallbackAfterAttempt = async (): Promise<
+      'installer_launched' | 'session_committed' | 'permission_required' | 'deferred_to_foreground' | 'failed' | null
+    > => {
+      const queued = queuedFallbackForAttempt;
+      if (!queued || queued.attemptSeq !== attemptSeq) {
+        return null;
+      }
+      queuedFallbackForAttempt = null;
+      if (
+        runGen !== generation ||
+        preferFallback ||
+        status.downloadedFilePath !== queued.filePath ||
+        status.state !== 'downloaded' ||
+        status.autoInstallDeferredReason !== 'foreground_required'
+      ) {
+        return null;
+      }
+      if (!hostInBackground && (!isAutomatic || !isAndroidApkAutoInstallBlockedByForeground().blocked)) {
+        if (installInFlight === runInstallPromise) {
+          installInFlight = null;
+        }
+        pendingFallbackToForeground = false;
+        return installDownloadedAndroidApk({ automatic: isAutomatic, preferFallback: true });
+      }
+      pendingFallbackToForeground = true;
+      return 'deferred_to_foreground';
+    };
+
     const plugin = await getUpdaterPlugin();
     if (!plugin || runGen !== generation) return 'failed';
 
@@ -2100,7 +2161,7 @@ export async function installDownloadedAndroidApk(
     try {
       const res = await plugin.installDownloadedApk({
         filePath,
-        ...(options?.preferFallback ? { preferFallback: true } : {}),
+        ...(preferFallback ? { preferFallback: true } : {}),
         openSettingsOnMissing,
       });
       if (runGen !== generation) return 'failed';
@@ -2145,6 +2206,10 @@ export async function installDownloadedAndroidApk(
 
       if (res.status === 'session_committed') {
         if (earlyEventArrived) {
+          const fallbackOutcome = await consumeQueuedFallbackAfterAttempt();
+          if (fallbackOutcome !== null) {
+            return fallbackOutcome;
+          }
           // Callback (pending_user_action / succeeded / cancelled / failed / fallback_*) already
           // settled this attempt before session_committed resolved; never overwrite newer live state.
           if (
@@ -2174,6 +2239,10 @@ export async function installDownloadedAndroidApk(
         return 'session_committed';
       }
 
+      const fallbackOutcome = await consumeQueuedFallbackAfterAttempt();
+      if (fallbackOutcome !== null) {
+        return fallbackOutcome;
+      }
       if (!earlyEventArrived) {
         installLifecycleSeq += 1;
         pendingFallbackToForeground = false;
@@ -2190,6 +2259,10 @@ export async function installDownloadedAndroidApk(
       return 'installer_launched';
     } catch (err) {
       if (runGen !== generation) return 'failed';
+      const fallbackOutcome = await consumeQueuedFallbackAfterAttempt();
+      if (fallbackOutcome !== null) {
+        return fallbackOutcome;
+      }
       const earlyEventArrived =
         lastInstallEventAttemptSeq === attemptSeq && lastInstallEventStatus !== null;
       if (earlyEventArrived) {
@@ -2227,10 +2300,30 @@ export async function installDownloadedAndroidApk(
   return runInstallPromise;
 }
 
-export async function confirmPendingAndroidApkInstall(): Promise<boolean> {
-  if (confirmInFlight) return confirmInFlight;
-  const runGen = generation;
+async function executeConfirmPendingAction(options: { automatic: boolean }): Promise<boolean> {
+  const automatic = options.automatic;
   const versionKey = currentVersionKey();
+  const sessionActionKey = getPendingActionSessionKey(versionKey, activeInstallSessionId);
+
+  if (confirmInFlight && confirmInFlightKey === sessionActionKey) {
+    return confirmInFlight;
+  }
+
+  if (automatic) {
+    if (hostInBackground) return false;
+    if (status.state !== 'pending_user_action' || !status.downloadedFilePath) return false;
+    if (!pendingUserActionNeedsPresentation || confirmedPendingActionKeys.has(sessionActionKey)) {
+      return false;
+    }
+    if (isAndroidApkAutoInstallBlockedByForeground().blocked) {
+      return false;
+    }
+  }
+
+  const runGen = generation;
+  confirmedPendingActionKeys.add(sessionActionKey);
+  pendingUserActionNeedsPresentation = false;
+  confirmInFlightKey = sessionActionKey;
 
   const runConfirm = (async (): Promise<boolean> => {
     const plugin = await getUpdaterPlugin();
@@ -2243,6 +2336,7 @@ export async function confirmPendingAndroidApkInstall(): Promise<boolean> {
         const res = await plugin.confirmPendingUserAction(filePath ? { filePath } : undefined);
         if (runGen !== generation) return false;
         if (res?.status === 'permission_required') {
+          installLifecycleSeq += 1;
           permissionPromptedKeys.add(versionKey);
           pendingUserActionNeedsPresentation = false;
           setStatus({
@@ -2254,7 +2348,7 @@ export async function confirmPendingAndroidApkInstall(): Promise<boolean> {
           return false;
         }
         if (res?.status === 'confirmation_launched') {
-          confirmedPendingActionKeys.add(versionKey);
+          installLifecycleSeq += 1;
           pendingUserActionNeedsPresentation = false;
           setStatus({
             ...status,
@@ -2266,18 +2360,22 @@ export async function confirmPendingAndroidApkInstall(): Promise<boolean> {
           return true;
         }
       } catch {
-        // Fall back cleanly to ACTION_VIEW / installDownloadedApk if confirmation intent expired.
+        if (runGen !== generation) return false;
+        // Fall back cleanly to verified ACTION_VIEW / installDownloadedApk if confirmation intent expired.
       }
     }
-    if (hostInBackground) {
-      pendingFallbackToForeground = true;
+    if (hostInBackground || (automatic && isAndroidApkAutoInstallBlockedByForeground().blocked)) {
+      if (automatic) {
+        pendingFallbackToForeground = true;
+      }
       return false;
     }
-    const outcome = await installDownloadedAndroidApk({ automatic: false, preferFallback: true });
+    const outcome = await installDownloadedAndroidApk({ automatic, preferFallback: true });
     return outcome === 'installer_launched' || outcome === 'session_committed';
   })().finally(() => {
     if (confirmInFlight === runConfirm) {
       confirmInFlight = null;
+      confirmInFlightKey = null;
     }
   });
 
@@ -2285,8 +2383,13 @@ export async function confirmPendingAndroidApkInstall(): Promise<boolean> {
   return runConfirm;
 }
 
+export async function confirmPendingAndroidApkInstall(): Promise<boolean> {
+  return executeConfirmPendingAction({ automatic: false });
+}
+
 export async function handleAndroidApkBackgroundTransition(): Promise<void> {
   hostInBackground = true;
+  visibilityTransitionSeq += 1;
   if (!isUpdaterPluginSupported()) return;
   if (status.state === 'downloaded' && status.downloadedFilePath && isAndroidAutoUpdateEnabled()) {
     const versionKey = currentVersionKey();
@@ -2303,73 +2406,44 @@ export async function handleAndroidApkBackgroundTransition(): Promise<void> {
   }
 }
 
-async function presentPendingUserActionIfNeeded(): Promise<boolean> {
-  if (hostInBackground) return false;
-  if (status.state !== 'pending_user_action' || !status.downloadedFilePath) return false;
-  const versionKey = currentVersionKey();
-  const sessionActionKey = getPendingActionSessionKey(versionKey, activeInstallSessionId);
-  if (!pendingUserActionNeedsPresentation || confirmedPendingActionKeys.has(sessionActionKey)) {
-    return false;
-  }
-  if (isAndroidApkAutoInstallBlockedByForeground().blocked) {
-    return false;
-  }
-  if (confirmInFlight) {
-    return confirmInFlight;
-  }
-  if (pendingActionPresentInFlight) {
-    return pendingActionPresentInFlight;
+async function consumeForegroundPendingWorkIfIdle(): Promise<boolean> {
+  if (hostInBackground || !isUpdaterPluginSupported()) return false;
+
+  if (status.state === 'pending_user_action' && status.downloadedFilePath) {
+    return executeConfirmPendingAction({ automatic: true });
   }
 
-  const runGen = generation;
-  confirmedPendingActionKeys.add(sessionActionKey);
-  pendingUserActionNeedsPresentation = false;
-
-  const presentPromise = (async (): Promise<boolean> => {
-    const plugin = await getUpdaterPlugin();
-    if (!plugin || runGen !== generation) return false;
-    if (typeof plugin.confirmPendingUserAction === 'function') {
-      try {
-        const res = await plugin.confirmPendingUserAction({ filePath: status.downloadedFilePath! });
-        if (runGen !== generation) return false;
-        if (res?.status === 'permission_required') {
-          installLifecycleSeq += 1;
-          permissionPromptedKeys.add(versionKey);
-          setStatus({
-            ...status,
-            state: 'permission_required',
-            requiresUserConfirmation: true,
-            error: null,
-          });
-          return false;
-        }
-        if (res?.status === 'confirmation_launched') {
-          installLifecycleSeq += 1;
-          return true;
-        }
-      } catch {
-        if (runGen !== generation) return false;
-        // Fall back to ACTION_VIEW once if confirmation intent expired and app is idle in foreground.
-        if (!isAndroidApkAutoInstallBlockedByForeground().blocked) {
-          const outcome = await installDownloadedAndroidApk({ automatic: true, preferFallback: true });
-          return outcome === 'installer_launched' || outcome === 'session_committed';
-        }
-        return false;
+  if (status.state === 'downloaded' && status.downloadedFilePath && isAndroidAutoUpdateEnabled()) {
+    const versionKey = currentVersionKey();
+    if (status.autoInstallDeferredReason === 'foreground_required' || pendingFallbackToForeground) {
+      if (fallbackConsumeInFlight) {
+        return fallbackConsumeInFlight;
       }
+      if (!isAndroidApkAutoInstallBlockedByForeground().blocked) {
+        pendingFallbackToForeground = false;
+        autoInstallAttemptedKeys.delete(versionKey);
+        const runFallback = installDownloadedAndroidApk({ automatic: true, preferFallback: true })
+          .then((outcome) => outcome === 'installer_launched' || outcome === 'session_committed')
+          .finally(() => {
+            if (fallbackConsumeInFlight === runFallback) {
+              fallbackConsumeInFlight = null;
+            }
+          });
+        fallbackConsumeInFlight = runFallback;
+        return runFallback;
+      }
+      return false;
     }
-    if (!isAndroidApkAutoInstallBlockedByForeground().blocked) {
-      const outcome = await installDownloadedAndroidApk({ automatic: true, preferFallback: true });
-      return outcome === 'installer_launched' || outcome === 'session_committed';
+    if (status.autoInstallDeferredReason === 'busy') {
+      if (!isAndroidApkAutoInstallBlockedByForeground().blocked) {
+        autoInstallAttemptedKeys.delete(versionKey);
+        const outcome = await installDownloadedAndroidApk({ automatic: true });
+        return outcome === 'installer_launched' || outcome === 'session_committed';
+      }
+      return false;
     }
-    return false;
-  })().finally(() => {
-    if (pendingActionPresentInFlight === presentPromise) {
-      pendingActionPresentInFlight = null;
-    }
-  });
-
-  pendingActionPresentInFlight = presentPromise;
-  return presentPromise;
+  }
+  return false;
 }
 
 /**
@@ -2378,14 +2452,14 @@ async function presentPendingUserActionIfNeeded(): Promise<boolean> {
  * - Recovers deferred ACTION_VIEW fallback once in foreground when safe (avoiding Android 14+ BAL block).
  * - If returning from install-permission Settings with permission now granted, transitions to downloaded
  *   and auto-triggers installation once (without looping if still ungranted).
- * - Otherwise performs a throttled update check / auto-download cycle.
+ * - Otherwise performs a throttled update check / auto-download cycle, then re-consumes any recovered pending work.
  */
 export async function handleAndroidApkForegroundResume(): Promise<void> {
   hostInBackground = false;
+  visibilityTransitionSeq += 1;
   if (!isUpdaterPluginSupported()) return;
 
-  if (status.state === 'pending_user_action' && status.downloadedFilePath) {
-    await presentPendingUserActionIfNeeded();
+  if (await consumeForegroundPendingWorkIfIdle()) {
     return;
   }
 
@@ -2409,25 +2483,8 @@ export async function handleAndroidApkForegroundResume(): Promise<void> {
     return;
   }
 
-  if (status.state === 'downloaded' && status.downloadedFilePath && isAndroidAutoUpdateEnabled()) {
-    const versionKey = currentVersionKey();
-    if (status.autoInstallDeferredReason === 'foreground_required' || pendingFallbackToForeground) {
-      if (!isAndroidApkAutoInstallBlockedByForeground().blocked) {
-        pendingFallbackToForeground = false;
-        autoInstallAttemptedKeys.delete(versionKey);
-        await installDownloadedAndroidApk({ automatic: true, preferFallback: true });
-        return;
-      }
-    } else if (status.autoInstallDeferredReason === 'busy') {
-      if (!isAndroidApkAutoInstallBlockedByForeground().blocked) {
-        autoInstallAttemptedKeys.delete(versionKey);
-        await installDownloadedAndroidApk({ automatic: true });
-        return;
-      }
-    }
-  }
-
   await checkForAndroidApkUpdates();
+  await consumeForegroundPendingWorkIfIdle();
 }
 
 export function startAndroidApkUpdateMonitoring(): () => void {

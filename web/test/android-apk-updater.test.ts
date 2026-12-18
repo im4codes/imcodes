@@ -2089,4 +2089,476 @@ describe('android-apk-updater', () => {
     const settled = await inFlightCheck;
     expect(settled.state).toBe('pending_user_action');
   });
+
+  it('consumes pending_user_action and fallback_deferred once when returning to foreground mid-check across online, offline, repeated resume, and re-background', async () => {
+    const cachedPath = '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk';
+
+    // 1. Background cold-start recovers unshown pending_user_action while fetch hangs;
+    //    returning to foreground mid-fetch (with repeated resumes) still consumes confirmation ONCE.
+    setAndroidBridge(true);
+    const confirmMock = vi.fn(async () => ({ status: 'confirmation_launched', method: 'package_installer' as const }));
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        isAppInForeground: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'pending_user_action',
+          sessionId: 404,
+          pendingActionShown: false,
+          hasPendingConfirmationIntent: false,
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: vi.fn(),
+      confirmPendingUserAction: confirmMock,
+      addListener: async () => ({ remove: async () => {} }),
+    });
+    let resolveFetchA!: (res: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => {
+      resolveFetchA = resolve;
+    })));
+
+    const checkPromiseA = checkForAndroidApkUpdates({ force: true });
+    await vi.waitFor(() => expect(typeof resolveFetchA).toBe('function'));
+    const resumeA1 = handleAndroidApkForegroundResume();
+    const resumeA2 = handleAndroidApkForegroundResume();
+
+    resolveFetchA(new Response(JSON.stringify(makeManifestPayload()), { status: 200 }));
+    await Promise.all([checkPromiseA, resumeA1, resumeA2]);
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+
+    // 2. Background cold-start recovers fallback_deferred while fetch hangs -> returns to foreground -> fetch fails offline ->
+    //    deferred ACTION_VIEW fallback STILL executes ONCE automatically!
+    resetAndroidApkUpdaterForTests();
+    setAndroidBridge(true);
+    const installFallbackOfflineSpy = vi.fn(async () => ({
+      status: 'installer_launched' as const,
+      method: 'action_view' as const,
+      launched: true,
+      requiresUserAction: true,
+    }));
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        isAppInForeground: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'fallback_deferred',
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: installFallbackOfflineSpy,
+      addListener: async () => ({ remove: async () => {} }),
+    });
+    let rejectFetchB!: (err: Error) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((_resolve, reject) => {
+      rejectFetchB = reject;
+    })));
+
+    const checkPromiseB = checkForAndroidApkUpdates({ force: true });
+    await vi.waitFor(() => expect(typeof rejectFetchB).toBe('function'));
+    const resumeB = handleAndroidApkForegroundResume();
+    rejectFetchB(new Error('network_offline'));
+    await Promise.all([checkPromiseB, resumeB]);
+    expect(installFallbackOfflineSpy).toHaveBeenCalledTimes(1);
+    expect(installFallbackOfflineSpy).toHaveBeenCalledWith(expect.objectContaining({ preferFallback: true }));
+
+    // 3. Re-backgrounding before manifest settles keeps pending_user_action deferred until next idle foreground resume
+    resetAndroidApkUpdaterForTests();
+    setAndroidBridge(true);
+    const confirmDeferredSpy = vi.fn(async () => ({ status: 'confirmation_launched', method: 'package_installer' as const }));
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        isAppInForeground: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'pending_user_action',
+          sessionId: 405,
+          pendingActionShown: false,
+          hasPendingConfirmationIntent: false,
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: vi.fn(),
+      confirmPendingUserAction: confirmDeferredSpy,
+      addListener: async () => ({ remove: async () => {} }),
+    });
+    let resolveFetchC!: (res: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => {
+      resolveFetchC = resolve;
+    })));
+
+    const checkPromiseC = checkForAndroidApkUpdates({ force: true });
+    await vi.waitFor(() => expect(typeof resolveFetchC).toBe('function'));
+    const resumeC = handleAndroidApkForegroundResume();
+    await handleAndroidApkBackgroundTransition();
+    resolveFetchC(new Response(JSON.stringify(makeManifestPayload()), { status: 200 }));
+    await Promise.all([checkPromiseC, resumeC]);
+    expect(confirmDeferredSpy).not.toHaveBeenCalled();
+
+    await handleAndroidApkForegroundResume();
+    expect(confirmDeferredSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('executes unidirectional ACTION_VIEW fallback when fallback_deferred arrives before session_committed, after commit, or is superseded by terminal event', async () => {
+    const cachedPath = '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk';
+
+    // 1. fallback_deferred arrives BEFORE session_committed resolves while installInFlight is held
+    setAndroidBridge(true);
+    setAndroidAutoUpdateEnabled(false);
+    let statusCb: ((event: AndroidApkInstallStatusEvent) => void) | null = null;
+    let resolveFirstCommit!: (res: { status: 'session_committed'; method: 'package_installer'; sessionId: number; requiresUserAction: boolean }) => void;
+    const installCalls: Array<{ preferFallback?: boolean }> = [];
+    const installSpy = vi.fn((opts: { filePath: string; preferFallback?: boolean }) => {
+      installCalls.push({ preferFallback: opts.preferFallback });
+      if (!opts.preferFallback) {
+        return new Promise<{ status: 'session_committed'; method: 'package_installer'; sessionId: number; requiresUserAction: boolean }>((resolve) => {
+          resolveFirstCommit = resolve;
+        });
+      }
+      return Promise.resolve({
+        status: 'installer_launched' as const,
+        method: 'action_view' as const,
+        launched: true,
+        requiresUserAction: true,
+      });
+    });
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'downloaded',
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: installSpy,
+      addListener: async (name, cb) => {
+        if (name === 'apkInstallStatusChanged') {
+          statusCb = cb as (event: AndroidApkInstallStatusEvent) => void;
+        }
+        return { remove: async () => {} };
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(makeManifestPayload()), { status: 200 })));
+
+    await checkForAndroidApkUpdates({ force: true });
+    const attemptPromise = installDownloadedAndroidApk();
+    await vi.waitFor(() => expect(installSpy).toHaveBeenCalledTimes(1));
+
+    statusCb?.({
+      sessionId: 404,
+      status: 'fallback_deferred',
+      launched: false,
+      fallbackRecommended: true,
+      filePath: cachedPath,
+    });
+    resolveFirstCommit({ status: 'session_committed', method: 'package_installer', sessionId: 404, requiresUserAction: false });
+    const finalOutcome = await attemptPromise;
+    expect(finalOutcome).toBe('installer_launched');
+    expect(installCalls).toEqual([{ preferFallback: undefined }, { preferFallback: true }]);
+    expect(getAndroidApkUpdateStatus().state).toBe('downloaded');
+    expect(getAndroidApkUpdateStatus().autoInstallDeferredReason).toBe('manual_only');
+
+    // 2. fallback_deferred arriving before session_committed, then succeeded arrives before commit resolves -> NO fallback
+    resetAndroidApkUpdaterForTests();
+    setAndroidBridge(true);
+    setAndroidAutoUpdateEnabled(false);
+    statusCb = null;
+    let resolveCommit2!: (res: { status: 'session_committed'; method: 'package_installer'; sessionId: number; requiresUserAction: boolean }) => void;
+    const installSpy2 = vi.fn(() => new Promise<{ status: 'session_committed'; method: 'package_installer'; sessionId: number; requiresUserAction: boolean }>((resolve) => {
+      resolveCommit2 = resolve;
+    }));
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'downloaded',
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: installSpy2,
+      addListener: async (name, cb) => {
+        if (name === 'apkInstallStatusChanged') {
+          statusCb = cb as (event: AndroidApkInstallStatusEvent) => void;
+        }
+        return { remove: async () => {} };
+      },
+    });
+    await checkForAndroidApkUpdates({ force: true });
+    const attempt2 = installDownloadedAndroidApk();
+    await vi.waitFor(() => expect(installSpy2).toHaveBeenCalledTimes(1));
+    statusCb?.({
+      sessionId: 405,
+      status: 'fallback_deferred',
+      launched: false,
+      fallbackRecommended: true,
+      filePath: cachedPath,
+    });
+    statusCb?.({ sessionId: 405, status: 'succeeded', filePath: cachedPath });
+    resolveCommit2({ status: 'session_committed', method: 'package_installer', sessionId: 405, requiresUserAction: false });
+    await attempt2;
+    expect(installSpy2).toHaveBeenCalledTimes(1);
+    expect(getAndroidApkUpdateStatus().state).toBe('up_to_date');
+
+    // 3. fallback_deferred arriving while backgrounded stays foreground_required and launches once on resume
+    resetAndroidApkUpdaterForTests();
+    setAndroidBridge(true);
+    setAndroidAutoUpdateEnabled(true);
+    statusCb = null;
+    let resolveCommit3!: (res: { status: 'session_committed'; method: 'package_installer'; sessionId: number; requiresUserAction: boolean }) => void;
+    const installSpy3 = vi.fn((opts: { preferFallback?: boolean }) => {
+      if (!opts.preferFallback) {
+        return new Promise<{ status: 'session_committed'; method: 'package_installer'; sessionId: number; requiresUserAction: boolean }>((resolve) => {
+          resolveCommit3 = resolve;
+        });
+      }
+      return Promise.resolve({ status: 'installer_launched' as const, method: 'action_view' as const });
+    });
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'downloaded',
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: installSpy3,
+      addListener: async (name, cb) => {
+        if (name === 'apkInstallStatusChanged') {
+          statusCb = cb as (event: AndroidApkInstallStatusEvent) => void;
+        }
+        return { remove: async () => {} };
+      },
+    });
+    await checkForAndroidApkUpdates({ force: true });
+    await vi.waitFor(() => expect(installSpy3).toHaveBeenCalledTimes(1));
+    void handleAndroidApkBackgroundTransition();
+    statusCb?.({
+      sessionId: 406,
+      status: 'fallback_deferred',
+      launched: false,
+      fallbackRecommended: true,
+      filePath: cachedPath,
+    });
+    resolveCommit3({ status: 'session_committed', method: 'package_installer', sessionId: 406, requiresUserAction: false });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(installSpy3).toHaveBeenCalledTimes(1);
+    expect(getAndroidApkUpdateStatus().autoInstallDeferredReason).toBe('foreground_required');
+
+    await handleAndroidApkForegroundResume();
+    expect(installSpy3).toHaveBeenCalledTimes(2);
+    expect(installSpy3).toHaveBeenLastCalledWith(expect.objectContaining({ preferFallback: true }));
+  });
+
+  it('shares one session-keyed confirmation Promise between auto presentation and manual banner confirm in both orders while preserving retries and new sessions', async () => {
+    const cachedPath = '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk';
+
+    // 1. Auto first, manual confirmPendingAndroidApkInstall() while auto call is in-flight -> ONE native call,
+    //    and explicit manual retry AFTER completion works cleanly.
+    setAndroidBridge(true);
+    let resolveConfirm1!: (res: { status: string; method?: 'package_installer' | 'action_view' }) => void;
+    const confirmCalls: number[] = [];
+    const confirmMock = vi.fn(() => {
+      confirmCalls.push(confirmCalls.length + 1);
+      if (confirmCalls.length === 1) {
+        return new Promise<{ status: string; method?: 'package_installer' | 'action_view' }>((resolve) => {
+          resolveConfirm1 = resolve;
+        });
+      }
+      return Promise.resolve({ status: 'confirmation_launched', method: 'action_view' as const });
+    });
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'pending_user_action',
+          sessionId: 501,
+          pendingActionShown: false,
+          hasPendingConfirmationIntent: false,
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: vi.fn(),
+      confirmPendingUserAction: confirmMock,
+      addListener: async () => ({ remove: async () => {} }),
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(makeManifestPayload()), { status: 200 })));
+
+    await checkForAndroidApkUpdates({ force: true });
+    await vi.waitFor(() => expect(confirmMock).toHaveBeenCalledTimes(1));
+
+    // Manual banner confirm while auto confirmPendingUserAction is still pending MUST join the in-flight Promise
+    const manualDuringAuto = confirmPendingAndroidApkInstall();
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    resolveConfirm1({ status: 'confirmation_launched', method: 'package_installer' });
+    expect(await manualDuringAuto).toBe(true);
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+
+    // Subsequent explicit manual retry AFTER completion DOES execute cleanly
+    expect(await confirmPendingAndroidApkInstall()).toBe(true);
+    expect(confirmMock).toHaveBeenCalledTimes(2);
+
+    // 2. Manual confirm first while pending, then foreground resume -> STILL only ONE native call
+    resetAndroidApkUpdaterForTests();
+    setAndroidBridge(true);
+    let resolveConfirm2!: (res: { status: string; method?: 'package_installer' | 'action_view' }) => void;
+    let statusCb: ((event: AndroidApkInstallStatusEvent) => void) | null = null;
+    let confirm2Count = 0;
+    const confirmMock2 = vi.fn(() => {
+      confirm2Count += 1;
+      if (confirm2Count === 1) {
+        return new Promise<{ status: string; method?: 'package_installer' | 'action_view' }>((resolve) => {
+          resolveConfirm2 = resolve;
+        });
+      }
+      return Promise.resolve({ status: 'confirmation_launched', method: 'package_installer' as const });
+    });
+    let nextSid2 = 503;
+    const installNewSessionMock = vi.fn(async () => ({
+      status: 'session_committed' as const,
+      method: 'package_installer' as const,
+      sessionId: nextSid2,
+      requiresUserAction: false,
+    }));
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        isAppInForeground: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'pending_user_action',
+          sessionId: 502,
+          pendingActionShown: false,
+          hasPendingConfirmationIntent: false,
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: installNewSessionMock,
+      confirmPendingUserAction: confirmMock2,
+      addListener: async (name, cb) => {
+        if (name === 'apkInstallStatusChanged') {
+          statusCb = cb as (event: AndroidApkInstallStatusEvent) => void;
+        }
+        return { remove: async () => {} };
+      },
+    });
+    await checkForAndroidApkUpdates({ force: true });
+    expect(confirmMock2).not.toHaveBeenCalled();
+
+    const manualFirst = confirmPendingAndroidApkInstall();
+    await vi.waitFor(() => expect(confirmMock2).toHaveBeenCalledTimes(1));
+    const resumeWhileManual = handleAndroidApkForegroundResume();
+    resolveConfirm2({ status: 'confirmation_launched', method: 'package_installer' });
+    await Promise.all([manualFirst, resumeWhileManual]);
+    expect(confirmMock2).toHaveBeenCalledTimes(1);
+
+    // 3. New session (sessionId=503) for same version after session 502 cancelled resets confirmation guard cleanly
+    statusCb?.({ sessionId: 502, status: 'cancelled', filePath: cachedPath });
+    await installDownloadedAndroidApk();
+    statusCb?.({ sessionId: 503, status: 'pending_user_action', launched: false, filePath: cachedPath });
+    await handleAndroidApkForegroundResume();
+    expect(confirmMock2).toHaveBeenCalledTimes(2);
+  });
 });
