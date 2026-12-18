@@ -35,9 +35,9 @@ const DEFAULT_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(2_500);
 const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_STREAM_RETRY_MIN: Duration = Duration::from_millis(1_500);
 const DEFAULT_STREAM_RETRY_MAX: Duration = Duration::from_millis(15_000);
-const DEFAULT_ENCODER_WRITE_TIMEOUT: Duration = Duration::from_millis(750);
+pub(crate) const DEFAULT_ENCODER_WRITE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DEFAULT_ENCODER_STEADY_STALL_MIN: Duration = Duration::from_millis(1_500);
-const DEFAULT_ENCODER_COLD_START_STALL_GRACE: Duration = Duration::from_millis(3_500);
+pub(crate) const DEFAULT_ENCODER_COLD_START_STALL_GRACE: Duration = Duration::from_millis(3_500);
 
 pub(crate) fn compute_encoder_stall_limit(
     min_interval: Duration,
@@ -48,6 +48,17 @@ pub(crate) fn compute_encoder_stall_limit(
         base.max(DEFAULT_ENCODER_COLD_START_STALL_GRACE)
     } else {
         base
+    }
+}
+
+pub(crate) fn compute_encoder_write_timeout(
+    base_write_timeout: Duration,
+    encoder_proc: Option<&FfmpegEncoderProcess>,
+) -> Duration {
+    if encoder_proc.is_some_and(|proc| !proc.has_emitted_au() && proc.in_flight_count() >= 1) {
+        base_write_timeout.max(DEFAULT_ENCODER_COLD_START_STALL_GRACE)
+    } else {
+        base_write_timeout
     }
 }
 
@@ -1916,7 +1927,12 @@ impl FrameEmitter {
         }
 
         if let Some(ref mut proc) = encoder_proc {
-            match proc.write_jpeg(&frame.jpeg_bytes, raw_dims, write_timeout).await {
+            let effective_write_timeout =
+                compute_encoder_write_timeout(write_timeout, Some(proc));
+            match proc
+                .write_jpeg(&frame.jpeg_bytes, raw_dims, effective_write_timeout)
+                .await
+            {
                 Ok(()) => {
                     self.last_fed_hash = Some(fingerprint);
                     self.last_sent_hash = Some(fingerprint);

@@ -9696,3 +9696,370 @@ while True:
     plugin.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn encoder_write_timeout_grants_cold_start_grace_only_while_frame0_in_flight_without_au() {
+    use super::encoder::FfmpegEncoderProcess;
+    use super::video::{
+        compute_encoder_write_timeout, DEFAULT_ENCODER_COLD_START_STALL_GRACE,
+        DEFAULT_ENCODER_WRITE_TIMEOUT,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    assert_eq!(DEFAULT_ENCODER_WRITE_TIMEOUT, Duration::from_millis(1_500));
+    assert_eq!(DEFAULT_ENCODER_COLD_START_STALL_GRACE, Duration::from_millis(3_500));
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-writetimeout-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sink_bin = dir.join("cat-sink");
+    std::fs::write(&sink_bin, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+    std::fs::set_permissions(&sink_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut proc = FfmpegEncoderProcess::spawn(sink_bin.to_string_lossy().as_ref(), &[]).unwrap();
+    assert!(!proc.has_emitted_au());
+    assert_eq!(proc.in_flight_count(), 0);
+
+    // Without encoder_proc -> preserves base_write_timeout strictly
+    assert_eq!(
+        compute_encoder_write_timeout(Duration::from_millis(120), None),
+        Duration::from_millis(120)
+    );
+    assert_eq!(
+        compute_encoder_write_timeout(DEFAULT_ENCODER_WRITE_TIMEOUT, None),
+        Duration::from_millis(1_500)
+    );
+
+    // Frame 0 (in_flight_count == 0, !has_emitted_au) -> preserves base_write_timeout strictly
+    assert_eq!(
+        compute_encoder_write_timeout(Duration::from_millis(120), Some(&proc)),
+        Duration::from_millis(120)
+    );
+    assert_eq!(
+        compute_encoder_write_timeout(Duration::from_millis(300), Some(&proc)),
+        Duration::from_millis(300)
+    );
+
+    // Feed Frame 0 so it enters in_flight_frames while no AU has emitted yet -> 3500ms floor
+    let j0 = minimal_jpeg_with_dimensions(1280, 720);
+    proc.write_jpeg(&j0, Some((1280, 720)), Duration::from_millis(500))
+        .await
+        .unwrap();
+    assert_eq!(proc.in_flight_count(), 1);
+    assert!(!proc.has_emitted_au());
+    assert_eq!(
+        compute_encoder_write_timeout(Duration::from_millis(300), Some(&proc)),
+        Duration::from_millis(3_500)
+    );
+    assert_eq!(
+        compute_encoder_write_timeout(Duration::from_millis(5_000), Some(&proc)),
+        Duration::from_millis(5_000)
+    );
+
+    // After first AU emits -> steady-state preserves base_write_timeout even while frames are in flight
+    let _ = proc.record_au_completed();
+    assert!(proc.has_emitted_au());
+    let mut j1 = j0.clone();
+    j1.push(0x01);
+    proc.write_jpeg(&j1, Some((1280, 720)), Duration::from_millis(500))
+        .await
+        .unwrap();
+    assert_eq!(proc.in_flight_count(), 1);
+    assert_eq!(
+        compute_encoder_write_timeout(Duration::from_millis(300), Some(&proc)),
+        Duration::from_millis(300)
+    );
+    assert_eq!(
+        compute_encoder_write_timeout(DEFAULT_ENCODER_WRITE_TIMEOUT, Some(&proc)),
+        Duration::from_millis(1_500)
+    );
+
+    proc.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_h264_pipeline_write_timeout_handles_cold_start_and_steady_stalls() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-coldwrite-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock_ffmpeg = dir.join("mock-ffmpeg-coldwrite");
+    let mode_file = dir.join("mode.txt");
+    let pid_file = dir.join("ffmpeg.pid");
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os, sys, time
+
+args = sys.argv[1:]
+if "-encoders" in args:
+    sys.stdout.write("Encoders:\n V..... libx264              libx264 H.264\n")
+    sys.exit(0)
+if "-s" in args and "128x128" in args:
+    sys.stdin.read(128 * 128 * 3 // 2)
+    def flv_tag(body):
+        sz = len(body)
+        return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+    flv_hdr = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+    seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00])
+    tag1 = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84])
+    sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(tag1))
+    sys.stdout.buffer.flush()
+    time.sleep(5)
+    sys.exit(0)
+
+with open({pid_path:?}, "w") as f:
+    f.write(str(os.getpid()))
+with open({mode_path:?}, "r") as f:
+    mode = f.read().strip()
+
+def flv_tag(body):
+    sz = len(body)
+    return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+
+sys.stdout.buffer.write(b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00" + flv_tag(bytes([0x17, 0x00, 0x00, 0x00, 0x00])))
+sys.stdout.buffer.flush()
+
+if mode == "stall_frame0":
+    time.sleep(30)
+    sys.exit(0)
+
+buf = b""
+frame_idx = 0
+while True:
+    chunk = sys.stdin.buffer.read1(65536) if hasattr(sys.stdin.buffer, "read1") else sys.stdin.buffer.read(65536)
+    if not chunk:
+        break
+    buf += chunk
+    while b"Content-Length: " in buf:
+        idx = buf.index(b"Content-Length: ")
+        eol = buf.find(b"\r\n\r\n", idx)
+        if eol == -1:
+            break
+        hdr = buf[idx:eol].decode()
+        length = int(hdr.split("Content-Length: ")[1].split("\r\n")[0])
+        if len(buf) < eol + 4 + length + 2:
+            break
+        buf = buf[eol + 4 + length + 2:]
+        frame_idx += 1
+        if frame_idx == 1 and mode == "cold_start_f1":
+            # Frame 0 is now in-flight; sleep 1.1s (> 300ms base write timeout) before reading Frame 1
+            time.sleep(1.1)
+        if frame_idx == 1:
+            tag = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84])
+            sys.stdout.buffer.write(flv_tag(tag))
+            sys.stdout.buffer.flush()
+            if mode == "stall_after_au":
+                time.sleep(30)
+                sys.exit(0)
+        else:
+            tag = bytes([0x27, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x11])
+            sys.stdout.buffer.write(flv_tag(tag))
+            sys.stdout.buffer.flush()
+"#,
+        pid_path = pid_file.to_string_lossy().to_string(),
+        mode_path = mode_file.to_string_lossy().to_string()
+    );
+    std::fs::write(&mock_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let small_f0 = minimal_jpeg_with_dimensions(1280, 720);
+    let mut huge_f0 = small_f0.clone();
+    huge_f0.resize(512 * 1024, 0xAA);
+    let mut huge_f1 = small_f0.clone();
+    huge_f1.resize(512 * 1024, 0xBB);
+    let mut small_f2 = small_f0.clone();
+    small_f2.push(0x02);
+    let (auth_tx, auth_rx) = tokio::sync::watch::channel(true);
+    let _keep = auth_tx;
+
+    // Case A: Frame 0 (>64KiB pipe buffer) blocked stdin with 300ms timeout trips fast (<1.5s) and reaps PID
+    {
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::write(&mode_file, "stall_frame0").unwrap();
+        let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+            Arc::new(SequenceMockDriver {
+                frames: vec![(huge_f0.clone(), 1280, 720)],
+                latest_raw: huge_f0.clone(),
+                frame_interval: Duration::from_millis(50),
+                repeat_tail: true,
+                fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+            encoder::KvmEncoderOptions {
+                ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+                allow_constrained_1080p: false,
+            },
+        ));
+        plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+        plugin.video.set_write_timeout_for_test(Duration::from_millis(300));
+        let _ = plugin.probe_capabilities().await;
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        let started_at = std::time::Instant::now();
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "v-f0-stall", "requestId": "rf0", "codec": "h264", "fps": 5 }),
+            &out_tx,
+            &auth_rx,
+        );
+
+        let mut fb_msg: Option<Value> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1_500);
+        while tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(200), out_rx.recv()).await {
+                Ok(Some(msg)) => {
+                    if msg.get("codec").and_then(|v| v.as_str()) == Some(KVM_VIDEO_CODEC_MJPEG) {
+                        fb_msg = Some(msg);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        let elapsed = started_at.elapsed();
+        assert!(
+            fb_msg.is_some(),
+            "Frame 0 blocked stdin with 300ms base write timeout must fall back to MJPEG fast without waiting 3.5s grace (elapsed {elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "Frame 0 stall must not receive 3.5s cold-start grace: elapsed {elapsed:?}"
+        );
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "blocked Frame 0 mock ffmpeg pid {pid} must be reaped");
+        plugin.shutdown().await;
+    }
+
+    // Case B: Frame 0 in-flight for 1.1s while Frame 1 (>64KiB pipe buffer) waits in write_jpeg with 300ms base timeout -> succeeds!
+    {
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::write(&mode_file, "cold_start_f1").unwrap();
+        let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+            Arc::new(SequenceMockDriver {
+                frames: vec![
+                    (small_f0.clone(), 1280, 720),
+                    (huge_f1.clone(), 1280, 720),
+                    (small_f2.clone(), 1280, 720),
+                ],
+                latest_raw: small_f2.clone(),
+                frame_interval: Duration::from_millis(40),
+                repeat_tail: true,
+                fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+            encoder::KvmEncoderOptions {
+                ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+                allow_constrained_1080p: false,
+            },
+        ));
+        plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+        plugin.video.set_write_timeout_for_test(Duration::from_millis(300));
+        let _ = plugin.probe_capabilities().await;
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let q = plugin.frame_queue();
+
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "v-cold-f1", "requestId": "rcf1", "codec": "h264", "fps": 20 }),
+            &out_tx,
+            &auth_rx,
+        );
+
+        let f0_au = timeout(Duration::from_secs(4), q.pop())
+            .await
+            .expect("cold-start Frame 0 AU must arrive")
+            .unwrap();
+        assert_eq!(f0_au.mime_type.as_str(), KVM_FRAME_MIME_H264);
+        assert_eq!(f0_au.keyframe, Some(true));
+
+        let f1_au = timeout(Duration::from_secs(3), q.pop())
+            .await
+            .expect("Frame 1 (>64KiB pipe buffer) waiting 1.1s during Frame 0 cold start must succeed and emit delta AU")
+            .unwrap();
+        assert_eq!(f1_au.mime_type.as_str(), KVM_FRAME_MIME_H264);
+        assert_eq!(f1_au.keyframe, Some(false));
+
+        while let Ok(ev) = out_rx.try_recv() {
+            assert_ne!(
+                ev.get("codec").and_then(|v| v.as_str()),
+                Some(KVM_VIDEO_CODEC_MJPEG),
+                "cold-start Frame 1 pipe wait must NOT trip H.264 -> MJPEG: {ev}"
+            );
+        }
+        plugin.shutdown().await;
+    }
+
+    // Case C: Steady state (after AU0 emitted) -> blocked Frame 1 (>64KiB) still times out at 300ms base write timeout
+    {
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::write(&mode_file, "stall_after_au").unwrap();
+        let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+            Arc::new(SequenceMockDriver {
+                frames: vec![(small_f0.clone(), 1280, 720), (huge_f1.clone(), 1280, 720)],
+                latest_raw: huge_f1.clone(),
+                frame_interval: Duration::from_millis(120),
+                repeat_tail: true,
+                fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+            encoder::KvmEncoderOptions {
+                ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+                allow_constrained_1080p: false,
+            },
+        ));
+        plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+        plugin.video.set_write_timeout_for_test(Duration::from_millis(300));
+        let _ = plugin.probe_capabilities().await;
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let q = plugin.frame_queue();
+
+        plugin.dispatch_command(
+            KVM_MSG_START,
+            &json!({ "type": KVM_MSG_START, "viewerId": "v-steady-stall", "requestId": "rss", "codec": "h264", "fps": 5 }),
+            &out_tx,
+            &auth_rx,
+        );
+
+        let f0_au = timeout(Duration::from_secs(2), q.pop())
+            .await
+            .expect("initial AU0 must emit before steady-state stall")
+            .unwrap();
+        assert_eq!(f0_au.mime_type.as_str(), KVM_FRAME_MIME_H264);
+
+        let stall_started = std::time::Instant::now();
+        let mut fb_msg: Option<Value> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1_500);
+        while tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(200), out_rx.recv()).await {
+                Ok(Some(msg)) => {
+                    if msg.get("codec").and_then(|v| v.as_str()) == Some(KVM_VIDEO_CODEC_MJPEG) {
+                        fb_msg = Some(msg);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        let elapsed = stall_started.elapsed();
+        assert!(
+            fb_msg.is_some(),
+            "steady-state stall after AU0 must time out at 300ms base write timeout (elapsed {elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "steady-state stall must not receive 3.5s cold-start grace: elapsed {elapsed:?}"
+        );
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "steady-state stalled mock ffmpeg pid {pid} must be reaped");
+        plugin.shutdown().await;
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
