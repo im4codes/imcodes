@@ -30,8 +30,45 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Select Xcode 26 for Capacitor 8 (per-job DEVELOPER_DIR)
+        shell: bash
+        run: |
+          set -euo pipefail
+          has_xcode_26_and_sim() {
+            local dev_dir="${1:-}"
+            local version_out
+            local sdks_out
+            if [ -n "$dev_dir" ]; then
+              version_out="$(DEVELOPER_DIR="$dev_dir" xcodebuild -version 2>/dev/null || true)"
+              sdks_out="$(DEVELOPER_DIR="$dev_dir" xcodebuild -showsdks 2>/dev/null || true)"
+            else
+              version_out="$(xcodebuild -version 2>/dev/null || true)"
+              sdks_out="$(xcodebuild -showsdks 2>/dev/null || true)"
+            fi
+            printf '%s\n' "$version_out" | grep -Eq '^Xcode (2[6-9]|[3-9][0-9])\.' || return 1
+            printf '%s\n' "$sdks_out" | grep -q 'iphonesimulator' || return 1
+          }
+          if has_xcode_26_and_sim ""; then
+            echo "Active Xcode already meets Xcode 26+ with iOS Simulator SDK"
+            exit 0
+          fi
+          candidates=()
+          while IFS= read -r app; do
+            [ -n "$app" ] && candidates+=("$app/Contents/Developer")
+          done < <(find /Applications -maxdepth 1 -name 'Xcode*.app' 2>/dev/null | sort -Vr)
+          for dev_dir in "${candidates[@]}"; do
+            if [ -d "$dev_dir" ] && has_xcode_26_and_sim "$dev_dir"; then
+              echo "DEVELOPER_DIR=$dev_dir" >> "$GITHUB_ENV"
+              echo "Selected $dev_dir ($(DEVELOPER_DIR="$dev_dir" xcodebuild -version | tr '\n' ' '))"
+              exit 0
+            fi
+          done
+          echo "ERROR: Xcode 26+ with iOS Simulator SDK not found (active: $(xcodebuild -version 2>/dev/null | head -n1 || echo unknown))" >&2
+          exit 1
       - name: Record Capacitor 8 toolchain
-        run: xcodebuild -version
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphonesimulator
       - name: Ensure Metal toolchain for mlx-swift shaders
         run: xcodebuild -downloadComponent MetalToolchain || true
       - uses: actions/setup-node@v4

@@ -707,7 +707,39 @@ function evalPrSafeMacRunsOn(
     };
     const mobileMacJobs = Object.values(mobileSpeech.jobs).filter((job) => isArm64MacRunner(job['runs-on']));
     expect(mobileMacJobs).toHaveLength(1);
-    assertForkPrMacFallback(mobileMacJobs[0]!['runs-on']);
+    const mobileMacJob = mobileMacJobs[0]!;
+    assertForkPrMacFallback(mobileMacJob['runs-on']);
+    const selectXcodeIdx = mobileMacJob.steps.findIndex((s) => (s.name ?? '').includes('Select Xcode 26'));
+    const recordToolchainIdx = mobileMacJob.steps.findIndex((s) => s.name === 'Record Capacitor 8 toolchain');
+    const metalIdx = mobileMacJob.steps.findIndex((s) => (s.run ?? '').includes('MetalToolchain'));
+    const capSyncIdx = mobileMacJob.steps.findIndex((s) => (s.run ?? '').includes('npx cap sync ios'));
+    const xcodeBuildIdx = mobileMacJob.steps.findIndex((s) => (s.run ?? '').includes('-scheme App'));
+    const simTestIdx = mobileMacJob.steps.findIndex((s) => (s.run ?? '').includes('StreamingSpeechPluginTests'));
+    expect(selectXcodeIdx).toBeGreaterThan(-1);
+    expect(recordToolchainIdx).toBeGreaterThan(selectXcodeIdx);
+    expect(metalIdx).toBeGreaterThan(recordToolchainIdx);
+    expect(capSyncIdx).toBeGreaterThan(metalIdx);
+    expect(xcodeBuildIdx).toBeGreaterThan(capSyncIdx);
+    expect(simTestIdx).toBeGreaterThan(xcodeBuildIdx);
+    const hasPerJobXcode26Selection = (job: Job) => {
+      const selectStep = job.steps.find((s) => (s.run ?? '').includes('DEVELOPER_DIR='));
+      if (!selectStep) return false;
+      const script = selectStep.run ?? '';
+      return !/\bxcode-select\b/.test(script)
+        && script.includes('GITHUB_ENV')
+        && script.includes('iphonesimulator')
+        && /\^Xcode \(2\[6-9\]\|\[3-9\]\[0-9\]\)\\\./.test(script);
+    };
+    expect(hasPerJobXcode26Selection(mobileMacJob)).toBe(true);
+    // Counterexample: falling back to macos-15 without per-job Xcode 26 DEVELOPER_DIR selection (or mutating global xcode-select) fails guard.
+    expect(hasPerJobXcode26Selection({
+      ...mobileMacJob,
+      steps: mobileMacJob.steps.filter((s) => !(s.name ?? '').includes('Select Xcode 26')),
+    })).toBe(false);
+    expect(hasPerJobXcode26Selection({
+      ...mobileMacJob,
+      steps: [{ name: 'Bad', run: 'sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer # DEVELOPER_DIR= GITHUB_ENV iphonesimulator ^Xcode (2[6-9]|[3-9][0-9])\\.' }],
+    })).toBe(false);
     const speechTriggerPaths = ['web/plugins/streaming-speech/**', 'web/ios/**'];
     expect(mobileSpeech.on?.push?.paths).toEqual(expect.arrayContaining(speechTriggerPaths));
     expect(mobileSpeech.on?.pull_request?.paths).toEqual(expect.arrayContaining(speechTriggerPaths));
