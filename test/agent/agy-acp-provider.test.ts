@@ -9354,4 +9354,49 @@ rl.on('line', (line) => {
       await runtime.kill().catch(() => {});
     }
   });
+
+  it('surfaces RATE_LIMITED immediately when authoritative ACP emits a suppressed usage-limit notice without native PLANNER_RESPONSE', async () => {
+    const { provider } = await setup('native-child-no-owned-output');
+    const id = await route(provider);
+    const done = vi.fn();
+    const errors = vi.fn();
+    const deltas = vi.fn();
+    provider.onComplete(done);
+    provider.onError(errors);
+    provider.onDelta(deltas);
+
+    const { AgyForegroundOwnership } = await import('../../src/agent/agy-foreground-ownership.js');
+    const state = (provider as any).sessions.get(id);
+    const owner = new AgyForegroundOwnership(30_000);
+    owner.authoritative = true;
+    state.agyForeground = owner;
+
+    const limitNotice = '⚠️ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 1h23m31s.';
+    const origHandleUpdate = (provider as any).handleSessionUpdate.bind(provider);
+    let injected = false;
+    vi.spyOn(provider as any, 'handleSessionUpdate').mockImplementation((...args: any[]) => {
+      return origHandleUpdate(...args);
+    });
+
+    const startedAt = Date.now();
+    await provider.send(id, 'launch');
+    if (!injected) {
+      injected = true;
+      origHandleUpdate({
+        sessionId: state.acpSessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: limitNotice },
+        },
+      });
+    }
+
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    expect(Date.now() - startedAt).toBeLessThan(2000);
+    expect(errors.mock.calls[0][1].code).toBe('RATE_LIMITED');
+    expect(errors.mock.calls[0][1].message).toContain('5-hour third-party usage limit reached');
+    expect(errors.mock.calls[0][1].message).not.toContain('could not be attributed');
+    expect(done).not.toHaveBeenCalled();
+    expect(deltas.mock.calls.filter(([, d]) => d.type === 'text')).toHaveLength(0);
+  });
 });

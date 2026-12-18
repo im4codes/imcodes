@@ -44,6 +44,7 @@ interface Prompt {
   output?: AgyTranscriptRow;
   lastResponse?: AgyTranscriptRow;
   lastResponseAt?: number;
+  terminalError?: AgyTranscriptRow;
   settling?: boolean;
   settlingSince?: number;
   timedOut?: boolean;
@@ -351,6 +352,7 @@ export class AgyForegroundOwnership {
   private interactiveAnchor?: number;
   private interactiveResume?: { generation: number; afterStep: number; invalidated: boolean };
   private lastObservedStep = -1;
+  private unownedTerminalError?: AgyTranscriptRow;
   private stateChangeResolve?: () => void;
   private stateChangePromise?: Promise<void>;
   latest?: { generation: number; row: AgyTranscriptRow };
@@ -381,6 +383,7 @@ export class AgyForegroundOwnership {
     this.turnStartGeneration = undefined;
     this.continuationWatermark = undefined;
     this.interactiveResume = undefined;
+    this.unownedTerminalError = undefined;
     this.notifyStateChange();
   }
 
@@ -912,6 +915,16 @@ export class AgyForegroundOwnership {
     } else if (row.type === 'SYSTEM_ERROR' || (row.type !== 'GENERIC' && isAgyTranscriptFailureStatus(row.status))) {
       if (row.step_index > previousObservedStep && !this.isBehindContinuationWatermark(cursor)) {
         this.interactiveAnchor = undefined;
+        if (row.type === 'SYSTEM_ERROR') {
+          const prompt = this.activeLanePrompt();
+          if (prompt && prompt.inputStep !== undefined && !prompt.output && row.step_index > prompt.inputStep) {
+            prompt.terminalError = row;
+            this.notifyStateChange();
+          } else if (this.turnStartGeneration !== undefined) {
+            this.unownedTerminalError = row;
+            this.notifyStateChange();
+          }
+        }
       }
       return false;
     } else if (row.type === 'PLANNER_RESPONSE') {
@@ -974,11 +987,18 @@ export class AgyForegroundOwnership {
     return false;
   }
 
+  getTerminalError(generation: number): AgyTranscriptRow | undefined {
+    return this.prompts.get(generation)?.terminalError ?? this.unownedTerminalError;
+  }
+
   settle(generation: number): AgyTranscriptRow | undefined {
     const prompt = this.prompts.get(generation);
     if (!prompt) return undefined;
     prompt.settling = true;
     prompt.settlingSince ??= Date.now();
+    if (prompt.terminalError && !prompt.output && !prompt.lastResponse) {
+      return undefined;
+    }
     if (prompt.inputStep !== undefined || prompt.output) {
       return this.attributeLastResponse(prompt);
     }
@@ -997,6 +1017,9 @@ export class AgyForegroundOwnership {
       if (!prompt) return undefined;
       if (prompt.output) return prompt.output;
       if (this.hasBoundSuccessor(generation)) return undefined;
+      if (prompt.settling && (prompt.terminalError || (prompt.inputStep === undefined && this.unownedTerminalError))) {
+        return undefined;
+      }
       if (prompt.inputStep === undefined) {
         const turnLatest = this.getTurnLatest();
         if (turnLatest) return turnLatest.row;
@@ -1120,6 +1143,7 @@ export class AgyForegroundOwnership {
     this.turnStartGeneration = undefined;
     this.continuationWatermark = undefined;
     this.interactiveResume = undefined;
+    this.unownedTerminalError = undefined;
     this.latest = undefined;
     this.notifyStateChange();
   }

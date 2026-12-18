@@ -1495,4 +1495,25 @@ describe('AG captured native foreground ownership', () => {
       expect(owner.hasInteractiveContinuation()).toBe(false);
     }
   });
+
+  it('wakes foreground wait immediately when SYSTEM_ERROR arrives during an active turn instead of waiting for deadline', async () => {
+    const owner = new AgyForegroundOwnership(5_000);
+    owner.beginTurn();
+    owner.register(1, 'continue work');
+    owner.observe(row(10, 'USER_INPUT', '<USER_REQUEST>continue work</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+
+    const startedAt = Date.now();
+    owner.settle(1);
+    const waitPromise = owner.output(1);
+    setTimeout(() => {
+      owner.observe(
+        { step_index: 11, type: 'SYSTEM_ERROR', status: 'ERROR', content: '5-hour third-party usage limit reached. Resets in 1h23m31s.' },
+        200,
+      );
+    }, 10);
+
+    await expect(waitPromise).resolves.toBeUndefined();
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(owner.getTerminalError(1)?.content).toContain('5-hour third-party usage limit reached');
+  });
 });

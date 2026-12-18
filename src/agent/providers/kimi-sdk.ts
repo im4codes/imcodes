@@ -428,6 +428,7 @@ interface KimiSdkSessionState {
   agyLastEmittedStepIndex?: number;
   agyLastFinalizedStep?: { messageId: string; text: string; stepIndex: number };
   agyCompactControl?: boolean;
+  agySuppressedAcpText?: string;
   // Receipts for pre-async ACP autonomous completions; native authority
   // clears them when a subagent/peer interaction is observed.
   agyNativeAcks?: Array<{generation:number;text:string}>;
@@ -2629,6 +2630,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyNativeUsedInTurn = undefined;
     state.agyCompactedInTurn = undefined;
     state.agyCompactControl = undefined;
+    state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
     // NOTE: currentText/currentMessageId are cleared AFTER ensureSessionReady
     // inside startTurn — not here. `loadSession` replays the full conversation
@@ -3631,7 +3633,10 @@ export class KimiSdkProvider implements TransportProvider {
     let complete!: () => void;
     const terminal = new Promise<void>(resolve => { complete = resolve; });
     this.steeringRunTerminals.set(state, { terminal, complete });
-    if (this.id === AGY_SDK_PROVIDER_ID) (state.agyForeground ??= new AgyForegroundOwnership()).beginTurn();
+    if (this.id === AGY_SDK_PROVIDER_ID) {
+      state.agySuppressedAcpText = undefined;
+      (state.agyForeground ??= new AgyForegroundOwnership()).beginTurn();
+    }
     state.promptInFlight = true;
     clearAgyNativeToolOrder(state);
     state.agyTurnStartedAtMs = Date.now();
@@ -3797,9 +3802,17 @@ export class KimiSdkProvider implements TransportProvider {
         && state.activePromptGenerations.size === 1
         && result.stopReason !== 'cancelled'
         && !compactControl) {
+        const suppressedText = state.agySuppressedAcpText?.trim();
+        const isStandaloneUsageLimit = Boolean(
+          suppressedText
+          && isAgyUsageLimitNoticeText(suppressedText),
+        );
         let targetGeneration = owner.resolveAggregateGeneration(generation);
         while (true) {
-          owner.settle(targetGeneration);
+          const settledNow = owner.settle(targetGeneration);
+          if (isStandaloneUsageLimit && !settledNow && !owner.hasBoundSuccessor(targetGeneration)) {
+            throw this.classifyAgyUnattributedFailure(suppressedText);
+          }
           const output = await owner.output(targetGeneration);
           this.assertCurrentSession(sessionId,state);
           if (!state.activePromptGenerations?.has(generation)) return;
@@ -3808,8 +3821,11 @@ export class KimiSdkProvider implements TransportProvider {
             targetGeneration = owner.resolveAggregateGeneration(targetGeneration);
             continue;
           }
-          if (!output) throw this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-            'AG native foreground output could not be attributed before its deadline',true);
+          if (!output) {
+            const terminalError = owner.getTerminalError(targetGeneration);
+            const fallbackMessage = terminalError?.content?.trim() || state.agySuppressedAcpText?.trim();
+            throw this.classifyAgyUnattributedFailure(fallbackMessage);
+          }
           attributedRow = output;
           break;
         }
@@ -3901,6 +3917,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.cancelled = false;
     state.stoppedByCancel = options?.emitError !== false;
     state.agyCompactControl = undefined;
+    state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
     this.retireOpenToolCalls(sessionId, state, {
       terminalStatus: 'errored',
@@ -4691,6 +4708,7 @@ export class KimiSdkProvider implements TransportProvider {
       this.clearCancelGraceTimer(state);
     }
     if (!state.promptInFlight) {
+      state.agySuppressedAcpText = undefined;
       clearAgyNativeToolOrder(state);
       if (
         steeringFailure !== undefined
@@ -4755,6 +4773,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyNativeUsedInTurn = undefined;
     state.agyCompactedInTurn = undefined;
     state.agyCompactControl = undefined;
+    state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
 
     try {
@@ -4967,7 +4986,14 @@ export class KimiSdkProvider implements TransportProvider {
     if (this.id === AGY_SDK_PROVIDER_ID && state.agyForeground?.authoritative) {
       if (update.sessionUpdate === 'agent_message_chunk') {
         const text = extractTextFromContent(update.content);
-        if (parseSdkRuntimeSubagentTag(text)) this.handleAgentChunk(routeId,state,update);
+        if (parseSdkRuntimeSubagentTag(text)) {
+          this.handleAgentChunk(routeId,state,update);
+        } else if (state.promptInFlight && text) {
+          const prev = state.agySuppressedAcpText ?? '';
+          if (prev.length < 4096) {
+            state.agySuppressedAcpText = (prev + text).slice(0, 4096);
+          }
+        }
         return;
       }
       if (['agent_thought_chunk','usage_update','plan','plan_update','plan_removed','turn_completed'].includes(update.sessionUpdate)) return;
@@ -5118,6 +5144,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyNativeUsedInTurn = undefined;
     state.agyCompactedInTurn = undefined;
     state.agyCompactControl = undefined;
+    state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
     state.steeringTerminal = undefined;
     state.steeringFailure = undefined;
@@ -5718,6 +5745,33 @@ export class KimiSdkProvider implements TransportProvider {
     return this.sharedSpawnedCwd ?? resolveAcpSpawnCwd(undefined);
   }
 
+  private classifyAgyUnattributedFailure(rawMessage?: string): ProviderError {
+    const cleaned = rawMessage?.replace(/^⚠️\s*/, '').replace(/\s+/g, ' ').trim();
+    const privacySafe = !cleaned || !this.profile.privacySafeErrors || (!UNSAFE_PRIVACY_TEXT_RE.test(cleaned) && cleaned.length <= 400);
+    if (cleaned && AGY_USAGE_LIMIT_TEXT_RE.test(cleaned)) {
+      return this.makeError(
+        PROVIDER_ERROR_CODES.RATE_LIMITED,
+        privacySafe ? cleaned : `${this.profile.displayName} temporarily rate limited the request.`,
+        true,
+      );
+    }
+    if (cleaned && /auth|login|credential|unauthorized|forbidden/i.test(cleaned)) {
+      return this.makeError(
+        PROVIDER_ERROR_CODES.AUTH_FAILED,
+        `${this.profile.displayName} authentication is required. Complete the official CLI login and retry.`,
+        false,
+      );
+    }
+    if (cleaned && rawMessage?.trimStart().startsWith('⚠️') && privacySafe) {
+      return this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, cleaned, true);
+    }
+    return this.makeError(
+      PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+      'AG native foreground output could not be attributed before its deadline',
+      true,
+    );
+  }
+
   private normalizeError(err: unknown, state?: KimiSdkSessionState): ProviderError {
     const normalized = this.normalizeErrorCore(err, state);
     const diagnostics = this.acpDiagnosticFields(err);
@@ -5938,6 +5992,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.currentMessageId = null;
     state.currentText = '';
     state.agyCompactControl = undefined;
+    state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
     this.retireOpenToolCalls(routeId, state, {
       terminalStatus: 'abandoned',
@@ -7099,6 +7154,15 @@ function extractAllowlistedPublicRejectionText(raw: unknown): string | null {
       : `${prefix}model [${modelId}] is not allowed`;
   }
   return null;
+}
+
+const AGY_USAGE_LIMIT_TEXT_RE = /5-hour.*usage limit|third-party usage limit|usage limit reached|quota|rate.?limit|too many requests|resource.?exhausted|\b429\b/i;
+
+function isAgyUsageLimitNoticeText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || !AGY_USAGE_LIMIT_TEXT_RE.test(trimmed)) return false;
+  return trimmed.startsWith('⚠️')
+    || /(?:5-hour.*usage limit|third-party usage limit|usage limit reached)/i.test(trimmed);
 }
 
 function extractSafeUpstreamRejectionMessage(err: unknown): string | null {
