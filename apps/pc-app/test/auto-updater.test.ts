@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -602,5 +603,87 @@ describe('PC App shell-only auto-updater', () => {
     await vi.advanceTimersByTimeAsync(PC_APP_INSTALLING_RENDER_DELAY_MS * 2);
     expect(updater.quitAndInstallCalls).toHaveLength(1);
     expect(seenStates).toContain(PC_APP_AUTO_UPDATE_STATE.INSTALLING);
+  });
+
+  it('keeps shared-pc-app-updater.ts free of hardcoded state literals and propagates mutated shared states across .d.ts + JSON (counterexample)', () => {
+    const adapterSrc = readFileSync(join(import.meta.dirname, '..', 'src', 'shared-pc-app-updater.ts'), 'utf8');
+    for (const literal of Object.values(SHARED_UPDATE_STATE)) {
+      expect(adapterSrc).not.toMatch(new RegExp(`['"]${literal}['"]`));
+    }
+
+    const workRoot = mkdtempSync(join(tmpdir(), 'imcodes-pc-updater-counterexample-'));
+    try {
+      const sharedCopy = join(workRoot, 'shared', 'pc-app-updater.ts');
+      const appDir = join(workRoot, 'apps', 'pc-app');
+      const jsonOut = join(appDir, 'dist', 'src', 'shared-pc-app-updater.json');
+      const dtsOut = join(appDir, 'dist', 'shared-types', 'pc-app-updater.d.ts');
+      mkdirSync(join(workRoot, 'shared'), { recursive: true });
+      mkdirSync(join(appDir, 'src'), { recursive: true });
+
+      const originalShared = readFileSync(join(import.meta.dirname, '..', '..', '..', 'shared', 'pc-app-updater.ts'), 'utf8');
+      const mutatedShared = originalShared.replace("INSTALLING: 'installing',", "INSTALLING: 'applying',");
+      expect(mutatedShared).not.toBe(originalShared);
+      writeFileSync(sharedCopy, mutatedShared, 'utf8');
+
+      const resolved = writePcAppSharedUpdaterJson({
+        outFile: jsonOut,
+        dtsOutFile: dtsOut,
+        sharedSourcePath: sharedCopy,
+      });
+      expect(resolved.PC_APP_AUTO_UPDATE_STATE.INSTALLING).toBe('applying');
+      expect(getSharedPcAppUpdaterValues({ generatedJsonPath: jsonOut }).PC_APP_AUTO_UPDATE_STATE.INSTALLING).toBe('applying');
+
+      const dtsSrc = readFileSync(dtsOut, 'utf8');
+      expect(dtsSrc).toContain('readonly INSTALLING: "applying";');
+      expect(dtsSrc).not.toContain("'installing'");
+      expect(dtsSrc).not.toContain('"installing"');
+
+      // Also reject malformed or duplicate JSON artifacts fail-closed
+      const dupJson = join(workRoot, 'dup.json');
+      writeFileSync(dupJson, JSON.stringify({
+        ...resolved,
+        PC_APP_AUTO_UPDATE_STATE: { ...resolved.PC_APP_AUTO_UPDATE_STATE, IDLE: 'applying' },
+      }), 'utf8');
+      expect(() => getSharedPcAppUpdaterValues({ generatedJsonPath: dupJson })).toThrow(/Duplicate PC_APP_AUTO_UPDATE_STATE/i);
+
+      const req = createRequire(import.meta.url);
+      const ts = req('typescript') as typeof import('typescript');
+      const checkFile = (fileName: string, content: string) => {
+        const entryPath = join(appDir, 'src', fileName);
+        writeFileSync(entryPath, content, 'utf8');
+        const program = ts.createProgram([entryPath], {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.NodeNext,
+          moduleResolution: ts.ModuleResolutionKind.NodeNext,
+          rootDir: appDir,
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+        });
+        return ts.getPreEmitDiagnostics(program);
+      };
+
+      const validDiagnostics = checkFile(
+        'valid-consumer.ts',
+        [
+          "import type { PC_APP_AUTO_UPDATE_STATE, PcAppAutoUpdateState } from '../dist/shared-types/pc-app-updater.js';",
+          "export const okMap = null as unknown as typeof PC_APP_AUTO_UPDATE_STATE;",
+          "export const okState: PcAppAutoUpdateState = 'applying';",
+          "export const okValue: 'applying' = okMap.INSTALLING;",
+        ].join('\n'),
+      );
+      expect(validDiagnostics).toHaveLength(0);
+
+      const staleDiagnostics = checkFile(
+        'stale-consumer.ts',
+        [
+          "import type { PcAppAutoUpdateState } from '../dist/shared-types/pc-app-updater.js';",
+          "export const staleState: PcAppAutoUpdateState = 'installing';",
+        ].join('\n'),
+      );
+      expect(staleDiagnostics.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(workRoot, { recursive: true, force: true });
+    }
   });
 });

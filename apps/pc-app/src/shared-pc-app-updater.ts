@@ -1,60 +1,33 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type {
+  PC_APP_AUTO_UPDATE_STATE as SharedPcAppAutoUpdateStateMap,
+  PC_APP_UPDATER_CHANNELS as SharedPcAppUpdaterChannelsMap,
+  PcAppAutoUpdateProgress,
+  PcAppAutoUpdateState,
+  PcAppAutoUpdateStatus,
+} from '../dist/shared-types/pc-app-updater.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SHARED_PC_APP_UPDATER_JSON_PATH = path.join(THIS_DIR, 'shared-pc-app-updater.json');
+export const DEFAULT_SHARED_PC_APP_UPDATER_DTS_PATH = path.resolve(
+  THIS_DIR,
+  '..',
+  'dist',
+  'shared-types',
+  'pc-app-updater.d.ts',
+);
 
-export type PcAppAutoUpdateState =
-  | 'idle'
-  | 'checking'
-  | 'available'
-  | 'downloading'
-  | 'downloaded'
-  | 'installing'
-  | 'up_to_date'
-  | 'error'
-  | 'unavailable';
-
-export interface PcAppAutoUpdateProgress {
-  percent: number;
-  bytesPerSecond: number;
-  transferred: number;
-  total: number;
-}
-
-export interface PcAppAutoUpdateStatus {
-  enabled: boolean;
-  currentVersion: string;
-  state: PcAppAutoUpdateState;
-  availableVersion: string | null;
-  downloadedVersion: string | null;
-  progress: PcAppAutoUpdateProgress | null;
-  error: string | null;
-  manualRequestSeq?: number;
-}
+export type { PcAppAutoUpdateProgress, PcAppAutoUpdateState, PcAppAutoUpdateStatus };
+export type PcAppAutoUpdateStateMap = typeof SharedPcAppAutoUpdateStateMap;
+export type PcAppUpdaterChannelsMap = typeof SharedPcAppUpdaterChannelsMap;
 
 export interface SharedPcAppUpdaterValues {
-  PC_APP_AUTO_UPDATE_STATE: Readonly<{
-    IDLE: 'idle';
-    CHECKING: 'checking';
-    AVAILABLE: 'available';
-    DOWNLOADING: 'downloading';
-    DOWNLOADED: 'downloaded';
-    INSTALLING: 'installing';
-    UP_TO_DATE: 'up_to_date';
-    ERROR: 'error';
-    UNAVAILABLE: 'unavailable';
-  }>;
-  PC_APP_UPDATER_CHANNELS: Readonly<{
-    getStatus: string;
-    check: string;
-    download: string;
-    quitAndInstall: string;
-    event: string;
-  }>;
+  PC_APP_AUTO_UPDATE_STATE: PcAppAutoUpdateStateMap;
+  PC_APP_UPDATER_CHANNELS: PcAppUpdaterChannelsMap;
   PC_APP_INSTALLING_RENDER_DELAY_MS: number;
   PC_APP_PROGRESS_BAR_INDETERMINATE: number;
   PC_APP_PROGRESS_BAR_CLEAR: number;
@@ -66,6 +39,11 @@ interface RawSharedPcAppUpdaterPayload {
   PC_APP_INSTALLING_RENDER_DELAY_MS?: unknown;
   PC_APP_PROGRESS_BAR_INDETERMINATE?: unknown;
   PC_APP_PROGRESS_BAR_CLEAR?: unknown;
+}
+
+interface CompiledSharedPcAppUpdaterResult {
+  values: SharedPcAppUpdaterValues;
+  dtsContent: string;
 }
 
 let cachedValues: SharedPcAppUpdaterValues | null = null;
@@ -81,13 +59,6 @@ function resolveSharedSourcePath(explicitPath?: string): string | null {
   return candidates.find((candidate) => existsSync(candidate)) ?? null;
 }
 
-function assertString(value: unknown, field: string, sourceLabel: string): string {
-  if (typeof value !== 'string' || value.trim().length === 0) {
-    throw new Error(`Invalid ${field} value in ${sourceLabel}`);
-  }
-  return value;
-}
-
 function assertFiniteNumber(value: unknown, field: string, sourceLabel: string): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     throw new Error(`Invalid ${field} value in ${sourceLabel}`);
@@ -95,31 +66,48 @@ function assertFiniteNumber(value: unknown, field: string, sourceLabel: string):
   return value;
 }
 
+function freezeValidatedStringMap(
+  raw: unknown,
+  field: string,
+  sourceLabel: string,
+): Readonly<Record<string, string>> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid ${field} object in ${sourceLabel}`);
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length === 0) {
+    throw new Error(`Empty ${field} object in ${sourceLabel}`);
+  }
+  const frozen: Record<string, string> = {};
+  const seenValues = new Set<string>();
+  for (const [key, value] of entries) {
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      throw new Error(`Invalid ${field}.${key} value in ${sourceLabel}`);
+    }
+    if (seenValues.has(value)) {
+      throw new Error(`Duplicate ${field}.${key} value "${value}" in ${sourceLabel}`);
+    }
+    seenValues.add(value);
+    frozen[key] = value;
+  }
+  return Object.freeze(frozen);
+}
+
 function parseSharedPayload(
   payload: RawSharedPcAppUpdaterPayload | null | undefined,
   sourceLabel: string,
 ): SharedPcAppUpdaterValues {
-  const s = payload?.PC_APP_AUTO_UPDATE_STATE ?? {};
-  const ch = payload?.PC_APP_UPDATER_CHANNELS ?? {};
   return {
-    PC_APP_AUTO_UPDATE_STATE: Object.freeze({
-      IDLE: assertString(s.IDLE, 'PC_APP_AUTO_UPDATE_STATE.IDLE', sourceLabel) as 'idle',
-      CHECKING: assertString(s.CHECKING, 'PC_APP_AUTO_UPDATE_STATE.CHECKING', sourceLabel) as 'checking',
-      AVAILABLE: assertString(s.AVAILABLE, 'PC_APP_AUTO_UPDATE_STATE.AVAILABLE', sourceLabel) as 'available',
-      DOWNLOADING: assertString(s.DOWNLOADING, 'PC_APP_AUTO_UPDATE_STATE.DOWNLOADING', sourceLabel) as 'downloading',
-      DOWNLOADED: assertString(s.DOWNLOADED, 'PC_APP_AUTO_UPDATE_STATE.DOWNLOADED', sourceLabel) as 'downloaded',
-      INSTALLING: assertString(s.INSTALLING, 'PC_APP_AUTO_UPDATE_STATE.INSTALLING', sourceLabel) as 'installing',
-      UP_TO_DATE: assertString(s.UP_TO_DATE, 'PC_APP_AUTO_UPDATE_STATE.UP_TO_DATE', sourceLabel) as 'up_to_date',
-      ERROR: assertString(s.ERROR, 'PC_APP_AUTO_UPDATE_STATE.ERROR', sourceLabel) as 'error',
-      UNAVAILABLE: assertString(s.UNAVAILABLE, 'PC_APP_AUTO_UPDATE_STATE.UNAVAILABLE', sourceLabel) as 'unavailable',
-    }),
-    PC_APP_UPDATER_CHANNELS: Object.freeze({
-      getStatus: assertString(ch.getStatus, 'PC_APP_UPDATER_CHANNELS.getStatus', sourceLabel),
-      check: assertString(ch.check, 'PC_APP_UPDATER_CHANNELS.check', sourceLabel),
-      download: assertString(ch.download, 'PC_APP_UPDATER_CHANNELS.download', sourceLabel),
-      quitAndInstall: assertString(ch.quitAndInstall, 'PC_APP_UPDATER_CHANNELS.quitAndInstall', sourceLabel),
-      event: assertString(ch.event, 'PC_APP_UPDATER_CHANNELS.event', sourceLabel),
-    }),
+    PC_APP_AUTO_UPDATE_STATE: freezeValidatedStringMap(
+      payload?.PC_APP_AUTO_UPDATE_STATE,
+      'PC_APP_AUTO_UPDATE_STATE',
+      sourceLabel,
+    ) as unknown as PcAppAutoUpdateStateMap,
+    PC_APP_UPDATER_CHANNELS: freezeValidatedStringMap(
+      payload?.PC_APP_UPDATER_CHANNELS,
+      'PC_APP_UPDATER_CHANNELS',
+      sourceLabel,
+    ) as unknown as PcAppUpdaterChannelsMap,
     PC_APP_INSTALLING_RENDER_DELAY_MS: assertFiniteNumber(
       payload?.PC_APP_INSTALLING_RENDER_DELAY_MS,
       'PC_APP_INSTALLING_RENDER_DELAY_MS',
@@ -138,11 +126,7 @@ function parseSharedPayload(
   };
 }
 
-/**
- * Compile and load shared updater constants directly from `shared/pc-app-updater.ts`
- * so `apps/pc-app` keeps `shared/pc-app-updater.ts` as its single source of truth.
- */
-export function loadSharedPcAppUpdaterFromSharedTs(sharedSourcePath?: string): SharedPcAppUpdaterValues {
+function compileSharedPcAppUpdaterFromSharedTs(sharedSourcePath?: string): CompiledSharedPcAppUpdaterResult {
   const sourcePath = resolveSharedSourcePath(sharedSourcePath);
   if (!sourcePath) {
     throw new Error('Unable to locate shared/pc-app-updater.ts');
@@ -150,6 +134,7 @@ export function loadSharedPcAppUpdaterFromSharedTs(sharedSourcePath?: string): S
   const req = createRequire(import.meta.url);
   const ts = req('typescript') as typeof import('typescript');
   const sharedDir = path.dirname(sourcePath);
+  const baseName = path.basename(sourcePath, '.ts');
   const tempDir = mkdtempSync(path.join(tmpdir(), 'imcodes-pc-app-updater-shared-'));
   try {
     const program = ts.createProgram([sourcePath], {
@@ -158,33 +143,50 @@ export function loadSharedPcAppUpdaterFromSharedTs(sharedSourcePath?: string): S
       target: ts.ScriptTarget.ES2022,
       rootDir: sharedDir,
       outDir: tempDir,
+      declaration: true,
       esModuleInterop: true,
       skipLibCheck: true,
     });
     const emitResult = program.emit();
-    const compiledEntry = path.join(tempDir, `${path.basename(sourcePath, '.ts')}.js`);
-    if (emitResult.emitSkipped || !existsSync(compiledEntry)) {
+    const compiledEntry = path.join(tempDir, `${baseName}.js`);
+    const compiledDts = path.join(tempDir, `${baseName}.d.ts`);
+    if (emitResult.emitSkipped || !existsSync(compiledEntry) || !existsSync(compiledDts)) {
       throw new Error(`Failed to compile ${sourcePath}`);
     }
     writeFileSync(path.join(tempDir, 'package.json'), JSON.stringify({ type: 'commonjs' }), 'utf8');
     const loaded = createRequire(path.join(tempDir, 'package.json'))(`./${path.basename(compiledEntry)}`) as RawSharedPcAppUpdaterPayload;
-    return parseSharedPayload(loaded, sourcePath);
+    return {
+      values: parseSharedPayload(loaded, sourcePath),
+      dtsContent: readFileSync(compiledDts, 'utf8'),
+    };
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
+/**
+ * Compile and load shared updater constants directly from `shared/pc-app-updater.ts`
+ * so `apps/pc-app` keeps `shared/pc-app-updater.ts` as its single source of truth.
+ */
+export function loadSharedPcAppUpdaterFromSharedTs(sharedSourcePath?: string): SharedPcAppUpdaterValues {
+  return compileSharedPcAppUpdaterFromSharedTs(sharedSourcePath).values;
+}
+
 export function writePcAppSharedUpdaterJson({
   outFile = path.resolve(THIS_DIR, '..', 'dist', 'src', 'shared-pc-app-updater.json'),
+  dtsOutFile = path.resolve(path.dirname(outFile), '..', 'shared-types', 'pc-app-updater.d.ts'),
   sharedSourcePath,
 }: {
   outFile?: string;
+  dtsOutFile?: string;
   sharedSourcePath?: string;
 } = {}): SharedPcAppUpdaterValues {
-  const payload = loadSharedPcAppUpdaterFromSharedTs(sharedSourcePath);
+  const { values, dtsContent } = compileSharedPcAppUpdaterFromSharedTs(sharedSourcePath);
   mkdirSync(path.dirname(outFile), { recursive: true });
-  writeFileSync(outFile, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  return payload;
+  writeFileSync(outFile, `${JSON.stringify(values, null, 2)}\n`, 'utf8');
+  mkdirSync(path.dirname(dtsOutFile), { recursive: true });
+  writeFileSync(dtsOutFile, dtsContent, 'utf8');
+  return values;
 }
 
 export function getSharedPcAppUpdaterValues(options?: {
@@ -196,7 +198,14 @@ export function getSharedPcAppUpdaterValues(options?: {
     return cachedValues;
   }
   const jsonPath = options?.generatedJsonPath ?? DEFAULT_SHARED_PC_APP_UPDATER_JSON_PATH;
-  const resolved = existsSync(jsonPath)
+  const sourcePath = !options?.generatedJsonPath && !options?.sharedSourcePath
+    ? resolveSharedSourcePath()
+    : null;
+  const shouldReadJson = existsSync(jsonPath) && (
+    Boolean(options?.generatedJsonPath)
+    || (!options?.sharedSourcePath && (!sourcePath || statSync(jsonPath).mtimeMs >= statSync(sourcePath).mtimeMs))
+  );
+  const resolved = shouldReadJson
     ? parseSharedPayload(JSON.parse(readFileSync(jsonPath, 'utf8')) as RawSharedPcAppUpdaterPayload, jsonPath)
     : loadSharedPcAppUpdaterFromSharedTs(options?.sharedSourcePath);
   if (!hasOverrides) {

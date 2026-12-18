@@ -6,8 +6,8 @@
   "description": "IM.codes PC App V1 Electron shell",
   "main": "./dist/src/main.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/write-build-config.mjs",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "node scripts/write-build-config.mjs && tsc -p tsconfig.json",
+    "typecheck": "node scripts/write-build-config.mjs && tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "start": "npm run build && electron .",
     "pack:mac": "node ../../scripts/build-pc-app.mjs --platform darwin",

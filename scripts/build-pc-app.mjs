@@ -2910,14 +2910,14 @@ export async function runBuildPcApp(opts, deps = {}) {
   }
 
   if (!opts.skipBuild) {
+    const writeBuildConfigFn = deps.writeBuildConfigFn ?? writePcAppBuildConfig;
+    writeBuildConfigFn({ env: process.env });
     const tscBin = join(PC_APP_DIR, 'node_modules', '.bin', hostPlatform === 'win32' ? 'tsc.cmd' : 'tsc');
     execTscFn(tscBin, ['-p', join(PC_APP_DIR, 'tsconfig.json')], {
       cwd: PC_APP_DIR,
       stdio: 'inherit',
       ...(hostPlatform === 'win32' ? { shell: true } : {}),
     });
-    const writeBuildConfigFn = deps.writeBuildConfigFn ?? writePcAppBuildConfig;
-    writeBuildConfigFn({ env: process.env });
   }
 
   const nodeExePath = ensureNodeExeFn(opts);
