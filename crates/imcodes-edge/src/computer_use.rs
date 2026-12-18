@@ -435,96 +435,132 @@ fn resolve_batch_explicit_retries(
     top_level_step_retries.and_then(parse_batch_retries)
 }
 
-fn contains_token_ci(haystack_lower: &str, token: &str) -> bool {
-    let bytes = haystack_lower.as_bytes();
-    let mut start = 0usize;
-    while let Some(rel) = haystack_lower[start..].find(token) {
-        let pos = start + rel;
-        let end = pos + token.len();
-        let before_ok = pos == 0 || {
-            let b = bytes[pos - 1];
-            !(b.is_ascii_alphanumeric() || b == b'_')
-        };
-        let after_ok = end == bytes.len() || {
-            let b = bytes[end];
-            !(b.is_ascii_alphanumeric() || b == b'_')
-        };
-        if before_ok && after_ok {
-            return true;
-        }
-        start = pos + token.len();
+fn extract_leading_batch_error_code(raw_error: &str) -> String {
+    let mut s = raw_error.trim();
+    if s.is_empty() {
+        return String::new();
     }
-    false
+    loop {
+        let Some(colon_idx) = s.find(':') else {
+            break;
+        };
+        let prefix = &s[..colon_idx];
+        if prefix.ends_with("Error")
+            && !prefix.is_empty()
+            && prefix.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            s = s[colon_idx + 1..].trim_start();
+            continue;
+        }
+        break;
+    }
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    if end == 0 {
+        return String::new();
+    }
+    s[..end].to_ascii_lowercase()
 }
 
-fn is_hard_non_retryable_batch_error(raw_error: &str) -> bool {
-    let err = raw_error.trim();
-    if err.is_empty() {
-        return false;
+fn is_cdp_timeout_batch_error(raw_error: &str) -> bool {
+    extract_leading_batch_error_code(raw_error) == "browser_cdp_timeout"
+}
+
+fn is_hard_non_retryable_batch_error(raw_error: &str, error_code: Option<&str>) -> bool {
+    let trimmed = raw_error.trim();
+    let code = match error_code {
+        Some(c) => c.to_ascii_lowercase(),
+        None => extract_leading_batch_error_code(trimmed),
+    };
+    if code.is_empty() {
+        return trimmed.eq_ignore_ascii_case("broken pipe");
     }
-    let lower = err.to_ascii_lowercase();
     if matches!(
-        lower.as_str(),
-        "aborted" | "cancelled" | "authority_revoked" | "deadline_exceeded" | "browser_timeout" | "aborterror"
-    ) || lower.contains("authority_revoked")
-        || lower.contains("kvm_unavailable")
-        || lower.contains("browser_cdp_not_connected")
-        || lower.contains("browser_closed")
-        || lower.contains("target_closed")
-        || lower.contains("session_closed")
-        || lower.contains("pipe_closed")
-        || lower.contains("transport_closed")
-        || lower.contains("broken pipe")
-        || lower.contains("invalid_selector")
-        || lower.contains("url_required")
-        || lower.contains("value_required")
-        || lower.contains("key_required")
-        || lower.contains("script_required")
-        || lower.contains("unsupported_step_tool")
-        || lower.contains("drag_duration_unsupported_platform")
-        || lower.contains("stoponwindowchange")
-        || lower.contains("window_changed")
-        || lower.contains("unexpected_")
-        || lower.contains("foreground_")
+        code.as_str(),
+        "aborted"
+            | "cancelled"
+            | "authority_revoked"
+            | "deadline_exceeded"
+            | "browser_timeout"
+            | "aborterror"
+            | "kvm_auth_failed"
+            | "browser_cdp_not_connected"
+            | "browser_closed"
+            | "target_closed"
+            | "session_closed"
+            | "pipe_closed"
+            | "transport_closed"
+            | "broken_pipe"
+            | "invalid_selector"
+            | "url_required"
+            | "value_required"
+            | "key_required"
+            | "script_required"
+            | "unsupported_step_tool"
+            | "drag_duration_unsupported_platform"
+            | "stoponwindowchange"
+            | "window_changed"
+            | "eof"
+    ) || code == crate::kvm::KVM_ERROR_AUTH_FAILED
+        || code == crate::kvm::KVM_ERROR_KVM_UNAVAILABLE
     {
         return true;
     }
-    lower.split(':').any(|seg| {
-        let s = seg.trim();
-        s == "aborted" || s == "cancelled" || s == "eof" || s.starts_with("invalid_")
-    })
+    code.starts_with("invalid_")
+        || code.starts_with("unexpected_")
+        || code.starts_with("foreground_")
 }
 
-fn is_safe_default_retryable_batch_error(step_tool: &str, raw_error: &str) -> bool {
+fn is_safe_default_retryable_batch_error(
+    step_tool: &str,
+    raw_error: &str,
+    error_code: Option<&str>,
+) -> bool {
     if matches!(step_tool, "sleep" | "browser_evaluate" | "browser_navigate") {
         return false;
     }
-    if is_hard_non_retryable_batch_error(raw_error) {
+    let code = match error_code {
+        Some(c) => c.to_ascii_lowercase(),
+        None => extract_leading_batch_error_code(raw_error),
+    };
+    if is_hard_non_retryable_batch_error(raw_error, Some(&code)) {
         return false;
     }
-    let lower = raw_error.trim().to_ascii_lowercase();
-    if step_tool == "browser_wait_for" && contains_token_ci(&lower, "wait_timeout") {
+    if step_tool == "browser_wait_for" && code == "wait_timeout" {
         return true;
     }
-    contains_token_ci(&lower, "element_not_found")
+    matches!(code.as_str(), "element_not_found" | "no_app_state")
 }
 
 fn resolve_batch_step_max_retries(
     step_tool: &str,
     explicit_retries: Option<u64>,
     raw_error: &str,
+    error_code: Option<&str>,
 ) -> u64 {
-    if step_tool == "sleep" || is_hard_non_retryable_batch_error(raw_error) {
+    if step_tool == "sleep" || is_hard_non_retryable_batch_error(raw_error, error_code) {
         return 0;
     }
     if let Some(explicit) = explicit_retries {
         return explicit;
     }
-    if is_safe_default_retryable_batch_error(step_tool, raw_error) {
+    if is_safe_default_retryable_batch_error(step_tool, raw_error, error_code) {
         COMPUTER_USE_BATCH_SAFE_DEFAULT_RETRIES
     } else {
         0
     }
+}
+
+fn min_retry_step_margin_ms(step_tool: &str, step_args: &Map<String, Value>) -> u64 {
+    if step_tool == "drag" {
+        if let Some(d) = step_args.get("duration_ms").and_then(|v| v.as_i64()) {
+            if d > 0 {
+                return COMPUTER_USE_BATCH_RETRY_MIN_STEP_MARGIN_MS.max((d as u64).saturating_add(2_000));
+            }
+        }
+    }
+    COMPUTER_USE_BATCH_RETRY_MIN_STEP_MARGIN_MS
 }
 
 fn resolve_batch_step_delay_range(
@@ -6810,7 +6846,7 @@ impl BrowserController {
                                 Ok(Ok(_)) => {}
                                 Ok(Err(err)) => {
                                     let to = remaining_until(deadline).is_zero();
-                                    let msg = if err.contains("timeout") {
+                                    let msg = if is_cdp_timeout_batch_error(&err) && !to {
                                         let target = optional_nonempty_str(step_args, "selector")
                                             .or_else(|| optional_nonempty_str(step_args, "text"))
                                             .unwrap_or("target");
@@ -6978,14 +7014,13 @@ impl BrowserController {
                     break;
                 }
                 let max_retries =
-                    resolve_batch_step_max_retries(step_tool, explicit_retries, &err_msg);
+                    resolve_batch_step_max_retries(step_tool, explicit_retries, &err_msg, None);
                 if (step_attempts as u64) <= max_retries {
                     let retry_delay_ms = sample_step_delay_ms(Some(retry_delay_range));
+                    let min_margin_ms = min_retry_step_margin_ms(step_tool, step_args);
                     let rem_before_retry = remaining_until(deadline);
                     if rem_before_retry
-                        > Duration::from_millis(
-                            retry_delay_ms.saturating_add(COMPUTER_USE_BATCH_RETRY_MIN_STEP_MARGIN_MS),
-                        )
+                        > Duration::from_millis(retry_delay_ms.saturating_add(min_margin_ms))
                     {
                         if retry_delay_ms > 0 {
                             match sleep_with_deadline_and_cancel(
@@ -7011,6 +7046,20 @@ impl BrowserController {
                                     break;
                                 }
                             }
+                        }
+                        if cancel_rx.has_changed().unwrap_or(false) {
+                            cancelled = true;
+                            stopped_early = true;
+                            stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                        if remaining_until(deadline) <= Duration::from_millis(min_margin_ms) {
+                            stopped_early = true;
+                            timed_out = true;
+                            stop_reason = Some("browser_timeout".to_string());
+                            failed_step_index = Some(idx);
+                            break;
                         }
                         continue;
                     }
@@ -7288,6 +7337,65 @@ async fn connect_and_configure_page(
     Ok(client)
 }
 
+fn browser_cdp_exception_message(ex: &Value) -> String {
+    let description = ex
+        .get("exception")
+        .and_then(|e| e.get("description"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let message = if let Some(desc) = description {
+        let mut stripped = desc;
+        loop {
+            let Some(colon_idx) = stripped.find(':') else {
+                break;
+            };
+            let prefix = &stripped[..colon_idx];
+            if prefix.ends_with("Error")
+                && !prefix.is_empty()
+                && prefix.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                stripped = stripped[colon_idx + 1..].trim_start();
+                continue;
+            }
+            break;
+        }
+        if let Some(rest) = stripped.strip_prefix("invalid_selector:") {
+            format!("invalid_selector: {}", rest.lines().next().unwrap_or("").trim()).trim_end().to_string()
+        } else if let Some(rest) = stripped.strip_prefix("element_not_found:") {
+            format!("element_not_found: {}", rest.lines().next().unwrap_or("").trim()).trim_end().to_string()
+        } else if desc.contains("SyntaxError") {
+            let lower = desc.to_ascii_lowercase();
+            if lower.contains("queryselector")
+                || lower.contains("invalid selector")
+                || lower.contains("valid selector")
+            {
+                format!("invalid_selector: {}", desc.lines().next().unwrap_or(desc))
+            } else {
+                format!("page_exception: {desc}")
+            }
+        } else {
+            format!("page_exception: {desc}")
+        }
+    } else {
+        let reason = ex
+            .get("exception")
+            .and_then(|e| e.get("className"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ex.get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("browser_evaluate_failed");
+        format!("page_exception: {reason}")
+    };
+    truncate_utf8_bytes(&message, COMPUTER_USE_MAX_ERROR_BYTES).0
+}
+
 async fn eval_in_cdp_client(
     client: &CdpClient,
     expression: &str,
@@ -7307,13 +7415,7 @@ async fn eval_in_cdp_client(
         )
         .await?;
     if let Some(ex) = res.get("exceptionDetails") {
-        let text = ex
-            .get("exception")
-            .and_then(|e| e.get("description"))
-            .and_then(|v| v.as_str())
-            .or_else(|| ex.get("text").and_then(|v| v.as_str()))
-            .unwrap_or("browser_evaluate_failed");
-        return Err(text.to_string());
+        return Err(browser_cdp_exception_message(ex));
     }
     if let Some(result) = res.get("result") {
         if let Some(val) = result.get("value") {
@@ -12821,10 +12923,12 @@ async fn run_ocu_action_batch(
     let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
         return Ok((ComputerUseResultPayload::failure("invalid_steps", false), false));
     };
-    let stop_on_window_change = args
-        .get("stopOnWindowChange")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let explicit_stop_on_window_change = args.get("stopOnWindowChange").and_then(|v| v.as_bool());
+    let stop_on_window_change = if backend.is_kvm() {
+        explicit_stop_on_window_change.unwrap_or(false)
+    } else {
+        explicit_stop_on_window_change.unwrap_or(true)
+    };
     let expected_app = optional_nonempty_str(args, "expectedApp");
     let expected_window_title = optional_nonempty_str(args, "expectedWindowTitle");
     let explicit_target_app = optional_nonempty_str(args, "app");
@@ -12836,7 +12940,9 @@ async fn run_ocu_action_batch(
     let retry_delay_range = resolve_batch_retry_delay_range(args.get("retryDelayMs"));
 
     let need_guard = if backend.is_kvm() {
-        expected_app.is_some() || expected_window_title.is_some()
+        explicit_stop_on_window_change == Some(true)
+            || expected_app.is_some()
+            || expected_window_title.is_some()
     } else {
         stop_on_window_change || expected_app.is_some() || expected_window_title.is_some()
     };
@@ -13024,101 +13130,51 @@ async fn run_ocu_action_batch(
                 step_args.insert("app".to_string(), json!(app_name));
             }
         }
-        if step_tool == "drag" {
-            if let Some(dur) = step_args.get("duration_ms") {
-                if !backend.is_kvm() && !cfg!(windows) {
-                    stopped_early = true;
-                    stop_reason = Some(format!("step_failed:{idx}:drag_duration_unsupported_platform"));
-                    failed_step_index = Some(idx);
-                    break;
-                }
-                let valid = dur.as_i64().is_some_and(|d| {
-                    (COMPUTER_USE_DRAG_DURATION_MIN_MS..=COMPUTER_USE_DRAG_DURATION_MAX_MS).contains(&d)
-                        && d + 2_000 <= remaining_until(deadline).as_millis() as i64
-                });
-                if !valid {
-                    stopped_early = true;
-                    stop_reason = Some(format!("step_failed:{idx}:invalid_drag_duration_ms"));
-                    failed_step_index = Some(idx);
-                    break;
-                }
-            }
-        }
-
         let explicit_retries =
             resolve_batch_explicit_retries(step.get("retries"), args.get("stepRetries"));
+        let min_margin_ms = min_retry_step_margin_ms(step_tool, &step_args);
         let mut step_attempts: usize = 0;
         let mut step_succeeded = false;
         loop {
             step_attempts += 1;
             total_attempts += 1;
-            let step_err: Option<(String, bool, bool, bool)> = match &mut backend {
-                // Err((detail, timed_out, cancelled, mark_client_broken_on_give_up))
+            if step_tool == "drag" {
+                if let Some(dur) = step_args.get("duration_ms") {
+                    if !backend.is_kvm() && !cfg!(windows) {
+                        stopped_early = true;
+                        stop_reason = Some(format!("step_failed:{idx}:drag_duration_unsupported_platform"));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                    let valid = dur.as_i64().is_some_and(|d| {
+                        (COMPUTER_USE_DRAG_DURATION_MIN_MS..=COMPUTER_USE_DRAG_DURATION_MAX_MS).contains(&d)
+                            && d + 2_000 <= remaining_until(deadline).as_millis() as i64
+                    });
+                    if !valid {
+                        stopped_early = true;
+                        stop_reason = Some(format!("step_failed:{idx}:invalid_drag_duration_ms"));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                }
+            }
+            let step_err: Option<(String, Option<&'static str>, bool, bool, bool, bool)> = match &mut backend {
+                // Err((detail, error_code, needs_app_state_refresh, timed_out, cancelled, mark_client_broken_on_give_up))
                 ActionBatchBackend::Desktop(client) => {
                     let helper_tool = helper_tool_name(step_tool);
                     let forwarded = forwarded_ocu_args(step_tool, &step_args);
-                    let mut retry_cancel = cancel_rx.clone();
                     let step_call_res: Result<Value, String> = tokio::select! {
-                        res = async {
-                            let mut res = client
-                                .request(
-                                    "tools/call",
-                                    json!({ "name": helper_tool, "arguments": forwarded }),
-                                    deadline,
-                                )
-                                .await?;
-                            if is_action_tool(step_tool) && is_no_app_state_error(&res) {
-                                if let Some(app_name) = optional_nonempty_str(&step_args, "app") {
-                                    let _ = client
-                                        .request(
-                                            "tools/call",
-                                            json!({
-                                                "name": "get_app_state",
-                                                "arguments": {
-                                                    "app": app_name,
-                                                    "text_limit": 1_000,
-                                                    "max_tree_nodes": 1_500,
-                                                    "max_tree_depth": 80,
-                                                }
-                                            }),
-                                            deadline,
-                                        )
-                                        .await?;
-                                    if need_guard {
-                                        let recheck = probe_foreground_context(client, need_window_title, deadline, &mut retry_cancel)
-                                            .await
-                                            .map_err(|(err, _)| err)?;
-                                        if let Some(reason) = check_foreground_guard(
-                                            &recheck,
-                                            baseline.as_ref(),
-                                            stop_on_window_change,
-                                            expected_app,
-                                            step_target_app,
-                                            expected_window_title,
-                                        ) {
-                                            return Err(reason);
-                                        }
-                                    }
-                                    if remaining_until(deadline).is_zero() {
-                                        return Err("deadline_exceeded".to_string());
-                                    }
-                                    res = client
-                                        .request(
-                                            "tools/call",
-                                            json!({ "name": helper_tool, "arguments": forwarded_ocu_args(step_tool, &step_args) }),
-                                            deadline,
-                                        )
-                                        .await?;
-                                }
-                            }
-                            Ok::<Value, String>(res)
-                        } => res,
+                        res = client.request(
+                            "tools/call",
+                            json!({ "name": helper_tool, "arguments": forwarded }),
+                            deadline,
+                        ) => res,
                         _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
                     };
 
                     match step_call_res {
                         Err(err) if err == "authority_revoked" => {
-                            Some(("authority_revoked".to_string(), false, true, true))
+                            Some(("authority_revoked".to_string(), Some("authority_revoked"), false, false, true, true))
                         }
                         Err(err) => {
                             // Preserve completedSteps so callers know 0..idx succeeded before transport/step error.
@@ -13126,7 +13182,7 @@ async fn run_ocu_action_batch(
                                 && !err.starts_with("unexpected_")
                                 && !err.starts_with("foreground_");
                             let to = err.contains("timeout") || remaining_until(deadline).is_zero();
-                            Some((err, to, false, broken))
+                            Some((err, None, false, to, false, broken))
                         }
                         Ok(step_res) => {
                             if step_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
@@ -13136,7 +13192,11 @@ async fn run_ocu_action_batch(
                                 } else {
                                     err_detail.trim().chars().take(160).collect::<String>()
                                 };
-                                Some((detail, false, false, false))
+                                let needs_refresh = is_action_tool(step_tool)
+                                    && optional_nonempty_str(&step_args, "app").is_some()
+                                    && is_no_app_state_error(&step_res);
+                                let code = if needs_refresh { Some("no_app_state") } else { None };
+                                Some((detail, code, needs_refresh, false, false, false))
                             } else {
                                 None
                             }
@@ -13161,14 +13221,15 @@ async fn run_ocu_action_batch(
                     if !step_payload.ok {
                         let err = step_payload.error.as_deref().unwrap_or("step_failed");
                         if err == "authority_revoked" || cancel_rx.has_changed().unwrap_or(false) {
-                            Some(("authority_revoked".to_string(), false, true, true))
+                            Some(("authority_revoked".to_string(), Some("authority_revoked"), false, false, true, true))
                         } else {
-                            let broken = err.contains(crate::kvm::KVM_ERROR_KVM_UNAVAILABLE);
+                            let code = extract_leading_batch_error_code(err);
+                            let broken = code == crate::kvm::KVM_ERROR_KVM_UNAVAILABLE
+                                || code == crate::kvm::KVM_ERROR_AUTH_FAILED;
                             let to = step_payload.timed_out
-                                || err.contains("timeout")
                                 || remaining_until(deadline).is_zero();
                             let detail: String = err.trim().chars().take(160).collect();
-                            Some((detail, to, false, broken))
+                            Some((detail, None, false, to, false, broken))
                         }
                     } else {
                         None
@@ -13176,7 +13237,7 @@ async fn run_ocu_action_batch(
                 }
             };
 
-            let Some((err_detail, err_to, err_canc, err_broken)) = step_err else {
+            let Some((err_detail, err_code, needs_app_state_refresh, err_to, err_canc, err_broken)) = step_err else {
                 step_succeeded = true;
                 completed_steps += 1;
                 break;
@@ -13200,14 +13261,12 @@ async fn run_ocu_action_batch(
                 break;
             }
             let max_retries =
-                resolve_batch_step_max_retries(step_tool, explicit_retries, &err_detail);
+                resolve_batch_step_max_retries(step_tool, explicit_retries, &err_detail, err_code);
             if (step_attempts as u64) <= max_retries {
                 let retry_delay_ms = sample_step_delay_ms(Some(retry_delay_range));
                 let rem_before_retry = remaining_until(deadline);
                 if rem_before_retry
-                    > Duration::from_millis(
-                        retry_delay_ms.saturating_add(COMPUTER_USE_BATCH_RETRY_MIN_STEP_MARGIN_MS),
-                    )
+                    > Duration::from_millis(retry_delay_ms.saturating_add(min_margin_ms))
                 {
                     if retry_delay_ms > 0 {
                         match sleep_for_action_batch_backend(
@@ -13242,6 +13301,59 @@ async fn run_ocu_action_batch(
                             }
                         }
                     }
+                    if needs_app_state_refresh {
+                        if let ActionBatchBackend::Desktop(client) = &mut backend {
+                            if let Some(app_name) = optional_nonempty_str(&step_args, "app") {
+                                let refresh_res = tokio::select! {
+                                    res = client.request(
+                                        "tools/call",
+                                        json!({
+                                            "name": "get_app_state",
+                                            "arguments": {
+                                                "app": app_name,
+                                                "text_limit": 1_000,
+                                                "max_tree_nodes": 1_500,
+                                                "max_tree_depth": 80,
+                                            }
+                                        }),
+                                        deadline,
+                                    ) => res,
+                                    _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
+                                };
+                                match refresh_res {
+                                    Err(err) if err == "authority_revoked" => {
+                                        cancelled = true;
+                                        client_broken = true;
+                                        stopped_early = true;
+                                        stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                                        failed_step_index = Some(idx);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        client_broken = true;
+                                        stopped_early = true;
+                                        timed_out |= remaining_until(deadline).is_zero();
+                                        stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                                        failed_step_index = Some(idx);
+                                        break;
+                                    }
+                                    Ok(state_res) if state_res.get("isError").and_then(|v| v.as_bool()) == Some(true) => {
+                                        let state_detail = extract_mcp_text(&state_res);
+                                        let detail = if state_detail.trim().is_empty() {
+                                            "get_app_state_failed".to_string()
+                                        } else {
+                                            state_detail.trim().chars().take(160).collect::<String>()
+                                        };
+                                        stopped_early = true;
+                                        stop_reason = Some(format!("step_failed:{idx}:{detail}"));
+                                        failed_step_index = Some(idx);
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                }
+                            }
+                        }
+                    }
                     if need_guard {
                         if let Err((reason, to, canc, broken)) =
                             probe_and_guard_action_batch_backend(
@@ -13267,6 +13379,30 @@ async fn run_ocu_action_batch(
                             failed_step_index = Some(idx);
                             break;
                         }
+                    }
+                    if cancel_rx.has_changed().unwrap_or(false) {
+                        cancelled = true;
+                        stopped_early = true;
+                        stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                    if backend.is_kvm_authority_lost() {
+                        client_broken = true;
+                        stopped_early = true;
+                        stop_reason = Some(format!(
+                            "step_failed:{idx}:{}",
+                            crate::kvm::KVM_ERROR_KVM_UNAVAILABLE
+                        ));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                    if remaining_until(deadline) <= Duration::from_millis(min_margin_ms) {
+                        stopped_early = true;
+                        timed_out = true;
+                        stop_reason = Some("deadline_exceeded".to_string());
+                        failed_step_index = Some(idx);
+                        break;
                     }
                     continue;
                 }
@@ -24305,6 +24441,7 @@ done
         hid_ops: Arc<std::sync::Mutex<Vec<String>>>,
         snap_calls: Arc<std::sync::atomic::AtomicUsize>,
         fail_on_hid_call: Arc<std::sync::atomic::AtomicUsize>,
+        auth_fail_on_hid_call: Arc<std::sync::atomic::AtomicBool>,
         oversized_snapshot: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -24314,6 +24451,7 @@ done
                 hid_ops: Arc::new(std::sync::Mutex::new(Vec::new())),
                 snap_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 fail_on_hid_call: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                auth_fail_on_hid_call: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 oversized_snapshot: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }
         }
@@ -24379,6 +24517,7 @@ done
         ) -> futures_util::future::BoxFuture<'_, Result<(), crate::kvm::KvmError>> {
             let ops = Arc::clone(&self.hid_ops);
             let fail_on = Arc::clone(&self.fail_on_hid_call);
+            let auth_fail = Arc::clone(&self.auth_fail_on_hid_call);
             Box::pin(async move {
                 let n = {
                     let mut guard = ops.lock().unwrap();
@@ -24387,6 +24526,12 @@ done
                 };
                 let target = fail_on.load(std::sync::atomic::Ordering::Acquire);
                 if target > 0 && n == target {
+                    if auth_fail.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(crate::kvm::KvmError::new(
+                            crate::kvm::KVM_ERROR_AUTH_FAILED,
+                            "KVM HID print authentication failed",
+                        ));
+                    }
                     return Err(crate::kvm::KvmError::new(
                         crate::kvm::KVM_ERROR_HID_UNAVAILABLE,
                         "injected_hid_failure",
@@ -24952,23 +25097,49 @@ done
             assert_eq!(validate_computer_use_frame(&ab).unwrap_err().2, "invalid_retryDelayMs");
         }
 
-        // 3. Safe retry classification matrix
-        assert_eq!(resolve_batch_step_max_retries("browser_wait_for", None, "wait_timeout:#x"), 1);
-        assert_eq!(resolve_batch_step_max_retries("browser_wait_for", Some(0), "wait_timeout:#x"), 0);
-        assert_eq!(resolve_batch_step_max_retries("browser_click", None, "element_not_found: #btn"), 1);
-        assert_eq!(resolve_batch_step_max_retries("click", None, "element_not_found: missing"), 1);
-        assert_eq!(resolve_batch_step_max_retries("click", None, "hid_unavailable: injected"), 0);
-        assert_eq!(resolve_batch_step_max_retries("click", Some(2), "hid_unavailable: injected"), 2);
-        assert_eq!(resolve_batch_step_max_retries("browser_evaluate", None, "element_not_found: x"), 0);
-        assert_eq!(resolve_batch_step_max_retries("sleep", Some(3), "transient"), 0);
+        // 3. Safe retry classification matrix (leading structured error code only)
+        assert_eq!(extract_leading_batch_error_code("invalid_selector: #timeout["), "invalid_selector");
+        assert_eq!(extract_leading_batch_error_code("Error: element_not_found: #foreground_dialog"), "element_not_found");
+        assert_eq!(extract_leading_batch_error_code("auth_failed: KVM HID print authentication failed"), "auth_failed");
+        assert_eq!(extract_leading_batch_error_code("page_exception: Error: element_not_found: fake"), "page_exception");
+        assert!(is_cdp_timeout_batch_error("browser_cdp_timeout:Runtime.evaluate"));
+        assert!(!is_cdp_timeout_batch_error("invalid_selector: #timeout["));
+        assert!(!is_cdp_timeout_batch_error("page_exception: timeout"));
+        assert_eq!(
+            browser_cdp_exception_message(&json!({ "exception": { "description": "Error: invalid_selector: #timeout[\n    at x" } })),
+            "invalid_selector: #timeout["
+        );
+        assert_eq!(
+            browser_cdp_exception_message(&json!({ "exception": { "description": "Error: element_not_found: #foreground_dialog\n    at x" } })),
+            "element_not_found: #foreground_dialog"
+        );
+        assert!(
+            browser_cdp_exception_message(&json!({ "exception": { "description": "Error: handler threw element_not_found: #fake" } }))
+                .starts_with("page_exception:")
+        );
+
+        assert_eq!(resolve_batch_step_max_retries("browser_wait_for", None, "wait_timeout:#x", None), 1);
+        assert_eq!(resolve_batch_step_max_retries("browser_wait_for", Some(0), "wait_timeout:#x", None), 0);
+        assert_eq!(resolve_batch_step_max_retries("browser_click", None, "element_not_found: #btn", None), 1);
+        assert_eq!(resolve_batch_step_max_retries("browser_click", None, "Error: element_not_found: #foreground_dialog", None), 1);
+        assert_eq!(resolve_batch_step_max_retries("browser_click", None, "page_exception: Error: element_not_found: #fake", None), 0);
+        assert_eq!(resolve_batch_step_max_retries("click", None, "element_not_found: missing", None), 1);
+        assert_eq!(resolve_batch_step_max_retries("click", None, "No app state is available", Some("no_app_state")), 1);
+        assert_eq!(resolve_batch_step_max_retries("click", Some(0), "No app state is available", Some("no_app_state")), 0);
+        assert_eq!(resolve_batch_step_max_retries("click", None, "hid_unavailable: injected", None), 0);
+        assert_eq!(resolve_batch_step_max_retries("click", Some(2), "hid_unavailable: injected", None), 2);
+        assert_eq!(resolve_batch_step_max_retries("browser_evaluate", None, "element_not_found: x", None), 0);
+        assert_eq!(resolve_batch_step_max_retries("sleep", Some(3), "transient", None), 0);
 
         for hard_err in [
             "aborted",
             "cancelled",
             "authority_revoked",
+            "auth_failed: KVM HID print authentication failed",
             "deadline_exceeded",
             "browser_timeout",
             "invalid_selector: bad",
+            "invalid_selector: #timeout[",
             "window_changed:app:expected=A,actual=B",
             "unexpected_app:expected=A,actual=B",
             "foreground_context_unavailable",
@@ -24978,9 +25149,9 @@ done
             "url_required",
             "key_required",
         ] {
-            assert!(is_hard_non_retryable_batch_error(hard_err), "expected hard non-retryable: {hard_err}");
-            assert_eq!(resolve_batch_step_max_retries("click", Some(3), hard_err), 0);
-            assert_eq!(resolve_batch_step_max_retries("browser_wait_for", Some(3), hard_err), 0);
+            assert!(is_hard_non_retryable_batch_error(hard_err, None), "expected hard non-retryable: {hard_err}");
+            assert_eq!(resolve_batch_step_max_retries("click", Some(3), hard_err, None), 0);
+            assert_eq!(resolve_batch_step_max_retries("browser_wait_for", Some(3), hard_err, None), 0);
         }
 
         // 4. KVM action_batch retry behavior (default 0 retries vs explicit retries: 1)
@@ -25070,6 +25241,61 @@ done
         let lost_summary: Value = serde_json::from_str(p_lost.content[0]["text"].as_str().unwrap()).unwrap();
         assert!(lost_summary.get("retriedSteps").is_none());
 
+        // 4d. P0 #3: device-level KVM_ERROR_AUTH_FAILED while outer auth_rx=true never retries and stops subsequent steps
+        driver.hid_ops.lock().unwrap().clear();
+        driver.fail_on_hid_call.store(1, Ordering::Release);
+        driver.auth_fail_on_hid_call.store(true, Ordering::Release);
+        let args_auth_fail = json!({
+            "returnStateAfter": "none",
+            "retryDelayMs": 0,
+            "steps": [
+                { "tool": "click", "arguments": { "x": 10, "y": 20 }, "retries": 3 },
+                { "tool": "click", "arguments": { "x": 30, "y": 40 } }
+            ]
+        });
+        let (p_auth_fail, broken_auth_fail) = run_ocu_action_batch(
+            ActionBatchBackend::Kvm {
+                manager: mgr.as_ref(),
+                auth_rx: auth_rx.clone(),
+                expected_conn_gen: Some(conn_gen),
+            },
+            args_auth_fail.as_object().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert!(!p_auth_fail.ok);
+        assert!(broken_auth_fail);
+        assert!(p_auth_fail.error.as_deref().unwrap_or("").contains(crate::kvm::KVM_ERROR_AUTH_FAILED));
+        assert_eq!(driver.hid_ops.lock().unwrap().len(), 1);
+        driver.auth_fail_on_hid_call.store(false, Ordering::Release);
+        driver.fail_on_hid_call.store(0, Ordering::Release);
+
+        // 4e. P0 #4: KVM explicit stopOnWindowChange: true (without expectedApp/Title) fails closed with foreground_context_unavailable
+        driver.hid_ops.lock().unwrap().clear();
+        let args_kvm_explicit_guard = json!({
+            "returnStateAfter": "none",
+            "stopOnWindowChange": true,
+            "retryDelayMs": 0,
+            "steps": [{ "tool": "click", "arguments": { "x": 10, "y": 20 }, "retries": 2 }]
+        });
+        let (p_kvm_guard, _) = run_ocu_action_batch(
+            ActionBatchBackend::Kvm {
+                manager: mgr.as_ref(),
+                auth_rx: auth_rx.clone(),
+                expected_conn_gen: Some(conn_gen),
+            },
+            args_kvm_explicit_guard.as_object().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert!(!p_kvm_guard.ok);
+        assert!(p_kvm_guard.error.as_deref().unwrap_or("").contains("foreground_context_unavailable"));
+        assert_eq!(driver.hid_ops.lock().unwrap().len(), 0);
+
         plugin.on_disconnected().await;
 
         // 5. Desktop action_batch retry behavior (element_not_found default 1, explicit 0 disables, window_changed never retries)
@@ -25102,19 +25328,36 @@ while IFS= read -r line; do
       mode=$(cat "$MODE_FILE" 2>/dev/null || echo "ok")
       if [ "$tool" = "list_apps" ]; then
         c=$(cat "$COUNT_FILE" 2>/dev/null || echo "0")
-        if [ "$mode" = "win_change" ] && [ "$c" -ge 1 ]; then
+        if [ "$mode" = "slow_probe" ] && [ "$c" -ge 1 ]; then
+          sleep 0.22
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Inbox\\"}}"}}]}}}}\n' "$id"
+        elif {{ [ "$mode" = "win_change" ] || [ "$mode" = "no_state_win_change" ]; }} && [ "$c" -ge 1 ]; then
           printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"OtherApp\\",\\"windowTitle\\":\\"Hijack\\"}}"}}]}}}}\n' "$id"
         else
           printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Inbox\\"}}"}}]}}}}\n' "$id"
+        fi
+      elif [ "$tool" = "get_app_state" ]; then
+        printf 'get_app_state\n' >> "${{COUNT_FILE}}.calls"
+        if [ "$mode" = "no_state_refresh_fail" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"isError":true,"content":[{{"type":"text","text":"state_refresh_failed"}}]}}}}\n' "$id"
+        else
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"App: Notes\\nWindow: Inbox"}}]}}}}\n' "$id"
         fi
       else
         c=$(cat "$COUNT_FILE" 2>/dev/null || echo "0")
         c=$((c + 1))
         printf '%s' "$c" > "$COUNT_FILE"
+        printf '%s\n' "$tool" >> "${{COUNT_FILE}}.calls"
         if [ "$mode" = "enotfound_once" ] && [ "$c" -eq 1 ]; then
           printf '{{"jsonrpc":"2.0","id":%s,"result":{{"isError":true,"content":[{{"type":"text","text":"element_not_found: missing button"}}]}}}}\n' "$id"
         elif [ "$mode" = "win_change" ] && [ "$c" -eq 1 ]; then
           printf '{{"jsonrpc":"2.0","id":%s,"result":{{"isError":true,"content":[{{"type":"text","text":"element_not_found: temp"}}]}}}}\n' "$id"
+        elif [ "$mode" = "slow_probe" ] && [ "$c" -eq 1 ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"isError":true,"content":[{{"type":"text","text":"element_not_found: temp"}}]}}}}\n' "$id"
+        elif [ "$mode" = "no_state_always" ] || [ "$mode" = "no_state_refresh_fail" ] || [ "$mode" = "no_state_win_change" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"isError":true,"content":[{{"type":"text","text":"No app state is available"}}]}}}}\n' "$id"
+        elif [ "$mode" = "no_state_once" ] && [ "$c" -eq 1 ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"isError":true,"content":[{{"type":"text","text":"No app state is available"}}]}}}}\n' "$id"
         else
           printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"ok"}}]}}}}\n' "$id"
         fi
@@ -25206,8 +25449,398 @@ done
         assert!(dp3.error.as_deref().unwrap_or("").contains("window_changed"));
         assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
 
+        // 5d. P0 #2: No app state recovery respects retries: 0, retries: 1 (no 4x), refresh isError, and window change
+        let calls_file = dir.join("count.txt.calls");
+        std::fs::write(&count_file, "0").unwrap();
+        std::fs::write(&calls_file, "").unwrap();
+        std::fs::write(&mode_file, "no_state_always").unwrap();
+        let d_ns0 = json!({
+            "app": "Notes",
+            "stopOnWindowChange": false,
+            "returnStateAfter": "none",
+            "retryDelayMs": 0,
+            "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 }, "retries": 0 }]
+        });
+        let (dns0, _) = run_ocu_action_batch(
+            ActionBatchBackend::Desktop(&mut client),
+            d_ns0.as_object().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert!(!dns0.ok);
+        assert_eq!(std::fs::read_to_string(&calls_file).unwrap().lines().collect::<Vec<_>>(), vec!["click"]);
+
+        std::fs::write(&count_file, "0").unwrap();
+        std::fs::write(&calls_file, "").unwrap();
+        std::fs::write(&mode_file, "no_state_always").unwrap();
+        let d_ns1 = json!({
+            "app": "Notes",
+            "stopOnWindowChange": false,
+            "returnStateAfter": "none",
+            "retryDelayMs": 0,
+            "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 }, "retries": 1 }]
+        });
+        let (dns1, _) = run_ocu_action_batch(
+            ActionBatchBackend::Desktop(&mut client),
+            d_ns1.as_object().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert!(!dns1.ok);
+        assert_eq!(
+            std::fs::read_to_string(&calls_file).unwrap().lines().collect::<Vec<_>>(),
+            vec!["click", "get_app_state", "click"]
+        );
+        let ns1_summary: Value = serde_json::from_str(dns1.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ns1_summary["retriedSteps"], json!([{ "step": 0, "attempts": 2 }]));
+        assert_eq!(ns1_summary["totalAttempts"], json!(2));
+
+        std::fs::write(&count_file, "0").unwrap();
+        std::fs::write(&calls_file, "").unwrap();
+        std::fs::write(&mode_file, "no_state_once").unwrap();
+        let d_ns_ok = json!({
+            "app": "Notes",
+            "stopOnWindowChange": false,
+            "returnStateAfter": "none",
+            "retryDelayMs": 0,
+            "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }]
+        });
+        let (dns_ok, _) = run_ocu_action_batch(
+            ActionBatchBackend::Desktop(&mut client),
+            d_ns_ok.as_object().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert!(dns_ok.ok, "{:?}", dns_ok.error);
+        assert_eq!(
+            std::fs::read_to_string(&calls_file).unwrap().lines().collect::<Vec<_>>(),
+            vec!["click", "get_app_state", "click"]
+        );
+
+        std::fs::write(&count_file, "0").unwrap();
+        std::fs::write(&calls_file, "").unwrap();
+        std::fs::write(&mode_file, "no_state_refresh_fail").unwrap();
+        let (dns_rf, _) = run_ocu_action_batch(
+            ActionBatchBackend::Desktop(&mut client),
+            d_ns_ok.as_object().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert!(!dns_rf.ok);
+        assert_eq!(
+            std::fs::read_to_string(&calls_file).unwrap().lines().collect::<Vec<_>>(),
+            vec!["click", "get_app_state"]
+        );
+
+        std::fs::write(&count_file, "0").unwrap();
+        std::fs::write(&calls_file, "").unwrap();
+        std::fs::write(&mode_file, "no_state_win_change").unwrap();
+        let d_ns_wc = json!({
+            "app": "Notes",
+            "stopOnWindowChange": true,
+            "returnStateAfter": "none",
+            "retryDelayMs": 0,
+            "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }]
+        });
+        let (dns_wc, _) = run_ocu_action_batch(
+            ActionBatchBackend::Desktop(&mut client),
+            d_ns_wc.as_object().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert!(!dns_wc.ok);
+        assert!(dns_wc.error.as_deref().unwrap_or("").contains("window_changed"));
+        assert_eq!(
+            std::fs::read_to_string(&calls_file).unwrap().lines().collect::<Vec<_>>(),
+            vec!["click", "get_app_state"]
+        );
+
+        // 5e. P0 #4: slow foreground probe exhausting remaining margin (< 100ms) skips attempt 2
+        std::fs::write(&count_file, "0").unwrap();
+        std::fs::write(&calls_file, "").unwrap();
+        std::fs::write(&mode_file, "slow_probe").unwrap();
+        let d_slow = json!({
+            "returnStateAfter": "none",
+            "stopOnWindowChange": true,
+            "retryDelayMs": 0,
+            "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 }, "retries": 2 }]
+        });
+        let (dslow, _) = run_ocu_action_batch(
+            ActionBatchBackend::Desktop(&mut client),
+            d_slow.as_object().unwrap(),
+            Instant::now() + Duration::from_millis(260),
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert!(!dslow.ok);
+        assert!(dslow.timed_out);
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
+
         client.close_with_reason("done").await;
         let _ = std::fs::remove_dir_all(&dir);
         }
+
+        // 6. P0 #1 & P0 #5: real Rust mock CDP browser_batch retry paths + cancel during retry delay
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_ep = format!("ws://{}/devtools/page/retry", ws_listener.local_addr().unwrap());
+        let bb_mode = Arc::new(std::sync::Mutex::new("ok".to_string()));
+        let bb_eval_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bb_mode_srv = Arc::clone(&bb_mode);
+        let bb_eval_srv = Arc::clone(&bb_eval_calls);
+        tokio::spawn(async move {
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+            while let Ok((stream, _)) = ws_listener.accept().await {
+                let bb_mode_srv = Arc::clone(&bb_mode_srv);
+                let bb_eval_srv = Arc::clone(&bb_eval_srv);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return };
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let Message::Text(txt) = msg {
+                            let Ok(req) = serde_json::from_str::<Value>(&txt) else { continue };
+                            let id = req["id"].as_u64().unwrap_or(0);
+                            let method = req["method"].as_str().unwrap_or("");
+                            let expr = req["params"]["expression"].as_str().unwrap_or("");
+                            let reply = if method == "Page.navigate" {
+                                let _ = ws.send(Message::Text(json!({ "id": id, "result": { "frameId": "f1", "loaderId": "l1" } }).to_string().into())).await;
+                                let _ = ws.send(Message::Text(json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1 } }).to_string().into())).await;
+                                continue;
+                            } else if method == "Runtime.evaluate" {
+                                if expr == "navigator.userAgent" {
+                                    json!({ "id": id, "result": { "result": { "value": "Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36" } } })
+                                } else if expr == "location.href" {
+                                    json!({ "id": id, "result": { "result": { "value": "about:blank" } } })
+                                } else {
+                                    let n = bb_eval_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                                    let mode = bb_mode_srv.lock().unwrap().clone();
+                                    match mode.as_str() {
+                                        "wait_once" => json!({ "id": id, "result": { "result": { "value": n >= 4 } } }),
+                                        "invalid_sel_timeout" => json!({ "id": id, "result": { "exceptionDetails": { "exception": { "description": "Error: invalid_selector: #timeout[" } } } }),
+                                        "not_found_fg_once" if n == 1 => json!({ "id": id, "result": { "exceptionDetails": { "exception": { "description": "Error: element_not_found: #foreground_dialog" } } } }),
+                                        "page_exc_spoof" => json!({ "id": id, "result": { "exceptionDetails": { "exception": { "description": "Error: boom element_not_found: #spoof" } } } }),
+                                        _ => json!({ "id": id, "result": { "result": { "value": true } } }),
+                                    }
+                                }
+                            } else {
+                                json!({ "id": id, "result": {} })
+                            };
+                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                        }
+                    }
+                });
+            }
+        });
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_base = format!("http://{}", http_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = http_listener.accept().await {
+                let ws_ep = ws_ep.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/json/version") {
+                        json!({ "User-Agent": "HeadlessChrome/130.0.0.0" })
+                    } else {
+                        json!({ "webSocketDebuggerUrl": ws_ep })
+                    };
+                    let body_str = serde_json::to_string(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let bb_mgr = Arc::new(ComputerUseManager::new());
+        let (bb_out_tx, mut bb_out_rx) = mpsc::unbounded_channel();
+        bb_mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_retry_open",
+                "tool": "browser_open",
+                "arguments": { "cdpEndpoint": http_base, "url": "https://bb-retry.test/", "returnSnapshotAfter": false },
+                "timeoutMs": 3000
+            }),
+            bb_out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let open_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(open_res["ok"], true, "{open_res}");
+
+        // 6a. browser_wait_for timeout defaults to 1 retry and succeeds on attempt 2
+        *bb_mode.lock().unwrap() = "wait_once".to_string();
+        bb_eval_calls.store(0, Ordering::Release);
+        bb_mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_wait_default",
+                "tool": "browser_batch",
+                "arguments": {
+                    "returnSnapshotAfter": false,
+                    "retryDelayMs": 20,
+                    "steps": [{ "tool": "browser_wait_for", "arguments": { "selector": "#late", "timeoutMs": 100, "pollIntervalMs": 60 } }]
+                },
+                "timeoutMs": 5000
+            }),
+            bb_out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let wb_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(wb_res["ok"], true, "{wb_res}");
+        let wb_summary: Value = serde_json::from_str(wb_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(wb_summary["retriedSteps"], json!([{ "step": 0, "attempts": 2 }]));
+        assert_eq!(wb_summary["totalAttempts"], json!(2));
+
+        // 6b. browser_wait_for explicit retries: 0 stops on attempt 1
+        *bb_mode.lock().unwrap() = "wait_once".to_string();
+        bb_eval_calls.store(0, Ordering::Release);
+        bb_mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_wait_zero",
+                "tool": "browser_batch",
+                "arguments": {
+                    "returnSnapshotAfter": false,
+                    "retryDelayMs": 20,
+                    "steps": [{ "tool": "browser_wait_for", "arguments": { "selector": "#late", "timeoutMs": 100, "pollIntervalMs": 60 }, "retries": 0 }]
+                },
+                "timeoutMs": 5000
+            }),
+            bb_out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let wz_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(wz_res["ok"], false, "{wz_res}");
+        assert!(wz_res["error"].as_str().unwrap_or("").contains("wait_timeout:#late"));
+
+        // 6c. invalid_selector with #timeout[ never converts to wait_timeout and never retries even with retries: 3
+        *bb_mode.lock().unwrap() = "invalid_sel_timeout".to_string();
+        bb_eval_calls.store(0, Ordering::Release);
+        bb_mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_inv_sel",
+                "tool": "browser_batch",
+                "arguments": {
+                    "returnSnapshotAfter": false,
+                    "retryDelayMs": 0,
+                    "steps": [{ "tool": "browser_wait_for", "arguments": { "selector": "#timeout[" }, "retries": 3 }]
+                },
+                "timeoutMs": 5000
+            }),
+            bb_out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let inv_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(inv_res["ok"], false, "{inv_res}");
+        assert!(inv_res["error"].as_str().unwrap_or("").contains("invalid_selector"));
+        assert_eq!(bb_eval_calls.load(Ordering::Acquire), 1);
+
+        // 6d. element_not_found with #foreground_dialog defaults to 1 retry and recovers on attempt 2
+        *bb_mode.lock().unwrap() = "not_found_fg_once".to_string();
+        bb_eval_calls.store(0, Ordering::Release);
+        bb_mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_fg_retry",
+                "tool": "browser_batch",
+                "arguments": {
+                    "returnSnapshotAfter": false,
+                    "retryDelayMs": 0,
+                    "steps": [{ "tool": "browser_click", "arguments": { "selector": "#foreground_dialog" } }]
+                },
+                "timeoutMs": 5000
+            }),
+            bb_out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let fg_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(fg_res["ok"], true, "{fg_res}");
+        assert_eq!(bb_eval_calls.load(Ordering::Acquire), 2);
+
+        // 6e. page_exception mentioning element_not_found in body does NOT retry by default
+        *bb_mode.lock().unwrap() = "page_exc_spoof".to_string();
+        bb_eval_calls.store(0, Ordering::Release);
+        bb_mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_spoof",
+                "tool": "browser_batch",
+                "arguments": {
+                    "returnSnapshotAfter": false,
+                    "retryDelayMs": 0,
+                    "steps": [{ "tool": "browser_click", "arguments": { "selector": "#spoof" } }]
+                },
+                "timeoutMs": 5000
+            }),
+            bb_out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let sp_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(sp_res["ok"], false, "{sp_res}");
+        assert_eq!(bb_eval_calls.load(Ordering::Acquire), 1);
+
+        // 6f. cancel during retryDelayMs aborts cleanly with authority_revoked and no attempt 2
+        *bb_mode.lock().unwrap() = "not_found_fg_once".to_string();
+        bb_eval_calls.store(0, Ordering::Release);
+        let t_cancel_start = Instant::now();
+        let mgr_canc = Arc::clone(&bb_mgr);
+        let out_canc = bb_out_tx.clone();
+        let auth_canc = auth_rx.clone();
+        let disp_task = tokio::spawn(async move {
+            mgr_canc.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_rust_bb_cancel_retry",
+                    "tool": "browser_batch",
+                    "arguments": {
+                        "returnSnapshotAfter": false,
+                        "retryDelayMs": 1500,
+                        "steps": [{ "tool": "browser_click", "arguments": { "selector": "#foreground_dialog" } }]
+                    },
+                    "timeoutMs": 5000
+                }),
+                out_canc,
+                auth_canc,
+            ).await;
+        });
+        for _ in 0..100 {
+            if bb_eval_calls.load(Ordering::Acquire) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let next_cancel = bb_mgr.cancel_tx.borrow().wrapping_add(1);
+        let _ = bb_mgr.cancel_tx.send(next_cancel);
+        disp_task.await.unwrap();
+        let cc_res = tokio::time::timeout(Duration::from_secs(2), bb_out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(cc_res["ok"], false, "{cc_res}");
+        assert!(cc_res["error"].as_str().unwrap_or("").contains("authority_revoked"), "{cc_res}");
+        assert!(t_cancel_start.elapsed() < Duration::from_millis(1000));
+        assert_eq!(bb_eval_calls.load(Ordering::Acquire), 1);
+
+        bb_mgr.dispatch(
+            json!({ "type": "computer.use", "correlationId": "corr_rust_bb_retry_close", "tool": "browser_close", "arguments": {}, "timeoutMs": 2000 }),
+            bb_out_tx,
+            auth_rx,
+        ).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), bb_out_rx.recv()).await;
     }
 }

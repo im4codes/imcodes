@@ -15,7 +15,10 @@ import {
   COMPUTER_USE_DOC_TOPICS,
   COMPUTER_USE_MAX_IMAGE_BASE64_BYTES,
   COMPUTER_USE_TOOLS,
+  computerUseBatchMinRetryStepMarginMs,
   computerUseDocs,
+  extractLeadingBatchErrorCode,
+  isCdpTimeoutBatchError,
   isHardNonRetryableBatchError,
   isReadOnlyComputerUseTool,
   isSafeDefaultRetryableBatchError,
@@ -644,10 +647,23 @@ describe('computer use protocol', () => {
       ],
     })).toMatchObject({ ok: false, error: 'invalid_step_retries:1' });
 
-    // Safe-retry classification (fail-closed)
+    // Safe-retry classification (fail-closed, leading structured error code only)
+    expect(extractLeadingBatchErrorCode('invalid_selector: #timeout[')).toBe('invalid_selector');
+    expect(extractLeadingBatchErrorCode('Error: element_not_found: #foreground_dialog')).toBe('element_not_found');
+    expect(extractLeadingBatchErrorCode('auth_failed: KVM HID print authentication failed')).toBe('auth_failed');
+    expect(extractLeadingBatchErrorCode('page_exception: Error: element_not_found: fake')).toBe('page_exception');
+    expect(isCdpTimeoutBatchError('browser_cdp_timeout:Runtime.evaluate')).toBe(true);
+    expect(isCdpTimeoutBatchError('invalid_selector: #timeout[')).toBe(false);
+    expect(isCdpTimeoutBatchError('page_exception: request timeout')).toBe(false);
+    expect(computerUseBatchMinRetryStepMarginMs('drag', { duration_ms: 500 })).toBe(2_500);
+    expect(computerUseBatchMinRetryStepMarginMs('click', {})).toBe(100);
+
     expect(isSafeDefaultRetryableBatchError('browser_wait_for', 'wait_timeout:#ready')).toBe(true);
     expect(isSafeDefaultRetryableBatchError('browser_click', 'element_not_found: #btn')).toBe(true);
+    expect(isSafeDefaultRetryableBatchError('browser_click', 'Error: element_not_found: #foreground_dialog')).toBe(true);
+    expect(isSafeDefaultRetryableBatchError('browser_click', 'page_exception: Error: element_not_found: #fake')).toBe(false);
     expect(isSafeDefaultRetryableBatchError('click', 'element_not_found: target missing')).toBe(true);
+    expect(isSafeDefaultRetryableBatchError('click', 'No app state is available', 'no_app_state')).toBe(true);
     expect(isSafeDefaultRetryableBatchError('browser_click', 'wait_timeout:#btn')).toBe(false);
     expect(isSafeDefaultRetryableBatchError('click', 'click_failed')).toBe(false);
     expect(isSafeDefaultRetryableBatchError('type_text', 'timeout')).toBe(false);
@@ -658,6 +674,8 @@ describe('computer use protocol', () => {
     // Safe defaults & explicit overrides
     expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'browser_wait_for', explicitRetries: null, error: 'wait_timeout:#x' })).toBe(1);
     expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'browser_wait_for', explicitRetries: 0, error: 'wait_timeout:#x' })).toBe(0);
+    expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'click', explicitRetries: null, error: 'No app state is available', errorCode: 'no_app_state' })).toBe(1);
+    expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'click', explicitRetries: 0, error: 'No app state is available', errorCode: 'no_app_state' })).toBe(0);
     expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'click', explicitRetries: null, error: 'click_failed' })).toBe(0);
     expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'click', explicitRetries: 2, error: 'click_failed' })).toBe(2);
     expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'sleep', explicitRetries: 3, error: 'transient' })).toBe(0);
@@ -666,9 +684,11 @@ describe('computer use protocol', () => {
     for (const err of [
       'aborted',
       'authority_revoked',
+      'auth_failed: KVM HID print authentication failed',
       'deadline_exceeded',
       'browser_timeout',
       'invalid_selector: [bad',
+      'invalid_selector: #timeout[',
       'window_changed:app:expected=Notes,actual=Finder',
       'unexpected_app:expected=Notes,actual=Finder',
       'foreground_identity_unavailable:missing_app',

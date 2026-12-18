@@ -220,67 +220,100 @@ export function resolveComputerUseBatchExplicitRetries(opts: {
   return null;
 }
 
-export function isHardNonRetryableBatchError(rawError: string): boolean {
-  const err = rawError.trim();
-  if (!err) return false;
-  const lower = err.toLowerCase();
-  if (lower === 'aborted'
-    || lower === 'cancelled'
-    || lower === 'authority_revoked'
-    || lower === 'deadline_exceeded'
-    || lower === 'browser_timeout'
-    || lower === 'aborterror'
-    || lower.includes('authority_revoked')
-    || lower.includes('kvm_unavailable')
-    || lower.includes('browser_cdp_not_connected')
-    || lower.includes('browser_closed')
-    || lower.includes('target_closed')
-    || lower.includes('session_closed')
-    || lower.includes('pipe_closed')
-    || lower.includes('transport_closed')
-    || lower.includes('broken pipe')
-    || lower.includes('invalid_selector')
-    || lower.includes('url_required')
-    || lower.includes('value_required')
-    || lower.includes('key_required')
-    || lower.includes('script_required')
-    || lower.includes('unsupported_step_tool')
-    || lower.includes('drag_duration_unsupported_platform')
-    || lower.includes('stoponwindowchange')
-    || lower.includes('window_changed')
-    || lower.includes('unexpected_')
-    || lower.includes('foreground_')) {
+export function extractLeadingBatchErrorCode(rawError: string): string {
+  const trimmed = rawError.trim();
+  if (!trimmed) return '';
+  const withoutJsErr = trimmed.replace(/^(?:[A-Za-z]*Error:\s*)+/u, '');
+  const match = withoutJsErr.match(/^([A-Za-z0-9_]+)(?::|\s|$)/u);
+  if (match) return match[1]!.toLowerCase();
+  return '';
+}
+
+export function isCdpTimeoutBatchError(rawError: string): boolean {
+  const code = extractLeadingBatchErrorCode(rawError);
+  return code === 'browser_cdp_timeout';
+}
+
+export function isHardNonRetryableBatchError(rawError: string, errorCode?: string): boolean {
+  const trimmed = rawError.trim();
+  const code = (errorCode ?? extractLeadingBatchErrorCode(trimmed)).toLowerCase();
+  if (!code) {
+    return trimmed.toLowerCase() === 'broken pipe';
+  }
+  if (code === 'aborted'
+    || code === 'cancelled'
+    || code === 'authority_revoked'
+    || code === 'deadline_exceeded'
+    || code === 'browser_timeout'
+    || code === 'aborterror'
+    || code === 'auth_failed'
+    || code === 'kvm_auth_failed'
+    || code === 'kvm_unavailable'
+    || code === 'browser_cdp_not_connected'
+    || code === 'browser_closed'
+    || code === 'target_closed'
+    || code === 'session_closed'
+    || code === 'pipe_closed'
+    || code === 'transport_closed'
+    || code === 'broken_pipe'
+    || code === 'invalid_selector'
+    || code === 'url_required'
+    || code === 'value_required'
+    || code === 'key_required'
+    || code === 'script_required'
+    || code === 'unsupported_step_tool'
+    || code === 'drag_duration_unsupported_platform'
+    || code === 'stoponwindowchange'
+    || code === 'window_changed'
+    || code === 'eof') {
     return true;
   }
-  if (/(?:^|:)(?:aborted|cancelled|invalid_[a-z0-9_]+|eof)(?:$|[^a-z0-9_])/iu.test(err)) {
+  if (code.startsWith('invalid_')
+    || code.startsWith('unexpected_')
+    || code.startsWith('foreground_')) {
     return true;
   }
   return false;
 }
 
-export function isSafeDefaultRetryableBatchError(stepTool: string, rawError: string): boolean {
+export function isSafeDefaultRetryableBatchError(
+  stepTool: string,
+  rawError: string,
+  errorCode?: string,
+): boolean {
   if (stepTool === 'sleep' || stepTool === 'browser_evaluate' || stepTool === 'browser_navigate') {
     return false;
   }
-  if (isHardNonRetryableBatchError(rawError)) return false;
-  const err = rawError.trim();
-  if (stepTool === 'browser_wait_for' && /(?:^|:|\b)wait_timeout(?:$|:|\b)/iu.test(err)) {
+  const code = (errorCode ?? extractLeadingBatchErrorCode(rawError)).toLowerCase();
+  if (isHardNonRetryableBatchError(rawError, code)) return false;
+  if (stepTool === 'browser_wait_for' && code === 'wait_timeout') {
     return true;
   }
-  return /(?:^|:|\b)element_not_found(?:$|:|\b)/iu.test(err);
+  return code === 'element_not_found' || code === 'no_app_state';
 }
 
 export function resolveComputerUseBatchStepMaxRetries(opts: {
   stepTool: string;
   explicitRetries: number | null;
   error: string;
+  errorCode?: string;
 }): number {
   if (opts.stepTool === 'sleep') return 0;
-  if (isHardNonRetryableBatchError(opts.error)) return 0;
+  if (isHardNonRetryableBatchError(opts.error, opts.errorCode)) return 0;
   if (opts.explicitRetries !== null) return opts.explicitRetries;
-  return isSafeDefaultRetryableBatchError(opts.stepTool, opts.error)
+  return isSafeDefaultRetryableBatchError(opts.stepTool, opts.error, opts.errorCode)
     ? COMPUTER_USE_BATCH_SAFE_DEFAULT_RETRIES
     : 0;
+}
+
+export function computerUseBatchMinRetryStepMarginMs(
+  stepTool: string,
+  stepArgs?: Record<string, unknown>,
+): number {
+  if (stepTool === 'drag' && stepArgs && typeof stepArgs.duration_ms === 'number' && Number.isFinite(stepArgs.duration_ms) && stepArgs.duration_ms > 0) {
+    return Math.max(COMPUTER_USE_BATCH_RETRY_MIN_STEP_MARGIN_MS, Math.round(stepArgs.duration_ms) + 2_000);
+  }
+  return COMPUTER_USE_BATCH_RETRY_MIN_STEP_MARGIN_MS;
 }
 
 export function resolveComputerUseBatchStepDelayRange(opts: {

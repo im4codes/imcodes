@@ -3094,20 +3094,37 @@ while IFS= read -r line; do
       mode=$(cat "$MODE_FILE" 2>/dev/null || echo "ok")
       if [ "$tool" = "list_apps" ]; then
         c=$(cat "$COUNT_FILE" 2>/dev/null || echo "0")
-        if [ "$mode" = "window_change_on_retry" ] && [ "$c" -ge 1 ]; then
+        if [ "$mode" = "slow_probe_on_retry" ] && [ "$c" -ge 1 ]; then
+          sleep 0.93
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Inbox\\"}"}]}}\\n' "$id"
+        elif { [ "$mode" = "window_change_on_retry" ] || [ "$mode" = "no_app_state_win_change" ]; } && [ "$c" -ge 1 ]; then
           printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"activeApp\\":\\"OtherApp\\",\\"windowTitle\\":\\"Hijack\\"}"}]}}\\n' "$id"
         else
           printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Inbox\\"}"}]}}\\n' "$id"
+        fi
+      elif [ "$tool" = "get_app_state" ]; then
+        printf 'get_app_state\\n' >> "${countFile}.calls"
+        if [ "$mode" = "no_app_state_refresh_fail" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"state_refresh_failed"}]}}\\n' "$id"
+        else
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"App: Notes\\\\nWindow: Inbox"}]}}\\n' "$id"
         fi
       else
         c=$(cat "$COUNT_FILE" 2>/dev/null || echo "0")
         c=$((c + 1))
         printf '%s' "$c" > "$COUNT_FILE"
+        printf '%s\\n' "$tool" >> "${countFile}.calls"
         if [ "$mode" = "enotfound_once" ] && [ "$c" -eq 1 ]; then
           printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"element_not_found: missing button"}]}}\\n' "$id"
         elif [ "$mode" = "click_fail_once" ] && [ "$c" -eq 1 ]; then
           printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"click_failed"}]}}\\n' "$id"
         elif [ "$mode" = "window_change_on_retry" ] && [ "$c" -eq 1 ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"element_not_found: temp"}]}}\\n' "$id"
+        elif [ "$mode" = "no_app_state_always" ] || [ "$mode" = "no_app_state_refresh_fail" ] || [ "$mode" = "no_app_state_win_change" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"No app state is available"}]}}\\n' "$id"
+        elif [ "$mode" = "no_app_state_once" ] && [ "$c" -eq 1 ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"No app state is available"}]}}\\n' "$id"
+        elif [ "$mode" = "slow_probe_on_retry" ] && [ "$c" -eq 1 ]; then
           printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"element_not_found: temp"}]}}\\n' "$id"
         elif [ "$mode" = "kvm_unavail" ]; then
           printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"kvm_unavailable: link down"}]}}\\n' "$id"
@@ -3245,6 +3262,121 @@ done
       });
       expect(r7.ok).toBe(false);
       expect(Number(readFileSync(countFile, 'utf8'))).toBe(1);
+
+      // 1h. P0 #2: No app state recovery respects retries: 0, retries: 1 (no 4x click), refresh isError, and window change
+      const callsFile = `${countFile}.calls`;
+      writeFileSync(countFile, '0');
+      writeFileSync(callsFile, '');
+      writeFileSync(modeFile, 'no_app_state_always');
+      const r8 = await runComputerUseTool({
+        correlationId: 'corr_ab_no_state_zero',
+        tool: 'action_batch',
+        arguments: {
+          app: 'Notes',
+          stopOnWindowChange: false,
+          returnStateAfter: 'none',
+          retryDelayMs: 0,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 }, retries: 0 }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(r8.ok).toBe(false);
+      expect(readFileSync(callsFile, 'utf8').trim().split('\n')).toEqual(['click']);
+
+      writeFileSync(countFile, '0');
+      writeFileSync(callsFile, '');
+      writeFileSync(modeFile, 'no_app_state_always');
+      const r9 = await runComputerUseTool({
+        correlationId: 'corr_ab_no_state_one',
+        tool: 'action_batch',
+        arguments: {
+          app: 'Notes',
+          stopOnWindowChange: false,
+          returnStateAfter: 'none',
+          retryDelayMs: 0,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 }, retries: 1 }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(r9.ok).toBe(false);
+      expect(readFileSync(callsFile, 'utf8').trim().split('\n')).toEqual(['click', 'get_app_state', 'click']);
+      const s9 = JSON.parse(r9.content[0]!.text!) as { retriedSteps?: Array<{ step: number; attempts: number }>; totalAttempts?: number };
+      expect(s9.retriedSteps).toEqual([{ step: 0, attempts: 2 }]);
+      expect(s9.totalAttempts).toBe(2);
+
+      writeFileSync(countFile, '0');
+      writeFileSync(callsFile, '');
+      writeFileSync(modeFile, 'no_app_state_once');
+      const r10 = await runComputerUseTool({
+        correlationId: 'corr_ab_no_state_recover',
+        tool: 'action_batch',
+        arguments: {
+          app: 'Notes',
+          stopOnWindowChange: false,
+          returnStateAfter: 'none',
+          retryDelayMs: 0,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(r10.ok).toBe(true);
+      expect(readFileSync(callsFile, 'utf8').trim().split('\n')).toEqual(['click', 'get_app_state', 'click']);
+
+      writeFileSync(countFile, '0');
+      writeFileSync(callsFile, '');
+      writeFileSync(modeFile, 'no_app_state_refresh_fail');
+      const r11 = await runComputerUseTool({
+        correlationId: 'corr_ab_no_state_refresh_err',
+        tool: 'action_batch',
+        arguments: {
+          app: 'Notes',
+          stopOnWindowChange: false,
+          returnStateAfter: 'none',
+          retryDelayMs: 0,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(r11.ok).toBe(false);
+      expect(readFileSync(callsFile, 'utf8').trim().split('\n')).toEqual(['click', 'get_app_state']);
+
+      writeFileSync(countFile, '0');
+      writeFileSync(callsFile, '');
+      writeFileSync(modeFile, 'no_app_state_win_change');
+      const r12 = await runComputerUseTool({
+        correlationId: 'corr_ab_no_state_win_change',
+        tool: 'action_batch',
+        arguments: {
+          app: 'Notes',
+          stopOnWindowChange: true,
+          returnStateAfter: 'none',
+          retryDelayMs: 0,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(r12.ok).toBe(false);
+      expect(r12.error).toContain('window_changed');
+      expect(readFileSync(callsFile, 'utf8').trim().split('\n')).toEqual(['click', 'get_app_state']);
+
+      // 1i. P0 #4: slow foreground probe exhausting remaining margin (< 100ms within COMPUTER_USE_MIN_TIMEOUT_MS=1000) skips attempt 2
+      writeFileSync(countFile, '0');
+      writeFileSync(callsFile, '');
+      writeFileSync(modeFile, 'slow_probe_on_retry');
+      const r13 = await runComputerUseTool({
+        correlationId: 'corr_ab_slow_probe_margin',
+        tool: 'action_batch',
+        arguments: {
+          returnStateAfter: 'none',
+          stopOnWindowChange: true,
+          retryDelayMs: 0,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 }, retries: 2 }],
+        },
+        timeoutMs: 1_000,
+      });
+      expect(r13.ok).toBe(false);
+      expect(r13.timedOut).toBe(true);
+      expect(Number(readFileSync(countFile, 'utf8'))).toBe(1);
     } finally {
       if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
       else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
@@ -3301,7 +3433,21 @@ done
           if (bbMode === 'invalid_sel') {
             ws.send(JSON.stringify({
               id: req.id,
-              result: { exceptionDetails: { exception: { description: 'Error: invalid_selector: bad syntax' } } },
+              result: { exceptionDetails: { exception: { description: 'Error: invalid_selector: #timeout[' } } },
+            }));
+            return;
+          }
+          if (bbMode === 'not_found_fg_once' && bbEvalCalls === 1) {
+            ws.send(JSON.stringify({
+              id: req.id,
+              result: { exceptionDetails: { exception: { description: 'Error: element_not_found: #foreground_dialog' } } },
+            }));
+            return;
+          }
+          if (bbMode === 'page_exc_spoof_enotfound') {
+            ws.send(JSON.stringify({
+              id: req.id,
+              result: { exceptionDetails: { exception: { description: 'Error: handler crashed mentioning element_not_found: #spoof' } } },
             }));
             return;
           }
@@ -3372,7 +3518,7 @@ done
       expect(b2.ok).toBe(false);
       expect(b2.error).toContain('wait_timeout:#late');
 
-      // 2c. invalid_selector never retries even with retries: 3
+      // 2c. P0 #1: invalid_selector containing #timeout[ never converts to wait_timeout and never retries even with retries: 3
       bbMode = 'invalid_sel';
       bbEvalCalls = 0;
       const b3 = await runComputerUseTool({
@@ -3381,11 +3527,44 @@ done
         arguments: {
           returnSnapshotAfter: false,
           retryDelayMs: 0,
-          steps: [{ tool: 'browser_click', arguments: { selector: '#bad' }, retries: 3 }],
+          steps: [{ tool: 'browser_wait_for', arguments: { selector: '#timeout[' }, retries: 3 }],
         },
         timeoutMs: 5_000,
       });
       expect(b3.ok).toBe(false);
+      expect(b3.error).toContain('invalid_selector');
+      expect(bbEvalCalls).toBe(1);
+
+      // 2c2. P0 #1: element_not_found with #foreground_dialog defaults to 1 retry and recovers
+      bbMode = 'not_found_fg_once';
+      bbEvalCalls = 0;
+      const b3fg = await runComputerUseTool({
+        correlationId: 'corr_bb_not_found_fg',
+        tool: 'browser_batch',
+        arguments: {
+          returnSnapshotAfter: false,
+          retryDelayMs: 0,
+          steps: [{ tool: 'browser_click', arguments: { selector: '#foreground_dialog' } }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(b3fg.ok).toBe(true);
+      expect(bbEvalCalls).toBe(2);
+
+      // 2c3. P0 #1: arbitrary page_exception mentioning element_not_found in body does NOT retry by default
+      bbMode = 'page_exc_spoof_enotfound';
+      bbEvalCalls = 0;
+      const b3spoof = await runComputerUseTool({
+        correlationId: 'corr_bb_page_exc_spoof',
+        tool: 'browser_batch',
+        arguments: {
+          returnSnapshotAfter: false,
+          retryDelayMs: 0,
+          steps: [{ tool: 'browser_click', arguments: { selector: '#spoof' } }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(b3spoof.ok).toBe(false);
       expect(bbEvalCalls).toBe(1);
 
       // 2d. browser_click element_not_found defaults to 1 retry and recovers
