@@ -799,6 +799,11 @@ describe('cc presets', () => {
     expect(appendByokOcuWebSearchGuidance(`Custom line\n\n${BYOK_OCU_WEB_SEARCH_GUIDANCE}`)).toBe(
       `Custom line\n\n${BYOK_OCU_WEB_SEARCH_GUIDANCE}`,
     );
+    expect(BYOK_OCU_WEB_SEARCH_GUIDANCE).toContain('https://www.bing.com/search?q=');
+    expect(BYOK_OCU_WEB_SEARCH_GUIDANCE).toContain('https://lite.duckduckgo.com/lite/?q=');
+    expect(BYOK_OCU_WEB_SEARCH_GUIDANCE).toContain('browser_batch');
+    expect(BYOK_OCU_WEB_SEARCH_GUIDANCE).toContain('returnSnapshotAfter: true');
+    expect(BYOK_OCU_WEB_SEARCH_GUIDANCE).not.toMatch(/google|domestic|international/i);
   });
 
   it('syncs and clears cached session contextWindow when switching or clearing presets', async () => {

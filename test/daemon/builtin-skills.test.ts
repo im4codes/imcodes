@@ -82,7 +82,7 @@ describe('ensureDefaultBuiltinSkills', () => {
       skills: Record<string, { version: number; seededAt: string }>;
     };
     expect(state.version).toBe(1);
-    expect(state.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(1);
+    expect(state.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(2);
     expect(state.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]?.version).toBe(1);
   });
 
@@ -263,6 +263,9 @@ describe('ensureDefaultBuiltinSkills', () => {
       'exec_remote',
       'collab_send',
       'send_im_message',
+      'browser_batch',
+      'returnSnapshotAfter: true',
+      'action_batch',
       'fetch_file_from_machine',
     ]) {
       expect(remoteRaw).toContain(token);
@@ -374,7 +377,7 @@ describe('ensureDefaultBuiltinSkills', () => {
     const backfilledState = JSON.parse(readFileSync(join(backfillBox.stateDir, SEEDED_DEFAULT_SKILLS_FILENAME), 'utf8')) as {
       skills: Record<string, { version: number }>;
     };
-    expect(backfilledState.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(1);
+    expect(backfilledState.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(2);
     expect(backfilledState.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]).toBeUndefined();
     expect(readFileSync(skillPath(backfillBox.homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), 'utf8')).toBe(customEgo);
 

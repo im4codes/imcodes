@@ -330,7 +330,8 @@ export const BYOK_OCU_WEB_SEARCH_GUIDANCE = [
   'Instead use IM.codes built-in local headless incognito OCU browser tools (`computer_use_call` with `machine="local"`):',
   '1) Open search URL directly with `tool="browser_open"`, `arguments={ url: "https://www.bing.com/search?q=<URL-encoded query>", headless: true }` (fallback to `"https://lite.duckduckgo.com/lite/?q=<URL-encoded query>"` when unreachable/blocked).',
   '2) Read results with `tool="browser_snapshot"` (`arguments={}`) or inspect links via `tool="browser_navigate"` (`arguments={ url: "..." }`).',
-  '3) Close when finished with `tool="browser_close"` (`arguments={}`).',
+  '3) When multiple deterministic steps are known (e.g. fill + click + snapshot), batch them in one `tool="browser_batch"` call (`arguments={ steps: [{ tool: "browser_fill", arguments: { selector, value } }, { tool: "browser_click", arguments: { selector } }], returnSnapshotAfter: true }`) instead of separate `browser_fill` / `browser_click` / `browser_snapshot` calls.',
+  '4) Close when finished with `tool="browser_close"` (`arguments={}`).',
 ].join('\n');
 
 export function appendByokOcuWebSearchGuidance(initMessage?: string | null): string {
