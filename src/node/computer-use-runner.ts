@@ -7,6 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, win32 as pathWi
 import WebSocket from 'ws';
 import { attachPipeStdinErrorHandler } from '../util/child-stdin.js';
 import {
+  COMPUTER_USE_BATCH_RETRY_MIN_STEP_MARGIN_MS,
   COMPUTER_USE_BROWSER_SNAPSHOT_DEFAULT_MAX_NODES,
   COMPUTER_USE_DRAG_DURATION_MAX_MS,
   COMPUTER_USE_DRAG_DURATION_MIN_MS,
@@ -30,7 +31,10 @@ import {
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
+  resolveComputerUseBatchExplicitRetries,
+  resolveComputerUseBatchRetryDelayRange,
   resolveComputerUseBatchStepDelayRange,
+  resolveComputerUseBatchStepMaxRetries,
   sampleComputerUseStepDelayMs,
   validateComputerUseArguments,
   type ComputerUseContentItem,
@@ -3526,7 +3530,10 @@ class BrowserUseController {
   ): Promise<{ content: ComputerUseContentItem[]; truncated?: boolean; error?: string; timedOut?: boolean }> {
     const steps = Array.isArray(args.steps) ? args.steps as Record<string, unknown>[] : [];
     const returnSnapshotAfter = args.returnSnapshotAfter !== false;
+    const retryDelayRange = resolveComputerUseBatchRetryDelayRange(args.retryDelayMs);
     const evalResults: Array<{ step: number; value: unknown }> = [];
+    const retriedSteps: Array<{ step: number; attempts: number }> = [];
+    let totalAttempts = 0;
     let completedSteps = 0;
     let stoppedEarly = false;
     let stopReason: string | null = null;
@@ -3578,89 +3585,132 @@ class BrowserUseController {
       const stepArgs = (step.arguments && typeof step.arguments === 'object' && !Array.isArray(step.arguments)
         ? step.arguments
         : {}) as Record<string, unknown>;
-      try {
-        if (stepTool === 'sleep') {
-          const ms = Number(stepArgs.ms ?? step.ms);
-          if (remMs < ms) {
-            await sleepCancellable(remMs, signal);
-            stoppedEarly = true;
-            timedOut = true;
-            stopReason = 'browser_timeout';
-            failedStepIndex = idx;
-            break;
-          }
-          await sleepCancellable(ms, signal);
-        } else if (stepTool === 'browser_navigate') {
-          const url = optionalStringArg(stepArgs, 'url');
-          if (!url) throw new Error('url_required');
-          await this.navigate(client, url, deadlineMs, signal);
-        } else if (stepTool === 'browser_wait_for') {
-          const waitMs = boundedInteger(stepArgs.timeoutMs, COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS, COMPUTER_USE_BROWSER_WAIT_MAX_MS);
-          const pollMs = typeof stepArgs.pollIntervalMs === 'number' ? Math.min(Math.max(Math.round(stepArgs.pollIntervalMs), 25), 1_000) : 50;
-          const waitDeadline = Math.min(deadlineMs, Date.now() + Math.max(waitMs, COMPUTER_USE_BROWSER_WAIT_MIN_MS));
-          const script = browserWaitCheckScript(stepArgs);
-          let matched = false;
-          while (true) {
-            throwIfSignalAborted(signal);
-            if (Date.now() >= waitDeadline || Date.now() >= deadlineMs) {
-              const target = optionalStringArg(stepArgs, 'selector') ?? optionalStringArg(stepArgs, 'text') ?? 'target';
-              if (Date.now() >= deadlineMs) timedOut = true;
-              throw new Error(`wait_timeout:${target}`);
+      const explicitRetries = resolveComputerUseBatchExplicitRetries({
+        stepRetries: step.retries,
+        topLevelStepRetries: args.stepRetries,
+      });
+
+      let stepAttempts = 0;
+      let stepSucceeded = false;
+      while (true) {
+        stepAttempts += 1;
+        totalAttempts += 1;
+        try {
+          if (stepTool === 'sleep') {
+            const ms = Number(stepArgs.ms ?? step.ms);
+            const sleepRemMs = deadlineMs - Date.now();
+            if (sleepRemMs < ms) {
+              if (sleepRemMs > 0) await sleepCancellable(sleepRemMs, signal);
+              stoppedEarly = true;
+              timedOut = true;
+              stopReason = 'browser_timeout';
+              failedStepIndex = idx;
+              break;
             }
-            let found: unknown;
-            try {
-              found = await this.evalInPage(client, script, waitDeadline, signal);
-            } catch (waitErr) {
-              const waitMsg = waitErr instanceof Error ? waitErr.message : String(waitErr);
-              if (/timeout/iu.test(waitMsg)) {
+            await sleepCancellable(ms, signal);
+          } else if (stepTool === 'browser_navigate') {
+            const url = optionalStringArg(stepArgs, 'url');
+            if (!url) throw new Error('url_required');
+            await this.navigate(client, url, deadlineMs, signal);
+          } else if (stepTool === 'browser_wait_for') {
+            const waitMs = boundedInteger(stepArgs.timeoutMs, COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS, COMPUTER_USE_BROWSER_WAIT_MAX_MS);
+            const pollMs = typeof stepArgs.pollIntervalMs === 'number' ? Math.min(Math.max(Math.round(stepArgs.pollIntervalMs), 25), 1_000) : 50;
+            const waitDeadline = Math.min(deadlineMs, Date.now() + Math.max(waitMs, COMPUTER_USE_BROWSER_WAIT_MIN_MS));
+            const script = browserWaitCheckScript(stepArgs);
+            let matched = false;
+            while (true) {
+              throwIfSignalAborted(signal);
+              if (Date.now() >= waitDeadline || Date.now() >= deadlineMs) {
                 const target = optionalStringArg(stepArgs, 'selector') ?? optionalStringArg(stepArgs, 'text') ?? 'target';
-                if (Date.now() >= deadlineMs) timedOut = true;
                 throw new Error(`wait_timeout:${target}`);
               }
-              throw waitErr;
+              let found: unknown;
+              try {
+                found = await this.evalInPage(client, script, waitDeadline, signal);
+              } catch (waitErr) {
+                const waitMsg = waitErr instanceof Error ? waitErr.message : String(waitErr);
+                if (/timeout/iu.test(waitMsg)) {
+                  const target = optionalStringArg(stepArgs, 'selector') ?? optionalStringArg(stepArgs, 'text') ?? 'target';
+                  throw new Error(`wait_timeout:${target}`);
+                }
+                throw waitErr;
+              }
+              if (found === true) { matched = true; break; }
+              const now = Date.now();
+              if (now >= waitDeadline || now >= deadlineMs) {
+                const target = optionalStringArg(stepArgs, 'selector') ?? optionalStringArg(stepArgs, 'text') ?? 'target';
+                throw new Error(`wait_timeout:${target}`);
+              }
+              await sleepCancellable(Math.min(pollMs, waitDeadline - now), signal);
             }
-            if (found === true) { matched = true; break; }
-            const now = Date.now();
-            if (now >= waitDeadline || now >= deadlineMs) {
-              const target = optionalStringArg(stepArgs, 'selector') ?? optionalStringArg(stepArgs, 'text') ?? 'target';
-              if (now >= deadlineMs) timedOut = true;
-              throw new Error(`wait_timeout:${target}`);
+            if (!matched) throw new Error('wait_timeout');
+          } else if (stepTool === 'browser_click') {
+            await this.evalInPage(client, browserSelectorScript(stepArgs, 'click'), deadlineMs, signal);
+          } else if (stepTool === 'browser_fill') {
+            if (typeof stepArgs.value !== 'string') throw new Error('value_required');
+            await this.evalInPage(client, browserSelectorScript(stepArgs, 'fill'), deadlineMs, signal);
+          } else if (stepTool === 'browser_press') {
+            const key = optionalStringArg(stepArgs, 'key');
+            if (!key) throw new Error('key_required');
+            if (optionalStringArg(stepArgs, 'selector') || optionalStringArg(stepArgs, 'text')) {
+              await this.evalInPage(client, browserSelectorScript(stepArgs, 'focus'), deadlineMs, signal);
             }
-            await sleepCancellable(Math.min(pollMs, waitDeadline - now), signal);
+            await raceWithAbort(client.call('Input.dispatchKeyEvent', { type: 'keyDown', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal);
+            await raceWithAbort(client.call('Input.dispatchKeyEvent', { type: 'keyUp', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal);
+          } else if (stepTool === 'browser_evaluate') {
+            const script = optionalStringArg(stepArgs, 'script');
+            if (!script) throw new Error('script_required');
+            const value = await this.evalInPage(client, script, deadlineMs, signal);
+            evalResults.push({ step: idx, value });
+          } else {
+            throw new Error(`unsupported_step_tool:${stepTool}`);
           }
-          if (!matched) throw new Error('wait_timeout');
-        } else if (stepTool === 'browser_click') {
-          await this.evalInPage(client, browserSelectorScript(stepArgs, 'click'), deadlineMs, signal);
-        } else if (stepTool === 'browser_fill') {
-          if (typeof stepArgs.value !== 'string') throw new Error('value_required');
-          await this.evalInPage(client, browserSelectorScript(stepArgs, 'fill'), deadlineMs, signal);
-        } else if (stepTool === 'browser_press') {
-          const key = optionalStringArg(stepArgs, 'key');
-          if (!key) throw new Error('key_required');
-          if (optionalStringArg(stepArgs, 'selector') || optionalStringArg(stepArgs, 'text')) {
-            await this.evalInPage(client, browserSelectorScript(stepArgs, 'focus'), deadlineMs, signal);
+          stepSucceeded = true;
+          completedSteps += 1;
+          break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const maxRetries = resolveComputerUseBatchStepMaxRetries({
+            stepTool,
+            explicitRetries,
+            error: msg,
+          });
+          if (!signal?.aborted && stepAttempts <= maxRetries) {
+            const retryDelayMs = sampleComputerUseStepDelayMs(retryDelayRange);
+            const remBeforeRetry = deadlineMs - Date.now();
+            if (remBeforeRetry > retryDelayMs + COMPUTER_USE_BATCH_RETRY_MIN_STEP_MARGIN_MS) {
+              if (retryDelayMs > 0) {
+                const waitStatus = await waitBatchStepDelay(retryDelayMs, deadlineMs, signal);
+                if (waitStatus === 'aborted') {
+                  stoppedEarly = true;
+                  stopReason = `step_failed:${idx}:aborted`;
+                  failedStepIndex = idx;
+                  break;
+                }
+                if (waitStatus === 'deadline') {
+                  stoppedEarly = true;
+                  timedOut = true;
+                  stopReason = 'browser_timeout';
+                  failedStepIndex = idx;
+                  break;
+                }
+              }
+              continue;
+            }
           }
-          await raceWithAbort(client.call('Input.dispatchKeyEvent', { type: 'keyDown', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal);
-          await raceWithAbort(client.call('Input.dispatchKeyEvent', { type: 'keyUp', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal);
-        } else if (stepTool === 'browser_evaluate') {
-          const script = optionalStringArg(stepArgs, 'script');
-          if (!script) throw new Error('script_required');
-          const value = await this.evalInPage(client, script, deadlineMs, signal);
-          evalResults.push({ step: idx, value });
-        } else {
-          throw new Error(`unsupported_step_tool:${stepTool}`);
+          stoppedEarly = true;
+          if (msg === 'browser_timeout' || /_timeout\b|timeout:/i.test(msg)) {
+            if (deadlineMs - Date.now() <= 0 || msg === 'browser_timeout') timedOut = true;
+          }
+          stopReason = `step_failed:${idx}:${msg}`;
+          failedStepIndex = idx;
+          break;
         }
-        completedSteps += 1;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        stoppedEarly = true;
-        if (msg === 'browser_timeout' || /_timeout\b|timeout:/i.test(msg)) {
-          if (deadlineMs - Date.now() <= 0 || msg === 'browser_timeout') timedOut = true;
-        }
-        stopReason = `step_failed:${idx}:${msg}`;
-        failedStepIndex = idx;
-        break;
       }
+      if (stepAttempts > 1) {
+        retriedSteps.push({ step: idx, attempts: stepAttempts });
+      }
+      if (!stepSucceeded) break;
     }
 
     const summary = serializeBoundedBatchSummary({
@@ -3671,6 +3721,7 @@ class BrowserUseController {
       totalSteps: steps.length,
       failedStepIndex,
       evaluateResults: evalResults,
+      ...(retriedSteps.length > 0 ? { retriedSteps, totalAttempts } : {}),
     });
     const content: ComputerUseContentItem[] = [{ type: 'text', text: summary.text }];
     let truncated = summary.truncated;
@@ -4608,6 +4659,8 @@ function serializeBoundedBatchSummary(opts: {
   activeApp?: string | null;
   windowTitle?: string | null;
   evaluateResults?: Array<{ step: number; value: unknown }>;
+  retriedSteps?: Array<{ step: number; attempts: number }>;
+  totalAttempts?: number;
   maxBytes?: number;
 }): { text: string; truncated: boolean } {
   const maxBytes = opts.maxBytes ?? COMPUTER_USE_MAX_TEXT_BYTES;
@@ -4630,7 +4683,7 @@ function serializeBoundedBatchSummary(opts: {
     truncated ||= cut.truncated;
     windowTitle = cut.value;
   }
-  const build = (evals?: Array<{ step: number; value: unknown }>, evalTrunc = false): string => JSON.stringify({
+  const build = (evals?: Array<{ step: number; value: unknown }>, evalTrunc = false, includeRetries = true): string => JSON.stringify({
     ok: opts.ok,
     stoppedEarly: opts.stoppedEarly,
     stopReason,
@@ -4639,6 +4692,9 @@ function serializeBoundedBatchSummary(opts: {
     failedStepIndex: opts.failedStepIndex,
     ...(opts.activeApp !== undefined ? { activeApp: activeApp ?? null } : {}),
     ...(opts.windowTitle !== undefined ? { windowTitle: windowTitle ?? null } : {}),
+    ...(includeRetries && opts.retriedSteps && opts.retriedSteps.length > 0
+      ? { retriedSteps: opts.retriedSteps, totalAttempts: opts.totalAttempts }
+      : {}),
     ...(evals !== undefined ? { evaluateResults: evals } : {}),
     ...(evalTrunc ? { evaluateResultsTruncated: true } : {}),
   });
@@ -4678,7 +4734,9 @@ function serializeBoundedBatchSummary(opts: {
   stopReason = stopReason !== null ? truncateUtf8(stopReason, 64).value : null;
   activeApp = typeof activeApp === 'string' ? truncateUtf8(activeApp, 64).value : activeApp;
   windowTitle = typeof windowTitle === 'string' ? truncateUtf8(windowTitle, 64).value : windowTitle;
-  return { text: build(undefined, false), truncated: true };
+  const compact = build(undefined, false);
+  if (utf8Bytes(compact) <= maxBytes) return { text: compact, truncated: true };
+  return { text: build(undefined, false, false), truncated: true };
 }
 
 async function runActionBatchTool(
@@ -4697,11 +4755,14 @@ async function runActionBatchTool(
   const explicitTargetApp = optionalStringArg(argsObject, 'app');
   const batchApp = explicitTargetApp ?? expectedApp;
   const returnStateAfter = typeof argsObject.returnStateAfter === 'string' ? argsObject.returnStateAfter : 'app_state';
+  const retryDelayRange = resolveComputerUseBatchRetryDelayRange(argsObject.retryDelayMs);
   const needGuard = stopOnWindowChange || Boolean(expectedApp) || Boolean(expectedWindowTitle);
   const needWindowTitle = stopOnWindowChange || Boolean(expectedWindowTitle);
 
   let baseline: ForegroundContext | null = null;
   let latestCtx: ForegroundContext = {};
+  const retriedSteps: Array<{ step: number; attempts: number }> = [];
+  let totalAttempts = 0;
   let completedSteps = 0;
   let stoppedEarly = false;
   let stopReason: string | null = null;
@@ -4864,11 +4925,12 @@ async function runActionBatchTool(
     }
 
     if (stepTool === 'sleep') {
+      totalAttempts += 1;
       const ms = Number(rawStepArgs.ms ?? step.ms);
       const remSleep = deadlineMs - Date.now();
       try {
         if (remSleep < ms) {
-          await sleepCancellable(remSleep, signal);
+          if (remSleep > 0) await sleepCancellable(remSleep, signal);
           stoppedEarly = true;
           timedOut = true;
           stopReason = TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED;
@@ -4890,63 +4952,177 @@ async function runActionBatchTool(
       ...rawStepArgs,
       ...(!rawStepArgs.app && (latestCtx.app ?? batchApp) ? { app: latestCtx.app ?? batchApp } : {}),
     };
-    try {
-      throwIfSignalAborted(signal);
-      const stepRem = deadlineMs - Date.now();
-      if (stepRem <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
-      let parsed = await callOpenComputerUseMcpTool(
-        helperToolName(stepTool),
-        forwardedComputerUseArgs(stepTool, stepArgs),
-        stepRem,
-        owner,
-        { deadlineMs, skipNoAppStateRetry: true, signal },
-      );
-      if (isActionTool(stepTool) && typeof stepArgs.app === 'string' && stepArgs.app.trim() && isNoAppStateError(parsed)) {
+    const explicitRetries = resolveComputerUseBatchExplicitRetries({
+      stepRetries: step.retries,
+      topLevelStepRetries: argsObject.stepRetries,
+    });
+    let stepAttempts = 0;
+    let stepSucceeded = false;
+    while (true) {
+      stepAttempts += 1;
+      totalAttempts += 1;
+      try {
         throwIfSignalAborted(signal);
-        const remState = deadlineMs - Date.now();
-        if (remState <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
-        await callOpenComputerUseMcpTool(
-          'get_app_state',
-          { app: stepArgs.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 },
-          remState,
-          owner,
-          { deadlineMs, signal },
-        );
-        if (needGuard) {
-          const recheck = await probeForeground();
-          const guardErr = checkGuard(recheck, stepTargetApp);
-          if (guardErr) throw new Error(guardErr);
-        }
-        throwIfSignalAborted(signal);
-        const remRetry = deadlineMs - Date.now();
-        if (remRetry <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
-        parsed = await callOpenComputerUseMcpTool(
+        const stepRem = deadlineMs - Date.now();
+        if (stepRem <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+        let parsed = await callOpenComputerUseMcpTool(
           helperToolName(stepTool),
           forwardedComputerUseArgs(stepTool, stepArgs),
-          remRetry,
+          stepRem,
           owner,
           { deadlineMs, skipNoAppStateRetry: true, signal },
         );
-      }
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed as { isError?: unknown }).isError) {
+        if (isActionTool(stepTool) && typeof stepArgs.app === 'string' && stepArgs.app.trim() && isNoAppStateError(parsed)) {
+          throwIfSignalAborted(signal);
+          const remState = deadlineMs - Date.now();
+          if (remState <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+          await callOpenComputerUseMcpTool(
+            'get_app_state',
+            { app: stepArgs.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 },
+            remState,
+            owner,
+            { deadlineMs, signal },
+          );
+          if (needGuard) {
+            const recheck = await probeForeground();
+            const guardErr = checkGuard(recheck, stepTargetApp);
+            if (guardErr) throw new Error(guardErr);
+          }
+          throwIfSignalAborted(signal);
+          const remRetry = deadlineMs - Date.now();
+          if (remRetry <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+          parsed = await callOpenComputerUseMcpTool(
+            helperToolName(stepTool),
+            forwardedComputerUseArgs(stepTool, stepArgs),
+            remRetry,
+            owner,
+            { deadlineMs, skipNoAppStateRetry: true, signal },
+          );
+        }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed as { isError?: unknown }).isError) {
+          const detail = extractMcpTextItems(parsed).trim().slice(0, 160) || 'step_failed';
+          const maxRetries = resolveComputerUseBatchStepMaxRetries({
+            stepTool,
+            explicitRetries,
+            error: detail,
+          });
+          if (!signal?.aborted && stepAttempts <= maxRetries) {
+            const retryDelayMs = sampleComputerUseStepDelayMs(retryDelayRange);
+            const remBeforeRetry = deadlineMs - Date.now();
+            if (remBeforeRetry > retryDelayMs + COMPUTER_USE_BATCH_RETRY_MIN_STEP_MARGIN_MS) {
+              if (retryDelayMs > 0) {
+                const waitStatus = await waitBatchStepDelay(retryDelayMs, deadlineMs, signal);
+                if (waitStatus === 'aborted') {
+                  stoppedEarly = true;
+                  stopReason = `step_failed:${idx}:aborted`;
+                  failedStepIndex = idx;
+                  break;
+                }
+                if (waitStatus === 'deadline') {
+                  stoppedEarly = true;
+                  timedOut = true;
+                  stopReason = TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED;
+                  failedStepIndex = idx;
+                  break;
+                }
+              }
+              if (needGuard) {
+                try {
+                  const recheck = await probeForeground();
+                  latestCtx = recheck;
+                  const guardErr = checkGuard(recheck, stepTargetApp);
+                  if (guardErr) {
+                    stoppedEarly = true;
+                    stopReason = guardErr;
+                    failedStepIndex = idx;
+                    break;
+                  }
+                } catch (probeErr) {
+                  const probeMsg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+                  if (!probeMsg.startsWith('foreground_probe_') && probeMsg !== 'aborted') transportBroken = true;
+                  stoppedEarly = true;
+                  if (/timeout|deadline/i.test(probeMsg) || deadlineMs - Date.now() <= 0) timedOut = true;
+                  stopReason = `step_failed:${idx}:${probeMsg}`;
+                  failedStepIndex = idx;
+                  break;
+                }
+              }
+              continue;
+            }
+          }
+          stoppedEarly = true;
+          stopReason = `step_failed:${idx}:${detail}`;
+          failedStepIndex = idx;
+          break;
+        }
+        stepSucceeded = true;
+        completedSteps += 1;
+        break;
+      } catch (stepErr) {
+        const msg = stepErr instanceof Error ? stepErr.message : String(stepErr);
+        const maxRetries = resolveComputerUseBatchStepMaxRetries({
+          stepTool,
+          explicitRetries,
+          error: msg,
+        });
+        if (!signal?.aborted && stepAttempts <= maxRetries) {
+          const retryDelayMs = sampleComputerUseStepDelayMs(retryDelayRange);
+          const remBeforeRetry = deadlineMs - Date.now();
+          if (remBeforeRetry > retryDelayMs + COMPUTER_USE_BATCH_RETRY_MIN_STEP_MARGIN_MS) {
+            if (retryDelayMs > 0) {
+              const waitStatus = await waitBatchStepDelay(retryDelayMs, deadlineMs, signal);
+              if (waitStatus === 'aborted') {
+                stoppedEarly = true;
+                stopReason = `step_failed:${idx}:aborted`;
+                failedStepIndex = idx;
+                break;
+              }
+              if (waitStatus === 'deadline') {
+                stoppedEarly = true;
+                timedOut = true;
+                stopReason = TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED;
+                failedStepIndex = idx;
+                break;
+              }
+            }
+            if (needGuard) {
+              try {
+                const recheck = await probeForeground();
+                latestCtx = recheck;
+                const guardErr = checkGuard(recheck, stepTargetApp);
+                if (guardErr) {
+                  stoppedEarly = true;
+                  stopReason = guardErr;
+                  failedStepIndex = idx;
+                  break;
+                }
+              } catch (probeErr) {
+                const probeMsg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+                if (!probeMsg.startsWith('foreground_probe_') && probeMsg !== 'aborted') transportBroken = true;
+                stoppedEarly = true;
+                if (/timeout|deadline/i.test(probeMsg) || deadlineMs - Date.now() <= 0) timedOut = true;
+                stopReason = `step_failed:${idx}:${probeMsg}`;
+                failedStepIndex = idx;
+                break;
+              }
+            }
+            continue;
+          }
+        }
+        if (!msg.startsWith('window_changed') && !msg.startsWith('unexpected_') && !msg.startsWith('foreground_') && msg !== 'aborted') {
+          transportBroken = true;
+        }
         stoppedEarly = true;
-        const detail = extractMcpTextItems(parsed).trim().slice(0, 160) || 'step_failed';
-        stopReason = `step_failed:${idx}:${detail}`;
+        if (/timeout|deadline/i.test(msg) || deadlineMs - Date.now() <= 0) timedOut = true;
+        stopReason = `step_failed:${idx}:${msg}`;
         failedStepIndex = idx;
         break;
       }
-      completedSteps += 1;
-    } catch (stepErr) {
-      const msg = stepErr instanceof Error ? stepErr.message : String(stepErr);
-      if (!msg.startsWith('window_changed') && !msg.startsWith('unexpected_') && !msg.startsWith('foreground_') && msg !== 'aborted') {
-        transportBroken = true;
-      }
-      stoppedEarly = true;
-      if (/timeout|deadline/i.test(msg) || deadlineMs - Date.now() <= 0) timedOut = true;
-      stopReason = `step_failed:${idx}:${msg}`;
-      failedStepIndex = idx;
-      break;
     }
+    if (stepAttempts > 1) {
+      retriedSteps.push({ step: idx, attempts: stepAttempts });
+    }
+    if (!stepSucceeded) break;
   }
 
   let postStateContent: ComputerUseContentItem[] = [];
@@ -5009,6 +5185,7 @@ async function runActionBatchTool(
     failedStepIndex,
     activeApp: latestCtx.app ?? null,
     windowTitle: latestCtx.windowTitle ?? null,
+    ...(retriedSteps.length > 0 ? { retriedSteps, totalAttempts } : {}),
   });
   if (transportBroken) {
     await mcpClient?.close().catch(() => {});

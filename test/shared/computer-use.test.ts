@@ -2,15 +2,30 @@ import { describe, expect, it } from 'vitest';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import {
+  COMPUTER_USE_BATCH_RETRY_DELAY_DEFAULT_MS,
+  COMPUTER_USE_BATCH_RETRY_DELAY_MAX_MS,
+  COMPUTER_USE_BATCH_RETRY_DELAY_MIN_MS,
+  COMPUTER_USE_BATCH_SAFE_DEFAULT_RETRIES,
   COMPUTER_USE_BATCH_STEP_DELAY_MAX_MS,
   COMPUTER_USE_BATCH_STEP_DELAY_MIN_MS,
+  COMPUTER_USE_BATCH_STEP_RETRIES_MAX,
+  COMPUTER_USE_BATCH_STEP_RETRIES_MIN,
+  COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS,
+  COMPUTER_USE_BROWSER_WAIT_MAX_MS,
   COMPUTER_USE_DOC_TOPICS,
   COMPUTER_USE_MAX_IMAGE_BASE64_BYTES,
   COMPUTER_USE_TOOLS,
   computerUseDocs,
+  isHardNonRetryableBatchError,
   isReadOnlyComputerUseTool,
+  isSafeDefaultRetryableBatchError,
+  parseComputerUseBatchRetries,
+  parseComputerUseRetryDelaySpec,
   parseComputerUseStepDelaySpec,
+  resolveComputerUseBatchExplicitRetries,
+  resolveComputerUseBatchRetryDelayRange,
   resolveComputerUseBatchStepDelayRange,
+  resolveComputerUseBatchStepMaxRetries,
   sampleComputerUseStepDelayMs,
   validateComputerUseArguments,
   validateComputerUseFrame,
@@ -559,5 +574,123 @@ describe('computer use protocol', () => {
     expect(computerUseDocs('workflow')).toContain('stepDelayMs');
     expect(computerUseDocs('browser')).toContain('stepDelayMs');
     expect(computerUseDocs('browser')).toContain('delayBeforeMs');
+  });
+
+  it('raises browser wait default to 5000ms and validates/classifies safe retries identically for action_batch and browser_batch', () => {
+    expect(COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS).toBe(5_000);
+    expect(COMPUTER_USE_BROWSER_WAIT_MAX_MS).toBe(10_000);
+    expect(COMPUTER_USE_BATCH_STEP_RETRIES_MIN).toBe(0);
+    expect(COMPUTER_USE_BATCH_STEP_RETRIES_MAX).toBe(3);
+    expect(COMPUTER_USE_BATCH_SAFE_DEFAULT_RETRIES).toBe(1);
+    expect(COMPUTER_USE_BATCH_RETRY_DELAY_MIN_MS).toBe(0);
+    expect(COMPUTER_USE_BATCH_RETRY_DELAY_MAX_MS).toBe(5_000);
+    expect(COMPUTER_USE_BATCH_RETRY_DELAY_DEFAULT_MS).toBe(500);
+
+    // Retry count & delay parsing
+    expect(parseComputerUseBatchRetries(0)).toBe(0);
+    expect(parseComputerUseBatchRetries(3)).toBe(3);
+    for (const bad of [-1, 4, 1.5, '1', null, true, Number.NaN]) {
+      expect(parseComputerUseBatchRetries(bad)).toBeNull();
+    }
+    expect(parseComputerUseRetryDelaySpec(0)).toEqual({ minMs: 0, maxMs: 0 });
+    expect(parseComputerUseRetryDelaySpec(5_000)).toEqual({ minMs: 5_000, maxMs: 5_000 });
+    expect(parseComputerUseRetryDelaySpec([100, 400])).toEqual({ minMs: 100, maxMs: 400 });
+    for (const bad of [-1, 5_001, 12.5, '500', [], [100], [400, 100], [0, 5_001], [1, 2, 3]]) {
+      expect(parseComputerUseRetryDelaySpec(bad)).toBeNull();
+    }
+    expect(resolveComputerUseBatchRetryDelayRange(undefined)).toEqual({ minMs: 500, maxMs: 500 });
+    expect(resolveComputerUseBatchRetryDelayRange([10, 50])).toEqual({ minMs: 10, maxMs: 50 });
+
+    // Precedence: explicit step retries (including 0) overrides top-level stepRetries
+    expect(resolveComputerUseBatchExplicitRetries({})).toBeNull();
+    expect(resolveComputerUseBatchExplicitRetries({ topLevelStepRetries: 2 })).toBe(2);
+    expect(resolveComputerUseBatchExplicitRetries({ stepRetries: 0, topLevelStepRetries: 2 })).toBe(0);
+
+    // Validation on action_batch and browser_batch
+    expect(validateComputerUseArguments('action_batch', {
+      stepRetries: 2,
+      retryDelayMs: [50, 200],
+      steps: [{ tool: 'click', arguments: { x: 1, y: 1 }, retries: 0 }],
+    })).toMatchObject({ ok: true });
+    expect(validateComputerUseArguments('browser_batch', {
+      stepRetries: 1,
+      retryDelayMs: 250,
+      steps: [{ tool: 'browser_wait_for', arguments: { selector: '#ok' }, retries: 3 }],
+    })).toMatchObject({ ok: true });
+
+    expect(validateComputerUseArguments('action_batch', {
+      stepRetries: 4,
+      steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+    })).toMatchObject({ ok: false, error: 'invalid_stepRetries' });
+    expect(validateComputerUseArguments('action_batch', {
+      retryDelayMs: 5_001,
+      steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+    })).toMatchObject({ ok: false, error: 'invalid_retryDelayMs' });
+    expect(validateComputerUseArguments('action_batch', {
+      steps: [{ tool: 'click', arguments: { x: 1, y: 1 }, retries: -1 }],
+    })).toMatchObject({ ok: false, error: 'invalid_step_retries:0' });
+    expect(validateComputerUseArguments('browser_batch', {
+      stepRetries: -1,
+      steps: [{ tool: 'browser_click', arguments: { selector: '#a' } }],
+    })).toMatchObject({ ok: false, error: 'invalid_stepRetries' });
+    expect(validateComputerUseArguments('browser_batch', {
+      retryDelayMs: [300, 100],
+      steps: [{ tool: 'browser_click', arguments: { selector: '#a' } }],
+    })).toMatchObject({ ok: false, error: 'invalid_retryDelayMs' });
+    expect(validateComputerUseArguments('browser_batch', {
+      steps: [
+        { tool: 'browser_click', arguments: { selector: '#a' } },
+        { tool: 'browser_wait_for', arguments: { selector: '#b' }, retries: 1.5 },
+      ],
+    })).toMatchObject({ ok: false, error: 'invalid_step_retries:1' });
+
+    // Safe-retry classification (fail-closed)
+    expect(isSafeDefaultRetryableBatchError('browser_wait_for', 'wait_timeout:#ready')).toBe(true);
+    expect(isSafeDefaultRetryableBatchError('browser_click', 'element_not_found: #btn')).toBe(true);
+    expect(isSafeDefaultRetryableBatchError('click', 'element_not_found: target missing')).toBe(true);
+    expect(isSafeDefaultRetryableBatchError('browser_click', 'wait_timeout:#btn')).toBe(false);
+    expect(isSafeDefaultRetryableBatchError('click', 'click_failed')).toBe(false);
+    expect(isSafeDefaultRetryableBatchError('type_text', 'timeout')).toBe(false);
+    expect(isSafeDefaultRetryableBatchError('browser_evaluate', 'element_not_found: x')).toBe(false);
+    expect(isSafeDefaultRetryableBatchError('browser_navigate', 'element_not_found: x')).toBe(false);
+    expect(isSafeDefaultRetryableBatchError('sleep', 'wait_timeout:x')).toBe(false);
+
+    // Safe defaults & explicit overrides
+    expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'browser_wait_for', explicitRetries: null, error: 'wait_timeout:#x' })).toBe(1);
+    expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'browser_wait_for', explicitRetries: 0, error: 'wait_timeout:#x' })).toBe(0);
+    expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'click', explicitRetries: null, error: 'click_failed' })).toBe(0);
+    expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'click', explicitRetries: 2, error: 'click_failed' })).toBe(2);
+    expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'sleep', explicitRetries: 3, error: 'transient' })).toBe(0);
+
+    // Hard non-retryable exclusions even when caller passes retries=3
+    for (const err of [
+      'aborted',
+      'authority_revoked',
+      'deadline_exceeded',
+      'browser_timeout',
+      'invalid_selector: [bad',
+      'window_changed:app:expected=Notes,actual=Finder',
+      'unexpected_app:expected=Notes,actual=Finder',
+      'foreground_identity_unavailable:missing_app',
+      'foreground_context_unavailable',
+      'stopOnWindowChange',
+      'kvm_unavailable: offline',
+      'browser_cdp_not_connected',
+      'url_required',
+      'key_required',
+    ]) {
+      expect(isHardNonRetryableBatchError(err)).toBe(true);
+      expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'click', explicitRetries: 3, error: err })).toBe(0);
+      expect(resolveComputerUseBatchStepMaxRetries({ stepTool: 'browser_wait_for', explicitRetries: 3, error: err })).toBe(0);
+    }
+
+    // Docs parity
+    expect(computerUseDocs('browser')).toContain('default 5000 ms');
+    expect(computerUseDocs('browser')).toContain('stepRetries');
+    expect(computerUseDocs('browser')).toContain('retryDelayMs');
+    expect(computerUseDocs('tools')).toContain('stepRetries');
+    expect(computerUseDocs('tools')).toContain('retryDelayMs');
+    expect(computerUseDocs('workflow')).toContain('stepRetries');
+    expect(computerUseDocs('workflow')).toContain('retryDelayMs');
   });
 });

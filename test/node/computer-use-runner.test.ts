@@ -3069,4 +3069,362 @@ done
       server.close();
     }
   });
+
+  it.skipIf(process.platform !== 'linux')('applies safe retry defaults, explicit overrides, and fail-closed exclusions in action_batch and browser_batch', async () => {
+    const http = await import('node:http');
+    const { WebSocketServer } = await import('ws');
+    const { runComputerUseTool, closeComputerUseRuntimeForProcessExit } = await import('../../src/node/computer-use-runner.js');
+
+    // 1. action_batch stub driven by mode file + call counter
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-cu-retry-ab-'));
+    const countFile = join(dir, 'count.txt');
+    const modeFile = join(dir, 'mode.txt');
+    const stub = join(dir, 'fake-ocu-retry.sh');
+    writeFileSync(stub, `#!/bin/sh
+COUNT_FILE="${countFile}"
+MODE_FILE="${modeFile}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake-retry-ocu","version":"1.0"}}}\\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      tool=$(printf '%s' "$line" | sed -n 's/.*"name":"\\([^"]*\\)".*/\\1/p')
+      mode=$(cat "$MODE_FILE" 2>/dev/null || echo "ok")
+      if [ "$tool" = "list_apps" ]; then
+        c=$(cat "$COUNT_FILE" 2>/dev/null || echo "0")
+        if [ "$mode" = "window_change_on_retry" ] && [ "$c" -ge 1 ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"activeApp\\":\\"OtherApp\\",\\"windowTitle\\":\\"Hijack\\"}"}]}}\\n' "$id"
+        else
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Inbox\\"}"}]}}\\n' "$id"
+        fi
+      else
+        c=$(cat "$COUNT_FILE" 2>/dev/null || echo "0")
+        c=$((c + 1))
+        printf '%s' "$c" > "$COUNT_FILE"
+        if [ "$mode" = "enotfound_once" ] && [ "$c" -eq 1 ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"element_not_found: missing button"}]}}\\n' "$id"
+        elif [ "$mode" = "click_fail_once" ] && [ "$c" -eq 1 ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"click_failed"}]}}\\n' "$id"
+        elif [ "$mode" = "window_change_on_retry" ] && [ "$c" -eq 1 ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"element_not_found: temp"}]}}\\n' "$id"
+        elif [ "$mode" = "kvm_unavail" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"kvm_unavailable: link down"}]}}\\n' "$id"
+        else
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}]}}\\n' "$id"
+        fi
+      fi
+      ;;
+  esac
+done
+`);
+    chmodSync(stub, 0o755);
+
+    const prevExe = process.env.IMCODES_COMPUTER_USE_EXE;
+    process.env.IMCODES_COMPUTER_USE_EXE = stub;
+    await closeComputerUseRuntimeForProcessExit();
+
+    try {
+      // 1a. element_not_found defaults to 1 retry and succeeds on attempt 2
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'enotfound_once');
+      const r1 = await runComputerUseTool({
+        correlationId: 'corr_ab_retry_default',
+        tool: 'action_batch',
+        arguments: {
+          returnStateAfter: 'none',
+          retryDelayMs: 0,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(r1.ok).toBe(true);
+      expect(Number(readFileSync(countFile, 'utf8'))).toBe(2);
+      const s1 = JSON.parse(r1.content[0]!.text!) as { retriedSteps?: Array<{ step: number; attempts: number }>; totalAttempts?: number };
+      expect(s1.retriedSteps).toEqual([{ step: 0, attempts: 2 }]);
+      expect(s1.totalAttempts).toBe(2);
+
+      // 1b. explicit retries: 0 disables safe default retry on element_not_found
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'enotfound_once');
+      const r2 = await runComputerUseTool({
+        correlationId: 'corr_ab_retry_zero',
+        tool: 'action_batch',
+        arguments: {
+          returnStateAfter: 'none',
+          retryDelayMs: 0,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 }, retries: 0 }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(r2.ok).toBe(false);
+      expect(Number(readFileSync(countFile, 'utf8'))).toBe(1);
+
+      // 1c. side-effecting generic failure defaults to 0 retries (never double-clicks)
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'click_fail_once');
+      const r3 = await runComputerUseTool({
+        correlationId: 'corr_ab_side_effect_default',
+        tool: 'action_batch',
+        arguments: {
+          returnStateAfter: 'none',
+          retryDelayMs: 0,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(r3.ok).toBe(false);
+      expect(Number(readFileSync(countFile, 'utf8'))).toBe(1);
+      const s3 = JSON.parse(r3.content[0]!.text!) as { retriedSteps?: unknown };
+      expect(s3.retriedSteps).toBeUndefined();
+
+      // 1d. explicit stepRetries: 1 retries side-effecting failure and succeeds
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'click_fail_once');
+      const r4 = await runComputerUseTool({
+        correlationId: 'corr_ab_side_effect_explicit',
+        tool: 'action_batch',
+        arguments: {
+          returnStateAfter: 'none',
+          stepRetries: 1,
+          retryDelayMs: 0,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(r4.ok).toBe(true);
+      expect(Number(readFileSync(countFile, 'utf8'))).toBe(2);
+
+      // 1e. window change during retry aborts immediately without executing attempt 2
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'window_change_on_retry');
+      const r5 = await runComputerUseTool({
+        correlationId: 'corr_ab_retry_win_change',
+        tool: 'action_batch',
+        arguments: {
+          returnStateAfter: 'none',
+          stopOnWindowChange: true,
+          retryDelayMs: 0,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 }, retries: 2 }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(r5.ok).toBe(false);
+      expect(r5.error).toContain('window_changed');
+      expect(Number(readFileSync(countFile, 'utf8'))).toBe(1);
+
+      // 1f. kvm_unavailable never retries even with retries: 3
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'kvm_unavail');
+      const r6 = await runComputerUseTool({
+        correlationId: 'corr_ab_retry_kvm_unavail',
+        tool: 'action_batch',
+        arguments: {
+          returnStateAfter: 'none',
+          retryDelayMs: 0,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 }, retries: 3 }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(r6.ok).toBe(false);
+      expect(Number(readFileSync(countFile, 'utf8'))).toBe(1);
+
+      // 1g. insufficient deadline budget skips retry
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'enotfound_once');
+      const r7 = await runComputerUseTool({
+        correlationId: 'corr_ab_retry_low_budget',
+        tool: 'action_batch',
+        arguments: {
+          returnStateAfter: 'none',
+          retryDelayMs: 2_000,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+        },
+        timeoutMs: 1_000,
+      });
+      expect(r7.ok).toBe(false);
+      expect(Number(readFileSync(countFile, 'utf8'))).toBe(1);
+    } finally {
+      if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
+      else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
+      await closeComputerUseRuntimeForProcessExit();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 2. browser_batch retry behavior via mock CDP server
+    let wsEndpoint = '';
+    let bbMode = 'ok';
+    let bbEvalCalls = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ 'User-Agent': 'HeadlessChrome/130.0.0.0' }));
+        return;
+      }
+      if (req.url?.startsWith('/json/new')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ webSocketDebuggerUrl: wsEndpoint }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const wss = new WebSocketServer({ noServer: true });
+    server.on('upgrade', (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    });
+    wss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const req = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
+        if (req.method === 'Page.navigate') {
+          ws.send(JSON.stringify({ id: req.id, result: { frameId: 'f1', loaderId: 'l1' } }));
+          ws.send(JSON.stringify({ method: 'Page.loadEventFired', params: { timestamp: 1 } }));
+          return;
+        }
+        if (req.method === 'Runtime.evaluate') {
+          const expr = String(req.params?.expression ?? '');
+          if (expr === 'navigator.userAgent') {
+            ws.send(JSON.stringify({ id: req.id, result: { result: { value: 'Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36' } } }));
+            return;
+          }
+          if (expr === 'location.href') {
+            ws.send(JSON.stringify({ id: req.id, result: { result: { value: 'about:blank' } } }));
+            return;
+          }
+          bbEvalCalls += 1;
+          if (bbMode === 'wait_once') {
+            const val = bbEvalCalls >= 4;
+            ws.send(JSON.stringify({ id: req.id, result: { result: { value: val } } }));
+            return;
+          }
+          if (bbMode === 'invalid_sel') {
+            ws.send(JSON.stringify({
+              id: req.id,
+              result: { exceptionDetails: { exception: { description: 'Error: invalid_selector: bad syntax' } } },
+            }));
+            return;
+          }
+          if (bbMode === 'not_found_once' && bbEvalCalls === 1) {
+            ws.send(JSON.stringify({
+              id: req.id,
+              result: { exceptionDetails: { exception: { description: 'Error: element_not_found: #late' } } },
+            }));
+            return;
+          }
+          if (bbMode === 'click_page_exc_once' && bbEvalCalls === 1) {
+            ws.send(JSON.stringify({
+              id: req.id,
+              result: { exceptionDetails: { exception: { description: 'Error: click handler threw' } } },
+            }));
+            return;
+          }
+          ws.send(JSON.stringify({ id: req.id, result: { result: { value: true } } }));
+          return;
+        }
+        ws.send(JSON.stringify({ id: req.id, result: {} }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    wsEndpoint = `ws://127.0.0.1:${port}/devtools/page/retry`;
+
+    try {
+      const open = await runComputerUseTool({
+        correlationId: 'corr_bb_retry_open',
+        tool: 'browser_open',
+        arguments: { cdpEndpoint: `http://127.0.0.1:${port}`, url: 'https://retry.test/', returnSnapshotAfter: false },
+        timeoutMs: 3_000,
+      });
+      expect(open.ok).toBe(true);
+
+      // 2a. browser_wait_for timeout defaults to 1 retry and recovers on attempt 2
+      bbMode = 'wait_once';
+      bbEvalCalls = 0;
+      const b1 = await runComputerUseTool({
+        correlationId: 'corr_bb_wait_retry_default',
+        tool: 'browser_batch',
+        arguments: {
+          returnSnapshotAfter: false,
+          retryDelayMs: 20,
+          steps: [{ tool: 'browser_wait_for', arguments: { selector: '#late', timeoutMs: 100, pollIntervalMs: 60 } }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(b1.ok).toBe(true);
+      const bs1 = JSON.parse(b1.content[0]!.text!) as { retriedSteps?: Array<{ step: number; attempts: number }>; totalAttempts?: number };
+      expect(bs1.retriedSteps).toEqual([{ step: 0, attempts: 2 }]);
+      expect(bs1.totalAttempts).toBe(2);
+
+      // 2b. browser_wait_for with explicit retries: 0 does NOT retry
+      bbMode = 'wait_once';
+      bbEvalCalls = 0;
+      const b2 = await runComputerUseTool({
+        correlationId: 'corr_bb_wait_retry_zero',
+        tool: 'browser_batch',
+        arguments: {
+          returnSnapshotAfter: false,
+          retryDelayMs: 20,
+          steps: [{ tool: 'browser_wait_for', arguments: { selector: '#late', timeoutMs: 100, pollIntervalMs: 60 }, retries: 0 }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(b2.ok).toBe(false);
+      expect(b2.error).toContain('wait_timeout:#late');
+
+      // 2c. invalid_selector never retries even with retries: 3
+      bbMode = 'invalid_sel';
+      bbEvalCalls = 0;
+      const b3 = await runComputerUseTool({
+        correlationId: 'corr_bb_invalid_sel',
+        tool: 'browser_batch',
+        arguments: {
+          returnSnapshotAfter: false,
+          retryDelayMs: 0,
+          steps: [{ tool: 'browser_click', arguments: { selector: '#bad' }, retries: 3 }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(b3.ok).toBe(false);
+      expect(bbEvalCalls).toBe(1);
+
+      // 2d. browser_click element_not_found defaults to 1 retry and recovers
+      bbMode = 'not_found_once';
+      bbEvalCalls = 0;
+      const b4 = await runComputerUseTool({
+        correlationId: 'corr_bb_not_found_default',
+        tool: 'browser_batch',
+        arguments: {
+          returnSnapshotAfter: false,
+          retryDelayMs: 0,
+          steps: [{ tool: 'browser_click', arguments: { selector: '#late' } }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(b4.ok).toBe(true);
+      expect(bbEvalCalls).toBe(2);
+
+      // 2e. browser_click generic exception defaults to 0 retries (no double-click)
+      bbMode = 'click_page_exc_once';
+      bbEvalCalls = 0;
+      const b5 = await runComputerUseTool({
+        correlationId: 'corr_bb_exc_default',
+        tool: 'browser_batch',
+        arguments: {
+          returnSnapshotAfter: false,
+          retryDelayMs: 0,
+          steps: [{ tool: 'browser_click', arguments: { selector: '#btn' } }],
+        },
+        timeoutMs: 5_000,
+      });
+      expect(b5.ok).toBe(false);
+      expect(bbEvalCalls).toBe(1);
+
+      await runComputerUseTool({ correlationId: 'corr_bb_retry_close', tool: 'browser_close', arguments: {}, timeoutMs: 2_000 });
+    } finally {
+      for (const client of wss.clients) client.terminate();
+      wss.close();
+      server.close();
+    }
+  });
 });
