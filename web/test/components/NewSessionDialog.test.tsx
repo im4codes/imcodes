@@ -2581,7 +2581,7 @@ describe('NewSessionDialog', () => {
     }));
   });
 
-  it('Claude Code preset MiniMax does not block opencode/big-pickle when switching to opencode-sdk, and does not attach ccPreset to opencode payload', async () => {
+  it('Claude Code preset MiniMax applies to opencode-sdk when selected, and does not attach ccPreset to non-preset SDK payload', async () => {
     const ws = makeWs();
     render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
 
@@ -2614,24 +2614,22 @@ describe('NewSessionDialog', () => {
     };
     await waitFor(() => expect(getMiniMaxModelSelect()?.value).toBe('MiniMax-M2.7'));
 
-    // Switch to opencode-sdk: MiniMax preset in state must NOT block opencode/big-pickle
+    // Switch to opencode-sdk: opencode-sdk is BYOK-capable so MiniMax preset remains selectable and applies.
     selectAgent('opencode-sdk');
     await waitFor(() => expect(getAgentButton('opencode-sdk').getAttribute('aria-pressed')).toBe('true'));
-    const ocInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
-    expect(ocInput.value).toBe('opencode/big-pickle');
+    await waitFor(() => expect(getMiniMaxModelSelect()?.value).toBe('MiniMax-M2.7'));
 
     fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'test-oc-preset' } });
     fireEvent.click(screen.getByRole('button', { name: /start/i }));
 
     expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
       agentType: 'opencode-sdk',
-      requestedModel: 'opencode/big-pickle',
+      ccPreset: 'MiniMax',
+      requestedModel: 'MiniMax-M2.7',
     }));
-    const ocPayload = ws.sendSessionCommand.mock.calls[0]?.[1];
-    expect(ocPayload?.ccPreset).toBeUndefined();
   });
 
-  it('restores MiniMax preset when switching from opencode-sdk back to claude-code-sdk', async () => {
+  it('ignores MiniMax preset on non-preset SDK and restores it when switching back to claude-code-sdk', async () => {
     const ws = makeWs();
     render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
 
@@ -2664,11 +2662,10 @@ describe('NewSessionDialog', () => {
     };
     await waitFor(() => expect(getMiniMaxModelSelect()?.value).toBe('MiniMax-M2.7'));
 
-    // Switch to opencode-sdk
-    selectAgent('opencode-sdk');
-    await waitFor(() => expect(getAgentButton('opencode-sdk').getAttribute('aria-pressed')).toBe('true'));
-    const ocInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
-    expect(ocInput.value).toBe('opencode/big-pickle');
+    // Switch to non-preset copilot-sdk: no preset selector shown
+    selectAgent('copilot-sdk');
+    await waitFor(() => expect(getAgentButton('copilot-sdk').getAttribute('aria-pressed')).toBe('true'));
+    expect(getMiniMaxModelSelect()).toBeUndefined();
 
     // Switch back to claude-code-sdk: MiniMax preset is restored
     selectAgent('claude-code-sdk');

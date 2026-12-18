@@ -26,7 +26,7 @@ import type { MemoryMcpProviderStatusView } from '../../shared/memory-ws.js';
 import type { DshLlmConfig } from '../../shared/deepseek-harness.js';
 import type { HermesPresetConfig, HermesPresetRouteSnapshot } from '../../shared/hermes-agent.js';
 import type { PiLlmConfig } from '../../shared/pi-agent.js';
-import type { KimiLlmConfig } from '../../shared/cc-presets.js';
+import type { KimiLlmConfig, OpencodePresetConfig } from '../../shared/cc-presets.js';
 import type {
   AgentDelegationActiveNotificationMode,
   AgentDelegationNotificationResult,
@@ -395,6 +395,8 @@ export interface SessionConfig extends SessionIncognitoConfig {
   kimiLlm?: KimiLlmConfig;
   /** Hermes Agent CC Preset route, materialized without secrets into a scoped HERMES_HOME. */
   hermesPreset?: HermesPresetConfig;
+  /** OpenCode BYOK CC Preset route, injected via inline config without raw secrets. */
+  opencodePreset?: OpencodePresetConfig;
   /** Parent session key for sub-sessions. */
   parentSessionKey?: string;
   /** If binding to an already-existing remote session, use this key directly. */

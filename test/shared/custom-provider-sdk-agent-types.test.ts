@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '../../shared/cc-presets.js';
-import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../shared/agent-types.js';
+import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, OPENCODE_SDK_AGENT_TYPE } from '../../shared/agent-types.js';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 
@@ -46,6 +46,9 @@ describe('custom provider SDK agent types', () => {
       presetBranches.add('claude-code-sdk');
       presetBranches.add(CLAUDE_CODE_CLI_SDK_AGENT_TYPE);
     }
+    if (src.includes('OPENCODE_SDK_AGENT_TYPE') && src.includes('getOpencodePresetTransportConfig')) {
+      presetBranches.add(OPENCODE_SDK_AGENT_TYPE);
+    }
 
     for (const agentType of CUSTOM_PROVIDER_SDK_AGENT_TYPES) {
       expect(
@@ -71,6 +74,9 @@ describe('custom provider SDK agent types', () => {
     }
     if (presets.includes('getKimiPresetTransportConfig')) {
       expect(CUSTOM_PROVIDER_SDK_AGENT_TYPES.has('kimi-sdk')).toBe(true);
+    }
+    if (presets.includes('getOpencodePresetTransportConfig')) {
+      expect(CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(OPENCODE_SDK_AGENT_TYPE)).toBe(true);
     }
   });
 });

@@ -758,8 +758,12 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
       expect(select.value).toBe('MiniMax');
     });
 
-    // Non-preset SDK hides preset selector bar.
+    // Preset-capable opencode-sdk shows preset selector bar.
     fireEvent.click(document.body.querySelector('[data-sdk-id="opencode-sdk"]') as HTMLButtonElement);
+    expect(document.body.querySelector('[data-testid="quick-sdk-preset-bar"]')).not.toBeNull();
+
+    // Non-preset SDK hides preset selector bar.
+    fireEvent.click(document.body.querySelector('[data-sdk-id="copilot-sdk"]') as HTMLButtonElement);
     expect(document.body.querySelector('[data-testid="quick-sdk-preset-bar"]')).toBeNull();
 
     // Switching back to preset-capable codex-sdk shows preset selector and picking OpenAI-Custom exposes preset models immediately.

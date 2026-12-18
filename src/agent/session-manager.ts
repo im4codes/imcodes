@@ -109,12 +109,14 @@ import {
   isCodexFamily,
   isSessionAgentType,
   isSubSessionRecord,
+  OPENCODE_SDK_AGENT_TYPE,
   unsupportedAgentTypeError,
 } from '../../shared/agent-types.js';
 import {
   CUSTOM_PROVIDER_SDK_AGENT_TYPES,
   normalizeCcPresetName,
   type KimiLlmConfig,
+  type OpencodePresetConfig,
 } from '../../shared/cc-presets.js';
 import {
   bindProcessSessionCodexProxy,
@@ -2593,7 +2595,7 @@ async function recoverTransportRuntimeAfterError(
       requestedModel: record.requestedModel,
       effort: record.effort,
       transportConfig: record.transportConfig,
-      ccPreset: (isClaudeCodeSdkAgentType(record.agentType) || record.agentType === 'qwen' || record.agentType === 'deepseek-harness' || record.agentType === 'pi' || record.agentType === 'kimi-sdk' || record.agentType === 'hermes-acp' || record.agentType === 'codex-sdk') ? record.ccPreset : undefined,
+      ccPreset: (isClaudeCodeSdkAgentType(record.agentType) || record.agentType === 'qwen' || record.agentType === 'deepseek-harness' || record.agentType === 'pi' || record.agentType === 'kimi-sdk' || record.agentType === 'hermes-acp' || record.agentType === 'codex-sdk' || record.agentType === OPENCODE_SDK_AGENT_TYPE) ? record.ccPreset : undefined,
       // Qwen-compatible API providers can reject a resumed conversation when
       // their persisted tool-call chain is invalid (e.g. "tool call result
       // does not follow tool call"). Auto-recovery must rotate the provider
@@ -4621,6 +4623,7 @@ export async function restoreTransportSessions(
       let piLlmConfig: PiLlmConfig | undefined;
       let kimiLlmConfig: KimiLlmConfig | undefined;
       let hermesPresetConfig: HermesPresetConfig | undefined;
+      let opencodePresetConfig: OpencodePresetConfig | undefined;
       const boundServerId = await loadBoundServerIdForManagedMcp();
       const capabilityOwnerId = boundServerId ? getAuthenticatedCapabilityOwner(boundServerId) : undefined;
       const resolveRuntimeContextBootstrap = (
@@ -4744,6 +4747,14 @@ export async function restoreTransportSessions(
           restoredPresetContextWindow = activeConfig.contextWindow ?? restoredPresetContextWindow;
           if (activeConfig.systemPrompt) systemPrompt = activeConfig.systemPrompt;
         }
+      } else if (s.providerId === OPENCODE_SDK_AGENT_TYPE && s.ccPreset) {
+        const { getOpencodePresetTransportConfig } = await import('../daemon/cc-presets.js');
+        const presetConfig = await getOpencodePresetTransportConfig(s.ccPreset, effectiveRequestedModel);
+        extraEnv = { ...(extraEnv ?? {}), ...presetConfig.env };
+        opencodePresetConfig = presetConfig.opencodePreset;
+        if (presetConfig.model) effectiveRequestedModel = presetConfig.model;
+        restoredPresetContextWindow = presetConfig.contextWindow ?? restoredPresetContextWindow;
+        if (presetConfig.systemPrompt) systemPrompt = presetConfig.systemPrompt;
       }
       if (s.providerId === 'qwen'
         && !s.ccPreset
@@ -4857,6 +4868,7 @@ export async function restoreTransportSessions(
         ...(piLlmConfig ? { piLlm: piLlmConfig } : {}),
         ...(kimiLlmConfig ? { kimiLlm: kimiLlmConfig } : {}),
         ...(hermesPresetConfig ? { hermesPreset: hermesPresetConfig } : {}),
+        ...(opencodePresetConfig ? { opencodePreset: opencodePresetConfig } : {}),
         resumeId,
         ...(!freshOnRestore && typeof s.transportConfig?.openCodeStorageOwner === 'string'
           ? { openCodeStorageOwner: s.transportConfig.openCodeStorageOwner as 'v1-cli' | 'v2-cli' | 'embedded' }
@@ -5427,6 +5439,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   let piLlmConfig: PiLlmConfig | undefined;
   let kimiLlmConfig: KimiLlmConfig | undefined;
   let hermesPresetConfig: HermesPresetConfig | undefined;
+  let opencodePresetConfig: OpencodePresetConfig | undefined;
   let hermesProfileOwnerKey: string | undefined;
   if (agentType === AGY_SDK_PROVIDER_ID && existing?.agentType === AGY_SDK_PROVIDER_ID
     && !opts.fresh && !opts.providerResumeId && !existing.providerResumeId
@@ -5751,6 +5764,15 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     // continuity comes exclusively from providerResumeId, so a stale route key
     // must never make us skip session creation without a real resume target.
     effectiveSkipCreate = !!transportResumeId;
+    if (agentType === OPENCODE_SDK_AGENT_TYPE && effectiveCcPreset) {
+      const { getOpencodePresetTransportConfig } = await import('../daemon/cc-presets.js');
+      const presetConfig = await getOpencodePresetTransportConfig(effectiveCcPreset, requestedTransportModel);
+      transportEnv = { ...(transportEnv ?? {}), ...presetConfig.env };
+      opencodePresetConfig = presetConfig.opencodePreset;
+      if (presetConfig.model) requestedTransportModel = presetConfig.model;
+      presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
+      if (presetConfig.systemPrompt) transportSystemPrompt = presetConfig.systemPrompt;
+    }
     if (agentType === 'grok-sdk') {
       const [grokConfig, grokQuota] = await Promise.all([
         getGrokSdkRuntimeConfig().catch(() => ({})),
@@ -5904,6 +5926,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     ...(piLlmConfig ? { piLlm: piLlmConfig } : {}),
     ...(kimiLlmConfig ? { kimiLlm: kimiLlmConfig } : {}),
     ...(hermesPresetConfig ? { hermesPreset: hermesPresetConfig } : {}),
+    ...(opencodePresetConfig ? { opencodePreset: opencodePresetConfig } : {}),
     contextNamespace: contextBootstrap.namespace,
     contextNamespaceDiagnostics: contextBootstrap.diagnostics,
     contextRemoteProcessedFreshness: contextBootstrap.remoteProcessedFreshness,

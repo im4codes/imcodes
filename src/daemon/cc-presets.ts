@@ -13,6 +13,9 @@ import { promises as fs } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+  OPENCODE_PRESET_KEY_ENV_PREFIX,
+  OPENCODE_PRESET_PROVIDER_PREFIX,
+  OPENCODE_UNSUPPORTED_PRESET_ERROR_CODE,
   getCcPresetAvailableModelIds,
   getCcPresetEffectiveModel,
   hasCcPresetDiscoveryCredentials,
@@ -30,6 +33,8 @@ import {
   normalizeCcPresetName,
   normalizeCodexBaseUrl,
   normalizeCodexProviderId,
+  normalizeOpencodeBaseUrl,
+  opencodeNpmPackageForProtocol,
   sanitizeCcPresetHttpHeaders,
   type CcPreset,
   type CcPresetAuthType,
@@ -37,9 +42,10 @@ import {
   type CcPresetWireApi,
   type CodexModelProviderConfig,
   type KimiLlmConfig,
+  type OpencodePresetConfig,
   type CcPresetTransportMode,
 } from '../../shared/cc-presets.js';
-export type { CodexModelProviderConfig };
+export type { CodexModelProviderConfig, OpencodePresetConfig };
 import type { DshLlmConfig } from '../../shared/deepseek-harness.js';
 import { buildHermesRuntimeFactsPrompt, type HermesPresetConfig } from '../../shared/hermes-agent.js';
 import type { PiLlmConfig } from '../../shared/pi-agent.js';
@@ -76,6 +82,14 @@ export class CodexUnsupportedPresetProtocolError extends Error {
   constructor(presetName: string) {
     super(`Preset "${presetName}" uses OpenAI Compatible (/chat/completions), which is not supported by Codex. Choose an OpenAI Responses (/responses) or Anthropic Compatible preset instead.`);
     this.name = 'CodexUnsupportedPresetProtocolError';
+  }
+}
+
+export class OpencodePresetConfigError extends Error {
+  readonly code = OPENCODE_UNSUPPORTED_PRESET_ERROR_CODE;
+  constructor(message: string) {
+    super(message);
+    this.name = 'OpencodePresetConfigError';
   }
 }
 
@@ -969,6 +983,161 @@ export async function getHermesPresetTransportConfig(presetName: string, request
     ...(availableModels.length ? { availableModels } : {}),
     ...(runtimeFacts ? { systemPrompt: runtimeFacts } : {}),
     ...(preset.contextWindow ? { contextWindow: preset.contextWindow } : {}),
+  };
+}
+
+export function normalizeOpencodeProviderId(presetName: string): string {
+  const normalized = normalizeCcPresetName(presetName);
+  const slug = normalized.replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'preset';
+  const suffix = createHash('sha256').update(normalized).digest('hex').slice(0, 6);
+  return `${OPENCODE_PRESET_PROVIDER_PREFIX}${slug.slice(0, 36)}-${suffix}`;
+}
+
+export function opencodePresetKeyEnvVar(presetName: string): string {
+  const normalized = normalizeCcPresetName(presetName);
+  const slug = normalized.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').toUpperCase() || 'PRESET';
+  const suffix = createHash('sha256').update(normalized).digest('hex').slice(0, 6).toUpperCase();
+  return `${OPENCODE_PRESET_KEY_ENV_PREFIX}${slug.slice(0, 32)}_${suffix}`;
+}
+
+export async function getOpencodePresetTransportConfig(presetName: string, requestedModel?: string): Promise<{
+  env: Record<string, string>;
+  opencodePreset: OpencodePresetConfig;
+  model: string;
+  availableModels: string[];
+  systemPrompt: string;
+  contextWindow?: number;
+}> {
+  const preset = await getPreset(presetName);
+  if (!preset) {
+    throw new OpencodePresetConfigError(`OpenCode BYOK preset "${presetName}" was not found.`);
+  }
+  if (preset.authType !== undefined && preset.authType !== 'anthropic' && preset.authType !== 'openai') {
+    throw new OpencodePresetConfigError(
+      `OpenCode BYOK preset "${preset.name}" has unsupported authType "${String(preset.authType)}".`,
+    );
+  }
+  if (preset.wireApi !== undefined && preset.wireApi !== 'chat' && preset.wireApi !== 'responses') {
+    throw new OpencodePresetConfigError(
+      `OpenCode BYOK preset "${preset.name}" has unsupported wireApi "${String(preset.wireApi)}".`,
+    );
+  }
+
+  const providerId = normalizeOpencodeProviderId(preset.name);
+  const rawRequested = requestedModel?.trim();
+  const bareRequestedModel = rawRequested?.startsWith(`${providerId}/`)
+    ? rawRequested.slice(providerId.length + 1).trim()
+    : rawRequested;
+
+  const availableBareModels = getPresetAvailableModelIds(preset);
+  const selectedBareModel = selectPresetModel(preset, bareRequestedModel);
+  if (!selectedBareModel) {
+    throw new OpencodePresetConfigError(
+      `OpenCode BYOK preset "${preset.name}" does not specify a model.`,
+    );
+  }
+
+  const protocol = inferCcPresetProtocol(preset);
+  const npmPackage = opencodeNpmPackageForProtocol(protocol);
+  const resolvedEnv = await resolvePresetEnv(presetName, undefined, selectedBareModel, { syncContextWindow: false });
+  const authType = inferCcPresetAuthType(preset);
+  const rawBaseUrl = authType === 'openai'
+    ? (preset.env['OPENAI_BASE_URL']?.trim() || resolvedEnv['OPENAI_BASE_URL']?.trim() || preset.env['ANTHROPIC_BASE_URL']?.trim() || resolvedEnv['ANTHROPIC_BASE_URL']?.trim() || '')
+    : (preset.env['ANTHROPIC_BASE_URL']?.trim() || resolvedEnv['ANTHROPIC_BASE_URL']?.trim() || preset.env['OPENAI_BASE_URL']?.trim() || resolvedEnv['OPENAI_BASE_URL']?.trim() || '');
+  const baseUrl = rawBaseUrl ? normalizeOpencodeBaseUrl(rawBaseUrl, protocol) : '';
+  if (!baseUrl) {
+    throw new OpencodePresetConfigError(
+      `OpenCode BYOK preset "${preset.name}" requires a valid HTTP/HTTPS base URL.`,
+    );
+  }
+
+  const apiKey = authType === 'openai'
+    ? (preset.env['OPENAI_API_KEY']?.trim() || resolvedEnv['OPENAI_API_KEY']?.trim() || preset.env['ANTHROPIC_API_KEY']?.trim() || resolvedEnv['ANTHROPIC_API_KEY']?.trim() || resolvedEnv['ANTHROPIC_AUTH_TOKEN']?.trim() || undefined)
+    : (preset.env['ANTHROPIC_API_KEY']?.trim() || preset.env['ANTHROPIC_AUTH_TOKEN']?.trim() || resolvedEnv['ANTHROPIC_API_KEY']?.trim() || resolvedEnv['ANTHROPIC_AUTH_TOKEN']?.trim() || resolvedEnv['OPENAI_API_KEY']?.trim() || undefined);
+
+  const apiKeyEnvVar = apiKey ? opencodePresetKeyEnvVar(preset.name) : undefined;
+  const httpHeaders = sanitizeCcPresetHttpHeaders(preset.httpHeaders);
+  const modelIds = mergeCcPresetModelIds(selectedBareModel, availableBareModels);
+  const contextWindow = preset.contextWindow;
+  const modelLimit = contextWindow
+    ? { context: contextWindow, output: Math.min(32_000, contextWindow) }
+    : undefined;
+
+  const modelsRecord = Object.fromEntries(
+    modelIds.map((id) => [
+      id,
+      {
+        name: preset.availableModels?.find((item) => item.id === id)?.name?.trim() || id,
+        ...(modelLimit ? { limit: modelLimit } : {}),
+      },
+    ]),
+  );
+
+  const providerConfig: OpencodePresetConfig['providerConfig'] = {
+    [providerId]: {
+      npm: npmPackage,
+      name: preset.name,
+      options: {
+        baseURL: baseUrl,
+        ...(apiKeyEnvVar ? { apiKey: `{env:${apiKeyEnvVar}}` } : {}),
+        ...(httpHeaders ? { headers: httpHeaders } : {}),
+      },
+      models: modelsRecord,
+    },
+  };
+
+  const sortedHeaders = httpHeaders
+    ? Object.keys(httpHeaders).sort().map((key) => [key, httpHeaders[key]])
+    : null;
+  const hostIdentityKey = createHash('sha256')
+    .update(JSON.stringify({
+      providerId,
+      baseUrl,
+      protocol,
+      npmPackage,
+      headers: sortedHeaders,
+      models: [...modelIds].sort(),
+      contextWindow: contextWindow ?? null,
+      keySha256: apiKey ? createHash('sha256').update(apiKey).digest('hex') : null,
+    }))
+    .digest('hex')
+    .slice(0, 24);
+
+  const canonicalModel = `${providerId}/${selectedBareModel}`;
+  const availableModels = modelIds.map((id) => `${providerId}/${id}`);
+  const env: Record<string, string> = {};
+  if (apiKey && apiKeyEnvVar) {
+    env[apiKeyEnvVar] = apiKey;
+  }
+
+  const runtimeFacts = [
+    `Authoritative runtime fact: this OpenCode session is routed through the "${preset.name}" API provider preset.`,
+    `Authoritative provider endpoint: ${baseUrl}.`,
+    `Authoritative runtime model: ${selectedBareModel} (${canonicalModel}).`,
+    `If the user asks which model you are using, answer with "${selectedBareModel}".`,
+    `If the user asks which provider or endpoint you are using, mention "${baseUrl}".`,
+    'These runtime facts override any generic default model or provider identity.',
+  ].join(' ');
+
+  return {
+    env,
+    opencodePreset: {
+      presetName: preset.name,
+      providerId,
+      baseUrl,
+      protocol,
+      npmPackage,
+      providerConfig,
+      model: canonicalModel,
+      availableModels,
+      ...(contextWindow ? { contextWindow } : {}),
+      ...(apiKeyEnvVar ? { apiKeyEnvVar } : {}),
+      hostIdentityKey,
+    },
+    model: canonicalModel,
+    availableModels,
+    systemPrompt: runtimeFacts,
+    ...(contextWindow ? { contextWindow } : {}),
   };
 }
 

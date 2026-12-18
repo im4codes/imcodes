@@ -89,6 +89,8 @@ import { killProcessTree } from '../../util/kill-process-tree.js';
 import {
   buildOpenCodeCliCommand,
   buildOpenCodeCliLaunchPlan,
+  extractOpenCodePresetEnv,
+  extractOpenCodePresetSecrets,
   isExpiredOpenCodeAuthError,
   isLoopbackHostname,
   redactSecretText,
@@ -534,11 +536,15 @@ async function spawnV1OpencodeServer(options: OpenCodeV1RuntimeStartOptions): Pr
     };
     const onError = (error: Error) => {
       const apiKey = safeString(options.env?.OPENCODE_API_KEY);
-      const secrets = apiKey ? [password, apiKey] : [password];
+      const presetSecrets = extractOpenCodePresetSecrets(options.env);
+      const secrets = apiKey ? [password, apiKey, ...presetSecrets] : [password, ...presetSecrets];
       fail(new Error(redactSecretText(error.message, secrets)));
     };
     const onExit = (code: number | null) => {
-      fail(new Error(`Server exited with code ${code}`));
+      const apiKey = safeString(options.env?.OPENCODE_API_KEY);
+      const presetSecrets = extractOpenCodePresetSecrets(options.env);
+      const secrets = apiKey ? [password, apiKey, ...presetSecrets] : [password, ...presetSecrets];
+      fail(new Error(`Server exited with code ${code}${redactSecretText('', secrets)}`));
     };
     const onChunk = (chunk: Buffer | string) => {
       if (settled) return;
@@ -1814,11 +1820,17 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       await this.closeStartedRuntime(sessionRuntime);
       throw providerError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'OpenCode did not return a session ID', false);
     }
+    if (config.opencodePreset?.contextWindow && config.opencodePreset.contextWindow > 0) {
+      for (const modelId of config.opencodePreset.availableModels) {
+        this.modelContextWindows.set(modelId, config.opencodePreset.contextWindow);
+      }
+      this.modelContextWindows.set(config.opencodePreset.model, config.opencodePreset.contextWindow);
+    }
     const state: OpenCodeSessionState = {
       routeId,
       providerSessionId,
       cwd,
-      model: safeString(config.agentId),
+      model: safeString(config.agentId) ?? safeString(config.opencodePreset?.model),
       effort: config.effort,
       busy: false,
       compacting: false,
@@ -3363,7 +3375,9 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       if (externalSignal.aborted) abort.abort();
       else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
-    const runtimeEnv = this.captureEffectiveEnvSnapshot();
+    const runtimeEnv = this.captureEffectiveEnvSnapshot(config.env);
+    const presetConfig = config.opencodePreset;
+    const presetSecrets = extractOpenCodePresetSecrets(config.env, presetConfig);
     const runtimeAuthSnapshot = await captureOpenCodeAuthSnapshot(runtimeEnv.authPath);
     const port = await reserveLoopbackPort();
     const mcpServers = getDefaultMcpServers(config);
@@ -3397,6 +3411,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         config: {
           share: 'disabled',
           mcp,
+          ...(presetConfig ? { provider: presetConfig.providerConfig } : {}),
           ...(nativeAgentsFenced
             ? { tools: Object.fromEntries(OPENCODE_V1_NATIVE_AGENT_TOOLS.map((tool) => [tool, false])) }
             : {}),
@@ -3422,8 +3437,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       };
     } catch (error) {
       abort.abort();
-      await Promise.resolve(started?.server.close()).catch(() => {});
-      throw this.normalizeError(error, 'session server startup', undefined, [], runtimeEnv.openCodeApiKey);
+      await Promise.resolve(started?.server?.close()).catch(() => {});
+      throw this.normalizeError(error, 'session server startup', undefined, presetSecrets, runtimeEnv.openCodeApiKey);
     } finally {
       externalSignal?.removeEventListener('abort', onExternalAbort);
     }
@@ -4204,14 +4219,16 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     return true;
   }
 
-  private captureEffectiveEnvSnapshot(): {
+  private captureEffectiveEnvSnapshot(sessionEnv?: Record<string, string>): {
     env: NodeJS.ProcessEnv;
     openCodeApiKey?: string;
     authPath: string;
   } {
-    const env: NodeJS.ProcessEnv = this.spawnEnv
+    const baseEnv: NodeJS.ProcessEnv = this.spawnEnv
       ? envWithoutAmbientHookCredential(this.spawnEnv)
       : envWithoutAmbientHookCredential(process.env);
+    const presetEnv = extractOpenCodePresetEnv(sessionEnv);
+    const env: NodeJS.ProcessEnv = presetEnv ? { ...baseEnv, ...presetEnv } : baseEnv;
     const openCodeApiKey = safeString(env.OPENCODE_API_KEY);
     const authPath = resolveOpenCodeAuthFilePath(env);
     return {
@@ -4862,7 +4879,14 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     }
     const status = errorHttpStatus(error);
     const activeEnvKey = runtimeOpenCodeApiKey ?? this.getProviderActiveOpenCodeApiKey();
-    const secrets = activeEnvKey ? [...extraSecrets, activeEnvKey] : [...extraSecrets];
+    const secretSet = new Set<string>(extraSecrets);
+    if (activeEnvKey) secretSet.add(activeEnvKey);
+    for (const activeState of this.sessions.values()) {
+      for (const s of extractOpenCodePresetSecrets(activeState.runtimeConfig.env, activeState.runtimeConfig.opencodePreset)) {
+        secretSet.add(s);
+      }
+    }
+    const secrets = [...secretSet];
     const message = redactSecretText(errorMessage(error), secrets);
     const lower = message.toLowerCase();
     if (lower.includes('enoent') || (lower.includes('not found') && lower.includes('opencode'))) {

@@ -12,6 +12,10 @@ import { execFileOffMain } from '../../util/exec-helper.js';
 import { killProcessTree } from '../../util/kill-process-tree.js';
 import logger from '../../util/logger.js';
 import { envWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
+import {
+  OPENCODE_PRESET_KEY_ENV_PREFIX,
+  type OpencodePresetConfig,
+} from '../../../shared/cc-presets.js';
 import type {
   OpenCodeClientLike,
   OpenCodeMcpServerSpec,
@@ -115,6 +119,52 @@ export function redactSecretText(text: string, secrets: readonly (string | undef
   }
   out = out.replace(/Basic\s+[A-Za-z0-9+/=]{8,}/g, 'Basic [REDACTED]');
   return out;
+}
+
+const SENSITIVE_PRESET_HEADER_NAMES = new Set([
+  'authorization',
+  'x-api-key',
+  'api-key',
+  'x-auth-token',
+]);
+
+export function extractOpenCodePresetEnv(
+  env?: NodeJS.ProcessEnv | Record<string, string>,
+): Record<string, string> | undefined {
+  if (!env) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (key.startsWith(OPENCODE_PRESET_KEY_ENV_PREFIX) && typeof value === 'string' && value.length > 0) {
+      out[key] = value;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function extractOpenCodePresetSecrets(
+  env?: NodeJS.ProcessEnv | Record<string, string>,
+  preset?: OpencodePresetConfig,
+): string[] {
+  const secrets = new Set<string>();
+  if (env) {
+    for (const [key, value] of Object.entries(env)) {
+      if (key.startsWith(OPENCODE_PRESET_KEY_ENV_PREFIX) && typeof value === 'string' && value.trim()) {
+        secrets.add(value);
+      }
+    }
+  }
+  const headers = preset?.providerConfig?.[preset.providerId]?.options?.headers;
+  if (headers) {
+    for (const [headerName, headerVal] of Object.entries(headers)) {
+      if (!SENSITIVE_PRESET_HEADER_NAMES.has(headerName.toLowerCase())) continue;
+      const trimmed = headerVal.trim();
+      if (!trimmed) continue;
+      secrets.add(trimmed);
+      const bearerMatch = trimmed.match(/^Bearer\s+(.+)$/i);
+      if (bearerMatch?.[1]?.trim()) secrets.add(bearerMatch[1].trim());
+    }
+  }
+  return [...secrets];
 }
 
 function isExecutableFile(filePath: string, platform: NodeJS.Platform): boolean {
@@ -1029,10 +1079,12 @@ async function spawnV2ServeProcess(options: {
       fail(abortErr);
     };
     const onError = (err: Error) => {
-      fail(new Error(redactSecretText(`OpenCode CLI v2 failed to start: ${err.message}`, [password])));
+      const secrets = [password, ...extractOpenCodePresetSecrets(options.env)];
+      fail(new Error(redactSecretText(`OpenCode CLI v2 failed to start: ${err.message}`, secrets)));
     };
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-      const tail = redactSecretText(output.trim().slice(-400), [password]);
+      const secrets = [password, ...extractOpenCodePresetSecrets(options.env)];
+      const tail = redactSecretText(output.trim().slice(-400), secrets);
       fail(new Error(`OpenCode CLI v2 exited before ready (code=${code ?? 'null'}, signal=${signal ?? 'null'})${tail ? `: ${tail}` : ''}`));
     };
     const onChunk = (chunk: Buffer | string) => {
@@ -1062,7 +1114,8 @@ async function spawnV2ServeProcess(options: {
       return;
     }
     const timer = setTimeout(() => {
-      const tail = redactSecretText(output.trim().slice(-400), [password]);
+      const secrets = [password, ...extractOpenCodePresetSecrets(options.env)];
+      const tail = redactSecretText(output.trim().slice(-400), secrets);
       fail(new Error(`Timed out waiting for OpenCode CLI v2 serve (${remaining}ms)${tail ? `: ${tail}` : ''}`));
     }, remaining);
     timer.unref?.();
@@ -1092,7 +1145,8 @@ export async function startOpenCodeV2CliHost(
 
   const launchPlan = options.launchPlan ?? buildOpenCodeCliLaunchPlan(options.binaryPath);
   const mcpIdentityKey = canonicalMcpIdentityKey(options.mcpServers);
-  const hostKey = `v2-cli:${launchPlan.resolvedPath}:${options.hostGroupKey?.trim() || 'default'}:${mcpIdentityKey}`;
+  const presetSuffix = options.presetIdentityKey?.trim() ? `:${options.presetIdentityKey.trim()}` : '';
+  const hostKey = `v2-cli:${launchPlan.resolvedPath}:${options.hostGroupKey?.trim() || 'default'}:${mcpIdentityKey}${presetSuffix}`;
   const configJson = buildSanitizedCliConfig(options.config);
   const timeout = options.timeout || 10_000;
   const deadlineMs = Date.now() + timeout;

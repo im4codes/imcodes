@@ -50,6 +50,8 @@ import {
   OPENCODE_TRANSPORT_MODES,
   compareOpenCodeSessionSnapshots,
   evaluateOpenCodeTransportPolicy,
+  extractOpenCodePresetEnv,
+  extractOpenCodePresetSecrets,
   inspectOpenCodeSqliteSession,
   inspectOpenCodeSqliteSessions,
   isEmbeddedOpenCodeRuntimeSupported,
@@ -298,6 +300,8 @@ export interface OpenCodeSdkStartOptions {
   timeout: number;
   signal: AbortSignal;
   config?: Record<string, unknown>;
+  env?: NodeJS.ProcessEnv;
+  presetIdentityKey?: string;
   databasePath?: string;
   directory?: string;
   warmupCatalog?: boolean;
@@ -854,6 +858,36 @@ export function assertEmbeddedOpenCodeSdkNodeSupport(nodeVersion = process.versi
   }
 }
 
+let embeddedEnvCreateMutex: Promise<void> = Promise.resolve();
+
+async function withEmbeddedPresetProcessEnv<T>(
+  presetEnv: Record<string, string> | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!presetEnv || Object.keys(presetEnv).length === 0) {
+    return await fn();
+  }
+  const previous = embeddedEnvCreateMutex;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  embeddedEnvCreateMutex = previous.catch(() => {}).then(() => gate);
+  await previous.catch(() => {});
+  const saved = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(presetEnv)) {
+    saved.set(key, process.env[key]);
+    process.env[key] = value;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [key, orig] of saved) {
+      if (orig === undefined) delete process.env[key];
+      else process.env[key] = orig;
+    }
+    release();
+  }
+}
+
 export const openCodeSdkRuntimeHooks: OpenCodeSdkRuntimeHooks = {
   async start(options) {
     // `@opencode/sdk` (>= 2.4.2) uses ES explicit resource management (`await using`)
@@ -888,9 +922,11 @@ export const openCodeSdkRuntimeHooks: OpenCodeSdkRuntimeHooks = {
       await mkdir(dirname(dbPath), { recursive: true });
     }
 
-    const hostKey = dbPath === ':memory:'
+    const presetSuffix = options.presetIdentityKey?.trim() ? `:${options.presetIdentityKey.trim()}` : '';
+    const baseHostKey = dbPath === ':memory:'
       ? `memory:${options.hostGroupKey?.trim() || 'default'}`
       : `file:${resolve(dbPath)}`;
+    const hostKey = `${baseHostKey}${presetSuffix}`;
     const content = buildSanitizedSharedHostConfig(options.config);
 
     // One shared embedded host per persistent SQLite DB prevents multiple concurrent
@@ -914,12 +950,15 @@ export const openCodeSdkRuntimeHooks: OpenCodeSdkRuntimeHooks = {
         }
       }
       const mcpCoordinator = new SharedOpenCodeHostMcpCoordinator();
-      const instance = await OpenCode.create({
-        database: { path: dbPath },
-        fs: { filewatcher: false },
-        plugins: [mcpCoordinator.plugin as never],
-        ...(content ? { config: { content } } : {}),
-      });
+      const instance = await withEmbeddedPresetProcessEnv(
+        extractOpenCodePresetEnv(options.env),
+        () => OpenCode.create({
+          database: { path: dbPath },
+          fs: { filewatcher: false },
+          plugins: [mcpCoordinator.plugin as never],
+          ...(content ? { config: { content } } : {}),
+        }),
+      );
       const created: SharedOpenCodeHostEntry = {
         key: hostKey,
         instance: instance as unknown as SharedOpenCodeHostEntry['instance'],
@@ -3327,7 +3366,13 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
       await this.closeStartedRuntime(sessionRuntime);
       throw providerError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'OpenCode did not return a session ID', false);
     }
-    const explicitModel = safeString(config.agentId);
+    const explicitModel = safeString(config.agentId) ?? safeString(config.opencodePreset?.model);
+    if (config.opencodePreset?.contextWindow && config.opencodePreset.contextWindow > 0) {
+      for (const modelId of config.opencodePreset.availableModels) {
+        this.modelContextWindows.set(modelId, config.opencodePreset.contextWindow);
+      }
+      this.modelContextWindows.set(config.opencodePreset.model, config.opencodePreset.contextWindow);
+    }
     const hasDefaultOpenCodeModel = Boolean(
       this.modelCache?.value.models.some((model) => model.id === DEFAULT_OPENCODE_MODEL_ID),
     );
@@ -5439,6 +5484,8 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         disabled: false,
       }]),
     );
+    const presetConfig = config.opencodePreset;
+    const presetEnv = extractOpenCodePresetEnv(config.env);
     let releaseEvents: (() => Promise<void>) | null = null;
     try {
       started = await this.startConfiguredRuntime({
@@ -5449,11 +5496,14 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         directory: cwd,
         warmupCatalog: true,
         hostGroupKey: this.hostGroupKey,
+        ...(presetConfig?.hostIdentityKey ? { presetIdentityKey: presetConfig.hostIdentityKey } : {}),
+        ...(presetEnv ? { env: presetEnv } : {}),
         mcpServers: mcpServersConfig,
         ...(this.databasePath ? { databasePath: this.databasePath } : {}),
         config: {
           share: 'disabled',
           mcp: { servers: mcpServersConfig },
+          ...(presetConfig ? { provider: presetConfig.providerConfig } : {}),
         },
       });
       const url = new URL(started.server.url);
@@ -5475,7 +5525,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
       if (releaseEvents) await releaseEvents().catch(() => {});
       abort.abort();
       await Promise.resolve(started?.server.close()).catch(() => {});
-      throw this.normalizeError(error, 'session server startup');
+      throw this.normalizeError(error, 'session server startup', extractOpenCodePresetSecrets(config.env, presetConfig));
     }
   }
 
@@ -6992,12 +7042,22 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     return this.client;
   }
 
-  private normalizeError(error: unknown, operation: string): ProviderError {
+  private collectActivePresetSecrets(extraSecrets: readonly string[] = []): string[] {
+    const secrets = new Set<string>(extraSecrets);
+    for (const state of this.sessions.values()) {
+      for (const secret of extractOpenCodePresetSecrets(state.runtimeConfig.env, state.runtimeConfig.opencodePreset)) {
+        secrets.add(secret);
+      }
+    }
+    return [...secrets];
+  }
+
+  private normalizeError(error: unknown, operation: string, extraSecrets: readonly string[] = []): ProviderError {
     if (error && typeof error === 'object' && 'code' in error && 'recoverable' in error && 'message' in error) {
       return error as ProviderError;
     }
     const status = errorHttpStatus(error);
-    const message = redactSecretText(errorMessage(error), []);
+    const message = redactSecretText(errorMessage(error), this.collectActivePresetSecrets(extraSecrets));
     const lower = message.toLowerCase();
     const errorType = error && typeof error === 'object' ? safeString((error as { type?: unknown }).type)?.toLowerCase() ?? '' : '';
     const errorName = error && typeof error === 'object' ? safeString((error as { name?: unknown }).name)?.toLowerCase() ?? '' : '';

@@ -1,4 +1,4 @@
-import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from './agent-types.js';
+import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, OPENCODE_SDK_AGENT_TYPE } from './agent-types.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
 
 export const CC_PRESET_MSG = {
@@ -28,11 +28,53 @@ export const CUSTOM_PROVIDER_SDK_AGENT_TYPES: ReadonlySet<string> = new Set([
   'pi',
   'kimi-sdk',
   HERMES_AGENT_PROVIDER_ID,
+  // Only the managed SDK transport (`opencode-sdk`) belongs here; process-agent
+  // `'opencode'` is a tmux PTY driver without preset transport resolution.
+  OPENCODE_SDK_AGENT_TYPE,
   'codex-sdk',
   'codex',
 ]);
 
 export const CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE = 'CODEX_UNSUPPORTED_PRESET_PROTOCOL' as const;
+export const OPENCODE_UNSUPPORTED_PRESET_ERROR_CODE = 'OPENCODE_PRESET_ERROR' as const;
+export const OPENCODE_PRESET_PROVIDER_PREFIX = 'imcodes-' as const;
+export const OPENCODE_PRESET_KEY_ENV_PREFIX = 'IMCODES_OC_PRESET_KEY_' as const;
+
+export type OpencodeNpmPackage =
+  | '@ai-sdk/anthropic'
+  | '@ai-sdk/openai-compatible'
+  | '@ai-sdk/openai';
+
+export interface OpencodeProviderEntry {
+  npm: OpencodeNpmPackage;
+  name: string;
+  options: {
+    baseURL: string;
+    apiKey?: string;
+    headers?: Record<string, string>;
+  };
+  models: Record<string, {
+    name: string;
+    limit?: {
+      context: number;
+      output: number;
+    };
+  }>;
+}
+
+export interface OpencodePresetConfig {
+  presetName: string;
+  providerId: string;
+  baseUrl: string;
+  protocol: CcPresetProtocol;
+  npmPackage: OpencodeNpmPackage;
+  providerConfig: Record<string, OpencodeProviderEntry>;
+  model: string;
+  availableModels: string[];
+  contextWindow?: number;
+  apiKeyEnvVar?: string;
+  hostIdentityKey: string;
+}
 
 export interface KimiLlmModelConfig {
   id: string;
@@ -395,4 +437,40 @@ export function normalizeCodexProviderId(presetName: string): string {
     return `custom_${clean || 'provider'}`;
   }
   return clean;
+}
+
+export function opencodeNpmPackageForProtocol(protocol: CcPresetProtocol): OpencodeNpmPackage {
+  switch (protocol) {
+    case 'anthropic':
+      return '@ai-sdk/anthropic';
+    case 'openai_compatible':
+      return '@ai-sdk/openai-compatible';
+    case 'openai_responses':
+      return '@ai-sdk/openai';
+  }
+}
+
+/**
+ * OpenCode's `@ai-sdk/anthropic`, `@ai-sdk/openai-compatible`, and `@ai-sdk/openai`
+ * all append only the leaf endpoint (`/messages`, `/chat/completions`, `/responses`)
+ * onto `options.baseURL`. Normalize stored CC preset URLs by stripping trailing
+ * leaf endpoints first and ensuring a `/v1` segment when no explicit `/v<digits>`
+ * version segment exists in the URL path.
+ */
+export function normalizeOpencodeBaseUrl(rawUrl: string, protocol: CcPresetProtocol): string {
+  const base = normalizeCcPresetBaseUrlForProtocol(rawUrl, protocol);
+  if (!base) return '';
+  try {
+    const parsed = new URL(base);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (/\/v\d+(?:$|\/)/i.test(cleanPath)) {
+      parsed.pathname = cleanPath || '/';
+    } else {
+      parsed.pathname = `${cleanPath}/v1`;
+    }
+    return parsed.search || parsed.hash ? parsed.toString() : parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
 }

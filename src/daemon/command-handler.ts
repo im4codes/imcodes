@@ -66,6 +66,7 @@ import {
   isSessionAgentType,
   isShellLikeAgentType,
   isSubSessionRecord,
+  OPENCODE_SDK_AGENT_TYPE,
   unsupportedAgentTypeError,
 } from '../../shared/agent-types.js';
 import { isServerLinkResyncStatePayload, isWorkingSessionState, type ActivityGenerationLike } from '../../shared/session-activity-types.js';
@@ -4088,7 +4089,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
         agentType: agentType as AgentType,
         projectDir: dir,
         fresh: true,
-        ...((agentType === 'deepseek-harness' || agentType === 'pi' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID) && ccPresetName ? { ccPreset: ccPresetName } : {}),
+        ...((agentType === 'deepseek-harness' || agentType === 'pi' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === OPENCODE_SDK_AGENT_TYPE) && ccPresetName ? { ccPreset: ccPresetName } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         label,
         effort,
@@ -4784,6 +4785,7 @@ async function applyTransportModelSwitch(
         );
       }
     }
+    let effectiveModel = requestedModel;
     if (record.ccPreset) {
       if (agentType === 'deepseek-harness') {
         const { getDshPresetTransportConfig } = await import('./cc-presets.js');
@@ -4800,20 +4802,26 @@ async function applyTransportModelSwitch(
         const presetConfig = await getKimiPresetTransportConfig(record.ccPreset, requestedModel);
         presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
         if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
+      } else if (agentType === OPENCODE_SDK_AGENT_TYPE) {
+        const { getOpencodePresetTransportConfig } = await import('./cc-presets.js');
+        const presetConfig = await getOpencodePresetTransportConfig(record.ccPreset, requestedModel);
+        if (presetConfig.model) effectiveModel = presetConfig.model;
+        presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
+        if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
       }
     }
-    transportRuntime?.setAgentId(requestedModel);
+    transportRuntime?.setAgentId(effectiveModel);
     nextRecord = {
       ...record,
-      requestedModel,
-      activeModel: requestedModel,
-      modelDisplay: requestedModel,
+      requestedModel: effectiveModel,
+      activeModel: effectiveModel,
+      modelDisplay: effectiveModel,
       ...(presetContextWindow ? { presetContextWindow } : {}),
       updatedAt: Date.now(),
     };
     ({ contextWindow, contextWindowSource } = resolveModelSwitchContextWindow(
       record.ccPreset ? presetContextWindow : undefined,
-      requestedModel,
+      effectiveModel,
     ));
   } else {
     return {
@@ -4830,9 +4838,10 @@ async function applyTransportModelSwitch(
     await syncSessionMetadataAfterChange(sessionName, serverLink);
   }
   if (requiresConfirmedOwner && !currentOwner()) return modelOwnerChanged(sessionName);
+  const emittedModel = nextRecord.requestedModel ?? requestedModel;
   if (!deferred) {
     timelineEmitter.emit(sessionName, 'usage.update', {
-      model: requestedModel,
+      model: emittedModel,
       contextWindow,
       ...(contextWindowSource ? { contextWindowSource } : {}),
     }, { source: 'daemon', confidence: 'high' });

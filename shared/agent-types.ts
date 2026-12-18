@@ -5,6 +5,7 @@ import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
 import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
 
 export const QODER_PROVIDER_ID = 'qoder-sdk' as const;
+export const OPENCODE_SDK_AGENT_TYPE = 'opencode-sdk' as const;
 
 export const SESSION_AGENT_TYPES = [
   AGY_SDK_PROVIDER_ID,
@@ -16,7 +17,7 @@ export const SESSION_AGENT_TYPES = [
   'codex',
   'copilot-sdk',
   'cursor-headless',
-  'opencode-sdk',
+  OPENCODE_SDK_AGENT_TYPE,
   'opencode',
   'grok-sdk',
   'qwen',
@@ -49,7 +50,7 @@ export const TRANSPORT_SESSION_AGENT_TYPES = [
   QODER_PROVIDER_ID,
   'copilot-sdk',
   'cursor-headless',
-  'opencode-sdk',
+  OPENCODE_SDK_AGENT_TYPE,
   'grok-sdk',
   'kimi-sdk',
   HERMES_AGENT_PROVIDER_ID,

@@ -1156,7 +1156,7 @@ describe('StartSubSessionDialog', () => {
     }));
   });
 
-  it('Claude Code preset MiniMax does not block opencode/big-pickle in sub-session, and restores on switch back', async () => {
+  it('Claude Code preset MiniMax carries onto opencode-sdk, stays excluded from non-preset SDKs, and restores on switch back', async () => {
     const onStart = vi.fn();
     const ws = makeWs();
     render(
@@ -1168,7 +1168,7 @@ describe('StartSubSessionDialog', () => {
         refreshSessions={vi.fn()}
         onStart={onStart}
         onClose={vi.fn()}
-        allowedAgentTypes={['claude-code-sdk', 'opencode-sdk']}
+        allowedAgentTypes={['claude-code-sdk', 'opencode-sdk', 'copilot-sdk']}
       />,
     );
 
@@ -1197,17 +1197,22 @@ describe('StartSubSessionDialog', () => {
     };
     await waitFor(() => expect(getMiniMaxModelSelect()?.value).toBe('MiniMax-M2.7'));
 
-    // Switch to opencode-sdk -> big-pickle default, no ccPreset
+    // Switch to opencode-sdk -> MiniMax preset applies to BYOK-capable opencode-sdk
     fireEvent.click(screen.getByRole('button', { name: /opencode_sdk/i }));
-    const ocInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
-    expect(ocInput.value).toBe('opencode/big-pickle');
+    await waitFor(() => expect(getMiniMaxModelSelect()?.value).toBe('MiniMax-M2.7'));
 
     fireEvent.click(screen.getByRole('button', { name: /launch/i }));
     expect(onStart).toHaveBeenLastCalledWith('opencode-sdk', undefined, '/tmp', undefined, expect.objectContaining({
-      requestedModel: 'opencode/big-pickle',
+      ccPreset: 'MiniMax',
+      requestedModel: 'MiniMax-M2.7',
     }));
-    const ocPayload = onStart.mock.calls.at(-1)?.[4];
-    expect(ocPayload?.ccPreset).toBeUndefined();
+
+    // Switch to non-preset copilot-sdk -> no ccPreset attached
+    fireEvent.click(screen.getByRole('button', { name: /copilot/i }));
+    fireEvent.click(screen.getByRole('button', { name: /launch/i }));
+    expect(onStart).toHaveBeenLastCalledWith('copilot-sdk', undefined, '/tmp', undefined, expect.any(Object));
+    const copilotPayload = onStart.mock.calls.at(-1)?.[4];
+    expect(copilotPayload?.ccPreset).toBeUndefined();
 
     // Switch back to claude-code-sdk -> MiniMax preset restored
     fireEvent.click(screen.getByRole('button', { name: /claude_code_sdk/i }));

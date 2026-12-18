@@ -1746,4 +1746,187 @@ experimental_bearer_token = "sk-slash-1"
       }
     });
   });
+
+  describe('getOpencodePresetTransportConfig', () => {
+    it('maps anthropic presets to @ai-sdk/anthropic with /v1 baseURL normalization, env-only key ref, and complete limit', async () => {
+      const { savePresets, getOpencodePresetTransportConfig } = await import('../../src/daemon/cc-presets.js');
+      const { OPENCODE_PRESET_KEY_ENV_PREFIX, OPENCODE_PRESET_PROVIDER_PREFIX } = await import('../../shared/cc-presets.js');
+
+      const fakeSecret = 'sk-opencode-anth-secret-12345';
+      await savePresets([
+        {
+          name: 'qwen3.8-27b',
+          authType: 'anthropic',
+          env: {
+            ANTHROPIC_BASE_URL: 'http://10.5.0.1:18099',
+            ANTHROPIC_AUTH_TOKEN: fakeSecret,
+            ANTHROPIC_MODEL: 'sc117-qwen4-35b-a3b-abliterated-ud-q4_k_xl',
+          },
+          defaultModel: 'sc117-qwen4-35b-a3b-abliterated-ud-q4_k_xl',
+          contextWindow: 458000,
+        },
+      ]);
+
+      const cfg = await getOpencodePresetTransportConfig('qwen3.8-27b');
+      expect(cfg.opencodePreset.protocol).toBe('anthropic');
+      expect(cfg.opencodePreset.npmPackage).toBe('@ai-sdk/anthropic');
+      expect(cfg.opencodePreset.baseUrl).toBe('http://10.5.0.1:18099/v1');
+      expect(cfg.opencodePreset.providerId.startsWith(OPENCODE_PRESET_PROVIDER_PREFIX)).toBe(true);
+      expect(cfg.opencodePreset.apiKeyEnvVar?.startsWith(OPENCODE_PRESET_KEY_ENV_PREFIX)).toBe(true);
+      expect(cfg.env).toEqual({ [cfg.opencodePreset.apiKeyEnvVar!]: fakeSecret });
+      expect(cfg.model).toBe(`${cfg.opencodePreset.providerId}/sc117-qwen4-35b-a3b-abliterated-ud-q4_k_xl`);
+
+      // JSON config uses {env:...} indirection and never contains raw secret
+      const configJson = JSON.stringify(cfg.opencodePreset.providerConfig);
+      expect(configJson).not.toContain(fakeSecret);
+      expect(cfg.opencodePreset.providerConfig[cfg.opencodePreset.providerId]).toMatchObject({
+        npm: '@ai-sdk/anthropic',
+        name: 'qwen3.8-27b',
+        options: {
+          baseURL: 'http://10.5.0.1:18099/v1',
+          apiKey: `{env:${cfg.opencodePreset.apiKeyEnvVar}}`,
+        },
+        models: {
+          'sc117-qwen4-35b-a3b-abliterated-ud-q4_k_xl': {
+            name: 'sc117-qwen4-35b-a3b-abliterated-ud-q4_k_xl',
+            limit: {
+              context: 458000,
+              output: 32000,
+            },
+          },
+        },
+      });
+    });
+
+    it('maps openai_compatible and openai_responses presets, preserves headers and keyless mode, and avoids double prefixing', async () => {
+      const { savePresets, getOpencodePresetTransportConfig } = await import('../../src/daemon/cc-presets.js');
+      const { normalizeOpencodeBaseUrl } = await import('../../shared/cc-presets.js');
+
+      expect(normalizeOpencodeBaseUrl('https://api.example.com/anthropic/v1/', 'anthropic')).toBe('https://api.example.com/anthropic/v1');
+      expect(normalizeOpencodeBaseUrl('https://api.example.com/v2', 'openai_compatible')).toBe('https://api.example.com/v2');
+      expect(normalizeOpencodeBaseUrl('http://10.5.0.1:18099/', 'openai_responses')).toBe('http://10.5.0.1:18099/v1');
+
+      await savePresets([
+        {
+          name: 'OpenAI Chat',
+          authType: 'openai',
+          wireApi: 'chat',
+          env: {
+            OPENAI_BASE_URL: 'http://10.5.0.1:18099/v1',
+            OPENAI_MODEL: 'model-chat',
+          },
+          httpHeaders: {
+            'X-Custom-Tenant': 'tenant-a',
+          },
+          availableModels: [{ id: 'model-chat' }, { id: 'model-alt' }],
+          defaultModel: 'model-chat',
+        },
+        {
+          name: 'OpenAI Resp',
+          authType: 'openai',
+          wireApi: 'responses',
+          env: {
+            OPENAI_BASE_URL: 'https://resp.example.com',
+            OPENAI_API_KEY: 'sk-resp-secret',
+            OPENAI_MODEL: 'gpt-resp',
+          },
+          defaultModel: 'gpt-resp',
+          contextWindow: 16384,
+        },
+      ]);
+
+      // Keyless openai_compatible preset
+      const chatCfg = await getOpencodePresetTransportConfig('OpenAI Chat');
+      expect(chatCfg.opencodePreset.protocol).toBe('openai_compatible');
+      expect(chatCfg.opencodePreset.npmPackage).toBe('@ai-sdk/openai-compatible');
+      expect(chatCfg.opencodePreset.apiKeyEnvVar).toBeUndefined();
+      expect(chatCfg.env).toEqual({});
+      const chatEntry = chatCfg.opencodePreset.providerConfig[chatCfg.opencodePreset.providerId]!;
+      expect(chatEntry.options.apiKey).toBeUndefined();
+      expect(chatEntry.options.headers).toEqual({ 'X-Custom-Tenant': 'tenant-a' });
+      expect(chatEntry.models['model-chat']?.limit).toBeUndefined();
+
+      // Canonical model id passed back in does not double prefix providerId
+      const switched = await getOpencodePresetTransportConfig('OpenAI Chat', `${chatCfg.opencodePreset.providerId}/model-alt`);
+      expect(switched.model).toBe(`${chatCfg.opencodePreset.providerId}/model-alt`);
+      expect(switched.opencodePreset.hostIdentityKey).toBe(chatCfg.opencodePreset.hostIdentityKey);
+
+      // openai_responses with smaller contextWindow clamps limit.output cleanly (< context)
+      const respCfg = await getOpencodePresetTransportConfig('OpenAI Resp');
+      expect(respCfg.opencodePreset.protocol).toBe('openai_responses');
+      expect(respCfg.opencodePreset.npmPackage).toBe('@ai-sdk/openai');
+      expect(respCfg.opencodePreset.baseUrl).toBe('https://resp.example.com/v1');
+      expect(respCfg.opencodePreset.providerConfig[respCfg.opencodePreset.providerId]?.models['gpt-resp']?.limit).toEqual({
+        context: 16384,
+        output: 16384,
+      });
+      expect(respCfg.opencodePreset.hostIdentityKey).not.toBe(chatCfg.opencodePreset.hostIdentityKey);
+    });
+
+    it('fails closed on missing preset, invalid URL, or missing model, and strips invalid headers', async () => {
+      const { savePresets, getOpencodePresetTransportConfig, OpencodePresetConfigError } = await import('../../src/daemon/cc-presets.js');
+      const { OPENCODE_UNSUPPORTED_PRESET_ERROR_CODE } = await import('../../shared/cc-presets.js');
+
+      await savePresets([
+        {
+          name: 'bad-url',
+          authType: 'openai',
+          env: {
+            OPENAI_BASE_URL: 'ftp://invalid.example.com/v1',
+            OPENAI_API_KEY: 'sk-bad',
+            OPENAI_MODEL: 'm1',
+          },
+        },
+        {
+          name: 'no-url',
+          authType: 'anthropic',
+          env: {
+            ANTHROPIC_API_KEY: 'sk-nourl',
+            ANTHROPIC_MODEL: 'm1',
+          },
+        },
+        {
+          name: 'no-model',
+          authType: 'anthropic',
+          env: {
+            ANTHROPIC_BASE_URL: 'https://api.example.com/v1',
+            ANTHROPIC_API_KEY: 'sk-nomodel',
+          },
+        },
+        {
+          name: 'bad-header',
+          authType: 'openai',
+          env: {
+            OPENAI_BASE_URL: 'https://api.example.com/v1',
+            OPENAI_API_KEY: 'sk-badhdr',
+            OPENAI_MODEL: 'm1',
+          },
+          httpHeaders: {
+            'Bad Header Name': 'ok',
+            'X-Safe-Header': 'good',
+          },
+        },
+      ]);
+
+      await expect(getOpencodePresetTransportConfig('nonexistent')).rejects.toBeInstanceOf(OpencodePresetConfigError);
+
+      await expect(getOpencodePresetTransportConfig('bad-url')).rejects.toMatchObject({
+        code: OPENCODE_UNSUPPORTED_PRESET_ERROR_CODE,
+      });
+
+      await expect(getOpencodePresetTransportConfig('no-url')).rejects.toMatchObject({
+        code: OPENCODE_UNSUPPORTED_PRESET_ERROR_CODE,
+      });
+
+      await expect(getOpencodePresetTransportConfig('no-model')).rejects.toMatchObject({
+        code: OPENCODE_UNSUPPORTED_PRESET_ERROR_CODE,
+      });
+
+      // Invalid header names are sanitized away rather than injected into config
+      const cleaned = await getOpencodePresetTransportConfig('bad-header');
+      expect(cleaned.opencodePreset.providerConfig[cleaned.opencodePreset.providerId]?.options.headers).toEqual({
+        'X-Safe-Header': 'good',
+      });
+    });
+  });
 });
