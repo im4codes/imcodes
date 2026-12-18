@@ -11251,19 +11251,25 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(isPrimaryRemoteProviderPendingRecovery()).toBe(true);
       expect(VoiceInput.isAvailable()).toBe(true);
 
-      // Now recovery refresh completes with ready=true -> entry stays available, hasOnlinePrimaryRemoteProvider=true, and real VoiceInput.startListening connects!
-      resolveRecoveryRefresh(makeSnap(true));
+      // First recovery probe returns ready=false (PC came back online LATER than 20s):
+      // configured primary MUST preserve recovery eligibility so next real VoiceInput interaction re-verifies and reconnects!
+      resolveRecoveryRefresh(makeSnap(false));
       await vi.advanceTimersByTimeAsync(10);
-      expect(isPrimaryRemoteProviderPendingRecovery()).toBe(false);
-      expect(hasOnlinePrimaryRemoteProvider()).toBe(true);
+      expect(isPrimaryRemoteProviderPendingRecovery()).toBe(true);
+      expect(hasOnlinePrimaryRemoteProvider()).toBe(false);
       expect(VoiceInput.isAvailable()).toBe(true);
 
+      // Next real VoiceInput.startListening() sees server now ready=true -> clears pending recovery, opens remote WS, and succeeds!
+      apiMocks.fetchRemoteVoiceProviders.mockResolvedValueOnce(makeSnap(true));
       FakeWebSocket.instances.length = 0;
       apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-recovered-entry' });
       const recoveredStartP = VoiceInput.startListening(vi.fn());
       for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i += 1) {
         await vi.advanceTimersByTimeAsync(5);
       }
+      expect(isPrimaryRemoteProviderPendingRecovery()).toBe(false);
+      expect(hasOnlinePrimaryRemoteProvider()).toBe(true);
+      expect(VoiceInput.isAvailable()).toBe(true);
       expect(FakeWebSocket.instances).toHaveLength(1);
       const wsRec = FakeWebSocket.instances[0]!;
       wsRec.emitOpen();
@@ -11271,6 +11277,15 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       wsRec.emitMessage({ type: 'voice.session.ready', sessionId: sfRec.sessionId });
       await expect(recoveredStartP).resolves.toBe(true);
       await VoiceInput.stopListening({ abort: true });
+
+      // Clearing primaryDeviceId (user unsets / server returns null) clears recovery eligibility so entry hides when unconfigured
+      apiMocks.fetchRemoteVoiceWsTicket.mockRejectedValueOnce(new Error('provider_offline'));
+      await startRemoteVoiceSession({ targetDeviceId: 'pc-rework', onResult: vi.fn() });
+      expect(isPrimaryRemoteProviderInCooldown()).toBe(true);
+      await selectPrimaryRemoteVoiceProvider(null);
+      expect(isPrimaryRemoteProviderInCooldown()).toBe(false);
+      expect(isPrimaryRemoteProviderPendingRecovery()).toBe(false);
+      expect(VoiceInput.isAvailable()).toBe(false);
     } finally {
       vi.useRealTimers();
       vi.unstubAllGlobals();

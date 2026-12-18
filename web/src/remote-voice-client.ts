@@ -702,7 +702,11 @@ async function refreshRemoteVoiceProvidersInternal(
     ));
     for (const id of Array.from(_providerRecoveryPending)) {
       if (!isProviderInOfflineCooldown(id, now)) {
-        _providerRecoveryPending.delete(id);
+        const nextPrimary = snap.primaryDeviceId ?? null;
+        const matched = nextProviders.find((p) => p.deviceId === id);
+        if (nextPrimary !== id || matched?.ready === true) {
+          _providerRecoveryPending.delete(id);
+        }
       }
     }
     _state = {
