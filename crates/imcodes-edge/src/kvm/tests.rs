@@ -8711,13 +8711,19 @@ async fn onekvm_v2_msd_download_id_wait_early_complete_and_failure_propagation()
 async fn onekvm_v2_hid_udc_not_configured_rejects_even_with_ws_greeting_zero_and_recovers() {
     use futures_util::{SinkExt, StreamExt};
 
-    #[derive(Default)]
+    #[derive(Clone, Copy)]
+    enum HidScenario {
+        OtgNotAttached,
+        OtgConfigured,
+        Ch9329OnlineWithOtgNotAttached,
+        Ch9329OfflineWithOtgConfigured,
+    }
     struct UdcMockState {
-        udc_attached: bool,
+        scenario: HidScenario,
         ws_frames_received: usize,
     }
     let state = Arc::new(StdMutex::new(UdcMockState {
-        udc_attached: false,
+        scenario: HidScenario::OtgNotAttached,
         ws_frames_received: 0,
     }));
 
@@ -8757,34 +8763,47 @@ async fn onekvm_v2_hid_udc_not_configured_rejects_even_with_ws_greeting_zero_and
                 let rn = stream.read(&mut buf).await.unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..rn]);
                 let path = head.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
-                let attached = st.lock().unwrap().udc_attached;
+                let scenario = st.lock().unwrap().scenario;
                 let payload = match path {
                     "/api/info" => json!({
                         "version": "0.2.9",
                         "platform": { "mode": "linux" },
                         "capabilities": { "hid": { "available": true, "backend": "Otg" } }
                     }),
-                    "/api/hid/status" => {
-                        if attached {
-                            json!({
-                                "available": true,
-                                "backend": "otg",
-                                "online": true,
-                                "error": null,
-                                "error_code": null,
-                                "otg": { "enabled": true, "udc_state": "configured" }
-                            })
-                        } else {
-                            json!({
-                                "available": true,
-                                "backend": "otg",
-                                "online": false,
-                                "error": "UDC is not in configured state",
-                                "error_code": "udc_not_configured",
-                                "otg": { "enabled": true, "udc_state": "not attached" }
-                            })
-                        }
-                    }
+                    "/api/hid/status" => match scenario {
+                        HidScenario::OtgNotAttached => json!({
+                            "available": true,
+                            "backend": "otg",
+                            "online": false,
+                            "error": "UDC is not in configured state",
+                            "error_code": "udc_not_configured",
+                            "otg": { "enabled": true, "udc_state": "not attached" }
+                        }),
+                        HidScenario::OtgConfigured => json!({
+                            "available": true,
+                            "backend": "otg",
+                            "online": true,
+                            "error": null,
+                            "error_code": null,
+                            "otg": { "enabled": true, "udc_state": "configured" }
+                        }),
+                        HidScenario::Ch9329OnlineWithOtgNotAttached => json!({
+                            "available": true,
+                            "backend": "ch9329",
+                            "online": true,
+                            "error": null,
+                            "error_code": null,
+                            "otg": { "enabled": true, "udc_state": "not attached" }
+                        }),
+                        HidScenario::Ch9329OfflineWithOtgConfigured => json!({
+                            "available": true,
+                            "backend": "ch9329",
+                            "online": false,
+                            "error": "Serial port disconnected",
+                            "error_code": "serial_disconnected",
+                            "otg": { "enabled": true, "udc_state": "configured" }
+                        }),
+                    },
                     _ => json!({}),
                 };
                 let bytes = serde_json::to_vec(&payload).unwrap();
@@ -8797,11 +8816,10 @@ async fn onekvm_v2_hid_udc_not_configured_rejects_even_with_ws_greeting_zero_and
 
     let mut cfg = KvmConfig::with_explicit_url(&base_url);
     cfg.driver = KVM_BACKEND_ONEKVM.to_string();
-    let driver = create_kvm_driver(cfg);
+    let driver = super::kvmd_driver::KvmdCompatDriver::new(cfg);
     assert!(driver.probe().await.available);
 
-    // UDC is not attached (`online: false`, `error_code: udc_not_configured`), even though WS would greet 0 and reply Pong:
-    // send_hid must fail clearly with KVM_ERROR_KVM_UNAVAILABLE instead of returning Ok.
+    // 1. OTG with UDC not attached rejects before touching WS.
     let err = driver
         .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
         .await
@@ -8810,13 +8828,33 @@ async fn onekvm_v2_hid_udc_not_configured_rejects_even_with_ws_greeting_zero_and
     assert!(err.message.contains("udc_not_configured"), "unexpected error: {}", err.message);
     assert_eq!(state.lock().unwrap().ws_frames_received, 0);
 
-    // Once UDC attaches (`online: true`, `udc_state: configured`), subsequent send_hid recovers automatically.
-    state.lock().unwrap().udc_attached = true;
+    // 2. Same OTG driver recovers once UDC is configured.
+    state.lock().unwrap().scenario = HidScenario::OtgConfigured;
     driver
         .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
         .await
         .unwrap();
-    assert!(state.lock().unwrap().ws_frames_received >= 2);
+    let after_otg = state.lock().unwrap().ws_frames_received;
+    assert!(after_otg >= 2);
+
+    // 3. Composite CH9329 serial HID online with unrelated OTG UDC "not attached" succeeds cleanly.
+    driver.test_disconnect_onekvm_hid_ws().await;
+    state.lock().unwrap().scenario = HidScenario::Ch9329OnlineWithOtgNotAttached;
+    driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap();
+    assert!(state.lock().unwrap().ws_frames_received > after_otg);
+
+    // 4. Non-OTG CH9329 truly offline still rejects cleanly even when OTG UDC is configured.
+    driver.test_disconnect_onekvm_hid_ws().await;
+    state.lock().unwrap().scenario = HidScenario::Ch9329OfflineWithOtgConfigured;
+    let err_serial = driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert_eq!(err_serial.code, KVM_ERROR_KVM_UNAVAILABLE);
+    assert!(err_serial.message.contains("serial_disconnected"), "unexpected error: {}", err_serial.message);
 
     srv.abort();
 }

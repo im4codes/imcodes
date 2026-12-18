@@ -468,7 +468,8 @@ pub enum WsConnectAttemptError {
 }
 
 /// Evaluates One-KVM `/api/hid/status` readiness so `udc_not_configured` / `online: false`
-/// rejects HID commands even when `/api/ws/hid` handshakes with greeting byte `0`.
+/// rejects HID commands even when `/api/ws/hid` handshakes with greeting byte `0`,
+/// while keeping online non-OTG backends (e.g. `ch9329`) functional when `otg.udc_state` is unattached.
 pub fn check_onekvm_hid_status_health(hid_status: &Value) -> Result<(), KvmError> {
     if hid_status.get("available").and_then(|v| v.as_bool()) == Some(false) {
         return Err(KvmError::new(
@@ -476,16 +477,18 @@ pub fn check_onekvm_hid_status_health(hid_status: &Value) -> Result<(), KvmError
             "One-KVM HID backend is unavailable",
         ));
     }
-    if hid_status
+    let active_backend = hid_status
         .get("backend")
         .and_then(|v| v.as_str())
-        .is_some_and(|b| b.eq_ignore_ascii_case("none"))
-    {
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if active_backend.is_some_and(|b| b.eq_ignore_ascii_case("none")) {
         return Err(KvmError::new(
             KVM_ERROR_KVM_UNAVAILABLE,
             "One-KVM HID backend is disabled (none)",
         ));
     }
+    let is_otg_backend = active_backend.is_some_and(|b| b.eq_ignore_ascii_case("otg"));
     let error_code = hid_status
         .get("error_code")
         .and_then(|v| v.as_str())
@@ -503,7 +506,8 @@ pub fn check_onekvm_hid_status_health(hid_status: &Value) -> Result<(), KvmError
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let online_false = hid_status.get("online").and_then(|v| v.as_bool()) == Some(false);
-    let udc_unattached = udc_state.is_some_and(|s| s.eq_ignore_ascii_case("not attached"));
+    let udc_unattached =
+        is_otg_backend && udc_state.is_some_and(|s| s.eq_ignore_ascii_case("not attached"));
 
     if online_false || error_code.is_some() || udc_unattached {
         let mut details = Vec::new();
@@ -513,8 +517,10 @@ pub fn check_onekvm_hid_status_health(hid_status: &Value) -> Result<(), KvmError
         if let Some(msg) = error_msg {
             details.push(msg.to_string());
         }
-        if let Some(udc) = udc_state {
-            details.push(format!("udc_state={udc}"));
+        if is_otg_backend {
+            if let Some(udc) = udc_state {
+                details.push(format!("udc_state={udc}"));
+            }
         }
         let suffix = if details.is_empty() {
             "online=false".to_string()
