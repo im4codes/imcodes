@@ -217,9 +217,8 @@ export function assertUniversalBinaryCompat({
   if (!existsSync(binaryPath)) {
     throw new Error(`legacy binary not found: ${binaryPath}`);
   }
-  runTool('/usr/bin/lipo', [binaryPath, '-verify_arch', ...LEGACY_OCU_ARCHITECTURES]);
-
   for (const arch of LEGACY_OCU_ARCHITECTURES) {
+    runTool('/usr/bin/lipo', [binaryPath, '-verify_arch', arch]);
     const loadCmds = runTool('/usr/bin/otool', ['-arch', arch, '-l', binaryPath]);
     const minosVersions = parseMachoMinOsVersions(loadCmds);
     if (minosVersions.length === 0) {

@@ -95,8 +95,14 @@ Load command 9
 
   it('validates Universal 2 slices, rejects minos > 12.0, forbidden AppKit symbols, and hard-linked ScreenCaptureKit', () => {
     const bin = createTempBinary();
+    const lipoCalls: string[][] = [];
     const okTool = (file: string, args: readonly string[]) => {
-      if (file === '/usr/bin/lipo') return '';
+      if (file === '/usr/bin/lipo') {
+        lipoCalls.push([...args]);
+        expect(args[1]).toBe('-verify_arch');
+        expect(args).toHaveLength(3);
+        return '';
+      }
       if (file === '/usr/bin/otool' && args.includes('-l')) {
         return '      cmd LC_BUILD_VERSION\n    minos 12.0\n      sdk 26.5\n';
       }
@@ -108,6 +114,22 @@ Load command 9
     };
 
     expect(() => assertUniversalBinaryCompat({ binaryPath: bin, maxMinos: '12.0', runTool: okTool })).not.toThrow();
+    expect(lipoCalls).toEqual([
+      [bin, '-verify_arch', 'arm64'],
+      [bin, '-verify_arch', 'x86_64'],
+    ]);
+
+    // Reject missing slice when lipo -verify_arch fails for one architecture
+    expect(() => assertUniversalBinaryCompat({
+      binaryPath: bin,
+      maxMinos: '12.0',
+      runTool: (file, args) => {
+        if (file === '/usr/bin/lipo' && args[2] === 'x86_64') {
+          throw new Error('missing x86_64 slice');
+        }
+        return okTool(file, args);
+      },
+    })).toThrow(/missing x86_64 slice/u);
 
     // Reject minos 14.0 on x86_64 slice
     expect(() => assertUniversalBinaryCompat({

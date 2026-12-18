@@ -7131,6 +7131,9 @@ impl CdpClient {
     }
 
     async fn call(&self, method: &str, params: Value, timeout_dur: Duration) -> Result<Value, String> {
+        if timeout_dur.is_zero() {
+            return Err(format!("browser_cdp_timeout:{method}"));
+        }
         let (resp_tx, resp_rx) = oneshot::channel();
         self.cmd_tx
             .send(CdpCommand::Call {
@@ -8136,6 +8139,17 @@ impl BrowserController {
                         let check_script = browser_wait_check_script(step_args);
                         let mut wait_err: Option<(String, bool, bool)> = None;
                         loop {
+                            if Instant::now() >= wait_deadline || remaining_until(deadline).is_zero() {
+                                let target = optional_nonempty_str(step_args, "selector")
+                                    .or_else(|| optional_nonempty_str(step_args, "text"))
+                                    .unwrap_or("target");
+                                wait_err = Some((
+                                    format!("wait_timeout:{target}"),
+                                    remaining_until(deadline).is_zero(),
+                                    false,
+                                ));
+                                break;
+                            }
                             let eval_res = tokio::select! {
                                 res = self.eval_in_page(&check_script, wait_deadline) => Ok(res),
                                 _ = wait_cancel_changed(cancel_rx) => Err(()),
@@ -8700,6 +8714,9 @@ async fn eval_in_cdp_client(
     expression: &str,
     timeout_dur: Duration,
 ) -> Result<Value, String> {
+    if timeout_dur.is_zero() {
+        return Err("browser_cdp_timeout:Runtime.evaluate".to_string());
+    }
     let ms = timeout_dur.as_millis().min(30_000) as u64;
     let res = client
         .call(
@@ -30533,15 +30550,33 @@ done
         let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ws_ep = format!("ws://{}/devtools/page/retry", ws_listener.local_addr().unwrap());
         let bb_mode = Arc::new(std::sync::Mutex::new("ok".to_string()));
-        let bb_eval_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bb_wait_late_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bb_inv_sel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bb_fg_dialog_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bb_spoof_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bb_zero_dl_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bb_no_post_dl_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bb_inflight_late_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let bb_mode_srv = Arc::clone(&bb_mode);
-        let bb_eval_srv = Arc::clone(&bb_eval_calls);
+        let bb_wait_late_srv = Arc::clone(&bb_wait_late_calls);
+        let bb_inv_sel_srv = Arc::clone(&bb_inv_sel_calls);
+        let bb_fg_dialog_srv = Arc::clone(&bb_fg_dialog_calls);
+        let bb_spoof_srv = Arc::clone(&bb_spoof_calls);
+        let bb_zero_dl_srv = Arc::clone(&bb_zero_dl_calls);
+        let bb_no_post_dl_srv = Arc::clone(&bb_no_post_dl_calls);
+        let bb_inflight_late_srv = Arc::clone(&bb_inflight_late_calls);
         tokio::spawn(async move {
             use futures_util::{SinkExt, StreamExt};
             use tokio_tungstenite::tungstenite::Message;
             while let Ok((stream, _)) = ws_listener.accept().await {
                 let bb_mode_srv = Arc::clone(&bb_mode_srv);
-                let bb_eval_srv = Arc::clone(&bb_eval_srv);
+                let bb_wait_late_srv = Arc::clone(&bb_wait_late_srv);
+                let bb_inv_sel_srv = Arc::clone(&bb_inv_sel_srv);
+                let bb_fg_dialog_srv = Arc::clone(&bb_fg_dialog_srv);
+                let bb_spoof_srv = Arc::clone(&bb_spoof_srv);
+                let bb_zero_dl_srv = Arc::clone(&bb_zero_dl_srv);
+                let bb_no_post_dl_srv = Arc::clone(&bb_no_post_dl_srv);
+                let bb_inflight_late_srv = Arc::clone(&bb_inflight_late_srv);
                 tokio::spawn(async move {
                     let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return };
                     while let Some(Ok(msg)) = ws.next().await {
@@ -30559,11 +30594,35 @@ done
                                     json!({ "id": id, "result": { "result": { "value": "Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36" } } })
                                 } else if expr == "location.href" {
                                     json!({ "id": id, "result": { "result": { "value": "about:blank" } } })
+                                } else if expr == "'drain'" {
+                                    json!({ "id": id, "result": { "result": { "value": "drained" } } })
                                 } else {
-                                    let n = bb_eval_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                                    let bucket = if expr.contains("#late") {
+                                        &bb_wait_late_srv
+                                    } else if expr.contains("#timeout[") {
+                                        &bb_inv_sel_srv
+                                    } else if expr.contains("#foreground_dialog") {
+                                        &bb_fg_dialog_srv
+                                    } else if expr.contains("#spoof") {
+                                        &bb_spoof_srv
+                                    } else if expr.contains("#zero_deadline") {
+                                        &bb_zero_dl_srv
+                                    } else if expr.contains("#no_post_deadline") {
+                                        &bb_no_post_dl_srv
+                                    } else if expr.contains("#inflight_late") {
+                                        &bb_inflight_late_srv
+                                    } else {
+                                        panic!("unexpected Runtime.evaluate expression in mock CDP server: {expr}");
+                                    };
+                                    let n = bucket.fetch_add(1, Ordering::AcqRel) + 1;
                                     let mode = bb_mode_srv.lock().unwrap().clone();
                                     match mode.as_str() {
-                                        "wait_once" => json!({ "id": id, "result": { "result": { "value": n >= 4 } } }),
+                                        "wait_once" => json!({ "id": id, "result": { "result": { "value": n >= 3 } } }),
+                                        "wait_always_false" => json!({ "id": id, "result": { "result": { "value": false } } }),
+                                        "wait_inflight_late" => {
+                                            tokio::time::sleep(Duration::from_millis(140)).await;
+                                            json!({ "id": id, "result": { "result": { "value": false } } })
+                                        }
                                         "invalid_sel_timeout" => json!({ "id": id, "result": { "exceptionDetails": { "exception": { "description": "Error: invalid_selector: #timeout[" } } } }),
                                         "not_found_fg_once" if n == 1 => json!({ "id": id, "result": { "exceptionDetails": { "exception": { "description": "Error: element_not_found: #foreground_dialog" } } } }),
                                         "page_exc_spoof" => json!({ "id": id, "result": { "exceptionDetails": { "exception": { "description": "Error: boom element_not_found: #spoof" } } } }),
@@ -30581,10 +30640,11 @@ done
         });
         let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_base = format!("http://{}", http_listener.local_addr().unwrap());
+        let ws_ep_srv = ws_ep.clone();
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             while let Ok((mut stream, _)) = http_listener.accept().await {
-                let ws_ep = ws_ep.clone();
+                let ws_ep = ws_ep_srv.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -30621,9 +30681,11 @@ done
         let open_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
         assert_eq!(open_res["ok"], true, "{open_res}");
 
-        // 6a. browser_wait_for timeout defaults to 1 retry and succeeds on attempt 2
+        // 6a. browser_wait_for timeout defaults to 1 retry and succeeds on attempt 2.
+        //     With timeoutMs=130 & pollIntervalMs=80, attempt 1 sends at most 2 evals (t=0, t=80)
+        //     and never enqueues a post-deadline eval at t=130; attempt 2 always reaches n>=3.
         *bb_mode.lock().unwrap() = "wait_once".to_string();
-        bb_eval_calls.store(0, Ordering::Release);
+        bb_wait_late_calls.store(0, Ordering::Release);
         bb_mgr.dispatch(
             json!({
                 "type": "computer.use",
@@ -30632,7 +30694,7 @@ done
                 "arguments": {
                     "returnSnapshotAfter": false,
                     "retryDelayMs": 20,
-                    "steps": [{ "tool": "browser_wait_for", "arguments": { "selector": "#late", "timeoutMs": 100, "pollIntervalMs": 60 } }]
+                    "steps": [{ "tool": "browser_wait_for", "arguments": { "selector": "#late", "timeoutMs": 130, "pollIntervalMs": 80 } }]
                 },
                 "timeoutMs": 5000
             }),
@@ -30645,9 +30707,9 @@ done
         assert_eq!(wb_summary["retriedSteps"], json!([{ "step": 0, "attempts": 2 }]));
         assert_eq!(wb_summary["totalAttempts"], json!(2));
 
-        // 6b. browser_wait_for explicit retries: 0 stops on attempt 1
-        *bb_mode.lock().unwrap() = "wait_once".to_string();
-        bb_eval_calls.store(0, Ordering::Release);
+        // 6b. browser_wait_for explicit retries: 0 stops on attempt 1 with no post-deadline eval
+        *bb_mode.lock().unwrap() = "wait_always_false".to_string();
+        bb_wait_late_calls.store(0, Ordering::Release);
         bb_mgr.dispatch(
             json!({
                 "type": "computer.use",
@@ -30666,10 +30728,12 @@ done
         let wz_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
         assert_eq!(wz_res["ok"], false, "{wz_res}");
         assert!(wz_res["error"].as_str().unwrap_or("").contains("wait_timeout:#late"));
+        let late_eval_count = bb_wait_late_calls.load(Ordering::Acquire);
+        assert!(late_eval_count >= 1 && late_eval_count <= 2, "expected 1..=2 evals in 6b, got {late_eval_count}");
 
         // 6c. invalid_selector with #timeout[ never converts to wait_timeout and never retries even with retries: 3
         *bb_mode.lock().unwrap() = "invalid_sel_timeout".to_string();
-        bb_eval_calls.store(0, Ordering::Release);
+        bb_inv_sel_calls.store(0, Ordering::Release);
         bb_mgr.dispatch(
             json!({
                 "type": "computer.use",
@@ -30688,11 +30752,11 @@ done
         let inv_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
         assert_eq!(inv_res["ok"], false, "{inv_res}");
         assert!(inv_res["error"].as_str().unwrap_or("").contains("invalid_selector"));
-        assert_eq!(bb_eval_calls.load(Ordering::Acquire), 1);
+        assert_eq!(bb_inv_sel_calls.load(Ordering::Acquire), 1);
 
         // 6d. element_not_found with #foreground_dialog defaults to 1 retry and recovers on attempt 2
         *bb_mode.lock().unwrap() = "not_found_fg_once".to_string();
-        bb_eval_calls.store(0, Ordering::Release);
+        bb_fg_dialog_calls.store(0, Ordering::Release);
         bb_mgr.dispatch(
             json!({
                 "type": "computer.use",
@@ -30710,11 +30774,11 @@ done
         ).await;
         let fg_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
         assert_eq!(fg_res["ok"], true, "{fg_res}");
-        assert_eq!(bb_eval_calls.load(Ordering::Acquire), 2);
+        assert_eq!(bb_fg_dialog_calls.load(Ordering::Acquire), 2);
 
         // 6e. page_exception mentioning element_not_found in body does NOT retry by default
         *bb_mode.lock().unwrap() = "page_exc_spoof".to_string();
-        bb_eval_calls.store(0, Ordering::Release);
+        bb_spoof_calls.store(0, Ordering::Release);
         bb_mgr.dispatch(
             json!({
                 "type": "computer.use",
@@ -30732,11 +30796,102 @@ done
         ).await;
         let sp_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
         assert_eq!(sp_res["ok"], false, "{sp_res}");
-        assert_eq!(bb_eval_calls.load(Ordering::Acquire), 1);
+        assert_eq!(bb_spoof_calls.load(Ordering::Acquire), 1);
+
+        // 6g. Post-deadline enqueue prevention (run while mock CDP session is still open, before 6f cancels it):
+        //     (1) Duration::ZERO sends 0 CDP frames;
+        //     (2) browser_wait_for waking at wait_deadline sends no 3rd frame;
+        //     (3) in-flight frame finishing late triggers no 2nd frame after wait_deadline.
+        let zero_client = CdpClient::connect(&ws_ep, Duration::from_secs(2)).await.unwrap();
+        let zero_err = eval_in_cdp_client(&zero_client, "#zero_deadline", Duration::ZERO).await.unwrap_err();
+        assert_eq!(zero_err, "browser_cdp_timeout:Runtime.evaluate");
+        let drain_val = eval_in_cdp_client(&zero_client, "'drain'", Duration::from_secs(2)).await.unwrap();
+        assert_eq!(drain_val, json!("drained"));
+        assert_eq!(bb_zero_dl_calls.load(Ordering::Acquire), 0);
+        zero_client.close();
+
+        *bb_mode.lock().unwrap() = "wait_always_false".to_string();
+        bb_no_post_dl_calls.store(0, Ordering::Release);
+        bb_mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_no_post_dl",
+                "tool": "browser_batch",
+                "arguments": {
+                    "returnSnapshotAfter": false,
+                    "retryDelayMs": 0,
+                    "steps": [{ "tool": "browser_wait_for", "arguments": { "selector": "#no_post_deadline", "timeoutMs": 100, "pollIntervalMs": 60 }, "retries": 0 }]
+                },
+                "timeoutMs": 5000
+            }),
+            bb_out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let npd_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(npd_res["ok"], false, "{npd_res}");
+        assert!(npd_res["error"].as_str().unwrap_or("").contains("wait_timeout:#no_post_deadline"), "{npd_res}");
+        bb_mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_drain_npd",
+                "tool": "browser_batch",
+                "arguments": {
+                    "returnSnapshotAfter": false,
+                    "retryDelayMs": 0,
+                    "steps": [{ "tool": "browser_evaluate", "arguments": { "script": "'drain'" } }]
+                },
+                "timeoutMs": 5000
+            }),
+            bb_out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let dr1_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(dr1_res["ok"], true, "{dr1_res}");
+        let npd_count = bb_no_post_dl_calls.load(Ordering::Acquire);
+        assert!(npd_count >= 1 && npd_count <= 2, "expected 1..=2 frames (no post-deadline 3rd frame), got {npd_count}; res={npd_res}");
+
+        *bb_mode.lock().unwrap() = "wait_inflight_late".to_string();
+        bb_inflight_late_calls.store(0, Ordering::Release);
+        bb_mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_inflight_late",
+                "tool": "browser_batch",
+                "arguments": {
+                    "returnSnapshotAfter": false,
+                    "retryDelayMs": 0,
+                    "steps": [{ "tool": "browser_wait_for", "arguments": { "selector": "#inflight_late", "timeoutMs": 100, "pollIntervalMs": 60 }, "retries": 0 }]
+                },
+                "timeoutMs": 5000
+            }),
+            bb_out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let ifl_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(ifl_res["ok"], false, "{ifl_res}");
+        assert!(ifl_res["error"].as_str().unwrap_or("").contains("wait_timeout:#inflight_late"), "{ifl_res}");
+        bb_mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_rust_bb_drain_inflight",
+                "tool": "browser_batch",
+                "arguments": {
+                    "returnSnapshotAfter": false,
+                    "retryDelayMs": 0,
+                    "steps": [{ "tool": "browser_evaluate", "arguments": { "script": "'drain'" } }]
+                },
+                "timeoutMs": 5000
+            }),
+            bb_out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let dr2_res = tokio::time::timeout(Duration::from_secs(5), bb_out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(dr2_res["ok"], true, "{dr2_res}");
+        assert_eq!(bb_inflight_late_calls.load(Ordering::Acquire), 1);
 
         // 6f. cancel during retryDelayMs aborts cleanly with authority_revoked and no attempt 2
         *bb_mode.lock().unwrap() = "not_found_fg_once".to_string();
-        bb_eval_calls.store(0, Ordering::Release);
+        bb_fg_dialog_calls.store(0, Ordering::Release);
         let t_cancel_start = Instant::now();
         let mgr_canc = Arc::clone(&bb_mgr);
         let out_canc = bb_out_tx.clone();
@@ -30759,7 +30914,7 @@ done
             ).await;
         });
         for _ in 0..100 {
-            if bb_eval_calls.load(Ordering::Acquire) >= 1 {
+            if bb_fg_dialog_calls.load(Ordering::Acquire) >= 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -30772,7 +30927,7 @@ done
         assert_eq!(cc_res["ok"], false, "{cc_res}");
         assert!(cc_res["error"].as_str().unwrap_or("").contains("authority_revoked"), "{cc_res}");
         assert!(t_cancel_start.elapsed() < Duration::from_millis(1000));
-        assert_eq!(bb_eval_calls.load(Ordering::Acquire), 1);
+        assert_eq!(bb_fg_dialog_calls.load(Ordering::Acquire), 1);
 
         bb_mgr.dispatch(
             json!({ "type": "computer.use", "correlationId": "corr_rust_bb_retry_close", "tool": "browser_close", "arguments": {}, "timeoutMs": 2000 }),

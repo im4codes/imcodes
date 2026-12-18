@@ -97,12 +97,10 @@ function verifyMacosAppBundle(appPath) {
   try {
     execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', appPath], { stdio: 'pipe' });
     if (targetArch === 'universal') {
-      execFileSync('/usr/bin/lipo', [
-        join(appPath, 'Contents', 'MacOS', 'OpenComputerUse'),
-        '-verify_arch',
-        'x86_64',
-        'arm64',
-      ], { stdio: 'pipe' });
+      const helperBinary = join(appPath, 'Contents', 'MacOS', 'OpenComputerUse');
+      for (const arch of ['x86_64', 'arm64']) {
+        execFileSync('/usr/bin/lipo', [helperBinary, '-verify_arch', arch], { stdio: 'pipe' });
+      }
     }
     const inspected = spawnSync('/usr/bin/codesign', ['-dv', '--verbose=4', appPath], {
       encoding: 'utf8',

@@ -540,9 +540,9 @@ describe('controlled-node executable release wiring', () => {
     expect(copyScript).toContain('Open Computer Use.app');
     expect(copyScript).toContain('open-computer-use.app.zip');
     expect(copyScript).toContain("['--verify', '--deep', '--strict', appPath]");
-    expect(copyScript).toContain("'-verify_arch'");
-    expect(copyScript).toContain("'x86_64'");
-    expect(copyScript).toContain("'arm64'");
+    expect(copyScript).toContain("for (const arch of ['x86_64', 'arm64'])");
+    expect(copyScript).toContain("execFileSync('/usr/bin/lipo', [helperBinary, '-verify_arch', arch], { stdio: 'pipe' });");
+    expect(copyScript).not.toMatch(/['"]-verify_arch['"]\s*,\s*['"]x86_64['"]\s*,\s*['"]arm64['"]/);
     expect(copyScript).not.toContain("'--force', '--sign', '-'");
     expect(workflow).toContain("IMCODES_REQUIRE_COMPUTER_USE_HELPER: '1'");
     expect(workflow).toContain('echo "IMCODES_BUILD_VERSION=$VERSION" >> "$GITHUB_ENV"');
