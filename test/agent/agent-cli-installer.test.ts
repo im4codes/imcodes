@@ -767,6 +767,25 @@ describe('agent-cli-installer', () => {
     expect(calledWith).toEqual([{ homeDir: 'C:\\Users\\alice', platform: 'win32' }]);
   });
 
+  it('installs claude-code-sdk via builtin installClaudeCli even when native SDK platform subpackages are absent', async () => {
+    const calledWith: Array<{ homeDir?: string; platform?: NodeJS.Platform }> = [];
+    const res = await installAgentCli('claude-code-sdk', {
+      deps: {
+        platform: 'darwin',
+        arch: 'arm64',
+        homeDir: '/Users/alice',
+        resolvePackageRoot: (pkg) => (pkg === '@anthropic-ai/claude-agent-sdk' ? '/fake/claude-agent-sdk' : null),
+        installClaudeCli: async (opts) => {
+          calledWith.push({ homeDir: opts.homeDir, platform: opts.platform });
+          return { status: 'installed', path: '/Users/alice/.local/bin/claude' };
+        },
+        verifyInstalled: async () => ({ installed: true }),
+      },
+    });
+    expect(res.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+    expect(calledWith).toEqual([{ homeDir: '/Users/alice', platform: 'darwin' }]);
+  });
+
   it('surfaces Node.js/npm missing guidance on localized Windows exit or ENOENT, without misclassifying errors when npm exists', async () => {
     const tempDir = await mkdtemp(path.join(tmpdir(), 'imcodes-npm-avail-'));
     try {

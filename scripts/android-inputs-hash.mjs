@@ -120,6 +120,7 @@ export const ANDROID_EXCLUDED_SHARED_FILES = new Set([
   'shared/daemon-auth.ts',
   'shared/daemon-memory-guard.ts',
   'shared/daemon-r2-package.ts',
+  'shared/daemon-runtime-packages.ts',
   'shared/daemon-server-auth.ts',
   'shared/daemon-token-routes.ts',
   'shared/deepseek-harness.ts',

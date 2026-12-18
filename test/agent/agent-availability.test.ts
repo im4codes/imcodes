@@ -1586,4 +1586,49 @@ describe('detectInstalledAgents()', () => {
     expect(missingDetected['trae-cli']).toMatchObject({ installed: false, installable: true });
     expect(missingDetected['doubao-cli']).toMatchObject({ installed: false, installable: false });
   });
+
+  it('reports actionable missing-CLI status when daemon-runtime omits Claude/Copilot native subpackages and marks installed once standalone CLIs exist', async () => {
+    const slimRuntimePackages = {
+      '@anthropic-ai/claude-agent-sdk': '/opt/imcodes/node_modules/@anthropic-ai/claude-agent-sdk',
+      '@microsoft/copilot-sdk': '/opt/imcodes/node_modules/@microsoft/copilot-sdk',
+    };
+
+    const missingClis = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'linux',
+        arch: 'x64',
+        isMusl: false,
+        homeDir: '/home/alice',
+        env: { PATH: '/usr/bin', HOME: '/home/alice' },
+        packages: slimRuntimePackages,
+      }),
+    });
+    expect(missingClis['claude-code-sdk']).toEqual({
+      installed: false,
+      installable: true,
+      reason: 'Claude Code binary not found',
+    });
+    expect(missingClis['copilot-sdk']).toEqual({
+      installed: false,
+      installable: true,
+      reason: 'Copilot CLI/runtime not found',
+    });
+
+    const withStandaloneClis = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'linux',
+        arch: 'x64',
+        isMusl: false,
+        homeDir: '/home/alice',
+        env: { PATH: '/usr/bin', HOME: '/home/alice' },
+        packages: slimRuntimePackages,
+        executables: [
+          '/home/alice/.local/bin/claude',
+          '/home/alice/.local/bin/copilot',
+        ],
+      }),
+    });
+    expect(withStandaloneClis['claude-code-sdk']).toEqual({ installed: true, installable: true });
+    expect(withStandaloneClis['copilot-sdk']).toEqual({ installed: true, installable: true });
+  });
 });

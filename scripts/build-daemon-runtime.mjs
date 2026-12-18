@@ -52,6 +52,7 @@ import {
   verifyDaemonRuntimeArchive,
   writeDaemonRuntimeJson,
 } from './daemon-runtime-artifacts.mjs';
+import { filterDaemonRuntimeOptionalDependencies } from '../shared/daemon-runtime-packages.ts';
 import {
   normalizeNodeExeBuildVersion,
   sha256File,
@@ -209,6 +210,7 @@ async function resolveNodeBinary({ targetInfo, nodeVersion, nodeBinOverride, wor
 }
 
 export function buildRuntimePackageJson(sourcePackageJson, buildVersion) {
+  const filteredOptionalDependencies = filterDaemonRuntimeOptionalDependencies(sourcePackageJson.optionalDependencies);
   const pkg = {
     name: sourcePackageJson.name,
     version: buildVersion || sourcePackageJson.version,
@@ -221,14 +223,14 @@ export function buildRuntimePackageJson(sourcePackageJson, buildVersion) {
     engines: sourcePackageJson.engines,
     scripts: {},
     dependencies: sourcePackageJson.dependencies ?? {},
-    ...(sourcePackageJson.optionalDependencies ? { optionalDependencies: sourcePackageJson.optionalDependencies } : {}),
+    ...(filteredOptionalDependencies ? { optionalDependencies: filteredOptionalDependencies } : {}),
     ...(sourcePackageJson.overrides ? { overrides: sourcePackageJson.overrides } : {}),
     ...(sourcePackageJson.bundleDependencies ? { bundleDependencies: sourcePackageJson.bundleDependencies } : {}),
   };
   return `${JSON.stringify(pkg, null, 2)}\n`;
 }
 
-function stageProductionNodeModules(sourceNodeModules, destNodeModules, packageLock, targetInfo) {
+export function stageProductionNodeModules(sourceNodeModules, destNodeModules, packageLock, targetInfo) {
   if (!existsSync(sourceNodeModules)) {
     throw new Error(`source node_modules does not exist: ${sourceNodeModules}`);
   }

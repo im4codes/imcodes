@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -19,10 +20,15 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import {
+  DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES,
+  isExcludedDaemonRuntimePlatformSdkPackage,
+} from '../../shared/daemon-runtime-packages.js';
 import { parseNpmCmdShim } from '../../src/agent/transport-paths.js';
 // @ts-expect-error Plain ESM helper under scripts/
 import {
   DAEMON_RUNTIME_FILES_FILENAME,
+  DAEMON_RUNTIME_SUPPORTED_TARGETS,
   WINDOWS_ZIP_SCRIPT_PATH,
   buildBundledImcodesPosixShWrapper,
   buildBundledImcodesWindowsCmdWrapper,
@@ -54,6 +60,7 @@ import {
   discoverSiblingNpmDir,
   sh as buildDaemonRuntimeSh,
   stageBundledNpmToolchain,
+  stageProductionNodeModules,
   verifyStagedDarwinNativeBinaries,
 } from '../../scripts/build-daemon-runtime.mjs';
 // @ts-expect-error Plain ESM helper under scripts/
@@ -217,7 +224,7 @@ describe('package-lock filtering and node_modules pruning', () => {
     }, linuxX64)).toBe(false);
     expect(shouldKeepPackageLockEntry('node_modules/@anthropic-ai/claude-agent-sdk-linux-x64', {
       optional: true, os: ['linux'], cpu: ['x64'],
-    }, linuxX64)).toBe(true);
+    }, linuxX64)).toBe(false);
     expect(shouldKeepPackageLockEntry('node_modules/@github/copilot-linuxmusl-x64', {
       optional: true, os: ['linux'], cpu: ['x64'],
     }, linuxX64)).toBe(false);
@@ -226,7 +233,7 @@ describe('package-lock filtering and node_modules pruning', () => {
     }, linuxX64)).toBe(false);
     expect(shouldKeepPackageLockEntry('node_modules/@microsoft/copilot-sdk-linux-x64', {
       optional: true, os: ['linux'], cpu: ['x64'],
-    }, linuxX64)).toBe(true);
+    }, linuxX64)).toBe(false);
     expect(shouldKeepPackageLockEntry('node_modules/@img/colour', {}, linuxX64)).toBe(true);
     expect(shouldKeepPackageLockEntry('node_modules/@img/sharp-linux-x64', {
       optional: true, os: ['linux'], cpu: ['x64'],
@@ -1186,6 +1193,220 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
 
     const fallback = JSON.parse(buildRuntimePackageJson(srcPkg));
     expect(fallback.version).toBe('0.1.2');
+  });
+
+  it('excludes Claude/Copilot platform subpackages consistently across targets, staged node_modules, daemon-runtime.files.json, and optionalDependencies while preserving JS SDKs and OpenCode/OpenTUI', async () => {
+    // 1. Canonical matcher covers platform-native suffixes only and leaves same-prefix JS/helper packages untouched.
+    for (const excluded of [
+      '@anthropic-ai/claude-agent-sdk-darwin-arm64',
+      '@anthropic-ai/claude-agent-sdk-darwin-x64',
+      '@anthropic-ai/claude-agent-sdk-linux-arm64',
+      '@anthropic-ai/claude-agent-sdk-linux-arm64-musl',
+      '@anthropic-ai/claude-agent-sdk-linux-x64',
+      '@anthropic-ai/claude-agent-sdk-linux-x64-musl',
+      '@anthropic-ai/claude-agent-sdk-win32-arm64',
+      '@anthropic-ai/claude-agent-sdk-win32-x64',
+      '@microsoft/copilot-sdk-darwin-arm64',
+      '@microsoft/copilot-sdk-darwin-x64',
+      '@microsoft/copilot-sdk-linux-arm64',
+      '@microsoft/copilot-sdk-linux-x64',
+      '@microsoft/copilot-sdk-linuxmusl-arm64',
+      '@microsoft/copilot-sdk-linuxmusl-x64',
+      '@microsoft/copilot-sdk-win32-arm64',
+      '@microsoft/copilot-sdk-win32-x64',
+    ]) {
+      expect(isExcludedDaemonRuntimePlatformSdkPackage(excluded)).toBe(true);
+    }
+    for (const preserved of [
+      '@anthropic-ai/claude-agent-sdk',
+      '@anthropic-ai/claude-agent-sdk-types',
+      '@anthropic-ai/sdk',
+      '@anthropic-ai/tokenizer',
+      '@microsoft/copilot-sdk',
+      '@microsoft/copilot-sdk-utils',
+      '@opencode/sdk',
+      '@opencode/core',
+      '@opencode-ai/sdk',
+      '@opentui/core',
+      '@opentui/core-darwin-arm64',
+      '@opentui/core-linux-x64',
+    ]) {
+      expect(isExcludedDaemonRuntimePlatformSdkPackage(preserved)).toBe(false);
+    }
+
+    // 2. Uniform lockfile filtering across all supported daemon-runtime targets (including nested node_modules).
+    for (const triple of DAEMON_RUNTIME_SUPPORTED_TARGETS) {
+      const targetInfo = parseDaemonRuntimeTarget(triple);
+      expect(shouldKeepPackageLockEntry(`node_modules/@anthropic-ai/claude-agent-sdk-${triple}`, {
+        optional: true, os: [targetInfo.os], cpu: [targetInfo.arch],
+      }, targetInfo)).toBe(false);
+      expect(shouldKeepPackageLockEntry(`node_modules/foo/node_modules/@microsoft/copilot-sdk-${triple}`, {
+        optional: true, os: [targetInfo.os], cpu: [targetInfo.arch],
+      }, targetInfo)).toBe(false);
+      expect(shouldKeepPackageLockEntry('node_modules/@anthropic-ai/claude-agent-sdk', {}, targetInfo)).toBe(true);
+      expect(shouldKeepPackageLockEntry('node_modules/@anthropic-ai/sdk', {}, targetInfo)).toBe(true);
+      expect(shouldKeepPackageLockEntry('node_modules/@anthropic-ai/tokenizer', {}, targetInfo)).toBe(true);
+      expect(shouldKeepPackageLockEntry('node_modules/@microsoft/copilot-sdk', {}, targetInfo)).toBe(true);
+      expect(shouldKeepPackageLockEntry('node_modules/@opencode/sdk', {}, targetInfo)).toBe(true);
+      expect(shouldKeepPackageLockEntry('node_modules/@opencode-ai/sdk', {}, targetInfo)).toBe(true);
+      expect(shouldKeepPackageLockEntry('node_modules/@opentui/core', {}, targetInfo)).toBe(true);
+      expect(shouldKeepPackageLockEntry(`node_modules/@opentui/core-${triple}`, {
+        optional: true, os: [targetInfo.os], cpu: [targetInfo.arch],
+      }, targetInfo)).toBe(true);
+    }
+
+    // 3. buildRuntimePackageJson strips excluded platform subpackages from optionalDependencies without mutating root package.json.
+    const rootPkgJson = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'));
+    expect(rootPkgJson.dependencies['@anthropic-ai/claude-agent-sdk']).toBeTruthy();
+    expect(rootPkgJson.dependencies['@microsoft/copilot-sdk']).toBeTruthy();
+    const stagedRootPkg = JSON.parse(buildRuntimePackageJson({
+      ...rootPkgJson,
+      optionalDependencies: {
+        ...rootPkgJson.optionalDependencies,
+        '@anthropic-ai/claude-agent-sdk-darwin-arm64': '0.3.330',
+        '@microsoft/copilot-sdk-linux-x64': '2.0.4',
+      },
+    }, '2026.12.9502-dev.8095'));
+    expect(stagedRootPkg.optionalDependencies['node-pty']).toBe(rootPkgJson.optionalDependencies['node-pty']);
+    expect(stagedRootPkg.optionalDependencies['node-datachannel']).toBe(rootPkgJson.optionalDependencies['node-datachannel']);
+    expect(stagedRootPkg.optionalDependencies['@anthropic-ai/claude-agent-sdk-darwin-arm64']).toBeUndefined();
+    expect(stagedRootPkg.optionalDependencies['@microsoft/copilot-sdk-linux-x64']).toBeUndefined();
+
+    // 4. End-to-end stageProductionNodeModules + createDaemonRuntimeFilesDocument for darwin-arm64 and linux-x64.
+    for (const triple of ['darwin-arm64', 'linux-x64'] as const) {
+      const targetInfo = parseDaemonRuntimeTarget(triple);
+      const work = tempDir(`imcodes-dr-slim-${triple}-`);
+      const srcNm = join(work, 'src-nm');
+      const bundleRoot = join(work, 'bundle');
+      createFakeBundle(bundleRoot, targetInfo.os);
+      // Reset fake node_modules inside createFakeBundle so stageProductionNodeModules owns it cleanly.
+      rmSync(join(bundleRoot, 'package', 'node_modules'), { recursive: true, force: true });
+
+      const writeSrcFile = (rel: string, content = 'export {};\n') => {
+        const abs = join(srcNm, ...rel.split('/'));
+        mkdirSync(dirname(abs), { recursive: true });
+        writeFileSync(abs, content);
+      };
+
+      writeSrcFile('@anthropic-ai/claude-agent-sdk/package.json', JSON.stringify({
+        name: '@anthropic-ai/claude-agent-sdk',
+        version: '0.3.330',
+        optionalDependencies: {
+          [`@anthropic-ai/claude-agent-sdk-${triple}`]: '0.3.330',
+        },
+      }));
+      writeSrcFile(`@anthropic-ai/claude-agent-sdk-${triple}/claude`, 'native-claude');
+      writeSrcFile('@anthropic-ai/sdk/package.json', '{"name":"@anthropic-ai/sdk"}\n');
+      writeSrcFile('@anthropic-ai/tokenizer/package.json', '{"name":"@anthropic-ai/tokenizer"}\n');
+      writeSrcFile('@microsoft/copilot-sdk/package.json', JSON.stringify({
+        name: '@microsoft/copilot-sdk',
+        version: '2.0.4',
+        optionalDependencies: {
+          [`@microsoft/copilot-sdk-${triple}`]: '2.0.4',
+        },
+      }));
+      writeSrcFile(`@microsoft/copilot-sdk-${triple}/prebuilds/${triple}/runtime.node`, 'native-copilot');
+      writeSrcFile('@opencode/sdk/package.json', '{"name":"@opencode/sdk"}\n');
+      writeSrcFile('@opencode-ai/sdk/package.json', '{"name":"@opencode-ai/sdk"}\n');
+      writeSrcFile('@opentui/core/package.json', '{"name":"@opentui/core"}\n');
+      writeSrcFile(`@opentui/core-${triple}/index.node`, 'opentui-native');
+      writeSrcFile('sharp/package.json', '{"name":"sharp"}\n');
+      writeSrcFile('wrapper/package.json', '{"name":"wrapper"}\n');
+      writeSrcFile(`wrapper/node_modules/@microsoft/copilot-sdk-${triple}/runtime.node`, 'nested-native');
+
+      const fakeLock = {
+        packages: {
+          'node_modules/@anthropic-ai/claude-agent-sdk': {},
+          [`node_modules/@anthropic-ai/claude-agent-sdk-${triple}`]: { optional: true, os: [targetInfo.os], cpu: [targetInfo.arch] },
+          'node_modules/@anthropic-ai/sdk': {},
+          'node_modules/@anthropic-ai/tokenizer': {},
+          'node_modules/@microsoft/copilot-sdk': {},
+          [`node_modules/@microsoft/copilot-sdk-${triple}`]: { optional: true, os: [targetInfo.os], cpu: [targetInfo.arch] },
+          'node_modules/@opencode/sdk': {},
+          'node_modules/@opencode-ai/sdk': {},
+          'node_modules/@opentui/core': {},
+          [`node_modules/@opentui/core-${triple}`]: { optional: true, os: [targetInfo.os], cpu: [targetInfo.arch] },
+          'node_modules/sharp': {},
+          'node_modules/wrapper': {},
+          [`node_modules/wrapper/node_modules/@microsoft/copilot-sdk-${triple}`]: { optional: true, os: [targetInfo.os], cpu: [targetInfo.arch] },
+        },
+      };
+
+      const stagedNm = join(bundleRoot, 'package', 'node_modules');
+      stageProductionNodeModules(srcNm, stagedNm, fakeLock, targetInfo);
+
+      expect(existsSync(join(stagedNm, `@anthropic-ai/claude-agent-sdk-${triple}`))).toBe(false);
+      expect(existsSync(join(stagedNm, `@microsoft/copilot-sdk-${triple}`))).toBe(false);
+      expect(existsSync(join(stagedNm, 'wrapper', 'node_modules', `@microsoft/copilot-sdk-${triple}`))).toBe(false);
+      for (const base of DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES) {
+        const pkg = JSON.parse(readFileSync(join(stagedNm, ...base.split('/'), 'package.json'), 'utf8'));
+        expect(Object.keys(pkg.optionalDependencies ?? {})).toEqual([]);
+      }
+
+      const filesDoc = await createDaemonRuntimeFilesDocument({
+        bundleRoot,
+        os: targetInfo.os,
+        arch: targetInfo.arch,
+        nodeVersion: 'v24.16.0',
+        nodeProvider: 'official-node',
+        nodeArchive: `node-v24.16.0-${triple}.${targetInfo.archiveFormat}`,
+        nodeArchiveSha256: sha256(`node-${triple}`),
+        buildCommit: 'c'.repeat(40),
+        buildVersion: '2026.12.9004',
+      });
+      const paths = filesDoc.files.map((entry: { path: string }) => entry.path);
+      expect(paths.some((p: string) => p.includes('claude-agent-sdk-'))).toBe(false);
+      expect(paths.some((p: string) => p.includes('copilot-sdk-'))).toBe(false);
+      expect(paths).toContain('package/node_modules/@anthropic-ai/claude-agent-sdk/package.json');
+      expect(paths).toContain('package/node_modules/@anthropic-ai/sdk/package.json');
+      expect(paths).toContain('package/node_modules/@anthropic-ai/tokenizer/package.json');
+      expect(paths).toContain('package/node_modules/@microsoft/copilot-sdk/package.json');
+      expect(paths).toContain('package/node_modules/@opencode/sdk/package.json');
+      expect(paths).toContain('package/node_modules/@opencode-ai/sdk/package.json');
+      expect(paths).toContain('package/node_modules/@opentui/core/package.json');
+      expect(paths).toContain(`package/node_modules/@opentui/core-${triple}/index.node`);
+    }
+
+    // 5. Base JS SDK packages import cleanly and fail closed (never crash at module load) without platform subpackages.
+    // Copy (not symlink) so Node module realpath stays isolated from the repo's installed platform packages.
+    const isoRoot = tempDir('imcodes-dr-iso-import-');
+    const isoNm = join(isoRoot, 'node_modules');
+    mkdirSync(join(isoNm, '@anthropic-ai'), { recursive: true });
+    mkdirSync(join(isoNm, '@microsoft'), { recursive: true });
+    const repoNm = join(process.cwd(), 'node_modules');
+    for (const [scope, pkgs] of [
+      ['@anthropic-ai', ['claude-agent-sdk', 'sdk', 'tokenizer']],
+      ['@microsoft', ['copilot-sdk']],
+    ] as const) {
+      for (const p of pkgs) {
+        cpSync(join(repoNm, scope, p), join(isoNm, scope, p), { recursive: true, dereference: true });
+      }
+    }
+    for (const flatPkg of ['zod', 'vscode-jsonrpc', 'lossless-json']) {
+      if (existsSync(join(repoNm, flatPkg))) {
+        cpSync(join(repoNm, flatPkg), join(isoNm, flatPkg), { recursive: true, dereference: true });
+      }
+    }
+    const probeScript = join(isoRoot, 'probe.mjs');
+    writeFileSync(
+      probeScript,
+      [
+        "import * as claudeSdk from '@anthropic-ai/claude-agent-sdk';",
+        "import { CopilotClient } from '@microsoft/copilot-sdk';",
+        "if (typeof claudeSdk.query !== 'function') throw new Error('missing claude query');",
+        "const client = new CopilotClient({ mode: 'coding-agent' });",
+        'let errMsg = "";',
+        'try {',
+        '  await client.start();',
+        '} catch (err) {',
+        '  errMsg = err instanceof Error ? err.message : String(err);',
+        '}',
+        'console.log(JSON.stringify({ ok: true, errMsg }));',
+      ].join('\n'),
+    );
+    const probeOut = JSON.parse(execFileSync(process.execPath, [probeScript], { cwd: isoRoot, encoding: 'utf8' }).trim());
+    expect(probeOut.ok).toBe(true);
+    expect(probeOut.errMsg).toContain('@microsoft/copilot-sdk-');
   });
 
   it('stages pruned symlink-free npm/npx with real POSIX wrappers, executes bin/npx --version, and passes verifyDaemonRuntimeArchive', async () => {

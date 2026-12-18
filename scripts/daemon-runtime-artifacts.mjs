@@ -16,6 +16,11 @@ import { basename, dirname, join, relative, resolve, sep, win32 as win32Path } f
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AZURE_ARTIFACT_SIGNING_PUBLISHER_ID, normalizeNodeExeBuildVersion, sha256File } from './node-exe-artifacts.mjs';
+import {
+  DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES,
+  filterDaemonRuntimeOptionalDependencies,
+  isExcludedDaemonRuntimePlatformSdkPackage,
+} from '../shared/daemon-runtime-packages.ts';
 
 export const DAEMON_RUNTIME_MANIFEST_SCHEMA_VERSION = 1;
 export const DAEMON_RUNTIME_FILES_FILENAME = 'daemon-runtime.files.json';
@@ -429,6 +434,7 @@ export function shouldKeepPackageLockEntry(lockKey, pkgMeta, target) {
   const pkgName = extractLockPackageName(lockKey);
   if (!pkgName) return false;
   if (isMuslPackageName(pkgName)) return false;
+  if (isExcludedDaemonRuntimePlatformSdkPackage(pkgName)) return false;
 
   if (Array.isArray(pkgMeta.os) && pkgMeta.os.length > 0 && !pkgMeta.os.includes(target.os)) {
     return false;
@@ -572,6 +578,53 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
     for (const entry of readdirSync(bunPtyReleaseDir)) {
       if (/\.(?:dylib|so|dll)$/i.test(entry) && !allowedBunPtyBinaries.has(entry)) {
         measureAndRemove(join(bunPtyReleaseDir, entry));
+      }
+    }
+  }
+
+  // 7. Strip optional platform-native Claude/Copilot SDK subpackages and their optionalDependencies declarations.
+  const excludedScopes = [...new Set(DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES.map((base) => base.split('/')[0]))];
+  const pruneExcludedPackagesUnder = (nmDir) => {
+    if (!existsSync(nmDir)) return;
+    for (const scope of excludedScopes) {
+      const scopeDir = join(nmDir, scope);
+      if (!existsSync(scopeDir)) continue;
+      for (const entry of readdirSync(scopeDir)) {
+        if (isExcludedDaemonRuntimePlatformSdkPackage(`${scope}/${entry}`)) {
+          measureAndRemove(join(scopeDir, entry));
+        }
+      }
+    }
+  };
+  if (existsSync(nodeModulesDir)) {
+    pruneExcludedPackagesUnder(nodeModulesDir);
+    for (const topEntry of readdirSync(nodeModulesDir)) {
+      const topPath = join(nodeModulesDir, topEntry);
+      const topStat = lstatSync(topPath);
+      if (topStat.isSymbolicLink() || !topStat.isDirectory()) continue;
+      if (topEntry.startsWith('@')) {
+        for (const subEntry of readdirSync(topPath)) {
+          const subPath = join(topPath, subEntry);
+          const subStat = lstatSync(subPath);
+          if (subStat.isSymbolicLink() || !subStat.isDirectory()) continue;
+          pruneExcludedPackagesUnder(join(subPath, 'node_modules'));
+        }
+      } else {
+        pruneExcludedPackagesUnder(join(topPath, 'node_modules'));
+      }
+    }
+  }
+  for (const basePkg of DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES) {
+    const pkgJsonPath = join(nodeModulesDir, ...basePkg.split('/'), 'package.json');
+    if (!existsSync(pkgJsonPath)) continue;
+    const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
+    const filteredOptionalDeps = filterDaemonRuntimeOptionalDependencies(pkg.optionalDependencies);
+    if (filteredOptionalDeps) {
+      const prevKeys = Object.keys(pkg.optionalDependencies ?? {});
+      const nextKeys = Object.keys(filteredOptionalDeps);
+      if (prevKeys.length !== nextKeys.length) {
+        pkg.optionalDependencies = filteredOptionalDeps;
+        writeFileSync(pkgJsonPath, `${JSON.stringify(pkg, null, 2)}\n`);
       }
     }
   }

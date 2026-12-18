@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1078,5 +1078,55 @@ describe('CopilotSdkProvider', () => {
     await provider.respondApproval('route-priv-cp', approvals[0]!.id, true);
     await expect(ownerPerm).resolves.toEqual({ kind: 'approved' });
     await provider.disconnect();
+  });
+
+  it('auto-selects standalone ~/.local/bin/copilot via forSpawnedStdio when native platform subpackages and COPILOT_CLI_PATH are absent', async () => {
+    const harness = createCopilotHarness({ version: '1.0.117', protocolVersion: 4 });
+    const clientCtors: unknown[] = [];
+    const CapturingClient = class extends harness.FakeClient {
+      constructor(opts?: unknown) {
+        super();
+        clientCtors.push(opts);
+      }
+    };
+    const forSpawnedStdio = vi.fn((opts: { path?: string }) => ({ kind: 'spawned-stdio', path: opts.path }));
+    const tempHome = await mkdtemp(path.join(tmpdir(), 'copilot-standalone-home-'));
+    const origHome = process.env.HOME;
+    const origUserProfile = process.env.USERPROFILE;
+    const origCopilotCliPath = process.env.COPILOT_CLI_PATH;
+    try {
+      const cliName = process.platform === 'win32' ? 'copilot.exe' : 'copilot';
+      const standaloneDir = path.join(tempHome, '.local', 'bin');
+      const standaloneCli = path.join(standaloneDir, cliName);
+      await mkdir(standaloneDir, { recursive: true });
+      await writeFile(standaloneCli, '#!/bin/sh\nexit 0\n', 'utf8');
+      await chmod(standaloneCli, 0o755);
+
+      process.env.HOME = tempHome;
+      process.env.USERPROFILE = tempHome;
+      delete process.env.COPILOT_CLI_PATH;
+
+      const provider = new CopilotSdkProvider();
+      copilotSdkRuntimeHooks.loadSdk = async () => ({
+        CopilotClient: CapturingClient,
+        RuntimeConnection: { forSpawnedStdio },
+      }) as unknown as typeof import('@microsoft/copilot-sdk');
+
+      await provider.connect({});
+      expect(forSpawnedStdio).toHaveBeenCalledWith({ path: standaloneCli });
+      expect(clientCtors[0]).toEqual({
+        mode: 'coding-agent',
+        runtime: { kind: 'spawned-stdio', path: standaloneCli },
+      });
+      await provider.disconnect();
+    } finally {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+      if (origUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = origUserProfile;
+      if (origCopilotCliPath === undefined) delete process.env.COPILOT_CLI_PATH;
+      else process.env.COPILOT_CLI_PATH = origCopilotCliPath;
+      await rm(tempHome, { recursive: true, force: true });
+    }
   });
 });
