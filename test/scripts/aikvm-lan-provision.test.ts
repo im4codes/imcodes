@@ -730,15 +730,15 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
               stderr: '',
             };
           }
-          const mkMatch = remoteCommand.match(/&& mkdir '([^']+)'$/);
+          const mkMatch = remoteCommand.match(/&& mkdir '([^']+)' && printf/);
           if (mkMatch) {
             if (locks.has(mkMatch[1])) return { code: 1, stdout: '', stderr: 'exists' };
             locks.add(mkMatch[1]);
             return { code: 0, stdout: '', stderr: '' };
           }
-          const rmMatch = remoteCommand.match(/^rmdir '([^']+)'$/);
-          if (rmMatch) {
-            locks.delete(rmMatch[1]);
+          const rmOwnerMatch = remoteCommand.match(/rmdir '([^']+)'; else echo LOCK_NOT_OWNED/);
+          if (rmOwnerMatch) {
+            locks.delete(rmOwnerMatch[1]);
             return { code: 0, stdout: '', stderr: '' };
           }
           if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${sha256}\n`, stderr: '' };
@@ -777,6 +777,176 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
       },
     );
     expect(incomplete).toMatchObject({ status: 'failed', reason: 'incomplete_probe_state' });
+  });
+
+  it('releases already-held locks on partial-lock exception without deleting foreign locks, and rolls back lost-receipt unit writes', async () => {
+    const binDir = makeTempDir('aikvm-r3-');
+    const cleanBin = Buffer.from('#!/bin/sh\necho r3\n');
+    const sha256 = createHash('sha256').update(cleanBin).digest('hex');
+    writeFileSync(join(binDir, 'imcodes-edge-linux-armv7'), cleanBin);
+
+    // 1. Lock #1 succeeds, lock #2 throws AFTER creating nothing -> lock #1 released, retry succeeds.
+    const lockOwners = new Map<string, string>();
+    let lockAttempts = 0;
+    const partialThrow = await provisionHost(
+      { ip: '192.168.1.90', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/k',
+        edgeBinDir: binDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
+          }
+          const mkMatch = remoteCommand.match(/&& mkdir '([^']+)' && printf '%s\\n' '([^']+)' > '([^']+)'$/);
+          if (mkMatch) {
+            lockAttempts += 1;
+            const [, lockPath, owner] = mkMatch;
+            if (lockAttempts === 2) {
+              throw new Error('lock_ssh_drop');
+            }
+            lockOwners.set(lockPath, owner);
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          const relMatch = remoteCommand.match(/if test ! -e '([^']+)'; then exit 0; elif test -f '[^']+' && test "\$\(cat '[^']+' 2>\/dev\/null\)" = '([^']+)'/);
+          if (relMatch) {
+            const [, lockPath, owner] = relMatch;
+            if (!lockOwners.has(lockPath)) return { code: 0, stdout: '', stderr: '' };
+            if (lockOwners.get(lockPath) !== owner) return { code: 2, stdout: 'LOCK_NOT_OWNED\n', stderr: '' };
+            lockOwners.delete(lockPath);
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(partialThrow).toMatchObject({ status: 'failed', action: 'lock', reason: 'device_locked' });
+    expect(lockOwners.size).toBe(0);
+
+    // 2. Foreign lock is NOT deleted when lock #2 fails with non-zero; warning reported cleanly.
+    const foreignLockOwners = new Map<string, string>();
+    let foreignAttempts = 0;
+    let foreignPath = '';
+    const foreignRes = await provisionHost(
+      { ip: '192.168.1.91', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/k',
+        edgeBinDir: binDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
+          }
+          const mkMatch = remoteCommand.match(/&& mkdir '([^']+)' && printf '%s\\n' '([^']+)' > '([^']+)'$/);
+          if (mkMatch) {
+            foreignAttempts += 1;
+            const [, lockPath, owner] = mkMatch;
+            if (foreignAttempts === 2) {
+              foreignPath = lockPath;
+              foreignLockOwners.set(lockPath, 'other-process-nonce');
+              return { code: 1, stdout: '', stderr: 'mkdir: File exists' };
+            }
+            foreignLockOwners.set(lockPath, owner);
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          const relMatch = remoteCommand.match(/if test ! -e '([^']+)'; then exit 0; elif test -f '[^']+' && test "\$\(cat '[^']+' 2>\/dev\/null\)" = '([^']+)'/);
+          if (relMatch) {
+            const [, lockPath, owner] = relMatch;
+            if (!foreignLockOwners.has(lockPath)) return { code: 0, stdout: '', stderr: '' };
+            if (foreignLockOwners.get(lockPath) !== owner) return { code: 2, stdout: 'LOCK_NOT_OWNED\n', stderr: '' };
+            foreignLockOwners.delete(lockPath);
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(foreignRes).toMatchObject({ status: 'failed', reason: 'device_locked', cleanupStatus: 'warning' });
+    expect(foreignLockOwners.get(foreignPath)).toBe('other-process-nonce');
+    expect(foreignLockOwners.size).toBe(1);
+
+    // 3. Fresh install where write_unit commits remotely then drops receipt (exit 255):
+    //    rollback removes unit, runs daemon-reload, verifies unit absent, and subsequent non-force retry succeeds cleanly.
+    const fsState = { bin: false, aikvm: false, cred: false, identity: false, unit: false };
+    let unitWriteCount = 0;
+    const statefulExec = async ({ remoteCommand }: { remoteCommand: string }) => {
+      if (remoteCommand.includes('ARCH=')) {
+        return {
+          code: 0,
+          stdout: [
+            'ARCH=armv7l',
+            `BIN=${fsState.bin ? 1 : 0}`,
+            `UNIT=${fsState.unit ? 1 : 0}`,
+            'DEFAULT_UNIT=0',
+            `CRED=${fsState.cred ? 1 : 0}`,
+            `IDENTITY=${fsState.identity ? 1 : 0}`,
+            `AIKVM=${fsState.aikvm ? 1 : 0}`,
+            'LEGACY_ENROLL=0',
+            'STATE_EXISTS=0',
+            'ENABLED=disabled',
+            'ACTIVE=inactive',
+            'MainPID=0',
+          ].join('\n') + '\n',
+          stderr: '',
+        };
+      }
+      if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${sha256}\n`, stderr: '' };
+      if (remoteCommand.includes('mv -f') && remoteCommand.includes('/.aikvm-')) {
+        fsState.aikvm = true;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (remoteCommand.includes('chmod 0755') && remoteCommand.includes("'/usr/local/bin/imcodes-edge'")) {
+        fsState.bin = true;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (remoteCommand.includes('/etc/systemd/system/.edge-ctl.service-') && remoteCommand.includes('chmod 0644')) {
+        unitWriteCount += 1;
+        fsState.unit = true;
+        if (unitWriteCount === 1) {
+          // Simulate remote commit succeeded, then SSH connection dropped with exit 255.
+          return { code: 255, stdout: '', stderr: 'connection reset' };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (remoteCommand === "rm -f '/usr/local/bin/imcodes-edge'") { fsState.bin = false; return { code: 0, stdout: '', stderr: '' }; }
+      if (remoteCommand === "rm -f '/var/lib/imcodes-node/aikvm.json'") { fsState.aikvm = false; return { code: 0, stdout: '', stderr: '' }; }
+      if (remoteCommand === "rm -f '/var/lib/imcodes-node/credential.json'") { fsState.cred = false; return { code: 0, stdout: '', stderr: '' }; }
+      if (remoteCommand === "rm -f '/var/lib/imcodes-node/public-identity.json'") { fsState.identity = false; return { code: 0, stdout: '', stderr: '' }; }
+      if (remoteCommand === "rm -f '/etc/systemd/system/edge-ctl.service'") { fsState.unit = false; return { code: 0, stdout: '', stderr: '' }; }
+      if (remoteCommand.includes('test ! -e')) {
+        const ok = !fsState.bin && !fsState.aikvm && !fsState.cred && !fsState.identity && !fsState.unit;
+        return { code: ok ? 0 : 1, stdout: '', stderr: ok ? '' : 'leftover_file' };
+      }
+      if (remoteCommand.includes('systemctl show')) {
+        return { code: 0, stdout: 'ActiveState=active\nMainPID=3333\nExecMainStartTimestampMonotonic=4444\nCRED_STATE=missing\n', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+    const lostReceipt = await provisionHost(
+      { ip: '192.168.1.92', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      { apply: true, sshUser: 'root', sshKey: '/tmp/k', edgeBinDir: binDir, sshExec: statefulExec },
+    );
+    expect(lostReceipt).toMatchObject({ status: 'failed', reason: 'write_unit_failed', rollbackStatus: 'ok' });
+    expect(fsState).toEqual({ bin: false, aikvm: false, cred: false, identity: false, unit: false });
+
+    const retry = await provisionHost(
+      { ip: '192.168.1.92', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      { apply: true, sshUser: 'root', sshKey: '/tmp/k', edgeBinDir: binDir, sshExec: statefulExec },
+    );
+    expect(retry).toMatchObject({ status: 'pending_binding', bindingStatus: 'unbound', serviceInstanceVerified: true });
+    expect(fsState.unit).toBe(true);
+    expect(fsState.bin).toBe(true);
   });
 
   it('rolls back bin/config/cred/identity/unit/service across enroll, write_unit, start_service, and reports rollback failure & enrollmentCommitted', async () => {
@@ -857,7 +1027,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
           }
           if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${sha256}\n`, stderr: '' };
           if (remoteCommand.includes(' install ')) throw new Error(`ssh_drop_${secretToken}`);
-          if (remoteCommand.startsWith('rmdir ')) return { code: 1, stdout: '', stderr: 'rmdir busy' };
+          if (remoteCommand.includes('LOCK_NOT_OWNED')) return { code: 1, stdout: '', stderr: 'rmdir busy' };
           return { code: 0, stdout: '', stderr: '' };
         },
       },
@@ -895,6 +1065,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
           if (remoteCommand.includes('systemctl daemon-reload') && remoteCommand.includes('systemctl restart')) {
             return { code: 1, stdout: '', stderr: 'start boom' };
           }
+          if (remoteCommand.startsWith('rm -f ') && remoteCommand.includes("'/etc/systemd/system/edge-ctl.service'")) return { code: 0, stdout: '', stderr: '' };
           if (remoteCommand.startsWith('systemctl stop ')) {
             return { code: 1, stdout: '', stderr: 'rollback boom' };
           }

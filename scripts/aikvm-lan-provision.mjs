@@ -1416,7 +1416,6 @@ export async function provisionHost(scanResult, options = {}) {
       `${DEFAULT_SYSTEMD_DIR}/.${unitName}.provision.lock`,
     ]),
   ).sort();
-  const acquiredLocks = [];
 
   // Stage in the SAME directory/filesystem as binDest so mv -f is truly atomic.
   const stagedBin = `${binDir}/.imcodes-edge-stage-${nonce}.tmp`;
@@ -1426,35 +1425,6 @@ export async function provisionHost(scanResult, options = {}) {
   const tmpUnit = `${DEFAULT_SYSTEMD_DIR}/.${unitName}-${nonce}.tmp`;
   const backupDir = `${stateDir}/.backup-${nonce}`;
 
-  // 3. Acquire per-resource locks in deterministic order.
-  for (const lockPath of resourceLocks) {
-    const parent = pathPosix.dirname(lockPath);
-    const lockRes = await sshExec({
-      hostIp: scanResult.ip,
-      remoteCommand: `mkdir -p ${shellQuote(parent)} && mkdir ${shellQuote(lockPath)}`,
-      options,
-    });
-    if (lockRes.code !== 0) {
-      for (let i = acquiredLocks.length - 1; i >= 0; i -= 1) {
-        await sshExec({
-          hostIp: scanResult.ip,
-          remoteCommand: `rmdir ${shellQuote(acquiredLocks[i])}`,
-          options,
-        }).catch(() => {});
-      }
-      return {
-        ...plan,
-        arch: preSnap.unameMachine,
-        rustTriple: preTarget.rustTriples[0],
-        action: 'lock',
-        status: 'failed',
-        reason: 'device_locked',
-        error: redactSecrets(lockRes.stderr || `exit_${lockRes.code}`, secrets),
-      };
-    }
-    acquiredLocks.push(lockPath);
-  }
-
   let snap = null;
   let unameMachine = preSnap.unameMachine;
   let target = preTarget;
@@ -1463,28 +1433,40 @@ export async function provisionHost(scanResult, options = {}) {
   let enrollmentState = 'none';
   let enrollmentCommitted = false;
   let enrollmentMayHaveRedeemed = false;
-  let unitWritten = false;
-  let unitEnabledByUs = false;
-  let serviceStartedByUs = false;
+  let unitMayHaveBeenWritten = false;
+  let unitEnabledMayHaveChanged = false;
+  let serviceStartedMayHaveChanged = false;
   let tempsMayExist = false;
   const cleanupWarnings = [];
+  const lockOwnerPaths = [];
+
+  const releaseSingleLock = async (lockPath) => {
+    const ownerFile = `${lockPath}/owner`;
+    const releaseCmd = [
+      `if test ! -e ${shellQuote(lockPath)}; then exit 0;`,
+      `elif test -f ${shellQuote(ownerFile)} && test "$(cat ${shellQuote(ownerFile)} 2>/dev/null)" = ${shellQuote(nonce)}; then rm -f ${shellQuote(ownerFile)} && rmdir ${shellQuote(lockPath)};`,
+      `else echo LOCK_NOT_OWNED; exit 2; fi`,
+    ].join(' ');
+    try {
+      const res = await sshExec({
+        hostIp: scanResult.ip,
+        remoteCommand: releaseCmd,
+        options,
+      });
+      if (res.code !== 0) {
+        const detail = String(res.stdout ?? '').includes('LOCK_NOT_OWNED') ? 'not_owned' : `exit_${res.code}`;
+        cleanupWarnings.push(`lock_release_failed:${basename(lockPath)}:${detail}`);
+      }
+    } catch {
+      cleanupWarnings.push(`lock_release_exception:${basename(lockPath)}`);
+    }
+  };
 
   const releaseLocks = async () => {
-    for (let i = acquiredLocks.length - 1; i >= 0; i -= 1) {
-      const lockPath = acquiredLocks[i];
-      try {
-        const res = await sshExec({
-          hostIp: scanResult.ip,
-          remoteCommand: `rmdir ${shellQuote(lockPath)}`,
-          options,
-        });
-        if (res.code !== 0) {
-          cleanupWarnings.push(`lock_release_failed:${basename(lockPath)}`);
-        }
-      } catch {
-        cleanupWarnings.push(`lock_release_exception:${basename(lockPath)}`);
-      }
+    for (let i = lockOwnerPaths.length - 1; i >= 0; i -= 1) {
+      await releaseSingleLock(lockOwnerPaths[i]);
     }
+    lockOwnerPaths.length = 0;
   };
 
   const cleanupTemps = async () => {
@@ -1539,21 +1521,34 @@ export async function provisionHost(scanResult, options = {}) {
     }
     if (snap.hadUnit) {
       await runStep('unit', `test -f ${shellQuote(`${backupDir}/unit`)} && mv -f ${shellQuote(`${backupDir}/unit`)} ${shellQuote(unitPath)}`);
-    } else if (unitWritten) {
+    } else if (unitMayHaveBeenWritten) {
       await runStep('unit', `rm -f ${shellQuote(unitPath)}`);
     }
-    if (snap.hadUnit || unitWritten) {
+    if (snap.hadUnit || unitMayHaveBeenWritten) {
       await runStep('daemon_reload', 'systemctl daemon-reload');
     }
     if (snap.hadEnabled) {
       await runStep('enable', `systemctl enable ${shellQuote(unitName)}`);
-    } else if (unitEnabledByUs) {
+    } else if (unitEnabledMayHaveChanged) {
       await runStep('disable', `systemctl disable ${shellQuote(unitName)}`);
     }
     if (snap.hadActive) {
       await runStep('restart', `systemctl restart ${shellQuote(unitName)}`);
-    } else if (serviceStartedByUs) {
+    } else if (serviceStartedMayHaveChanged) {
       await runStep('stop', `systemctl stop ${shellQuote(unitName)}`);
+    }
+
+    // Verify all newly created targets are actually gone (catches lost-receipt writes & partial rollbacks).
+    if (rbErrors.length === 0) {
+      const verifyAbsent = [];
+      if (!snap.hadBin) verifyAbsent.push(`test ! -e ${shellQuote(binDest)}`);
+      if (!snap.hadAikvm) verifyAbsent.push(`test ! -e ${shellQuote(aikvmConfigPath)}`);
+      if (!snap.hadCred) verifyAbsent.push(`test ! -e ${shellQuote(credentialPath)}`);
+      if (!snap.hadIdentity) verifyAbsent.push(`test ! -e ${shellQuote(identityPath)}`);
+      if (!snap.hadUnit && unitMayHaveBeenWritten) verifyAbsent.push(`test ! -e ${shellQuote(unitPath)}`);
+      if (verifyAbsent.length > 0) {
+        await runStep('verify_rollback', verifyAbsent.join(' && '));
+      }
     }
 
     if (rbErrors.length > 0) {
@@ -1608,6 +1603,49 @@ export async function provisionHost(scanResult, options = {}) {
 
   let lockedExited = false;
   try {
+    // 3. Acquire per-resource locks in deterministic sorted order with ownership nonce.
+    for (const lockPath of resourceLocks) {
+      const parent = pathPosix.dirname(lockPath);
+      const ownerFile = `${lockPath}/owner`;
+      // Record lock candidate before sshExec so an uncertain/thrown failure still attempts owner-verified release.
+      lockOwnerPaths.push(lockPath);
+      let lockRes;
+      try {
+        lockRes = await sshExec({
+          hostIp: scanResult.ip,
+          remoteCommand: `mkdir -p ${shellQuote(parent)} && mkdir ${shellQuote(lockPath)} && printf '%s\\n' ${shellQuote(nonce)} > ${shellQuote(ownerFile)}`,
+          options,
+        });
+      } catch (err) {
+        lockedExited = true;
+        await releaseLocks();
+        return withCleanupMeta({
+          ...plan,
+          arch: preSnap.unameMachine,
+          rustTriple: preTarget.rustTriples[0],
+          action: 'lock',
+          status: 'failed',
+          reason: 'device_locked',
+          error: redactSecrets(err instanceof Error ? err.message : String(err), secrets),
+        });
+      }
+      if (lockRes.code !== 0) {
+        // Only check/release owner for the lock that returned non-zero if we may have created it,
+        // plus every lock acquired earlier in this loop.
+        lockedExited = true;
+        await releaseLocks();
+        return withCleanupMeta({
+          ...plan,
+          arch: preSnap.unameMachine,
+          rustTriple: preTarget.rustTriples[0],
+          action: 'lock',
+          status: 'failed',
+          reason: 'device_locked',
+          error: redactSecrets(lockRes.stderr || `exit_${lockRes.code}`, secrets),
+        });
+      }
+    }
+
     // 4. Authoritative locked re-probe: ALL overwrite guards & rollback baselines come strictly from inside the lock.
     const lockedProbeRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: probeCmd, options });
     if (lockedProbeRes.code !== 0) {
@@ -1827,6 +1865,8 @@ export async function provisionHost(scanResult, options = {}) {
     // 10. Install canonical systemd unit (0644, atomic replace within /etc/systemd/system).
     const unitBody = renderLinuxSystemdUnit(binDest, credentialPath, stateDir);
     const writeUnitCmd = `cat > ${shellQuote(tmpUnit)} && chmod 0644 ${shellQuote(tmpUnit)} && mv -f ${shellQuote(tmpUnit)} ${shellQuote(unitPath)}`;
+    // Record intent BEFORE sshExec so lost receipt (e.g. exit 255 / disconnect) still removes & reloads unit.
+    unitMayHaveBeenWritten = true;
     const unitRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: writeUnitCmd, stdin: unitBody, options });
     if (unitRes.code !== 0) {
       lockedExited = true;
@@ -1836,7 +1876,6 @@ export async function provisionHost(scanResult, options = {}) {
         error: unitRes.stderr || `exit_${unitRes.code}`,
       });
     }
-    unitWritten = true;
 
     // 11. Reload, enable, restart, and inspect actual service instance + structured secret-free credential state.
     const startCmd = [
@@ -1846,8 +1885,8 @@ export async function provisionHost(scanResult, options = {}) {
       `systemctl show -p ActiveState -p MainPID -p ExecMainStartTimestampMonotonic ${shellQuote(unitName)}`,
       buildCredentialStateCommand(credentialPath),
     ].join(' && ');
-    unitEnabledByUs = !snap.hadEnabled;
-    serviceStartedByUs = !snap.hadActive;
+    unitEnabledMayHaveChanged = !snap.hadEnabled;
+    serviceStartedMayHaveChanged = !snap.hadActive;
     const startRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: startCmd, options });
     if (startRes.code !== 0) {
       lockedExited = true;
