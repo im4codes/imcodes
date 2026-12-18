@@ -43,8 +43,8 @@ pub const PROVISION_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 pub const OUTPUT_TAIL_BYTES: usize = 4096;
 pub const LINUX_FALLBACK_DESKTOP_USER: &str = "imcodes-desktop";
 
-pub const UBUNTU_MANUAL_INSTALL_CMD: &str = "sudo apt-get update && sudo apt-get install -y xvfb x11-utils x11-xserver-utils xauth dbus dbus-x11 at-spi2-core libatk-adaptor libx11-6 libxext6 libxtst6 libxfixes3 libxrandr2 xfce4 mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget ca-certificates xfce4-whiskermenu-plugin fonts-noto-core fonts-noto-color-emoji";
-pub const CENTOS_MANUAL_INSTALL_CMD: &str = "sudo dnf install -y epel-release && sudo dnf install -y xorg-x11-server-Xvfb xorg-x11-xauth xorg-x11-utils dbus-x11 at-spi2-core at-spi2-atk xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-terminal thunar mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget";
+pub const UBUNTU_MANUAL_INSTALL_CMD: &str = "sudo apt-get update && sudo apt-get install -y xvfb x11-utils x11-xserver-utils xauth dbus dbus-x11 at-spi2-core libatk-adaptor gir1.2-atspi-2.0 xdotool libx11-6 libxext6 libxtst6 libxfixes3 libxrandr2 xfce4 mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget ca-certificates xfce4-whiskermenu-plugin fonts-noto-core fonts-noto-color-emoji";
+pub const CENTOS_MANUAL_INSTALL_CMD: &str = "sudo dnf install -y epel-release && sudo dnf install -y xorg-x11-server-Xvfb xorg-x11-xauth xorg-x11-utils dbus-x11 at-spi2-core at-spi2-atk xdotool xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-terminal thunar mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinuxPackageManager {
@@ -3016,6 +3016,8 @@ impl LinuxDesktopA11yRepairHooks for RealLinuxDesktopA11yRepairHooks {
                         "libatk-adaptor",
                         "libatk-bridge2.0-0",
                         "libatk-bridge2.0-0t64",
+                        "gir1.2-atspi-2.0",
+                        "xdotool",
                         "dbus",
                         "dbus-daemon",
                     ] {
@@ -3039,7 +3041,7 @@ impl LinuxDesktopA11yRepairHooks for RealLinuxDesktopA11yRepairHooks {
                         LINUX_DESKTOP_A11Y_INSTALL_TIMEOUT,
                     )
                     .await?;
-                    for opt in ["at-spi2-atk", "dbus-daemon", "dbus"] {
+                    for opt in ["at-spi2-atk", "xdotool", "dbus-daemon", "dbus"] {
                         let _ = Self::run_cmd(
                             bin,
                             &["install", "-y", "-q", opt],
@@ -3365,12 +3367,18 @@ mod tests {
             .contains("at-spi2-core"));
         assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Apt))
             .contains("libatk-adaptor"));
+        assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Apt))
+            .contains("gir1.2-atspi-2.0"));
+        assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Apt))
+            .contains("xdotool"));
         assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Dnf))
             .contains("sudo dnf install"));
         assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Dnf))
             .contains("at-spi2-core"));
         assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Dnf))
             .contains("at-spi2-atk"));
+        assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Dnf))
+            .contains("xdotool"));
         assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Yum))
             .contains("sudo yum install"));
     }
@@ -3380,6 +3388,8 @@ mod tests {
         for needle in [
             "at-spi2-core",
             "libatk-adaptor",
+            "gir1.2-atspi-2.0",
+            "xdotool",
             "at-spi2-atk",
             "export ACCESSIBILITY_ENABLED=1",
             "export GNOME_ACCESSIBILITY=1",

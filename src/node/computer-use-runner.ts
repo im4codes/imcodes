@@ -1200,7 +1200,7 @@ function mapExecFailureToSafeDirectCode(
   if (res.aborted || signal?.aborted || res.error === 'aborted') {
     return { code: 'aborted', aborted: true, timedOut: false };
   }
-  if (res.timedOut || res.error === 'deadline_exceeded') {
+  if (res.timedOut || res.error === TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED) {
     return { code: TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, aborted: false, timedOut: true };
   }
   if (res.errnoCode === 'ENOENT') {
@@ -1392,6 +1392,7 @@ type PendingFastPointerAction = {
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
   stdinWritten: boolean;
+  onParsed?: (raw: Record<string, unknown>) => void;
 };
 
 const WINDOWS_FAST_POINTER_SCRIPT = String.raw`
@@ -1424,6 +1425,8 @@ public static class ImcodesFastPointer {
   [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT Point);
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLengthW(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
   [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
   [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, [In] INPUT[] pInputs, int cbSize);
   const uint GA_ROOT = 2;
@@ -1442,6 +1445,44 @@ public static class ImcodesFastPointer {
     public string code;
     public bool partial;
     public bool timedOut;
+  }
+  public class ForegroundResult {
+    public bool ok;
+    public string code;
+    public string appB64;
+    public string titleB64;
+    public long windowId;
+    public uint pid;
+  }
+  public static ForegroundResult QueryForeground() {
+    IntPtr hwnd = GetForegroundWindow();
+    if (hwnd == IntPtr.Zero) {
+      return new ForegroundResult { ok = true, code = "", appB64 = "", titleB64 = "", windowId = 0, pid = 0 };
+    }
+    uint pid = 0;
+    GetWindowThreadProcessId(hwnd, out pid);
+    string appName = "";
+    if (pid != 0) {
+      try {
+        Process proc = Process.GetProcessById((int)pid);
+        if (proc != null && !string.IsNullOrEmpty(proc.ProcessName)) appName = proc.ProcessName;
+      } catch {}
+    }
+    string title = "";
+    int len = GetWindowTextLengthW(hwnd);
+    if (len > 0) {
+      var sb = new System.Text.StringBuilder(len + 2);
+      int got = GetWindowTextW(hwnd, sb, sb.Capacity);
+      if (got > 0) title = sb.ToString(0, got);
+    }
+    return new ForegroundResult {
+      ok = true,
+      code = "",
+      appB64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(appName ?? "")),
+      titleB64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(title ?? "")),
+      windowId = hwnd.ToInt64(),
+      pid = pid
+    };
   }
   static FastResult MakeErr(string code, bool partial, bool timedOut) {
     return new FastResult { ok = false, code = code ?? "", partial = partial, timedOut = timedOut };
@@ -1619,6 +1660,11 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     $payload = $line | ConvertFrom-Json
     $id = [int]$payload.id
     $reqTimeoutMs = if ($null -ne $payload.timeoutMs) { [int]$payload.timeoutMs } else { 0 }
+    if ([string]$payload.action -eq 'queryForeground') {
+      $fg = [ImcodesFastPointer]::QueryForeground()
+      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$fg.ok; code = [string]$fg.code; appB64 = [string]$fg.appB64; titleB64 = [string]$fg.titleB64; windowId = [long]$fg.windowId; pid = [uint32]$fg.pid } | ConvertTo-Json -Compress))
+      continue
+    }
     if ([string]$payload.action -eq 'typeText') {
       $kinds = @()
       $b64s = @()
@@ -1814,6 +1860,24 @@ class FastWindowsPointerClient {
     return await this.request({ action: 'typeText', segments }, deadlineMs, signal);
   }
 
+  async queryForeground(deadlineMs: number, signal?: AbortSignal): Promise<ForegroundContext | null> {
+    throwIfSignalAborted(signal);
+    if (deadlineMs - Date.now() <= 0) {
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    }
+    await this.ensureStarted(deadlineMs, signal);
+    let result: ForegroundContext | null = null;
+    await this.request(
+      { action: 'queryForeground' },
+      deadlineMs,
+      signal,
+      (raw) => {
+        result = parseFastWindowsForegroundObject(raw);
+      },
+    );
+    return result;
+  }
+
   close(): void {
     this.rejectAll(new DirectInputFailure('fast_pointer_helper_closed', { partialOrUncertain: false }));
     this.child?.kill();
@@ -1970,7 +2034,12 @@ class FastWindowsPointerClient {
     }
   }
 
-  private request(payload: Record<string, unknown>, deadlineMs: number, signal?: AbortSignal): Promise<boolean> {
+  private request(
+    payload: Record<string, unknown>,
+    deadlineMs: number,
+    signal?: AbortSignal,
+    onParsed?: (raw: Record<string, unknown>) => void,
+  ): Promise<boolean> {
     if (signal?.aborted) {
       return Promise.reject(new DirectInputFailure('aborted', { aborted: true }));
     }
@@ -2012,6 +2081,7 @@ class FastWindowsPointerClient {
           ));
         }, Math.max(1, rem)),
         stdinWritten: false,
+        onParsed,
       };
       entry.timer.unref?.();
       const onAbort = () => {
@@ -2086,6 +2156,13 @@ class FastWindowsPointerClient {
       clearTimeout(pending.timer);
       this.pending.delete(parsed.id);
       if (parsed.ok) {
+        if (pending.onParsed) {
+          try {
+            pending.onParsed(JSON.parse(line) as Record<string, unknown>);
+          } catch {
+            // ignore parse error
+          }
+        }
         pending.resolve(true);
       } else if (parsed.partial || parsed.code === DIRECT_INPUT_PARTIAL_DELIVERY_ERROR) {
         pending.reject(new DirectInputFailure(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR, { partialOrUncertain: true, timedOut: parsed.timedOut }));
@@ -2107,6 +2184,44 @@ class FastWindowsPointerClient {
       }
       this.pending.delete(id);
     }
+  }
+}
+
+function decodeUtf8Base64NonEmpty(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const decoded = Buffer.from(trimmed, 'base64').toString('utf8').trim();
+    return decoded || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseFastWindowsForegroundObject(raw: Record<string, unknown>): ForegroundContext | null {
+  const windowIdRaw = typeof raw.windowId === 'number' && Number.isFinite(raw.windowId) && raw.windowId > 0
+    ? Math.trunc(raw.windowId)
+    : undefined;
+  const app = decodeUtf8Base64NonEmpty(raw.appB64);
+  const windowTitle = decodeUtf8Base64NonEmpty(raw.titleB64);
+  if (!app && windowIdRaw === undefined && !windowTitle) return null;
+  return {
+    ...(app ? { app } : {}),
+    ...(windowTitle ? { windowTitle } : {}),
+    ...(windowIdRaw !== undefined ? { windowId: windowIdRaw } : {}),
+  };
+}
+
+export function parseFastWindowsForegroundResponseForTest(line: string): ForegroundContext | null {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.includes('"ready":true')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (parsed.ok !== true) return null;
+    return parseFastWindowsForegroundObject(parsed);
+  } catch {
+    return null;
   }
 }
 
@@ -2135,7 +2250,7 @@ export function parseFastWindowsPointerResponseForTest(line: string): {
     || rawCode === DIRECT_INPUT_PARTIAL_DELIVERY_ERROR
     || rawCode.includes(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR)
   );
-  const timedOut = !ok && (raw.timedOut === true || rawCode.includes('deadline_exceeded'));
+  const timedOut = !ok && (raw.timedOut === true || rawCode.includes(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED));
   return {
     id: raw.id,
     ok,
@@ -2177,7 +2292,7 @@ function execFileWithStdinBounded(
     return Promise.resolve({ stdout: '', stderr: '', timedOut: false, aborted: true, stdinDispatched: false, error: 'aborted' });
   }
   if (timeoutMs <= 0) {
-    return Promise.resolve({ stdout: '', stderr: '', timedOut: true, aborted: false, stdinDispatched: false, error: 'deadline_exceeded' });
+    return Promise.resolve({ stdout: '', stderr: '', timedOut: true, aborted: false, stdinDispatched: false, error: TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED });
   }
   return new Promise((resolveOutcome) => {
     let settled = false;
@@ -2213,7 +2328,7 @@ function execFileWithStdinBounded(
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
-      finish('deadline_exceeded');
+      finish(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
     }, Math.max(1, timeoutMs));
     timer.unref?.();
     const onAbort = () => {
@@ -6093,7 +6208,7 @@ function extractMcpTextItems(parsed: unknown): string {
     .join('\n');
 }
 
-type ForegroundContext = { app?: string; appId?: string; windowTitle?: string };
+type ForegroundContext = { app?: string; appId?: string; windowTitle?: string; windowId?: number };
 
 function splitStatusAndWindow(inner: string): { metaTokens: string[]; windowTitle?: string } {
   const trimmed = inner.trim();
@@ -6553,6 +6668,21 @@ async function runActionBatchTool(
         }
       }
     }
+    if (process.platform === 'win32'
+      && !process.env.IMCODES_COMPUTER_USE_EXE?.trim()
+      && !process.env.IMCODES_COMPUTER_USE_HELPER_DIR?.trim()) {
+      try {
+        fastPointerClient ??= new FastWindowsPointerClient();
+        ctx = await fastPointerClient.queryForeground(deadlineMs, signal);
+      } catch (probeErr) {
+        throwIfSignalAborted(signal);
+        const msg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+        if (msg === TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED || deadlineMs - Date.now() <= 0) {
+          throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+        }
+        ctx = null;
+      }
+    }
     if (!ctx) {
       throwIfSignalAborted(signal);
       const remList = deadlineMs - Date.now();
@@ -6565,7 +6695,10 @@ async function runActionBatchTool(
       ctx = parseForegroundContextFromListApps(extractMcpTextItems(listRaw));
     }
     // Never substitute target/expected app if foreground probe did not verify an active foreground app.
-    if (needWindowTitle && !ctx.windowTitle && ctx.app) {
+    const needTitleFallback = expectedWindowTitle
+      ? (needWindowTitle && !ctx.windowTitle)
+      : (needWindowTitle && !ctx.windowTitle && ctx.windowId === undefined);
+    if (needTitleFallback && ctx.app) {
       throwIfSignalAborted(signal);
       const remState = deadlineMs - Date.now();
       if (remState <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
@@ -6593,13 +6726,21 @@ async function runActionBatchTool(
     if (!curApp) return 'foreground_identity_unavailable:missing_app';
     if (stopOnWindowChange) {
       const curTitle = current.windowTitle?.trim();
-      if (!curTitle) return 'foreground_identity_unavailable:missing_window_title';
+      const curWid = current.windowId;
+      if (!curTitle && curWid === undefined) return 'foreground_identity_unavailable:missing_window_title';
       if (baseline) {
         if (baseline.app && curApp.toLowerCase() !== baseline.app.toLowerCase()) {
           return `window_changed:app:expected=${baseline.app},actual=${curApp}`;
         }
-        if (baseline.windowTitle && curTitle !== baseline.windowTitle.trim()) {
-          return `window_changed:title:expected=${baseline.windowTitle},actual=${curTitle}`;
+        if (baseline.windowId !== undefined && curWid !== undefined && curWid !== baseline.windowId) {
+          return `window_changed:window_id:expected=${baseline.windowId},actual=${curWid}`;
+        }
+        if (baseline.windowTitle && curTitle) {
+          if (curTitle !== baseline.windowTitle.trim()) {
+            return `window_changed:title:expected=${baseline.windowTitle},actual=${curTitle}`;
+          }
+        } else if (baseline.windowId === undefined && !curTitle) {
+          return 'foreground_identity_unavailable:missing_window_title';
         }
       }
     }
@@ -7778,7 +7919,7 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
             || (fastErr instanceof DirectInputFailure && (fastErr.opts.partialOrUncertain || fastErr.opts.aborted || fastErr.opts.timedOut))
             || deadlineMs - Date.now() <= 0;
           if (fatal) {
-            const rawErr = signal?.aborted ? 'aborted' : (fastErr instanceof DirectInputFailure ? fastErr.code : 'deadline_exceeded');
+            const rawErr = signal?.aborted ? 'aborted' : (fastErr instanceof DirectInputFailure ? fastErr.code : TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
             const normalized = normalizeError(rawErr, request.tool);
             return {
               correlationId: request.correlationId,

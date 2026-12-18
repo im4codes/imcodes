@@ -64,7 +64,7 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
     const calls = await fixture.calls();
     expect(calls).toContain('apt-get install -y -qq xvfb x11-utils x11-xserver-utils xauth dbus-x11 at-spi2-core libx11-6 libxext6 libxtst6 libxfixes3 libxrandr2 xfce4');
     expect(calls).toContain('apt-get install -y -qq mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget ca-certificates xfce4-whiskermenu-plugin fonts-noto-core fonts-noto-color-emoji librsvg2-common -o DPkg::Lock::Timeout=180');
-    expect(calls).toContain('apt-get install -y -qq dbus dbus-daemon libatk-adaptor libatk-bridge2.0-0 libatk-bridge2.0-0t64 -o DPkg::Lock::Timeout=180');
+    expect(calls).toContain('apt-get install -y -qq dbus dbus-daemon libatk-adaptor libatk-bridge2.0-0 libatk-bridge2.0-0t64 gir1.2-atspi-2.0 xdotool -o DPkg::Lock::Timeout=180');
     expect(calls).toContain('apt-get install -y -qq pulseaudio -o DPkg::Lock::Timeout=180');
     expect(calls.includes('x11vnc')).toBe(vnc);
     expect(calls).not.toContain('curl -fsSL');
@@ -352,7 +352,7 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
     const calls = await fixture.calls();
     expect(calls).toContain('dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth xorg-x11-utils dbus-x11 at-spi2-core xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-terminal thunar');
     expect(calls).toContain('dnf install -y -q mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget');
-    expect(calls).toContain('dnf install -y -q at-spi2-atk dbus-daemon dbus');
+    expect(calls).toContain('dnf install -y -q at-spi2-atk xdotool dbus-daemon dbus');
     expect(calls).toContain('dnf install -y -q firefox');
   });
 
@@ -909,10 +909,14 @@ describe('linux basic desktop environment', () => {
     expect(getLinuxDesktopManualInstallCommand('apt')).toContain('mousepad');
     expect(getLinuxDesktopManualInstallCommand('apt')).toContain('at-spi2-core');
     expect(getLinuxDesktopManualInstallCommand('apt')).toContain('libatk-adaptor');
+    expect(getLinuxDesktopManualInstallCommand('apt')).toContain('gir1.2-atspi-2.0');
+    expect(getLinuxDesktopManualInstallCommand('apt')).toContain('xdotool');
     expect(getLinuxDesktopManualInstallCommand('dnf')).toContain('thunar');
     expect(getLinuxDesktopManualInstallCommand('dnf')).toContain('at-spi2-core at-spi2-atk');
+    expect(getLinuxDesktopManualInstallCommand('dnf')).toContain('xdotool');
     expect(getLinuxDesktopManualInstallCommand('yum')).toContain('sudo yum install -y');
     expect(getLinuxDesktopManualInstallCommand('yum')).toContain('at-spi2-core at-spi2-atk');
+    expect(getLinuxDesktopManualInstallCommand('yum')).toContain('xdotool');
   });
 
   it('keeps manual install commands synchronized byte-for-byte with crates/imcodes-edge linux_desktop.rs', async () => {

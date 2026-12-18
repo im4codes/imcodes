@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { deflateSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
+import { TIMELINE_HISTORY_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
 import { resolveLinuxDesktopSessionEnv } from '../../src/node/linux-desktop-session.js';
 import {
   verifyMacosComputerUseExecutable,
@@ -2253,6 +2254,7 @@ done
         correlationId: 'corr_multi_win_keywords',
         tool: 'action_batch',
         arguments: {
+          stopOnWindowChange: true,
           steps: [{ tool: 'click', arguments: { x: 10, y: 20 } }],
           returnStateAfter: 'app_state',
         },
@@ -2900,6 +2902,7 @@ done
         correlationId: 'corr_tight_probe',
         tool: 'action_batch',
         arguments: {
+          stopOnWindowChange: true,
           returnStateAfter: 'none',
           steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
         },
@@ -2921,6 +2924,7 @@ done
         tool: 'action_batch',
         arguments: {
           app: 'Notes',
+          stopOnWindowChange: true,
           stepDelayMs: 90,
           returnStateAfter: 'none',
           steps: [
@@ -3684,7 +3688,7 @@ done
     }
   });
 
-  it.skipIf(process.platform === 'win32')('wait_for_screen_change polls screenshot without returning images while static, supports region/threshold, and propagates errors', async () => {
+  it.skipIf(process.platform !== 'linux')('wait_for_screen_change polls screenshot without returning images while static, supports region/threshold, and propagates errors', async () => {
     const { runComputerUseTool, closeComputerUseRuntimeForProcessExit } = await import('../../src/node/computer-use-runner.js');
     const crc32 = (buf: Buffer): number => {
       let c = 0xffffffff;
@@ -4552,7 +4556,7 @@ done
             findBin: (name) => (name === 'xdotool' ? '/usr/bin/xdotool' : name === 'locale' ? '/usr/bin/locale' : null),
           },
         ),
-      ).rejects.toMatchObject({ code: 'deadline_exceeded' });
+      ).rejects.toMatchObject({ code: TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED });
       expect(linuxCalls.some((c) => c.file.includes('xdotool'))).toBe(false);
 
       // Coexistence click (Wayland+XWayland) rejects X11 click cleanly so OCU handles Wayland windows
@@ -4646,7 +4650,7 @@ done
         throw new DirectInputFailure('direct_input_partial_delivery', { partialOrUncertain: true });
       }
       if (kbHookMode === 'leak_timeout') {
-        throw new DirectInputFailure('deadline_exceeded', { partialOrUncertain: true, timedOut: true });
+        throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { partialOrUncertain: true, timedOut: true });
       }
       typedCalls.push(t);
       return true;
@@ -4681,6 +4685,7 @@ done
       expect(ocuCalls).toHaveLength(0);
 
       // macOS: smooth=true routes to OCU MCP with smooth stripped; win32: smooth=true goes to direct backend with smooth=true
+      setDirectClickPlatformOverrideForTest('darwin');
       const rSmoothMac = await runComputerUseTool({
         correlationId: 'corr_node_smooth_click_mac',
         tool: 'click',
@@ -4855,5 +4860,31 @@ done
       setDirectCoordinateClickForTest(null);
       setOcuMcpCallHookForTest(null);
     }
+
+    // 7. Windows foreground query response decodes UTF-8 Base64 (CP936-safe) and PS helper uses GetWindowTextW
+    const { parseFastWindowsForegroundResponseForTest } = await import('../../src/node/computer-use-runner.js');
+    expect(psScript).toContain('GetWindowTextW');
+    expect(psScript).toContain('GetWindowTextLengthW');
+    expect(psScript).toContain('CharSet = CharSet.Unicode');
+    expect(psScript).toContain('QueryForeground');
+    const winTitle = '记事本 - 财务报表 🎉';
+    const fgJson = JSON.stringify({
+      id: 11,
+      ok: true,
+      appB64: Buffer.from('notepad', 'utf8').toString('base64'),
+      titleB64: Buffer.from(winTitle, 'utf8').toString('base64'),
+      windowId: 262208,
+      pid: 7420,
+    });
+    expect(parseFastWindowsForegroundResponseForTest(fgJson)).toEqual({
+      app: 'notepad',
+      windowTitle: winTitle,
+      windowId: 262208,
+    });
+    expect(
+      parseFastWindowsForegroundResponseForTest(
+        JSON.stringify({ id: 12, ok: true, appB64: '', titleB64: '', windowId: 0, pid: 0 }),
+      ),
+    ).toBeNull();
   });
 });

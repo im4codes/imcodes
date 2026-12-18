@@ -273,7 +273,7 @@ MAIN_SOURCES=(
 # This list is checked against the directory's *.mm by test/spec/macos-libwebrtc-sdk-consumer.test.ts:
 # an ARC-only source that is not one of BUILD.gn's ARC targets must be named here, or this glob
 # compiles it without ARC.
-EXCLUDED_SOURCES=( build_spike.mm aidesk_agent_main.mm aidesk_panel_window.mm aidesk_ui_support.mm aidesk_ui_support_test_main.mm )
+EXCLUDED_SOURCES=( build_spike.mm aidesk_agent_main.mm aidesk_panel_window.mm aidesk_ui_support.mm aidesk_ui_support_test_main.mm aidesk_cu_server.mm )
 
 is_excluded() {
   local candidate="$1" entry

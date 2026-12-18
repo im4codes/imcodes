@@ -16,7 +16,7 @@ use crate::remote_desktop::linux_desktop::should_enable_linux_desktop_a11y_self_
 use crate::remote_desktop::linux_desktop::{
     CachedLinuxDesktopA11yStatus, LinuxDesktopA11yCoordination,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2157,6 +2157,738 @@ impl BrowserCleanupTracker {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn resolve_macos_native_ocu_binary(state_dir: Option<&Path>) -> Option<PathBuf> {
+    if native_env_overridden() {
+        return None;
+    }
+    resolve_open_computer_use_binary_for_unix_user(state_dir, None).ok()
+}
+
+enum FastElementActionResult {
+    Completed,
+    RewriteScroll { x: f64, y: f64 },
+}
+
+impl ComputerUseManager {
+    async fn mark_ocu_app_state(&self, owner_key: &str, app: Option<&str>) {
+        if let Some(a) = app.map(str::trim).filter(|s| !s.is_empty()) {
+            self.element_snapshots
+                .lock()
+                .await
+                .mark_ocu(owner_key, a);
+        }
+    }
+
+    async fn try_fast_list_apps(
+        &self,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Option<ComputerUseResultPayload> {
+        if cancel_rx.has_changed().unwrap_or(false) || remaining_until(deadline).is_zero() {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            let hook = macos_cgwindow_list_test_hook_slot().lock().unwrap().clone();
+            if let Some(hook) = hook {
+                if let Some(text) = hook() {
+                    return Some(ComputerUseResultPayload::success(
+                        vec![json!({ "type": "text", "text": text })],
+                        false,
+                    ));
+                }
+            }
+            return None;
+        }
+        #[cfg(not(test))]
+        {
+            if native_env_overridden() {
+                return None;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let bin = resolve_macos_native_ocu_binary(self.state_dir.as_deref());
+                if let Some(ref b) = bin {
+                    if is_macos_aidesk_ocu_binary(b)
+                        && unsafe { macos_cgevent::AXIsProcessTrusted() == 0 }
+                    {
+                        let mut req = Map::new();
+                        req.insert("op".to_string(), json!("list_apps"));
+                        if let Ok(val) = AideskCuServerClient::request_with_state(
+                            &self.aidesk_cu_client,
+                            b,
+                            req,
+                            deadline,
+                            cancel_rx,
+                        )
+                        .await
+                        {
+                            if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                if let Some(text) = val
+                                    .get("text")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    return Some(ComputerUseResultPayload::success(
+                                        vec![json!({ "type": "text", "text": text })],
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(text) = format_macos_cgwindow_list_apps_live() {
+                    return Some(ComputerUseResultPayload::success(
+                        vec![json!({ "type": "text", "text": text })],
+                        false,
+                    ));
+                }
+            }
+            None
+        }
+    }
+
+    async fn try_fast_app_state(
+        &self,
+        owner_key: &str,
+        args: &Map<String, Value>,
+        win_fast: Option<WinFastInputSlot<'_>>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Option<ComputerUseResultPayload>, (String, bool)> {
+        if cancel_rx.has_changed().unwrap_or(false) {
+            return Err(("authority_revoked".to_string(), false));
+        }
+        if remaining_until(deadline).is_zero() {
+            return Err(("deadline_exceeded".to_string(), true));
+        }
+        let include_image = args.get("includeImage").and_then(|v| v.as_bool()) == Some(true)
+            || parse_return_state_after(args, "none").unwrap_or("none") == "snapshot";
+        if include_image {
+            return Ok(None);
+        }
+        let max_nodes = clamp_i64(
+            args.get("maxNodes"),
+            COMPUTER_USE_STATE_DEFAULT_MAX_NODES,
+            1,
+            COMPUTER_USE_STATE_MAX_NODES,
+        ) as usize;
+        let max_depth = clamp_i64(
+            args.get("maxDepth"),
+            COMPUTER_USE_STATE_DEFAULT_MAX_DEPTH,
+            1,
+            COMPUTER_USE_STATE_MAX_DEPTH,
+        ) as usize;
+        let req_app = optional_nonempty_str(args, "app").map(str::to_string);
+
+        #[cfg(test)]
+        {
+            let _ = win_fast;
+            let hook = macos_native_ax_test_hook_slot().lock().unwrap().clone();
+            if let Some(hook) = hook {
+                match hook(req_app.as_deref(), max_nodes, max_depth) {
+                    TestNativeAxResult::Ok(out) => {
+                        let mut store = self.element_snapshots.lock().await;
+                        let gen = store.alloc_generation();
+                        let snap = ElementTreeSnapshot::TestNative {
+                            pid: out.pid,
+                            generation: gen,
+                            len: out.element_count,
+                        };
+                        store.set_snapshot(owner_key, &out.app, snap);
+                        if let Some(ref ra) = req_app {
+                            if !ra.eq_ignore_ascii_case(&out.app) {
+                                store.set_snapshot(
+                                    owner_key,
+                                    ra,
+                                    ElementTreeSnapshot::TestNative {
+                                        pid: out.pid,
+                                        generation: gen,
+                                        len: out.element_count,
+                                    },
+                                );
+                            }
+                        }
+                        return Ok(Some(ComputerUseResultPayload::success(
+                            vec![json!({ "type": "text", "text": out.text })],
+                            out.truncated,
+                        )));
+                    }
+                    TestNativeAxResult::Fallback(_) => return Ok(None),
+                    TestNativeAxResult::Fatal { error, timed_out } => {
+                        return Err((error, timed_out));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        #[cfg(not(test))]
+        {
+            if native_env_overridden() {
+                return Ok(None);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = win_fast;
+                // 1. If imcodes-edge itself holds Accessibility trust, run batched AX in-process!
+                if unsafe { macos_cgevent::AXIsProcessTrusted() != 0 } {
+                    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let task_cancel = Arc::clone(&cancel_flag);
+                    let req_app_owned = req_app.clone();
+                    let mut handle = tokio::task::spawn_blocking(move || {
+                        macos_native_ax_tree_blocking(
+                            req_app_owned.as_deref(),
+                            max_nodes,
+                            max_depth,
+                            deadline,
+                            &task_cancel,
+                        )
+                    });
+                    let joined = tokio::select! {
+                        _ = wait_cancel_changed(cancel_rx) => {
+                            cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                            let _ = handle.await;
+                            return Err(("authority_revoked".to_string(), false));
+                        }
+                        res = &mut handle => res,
+                    };
+                    match joined {
+                        Ok(Ok(capture)) => {
+                            let mut store = self.element_snapshots.lock().await;
+                            let gen = store.alloc_generation();
+                            if let Some(ref ra) = req_app {
+                                if !ra.eq_ignore_ascii_case(&capture.app) {
+                                    let alias_els = capture
+                                        .elements
+                                        .iter()
+                                        .map(|c| CachedMacosAxElement { el: c.el.clone() })
+                                        .collect();
+                                    store.set_snapshot(
+                                        owner_key,
+                                        ra,
+                                        ElementTreeSnapshot::MacosInProcess {
+                                            pid: capture.pid,
+                                            proc_path: capture.proc_path.clone(),
+                                            generation: gen,
+                                            elements: alias_els,
+                                        },
+                                    );
+                                }
+                            }
+                            store.set_snapshot(
+                                owner_key,
+                                &capture.app,
+                                ElementTreeSnapshot::MacosInProcess {
+                                    pid: capture.pid,
+                                    proc_path: capture.proc_path,
+                                    generation: gen,
+                                    elements: capture.elements,
+                                },
+                            );
+                            return Ok(Some(ComputerUseResultPayload::success(
+                                vec![json!({ "type": "text", "text": capture.text })],
+                                capture.truncated,
+                            )));
+                        }
+                        Ok(Err(NativeAxRunError::Fatal { error, timed_out, .. })) => {
+                            return Err((error, timed_out));
+                        }
+                        Ok(Err(NativeAxRunError::Fallback(_))) | Err(_) => {}
+                    }
+                }
+                // 2. Otherwise delegate to verified signed aiDesk.to app bundle (`--aidesk-cu-server`).
+                if let Some(bin) = resolve_macos_native_ocu_binary(self.state_dir.as_deref()) {
+                    if is_macos_aidesk_ocu_binary(&bin) {
+                        let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
+                        let mut req = Map::new();
+                        req.insert("op".to_string(), json!("ax_tree"));
+                        if let Some(ref ra) = req_app {
+                            req.insert("app".to_string(), json!(ra));
+                        }
+                        req.insert("maxNodes".to_string(), json!(max_nodes));
+                        req.insert("maxDepth".to_string(), json!(max_depth));
+                        req.insert("timeoutMs".to_string(), json!(rem_ms));
+                        if let Ok(val) = AideskCuServerClient::request_with_state(
+                            &self.aidesk_cu_client,
+                            &bin,
+                            req,
+                            deadline,
+                            cancel_rx,
+                        )
+                        .await
+                        {
+                            if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
+                                    let pid = val.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
+                                    let gen = val
+                                        .get("generation")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0);
+                                    let len = val
+                                        .get("count")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0)
+                                        as usize;
+                                    let trunc = val
+                                        .get("truncated")
+                                        .and_then(|v| v.as_bool())
+                                        == Some(true);
+                                    let app_name = val
+                                        .get("app")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .or_else(|| req_app.clone())
+                                        .unwrap_or_default();
+                                    let mut store = self.element_snapshots.lock().await;
+                                    if !app_name.is_empty() {
+                                        store.set_snapshot(
+                                            owner_key,
+                                            &app_name,
+                                            ElementTreeSnapshot::AideskServer {
+                                                pid,
+                                                generation: gen,
+                                                len,
+                                            },
+                                        );
+                                    }
+                                    if let Some(ref ra) = req_app {
+                                        if !ra.eq_ignore_ascii_case(&app_name) {
+                                            store.set_snapshot(
+                                                owner_key,
+                                                ra,
+                                                ElementTreeSnapshot::AideskServer {
+                                                    pid,
+                                                    generation: gen,
+                                                    len,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    return Ok(Some(ComputerUseResultPayload::success(
+                                        vec![json!({ "type": "text", "text": text })],
+                                        trunc,
+                                    )));
+                                }
+                            } else if val.get("timedOut").and_then(|v| v.as_bool()) == Some(true) {
+                                return Err(("deadline_exceeded".to_string(), true));
+                            }
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            #[cfg(all(windows, not(test)))]
+            {
+                if let Some(slot) = win_fast {
+                    let mut payload = Map::new();
+                    payload.insert("action".to_string(), json!("uiaTree"));
+                    if let Some(ref ra) = req_app {
+                        payload.insert("app".to_string(), json!(ra));
+                    }
+                    payload.insert("maxNodes".to_string(), json!(max_nodes));
+                    payload.insert("maxDepth".to_string(), json!(max_depth));
+                    match WindowsFastInputClient::request_with_slot_inner(
+                        slot,
+                        payload,
+                        false,
+                        deadline,
+                        cancel_rx,
+                    )
+                    .await
+                    {
+                        Ok((id, line)) => match parse_windows_fast_uia_tree_response(&line, id) {
+                            Some(Ok(tree)) => {
+                                let app_name = tree
+                                    .app
+                                    .clone()
+                                    .or_else(|| req_app.clone())
+                                    .unwrap_or_default();
+                                let mut store = self.element_snapshots.lock().await;
+                                if !app_name.is_empty() {
+                                    store.set_snapshot(
+                                        owner_key,
+                                        &app_name,
+                                        ElementTreeSnapshot::WindowsUia {
+                                            pid: tree.pid,
+                                            generation: tree.generation,
+                                            len: tree.count,
+                                        },
+                                    );
+                                }
+                                if let Some(ref ra) = req_app {
+                                    if !ra.eq_ignore_ascii_case(&app_name) {
+                                        store.set_snapshot(
+                                            owner_key,
+                                            ra,
+                                            ElementTreeSnapshot::WindowsUia {
+                                                pid: tree.pid,
+                                                generation: tree.generation,
+                                                len: tree.count,
+                                            },
+                                        );
+                                    }
+                                }
+                                return Ok(Some(ComputerUseResultPayload::success(
+                                    vec![json!({ "type": "text", "text": tree.text })],
+                                    tree.truncated,
+                                )));
+                            }
+                            Some(Err((err, timed_out))) => {
+                                if timed_out || err == "deadline_exceeded" {
+                                    return Err((err, true));
+                                }
+                            }
+                            None => {}
+                        },
+                        Err(DirectInputOutcome::Fatal {
+                            error,
+                            timed_out,
+                            ..
+                        }) => {
+                            return Err((error, timed_out));
+                        }
+                        Err(DirectInputOutcome::Fallback(_)) | Err(DirectInputOutcome::Completed) => {}
+                    }
+                }
+                Ok(None)
+            }
+            #[cfg(not(any(target_os = "macos", all(windows, not(test)))))]
+            {
+                let _ = (win_fast, req_app, max_nodes, max_depth, owner_key);
+                Ok(None)
+            }
+        }
+    }
+
+    async fn try_fast_element_index_action(
+        &self,
+        owner_key: &str,
+        tool: &str,
+        args: &Map<String, Value>,
+        #[cfg_attr(not(all(windows, not(test))), allow(unused_variables))]
+        win_fast: Option<WinFastInputSlot<'_>>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Option<Result<FastElementActionResult, (String, bool)>> {
+        let idx_val = args.get("element_index").filter(|v| !v.is_null())?;
+        if !matches!(
+            tool,
+            "click" | "set_value" | "perform_secondary_action" | "scroll"
+        ) {
+            return None;
+        }
+        let app_name = optional_nonempty_str(args, "app")?;
+        let snap_action = if tool == "scroll" {
+            "element_frame"
+        } else {
+            tool
+        };
+        let Some(elem_idx) = idx_val
+            .as_i64()
+            .filter(|&i| i >= 0)
+            .and_then(|i| usize::try_from(i).ok())
+        else {
+            // Check whether latest state is native; if so, reject invalid index instead of falling back to OCU.
+            let is_native = !matches!(
+                self.element_snapshots.lock().await.get(owner_key, app_name),
+                None | Some(ElementTreeSnapshot::OcuMcp)
+            );
+            if is_native {
+                return Some(Err(("invalid_element_index".to_string(), false)));
+            }
+            return None;
+        };
+        let set_val_owned = optional_nonempty_str(args, "value")
+            .or_else(|| args.get("value").and_then(|v| v.as_str()))
+            .map(str::to_string);
+
+        enum ResolvedSnapshotTarget {
+            #[cfg(target_os = "macos")]
+            MacosInProcess {
+                pid: i64,
+                proc_path: Option<String>,
+                el: CfOwned,
+            },
+            #[cfg(target_os = "macos")]
+            AideskServer { pid: i64, generation: u64 },
+            #[cfg(all(windows, not(test)))]
+            WindowsUia { pid: u32, generation: u64 },
+            #[cfg(test)]
+            TestNative { pid: i64, generation: u64 },
+        }
+
+        let target = {
+            let guard = self.element_snapshots.lock().await;
+            let snap = guard.get(owner_key, app_name)?;
+            match snap {
+                ElementTreeSnapshot::OcuMcp => return None,
+                #[cfg(target_os = "macos")]
+                ElementTreeSnapshot::MacosInProcess {
+                    pid,
+                    proc_path,
+                    elements,
+                    ..
+                } => {
+                    if elem_idx >= elements.len() {
+                        return Some(Err(("element_index_out_of_range".to_string(), false)));
+                    }
+                    ResolvedSnapshotTarget::MacosInProcess {
+                        pid: *pid,
+                        proc_path: proc_path.clone(),
+                        el: elements[elem_idx].el.clone(),
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                ElementTreeSnapshot::AideskServer {
+                    pid,
+                    generation,
+                    len,
+                } => {
+                    if elem_idx >= *len {
+                        return Some(Err(("element_index_out_of_range".to_string(), false)));
+                    }
+                    ResolvedSnapshotTarget::AideskServer {
+                        pid: *pid,
+                        generation: *generation,
+                    }
+                }
+                #[cfg(all(windows, not(test)))]
+                ElementTreeSnapshot::WindowsUia {
+                    pid,
+                    generation,
+                    len,
+                } => {
+                    if elem_idx >= *len {
+                        return Some(Err(("element_index_out_of_range".to_string(), false)));
+                    }
+                    ResolvedSnapshotTarget::WindowsUia {
+                        pid: *pid,
+                        generation: *generation,
+                    }
+                }
+                #[cfg(all(windows, test))]
+                ElementTreeSnapshot::WindowsUia { .. } => return None,
+                #[cfg(test)]
+                ElementTreeSnapshot::TestNative {
+                    pid,
+                    generation,
+                    len,
+                } => {
+                    if elem_idx >= *len {
+                        return Some(Err(("element_index_out_of_range".to_string(), false)));
+                    }
+                    ResolvedSnapshotTarget::TestNative {
+                        pid: *pid,
+                        generation: *generation,
+                    }
+                }
+            }
+        };
+
+        if cancel_rx.has_changed().unwrap_or(false) {
+            return Some(Err(("authority_revoked".to_string(), false)));
+        }
+        if remaining_until(deadline).is_zero() {
+            return Some(Err(("deadline_exceeded".to_string(), true)));
+        }
+
+        match target {
+            #[cfg(test)]
+            ResolvedSnapshotTarget::TestNative { pid, generation } => {
+                let hook = macos_native_elem_action_test_hook_slot()
+                    .lock()
+                    .unwrap()
+                    .clone();
+                let Some(f) = hook else {
+                    return Some(Err(("native_element_action_unavailable".to_string(), false)));
+                };
+                match f(pid, generation, elem_idx, snap_action, set_val_owned.as_deref()) {
+                    Ok(Some((x, y))) => Some(Ok(FastElementActionResult::RewriteScroll { x, y })),
+                    Ok(None) => Some(Ok(FastElementActionResult::Completed)),
+                    Err(e) => Some(Err((e, false))),
+                }
+            }
+            #[cfg(target_os = "macos")]
+            ResolvedSnapshotTarget::MacosInProcess { pid, proc_path, el } => {
+                let action_str = snap_action.to_string();
+                let mut handle = tokio::task::spawn_blocking(move || {
+                    macos_native_element_action_blocking(
+                        &el,
+                        pid,
+                        proc_path.as_deref(),
+                        &action_str,
+                        set_val_owned.as_deref(),
+                    )
+                });
+                let res = tokio::select! {
+                    _ = wait_cancel_changed(cancel_rx) => return Some(Err(("authority_revoked".to_string(), false))),
+                    res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), &mut handle) => res,
+                };
+                match res {
+                    Ok(Ok(Ok(Some((x, y))))) => {
+                        Some(Ok(FastElementActionResult::RewriteScroll { x, y }))
+                    }
+                    Ok(Ok(Ok(None))) => Some(Ok(FastElementActionResult::Completed)),
+                    Ok(Ok(Err(e))) => Some(Err((e, false))),
+                    Ok(Err(_)) => Some(Err(("native_element_action_panicked".to_string(), false))),
+                    Err(_) => Some(Err(("deadline_exceeded".to_string(), true))),
+                }
+            }
+            #[cfg(target_os = "macos")]
+            ResolvedSnapshotTarget::AideskServer { pid, generation } => {
+                let Some(bin) = resolve_macos_native_ocu_binary(self.state_dir.as_deref()) else {
+                    return Some(Err(("aidesk_cu_binary_missing".to_string(), false)));
+                };
+                let mut req = Map::new();
+                req.insert("op".to_string(), json!("element_action"));
+                req.insert("action".to_string(), json!(snap_action));
+                req.insert("generation".to_string(), json!(generation));
+                req.insert("pid".to_string(), json!(pid));
+                req.insert("elementIndex".to_string(), json!(elem_idx));
+                if let Some(ref v) = set_val_owned {
+                    req.insert("value".to_string(), json!(v));
+                }
+                match AideskCuServerClient::request_with_state(
+                    &self.aidesk_cu_client,
+                    &bin,
+                    req,
+                    deadline,
+                    cancel_rx,
+                )
+                .await
+                {
+                    Ok(val) if val.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                        if snap_action == "element_frame" {
+                            if let (Some(x), Some(y)) = (
+                                val.get("x").and_then(|v| v.as_f64()),
+                                val.get("y").and_then(|v| v.as_f64()),
+                            ) {
+                                Some(Ok(FastElementActionResult::RewriteScroll { x, y }))
+                            } else {
+                                Some(Err(("ax_frame_unavailable".to_string(), false)))
+                            }
+                        } else {
+                            Some(Ok(FastElementActionResult::Completed))
+                        }
+                    }
+                    Ok(val) => {
+                        let code = val
+                            .get("code")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("element_action_failed")
+                            .to_string();
+                        Some(Err((code, false)))
+                    }
+                    Err(e) => Some(Err((e.clone(), e == "deadline_exceeded"))),
+                }
+            }
+            #[cfg(all(windows, not(test)))]
+            ResolvedSnapshotTarget::WindowsUia { pid, generation } => {
+                let Some(slot) = win_fast else {
+                    return Some(Err(("windows_fast_input_slot_missing".to_string(), false)));
+                };
+                let mut payload = Map::new();
+                payload.insert("action".to_string(), json!("uiaElementAction"));
+                payload.insert("elementAction".to_string(), json!(snap_action));
+                payload.insert("generation".to_string(), json!(generation));
+                payload.insert("pid".to_string(), json!(pid));
+                payload.insert("elementIndex".to_string(), json!(elem_idx));
+                if let Some(ref v) = set_val_owned {
+                    payload.insert(
+                        "valueB64".to_string(),
+                        json!(BASE64_STANDARD.encode(v.as_bytes())),
+                    );
+                }
+                match WindowsFastInputClient::request_with_slot_inner(
+                    slot,
+                    payload,
+                    snap_action != "element_frame",
+                    deadline,
+                    cancel_rx,
+                )
+                .await
+                {
+                    Ok((_, line)) => {
+                        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                            return Some(Err(("windows_uia_action_parse_failed".to_string(), false)));
+                        };
+                        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                            let code = val.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                            if snap_action == "element_frame" || code == "use_frame" {
+                                let Some((x, y)) = val
+                                    .get("x")
+                                    .and_then(|v| v.as_f64())
+                                    .zip(val.get("y").and_then(|v| v.as_f64()))
+                                else {
+                                    return Some(Err(("uia_frame_unavailable".to_string(), false)));
+                                };
+                                if snap_action == "element_frame" {
+                                    return Some(Ok(FastElementActionResult::RewriteScroll { x, y }));
+                                }
+                                // Click / secondary action using Windows coordinate injection
+                                let mut click_payload = Map::new();
+                                click_payload.insert("action".to_string(), json!("click"));
+                                click_payload.insert("app".to_string(), json!(app_name));
+                                click_payload.insert("x".to_string(), json!(x));
+                                click_payload.insert("y".to_string(), json!(y));
+                                click_payload.insert(
+                                    "button".to_string(),
+                                    json!(if snap_action == "perform_secondary_action" {
+                                        "right"
+                                    } else {
+                                        "left"
+                                    }),
+                                );
+                                click_payload.insert("clickCount".to_string(), json!(1));
+                                click_payload.insert("smooth".to_string(), json!(false));
+                                match WindowsFastInputClient::request_with_slot(
+                                    slot,
+                                    click_payload,
+                                    deadline,
+                                    cancel_rx,
+                                )
+                                .await
+                                {
+                                    DirectInputOutcome::Completed => {
+                                        Some(Ok(FastElementActionResult::Completed))
+                                    }
+                                    DirectInputOutcome::Fatal {
+                                        error,
+                                        timed_out,
+                                        ..
+                                    } => Some(Err((error, timed_out))),
+                                    DirectInputOutcome::Fallback(code) => Some(Err((code, false))),
+                                }
+                            } else {
+                                Some(Ok(FastElementActionResult::Completed))
+                            }
+                        } else {
+                            let code = val
+                                .get("code")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("uia_element_action_failed")
+                                .to_string();
+                            Some(Err((code, false)))
+                        }
+                    }
+                    Err(DirectInputOutcome::Fatal {
+                        error,
+                        timed_out,
+                        ..
+                    }) => Some(Err((error, timed_out))),
+                    Err(DirectInputOutcome::Fallback(c)) => Some(Err((c, false))),
+                    Err(DirectInputOutcome::Completed) => {
+                        Some(Ok(FastElementActionResult::Completed))
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct ComputerUseManager {
     shell_sem: Arc<Semaphore>,
     cancel_tx: watch::Sender<u64>,
@@ -2167,6 +2899,9 @@ pub struct ComputerUseManager {
     ocu_client: Arc<Mutex<Option<OcuMcpClient>>>,
     #[cfg(all(windows, not(test)))]
     win_fast_input_client: Arc<Mutex<Option<SessionBoundClient<WindowsFastInputClient>>>>,
+    #[cfg(target_os = "macos")]
+    aidesk_cu_client: Arc<Mutex<AideskCuClientState>>,
+    element_snapshots: Arc<Mutex<NativeElementSnapshotStore>>,
     ocu_provision_lock: Arc<Mutex<()>>,
     unlock_mutex: Arc<Mutex<()>>,
     state_dir: Option<PathBuf>,
@@ -2226,6 +2961,9 @@ impl ComputerUseManager {
             ocu_client: Arc::new(Mutex::new(None)),
             #[cfg(all(windows, not(test)))]
             win_fast_input_client: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            aidesk_cu_client: Arc::new(Mutex::new(AideskCuClientState::default())),
+            element_snapshots: Arc::new(Mutex::new(NativeElementSnapshotStore::default())),
             ocu_provision_lock: Arc::new(Mutex::new(())),
             unlock_mutex: Arc::new(Mutex::new(())),
             state_dir: None,
@@ -3053,6 +3791,70 @@ impl ComputerUseManager {
                 }
             }
         }
+        let mut effective_args = args.clone();
+        if tool == "list_apps" {
+            if let Some(payload) = self.try_fast_list_apps(deadline, &mut cancel_rx).await {
+                return payload;
+            }
+        } else if matches!(tool, "accessibility_tree" | "get_app_state") {
+            let include_img = args.get("includeImage").and_then(|v| v.as_bool()) == Some(true)
+                || return_state_after == "snapshot";
+            if include_img {
+                self.mark_ocu_app_state(owner_key, optional_nonempty_str(args, "app"))
+                    .await;
+            } else {
+                match self
+                    .try_fast_app_state(owner_key, args, win_fast_slot, deadline, &mut cancel_rx)
+                    .await
+                {
+                    Ok(Some(payload)) => return payload,
+                    Err((err, timed_out)) => {
+                        return ComputerUseResultPayload::failure(err, timed_out);
+                    }
+                    Ok(None) => {}
+                }
+            }
+        } else if matches!(
+            tool,
+            "click" | "set_value" | "perform_secondary_action" | "scroll"
+        ) && matches!(args.get("element_index"), Some(v) if !v.is_null())
+        {
+            match self
+                .try_fast_element_index_action(
+                    owner_key,
+                    tool,
+                    args,
+                    win_fast_slot,
+                    deadline,
+                    &mut cancel_rx,
+                )
+                .await
+            {
+                Some(Ok(FastElementActionResult::Completed)) => {
+                    let done_label = match tool {
+                        "set_value" => "set_value completed",
+                        "perform_secondary_action" => "perform_secondary_action completed",
+                        _ => "click completed",
+                    };
+                    if return_state_after == "none" {
+                        return ComputerUseResultPayload::success(
+                            vec![json!({ "type": "text", "text": done_label })],
+                            false,
+                        );
+                    }
+                    pre_completed_direct_tool = Some(done_label);
+                }
+                Some(Ok(FastElementActionResult::RewriteScroll { x, y })) => {
+                    effective_args.remove("element_index");
+                    effective_args.insert("x".to_string(), json!(x));
+                    effective_args.insert("y".to_string(), json!(y));
+                }
+                Some(Err((err, timed_out))) => {
+                    return ComputerUseResultPayload::failure(err, timed_out);
+                }
+                None => {}
+            }
+        }
         #[cfg(test)]
         let has_test_ocu_hook = ocu_call_test_hook_slot().lock().unwrap().is_some();
         #[cfg(not(test))]
@@ -3068,7 +3870,22 @@ impl ComputerUseManager {
                 vec![json!({ "type": "text", "text": done_msg })],
                 false,
             );
-            if remaining_until(deadline) > Duration::from_millis(100)
+            let mut handled_fast_trailing = false;
+            if return_state_after != "snapshot"
+                && remaining_until(deadline) > Duration::from_millis(100)
+                && !cancel_rx.has_changed().unwrap_or(false)
+            {
+                if let Ok(Some(state_payload)) = self
+                    .try_fast_app_state(owner_key, args, win_fast_slot, deadline, &mut cancel_rx)
+                    .await
+                {
+                    payload.content.extend(state_payload.content);
+                    payload.truncated |= state_payload.truncated;
+                    handled_fast_trailing = true;
+                }
+            }
+            if !handled_fast_trailing
+                && remaining_until(deadline) > Duration::from_millis(100)
                 && !cancel_rx.has_changed().unwrap_or(false)
             {
                 if let Ok(mut guard) = self
@@ -3095,6 +3912,8 @@ impl ComputerUseManager {
                         };
                         match outcome {
                             Ok(Ok(state_raw)) => {
+                                self.mark_ocu_app_state(owner_key, optional_nonempty_str(args, "app"))
+                                    .await;
                                 let state_payload =
                                     normalize_ocu_result("get_app_state", args, &state_raw);
                                 if state_payload.ok {
@@ -3138,6 +3957,7 @@ impl ComputerUseManager {
                 args,
                 bound_user.as_deref(),
                 win_fast_slot,
+                Some((self, owner_key)),
                 deadline,
                 &mut cancel_rx,
             )
@@ -3164,7 +3984,8 @@ impl ComputerUseManager {
         }
 
         let helper_tool = helper_tool_name(tool);
-        let forwarded = forwarded_ocu_args(tool, args);
+        let forwarded = forwarded_ocu_args(tool, &effective_args);
+        let mut refreshed_ocu_app: Option<String> = None;
         let outcome = tokio::select! {
             res = async {
                 let mut res = client
@@ -3175,7 +3996,7 @@ impl ComputerUseManager {
                     )
                     .await?;
                 if is_action_tool(tool) && is_no_app_state_error(&res) {
-                    if let Some(app_name) = optional_nonempty_str(args, "app") {
+                    if let Some(app_name) = optional_nonempty_str(&effective_args, "app") {
                         let _ = client
                             .request(
                                 "tools/call",
@@ -3191,10 +4012,11 @@ impl ComputerUseManager {
                                 deadline,
                             )
                             .await;
+                        refreshed_ocu_app = Some(app_name.to_string());
                         res = client
                             .request(
                                 "tools/call",
-                                json!({ "name": helper_tool, "arguments": forwarded_ocu_args(tool, args) }),
+                                json!({ "name": helper_tool, "arguments": forwarded_ocu_args(tool, &effective_args) }),
                                 deadline,
                             )
                             .await?;
@@ -3210,12 +4032,13 @@ impl ComputerUseManager {
                 {
                     if let Ok(state_res) = fetch_trailing_app_state(
                         client,
-                        optional_nonempty_str(args, "app"),
-                        args,
+                        optional_nonempty_str(&effective_args, "app"),
+                        &effective_args,
                         deadline,
                     )
                     .await
                     {
+                        refreshed_ocu_app = optional_nonempty_str(&effective_args, "app").map(str::to_string);
                         follow_up_state = Some(state_res);
                     }
                 }
@@ -3223,6 +4046,14 @@ impl ComputerUseManager {
             } => res,
             _ = wait_cancel_changed(&mut cancel_rx) => Err("authority_revoked".to_string()),
         };
+
+        if helper_tool == "get_app_state" {
+            self.mark_ocu_app_state(owner_key, optional_nonempty_str(args, "app"))
+                .await;
+        }
+        if let Some(ref ra) = refreshed_ocu_app {
+            self.mark_ocu_app_state(owner_key, Some(ra)).await;
+        }
 
         match outcome {
             Ok((raw, Some(state_raw))) => {
@@ -11438,10 +12269,48 @@ mod macos_cgevent {
     pub const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
     pub const K_CF_NUMBER_FLOAT64_TYPE: i32 = 6;
     pub const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    pub const K_AX_ERROR_SUCCESS: i32 = 0;
+    pub const K_AX_ERROR_API_DISABLED: i32 = -25211;
+    pub const K_AX_VALUE_TYPE_CGPOINT: u32 = 1;
+    pub const K_AX_VALUE_TYPE_CGSIZE: u32 = 2;
+    pub const K_AX_VALUE_AX_ERROR_TYPE: u32 = 5;
+
+    pub type CFTypeRef = *const c_void;
+    pub type CFBooleanRef = *const c_void;
+    pub type AXUIElementRef = *const c_void;
+    pub type AXValueRef = *const c_void;
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         pub fn AXIsProcessTrusted() -> u8;
+        pub fn AXUIElementGetTypeID() -> usize;
+        pub fn AXValueGetTypeID() -> usize;
+        pub fn AXUIElementCreateApplication(pid: libc::pid_t) -> AXUIElementRef;
+        pub fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeoutInSeconds: f32) -> i32;
+        pub fn AXUIElementCopyAttributeValue(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            value: *mut CFTypeRef,
+        ) -> i32;
+        pub fn AXUIElementCopyMultipleAttributeValues(
+            element: AXUIElementRef,
+            attributes: CFArrayRef,
+            options: u32,
+            values: *mut CFArrayRef,
+        ) -> i32;
+        pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
+        pub fn AXUIElementIsAttributeSettable(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            settable: *mut u8,
+        ) -> i32;
+        pub fn AXUIElementSetAttributeValue(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            value: CFTypeRef,
+        ) -> i32;
+        pub fn AXValueGetType(value: AXValueRef) -> u32;
+        pub fn AXValueGetValue(value: AXValueRef, theType: u32, valuePtr: *mut c_void) -> bool;
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -11449,6 +12318,8 @@ mod macos_cgevent {
         pub static kCGWindowLayer: CFStringRef;
         pub static kCGWindowOwnerName: CFStringRef;
         pub static kCGWindowOwnerPID: CFStringRef;
+        pub static kCGWindowNumber: CFStringRef;
+        pub static kCGWindowName: CFStringRef;
         pub static kCGWindowBounds: CFStringRef;
         pub static kCGWindowAlpha: CFStringRef;
 
@@ -11485,11 +12356,25 @@ mod macos_cgevent {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
+        pub static kCFAllocatorDefault: *const c_void;
+        pub static kCFTypeArrayCallBacks: c_void;
+
+        pub fn CFRetain(cf: *const c_void) -> *const c_void;
         pub fn CFRelease(cf: *const c_void);
+        pub fn CFGetTypeID(cf: *const c_void) -> usize;
+        pub fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> u8;
+        pub fn CFHash(cf: *const c_void) -> usize;
         pub fn CFArrayGetCount(theArray: CFArrayRef) -> isize;
         pub fn CFArrayGetValueAtIndex(theArray: CFArrayRef, idx: isize) -> *const c_void;
+        pub fn CFArrayCreate(
+            allocator: *const c_void,
+            values: *const *const c_void,
+            numValues: isize,
+            callBacks: *const c_void,
+        ) -> CFArrayRef;
         pub fn CFDictionaryGetValue(theDict: CFDictionaryRef, key: *const c_void) -> *const c_void;
         pub fn CFNumberGetValue(number: CFNumberRef, theType: i32, valuePtr: *mut c_void) -> bool;
+        pub fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
         pub fn CFStringGetLength(theString: CFStringRef) -> isize;
         pub fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
         pub fn CFStringGetCString(
@@ -11498,6 +12383,96 @@ mod macos_cgevent {
             bufferSize: isize,
             encoding: u32,
         ) -> u8;
+        pub fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            numBytes: isize,
+            encoding: u32,
+            isExternalRepresentation: u8,
+        ) -> CFStringRef;
+        pub fn CFStringGetTypeID() -> usize;
+        pub fn CFBooleanGetTypeID() -> usize;
+        pub fn CFNumberGetTypeID() -> usize;
+        pub fn CFArrayGetTypeID() -> usize;
+        pub fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            bufLen: isize,
+            isDirectory: u8,
+        ) -> *const c_void;
+        pub fn CFBundleCreate(allocator: *const c_void, bundleURL: *const c_void) -> *const c_void;
+        pub fn CFBundleGetIdentifier(bundle: *const c_void) -> CFStringRef;
+    }
+
+    extern "C" {
+        pub fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct CfOwned(*const std::ffi::c_void);
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for CfOwned {}
+
+#[cfg(target_os = "macos")]
+unsafe impl Sync for CfOwned {}
+
+#[cfg(target_os = "macos")]
+impl CfOwned {
+    unsafe fn from_retained(ptr: *const std::ffi::c_void) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self(ptr))
+        }
+    }
+
+    unsafe fn from_borrowed(ptr: *const std::ffi::c_void) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self(macos_cgevent::CFRetain(ptr)))
+        }
+    }
+
+    fn as_ptr(&self) -> *const std::ffi::c_void {
+        self.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Clone for CfOwned {
+    fn clone(&self) -> Self {
+        Self(unsafe { macos_cgevent::CFRetain(self.0) })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                macos_cgevent::CFRelease(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cf_string(s: &str) -> Option<CfOwned> {
+    unsafe {
+        CfOwned::from_retained(macos_cgevent::CFStringCreateWithBytes(
+            macos_cgevent::kCFAllocatorDefault,
+            s.as_ptr(),
+            s.len() as isize,
+            macos_cgevent::K_CF_STRING_ENCODING_UTF8,
+            0,
+        ))
     }
 }
 
@@ -11732,22 +12707,29 @@ unsafe fn cfstring_to_rust(cf_str: macos_cgevent::CFStringRef) -> Option<String>
 }
 
 #[cfg(target_os = "macos")]
-fn query_macos_on_screen_windows() -> Result<Vec<WindowBoundsEntry>, String> {
+#[derive(Debug, Clone)]
+struct MacosWindowDetail {
+    bounds: WindowBoundsEntry,
+    window_id: u32,
+    window_title: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_on_screen_window_details() -> Result<Vec<MacosWindowDetail>, String> {
     let arr = unsafe {
-        macos_cgevent::CGWindowListCopyWindowInfo(
+        CfOwned::from_retained(macos_cgevent::CGWindowListCopyWindowInfo(
             macos_cgevent::K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY
                 | macos_cgevent::K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
             macos_cgevent::K_CG_NULL_WINDOW_ID,
-        )
-    };
-    if arr.is_null() {
-        return Err("macos_window_list_unavailable".to_string());
+        ))
     }
+    .ok_or_else(|| "macos_window_list_unavailable".to_string())?;
     let mut out = Vec::new();
     unsafe {
-        let count = macos_cgevent::CFArrayGetCount(arr);
+        let count = macos_cgevent::CFArrayGetCount(arr.as_ptr());
         for idx in 0..count {
-            let dict = macos_cgevent::CFArrayGetValueAtIndex(arr, idx) as macos_cgevent::CFDictionaryRef;
+            let dict =
+                macos_cgevent::CFArrayGetValueAtIndex(arr.as_ptr(), idx) as macos_cgevent::CFDictionaryRef;
             if dict.is_null() {
                 continue;
             }
@@ -11775,6 +12757,17 @@ fn query_macos_on_screen_windows() -> Result<Vec<WindowBoundsEntry>, String> {
                     (&mut pid as *mut i64).cast(),
                 );
             }
+            let wid_ref =
+                macos_cgevent::CFDictionaryGetValue(dict, macos_cgevent::kCGWindowNumber.cast())
+                    as macos_cgevent::CFNumberRef;
+            let mut wid_raw: i64 = 0;
+            if !wid_ref.is_null() {
+                let _ = macos_cgevent::CFNumberGetValue(
+                    wid_ref,
+                    macos_cgevent::K_CF_NUMBER_SINT64_TYPE,
+                    (&mut wid_raw as *mut i64).cast(),
+                );
+            }
             let alpha_ref =
                 macos_cgevent::CFDictionaryGetValue(dict, macos_cgevent::kCGWindowAlpha.cast())
                     as macos_cgevent::CFNumberRef;
@@ -11790,6 +12783,12 @@ fn query_macos_on_screen_windows() -> Result<Vec<WindowBoundsEntry>, String> {
                 macos_cgevent::CFDictionaryGetValue(dict, macos_cgevent::kCGWindowOwnerName.cast())
                     as macos_cgevent::CFStringRef;
             let owner_name = cfstring_to_rust(owner_ref).unwrap_or_default();
+            let title_ref =
+                macos_cgevent::CFDictionaryGetValue(dict, macos_cgevent::kCGWindowName.cast())
+                    as macos_cgevent::CFStringRef;
+            let window_title = cfstring_to_rust(title_ref)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let bounds_ref =
                 macos_cgevent::CFDictionaryGetValue(dict, macos_cgevent::kCGWindowBounds.cast())
                     as macos_cgevent::CFDictionaryRef;
@@ -11799,20 +12798,1041 @@ fn query_macos_on_screen_windows() -> Result<Vec<WindowBoundsEntry>, String> {
             {
                 continue;
             }
-            out.push(WindowBoundsEntry {
-                layer,
-                pid,
-                owner_name,
-                x: rect.origin.x,
-                y: rect.origin.y,
-                width: rect.size.width,
-                height: rect.size.height,
-                alpha,
+            out.push(MacosWindowDetail {
+                bounds: WindowBoundsEntry {
+                    layer,
+                    pid,
+                    owner_name,
+                    x: rect.origin.x,
+                    y: rect.origin.y,
+                    width: rect.size.width,
+                    height: rect.size.height,
+                    alpha,
+                },
+                window_id: u32::try_from(wid_raw).unwrap_or(0),
+                window_title,
             });
         }
-        macos_cgevent::CFRelease(arr);
     }
     Ok(out)
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_on_screen_windows() -> Result<Vec<WindowBoundsEntry>, String> {
+    Ok(query_macos_on_screen_window_details()?
+        .into_iter()
+        .map(|d| d.bounds)
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_proc_path(pid: i64) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; 4096];
+    let rc = unsafe { macos_cgevent::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if rc <= 0 {
+        return None;
+    }
+    let len = (rc as usize).min(buf.len());
+    String::from_utf8(buf[..len].to_vec()).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_bundle_id_for_pid(pid: i64) -> Option<String> {
+    static BUNDLE_ID_CACHE: OnceLock<std::sync::Mutex<HashMap<(i64, String), Option<String>>>> =
+        OnceLock::new();
+    let exe_path = macos_proc_path(pid)?;
+    let cache = BUNDLE_ID_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&(pid, exe_path.clone())) {
+            return hit.clone();
+        }
+    }
+    let mut app_dir: Option<PathBuf> = None;
+    let mut cur = Path::new(&exe_path).parent();
+    while let Some(dir) = cur {
+        if dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with(".app"))
+        {
+            app_dir = Some(dir.to_path_buf());
+            break;
+        }
+        cur = dir.parent();
+    }
+    let bundle_id = app_dir.and_then(|dir| {
+        let dir_str = dir.to_str()?;
+        let url = unsafe {
+            CfOwned::from_retained(macos_cgevent::CFURLCreateFromFileSystemRepresentation(
+                macos_cgevent::kCFAllocatorDefault,
+                dir_str.as_ptr(),
+                dir_str.len() as isize,
+                1,
+            ))
+        }?;
+        let bundle = unsafe {
+            CfOwned::from_retained(macos_cgevent::CFBundleCreate(
+                macos_cgevent::kCFAllocatorDefault,
+                url.as_ptr(),
+            ))
+        }?;
+        unsafe {
+            let id_ref = macos_cgevent::CFBundleGetIdentifier(bundle.as_ptr());
+            cfstring_to_rust(id_ref)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        }
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert((pid, exe_path), bundle_id.clone());
+    }
+    bundle_id
+}
+
+#[cfg(target_os = "macos")]
+fn select_front_macos_window_detail(details: &[MacosWindowDetail]) -> Option<&MacosWindowDetail> {
+    details.iter().find(|d| {
+        d.bounds.layer == 0
+            && d.bounds.alpha > 0.01
+            && d.bounds.width > 0.0
+            && d.bounds.height > 0.0
+            && !d.bounds.owner_name.trim().is_empty()
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_cgwindow_foreground_live() -> Option<ForegroundContext> {
+    let details = query_macos_on_screen_window_details().ok()?;
+    let front = select_front_macos_window_detail(&details)?;
+    let app_id = resolve_macos_bundle_id_for_pid(front.bounds.pid);
+    Some(ForegroundContext {
+        app: Some(front.bounds.owner_name.trim().to_string()),
+        app_id,
+        window_title: front.window_title.clone(),
+        window_id: (front.window_id > 0).then_some(front.window_id),
+        pid: (front.bounds.pid > 0).then_some(front.bounds.pid),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn format_macos_cgwindow_list_apps_live() -> Option<String> {
+    let details = query_macos_on_screen_window_details().ok()?;
+    let mut lines = Vec::new();
+    let mut seen_pids = HashSet::new();
+    let mut marked_front = false;
+    for d in details {
+        if d.bounds.layer != 0
+            || d.bounds.alpha <= 0.01
+            || d.bounds.width <= 0.0
+            || d.bounds.height <= 0.0
+        {
+            continue;
+        }
+        let owner = d.bounds.owner_name.trim();
+        if owner.is_empty() {
+            continue;
+        }
+        if d.bounds.pid > 0 && !seen_pids.insert(d.bounds.pid) {
+            continue;
+        }
+        let bid = resolve_macos_bundle_id_for_pid(d.bounds.pid);
+        let mut meta = Vec::new();
+        if !marked_front {
+            meta.push("frontmost".to_string());
+            marked_front = true;
+        } else {
+            meta.push("running".to_string());
+        }
+        if d.bounds.pid > 0 {
+            meta.push(format!("pid={}", d.bounds.pid));
+        }
+        if d.window_id > 0 {
+            meta.push(format!("wid={}", d.window_id));
+        }
+        if let Some(title) = d.window_title.as_deref() {
+            let clean = title.replace(['\r', '\n'], " ");
+            meta.push(format!("window={clean}"));
+        }
+        let left = match bid {
+            Some(b) => format!("{owner} \u{2014} {b}"),
+            None => owner.to_string(),
+        };
+        lines.push(format!("{left} ({})", meta.join(", ")));
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct CachedMacosAxElement {
+    el: CfOwned,
+}
+
+enum ElementTreeSnapshot {
+    #[cfg(target_os = "macos")]
+    MacosInProcess {
+        pid: i64,
+        proc_path: Option<String>,
+        generation: u64,
+        elements: Vec<CachedMacosAxElement>,
+    },
+    #[cfg(target_os = "macos")]
+    AideskServer {
+        pid: i64,
+        generation: u64,
+        len: usize,
+    },
+    #[cfg(windows)]
+    WindowsUia {
+        pid: u32,
+        generation: u64,
+        len: usize,
+    },
+    #[cfg(test)]
+    TestNative {
+        pid: i64,
+        generation: u64,
+        len: usize,
+    },
+    OcuMcp,
+}
+
+#[derive(Default)]
+struct NativeElementSnapshotStore {
+    next_generation: u64,
+    snapshots: HashMap<(String, String), ElementTreeSnapshot>,
+}
+
+impl NativeElementSnapshotStore {
+    fn normalize_app_key(app: &str) -> String {
+        let trimmed = app.trim().to_ascii_lowercase();
+        trimmed.strip_suffix(".app").unwrap_or(&trimmed).to_string()
+    }
+
+    fn alloc_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.saturating_add(1);
+        self.next_generation
+    }
+
+    fn mark_ocu(&mut self, owner_key: &str, app: &str) {
+        let key = (owner_key.to_string(), Self::normalize_app_key(app));
+        self.snapshots.insert(key, ElementTreeSnapshot::OcuMcp);
+    }
+
+    fn set_snapshot(&mut self, owner_key: &str, app: &str, snap: ElementTreeSnapshot) {
+        let key = (owner_key.to_string(), Self::normalize_app_key(app));
+        self.snapshots.insert(key, snap);
+    }
+
+    fn get(&self, owner_key: &str, app: &str) -> Option<&ElementTreeSnapshot> {
+        self.snapshots
+            .get(&(owner_key.to_string(), Self::normalize_app_key(app)))
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct NativeAxTreeCapture {
+    app: String,
+    pid: i64,
+    proc_path: Option<String>,
+    window_title: Option<String>,
+    text: String,
+    truncated: bool,
+    elements: Vec<CachedMacosAxElement>,
+}
+
+#[cfg(target_os = "macos")]
+enum NativeAxRunError {
+    Fallback(String),
+    Fatal { error: String, timed_out: bool, cancelled: bool },
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn ax_copy_attr_owned(el: macos_cgevent::AXUIElementRef, attr_name: &str) -> Option<CfOwned> {
+    let key = cf_string(attr_name)?;
+    let mut val: macos_cgevent::CFTypeRef = std::ptr::null();
+    let rc = macos_cgevent::AXUIElementCopyAttributeValue(el, key.as_ptr(), &mut val);
+    if rc == macos_cgevent::K_AX_ERROR_SUCCESS {
+        CfOwned::from_retained(val)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn cf_extract_string(val: *const std::ffi::c_void, max_chars: usize) -> Option<String> {
+    if val.is_null() {
+        return None;
+    }
+    let tid = macos_cgevent::CFGetTypeID(val);
+    if tid == macos_cgevent::CFStringGetTypeID() {
+        let s = cfstring_to_rust(val)?;
+        let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() {
+            return None;
+        }
+        let clipped: String = clean.chars().take(max_chars).collect();
+        if clean.chars().count() > max_chars {
+            Some(format!("{clipped}..."))
+        } else {
+            Some(clipped)
+        }
+    } else if tid == macos_cgevent::CFNumberGetTypeID() {
+        let mut n: i64 = 0;
+        if macos_cgevent::CFNumberGetValue(
+            val,
+            macos_cgevent::K_CF_NUMBER_SINT64_TYPE,
+            (&mut n as *mut i64).cast(),
+        ) {
+            Some(n.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn ax_extract_frame(
+    pos_val: *const std::ffi::c_void,
+    size_val: *const std::ffi::c_void,
+) -> Option<(f64, f64, f64, f64)> {
+    if pos_val.is_null() || size_val.is_null() {
+        return None;
+    }
+    let ax_tid = macos_cgevent::AXValueGetTypeID();
+    if macos_cgevent::CFGetTypeID(pos_val) != ax_tid
+        || macos_cgevent::CFGetTypeID(size_val) != ax_tid
+    {
+        return None;
+    }
+    let mut pt = macos_cgevent::CGPoint::default();
+    let mut sz = macos_cgevent::CGSize::default();
+    if !macos_cgevent::AXValueGetValue(
+        pos_val,
+        macos_cgevent::K_AX_VALUE_TYPE_CGPOINT,
+        (&mut pt as *mut macos_cgevent::CGPoint).cast(),
+    ) || !macos_cgevent::AXValueGetValue(
+        size_val,
+        macos_cgevent::K_AX_VALUE_TYPE_CGSIZE,
+        (&mut sz as *mut macos_cgevent::CGSize).cast(),
+    ) {
+        return None;
+    }
+    if pt.x.is_finite() && pt.y.is_finite() && sz.width.is_finite() && sz.height.is_finite() {
+        Some((pt.x, pt.y, sz.width, sz.height))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_short_ax_role(raw: Option<&str>) -> String {
+    match raw {
+        Some(r) if !r.is_empty() => {
+            if let Some(rest) = r.strip_prefix("AX") {
+                let mut chars = rest.chars();
+                if let Some(first) = chars.next() {
+                    return format!("{}{}", first.to_ascii_lowercase(), chars.as_str());
+                }
+            }
+            r.to_string()
+        }
+        _ => "element".to_string(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_native_ax_tree_blocking(
+    req_app: Option<&str>,
+    max_nodes: usize,
+    max_depth: usize,
+    deadline: Instant,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> Result<NativeAxTreeCapture, NativeAxRunError> {
+    if unsafe { macos_cgevent::AXIsProcessTrusted() == 0 } {
+        return Err(NativeAxRunError::Fallback("macos_ax_untrusted".to_string()));
+    }
+    if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(NativeAxRunError::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        });
+    }
+    if Instant::now() >= deadline {
+        return Err(NativeAxRunError::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        });
+    }
+
+    let details = query_macos_on_screen_window_details().map_err(NativeAxRunError::Fallback)?;
+    let (resolved_app, pid, win_title_fallback) = match req_app.map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            let front = select_front_macos_window_detail(&details)
+                .ok_or_else(|| NativeAxRunError::Fallback("window_not_found".to_string()))?;
+            (front.bounds.owner_name.trim().to_string(), front.bounds.pid, front.window_title.clone())
+        }
+        Some(target) => {
+            if let Some(win) = details.iter().find(|d| {
+                d.bounds.layer == 0
+                    && d.bounds.width > 0.0
+                    && d.bounds.height > 0.0
+                    && d.bounds.pid > 0
+                    && app_name_matches_owner(&d.bounds.owner_name, target)
+            }) {
+                (win.bounds.owner_name.trim().to_string(), win.bounds.pid, win.window_title.clone())
+            } else if target.contains('.') {
+                let Some(bpid) = resolve_macos_bundle_pid(target) else {
+                    return Err(NativeAxRunError::Fallback("window_not_found".to_string()));
+                };
+                let title = details
+                    .iter()
+                    .find(|d| d.bounds.pid == bpid && d.window_title.is_some())
+                    .and_then(|d| d.window_title.clone());
+                let name = details
+                    .iter()
+                    .find(|d| d.bounds.pid == bpid && !d.bounds.owner_name.trim().is_empty())
+                    .map(|d| d.bounds.owner_name.trim().to_string())
+                    .unwrap_or_else(|| target.to_string());
+                (name, bpid, title)
+            } else {
+                return Err(NativeAxRunError::Fallback("window_not_found".to_string()));
+            }
+        }
+    };
+    if pid <= 0 {
+        return Err(NativeAxRunError::Fallback("window_not_found".to_string()));
+    }
+    let proc_path = macos_proc_path(pid);
+
+    let app_ax = unsafe {
+        CfOwned::from_retained(macos_cgevent::AXUIElementCreateApplication(pid as libc::pid_t))
+    }
+    .ok_or_else(|| NativeAxRunError::Fallback("ax_app_create_failed".to_string()))?;
+
+    let rem_secs = remaining_until(deadline).as_secs_f32().clamp(0.1, 1.5);
+    unsafe {
+        macos_cgevent::AXUIElementSetMessagingTimeout(app_ax.as_ptr(), rem_secs);
+    }
+
+    let focused_win = unsafe { ax_copy_attr_owned(app_ax.as_ptr(), "AXFocusedWindow") };
+    let main_win = if focused_win.is_none() {
+        unsafe { ax_copy_attr_owned(app_ax.as_ptr(), "AXMainWindow") }
+    } else {
+        None
+    };
+    let all_windows = unsafe { ax_copy_attr_owned(app_ax.as_ptr(), "AXWindows") };
+    let focused_el = unsafe { ax_copy_attr_owned(app_ax.as_ptr(), "AXFocusedUIElement") };
+
+    let mut roots: Vec<CfOwned> = Vec::new();
+    let push_unique_cf = |list: &mut Vec<CfOwned>, item: CfOwned| {
+        let already = list
+            .iter()
+            .any(|existing| unsafe { macos_cgevent::CFEqual(existing.as_ptr(), item.as_ptr()) != 0 });
+        if !already {
+            list.push(item);
+        }
+    };
+    if let Some(w) = focused_win {
+        push_unique_cf(&mut roots, w);
+    }
+    if let Some(w) = main_win {
+        push_unique_cf(&mut roots, w);
+    }
+    if let Some(wins) = all_windows {
+        unsafe {
+            if macos_cgevent::CFGetTypeID(wins.as_ptr()) == macos_cgevent::CFArrayGetTypeID() {
+                let count = macos_cgevent::CFArrayGetCount(wins.as_ptr());
+                for i in 0..count {
+                    let elem = macos_cgevent::CFArrayGetValueAtIndex(wins.as_ptr(), i);
+                    if let Some(owned) = CfOwned::from_borrowed(elem) {
+                        push_unique_cf(&mut roots, owned);
+                    }
+                }
+            }
+        }
+    }
+    if roots.is_empty() {
+        roots.push(app_ax.clone());
+    }
+
+    let win_title = roots
+        .first()
+        .and_then(|r| unsafe {
+            let t = ax_copy_attr_owned(r.as_ptr(), "AXTitle")?;
+            cf_extract_string(t.as_ptr(), 160)
+        })
+        .or(win_title_fallback);
+
+    const AX_ATTRS: [&str; 9] = [
+        "AXRole",
+        "AXTitle",
+        "AXDescription",
+        "AXValue",
+        "AXIdentifier",
+        "AXEnabled",
+        "AXPosition",
+        "AXSize",
+        "AXChildren",
+    ];
+    let attr_strings: Vec<CfOwned> = AX_ATTRS
+        .iter()
+        .filter_map(|name| cf_string(name))
+        .collect();
+    if attr_strings.len() != AX_ATTRS.len() {
+        return Err(NativeAxRunError::Fallback("cf_attr_alloc_failed".to_string()));
+    }
+    let attr_ptrs: Vec<*const std::ffi::c_void> = attr_strings.iter().map(|s| s.as_ptr()).collect();
+    let attrs_array = unsafe {
+        CfOwned::from_retained(macos_cgevent::CFArrayCreate(
+            macos_cgevent::kCFAllocatorDefault,
+            attr_ptrs.as_ptr(),
+            attr_ptrs.len() as isize,
+            &macos_cgevent::kCFTypeArrayCallBacks as *const _ as *const std::ffi::c_void,
+        ))
+    }
+    .ok_or_else(|| NativeAxRunError::Fallback("cf_array_alloc_failed".to_string()))?;
+
+    let mut visited: HashMap<usize, Vec<CfOwned>> = HashMap::new();
+    let mut mark_visited = |el: &CfOwned| -> bool {
+        let h = unsafe { macos_cgevent::CFHash(el.as_ptr()) };
+        let bucket = visited.entry(h).or_default();
+        if bucket
+            .iter()
+            .any(|x| unsafe { macos_cgevent::CFEqual(x.as_ptr(), el.as_ptr()) != 0 })
+        {
+            false
+        } else {
+            bucket.push(el.clone());
+            true
+        }
+    };
+
+    let mut queue: VecDeque<(CfOwned, usize)> = VecDeque::new();
+    for r in roots {
+        if mark_visited(&r) {
+            queue.push_back((r, 0));
+        }
+    }
+
+    let mut captured: Vec<CachedMacosAxElement> = Vec::new();
+    let mut node_lines: Vec<String> = Vec::new();
+    let mut total_line_bytes: usize = 0;
+    let mut omitted_count: usize = 0;
+    let mut focused_idx: Option<usize> = None;
+    let max_budget_bytes = COMPUTER_USE_MAX_TEXT_BYTES.saturating_sub(256);
+
+    while let Some((el, depth)) = queue.pop_front() {
+        if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(NativeAxRunError::Fatal {
+                error: "authority_revoked".to_string(),
+                timed_out: false,
+                cancelled: true,
+            });
+        }
+        if Instant::now() >= deadline {
+            if captured.is_empty() {
+                return Err(NativeAxRunError::Fatal {
+                    error: "deadline_exceeded".to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                });
+            }
+            omitted_count += 1 + queue.len();
+            break;
+        }
+        if captured.len() >= max_nodes {
+            omitted_count += 1 + queue.len();
+            break;
+        }
+
+        let mut raw_values: macos_cgevent::CFArrayRef = std::ptr::null();
+        let ax_err = unsafe {
+            macos_cgevent::AXUIElementCopyMultipleAttributeValues(
+                el.as_ptr(),
+                attrs_array.as_ptr(),
+                0,
+                &mut raw_values,
+            )
+        };
+        if ax_err == macos_cgevent::K_AX_ERROR_API_DISABLED {
+            return Err(NativeAxRunError::Fallback("macos_ax_untrusted".to_string()));
+        }
+        if ax_err != macos_cgevent::K_AX_ERROR_SUCCESS || raw_values.is_null() {
+            continue;
+        }
+        let values_arr = unsafe { CfOwned::from_retained(raw_values) };
+        let Some(values_arr) = values_arr else {
+            continue;
+        };
+
+        let val_count = unsafe { macos_cgevent::CFArrayGetCount(values_arr.as_ptr()) };
+        let safe_val = |idx: usize| -> *const std::ffi::c_void {
+            if (idx as isize) >= val_count {
+                return std::ptr::null();
+            }
+            let ptr = unsafe { macos_cgevent::CFArrayGetValueAtIndex(values_arr.as_ptr(), idx as isize) };
+            if ptr.is_null() {
+                return std::ptr::null();
+            }
+            unsafe {
+                if macos_cgevent::CFGetTypeID(ptr) == macos_cgevent::AXValueGetTypeID()
+                    && macos_cgevent::AXValueGetType(ptr) == macos_cgevent::K_AX_VALUE_AX_ERROR_TYPE
+                {
+                    return std::ptr::null();
+                }
+            }
+            ptr
+        };
+
+        if let Some(ref fel) = focused_el {
+            if focused_idx.is_none()
+                && unsafe { macos_cgevent::CFEqual(el.as_ptr(), fel.as_ptr()) != 0 }
+            {
+                focused_idx = Some(captured.len());
+            }
+        }
+
+        let role_str = unsafe { cf_extract_string(safe_val(0), 64) };
+        let role = macos_short_ax_role(role_str.as_deref());
+        let title = unsafe { cf_extract_string(safe_val(1), 100) };
+        let desc = unsafe { cf_extract_string(safe_val(2), 100) };
+        let value = unsafe { cf_extract_string(safe_val(3), 80) };
+        let ident = unsafe { cf_extract_string(safe_val(4), 64) };
+        let enabled_ptr = safe_val(5);
+        let disabled = !enabled_ptr.is_null()
+            && unsafe {
+                macos_cgevent::CFGetTypeID(enabled_ptr) == macos_cgevent::CFBooleanGetTypeID()
+                    && macos_cgevent::CFBooleanGetValue(enabled_ptr) == 0
+            };
+        let frame = unsafe { ax_extract_frame(safe_val(6), safe_val(7)) };
+
+        let mut line = format!("[{}] {role}", captured.len());
+        if let Some(ref t) = title {
+            line.push_str(&format!(" \"{t}\""));
+        }
+        if let Some(ref d) = desc {
+            if title.as_deref() != Some(d.as_str()) {
+                line.push_str(&format!(" desc=\"{d}\""));
+            }
+        }
+        if let Some(ref v) = value {
+            line.push_str(&format!(" val=\"{v}\""));
+        }
+        if let Some(ref id_s) = ident {
+            line.push_str(&format!(" id=\"{id_s}\""));
+        }
+        if disabled {
+            line.push_str(" disabled");
+        }
+        if let Some((x, y, w, h)) = frame {
+            line.push_str(&format!(" ({:.0},{:.0} {:.0}x{:.0})", x, y, w, h));
+        }
+
+        let line_bytes = line.len() + 1;
+        if total_line_bytes + line_bytes > max_budget_bytes {
+            omitted_count += 1 + queue.len();
+            break;
+        }
+        total_line_bytes += line_bytes;
+        captured.push(CachedMacosAxElement { el: el.clone() });
+        node_lines.push(line);
+
+        let children_ptr = safe_val(8);
+        if !children_ptr.is_null()
+            && unsafe { macos_cgevent::CFGetTypeID(children_ptr) == macos_cgevent::CFArrayGetTypeID() }
+        {
+            let child_count = unsafe { macos_cgevent::CFArrayGetCount(children_ptr) };
+            if child_count > 0 {
+                if depth >= max_depth {
+                    omitted_count += child_count as usize;
+                } else {
+                    for ci in 0..child_count {
+                        let cptr = unsafe { macos_cgevent::CFArrayGetValueAtIndex(children_ptr, ci) };
+                        if let Some(c_owned) = unsafe { CfOwned::from_borrowed(cptr) } {
+                            if mark_visited(&c_owned) {
+                                queue.push_back((c_owned, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out_lines = Vec::with_capacity(node_lines.len() + 4);
+    out_lines.push(format!("App: {resolved_app} (pid {pid})"));
+    if let Some(ref wt) = win_title {
+        out_lines.push(format!("Window: \"{wt}\""));
+    }
+    if let Some(fidx) = focused_idx {
+        if let Some(fline) = node_lines.get(fidx) {
+            out_lines.push(format!("Focused: {fline}"));
+        }
+    }
+    out_lines.extend(node_lines);
+    let truncated = omitted_count > 0;
+    if truncated {
+        out_lines.push(format!("truncated: {omitted_count} nodes omitted"));
+    }
+
+    Ok(NativeAxTreeCapture {
+        app: resolved_app,
+        pid,
+        proc_path,
+        window_title: win_title,
+        text: out_lines.join("\n"),
+        truncated,
+        elements: captured,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_native_element_action_blocking(
+    el: &CfOwned,
+    expected_pid: i64,
+    expected_proc_path: Option<&str>,
+    action: &str,
+    set_value: Option<&str>,
+) -> Result<Option<(f64, f64)>, String> {
+    if unsafe { macos_cgevent::AXIsProcessTrusted() == 0 } {
+        return Err("macos_ax_untrusted".to_string());
+    }
+    if let Some(exp_path) = expected_proc_path {
+        let cur_path = macos_proc_path(expected_pid);
+        if cur_path.as_deref() != Some(exp_path) {
+            return Err("element_index_stale:process_changed".to_string());
+        }
+    }
+    unsafe {
+        macos_cgevent::AXUIElementSetMessagingTimeout(el.as_ptr(), 1.5);
+        if ax_copy_attr_owned(el.as_ptr(), "AXRole").is_none() {
+            return Err("element_index_stale:element_invalid".to_string());
+        }
+        match action {
+            "click" | "perform_secondary_action" => {
+                let ax_action = if action == "perform_secondary_action" {
+                    "AXShowMenu"
+                } else {
+                    "AXPress"
+                };
+                if let Some(act_str) = cf_string(ax_action) {
+                    if macos_cgevent::AXUIElementPerformAction(el.as_ptr(), act_str.as_ptr())
+                        == macos_cgevent::K_AX_ERROR_SUCCESS
+                    {
+                        return Ok(None);
+                    }
+                }
+                let pos = ax_copy_attr_owned(el.as_ptr(), "AXPosition")
+                    .ok_or_else(|| "ax_frame_unavailable".to_string())?;
+                let size = ax_copy_attr_owned(el.as_ptr(), "AXSize")
+                    .ok_or_else(|| "ax_frame_unavailable".to_string())?;
+                let (x, y, w, h) = ax_extract_frame(pos.as_ptr(), size.as_ptr())
+                    .filter(|(_, _, w, h)| *w > 0.0 && *h > 0.0)
+                    .ok_or_else(|| "ax_frame_unavailable".to_string())?;
+                let cx = x + w * 0.5;
+                let cy = y + h * 0.5;
+                let src = MacosCgSourceGuard(macos_cgevent::CGEventSourceCreate(
+                    macos_cgevent::K_CG_EVENT_SOURCE_STATE_PRIVATE,
+                ));
+                let secondary = action == "perform_secondary_action";
+                let pt = macos_cgevent::CGPoint { x: cx, y: cy };
+                let (down_t, up_t, btn) = if secondary {
+                    (
+                        macos_cgevent::K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                        macos_cgevent::K_CG_EVENT_RIGHT_MOUSE_UP,
+                        macos_cgevent::K_CG_MOUSE_BUTTON_RIGHT,
+                    )
+                } else {
+                    (
+                        macos_cgevent::K_CG_EVENT_LEFT_MOUSE_DOWN,
+                        macos_cgevent::K_CG_EVENT_LEFT_MOUSE_UP,
+                        macos_cgevent::K_CG_MOUSE_BUTTON_LEFT,
+                    )
+                };
+                let down = macos_cgevent::CGEventCreateMouseEvent(src.0, down_t, pt, btn);
+                let up = macos_cgevent::CGEventCreateMouseEvent(src.0, up_t, pt, btn);
+                if down.is_null() || up.is_null() {
+                    if !down.is_null() {
+                        macos_cgevent::CFRelease(down.cast());
+                    }
+                    if !up.is_null() {
+                        macos_cgevent::CFRelease(up.cast());
+                    }
+                    return Err("macos_cgevent_mouse_create_failed".to_string());
+                }
+                macos_cgevent::CGEventPost(macos_cgevent::K_CG_HID_EVENT_TAP, down);
+                macos_cgevent::CGEventPost(macos_cgevent::K_CG_HID_EVENT_TAP, up);
+                macos_cgevent::CFRelease(down.cast());
+                macos_cgevent::CFRelease(up.cast());
+                Ok(None)
+            }
+            "set_value" => {
+                let text = set_value.ok_or_else(|| "invalid_set_value_args".to_string())?;
+                let attr = cf_string("AXValue").ok_or_else(|| "cf_attr_alloc_failed".to_string())?;
+                let mut settable: u8 = 0;
+                if macos_cgevent::AXUIElementIsAttributeSettable(
+                    el.as_ptr(),
+                    attr.as_ptr(),
+                    &mut settable,
+                ) != macos_cgevent::K_AX_ERROR_SUCCESS
+                    || settable == 0
+                {
+                    return Err("ax_value_not_settable".to_string());
+                }
+                let val_cf = cf_string(text).ok_or_else(|| "cf_value_alloc_failed".to_string())?;
+                let rc = macos_cgevent::AXUIElementSetAttributeValue(
+                    el.as_ptr(),
+                    attr.as_ptr(),
+                    val_cf.as_ptr(),
+                );
+                if rc == macos_cgevent::K_AX_ERROR_SUCCESS {
+                    Ok(None)
+                } else {
+                    Err("ax_set_value_failed".to_string())
+                }
+            }
+            "element_frame" => {
+                let pos = ax_copy_attr_owned(el.as_ptr(), "AXPosition")
+                    .ok_or_else(|| "ax_frame_unavailable".to_string())?;
+                let size = ax_copy_attr_owned(el.as_ptr(), "AXSize")
+                    .ok_or_else(|| "ax_frame_unavailable".to_string())?;
+                let (x, y, w, h) = ax_extract_frame(pos.as_ptr(), size.as_ptr())
+                    .filter(|(_, _, w, h)| *w > 0.0 && *h > 0.0)
+                    .ok_or_else(|| "ax_frame_unavailable".to_string())?;
+                Ok(Some((x + w * 0.5, y + h * 0.5)))
+            }
+            _ => Err("unsupported_element_action".to_string()),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct AideskCuClientState {
+    client: Option<AideskCuServerClient>,
+    unsupported_signature: Option<(PathBuf, u64, u64)>,
+}
+
+#[cfg(target_os = "macos")]
+struct AideskCuServerClient {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    next_id: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AideskCuServerClient {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl AideskCuServerClient {
+    fn binary_signature(path: &Path) -> Option<(PathBuf, u64, u64)> {
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Some((path.to_path_buf(), mtime, meta.len()))
+    }
+
+    async fn request_with_state(
+        slot: &Arc<Mutex<AideskCuClientState>>,
+        binary: &Path,
+        payload: Map<String, Value>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Value, String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        if !is_macos_aidesk_ocu_binary(binary) {
+            return Err("not_aidesk_binary".to_string());
+        }
+        let mut guard = ComputerUseManager::acquire_mutex_with_deadline(
+            slot,
+            deadline,
+            cancel_rx,
+            "aidesk_cu_lock_timeout",
+        )
+        .await
+        .map_err(|(_, m)| m)?;
+        let sig = Self::binary_signature(binary);
+        if guard.unsupported_signature.is_some() && guard.unsupported_signature == sig {
+            return Err("aidesk_cu_server_unsupported".to_string());
+        }
+        let dead = guard
+            .client
+            .as_mut()
+            .is_some_and(|c| c.child.try_wait().ok().flatten().is_some());
+        if dead {
+            guard.client = None;
+        }
+        if guard.client.is_none() {
+            let spawn_res = Self::start(binary, deadline, cancel_rx).await;
+            match spawn_res {
+                Ok(client) => {
+                    guard.unsupported_signature = None;
+                    guard.client = Some(client);
+                }
+                Err(code) => {
+                    if code == "aidesk_cu_server_unsupported" {
+                        guard.unsupported_signature = sig;
+                    }
+                    return Err(code);
+                }
+            }
+        }
+        let client = guard.client.as_mut().unwrap();
+        let req_id = client.next_id;
+        client.next_id = client.next_id.saturating_add(1);
+        let mut body = payload;
+        body.insert("id".to_string(), json!(req_id));
+        let mut line = serde_json::to_string(&Value::Object(body))
+            .map_err(|_| "aidesk_cu_serialize_failed".to_string())?;
+        line.push('\n');
+        let wr = tokio::select! {
+            _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+            res = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                async {
+                    client.stdin.write_all(line.as_bytes()).await?;
+                    client.stdin.flush().await
+                },
+            ) => res,
+        };
+        if !matches!(wr, Ok(Ok(()))) {
+            guard.client = None;
+            return Err("aidesk_cu_write_failed".to_string());
+        }
+        let mut resp_line = String::new();
+        loop {
+            resp_line.clear();
+            let rr = tokio::select! {
+                _ = wait_cancel_changed(cancel_rx) => {
+                    guard.client = None;
+                    return Err("authority_revoked".to_string());
+                }
+                res = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    client.stdout.read_line(&mut resp_line),
+                ) => res,
+            };
+            match rr {
+                Ok(Ok(0)) | Ok(Err(_)) => {
+                    guard.client = None;
+                    return Err("aidesk_cu_eof".to_string());
+                }
+                Ok(Ok(_)) => {
+                    let Ok(val) = serde_json::from_str::<Value>(resp_line.trim()) else {
+                        continue;
+                    };
+                    if val.get("id").and_then(|v| v.as_u64()) != Some(req_id) {
+                        continue;
+                    }
+                    return Ok(val);
+                }
+                Err(_) => {
+                    guard.client = None;
+                    return Err("deadline_exceeded".to_string());
+                }
+            }
+        }
+    }
+
+    async fn start(
+        binary: &Path,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Self, String> {
+        use tokio::io::AsyncBufReadExt;
+        let Ok(identity) = resolve_macos_execution_identity().await else {
+            return Err("macos_identity_unavailable".to_string());
+        };
+        let target = match identity {
+            MacosExecutionIdentity::RootAqua(aqua) => MacosOcuSpawnTarget::RootAqua {
+                uid: aqua.uid,
+                name: aqua.name,
+                home: aqua.home,
+                temp_dir: aqua.temp_dir,
+            },
+            MacosExecutionIdentity::NonRootCurrentUser => MacosOcuSpawnTarget::NonRootCurrentUser,
+        };
+        let trampoline = resolve_accessible_disclaimed_trampoline(binary, &target);
+        let (prog, prog_args) = build_macos_disclaimed_spawn_command_spec(
+            &target,
+            binary,
+            &["--aidesk-cu-server".to_string()],
+            trampoline.as_deref(),
+        );
+        let mut cmd = tokio::process::Command::new(prog);
+        cmd.args(prog_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| "aidesk_cu_spawn_failed".to_string())?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "aidesk_cu_stdin_missing".to_string())?;
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| "aidesk_cu_stdout_missing".to_string())?;
+        let mut stdout = tokio::io::BufReader::new(stdout_pipe);
+        let mut ready_line = String::new();
+        let rr = tokio::select! {
+            _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+            res = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                stdout.read_line(&mut ready_line),
+            ) => res,
+        };
+        match rr {
+            Ok(Ok(n)) if n > 0 => {
+                let parsed: Option<Value> = serde_json::from_str(ready_line.trim()).ok();
+                if parsed.and_then(|v| v.get("ready").and_then(|r| r.as_bool())) == Some(true) {
+                    Ok(Self {
+                        child,
+                        stdin,
+                        stdout,
+                        next_id: 1,
+                    })
+                } else {
+                    let _ = child.start_kill();
+                    Err("aidesk_cu_server_unsupported".to_string())
+                }
+            }
+            Ok(Ok(_)) | Ok(Err(_)) => {
+                let _ = child.start_kill();
+                Err("aidesk_cu_server_unsupported".to_string())
+            }
+            Err(_) => {
+                let _ = child.start_kill();
+                Err("deadline_exceeded".to_string())
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -12447,6 +14467,8 @@ public static class ImcodesWinFastInput {
   [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT Point);
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLengthW(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
   [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, [In] INPUT[] pInputs, int cbSize);
   const uint GA_ROOT = 2;
   const uint INPUT_MOUSE = 0;
@@ -12466,6 +14488,44 @@ public static class ImcodesWinFastInput {
     public string code;
     public bool partial;
     public bool timedOut;
+  }
+  public class ForegroundResult {
+    public bool ok;
+    public string code;
+    public string appB64;
+    public string titleB64;
+    public long windowId;
+    public uint pid;
+  }
+  public static ForegroundResult QueryForeground() {
+    IntPtr hwnd = GetForegroundWindow();
+    if (hwnd == IntPtr.Zero) {
+      return new ForegroundResult { ok = true, code = "", appB64 = "", titleB64 = "", windowId = 0, pid = 0 };
+    }
+    uint pid = 0;
+    GetWindowThreadProcessId(hwnd, out pid);
+    string appName = "";
+    if (pid != 0) {
+      try {
+        Process proc = Process.GetProcessById((int)pid);
+        if (proc != null && !string.IsNullOrEmpty(proc.ProcessName)) appName = proc.ProcessName;
+      } catch {}
+    }
+    string title = "";
+    int len = GetWindowTextLengthW(hwnd);
+    if (len > 0) {
+      var sb = new System.Text.StringBuilder(len + 2);
+      int got = GetWindowTextW(hwnd, sb, sb.Capacity);
+      if (got > 0) title = sb.ToString(0, got);
+    }
+    return new ForegroundResult {
+      ok = true,
+      code = "",
+      appB64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(appName ?? "")),
+      titleB64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(title ?? "")),
+      windowId = hwnd.ToInt64(),
+      pid = pid
+    };
   }
   static FastResult MakeErr(string code, bool partial, bool timedOut) {
     return new FastResult { ok = false, code = code ?? "", partial = partial, timedOut = timedOut };
@@ -12622,6 +14682,223 @@ public static class ImcodesWinFastInput {
 '@
 Add-Type -TypeDefinition $src
 try { [void][ImcodesWinFastInput]::SetProcessDpiAwareness(2) } catch {}
+$script:uiaReady = $false
+try {
+  Add-Type -AssemblyName UIAutomationClient
+  Add-Type -AssemblyName UIAutomationTypes
+  $uiaSrc = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Text;
+using System.Windows;
+using System.Windows.Automation;
+public static class ImcodesWinUia {
+  class NodeItem {
+    public AutomationElement El;
+    public int Depth;
+  }
+  class SnapshotEntry {
+    public long Generation;
+    public int Pid;
+    public List<AutomationElement> Elements;
+  }
+  public class TreeResult {
+    public bool ok;
+    public string code;
+    public bool timedOut;
+    public string appB64;
+    public string titleB64;
+    public int pid;
+    public long generation;
+    public int count;
+    public bool truncated;
+    public string textB64;
+  }
+  public class ActionResult {
+    public bool ok;
+    public string code;
+    public double x;
+    public double y;
+  }
+  static long _nextGen = 0;
+  static readonly List<SnapshotEntry> _snapshots = new List<SnapshotEntry>();
+  static string Sanitize(string raw, int maxLen) {
+    if (string.IsNullOrEmpty(raw)) return "";
+    string single = raw.Replace("\r", " ").Replace("\n", " ").Trim();
+    if (single.Length == 0) return "";
+    if (single.Length > maxLen) return single.Substring(0, maxLen) + "...";
+    return single;
+  }
+  static string ShortRole(ControlType ct) {
+    if (ct == null || string.IsNullOrEmpty(ct.ProgrammaticName)) return "element";
+    string name = ct.ProgrammaticName;
+    int dot = name.LastIndexOf('.');
+    return dot >= 0 ? name.Substring(dot + 1).ToLowerInvariant() : name.ToLowerInvariant();
+  }
+  public static TreeResult ReadTree(IntPtr hwnd, string appName, int maxNodes, int maxDepth, int timeoutMs) {
+    if (hwnd == IntPtr.Zero) return new TreeResult { ok = false, code = "window_not_found" };
+    Stopwatch sw = Stopwatch.StartNew();
+    AutomationElement root = null;
+    try { root = AutomationElement.FromHandle(hwnd); } catch { root = null; }
+    if (root == null) return new TreeResult { ok = false, code = "uia_root_unavailable" };
+    int pid = 0;
+    try { pid = root.Current.ProcessId; } catch { pid = 0; }
+    string winTitle = "";
+    try { winTitle = Sanitize(root.Current.Name, 160); } catch { winTitle = ""; }
+    var walker = TreeWalker.ControlViewWalker;
+    var queue = new Queue<NodeItem>();
+    queue.Enqueue(new NodeItem { El = root, Depth = 0 });
+    var captured = new List<AutomationElement>();
+    var lines = new List<string>();
+    int omitted = 0;
+    int totalBytes = 0;
+    int limitBytes = 256 * 1024 - 256;
+    bool timedOut = false;
+    while (queue.Count > 0) {
+      if (timeoutMs > 0 && sw.ElapsedMilliseconds >= timeoutMs) {
+        timedOut = true;
+        omitted += queue.Count;
+        break;
+      }
+      if (captured.Count >= maxNodes) {
+        omitted += queue.Count;
+        break;
+      }
+      NodeItem item = queue.Dequeue();
+      AutomationElement el = item.El;
+      string role = "element";
+      string title = "";
+      string autoId = "";
+      bool disabled = false;
+      string frameStr = "";
+      string valStr = "";
+      try {
+        role = ShortRole(el.Current.ControlType);
+        title = Sanitize(el.Current.Name, 100);
+        autoId = Sanitize(el.Current.AutomationId, 64);
+        disabled = !el.Current.IsEnabled;
+        Rect rc = el.Current.BoundingRectangle;
+        if (!rc.IsEmpty && !double.IsInfinity(rc.Width) && !double.IsInfinity(rc.Height)) {
+          frameStr = string.Format(" ({0:0},{1:0} {2:0}x{3:0})", rc.Left, rc.Top, rc.Width, rc.Height);
+        }
+      } catch {
+        continue;
+      }
+      try {
+        object vpObj = null;
+        if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj)) {
+          ValuePattern vp = vpObj as ValuePattern;
+          if (vp != null) valStr = Sanitize(vp.Current.Value, 80);
+        }
+      } catch {}
+      var sb = new StringBuilder();
+      sb.Append("[").Append(captured.Count).Append("] ").Append(role);
+      if (title.Length > 0) sb.Append(" \"").Append(title).Append("\"");
+      if (valStr.Length > 0) sb.Append(" val=\"").Append(valStr).Append("\"");
+      if (autoId.Length > 0) sb.Append(" id=\"").Append(autoId).Append("\"");
+      if (disabled) sb.Append(" disabled");
+      if (frameStr.Length > 0) sb.Append(frameStr);
+      string line = sb.ToString();
+      int lb = Encoding.UTF8.GetByteCount(line) + 1;
+      if (totalBytes + lb > limitBytes) {
+        omitted += 1 + queue.Count;
+        break;
+      }
+      totalBytes += lb;
+      captured.Add(el);
+      lines.Add(line);
+      try {
+        AutomationElement child = walker.GetFirstChild(el);
+        int childCount = 0;
+        while (child != null) {
+          if (item.Depth >= maxDepth) {
+            omitted++;
+          } else {
+            queue.Enqueue(new NodeItem { El = child, Depth = item.Depth + 1 });
+          }
+          childCount++;
+          if (childCount >= maxNodes * 2) break;
+          child = walker.GetNextSibling(child);
+        }
+      } catch {}
+    }
+    if (timedOut && captured.Count == 0) {
+      return new TreeResult { ok = false, code = "deadline_exceeded", timedOut = true };
+    }
+    _nextGen++;
+    if (_snapshots.Count >= 8) _snapshots.RemoveAt(0);
+    _snapshots.Add(new SnapshotEntry { Generation = _nextGen, Pid = pid, Elements = captured });
+    var outLines = new List<string>();
+    outLines.Add(string.Format("App: {0} (pid {1})", string.IsNullOrEmpty(appName) ? "Unknown" : appName, pid));
+    if (winTitle.Length > 0) outLines.Add("Window: \"" + winTitle + "\"");
+    outLines.AddRange(lines);
+    if (omitted > 0) outLines.Add("truncated: " + omitted + " nodes omitted");
+    string joined = string.Join("\n", outLines.ToArray());
+    return new TreeResult {
+      ok = true,
+      code = "",
+      timedOut = false,
+      appB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(appName ?? "")),
+      titleB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(winTitle ?? "")),
+      pid = pid,
+      generation = _nextGen,
+      count = captured.Count,
+      truncated = omitted > 0,
+      textB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(joined))
+    };
+  }
+  public static ActionResult ElementAction(string action, long generation, int pid, int index, string value) {
+    SnapshotEntry snap = null;
+    for (int i = _snapshots.Count - 1; i >= 0; i--) {
+      if (_snapshots[i].Generation == generation) { snap = _snapshots[i]; break; }
+    }
+    if (snap == null) return new ActionResult { ok = false, code = "element_index_stale:missing_snapshot" };
+    if (snap.Pid != pid) return new ActionResult { ok = false, code = "element_index_stale:process_changed" };
+    if (index < 0 || index >= snap.Elements.Count) return new ActionResult { ok = false, code = "element_index_out_of_range" };
+    AutomationElement el = snap.Elements[index];
+    try {
+      int curPid = el.Current.ProcessId;
+      if (pid > 0 && curPid != pid) return new ActionResult { ok = false, code = "element_index_stale:process_changed" };
+    } catch {
+      return new ActionResult { ok = false, code = "element_index_stale:element_invalid" };
+    }
+    if (action == "set_value") {
+      try {
+        object vpObj = null;
+        if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj)) return new ActionResult { ok = false, code = "uia_value_not_settable" };
+        ValuePattern vp = vpObj as ValuePattern;
+        if (vp == null || vp.Current.IsReadOnly) return new ActionResult { ok = false, code = "uia_value_not_settable" };
+        vp.SetValue(value ?? "");
+        return new ActionResult { ok = true, code = "" };
+      } catch (Exception ex) {
+        return new ActionResult { ok = false, code = "uia_set_value_failed:" + ex.Message };
+      }
+    }
+    if (action == "click") {
+      try {
+        object ipObj = null;
+        if (el.TryGetCurrentPattern(InvokePattern.Pattern, out ipObj) && ipObj is InvokePattern) {
+          ((InvokePattern)ipObj).Invoke();
+          return new ActionResult { ok = true, code = "" };
+        }
+      } catch {}
+    }
+    try {
+      Rect rc = el.Current.BoundingRectangle;
+      if (rc.IsEmpty || rc.Width <= 0 || rc.Height <= 0) return new ActionResult { ok = false, code = "uia_frame_unavailable" };
+      return new ActionResult { ok = true, code = "use_frame", x = rc.Left + rc.Width * 0.5, y = rc.Top + rc.Height * 0.5 };
+    } catch {
+      return new ActionResult { ok = false, code = "uia_frame_unavailable" };
+    }
+  }
+}
+'@
+  Add-Type -TypeDefinition $uiaSrc -ReferencedAssemblies @('UIAutomationClient', 'UIAutomationTypes', 'WindowsBase')
+  $script:uiaReady = $true
+} catch {
+  $script:uiaReady = $false
+}
 [Console]::Out.WriteLine('{"ready":true}')
 while (($line = [Console]::In.ReadLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -12630,6 +14907,50 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     $payload = $line | ConvertFrom-Json
     $id = [int]$payload.id
     $reqTimeoutMs = if ($null -ne $payload.timeoutMs) { [int]$payload.timeoutMs } else { 0 }
+    if ([string]$payload.action -eq 'queryForeground') {
+      $fg = [ImcodesWinFastInput]::QueryForeground()
+      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$fg.ok; code = [string]$fg.code; appB64 = [string]$fg.appB64; titleB64 = [string]$fg.titleB64; windowId = [long]$fg.windowId; pid = [uint32]$fg.pid } | ConvertTo-Json -Compress))
+      continue
+    }
+    if ([string]$payload.action -eq 'uiaTree') {
+      if (-not $script:uiaReady) {
+        [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_uia_unavailable' } | ConvertTo-Json -Compress))
+        continue
+      }
+      $targetApp = if ($null -ne $payload.app) { [string]$payload.app } else { '' }
+      $hwnd = [IntPtr]::Zero
+      $resolvedName = $targetApp
+      if ([string]::IsNullOrWhiteSpace($targetApp)) {
+        $hwnd = [ImcodesWinFastInput]::GetForegroundWindow()
+        if ($hwnd -ne [IntPtr]::Zero) {
+          $fg = [ImcodesWinFastInput]::QueryForeground()
+          $resolvedName = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$fg.appB64))
+        }
+      } else {
+        $processName = [System.IO.Path]::GetFileNameWithoutExtension($targetApp)
+        $windows = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
+        $p = $windows | Where-Object { $_.ProcessName -ieq $processName } | Select-Object -First 1
+        if ($null -eq $p) { $p = $windows | Where-Object { $_.MainWindowTitle -like "*$targetApp*" } | Select-Object -First 1 }
+        if ($null -ne $p) { $hwnd = $p.MainWindowHandle; $resolvedName = $p.ProcessName }
+      }
+      $mn = if ($null -ne $payload.maxNodes) { [int]$payload.maxNodes } else { 200 }
+      $md = if ($null -ne $payload.maxDepth) { [int]$payload.maxDepth } else { 20 }
+      $tr = [ImcodesWinUia]::ReadTree($hwnd, $resolvedName, $mn, $md, $reqTimeoutMs)
+      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$tr.ok; code = [string]$tr.code; timedOut = [bool]$tr.timedOut; appB64 = [string]$tr.appB64; titleB64 = [string]$tr.titleB64; pid = [int]$tr.pid; generation = [long]$tr.generation; count = [int]$tr.count; truncated = [bool]$tr.truncated; textB64 = [string]$tr.textB64 } | ConvertTo-Json -Compress))
+      continue
+    }
+    if ([string]$payload.action -eq 'uiaElementAction') {
+      if (-not $script:uiaReady) {
+        [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_uia_unavailable' } | ConvertTo-Json -Compress))
+        continue
+      }
+      $valStr = if ($null -ne $payload.valueB64 -and -not [string]::IsNullOrEmpty([string]$payload.valueB64)) {
+        [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$payload.valueB64))
+      } else { '' }
+      $ar = [ImcodesWinUia]::ElementAction([string]$payload.elementAction, [long]$payload.generation, [int]$payload.pid, [int]$payload.elementIndex, $valStr)
+      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$ar.ok; code = [string]$ar.code; x = [double]$ar.x; y = [double]$ar.y } | ConvertTo-Json -Compress))
+      continue
+    }
     if ([string]$payload.action -eq 'typeText') {
       $bytes = [Convert]::FromBase64String([string]$payload.textB64)
       $decoded = [System.Text.Encoding]::UTF8.GetString($bytes)
@@ -12807,6 +15128,115 @@ fn reconcile_session_bound_slot<T>(
         }
     }
     Ok(slot.take().map(|stale| stale.client))
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn decode_base64_utf8_nonempty(raw: Option<&Value>) -> Option<String> {
+    let b64 = raw?.as_str()?.trim();
+    if b64.is_empty() {
+        return None;
+    }
+    let bytes = BASE64_STANDARD.decode(b64).ok()?;
+    let decoded = String::from_utf8(bytes).ok()?;
+    let trimmed = decoded.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_fast_foreground_response(
+    trimmed: &str,
+    expected_id: u64,
+) -> Option<Result<Option<ForegroundContext>, String>> {
+    if trimmed.is_empty() || trimmed.contains("\"ready\":true") {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
+    if parsed.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
+        return None;
+    }
+    if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let code = parsed
+            .get("code")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("windows_fast_foreground_failed");
+        return Some(Err(code.to_string()));
+    }
+    let window_id = parsed
+        .get("windowId")
+        .and_then(|v| v.as_i64())
+        .and_then(|w| u32::try_from(w).ok())
+        .filter(|&w| w != 0);
+    let pid = parsed.get("pid").and_then(|v| v.as_i64()).filter(|&p| p > 0);
+    let app = decode_base64_utf8_nonempty(parsed.get("appB64"));
+    let window_title = decode_base64_utf8_nonempty(parsed.get("titleB64"));
+    if app.is_none() && window_id.is_none() && window_title.is_none() {
+        return Some(Ok(None));
+    }
+    Some(Ok(Some(ForegroundContext {
+        app,
+        app_id: None,
+        window_title,
+        window_id,
+        pid,
+    })))
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct WindowsFastUiaTreeParsed {
+    app: Option<String>,
+    pid: u32,
+    generation: u64,
+    count: usize,
+    truncated: bool,
+    text: String,
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_fast_uia_tree_response(
+    trimmed: &str,
+    expected_id: u64,
+) -> Option<Result<WindowsFastUiaTreeParsed, (String, bool)>> {
+    if trimmed.is_empty() || trimmed.contains("\"ready\":true") {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
+    if parsed.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
+        return None;
+    }
+    if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let code = parsed
+            .get("code")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("windows_uia_failed")
+            .to_string();
+        let timed_out = parsed.get("timedOut").and_then(|v| v.as_bool()) == Some(true)
+            || code == "deadline_exceeded";
+        return Some(Err((code, timed_out)));
+    }
+    let text = decode_base64_utf8_nonempty(parsed.get("textB64"))?;
+    let app = decode_base64_utf8_nonempty(parsed.get("appB64"));
+    let pid = parsed.get("pid").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u32;
+    let generation = parsed.get("generation").and_then(|v| v.as_u64()).unwrap_or(0);
+    let count = parsed.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let truncated = parsed.get("truncated").and_then(|v| v.as_bool()) == Some(true);
+    Some(Ok(WindowsFastUiaTreeParsed {
+        app,
+        pid,
+        generation,
+        count,
+        truncated,
+        text,
+    }))
 }
 
 #[cfg(any(windows, test))]
@@ -12992,12 +15422,13 @@ impl WindowsFastInputClient {
         })
     }
 
-    async fn request_with_slot(
+    async fn request_with_slot_inner(
         slot: &Arc<Mutex<Option<SessionBoundClient<Self>>>>,
         mut payload: Map<String, Value>,
+        mutating_input: bool,
         deadline: Instant,
         cancel_rx: &mut watch::Receiver<u64>,
-    ) -> DirectInputOutcome {
+    ) -> Result<(u64, String), DirectInputOutcome> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let mut guard = slot.lock().await;
         let target_sid = Self::resolve_target_session_id();
@@ -13008,7 +15439,7 @@ impl WindowsFastInputClient {
                 if let Some(stale) = guard.take() {
                     stale.client.terminate();
                 }
-                return outcome;
+                return Err(outcome);
             }
         }
         let sid = target_sid.unwrap();
@@ -13020,29 +15451,31 @@ impl WindowsFastInputClient {
                         client,
                     });
                 }
-                Err(outcome) => return outcome,
+                Err(outcome) => return Err(outcome),
             }
         }
         if Self::resolve_target_session_id() != Some(sid) {
             if let Some(stale) = guard.take() {
                 stale.client.terminate();
             }
-            return DirectInputOutcome::Fallback("windows_session_changed_before_write".to_string());
+            return Err(DirectInputOutcome::Fallback(
+                "windows_session_changed_before_write".to_string(),
+            ));
         }
         if cancel_rx.has_changed().unwrap_or(false) {
-            return DirectInputOutcome::Fatal {
+            return Err(DirectInputOutcome::Fatal {
                 error: "authority_revoked".to_string(),
                 timed_out: false,
                 cancelled: true,
-            };
+            });
         }
         let rem_ms = remaining_until(deadline).as_millis() as u64;
         if rem_ms == 0 {
-            return DirectInputOutcome::Fatal {
+            return Err(DirectInputOutcome::Fatal {
                 error: "deadline_exceeded".to_string(),
                 timed_out: true,
                 cancelled: false,
-            };
+            });
         }
         let client = &mut guard.as_mut().unwrap().client;
         let id = client.next_id;
@@ -13050,7 +15483,9 @@ impl WindowsFastInputClient {
         payload.insert("id".to_string(), json!(id));
         payload.insert("timeoutMs".to_string(), json!(rem_ms));
         let Ok(mut line) = serde_json::to_string(&Value::Object(payload)) else {
-            return DirectInputOutcome::Fallback("windows_fast_input_serialize_failed".to_string());
+            return Err(DirectInputOutcome::Fallback(
+                "windows_fast_input_serialize_failed".to_string(),
+            ));
         };
         line.push('\n');
 
@@ -13059,11 +15494,11 @@ impl WindowsFastInputClient {
                 if let Some(c) = guard.take() {
                     c.client.terminate();
                 }
-                return DirectInputOutcome::Fatal {
+                return Err(DirectInputOutcome::Fatal {
                     error: "authority_revoked".to_string(),
                     timed_out: false,
                     cancelled: true,
-                };
+                });
             }
             res = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
@@ -13079,17 +15514,19 @@ impl WindowsFastInputClient {
                 if let Some(c) = guard.take() {
                     c.client.terminate();
                 }
-                return DirectInputOutcome::Fallback("windows_fast_input_stdin_write_failed".to_string());
+                return Err(DirectInputOutcome::Fallback(
+                    "windows_fast_input_stdin_write_failed".to_string(),
+                ));
             }
             Err(_) => {
                 if let Some(c) = guard.take() {
                     c.client.terminate();
                 }
-                return DirectInputOutcome::Fatal {
+                return Err(DirectInputOutcome::Fatal {
                     error: "deadline_exceeded".to_string(),
                     timed_out: true,
                     cancelled: false,
-                };
+                });
             }
         }
 
@@ -13101,11 +15538,15 @@ impl WindowsFastInputClient {
                     if let Some(c) = guard.take() {
                         c.client.terminate();
                     }
-                    return DirectInputOutcome::Fatal {
-                        error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    return Err(DirectInputOutcome::Fatal {
+                        error: if mutating_input {
+                            DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                        } else {
+                            "authority_revoked".to_string()
+                        },
                         timed_out: false,
                         cancelled: true,
-                    };
+                    });
                 }
                 res = tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
@@ -13117,29 +15558,56 @@ impl WindowsFastInputClient {
                     if let Some(c) = guard.take() {
                         c.client.terminate();
                     }
-                    return DirectInputOutcome::Fatal {
-                        error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
-                        timed_out: false,
-                        cancelled: false,
-                    };
+                    if mutating_input {
+                        return Err(DirectInputOutcome::Fatal {
+                            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                            timed_out: false,
+                            cancelled: false,
+                        });
+                    }
+                    return Err(DirectInputOutcome::Fallback(
+                        "windows_fast_read_eof".to_string(),
+                    ));
                 }
                 Ok(Ok(_)) => {
-                    let Some(outcome) = parse_windows_fast_input_response(resp_line.trim(), id) else {
-                        continue;
-                    };
-                    return outcome;
+                    let trimmed = resp_line.trim();
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                        if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                            return Ok((id, trimmed.to_string()));
+                        }
+                    }
                 }
                 Err(_) => {
                     if let Some(c) = guard.take() {
                         c.client.terminate();
                     }
-                    return DirectInputOutcome::Fatal {
-                        error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    if mutating_input {
+                        return Err(DirectInputOutcome::Fatal {
+                            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                            timed_out: true,
+                            cancelled: false,
+                        });
+                    }
+                    return Err(DirectInputOutcome::Fatal {
+                        error: "deadline_exceeded".to_string(),
                         timed_out: true,
                         cancelled: false,
-                    };
+                    });
                 }
             }
+        }
+    }
+
+    async fn request_with_slot(
+        slot: &Arc<Mutex<Option<SessionBoundClient<Self>>>>,
+        payload: Map<String, Value>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> DirectInputOutcome {
+        match Self::request_with_slot_inner(slot, payload, true, deadline, cancel_rx).await {
+            Ok((id, line)) => parse_windows_fast_input_response(&line, id)
+                .unwrap_or_else(|| DirectInputOutcome::Fallback("windows_fast_input_failed".to_string())),
+            Err(outcome) => outcome,
         }
     }
 
@@ -14137,6 +16605,155 @@ impl OcuCallTestHookGuard {
 impl Drop for OcuCallTestHookGuard {
     fn drop(&mut self) {
         *ocu_call_test_hook_slot().lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct TestNativeAxOutput {
+    app: String,
+    pid: i64,
+    text: String,
+    truncated: bool,
+    element_count: usize,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+enum TestNativeAxResult {
+    Ok(TestNativeAxOutput),
+    Fallback(String),
+    Fatal { error: String, timed_out: bool },
+}
+
+#[cfg(test)]
+type MacosCgWindowFgTestFn = Arc<dyn Fn() -> Option<ForegroundContext> + Send + Sync>;
+#[cfg(test)]
+type MacosCgWindowListAppsTestFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+#[cfg(test)]
+type WindowsFgTestFn = Arc<dyn Fn() -> Result<Option<ForegroundContext>, String> + Send + Sync>;
+#[cfg(test)]
+type MacosNativeAxTestFn = Arc<dyn Fn(Option<&str>, usize, usize) -> TestNativeAxResult + Send + Sync>;
+#[cfg(test)]
+type MacosNativeElemActionTestFn = Arc<
+    dyn Fn(i64, u64, usize, &str, Option<&str>) -> Result<Option<(f64, f64)>, String> + Send + Sync,
+>;
+
+#[cfg(test)]
+static TEST_MACOS_CGWINDOW_FG_HOOK: OnceLock<std::sync::Mutex<Option<MacosCgWindowFgTestFn>>> =
+    OnceLock::new();
+#[cfg(test)]
+static TEST_MACOS_CGWINDOW_LIST_HOOK: OnceLock<std::sync::Mutex<Option<MacosCgWindowListAppsTestFn>>> =
+    OnceLock::new();
+#[cfg(test)]
+static TEST_WINDOWS_FG_HOOK: OnceLock<std::sync::Mutex<Option<WindowsFgTestFn>>> = OnceLock::new();
+#[cfg(test)]
+static TEST_MACOS_NATIVE_AX_HOOK: OnceLock<std::sync::Mutex<Option<MacosNativeAxTestFn>>> =
+    OnceLock::new();
+#[cfg(test)]
+static TEST_MACOS_NATIVE_ELEM_ACTION_HOOK: OnceLock<
+    std::sync::Mutex<Option<MacosNativeElemActionTestFn>>,
+> = OnceLock::new();
+
+#[cfg(test)]
+fn macos_cgwindow_fg_test_hook_slot() -> &'static std::sync::Mutex<Option<MacosCgWindowFgTestFn>> {
+    TEST_MACOS_CGWINDOW_FG_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+#[cfg(test)]
+fn macos_cgwindow_list_test_hook_slot() -> &'static std::sync::Mutex<Option<MacosCgWindowListAppsTestFn>> {
+    TEST_MACOS_CGWINDOW_LIST_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+#[cfg(test)]
+fn windows_fg_test_hook_slot() -> &'static std::sync::Mutex<Option<WindowsFgTestFn>> {
+    TEST_WINDOWS_FG_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+#[cfg(test)]
+fn macos_native_ax_test_hook_slot() -> &'static std::sync::Mutex<Option<MacosNativeAxTestFn>> {
+    TEST_MACOS_NATIVE_AX_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+#[cfg(test)]
+fn macos_native_elem_action_test_hook_slot(
+) -> &'static std::sync::Mutex<Option<MacosNativeElemActionTestFn>> {
+    TEST_MACOS_NATIVE_ELEM_ACTION_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+struct MacosCgWindowFgTestHookGuard;
+#[cfg(test)]
+impl MacosCgWindowFgTestHookGuard {
+    fn install(handler: MacosCgWindowFgTestFn) -> Self {
+        *macos_cgwindow_fg_test_hook_slot().lock().unwrap() = Some(handler);
+        Self
+    }
+}
+#[cfg(test)]
+impl Drop for MacosCgWindowFgTestHookGuard {
+    fn drop(&mut self) {
+        *macos_cgwindow_fg_test_hook_slot().lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+struct MacosCgWindowListTestHookGuard;
+#[cfg(test)]
+impl MacosCgWindowListTestHookGuard {
+    fn install(handler: MacosCgWindowListAppsTestFn) -> Self {
+        *macos_cgwindow_list_test_hook_slot().lock().unwrap() = Some(handler);
+        Self
+    }
+}
+#[cfg(test)]
+impl Drop for MacosCgWindowListTestHookGuard {
+    fn drop(&mut self) {
+        *macos_cgwindow_list_test_hook_slot().lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+struct WindowsFgTestHookGuard;
+#[cfg(test)]
+impl WindowsFgTestHookGuard {
+    fn install(handler: WindowsFgTestFn) -> Self {
+        *windows_fg_test_hook_slot().lock().unwrap() = Some(handler);
+        Self
+    }
+}
+#[cfg(test)]
+impl Drop for WindowsFgTestHookGuard {
+    fn drop(&mut self) {
+        *windows_fg_test_hook_slot().lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+struct MacosNativeAxTestHookGuard;
+#[cfg(test)]
+impl MacosNativeAxTestHookGuard {
+    fn install(handler: MacosNativeAxTestFn) -> Self {
+        *macos_native_ax_test_hook_slot().lock().unwrap() = Some(handler);
+        Self
+    }
+}
+#[cfg(test)]
+impl Drop for MacosNativeAxTestHookGuard {
+    fn drop(&mut self) {
+        *macos_native_ax_test_hook_slot().lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+struct MacosNativeElemActionTestHookGuard;
+#[cfg(test)]
+impl MacosNativeElemActionTestHookGuard {
+    fn install(handler: MacosNativeElemActionTestFn) -> Self {
+        *macos_native_elem_action_test_hook_slot().lock().unwrap() = Some(handler);
+        Self
+    }
+}
+#[cfg(test)]
+impl Drop for MacosNativeElemActionTestHookGuard {
+    fn drop(&mut self) {
+        *macos_native_elem_action_test_hook_slot().lock().unwrap() = None;
     }
 }
 
@@ -16396,6 +19013,8 @@ struct ForegroundContext {
     app: Option<String>,
     app_id: Option<String>,
     window_title: Option<String>,
+    window_id: Option<u32>,
+    pid: Option<i64>,
 }
 
 fn split_status_and_window(inner: &str) -> (Vec<String>, Option<String>) {
@@ -16559,6 +19178,8 @@ fn extract_running_window_candidate(line: &str) -> Option<ForegroundContext> {
         app: Some(app),
         app_id,
         window_title: tag.window_title,
+        window_id: None,
+        pid: None,
     })
 }
 
@@ -16637,6 +19258,8 @@ fn parse_foreground_from_list_apps(text: &str) -> ForegroundContext {
                     app,
                     app_id,
                     window_title: title,
+                    window_id: None,
+                    pid: None,
                 };
             }
             if let Some(arr) = obj.get("apps").and_then(|v| v.as_array()) {
@@ -16707,6 +19330,8 @@ fn parse_foreground_from_app_array(arr: &[Value]) -> ForegroundContext {
             item,
             &["windowTitle", "window_title", "activeWindow", "window", "title"],
         ),
+        window_id: None,
+        pid: None,
     };
     for entry in arr {
         let Some(obj) = entry.as_object() else {
@@ -16735,6 +19360,8 @@ fn parse_foreground_from_app_state(text: &str) -> ForegroundContext {
                 &obj,
                 &["windowTitle", "window_title", "window", "title"],
             ),
+            window_id: None,
+            pid: None,
         };
     }
 
@@ -17025,6 +19652,8 @@ fn parse_macos_lsappinfo_foreground(text: &str) -> Option<ForegroundContext> {
         app: Some(app),
         app_id: bundle_id,
         window_title: None,
+        window_id: None,
+        pid: None,
     })
 }
 
@@ -17160,16 +19789,168 @@ async fn probe_macos_lsappinfo_foreground(
     Ok(None)
 }
 
-async fn probe_foreground_context(
+fn native_env_overridden() -> bool {
+    std::env::var("IMCODES_COMPUTER_USE_EXE")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+        || std::env::var("IMCODES_COMPUTER_USE_HELPER_DIR")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+async fn try_probe_native_foreground(
+    client_binary: &Path,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] need_window_title_str: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] native_ctx: Option<(
+        &ComputerUseManager,
+        &str,
+    )>,
+    win_fast: Option<WinFastInputSlot<'_>>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<Option<ForegroundContext>, (String, bool)> {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return Err(("authority_revoked".to_string(), false));
+    }
+    if remaining_until(deadline).is_zero() {
+        return Err(("deadline_exceeded".to_string(), false));
+    }
+    #[cfg(test)]
+    {
+        let mac_hook = macos_cgwindow_fg_test_hook_slot().lock().unwrap().clone();
+        if let Some(hook) = mac_hook {
+            return Ok(hook());
+        }
+        let win_hook = windows_fg_test_hook_slot().lock().unwrap().clone();
+        if let Some(hook) = win_hook {
+            return hook().map_err(|e| (e, false));
+        }
+        let _ = (client_binary, need_window_title_str, native_ctx, win_fast);
+        return Ok(None);
+    }
+    #[cfg(not(test))]
+    {
+        if native_env_overridden() {
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = win_fast;
+            if is_macos_disclaimed_ocu_target(client_binary) {
+                let mut ctx = probe_macos_cgwindow_foreground_live();
+                if let Some(ref mut c) = ctx {
+                    if need_window_title_str && c.window_title.is_none() {
+                        if let Some((mgr, _)) = native_ctx {
+                            if is_macos_aidesk_ocu_binary(client_binary) {
+                                let mut req = Map::new();
+                                req.insert("op".to_string(), json!("foreground"));
+                                if let Ok(val) = AideskCuServerClient::request_with_state(
+                                    &mgr.aidesk_cu_client,
+                                    client_binary,
+                                    req,
+                                    deadline,
+                                    cancel_rx,
+                                )
+                                .await
+                                {
+                                    if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                                        && val.get("found").and_then(|v| v.as_bool()) == Some(true)
+                                    {
+                                        if let Some(t) = val
+                                            .get("windowTitle")
+                                            .and_then(|v| v.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            c.window_title = Some(t.to_string());
+                                        }
+                                        if c.app_id.is_none() {
+                                            c.app_id = val
+                                                .get("appId")
+                                                .and_then(|v| v.as_str())
+                                                .map(|s| s.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(ctx);
+                }
+            }
+            return Ok(None);
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            let _ = (client_binary, need_window_title_str, native_ctx);
+            if let Some(slot) = win_fast {
+                let mut payload = Map::new();
+                payload.insert("action".to_string(), json!("queryForeground"));
+                match WindowsFastInputClient::request_with_slot_inner(
+                    slot,
+                    payload,
+                    false,
+                    deadline,
+                    cancel_rx,
+                )
+                .await
+                {
+                    Ok((id, line)) => {
+                        if let Some(Ok(maybe_ctx)) =
+                            parse_windows_fast_foreground_response(&line, id)
+                        {
+                            return Ok(maybe_ctx);
+                        }
+                    }
+                    Err(DirectInputOutcome::Fatal {
+                        error,
+                        cancelled,
+                        ..
+                    }) => {
+                        if cancelled || error == "authority_revoked" {
+                            return Err(("authority_revoked".to_string(), false));
+                        }
+                        if error == "deadline_exceeded" {
+                            return Err(("deadline_exceeded".to_string(), false));
+                        }
+                    }
+                    Err(DirectInputOutcome::Fallback(_)) | Err(DirectInputOutcome::Completed) => {}
+                }
+            }
+            return Ok(None);
+        }
+        #[cfg(not(any(target_os = "macos", all(windows, not(test)))))]
+        {
+            let _ = (client_binary, need_window_title_str, native_ctx, win_fast);
+            Ok(None)
+        }
+    }
+}
+
+async fn probe_foreground_context_with_fast(
     client: &mut OcuMcpClient,
     need_window_title: bool,
+    require_window_title_str: bool,
+    native_ctx: Option<(&ComputerUseManager, &str)>,
+    win_fast: Option<WinFastInputSlot<'_>>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<ForegroundContext, (String, bool)> {
     if remaining_until(deadline).is_zero() {
         return Err(("deadline_exceeded".to_string(), false));
     }
-    let fast_ctx = if should_use_macos_lsappinfo_foreground_probe(&client.binary) {
+    let fast_ctx = if let Some(native) = try_probe_native_foreground(
+        &client.binary,
+        require_window_title_str,
+        native_ctx,
+        win_fast,
+        deadline,
+        cancel_rx,
+    )
+    .await?
+    {
+        Some(native)
+    } else if should_use_macos_lsappinfo_foreground_probe(&client.binary) {
         probe_macos_lsappinfo_foreground(deadline, cancel_rx).await?
     } else {
         None
@@ -17196,9 +19977,14 @@ async fn probe_foreground_context(
             parse_foreground_from_list_apps(&extract_mcp_text(&list_res))
         }
     };
-    // Never treat an unverified target app as foreground; only query get_app_state for the
-    // foreground app actually reported by lsappinfo/list_apps.
-    if need_window_title && ctx.window_title.is_none() {
+    // Never treat an unverified target app as foreground; only query get_app_state when a
+    // title string is explicitly required OR both window_title and window_id are absent.
+    let need_state_for_title = if require_window_title_str {
+        need_window_title && ctx.window_title.is_none()
+    } else {
+        need_window_title && ctx.window_title.is_none() && ctx.window_id.is_none()
+    };
+    if need_state_for_title {
         if let Some(active_app) = ctx.app.as_deref() {
             if remaining_until(deadline).is_zero() {
                 return Err(("deadline_exceeded".to_string(), false));
@@ -17241,6 +20027,25 @@ async fn probe_foreground_context(
     Ok(ctx)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+async fn probe_foreground_context(
+    client: &mut OcuMcpClient,
+    need_window_title: bool,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<ForegroundContext, (String, bool)> {
+    probe_foreground_context_with_fast(
+        client,
+        need_window_title,
+        false,
+        None,
+        None,
+        deadline,
+        cancel_rx,
+    )
+    .await
+}
+
 fn check_foreground_guard(
     current: &ForegroundContext,
     baseline: Option<&ForegroundContext>,
@@ -17253,26 +20058,42 @@ fn check_foreground_guard(
         return Some("foreground_identity_unavailable:missing_app".to_string());
     };
     if stop_on_window_change {
-        let Some(cur_title) = current
+        let cur_title = current
             .window_title
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+            .filter(|s| !s.is_empty());
+        let cur_wid = current.window_id;
+        if cur_title.is_none() && cur_wid.is_none() {
             return Some("foreground_identity_unavailable:missing_window_title".to_string());
-        };
+        }
         if let Some(base) = baseline {
             if let Some(base_app) = base.app.as_deref().map(str::trim) {
                 if !cur_app.eq_ignore_ascii_case(base_app) {
                     return Some(format!("window_changed:app:expected={base_app},actual={cur_app}"));
                 }
             }
-            if let Some(base_title) = base.window_title.as_deref().map(str::trim) {
-                if cur_title != base_title {
+            if let (Some(base_wid), Some(cw)) = (base.window_id, cur_wid) {
+                if cw != base_wid {
                     return Some(format!(
-                        "window_changed:title:expected={base_title},actual={cur_title}"
+                        "window_changed:window_id:expected={base_wid},actual={cw}"
                     ));
                 }
+            }
+            if let (Some(base_title), Some(ct)) = (
+                base.window_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                cur_title,
+            ) {
+                if ct != base_title {
+                    return Some(format!(
+                        "window_changed:title:expected={base_title},actual={ct}"
+                    ));
+                }
+            } else if base.window_id.is_none() && cur_title.is_none() {
+                return Some("foreground_identity_unavailable:missing_window_title".to_string());
             }
         }
     }
@@ -17421,6 +20242,8 @@ async fn probe_and_guard_action_batch_backend(
     expected_app: Option<&str>,
     step_target_app: Option<&str>,
     expected_window_title: Option<&str>,
+    native_ctx: Option<(&ComputerUseManager, &str)>,
+    win_fast: Option<WinFastInputSlot<'_>>,
     baseline: &mut Option<ForegroundContext>,
     latest_ctx: &mut ForegroundContext,
     deadline: Instant,
@@ -17429,7 +20252,17 @@ async fn probe_and_guard_action_batch_backend(
     // Returns Err((reason, timed_out, cancelled, client_broken))
     match backend {
         ActionBatchBackend::Desktop(client) => {
-            match probe_foreground_context(client, need_window_title, deadline, cancel_rx).await {
+            match probe_foreground_context_with_fast(
+                client,
+                need_window_title,
+                expected_window_title.is_some(),
+                native_ctx,
+                win_fast,
+                deadline,
+                cancel_rx,
+            )
+            .await
+            {
                 Ok(current_ctx) => {
                     *latest_ctx = current_ctx.clone();
                     if let Some(reason) = check_foreground_guard(
@@ -17482,6 +20315,8 @@ async fn probe_and_guard_action_batch_backend(
                         app: Some(app),
                         app_id: None,
                         window_title,
+                        window_id: None,
+                        pid: None,
                     };
                     *latest_ctx = current_ctx.clone();
                     if let Some(reason) = check_foreground_guard(
@@ -17516,7 +20351,7 @@ async fn run_ocu_action_batch(
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<(ComputerUseResultPayload, bool), String> {
-    run_ocu_action_batch_with_user(backend, args, None, None, deadline, cancel_rx).await
+    run_ocu_action_batch_with_user(backend, args, None, None, None, deadline, cancel_rx).await
 }
 
 async fn run_ocu_action_batch_with_user(
@@ -17524,6 +20359,7 @@ async fn run_ocu_action_batch_with_user(
     args: &Map<String, Value>,
     bound_user: Option<&str>,
     win_fast: Option<WinFastInputSlot<'_>>,
+    native_ctx: Option<(&ComputerUseManager, &str)>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<(ComputerUseResultPayload, bool), String> {
@@ -17664,6 +20500,8 @@ async fn run_ocu_action_batch_with_user(
                 expected_app,
                 step_target_app,
                 expected_window_title,
+                native_ctx,
+                win_fast,
                 &mut baseline,
                 &mut latest_ctx,
                 deadline,
@@ -17765,65 +20603,114 @@ async fn run_ocu_action_batch_with_user(
                 // Err((detail, error_code, needs_app_state_refresh, timed_out, cancelled, mark_client_broken_on_give_up))
                 ActionBatchBackend::Desktop(client) => {
                     let mut kb_cancel = cancel_rx.clone();
-                    let direct_outcome: Option<DirectInputOutcome> = if step_tool == "type_text" {
-                        Some(try_direct_keyboard_type_text(&step_args, bound_user, win_fast, deadline, &mut kb_cancel).await)
-                    } else if step_tool == "click" {
-                        Some(try_direct_coordinate_click(&step_args, bound_user, win_fast, deadline, &mut kb_cancel).await)
-                    } else {
-                        None
-                    };
-                    match direct_outcome {
-                        Some(DirectInputOutcome::Completed) => None,
-                        Some(DirectInputOutcome::Fatal { error, timed_out, cancelled }) => {
-                            let code = if error == DIRECT_INPUT_PARTIAL_DELIVERY_ERROR {
-                                Some(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR)
-                            } else if cancelled {
-                                Some("authority_revoked")
-                            } else if timed_out {
-                                Some("deadline_exceeded")
-                            } else {
-                                None
-                            };
-                            Some((error, code, false, timed_out, cancelled, cancelled))
-                        }
-                        _ => {
-                            let helper_tool = helper_tool_name(step_tool);
-                            let forwarded = forwarded_ocu_args(step_tool, &step_args);
-                            let step_call_res: Result<Value, String> = tokio::select! {
-                                res = client.request(
-                                    "tools/call",
-                                    json!({ "name": helper_tool, "arguments": forwarded }),
+                    let mut batch_effective_step_args = step_args.clone();
+                    let mut elem_action_fatal: Option<(String, bool, bool)> = None;
+                    let mut elem_action_done = false;
+                    if matches!(
+                        step_tool,
+                        "click" | "set_value" | "perform_secondary_action" | "scroll"
+                    ) && matches!(step_args.get("element_index"), Some(v) if !v.is_null())
+                    {
+                        if let Some((mgr, ok_key)) = native_ctx {
+                            match mgr
+                                .try_fast_element_index_action(
+                                    ok_key,
+                                    step_tool,
+                                    &step_args,
+                                    win_fast,
                                     deadline,
-                                ) => res,
-                                _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
-                            };
-                            match step_call_res {
-                                Err(err) if err == "authority_revoked" => {
-                                    Some(("authority_revoked".to_string(), Some("authority_revoked"), false, false, true, true))
+                                    &mut kb_cancel,
+                                )
+                                .await
+                            {
+                                Some(Ok(FastElementActionResult::Completed)) => {
+                                    elem_action_done = true;
                                 }
-                                Err(err) => {
-                                    // Preserve completedSteps so callers know 0..idx succeeded before transport/step error.
-                                    let broken = !err.starts_with("window_changed")
-                                        && !err.starts_with("unexpected_")
-                                        && !err.starts_with("foreground_");
-                                    let to = err.contains("timeout") || remaining_until(deadline).is_zero();
-                                    Some((err, None, false, to, false, broken))
+                                Some(Ok(FastElementActionResult::RewriteScroll { x, y })) => {
+                                    batch_effective_step_args.remove("element_index");
+                                    batch_effective_step_args.insert("x".to_string(), json!(x));
+                                    batch_effective_step_args.insert("y".to_string(), json!(y));
                                 }
-                                Ok(step_res) => {
-                                    if step_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
-                                        let err_detail = extract_mcp_text(&step_res);
-                                        let detail = if err_detail.trim().is_empty() {
-                                            "step_failed".to_string()
+                                Some(Err((err, to))) => {
+                                    elem_action_fatal =
+                                        Some((err.clone(), to, err == "authority_revoked"));
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    if let Some((error, timed_out, is_canc)) = elem_action_fatal {
+                        let code = if is_canc {
+                            Some("authority_revoked")
+                        } else if timed_out {
+                            Some("deadline_exceeded")
+                        } else {
+                            None
+                        };
+                        Some((error, code, false, timed_out, is_canc, is_canc))
+                    } else if elem_action_done {
+                        None
+                    } else {
+                        let direct_outcome: Option<DirectInputOutcome> = if step_tool == "type_text" {
+                            Some(try_direct_keyboard_type_text(&batch_effective_step_args, bound_user, win_fast, deadline, &mut kb_cancel).await)
+                        } else if step_tool == "click" {
+                            Some(try_direct_coordinate_click(&batch_effective_step_args, bound_user, win_fast, deadline, &mut kb_cancel).await)
+                        } else {
+                            None
+                        };
+                        match direct_outcome {
+                            Some(DirectInputOutcome::Completed) => None,
+                            Some(DirectInputOutcome::Fatal { error, timed_out, cancelled }) => {
+                                let code = if error == DIRECT_INPUT_PARTIAL_DELIVERY_ERROR {
+                                    Some(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR)
+                                } else if cancelled {
+                                    Some("authority_revoked")
+                                } else if timed_out {
+                                    Some("deadline_exceeded")
+                                } else {
+                                    None
+                                };
+                                Some((error, code, false, timed_out, cancelled, cancelled))
+                            }
+                            _ => {
+                                let helper_tool = helper_tool_name(step_tool);
+                                let forwarded = forwarded_ocu_args(step_tool, &batch_effective_step_args);
+                                let step_call_res: Result<Value, String> = tokio::select! {
+                                    res = client.request(
+                                        "tools/call",
+                                        json!({ "name": helper_tool, "arguments": forwarded }),
+                                        deadline,
+                                    ) => res,
+                                    _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
+                                };
+                                match step_call_res {
+                                    Err(err) if err == "authority_revoked" => {
+                                        Some(("authority_revoked".to_string(), Some("authority_revoked"), false, false, true, true))
+                                    }
+                                    Err(err) => {
+                                        // Preserve completedSteps so callers know 0..idx succeeded before transport/step error.
+                                        let broken = !err.starts_with("window_changed")
+                                            && !err.starts_with("unexpected_")
+                                            && !err.starts_with("foreground_");
+                                        let to = err.contains("timeout") || remaining_until(deadline).is_zero();
+                                        Some((err, None, false, to, false, broken))
+                                    }
+                                    Ok(step_res) => {
+                                        if step_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                                            let err_detail = extract_mcp_text(&step_res);
+                                            let detail = if err_detail.trim().is_empty() {
+                                                "step_failed".to_string()
+                                            } else {
+                                                err_detail.trim().chars().take(160).collect::<String>()
+                                            };
+                                            let needs_refresh = is_action_tool(step_tool)
+                                                && optional_nonempty_str(&batch_effective_step_args, "app").is_some()
+                                                && is_no_app_state_error(&step_res);
+                                            let code = if needs_refresh { Some("no_app_state") } else { None };
+                                            Some((detail, code, needs_refresh, false, false, false))
                                         } else {
-                                            err_detail.trim().chars().take(160).collect::<String>()
-                                        };
-                                        let needs_refresh = is_action_tool(step_tool)
-                                            && optional_nonempty_str(&step_args, "app").is_some()
-                                            && is_no_app_state_error(&step_res);
-                                        let code = if needs_refresh { Some("no_app_state") } else { None };
-                                        Some((detail, code, needs_refresh, false, false, false))
-                                    } else {
-                                        None
+                                            None
+                                        }
                                     }
                                 }
                             }
@@ -17976,7 +20863,11 @@ async fn run_ocu_action_batch_with_user(
                                         failed_step_index = Some(idx);
                                         break;
                                     }
-                                    Ok(_) => {}
+                                    Ok(_) => {
+                                        if let Some((mgr, ok_key)) = native_ctx {
+                                            mgr.mark_ocu_app_state(ok_key, Some(app_name)).await;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -17991,6 +20882,8 @@ async fn run_ocu_action_batch_with_user(
                                 expected_app,
                                 step_target_app,
                                 expected_window_title,
+                                native_ctx,
+                                win_fast,
                                 &mut baseline,
                                 &mut latest_ctx,
                                 deadline,
@@ -18063,7 +20956,17 @@ async fn run_ocu_action_batch_with_user(
                 if (!stopped_early || latest_ctx.app.is_none())
                     && remaining_until(deadline) > Duration::from_millis(150)
                 {
-                    match probe_foreground_context(client, false, deadline, cancel_rx).await {
+                    match probe_foreground_context_with_fast(
+                        client,
+                        false,
+                        false,
+                        native_ctx,
+                        win_fast,
+                        deadline,
+                        cancel_rx,
+                    )
+                    .await
+                    {
                         Ok(post_ctx) if post_ctx.app.is_some() => {
                             latest_ctx.app = post_ctx.app;
                             if post_ctx.app_id.is_some() {
@@ -18085,7 +20988,42 @@ async fn run_ocu_action_batch_with_user(
                         _ => {}
                     }
                 }
-                if !cancelled && !client_broken && remaining_until(deadline) > Duration::from_millis(100) {
+                let mut handled_fast_post_state = false;
+                if return_state_after != "snapshot"
+                    && !cancelled
+                    && !client_broken
+                    && remaining_until(deadline) > Duration::from_millis(100)
+                {
+                    if let Some((mgr, ok_key)) = native_ctx {
+                        let target_app = latest_ctx.app.as_deref().or(batch_app);
+                        let mut trail_args = args.clone();
+                        if let Some(app_name) = target_app {
+                            trail_args.insert("app".to_string(), json!(app_name));
+                        }
+                        if let Ok(Some(state_payload)) = mgr
+                            .try_fast_app_state(ok_key, &trail_args, win_fast, deadline, cancel_rx)
+                            .await
+                        {
+                            let parsed_post = parse_foreground_from_app_state(
+                                &extract_mcp_text(&json!({ "content": state_payload.content })),
+                            );
+                            if parsed_post.app.is_some() {
+                                latest_ctx.app = parsed_post.app;
+                            }
+                            if parsed_post.window_title.is_some() {
+                                latest_ctx.window_title = parsed_post.window_title;
+                            }
+                            state_truncated |= state_payload.truncated;
+                            extra_content = state_payload.content;
+                            handled_fast_post_state = true;
+                        }
+                    }
+                }
+                if !handled_fast_post_state
+                    && !cancelled
+                    && !client_broken
+                    && remaining_until(deadline) > Duration::from_millis(100)
+                {
                     let target_app = latest_ctx.app.as_deref().or(batch_app);
                     let state_res = tokio::select! {
                         res = fetch_trailing_app_state(client, target_app, args, deadline) => Ok(res),
@@ -18093,6 +21031,9 @@ async fn run_ocu_action_batch_with_user(
                     };
                     match state_res {
                         Ok(Ok(raw_state)) => {
+                            if let Some((mgr, ok_key)) = native_ctx {
+                                mgr.mark_ocu_app_state(ok_key, target_app).await;
+                            }
                             if latest_ctx.window_title.is_none() || !stopped_early {
                                 let parsed_post = parse_foreground_from_app_state(&extract_mcp_text(&raw_state));
                                 if parsed_post.app.is_some() {
@@ -28565,6 +31506,7 @@ done
                 "correlationId": "corr_rust_tight_probe",
                 "tool": "action_batch",
                 "arguments": {
+                    "stopOnWindowChange": true,
                     "returnStateAfter": "none",
                     "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }]
                 },
@@ -28592,6 +31534,7 @@ done
                 "tool": "action_batch",
                 "arguments": {
                     "app": "Notes",
+                    "stopOnWindowChange": true,
                     "stepDelayMs": 90,
                     "returnStateAfter": "none",
                     "steps": [
@@ -29836,6 +32779,7 @@ done
 
     #[tokio::test]
     async fn batch_safe_retries_wait_default_validation_and_kvm_execution() {
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
         // 1. Constants parity with shared/computer-use.ts
         assert_eq!(COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS, 5_000);
         assert_eq!(COMPUTER_USE_BROWSER_WAIT_MAX_MS, 10_000);
@@ -32009,26 +34953,29 @@ done
         assert!(ocu_calls.lock().unwrap().is_empty());
 
         // 3. click with smooth=true bypasses fast path & forwards to OCU with smooth stripped!
-        mgr.dispatch(
-            json!({
-                "type": "computer.use",
-                "correlationId": "corr_click_smooth_ocu",
-                "tool": "click",
-                "arguments": { "app": "LibreOffice", "x": 15, "y": 25, "smooth": true },
-                "timeoutMs": 3000
-            }),
-            out_tx.clone(),
-            auth_rx.clone(),
-        )
-        .await;
-        let res_smooth = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
-        assert_eq!(res_smooth["ok"], true, "{res_smooth}");
-        assert_eq!(click_calls.lock().unwrap().len(), 1, "smooth=true must skip direct click");
         {
-            let recorded = ocu_calls.lock().unwrap();
-            assert_eq!(recorded.len(), 1);
-            assert_eq!(recorded[0].0, "click");
-            assert!(recorded[0].1.get("smooth").is_none(), "smooth must be stripped: {:?}", recorded[0].1);
+            let _mac_plat = DirectClickPlatformOverrideGuard::install(true);
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_click_smooth_ocu",
+                    "tool": "click",
+                    "arguments": { "app": "LibreOffice", "x": 15, "y": 25, "smooth": true },
+                    "timeoutMs": 3000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let res_smooth = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(res_smooth["ok"], true, "{res_smooth}");
+            assert_eq!(click_calls.lock().unwrap().len(), 1, "smooth=true must skip direct click");
+            {
+                let recorded = ocu_calls.lock().unwrap();
+                assert_eq!(recorded.len(), 1);
+                assert_eq!(recorded[0].0, "click");
+                assert!(recorded[0].1.get("smooth").is_none(), "smooth must be stripped: {:?}", recorded[0].1);
+            }
         }
 
         // 3b. On Windows/Linux, omitted / smooth=false / smooth=true all route into direct click with smooth flag preserved!
@@ -32418,5 +35365,400 @@ done
             }),
             Ok(LinuxKeyboardBackend::Ydotool(PathBuf::from("/usr/bin/ydotool")))
         );
+    }
+
+    #[tokio::test]
+    async fn macos_cgwindow_foreground_empty_title_window_id_switch_and_fallback() {
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+        let step_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_clone = Arc::clone(&step_num);
+        let _fg_guard = MacosCgWindowFgTestHookGuard::install(Arc::new(move || {
+            let n = step_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match n {
+                0 => Some(ForegroundContext {
+                    app: Some("LibreOffice".to_string()),
+                    app_id: Some("org.libreoffice.script".to_string()),
+                    window_title: None,
+                    window_id: Some(18201),
+                    pid: Some(34573),
+                }),
+                1 => Some(ForegroundContext {
+                    app: Some("LibreOffice".to_string()),
+                    app_id: Some("org.libreoffice.script".to_string()),
+                    window_title: None,
+                    window_id: Some(18202), // Modal/dialog switched window ID with empty kCGWindowName
+                    pid: Some(34573),
+                }),
+                _ => None,
+            }
+        }));
+        let ocu_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let ocu_calls_c = Arc::clone(&ocu_calls);
+        let _ocu_guard = OcuCallTestHookGuard::install(Arc::new(move |tool: &str, _| {
+            ocu_calls_c.lock().unwrap().push(tool.to_string());
+            if tool == "list_apps" {
+                Ok(json!({ "content": [{ "type": "text", "text": "{\"activeApp\":\"Notes\",\"windowTitle\":\"Inbox\"}" }] }))
+            } else {
+                Ok(json!({ "content": [{ "type": "text", "text": "ok" }] }))
+            }
+        }));
+
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // Batch step 0 succeeds on wid=18201 (even with empty window_title!), step 1 stops on wid=18202
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_cgwindow_wid_change",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "LibreOffice",
+                    "stopOnWindowChange": true,
+                    "returnStateAfter": "none",
+                    "steps": [
+                        { "tool": "click", "arguments": { "x": 10, "y": 10 } },
+                        { "tool": "click", "arguments": { "x": 20, "y": 20 } }
+                    ]
+                },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res["ok"], false, "{res}");
+        let summary: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary["stoppedEarly"], true);
+        assert_eq!(summary["completedSteps"], 1);
+        assert!(
+            summary["stopReason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("window_changed:window_id:expected=18201,actual=18202"),
+            "{summary}"
+        );
+        // Zero get_app_state / list_apps calls fired during CGWindow foreground checks!
+        assert_eq!(ocu_calls.lock().unwrap().as_slice(), &["click"]);
+
+        // Next probe returns None from CGWindowListCopyWindowInfo -> falls back cleanly to list_apps
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_cgwindow_fallback_list",
+                "tool": "action_batch",
+                "arguments": {
+                    "expectedApp": "Notes",
+                    "stopOnWindowChange": true,
+                    "returnStateAfter": "none",
+                    "steps": [{ "tool": "click", "arguments": { "x": 10, "y": 10 } }]
+                },
+                "timeoutMs": 3000
+            }),
+            out_tx,
+            auth_rx,
+        )
+        .await;
+        let res_fb = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let summary_fb: Value = serde_json::from_str(res_fb["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary_fb["stoppedEarly"], false);
+        assert_eq!(summary_fb["completedSteps"], 1);
+        assert!(ocu_calls.lock().unwrap().contains(&"list_apps".to_string()));
+    }
+
+    #[tokio::test]
+    async fn native_ax_bounds_untrusted_fallback_and_element_index_safety() {
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+        let untrusted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let untrusted_c = Arc::clone(&untrusted);
+        let stale_pid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stale_pid_c = Arc::clone(&stale_pid);
+
+        let _ax_guard = MacosNativeAxTestHookGuard::install(Arc::new(move |app, max_nodes, max_depth| {
+            if untrusted_c.load(std::sync::atomic::Ordering::SeqCst) {
+                return TestNativeAxResult::Fallback("macos_ax_untrusted".to_string());
+            }
+            assert_eq!(app, Some("LibreOffice"));
+            assert_eq!(max_nodes, 25);
+            assert_eq!(max_depth, 8);
+            TestNativeAxResult::Ok(TestNativeAxOutput {
+                app: "LibreOffice".to_string(),
+                pid: 4100,
+                text: "App: LibreOffice (pid 4100)\nWindow: \"Calc\"\n[0] button \"Save\"\n[1] textField \"Cell\"\ntruncated: 14 nodes omitted".to_string(),
+                truncated: true,
+                element_count: 2,
+            })
+        }));
+
+        let elem_actions = Arc::new(std::sync::Mutex::new(Vec::<(i64, usize, String, Option<String>)>::new()));
+        let elem_actions_c = Arc::clone(&elem_actions);
+        let _elem_guard = MacosNativeElemActionTestHookGuard::install(Arc::new(
+            move |pid, _gen, idx, action, val| {
+                if stale_pid_c.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("element_index_stale:process_changed".to_string());
+                }
+                elem_actions_c
+                    .lock()
+                    .unwrap()
+                    .push((pid, idx, action.to_string(), val.map(str::to_string)));
+                if action == "element_frame" {
+                    Ok(Some((120.0, 240.0)))
+                } else {
+                    Ok(None)
+                }
+            },
+        ));
+
+        let ocu_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let ocu_calls_c = Arc::clone(&ocu_calls);
+        let _ocu_guard = OcuCallTestHookGuard::install(Arc::new(move |tool: &str, args: &Value| {
+            ocu_calls_c.lock().unwrap().push((tool.to_string(), args.clone()));
+            if tool == "get_app_state" {
+                Ok(json!({ "content": [{ "type": "text", "text": "App: LibreOffice\n[0] button \"OCU\"" }] }))
+            } else {
+                Ok(json!({ "content": [{ "type": "text", "text": "ocu_ok" }] }))
+            }
+        }));
+
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // 1. Untrusted (AXIsProcessTrusted == false) -> falls back cleanly to OCU MCP & element_index routes to OCU
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ax_untrusted",
+                "tool": "accessibility_tree",
+                "arguments": { "app": "LibreOffice", "maxNodes": 25, "maxDepth": 8 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let r1 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(r1["ok"], true, "{r1}");
+        assert_eq!(ocu_calls.lock().unwrap().len(), 1);
+        assert_eq!(ocu_calls.lock().unwrap()[0].0, "get_app_state");
+
+        // 2. Trusted native tree read -> fast path returns truncated: 14 nodes omitted with ZERO OCU calls
+        untrusted.store(false, std::sync::atomic::Ordering::SeqCst);
+        ocu_calls.lock().unwrap().clear();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ax_native",
+                "tool": "get_app_state",
+                "arguments": { "app": "LibreOffice", "maxNodes": 25, "maxDepth": 8 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let r2 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(r2["ok"], true, "{r2}");
+        assert_eq!(r2["truncated"], true);
+        let r2_text = r2["content"][0]["text"].as_str().unwrap();
+        assert!(r2_text.contains("truncated: 14 nodes omitted"), "{r2_text}");
+        assert!(ocu_calls.lock().unwrap().is_empty());
+
+        // 3. click / set_value / perform_secondary_action resolve from same native snapshot (never OCU!)
+        for (cid, tool, extra) in [
+            ("corr_elem_c1", "click", json!({ "app": "LibreOffice", "element_index": 0 })),
+            ("corr_elem_c2", "set_value", json!({ "app": "LibreOffice", "element_index": 1, "value": "hello" })),
+            ("corr_elem_c3", "perform_secondary_action", json!({ "app": "LibreOffice", "element_index": 0 })),
+        ] {
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": cid,
+                    "tool": tool,
+                    "arguments": extra,
+                    "timeoutMs": 3000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let rc = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(rc["ok"], true, "{rc}");
+        }
+        assert!(ocu_calls.lock().unwrap().is_empty());
+        assert_eq!(elem_actions.lock().unwrap().len(), 3);
+
+        // 4. scroll with element_index resolves element frame & forwards coordinate-only scroll (zero element_index to OCU!)
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_elem_scroll",
+                "tool": "scroll",
+                "arguments": { "app": "LibreOffice", "element_index": 1, "direction": "down", "amount": 3 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let rscroll = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(rscroll["ok"], true, "{rscroll}");
+        {
+            let calls = ocu_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "scroll");
+            assert!(calls[0].1.get("element_index").is_none());
+            assert_eq!(calls[0].1["x"], 120.0);
+            assert_eq!(calls[0].1["y"], 240.0);
+        }
+
+        // 5. Out-of-range index & stale restarted PID MUST fail closed and NEVER hit OCU!
+        ocu_calls.lock().unwrap().clear();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_elem_oor",
+                "tool": "click",
+                "arguments": { "app": "LibreOffice", "element_index": 99 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let roor = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(roor["ok"], false);
+        assert!(roor["error"].as_str().unwrap().contains("element_index_out_of_range"));
+        assert!(ocu_calls.lock().unwrap().is_empty());
+
+        stale_pid.store(true, std::sync::atomic::Ordering::SeqCst);
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_elem_stale",
+                "tool": "click",
+                "arguments": { "app": "LibreOffice", "element_index": 0 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let rstale = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(rstale["ok"], false);
+        assert!(rstale["error"].as_str().unwrap().contains("element_index_stale:process_changed"));
+        assert!(ocu_calls.lock().unwrap().is_empty());
+
+        // 6. get_app_state with includeImage=true switches snapshot owner to OcuMcp so subsequent click uses OCU
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_elem_img",
+                "tool": "get_app_state",
+                "arguments": { "app": "LibreOffice", "includeImage": true },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let rimg = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(rimg["ok"], true);
+        ocu_calls.lock().unwrap().clear();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "c_after_ocu_img",
+                "tool": "click",
+                "arguments": { "app": "LibreOffice", "element_index": 0 },
+                "timeoutMs": 3000
+            }),
+            out_tx,
+            auth_rx,
+        )
+        .await;
+        let r_after = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(r_after["ok"], true);
+        assert_eq!(ocu_calls.lock().unwrap().len(), 1);
+        assert_eq!(ocu_calls.lock().unwrap()[0].0, "click");
+    }
+
+    #[test]
+    fn windows_foreground_utf8_base64_cp936_safety_and_ps_syntax() {
+        let script = build_windows_sendinput_ps_script();
+        assert!(script.contains("GetWindowTextW"));
+        assert!(script.contains("GetWindowTextLengthW"));
+        assert!(script.contains("CharSet = CharSet.Unicode"));
+        assert!(script.contains("QueryForeground"));
+        assert!(script.contains("UIAutomationClient"));
+        assert!(!script.contains("$\""));
+        assert!(!script.contains("?."));
+
+        let title = "记事本 - 财务汇总 🎉";
+        let line = json!({
+            "id": 7,
+            "ok": true,
+            "appB64": BASE64_STANDARD.encode("notepad".as_bytes()),
+            "titleB64": BASE64_STANDARD.encode(title.as_bytes()),
+            "windowId": 131452,
+            "pid": 4820
+        })
+        .to_string();
+        let parsed = parse_windows_fast_foreground_response(&line, 7).unwrap().unwrap().unwrap();
+        assert_eq!(parsed.app.as_deref(), Some("notepad"));
+        assert_eq!(parsed.window_title.as_deref(), Some(title));
+        assert_eq!(parsed.window_id, Some(131452));
+        assert_eq!(parsed.pid, Some(4820));
+
+        let empty_hwnd = json!({
+            "id": 8,
+            "ok": true,
+            "appB64": "",
+            "titleB64": "",
+            "windowId": 0,
+            "pid": 0
+        })
+        .to_string();
+        assert_eq!(parse_windows_fast_foreground_response(&empty_hwnd, 8), Some(Ok(None)));
+
+        let uia_text = "App: notepad (pid 4820)\nWindow: \"记事本\"\n[0] document\ntruncated: 9 nodes omitted";
+        let uia_line = json!({
+            "id": 9,
+            "ok": true,
+            "appB64": BASE64_STANDARD.encode("notepad".as_bytes()),
+            "titleB64": BASE64_STANDARD.encode("记事本".as_bytes()),
+            "pid": 4820,
+            "generation": 3,
+            "count": 1,
+            "truncated": true,
+            "textB64": BASE64_STANDARD.encode(uia_text.as_bytes()),
+        })
+        .to_string();
+        let uia = parse_windows_fast_uia_tree_response(&uia_line, 9).unwrap().unwrap();
+        assert_eq!(uia.pid, 4820);
+        assert_eq!(uia.generation, 3);
+        assert!(uia.truncated);
+        assert_eq!(uia.text, uia_text);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cfowned_and_ax_short_role_safety() {
+        let s1 = cf_string("测试标题").unwrap();
+        let s2 = s1.clone();
+        drop(s1);
+        let back = unsafe { cfstring_to_rust(s2.as_ptr()) };
+        assert_eq!(back.as_deref(), Some("测试标题"));
+        assert_eq!(macos_short_ax_role(Some("AXButton")), "button");
+        assert_eq!(macos_short_ax_role(Some("AXTextField")), "textField");
+        assert_eq!(macos_short_ax_role(None), "element");
     }
 }

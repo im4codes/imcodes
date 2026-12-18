@@ -412,6 +412,8 @@ if [[ "$PKG_MGR" == "apt" ]]; then
     libatk-adaptor
     libatk-bridge2.0-0
     libatk-bridge2.0-0t64
+    gir1.2-atspi-2.0
+    xdotool
   )
   if ! apt-get install -y -qq "${ACCESSIBILITY_PACKAGES[@]}" -o DPkg::Lock::Timeout=180; then
     for a11y_pkg in "${ACCESSIBILITY_PACKAGES[@]}"; do
@@ -463,6 +465,7 @@ elif [[ "$PKG_MGR" == "dnf" || "$PKG_MGR" == "yum" ]]; then
   fi
   ACCESSIBILITY_PACKAGES=(
     at-spi2-atk
+    xdotool
     dbus-daemon
     dbus
   )

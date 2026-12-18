@@ -26,6 +26,7 @@
 #include <cstring>
 #include <iostream>
 
+#include "aidesk_cu_server.h"
 #include "aidesk_fs_delegate.h"
 #include "macos_permission_onboarding.h"
 #include "../remote-desktop-common/platform_interfaces.h"
@@ -309,6 +310,10 @@ int main(int argc, char* argv[]) {
   // application identity or opens UI: it is a headless one-shot.
   if (imcodes::aidesk::fs_delegate::IsFsDelegateInvocation(argc, argv)) {
     return imcodes::aidesk::fs_delegate::FsDelegateMain(argc, argv);
+  }
+  // `--aidesk-cu-server`: headless persistent Computer Use fast AX/foreground server inside the signed app bundle.
+  if (imcodes::aidesk::cu_server::IsCuServerInvocation(argc, argv)) {
+    return imcodes::aidesk::cu_server::CuServerMain(argc, argv);
   }
   // `--aidesk-ui-log`: the diagnostics log (what the app did and when the main thread was late), headless.
   if (argc == 2 && std::strcmp(argv[1], macos::kAiDeskUiLogArgument) == 0) return macos::PrintUiLog();
