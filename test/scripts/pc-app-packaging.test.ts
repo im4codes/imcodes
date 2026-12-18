@@ -65,6 +65,7 @@ import {
   ensureWindowsStagedDaemonRuntimeSigned,
   fetchVerifiedDaemonRuntimeFromR2,
   fetchVerifiedEdgeArtifactsForPcApp,
+  MACOS_CODESIGN_RETRY_SHIM_SCRIPT,
   mergeUniversalMacosDaemonRuntime,
   parseBuildPcAppArgs,
   renderMacosPcAppDistributionXml,
@@ -79,7 +80,14 @@ import {
   verifyPackagedLinuxDir,
   verifyPackagedMacosApp,
   verifyPackagedWindowsDir,
+  withMacosCodesignRetryShim,
 } from '../../scripts/build-pc-app.mjs';
+// @ts-expect-error ESM shim module
+import {
+  DEFAULT_MACOS_CODESIGN_BIN,
+  resolveCodesignToolPath,
+  runMacosCodesignRetryShim,
+} from '../../scripts/macos-codesign-retry-shim.mjs';
 // @ts-expect-error ESM script module
 import { createArchiveFromDir } from '../../scripts/daemon-runtime-artifacts.mjs';
 // @ts-expect-error ESM script module
@@ -4341,5 +4349,209 @@ exit 0
         },
       }),
     ).toThrow(/bin\/opencode is missing required architecture\(s\) \[x86_64\]/);
+  });
+
+  it('retries transient TSA codesign failures via PATH shim on darwin, preserves spaces/exit codes, and restores PATH + temp dir', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'pc-app-codesign-shim-test-'));
+    tempDirs.push(work);
+
+    // 1. Recursion guard checks and default binary contract
+    expect(DEFAULT_MACOS_CODESIGN_BIN).toBe('/usr/bin/codesign');
+    expect(resolveCodesignToolPath({})).toBe('/usr/bin/codesign');
+    expect(() => resolveCodesignToolPath({ IMCODES_CODESIGN_BIN: 'codesign' })).toThrow(/recursion/i);
+    expect(() =>
+      resolveCodesignToolPath({
+        IMCODES_CODESIGN_BIN: join(work, 'shim-bin', 'codesign'),
+        IMCODES_CODESIGN_SHIM_DIR: join(work, 'shim-bin'),
+      }),
+    ).toThrow(/recursive/i);
+
+    // 2. End-to-end executable shim wrapper inside PATH handles transient TSA errors & args with spaces
+    const fakeBinDir = join(work, 'fake-codesign');
+    mkdirSync(fakeBinDir, { recursive: true });
+    const fakeCodesignJs = join(fakeBinDir, 'fake-codesign.mjs');
+    const fakeCodesignPath = join(fakeBinDir, 'fake-codesign');
+    const argvLogPath = join(work, 'argv-log.json');
+    const statePath = join(work, 'state.json');
+    writeFileSync(
+      fakeCodesignJs,
+      [
+        'import fs from "node:fs";',
+        `const logPath = ${JSON.stringify(argvLogPath)};`,
+        `const statePath = ${JSON.stringify(statePath)};`,
+        'const state = JSON.parse(fs.readFileSync(statePath, "utf8"));',
+        'state.calls += 1;',
+        'fs.writeFileSync(statePath, JSON.stringify(state), "utf8");',
+        'const existing = fs.existsSync(logPath) ? JSON.parse(fs.readFileSync(logPath, "utf8")) : [];',
+        'existing.push(process.argv.slice(2));',
+        'fs.writeFileSync(logPath, JSON.stringify(existing), "utf8");',
+        'if (state.mode === "tsa-unavailable" && state.calls === 1) {',
+        '  process.stderr.write(`${process.argv.at(-1)}: The timestamp service is not available.\\n`);',
+        '  process.exit(1);',
+        '}',
+        'if (state.mode === "tsa-not-found" && state.calls === 1) {',
+        '  process.stderr.write(`${process.argv.at(-1)}: A timestamp was expected but was not found.\\n`);',
+        '  process.exit(1);',
+        '}',
+        'if (state.mode === "permanent-fail") {',
+        '  process.stderr.write("error: no identity found\\n");',
+        '  process.exit(3);',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      fakeCodesignPath,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeCodesignJs)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    chmodSync(fakeCodesignPath, 0o755);
+    const fastShimScript = join(work, 'fast-shim.mjs');
+    writeFileSync(
+      fastShimScript,
+      [
+        `import { runMacosCodesignRetryShim } from ${JSON.stringify(MACOS_CODESIGN_RETRY_SHIM_SCRIPT)};`,
+        'try {',
+        '  runMacosCodesignRetryShim(process.argv.slice(2), process.env, { retryDelaysSeconds: [0, 0, 0, 0] });',
+        '} catch (err) {',
+        '  const s = err && typeof err === "object" ? err.status : undefined;',
+        '  process.exit(typeof s === "number" && s > 0 ? s : 1);',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const appWithSpaces = join(work, 'Open Computer Use.app');
+    mkdirSync(appWithSpaces, { recursive: true });
+    const customEnv: Record<string, string | undefined> = {
+      PATH: process.env.PATH,
+      IMCODES_CODESIGN_BIN: fakeCodesignPath,
+    };
+
+    for (const mode of ['tsa-unavailable', 'tsa-not-found']) {
+      writeFileSync(statePath, JSON.stringify({ mode, calls: 0 }), 'utf8');
+      if (existsSync(argvLogPath)) rmSync(argvLogPath);
+
+      let observedShimDir = '';
+      await withMacosCodesignRetryShim(
+        'darwin',
+        async ({ shimDir }: { shimDir: string }) => {
+          observedShimDir = shimDir;
+          expect(customEnv.PATH?.startsWith(`${shimDir}:`)).toBe(true);
+          const execResult = spawnSync(
+            'codesign',
+            ['--force', '--timestamp', '--sign', 'Developer ID', appWithSpaces],
+            { env: customEnv as NodeJS.ProcessEnv, encoding: 'utf8' },
+          );
+          expect(execResult.status, execResult.stderr).toBe(0);
+          expect(execResult.stderr).toContain('transient TSA failure; retry 2/5');
+        },
+        { env: customEnv, shimScriptPath: fastShimScript },
+      );
+
+      expect(customEnv.PATH).toBe(process.env.PATH);
+      expect(existsSync(observedShimDir)).toBe(false);
+      expect(JSON.parse(readFileSync(statePath, 'utf8')).calls).toBe(2);
+      expect(JSON.parse(readFileSync(argvLogPath, 'utf8'))).toEqual([
+        ['--force', '--timestamp', '--sign', 'Developer ID', appWithSpaces],
+        ['--force', '--timestamp', '--sign', 'Developer ID', appWithSpaces],
+      ]);
+    }
+
+    // 3. Fast-fail on permanent errors, ad-hoc (--sign - / -s -), and --verify without retry
+    for (const [mode, args, expectedStatus] of [
+      ['permanent-fail', ['--force', '--timestamp', '--sign', 'BAD', appWithSpaces], 3],
+      ['tsa-not-found', ['--force', '--timestamp', '--sign', '-', appWithSpaces], 1],
+      ['tsa-unavailable', ['--verify', '--deep', '--strict', '--timestamp', appWithSpaces], 1],
+    ] as const) {
+      writeFileSync(statePath, JSON.stringify({ mode, calls: 0 }), 'utf8');
+      await withMacosCodesignRetryShim(
+        'darwin',
+        async () => {
+          const execResult = spawnSync('codesign', [...args], {
+            env: customEnv as NodeJS.ProcessEnv,
+            encoding: 'utf8',
+          });
+          expect(execResult.status).toBe(expectedStatus);
+          expect(execResult.stderr).not.toContain('transient TSA failure; retry');
+        },
+        { env: customEnv, shimScriptPath: fastShimScript },
+      );
+      expect(JSON.parse(readFileSync(statePath, 'utf8')).calls).toBe(1);
+    }
+
+    // 4. Restores PATH & removes temp dir when fn throws (and preserves initially undefined PATH)
+    const emptyEnv: Record<string, string | undefined> = {};
+    let thrownShimDir = '';
+    await expect(
+      withMacosCodesignRetryShim(
+        'darwin',
+        async ({ shimDir }: { shimDir: string }) => {
+          thrownShimDir = shimDir;
+          expect(emptyEnv.PATH).toBe(shimDir);
+          throw new Error('simulated electron-builder boom');
+        },
+        { env: emptyEnv },
+      ),
+    ).rejects.toThrow(/simulated electron-builder boom/);
+    expect(Object.prototype.hasOwnProperty.call(emptyEnv, 'PATH')).toBe(false);
+    expect(existsSync(thrownShimDir)).toBe(false);
+
+    // 5. Non-darwin builds do not modify PATH or inject shim
+    const winEnv: Record<string, string | undefined> = { PATH: '/usr/bin' };
+    let winPayload: unknown = 'unset';
+    await withMacosCodesignRetryShim(
+      'win32',
+      async (arg: unknown) => {
+        winPayload = arg;
+        expect(winEnv.PATH).toBe('/usr/bin');
+      },
+      { env: winEnv },
+    );
+    expect(winPayload).toBeUndefined();
+    expect(winEnv.PATH).toBe('/usr/bin');
+
+    // 6. Real runBuildPcApp wires shim onto process.env.PATH for darwin electronBuilderBuildFn and cleans up after failure
+    const darBin = join(work, 'imcodes');
+    const darTmux = createTmuxFixture(join(work, 'tmux-darwin-shim'));
+    const darSpeech = join(work, 'imcodes-speech');
+    const darOut = join(work, 'dar-out');
+    mkdirSync(darOut, { recursive: true });
+    writeFileSync(darBin, '#!/bin/sh\n', { mode: 0o755 });
+    writeFileSync(darSpeech, '#!/bin/sh\n', { mode: 0o755 });
+    const origPath = process.env.PATH;
+    let buildPathPrefix = '';
+    await expect(
+      runBuildPcApp(
+        {
+          platform: 'darwin',
+          arch: 'universal',
+          version: '0.1.79',
+          nodeExe: darBin,
+          tmuxDir: darTmux,
+          outDir: darOut,
+          stageDir: join(work, 'dar-stage-shim'),
+          skipBuild: true,
+        },
+        {
+          platform: 'darwin',
+          ensureBuiltNodeExeFn: () => darBin,
+          ensureBuiltDaemonRuntimeFn: () => null,
+          ensureBuiltBundledTmuxFn: async () => darTmux,
+          buildMacosSpeechHelperFn: () => darSpeech,
+          buildMacosSpeechMlxHelperFn: () => null,
+          electronBuilderBuildFn: async () => {
+            const firstPathEntry = (process.env.PATH ?? '').split(':')[0] ?? '';
+            buildPathPrefix = firstPathEntry;
+            expect(existsSync(join(firstPathEntry, 'codesign'))).toBe(true);
+            throw new Error('builder aborted');
+          },
+        },
+      ),
+    ).rejects.toThrow(/builder aborted/);
+    expect(process.env.PATH).toBe(origPath);
+    expect(buildPathPrefix).toContain('imcodes-codesign-shim-');
+    expect(existsSync(buildPathPrefix)).toBe(false);
   });
 });

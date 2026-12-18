@@ -376,6 +376,66 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
       expect(sleep).toHaveBeenCalledTimes(2);
       expect(sleep).toHaveBeenNthCalledWith(1, MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS[0]);
       expect(sleep).toHaveBeenNthCalledWith(2, MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS[1]);
+      expect(MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS).toEqual([2, 5, 10, 20]);
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it('retries explicit --timestamp=<url> invocations while skipping --timestamp=none and -s -', () => {
+    let retriedCalls = 0;
+    const sleep = vi.fn();
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const ok = runCodesignWithTimestampRetry(
+        'codesign',
+        ['--force', '--timestamp=http://timestamp.apple.com/ts01', '--sign', 'ABC', '/tmp/bin'],
+        {},
+        {
+          retryDelaysSeconds: [1, 2],
+          sleep,
+          run: () => {
+            retriedCalls += 1;
+            if (retriedCalls === 1) {
+              const err = new Error('codesign failed') as Error & { stderr?: string };
+              err.stderr = 'The timestamp service is not available.';
+              throw err;
+            }
+            return 'signed';
+          },
+        },
+      );
+      expect(ok).toBe('signed');
+      expect(retriedCalls).toBe(2);
+      expect(sleep).toHaveBeenCalledTimes(1);
+      expect(sleep).toHaveBeenCalledWith(1);
+
+      for (const args of [
+        ['--force', '--timestamp=none', '--sign', 'ABC', '/tmp/bin'],
+        ['--force', '--timestamp', '-s', '-', '/tmp/bin'],
+        ['--force', '--timestamp', '-s-', '/tmp/bin'],
+        ['-V', '--timestamp', '/tmp/bin'],
+      ]) {
+        let skippedCalls = 0;
+        expect(() =>
+          runCodesignWithTimestampRetry(
+            'codesign',
+            args,
+            {},
+            {
+              retryDelaysSeconds: [0, 0],
+              sleep,
+              run: () => {
+                skippedCalls += 1;
+                const err = new Error('codesign failed') as Error & { stderr?: string };
+                err.stderr = 'A timestamp was expected but was not found.';
+                throw err;
+              },
+            },
+          ),
+        ).toThrow(/codesign failed/);
+        expect(skippedCalls).toBe(1);
+      }
     } finally {
       stderrSpy.mockRestore();
     }

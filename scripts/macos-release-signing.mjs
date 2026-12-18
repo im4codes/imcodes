@@ -382,7 +382,7 @@ const NOTARIZATION_TRANSPORT_FAILURE =
  * there are seven sleeps and therefore eight total staple attempts.
  */
 export const MACOS_STAPLE_RETRY_DELAYS_SECONDS = Object.freeze([5, 10, 20, 30, 45, 60, 60]);
-export const MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS = Object.freeze([2, 5]);
+export const MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS = Object.freeze([2, 5, 10, 20]);
 
 const STAPLER_TRANSIENT_FAILURE =
   /HTTPClientError\.(?:connectTimeout|connectionLost|deadlineExceeded)|NSURLErrorDomain|(?:request|operation|connection|network) (?:timed out|was lost)|Could not connect to the server|CloudKit query .* failed|The staple and validate action failed! Error (?:65|73)\b/iu;
@@ -472,10 +472,15 @@ function defaultRunCodesign(tool, args, options = {}) {
  */
 export function runCodesignWithTimestampRetry(tool, args, options = {}, dependencies = {}) {
   const argList = Array.isArray(args) ? [...args] : [];
-  const signIndex = argList.indexOf('--sign');
-  const isAdHoc = (signIndex !== -1 && argList[signIndex + 1] === '-') || argList.includes('--sign=-');
-  const isVerify = argList.includes('--verify');
-  const hasTimestamp = argList.includes('--timestamp') && !isAdHoc && !isVerify;
+  const isAdHoc = argList.some((arg, index) => (
+    ((arg === '--sign' || arg === '-s') && argList[index + 1] === '-')
+    || arg === '--sign=-'
+    || arg === '-s-'
+  ));
+  const isVerify = argList.includes('--verify') || argList.includes('-V');
+  const hasTimestamp = argList.some(
+    (arg) => arg === '--timestamp' || (arg.startsWith('--timestamp=') && arg !== '--timestamp=none'),
+  ) && !isAdHoc && !isVerify;
   const delays = hasTimestamp
     ? (dependencies.retryDelaysSeconds ?? MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS)
     : [];

@@ -37,7 +37,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -93,6 +93,7 @@ import { parseImcodesVersion } from '../shared/imcodes-version.ts';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, '..');
+export const MACOS_CODESIGN_RETRY_SHIM_SCRIPT = join(SCRIPT_DIR, 'macos-codesign-retry-shim.mjs');
 export const DEFAULT_NODE_EXE_DIR = join(REPO_ROOT, 'dist-node-exe');
 export const DEFAULT_TMUX_DIR = join(DEFAULT_NODE_EXE_DIR, 'bundled-tmux-macos');
 export const DEFAULT_SPEECH_SWIFT_SRC = join(PC_APP_DIR, 'native', 'imcodes-speech.swift');
@@ -2852,6 +2853,51 @@ function ensureBuiltDaemonRuntime(opts, deps = {}) {
   return stageDir;
 }
 
+function quoteShellSingleArg(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Temporarily prepend a `codesign` wrapper to `PATH` while `electronBuilderBuildFn`
+ * executes on `darwin`, so `@electron/osx-sign` retries transient Apple TSA errors.
+ * Non-`darwin` builds run directly without touching `PATH` or creating temp files.
+ */
+export async function withMacosCodesignRetryShim(platform, fn, deps = {}) {
+  if (platform !== 'darwin') {
+    return await fn();
+  }
+  const env = deps.env ?? process.env;
+  const makeTempDir = deps.mkdtempSync ?? mkdtempSync;
+  const shimRootDir = makeTempDir(join(tmpdir(), 'imcodes-codesign-shim-'));
+  const binDir = join(shimRootDir, 'bin');
+  const shimBinPath = join(binDir, 'codesign');
+  const nodeExecPath = deps.nodeExecPath ?? process.execPath;
+  const shimScriptPath = deps.shimScriptPath ?? MACOS_CODESIGN_RETRY_SHIM_SCRIPT;
+  const hadPath = Object.prototype.hasOwnProperty.call(env, 'PATH');
+  const prevPath = env.PATH;
+
+  try {
+    mkdirSync(binDir, { recursive: true });
+    const wrapper = [
+      '#!/bin/sh',
+      `export IMCODES_CODESIGN_SHIM_DIR=${quoteShellSingleArg(binDir)}`,
+      `exec ${quoteShellSingleArg(nodeExecPath)} ${quoteShellSingleArg(shimScriptPath)} "$@"`,
+      '',
+    ].join('\n');
+    writeFileSync(shimBinPath, wrapper, { mode: 0o755 });
+    chmodSync(shimBinPath, 0o755);
+    env.PATH = prevPath ? `${binDir}${delimiter}${prevPath}` : binDir;
+    return await fn({ shimDir: binDir, shimPath: shimBinPath });
+  } finally {
+    if (hadPath) {
+      env.PATH = prevPath;
+    } else {
+      delete env.PATH;
+    }
+    rmSync(shimRootDir, { recursive: true, force: true });
+  }
+}
+
 export async function runBuildPcApp(opts, deps = {}) {
   const hostPlatform = deps.platform ?? process.platform;
   const ensureNodeExeFn = deps.ensureBuiltNodeExeFn ?? ensureBuiltNodeExe;
@@ -3010,11 +3056,13 @@ export async function runBuildPcApp(opts, deps = {}) {
     });
   });
 
-  const artifactPaths = await electronBuilderBuildFn({
-    projectDir: PC_APP_DIR,
-    config,
-    publish: 'never',
-  });
+  const artifactPaths = await withMacosCodesignRetryShim(opts.platform, () =>
+    electronBuilderBuildFn({
+      projectDir: PC_APP_DIR,
+      config,
+      publish: 'never',
+    }),
+  );
 
   if (opts.platform === 'darwin') {
     const appPath = opts.appPath || resolveElectronBuilderMacAppPath(opts.outDir, opts.arch);
