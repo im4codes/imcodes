@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { accessSync, constants as fsConstants, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { getOpenCodeBundleRelativePath } from '../../shared/opencode-cli.js';
 import { execFileOffMain } from '../util/exec-helper.js';
 
 const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD';
@@ -25,6 +26,9 @@ export interface ResolveOpenCodeCliOptions {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   platform?: NodeJS.Platform;
+  execPath?: string;
+  daemonRuntimeDir?: string;
+  isDaemonRuntimeRoot?: (dirPath: string) => boolean;
   isElevated?: boolean | (() => boolean);
   isExecutableFile?: (filePath: string) => Promise<boolean>;
   isExecutableFileSync?: (filePath: string) => boolean;
@@ -35,7 +39,7 @@ export interface ResolveOpenCodeCliOptions {
 export interface ResolvedOpenCodeCli {
   executable: string;
   resolvedPath?: string;
-  source: 'path' | 'home_bin' | 'missing';
+  source: 'path' | 'home_bin' | 'bundled_runtime' | 'missing';
 }
 
 function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): string | undefined {
@@ -154,24 +158,36 @@ function canUseHomeWithElevationResult(platform: NodeJS.Platform, homeDir: strin
   return platform !== 'win32' && homeDir === '/root';
 }
 
-export function canUseOpenCodeHomeFallbackSync(platform: NodeJS.Platform, homeDir: string, opts: ResolveOpenCodeCliOptions = {}): boolean {
-  if (!homeDir || !homeDir.trim()) return false;
-  const elevated = typeof opts.isElevated === 'function'
+export function resolveOpenCodeCallerElevatedSync(
+  platform: NodeJS.Platform = process.platform,
+  opts: ResolveOpenCodeCliOptions = {},
+): boolean {
+  return typeof opts.isElevated === 'function'
     ? opts.isElevated()
     : typeof opts.isElevated === 'boolean'
       ? opts.isElevated
       : isOpenCodeCallerElevated(platform, opts);
-  return canUseHomeWithElevationResult(platform, homeDir, elevated);
 }
 
-export async function canUseOpenCodeHomeFallbackAsync(platform: NodeJS.Platform, homeDir: string, opts: ResolveOpenCodeCliOptions = {}): Promise<boolean> {
-  if (!homeDir || !homeDir.trim()) return false;
-  const elevated = typeof opts.isElevated === 'function'
+export async function resolveOpenCodeCallerElevatedAsync(
+  platform: NodeJS.Platform = process.platform,
+  opts: ResolveOpenCodeCliOptions = {},
+): Promise<boolean> {
+  return typeof opts.isElevated === 'function'
     ? opts.isElevated()
     : typeof opts.isElevated === 'boolean'
       ? opts.isElevated
       : await isOpenCodeCallerElevatedAsync(platform, opts);
-  return canUseHomeWithElevationResult(platform, homeDir, elevated);
+}
+
+export function canUseOpenCodeHomeFallbackSync(platform: NodeJS.Platform, homeDir: string, opts: ResolveOpenCodeCliOptions = {}): boolean {
+  if (!homeDir || !homeDir.trim()) return false;
+  return canUseHomeWithElevationResult(platform, homeDir, resolveOpenCodeCallerElevatedSync(platform, opts));
+}
+
+export async function canUseOpenCodeHomeFallbackAsync(platform: NodeJS.Platform, homeDir: string, opts: ResolveOpenCodeCliOptions = {}): Promise<boolean> {
+  if (!homeDir || !homeDir.trim()) return false;
+  return canUseHomeWithElevationResult(platform, homeDir, await resolveOpenCodeCallerElevatedAsync(platform, opts));
 }
 
 function listOpenCodePathCandidates(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string[] {
@@ -199,6 +215,82 @@ function getOpenCodeHomeBinaryPath(platform: NodeJS.Platform, homeDir: string): 
   return p.join(homeDir, '.opencode', 'bin', platform === 'win32' ? 'opencode.exe' : 'opencode');
 }
 
+function defaultIsDaemonRuntimeRoot(rootDir: string, platform: NodeJS.Platform): boolean {
+  if (!rootDir) return false;
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  if (p.basename(rootDir).toLowerCase() === 'daemon-runtime') return true;
+  if (platform !== process.platform) return false;
+  try {
+    if (existsSync(p.join(rootDir, 'daemon-runtime.files.json'))) return true;
+    return existsSync(p.join(rootDir, 'package', 'package.json'))
+      && existsSync(p.join(rootDir, 'package', 'dist', 'src', 'index.js'));
+  } catch {
+    return false;
+  }
+}
+
+export function listOpenCodeBundledRuntimeCandidates(opts: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  execPath?: string;
+  daemonRuntimeDir?: string;
+  allowEnvOverride?: boolean;
+  isDaemonRuntimeRoot?: (dirPath: string) => boolean;
+} = {}): string[] {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  const relSegments = getOpenCodeBundleRelativePath(platform).split('/');
+  const checkRoot = opts.isDaemonRuntimeRoot ?? ((dir: string) => defaultIsDaemonRuntimeRoot(dir, platform));
+  const candidates: string[] = [];
+
+  const pushRuntimeRoot = (rootDir: string | undefined) => {
+    const trimmed = rootDir?.trim();
+    if (!trimmed) return;
+    candidates.push(p.join(trimmed, ...relSegments));
+  };
+
+  if (opts.daemonRuntimeDir?.trim()) {
+    pushRuntimeRoot(opts.daemonRuntimeDir);
+  }
+
+  if (opts.allowEnvOverride) {
+    const envDir = platform === 'win32'
+      ? readEnvCaseInsensitive(env, 'IMCODES_DAEMON_RUNTIME_DIR')
+      : env.IMCODES_DAEMON_RUNTIME_DIR;
+    if (envDir?.trim()) {
+      pushRuntimeRoot(envDir);
+    }
+  }
+
+  const execPath = (opts.execPath ?? process.execPath)?.trim();
+  if (execPath) {
+    const execDir = p.dirname(execPath);
+    const rootCandidates: string[] = [];
+    if (platform === 'win32') {
+      rootCandidates.push(execDir);
+      if (p.basename(execDir).toLowerCase() === 'bin') {
+        rootCandidates.push(p.dirname(execDir));
+      }
+    } else if (p.basename(execDir) === 'bin') {
+      rootCandidates.push(p.dirname(execDir));
+    } else {
+      rootCandidates.push(execDir);
+    }
+    const siblingRuntime = p.join(execDir, 'daemon-runtime');
+    if (p.basename(execDir).toLowerCase() !== 'daemon-runtime' && existsSync(siblingRuntime)) {
+      rootCandidates.push(siblingRuntime);
+    }
+    for (const root of rootCandidates) {
+      if (checkRoot(root)) {
+        pushRuntimeRoot(root);
+      }
+    }
+  }
+
+  return [...new Set(candidates)];
+}
+
 export async function resolveOpenCodeCliAsync(opts: ResolveOpenCodeCliOptions = {}): Promise<ResolvedOpenCodeCli> {
   const platform = opts.platform ?? process.platform;
   const env = opts.env ?? process.env;
@@ -211,10 +303,24 @@ export async function resolveOpenCodeCliAsync(opts: ResolveOpenCodeCliOptions = 
     }
   }
 
-  if (await canUseOpenCodeHomeFallbackAsync(platform, homeDir, opts)) {
+  const elevated = await resolveOpenCodeCallerElevatedAsync(platform, opts);
+  if (canUseHomeWithElevationResult(platform, homeDir, elevated)) {
     const homeBin = getOpenCodeHomeBinaryPath(platform, homeDir);
     if (await isExec(homeBin)) {
       return { executable: homeBin, resolvedPath: homeBin, source: 'home_bin' };
+    }
+  }
+
+  for (const bundledBin of listOpenCodeBundledRuntimeCandidates({
+    platform,
+    env,
+    execPath: opts.execPath,
+    daemonRuntimeDir: opts.daemonRuntimeDir,
+    allowEnvOverride: !elevated,
+    isDaemonRuntimeRoot: opts.isDaemonRuntimeRoot,
+  })) {
+    if (await isExec(bundledBin)) {
+      return { executable: bundledBin, resolvedPath: bundledBin, source: 'bundled_runtime' };
     }
   }
 
@@ -233,10 +339,24 @@ export function resolveOpenCodeCliSync(opts: ResolveOpenCodeCliOptions = {}): Re
     }
   }
 
-  if (canUseOpenCodeHomeFallbackSync(platform, homeDir, opts)) {
+  const elevated = resolveOpenCodeCallerElevatedSync(platform, opts);
+  if (canUseHomeWithElevationResult(platform, homeDir, elevated)) {
     const homeBin = getOpenCodeHomeBinaryPath(platform, homeDir);
     if (isExec(homeBin)) {
       return { executable: homeBin, resolvedPath: homeBin, source: 'home_bin' };
+    }
+  }
+
+  for (const bundledBin of listOpenCodeBundledRuntimeCandidates({
+    platform,
+    env,
+    execPath: opts.execPath,
+    daemonRuntimeDir: opts.daemonRuntimeDir,
+    allowEnvOverride: !elevated,
+    isDaemonRuntimeRoot: opts.isDaemonRuntimeRoot,
+  })) {
+    if (isExec(bundledBin)) {
+      return { executable: bundledBin, resolvedPath: bundledBin, source: 'bundled_runtime' };
     }
   }
 

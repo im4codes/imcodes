@@ -38,6 +38,7 @@ import {
   PC_APP_BUNDLE_ID,
   PC_APP_MAC_DAEMON_RUNTIME_GLOB,
   PC_APP_MAC_DAEMON_RUNTIME_NODE,
+  PC_APP_MAC_DAEMON_RUNTIME_OPENCODE,
   PC_APP_MAC_ICON,
   PC_APP_MAC_LPROJ_DIR,
   PC_APP_MAC_MLX_BINARY,
@@ -4085,5 +4086,124 @@ exit 0
     expect(liveEdge.sha256).toBe(edgeWinV2Sha);
     expect(liveEdge.bundledArtifactsSha256).toMatch(/^[0-9a-f]{64}$/);
     expect(liveEdge.bundledArtifactsSha256).not.toBe(fetchedEdge.bundledArtifactsSha256);
+  });
+
+  it('merges universal macOS bin/opencode with lipo+codesign, configures nested mac.binaries, and verifies layout/codesign', () => {
+    const work = mkdtempSync(join(tmpdir(), 'imcodes-pcapp-oc-'));
+    tempDirs.push(work);
+
+    const makeMacRuntime = (root: string, archMagicByte: number, withOpencode = true) => {
+      mkdirSync(join(root, 'bin'), { recursive: true });
+      mkdirSync(join(root, 'package', 'dist', 'src'), { recursive: true });
+      writeFileSync(join(root, 'package', 'dist', 'src', 'index.js'), '// entry\n');
+      writeFileSync(join(root, 'bin', 'imcodes'), '#!/bin/sh\necho "0.1.0"\n', { mode: 0o755 });
+      writeFileSync(join(root, 'bin', 'node'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, archMagicByte]), { mode: 0o755 });
+      if (withOpencode) {
+        writeFileSync(join(root, 'bin', 'opencode'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, archMagicByte + 0x10]), { mode: 0o755 });
+      }
+      return root;
+    };
+
+    const armDir = makeMacRuntime(join(work, 'arm64'), 1, true);
+    const x64Dir = makeMacRuntime(join(work, 'x64'), 2, true);
+    const outDir = join(work, 'universal');
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+
+    mergeUniversalMacosDaemonRuntime({
+      arm64Dir: armDir,
+      x64Dir,
+      outDir,
+      requireSign: true,
+      env: { IMCODES_MACOS_SIGNING_IDENTITY: 'b'.repeat(40) },
+      execFn: (cmd: string, args: string[]) => {
+        calls.push({ cmd, args });
+        if (cmd === 'lipo' && args[0] === '-archs') {
+          return String(args[1]).startsWith(outDir) ? 'arm64\n' : 'x86_64\n';
+        }
+        if (cmd === 'lipo' && args[0] === '-create') {
+          const outIdx = args.indexOf('-output');
+          writeFileSync(args[outIdx + 1]!, Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00]), { mode: 0o755 });
+        }
+        return Buffer.alloc(0);
+      },
+    });
+
+    // Both bin/node and bin/opencode were fat-merged and signed with hardened runtime + entitlements
+    const mergedOpencode = join(outDir, 'bin', 'opencode');
+    const mergedNode = join(outDir, 'bin', 'node');
+    expect(existsSync(mergedOpencode)).toBe(true);
+    expect(calls.some((c) => c.cmd === 'lipo' && c.args[0] === '-create' && c.args.includes(mergedOpencode))).toBe(true);
+    expect(calls.some((c) => c.cmd === 'codesign' && c.args.includes('--options') && c.args.includes('runtime') && c.args.includes(mergedOpencode))).toBe(true);
+    expect(calls.some((c) => c.cmd === 'codesign' && c.args.includes('--options') && c.args.includes('runtime') && c.args.includes(mergedNode))).toBe(true);
+
+    // Asymmetric presence between arm64 and x64 slices fails closed
+    const armNoOc = makeMacRuntime(join(work, 'arm64-no-oc'), 1, false);
+    expect(() =>
+      mergeUniversalMacosDaemonRuntime({
+        arm64Dir: armNoOc,
+        x64Dir,
+        outDir: join(work, 'universal-mismatch'),
+      }),
+    ).toThrow(/universal merge opencode mismatch/);
+
+    // electron-builder mac.binaries includes PC_APP_MAC_DAEMON_RUNTIME_OPENCODE only when staged
+    const macStageWithOc = join(work, 'mac-stage-with-oc');
+    makeMacRuntime(join(macStageWithOc, 'daemon-runtime'), 1, true);
+    const cfgWithOc = createPcAppElectronBuilderConfig({
+      platform: 'darwin',
+      macArch: 'universal',
+      macStageDir: macStageWithOc,
+      env: {},
+    });
+    expect(cfgWithOc.mac.binaries).toContain(PC_APP_MAC_DAEMON_RUNTIME_OPENCODE);
+
+    const macStageNoOc = join(work, 'mac-stage-no-oc');
+    makeMacRuntime(join(macStageNoOc, 'daemon-runtime'), 1, false);
+    const cfgNoOc = createPcAppElectronBuilderConfig({
+      platform: 'darwin',
+      macArch: 'universal',
+      macStageDir: macStageNoOc,
+      env: {},
+    });
+    expect(cfgNoOc.mac.binaries).not.toContain(PC_APP_MAC_DAEMON_RUNTIME_OPENCODE);
+
+    // assertBundledDaemonRuntimeLayout + verifyPackagedDaemonRuntime + verifyPackagedMacosApp check bin/opencode & codesign
+    expect(assertBundledDaemonRuntimeLayout(outDir, 'darwin', { requireOpencode: true }).opencodeCli).toBe(mergedOpencode);
+    expect(() => assertBundledDaemonRuntimeLayout(armNoOc, 'darwin', { requireOpencode: true })).toThrow(/OpenCode CLI missing/);
+
+    const appPath = join(work, 'IM.codes.app');
+    const resourcesDir = join(appPath, 'Contents', 'Resources');
+    mkdirSync(join(resourcesDir, 'bin'), { recursive: true });
+    mkdirSync(join(resourcesDir, 'terminfo'), { recursive: true });
+    mkdirSync(join(resourcesDir, 'licenses'), { recursive: true });
+    writeFileSync(join(resourcesDir, 'imcodes'), '#!/bin/sh\n', { mode: 0o755 });
+    writeFileSync(join(resourcesDir, 'imcodes-speech'), '#!/bin/sh\n', { mode: 0o755 });
+    writeFileSync(join(resourcesDir, 'bin', 'tmux'), '#!/bin/sh\n', { mode: 0o755 });
+    for (const term of BUNDLED_TMUX_REQUIRED_TERMS) {
+      const termDir = join(resourcesDir, 'terminfo', term[0]!);
+      mkdirSync(termDir, { recursive: true });
+      writeFileSync(join(termDir, term), 'compiled-terminfo');
+    }
+    for (const pkg of Object.values(BUNDLED_TMUX_SOURCES)) {
+      writeFileSync(join(resourcesDir, 'licenses', pkg.licenseOutFilename), 'license');
+    }
+    cpSync(outDir, join(resourcesDir, 'daemon-runtime'), { recursive: true });
+    const verifyCalls: Array<{ cmd: string; args: string[] }> = [];
+    const verifiedApp = verifyPackagedMacosApp(appPath, {
+      requireDaemonRuntime: true,
+      execFn: (cmd: string, args: string[]) => {
+        verifyCalls.push({ cmd, args });
+        if (cmd.endsWith('lipo')) return 'arm64 x86_64\n';
+        if (cmd.endsWith('codesign')) return '';
+        if (cmd.endsWith('otool')) {
+          return `${args[args.length - 1]}:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1319.0.0)\n`;
+        }
+        if (args[0] === '--version') return '0.1.2\n';
+        if (args[0] === 'bind' && args[1] === '--help') return 'Usage: imcodes bind\n';
+        return '';
+      },
+    });
+    expect(verifiedApp.daemonRuntime?.opencodeCli).toBe(join(resourcesDir, 'daemon-runtime', 'bin', 'opencode'));
+    expect(verifyCalls.some((c) => c.cmd === 'codesign' && c.args.includes('--verify') && c.args.includes(join(resourcesDir, 'daemon-runtime', 'bin', 'opencode')))).toBe(true);
   });
 });

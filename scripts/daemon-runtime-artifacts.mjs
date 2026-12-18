@@ -21,6 +21,7 @@ import {
   filterDaemonRuntimeOptionalDependencies,
   isExcludedDaemonRuntimePlatformSdkPackage,
 } from '../shared/daemon-runtime-packages.ts';
+import { getOpenCodeBundleRelativePath } from '../shared/opencode-cli.ts';
 
 export const DAEMON_RUNTIME_MANIFEST_SCHEMA_VERSION = 1;
 export const DAEMON_RUNTIME_FILES_FILENAME = 'daemon-runtime.files.json';
@@ -149,6 +150,7 @@ export function parseDaemonRuntimeTarget(osOrTriple, maybeArch) {
     isWindows,
     archiveFormat: isWindows ? 'zip' : 'tar.gz',
     nodeRelativePath: isWindows ? 'node.exe' : 'bin/node',
+    opencodeRelativePath: getOpenCodeBundleRelativePath(os),
   });
 }
 
@@ -763,6 +765,7 @@ export async function createDaemonRuntimeFilesDocument({
   buildCommit,
   buildVersion,
   requireNpmToolchain = false,
+  requireOpencode = false,
 }) {
   const target = parseDaemonRuntimeTarget(os, arch);
   if (typeof nodeVersion !== 'string' || !NODE_VERSION_RE.test(nodeVersion)) {
@@ -815,6 +818,19 @@ export async function createDaemonRuntimeFilesDocument({
     }
   }
 
+  const opencodeEntry = filesByPathMap.get(target.opencodeRelativePath);
+  if (requireOpencode && !opencodeEntry) {
+    throw new Error(`daemon-runtime bundle missing required opencode binary: ${target.opencodeRelativePath}`);
+  }
+  if (opencodeEntry) {
+    if (opencodeEntry.size <= 0) {
+      throw new Error(`daemon-runtime opencode binary is empty: ${target.opencodeRelativePath}`);
+    }
+    if (!target.isWindows && process.platform !== 'win32' && !opencodeEntry.executable) {
+      throw new Error(`daemon-runtime opencode binary lost executable bit: ${target.opencodeRelativePath}`);
+    }
+  }
+
   return {
     schemaVersion: DAEMON_RUNTIME_MANIFEST_SCHEMA_VERSION,
     target: { os: target.os, arch: target.arch },
@@ -857,6 +873,7 @@ export async function createDaemonRuntimeManifest({
   authenticodeSignerIdentity,
   macosSigningIdentitySha1,
   requireNpmToolchain = false,
+  requireOpencode = false,
   filesDocument: precomputedFilesDocument,
 }) {
   const target = parseDaemonRuntimeTarget(os, arch);
@@ -901,6 +918,7 @@ export async function createDaemonRuntimeManifest({
       buildCommit,
       buildVersion,
       requireNpmToolchain: requireNpmToolchain === true,
+      requireOpencode: requireOpencode === true,
     });
   }
 
@@ -1243,7 +1261,8 @@ export async function verifyDaemonRuntimeArchive(manifestPath, options = {}) {
   if (options.expectedArch && manifest.artifact.arch !== options.expectedArch) {
     throw new Error(`daemon-runtime arch mismatch: expected ${options.expectedArch}, got ${manifest.artifact.arch}`);
   }
-  const npmPaths = resolveTargetNpmToolchainPaths(parseDaemonRuntimeTarget(manifest.artifact.os, manifest.artifact.arch));
+  const parsedTarget = parseDaemonRuntimeTarget(manifest.artifact.os, manifest.artifact.arch);
+  const npmPaths = resolveTargetNpmToolchainPaths(parsedTarget);
   const manifestFileMap = new Map(manifest.files.map((entry) => [entry.path, entry]));
   const hasAnyNpmArtifact = npmPaths.requiredEntries.some((rel) => manifestFileMap.has(rel));
   if (options.requireNpmToolchain === true || hasAnyNpmArtifact) {
@@ -1258,6 +1277,18 @@ export async function verifyDaemonRuntimeArchive(manifestPath, options = {}) {
           throw new Error(`daemon-runtime manifest npm wrapper missing executable flag: ${wrapper}`);
         }
       }
+    }
+  }
+  const opencodeManifestEntry = manifestFileMap.get(parsedTarget.opencodeRelativePath);
+  if (options.requireOpencode === true && !opencodeManifestEntry) {
+    throw new Error(`daemon-runtime manifest missing required opencode binary: ${parsedTarget.opencodeRelativePath}`);
+  }
+  if (opencodeManifestEntry) {
+    if (opencodeManifestEntry.size <= 0) {
+      throw new Error(`daemon-runtime manifest opencode binary is empty: ${parsedTarget.opencodeRelativePath}`);
+    }
+    if (manifest.artifact.os !== 'win32' && !opencodeManifestEntry.executable) {
+      throw new Error(`daemon-runtime manifest opencode binary missing executable flag: ${parsedTarget.opencodeRelativePath}`);
     }
   }
   if (options.manifestOnly) {

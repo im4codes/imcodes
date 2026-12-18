@@ -28,6 +28,7 @@ export const PC_APP_MAC_NESTED_BINARIES = Object.freeze([
 ]);
 export const PC_APP_MAC_MLX_BINARY = 'Contents/Resources/imcodes-speech-mlx';
 export const PC_APP_MAC_DAEMON_RUNTIME_NODE = 'Contents/Resources/daemon-runtime/bin/node';
+export const PC_APP_MAC_DAEMON_RUNTIME_OPENCODE = 'Contents/Resources/daemon-runtime/bin/opencode';
 export const PC_APP_MAC_DAEMON_RUNTIME_GLOB = 'Contents/Resources/daemon-runtime/**';
 
 /**
@@ -123,10 +124,13 @@ export function createPcAppElectronBuilderConfig({
     : null;
   const shouldIncludeMlxBinary = includeMlxSpeech ?? existsSync(join(macStageDir, 'imcodes-speech-mlx'));
   const shouldIncludeDaemonRuntime = includeDaemonRuntime ?? existsSync(join(macStageDir, 'daemon-runtime'));
+  const shouldIncludeDaemonRuntimeOpencode = shouldIncludeDaemonRuntime
+    && existsSync(join(macStageDir, 'daemon-runtime', 'bin', 'opencode'));
   const macBinaries = [
     ...PC_APP_MAC_NESTED_BINARIES,
     ...(shouldIncludeMlxBinary ? [PC_APP_MAC_MLX_BINARY] : []),
     ...(shouldIncludeDaemonRuntime ? [PC_APP_MAC_DAEMON_RUNTIME_NODE] : []),
+    ...(shouldIncludeDaemonRuntimeOpencode ? [PC_APP_MAC_DAEMON_RUNTIME_OPENCODE] : []),
   ];
   const macX64ArchFiles = PC_APP_MAC_MLX_BINARY;
   const macExtraStageResource = macArch === 'universal' && shouldIncludeDaemonRuntime

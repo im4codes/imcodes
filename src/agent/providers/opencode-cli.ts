@@ -3,7 +3,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, normalize, posix as posixPath, resolve, sep, win32 as win32Path } from 'node:path';
-import { canUseOpenCodeHomeFallbackAsync, canUseOpenCodeHomeFallbackSync } from '../opencode-cli-path.js';
+import {
+  listOpenCodeBundledRuntimeCandidates,
+  resolveOpenCodeCallerElevatedAsync,
+  resolveOpenCodeCallerElevatedSync,
+} from '../opencode-cli-path.js';
 import { bindSharedProviderProcessResource, type AgentProcessResource } from './agent-process-resource.js';
 import { parseNpmCmdShim, resolveBinaryOnWindows, resolveNodePackageRoot } from '../transport-paths.js';
 import { PROVIDER_ERROR_CODES, type ProviderConfig, type ProviderError } from '../transport-provider.js';
@@ -331,7 +335,11 @@ function buildOpenCodeSdkCliCandidatePlan(options: {
   platform: NodeJS.Platform;
   homeDir: string;
   allowHomeFallback: boolean;
+  allowEnvRuntimeOverride?: boolean;
   includeSystemFallback?: boolean;
+  execPath?: string;
+  daemonRuntimeDir?: string;
+  isDaemonRuntimeRoot?: (dirPath: string) => boolean;
 }): OpenCodeSdkCliCandidatePlan {
   const { env, platform, homeDir, allowHomeFallback } = options;
   const explicitBinary = safeString(options.binaryPath);
@@ -381,6 +389,19 @@ function buildOpenCodeSdkCliCandidatePlan(options: {
     }
     if (includeSystem) {
       fallbackCandidates.push('/usr/local/bin/opencode');
+    }
+  }
+
+  for (const bundledCandidate of listOpenCodeBundledRuntimeCandidates({
+    platform,
+    env,
+    execPath: options.execPath,
+    daemonRuntimeDir: options.daemonRuntimeDir,
+    allowEnvOverride: options.allowEnvRuntimeOverride ?? allowHomeFallback,
+    isDaemonRuntimeRoot: options.isDaemonRuntimeRoot,
+  })) {
+    if (!fallbackCandidates.includes(bundledCandidate)) {
+      fallbackCandidates.push(bundledCandidate);
     }
   }
 
@@ -476,6 +497,9 @@ export function resolveOpenCodeCliBinary(options: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   homeDir?: string;
+  execPath?: string;
+  daemonRuntimeDir?: string;
+  isDaemonRuntimeRoot?: (dirPath: string) => boolean;
   isElevated?: boolean;
   includeSystemFallback?: boolean;
   resolveCandidate?: (candidate: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => string | null;
@@ -486,12 +510,13 @@ export function resolveOpenCodeCliBinary(options: {
     ?? safeString(platform === 'win32' ? (env.USERPROFILE ?? env.HOME) : env.HOME)
     ?? homedir();
 
-  const allowHomeFallback = options.isElevated !== undefined || platform === process.platform
-    ? canUseOpenCodeHomeFallbackSync(platform, home, {
+  const elevated = options.isElevated !== undefined || platform === process.platform
+    ? resolveOpenCodeCallerElevatedSync(platform, {
         env,
         ...(options.isElevated !== undefined ? { isElevated: options.isElevated } : {}),
       })
-    : true;
+    : false;
+  const allowHomeFallback = Boolean(home && home.trim()) && (!elevated || (platform !== 'win32' && home === '/root'));
 
   const plan = buildOpenCodeSdkCliCandidatePlan({
     binaryPath: options.binaryPath,
@@ -499,7 +524,11 @@ export function resolveOpenCodeCliBinary(options: {
     platform,
     homeDir: home,
     allowHomeFallback,
+    allowEnvRuntimeOverride: !elevated,
     includeSystemFallback: options.includeSystemFallback,
+    execPath: options.execPath,
+    daemonRuntimeDir: options.daemonRuntimeDir,
+    isDaemonRuntimeRoot: options.isDaemonRuntimeRoot,
   });
 
   if (plan.authoritative) {
@@ -537,6 +566,9 @@ export async function resolveOpenCodeCliAsyncForSdk(options: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   homeDir?: string;
+  execPath?: string;
+  daemonRuntimeDir?: string;
+  isDaemonRuntimeRoot?: (dirPath: string) => boolean;
   isElevated?: boolean;
   includeSystemFallback?: boolean;
   isExecutableFile: (filePath: string) => Promise<boolean>;
@@ -546,19 +578,22 @@ export async function resolveOpenCodeCliAsyncForSdk(options: {
   const home = safeString(options.homeDir)
     ?? safeString(platform === 'win32' ? (env.USERPROFILE ?? env.HOME) : env.HOME)
     ?? '';
-  const allowHomeFallback = home
-    ? await canUseOpenCodeHomeFallbackAsync(platform, home, {
-        env,
-        ...(options.isElevated !== undefined ? { isElevated: options.isElevated } : {}),
-      })
-    : false;
+  const elevated = await resolveOpenCodeCallerElevatedAsync(platform, {
+    env,
+    ...(options.isElevated !== undefined ? { isElevated: options.isElevated } : {}),
+  });
+  const allowHomeFallback = Boolean(home && home.trim()) && (!elevated || (platform !== 'win32' && home === '/root'));
   const plan = buildOpenCodeSdkCliCandidatePlan({
     binaryPath: options.binaryPath,
     env,
     platform,
     homeDir: home,
     allowHomeFallback,
+    allowEnvRuntimeOverride: !elevated,
     includeSystemFallback: options.includeSystemFallback,
+    execPath: options.execPath,
+    daemonRuntimeDir: options.daemonRuntimeDir,
+    isDaemonRuntimeRoot: options.isDaemonRuntimeRoot,
   });
 
   for (const candidate of [...plan.pathCandidates, ...plan.fallbackCandidates]) {
@@ -574,6 +609,10 @@ export function resolveOpenCodeCliLaunchPlan(options: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   homeDir?: string;
+  execPath?: string;
+  daemonRuntimeDir?: string;
+  isDaemonRuntimeRoot?: (dirPath: string) => boolean;
+  isElevated?: boolean;
   nodeExecutable?: string;
   includeSystemFallback?: boolean;
   resolveCandidate?: (candidate: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => string | null;
@@ -724,6 +763,10 @@ export async function resolveOpenCodeTransport(options: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   homeDir?: string;
+  execPath?: string;
+  daemonRuntimeDir?: string;
+  isDaemonRuntimeRoot?: (dirPath: string) => boolean;
+  isElevated?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
   execProbe?: NonNullable<Parameters<typeof probeOpenCodeCli>[1]>['execProbe'];
@@ -754,6 +797,10 @@ export async function resolveOpenCodeTransport(options: {
     env,
     platform: options.platform,
     homeDir: options.homeDir,
+    execPath: options.execPath,
+    daemonRuntimeDir: options.daemonRuntimeDir,
+    isDaemonRuntimeRoot: options.isDaemonRuntimeRoot,
+    isElevated: options.isElevated,
     includeSystemFallback: options.includeSystemFallback,
   });
   if (!launchPlan) {

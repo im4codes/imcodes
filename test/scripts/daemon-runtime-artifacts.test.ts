@@ -18,7 +18,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { gzipSync } from 'node:zlib';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import {
   DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES,
@@ -58,9 +59,12 @@ import {
   buildRuntimePackageJson,
   collectWindowsSignablePeFiles,
   discoverSiblingNpmDir,
+  resolveOpenCodeCliForBundle,
   sh as buildDaemonRuntimeSh,
+  signMacosBundle,
   stageBundledNpmToolchain,
   stageProductionNodeModules,
+  stageBundledOpenCodeCli,
   verifyStagedDarwinNativeBinaries,
 } from '../../scripts/build-daemon-runtime.mjs';
 // @ts-expect-error Plain ESM helper under scripts/
@@ -1934,5 +1938,205 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
 
     const res = execFileSync(join(binDir, 'imcodes'), ['bind', '--help'], { encoding: 'utf8' });
     expect(res.trim()).toBe(`ENTRY=${join(binDir, '..', 'package', 'dist', 'src', 'index.js')} ARGS=bind --help`);
+  });
+
+  it('resolves, integrity-verifies, stages, and signs bundled opencode CLI across POSIX, macOS, and Windows daemon-runtime', async () => {
+    const work = tempDir();
+    expect(parseDaemonRuntimeTarget('linux-x64').opencodeRelativePath).toBe('bin/opencode');
+    expect(parseDaemonRuntimeTarget('darwin-arm64').opencodeRelativePath).toBe('bin/opencode');
+    expect(parseDaemonRuntimeTarget('win32-x64').opencodeRelativePath).toBe('bin/opencode.exe');
+
+    // Minimal USTAR .tar.gz builder for synthetic opencode package tarballs
+    const makeTarGz = (entryName: string, data: Buffer) => {
+      const header = Buffer.alloc(512, 0);
+      header.write(entryName, 0, 100, 'utf8');
+      header.write('0000755\0', 100, 8, 'ascii');
+      header.write('0000000\0', 108, 8, 'ascii');
+      header.write('0000000\0', 116, 8, 'ascii');
+      header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+      header.write('00000000000\0', 136, 12, 'ascii');
+      header.fill(0x20, 148, 156);
+      header.write('0', 156, 1, 'ascii');
+      header.write('ustar\0', 257, 6, 'ascii');
+      header.write('00', 263, 2, 'ascii');
+      let sum = 0;
+      for (let i = 0; i < 512; i += 1) sum += header[i];
+      header.write(`${sum.toString(8).padStart(6, '0')}\0`, 148, 7, 'ascii');
+      header[155] = 0x20;
+      const padLen = (512 - (data.length % 512)) % 512;
+      return gzipSync(Buffer.concat([header, data, Buffer.alloc(padLen, 0), Buffer.alloc(1024, 0)]));
+    };
+
+    const linuxBinary = Buffer.from('#!/bin/sh\necho "2.4.2"\n');
+    const linuxTgz = makeTarGz('package/bin/opencode', linuxBinary);
+    const linuxSri = `sha512-${createHash('sha512').update(linuxTgz).digest('base64')}`;
+
+    const winBinary = Buffer.from('MZ-opencode-windows-x64');
+    const winTgz = makeTarGz('package/bin/opencode.exe', winBinary);
+    const winSha1 = createHash('sha1').update(winTgz).digest('hex');
+
+    // Primary registry serves bad integrity -> falls back to mirror registry cleanly
+    const mockFetch = vi.fn(async (url: string) => {
+      if (url === 'https://bad.example/opencode-linux-x64/latest') {
+        return new Response(JSON.stringify({
+          version: '2.4.2',
+          dist: { tarball: 'https://bad.example/oc.tgz', integrity: `sha512-${Buffer.alloc(64, 0).toString('base64')}` },
+        }), { status: 200 });
+      }
+      if (url === 'https://bad.example/oc.tgz') {
+        return new Response(linuxTgz, { status: 200 });
+      }
+      if (url === 'https://mirror.example/opencode-linux-x64/latest') {
+        return new Response(JSON.stringify({
+          version: '2.4.2',
+          dist: { tarball: 'https://mirror.example/opencode-linux-x64-2.4.2.tgz', integrity: linuxSri },
+        }), { status: 200 });
+      }
+      if (url === 'https://mirror.example/opencode-linux-x64-2.4.2.tgz') {
+        return new Response(linuxTgz, { status: 200 });
+      }
+      if (url === 'https://mirror.example/opencode-windows-x64/latest') {
+        return new Response(JSON.stringify({
+          version: '2.4.2',
+          dist: { tarball: 'https://mirror.example/opencode-windows-x64-2.4.2.tgz', shasum: winSha1 },
+        }), { status: 200 });
+      }
+      if (url === 'https://mirror.example/opencode-windows-x64-2.4.2.tgz') {
+        return new Response(winTgz, { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const linuxResolved = await resolveOpenCodeCliForBundle({
+      targetInfo: parseDaemonRuntimeTarget('linux-x64'),
+      registries: ['https://bad.example', 'https://mirror.example'],
+      workDir: join(work, 'dl-linux'),
+      fetchImpl: mockFetch,
+    });
+    expect(linuxResolved.provider).toBe('official-npm');
+    expect(linuxResolved.packageName).toBe('opencode-linux-x64');
+    expect(linuxResolved.version).toBe('2.4.2');
+
+    // Stage POSIX bundle with requireOpencode: true, archive & verify
+    const stageLinux = join(work, 'stage-linux');
+    mkdirSync(join(stageLinux, 'bin'), { recursive: true });
+    writeFileSync(join(stageLinux, 'bin', 'node'), 'linux-node', { mode: 0o755 });
+    for (const rel of ['package/package.json', 'package/config/default.yaml', 'package/dist/src/index.js', 'package/dist/src/cli.js', 'package/dist/src/daemon/memory-mcp-bootstrap.js', 'package/dist/src/context/embedding-worker-bootstrap.mjs', 'package/dist/src/store/context-store-worker-bootstrap.mjs']) {
+      const abs = join(stageLinux, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, rel === 'package/package.json' ? '{"name":"imcodes","version":"0.1.2"}' : '// ok');
+    }
+    const stagedOcLinux = stageBundledOpenCodeCli({
+      stageDir: stageLinux,
+      targetInfo: parseDaemonRuntimeTarget('linux-x64'),
+      opencodeBinPath: linuxResolved.opencodeBin,
+    });
+    expect(stagedOcLinux).toBe(join(stageLinux, 'bin', 'opencode'));
+    expect((statSync(stagedOcLinux).mode & 0o111) !== 0).toBe(true);
+    expect(readFileSync(stagedOcLinux)).toEqual(linuxBinary);
+
+    const filesDocLinux = await createDaemonRuntimeFilesDocument({
+      bundleRoot: stageLinux,
+      os: 'linux',
+      arch: 'x64',
+      nodeVersion: 'v24.16.0',
+      nodeProvider: 'official-node',
+      nodeArchive: 'node-v24.16.0-linux-x64.tar.gz',
+      nodeArchiveSha256: sha256('node-linux'),
+      buildCommit: 'a'.repeat(40),
+      buildVersion: '0.1.2',
+      requireOpencode: true,
+    });
+    expect(filesDocLinux.files.some((f: { path: string; executable: boolean }) => f.path === 'bin/opencode' && f.executable)).toBe(true);
+    await writeDaemonRuntimeJson(join(stageLinux, DAEMON_RUNTIME_FILES_FILENAME), filesDocLinux);
+    const outLinux = join(work, 'out-linux');
+    mkdirSync(outLinux, { recursive: true });
+    const archiveLinux = join(outLinux, 'daemon-runtime-linux-x64.tar.gz');
+    createArchiveFromDir(stageLinux, archiveLinux, 'tar.gz');
+    const manifestLinuxPath = join(outLinux, 'daemon-runtime-linux-x64.manifest.json');
+    const { manifest: manifestLinux } = await createDaemonRuntimeManifest({
+      bundleRoot: stageLinux,
+      archivePath: archiveLinux,
+      os: 'linux',
+      arch: 'x64',
+      nodeVersion: 'v24.16.0',
+      nodeProvider: 'official-node',
+      nodeArchive: 'node-v24.16.0-linux-x64.tar.gz',
+      nodeArchiveSha256: sha256('node-linux'),
+      buildCommit: 'a'.repeat(40),
+      buildVersion: '0.1.2',
+      requireOpencode: true,
+      filesDocument: filesDocLinux,
+    });
+    await writeDaemonRuntimeJson(manifestLinuxPath, manifestLinux);
+    await expect(verifyDaemonRuntimeArchive(manifestLinuxPath, { requireOpencode: true })).resolves.toMatchObject({
+      fileCount: filesDocLinux.fileCount,
+    });
+
+    // Missing opencode fails closed when requireOpencode: true
+    rmSync(stagedOcLinux);
+    await expect(createDaemonRuntimeFilesDocument({
+      bundleRoot: stageLinux,
+      os: 'linux',
+      arch: 'x64',
+      nodeVersion: 'v24.16.0',
+      nodeProvider: 'official-node',
+      nodeArchive: 'node-v24.16.0-linux-x64.tar.gz',
+      nodeArchiveSha256: sha256('node-linux'),
+      buildCommit: 'a'.repeat(40),
+      buildVersion: '0.1.2',
+      requireOpencode: true,
+    })).rejects.toThrow(/missing required opencode binary: bin\/opencode/);
+
+    // Windows stages bin/opencode.exe and collectWindowsSignablePeFiles includes it
+    const winResolved = await resolveOpenCodeCliForBundle({
+      targetInfo: parseDaemonRuntimeTarget('win32-x64'),
+      registries: ['https://mirror.example'],
+      workDir: join(work, 'dl-win'),
+      fetchImpl: mockFetch,
+    });
+    const stageWin = join(work, 'stage-win-oc');
+    mkdirSync(join(stageWin, 'package'), { recursive: true });
+    writeFileSync(join(stageWin, 'node.exe'), 'mz-node');
+    const stagedOcWin = stageBundledOpenCodeCli({
+      stageDir: stageWin,
+      targetInfo: parseDaemonRuntimeTarget('win32-x64'),
+      opencodeBinPath: winResolved.opencodeBin,
+    });
+    expect(stagedOcWin).toBe(join(stageWin, 'bin', 'opencode.exe'));
+    expect(collectWindowsSignablePeFiles(stageWin)).toContain(stagedOcWin);
+
+    // Local --opencode-bin override validation (accepts regular file, rejects missing)
+    await expect(resolveOpenCodeCliForBundle({
+      targetInfo: parseDaemonRuntimeTarget('linux-x64'),
+      opencodeBinOverride: join(work, 'does-not-exist'),
+      workDir: join(work, 'dl-override'),
+    })).rejects.toThrow(/--opencode-bin does not exist/);
+
+    // signMacosBundle signs BOTH bin/opencode and bin/node with hardened runtime entitlements
+    const stageMac = join(work, 'stage-mac-sign');
+    mkdirSync(join(stageMac, 'bin'), { recursive: true });
+    mkdirSync(join(stageMac, 'package'), { recursive: true });
+    writeFileSync(join(stageMac, 'bin', 'node'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x01]), { mode: 0o755 });
+    writeFileSync(join(stageMac, 'bin', 'opencode'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x02]), { mode: 0o755 });
+    const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    const signedCalls: Array<{ cmd: string; args: string[] }> = [];
+    try {
+      const sha1 = signMacosBundle(stageMac, {
+        env: { IMCODES_MACOS_SIGNING_IDENTITY: 'a'.repeat(40) },
+        shFn: (cmd: string, args: string[]) => {
+          signedCalls.push({ cmd, args });
+        },
+        codesignRetryFn: (cmd: string, args: string[]) => {
+          signedCalls.push({ cmd, args });
+        },
+      });
+      expect(sha1).toBe('a'.repeat(40));
+      expect(signedCalls.some((c) => c.cmd === 'codesign' && c.args.includes('--options') && c.args.includes('runtime') && c.args.includes(join(stageMac, 'bin', 'opencode')))).toBe(true);
+      expect(signedCalls.some((c) => c.cmd === 'codesign' && c.args.includes('--verify') && c.args.includes(join(stageMac, 'bin', 'opencode')))).toBe(true);
+      expect(signedCalls.some((c) => c.cmd === 'codesign' && c.args.includes('--options') && c.args.includes('runtime') && c.args.includes(join(stageMac, 'bin', 'node')))).toBe(true);
+    } finally {
+      platformSpy.mockRestore();
+    }
   });
 });

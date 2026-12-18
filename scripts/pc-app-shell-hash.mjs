@@ -50,6 +50,7 @@ export const PC_APP_SHELL_FILES = Object.freeze([
   'shared/controlled-node-release-manifest.ts',
   'shared/daemon-r2-package.ts',
   'shared/locale-default-servers.ts',
+  'shared/opencode-cli.ts',
 ]);
 
 const IGNORED_DIR_NAMES = new Set(['node_modules', '.build', 'dist', 'release', 'test', '.git']);

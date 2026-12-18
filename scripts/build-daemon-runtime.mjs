@@ -11,6 +11,7 @@
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  copyFileSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -65,6 +66,15 @@ import {
   resolveWindowsPowerShellPath,
   resolveWindowsSigningConfig,
 } from './windows-signing-config.mjs';
+import {
+  OPENCODE_MAX_TARBALL_BYTES,
+  OPENCODE_MIRROR_REGISTRY,
+  OPENCODE_OFFICIAL_REGISTRY,
+  extractBinaryFromTarGz,
+  getOpenCodeBinaryName,
+  resolveOpenCodePlatformPackage,
+  verifyBufferIntegrity,
+} from '../shared/opencode-cli.ts';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, '..');
@@ -93,6 +103,9 @@ function parseArgs(argv) {
       || process.env.NODE_EXE_NODE_VERSION?.trim()
       || DEFAULT_DAEMON_RUNTIME_NODE_VERSION,
     nodeBin: process.env.DAEMON_RUNTIME_NODE_BIN?.trim() || '',
+    opencodeBin: process.env.IMCODES_BUNDLED_OPENCODE_BIN?.trim() || '',
+    opencodeRegistry: process.env.IMCODES_OPENCODE_REGISTRY?.trim() || '',
+    skipOpencode: false,
     sourceNodeModules: join(repoRoot, 'node_modules'),
     explicitSourceNodeModules: false,
     buildVersion: '',
@@ -120,6 +133,12 @@ function parseArgs(argv) {
       opts.nodeVersion = argv[++i];
     } else if (arg === '--node-bin') {
       opts.nodeBin = resolve(argv[++i]);
+    } else if (arg === '--opencode-bin') {
+      opts.opencodeBin = resolve(argv[++i]);
+    } else if (arg === '--opencode-registry') {
+      opts.opencodeRegistry = argv[++i];
+    } else if (arg === '--skip-opencode') {
+      opts.skipOpencode = true;
     } else if (arg === '--source-node-modules') {
       opts.sourceNodeModules = resolve(argv[++i]);
       opts.explicitSourceNodeModules = true;
@@ -133,6 +152,7 @@ function parseArgs(argv) {
       console.log(
         'usage: build-daemon-runtime.mjs [--target <os>-<arch>] [--os <os> --arch <arch>] '
         + '[--out-dir <dir>] [--node-version <v24.x.y>] [--node-bin <path>] '
+        + '[--opencode-bin <path>] [--opencode-registry <url>] [--skip-opencode] '
         + '[--source-node-modules <dir>] [--build-version <ver>] [--skip-build] [--keep-staging]',
       );
       process.exit(0);
@@ -207,6 +227,161 @@ async function resolveNodeBinary({ targetInfo, nodeVersion, nodeBinOverride, wor
     nodeArchive: archiveName,
     nodeArchiveSha256,
   };
+}
+
+function normalizeRegistryBaseUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.hostname) return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.toString().replace(/\/+$/u, '');
+  } catch {
+    return null;
+  }
+}
+
+async function fetchBufferWithLimit(fetchFn, url, { headers, timeoutMs, maxBytes, allowedProto }) {
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'https:' && !(allowedProto === 'http:' && parsed.protocol === 'http:')) {
+    throw new Error(`unsafe_opencode_url_protocol:${parsed.protocol}`);
+  }
+  const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined;
+  const res = await fetchFn(url, {
+    ...(headers ? { headers } : {}),
+    ...(signal ? { signal } : {}),
+    redirect: 'follow',
+  });
+  if (!res.ok) {
+    throw new Error(`http_${res.status}`);
+  }
+  const finalUrl = res.url;
+  if (finalUrl) {
+    const resolvedFinal = new URL(finalUrl);
+    if (resolvedFinal.protocol !== 'https:' && !(allowedProto === 'http:' && resolvedFinal.protocol === 'http:')) {
+      throw new Error(`unsafe_opencode_redirect_protocol:${resolvedFinal.protocol}`);
+    }
+  }
+  const contentLength = Number.parseInt(res.headers?.get?.('content-length') ?? '', 10);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new Error(`opencode_download_too_large:${contentLength}`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > maxBytes) {
+    throw new Error(`opencode_download_too_large:${buf.length}`);
+  }
+  return buf;
+}
+
+/**
+ * Resolve the official `opencode` CLI binary for a target runtime bundle, either
+ * from an explicit `--opencode-bin` override or by downloading and integrity-verifying
+ * the official platform npm tarball.
+ */
+export async function resolveOpenCodeCliForBundle({
+  targetInfo,
+  opencodeBinOverride = '',
+  opencodeRegistry = '',
+  registries,
+  workDir,
+  fetchImpl = fetch,
+  metadataTimeoutMs = 15_000,
+  tarballTimeoutMs = 60_000,
+}) {
+  if (opencodeBinOverride) {
+    if (!existsSync(opencodeBinOverride)) {
+      throw new Error(`--opencode-bin does not exist: ${opencodeBinOverride}`);
+    }
+    const st = statSync(opencodeBinOverride);
+    if (!st.isFile() || st.size === 0) {
+      throw new Error(`--opencode-bin must be a non-empty regular file: ${opencodeBinOverride}`);
+    }
+    return {
+      opencodeBin: opencodeBinOverride,
+      provider: 'local-opencode-bin',
+      binarySha256: await sha256File(opencodeBinOverride),
+    };
+  }
+
+  const packageName = resolveOpenCodePlatformPackage({
+    platform: targetInfo.os,
+    arch: targetInfo.arch,
+    isMusl: false,
+  });
+  if (!packageName) {
+    throw new Error(`unsupported opencode target platform: ${targetInfo.target}`);
+  }
+
+  const candidateRegistries = Array.isArray(registries)
+    ? [...new Set(registries.map(normalizeRegistryBaseUrl).filter(Boolean))]
+    : [...new Set([
+      normalizeRegistryBaseUrl(opencodeRegistry),
+      OPENCODE_OFFICIAL_REGISTRY,
+      OPENCODE_MIRROR_REGISTRY,
+    ].filter(Boolean))];
+  if (candidateRegistries.length === 0) {
+    throw new Error('no valid npm registry configured for opencode bundle download');
+  }
+
+  const binaryName = getOpenCodeBinaryName(targetInfo.os);
+  const errors = [];
+  for (const registry of candidateRegistries) {
+    try {
+      const regProto = new URL(registry).protocol;
+      const metaUrl = `${registry}/${encodeURIComponent(packageName)}/latest`;
+      const metaBuf = await fetchBufferWithLimit(fetchImpl, metaUrl, {
+        headers: { accept: 'application/json' },
+        timeoutMs: metadataTimeoutMs,
+        maxBytes: 2 * 1024 * 1024,
+        allowedProto: regProto,
+      });
+      const meta = JSON.parse(metaBuf.toString('utf8'));
+      const dist = meta?.dist;
+      const tarballUrl = typeof dist?.tarball === 'string' ? dist.tarball.trim() : '';
+      if (!tarballUrl) throw new Error('missing_tarball_url');
+
+      const tgzBuffer = await fetchBufferWithLimit(fetchImpl, tarballUrl, {
+        timeoutMs: tarballTimeoutMs,
+        maxBytes: OPENCODE_MAX_TARBALL_BYTES,
+        allowedProto: regProto,
+      });
+      verifyBufferIntegrity(tgzBuffer, dist);
+      const binaryBuf = extractBinaryFromTarGz(tgzBuffer, [`package/bin/${binaryName}`]);
+      mkdirSync(workDir, { recursive: true });
+      const destPath = join(workDir, binaryName);
+      writeFileSync(destPath, binaryBuf, { mode: targetInfo.isWindows ? 0o644 : 0o755 });
+      return {
+        opencodeBin: destPath,
+        provider: 'official-npm',
+        packageName,
+        version: typeof meta?.version === 'string' ? meta.version.trim() : undefined,
+        registry,
+        binarySha256: await sha256File(destPath),
+      };
+    } catch (err) {
+      errors.push(`${registry}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  throw new Error(`failed to resolve bundled opencode (${packageName}): ${errors.join('; ')}`);
+}
+
+/**
+ * Copy a resolved `opencode` CLI binary into `stageDir/bin/opencode[.exe]`
+ * as a non-symlink regular file with POSIX executable bits.
+ */
+export function stageBundledOpenCodeCli({ stageDir, targetInfo, opencodeBinPath }) {
+  const destPath = join(stageDir, ...targetInfo.opencodeRelativePath.split('/'));
+  mkdirSync(dirname(destPath), { recursive: true });
+  copyFileSync(opencodeBinPath, destPath);
+  if (!targetInfo.isWindows) {
+    chmodSync(destPath, 0o755);
+  }
+  return destPath;
 }
 
 export function buildRuntimePackageJson(sourcePackageJson, buildVersion) {
@@ -388,6 +563,13 @@ export function verifyStagedDarwinNativeBinaries(packageDir, targetInfo, opts = 
     if (!existsSync(opts.nodeBinPath) || !isMachOBinary(opts.nodeBinPath) || !machoSupportsArch(opts.nodeBinPath, targetInfo.arch)) {
       throw new Error(
         `staged node binary ${opts.nodeBinPath} is missing or does not support target darwin-${targetInfo.arch}`,
+      );
+    }
+  }
+  if (opts.opencodeBinPath) {
+    if (!existsSync(opts.opencodeBinPath) || !isMachOBinary(opts.opencodeBinPath) || !machoSupportsArch(opts.opencodeBinPath, targetInfo.arch)) {
+      throw new Error(
+        `staged opencode binary ${opts.opencodeBinPath} is missing or does not support target darwin-${targetInfo.arch}`,
       );
     }
   }
@@ -578,6 +760,7 @@ function normalizePosixExecutableBits(stageDir) {
     join(binDir, 'imcodes'),
     join(binDir, 'npm'),
     join(binDir, 'npx'),
+    join(binDir, 'opencode'),
   ]);
   for (const entry of walkRegularFiles(stageDir)) {
     const ext = extname(entry.path).toLowerCase();
@@ -592,16 +775,17 @@ function normalizePosixExecutableBits(stageDir) {
   }
 }
 
-function signMacosBundle(stageDir) {
+export function signMacosBundle(stageDir, { shFn = sh, codesignRetryFn = runCodesignWithTimestampRetry, env = process.env } = {}) {
   if (process.platform !== 'darwin') return undefined;
-  const identity = process.env.IMCODES_MACOS_SIGNING_IDENTITY?.trim() ?? '';
+  const identity = env.IMCODES_MACOS_SIGNING_IDENTITY?.trim() ?? '';
   if (identity && !/^[A-F0-9]{40}$/i.test(identity)) {
     throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
   }
   const nodePath = join(stageDir, 'bin', 'node');
+  const opencodePath = join(stageDir, 'bin', 'opencode');
   const entitlementsPath = join(repoRoot, 'native', 'macos-node', 'daemon-runtime.entitlements');
 
-  // Sign embedded native binaries inside-out before signing bin/node, leaving
+  // Sign embedded native binaries inside-out before signing bin/opencode and bin/node, leaving
   // upstream Apple-notarized .app bundles under computer-use-helper untouched.
   const cuHelperRoot = `${join(stageDir, 'package', 'dist', 'computer-use-helper')}/`;
   const packageMachOs = walkRegularFiles(join(stageDir, 'package'))
@@ -618,27 +802,32 @@ function signMacosBundle(stageDir) {
 
   for (const binary of packageMachOs) {
     if (!identity) {
-      sh('codesign', ['--force', '--sign', '-', binary]);
+      shFn('codesign', ['--force', '--sign', '-', binary]);
     } else {
-      runCodesignWithTimestampRetry('codesign', ['--force', '--timestamp', '--options', 'runtime', '--sign', identity, binary]);
+      codesignRetryFn('codesign', ['--force', '--timestamp', '--options', 'runtime', '--sign', identity, binary]);
     }
   }
 
-  if (!identity) {
-    sh('codesign', ['--force', '--sign', '-', nodePath]);
-    return undefined;
-  }
-
-  runCodesignWithTimestampRetry('codesign', [
-    '--force',
-    '--timestamp',
-    '--options', 'runtime',
-    '--entitlements', entitlementsPath,
-    '--sign', identity,
+  const runtimeBins = [
+    ...(existsSync(opencodePath) ? [opencodePath] : []),
     nodePath,
-  ]);
-  sh('codesign', ['--verify', '--strict', '--verbose=2', nodePath]);
-  return identity.toLowerCase();
+  ];
+  for (const binPath of runtimeBins) {
+    if (!identity) {
+      shFn('codesign', ['--force', '--sign', '-', binPath]);
+    } else {
+      codesignRetryFn('codesign', [
+        '--force',
+        '--timestamp',
+        '--options', 'runtime',
+        '--entitlements', entitlementsPath,
+        '--sign', identity,
+        binPath,
+      ]);
+      shFn('codesign', ['--verify', '--strict', '--verbose=2', binPath]);
+    }
+  }
+  return identity ? identity.toLowerCase() : undefined;
 }
 
 function signWindowsBundle(stageDir) {
@@ -765,6 +954,21 @@ async function main() {
     await mkdir(dirname(destNodePath), { recursive: true });
     await copyFile(nodeInfo.nodeBin, destNodePath);
 
+    let destOpencodePath = null;
+    if (!opts.skipOpencode) {
+      const opencodeInfo = await resolveOpenCodeCliForBundle({
+        targetInfo,
+        opencodeBinOverride: opts.opencodeBin,
+        opencodeRegistry: opts.opencodeRegistry,
+        workDir,
+      });
+      destOpencodePath = stageBundledOpenCodeCli({
+        stageDir,
+        targetInfo,
+        opencodeBinPath: opencodeInfo.opencodeBin,
+      });
+    }
+
     const npmToolchainStats = stageBundledNpmToolchain({
       stageDir,
       nodeBinPath: nodeInfo.nodeBin,
@@ -852,7 +1056,10 @@ async function main() {
           }
         }
       }
-      verifyStagedDarwinNativeBinaries(packageDir, targetInfo, { nodeBinPath: destNodePath });
+      verifyStagedDarwinNativeBinaries(packageDir, targetInfo, {
+        nodeBinPath: destNodePath,
+        ...(destOpencodePath ? { opencodeBinPath: destOpencodePath } : {}),
+      });
     }
 
     if (!targetInfo.isWindows) {
@@ -868,6 +1075,7 @@ async function main() {
     }
 
     const requireNpmToolchain = npmToolchainStats.staged || nodeInfo.nodeProvider === 'official-node';
+    const requireOpencode = !opts.skipOpencode;
     const preFilesDoc = await createDaemonRuntimeFilesDocument({
       bundleRoot: stageDir,
       os: targetInfo.os,
@@ -880,6 +1088,7 @@ async function main() {
       buildCommit,
       buildVersion,
       requireNpmToolchain,
+      requireOpencode,
     });
     await writeDaemonRuntimeJson(join(stageDir, DAEMON_RUNTIME_FILES_FILENAME), preFilesDoc);
 
@@ -905,6 +1114,7 @@ async function main() {
       authenticodeSignerIdentity,
       macosSigningIdentitySha1,
       requireNpmToolchain,
+      requireOpencode,
       filesDocument: preFilesDoc,
     });
     await writeDaemonRuntimeJson(manifestPath, manifest);
@@ -912,6 +1122,7 @@ async function main() {
     const verified = await verifyDaemonRuntimeArchive(manifestPath, {
       requireOfficialNode: nodeInfo.nodeProvider === 'official-node',
       requireNpmToolchain,
+      requireOpencode,
     });
 
     const compressedMb = (verified.artifact.size / 1048576).toFixed(2);

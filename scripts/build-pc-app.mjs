@@ -71,6 +71,7 @@ import {
   resolvePlatformCommand,
 } from './daemon-runtime-artifacts.mjs';
 import { collectWindowsSignablePeFiles } from './build-daemon-runtime.mjs';
+import { getOpenCodeBundleRelativePath } from '../shared/opencode-cli.ts';
 import { normalizeNodeExeBuildVersion } from './node-exe-artifacts.mjs';
 import { computeBundledArtifactsHash } from './pc-app-shell-hash.mjs';
 import edgeTargets from '../shared/controlled-node-edge-targets.json' with { type: 'json' };
@@ -881,7 +882,7 @@ export function ensureWindowsStagedDaemonRuntimeSigned({
   return { signedCount, preservedCount, totalPeCount: peFiles.length };
 }
 
-export function assertBundledDaemonRuntimeLayout(daemonRuntimeDir, platform) {
+export function assertBundledDaemonRuntimeLayout(daemonRuntimeDir, platform, { requireOpencode = false } = {}) {
   const absDir = resolve(daemonRuntimeDir);
   if (!existsSync(absDir) || !statSync(absDir).isDirectory()) {
     throw new Error(`Bundled daemon-runtime directory missing at ${absDir}`);
@@ -902,11 +903,31 @@ export function assertBundledDaemonRuntimeLayout(daemonRuntimeDir, platform) {
   if (!existsSync(imcodesCli) || !statSync(imcodesCli).isFile()) {
     throw new Error(`Bundled daemon-runtime CLI wrapper missing at ${imcodesCli}`);
   }
+  const opencodeCli = join(absDir, ...getOpenCodeBundleRelativePath(platform).split('/'));
+  const hasOpencode = existsSync(opencodeCli);
+  if (requireOpencode && !hasOpencode) {
+    throw new Error(`Bundled daemon-runtime OpenCode CLI missing at ${opencodeCli}`);
+  }
+  if (hasOpencode) {
+    const ocStat = statSync(opencodeCli);
+    if (!ocStat.isFile() || ocStat.size === 0) {
+      throw new Error(`Bundled daemon-runtime OpenCode CLI is invalid or empty at ${opencodeCli}`);
+    }
+  }
   if (platform !== 'win32') {
     accessSync(nodePath, fsConstants.X_OK);
     accessSync(imcodesCli, fsConstants.X_OK);
+    if (hasOpencode) {
+      accessSync(opencodeCli, fsConstants.X_OK);
+    }
   }
-  return { absDir, entry, nodePath, imcodesCli };
+  return {
+    absDir,
+    entry,
+    nodePath,
+    imcodesCli,
+    ...(hasOpencode ? { opencodeCli } : {}),
+  };
 }
 
 const validateDaemonRuntimeLayout = assertBundledDaemonRuntimeLayout;
@@ -929,6 +950,10 @@ function stageBundledDaemonRuntime({
   if (platform !== 'win32') {
     chmodSync(join(destDir, 'bin', 'node'), 0o755);
     chmodSync(join(destDir, 'bin', 'imcodes'), 0o755);
+    const destOpencode = join(destDir, 'bin', 'opencode');
+    if (existsSync(destOpencode)) {
+      chmodSync(destOpencode, 0o755);
+    }
   }
   return destDir;
 }
@@ -1204,6 +1229,7 @@ export function verifyPackagedDaemonRuntime({
   execFn = execFileSync,
   env = process.env,
   requireDaemonRuntime = false,
+  requireOpencode = false,
 }) {
   const daemonRuntimeDir = join(resourcesDir, 'daemon-runtime');
   if (!existsSync(daemonRuntimeDir)) {
@@ -1212,7 +1238,7 @@ export function verifyPackagedDaemonRuntime({
     }
     return null;
   }
-  const layout = validateDaemonRuntimeLayout(daemonRuntimeDir, platform);
+  const layout = validateDaemonRuntimeLayout(daemonRuntimeDir, platform, { requireOpencode });
   const isolatedHome = mkdtempSync(join(tmpdir(), 'imcodes-pc-app-daemon-runtime-smoke-'));
   try {
     const cliVersion = runPackagedCliSmoke(layout.imcodesCli, ['--version'], {
@@ -1237,6 +1263,7 @@ export function verifyPackagedDaemonRuntime({
       daemonRuntimeDir,
       imcodesCli: layout.imcodesCli,
       nodePath: layout.nodePath,
+      ...(layout.opencodeCli ? { opencodeCli: layout.opencodeCli } : {}),
       cliVersion,
       bindHelpVerified: true,
     };
@@ -1332,6 +1359,9 @@ export function verifyPackagedMacosApp(
   }
   if (daemonRuntime?.nodePath) {
     execFn('codesign', ['--verify', '--strict', '--verbose=2', daemonRuntime.nodePath], { stdio: 'pipe' });
+    if (daemonRuntime.opencodeCli) {
+      execFn('codesign', ['--verify', '--strict', '--verbose=2', daemonRuntime.opencodeCli], { stdio: 'pipe' });
+    }
     for (const machOFile of collectDaemonRuntimeMachOFiles(join(daemonRuntime.daemonRuntimeDir, 'package'), daemonRuntime.daemonRuntimeDir)) {
       execFn('codesign', ['--verify', '--strict', '--verbose=2', machOFile], { stdio: 'pipe' });
     }
@@ -2634,6 +2664,13 @@ export function mergeUniversalMacosDaemonRuntime({
   const absArm64 = resolve(arm64Dir);
   const absX64 = resolve(x64Dir);
   const absOut = resolve(outDir);
+  const arm64Opencode = join(absArm64, 'bin', 'opencode');
+  const x64Opencode = join(absX64, 'bin', 'opencode');
+  if (existsSync(arm64Opencode) !== existsSync(x64Opencode)) {
+    throw new Error(
+      `daemon-runtime universal merge opencode mismatch: arm64=${existsSync(arm64Opencode)}, x64=${existsSync(x64Opencode)}`,
+    );
+  }
   rmSync(absOut, { recursive: true, force: true });
   cpSync(absArm64, absOut, { recursive: true, dereference: false });
   rmSync(join(absOut, 'daemon-runtime.files.json'), { force: true });
@@ -2674,9 +2711,18 @@ export function mergeUniversalMacosDaemonRuntime({
   };
   walk(absX64, '');
 
-  // Sign every embedded Mach-O inside-out (package addons/dylibs/spawn-helper first, bin/node last with entitlements).
+  // Sign every embedded Mach-O inside-out (package addons/dylibs/spawn-helper first, bin/opencode and bin/node last with entitlements).
   for (const machOFile of collectDaemonRuntimeMachOFiles(join(absOut, 'package'), absOut)) {
     signMergedMacosMachO(machOFile, { requireSign, execFn, env });
+  }
+  const mergedOpencodePath = join(absOut, 'bin', 'opencode');
+  if (existsSync(mergedOpencodePath) && isMachOBinaryHeader(mergedOpencodePath)) {
+    signMergedMacosMachO(mergedOpencodePath, {
+      entitlementsPath,
+      requireSign,
+      execFn,
+      env,
+    });
   }
   const mergedNodePath = join(absOut, 'bin', 'node');
   if (existsSync(mergedNodePath) && isMachOBinaryHeader(mergedNodePath)) {

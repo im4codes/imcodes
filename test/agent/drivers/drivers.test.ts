@@ -782,6 +782,162 @@ describe('OpenCodeDriver', () => {
     });
     expect(homeCmdVersion).toBe('1.2.5');
   });
+
+  it('falls back to bundled daemon-runtime opencode CLI (including elevated callers) while preferring PATH and home_bin', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'imcodes-opencode-bundled-'));
+    try {
+      const runtimeDir = path.join(root, 'daemon-runtime');
+      const currentDir = path.join(root, 'daemon-runtime-root', 'current');
+      const pathDir = path.join(root, 'path-bin');
+      const homeDir = path.join(root, 'home');
+      mkdirSync(path.join(runtimeDir, 'bin'), { recursive: true });
+      mkdirSync(path.join(currentDir, 'bin'), { recursive: true });
+      mkdirSync(path.join(currentDir, 'package', 'dist', 'src'), { recursive: true });
+      mkdirSync(path.join(homeDir, '.opencode', 'bin'), { recursive: true });
+      mkdirSync(pathDir, { recursive: true });
+
+      writeFileSync(path.join(currentDir, 'package', 'package.json'), '{"name":"imcodes"}\n');
+      writeFileSync(path.join(currentDir, 'package', 'dist', 'src', 'index.js'), '// entry\n');
+      const bundledBin = path.join(runtimeDir, 'bin', 'opencode');
+      const currentBin = path.join(currentDir, 'bin', 'opencode');
+      writeFileSync(bundledBin, '#!/bin/sh\necho "BUNDLED_OC"\n', { mode: 0o755 });
+      writeFileSync(currentBin, '#!/bin/sh\necho "CURRENT_OC"\n', { mode: 0o755 });
+      chmodSync(bundledBin, 0o755);
+      chmodSync(currentBin, 0o755);
+
+      const execPathInRuntime = path.join(runtimeDir, 'bin', 'node');
+      const execPathInCurrent = path.join(currentDir, 'bin', 'node');
+
+      // 1. Elevated POSIX caller skips ~/.opencode/bin but STILL resolves bundled daemon-runtime/bin/opencode
+      const homeBin = path.join(homeDir, '.opencode', 'bin', 'opencode');
+      writeFileSync(homeBin, '#!/bin/sh\necho "HOME_OC"\n', { mode: 0o755 });
+      chmodSync(homeBin, 0o755);
+      expect(resolveOpenCodeCliSync({
+        env: { PATH: '' },
+        homeDir,
+        platform: 'linux',
+        execPath: execPathInRuntime,
+        isElevated: true,
+      })).toEqual({
+        executable: bundledBin,
+        resolvedPath: bundledBin,
+        source: 'bundled_runtime',
+      });
+      await expect(resolveOpenCodeCliAsync({
+        env: { PATH: '' },
+        homeDir,
+        platform: 'linux',
+        execPath: execPathInCurrent,
+        isElevated: true,
+      })).resolves.toEqual({
+        executable: currentBin,
+        resolvedPath: currentBin,
+        source: 'bundled_runtime',
+      });
+
+      // 2. Elevated caller rejects attacker-supplied IMCODES_DAEMON_RUNTIME_DIR env override
+      const attackerRuntime = path.join(root, 'attacker-runtime');
+      mkdirSync(path.join(attackerRuntime, 'bin'), { recursive: true });
+      const attackerBin = path.join(attackerRuntime, 'bin', 'opencode');
+      writeFileSync(attackerBin, '#!/bin/sh\n', { mode: 0o755 });
+      chmodSync(attackerBin, 0o755);
+      expect(resolveOpenCodeCliSync({
+        env: { PATH: '', IMCODES_DAEMON_RUNTIME_DIR: attackerRuntime },
+        homeDir,
+        platform: 'linux',
+        execPath: '/nonexistent/usr/bin/node',
+        isElevated: true,
+      }).source).toBe('missing');
+
+      // 3. Non-elevated caller prefers ~/.opencode/bin and PATH over bundled_runtime
+      expect(resolveOpenCodeCliSync({
+        env: { PATH: '' },
+        homeDir,
+        platform: 'linux',
+        execPath: execPathInRuntime,
+        isElevated: false,
+      })).toEqual({
+        executable: homeBin,
+        resolvedPath: homeBin,
+        source: 'home_bin',
+      });
+      const pathBin = path.join(pathDir, 'opencode');
+      writeFileSync(pathBin, '#!/bin/sh\n', { mode: 0o755 });
+      chmodSync(pathBin, 0o755);
+      expect(resolveOpenCodeCliSync({
+        env: { PATH: pathDir },
+        homeDir,
+        platform: 'linux',
+        execPath: execPathInRuntime,
+        isElevated: false,
+      })).toEqual({
+        executable: 'opencode',
+        resolvedPath: pathBin,
+        source: 'path',
+      });
+
+      // 4. OpenCodeDriver quotes bundled_runtime path when PATH and home_bin are absent (via process.execPath)
+      rmSync(homeBin);
+      const origExecPath = process.execPath;
+      Object.defineProperty(process, 'execPath', { value: execPathInRuntime, configurable: true });
+      try {
+        const launchFromBundled = driver.buildLaunchCommand('deck_proj_w1', {
+          env: { PATH: '' },
+          homeDir,
+          platform: 'linux',
+          isElevated: true,
+        });
+        expect(launchFromBundled).toBe(`'${bundledBin}'`);
+      } finally {
+        Object.defineProperty(process, 'execPath', { value: origExecPath, configurable: true });
+      }
+
+      // 5. Non-daemon-runtime system Node (/usr/bin/node) never treats arbitrary sibling opencode as bundled_runtime
+      const sysDir = path.join(root, 'usr', 'bin');
+      mkdirSync(sysDir, { recursive: true });
+      const sysOpencode = path.join(sysDir, 'opencode');
+      writeFileSync(sysOpencode, '#!/bin/sh\n', { mode: 0o755 });
+      chmodSync(sysOpencode, 0o755);
+      expect(resolveOpenCodeCliSync({
+        env: { PATH: '' },
+        homeDir,
+        platform: 'linux',
+        execPath: path.join(sysDir, 'node'),
+        isElevated: false,
+      }).source).toBe('missing');
+
+      // 6. Windows daemon-runtime/node.exe -> daemon-runtime/bin/opencode.exe even when elevated
+      const winRuntimeExec = 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\node.exe';
+      const winBundledOc = 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\bin\\opencode.exe';
+      const winHomeOc = 'C:\\Users\\Alice\\.opencode\\bin\\opencode.exe';
+      expect(resolveOpenCodeCliSync({
+        platform: 'win32',
+        env: { PATH: 'C:\\Windows\\System32' },
+        homeDir: 'C:\\Users\\Alice',
+        execPath: winRuntimeExec,
+        isElevated: true,
+        isExecutableFileSync: (p) => p === winHomeOc || p === winBundledOc,
+      })).toEqual({
+        executable: winBundledOc,
+        resolvedPath: winBundledOc,
+        source: 'bundled_runtime',
+      });
+      await expect(resolveOpenCodeCliAsync({
+        platform: 'win32',
+        env: { PATH: 'C:\\Windows\\System32' },
+        homeDir: 'C:\\Users\\Alice',
+        execPath: winRuntimeExec,
+        isElevated: true,
+        isExecutableFile: async (p) => p === winHomeOc || p === winBundledOc,
+      })).resolves.toEqual({
+        executable: winBundledOc,
+        resolvedPath: winBundledOc,
+        source: 'bundled_runtime',
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 // ── Shell ─────────────────────────────────────────────────────────────────────

@@ -16,6 +16,7 @@ import {
   probeOpenCodeCli,
   redactSecretText,
   resetOpenCodeCliCache,
+  resolveOpenCodeCliAsyncForSdk,
   resolveOpenCodeCliBinary,
   resolveOpenCodeCliLaunchPlan,
   resolveOpenCodeTransport,
@@ -246,6 +247,114 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     } finally {
       platformSpy.mockRestore();
     }
+  });
+
+  it('falls back to bundled daemon-runtime opencode CLI for SDK callers (including elevated) while preserving precedence', async () => {
+    const root = mkTemp();
+    const runtimeDir = join(root, 'daemon-runtime');
+    const bundledBin = makeFakeExecutable(join(runtimeDir, 'bin'), 'opencode');
+    const runtimeNode = join(runtimeDir, 'bin', 'node');
+    const homeDir = join(root, 'home');
+    const homeBin = makeFakeExecutable(join(homeDir, '.opencode', 'bin'), 'opencode');
+    const pathDir = join(root, 'path');
+    const pathBin = makeFakeExecutable(pathDir, 'opencode');
+
+    // Elevated caller skips homeBin and resolves bundled runtime bin
+    expect(resolveOpenCodeCliBinary({
+      env: { PATH: '' },
+      platform: 'linux',
+      homeDir,
+      execPath: runtimeNode,
+      isElevated: true,
+      includeSystemFallback: false,
+    })).toBe(bundledBin);
+    await expect(resolveOpenCodeCliAsyncForSdk({
+      env: { PATH: '' },
+      platform: 'linux',
+      homeDir,
+      execPath: runtimeNode,
+      isElevated: true,
+      includeSystemFallback: false,
+      isExecutableFile: async (p) => p === homeBin || p === bundledBin,
+    })).resolves.toBe(bundledBin);
+
+    // Non-elevated caller prefers homeBin, PATH, and explicit binaryPath/OPENCODE_BIN over bundled runtime
+    expect(resolveOpenCodeCliBinary({
+      env: { PATH: '' },
+      platform: 'linux',
+      homeDir,
+      execPath: runtimeNode,
+      isElevated: false,
+      includeSystemFallback: false,
+    })).toBe(homeBin);
+    expect(resolveOpenCodeCliBinary({
+      env: { PATH: pathDir },
+      platform: 'linux',
+      homeDir,
+      execPath: runtimeNode,
+      isElevated: false,
+      includeSystemFallback: false,
+    })).toBe(pathBin);
+
+    // Authoritative OPENCODE_BIN failure never silently falls back to bundled runtime
+    expect(resolveOpenCodeCliBinary({
+      env: { PATH: '', OPENCODE_BIN: join(root, 'missing-opencode') },
+      platform: 'linux',
+      homeDir,
+      execPath: runtimeNode,
+      isElevated: false,
+      includeSystemFallback: false,
+    })).toBeNull();
+
+    // Launch plan & transport resolution propagate bundled runtime path on Windows too
+    const winExecPath = 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\node.exe';
+    const winBundledOc = 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\bin\\opencode.exe';
+    const winPlan = resolveOpenCodeCliLaunchPlan({
+      env: { PATH: '' },
+      platform: 'win32',
+      homeDir: 'C:\\Users\\Alice',
+      execPath: winExecPath,
+      isElevated: true,
+      includeSystemFallback: false,
+      resolveCandidate: (candidate) => (candidate === winBundledOc ? winBundledOc : null),
+    });
+    expect(winPlan).toEqual({
+      resolvedPath: resolve(winBundledOc),
+      executable: resolve(winBundledOc),
+      prependArgs: [],
+    });
+
+    // Attacker-supplied IMCODES_DAEMON_RUNTIME_DIR is ignored when elevated
+    const attackerDir = join(root, 'attacker-runtime');
+    makeFakeExecutable(join(attackerDir, 'bin'), 'opencode');
+    expect(resolveOpenCodeCliBinary({
+      env: { PATH: '', IMCODES_DAEMON_RUNTIME_DIR: attackerDir },
+      platform: 'linux',
+      homeDir,
+      execPath: '/nonexistent/usr/bin/node',
+      isElevated: true,
+      includeSystemFallback: false,
+    })).toBeNull();
+
+    // Transport resolution falls back cleanly to CLI via bundled_runtime when embedded SDK is disabled
+    await expect(resolveOpenCodeTransport({
+      hookOverridden: false,
+      config: { transport: 'cli' } as any,
+      env: { PATH: '' },
+      platform: 'linux',
+      homeDir,
+      execPath: runtimeNode,
+      isElevated: true,
+      includeSystemFallback: false,
+      execProbe: async () => '2.4.2\n',
+    })).resolves.toMatchObject({
+      mode: OPENCODE_TRANSPORT_MODES.V2_CLI,
+      cli: {
+        binaryPath: bundledBin,
+        launchPlan: { executable: bundledBin, resolvedPath: bundledBin },
+        version: '2.4.2',
+      },
+    });
   });
 
   it('classifies v1 (<2) and v2 (>=2) version strings accurately', () => {
