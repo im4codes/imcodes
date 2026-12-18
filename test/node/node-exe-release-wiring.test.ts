@@ -1372,19 +1372,64 @@ exit 0
         },
       })).rejects.toThrow(/r2_verify_size_mismatch:imcodes-remote-desktop-worker-win32-x64\.exe/);
 
-      // Android R2 sync retry & --cache-control contract.
+      // Resolve Android release version step computes strictly monotonic >2 versionCode & fails closed on invalid run number.
+      const resolveAndroidStep = workflow.jobs['android-release'].steps.find((s) => s.id === 'android_version')?.run;
+      expect(resolveAndroidStep).toBeTruthy();
+      const ghOutputPath = join(dir, 'android-version.out');
+      const resolveOk = spawnSync('bash', ['-c', resolveAndroidStep!], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: { ...process.env, GITHUB_RUN_NUMBER: '42', GITHUB_OUTPUT: ghOutputPath },
+      });
+      expect(resolveOk.status, resolveOk.stderr).toBe(0);
+      const resolvedOut = readFileSync(ghOutputPath, 'utf8');
+      expect(resolvedOut).toContain('version_code=1042');
+      expect(resolvedOut).toContain('version_name=1.1.1042');
+      const resolveInvalid = spawnSync('bash', ['-c', resolveAndroidStep!], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: { ...process.env, GITHUB_RUN_NUMBER: '0', GITHUB_OUTPUT: ghOutputPath },
+      });
+      expect(resolveInvalid.status).not.toBe(0);
+
+      // Android R2 sync retry & --cache-control contract + baked CI versionCode/versionName override.
       const androidSyncFrag = 's3 sync dist-android-release s3://bucket123/releases/dev/android --delete';
       writeFileSync(awsLog, '');
       rmSync(stateFile, { force: true });
       const recoverAndroid = spawnSync('bash', ['-c', androidRun!], {
         cwd: dir,
         encoding: 'utf8',
-        env: { ...baseEnv, FAIL_UNTIL_ATTEMPT: '1' },
+        env: {
+          ...baseEnv,
+          FAIL_UNTIL_ATTEMPT: '1',
+          ANDROID_VERSION_CODE: '1042',
+          ANDROID_VERSION_NAME: '1.1.1042',
+        },
       });
       expect(recoverAndroid.status, `android transient InvalidPart should recover: ${recoverAndroid.stderr}`).toBe(0);
       const recoverAndroidLines = readFileSync(awsLog, 'utf8').trim().split('\n');
       expect(recoverAndroidLines.filter((l) => l.includes(androidSyncFrag))).toHaveLength(2);
       expect(recoverAndroidLines.some((l) => l.includes(`--cache-control ${R2_MUTABLE_CACHE_CONTROL}`))).toBe(true);
+      const androidLatest = JSON.parse(readFileSync(join(dir, 'dist-android-release/latest.json'), 'utf8')) as {
+        version?: string;
+        versionCode?: number;
+      };
+      expect(androidLatest.versionCode).toBe(1042);
+      expect(androidLatest.version).toBe('1.1.1042');
+
+      writeFileSync(awsLog, '');
+      rmSync(stateFile, { force: true });
+      const invalidAndroid = spawnSync('bash', ['-c', androidRun!], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: {
+          ...baseEnv,
+          FAIL_UNTIL_ATTEMPT: '0',
+          ANDROID_VERSION_CODE: '0',
+          ANDROID_VERSION_NAME: '1.1.0',
+        },
+      });
+      expect(invalidAndroid.status).not.toBe(0);
 
       writeFileSync(awsLog, '');
       rmSync(stateFile, { force: true });

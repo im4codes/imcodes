@@ -31,8 +31,35 @@ android {
         applicationId appPackageName
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 2
-        versionName "1.1"
+        def defaultVersionCode = 2
+        def defaultVersionName = "1.1"
+        def rawAndroidVersionCode = findProperty('androidVersionCode')
+        def resolvedVersionCode = defaultVersionCode
+        if (rawAndroidVersionCode != null) {
+            def androidVersionCodeProp = rawAndroidVersionCode.toString().trim()
+            if (!(androidVersionCodeProp ==~ /[1-9][0-9]*/)) {
+                throw new GradleException("Invalid androidVersionCode '${androidVersionCodeProp}': expected a positive integer")
+            }
+            if (androidVersionCodeProp.length() > 10) {
+                throw new GradleException("Invalid androidVersionCode '${androidVersionCodeProp}': must be between 1 and 2100000000")
+            }
+            def parsedVersionCode = androidVersionCodeProp.toLong()
+            if (parsedVersionCode < 1L || parsedVersionCode > 2100000000L) {
+                throw new GradleException("Invalid androidVersionCode '${androidVersionCodeProp}': must be between 1 and 2100000000")
+            }
+            resolvedVersionCode = parsedVersionCode.intValue()
+        }
+        def rawAndroidVersionName = findProperty('androidVersionName')
+        def resolvedVersionName = defaultVersionName
+        if (rawAndroidVersionName != null) {
+            def androidVersionNameProp = rawAndroidVersionName.toString().trim()
+            if (!androidVersionNameProp) {
+                throw new GradleException("Invalid androidVersionName: must be a non-empty string when specified")
+            }
+            resolvedVersionName = androidVersionNameProp
+        }
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         def abiFiltersProp = findProperty('androidAbiFilters')?.toString()?.trim()
         def resolvedAbiFilters = abiFiltersProp
