@@ -822,12 +822,14 @@ export function SessionSettingsDialog({
     enabled: boolean;
   } | null>(null);
   const [downgradeNotice, setDowngradeNotice] = useState('');
+  const [copyGlobalNotice, setCopyGlobalNotice] = useState('');
 
   useEffect(() => {
     setEditedExecutionPools((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
     setEditedDeviceOverride((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
     setEditedAccountScope((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
     setDowngradeNotice('');
+    setCopyGlobalNotice('');
     setError('');
   }, [defaultsScopeKey]);
 
@@ -864,6 +866,7 @@ export function SessionSettingsDialog({
 
   const updateExecutionPoolsFromUser = (executionPools: SupervisionExecutionPoolsConfig): void => {
     if (!canControlAutomaticSupervision || accountDefaultsReadOnly) return;
+    setCopyGlobalNotice('');
     setEditedExecutionPools({ scopeKey: defaultsScopeKey, pools: executionPools });
   };
 
@@ -909,6 +912,7 @@ export function SessionSettingsDialog({
 
   const handleToggleDeviceOverride = (nextEnabled: boolean): void => {
     if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || saving) return;
+    setCopyGlobalNotice('');
     setEditedDeviceOverride({ scopeKey: defaultsScopeKey, enabled: nextEnabled });
     setEditedAccountScope(null);
     if (nextEnabled) {
@@ -922,6 +926,7 @@ export function SessionSettingsDialog({
 
   const handleToggleExplicitAccountScope = (nextEnabled: boolean): void => {
     if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || !canEditAccountDefaults || saving) return;
+    setCopyGlobalNotice('');
     setEditedAccountScope({ scopeKey: defaultsScopeKey, enabled: nextEnabled });
     setEditedExecutionPools(null);
   };
@@ -933,6 +938,27 @@ export function SessionSettingsDialog({
       executionPools: supervisorDefaultsExecutionPools,
     };
   }, [authoritativeScopeDefaults, supervisorDefaultsExecutionPools]);
+
+  // When explicitAccountScope is checked alongside an active device override,
+  // draftSupervisorDefaults holds the account draft; always copy the device config.
+  const copyDeviceDefaultsSource = useMemo<SupervisionRuntimeDraft | null>(() => {
+    if (!supervisorDefaultsLoadedOk || !activeDeviceOverrideEnabled) return null;
+    if (explicitAccountScope) {
+      return normalizeSupervisorDefaultConfig(supervisorDefaultsPref.deviceDefaults ?? supervisorDefaultsPref.value);
+    }
+    return draftSupervisorDefaults;
+  }, [
+    activeDeviceOverrideEnabled,
+    draftSupervisorDefaults,
+    explicitAccountScope,
+    supervisorDefaultsLoadedOk,
+    supervisorDefaultsPref.deviceDefaults,
+    supervisorDefaultsPref.value,
+  ]);
+  const copyDeviceDefaultsValid = Boolean(
+    copyDeviceDefaultsSource?.executionPools?.state === 'configured'
+    && copyDeviceDefaultsSource.executionPools.primaryDevelopmentPool.configs.length > 0,
+  );
 
   const nextTransportConfig = useMemo(() => {
     if (!canControlAutomaticSupervision) return transportConfig ?? null;
@@ -1061,6 +1087,48 @@ export function SessionSettingsDialog({
     }
   };
 
+  const formatAccountDowngradeNotice = (savedState: SessionSupervisorDefaultsState | null): string => (
+    savedState?.accountUpdateFailureReason === SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+      ? t('session.supervision.accountUpdateDowngradedParticipant')
+      : savedState?.accountUpdateFailureReason === DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+        ? t('session.supervision.accountUpdateDowngradedDaemon')
+        : t('session.supervision.accountUpdateDowngradedSharedHost')
+  );
+
+  const handleCopyDeviceToAccount = async (): Promise<void> => {
+    if (!canEditAccountDefaults || globalDefaultsSaveBlocked || !supervisorDefaultsLoadedOk || !copyDeviceDefaultsSource || !copyDeviceDefaultsValid) {
+      if (!supervisorDefaultsLoadedOk) {
+        setError(t('session.supervision.defaultsLoadFailed'));
+      }
+      return;
+    }
+    setSaving(true);
+    setDowngradeNotice('');
+    setCopyGlobalNotice('');
+    setError('');
+    try {
+      const savedDefaultsState = await supervisorDefaultsPref.saveState(copyDeviceDefaultsSource, {
+        scope: 'account',
+        deviceOverrideEnabled: false,
+      });
+      if (savedDefaultsState?.accountUpdateFailed === true) {
+        setEditedExecutionPools(null);
+        setEditedDeviceOverride(null);
+        setEditedAccountScope(null);
+        setDowngradeNotice(formatAccountDowngradeNotice(savedDefaultsState));
+        return;
+      }
+      setEditedExecutionPools(null);
+      setEditedDeviceOverride(null);
+      setEditedAccountScope(null);
+      setCopyGlobalNotice(t('session.supervision.copyDeviceToAccountSuccess'));
+    } catch (err) {
+      setError(formatCodexPresetError(err, t, err instanceof Error ? err.message : String(err)));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
     if (globalDefaultsSaveBlocked) {
       setError(t('session.supervision.defaultsLoadFailed'));
@@ -1068,6 +1136,7 @@ export function SessionSettingsDialog({
     }
     setSaving(true);
     setDowngradeNotice('');
+    setCopyGlobalNotice('');
     setError('');
     try {
       let savedDefaultsState: SessionSupervisorDefaultsState | null = null;
@@ -1099,13 +1168,7 @@ export function SessionSettingsDialog({
         setEditedExecutionPools(null);
         setEditedDeviceOverride(null);
         setEditedAccountScope(null);
-        setDowngradeNotice(
-          savedDefaultsState?.accountUpdateFailureReason === SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
-            ? t('session.supervision.accountUpdateDowngradedParticipant')
-            : savedDefaultsState?.accountUpdateFailureReason === DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
-              ? t('session.supervision.accountUpdateDowngradedDaemon')
-              : t('session.supervision.accountUpdateDowngradedSharedHost'),
-        );
+        setDowngradeNotice(formatAccountDowngradeNotice(savedDefaultsState));
       }
 
       const providerChanged = surface !== 'supervision' && agentType !== type;
@@ -1234,6 +1297,24 @@ export function SessionSettingsDialog({
                   )}
                 </span>
               </label>
+            )}
+            {canEditAccountDefaults && activeDeviceOverrideEnabled && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4, paddingLeft: 20 }}>
+                <div>
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    data-testid="copy-device-to-account-btn"
+                    disabled={saving || !supervisorDefaultsLoadedOk || !copyDeviceDefaultsValid}
+                    onClick={() => { void handleCopyDeviceToAccount(); }}
+                  >
+                    {t('session.supervision.copyDeviceToAccount')}
+                  </button>
+                </div>
+                <div class="session-settings-field-help">
+                  {t('session.supervision.copyDeviceToAccountHelp')}
+                </div>
+              </div>
             )}
           </div>
         )}
@@ -1538,6 +1619,11 @@ export function SessionSettingsDialog({
             {supervisionPanel}
           </div>}
 
+          {copyGlobalNotice && (
+            <div class="session-settings-success" role="status" data-testid="supervision-copy-device-success">
+              {copyGlobalNotice}
+            </div>
+          )}
           {downgradeNotice && (
             <div class="session-settings-notice" role="status" data-testid="supervision-account-downgrade-notice">
               {downgradeNotice}

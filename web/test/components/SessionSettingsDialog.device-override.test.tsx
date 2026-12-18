@@ -630,4 +630,289 @@ describe('SessionSettingsDialog device-level execution pool override', () => {
     );
     await waitFor(() => expect(onClose).toHaveBeenCalled());
   });
+
+  it('hides copy-device-to-account button for participants and when device override is inactive', async () => {
+    const accountDefaults = makeDefaults('gpt-5.4', 'both');
+    const deviceDefaults = makeDefaults('gpt-6-luna', 'executor');
+    fetchDefaultsStateMock.mockResolvedValue({
+      defaults: deviceDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+    } satisfies SessionSupervisorDefaultsState);
+
+    render(
+      <SupervisionSettingsDialog
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const toggle = await screen.findByTestId('device-override-toggle') as HTMLInputElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.checked).toBe(true);
+    expect(screen.queryByTestId('copy-device-to-account-btn')).toBeNull();
+
+    cleanup();
+    fetchDefaultsStateMock.mockResolvedValue({
+      defaults: accountDefaults,
+      accountDefaults,
+      deviceDefaults: null,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: true,
+    } satisfies SessionSupervisorDefaultsState);
+
+    render(
+      <SupervisionSettingsDialog
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const toggle2 = await screen.findByTestId('device-override-toggle') as HTMLInputElement;
+    await waitFor(() => expect(toggle2.disabled).toBe(false));
+    expect(toggle2.checked).toBe(false);
+    expect(screen.queryByTestId('copy-device-to-account-btn')).toBeNull();
+  });
+
+  it('copies current device draft to account defaults, disables override, clears dirty edits, and clears success notice on subsequent edit', async () => {
+    const accountDefaults = makeDefaults('gpt-5.4', 'both');
+    const deviceDefaults = makeDefaults('gpt-6-luna', 'executor');
+    const capabilityId = deviceDefaults.executionPools!.primaryDevelopmentPool.configs[0]!.capabilityId;
+    fetchDefaultsStateMock.mockResolvedValue({
+      defaults: deviceDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: true,
+    } satisfies SessionSupervisorDefaultsState);
+    saveDefaultsStateMock.mockImplementation(async (_s, _n, defaults) => ({
+      defaults,
+      accountDefaults: defaults,
+      deviceDefaults: defaults,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: true,
+    }));
+
+    const onClose = vi.fn();
+    render(
+      <SupervisionSettingsDialog
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={onClose}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const copyBtn = await screen.findByTestId('copy-device-to-account-btn') as HTMLButtonElement;
+    await waitFor(() => expect(copyBtn.disabled).toBe(false));
+    expect(copyBtn.getAttribute('type')).toBe('button');
+
+    // Edit device draft without saving first.
+    const roleSelect = screen.getByTestId(`supervision-execution-pool-role-${capabilityId}`) as HTMLSelectElement;
+    act(() => {
+      roleSelect.value = 'auditor';
+      roleSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    fireEvent.click(copyBtn);
+    await waitFor(() => expect(saveDefaultsStateMock).toHaveBeenCalledTimes(1));
+    expect(saveDefaultsStateMock).toHaveBeenCalledWith(
+      'srv-1',
+      'deck_proj_brain',
+      expect.objectContaining({
+        executionPools: expect.objectContaining({
+          primaryDevelopmentPool: expect.objectContaining({
+            configs: expect.arrayContaining([expect.objectContaining({ model: 'gpt-6-luna', role: 'auditor' })]),
+          }),
+        }),
+      }),
+      { scope: 'account', deviceOverrideEnabled: false },
+    );
+    await waitFor(() => expect(screen.getByTestId('supervision-copy-device-success').textContent).toBe('copyDeviceToAccountSuccess'));
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Override turned off, copy button hidden, and dirty global edits cleared (subsequent edit clears success banner).
+    expect((screen.getByTestId('device-override-toggle') as HTMLInputElement).checked).toBe(false);
+    expect(screen.queryByTestId('copy-device-to-account-btn')).toBeNull();
+    const updatedRoleSelect = screen.getByTestId(`supervision-execution-pool-role-${capabilityId}`) as HTMLSelectElement;
+    act(() => {
+      updatedRoleSelect.value = 'both';
+      updatedRoleSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => expect(screen.queryByTestId('supervision-copy-device-success')).toBeNull());
+  });
+
+  it('copies device config (not account draft) when edit-account-defaults toggle is active alongside device override', async () => {
+    const accountDefaults = makeDefaults('gpt-5.4', 'both');
+    const deviceDefaults = makeDefaults('gpt-6-luna', 'executor');
+    fetchDefaultsStateMock.mockResolvedValue({
+      defaults: deviceDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: true,
+    } satisfies SessionSupervisorDefaultsState);
+    saveDefaultsStateMock.mockImplementation(async (_s, _n, defaults) => ({
+      defaults,
+      accountDefaults: defaults,
+      deviceDefaults,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: true,
+    }));
+
+    render(
+      <SupervisionSettingsDialog
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const copyBtn = await screen.findByTestId('copy-device-to-account-btn') as HTMLButtonElement;
+    await waitFor(() => expect(copyBtn.disabled).toBe(false));
+    fireEvent.click(screen.getByTestId('edit-account-defaults-toggle'));
+    await waitFor(() => expect(screen.getByText(/gpt-5\.4/)).toBeTruthy());
+
+    fireEvent.click(copyBtn);
+    await waitFor(() => expect(saveDefaultsStateMock).toHaveBeenCalledTimes(1));
+    expect(saveDefaultsStateMock).toHaveBeenCalledWith(
+      'srv-1',
+      'deck_proj_brain',
+      expect.objectContaining({
+        executionPools: expect.objectContaining({
+          primaryDevelopmentPool: expect.objectContaining({
+            configs: expect.arrayContaining([expect.objectContaining({ model: 'gpt-6-luna', role: 'executor' })]),
+          }),
+        }),
+      }),
+      { scope: 'account', deviceOverrideEnabled: false },
+    );
+  });
+
+  it('shows downgrade notice without success on accountUpdateFailed and preserves draft on API error', async () => {
+    const accountDefaults = makeDefaults('gpt-5.4', 'both');
+    const deviceDefaults = makeDefaults('gpt-6-luna', 'executor');
+    const capabilityId = deviceDefaults.executionPools!.primaryDevelopmentPool.configs[0]!.capabilityId;
+    fetchDefaultsStateMock.mockResolvedValue({
+      defaults: deviceDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: true,
+    } satisfies SessionSupervisorDefaultsState);
+    saveDefaultsStateMock.mockResolvedValueOnce({
+      defaults: deviceDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+    } satisfies SessionSupervisorDefaultsState);
+
+    render(
+      <SupervisionSettingsDialog
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const copyBtn = await screen.findByTestId('copy-device-to-account-btn') as HTMLButtonElement;
+    await waitFor(() => expect(copyBtn.disabled).toBe(false));
+    fireEvent.click(copyBtn);
+
+    await waitFor(() => expect(screen.getByTestId('supervision-account-downgrade-notice').textContent).toBe('accountUpdateDowngradedSharedHost'));
+    expect(screen.queryByTestId('supervision-copy-device-success')).toBeNull();
+
+    // Fresh dialog where saveState rejects: error shown, no success notice, draft edit preserved.
+    cleanup();
+    saveDefaultsStateMock.mockRejectedValueOnce(new Error('network_boom'));
+    render(
+      <SupervisionSettingsDialog
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const copyBtn2 = await screen.findByTestId('copy-device-to-account-btn') as HTMLButtonElement;
+    await waitFor(() => expect(copyBtn2.disabled).toBe(false));
+    const roleSelect = screen.getByTestId(`supervision-execution-pool-role-${capabilityId}`) as HTMLSelectElement;
+    act(() => {
+      roleSelect.value = 'auditor';
+      roleSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    fireEvent.click(copyBtn2);
+
+    await waitFor(() => expect(screen.getByText('network_boom')).toBeTruthy());
+    expect(screen.queryByTestId('supervision-copy-device-success')).toBeNull();
+    expect((screen.getByTestId(`supervision-execution-pool-role-${capabilityId}`) as HTMLSelectElement).value).toBe('auditor');
+  });
 });
