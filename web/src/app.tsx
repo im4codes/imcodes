@@ -1478,6 +1478,28 @@ function settingsIdentityProjectKey(
 /** Token-usage bars refresh at most this often; the newest value always wins. */
 const SUB_USAGE_COMMIT_INTERVAL_MS = 250;
 
+interface HandleOpenSharedEntryOptions {
+  restoreFromHash?: boolean;
+  preferredSessionName?: string | null;
+  openSubSessionId?: string;
+  openSubSessionLayout?: 'normal' | 'maximized';
+  isFallbackRecovery?: boolean;
+  fallbackEntry?: SharedEntrySummary | null;
+  isDowngradedFallback?: boolean;
+  isDowngradedRecoveryRetry?: boolean;
+  recoveryEpoch?: number;
+  attemptedEntryIds?: ReadonlySet<string>;
+  source?: 'ui' | 'external' | 'startup';
+  preserveAggregateView?: boolean;
+  preserveAggregateViewOnMatch?: boolean;
+  externalGeneration?: number;
+  externalSyncEpoch?: number;
+  skipLeavePersist?: boolean;
+  workspaceReqSeq?: number;
+  pendingNavSeq?: number;
+  dismissOverlaysOnOpen?: boolean;
+}
+
 interface SharedOpenIntent {
   generation: number;
   entryId: string;
@@ -1489,6 +1511,7 @@ interface SharedOpenIntent {
   openSubSessionLayout?: 'normal' | 'maximized';
   source: 'ui' | 'external' | 'startup';
   preserveAggregateView?: boolean;
+  dismissOverlaysOnOpen?: boolean;
 }
 
 type SharedOpenResultStatus = 'opened' | 'superseded' | 'denied' | 'duplicate';
@@ -7989,20 +8012,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const handleOpenSharedEntryLatestRef = useRef<((
     entry: SharedEntrySummary,
-    options?: {
-      restoreFromHash?: boolean;
-      preferredSessionName?: string | null;
-      openSubSessionId?: string;
-      openSubSessionLayout?: 'normal' | 'maximized';
-      isFallbackRecovery?: boolean;
-      fallbackEntry?: SharedEntrySummary | null;
-      attemptedEntryIds?: ReadonlySet<string>;
-      source?: 'ui' | 'external' | 'startup';
-      preserveAggregateView?: boolean;
-      skipLeavePersist?: boolean;
-      workspaceReqSeq?: number;
-      pendingNavSeq?: number;
-    },
+    options?: HandleOpenSharedEntryOptions,
   ) => Promise<SharedOpenResultStatus>) | null>(null);
   const switchToOwnedServerInAppRef = useRef<((serverId: string, serverName?: string | null) => void) | null>(null);
   const mergedSubSessionsRef = useRef<readonly SubSession[]>([]);
@@ -10447,26 +10457,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const handleOpenSharedEntry = useCallback(async (
     entry: SharedEntrySummary,
-    options?: {
-      restoreFromHash?: boolean;
-      preferredSessionName?: string | null;
-      openSubSessionId?: string;
-      openSubSessionLayout?: 'normal' | 'maximized';
-      isFallbackRecovery?: boolean;
-      fallbackEntry?: SharedEntrySummary | null;
-      isDowngradedFallback?: boolean;
-      isDowngradedRecoveryRetry?: boolean;
-      recoveryEpoch?: number;
-      attemptedEntryIds?: ReadonlySet<string>;
-      source?: 'ui' | 'external' | 'startup';
-      preserveAggregateView?: boolean;
-      preserveAggregateViewOnMatch?: boolean;
-      externalGeneration?: number;
-      externalSyncEpoch?: number;
-      skipLeavePersist?: boolean;
-      workspaceReqSeq?: number;
-      pendingNavSeq?: number;
-    },
+    options?: HandleOpenSharedEntryOptions,
   ): Promise<SharedOpenResultStatus> => {
     if (options?.workspaceReqSeq !== undefined && workspaceOpenSeqRef.current !== options.workspaceReqSeq) {
       return 'superseded';
@@ -10516,6 +10507,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       && currentIntent.openSubSessionLayout === openSubSessionLayout
       && Boolean(currentIntent.preserveAggregateView) === Boolean(options?.preserveAggregateView)
     ) {
+      if (options?.dismissOverlaysOnOpen) {
+        currentIntent.dismissOverlaysOnOpen = true;
+      }
       return 'duplicate';
     }
 
@@ -10541,6 +10535,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       openSubSessionLayout,
       source,
       preserveAggregateView: options?.preserveAggregateView,
+      dismissOverlaysOnOpen: Boolean(options?.dismissOverlaysOnOpen),
     };
     if (
       options?.workspaceReqSeq !== undefined
@@ -10676,7 +10671,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
       selectedSharedEntryIdRef.current = entry.id;
       setSelectedSharedEntryId(entry.id);
-      dismissAppLevelNavigationOverlays();
+      if (options?.dismissOverlaysOnOpen || sharedOpenIntentRef.current?.dismissOverlaysOnOpen) {
+        dismissAppLevelNavigationOverlays();
+      }
       setManualDashboard(false);
       dashboardReturnWorkspaceRef.current = null;
       const openedScope = { serverId: opened.server.id, accountUserId: entry.accountUserId ?? null };
@@ -10974,6 +10971,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             skipLeavePersist: Boolean(options?.skipLeavePersist || wasAggregateView),
             workspaceReqSeq: options?.workspaceReqSeq,
             ...(activeNavSeq !== undefined ? { pendingNavSeq: activeNavSeq } : {}),
+            ...(options?.dismissOverlaysOnOpen ? { dismissOverlaysOnOpen: true } : {}),
           });
         }
         if (nonRetryableClientErr && options?.restoreFromHash) {
@@ -11074,6 +11072,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               skipLeavePersist: Boolean(options?.skipLeavePersist || wasAggregateView),
               workspaceReqSeq: options?.workspaceReqSeq,
               ...(activeNavSeq !== undefined ? { pendingNavSeq: activeNavSeq } : {}),
+              ...(options?.dismissOverlaysOnOpen ? { dismissOverlaysOnOpen: true } : {}),
             });
           }
           if (openGeneration === sharedOpenGenerationRef.current) {
@@ -11177,6 +11176,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             skipLeavePersist: Boolean(options?.skipLeavePersist || wasAggregateView),
             workspaceReqSeq: options?.workspaceReqSeq,
             ...(nextNavSeq !== undefined ? { pendingNavSeq: nextNavSeq } : {}),
+            ...(options?.dismissOverlaysOnOpen ? { dismissOverlaysOnOpen: true } : {}),
           });
         }
         if (activeNavSeq !== undefined) {
@@ -11199,7 +11199,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [bringSubToFront, clearFailedPendingSharedNav, clearPendingMainChatScroll, clearPendingSubChatScroll, clearSubSessionMaximized, dismissAppLevelNavigationOverlays, doesSharedEntryCoverNavTarget, exitRevokedSharedServer, getKnownSubSessionsForServer, hydrateSharedSubSessions, migratePendingSharedNavEntry, persistActiveSessionBeforeLeave, probeAndOpenSharedSubSession, refreshSharedEntries, resetServerScopedOverlaysAndTargets, resolvedSelectedServerName, resolveNavigationSubSession, scheduleSubChatScrollToBottom, selectedServerId, selectedShareTarget, servers, setActiveSession, setOpenSubIds, setSubSessionMaximized, sharedReturnServer, trans, unpinSubSessionPanel]);
   handleOpenSharedEntryLatestRef.current = handleOpenSharedEntry;
 
-  const openSharedServerEntryPreferringLast = useCallback((entry: SharedEntrySummary) => {
+  const openSharedServerEntryPreferringLast = useCallback((
+    entry: SharedEntrySummary,
+    options?: { dismissOverlaysOnOpen?: boolean },
+  ) => {
     armServerSwitchFocusGuardRef.current({
       exitingDashboard: manualDashboardRef.current,
       serverId: entry.serverId,
@@ -11215,6 +11218,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       isFallbackRecovery: true,
       preferredSessionName: plan?.preferredSessionName,
       fallbackEntry: plan?.fallbackEntry,
+      ...(options?.dismissOverlaysOnOpen ? { dismissOverlaysOnOpen: true } : {}),
     });
   }, [handleOpenSharedEntry]);
 
@@ -16175,7 +16179,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     flushPendingTimelineSnapshotWrites();
     prewarmServerTimeline(serverId, options?.targetSessionName);
     setMobileFoldedOpen(false);
-    dismissAppLevelNavigationOverlays();
     setManualDashboard(false);
     dashboardReturnWorkspaceRef.current = null;
     // Save current active session for the server we're leaving BEFORE clearing
@@ -16280,7 +16283,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       writeSafeHashState(serverId, null, null);
     }
-  }, [dismissAppLevelNavigationOverlays, isIncognitoMainSessionName, persistActiveSessionBeforeLeave, prewarmServerTimeline, resetServerScopedStateForSwitch, setActiveSession, writeSafeHashState]);
+  }, [isIncognitoMainSessionName, persistActiveSessionBeforeLeave, prewarmServerTimeline, resetServerScopedStateForSwitch, setActiveSession, writeSafeHashState]);
 
   const switchToOwnedServerInApp = useCallback((
     serverId: string,
@@ -16303,6 +16306,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       skipLeavePersist?: boolean;
       preserveAutoFocusState?: boolean;
       focusGuardAlreadyArmed?: boolean;
+      dismissOverlays?: boolean;
     },
   ) => {
     if (!options?.preserveAutoFocusState && !options?.focusGuardAlreadyArmed) {
@@ -16337,7 +16341,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setOpeningSharedEntryId(null);
     autoEntryRunRef.current++;
     setMobileSidebarOpen(false);
-    dismissAppLevelNavigationOverlays();
+    if (options?.dismissOverlays !== false) {
+      dismissAppLevelNavigationOverlays();
+    }
     closeMobileServerMenu();
     setServerCtxMenu(null);
 
@@ -16464,7 +16470,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const handleUnifiedServerSelect = useCallback((item: UnifiedServerItem) => {
     if (item.isSharedIn) {
       if (item.sharedEntry) {
-        void openSharedServerEntryPreferringLast(item.sharedEntry);
+        void openSharedServerEntryPreferringLast(item.sharedEntry, { dismissOverlaysOnOpen: true });
       }
       return;
     }
@@ -20036,7 +20042,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const selectAggregateTab = useCallback((
     tab: ResolvedWorkspaceAggregateTab,
-    options?: { preserveAutoFocusState?: boolean; fromStartupRestore?: boolean },
+    options?: { preserveAutoFocusState?: boolean; fromStartupRestore?: boolean; preserveOverlays?: boolean },
   ) => {
     if (tab.serverMissing) {
       showErrorToast(trans('workspace.server_missing'));
@@ -20127,6 +20133,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       preserveAggregateView: true,
       focusGuardAlreadyArmed: true,
       ...(options?.preserveAutoFocusState ? { preserveAutoFocusState: true } : {}),
+      ...(options?.preserveOverlays ? { dismissOverlays: false } : {}),
     });
   }, [cancelMismatchedWorkspaceSharedOpen, isWorkspaceSharedServer, openWorkspaceSharedTarget, setActiveSession, setAggregateViewActive, setRememberedAggregateTarget, showErrorToast, trans]);
   const selectAggregateTabRef = useRef(selectAggregateTab);
@@ -20217,6 +20224,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       void handleOpenSharedEntryLatestRef.current?.(resolvedSharedEntry, {
         preferredSessionName: tab.sessionName,
         skipLeavePersist: wasAggregateView,
+        dismissOverlaysOnOpen: true,
       });
       return;
     }
@@ -20476,7 +20484,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ?? resolvedAggregateTabs.find((t) => isSelectableTarget(t) && !t.sessionMissing)
       ?? resolvedAggregateTabs.find((t) => isSelectableTarget(t));
     if (nextTarget) {
-      selectAggregateTab(nextTarget, { preserveAutoFocusState: true });
+      selectAggregateTab(nextTarget, { preserveAutoFocusState: true, preserveOverlays: true });
       return;
     }
     pendingAggregateTargetRef.current = null;
@@ -20655,7 +20663,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (alreadyAtExplicit) {
           setRememberedAggregateTarget({ serverId: explicitTab.serverId, sessionName: explicitTab.sessionName });
         } else {
-          selectAggregateTab(explicitTab, { preserveAutoFocusState: true, fromStartupRestore: true });
+          selectAggregateTab(explicitTab, { preserveAutoFocusState: true, fromStartupRestore: true, preserveOverlays: true });
         }
       } else {
         // Explicit URL hash targets a server/session outside Workspace — hand control back to standard route.
@@ -20692,7 +20700,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (alreadyAtSaved) {
         setRememberedAggregateTarget({ serverId: savedTab.serverId, sessionName: savedTab.sessionName });
       } else {
-        selectAggregateTab(savedTab, { preserveAutoFocusState: true, fromStartupRestore: true });
+        selectAggregateTab(savedTab, { preserveAutoFocusState: true, fromStartupRestore: true, preserveOverlays: true });
       }
       return;
     }
@@ -20708,7 +20716,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ?? resolvedAggregateTabs.find((t) => !t.serverMissing)
         ?? resolvedAggregateTabs[0];
       if (target && !target.serverMissing) {
-        selectAggregateTab(target, { preserveAutoFocusState: true, fromStartupRestore: true });
+        selectAggregateTab(target, { preserveAutoFocusState: true, fromStartupRestore: true, preserveOverlays: true });
       }
     }
   }, [
@@ -21091,6 +21099,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       void handleOpenSharedEntryNavRef.current(targetSharedEntry, {
         preferredSessionName: targetPlan?.preferredSessionName,
         fallbackEntry: targetPlan?.fallbackEntry,
+        dismissOverlaysOnOpen: true,
       });
     } else {
       armServerSwitchFocusGuard({ serverId: targetServer.id });
@@ -23577,7 +23586,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             activeServerId={aggregateViewActive ? null : selectedServerId}
             onSelectServer={handleSelectServer}
             onPrewarmServer={prewarmServerTimeline}
-            onOpenSharedEntry={(entry) => void openSharedServerEntryPreferringLast(entry)}
+            onOpenSharedEntry={(entry) => void openSharedServerEntryPreferringLast(entry, { dismissOverlaysOnOpen: true })}
             onServerContextMenu={(server, x, y) => setServerCtxMenu({ server: server as ServerInfo, x, y })}
             sidebarCollapsed={sidebarCollapsed}
             onToggleSidebar={handleToggleSidebar}
@@ -23731,7 +23740,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               openingEntryId={openingSharedEntryId}
               onOpen={(entry) => {
                 armServerSwitchFocusGuardRef.current({ exitingDashboard: manualDashboardRef.current, serverId: entry.serverId });
-                void handleOpenSharedEntry(entry);
+                void handleOpenSharedEntry(entry, { dismissOverlaysOnOpen: true });
               }}
               onRefresh={() => void refreshSharedEntries()}
               onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
@@ -23964,7 +23973,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 openingSharedEntryId={openingSharedEntryId}
                 onOpenSharedEntry={(entry) => {
                   armServerSwitchFocusGuardRef.current({ exitingDashboard: manualDashboardRef.current, serverId: entry.serverId });
-                  void handleOpenSharedEntry(entry);
+                  void handleOpenSharedEntry(entry, { dismissOverlaysOnOpen: true });
                 }}
                 onRefreshSharedEntries={() => void refreshSharedEntries()}
                 onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
@@ -24049,7 +24058,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                         openingEntryId={openingSharedEntryId}
                         onOpen={(entry) => {
                           armServerSwitchFocusGuardRef.current({ exitingDashboard: manualDashboardRef.current, serverId: entry.serverId });
-                          void handleOpenSharedEntry(entry);
+                          void handleOpenSharedEntry(entry, { dismissOverlaysOnOpen: true });
                           closeMobileServerMenu();
                         }}
                         onRefresh={() => void refreshSharedEntries()}
@@ -24990,7 +24999,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     openingEntryId={openingSharedEntryId}
                     onOpen={(entry) => {
                       armServerSwitchFocusGuardRef.current({ exitingDashboard: manualDashboardRef.current, serverId: entry.serverId });
-                      void handleOpenSharedEntry(entry);
+                      void handleOpenSharedEntry(entry, { dismissOverlaysOnOpen: true });
                       closeSidebar();
                     }}
                     onRefresh={() => void refreshSharedEntries()}

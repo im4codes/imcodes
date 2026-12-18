@@ -6217,6 +6217,207 @@ describe('App shell', () => {
       desktopView.unmount();
     }, 30_000);
 
+    it('closes Settings on explicit shared-entry sidebar clicks but keeps Settings open on background revocation fallback and background workspace startup restore', async () => {
+      seedLogin('srv-1');
+      const sharedServerEntry = {
+        id: 'share-srv-explicit',
+        serverId: 'srv-shared',
+        serverName: 'Shared Server',
+        role: 'participant' as const,
+        status: 'active' as const,
+        targetLabel: 'Shared Server',
+        target: { kind: 'server' as const, serverId: 'srv-shared' },
+      };
+      const restrictedMainEntry = {
+        id: 'share-main-explicit',
+        serverId: 'srv-restricted',
+        serverName: 'Restricted Server',
+        role: 'participant' as const,
+        status: 'active' as const,
+        targetLabel: 'Restricted Beta',
+        target: { kind: 'main' as const, serverId: 'srv-restricted', sessionName: 'deck_beta_brain' },
+      };
+      discoverSharedEntriesMock.mockResolvedValue([sharedServerEntry, restrictedMainEntry]);
+      openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => {
+        if (target.serverId === 'srv-restricted') {
+          return {
+            server: { id: 'srv-restricted', name: 'Restricted Server', status: 'online', lastHeartbeatAt: Date.now() },
+            target: restrictedMainEntry.target,
+            coverage: {
+              effectiveRole: 'participant',
+              historyCutoffAt: 0,
+              nextCoverageRecheckAt: null,
+              coveringShareIds: ['share-main-explicit'],
+              primaryShareId: 'share-main-explicit',
+              authorizedAt: Date.now(),
+            },
+            sessions: [
+              { sessionName: 'deck_beta_brain', title: 'Restricted Beta', state: 'running', agentType: 'claude-code' },
+            ],
+            subSessions: [],
+          };
+        }
+        return {
+          server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+          target: sharedServerEntry.target,
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['share-srv-explicit'],
+            primaryShareId: 'share-srv-explicit',
+            authorizedAt: Date.now(),
+          },
+          sessions: [
+            { sessionName: 'deck_beta_brain', title: 'Shared Beta', state: 'running', agentType: 'claude-code' },
+          ],
+          subSessions: [],
+        };
+      });
+      installApi();
+
+      const { App } = await importApp();
+      const view = render(<App />);
+      await expectActive('deck_alpha_brain');
+      await screen.findByText('Restricted Beta');
+
+      // 1. Explicit desktop ServerIconBar click on shared server while Settings is open -> closes Settings & opens shared server
+      fireEvent.click(screen.getByText('server-settings'));
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('server-icon-srv-shared'));
+      await waitFor(() => expect(screen.queryByTestId('settings-page-overlay')).toBeNull());
+      await expectActive('deck_beta_brain');
+
+      // 2. Explicit click on restricted SharedEntriesPanel item while Settings is open -> closes Settings
+      fireEvent.click(screen.getByText('server-settings'));
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+      fireEvent.click(screen.getByText('Restricted Beta').closest('button')!);
+      await waitFor(() => expect(screen.queryByTestId('settings-page-overlay')).toBeNull());
+      expect(openSharedEntryMock).toHaveBeenCalledWith(restrictedMainEntry.target);
+
+      // 3. Re-clicking the same active shared server from Settings closes Settings; then background revocation fallback (commitOwnedServerSwitch) preserves Settings!
+      fireEvent.click(screen.getByText('server-settings'));
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('server-icon-srv-shared'));
+      await waitFor(() => expect(screen.queryByTestId('settings-page-overlay')).toBeNull());
+      await expectActive('deck_beta_brain');
+
+      fireEvent.click(screen.getByText('server-settings'));
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+
+      discoverSharedEntriesMock.mockResolvedValue([]);
+      const realDateNow = Date.now;
+      let fakeNow = realDateNow() + 20_000;
+      Date.now = () => fakeNow;
+      try {
+        await act(async () => {
+          window.dispatchEvent(new Event('focus'));
+        });
+      } finally {
+        Date.now = realDateNow;
+      }
+
+      // Underlying session silently returned to srv-1 via exitRevokedSharedServer -> commitOwnedServerSwitch, while Settings stayed open
+      await expectActive('deck_alpha_brain');
+      expect(screen.getByTestId('settings-page-overlay')).toBeTruthy();
+      view.unmount();
+
+      // 4. Mobile explicit shared-entry click from Settings sidebar drawer closes both Settings and drawer
+      const origUA = navigator.userAgent;
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+      try {
+        seedLogin('srv-1');
+        discoverSharedEntriesMock.mockResolvedValue([sharedServerEntry, restrictedMainEntry]);
+        installApi();
+        const mobileView = render(<App />);
+        await expectActive('deck_alpha_brain');
+
+        fireEvent.click(mobileView.container.querySelector('.mobile-sidebar-toggle')!);
+        await waitFor(() => expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeTruthy());
+        fireEvent.click(mobileView.container.querySelector('.mobile-sidebar-header button[title="Settings"]')!);
+        await waitFor(() => expect(screen.getByTestId('settings-page-overlay')).toBeTruthy());
+
+        fireEvent.click(screen.getByTestId('settings-sidebar-toggle'));
+        await waitFor(() => expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeTruthy());
+        const mobileSharedBtn = Array.from(mobileView.container.querySelectorAll('.mobile-sidebar-body .server-item'))
+          .find((el) => el.textContent?.includes('Shared Server')) as HTMLButtonElement;
+        expect(mobileSharedBtn).toBeTruthy();
+        fireEvent.click(mobileSharedBtn);
+        await waitFor(() => {
+          expect(screen.queryByTestId('settings-page-overlay')).toBeNull();
+          expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeNull();
+        });
+        await expectActive('deck_beta_brain');
+        mobileView.unmount();
+      } finally {
+        Object.defineProperty(navigator, 'userAgent', { configurable: true, value: origUA });
+      }
+
+      // 5. Background Workspace Aggregate startup restore preserves Settings opened before hydration settles
+      seedLogin('srv-1');
+      syncedPrefs.enabled = true;
+      let resolveAggPref!: (val: { value: string } | null) => void;
+      const aggPrefPayload = JSON.stringify({
+        v: {
+          version: 1,
+          items: [{
+            serverId: 'srv-2',
+            sessionName: 'deck_beta_brain',
+            serverName: 'Bravo Server',
+            label: 'Beta',
+            project: 'beta',
+            agentType: 'claude-code',
+            addedAt: 1,
+          }],
+        },
+        t: Date.now(),
+      });
+      syncedPrefs.get.mockImplementation(async (key: string) => {
+        if (key === WORKSPACE_AGGREGATE_PREF_KEY) {
+          return new Promise((resolve) => { resolveAggPref = resolve; });
+        }
+        return null;
+      });
+      localStorage.setItem('rcc_workspace_aggregate_active_user-1', '1');
+      discoverSharedEntriesMock.mockResolvedValue([]);
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') {
+          const base = serverList().servers[0];
+          return { servers: [base, { ...base, id: 'srv-2', name: 'Bravo Server' }] };
+        }
+        if (path === '/api/server/srv-1/sessions') return sessionList();
+        if (path === '/api/server/srv-2/sessions') {
+          return {
+            sessions: [{
+              name: 'deck_beta_brain',
+              project_name: 'beta',
+              role: 'brain',
+              agent_type: 'claude-code',
+              state: 'running',
+            }],
+          };
+        }
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return { entries: [] };
+      });
+
+      const aggRestoreView = render(<App />);
+      await waitFor(() => expect(typeof resolveAggPref).toBe('function'));
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:open-settings'));
+      });
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+
+      await act(async () => {
+        resolveAggPref({ value: aggPrefPayload });
+        await Promise.resolve();
+      });
+      await expectActive('deck_beta_brain');
+      expect(screen.getByTestId('settings-page-overlay')).toBeTruthy();
+      aggRestoreView.unmount();
+    }, 30_000);
+
     it('defaults mobile server dropdown to Servers on every open and connects direct remote desktop nodes from the Remote tab', async () => {
       const originalUA = navigator.userAgent;
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
@@ -21176,6 +21377,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }));
     expect(await screen.findByTestId('session-pane-deck_beta_brain')).toBeTruthy();
 
+    fireEvent.click(screen.getByText('server-settings'));
+    expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+
     // Trigger foreground refresh (advance Date.now past 10s throttle so handleForeground invokes refreshSharedEntries)
     const realDateNow = Date.now;
     let fakeNow = realDateNow() + 20_000;
@@ -21194,6 +21398,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }));
     expect(await screen.findByText('tabs-select-deck_gamma_brain')).toBeTruthy();
     expect(screen.getByText('tabs-select-deck_beta_brain')).toBeTruthy();
+    expect(screen.getByTestId('settings-page-overlay')).toBeTruthy();
   }, 20_000);
 
   it('coalesces duplicate focus refreshes against an active cold-start discovery and retries transient cold-start failure without clearing rcc_server', async () => {
