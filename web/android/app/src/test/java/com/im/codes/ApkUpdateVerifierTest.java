@@ -343,6 +343,61 @@ public class ApkUpdateVerifierTest {
         assertFalse(ApkUpdateVerifier.isTrustedDownloadHost("https://evil.example/imcodes-with-fcm-latest.apk", "https://srv.imcodes.example"));
     }
 
+    @Test
+    public void abortActiveConnectionImmediatelyInterruptsBlockedStreamRead() throws Exception {
+        ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+        java.util.concurrent.CountDownLatch serverReady = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseServer = new java.util.concurrent.CountDownLatch(1);
+        Thread t = new Thread(() -> {
+            try (Socket client = server.accept()) {
+                OutputStream out = client.getOutputStream();
+                out.write("hello".getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                serverReady.countDown();
+                releaseServer.await();
+            } catch (Exception ignored) {
+            }
+        });
+        t.setDaemon(true);
+        t.start();
+
+        try {
+            try (Socket clientSocket = new Socket("127.0.0.1", server.getLocalPort())) {
+                clientSocket.setSoTimeout(30_000);
+                InputStream in = new java.io.BufferedInputStream(clientSocket.getInputStream());
+                byte[] buf = new byte[64];
+                int firstRead = in.read(buf);
+                assertTrue(firstRead > 0);
+                serverReady.await();
+
+                long startedAt = System.currentTimeMillis();
+                Thread abortThread = new Thread(() -> {
+                    try {
+                        Thread.sleep(60);
+                    } catch (InterruptedException ignored) {
+                    }
+                    ApkUpdateVerifier.abortActiveConnection(null, in, clientSocket);
+                });
+                abortThread.start();
+
+                boolean aborted = false;
+                try {
+                    while (in.read(buf) != -1) {
+                        // blocked until abortActiveConnection closes the underlying Socket
+                    }
+                } catch (IOException expected) {
+                    aborted = true;
+                }
+                long elapsedMs = System.currentTimeMillis() - startedAt;
+                assertTrue("Expected IOException when socket is aborted mid-read", aborted);
+                assertTrue("Expected immediate abort (< 3000ms), took " + elapsedMs + "ms", elapsedMs < 3000);
+            }
+        } finally {
+            releaseServer.countDown();
+            server.close();
+        }
+    }
+
     private static String sha256Of(byte[] data) throws Exception {
         java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
         return ApkUpdateVerifier.toHex(md.digest(data));

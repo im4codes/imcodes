@@ -1501,4 +1501,111 @@ describe('android-apk-updater', () => {
     expect(recFailed.downloadedFilePath).toBe('/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk');
     expect(dupInstallSpy).not.toHaveBeenCalled();
   });
+
+  it('persists cancelled version across checks, foreground resume, network switches, and cold-start module reload until manual retry or newer version', async () => {
+    setAndroidBridge(true);
+    let remoteVersion = '1.2';
+    let remoteVersionCode = 3;
+    let rejectDownload!: (err: unknown) => void;
+    let downloadCallCount = 0;
+    const downloadMock = vi.fn((opts: { expectedSha256: string; expectedSizeBytes: number }) => {
+      downloadCallCount += 1;
+      if (downloadCallCount === 1) {
+        return new Promise<{ filePath: string; sha256: string; sizeBytes: number }>((_resolve, reject) => {
+          rejectDownload = reject;
+        });
+      }
+      return Promise.resolve({
+        filePath: `/data/user/0/com.im.codes/cache/apk-updates/imcodes-${remoteVersion}.apk`,
+        sha256: opts.expectedSha256,
+        sizeBytes: opts.expectedSizeBytes,
+      });
+    });
+    const cancelMock = vi.fn(async () => ({ cancelled: true }));
+
+    const makePlugin = (): AndroidApkUpdaterPlugin => ({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        isAutoDownloadNetworkEligible: true,
+      }),
+      downloadApk: downloadMock,
+      cancelDownload: cancelMock,
+      installDownloadedApk: vi.fn(async () => ({ status: 'session_committed' as const, method: 'package_installer' as const })),
+      addListener: async () => ({ remove: async () => {} }),
+    });
+    setAndroidApkUpdaterPluginForTests(makePlugin());
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/manifest')) {
+        return new Response(JSON.stringify(makeManifestPayload({
+          version: remoteVersion,
+          versionCode: remoteVersionCode,
+        })), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        mode: 'redirect',
+        url: 'https://dl.im.codes/master/android/imcodes-with-fcm-latest.apk',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+
+    // 1. Auto-download starts for v1.2, then user cancels mid-stream
+    await checkForAndroidApkUpdates();
+    await vi.waitFor(() => {
+      expect(downloadMock).toHaveBeenCalledTimes(1);
+      expect(getAndroidApkUpdateStatus().state).toBe('downloading');
+    });
+
+    await cancelAndroidApkDownload();
+    expect(cancelMock).toHaveBeenCalledTimes(1);
+    expect(getAndroidApkUpdateStatus().state).toBe('available');
+    expect(getAndroidApkUpdateStatus().autoInstallDeferredReason).toBe('manual_only');
+    expect(localStorage.getItem('imcodes:android-apk-cancelled-version')).toBe(`3:1.2:${WITH_FCM_SHA}`);
+
+    // Late rejection from aborted native transfer leaves state cleanly at `available`
+    rejectDownload(Object.assign(new Error('APK download cancelled'), { code: 'cancelled' }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(getAndroidApkUpdateStatus().state).toBe('available');
+
+    // 2. Forced re-check, foreground resume, and toggling auto-update must NOT auto-download cancelled v1.2
+    await checkForAndroidApkUpdates({ force: true });
+    await handleAndroidApkForegroundResume();
+    setAndroidAutoUpdateEnabled(false);
+    setAndroidAutoUpdateEnabled(true);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+
+    // 3. Simulated cold-start / module reload preserving localStorage ALSO refuses to auto-download v1.2!
+    vi.resetModules();
+    const freshUpdater = await import('../src/android-apk-updater.js');
+    freshUpdater.setAndroidApkUpdaterPluginForTests(makePlugin());
+    const coldCheck = await freshUpdater.checkForAndroidApkUpdates({ force: true });
+    expect(coldCheck.state).toBe('available');
+    expect(coldCheck.autoInstallDeferredReason).toBe('manual_only');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+
+    // 4. Explicit manual download click on the fresh module DOES clear cancellation and succeed
+    const manualDone = await freshUpdater.startAndroidApkDownload();
+    expect(manualDone.state).toBe('installing');
+    expect(downloadMock).toHaveBeenCalledTimes(2);
+    expect(localStorage.getItem('imcodes:android-apk-cancelled-version')).toBeNull();
+
+    // 5. Re-cancelling v1.2, then publishing a NEW server version (v1.3 / versionCode 4) DOES auto-download the new version!
+    freshUpdater.resetAndroidApkUpdaterForTests();
+    localStorage.setItem('imcodes:android-apk-cancelled-version', `3:1.2:${WITH_FCM_SHA}`);
+    freshUpdater.setAndroidApkUpdaterPluginForTests(makePlugin());
+    remoteVersion = '1.3';
+    remoteVersionCode = 4;
+    await freshUpdater.checkForAndroidApkUpdates({ force: true });
+    await vi.waitFor(() => {
+      expect(downloadMock).toHaveBeenCalledTimes(3);
+    });
+    expect(localStorage.getItem('imcodes:android-apk-cancelled-version')).toBeNull();
+  });
 });

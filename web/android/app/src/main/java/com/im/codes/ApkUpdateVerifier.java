@@ -10,13 +10,19 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.Socket;
 import java.net.URL;
 import java.security.MessageDigest;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
+
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocketFactory;
 
 /**
  * Pure verification helpers for cached APK integrity, path containment,
@@ -145,6 +151,32 @@ final class ApkUpdateVerifier {
         }
     }
 
+    private static final class TrackingSSLSocketFactory extends SSLSocketFactory {
+        private final SSLSocketFactory delegate;
+        private final AtomicReference<Socket> activeSocketRef;
+
+        TrackingSSLSocketFactory(SSLSocketFactory delegate, AtomicReference<Socket> activeSocketRef) {
+            this.delegate = delegate;
+            this.activeSocketRef = activeSocketRef;
+        }
+
+        private Socket track(Socket s) {
+            if (activeSocketRef != null && s != null) {
+                activeSocketRef.set(s);
+            }
+            return s;
+        }
+
+        @Override public String[] getDefaultCipherSuites() { return delegate.getDefaultCipherSuites(); }
+        @Override public String[] getSupportedCipherSuites() { return delegate.getSupportedCipherSuites(); }
+        @Override public Socket createSocket() throws IOException { return track(delegate.createSocket()); }
+        @Override public Socket createSocket(Socket s, String host, int port, boolean autoClose) throws IOException { return track(delegate.createSocket(s, host, port, autoClose)); }
+        @Override public Socket createSocket(String host, int port) throws IOException { return track(delegate.createSocket(host, port)); }
+        @Override public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException { return track(delegate.createSocket(host, port, localHost, localPort)); }
+        @Override public Socket createSocket(InetAddress host, int port) throws IOException { return track(delegate.createSocket(host, port)); }
+        @Override public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) throws IOException { return track(delegate.createSocket(address, port, localAddress, localPort)); }
+    }
+
     static HttpURLConnection openSafeHttpConnection(
             String initialUrl,
             String expectedFlavor,
@@ -154,6 +186,30 @@ final class ApkUpdateVerifier {
             int readTimeoutMs,
             CancelCheck cancelCheck,
             ConnectionRegistrar registrar
+    ) throws IOException {
+        return openSafeHttpConnection(
+                initialUrl,
+                expectedFlavor,
+                expectedServerOrigin,
+                maxRedirects,
+                connectTimeoutMs,
+                readTimeoutMs,
+                cancelCheck,
+                registrar,
+                null
+        );
+    }
+
+    static HttpURLConnection openSafeHttpConnection(
+            String initialUrl,
+            String expectedFlavor,
+            String expectedServerOrigin,
+            int maxRedirects,
+            int connectTimeoutMs,
+            int readTimeoutMs,
+            CancelCheck cancelCheck,
+            ConnectionRegistrar registrar,
+            AtomicReference<Socket> activeSocketRef
     ) throws IOException {
         String currentUrl = initialUrl;
         for (int hops = 0; hops <= maxRedirects; hops++) {
@@ -172,6 +228,13 @@ final class ApkUpdateVerifier {
 
             URL url = new URL(currentUrl);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            if (activeSocketRef != null && conn instanceof HttpsURLConnection) {
+                HttpsURLConnection https = (HttpsURLConnection) conn;
+                SSLSocketFactory baseFactory = https.getSSLSocketFactory();
+                if (baseFactory != null) {
+                    https.setSSLSocketFactory(new TrackingSSLSocketFactory(baseFactory, activeSocketRef));
+                }
+            }
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(connectTimeoutMs);
             conn.setReadTimeout(readTimeoutMs);
@@ -502,6 +565,33 @@ final class ApkUpdateVerifier {
             sb.append(String.format(Locale.US, "%02x", b & 0xff));
         }
         return sb.toString();
+    }
+
+    static void abortActiveConnection(HttpURLConnection conn, InputStream in) {
+        abortActiveConnection(conn, in, null);
+    }
+
+    static void abortActiveConnection(HttpURLConnection conn, InputStream in, Socket socket) {
+        // Close the underlying raw Socket FIRST to unblock OS recv immediately without Monitor deadlocks.
+        if (socket != null) {
+            try {
+                socket.close();
+            } catch (Exception ignored) {
+            }
+        }
+        if (conn != null) {
+            try {
+                conn.disconnect();
+            } catch (Exception ignored) {
+            }
+            return;
+        }
+        if (in != null) {
+            try {
+                in.close();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     static boolean isSymbolicLink(File file) {

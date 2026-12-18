@@ -25,6 +25,7 @@ export type AndroidReleaseChannel = 'master' | 'dev';
 const DIRECT_MANIFEST_BASE_URL = 'https://dl.im.codes';
 const ANDROID_RELEASE_CHANNEL_KEY_PREFIX = 'imcodes:android-release-channel:';
 const ANDROID_AUTO_UPDATE_STORAGE_KEY = 'imcodes:android-auto-update-enabled';
+const ANDROID_CANCELLED_AUTO_DOWNLOAD_KEY = 'imcodes:android-apk-cancelled-version';
 
 export type AndroidApkUpdateState =
   | 'idle'
@@ -232,6 +233,29 @@ const permissionPromptedKeys = new Set<string>();
 const confirmedPendingActionKeys = new Set<string>();
 const listeners = new Set<(next: AndroidApkUpdateStatus) => void>();
 
+function readCancelledAutoDownloadKey(): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(ANDROID_CANCELLED_AUTO_DOWNLOAD_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCancelledAutoDownloadKey(versionKey: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (!versionKey) {
+      localStorage.removeItem(ANDROID_CANCELLED_AUTO_DOWNLOAD_KEY);
+    } else {
+      localStorage.setItem(ANDROID_CANCELLED_AUTO_DOWNLOAD_KEY, versionKey);
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
 function readAutoUpdateEnabled(): boolean {
   try {
     if (typeof localStorage === 'undefined') return true;
@@ -260,7 +284,13 @@ export function setAndroidAutoUpdateEnabled(enabled: boolean): AndroidApkUpdateS
     autoUpdateEnabled: enabled,
     ...(enabled ? {} : { autoInstallDeferredReason: status.downloadedFilePath ? 'manual_only' : null }),
   });
-  if (enabled && status.state === 'available' && !status.isMeteredConnection && pendingRelease) {
+  if (
+    enabled &&
+    status.state === 'available' &&
+    !status.isMeteredConnection &&
+    pendingRelease &&
+    readCancelledAutoDownloadKey() !== pendingRelease.versionKey
+  ) {
     autoDownloadAttemptedKeys.delete(pendingRelease.versionKey);
     void checkForAndroidApkUpdates({ force: true });
   }
@@ -395,7 +425,12 @@ export function resetAndroidApkUpdaterForTests(): void {
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i += 1) {
         const key = localStorage.key(i);
-        if (key && (key.startsWith(ANDROID_RELEASE_CHANNEL_KEY_PREFIX) || key === ANDROID_AUTO_UPDATE_STORAGE_KEY)) {
+        if (
+          key &&
+          (key.startsWith(ANDROID_RELEASE_CHANNEL_KEY_PREFIX) ||
+            key === ANDROID_AUTO_UPDATE_STORAGE_KEY ||
+            key === ANDROID_CANCELLED_AUTO_DOWNLOAD_KEY)
+        ) {
           keysToRemove.push(key);
         }
       }
@@ -1454,11 +1489,19 @@ export async function checkForAndroidApkUpdates(
       return status;
     }
 
+    const cancelledKey = readCancelledAutoDownloadKey();
+    const isCancelledVersion = cancelledKey === versionKey;
+    if (cancelledKey && cancelledKey !== versionKey) {
+      // Server published a newer versionKey -> clear older cancellation block cleanly.
+      writeCancelledAutoDownloadKey(null);
+    }
+
     const willAutoDownload =
       allowAutoDownload &&
       currentAutoEnabled &&
       !metered &&
-      !autoDownloadAttemptedKeys.has(versionKey);
+      !autoDownloadAttemptedKeys.has(versionKey) &&
+      !isCancelledVersion;
 
     setStatus({
       ...baseStatus,
@@ -1468,14 +1511,18 @@ export async function checkForAndroidApkUpdates(
       downloadedFilePath: null,
       progress: null,
       error: null,
-      autoInstallDeferredReason: metered ? 'metered' : (!currentAutoEnabled ? 'manual_only' : null),
+      autoInstallDeferredReason: isCancelledVersion || !currentAutoEnabled ? 'manual_only' : (metered ? 'metered' : null),
       requiredUpdate: isRequired,
     });
 
     if (willAutoDownload) {
       autoDownloadAttemptedKeys.add(versionKey);
       queueMicrotask(() => {
-        if (runGen === generation && status.state === 'available') {
+        if (
+          runGen === generation &&
+          status.state === 'available' &&
+          readCancelledAutoDownloadKey() !== versionKey
+        ) {
           void startAndroidApkDownload({ automatic: true });
         }
       });
@@ -1516,6 +1563,22 @@ export async function startAndroidApkDownload(
     }
 
     const release = pendingRelease;
+    if (isAutomatic && readCancelledAutoDownloadKey() === release.versionKey) {
+      setStatus({
+        ...status,
+        state: 'available',
+        autoInstallDeferredReason: 'manual_only',
+      });
+      return status;
+    }
+    if (!isAutomatic) {
+      // Explicit user manual download/retry clears cancellation suppression for this version.
+      autoDownloadAttemptedKeys.delete(release.versionKey);
+      if (readCancelledAutoDownloadKey() === release.versionKey) {
+        writeCancelledAutoDownloadKey(null);
+      }
+    }
+
     const plugin = await getUpdaterPlugin();
     if (runGen !== generation) return status;
     if (!plugin) {
@@ -1787,6 +1850,15 @@ export async function startAndroidApkDownload(
 
 export async function cancelAndroidApkDownload(): Promise<void> {
   const cancelGen = generation;
+  const cancelledKey =
+    activeDownloadVersionKey ??
+    pendingRelease?.versionKey ??
+    (status.availableVersionCode || status.availableVersion ? currentVersionKey() : null);
+  if (cancelledKey) {
+    autoDownloadAttemptedKeys.add(cancelledKey);
+    writeCancelledAutoDownloadKey(cancelledKey);
+  }
+  downloadRequestSeq += 1;
   activeDownloadRequestId = 0;
   activeDownloadIsAutomatic = false;
   activeDownloadVersionKey = null;
@@ -2190,10 +2262,14 @@ export function startAndroidApkUpdateMonitoring(): () => void {
     if (status.isMeteredConnection !== metered) {
       setStatus({ ...status, isMeteredConnection: metered });
     }
-    if (!metered && status.state === 'available' && isAndroidAutoUpdateEnabled()) {
-      if (pendingRelease) {
-        autoDownloadAttemptedKeys.delete(pendingRelease.versionKey);
-      }
+    if (
+      !metered &&
+      status.state === 'available' &&
+      isAndroidAutoUpdateEnabled() &&
+      pendingRelease &&
+      readCancelledAutoDownloadKey() !== pendingRelease.versionKey
+    ) {
+      autoDownloadAttemptedKeys.delete(pendingRelease.versionKey);
       void checkForAndroidApkUpdates({ force: true });
     }
   };

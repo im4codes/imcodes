@@ -39,6 +39,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
+import java.net.Socket;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -50,6 +51,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 /**
@@ -96,11 +98,14 @@ public class AndroidApkUpdaterPlugin extends Plugin {
     private static volatile String pendingConfirmationFilePath = null;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService cancelExecutor = Executors.newCachedThreadPool();
     private final Object downloadLock = new Object();
     private final AtomicLong downloadSeq = new AtomicLong(0L);
     private volatile long activeDownloadId = 0L;
     private volatile AtomicBoolean activeCancelFlag = null;
     private volatile HttpURLConnection activeConnection = null;
+    private volatile InputStream activeInputStream = null;
+    private final AtomicReference<Socket> activeSocketRef = new AtomicReference<>(null);
     private volatile ApkUpdateVerifier.VerifiedApkRecord verifiedApkRecord = null;
 
     @Override
@@ -227,23 +232,25 @@ public class AndroidApkUpdaterPlugin extends Plugin {
 
         final long taskId = downloadSeq.incrementAndGet();
         final AtomicBoolean cancelFlag = new AtomicBoolean(false);
+        final HttpURLConnection oldConn;
+        final InputStream oldStream;
+        final Socket oldSocket;
         synchronized (downloadLock) {
             if (activeCancelFlag != null) {
                 activeCancelFlag.set(true);
             }
-            if (activeConnection != null) {
-                try {
-                    activeConnection.disconnect();
-                } catch (Exception ignored) {
-                }
-            }
+            oldConn = activeConnection;
+            oldStream = activeInputStream;
+            oldSocket = activeSocketRef.getAndSet(null);
             verifiedApkRecord = null;
             pendingConfirmationIntent = null;
             pendingConfirmationFilePath = null;
             activeDownloadId = taskId;
             activeCancelFlag = cancelFlag;
             activeConnection = null;
+            activeInputStream = null;
         }
+        abortActiveConnectionAsync(oldConn, oldStream, oldSocket);
 
         executor.execute(() -> runDownloadTask(
                 context,
@@ -264,19 +271,22 @@ public class AndroidApkUpdaterPlugin extends Plugin {
     @PluginMethod
     public void cancelDownload(PluginCall call) {
         boolean hadActive;
+        final HttpURLConnection connToClose;
+        final InputStream streamToClose;
+        final Socket socketToClose;
         synchronized (downloadLock) {
             hadActive = activeCancelFlag != null || activeDownloadId != 0L;
             if (activeCancelFlag != null) {
                 activeCancelFlag.set(true);
             }
             activeDownloadId = 0L;
-            if (activeConnection != null) {
-                try {
-                    activeConnection.disconnect();
-                } catch (Exception ignored) {
-                }
-            }
+            connToClose = activeConnection;
+            streamToClose = activeInputStream;
+            socketToClose = activeSocketRef.getAndSet(null);
+            activeConnection = null;
+            activeInputStream = null;
         }
+        abortActiveConnectionAsync(connToClose, streamToClose, socketToClose);
         JSObject ret = new JSObject();
         ret.put("cancelled", hadActive);
         call.resolve(ret);
@@ -598,20 +608,32 @@ public class AndroidApkUpdaterPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        final HttpURLConnection connToClose;
+        final InputStream streamToClose;
+        final Socket socketToClose;
         synchronized (downloadLock) {
             if (activeCancelFlag != null) {
                 activeCancelFlag.set(true);
             }
             activeDownloadId = 0L;
-            if (activeConnection != null) {
-                try {
-                    activeConnection.disconnect();
-                } catch (Exception ignored) {
-                }
-            }
+            connToClose = activeConnection;
+            streamToClose = activeInputStream;
+            socketToClose = activeSocketRef.getAndSet(null);
+            activeConnection = null;
+            activeInputStream = null;
         }
+        ApkUpdateVerifier.abortActiveConnection(connToClose, streamToClose, socketToClose);
         executor.shutdownNow();
+        cancelExecutor.shutdownNow();
         super.handleOnDestroy();
+    }
+
+    private void abortActiveConnectionAsync(HttpURLConnection conn, InputStream stream, Socket socket) {
+        if (conn == null && stream == null && socket == null) return;
+        try {
+            cancelExecutor.execute(() -> ApkUpdateVerifier.abortActiveConnection(conn, stream, socket));
+        } catch (Exception ignored) {
+        }
     }
 
     private boolean isCancelledOrSuperseded(long taskId, AtomicBoolean cancelFlag) {
@@ -666,7 +688,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                     verifiedApkRecord = new ApkUpdateVerifier.VerifiedApkRecord(canonicalPath, expectedSha256, expectedSizeBytes);
                     persistUpdateState(context, canonicalPath, expectedSha256, expectedSizeBytes, version, archiveVersionCode, ApkUpdateInstallPolicy.INSTALL_STATE_DOWNLOADED, -1);
                 }
-                emitProgress(expectedSizeBytes, expectedSizeBytes, 100);
+                emitProgress(taskId, cancelFlag, expectedSizeBytes, expectedSizeBytes, 100);
                 JSObject cachedRet = new JSObject();
                 cachedRet.put("filePath", canonicalPath);
                 cachedRet.put("sha256", expectedSha256);
@@ -703,6 +725,13 @@ public class AndroidApkUpdaterPlugin extends Plugin {
 
             try (InputStream in = new BufferedInputStream(conn.getInputStream());
                  OutputStream out = new FileOutputStream(partFile, false)) {
+                synchronized (downloadLock) {
+                    if (isCancelledOrSuperseded(taskId, cancelFlag)) {
+                        call.reject("APK download cancelled", "cancelled");
+                        return;
+                    }
+                    activeInputStream = in;
+                }
                 int read;
                 while ((read = in.read(buffer)) != -1) {
                     if (isCancelledOrSuperseded(taskId, cancelFlag)) {
@@ -731,7 +760,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                     if (percent != lastPercent && (now - lastEmitAt >= PROGRESS_EMIT_INTERVAL_MS || loadedBytes == totalBytes)) {
                         lastEmitAt = now;
                         lastPercent = percent;
-                        emitProgress(loadedBytes, totalBytes, percent);
+                        emitProgress(taskId, cancelFlag, loadedBytes, totalBytes, percent);
                     }
                 }
                 out.flush();
@@ -781,7 +810,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 persistUpdateState(context, canonicalPath, actualSha256, loadedBytes, version, archiveVersionCode, ApkUpdateInstallPolicy.INSTALL_STATE_DOWNLOADED, -1);
             }
 
-            emitProgress(expectedSizeBytes, expectedSizeBytes, 100);
+            emitProgress(taskId, cancelFlag, expectedSizeBytes, expectedSizeBytes, 100);
             JSObject ret = new JSObject();
             ret.put("filePath", canonicalPath);
             ret.put("sha256", actualSha256);
@@ -810,6 +839,8 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                     activeDownloadId = 0L;
                     activeCancelFlag = null;
                     activeConnection = null;
+                    activeInputStream = null;
+                    activeSocketRef.set(null);
                 }
             }
         }
@@ -1103,11 +1134,15 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                         }
                         activeConnection = conn;
                     }
-                }
+                },
+                activeSocketRef
         );
     }
 
-    private void emitProgress(long loadedBytes, long totalBytes, int percent) {
+    private void emitProgress(long taskId, AtomicBoolean cancelFlag, long loadedBytes, long totalBytes, int percent) {
+        if (isCancelledOrSuperseded(taskId, cancelFlag)) {
+            return;
+        }
         JSObject data = new JSObject();
         data.put("loadedBytes", loadedBytes);
         data.put("totalBytes", totalBytes);
