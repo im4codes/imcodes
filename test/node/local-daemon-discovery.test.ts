@@ -1,9 +1,20 @@
+import type { Dirent } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CONTROLLED_NODE_LOCAL_DAEMON_CREDENTIAL_MAX_BYTES } from '../../shared/controlled-node-host-link.js';
 import { discoverLocalDaemonServerIds, localUserHomes } from '../../src/node/local-daemon-discovery.js';
+
+let mockReaddir: ((root: unknown) => Promise<Dirent[]>) | null = null;
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    readdir: (...args: Parameters<typeof actual.readdir>) =>
+      mockReaddir ? mockReaddir(args[0]) : actual.readdir(...args),
+  };
+});
 
 const roots: string[] = [];
 
@@ -21,6 +32,7 @@ function binding(serverId: unknown, workerUrl: string): string {
 }
 
 afterEach(async () => {
+  mockReaddir = null;
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -46,10 +58,24 @@ describe('local daemon discovery', () => {
   });
 
   it('looks in the system account and user homes of each platform', async () => {
+    const dirEntry = (name: string, isDirectory = true): Dirent => ({
+      name,
+      isDirectory: () => isDirectory,
+    }) as Dirent;
+    const seenRoots: string[] = [];
+    mockReaddir = async (root) => {
+      const rootPath = String(root);
+      seenRoots.push(rootPath);
+      if (rootPath === '/home') return [dirEntry('alice'), dirEntry('.hidden'), dirEntry('README', false)];
+      if (rootPath === '/Users') return [dirEntry('Shared'), dirEntry('bob'), dirEntry('.localized', false)];
+      throw new Error(`unexpected readdir root: ${rootPath}`);
+    };
     const linux = await localUserHomes('linux');
-    expect(linux).toEqual(expect.arrayContaining([homedir(), '/root']));
+    expect(linux).toEqual(expect.arrayContaining([homedir(), '/root', '/home/alice']));
+    expect(linux.some((path) => path.endsWith('/.hidden') || path.endsWith('/README'))).toBe(false);
     const mac = await localUserHomes('darwin');
-    expect(mac).toEqual(expect.arrayContaining([homedir(), '/var/root']));
-    expect(mac.some((path) => path.endsWith('/Shared'))).toBe(false);
+    expect(mac).toEqual(expect.arrayContaining([homedir(), '/var/root', '/Users/bob']));
+    expect(mac.some((path) => path.endsWith('/Shared') || path.endsWith('/.localized'))).toBe(false);
+    expect(seenRoots).toEqual(['/home', '/Users']);
   });
 });

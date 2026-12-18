@@ -1831,6 +1831,7 @@ describe('controlled node enrollment and runtime', () => {
         displayAvailable: () => true,
         provisionSupported: () => true,
         provision: vi.fn(),
+        checkElevation: vi.fn(async () => true),
       },
     });
     runtime.start();
@@ -1877,6 +1878,7 @@ describe('controlled node enrollment and runtime', () => {
         displayAvailable: () => displayUp,
         provisionSupported: () => true,
         provision,
+        checkElevation: vi.fn(async () => true),
       },
     });
     runtime.start();
@@ -1934,6 +1936,7 @@ describe('controlled node enrollment and runtime', () => {
         displayAvailable: () => displayUp,
         provisionSupported: () => true,
         provision,
+        checkElevation: vi.fn(async () => true),
       },
     });
     runtime.start();
@@ -2073,6 +2076,7 @@ describe('controlled node enrollment and runtime', () => {
         displayAvailable: () => true,
         provisionSupported: () => true,
         provision,
+        checkElevation: vi.fn(async () => true),
       },
     });
     runtime.start();
@@ -3160,6 +3164,7 @@ describe('controlled runtime Remote Desktop disconnect survival & deferred upgra
         displayAvailable: () => true,
         provisionSupported: () => true,
         provision: vi.fn(),
+        checkElevation: vi.fn(async () => true),
       },
       startSelfUpgrade,
     });
@@ -3272,12 +3277,9 @@ describe('controlled runtime Remote Desktop disconnect survival & deferred upgra
     const socket = new MockSocket();
     let rdActive = true;
     let displayAvailable = false;
-    let resolveProvision!: () => void;
-    const provisionStarted = new Promise<void>((r) => { resolveProvision = r; });
     let finishProvision!: () => void;
     const provisionGate = new Promise<void>((r) => { finishProvision = r; });
     const provision = vi.fn(async () => {
-      resolveProvision();
       await provisionGate;
       displayAvailable = true;
       return { ok: true as const, user: 'imcodes-desktop' };
@@ -3304,24 +3306,30 @@ describe('controlled runtime Remote Desktop disconnect survival & deferred upgra
         displayAvailable: () => displayAvailable,
         provisionSupported: () => true,
         provision,
+        checkElevation: vi.fn(async () => true),
       },
     });
-    runtime.start();
-    socket.open();
+    try {
+      runtime.start();
+      socket.open();
 
-    // 1) Busy at entry -> refuses provisionLinuxDesktop
-    socket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
-    await new Promise((r) => setTimeout(r, 30));
-    expect(provision).not.toHaveBeenCalled();
+      // 1) Busy at entry -> refuses provisionLinuxDesktop
+      socket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(provision).not.toHaveBeenCalled();
 
-    // 2) Idle at entry, becomes busy during await provision() -> skips reloadFromDisk
-    rdActive = false;
-    socket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
-    await provisionStarted;
-    rdActive = true;
-    finishProvision();
-    await new Promise((r) => setTimeout(r, 40));
-    expect(reloadFromDisk).not.toHaveBeenCalled();
-    runtime.stop();
+      // 2) Idle at entry, becomes busy during await provision() -> skips reloadFromDisk
+      expect(socket.readyState).toBe(1);
+      rdActive = false;
+      socket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+      await vi.waitFor(() => expect(provision).toHaveBeenCalledTimes(1), { timeout: 2_000 });
+      rdActive = true;
+      finishProvision();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(reloadFromDisk).not.toHaveBeenCalled();
+    } finally {
+      finishProvision();
+      runtime.stop();
+    }
   });
 });

@@ -3792,7 +3792,7 @@ done
       const staticRes = await runComputerUseTool({
         correlationId: 'corr_wait_static_01',
         tool: 'wait_for_screen_change',
-        arguments: { timeoutMs: 650, pollIntervalMs: 250 },
+        arguments: { timeoutMs: 2_000, pollIntervalMs: 250 },
         timeoutMs: 5_000,
       });
       expect(staticRes.ok, staticRes.error).toBe(true);
@@ -3844,7 +3844,7 @@ done
       const outsideRegion = await runComputerUseTool({
         correlationId: 'corr_wait_region_outside',
         tool: 'wait_for_screen_change',
-        arguments: { timeoutMs: 650, pollIntervalMs: 250, region: { x: 0, y: 0, width: 8, height: 16 } },
+        arguments: { timeoutMs: 1_000, pollIntervalMs: 250, region: { x: 0, y: 0, width: 8, height: 16 } },
         timeoutMs: 5_000,
       });
       expect(outsideRegion.ok).toBe(true);
@@ -3877,7 +3877,7 @@ done
       const noiseRes = await runComputerUseTool({
         correlationId: 'corr_wait_noise_01',
         tool: 'wait_for_screen_change',
-        arguments: { timeoutMs: 650, pollIntervalMs: 250, threshold: 0.05 },
+        arguments: { timeoutMs: 1_000, pollIntervalMs: 250, threshold: 0.05 },
         timeoutMs: 5_000,
       });
       expect(noiseRes.ok).toBe(true);
@@ -3991,7 +3991,7 @@ done
       const wideSameRegion = await runComputerUseTool({
         correlationId: 'corr_wait_wide_same_region',
         tool: 'wait_for_screen_change',
-        arguments: { timeoutMs: 650, pollIntervalMs: 250, threshold: 0.02, region: { x: 1, y: 1, width: 8, height: 8 } },
+        arguments: { timeoutMs: 2_000, pollIntervalMs: 250, threshold: 0.02, region: { x: 1, y: 1, width: 8, height: 8 } },
         timeoutMs: 5_000,
       });
       expect(wideSameRegion.ok, wideSameRegion.error).toBe(true);
