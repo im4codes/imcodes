@@ -1,0 +1,1771 @@
+use super::driver::{
+    KvmCapturedFrame, KvmConfig, KvmDriver, KvmHidCommand, KvmInputAction, KvmMsdRequest,
+    KvmProbeResult,
+};
+use super::hid::{char_to_hid_key, normalize_key_name};
+use super::kvmd_driver::KvmdCompatDriver;
+use super::msd::validate_msd_image_name;
+use super::one_kvm_v2::{extract_msd_filename_from_url, resolve_usb_hid_key, scale_kvmd_abs_to_onekvm};
+use super::v4l2_capture::{V4l2CaptureEngine, V4l2CapturePixelFormat};
+use super::{
+    KvmError, KVM_ATX_ACTION_POWER, KVM_ATX_ACTION_POWER_LONG, KVM_ATX_ACTION_RESET,
+    KVM_ATX_ACTION_STATUS, KVM_BACKEND_V4L2_HID, KVM_ERROR_ATX_UNAVAILABLE,
+    KVM_ERROR_HID_UNAVAILABLE, KVM_ERROR_HTTP_ERROR, KVM_ERROR_INVALID_REQUEST,
+    KVM_ERROR_INVALID_URL, KVM_ERROR_KVM_UNAVAILABLE, KVM_ERROR_MSD_BUSY,
+    KVM_ERROR_MSD_NOT_FOUND, KVM_ERROR_MSD_UNAVAILABLE_NON_OTG, KVM_ERROR_SSRF_BLOCKED,
+    KVM_ERROR_TIMEOUT, KVM_LIMIT_HID_REL_MAX,
+    KVM_LIMIT_HID_REL_MIN, KVM_LIMIT_HID_WHEEL_MAX, KVM_LIMIT_HID_WHEEL_MIN,
+    KVM_MOUSE_BUTTON_BACK, KVM_MOUSE_BUTTON_EXTRA, KVM_MOUSE_BUTTON_FORWARD,
+    KVM_MOUSE_BUTTON_LEFT, KVM_MOUSE_BUTTON_MIDDLE, KVM_MOUSE_BUTTON_RIGHT,
+    KVM_MSD_ACTION_BIND, KVM_MSD_ACTION_LIST, KVM_MSD_ACTION_MOUNT, KVM_MSD_ACTION_REMOVE,
+    KVM_MSD_ACTION_STATUS, KVM_MSD_ACTION_UNMOUNT, KVM_MSD_ACTION_UPLOAD_URL,
+    KVM_MSD_MODE_CDROM, KVM_MSD_MODE_FLASH,
+};
+use futures_util::future::BoxFuture;
+use futures_util::StreamExt;
+use reqwest::redirect::Policy;
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch, Mutex};
+use url::Url;
+
+const DEFAULT_SYSFS_HIDG_ROOT: &str = "/sys/class/hidg";
+const DEFAULT_SYSFS_GADGET_ROOT: &str = "/sys/kernel/config/usb_gadget";
+const DEFAULT_SYSFS_UDC_ROOT: &str = "/sys/class/udc";
+const DEFAULT_SYSFS_USB_ROLE_ROOT: &str = "/sys/class/usb_role";
+const DEFAULT_DEV_ROOT: &str = "/dev";
+const DEFAULT_MSD_DIR: &str = "/var/lib/imcodes/kvm-msd";
+const MSD_MAX_REMOTE_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+const HID_WRITE_POLL_TIMEOUT_MS: i32 = 150;
+const ATX_PULSE_SHORT_MS: u64 = 300;
+const ATX_PULSE_LONG_MS: u64 = 5_000;
+
+// Standard USB HID Boot Keyboard report descriptor (8-byte report: modifiers, reserved, 6 keycodes)
+pub const BOOT_KEYBOARD_REPORT_DESC: &[u8] = &[
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08,
+    0x15, 0x00, 0x26, 0xFF, 0x00, 0x05, 0x07, 0x19, 0x00, 0x2A, 0xFF, 0x00, 0x81, 0x00, 0xC0,
+];
+
+// Standard 4-byte Relative Mouse report descriptor (buttons[5], pad[3], rel X, rel Y, rel wheel)
+pub const REL_MOUSE_REPORT_DESC: &[u8] = &[
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
+    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06,
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+];
+
+// Standard 6-byte Absolute Mouse report descriptor (buttons[5], pad[3], abs X 0..32767, abs Y 0..32767, rel wheel)
+pub const ABS_MOUSE_REPORT_DESC: &[u8] = &[
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
+    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01,
+    0x05, 0x01, 0x09, 0x30, 0x16, 0x00, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
+    0x09, 0x31, 0x16, 0x00, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0x09, 0x38,
+    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidGadgetKind {
+    Keyboard,
+    MouseRel,
+    MouseAbs,
+    ConsumerOrOther,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiscoveredHidDevices {
+    pub keyboard: Option<PathBuf>,
+    pub mouse_rel: Option<PathBuf>,
+    pub mouse_abs: Option<PathBuf>,
+    pub msd_lun_dir: Option<PathBuf>,
+}
+
+/// Classifies a USB HID gadget function from its HID Report Descriptor plus optional sysfs
+/// `protocol`, `subclass`, and `report_length` attributes.
+pub fn classify_hid_report_descriptor(
+    report_desc: &[u8],
+    proto: Option<u8>,
+    _subclass: Option<u8>,
+    report_len: Option<usize>,
+) -> HidGadgetKind {
+    // Consumer control (`Usage Page (Consumer)`) = 05 0C -> skip intentionally.
+    if report_desc.windows(2).any(|w| w == [0x05, 0x0C]) && proto != Some(1) && proto != Some(2) {
+        return HidGadgetKind::ConsumerOrOther;
+    }
+
+    // Walk short HID items looking at Generic Desktop top-level usage & axis Input flags.
+    let mut usage_page: u16 = 0;
+    let mut top_usage: Option<u16> = None;
+    let mut pending_usages: Vec<u16> = Vec::new();
+    let mut saw_rel_xy = false;
+    let mut saw_abs_xy = false;
+    let mut i = 0usize;
+    while i < report_desc.len() {
+        let prefix = report_desc[i];
+        if prefix == 0xFE {
+            // Long item
+            let data_len = report_desc.get(i + 1).copied().unwrap_or(0) as usize;
+            i = i.saturating_add(3 + data_len);
+            continue;
+        }
+        let size_code = prefix & 0x03;
+        let data_len = match size_code {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        let item_type = (prefix >> 2) & 0x03;
+        let item_tag = (prefix >> 4) & 0x0F;
+        if i + 1 + data_len > report_desc.len() {
+            break;
+        }
+        let data = &report_desc[i + 1..i + 1 + data_len];
+        let val_u32 = match data_len {
+            0 => 0,
+            1 => u32::from(data[0]),
+            2 => u32::from(u16::from_le_bytes([data[0], data[1]])),
+            4 => u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
+            _ => 0,
+        };
+        match (item_type, item_tag) {
+            (1, 0) => usage_page = val_u32 as u16, // Usage Page
+            (2, 0) => pending_usages.push(val_u32 as u16), // Usage
+            (0, 10) => {
+                // Collection
+                if top_usage.is_none() && usage_page == 0x01 {
+                    if let Some(&u) = pending_usages.first() {
+                        top_usage = Some(u);
+                    }
+                }
+                pending_usages.clear();
+            }
+            (0, 8) => {
+                // Input item: bit 2 = Relative (1) vs Absolute (0)
+                if usage_page == 0x01 && (pending_usages.contains(&0x30) || pending_usages.contains(&0x31))
+                {
+                    if (val_u32 & 0x04) != 0 {
+                        saw_rel_xy = true;
+                    } else {
+                        saw_abs_xy = true;
+                    }
+                }
+                pending_usages.clear();
+            }
+            (0, 9) | (0, 11) | (0, 12) => {
+                pending_usages.clear();
+            }
+            _ => {}
+        }
+        i += 1 + data_len;
+    }
+
+    if usage_page == 0x0C && top_usage.is_none() {
+        return HidGadgetKind::ConsumerOrOther;
+    }
+    if top_usage == Some(0x06) || (proto == Some(1) && report_len.unwrap_or(8) >= 8) {
+        return HidGadgetKind::Keyboard;
+    }
+    if top_usage == Some(0x02) || proto == Some(2) {
+        if saw_abs_xy && !saw_rel_xy {
+            return HidGadgetKind::MouseAbs;
+        }
+        if saw_rel_xy && !saw_abs_xy {
+            return HidGadgetKind::MouseRel;
+        }
+        return match report_len {
+            Some(len) if len >= 5 => HidGadgetKind::MouseAbs,
+            Some(3 | 4) => HidGadgetKind::MouseRel,
+            _ => HidGadgetKind::MouseRel,
+        };
+    }
+    HidGadgetKind::ConsumerOrOther
+}
+
+fn read_trimmed_file(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+fn read_hid_sysfs_attrs(
+    dir: &Path,
+) -> Option<(Option<u8>, Option<u8>, Option<usize>, Vec<u8>)> {
+    let report_desc = fs::read(dir.join("report_desc")).ok()?;
+    let proto = read_trimmed_file(&dir.join("protocol")).and_then(|s| s.parse::<u8>().ok());
+    let subclass = read_trimmed_file(&dir.join("subclass")).and_then(|s| s.parse::<u8>().ok());
+    let report_len =
+        read_trimmed_file(&dir.join("report_length")).and_then(|s| s.parse::<usize>().ok());
+    Some((proto, subclass, report_len, report_desc))
+}
+
+/// Discovers `/dev/hidg*` roles and optional `mass_storage.usb0/lun.0` from Linux sysfs +
+/// ConfigFS (`usb_gadget`), pairing major:minor `dev` numbers cleanly.
+pub fn discover_hid_devices_from_sysfs(
+    hidg_class_root: &Path,
+    usb_gadget_root: Option<&Path>,
+    dev_root: &Path,
+) -> DiscoveredHidDevices {
+    let mut out = DiscoveredHidDevices::default();
+    let mut dev_meta_by_majmin: HashMap<String, (Option<u8>, Option<u8>, Option<usize>, Vec<u8>)> =
+        HashMap::new();
+
+    if let Some(gadget_root) = usb_gadget_root {
+        if let Ok(gadgets) = fs::read_dir(gadget_root) {
+            let mut gadget_dirs: Vec<PathBuf> = gadgets
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            gadget_dirs.sort();
+            for gdir in gadget_dirs {
+                let funcs_dir = gdir.join("functions");
+                if !funcs_dir.is_dir() {
+                    continue;
+                }
+                if out.msd_lun_dir.is_none() {
+                    let lun0 = funcs_dir.join("mass_storage.usb0").join("lun.0");
+                    if lun0.is_dir() && lun0.join("file").exists() {
+                        out.msd_lun_dir = Some(lun0);
+                    } else if let Ok(funcs) = fs::read_dir(&funcs_dir) {
+                        for f in funcs.flatten() {
+                            if f.file_name().to_string_lossy().starts_with("mass_storage.") {
+                                let cand = f.path().join("lun.0");
+                                if cand.is_dir() && cand.join("file").exists() {
+                                    out.msd_lun_dir = Some(cand);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(funcs) = fs::read_dir(&funcs_dir) {
+                    for f in funcs.flatten() {
+                        let fp = f.path();
+                        if !f.file_name().to_string_lossy().starts_with("hid.") {
+                            continue;
+                        }
+                        if let Some(dev_str) = read_trimmed_file(&fp.join("dev")) {
+                            if let Some(attrs) = read_hid_sysfs_attrs(&fp) {
+                                dev_meta_by_majmin.insert(dev_str, attrs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let Ok(entries) = fs::read_dir(hidg_class_root) else {
+        return out;
+    };
+    let mut hidgs: Vec<(u32, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let idx = name.strip_prefix("hidg")?.parse::<u32>().ok()?;
+            Some((idx, name, e.path()))
+        })
+        .collect();
+    hidgs.sort_by_key(|(idx, _, _)| *idx);
+
+    for (_idx, name, sys_path) in hidgs {
+        let dev_node = dev_root.join(&name);
+        if !dev_node.exists() {
+            continue;
+        }
+        let attrs = read_hid_sysfs_attrs(&sys_path).or_else(|| {
+            let majmin = read_trimmed_file(&sys_path.join("dev"))?;
+            dev_meta_by_majmin.get(&majmin).cloned()
+        });
+        let Some((proto, subclass, report_len, desc)) = attrs else {
+            continue;
+        };
+        match classify_hid_report_descriptor(&desc, proto, subclass, report_len) {
+            HidGadgetKind::Keyboard => {
+                if out.keyboard.is_none() {
+                    out.keyboard = Some(dev_node);
+                }
+            }
+            HidGadgetKind::MouseRel => {
+                if out.mouse_rel.is_none() {
+                    out.mouse_rel = Some(dev_node);
+                }
+            }
+            HidGadgetKind::MouseAbs => {
+                if out.mouse_abs.is_none() {
+                    out.mouse_abs = Some(dev_node);
+                }
+            }
+            HidGadgetKind::ConsumerOrOther => {}
+        }
+    }
+
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GadgetBootstrapOutcome {
+    Created,
+    ExistingGadgetPreserved,
+    NoUdc,
+}
+
+/// Optionally creates a clean `imcodes-kvm` ConfigFS USB gadget (keyboard, rel mouse, abs mouse,
+/// `mass_storage.usb0`) when NO existing gadget is present under `usb_gadget_root`. Never modifies
+/// or removes existing gadgets (such as `one-kvm`). Intentionally omits `hid.usb3` consumer device.
+pub fn bootstrap_usb_gadget_if_missing(
+    usb_gadget_root: &Path,
+    udc_root: &Path,
+    role_switch_root: Option<&Path>,
+) -> std::io::Result<GadgetBootstrapOutcome> {
+    if usb_gadget_root.is_dir() {
+        let has_existing = fs::read_dir(usb_gadget_root)?
+            .flatten()
+            .any(|e| e.path().is_dir());
+        if has_existing {
+            return Ok(GadgetBootstrapOutcome::ExistingGadgetPreserved);
+        }
+    }
+    let udc_name = fs::read_dir(udc_root)
+        .ok()
+        .and_then(|rd| {
+            let mut names: Vec<String> = rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .collect();
+            names.sort();
+            names.into_iter().next()
+        });
+    let Some(udc_name) = udc_name else {
+        return Ok(GadgetBootstrapOutcome::NoUdc);
+    };
+
+    if let Some(role_root) = role_switch_root {
+        if let Ok(roles) = fs::read_dir(role_root) {
+            for r in roles.flatten() {
+                let role_file = r.path().join("role");
+                if role_file.exists() {
+                    if let Ok(cur) = fs::read_to_string(&role_file) {
+                        if cur.trim() != "device" {
+                            let _ = fs::write(&role_file, b"device");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let gadget = usb_gadget_root.join("imcodes-kvm");
+    fs::create_dir_all(gadget.join("strings/0x409"))?;
+    fs::create_dir_all(gadget.join("configs/c.1/strings/0x409"))?;
+    fs::write(gadget.join("idVendor"), b"0x1d6b")?;
+    fs::write(gadget.join("idProduct"), b"0x0104")?;
+    fs::write(gadget.join("bcdDevice"), b"0x0100")?;
+    fs::write(gadget.join("bcdUSB"), b"0x0200")?;
+    fs::write(gadget.join("strings/0x409/manufacturer"), b"IM.codes")?;
+    fs::write(gadget.join("strings/0x409/product"), b"IM.codes USB KVM")?;
+    fs::write(gadget.join("strings/0x409/serialnumber"), b"00000001")?;
+    fs::write(gadget.join("configs/c.1/strings/0x409/configuration"), b"KVM")?;
+    fs::write(gadget.join("configs/c.1/MaxPower"), b"250")?;
+
+    let write_hid_fn = |name: &str, proto: &str, sub: &str, len: &str, desc: &[u8]| -> std::io::Result<()> {
+        let f = gadget.join("functions").join(name);
+        fs::create_dir_all(&f)?;
+        fs::write(f.join("protocol"), proto)?;
+        fs::write(f.join("subclass"), sub)?;
+        fs::write(f.join("report_length"), len)?;
+        fs::write(f.join("report_desc"), desc)?;
+        let link = gadget.join("configs/c.1").join(name);
+        if !link.exists() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&f, &link)?;
+            #[cfg(not(unix))]
+            fs::create_dir_all(&link)?;
+        }
+        Ok(())
+    };
+
+    write_hid_fn("hid.usb0", "1", "1", "8", BOOT_KEYBOARD_REPORT_DESC)?;
+    write_hid_fn("hid.usb1", "2", "1", "4", REL_MOUSE_REPORT_DESC)?;
+    write_hid_fn("hid.usb2", "2", "0", "6", ABS_MOUSE_REPORT_DESC)?;
+
+    let msd_fn = gadget.join("functions/mass_storage.usb0");
+    fs::create_dir_all(msd_fn.join("lun.0"))?;
+    let _ = fs::write(msd_fn.join("stall"), b"0");
+    let _ = fs::write(msd_fn.join("lun.0/removable"), b"1");
+    let _ = fs::write(msd_fn.join("lun.0/cdrom"), b"1");
+    let _ = fs::write(msd_fn.join("lun.0/ro"), b"1");
+    let msd_link = gadget.join("configs/c.1/mass_storage.usb0");
+    if !msd_link.exists() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&msd_fn, &msd_link)?;
+        #[cfg(not(unix))]
+        fs::create_dir_all(&msd_link)?;
+    }
+
+    fs::write(gadget.join("UDC"), udc_name.as_bytes())?;
+    Ok(GadgetBootstrapOutcome::Created)
+}
+
+// ============================================================================
+// Pure-Rust USB HID Report Encoding (shared & unit-tested across platforms)
+// ============================================================================
+
+/// Returns true for USB HID modifier usage codes `0xE0..=0xE7` and their modifier bit.
+pub fn hid_modifier_bit_for_keycode(keycode: u8) -> Option<u8> {
+    if (0xE0..=0xE7).contains(&keycode) {
+        Some(1u8 << (keycode - 0xE0))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HidKeyboardState {
+    pub modifiers: u8,
+    pub keys: [u8; 6],
+}
+
+impl HidKeyboardState {
+    pub fn apply(&mut self, keycode: u8, modifier_bit: u8, pressed: bool) -> [u8; 8] {
+        if let Some(pure_mod_bit) = hid_modifier_bit_for_keycode(keycode) {
+            if pressed {
+                self.modifiers |= pure_mod_bit;
+            } else {
+                self.modifiers &= !pure_mod_bit;
+            }
+        } else if keycode != 0 {
+            if pressed {
+                self.modifiers |= modifier_bit;
+                if !self.keys.contains(&keycode) {
+                    if let Some(slot) = self.keys.iter_mut().find(|k| **k == 0) {
+                        *slot = keycode;
+                    }
+                }
+            } else {
+                if modifier_bit != 0 {
+                    self.modifiers &= !modifier_bit;
+                }
+                for slot in &mut self.keys {
+                    if *slot == keycode {
+                        *slot = 0;
+                    }
+                }
+            }
+        }
+        self.to_report()
+    }
+
+    pub fn release_all(&mut self) -> [u8; 8] {
+        self.modifiers = 0;
+        self.keys = [0; 6];
+        [0; 8]
+    }
+
+    pub fn to_report(&self) -> [u8; 8] {
+        [
+            self.modifiers,
+            0,
+            self.keys[0],
+            self.keys[1],
+            self.keys[2],
+            self.keys[3],
+            self.keys[4],
+            self.keys[5],
+        ]
+    }
+}
+
+pub fn mouse_button_hid_bit(button: &str) -> Result<u8, KvmError> {
+    match button.trim().to_ascii_lowercase().as_str() {
+        KVM_MOUSE_BUTTON_LEFT | "primary" => Ok(0x01),
+        KVM_MOUSE_BUTTON_RIGHT | "secondary" => Ok(0x02),
+        KVM_MOUSE_BUTTON_MIDDLE => Ok(0x04),
+        KVM_MOUSE_BUTTON_BACK => Ok(0x08),
+        KVM_MOUSE_BUTTON_FORWARD => Ok(0x10),
+        KVM_MOUSE_BUTTON_EXTRA => Ok(0x10),
+        other => Err(KvmError::new(
+            KVM_ERROR_INVALID_REQUEST,
+            format!("Unsupported HID mouse button: {other}"),
+        )),
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct HidMouseState {
+    pub buttons: u8,
+    pub last_abs_x: i16,
+    pub last_abs_y: i16,
+}
+
+pub fn encode_rel_mouse_report(buttons: u8, dx: i32, dy: i32, wheel: i32) -> [u8; 4] {
+    let cx = dx.clamp(KVM_LIMIT_HID_REL_MIN, KVM_LIMIT_HID_REL_MAX) as i8;
+    let cy = dy.clamp(KVM_LIMIT_HID_REL_MIN, KVM_LIMIT_HID_REL_MAX) as i8;
+    let cw = wheel.clamp(KVM_LIMIT_HID_WHEEL_MIN, KVM_LIMIT_HID_WHEEL_MAX) as i8;
+    [buttons & 0x1F, cx as u8, cy as u8, cw as u8]
+}
+
+pub fn encode_abs_mouse_report(buttons: u8, abs_x: i16, abs_y: i16, wheel: i32) -> [u8; 6] {
+    let x = (abs_x.clamp(0, 32_767) as u16).to_le_bytes();
+    let y = (abs_y.clamp(0, 32_767) as u16).to_le_bytes();
+    let cw = wheel.clamp(KVM_LIMIT_HID_WHEEL_MIN, KVM_LIMIT_HID_WHEEL_MAX) as i8;
+    [buttons & 0x1F, x[0], x[1], y[0], y[1], cw as u8]
+}
+
+// ============================================================================
+// Direct USB HID Writer (nonblocking poll + UDC hot-plug / ESHUTDOWN recovery)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+fn open_hidg_nonblock(path: &Path) -> Result<File, std::io::Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(target_os = "linux")]
+fn poll_writable_fd(fd: std::os::fd::RawFd, timeout_ms: i32) -> Result<bool, std::io::Error> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "HID gadget fd POLLERR/POLLHUP",
+                ));
+            }
+            return Ok((pfd.revents & libc::POLLOUT) != 0);
+        }
+        if rc == 0 {
+            return Ok(false);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn any_udc_state(udc_root: &Path) -> Option<String> {
+    let rd = fs::read_dir(udc_root).ok()?;
+    for entry in rd.flatten() {
+        if let Some(st) = read_trimmed_file(&entry.path().join("state")) {
+            return Some(st);
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct HidEndpointHandle {
+    path: Option<PathBuf>,
+    file: Option<File>,
+}
+
+impl HidEndpointHandle {
+    fn set_path(&mut self, path: Option<PathBuf>) {
+        if self.path != path {
+            self.path = path;
+            self.file = None;
+        }
+    }
+
+    fn clear_fd(&mut self) {
+        self.file = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_report(&mut self, report: &[u8]) -> Result<(), KvmError> {
+        use std::os::fd::AsRawFd;
+        let path = self.path.clone().ok_or_else(|| {
+            KvmError::new(KVM_ERROR_HID_UNAVAILABLE, "HID gadget device not present")
+        })?;
+
+        for attempt in 0..2 {
+            if self.file.is_none() {
+                match open_hidg_nonblock(&path) {
+                    Ok(f) => self.file = Some(f),
+                    Err(e) => {
+                        return Err(KvmError::new(
+                            KVM_ERROR_HID_UNAVAILABLE,
+                            format!("Failed to open {}: {e}", path.display()),
+                        ));
+                    }
+                }
+            }
+            let Some(f) = self.file.as_mut() else {
+                unreachable!();
+            };
+            match poll_writable_fd(f.as_raw_fd(), HID_WRITE_POLL_TIMEOUT_MS) {
+                Ok(false) => {
+                    // Timeout waiting for USB host to consume prior report -> reset fd & fail cleanly
+                    self.file = None;
+                    let udc = any_udc_state(Path::new(DEFAULT_SYSFS_UDC_ROOT))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    return Err(KvmError::new(
+                        KVM_ERROR_HID_UNAVAILABLE,
+                        format!("USB HID write timed out (UDC state={udc})"),
+                    ));
+                }
+                Ok(true) => match f.write(report) {
+                    Ok(n) if n == report.len() => return Ok(()),
+                    Ok(n) => {
+                        self.file = None;
+                        return Err(KvmError::new(
+                            KVM_ERROR_HID_UNAVAILABLE,
+                            format!("Short HID report write ({n}/{})", report.len()),
+                        ));
+                    }
+                    Err(e) => {
+                        let errno = e.raw_os_error();
+                        self.file = None;
+                        let is_transient_disconnect = matches!(
+                            errno,
+                            Some(libc::ESHUTDOWN | libc::ENOTCONN | libc::EPIPE | libc::ENXIO | libc::EAGAIN)
+                        );
+                        if attempt == 0
+                            && is_transient_disconnect
+                            && any_udc_state(Path::new(DEFAULT_SYSFS_UDC_ROOT)).as_deref()
+                                == Some("configured")
+                        {
+                            // UDC already recovered to configured — reopen fresh fd and retry once.
+                            continue;
+                        }
+                        let udc = any_udc_state(Path::new(DEFAULT_SYSFS_UDC_ROOT))
+                            .unwrap_or_else(|| "unknown".to_string());
+                        return Err(KvmError::new(
+                            KVM_ERROR_HID_UNAVAILABLE,
+                            format!("HID write failed on {} ({e}; UDC={udc})", path.display()),
+                        ));
+                    }
+                },
+                Err(e) => {
+                    self.file = None;
+                    if attempt == 0
+                        && any_udc_state(Path::new(DEFAULT_SYSFS_UDC_ROOT)).as_deref()
+                            == Some("configured")
+                    {
+                        continue;
+                    }
+                    return Err(KvmError::new(
+                        KVM_ERROR_HID_UNAVAILABLE,
+                        format!("HID poll failed on {}: {e}", path.display()),
+                    ));
+                }
+            }
+        }
+        Err(KvmError::new(
+            KVM_ERROR_HID_UNAVAILABLE,
+            "HID report write exhausted retries",
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn write_report(&mut self, _report: &[u8]) -> Result<(), KvmError> {
+        Err(KvmError::new(
+            KVM_ERROR_HID_UNAVAILABLE,
+            "USB HID gadget writes are only supported on Linux",
+        ))
+    }
+}
+
+#[derive(Default)]
+struct DirectHidController {
+    kbd: HidEndpointHandle,
+    rel: HidEndpointHandle,
+    abs: HidEndpointHandle,
+    kbd_state: HidKeyboardState,
+    mouse_state: HidMouseState,
+}
+
+impl DirectHidController {
+    fn sync_paths(&mut self, devs: &DiscoveredHidDevices) {
+        self.kbd.set_path(devs.keyboard.clone());
+        self.rel.set_path(devs.mouse_rel.clone());
+        self.abs.set_path(devs.mouse_abs.clone());
+    }
+
+    fn send_cmd(&mut self, cmd: KvmHidCommand) -> Result<(), KvmError> {
+        match cmd {
+            KvmHidCommand::MouseMoveAbs { x, y } => {
+                let sx = scale_kvmd_abs_to_onekvm(x);
+                let sy = scale_kvmd_abs_to_onekvm(y);
+                self.mouse_state.last_abs_x = sx;
+                self.mouse_state.last_abs_y = sy;
+                let report = encode_abs_mouse_report(self.mouse_state.buttons, sx, sy, 0);
+                self.abs.write_report(&report)
+            }
+            KvmHidCommand::MouseMoveRel { dx, dy } => {
+                let report = encode_rel_mouse_report(self.mouse_state.buttons, dx, dy, 0);
+                self.rel.write_report(&report)
+            }
+            KvmHidCommand::MouseButton { button, action } => {
+                let bit = mouse_button_hid_bit(&button)?;
+                let mut send_state = |pressed: bool| -> Result<(), KvmError> {
+                    if pressed {
+                        self.mouse_state.buttons |= bit;
+                    } else {
+                        self.mouse_state.buttons &= !bit;
+                    }
+                    if self.abs.path.is_some() {
+                        let rep = encode_abs_mouse_report(
+                            self.mouse_state.buttons,
+                            self.mouse_state.last_abs_x,
+                            self.mouse_state.last_abs_y,
+                            0,
+                        );
+                        self.abs.write_report(&rep)
+                    } else {
+                        let rep = encode_rel_mouse_report(self.mouse_state.buttons, 0, 0, 0);
+                        self.rel.write_report(&rep)
+                    }
+                };
+                match action {
+                    KvmInputAction::Pressed => send_state(true),
+                    KvmInputAction::Released => send_state(false),
+                    KvmInputAction::Click => {
+                        send_state(true)?;
+                        std::thread::sleep(Duration::from_millis(12));
+                        send_state(false)
+                    }
+                }
+            }
+            KvmHidCommand::MouseWheel { delta_x: _, delta_y } => {
+                if self.rel.path.is_some() {
+                    let rep = encode_rel_mouse_report(self.mouse_state.buttons, 0, 0, delta_y);
+                    self.rel.write_report(&rep)
+                } else {
+                    let rep = encode_abs_mouse_report(
+                        self.mouse_state.buttons,
+                        self.mouse_state.last_abs_x,
+                        self.mouse_state.last_abs_y,
+                        delta_y,
+                    );
+                    self.abs.write_report(&rep)
+                }
+            }
+            KvmHidCommand::Key { key, action } => {
+                let (keycode, mod_bit) = resolve_usb_hid_key(&key)?;
+                match action {
+                    KvmInputAction::Pressed => {
+                        let rep = self.kbd_state.apply(keycode, mod_bit, true);
+                        if let Err(e) = self.kbd.write_report(&rep) {
+                            self.kbd_state.apply(keycode, mod_bit, false);
+                            return Err(e);
+                        }
+                        Ok(())
+                    }
+                    KvmInputAction::Released => {
+                        let rep = self.kbd_state.apply(keycode, mod_bit, false);
+                        self.kbd.write_report(&rep)
+                    }
+                    KvmInputAction::Click => {
+                        let down = self.kbd_state.apply(keycode, mod_bit, true);
+                        if let Err(e) = self.kbd.write_report(&down) {
+                            self.kbd_state.apply(keycode, mod_bit, false);
+                            return Err(e);
+                        }
+                        std::thread::sleep(Duration::from_millis(12));
+                        let up = self.kbd_state.apply(keycode, mod_bit, false);
+                        self.kbd.write_report(&up)
+                    }
+                }
+            }
+            KvmHidCommand::TypeText { text } => {
+                for ch in text.chars() {
+                    let Some((key_name, need_shift)) = char_to_hid_key(ch) else {
+                        continue;
+                    };
+                    let norm = normalize_key_name(key_name);
+                    let (keycode, mod_bit) = resolve_usb_hid_key(&norm)?;
+                    let eff_mod = if need_shift { mod_bit | 0x02 } else { mod_bit };
+                    let down = self.kbd_state.apply(keycode, eff_mod, true);
+                    self.kbd.write_report(&down)?;
+                    std::thread::sleep(Duration::from_millis(8));
+                    let up = self.kbd_state.apply(keycode, eff_mod, false);
+                    self.kbd.write_report(&up)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn reset_handles(&mut self) {
+        self.kbd.clear_fd();
+        self.rel.clear_fd();
+        self.abs.clear_fd();
+    }
+}
+
+// ============================================================================
+// Direct ConfigFS MSD & ATX Helpers (unit-testable with scoped roots)
+// ============================================================================
+
+pub fn is_ssrf_safe_msd_ip(ip: IpAddr, allow_non_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() {
+                return false;
+            }
+            if v4.is_private() && !allow_non_loopback {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+            {
+                return false;
+            }
+            if v6.is_unique_local() && !allow_non_loopback {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+pub async fn validate_msd_download_url(
+    raw: &str,
+    allow_non_loopback: bool,
+    allowed_hosts: &[String],
+) -> Result<Url, KvmError> {
+    let parsed = Url::parse(raw.trim())
+        .map_err(|_| KvmError::new(KVM_ERROR_INVALID_URL, "Malformed MSD remote image URL"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(KvmError::new(
+            KVM_ERROR_INVALID_URL,
+            "Only http:// or https:// URLs are supported for direct MSD pull",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(KvmError::new(
+            KVM_ERROR_INVALID_URL,
+            "MSD URL must not embed credentials",
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(KvmError::new(KVM_ERROR_INVALID_URL, "MSD URL missing host"));
+    };
+    let host_lc = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_lc == "localhost" {
+        return Err(KvmError::new(
+            KVM_ERROR_SSRF_BLOCKED,
+            "Loopback MSD download host blocked by SSRF policy",
+        ));
+    }
+    let allowlisted = allowed_hosts.iter().any(|h| h == &host_lc);
+    if let Ok(ip) = host_lc.parse::<IpAddr>() {
+        if !allowlisted && !is_ssrf_safe_msd_ip(ip, allow_non_loopback) {
+            return Err(KvmError::new(
+                KVM_ERROR_SSRF_BLOCKED,
+                "MSD remote image IP blocked by SSRF policy",
+            ));
+        }
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::net::lookup_host((host_lc.as_str(), port))
+        .await
+        .map_err(|e| {
+            KvmError::new(
+                KVM_ERROR_HTTP_ERROR,
+                format!("DNS resolution failed for MSD URL host: {e}"),
+            )
+        })?;
+    let mut resolved = 0usize;
+    for addr in addrs {
+        resolved += 1;
+        if !allowlisted && !is_ssrf_safe_msd_ip(addr.ip(), allow_non_loopback) {
+            return Err(KvmError::new(
+                KVM_ERROR_SSRF_BLOCKED,
+                "MSD remote image resolved to blocked IP",
+            ));
+        }
+    }
+    if resolved == 0 {
+        return Err(KvmError::new(
+            KVM_ERROR_HTTP_ERROR,
+            "MSD remote image host resolved to no addresses",
+        ));
+    }
+    Ok(parsed)
+}
+
+pub fn read_direct_msd_state(lun_dir: Option<&Path>, images_dir: &Path) -> Value {
+    let available = lun_dir.is_some_and(|d| d.join("file").exists());
+    let file_str = lun_dir
+        .and_then(|d| read_trimmed_file(&d.join("file")))
+        .filter(|s| !s.is_empty());
+    let cdrom = lun_dir
+        .and_then(|d| read_trimmed_file(&d.join("cdrom")))
+        .map(|s| s != "0")
+        .unwrap_or(true);
+    let mode = if cdrom {
+        KVM_MSD_MODE_CDROM
+    } else {
+        KVM_MSD_MODE_FLASH
+    };
+    let active_image = file_str
+        .as_deref()
+        .and_then(|p| Path::new(p).file_name())
+        .map(|n| Value::String(n.to_string_lossy().into_owned()))
+        .unwrap_or(Value::Null);
+    let connected = file_str.is_some();
+
+    let mut images = Vec::new();
+    if let Ok(rd) = fs::read_dir(images_dir) {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name.ends_with(".part") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    images.push(json!({
+                        "name": name,
+                        "size": meta.len(),
+                        "complete": true,
+                    }));
+                }
+            }
+        }
+    }
+
+    json!({
+        "enabled": available,
+        "available": available,
+        "connected": connected,
+        "image": active_image,
+        "cdrom": cdrom,
+        "mode": mode,
+        "drive": {
+            "connected": connected,
+            "image": active_image,
+            "cdrom": cdrom,
+            "mode": mode,
+        },
+        "images": images,
+        "storage": {
+            "path": images_dir.display().to_string(),
+        }
+    })
+}
+
+pub fn handle_direct_msd_fs_action(
+    lun_dir: &Path,
+    images_dir: &Path,
+    req: &KvmMsdRequest,
+) -> Result<Value, KvmError> {
+    if !lun_dir.join("file").exists() {
+        return Err(KvmError::new(
+            KVM_ERROR_MSD_UNAVAILABLE_NON_OTG,
+            "USB ConfigFS mass_storage LUN is unavailable",
+        ));
+    }
+    fs::create_dir_all(images_dir).map_err(|e| {
+        KvmError::new(
+            KVM_ERROR_KVM_UNAVAILABLE,
+            format!("Failed to create MSD images dir: {e}"),
+        )
+    })?;
+
+    match req.action.as_str() {
+        KVM_MSD_ACTION_STATUS | KVM_MSD_ACTION_LIST => {
+            Ok(read_direct_msd_state(Some(lun_dir), images_dir))
+        }
+        KVM_MSD_ACTION_MOUNT => {
+            let name = req.image.as_deref().ok_or_else(|| {
+                KvmError::new(KVM_ERROR_INVALID_REQUEST, "MSD image name is required")
+            })?;
+            validate_msd_image_name(name)?;
+            let img_path = images_dir.join(name);
+            if !img_path.is_file() {
+                return Err(KvmError::new(
+                    KVM_ERROR_MSD_NOT_FOUND,
+                    format!("MSD image '{name}' not found"),
+                ));
+            }
+            // Must clear current image before swapping LUN mode/backing file cleanly.
+            let currently_mounted = read_trimmed_file(&lun_dir.join("file")).unwrap_or_default();
+            if !currently_mounted.is_empty() {
+                if fs::write(lun_dir.join("file"), b"").is_err() {
+                    let forced = lun_dir.join("forced_eject");
+                    if forced.exists() {
+                        let _ = fs::write(&forced, b"1");
+                    }
+                    let _ = fs::write(lun_dir.join("file"), b"");
+                }
+            }
+            let cdrom = req.mode.as_deref() != Some(KVM_MSD_MODE_FLASH);
+            let _ = fs::write(lun_dir.join("cdrom"), if cdrom { b"1" } else { b"0" });
+            let _ = fs::write(lun_dir.join("ro"), if cdrom { b"1" } else { b"0" });
+            let canonical = img_path
+                .canonicalize()
+                .unwrap_or(img_path);
+            fs::write(lun_dir.join("file"), canonical.to_string_lossy().as_bytes()).map_err(|e| {
+                let code = if e.raw_os_error() == Some(16 /* EBUSY */) {
+                    KVM_ERROR_MSD_BUSY
+                } else {
+                    KVM_ERROR_KVM_UNAVAILABLE
+                };
+                KvmError::new(code, format!("Failed to mount MSD image '{name}': {e}"))
+            })?;
+            Ok(read_direct_msd_state(Some(lun_dir), images_dir))
+        }
+        KVM_MSD_ACTION_UNMOUNT => {
+            if let Err(e) = fs::write(lun_dir.join("file"), b"") {
+                let forced = lun_dir.join("forced_eject");
+                if forced.exists() {
+                    let _ = fs::write(&forced, b"1");
+                }
+                fs::write(lun_dir.join("file"), b"").map_err(|e2| {
+                    let code = if e.raw_os_error() == Some(16) || e2.raw_os_error() == Some(16) {
+                        KVM_ERROR_MSD_BUSY
+                    } else {
+                        KVM_ERROR_KVM_UNAVAILABLE
+                    };
+                    KvmError::new(code, format!("Failed to unmount MSD LUN: {e2}"))
+                })?;
+            }
+            Ok(read_direct_msd_state(Some(lun_dir), images_dir))
+        }
+        KVM_MSD_ACTION_REMOVE => {
+            let name = req.image.as_deref().ok_or_else(|| {
+                KvmError::new(KVM_ERROR_INVALID_REQUEST, "MSD image name is required")
+            })?;
+            validate_msd_image_name(name)?;
+            let img_path = images_dir.join(name);
+            if !img_path.is_file() {
+                return Err(KvmError::new(
+                    KVM_ERROR_MSD_NOT_FOUND,
+                    format!("MSD image '{name}' not found"),
+                ));
+            }
+            if let Some(cur) = read_trimmed_file(&lun_dir.join("file")) {
+                if Path::new(&cur).file_name().and_then(|n| n.to_str()) == Some(name) {
+                    return Err(KvmError::new(
+                        KVM_ERROR_MSD_BUSY,
+                        format!("MSD image '{name}' is currently mounted; unmount before removing"),
+                    ));
+                }
+            }
+            fs::remove_file(&img_path).map_err(|e| {
+                KvmError::new(
+                    KVM_ERROR_KVM_UNAVAILABLE,
+                    format!("Failed to remove MSD image '{name}': {e}"),
+                )
+            })?;
+            Ok(read_direct_msd_state(Some(lun_dir), images_dir))
+        }
+        other => Err(KvmError::new(
+            KVM_ERROR_INVALID_REQUEST,
+            format!("Unsupported direct MSD action: {other}"),
+        )),
+    }
+}
+
+fn read_gpio_bool(path_opt: Option<&str>) -> Option<bool> {
+    let raw = read_trimmed_file(Path::new(path_opt?))?;
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "high" => Some(true),
+        "0" | "false" | "off" | "low" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn has_atx_gpio_config(cfg: &KvmConfig) -> bool {
+    cfg.atx_power_gpio
+        .as_deref()
+        .is_some_and(|p| Path::new(p).exists())
+        || cfg
+            .atx_reset_gpio
+            .as_deref()
+            .is_some_and(|p| Path::new(p).exists())
+}
+
+async fn pulse_atx_gpio_pin(pin_path: &str, duration: Duration) -> Result<(), KvmError> {
+    let p = PathBuf::from(pin_path);
+    fs::write(&p, b"1").map_err(|e| {
+        KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            format!("Failed to assert ATX GPIO {}: {e}", p.display()),
+        )
+    })?;
+    tokio::time::sleep(duration).await;
+    let _ = fs::write(&p, b"0");
+    Ok(())
+}
+
+pub async fn execute_direct_atx_action(cfg: &KvmConfig, action: &str) -> Result<Value, KvmError> {
+    if !has_atx_gpio_config(cfg) {
+        return Err(KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            "ATX GPIO pins are not configured",
+        ));
+    }
+    match action {
+        KVM_ATX_ACTION_STATUS => {}
+        KVM_ATX_ACTION_POWER => {
+            let p = cfg.atx_power_gpio.as_deref().ok_or_else(|| {
+                KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX power GPIO not configured")
+            })?;
+            pulse_atx_gpio_pin(p, Duration::from_millis(ATX_PULSE_SHORT_MS)).await?;
+        }
+        KVM_ATX_ACTION_POWER_LONG => {
+            let p = cfg.atx_power_gpio.as_deref().ok_or_else(|| {
+                KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX power GPIO not configured")
+            })?;
+            pulse_atx_gpio_pin(p, Duration::from_millis(ATX_PULSE_LONG_MS)).await?;
+        }
+        KVM_ATX_ACTION_RESET => {
+            let p = cfg.atx_reset_gpio.as_deref().ok_or_else(|| {
+                KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX reset GPIO not configured")
+            })?;
+            pulse_atx_gpio_pin(p, Duration::from_millis(ATX_PULSE_SHORT_MS)).await?;
+        }
+        other => {
+            return Err(KvmError::new(
+                KVM_ERROR_INVALID_REQUEST,
+                format!("Unsupported ATX action: {other}"),
+            ));
+        }
+    }
+    let power_led = read_gpio_bool(cfg.atx_power_led.as_deref());
+    let hdd_led = read_gpio_bool(cfg.atx_hdd_led.as_deref());
+    Ok(json!({
+        "enabled": true,
+        "leds": {
+            "power": power_led,
+            "hdd": hdd_led,
+        }
+    }))
+}
+
+// ============================================================================
+// Pure-Rust Linux V4L2 + HID Gadget Driver (`v4l2_hid`)
+// ============================================================================
+
+pub struct V4l2HidDriver {
+    config: KvmConfig,
+    capture: V4l2CaptureEngine,
+    hid_state: Arc<StdMutex<DirectHidController>>,
+    discovered_hid: Arc<RwLock<DiscoveredHidDevices>>,
+    chosen_capture_format: Arc<RwLock<Option<V4l2CapturePixelFormat>>>,
+    gadget_bootstrapped: Arc<StdMutex<bool>>,
+    http: Client,
+    sysfs_hidg_root: PathBuf,
+    sysfs_gadget_root: PathBuf,
+    sysfs_udc_root: PathBuf,
+    sysfs_usb_role_root: PathBuf,
+    dev_root: PathBuf,
+}
+
+impl V4l2HidDriver {
+    pub fn new(config: KvmConfig) -> Self {
+        let sysfs_gadget_root = config
+            .gadget_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SYSFS_GADGET_ROOT));
+        let capture = V4l2CaptureEngine::new(config.video_device.clone());
+        let http = Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self {
+            config,
+            capture,
+            hid_state: Arc::new(StdMutex::new(DirectHidController::default())),
+            discovered_hid: Arc::new(RwLock::new(DiscoveredHidDevices::default())),
+            chosen_capture_format: Arc::new(RwLock::new(None)),
+            gadget_bootstrapped: Arc::new(StdMutex::new(false)),
+            http,
+            sysfs_hidg_root: PathBuf::from(DEFAULT_SYSFS_HIDG_ROOT),
+            sysfs_gadget_root,
+            sysfs_udc_root: PathBuf::from(DEFAULT_SYSFS_UDC_ROOT),
+            sysfs_usb_role_root: PathBuf::from(DEFAULT_SYSFS_USB_ROLE_ROOT),
+            dev_root: PathBuf::from(DEFAULT_DEV_ROOT),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sysfs_roots(
+        mut self,
+        hidg: PathBuf,
+        gadget: PathBuf,
+        udc: PathBuf,
+        usb_role: PathBuf,
+        dev: PathBuf,
+    ) -> Self {
+        self.sysfs_hidg_root = hidg;
+        self.sysfs_gadget_root = gadget;
+        self.sysfs_udc_root = udc;
+        self.sysfs_usb_role_root = usb_role;
+        self.dev_root = dev;
+        self
+    }
+
+    fn msd_images_dir(&self) -> PathBuf {
+        self.config
+            .msd_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_MSD_DIR))
+    }
+
+    fn maybe_bootstrap_gadget(&self) {
+        if !self.config.auto_create_gadget {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if unsafe { libc::geteuid() } != 0 {
+                return;
+            }
+        }
+        let Ok(mut done) = self.gadget_bootstrapped.lock() else {
+            return;
+        };
+        if *done {
+            return;
+        }
+        *done = true;
+        let _ = bootstrap_usb_gadget_if_missing(
+            &self.sysfs_gadget_root,
+            &self.sysfs_udc_root,
+            Some(&self.sysfs_usb_role_root),
+        );
+    }
+
+    fn refresh_hid_and_msd(&self) -> DiscoveredHidDevices {
+        let mut devs = discover_hid_devices_from_sysfs(
+            &self.sysfs_hidg_root,
+            Some(&self.sysfs_gadget_root),
+            &self.dev_root,
+        );
+        if devs.keyboard.is_none()
+            && devs.mouse_rel.is_none()
+            && devs.mouse_abs.is_none()
+            && self.config.auto_create_gadget
+        {
+            self.maybe_bootstrap_gadget();
+            devs = discover_hid_devices_from_sysfs(
+                &self.sysfs_hidg_root,
+                Some(&self.sysfs_gadget_root),
+                &self.dev_root,
+            );
+        }
+        if let Ok(mut g) = self.discovered_hid.write() {
+            *g = devs.clone();
+        }
+        if let Ok(mut h) = self.hid_state.lock() {
+            h.sync_paths(&devs);
+        }
+        devs
+    }
+
+    pub async fn probe_impl(&self) -> KvmProbeResult {
+        let video_info = tokio::task::spawn_blocking({
+            let dev = self.config.video_device.clone();
+            move || super::v4l2_capture::probe_v4l2_capture_device(dev.as_deref())
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Ok(mut f) = self.chosen_capture_format.write() {
+            *f = video_info.as_ref().map(|v| v.chosen_format);
+        }
+        let hid_devs = self.refresh_hid_and_msd();
+        let has_video = video_info.is_some();
+        let has_hid = hid_devs.keyboard.is_some()
+            || hid_devs.mouse_abs.is_some()
+            || hid_devs.mouse_rel.is_some();
+        let has_msd = hid_devs.msd_lun_dir.is_some();
+        let has_atx = has_atx_gpio_config(&self.config);
+        let available = has_video || has_hid || has_msd;
+
+        let encoder_caps = super::encoder::probe_host_system_ffmpeg_cached(
+            &super::encoder::KvmEncoderOptions {
+                ffmpeg_path: self.config.ffmpeg_path.clone(),
+                allow_constrained_1080p: self.config.allow_constrained_1080p,
+            },
+        )
+        .await;
+        let capture_h264 = video_info.as_ref().is_some_and(|v| v.supports_h264);
+        let video_mjpeg = video_info
+            .as_ref()
+            .is_some_and(|v| v.chosen_format != V4l2CapturePixelFormat::H264 || v.supports_mjpeg);
+        let video_h264 = has_video && (capture_h264 || encoder_caps.is_h264_available());
+
+        KvmProbeResult {
+            available,
+            backend: if available {
+                Some(KVM_BACKEND_V4L2_HID.to_string())
+            } else {
+                None
+            },
+            video_mjpeg,
+            video_h264,
+            hid: has_hid,
+            msd: has_msd,
+            msd_non_otg: !has_msd,
+            atx: has_atx,
+            diagnostic_error: None,
+        }
+    }
+
+    async fn pull_remote_msd_image(
+        &self,
+        url_raw: &str,
+        explicit_image: Option<&str>,
+    ) -> Result<(String, u64), KvmError> {
+        let parsed = validate_msd_download_url(
+            url_raw,
+            self.config.allow_non_loopback,
+            &self.config.allowed_hosts,
+        )
+        .await?;
+        let filename = match explicit_image {
+            Some(name) => {
+                validate_msd_image_name(name)?;
+                name.to_string()
+            }
+            None => {
+                let candidate = extract_msd_filename_from_url(url_raw);
+                if candidate.is_empty() {
+                    "image.iso".to_string()
+                } else {
+                    candidate
+                }
+            }
+        };
+        validate_msd_image_name(&filename)?;
+        let dir = self.msd_images_dir();
+        fs::create_dir_all(&dir).map_err(|e| {
+            KvmError::new(
+                KVM_ERROR_KVM_UNAVAILABLE,
+                format!("Failed to create MSD directory: {e}"),
+            )
+        })?;
+        let final_path = dir.join(&filename);
+        let part_path = dir.join(format!(".{filename}.part"));
+
+        let resp = self
+            .http
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|e| {
+                let code = if e.is_timeout() {
+                    KVM_ERROR_TIMEOUT
+                } else {
+                    KVM_ERROR_HTTP_ERROR
+                };
+                KvmError::new(code, format!("MSD download failed: {e}"))
+            })?;
+        if !resp.status().is_success() {
+            return Err(KvmError::new(
+                KVM_ERROR_HTTP_ERROR,
+                format!("MSD download HTTP {}", resp.status().as_u16()),
+            ));
+        }
+        if let Some(len) = resp.content_length() {
+            if len > MSD_MAX_REMOTE_DOWNLOAD_BYTES {
+                return Err(KvmError::new(
+                    KVM_ERROR_INVALID_REQUEST,
+                    "Remote MSD image exceeds 8 GiB limit",
+                ));
+            }
+        }
+        let mut out = File::create(&part_path).map_err(|e| {
+            KvmError::new(
+                KVM_ERROR_KVM_UNAVAILABLE,
+                format!("Failed to create staging MSD image: {e}"),
+            )
+        })?;
+        let mut total = 0u64;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(KvmError::new(
+                        KVM_ERROR_HTTP_ERROR,
+                        format!("MSD download stream error: {e}"),
+                    ));
+                }
+            };
+            total = total.saturating_add(chunk.len() as u64);
+            if total > MSD_MAX_REMOTE_DOWNLOAD_BYTES {
+                let _ = fs::remove_file(&part_path);
+                return Err(KvmError::new(
+                    KVM_ERROR_INVALID_REQUEST,
+                    "Remote MSD image exceeds 8 GiB limit",
+                ));
+            }
+            if let Err(e) = out.write_all(&chunk) {
+                let _ = fs::remove_file(&part_path);
+                return Err(KvmError::new(
+                    KVM_ERROR_KVM_UNAVAILABLE,
+                    format!("MSD write failed: {e}"),
+                ));
+            }
+        }
+        drop(out);
+        fs::rename(&part_path, &final_path).map_err(|e| {
+            let _ = fs::remove_file(&part_path);
+            KvmError::new(
+                KVM_ERROR_KVM_UNAVAILABLE,
+                format!("Failed to finalize MSD image: {e}"),
+            )
+        })?;
+        Ok((filename, total))
+    }
+}
+
+impl KvmDriver for V4l2HidDriver {
+    fn driver_id(&self) -> &'static str {
+        KVM_BACKEND_V4L2_HID
+    }
+
+    fn backend_id(&self) -> String {
+        KVM_BACKEND_V4L2_HID.to_string()
+    }
+
+    fn has_explicit_configuration(&self) -> bool {
+        self.config.driver.trim().eq_ignore_ascii_case(KVM_BACKEND_V4L2_HID)
+            || self.config.video_device.is_some()
+            || self.config.msd_dir.is_some()
+            || self.config.gadget_path.is_some()
+    }
+
+    fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+        Box::pin(async move { self.probe_impl().await })
+    }
+
+    fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+        Box::pin(async move { self.capture.snapshot().await })
+    }
+
+    fn start_stream(
+        &self,
+        frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+        stop_rx: watch::Receiver<bool>,
+    ) -> BoxFuture<'_, Result<(), KvmError>> {
+        Box::pin(async move { self.capture.start_stream(frame_tx, stop_rx).await })
+    }
+
+    fn supports_raw_h264_capture(&self) -> bool {
+        self.chosen_capture_format
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            == Some(V4l2CapturePixelFormat::H264)
+    }
+
+    fn start_h264_stream(
+        &self,
+        sample_tx: mpsc::Sender<Result<Vec<u8>, KvmError>>,
+        stop_rx: watch::Receiver<bool>,
+    ) -> BoxFuture<'_, Result<(), KvmError>> {
+        Box::pin(async move { self.capture.start_h264_stream(sample_tx, stop_rx).await })
+    }
+
+    fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+        Box::pin(async move {
+            let needs_discovery = self
+                .discovered_hid
+                .read()
+                .map(|g| g.keyboard.is_none() && g.mouse_abs.is_none() && g.mouse_rel.is_none())
+                .unwrap_or(true);
+            if needs_discovery {
+                self.refresh_hid_and_msd();
+            }
+            let hid_state = Arc::clone(&self.hid_state);
+            let res = tokio::task::spawn_blocking(move || {
+                let mut guard = hid_state.lock().map_err(|_| {
+                    KvmError::new(KVM_ERROR_HID_UNAVAILABLE, "HID lock poisoned")
+                })?;
+                guard.send_cmd(cmd)
+            })
+            .await
+            .map_err(|e| {
+                KvmError::new(
+                    KVM_ERROR_HID_UNAVAILABLE,
+                    format!("HID task failed: {e}"),
+                )
+            })?;
+            if res.is_err() {
+                if let Ok(mut guard) = self.hid_state.lock() {
+                    guard.reset_handles();
+                }
+            }
+            res
+        })
+    }
+
+    fn msd(&self, req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
+        Box::pin(async move {
+            let devs = self.refresh_hid_and_msd();
+            let Some(lun_dir) = devs.msd_lun_dir else {
+                return Err(KvmError::new(
+                    KVM_ERROR_MSD_UNAVAILABLE_NON_OTG,
+                    "USB ConfigFS mass_storage LUN is unavailable",
+                ));
+            };
+            let images_dir = self.msd_images_dir();
+            if matches!(
+                req.action.as_str(),
+                KVM_MSD_ACTION_UPLOAD_URL | KVM_MSD_ACTION_BIND
+            ) {
+                let url_raw = req.url.as_deref().ok_or_else(|| {
+                    KvmError::new(KVM_ERROR_INVALID_URL, "MSD url is required")
+                })?;
+                let (filename, size) = self
+                    .pull_remote_msd_image(url_raw, req.image.as_deref())
+                    .await?;
+                if req.action == KVM_MSD_ACTION_BIND {
+                    let mount_req = KvmMsdRequest {
+                        action: KVM_MSD_ACTION_MOUNT.to_string(),
+                        image: Some(filename.clone()),
+                        url: None,
+                        mode: req.mode.clone(),
+                    };
+                    let mut st = handle_direct_msd_fs_action(&lun_dir, &images_dir, &mount_req)?;
+                    if let Some(obj) = st.as_object_mut() {
+                        obj.insert("downloadedBytes".to_string(), json!(size));
+                    }
+                    return Ok(st);
+                }
+                let mut st = read_direct_msd_state(Some(&lun_dir), &images_dir);
+                if let Some(obj) = st.as_object_mut() {
+                    obj.insert("downloadedImage".to_string(), json!(filename));
+                    obj.insert("downloadedBytes".to_string(), json!(size));
+                }
+                return Ok(st);
+            }
+            handle_direct_msd_fs_action(&lun_dir, &images_dir, &req)
+        })
+    }
+
+    fn atx(&self, action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
+        Box::pin(async move { execute_direct_atx_action(&self.config, &action).await })
+    }
+}
+
+// ============================================================================
+// Auto Driver (`driver = "auto"`): tries `kvmd` first, falls back to `v4l2_hid`
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoBackendSelection {
+    Kvmd,
+    V4l2Hid,
+}
+
+pub struct AutoKvmDriver {
+    config: KvmConfig,
+    kvmd: KvmdCompatDriver,
+    v4l2_hid: V4l2HidDriver,
+    selected: Arc<RwLock<Option<AutoBackendSelection>>>,
+    probe_mutex: Arc<Mutex<()>>,
+}
+
+impl AutoKvmDriver {
+    pub fn new(config: KvmConfig) -> Self {
+        Self {
+            kvmd: KvmdCompatDriver::new(config.clone()),
+            v4l2_hid: V4l2HidDriver::new(config.clone()),
+            config,
+            selected: Arc::new(RwLock::new(None)),
+            probe_mutex: Arc::new(Mutex::new(())),
+        }
+    }
+
+    fn current_selection(&self) -> Option<AutoBackendSelection> {
+        self.selected.read().ok().and_then(|g| *g)
+    }
+
+    async fn ensure_selected(&self) -> AutoBackendSelection {
+        if let Some(sel) = self.current_selection() {
+            return sel;
+        }
+        let _guard = self.probe_mutex.lock().await;
+        if let Some(sel) = self.current_selection() {
+            return sel;
+        }
+        let _ = self.probe_impl().await;
+        self.current_selection().unwrap_or(AutoBackendSelection::Kvmd)
+    }
+
+    pub async fn probe_impl(&self) -> KvmProbeResult {
+        let kvmd_probe = self.kvmd.probe().await;
+        if kvmd_probe.available {
+            if let Ok(mut g) = self.selected.write() {
+                *g = Some(AutoBackendSelection::Kvmd);
+            }
+            return kvmd_probe;
+        }
+        let can_try_v4l2_hid = cfg!(target_os = "linux")
+            && self.config.auto_discover
+            && self.config.explicit_url.is_none();
+        if can_try_v4l2_hid {
+            let v4l2_probe = self.v4l2_hid.probe().await;
+            if v4l2_probe.available {
+                if let Ok(mut g) = self.selected.write() {
+                    *g = Some(AutoBackendSelection::V4l2Hid);
+                }
+                return v4l2_probe;
+            }
+        }
+        if let Ok(mut g) = self.selected.write() {
+            *g = None;
+        }
+        kvmd_probe
+    }
+}
+
+/// Helper for unit testing `auto` fallback between `kvmd` and `v4l2_hid` cleanly across any OS.
+pub(crate) async fn resolve_auto_probe_pair(
+    kvmd: &dyn KvmDriver,
+    v4l2_hid: &dyn KvmDriver,
+    allow_v4l2_fallback: bool,
+) -> (Option<AutoBackendSelection>, KvmProbeResult) {
+    let kvmd_probe = kvmd.probe().await;
+    if kvmd_probe.available {
+        return (Some(AutoBackendSelection::Kvmd), kvmd_probe);
+    }
+    if allow_v4l2_fallback {
+        let v4l2_probe = v4l2_hid.probe().await;
+        if v4l2_probe.available {
+            return (Some(AutoBackendSelection::V4l2Hid), v4l2_probe);
+        }
+    }
+    (None, kvmd_probe)
+}
+
+impl KvmDriver for AutoKvmDriver {
+    fn driver_id(&self) -> &'static str {
+        match self.current_selection() {
+            Some(AutoBackendSelection::V4l2Hid) => self.v4l2_hid.driver_id(),
+            Some(AutoBackendSelection::Kvmd) | None => self.kvmd.driver_id(),
+        }
+    }
+
+    fn backend_id(&self) -> String {
+        match self.current_selection() {
+            Some(AutoBackendSelection::V4l2Hid) => self.v4l2_hid.backend_id(),
+            Some(AutoBackendSelection::Kvmd) | None => self.kvmd.backend_id(),
+        }
+    }
+
+    fn has_explicit_configuration(&self) -> bool {
+        self.kvmd.has_explicit_configuration() || self.v4l2_hid.has_explicit_configuration()
+    }
+
+    fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+        Box::pin(async move { self.probe_impl().await })
+    }
+
+    fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+        Box::pin(async move {
+            match self.ensure_selected().await {
+                AutoBackendSelection::V4l2Hid => self.v4l2_hid.snapshot().await,
+                AutoBackendSelection::Kvmd => self.kvmd.snapshot().await,
+            }
+        })
+    }
+
+    fn start_stream(
+        &self,
+        frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+        stop_rx: watch::Receiver<bool>,
+    ) -> BoxFuture<'_, Result<(), KvmError>> {
+        Box::pin(async move {
+            match self.ensure_selected().await {
+                AutoBackendSelection::V4l2Hid => self.v4l2_hid.start_stream(frame_tx, stop_rx).await,
+                AutoBackendSelection::Kvmd => self.kvmd.start_stream(frame_tx, stop_rx).await,
+            }
+        })
+    }
+
+    fn supports_raw_h264_capture(&self) -> bool {
+        match self.current_selection() {
+            Some(AutoBackendSelection::V4l2Hid) => self.v4l2_hid.supports_raw_h264_capture(),
+            _ => false,
+        }
+    }
+
+    fn start_h264_stream(
+        &self,
+        sample_tx: mpsc::Sender<Result<Vec<u8>, KvmError>>,
+        stop_rx: watch::Receiver<bool>,
+    ) -> BoxFuture<'_, Result<(), KvmError>> {
+        Box::pin(async move {
+            match self.ensure_selected().await {
+                AutoBackendSelection::V4l2Hid => {
+                    self.v4l2_hid.start_h264_stream(sample_tx, stop_rx).await
+                }
+                AutoBackendSelection::Kvmd => Err(KvmError::new(
+                    crate::kvm::KVM_ERROR_DRIVER_NOT_IMPLEMENTED,
+                    "kvmd driver does not use raw H.264 V4L2 capture stream",
+                )),
+            }
+        })
+    }
+
+    fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+        Box::pin(async move {
+            match self.ensure_selected().await {
+                AutoBackendSelection::V4l2Hid => self.v4l2_hid.send_hid(cmd).await,
+                AutoBackendSelection::Kvmd => self.kvmd.send_hid(cmd).await,
+            }
+        })
+    }
+
+    fn msd(&self, req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
+        Box::pin(async move {
+            match self.ensure_selected().await {
+                AutoBackendSelection::V4l2Hid => self.v4l2_hid.msd(req).await,
+                AutoBackendSelection::Kvmd => self.kvmd.msd(req).await,
+            }
+        })
+    }
+
+    fn atx(&self, action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
+        Box::pin(async move {
+            match self.ensure_selected().await {
+                AutoBackendSelection::V4l2Hid => self.v4l2_hid.atx(action).await,
+                AutoBackendSelection::Kvmd => self.kvmd.atx(action).await,
+            }
+        })
+    }
+}

@@ -1,7 +1,8 @@
 use super::driver::{KvmCapturedFrame, KvmDriver};
 use super::encoder::{
     compute_encoder_plan, probe_ffmpeg_capabilities, probe_host_system_ffmpeg_cached,
-    read_mem_available_mib, AnnexBAccessUnit, DeviceProbeEnv, EncoderOutputEvent, EncoderPlan,
+    read_mem_available_mib, AnnexBAccessUnit, AnnexBAccessUnitParser, DeviceProbeEnv,
+    EncoderOutputEvent, EncoderPlan,
     EncoderProgressState, FfmpegCapabilities, HostProfile, KvmEncoderBackend, KvmEncoderOptions,
     KvmFrameMimeType, KvmH264EncoderProcess, KvmVideoCodec, OverloadDecision, OverloadMonitor,
     MAX_IN_FLIGHT_ENCODE_FRAMES,
@@ -1886,34 +1887,27 @@ impl FrameEmitter {
         let width = raw_dims.map(|d| d.0);
         let height = raw_dims.map(|d| d.1);
 
-        // Always cache the original lossless JPEG frame for OCU screenshot() and late-joiner previews.
+        let Some(min_interval) = self.min_interval_ms().await else {
+            return false;
+        };
+        if let Some(prev_emit) = self.last_emit_at {
+            if prev_emit.elapsed() < min_interval {
+                // Coalesce intermediate capture frames before min_interval without paying
+                // redundant 280KB memcpy + SHA-256 hashing CPU cost on every dropped frame.
+                self.deferred_frame = Some(frame);
+                return true;
+            }
+        }
+        self.deferred_frame = None;
+
+        // Cache the original lossless JPEG frame for OCU screenshot() and late-joiner previews.
         *self.latest_frame.lock().await = Some(CachedJpegFrame {
             bytes: frame.jpeg_bytes.clone(),
             width,
             height,
             captured_at: Instant::now(),
         });
-
-        let Some(min_interval) = self.min_interval_ms().await else {
-            return false;
-        };
         let fingerprint = sha256_bytes(&frame.jpeg_bytes);
-        if let Some(prev_emit) = self.last_emit_at {
-            if prev_emit.elapsed() < min_interval {
-                let changed = if self.active_plan.codec == KvmVideoCodec::H264 {
-                    self.chain_repair_pending || self.last_fed_hash != Some(fingerprint)
-                } else {
-                    self.last_sent_hash != Some(fingerprint)
-                };
-                if changed {
-                    self.deferred_frame = Some(frame);
-                } else {
-                    self.deferred_frame = None;
-                }
-                return true;
-            }
-        }
-        self.deferred_frame = None;
 
         {
             let st = self.state.lock().await;
@@ -2297,10 +2291,26 @@ async fn run_video_capture_loop(
         }
 
         let (raw_tx, mut raw_rx) = mpsc::channel::<Result<KvmCapturedFrame, KvmError>>(4);
+        let (h264_tx, mut h264_rx) = mpsc::channel::<Result<Vec<u8>, KvmError>>(8);
         let (attempt_stop_tx, attempt_stop_rx) = watch::channel(false);
+        let use_raw_h264 =
+            emitter.active_plan.codec == KvmVideoCodec::H264 && driver.supports_raw_h264_capture();
+        let mut raw_h264_parser = if use_raw_h264 {
+            Some(AnnexBAccessUnitParser::new())
+        } else {
+            None
+        };
         let driver_clone = Arc::clone(&driver);
         let driver_handle = tokio::spawn(async move {
-            if let Err(err) = driver_clone.start_stream(raw_tx.clone(), attempt_stop_rx).await {
+            if use_raw_h264 {
+                if let Err(err) = driver_clone
+                    .start_h264_stream(h264_tx.clone(), attempt_stop_rx)
+                    .await
+                {
+                    let _ = h264_tx.send(Err(err)).await;
+                }
+            } else if let Err(err) = driver_clone.start_stream(raw_tx.clone(), attempt_stop_rx).await
+            {
                 let _ = raw_tx.send(Err(err)).await;
             }
         });
@@ -2429,7 +2439,7 @@ async fn run_video_capture_loop(
                     ));
                     break;
                 }
-                msg = raw_rx.recv() => {
+                msg = raw_rx.recv(), if !use_raw_h264 => {
                     match msg {
                         Some(Ok(frame)) => {
                             got_first_frame = true;
@@ -2452,6 +2462,52 @@ async fn run_video_capture_loop(
                                 driver_handle.abort();
                                 let _ = driver_handle.await;
                                 break 'outer;
+                            }
+                        }
+                        Some(Err(err)) => {
+                            if matches!(
+                                err.code,
+                                KVM_ERROR_AUTH_FAILED | KVM_ERROR_DRIVER_NOT_IMPLEMENTED
+                            ) {
+                                fatal_err = Some(err);
+                            } else {
+                                last_stream_err = Some(err);
+                            }
+                            break;
+                        }
+                        None => {
+                            break;
+                        }
+                    }
+                }
+                h264_msg = h264_rx.recv(), if use_raw_h264 => {
+                    match h264_msg {
+                        Some(Ok(bytes)) => {
+                            got_first_frame = true;
+                            idle_deadline = tokio::time::Instant::now() + timings.stream_idle_timeout;
+                            emitted_outage_err = false;
+                            backoff = timings.retry_min;
+                            if let Some(ref mut parser) = raw_h264_parser {
+                                match parser.push_bytes(&bytes) {
+                                    Ok(aus) => {
+                                        for au in aus {
+                                            let dims = au.width.zip(au.height);
+                                            if !emitter.enqueue_h264_au(au, dims).await {
+                                                let _ = attempt_stop_tx.send(true);
+                                                driver_handle.abort();
+                                                let _ = driver_handle.await;
+                                                break 'outer;
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        last_stream_err = Some(KvmError::new(
+                                            KVM_ERROR_STREAMER_UNAVAILABLE,
+                                            err,
+                                        ));
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Some(Err(err)) => {

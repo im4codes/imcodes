@@ -1,4 +1,5 @@
 use super::kvmd_driver::KvmdCompatDriver;
+use super::v4l2_hid_driver::{AutoKvmDriver, V4l2HidDriver};
 use super::{
     KvmError, KVM_BACKEND_AUTO, KVM_BACKEND_BLIKVM, KVM_BACKEND_CUSTOM, KVM_BACKEND_JETKVM,
     KVM_BACKEND_KVMD, KVM_BACKEND_NANOKVM, KVM_BACKEND_ONEKVM, KVM_BACKEND_PIKVM,
@@ -41,6 +42,15 @@ pub struct KvmFileConfig {
     pub ffmpeg_path: Option<String>,
     #[serde(default, alias = "allow1080pSoftware", alias = "h264AllowConstrained1080p")]
     pub allow_constrained_1080p: bool,
+    pub video_device: Option<String>,
+    pub msd_dir: Option<String>,
+    pub gadget_path: Option<String>,
+    #[serde(default)]
+    pub auto_create_gadget: bool,
+    pub atx_power_gpio: Option<String>,
+    pub atx_reset_gpio: Option<String>,
+    pub atx_power_led: Option<String>,
+    pub atx_hdd_led: Option<String>,
 }
 
 #[derive(Clone)]
@@ -55,6 +65,14 @@ pub struct KvmConfig {
     pub auto_discover: bool,
     pub ffmpeg_path: Option<String>,
     pub allow_constrained_1080p: bool,
+    pub video_device: Option<String>,
+    pub msd_dir: Option<String>,
+    pub gadget_path: Option<String>,
+    pub auto_create_gadget: bool,
+    pub atx_power_gpio: Option<String>,
+    pub atx_reset_gpio: Option<String>,
+    pub atx_power_led: Option<String>,
+    pub atx_hdd_led: Option<String>,
 }
 
 impl Default for KvmConfig {
@@ -70,6 +88,14 @@ impl Default for KvmConfig {
             auto_discover: cfg!(target_os = "linux"),
             ffmpeg_path: None,
             allow_constrained_1080p: false,
+            video_device: None,
+            msd_dir: None,
+            gadget_path: None,
+            auto_create_gadget: false,
+            atx_power_gpio: None,
+            atx_reset_gpio: None,
+            atx_power_led: None,
+            atx_hdd_led: None,
         }
     }
 }
@@ -177,6 +203,34 @@ impl KvmConfig {
                         cfg.ffmpeg_path = Some(fp);
                     }
                     cfg.allow_constrained_1080p = parsed.allow_constrained_1080p;
+                    if let Some(vd) = parsed
+                        .video_device
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        cfg.video_device = Some(vd);
+                    }
+                    if let Some(md) = parsed
+                        .msd_dir
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        cfg.msd_dir = Some(md);
+                    }
+                    if let Some(gp) = parsed
+                        .gadget_path
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        cfg.gadget_path = Some(gp);
+                    }
+                    if parsed.auto_create_gadget {
+                        cfg.auto_create_gadget = true;
+                    }
+                    cfg.atx_power_gpio = parsed.atx_power_gpio.filter(|s| !s.trim().is_empty());
+                    cfg.atx_reset_gpio = parsed.atx_reset_gpio.filter(|s| !s.trim().is_empty());
+                    cfg.atx_power_led = parsed.atx_power_led.filter(|s| !s.trim().is_empty());
+                    cfg.atx_hdd_led = parsed.atx_hdd_led.filter(|s| !s.trim().is_empty());
                 }
             }
         }
@@ -231,6 +285,30 @@ impl KvmConfig {
         }
         if let Some(fp) = read_first_env(&["IMCODES_KVM_FFMPEG_PATH"]) {
             cfg.ffmpeg_path = Some(fp);
+        }
+        if let Some(vd) = read_first_env(&["IMCODES_KVM_VIDEO_DEVICE"]) {
+            cfg.video_device = Some(vd);
+        }
+        if let Some(md) = read_first_env(&["IMCODES_KVM_MSD_DIR"]) {
+            cfg.msd_dir = Some(md);
+        }
+        if let Some(gp) = read_first_env(&["IMCODES_KVM_GADGET_PATH"]) {
+            cfg.gadget_path = Some(gp);
+        }
+        if let Some(ag) = parse_env_bool(read_first_env(&["IMCODES_KVM_AUTO_GADGET"])) {
+            cfg.auto_create_gadget = ag;
+        }
+        if let Some(p) = read_first_env(&["IMCODES_KVM_ATX_POWER_GPIO"]) {
+            cfg.atx_power_gpio = Some(p);
+        }
+        if let Some(p) = read_first_env(&["IMCODES_KVM_ATX_RESET_GPIO"]) {
+            cfg.atx_reset_gpio = Some(p);
+        }
+        if let Some(p) = read_first_env(&["IMCODES_KVM_ATX_POWER_LED"]) {
+            cfg.atx_power_led = Some(p);
+        }
+        if let Some(p) = read_first_env(&["IMCODES_KVM_ATX_HDD_LED"]) {
+            cfg.atx_hdd_led = Some(p);
         }
         cfg
     }
@@ -374,6 +452,21 @@ pub trait KvmDriver: Send + Sync {
         frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
         stop_rx: watch::Receiver<bool>,
     ) -> BoxFuture<'_, Result<(), KvmError>>;
+    fn supports_raw_h264_capture(&self) -> bool {
+        false
+    }
+    fn start_h264_stream(
+        &self,
+        _sample_tx: mpsc::Sender<Result<Vec<u8>, KvmError>>,
+        _stop_rx: watch::Receiver<bool>,
+    ) -> BoxFuture<'_, Result<(), KvmError>> {
+        Box::pin(async {
+            Err(KvmError::new(
+                KVM_ERROR_DRIVER_NOT_IMPLEMENTED,
+                "Raw H.264 capture passthrough is not supported by this driver",
+            ))
+        })
+    }
     fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>>;
     fn msd(&self, req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>>;
     fn atx(&self, action: String) -> BoxFuture<'_, Result<Value, KvmError>>;
@@ -456,12 +549,14 @@ impl KvmDriver for UnimplementedKvmDriver {
 
 pub fn create_kvm_driver(config: KvmConfig) -> Arc<dyn KvmDriver> {
     match config.driver.trim().to_ascii_lowercase().as_str() {
-        "" | KVM_BACKEND_AUTO | KVM_BACKEND_KVMD | KVM_BACKEND_ONEKVM | KVM_BACKEND_PIKVM
-        | KVM_BACKEND_BLIKVM => Arc::new(KvmdCompatDriver::new(config)),
-        other @ (KVM_BACKEND_JETKVM
-        | KVM_BACKEND_NANOKVM
-        | KVM_BACKEND_V4L2_HID
-        | KVM_BACKEND_CUSTOM) => Arc::new(UnimplementedKvmDriver::new(other)),
+        "" | KVM_BACKEND_AUTO => Arc::new(AutoKvmDriver::new(config)),
+        KVM_BACKEND_KVMD | KVM_BACKEND_ONEKVM | KVM_BACKEND_PIKVM | KVM_BACKEND_BLIKVM => {
+            Arc::new(KvmdCompatDriver::new(config))
+        }
+        KVM_BACKEND_V4L2_HID => Arc::new(V4l2HidDriver::new(config)),
+        other @ (KVM_BACKEND_JETKVM | KVM_BACKEND_NANOKVM | KVM_BACKEND_CUSTOM) => {
+            Arc::new(UnimplementedKvmDriver::new(other))
+        }
         unknown => Arc::new(UnimplementedKvmDriver::new(unknown)),
     }
 }

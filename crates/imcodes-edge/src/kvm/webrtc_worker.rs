@@ -1409,6 +1409,7 @@ async fn handle_data_channel_message(
         }
         "remote_desktop.data.release_all" => {
             if sess.current_mode() == "control" && epoch > 0 {
+                kvm.video_controller().record_input_activity();
                 sess.held_keys.lock().unwrap().clear();
                 sess.held_buttons.lock().unwrap().clear();
                 let _ = kvm.hid_controller().release_all().await;
@@ -1419,6 +1420,7 @@ async fn handle_data_channel_message(
         }
         "remote_desktop.data.held_input" => {
             if can_control {
+                kvm.video_controller().record_input_activity();
                 let keys_csv = obj.get("keys").and_then(|v| v.as_str()).unwrap_or("");
                 let buttons_csv = obj.get("buttons").and_then(|v| v.as_str()).unwrap_or("");
                 let wanted_keys: HashSet<String> = keys_csv
@@ -1472,6 +1474,7 @@ async fn handle_data_channel_message(
             if !can_control {
                 return;
             }
+            kvm.video_controller().record_input_activity();
             let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             match kind {
                 "key_down" | "key_up" => {
@@ -1506,6 +1509,7 @@ async fn handle_data_channel_message(
             if !can_control {
                 return;
             }
+            kvm.video_controller().record_input_activity();
             let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             if let (Some(x), Some(y)) = (
                 obj.get("x").and_then(|v| v.as_f64()),

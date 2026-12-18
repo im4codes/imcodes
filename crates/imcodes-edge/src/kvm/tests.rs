@@ -11911,3 +11911,435 @@ esac
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v4l2_capture_format_and_dimension_selection_prefers_mjpg_over_yuyv() {
+    use super::v4l2_capture::{
+        select_best_capture_dimensions, select_preferred_capture_format, V4l2CapturePixelFormat,
+        V4L2_FOURCC_H264, V4L2_FOURCC_JPEG, V4L2_FOURCC_MJPG, V4L2_FOURCC_NV12,
+        V4L2_FOURCC_YUYV,
+    };
+
+    // MS2109 advertises both MJPG and YUYV; MUST prefer MJPG to avoid 32-bit vmalloc OOM.
+    assert_eq!(
+        select_preferred_capture_format(&[V4L2_FOURCC_YUYV, V4L2_FOURCC_MJPG]),
+        Some((V4l2CapturePixelFormat::Mjpeg, V4L2_FOURCC_MJPG))
+    );
+    assert_eq!(
+        select_preferred_capture_format(&[V4L2_FOURCC_JPEG, V4L2_FOURCC_MJPG]),
+        Some((V4l2CapturePixelFormat::Mjpeg, V4L2_FOURCC_MJPG))
+    );
+    assert_eq!(
+        select_preferred_capture_format(&[V4L2_FOURCC_YUYV, V4L2_FOURCC_NV12]),
+        Some((V4l2CapturePixelFormat::Nv12, V4L2_FOURCC_NV12))
+    );
+    assert_eq!(
+        select_preferred_capture_format(&[V4L2_FOURCC_YUYV]),
+        Some((V4l2CapturePixelFormat::Yuyv, V4L2_FOURCC_YUYV))
+    );
+    assert_eq!(
+        select_preferred_capture_format(&[V4L2_FOURCC_H264]),
+        Some((V4l2CapturePixelFormat::H264, V4L2_FOURCC_H264))
+    );
+    assert_eq!(select_preferred_capture_format(&[0x12345678]), None);
+
+    assert_eq!(
+        select_best_capture_dimensions(&[(1280, 720), (1920, 1080), (640, 480)], 1920, 1080),
+        Some((1920, 1080))
+    );
+    assert_eq!(
+        select_best_capture_dimensions(&[(3840, 2160), (1280, 720)], 1920, 1080),
+        Some((1280, 720))
+    );
+    assert_eq!(
+        select_best_capture_dimensions(&[(3840, 2160), (2560, 1440)], 1920, 1080),
+        Some((2560, 1440))
+    );
+}
+
+#[test]
+fn v4l2_capture_pure_rust_yuyv_nv12_and_dht_jpeg_roundtrip_decode_with_zune() {
+    use super::v4l2_capture::{encode_nv12_to_jpeg, encode_yuyv_to_jpeg, ensure_jpeg_dht};
+    use zune_jpeg::JpegDecoder;
+
+    let (w, h) = (32u32, 32u32);
+    // Bright NV12 frame (Y=180, Cb=90, Cr=190)
+    let mut nv12 = vec![180u8; (w * h) as usize];
+    for _ in 0..((w * h) / 4) {
+        nv12.push(90);
+        nv12.push(190);
+    }
+    let nv12_jpeg = encode_nv12_to_jpeg(&nv12, w, h, w).unwrap();
+    let mut dec = JpegDecoder::new(&nv12_jpeg);
+    let pixels = dec.decode().unwrap();
+    let info = dec.info().unwrap();
+    assert_eq!((info.width, info.height), (32, 32));
+    assert_eq!(pixels.len(), 32 * 32 * 3);
+
+    // Strip DHT (FF C4) from nv12_jpeg to simulate MJPEG webcam omitting DHT tables.
+    let dht_pos = nv12_jpeg
+        .windows(2)
+        .position(|win| win == [0xFF, 0xC4])
+        .expect("encoded jpeg contains DHT");
+    let dht_len = u16::from_be_bytes([nv12_jpeg[dht_pos + 2], nv12_jpeg[dht_pos + 3]]) as usize;
+    let mut no_dht = Vec::with_capacity(nv12_jpeg.len());
+    no_dht.extend_from_slice(&nv12_jpeg[..dht_pos]);
+    no_dht.extend_from_slice(&nv12_jpeg[dht_pos + 2 + dht_len..]);
+    let restored = ensure_jpeg_dht(&no_dht).unwrap();
+    assert!(restored.windows(2).any(|win| win == [0xFF, 0xC4]));
+    let mut dec_restored = JpegDecoder::new(&restored);
+    assert_eq!(dec_restored.decode().unwrap().len(), 32 * 32 * 3);
+
+    // YUYV roundtrip (Y0, U, Y1, V)
+    let mut yuyv = Vec::with_capacity((w * h * 2) as usize);
+    for _ in 0..((w * h) / 2) {
+        yuyv.extend_from_slice(&[200, 128, 200, 128]);
+    }
+    let yuyv_jpeg = encode_yuyv_to_jpeg(&yuyv, w, h, w * 2).unwrap();
+    let mut dec_yuyv = JpegDecoder::new(&yuyv_jpeg);
+    let decoded = dec_yuyv.decode().unwrap();
+    assert_eq!(decoded.len(), 32 * 32 * 3);
+}
+
+#[test]
+fn v4l2_hid_descriptor_classification_discovery_bootstrap_and_reports() {
+    use super::one_kvm_v2::scale_kvmd_abs_to_onekvm;
+    use super::v4l2_hid_driver::{
+        bootstrap_usb_gadget_if_missing, classify_hid_report_descriptor,
+        discover_hid_devices_from_sysfs, encode_abs_mouse_report, encode_rel_mouse_report,
+        GadgetBootstrapOutcome, HidGadgetKind, HidKeyboardState, ABS_MOUSE_REPORT_DESC,
+        BOOT_KEYBOARD_REPORT_DESC, REL_MOUSE_REPORT_DESC,
+    };
+
+    assert_eq!(
+        classify_hid_report_descriptor(BOOT_KEYBOARD_REPORT_DESC, Some(1), Some(1), Some(8)),
+        HidGadgetKind::Keyboard
+    );
+    assert_eq!(
+        classify_hid_report_descriptor(REL_MOUSE_REPORT_DESC, Some(2), Some(1), Some(4)),
+        HidGadgetKind::MouseRel
+    );
+    assert_eq!(
+        classify_hid_report_descriptor(ABS_MOUSE_REPORT_DESC, Some(2), Some(0), Some(6)),
+        HidGadgetKind::MouseAbs
+    );
+    let consumer_desc = [
+        0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x26, 0xff, 0x03, 0x19, 0x00, 0x2a, 0xff,
+        0x03, 0x75, 0x10, 0x95, 0x01, 0x81, 0x00, 0xc0,
+    ];
+    assert_eq!(
+        classify_hid_report_descriptor(&consumer_desc, Some(0), Some(0), Some(2)),
+        HidGadgetKind::ConsumerOrOther
+    );
+
+    // Keyboard state press/release/release_all
+    let mut kbd = HidKeyboardState::default();
+    assert_eq!(kbd.apply(0xE1, 0, true), [0x02, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(kbd.apply(0x04, 0, true), [0x02, 0, 0x04, 0, 0, 0, 0, 0]);
+    assert_eq!(kbd.apply(0x04, 0, false), [0x02, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(kbd.release_all(), [0; 8]);
+
+    // Mouse reports
+    assert_eq!(
+        encode_abs_mouse_report(0x01, scale_kvmd_abs_to_onekvm(32767), 0, -2),
+        [0x01, 0xFF, 0x7F, 0x00, 0x00, 0xFE]
+    );
+    assert_eq!(
+        encode_rel_mouse_report(0x02, 300, -300, 5),
+        [0x02, 127, (-127i8) as u8, 5]
+    );
+
+    // Isolated ConfigFS gadget bootstrap & sysfs discovery
+    let dir = std::env::temp_dir().join(format!("kvm-v4l2-hid-test-{}", uuid::Uuid::new_v4()));
+    let gadget_root = dir.join("usb_gadget");
+    let udc_root = dir.join("udc");
+    let role_root = dir.join("usb_role");
+    let hidg_root = dir.join("class_hidg");
+    let dev_root = dir.join("dev");
+    std::fs::create_dir_all(&gadget_root).unwrap();
+    std::fs::create_dir_all(udc_root.join("c9040000.usb")).unwrap();
+    std::fs::create_dir_all(role_root.join("role0")).unwrap();
+    std::fs::write(role_root.join("role0/role"), b"host\n").unwrap();
+
+    let created =
+        bootstrap_usb_gadget_if_missing(&gadget_root, &udc_root, Some(&role_root)).unwrap();
+    assert_eq!(created, GadgetBootstrapOutcome::Created);
+    assert_eq!(
+        std::fs::read_to_string(role_root.join("role0/role")).unwrap(),
+        "device"
+    );
+    assert!(gadget_root.join("imcodes-kvm/functions/hid.usb0").is_dir());
+    assert!(gadget_root.join("imcodes-kvm/functions/hid.usb1").is_dir());
+    assert!(gadget_root.join("imcodes-kvm/functions/hid.usb2").is_dir());
+    assert!(gadget_root.join("imcodes-kvm/functions/mass_storage.usb0/lun.0").is_dir());
+    assert!(!gadget_root.join("imcodes-kvm/functions/hid.usb3").exists());
+    assert_eq!(
+        std::fs::read_to_string(gadget_root.join("imcodes-kvm/UDC")).unwrap(),
+        "c9040000.usb"
+    );
+
+    // Second run MUST preserve existing gadget untouched.
+    assert_eq!(
+        bootstrap_usb_gadget_if_missing(&gadget_root, &udc_root, Some(&role_root)).unwrap(),
+        GadgetBootstrapOutcome::ExistingGadgetPreserved
+    );
+
+    // Simulate ConfigFS dev nodes + /sys/class/hidg + /dev
+    std::fs::write(gadget_root.join("imcodes-kvm/functions/hid.usb0/dev"), b"241:0\n").unwrap();
+    std::fs::write(gadget_root.join("imcodes-kvm/functions/hid.usb1/dev"), b"241:1\n").unwrap();
+    std::fs::write(gadget_root.join("imcodes-kvm/functions/hid.usb2/dev"), b"241:2\n").unwrap();
+    std::fs::write(gadget_root.join("imcodes-kvm/functions/mass_storage.usb0/lun.0/file"), b"").unwrap();
+    std::fs::create_dir_all(&dev_root).unwrap();
+    for (idx, majmin) in [(0, "241:0\n"), (1, "241:1\n"), (2, "241:2\n")] {
+        let hg = hidg_root.join(format!("hidg{idx}"));
+        std::fs::create_dir_all(&hg).unwrap();
+        std::fs::write(hg.join("dev"), majmin).unwrap();
+        std::fs::write(dev_root.join(format!("hidg{idx}")), b"").unwrap();
+    }
+
+    let discovered = discover_hid_devices_from_sysfs(&hidg_root, Some(&gadget_root), &dev_root);
+    assert_eq!(discovered.keyboard, Some(dev_root.join("hidg0")));
+    assert_eq!(discovered.mouse_rel, Some(dev_root.join("hidg1")));
+    assert_eq!(discovered.mouse_abs, Some(dev_root.join("hidg2")));
+    assert_eq!(
+        discovered.msd_lun_dir,
+        Some(gadget_root.join("imcodes-kvm/functions/mass_storage.usb0/lun.0"))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn v4l2_hid_msd_atx_ssrf_and_auto_fallback_contracts() {
+    use super::driver::{create_kvm_driver, KvmConfig, KvmDriver, KvmMsdRequest, KvmProbeResult};
+    use super::v4l2_hid_driver::{
+        execute_direct_atx_action, handle_direct_msd_fs_action, resolve_auto_probe_pair,
+        validate_msd_download_url, AutoBackendSelection, V4l2HidDriver,
+    };
+
+    // create_kvm_driver maps KVM_BACKEND_V4L2_HID cleanly (no longer unimplemented)
+    let drv = create_kvm_driver(KvmConfig {
+        driver: KVM_BACKEND_V4L2_HID.to_string(),
+        ..KvmConfig::load(None)
+    });
+    assert_eq!(drv.driver_id(), KVM_BACKEND_V4L2_HID);
+
+    // Scoped V4l2HidDriver with sysfs_roots wiring
+    let dir = std::env::temp_dir().join(format!("kvm-msd-atx-test-{}", uuid::Uuid::new_v4()));
+    let lun_dir = dir.join("usb_gadget/g1/functions/mass_storage.usb0/lun.0");
+    let images_dir = dir.join("images");
+    std::fs::create_dir_all(&lun_dir).unwrap();
+    std::fs::create_dir_all(&images_dir).unwrap();
+    std::fs::write(lun_dir.join("file"), b"").unwrap();
+    std::fs::write(lun_dir.join("cdrom"), b"1").unwrap();
+    std::fs::write(lun_dir.join("ro"), b"1").unwrap();
+    std::fs::write(images_dir.join("ubuntu.iso"), b"iso-bytes").unwrap();
+
+    let status_val = handle_direct_msd_fs_action(
+        &lun_dir,
+        &images_dir,
+        &KvmMsdRequest {
+            action: KVM_MSD_ACTION_LIST.to_string(),
+            image: None,
+            url: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(status_val["available"], json!(true));
+    assert_eq!(status_val["connected"], json!(false));
+    assert_eq!(status_val["images"][0]["name"], json!("ubuntu.iso"));
+
+    let mounted = handle_direct_msd_fs_action(
+        &lun_dir,
+        &images_dir,
+        &KvmMsdRequest {
+            action: KVM_MSD_ACTION_MOUNT.to_string(),
+            image: Some("ubuntu.iso".to_string()),
+            url: None,
+            mode: Some(KVM_MSD_MODE_FLASH.to_string()),
+        },
+    )
+    .unwrap();
+    assert_eq!(mounted["connected"], json!(true));
+    assert_eq!(mounted["image"], json!("ubuntu.iso"));
+    assert_eq!(mounted["cdrom"], json!(false));
+
+    // Removing while mounted returns KVM_ERROR_MSD_BUSY
+    let rm_busy = handle_direct_msd_fs_action(
+        &lun_dir,
+        &images_dir,
+        &KvmMsdRequest {
+            action: KVM_MSD_ACTION_REMOVE.to_string(),
+            image: Some("ubuntu.iso".to_string()),
+            url: None,
+            mode: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(rm_busy.code, KVM_ERROR_MSD_BUSY);
+
+    let unmounted = handle_direct_msd_fs_action(
+        &lun_dir,
+        &images_dir,
+        &KvmMsdRequest {
+            action: KVM_MSD_ACTION_UNMOUNT.to_string(),
+            image: None,
+            url: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(unmounted["connected"], json!(false));
+    let _ = handle_direct_msd_fs_action(
+        &lun_dir,
+        &images_dir,
+        &KvmMsdRequest {
+            action: KVM_MSD_ACTION_REMOVE.to_string(),
+            image: Some("ubuntu.iso".to_string()),
+            url: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    assert!(!images_dir.join("ubuntu.iso").exists());
+
+    // MSD SSRF checks
+    assert_eq!(
+        validate_msd_download_url("http://127.0.0.1/boot.iso", false, &[])
+            .await
+            .unwrap_err()
+            .code,
+        KVM_ERROR_SSRF_BLOCKED
+    );
+    assert_eq!(
+        validate_msd_download_url("http://169.254.169.254/latest.iso", true, &[])
+            .await
+            .unwrap_err()
+            .code,
+        KVM_ERROR_SSRF_BLOCKED
+    );
+    assert_eq!(
+        validate_msd_download_url("http://192.168.1.10/boot.iso", false, &[])
+            .await
+            .unwrap_err()
+            .code,
+        KVM_ERROR_SSRF_BLOCKED
+    );
+    assert!(
+        validate_msd_download_url("https://198.51.100.10/boot.iso", false, &[])
+            .await
+            .is_ok()
+    );
+
+    // Direct ATX GPIO
+    let uncfg_cfg = KvmConfig::load(None);
+    assert_eq!(
+        execute_direct_atx_action(&uncfg_cfg, KVM_ATX_ACTION_STATUS)
+            .await
+            .unwrap_err()
+            .code,
+        KVM_ERROR_ATX_UNAVAILABLE
+    );
+    let pwr_pin = dir.join("gpio_power");
+    let pwr_led = dir.join("led_power");
+    std::fs::write(&pwr_pin, b"0").unwrap();
+    std::fs::write(&pwr_led, b"1").unwrap();
+    let mut atx_cfg = KvmConfig::load(None);
+    atx_cfg.atx_power_gpio = Some(pwr_pin.to_string_lossy().to_string());
+    atx_cfg.atx_power_led = Some(pwr_led.to_string_lossy().to_string());
+    let atx_res = execute_direct_atx_action(&atx_cfg, KVM_ATX_ACTION_POWER)
+        .await
+        .unwrap();
+    assert_eq!(atx_res["enabled"], json!(true));
+    assert_eq!(atx_res["leds"]["power"], json!(true));
+    assert_eq!(std::fs::read_to_string(&pwr_pin).unwrap(), "0");
+
+    // V4l2HidDriver scoped probe with no video/hid discovers msd only if present
+    let scoped = V4l2HidDriver::new(KvmConfig {
+        driver: KVM_BACKEND_V4L2_HID.to_string(),
+        video_device: Some(dir.join("nonexistent_video").to_string_lossy().to_string()),
+        msd_dir: Some(images_dir.to_string_lossy().to_string()),
+        ..KvmConfig::load(None)
+    })
+    .with_sysfs_roots(
+        dir.join("empty_hidg"),
+        dir.join("usb_gadget"),
+        dir.join("empty_udc"),
+        dir.join("empty_role"),
+        dir.join("empty_dev"),
+    );
+    let scoped_probe = scoped.probe().await;
+    assert!(scoped_probe.available);
+    assert!(scoped_probe.msd);
+    assert_eq!(scoped_probe.backend.as_deref(), Some(KVM_BACKEND_V4L2_HID));
+
+    // resolve_auto_probe_pair verifies kvmd unavailable -> fallback to v4l2_hid
+    struct StubProbeDriver {
+        id: &'static str,
+        res: KvmProbeResult,
+    }
+    impl KvmDriver for StubProbeDriver {
+        fn driver_id(&self) -> &'static str { self.id }
+        fn backend_id(&self) -> String { self.id.to_string() }
+        fn has_explicit_configuration(&self) -> bool { false }
+        fn probe(&self) -> futures_util::future::BoxFuture<'_, KvmProbeResult> {
+            let r = self.res.clone();
+            Box::pin(async move { r })
+        }
+        fn snapshot(&self) -> futures_util::future::BoxFuture<'_, Result<super::driver::KvmCapturedFrame, KvmError>> {
+            Box::pin(async { unreachable!() })
+        }
+        fn start_stream(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<Result<super::driver::KvmCapturedFrame, KvmError>>,
+            _stop: tokio::sync::watch::Receiver<bool>,
+        ) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn send_hid(&self, _cmd: super::driver::KvmHidCommand) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn msd(&self, _req: KvmMsdRequest) -> futures_util::future::BoxFuture<'_, Result<serde_json::Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn atx(&self, _action: String) -> futures_util::future::BoxFuture<'_, Result<serde_json::Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    let kvmd_down = StubProbeDriver {
+        id: "kvmd",
+        res: KvmProbeResult::default(),
+    };
+    let v4l2_up = StubProbeDriver {
+        id: KVM_BACKEND_V4L2_HID,
+        res: KvmProbeResult {
+            available: true,
+            backend: Some(KVM_BACKEND_V4L2_HID.to_string()),
+            video_mjpeg: true,
+            hid: true,
+            ..Default::default()
+        },
+    };
+    let (sel, chosen) = resolve_auto_probe_pair(&kvmd_down, &v4l2_up, true).await;
+    assert_eq!(sel, Some(AutoBackendSelection::V4l2Hid));
+    assert!(chosen.available);
+    assert_eq!(chosen.backend.as_deref(), Some(KVM_BACKEND_V4L2_HID));
+
+    let kvmd_up = StubProbeDriver {
+        id: "kvmd",
+        res: KvmProbeResult {
+            available: true,
+            backend: Some("onekvm".to_string()),
+            video_mjpeg: true,
+            ..Default::default()
+        },
+    };
+    let (sel_kvmd, chosen_kvmd) = resolve_auto_probe_pair(&kvmd_up, &v4l2_up, true).await;
+    assert_eq!(sel_kvmd, Some(AutoBackendSelection::Kvmd));
+    assert_eq!(chosen_kvmd.backend.as_deref(), Some("onekvm"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

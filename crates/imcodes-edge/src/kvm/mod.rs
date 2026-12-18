@@ -5,6 +5,8 @@ pub mod hid;
 pub mod kvmd_driver;
 pub mod msd;
 pub mod one_kvm_v2;
+pub mod v4l2_capture;
+pub mod v4l2_hid_driver;
 pub mod v4l2_m2m;
 pub mod video;
 pub mod webrtc_worker;
