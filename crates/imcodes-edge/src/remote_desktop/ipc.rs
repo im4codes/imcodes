@@ -634,12 +634,15 @@ pub(crate) async fn resolve_macos_aqua_user_session_for_ui_or_probe_with_budget(
         }
 
         // Tier 1: Verify `who` `console` attribution directly before scanning tty/dscl users.
-        // If one unique console entry resolves to an active Aqua session, return immediately.
-        // If >= 2 distinct console entries are active Aqua sessions, fail closed immediately.
+        // If console entries exceed the verification cap, we cannot rule out another active
+        // console session among truncated entries -> fail closed immediately.
         if !console_names.is_empty() {
+            if console_names.len() > MAX_CONSOLE_ATTEMPTS {
+                return Err("macos_no_active_aqua_user".to_string());
+            }
             let mut console_candidates: Vec<(String, u32)> = Vec::new();
             let mut console_active: Vec<(String, u32, u32)> = Vec::new();
-            for name in console_names.into_iter().take(MAX_CONSOLE_ATTEMPTS) {
+            for name in console_names {
                 let Ok(uid_str) = runner.run(MACOS_ID_PATH, &["-u", &name]).await else {
                     continue;
                 };
@@ -681,6 +684,7 @@ pub(crate) async fn resolve_macos_aqua_user_session_for_ui_or_probe_with_budget(
         // hints alongside `dscl` local accounts, never an attribution priority signal.
         let mut candidates: Vec<(String, u32)> = Vec::new();
         let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut tier2_truncated = false;
 
         if let Ok(dscl_users) = runner
             .run(MACOS_DSCL_PATH, &[".", "-list", "/Users", "UniqueID"])
@@ -701,10 +705,41 @@ pub(crate) async fn resolve_macos_aqua_user_session_for_ui_or_probe_with_budget(
             }
             dscl_pairs.sort_by_key(|(_, uid)| *uid);
             for (name, uid) in dscl_pairs {
+                seen_names.insert(name.clone());
+                if candidates
+                    .iter()
+                    .any(|(_, existing_uid)| *existing_uid == uid)
+                {
+                    continue;
+                }
                 if candidates.len() >= MAX_LAUNCHCTL_PROBE_ATTEMPTS {
+                    tier2_truncated = true;
                     break;
                 }
+                candidates.push((name, uid));
+            }
+        }
+
+        let mut id_lookup_attempts: usize = 0;
+        if !tier2_truncated {
+            for name in other_who_names {
+                if seen_names.contains(&name) {
+                    continue;
+                }
+                if id_lookup_attempts >= MAX_ID_LOOKUP_ATTEMPTS
+                    || candidates.len() >= MAX_LAUNCHCTL_PROBE_ATTEMPTS
+                {
+                    tier2_truncated = true;
+                    break;
+                }
+                id_lookup_attempts += 1;
                 seen_names.insert(name.clone());
+                let Ok(uid_str) = runner.run(MACOS_ID_PATH, &["-u", &name]).await else {
+                    continue;
+                };
+                let Some(uid) = parse_macos_user_id(uid_str.trim()).filter(|&id| id >= 500) else {
+                    continue;
+                };
                 if !candidates
                     .iter()
                     .any(|(_, existing_uid)| *existing_uid == uid)
@@ -714,37 +749,17 @@ pub(crate) async fn resolve_macos_aqua_user_session_for_ui_or_probe_with_budget(
             }
         }
 
-        let mut id_lookup_attempts: usize = 0;
-        for name in other_who_names {
-            if seen_names.contains(&name) {
-                continue;
-            }
-            if id_lookup_attempts >= MAX_ID_LOOKUP_ATTEMPTS
-                || candidates.len() >= MAX_LAUNCHCTL_PROBE_ATTEMPTS
-            {
-                break;
-            }
-            id_lookup_attempts += 1;
-            seen_names.insert(name.clone());
-            let Ok(uid_str) = runner.run(MACOS_ID_PATH, &["-u", &name]).await else {
-                continue;
-            };
-            let Some(uid) = parse_macos_user_id(uid_str.trim()).filter(|&id| id >= 500) else {
-                continue;
-            };
-            if !candidates
-                .iter()
-                .any(|(_, existing_uid)| *existing_uid == uid)
-            {
-                candidates.push((name, uid));
-            }
+        // If any distinct eligible candidate had to be truncated by attempt caps, we cannot prove
+        // uniqueness from partial candidates (e.g., UID #17 could also be an active Aqua user).
+        if tier2_truncated {
+            return Err("macos_no_active_aqua_user".to_string());
         }
 
         let mut active_aqua: Vec<(String, u32, u32)> = Vec::new();
         let mut launchctl_attempts: usize = 0;
         for (name, uid) in candidates {
             if launchctl_attempts >= MAX_LAUNCHCTL_PROBE_ATTEMPTS {
-                break;
+                return Err("macos_no_active_aqua_user".to_string());
             }
             launchctl_attempts += 1;
             let domain = format!("gui/{uid}");
@@ -9364,6 +9379,125 @@ gui/501 = {
                 .unwrap();
         assert_eq!(resolved_unique_console.name, "admin");
         assert_eq!(resolved_unique_console.uid, 501);
+
+        // 5b) Truncation fail-closed counterexamples (exact cap vs cap + 1, swapped order):
+        // Case A: dscl list exact cap (16) vs cap+1 (17) when 501 and 517 both have Aqua + Finder.
+        base_runner.who_out = Ok(String::new());
+        base_runner.uid_map.insert("user517".to_string(), "517".to_string());
+        base_runner.gid_map.insert("user517".to_string(), "20".to_string());
+        base_runner.home_map.insert("user517".to_string(), "/Users/user517".to_string());
+        base_runner.tmp_map.insert("user517".to_string(), "/var/folders/517/T/".to_string());
+        base_runner.launchctl_map.insert("gui/517".to_string(), aqua_out(100517));
+        base_runner.pgrep_finder_uids.clear();
+        base_runner.pgrep_finder_uids.insert("501".to_string());
+        base_runner.pgrep_finder_uids.insert("517".to_string());
+
+        // Exact cap (501 + 14 inactive = 15, plus 517 = 16): fails closed due to dual Aqua+Finder.
+        let mut dscl_16_dual = String::from("admin 501\n");
+        for i in 0..14 {
+            dscl_16_dual.push_str(&format!("idle_{i} {}\n", 600 + i));
+        }
+        dscl_16_dual.push_str("user517 517\n");
+        base_runner.dscl_list_out = Ok(dscl_16_dual);
+        assert_eq!(
+            resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+                .await
+                .unwrap_err(),
+            "macos_no_active_aqua_user"
+        );
+
+        // Exact cap with single active 501 + 15 inactive = 16 -> uniquely resolves 501.
+        let mut dscl_16_single = String::from("admin 501\n");
+        for i in 0..15 {
+            dscl_16_single.push_str(&format!("idle_{i} {}\n", 600 + i));
+        }
+        base_runner.dscl_list_out = Ok(dscl_16_single);
+        base_runner.pgrep_finder_uids.clear();
+        base_runner.pgrep_finder_uids.insert("501".to_string());
+        let ok_16 = resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+            .await
+            .expect("16 total dscl candidates (exact cap) with 1 active user should resolve");
+        assert_eq!(ok_16.uid, 501);
+
+        // Cap + 1 (17 total: 501 active + 15 inactive 502..516 + 517 active at slot 17): MUST fail closed!
+        let mut dscl_17_truncated = String::from("admin 501\n");
+        for i in 0..15 {
+            dscl_17_truncated.push_str(&format!("mid_{i} {}\n", 502 + i));
+        }
+        dscl_17_truncated.push_str("user517 517\n");
+        base_runner.dscl_list_out = Ok(dscl_17_truncated);
+        base_runner.pgrep_finder_uids.insert("517".to_string());
+        assert_eq!(
+            resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+                .await
+                .unwrap_err(),
+            "macos_no_active_aqua_user"
+        );
+
+        // Case B: dscl unavailable + unresolvable tty entries + admin/user517 at exact cap (14+2=16) vs cap+1 (15+2=17).
+        base_runner.dscl_list_out = Err("dscl_unavailable".to_string());
+        for (a, b) in [("admin", "user517"), ("user517", "admin")] {
+            // 14 bad + 2 active = 16 (exact cap): both probed, dual Aqua+Finder fails closed cleanly.
+            let mut who_16 = String::new();
+            for i in 0..14 {
+                who_16.push_str(&format!("badtty_{i} ttys{i:03}\n"));
+            }
+            who_16.push_str(&format!("{a} ttys100\n{b} ttys101\n"));
+            base_runner.who_out = Ok(who_16);
+            assert_eq!(
+                resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+                    .await
+                    .unwrap_err(),
+                "macos_no_active_aqua_user"
+            );
+
+            // 15 bad + 2 active = 17 (cap + 1): truncated -> fails closed cleanly regardless of tail order.
+            let mut who_17 = String::new();
+            for i in 0..15 {
+                who_17.push_str(&format!("badtty_{i} ttys{i:03}\n"));
+            }
+            who_17.push_str(&format!("{a} ttys100\n{b} ttys101\n"));
+            base_runner.who_out = Ok(who_17);
+            assert_eq!(
+                resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+                    .await
+                    .unwrap_err(),
+                "macos_no_active_aqua_user"
+            );
+        }
+
+        // Case C: `who` `console` entries exact cap (8) vs cap+1 (9), including swapped tail order.
+        base_runner.dscl_list_out = Ok(String::new());
+        // 7 bad console + 1 valid admin = 8 (exact cap): resolves admin.
+        let mut con_8_single = String::new();
+        for i in 0..7 {
+            con_8_single.push_str(&format!("badcon_{i} console\n"));
+        }
+        con_8_single.push_str("admin console\n");
+        base_runner.who_out = Ok(con_8_single);
+        assert_eq!(
+            resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+                .await
+                .unwrap()
+                .uid,
+            501
+        );
+
+        // 7 bad console + admin + user517 = 9 (cap + 1): fails closed in both orders!
+        for (a, b) in [("admin", "user517"), ("user517", "admin")] {
+            let mut con_9 = String::new();
+            for i in 0..7 {
+                con_9.push_str(&format!("badcon_{i} console\n"));
+            }
+            con_9.push_str(&format!("{a} console\n{b} console\n"));
+            base_runner.who_out = Ok(con_9);
+            assert_eq!(
+                resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+                    .await
+                    .unwrap_err(),
+                "macos_no_active_aqua_user"
+            );
+        }
 
         // 6) Total wall-clock budget caps slow fallback resolution cleanly without hanging.
         base_runner.who_out = Ok(String::new());
