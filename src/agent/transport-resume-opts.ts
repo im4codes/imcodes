@@ -2,6 +2,7 @@ import type { LaunchOpts } from './session-manager.js';
 import type { SessionRecord } from '../store/session-store.js';
 import type { AgentType } from './detect.js';
 import { isClaudeCodeSdkAgentType } from '../../shared/agent-types.js';
+import { CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '../../shared/cc-presets.js';
 import type { RemoteSessionInfo } from './transport-provider.js';
 import { canonicalizeTransportCwd } from './transport-paths.js';
 import { isCodeBuddyProviderId } from '../../shared/codebuddy.js';
@@ -133,7 +134,7 @@ export function buildTransportResumeLaunchOpts(record: SessionRecord): LaunchOpt
     requestedModel: record.requestedModel,
     effort: record.effort,
     transportConfig: record.transportConfig,
-    ccPreset: (isClaudeCodeSdkAgentType(record.agentType) || record.agentType === 'qwen' || record.agentType === 'deepseek-harness' || record.agentType === 'pi' || record.agentType === 'kimi-sdk') ? record.ccPreset : undefined,
+    ccPreset: CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(record.agentType) ? record.ccPreset : undefined,
     // Thread resume ids back so the provider reuses the same conversation.
     ...(isClaudeCodeSdkAgentType(record.agentType) && record.ccSessionId ? { ccSessionId: record.ccSessionId } : {}),
     ...(record.agentType === 'codex-sdk' && record.codexSessionId ? { codexSessionId: record.codexSessionId } : {}),

@@ -358,6 +358,8 @@ export interface SessionConfig extends SessionIncognitoConfig {
   description?: string;
   /** Runtime/system prompt injection that should not be surfaced as user-facing description. */
   systemPrompt?: string;
+  /** Active custom provider preset name (`ccPreset`), if any. */
+  ccPreset?: string | null;
   /** Resolved user/project/session Agent identity contract; stable and prefix-cacheable. */
   identityPrompt?: string;
   /** Non-protected plain baseline of `identityPrompt` used on last-hop ACL revocation fallback. */

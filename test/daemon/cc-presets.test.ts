@@ -788,6 +788,19 @@ describe('cc presets', () => {
     expect(getPresetInitMessage(custom!)).toBe('Use internal docs endpoint first.');
   });
 
+  it('appendByokOcuWebSearchGuidance appends shared OCU search guidance once without clobbering custom initMessage', async () => {
+    const { appendByokOcuWebSearchGuidance, BYOK_OCU_WEB_SEARCH_GUIDANCE } = await import('../../shared/cc-presets.js');
+
+    expect(appendByokOcuWebSearchGuidance(undefined)).toBe(BYOK_OCU_WEB_SEARCH_GUIDANCE);
+    expect(appendByokOcuWebSearchGuidance('   ')).toBe(BYOK_OCU_WEB_SEARCH_GUIDANCE);
+    expect(appendByokOcuWebSearchGuidance('Use internal docs endpoint first.')).toBe(
+      `Use internal docs endpoint first.\n\n${BYOK_OCU_WEB_SEARCH_GUIDANCE}`,
+    );
+    expect(appendByokOcuWebSearchGuidance(`Custom line\n\n${BYOK_OCU_WEB_SEARCH_GUIDANCE}`)).toBe(
+      `Custom line\n\n${BYOK_OCU_WEB_SEARCH_GUIDANCE}`,
+    );
+  });
+
   it('syncs and clears cached session contextWindow when switching or clearing presets', async () => {
     const { resolvePresetEnv, getSessionContextWindow, syncSessionContextWindow } = await import('../../src/daemon/cc-presets.js');
 

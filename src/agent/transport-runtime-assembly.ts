@@ -46,6 +46,7 @@ import {
 import { buildAuditConvergenceContract } from '../../shared/audit-convergence.js';
 import { buildTaskPairMarkerContract, type TaskPairEngineState } from '../../shared/task-pair.js';
 import { CRON_CONTROL_PROTOCOL, CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from '../../shared/cron-types.js';
+import { BYOK_OCU_WEB_SEARCH_GUIDANCE } from '../../shared/cc-presets.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import {
   buildUserUiModePromptSection,
@@ -147,6 +148,8 @@ export interface TransportRuntimeAssemblyInput {
   activityGeneration?: ActivityGeneration;
   /** Provider identity used for provider-scoped runtime guidance. */
   providerId?: string;
+  /** Active custom provider preset name (`ccPreset`), if any. */
+  ccPreset?: string;
 }
 
 export const MCP_MEMORY_SEARCH_SYSTEM_GUIDANCE = [
@@ -848,6 +851,11 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   }
   const renderedAuthoredSystemText = renderAuthoredSystemText(authoredContext.required, authoredContext.advisory);
   const memorySearchGuidance = input.suppressMcpMemorySearchGuidance ? undefined : MCP_MEMORY_SEARCH_SYSTEM_GUIDANCE;
+  const byokOcuWebSearchGuidance = !input.suppressMcpMemorySearchGuidance
+    && Boolean(input.ccPreset?.trim())
+    && !input.systemPrompt?.includes(BYOK_OCU_WEB_SEARCH_GUIDANCE)
+    ? BYOK_OCU_WEB_SEARCH_GUIDANCE
+    : undefined;
   const capabilityGuidance = input.suppressMcpMemorySearchGuidance ? undefined : CAPABILITY_AI_SYSTEM_INSTRUCTIONS;
   const mcpToolRefreshGuidance = input.suppressMcpMemorySearchGuidance
     ? undefined
@@ -937,6 +945,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
     auditConvergenceContract,
     taskPairContract,
     memorySearchGuidance,
+    byokOcuWebSearchGuidance,
     agentProgressGuidance,
     agyWorkStyleGuidance,
   ], '\n\n');

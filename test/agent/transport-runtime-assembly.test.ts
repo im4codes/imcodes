@@ -26,6 +26,8 @@ import {
 } from '../../shared/task-pair.js';
 import { buildCloudDocOutputContract, buildFileOutputContract } from '../../shared/file-output-contract.js';
 import { CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from '../../shared/cron-types.js';
+import { BYOK_OCU_WEB_SEARCH_GUIDANCE, CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '../../shared/cc-presets.js';
+import { verifyIdentitySpan } from '../../src/agent/priority-preserving-context-cap.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { BRAIN_PAIRS_SUPERVISED_WORK, buildBrainWorkDelegationContractRef } from '../../src/daemon/supervision-prompts.js';
 import {
@@ -1659,5 +1661,67 @@ describe('participantRestricted startup memory privacy isolation', () => {
     // User private preference strictly filtered out!
     expect(partInjected).not.toContain('Confidential private preference');
     expect(partBase).not.toContain('Confidential private preference');
+  });
+});
+
+describe('BYOK OCU web-search guidance', () => {
+  it('injects shared BYOK OCU web-search guidance only when ccPreset is non-empty and not suppressed, keeping identity spans exact', () => {
+    const identityPrompt = '<imcodes-agent-identity>\n<user>Stay factual</user>\n</imcodes-agent-identity>';
+
+    for (const providerId of CUSTOM_PROVIDER_SDK_AGENT_TYPES) {
+      const payload = buildProviderContextPayload(makeProvider('full-normalized-context-injection', providerId), {
+        userMessage: 'Search for release notes',
+        ccPreset: 'MiniMax',
+        identityPrompt,
+        namespace: { scope: 'personal', projectId: 'repo-1' },
+      });
+
+      expect(payload.sessionSystemText, providerId).toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
+      expect(payload.systemText, providerId).toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
+      expect(payload.sessionSystemText, providerId).toContain('https://www.google.com/search?q=');
+      expect(payload.sessionSystemText, providerId).toContain('https://duckduckgo.com/?q=');
+      expect(payload.sessionSystemText, providerId).toContain('https://cn.bing.com/search?q=');
+      expect(payload.sessionSystemText, providerId).toContain('browser_open');
+      expect(payload.sessionSystemText, providerId).toContain('browser_snapshot');
+      expect(payload.sessionSystemText, providerId).toContain('browser_navigate');
+      expect(payload.sessionSystemText, providerId).toContain('browser_close');
+      expect(payload.sessionSystemText?.split(BYOK_OCU_WEB_SEARCH_GUIDANCE)).toHaveLength(2);
+      expect(payload.context.sessionSystemTextIdentity).toBeDefined();
+      expect(verifyIdentitySpan(payload.sessionSystemText!, payload.context.sessionSystemTextIdentity)).toEqual(
+        payload.context.sessionSystemTextIdentity,
+      );
+    }
+
+    // Deduplicates if already present in systemPrompt
+    const deduped = buildProviderContextPayload(makeProvider('full-normalized-context-injection', 'qwen'), {
+      userMessage: 'Search again',
+      ccPreset: 'MiniMax',
+      systemPrompt: BYOK_OCU_WEB_SEARCH_GUIDANCE,
+      identityPrompt,
+    });
+    expect(deduped.sessionSystemText?.split(BYOK_OCU_WEB_SEARCH_GUIDANCE)).toHaveLength(2);
+
+    // Absent / whitespace ccPreset does not receive BYOK OCU web-search guidance
+    for (const ccPreset of [undefined, '', '   ']) {
+      const nonPreset = buildProviderContextPayload(makeProvider('full-normalized-context-injection', 'qwen'), {
+        userMessage: 'Plain turn',
+        ...(ccPreset !== undefined ? { ccPreset } : {}),
+        identityPrompt,
+      });
+      expect(nonPreset.sessionSystemText ?? '').not.toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
+      expect(nonPreset.systemText ?? '').not.toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
+      expect(verifyIdentitySpan(nonPreset.sessionSystemText!, nonPreset.context.sessionSystemTextIdentity)).toEqual(
+        nonPreset.context.sessionSystemTextIdentity,
+      );
+    }
+
+    // Suppressed for raw slash controls
+    const suppressed = buildProviderContextPayload(makeProvider('full-normalized-context-injection', 'qwen'), {
+      userMessage: '/compact',
+      ccPreset: 'MiniMax',
+      suppressMcpMemorySearchGuidance: true,
+    });
+    expect(suppressed.sessionSystemText ?? '').not.toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
+    expect(suppressed.systemText ?? '').not.toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
   });
 });

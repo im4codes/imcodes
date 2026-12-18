@@ -4121,23 +4121,13 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
     logger.info({ project }, 'Session started via web');
     await handleGetSessions(serverLink);
 
-    // Inject preset init message after session starts
-    if (agentType === 'claude-code' && (ccPresetName || ccInitPrompt)) {
+    // Inject optional custom ccInitPrompt after session starts (preset init guidance is delivered in launchSession)
+    if ((agentType === 'claude-code' || agentType === 'codex') && ccInitPrompt?.trim()) {
       const brainSession = `deck_${project}_brain`;
-      const parts: string[] = [];
-      if (ccPresetName) {
-        const { getPreset, getPresetInitMessage } = await import('./cc-presets.js');
-        const preset = await getPreset(ccPresetName);
-        const initMsg = preset ? getPresetInitMessage(preset) : undefined;
-        if (initMsg) parts.push(initMsg);
-      }
-      if (ccInitPrompt) parts.push(ccInitPrompt);
-      if (parts.length > 0) {
-        const msg = `[Context — absorb silently, do not respond to this message]\n${parts.join('\n\n')}`;
-        setTimeout(async () => {
-          try { await sendKeysDelayedEnter(brainSession, msg); } catch { /* session may not be ready */ }
-        }, 5000);
-      }
+      const msg = `[Context — absorb silently, do not respond to this message]\n${ccInitPrompt.trim()}`;
+      setTimeout(async () => {
+        try { await sendKeysDelayedEnter(brainSession, msg); } catch { /* session may not be ready */ }
+      }, 5000);
     }
     });
   } catch (err) {

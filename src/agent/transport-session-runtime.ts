@@ -985,6 +985,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _unacknowledgedActiveAppends: Array<{ entry: PendingTransportMessage; appendedAt: number }> = [];
   private _description: string | undefined;
   private _systemPrompt: string | undefined;
+  private _ccPreset: string | undefined;
   private _identityPrompt: string | undefined;
   private _identityPlainPrompt: string | undefined;
   private _identityHasPlainContract = false;
@@ -1915,6 +1916,12 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
   setDescription(desc: string): void { this._description = clampUserSessionText(desc); }
   setSystemPrompt(prompt: string): void { this._systemPrompt = clampUserSessionText(prompt); }
+  setCcPreset(ccPreset: string | null | undefined): void {
+    const next = ccPreset?.trim() || undefined;
+    if (this._ccPreset === next) return;
+    this._ccPreset = next;
+    if (this._providerSessionId) this.provider.refreshSessionSystemText?.(this._providerSessionId);
+  }
   private currentIdentityLiveTarget() {
     const sessionName = this._sessionIdentity?.sessionName ?? this._identitySessionName ?? this.sessionKey;
     return {
@@ -4044,6 +4051,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     // every model call. See `shared/user-session-text-caps.ts`.
     this._description = clampUserSessionText(config.description);
     this._systemPrompt = clampUserSessionText(config.systemPrompt);
+    this._ccPreset = config.ccPreset?.trim() || undefined;
     this.setIdentityPrompt(
       initSnapshot !== null || config.identityPlainPrompt !== undefined
         ? { prompt: config.identityPrompt, plainPrompt: initPlainIdentity, snapshot: initSnapshot }
@@ -6989,6 +6997,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         // prepending `sessionSystemText` when `userMessage` is a slash control.
         description: this._description,
         systemPrompt: this._systemPrompt,
+        ...(this._ccPreset ? { ccPreset: this._ccPreset } : {}),
         identityPrompt: this.resolveCurrentTurnIdentityPrompt(),
         ...(this._identityHasPlainContract || this._identityPlainPrompt !== undefined
           ? { plainIdentityPrompt: this._identityPlainPrompt ?? null }

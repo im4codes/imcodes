@@ -14,6 +14,7 @@ import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 import { DOUBAO_CLI_PROVIDER_ID } from '../../shared/doubao-cli.js';
 import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
+import { CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '../../shared/cc-presets.js';
 
 function rec(overrides: Partial<SessionRecord>): SessionRecord {
   return {
@@ -68,11 +69,12 @@ describe('buildTransportResumeLaunchOpts', () => {
     }
   });
 
-  it('preserves third-party preset routing for DSH, Pi, and Kimi resumes', () => {
-    for (const agentType of ['deepseek-harness', 'pi', 'kimi-sdk'] as const) {
-      expect(buildTransportResumeLaunchOpts(rec({ agentType, ccPreset: 'MiniMax' })))
+  it('preserves third-party preset routing for all custom-provider agent types and drops it for non-preset types', () => {
+    for (const agentType of CUSTOM_PROVIDER_SDK_AGENT_TYPES) {
+      expect(buildTransportResumeLaunchOpts(rec({ agentType: agentType as any, ccPreset: 'MiniMax' })), agentType)
         .toMatchObject({ ccPreset: 'MiniMax' });
     }
+    expect(buildTransportResumeLaunchOpts(rec({ agentType: 'openclaw', ccPreset: 'MiniMax' })).ccPreset).toBeUndefined();
   });
 
   it('does not thread unproven qoder-sdk durable resume identifiers', () => {

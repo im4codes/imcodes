@@ -325,6 +325,21 @@ export function normalizeCcPresetContextWindow(
 export const RETIRED_DEFAULT_CC_PRESET_INIT_MESSAGE =
   'For web searches, use: curl -s "https://html.duckduckgo.com/html/?q=QUERY" | head -200. Replace QUERY with URL-encoded search terms.';
 
+export const BYOK_OCU_WEB_SEARCH_GUIDANCE = [
+  'Web search for third-party API / BYOK sessions: when the current model or provider lacks a built-in web search tool, do NOT use curl/fetch to scrape search engines or claim web search is unavailable.',
+  'Instead use IM.codes built-in local headless incognito OCU browser tools (`computer_use_call` with `machine="local"`):',
+  '1) Open search URL directly with `tool="browser_open"`, `arguments={ url: "https://www.google.com/search?q=<URL-encoded query>", headless: true }` (fallback to `"https://duckduckgo.com/?q=<URL-encoded query>"` or domestic `"https://cn.bing.com/search?q=<URL-encoded query>"` when unreachable/blocked).',
+  '2) Read results with `tool="browser_snapshot"` (`arguments={}`) or inspect links via `tool="browser_navigate"` (`arguments={ url: "..." }`).',
+  '3) Close when finished with `tool="browser_close"` (`arguments={}`).',
+].join('\n');
+
+export function appendByokOcuWebSearchGuidance(initMessage?: string | null): string {
+  const trimmed = initMessage?.trim();
+  if (!trimmed) return BYOK_OCU_WEB_SEARCH_GUIDANCE;
+  if (trimmed.includes(BYOK_OCU_WEB_SEARCH_GUIDANCE)) return trimmed;
+  return `${trimmed}\n\n${BYOK_OCU_WEB_SEARCH_GUIDANCE}`;
+}
+
 export function normalizeCcPresetInitMessage(value: string | undefined | null): string | undefined {
   const trimmed = typeof value === 'string' ? value.trim() : '';
   if (!trimmed || trimmed === RETIRED_DEFAULT_CC_PRESET_INIT_MESSAGE) return undefined;

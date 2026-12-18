@@ -1500,12 +1500,7 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
             ).catch(() => {});
           }
           if (isShellLike) return;
-          let presetInitMsg: string | undefined;
-          if (record.ccPreset && record.agentType === 'claude-code') {
-            const { getPreset, getPresetInitMessage } = await import('../daemon/cc-presets.js');
-            const preset = await getPreset(record.ccPreset);
-            presetInitMsg = preset ? getPresetInitMessage(preset) : undefined;
-          }
+          const presetInitMsg = launchPresetState.presetInitMessage;
           const respawnRef: IdentitySessionRef = {
             name: record.name,
             projectName: record.projectName,
@@ -4856,6 +4851,7 @@ export async function restoreTransportSessions(
         // subject to `clampUserSessionText`'s 300-char cap. See p2p
         // audit 37bfbb85-430 N-A.
         systemPrompt,
+        ...(s.ccPreset?.trim() ? { ccPreset: s.ccPreset.trim() } : {}),
         ...(transportSettings ? { settings: transportSettings } : {}),
         contextNamespace: contextBootstrap.namespace,
         contextNamespaceDiagnostics: contextBootstrap.diagnostics,
@@ -4911,6 +4907,7 @@ export async function restoreTransportSessions(
       const latestSessionInfo = getLatestSessionInfo();
       if (currentForFinalize.description) runtime.setDescription(currentForFinalize.description);
       if (systemPrompt) runtime.setSystemPrompt(systemPrompt);
+      runtime.setCcPreset(currentForFinalize.ccPreset);
       runtime.setSessionIdentity(s.name, currentForFinalize.label, currentForFinalize.role);
       if (effectiveRequestedModel) runtime.setAgentId(effectiveRequestedModel);
       if (currentForFinalize.effort) runtime.setEffort(currentForFinalize.effort);
@@ -5921,6 +5918,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     // `MCP_MEMORY_SEARCH_SYSTEM_GUIDANCE` and outside the 300-char user
     // cap. See p2p audit 37bfbb85-430 N-A.
     systemPrompt: transportSystemPrompt,
+    ...(effectiveCcPreset ? { ccPreset: effectiveCcPreset } : {}),
     ...(transportSettings ? { settings: transportSettings } : {}),
     ...(dshLlmConfig ? { llm: dshLlmConfig } : {}),
     ...(piLlmConfig ? { piLlm: piLlmConfig } : {}),
@@ -7082,6 +7080,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
             expectedRuntimeEpoch: resourceRuntimeEpoch,
             description: opts.description,
             resolvedIdentity: launchResolved,
+            ...(launchPresetState.presetInitMessage ? { extraPartsAfterIdentity: [launchPresetState.presetInitMessage] } : {}),
           });
         } catch (error) {
           logger.warn({ err: error, session: name }, 'Initial session identity injection failed');

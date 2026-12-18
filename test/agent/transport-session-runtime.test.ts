@@ -2023,4 +2023,55 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
       clearProcessSharedMachineAuthoritiesForTests();
     }
   });
+
+  it('injects BYOK OCU web-search guidance into assembled sessionSystemText when ccPreset is active and drops it when cleared', async () => {
+    const { BYOK_OCU_WEB_SEARCH_GUIDANCE } = await import('../../shared/cc-presets.js');
+    const provider = makeProvider();
+    provider.refreshSessionSystemText = vi.fn();
+    let complete: ((id: string, message: AgentMessage) => void) | undefined;
+    provider.onComplete = (cb) => { complete = cb; return () => undefined; };
+    const runtime = new TransportSessionRuntime(provider, 'deck_byok_search_test');
+    try {
+      await runtime.initialize({
+        sessionKey: 'deck_byok_search_test',
+        sessionName: 'deck_byok_search_test',
+        ccPreset: 'MiniMax',
+      });
+      runtime.send('check web', 'cmd-byok-1');
+      await waitForProviderSend(provider);
+      const firstPayload = vi.mocked(provider.send).mock.calls[0][1] as { sessionSystemText?: string };
+      expect(firstPayload.sessionSystemText).toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
+      complete?.('provider-session-1', {
+        id: 'done-1',
+        sessionId: 'provider-session-1',
+        kind: 'text',
+        role: 'assistant',
+        content: 'ok',
+        timestamp: Date.now(),
+        status: 'complete',
+      });
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
+
+      // Clearing ccPreset stops injecting the guidance and refreshes provider system text.
+      vi.mocked(provider.send).mockClear();
+      runtime.setCcPreset(null);
+      expect(provider.refreshSessionSystemText).toHaveBeenCalledWith('provider-session-1');
+      runtime.send('native turn', 'cmd-byok-2');
+      await waitForProviderSend(provider);
+      const secondPayload = vi.mocked(provider.send).mock.calls[0][1] as { sessionSystemText?: string };
+      expect(secondPayload.sessionSystemText ?? '').not.toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
+      complete?.('provider-session-1', {
+        id: 'done-2',
+        sessionId: 'provider-session-1',
+        kind: 'text',
+        role: 'assistant',
+        content: 'ok',
+        timestamp: Date.now(),
+        status: 'complete',
+      });
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
+    } finally {
+      await runtime.kill();
+    }
+  });
 });

@@ -1,5 +1,6 @@
 import { mergeProcessEnv } from '../../shared/hook-session-credential.js';
 import {
+  appendByokOcuWebSearchGuidance,
   isCodexCompatibleCcPreset,
   mergeCcPresetModelIds,
   sanitizeCcPresetHttpHeaders,
@@ -49,8 +50,9 @@ export async function resolveProcessPresetLaunchState(opts: {
     ccPresets.syncSessionContextWindow?.(opts.previousCcSessionId, undefined);
   }
   const explicitModel = opts.requestedModel?.trim() || undefined;
-  if (opts.ccPreset && (opts.agentType === 'claude-code' || opts.agentType === 'codex')) {
-    const preset = await ccPresets.getPreset(opts.ccPreset);
+  const trimmedCcPreset = opts.ccPreset?.trim() || undefined;
+  if (trimmedCcPreset && (opts.agentType === 'claude-code' || opts.agentType === 'codex')) {
+    const preset = await ccPresets.getPreset(trimmedCcPreset);
     if (opts.agentType === 'codex' && preset && !isCodexCompatibleCcPreset(preset)) {
       throw new ccPresets.CodexUnsupportedPresetProtocolError(preset.name);
     }
@@ -60,8 +62,8 @@ export async function resolveProcessPresetLaunchState(opts: {
           : (explicitModel ?? ccPresets.getPresetEffectiveModel?.(preset)))
       : explicitModel;
     const env = resolvedModel
-      ? await ccPresets.resolvePresetEnv(opts.ccPreset, opts.ccSessionId, resolvedModel, { syncContextWindow: shouldSyncContextWindow })
-      : await ccPresets.resolvePresetEnv(opts.ccPreset, opts.ccSessionId, undefined, { syncContextWindow: shouldSyncContextWindow });
+      ? await ccPresets.resolvePresetEnv(trimmedCcPreset, opts.ccSessionId, resolvedModel, { syncContextWindow: shouldSyncContextWindow })
+      : await ccPresets.resolvePresetEnv(trimmedCcPreset, opts.ccSessionId, undefined, { syncContextWindow: shouldSyncContextWindow });
     const availableCodexModels = (opts.agentType === 'codex' && preset && typeof ccPresets.getPresetAvailableModelIds === 'function')
       ? ccPresets.getPresetAvailableModelIds(preset)
       : undefined;
@@ -114,9 +116,10 @@ export async function resolveProcessPresetLaunchState(opts: {
           defaultSupportsSearchTool: Boolean(codexProxyUpstream),
         })
       : undefined;
-    const presetInitMessage = preset && typeof ccPresets.getPresetInitMessage === 'function'
+    const rawPresetInitMessage = preset && typeof ccPresets.getPresetInitMessage === 'function'
       ? ccPresets.getPresetInitMessage(preset)
       : undefined;
+    const presetInitMessage = appendByokOcuWebSearchGuidance(rawPresetInitMessage);
     if (shouldSyncContextWindow) {
       ccPresets.syncSessionContextWindow?.(opts.ccSessionId, preset?.contextWindow);
     }
