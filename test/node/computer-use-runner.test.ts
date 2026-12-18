@@ -3703,6 +3703,9 @@ done
     };
 
     const imgBase = makePngBase64(16, 16, () => [20, 20, 20]);
+    const imgWideSame = makePngBase64(32, 16, () => [20, 20, 20]);
+    const imgWideRegionChanged = makePngBase64(32, 16, (x, y) => (x >= 1 && x < 9 && y >= 1 && y < 9 ? [240, 240, 240] : [20, 20, 20]));
+    const imgNarrow = makePngBase64(8, 16, () => [20, 20, 20]);
     const imgRightHalfChanged = makePngBase64(16, 16, (x) => (x >= 8 ? [240, 240, 240] : [20, 20, 20]));
     const imgLeftSmallNoise = makePngBase64(16, 16, (x, y) => (x === 1 && y === 1 ? [25, 25, 25] : [20, 20, 20]));
     const imgLeftBigChange = makePngBase64(16, 16, (x, y) => (x < 4 && y < 4 ? [250, 250, 250] : [20, 20, 20]));
@@ -3711,10 +3714,16 @@ done
     const countFile = join(dir, 'count.txt');
     const modeFile = join(dir, 'mode.txt');
     const fBase = join(dir, 'base.b64');
+    const fWideSame = join(dir, 'wide_same.b64');
+    const fWideChanged = join(dir, 'wide_changed.b64');
+    const fNarrow = join(dir, 'narrow.b64');
     const fRight = join(dir, 'right.b64');
     const fNoise = join(dir, 'noise.b64');
     const fLeft = join(dir, 'left.b64');
     writeFileSync(fBase, imgBase);
+    writeFileSync(fWideSame, imgWideSame);
+    writeFileSync(fWideChanged, imgWideRegionChanged);
+    writeFileSync(fNarrow, imgNarrow);
     writeFileSync(fRight, imgRightHalfChanged);
     writeFileSync(fNoise, imgLeftSmallNoise);
     writeFileSync(fLeft, imgLeftBigChange);
@@ -3736,6 +3745,23 @@ while IFS= read -r line; do
       printf '%s' "$c" > "$COUNT_FILE"
       if [ "$mode" = "error" ]; then
         printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"screenshot_device_lost"}]}}\\n' "$id"
+      elif [ "$mode" = "slow_baseline" ]; then
+        sleep 1.2
+        b64=$(cat "${fBase}")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}}\\n' "$id" "$b64"
+      elif [ "$mode" = "late_change_on_2" ] && [ "$c" -ge 2 ]; then
+        sleep 0.45
+        b64=$(cat "${fRight}")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}}\\n' "$id" "$b64"
+      elif [ "$mode" = "wide_same_on_2" ] && [ "$c" -ge 2 ]; then
+        b64=$(cat "${fWideSame}")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}}\\n' "$id" "$b64"
+      elif [ "$mode" = "wide_changed_on_2" ] && [ "$c" -ge 2 ]; then
+        b64=$(cat "${fWideChanged}")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}}\\n' "$id" "$b64"
+      elif [ "$mode" = "narrow_on_2" ] && [ "$c" -ge 2 ]; then
+        b64=$(cat "${fNarrow}")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}}\\n' "$id" "$b64"
       elif [ "$mode" = "change_on_2" ] && [ "$c" -ge 2 ]; then
         b64=$(cat "${fRight}")
         printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}}\\n' "$id" "$b64"
@@ -3902,6 +3928,121 @@ done
       expect(abortRes.ok).toBe(false);
       expect(abortRes.error).toContain('aborted');
       expect(Date.now() - t0).toBeLessThan(1_500);
+
+      // 8. R2 P0 #2: slow baseline exceeding timeoutMs (with 30s outer timeout) times out promptly
+      await closeComputerUseRuntimeForProcessExit();
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'slow_baseline');
+      const tSlowBase = Date.now();
+      const slowBaseRes = await runComputerUseTool({
+        correlationId: 'corr_wait_slow_base',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 500, pollIntervalMs: 250 },
+        timeoutMs: 30_000,
+      });
+      expect(slowBaseRes.ok).toBe(false);
+      expect(slowBaseRes.timedOut).toBe(true);
+      expect(slowBaseRes.error).toBe('screenshot_timeout');
+      expect(Date.now() - tSlowBase).toBeLessThan(1_500);
+
+      // 9. R2 P0 #2: late changing frame past wait deadline is NOT accepted as changed:true
+      await closeComputerUseRuntimeForProcessExit();
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'late_change_on_2');
+      const tLate = Date.now();
+      const lateRes = await runComputerUseTool({
+        correlationId: 'corr_wait_late_frame',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 500, pollIntervalMs: 250, threshold: 0 },
+        timeoutMs: 30_000,
+      });
+      expect(lateRes.ok).toBe(true);
+      expect(lateRes.content.some((item) => item.type === 'image')).toBe(false);
+      expect(JSON.parse(lateRes.content[0]!.text!)).toMatchObject({
+        ok: true,
+        changed: false,
+        timedOut: true,
+        samples: 1,
+      });
+      expect(Date.now() - tLate).toBeLessThan(1_200);
+
+      // 10. R2 P0 #2: abort during slow in-flight capture exits promptly
+      await closeComputerUseRuntimeForProcessExit();
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'slow_baseline');
+      const acMid = new AbortController();
+      const midTimer = setTimeout(() => acMid.abort(), 150);
+      const tMid = Date.now();
+      const midAbortRes = await runComputerUseTool({
+        correlationId: 'corr_wait_mid_abort',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 5_000, pollIntervalMs: 250 },
+        timeoutMs: 30_000,
+      }, { signal: acMid.signal });
+      clearTimeout(midTimer);
+      expect(midAbortRes.ok).toBe(false);
+      expect(midAbortRes.error).toContain('aborted');
+      expect(Date.now() - tMid).toBeLessThan(1_000);
+
+      // 11. R2 P0 #3: region ignores full-frame resize when region pixels match, detects content change, rejects shrink OOB, and full-frame resize still triggers without region
+      await closeComputerUseRuntimeForProcessExit();
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'wide_same_on_2');
+      const wideSameRegion = await runComputerUseTool({
+        correlationId: 'corr_wait_wide_same_region',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 650, pollIntervalMs: 250, threshold: 0.02, region: { x: 1, y: 1, width: 8, height: 8 } },
+        timeoutMs: 5_000,
+      });
+      expect(wideSameRegion.ok, wideSameRegion.error).toBe(true);
+      expect(JSON.parse(wideSameRegion.content[0]!.text!)).toMatchObject({
+        ok: true,
+        changed: false,
+        timedOut: true,
+        diffRatio: 0,
+      });
+
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'wide_changed_on_2');
+      const wideChangedRegion = await runComputerUseTool({
+        correlationId: 'corr_wait_wide_changed_region',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 2_000, pollIntervalMs: 250, threshold: 0.02, region: { x: 1, y: 1, width: 8, height: 8 } },
+        timeoutMs: 5_000,
+      });
+      expect(wideChangedRegion.ok, wideChangedRegion.error).toBe(true);
+      expect(JSON.parse(wideChangedRegion.content[0]!.text!)).toMatchObject({
+        ok: true,
+        changed: true,
+        timedOut: false,
+      });
+
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'narrow_on_2');
+      const shrinkOob = await runComputerUseTool({
+        correlationId: 'corr_wait_shrink_oob',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 2_000, pollIntervalMs: 250, threshold: 0.02, region: { x: 1, y: 1, width: 8, height: 8 } },
+        timeoutMs: 5_000,
+      });
+      expect(shrinkOob.ok).toBe(false);
+      expect(shrinkOob.error).toBe('region_out_of_bounds');
+
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'wide_same_on_2');
+      const fullResize = await runComputerUseTool({
+        correlationId: 'corr_wait_full_resize',
+        tool: 'wait_for_screen_change',
+        arguments: { timeoutMs: 2_000, pollIntervalMs: 250, threshold: 0.02 },
+        timeoutMs: 5_000,
+      });
+      expect(fullResize.ok, fullResize.error).toBe(true);
+      expect(JSON.parse(fullResize.content[0]!.text!)).toMatchObject({
+        ok: true,
+        changed: true,
+        timedOut: false,
+        diffRatio: 1,
+      });
     } finally {
       await closeComputerUseRuntimeForProcessExit();
       if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;

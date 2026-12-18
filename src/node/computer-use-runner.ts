@@ -5234,7 +5234,7 @@ type DecodedScreenPixels = {
 
 type ScreenFrameSample =
   | { kind: 'raw'; hash: string }
-  | { kind: 'grid'; hash: string; width: number; height: number; samples: Uint8Array };
+  | { kind: 'grid'; hash: string; sampleWidth: number; sampleHeight: number; samples: Uint8Array };
 
 function sha256Hex(buf: Uint8Array): string {
   return createHash('sha256').update(buf).digest('hex');
@@ -5408,7 +5408,7 @@ async function sampleScreenFrame(
   }
   return {
     ok: true,
-    sample: { kind: 'grid', hash: sha256Hex(samples), width, height, samples },
+    sample: { kind: 'grid', hash: sha256Hex(samples), sampleWidth: rw, sampleHeight: rh, samples },
   };
 }
 
@@ -5421,8 +5421,8 @@ function diffScreenSamples(
     const same = baseline.hash === current.hash;
     return { changed: !same, diffRatio: same ? 0 : 1 };
   }
-  if (baseline.width !== current.width
-    || baseline.height !== current.height
+  if (baseline.sampleWidth !== current.sampleWidth
+    || baseline.sampleHeight !== current.sampleHeight
     || baseline.samples.length !== current.samples.length) {
     return { changed: true, diffRatio: 1 };
   }
@@ -5490,35 +5490,77 @@ async function runWaitForScreenChangeTool(
 
   const captureOnce = async (): Promise<
     | { ok: true; bytes: Buffer; imageItem: ComputerUseContentItem }
-    | { ok: false; result: ComputerUseResult }
+    | { ok: false; kind: 'deadline' }
+    | { ok: false; kind: 'cancelled' | 'error'; result: ComputerUseResult }
   > => {
-    const remMs = requestDeadlineMs - Date.now();
-    if (remMs <= 0) {
+    if (signal?.aborted) {
+      const normalized = normalizeError('aborted', request.tool);
       return {
         ok: false,
+        kind: 'cancelled',
         result: {
           correlationId: request.correlationId,
           ok: false,
           tool: request.tool,
           content: [],
           durationMs: Date.now() - started,
-          error: 'screenshot_timeout',
-          timedOut: true,
+          error: normalized.error,
+          ...(normalized.truncated ? { truncated: true } : {}),
         },
       };
     }
-    const shot = await runComputerUseTool(
-      {
-        ...request,
-        tool: 'screenshot',
-        arguments: captureArgs,
-        timeoutMs: Math.max(COMPUTER_USE_MIN_TIMEOUT_MS, remMs),
-      },
-      { signal },
-    );
+    const remMs = waitDeadlineMs - Date.now();
+    if (remMs <= 0) {
+      return { ok: false, kind: 'deadline' };
+    }
+    const capController = new AbortController();
+    let deadlineFired = false;
+    const onParentAbort = () => capController.abort();
+    signal?.addEventListener('abort', onParentAbort, { once: true });
+    const deadlineTimer = setTimeout(() => {
+      deadlineFired = true;
+      capController.abort();
+    }, remMs);
+    deadlineTimer.unref?.();
+
+    let shot: ComputerUseResult;
+    try {
+      shot = await runComputerUseTool(
+        {
+          ...request,
+          tool: 'screenshot',
+          arguments: captureArgs,
+          timeoutMs: Math.max(COMPUTER_USE_MIN_TIMEOUT_MS, Math.min(requestDeadlineMs - Date.now(), remMs)),
+        },
+        { signal: capController.signal },
+      );
+    } finally {
+      clearTimeout(deadlineTimer);
+      signal?.removeEventListener('abort', onParentAbort);
+    }
+    if (signal?.aborted) {
+      const normalized = normalizeError('aborted', request.tool);
+      return {
+        ok: false,
+        kind: 'cancelled',
+        result: {
+          correlationId: request.correlationId,
+          ok: false,
+          tool: request.tool,
+          content: [],
+          durationMs: Date.now() - started,
+          error: normalized.error,
+          ...(normalized.truncated ? { truncated: true } : {}),
+        },
+      };
+    }
+    if (deadlineFired || Date.now() >= waitDeadlineMs) {
+      return { ok: false, kind: 'deadline' };
+    }
     if (!shot.ok) {
       return {
         ok: false,
+        kind: 'error',
         result: {
           correlationId: request.correlationId,
           ok: false,
@@ -5535,6 +5577,7 @@ async function runWaitForScreenChangeTool(
     if (!imageItem || imageItem.type !== 'image' || !imageItem.data) {
       return {
         ok: false,
+        kind: 'error',
         result: {
           correlationId: request.correlationId,
           ok: false,
@@ -5553,8 +5596,33 @@ async function runWaitForScreenChangeTool(
   };
 
   const baselineCap = await captureOnce();
-  if (!baselineCap.ok) return baselineCap.result;
+  if (!baselineCap.ok) {
+    if (baselineCap.kind === 'deadline') {
+      return {
+        correlationId: request.correlationId,
+        ok: false,
+        tool: request.tool,
+        content: [],
+        durationMs: Date.now() - started,
+        error: 'screenshot_timeout',
+        timedOut: true,
+      };
+    }
+    return baselineCap.result;
+  }
   const baselineSampled = await sampleScreenFrame(baselineCap.bytes, region, threshold);
+  if (signal?.aborted) {
+    const normalized = normalizeError('aborted', request.tool);
+    return {
+      correlationId: request.correlationId,
+      ok: false,
+      tool: request.tool,
+      content: [],
+      durationMs: Date.now() - started,
+      error: normalized.error,
+      ...(normalized.truncated ? { truncated: true } : {}),
+    };
+  }
   if (!baselineSampled.ok) {
     return {
       correlationId: request.correlationId,
@@ -5563,6 +5631,17 @@ async function runWaitForScreenChangeTool(
       content: [],
       durationMs: Date.now() - started,
       error: baselineSampled.error,
+    };
+  }
+  if (Date.now() >= waitDeadlineMs) {
+    return {
+      correlationId: request.correlationId,
+      ok: false,
+      tool: request.tool,
+      content: [],
+      durationMs: Date.now() - started,
+      error: 'screenshot_timeout',
+      timedOut: true,
     };
   }
 
@@ -5611,8 +5690,30 @@ async function runWaitForScreenChangeTool(
       break;
     }
     const nextCap = await captureOnce();
-    if (!nextCap.ok) return nextCap.result;
+    if (!nextCap.ok) {
+      if (nextCap.kind === 'deadline') {
+        timedOut = true;
+        break;
+      }
+      return nextCap.result;
+    }
     const nextSampled = await sampleScreenFrame(nextCap.bytes, region, threshold);
+    if (signal?.aborted) {
+      const normalized = normalizeError('aborted', request.tool);
+      return {
+        correlationId: request.correlationId,
+        ok: false,
+        tool: request.tool,
+        content: [],
+        durationMs: Date.now() - started,
+        error: normalized.error,
+        ...(normalized.truncated ? { truncated: true } : {}),
+      };
+    }
+    if (Date.now() >= waitDeadlineMs) {
+      timedOut = true;
+      break;
+    }
     if (!nextSampled.ok) {
       return {
         correlationId: request.correlationId,
