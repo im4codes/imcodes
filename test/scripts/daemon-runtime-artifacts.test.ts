@@ -1484,6 +1484,76 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
     expect(probeOut.errMsg).toContain('@microsoft/copilot-sdk-');
   });
 
+  it('never follows or mutates symlinked source packages during pruneStagedNodeModulesForTarget', () => {
+    const work = tempDir('imcodes-dr-symlink-guard-');
+    const sourceNm = join(work, 'source-nm');
+    const stagedNm = join(work, 'staged-nm');
+    mkdirSync(stagedNm, { recursive: true });
+
+    const writeSource = (rel: string, content = 'orig') => {
+      const abs = join(sourceNm, ...rel.split('/'));
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content);
+      return abs;
+    };
+
+    const onnxPkg = writeSource(
+      'onnxruntime-node/package.json',
+      JSON.stringify({ name: 'onnxruntime-node', scripts: { postinstall: 'node original.js' } }),
+    );
+    const onnxMeta = writeSource(
+      'onnxruntime-node/script/install-metadata.js',
+      "export default { 'linux/x64': ['cuda12'] };",
+    );
+    const onnxDarwin = writeSource('onnxruntime-node/bin/napi-v3/darwin/arm64/onnxruntime_binding.node', 'darwin-onnx');
+    const onnxCuda = writeSource('onnxruntime-node/bin/napi-v3/linux/x64/libonnxruntime_providers_cuda.so', 'cuda-ep');
+    const ortWasm = writeSource('onnxruntime-web/dist/ort-wasm.wasm', 'wasm');
+    const nodePtyDarwin = writeSource('node-pty/prebuilds/darwin-arm64/pty.node', 'darwin-pty');
+    const transformersCache = writeSource('@huggingface/transformers/.cache/model.onnx', 'cache');
+    const imgForeign = writeSource('@img/sharp-darwin-arm64/sharp.node', 'darwin-sharp');
+    const bunPtyForeign = writeSource('bun-pty/rust-pty/target/release/librust_pty.dylib', 'darwin-bun');
+    const nestedClaudePkg = writeSource(
+      '@anthropic-ai/claude-agent-sdk/package.json',
+      JSON.stringify({
+        name: '@anthropic-ai/claude-agent-sdk',
+        optionalDependencies: { '@anthropic-ai/claude-agent-sdk-darwin-arm64': '0.3.330' },
+      }),
+    );
+
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    for (const pkg of ['onnxruntime-node', 'onnxruntime-web', 'node-pty', 'bun-pty']) {
+      symlinkSync(join(sourceNm, pkg), join(stagedNm, pkg), linkType);
+    }
+    mkdirSync(join(stagedNm, '@huggingface'), { recursive: true });
+    symlinkSync(join(sourceNm, '@huggingface', 'transformers'), join(stagedNm, '@huggingface', 'transformers'), linkType);
+    mkdirSync(join(stagedNm, '@img'), { recursive: true });
+    symlinkSync(join(sourceNm, '@img', 'sharp-darwin-arm64'), join(stagedNm, '@img', 'sharp-darwin-arm64'), linkType);
+    mkdirSync(join(stagedNm, '@anthropic-ai'), { recursive: true });
+    symlinkSync(
+      join(sourceNm, '@anthropic-ai', 'claude-agent-sdk'),
+      join(stagedNm, '@anthropic-ai', 'claude-agent-sdk'),
+      linkType,
+    );
+
+    pruneStagedNodeModulesForTarget(stagedNm, parseDaemonRuntimeTarget('linux-x64'), {
+      hostOs: 'linux',
+      hostArch: 'x64',
+    });
+
+    expect(JSON.parse(readFileSync(onnxPkg, 'utf8')).scripts.postinstall).toBe('node original.js');
+    expect(readFileSync(onnxMeta, 'utf8')).toContain("'cuda12'");
+    expect(existsSync(onnxDarwin)).toBe(true);
+    expect(existsSync(onnxCuda)).toBe(true);
+    expect(existsSync(ortWasm)).toBe(true);
+    expect(existsSync(nodePtyDarwin)).toBe(true);
+    expect(existsSync(transformersCache)).toBe(true);
+    expect(existsSync(imgForeign)).toBe(true);
+    expect(existsSync(bunPtyForeign)).toBe(true);
+    expect(JSON.parse(readFileSync(nestedClaudePkg, 'utf8')).optionalDependencies).toEqual({
+      '@anthropic-ai/claude-agent-sdk-darwin-arm64': '0.3.330',
+    });
+  });
+
   it('boots real staged daemon dist, probes agent availability, and calls provider-registry without native Claude/Copilot platform subpackages', async () => {
     const distLifecyclePath = join(process.cwd(), 'dist', 'src', 'daemon', 'lifecycle.js');
     if (!existsSync(distLifecyclePath)) {
@@ -1506,7 +1576,11 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
     cpSync(join(process.cwd(), 'config'), join(stagedPkg, 'config'), { recursive: true, dereference: true });
 
     const repoNm = join(process.cwd(), 'node_modules');
-    // Real-copy the JS SDK packages + direct deps so module resolution cannot climb into repo platform subpackages.
+    const onnxPkgPath = join(repoNm, 'onnxruntime-node', 'package.json');
+    const onnxPkgBefore = existsSync(onnxPkgPath) ? readFileSync(onnxPkgPath, 'utf8') : null;
+
+    // Real-copy only the JS SDK packages so module resolution stays isolated from repo platform subpackages;
+    // keep lightweight symlinks for unrelated deps without running full prune across symlinked sources.
     mkdirSync(join(stagedNm, '@anthropic-ai'), { recursive: true });
     mkdirSync(join(stagedNm, '@microsoft'), { recursive: true });
     for (const [scope, pkgs] of [
@@ -1604,6 +1678,9 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
     expect(parsed.copilotAvail).toMatchObject({ installed: false, reason: 'Copilot CLI/runtime not found' });
     expect(parsed.claudeErr).toBeTruthy();
     expect(parsed.copilotErr).toContain('@microsoft/copilot-sdk-');
+    if (onnxPkgBefore !== null) {
+      expect(readFileSync(onnxPkgPath, 'utf8')).toBe(onnxPkgBefore);
+    }
   }, 60_000);
 
   it('stages pruned symlink-free npm/npx with real POSIX wrappers, executes bin/npx --version, and passes verifyDaemonRuntimeArchive', async () => {

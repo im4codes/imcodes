@@ -460,8 +460,56 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
   const hostArch = options.hostArch ?? process.arch;
   let bytesRemoved = 0;
 
+  let nmStat;
+  try {
+    nmStat = lstatSync(nodeModulesDir);
+  } catch {
+    return { bytesRemoved: 0 };
+  }
+  if (nmStat.isSymbolicLink() || !nmStat.isDirectory()) {
+    return { bytesRemoved: 0 };
+  }
+  const nodeModulesReal = realpathSync(nodeModulesDir);
+  const nodeModulesRealPrefix = nodeModulesReal.endsWith(sep) ? nodeModulesReal : nodeModulesReal + sep;
+
+  const isRealPathContained = (realPath) => realPath === nodeModulesReal || realPath.startsWith(nodeModulesRealPrefix);
+
+  const isContainedRealDir = (absPath) => {
+    try {
+      const lst = lstatSync(absPath);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return false;
+      return isRealPathContained(realpathSync(absPath));
+    } catch {
+      return false;
+    }
+  };
+
+  const isContainedRealFile = (absPath) => {
+    try {
+      const lst = lstatSync(absPath);
+      if (lst.isSymbolicLink() || !lst.isFile()) return false;
+      return isRealPathContained(realpathSync(absPath));
+    } catch {
+      return false;
+    }
+  };
+
   const measureAndRemove = (absPath) => {
-    if (!existsSync(absPath)) return;
+    let rootLst;
+    try {
+      rootLst = lstatSync(absPath);
+    } catch {
+      return;
+    }
+    // Never follow or traverse symlinks whose parent directory resolved outside `nodeModulesDir`.
+    if (!isContainedRealDir(dirname(absPath))) return;
+    if (rootLst.isSymbolicLink()) {
+      bytesRemoved += rootLst.size;
+      removeDirForceSync(absPath);
+      return;
+    }
+    if (!isRealPathContained(realpathSync(absPath))) return;
+
     const stack = [absPath];
     while (stack.length > 0) {
       const cur = stack.pop();
@@ -485,7 +533,7 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
     join(nodeModulesDir, '@img'),
     join(nodeModulesDir, '@huggingface', 'transformers', 'node_modules', '@img'),
   ]) {
-    if (!existsSync(imgRoot)) continue;
+    if (!isContainedRealDir(imgRoot)) continue;
     for (const entry of readdirSync(imgRoot)) {
       if (!allowedImg.has(entry)) measureAndRemove(join(imgRoot, entry));
     }
@@ -493,19 +541,22 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
 
   // 3. Prune onnxruntime-node to target OS/arch + CPU-only execution providers.
   const onnxRoot = join(nodeModulesDir, 'onnxruntime-node');
-  if (existsSync(onnxRoot)) {
+  if (isContainedRealDir(onnxRoot)) {
     const binRoot = join(onnxRoot, 'bin');
-    if (existsSync(binRoot)) {
+    if (isContainedRealDir(binRoot)) {
       for (const napiDir of readdirSync(binRoot).filter((name) => name.startsWith('napi-v'))) {
         const napiPath = join(binRoot, napiDir);
+        if (!isContainedRealDir(napiPath)) continue;
         for (const osEntry of readdirSync(napiPath)) {
           const osPath = join(napiPath, osEntry);
+          if (!isContainedRealDir(osPath)) continue;
           if (osEntry !== target.os) {
             measureAndRemove(osPath);
             continue;
           }
           for (const archEntry of readdirSync(osPath)) {
             const archPath = join(osPath, archEntry);
+            if (!isContainedRealDir(archPath)) continue;
             if (archEntry !== target.arch) {
               measureAndRemove(archPath);
               continue;
@@ -520,13 +571,13 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
       }
     }
     const installMetaPath = join(onnxRoot, 'script', 'install-metadata.js');
-    if (existsSync(installMetaPath)) {
+    if (isContainedRealFile(installMetaPath)) {
       const before = readFileSync(installMetaPath, 'utf8');
       const after = before.replace(/'linux\/x64':\s*\['cuda12'\]/g, "'linux/x64': []");
       if (before !== after) writeFileSync(installMetaPath, after);
     }
     const onnxPkgPath = join(onnxRoot, 'package.json');
-    if (existsSync(onnxPkgPath)) {
+    if (isContainedRealFile(onnxPkgPath)) {
       const pkg = JSON.parse(readFileSync(onnxPkgPath, 'utf8'));
       const noop = 'echo "imcodes: standalone daemon-runtime, install skipped"';
       let changed = false;
@@ -544,7 +595,7 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
 
   // 4. Trim onnxruntime-web browser payloads (daemon uses onnxruntime-node only).
   const ortWebDist = join(nodeModulesDir, 'onnxruntime-web', 'dist');
-  if (existsSync(ortWebDist)) {
+  if (isContainedRealDir(ortWebDist)) {
     for (const fileName of readdirSync(ortWebDist)) {
       if (
         fileName.endsWith('.wasm')
@@ -559,9 +610,9 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
 
   // 5. Prune node-pty foreign prebuilds (and mismatched host build dir if cross-targeting).
   const nodePtyRoot = join(nodeModulesDir, 'node-pty');
-  if (existsSync(nodePtyRoot)) {
+  if (isContainedRealDir(nodePtyRoot)) {
     const prebuildsDir = join(nodePtyRoot, 'prebuilds');
-    if (existsSync(prebuildsDir)) {
+    if (isContainedRealDir(prebuildsDir)) {
       for (const entry of readdirSync(prebuildsDir)) {
         if (entry !== target.target) measureAndRemove(join(prebuildsDir, entry));
       }
@@ -574,7 +625,7 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
   // 6. Prune bun-pty foreign native binaries in rust-pty/target/release.
   const bunPtyReleaseDir = join(nodeModulesDir, 'bun-pty', 'rust-pty', 'target', 'release');
   const allowedBunPtyBinaries = BUN_PTY_TARGET_BINARIES[target.target];
-  if (allowedBunPtyBinaries && existsSync(bunPtyReleaseDir)) {
+  if (allowedBunPtyBinaries && isContainedRealDir(bunPtyReleaseDir)) {
     for (const entry of readdirSync(bunPtyReleaseDir)) {
       if (/\.(?:dylib|so|dll)$/i.test(entry) && !allowedBunPtyBinaries.has(entry)) {
         measureAndRemove(join(bunPtyReleaseDir, entry));
@@ -587,9 +638,7 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
   const excludedBasePrefixes = DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES.map((base) => `${base}-`);
   const stripExcludedOptionalDepsFromPackageJson = (pkgDir) => {
     const pkgJsonPath = join(pkgDir, 'package.json');
-    if (!existsSync(pkgJsonPath)) return;
-    const pkgJsonStat = lstatSync(pkgJsonPath);
-    if (pkgJsonStat.isSymbolicLink() || !pkgJsonStat.isFile()) return;
+    if (!isContainedRealFile(pkgJsonPath)) return;
     const raw = readFileSync(pkgJsonPath, 'utf8');
     if (!excludedBasePrefixes.some((prefix) => raw.includes(prefix))) return;
     const pkg = JSON.parse(raw);
@@ -604,13 +653,10 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
   };
 
   const walkStagedNodeModules = (nmDir) => {
-    if (!existsSync(nmDir)) return;
-    const nmStat = lstatSync(nmDir);
-    if (nmStat.isSymbolicLink() || !nmStat.isDirectory()) return;
+    if (!isContainedRealDir(nmDir)) return;
 
     const visitPackageDir = (pkgName, pkgDir) => {
-      const lst = lstatSync(pkgDir);
-      if (lst.isSymbolicLink() || !lst.isDirectory()) return;
+      if (!isContainedRealDir(pkgDir)) return;
       if (isExcludedDaemonRuntimePlatformSdkPackage(pkgName)) {
         measureAndRemove(pkgDir);
         return;
@@ -622,8 +668,7 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
     for (const entry of readdirSync(nmDir)) {
       if (entry === '.bin' || entry === '.cache') continue;
       const entryPath = join(nmDir, entry);
-      const entryStat = lstatSync(entryPath);
-      if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) continue;
+      if (!isContainedRealDir(entryPath)) continue;
       if (entry.startsWith('@')) {
         for (const subEntry of readdirSync(entryPath)) {
           visitPackageDir(`${entry}/${subEntry}`, join(entryPath, subEntry));
