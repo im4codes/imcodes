@@ -1791,7 +1791,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     userId: string;
     endpoint: string;
     serverLoadGen: number;
-    authGen: number;
   } | null>(null);
   const [serverLoadInFlight, setServerLoadInFlight] = useState(false);
   const serverLoadRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -4893,7 +4892,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     const requestUserId = auth.userId;
     const requestEndpoint = getApiBaseUrl();
-    const requestAuthGen = authMutationGenerationRef.current;
     const requestServerLoadGen = serverLoadGenerationRef.current;
     if (options?.coalesceInFlight && !options?.isRetry) {
       const activeInFlight = serverLoadInFlightRef.current;
@@ -4902,7 +4900,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && activeInFlight.userId === requestUserId
         && activeInFlight.endpoint === requestEndpoint
         && activeInFlight.serverLoadGen === requestServerLoadGen
-        && activeInFlight.authGen === requestAuthGen
       ) {
         return activeInFlight.promise;
       }
@@ -4927,13 +4924,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       userId: string;
       endpoint: string;
       serverLoadGen: number;
-      authGen: number;
     };
     const isCurrentServerLoadRequest = () => {
       const currentAuth = authRef.current;
       return Boolean(
         serverLoadGenerationRef.current === requestServerLoadGen
-        && authMutationGenerationRef.current === requestAuthGen
         && currentAuth
         && currentAuth.userId === requestUserId
         && getApiBaseUrl() === requestEndpoint
@@ -4988,7 +4983,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               if (
                 !appMountedRef.current
                 || serverLoadGenerationRef.current !== requestServerLoadGen
-                || authMutationGenerationRef.current !== requestAuthGen
               ) {
                 return;
               }
@@ -5006,7 +5000,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (
           serverLoadInFlightRef.current === inFlightEntry
           && serverLoadGenerationRef.current === requestServerLoadGen
-          && authMutationGenerationRef.current === requestAuthGen
         ) {
           serverLoadInFlightRef.current = null;
           setServerLoadInFlight(false);
@@ -5022,7 +5015,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       userId: requestUserId,
       endpoint: requestEndpoint,
       serverLoadGen: requestServerLoadGen,
-      authGen: requestAuthGen,
     };
     serverLoadInFlightRef.current = inFlightEntry;
     return runLoad;
