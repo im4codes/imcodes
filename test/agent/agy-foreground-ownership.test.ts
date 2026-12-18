@@ -1834,4 +1834,47 @@ describe('AG captured native foreground ownership', () => {
     expect(recovered?.content).toBe('G2 FINAL FLUSH ANSWER');
     validOwner.releaseTurn();
   });
+
+  it('skips onDeadlineFlush on early SYSTEM_ERROR and preserves SYSTEM_ERROR observed during onDeadlineFlush', async () => {
+    // 1. Early SYSTEM_ERROR wakes output(gen, onDeadlineFlush) immediately without calling onDeadlineFlush.
+    const earlyOwner = new AgyForegroundOwnership(5_000);
+    earlyOwner.beginTurn();
+    earlyOwner.register(1, 'continue work');
+    earlyOwner.observe(row(10, 'USER_INPUT', '<USER_REQUEST>continue work</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    earlyOwner.settle(1);
+    let earlyFlushes = 0;
+    const startedAt = Date.now();
+    const earlyPromise = earlyOwner.output(1, async () => { earlyFlushes += 1; });
+    setTimeout(() => {
+      earlyOwner.observe(
+        { step_index: 11, type: 'SYSTEM_ERROR', status: 'ERROR', content: '5-hour third-party usage limit reached. Resets in 1h23m31s.' },
+        200,
+      );
+    }, 10);
+    await expect(earlyPromise).resolves.toBeUndefined();
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(earlyFlushes).toBe(0);
+    expect(earlyOwner.getTerminalError(1)?.content).toContain('5-hour third-party usage limit reached');
+    earlyOwner.releaseTurn();
+
+    // 2. SYSTEM_ERROR read during onDeadlineFlush returns undefined and stays readable via getTerminalError, even if a tool call was observed in the same flush.
+    const flushOwner = new AgyForegroundOwnership(20);
+    flushOwner.beginTurn();
+    flushOwner.register(1, 'run check');
+    flushOwner.observe(row(20, 'USER_INPUT', '<USER_REQUEST>run check</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    flushOwner.settle(1);
+    let flushes = 0;
+    const flushOut = await flushOwner.output(1, async () => {
+      flushes += 1;
+      flushOwner.observe({ ...row(21, 'PLANNER_RESPONSE', ''), tool_calls: [{ name: 'run_command' }] }, 150);
+      flushOwner.observe(
+        { step_index: 22, type: 'SYSTEM_ERROR', status: 'ERROR', content: '429 rate limit exceeded during tool loop' },
+        200,
+      );
+    });
+    expect(flushes).toBe(1);
+    expect(flushOut).toBeUndefined();
+    expect(flushOwner.getTerminalError(1)?.content).toContain('429 rate limit exceeded');
+    flushOwner.releaseTurn();
+  });
 });
