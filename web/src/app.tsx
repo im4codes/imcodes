@@ -1498,6 +1498,7 @@ interface HandleOpenSharedEntryOptions {
   workspaceReqSeq?: number;
   pendingNavSeq?: number;
   dismissOverlaysOnOpen?: boolean;
+  dismissOverlayEpoch?: number;
 }
 
 interface SharedOpenIntent {
@@ -1511,7 +1512,7 @@ interface SharedOpenIntent {
   openSubSessionLayout?: 'normal' | 'maximized';
   source: 'ui' | 'external' | 'startup';
   preserveAggregateView?: boolean;
-  dismissOverlaysOnOpen?: boolean;
+  dismissOverlayEpoch?: number;
 }
 
 type SharedOpenResultStatus = 'opened' | 'superseded' | 'denied' | 'duplicate';
@@ -6757,8 +6758,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const lastKnownSidebarScopeByServerRef = useRef<Map<string, { activeSession: string; projectDir: string }>>(new Map());
 
   // ── Settings / Admin ────────────────────────────────────────────────────────
-  const [showDownloadsModal, setShowDownloadsModal] = useState(false);
-  const [showSettingsPage, setShowSettingsPage] = useState(false);
+  const [showDownloadsModal, setShowDownloadsModalRaw] = useState(false);
+  const [showSettingsPage, setShowSettingsPageRaw] = useState(false);
   const [requestedDashboardTab, setRequestedDashboardTab] = useState<{ tab: DashboardTab; nonce: number } | null>(null);
   const requestedDashboardTabNonceRef = useRef(0);
   const [settingsFocusTarget, setSettingsFocusTarget] = useState<{
@@ -6766,13 +6767,41 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     projectKey?: VoiceHotwordProjectInput;
     token: number;
   } | null>(null);
-  const [showUsageSummaryPage, setShowUsageSummaryPage] = useState(false);
+  const [showUsageSummaryPage, setShowUsageSummaryPageRaw] = useState(false);
   const [showCronManager, setShowCronManager] = useState(false);
   const [showCcPresetManager, setShowCcPresetManager] = useState(false);
-  const [showAdminPage, setShowAdminPage] = useState(false);
-  const [showEnterpriseConsole, setShowEnterpriseConsole] = useState(false);
+  const [showAdminPage, setShowAdminPageRaw] = useState(false);
+  const [showEnterpriseConsole, setShowEnterpriseConsoleRaw] = useState(false);
   const showEnterpriseConsoleRef = useRef(showEnterpriseConsole);
   showEnterpriseConsoleRef.current = showEnterpriseConsole;
+  const appLevelOverlayEpochRef = useRef(0);
+  const openAppLevelOverlaysRef = useRef({
+    downloads: false,
+    settings: false,
+    usageSummary: false,
+    admin: false,
+    enterprise: false,
+  });
+  const hasOpenAppLevelOverlay = () => {
+    const o = openAppLevelOverlaysRef.current;
+    return o.downloads || o.settings || o.usageSummary || o.admin || o.enterprise;
+  };
+  const updateAppLevelOverlay = useCallback((
+    key: 'downloads' | 'settings' | 'usageSummary' | 'admin' | 'enterprise',
+    rawSetter: (next: boolean) => void,
+    next: boolean,
+  ) => {
+    openAppLevelOverlaysRef.current[key] = next;
+    if (next) {
+      appLevelOverlayEpochRef.current += 1;
+    }
+    rawSetter(next);
+  }, []);
+  const setShowDownloadsModal = useCallback((next: boolean) => updateAppLevelOverlay('downloads', setShowDownloadsModalRaw, next), [updateAppLevelOverlay]);
+  const setShowSettingsPage = useCallback((next: boolean) => updateAppLevelOverlay('settings', setShowSettingsPageRaw, next), [updateAppLevelOverlay]);
+  const setShowUsageSummaryPage = useCallback((next: boolean) => updateAppLevelOverlay('usageSummary', setShowUsageSummaryPageRaw, next), [updateAppLevelOverlay]);
+  const setShowAdminPage = useCallback((next: boolean) => updateAppLevelOverlay('admin', setShowAdminPageRaw, next), [updateAppLevelOverlay]);
+  const setShowEnterpriseConsole = useCallback((next: boolean) => updateAppLevelOverlay('enterprise', setShowEnterpriseConsoleRaw, next), [updateAppLevelOverlay]);
   const dismissAppLevelNavigationOverlays = useCallback(() => {
     setShowDownloadsModal(false);
     setShowSettingsPage(false);
@@ -6780,7 +6809,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowUsageSummaryPage(false);
     setShowAdminPage(false);
     setShowEnterpriseConsole(false);
-  }, []);
+  }, [setShowAdminPage, setShowDownloadsModal, setShowEnterpriseConsole, setShowSettingsPage, setShowUsageSummaryPage]);
   const openCcPresetManager = useCallback(() => setShowCcPresetManager(true), []);
   const [showSharedContextManagement, setShowSharedContextManagement] = useState(false);
   const [controlledNodesDeepLink, setControlledNodesDeepLink] = useState<{
@@ -10495,6 +10524,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const subSessionId = entry.target.kind === 'subsession' ? entry.target.subSessionId : undefined;
     const openSubSessionId = options?.openSubSessionId;
     const openSubSessionLayout = options?.openSubSessionLayout ?? 'normal';
+    const requestedOverlayEpoch = options?.dismissOverlayEpoch !== undefined
+      ? options.dismissOverlayEpoch
+      : (options?.dismissOverlaysOnOpen && hasOpenAppLevelOverlay()
+          ? appLevelOverlayEpochRef.current
+          : undefined);
 
     const currentIntent = sharedOpenIntentRef.current;
     if (
@@ -10507,8 +10541,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       && currentIntent.openSubSessionLayout === openSubSessionLayout
       && Boolean(currentIntent.preserveAggregateView) === Boolean(options?.preserveAggregateView)
     ) {
-      if (options?.dismissOverlaysOnOpen) {
-        currentIntent.dismissOverlaysOnOpen = true;
+      if (requestedOverlayEpoch !== undefined) {
+        currentIntent.dismissOverlayEpoch = requestedOverlayEpoch;
       }
       return 'duplicate';
     }
@@ -10535,8 +10569,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       openSubSessionLayout,
       source,
       preserveAggregateView: options?.preserveAggregateView,
-      dismissOverlaysOnOpen: Boolean(options?.dismissOverlaysOnOpen),
+      ...(requestedOverlayEpoch !== undefined ? { dismissOverlayEpoch: requestedOverlayEpoch } : {}),
     };
+    const getEffectiveDismissOverlayEpoch = (): number | undefined => (
+      sharedOpenIntentRef.current?.generation === openGeneration
+        ? sharedOpenIntentRef.current.dismissOverlayEpoch
+        : requestedOverlayEpoch
+    );
     if (
       options?.workspaceReqSeq !== undefined
       && workspaceOpenInFlightRef.current
@@ -10671,7 +10710,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
       selectedSharedEntryIdRef.current = entry.id;
       setSelectedSharedEntryId(entry.id);
-      if (options?.dismissOverlaysOnOpen || sharedOpenIntentRef.current?.dismissOverlaysOnOpen) {
+      const commitOverlayEpoch = getEffectiveDismissOverlayEpoch();
+      if (commitOverlayEpoch !== undefined && commitOverlayEpoch === appLevelOverlayEpochRef.current) {
         dismissAppLevelNavigationOverlays();
       }
       setManualDashboard(false);
@@ -10958,6 +10998,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           && !deniedSharedEntryIdsRef.current.has(fallbackBeforeServer.id),
         );
         if (canTryFallback && fallbackBeforeServer) {
+          const forwardOverlayEpoch = getEffectiveDismissOverlayEpoch();
           const nextAttempted = new Set(options?.attemptedEntryIds ?? []);
           nextAttempted.add(entry.id);
           return handleOpenSharedEntry(fallbackBeforeServer, {
@@ -10971,7 +11012,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             skipLeavePersist: Boolean(options?.skipLeavePersist || wasAggregateView),
             workspaceReqSeq: options?.workspaceReqSeq,
             ...(activeNavSeq !== undefined ? { pendingNavSeq: activeNavSeq } : {}),
-            ...(options?.dismissOverlaysOnOpen ? { dismissOverlaysOnOpen: true } : {}),
+            ...(forwardOverlayEpoch !== undefined ? { dismissOverlayEpoch: forwardOverlayEpoch } : {}),
           });
         }
         if (nonRetryableClientErr && options?.restoreFromHash) {
@@ -11056,6 +11097,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               toEntry: directSubRecovery,
               serverId: entry.serverId,
             });
+            const forwardOverlayEpoch = getEffectiveDismissOverlayEpoch();
             if (openGeneration === sharedOpenGenerationRef.current) {
               sharedOpenIntentRef.current = null;
               sharedOpenAbortRef.current = null;
@@ -11072,7 +11114,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               skipLeavePersist: Boolean(options?.skipLeavePersist || wasAggregateView),
               workspaceReqSeq: options?.workspaceReqSeq,
               ...(activeNavSeq !== undefined ? { pendingNavSeq: activeNavSeq } : {}),
-              ...(options?.dismissOverlaysOnOpen ? { dismissOverlaysOnOpen: true } : {}),
+              ...(forwardOverlayEpoch !== undefined ? { dismissOverlayEpoch: forwardOverlayEpoch } : {}),
             });
           }
           if (openGeneration === sharedOpenGenerationRef.current) {
@@ -11159,6 +11201,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               nextNavSeq = undefined;
             }
           }
+          const forwardOverlayEpoch = getEffectiveDismissOverlayEpoch();
           if (openGeneration === sharedOpenGenerationRef.current) {
             sharedOpenIntentRef.current = null;
             sharedOpenAbortRef.current = null;
@@ -11176,7 +11219,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             skipLeavePersist: Boolean(options?.skipLeavePersist || wasAggregateView),
             workspaceReqSeq: options?.workspaceReqSeq,
             ...(nextNavSeq !== undefined ? { pendingNavSeq: nextNavSeq } : {}),
-            ...(options?.dismissOverlaysOnOpen ? { dismissOverlaysOnOpen: true } : {}),
+            ...(forwardOverlayEpoch !== undefined ? { dismissOverlayEpoch: forwardOverlayEpoch } : {}),
           });
         }
         if (activeNavSeq !== undefined) {

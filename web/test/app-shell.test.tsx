@@ -6418,6 +6418,179 @@ describe('App shell', () => {
       aggRestoreView.unmount();
     }, 30_000);
 
+    it('preserves newly opened or re-opened Settings across late-settling async shared opens and forwards overlay epoch through coalescing and fallback', async () => {
+      const { ApiError } = await import('../src/api.js');
+      const sharedServerEntry = {
+        id: 'share-srv-late',
+        serverId: 'srv-shared',
+        serverName: 'Shared Server',
+        role: 'participant' as const,
+        status: 'active' as const,
+        targetLabel: 'Shared Server',
+        target: { kind: 'server' as const, serverId: 'srv-shared' },
+      };
+      const sharedMainFallbackEntry = {
+        id: 'share-main-fallback',
+        serverId: 'srv-shared',
+        serverName: 'Shared Server',
+        role: 'participant' as const,
+        status: 'active' as const,
+        targetLabel: 'Shared Beta',
+        target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+      };
+      const makeSharedResult = (entry: typeof sharedServerEntry | typeof sharedMainFallbackEntry) => ({
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target: entry.target,
+        coverage: {
+          effectiveRole: 'participant' as const,
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [entry.id],
+          primaryShareId: entry.id,
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_beta_brain', title: 'Shared Beta', state: 'running', agentType: 'claude-code' },
+        ],
+        subSessions: [],
+      });
+
+      // 1. Click shared server from normal server (Settings closed) -> open Settings mid-flight -> late open completes without closing Settings
+      seedLogin('srv-1');
+      discoverSharedEntriesMock.mockResolvedValue([sharedServerEntry]);
+      installApi();
+      let resolveLateOpen!: (value: ReturnType<typeof makeSharedResult>) => void;
+      openSharedEntryMock.mockImplementationOnce(() => new Promise((resolve) => {
+        resolveLateOpen = resolve;
+      }));
+
+      const { App } = await importApp();
+      const view = render(<App />);
+      await expectActive('deck_alpha_brain');
+      await screen.findByTestId('server-icon-srv-shared');
+
+      fireEvent.click(screen.getByTestId('server-icon-srv-shared'));
+      await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledTimes(1));
+
+      fireEvent.click(screen.getByText('server-settings'));
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+
+      await act(async () => {
+        resolveLateOpen(makeSharedResult(sharedServerEntry));
+        await Promise.resolve();
+      });
+      await expectActive('deck_beta_brain');
+      expect(screen.getByTestId('settings-page-overlay')).toBeTruthy();
+
+      // 2. Open Settings (epoch N) -> click shared server -> close and re-open Settings mid-flight (epoch N+1) -> late open keeps re-opened Settings open
+      fireEvent.click(screen.getByText('settings-back'));
+      await waitFor(() => expect(screen.queryByTestId('settings-page-overlay')).toBeNull());
+      fireEvent.click(screen.getByTestId('server-icon-srv-1'));
+      await expectActive('deck_alpha_brain');
+
+      fireEvent.click(screen.getByText('server-settings'));
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+
+      let resolveReopenRace!: (value: ReturnType<typeof makeSharedResult>) => void;
+      openSharedEntryMock.mockImplementationOnce(() => new Promise((resolve) => {
+        resolveReopenRace = resolve;
+      }));
+      fireEvent.click(screen.getByTestId('server-icon-srv-shared'));
+      await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledTimes(2));
+
+      fireEvent.click(screen.getByText('settings-back'));
+      await waitFor(() => expect(screen.queryByTestId('settings-page-overlay')).toBeNull());
+      fireEvent.click(screen.getByText('server-settings'));
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+
+      await act(async () => {
+        resolveReopenRace(makeSharedResult(sharedServerEntry));
+        await Promise.resolve();
+      });
+      await expectActive('deck_beta_brain');
+      expect(screen.getByTestId('settings-page-overlay')).toBeTruthy();
+      view.unmount();
+    }, 30_000);
+
+    it('forwards overlay dismissal epoch through coalesced explicit click into 404 fallback', async () => {
+      const { ApiError } = await import('../src/api.js');
+      const sharedServerEntry = {
+        id: 'share-srv-late',
+        serverId: 'srv-shared',
+        serverName: 'Shared Server',
+        role: 'participant' as const,
+        status: 'active' as const,
+        targetLabel: 'Shared Server',
+        target: { kind: 'server' as const, serverId: 'srv-shared' },
+      };
+      const sharedMainFallbackEntry = {
+        id: 'share-main-fallback',
+        serverId: 'srv-shared',
+        serverName: 'Shared Server',
+        role: 'participant' as const,
+        status: 'active' as const,
+        targetLabel: 'Shared Beta',
+        target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+      };
+      const makeSharedResult = (entry: typeof sharedServerEntry | typeof sharedMainFallbackEntry) => ({
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target: entry.target,
+        coverage: {
+          effectiveRole: 'participant' as const,
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [entry.id],
+          primaryShareId: entry.id,
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_beta_brain', title: 'Shared Beta', state: 'running', agentType: 'claude-code' },
+        ],
+        subSessions: [],
+      });
+
+      // Background external route open (no overlay intent) -> user opens Settings -> explicit click coalesces & upgrades intent -> 404 fallback still closes Settings
+      seedLogin('srv-1');
+      discoverSharedEntriesMock.mockResolvedValue([sharedMainFallbackEntry, sharedServerEntry]);
+      installApi();
+      let rejectPrimaryOpen!: (err: Error) => void;
+      openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string }) => {
+        if (target.kind === 'server') {
+          return new Promise((_, reject) => {
+            rejectPrimaryOpen = reject;
+          });
+        }
+        return makeSharedResult(sharedMainFallbackEntry);
+      });
+
+      const { App } = await importApp();
+      const viewFallback = render(<App />);
+      await expectActive('deck_alpha_brain');
+      await screen.findByTestId('server-icon-srv-shared');
+
+      // Start background external open without dismissOverlayEpoch
+      await act(async () => {
+        history.replaceState(null, '', '/#/srv-shared?shared=share-srv-late');
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledWith(sharedServerEntry.target));
+
+      // Open Settings and click the same shared server to coalesce & attach the active Settings overlay epoch
+      fireEvent.click(screen.getByText('server-settings'));
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('server-icon-srv-shared'));
+      expect(openSharedEntryMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        rejectPrimaryOpen(new ApiError(404, 'not_found'));
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledWith(sharedMainFallbackEntry.target));
+      await waitFor(() => expect(screen.queryByTestId('settings-page-overlay')).toBeNull());
+      await expectActive('deck_beta_brain');
+      viewFallback.unmount();
+    }, 30_000);
+
     it('defaults mobile server dropdown to Servers on every open and connects direct remote desktop nodes from the Remote tab', async () => {
       const originalUA = navigator.userAgent;
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
