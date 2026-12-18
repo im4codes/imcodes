@@ -1754,6 +1754,7 @@ export interface OpenCodeSqliteSessionSnapshot {
   table: 'session_v2' | 'session';
   timeUpdated: number;
   messageCount: number;
+  userMessageCount: number;
   latestMessageTime: number;
   hasCompletedAssistantTurn: boolean;
   hasFreeLimitError: boolean;
@@ -1826,6 +1827,7 @@ export async function inspectOpenCodeSqliteSessions(
           | undefined;
         if (rowV2) {
           let messageCount = 0;
+          let userMessageCount = 0;
           let latestMessageTime = 0;
           let hasCompletedAssistantTurn = false;
           let hasFreeLimitError = false;
@@ -1835,6 +1837,7 @@ export async function inspectOpenCodeSqliteSessions(
             ).all(sessionId) as Array<{ type?: unknown; time_created?: number; time_updated?: number; data?: unknown }>;
             messageCount = msgRows.length;
             for (const row of msgRows) {
+              if (row.type === 'user') userMessageCount += 1;
               const t = Number(row.time_updated ?? row.time_created ?? 0);
               if (t > latestMessageTime) latestMessageTime = t;
               const parsed = parseSqliteJsonRecord(row.data);
@@ -1859,6 +1862,7 @@ export async function inspectOpenCodeSqliteSessions(
             table: 'session_v2',
             timeUpdated: Number(rowV2.time_updated ?? rowV2.time_created ?? 0),
             messageCount,
+            userMessageCount,
             latestMessageTime,
             hasCompletedAssistantTurn,
             hasFreeLimitError,
@@ -1872,6 +1876,7 @@ export async function inspectOpenCodeSqliteSessions(
           | undefined;
         if (rowV1) {
           let messageCount = 0;
+          let userMessageCount = 0;
           let latestMessageTime = 0;
           let hasCompletedAssistantTurn = false;
           let hasFreeLimitError = false;
@@ -1885,6 +1890,7 @@ export async function inspectOpenCodeSqliteSessions(
               if (t > latestMessageTime) latestMessageTime = t;
               const parsed = parseSqliteJsonRecord(row.data);
               if (!parsed) continue;
+              if (parsed.role === 'user') userMessageCount += 1;
               if (isFreeLimitErrorRecord(parsed.error)) {
                 hasFreeLimitError = true;
               }
@@ -1902,6 +1908,7 @@ export async function inspectOpenCodeSqliteSessions(
             table: 'session',
             timeUpdated: Number(rowV1.time_updated ?? rowV1.time_created ?? 0),
             messageCount,
+            userMessageCount,
             latestMessageTime,
             hasCompletedAssistantTurn,
             hasFreeLimitError,

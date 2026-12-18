@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
 import { MuseCodeSdkProvider } from '../../src/agent/providers/muse-code-sdk.js';
 import {
+  DEFAULT_CLI_INSTALL_WAIT_MS,
   DEFAULT_FALLBACK_PROBE_TIMEOUT_MS,
   DEFAULT_PROBE_TIMEOUT_MS,
   WELCOME_FALLBACK_PROVIDER_ID,
@@ -896,6 +897,7 @@ describe('welcome-session-bootstrap', () => {
       env: {},
       probeTimeoutMs: 15,
       fallbackProbeTimeoutMs: 150,
+      cliInstallWaitMs: 0,
       listSessions: () => [],
       detectInstalledAgents: async () => ({
         'codex-sdk': { installed: false },
@@ -933,6 +935,7 @@ describe('welcome-session-bootstrap', () => {
       serverId: 'srv-bg-oc',
       allowInTest: true,
       env: {},
+      cliInstallWaitMs: 0,
       listSessions: () => [],
       detectInstalledAgents: async () => ({ 'opencode-sdk': { installed: false } }),
       installOpenCodeCli: installMock,
@@ -1015,6 +1018,7 @@ describe('welcome-session-bootstrap', () => {
       serverId: 'srv-interleave',
       allowInTest: true,
       env: {},
+      cliInstallWaitMs: 0,
       listSessions: () => createdSessions,
       detectInstalledAgents: async () => ({
         'codex-sdk': { installed: false },
@@ -1459,5 +1463,129 @@ describe('welcome-session-bootstrap', () => {
       else delete process.env.IMCODES_OPENCODE_TRANSPORT;
       resetOpenCodeCliCache();
     }
+  });
+
+  it('waits (bounded) for installOpenCodeCli before probing opencode-sdk when no primary SDK is available, and falls back only on timeout or failure', async () => {
+    expect(DEFAULT_CLI_INSTALL_WAIT_MS).toBe(45_000);
+
+    // 1) Install succeeds within wait window -> opencode-sdk is probed AFTER install completes & refreshOpenCodeTransport runs (never embedded first)
+    const waitDir = makeStateDir();
+    const events: string[] = [];
+    let cliInstalled = false;
+    let resolveBgWait!: () => void;
+    const bgWaitDone = new Promise<void>((resolve) => { resolveBgWait = resolve; });
+    const launchCliWelcome = vi.fn(async () => {
+      events.push(`launch:${cliInstalled ? 'cli' : 'embedded'}`);
+    });
+
+    const waitRes = await maybeBootstrapWelcomeSession({
+      stateDir: waitDir,
+      serverId: 'srv-wait-cli',
+      allowInTest: true,
+      env: {},
+      cliInstallWaitMs: 500,
+      listSessions: () => [],
+      detectInstalledAgents: async () => {
+        events.push(`detect:${cliInstalled ? 'cli' : 'embedded-only'}`);
+        return {
+          'codex-sdk': { installed: false },
+          'opencode-sdk': { installed: true },
+        };
+      },
+      hasOpenCodeCliBinary: async () => cliInstalled,
+      installOpenCodeCli: async () => {
+        events.push('install:start');
+        await new Promise((r) => setTimeout(r, 20));
+        cliInstalled = true;
+        events.push('install:done');
+        return { status: 'installed', path: '/home/u/.opencode/bin/opencode' };
+      },
+      refreshOpenCodeTransport: async () => {
+        events.push(`refreshTransport:${cliInstalled ? 'cli' : 'no-cli'}`);
+        return true;
+      },
+      ensureProviderConnected: async (id) => {
+        events.push(`probe:${id}:${cliInstalled ? 'cli' : 'embedded'}`);
+        return {
+          listModels: async () => ({
+            isAuthenticated: true,
+            models: [{ id: 'opencode/big-pickle', name: 'Big Pickle' }],
+          }),
+        };
+      },
+      launchSession: launchCliWelcome,
+      emitTimelineNotice: vi.fn(),
+      onBackgroundBootstrapResult: () => { resolveBgWait(); },
+    });
+
+    expect(waitRes).toMatchObject({
+      status: 'created',
+      agentType: 'opencode-sdk',
+      model: 'opencode/big-pickle',
+      fallbackUsed: true,
+    });
+    expect(events.slice(0, 6)).toEqual([
+      'detect:embedded-only',
+      'install:start',
+      'install:done',
+      'detect:cli',
+      'refreshTransport:cli',
+      'probe:opencode-sdk:cli',
+    ]);
+    expect(events).not.toContain('probe:opencode-sdk:embedded');
+    expect(events).not.toContain('launch:embedded');
+    expect(events).toContain('launch:cli');
+    await bgWaitDone;
+
+    // 2) Install times out beyond cliInstallWaitMs -> falls back softly without blocking forever
+    const timeoutDir = makeStateDir();
+    let releaseSlowInstall!: (v: { status: string; path?: string }) => void;
+    const slowInstallGate = new Promise<{ status: string; path?: string }>((resolve) => {
+      releaseSlowInstall = resolve;
+    });
+    let resolveTimeoutBg!: () => void;
+    const timeoutBgDone = new Promise<void>((resolve) => { resolveTimeoutBg = resolve; });
+    const timeoutEvents: string[] = [];
+    let slowInstalled = false;
+
+    const startedAt = Date.now();
+    const timeoutRes = await maybeBootstrapWelcomeSession({
+      stateDir: timeoutDir,
+      serverId: 'srv-wait-timeout',
+      allowInTest: true,
+      env: {},
+      cliInstallWaitMs: 25,
+      listSessions: () => [],
+      detectInstalledAgents: async () => ({
+        'codex-sdk': { installed: false },
+        'opencode-sdk': { installed: slowInstalled },
+      }),
+      hasOpenCodeCliBinary: async () => slowInstalled,
+      installOpenCodeCli: async () => await slowInstallGate,
+      ensureProviderConnected: async (id) => {
+        timeoutEvents.push(`probe:${id}:${slowInstalled ? 'cli' : 'embedded'}`);
+        return {
+          listModels: async () => ({
+            isAuthenticated: true,
+            models: [{ id: 'opencode/big-pickle', name: 'Big Pickle' }],
+          }),
+        };
+      },
+      launchSession: vi.fn(async () => {
+        timeoutEvents.push(`launch:${slowInstalled ? 'cli' : 'embedded'}`);
+      }),
+      emitTimelineNotice: vi.fn(),
+      onBackgroundBootstrapResult: () => { resolveTimeoutBg(); },
+    });
+
+    expect(Date.now() - startedAt).toBeLessThan(400);
+    expect(timeoutRes).toEqual({ status: 'no_available_sdk', backgroundInstallActive: true });
+    expect(timeoutEvents).toEqual([]);
+
+    // Once the slow install completes later, background task finishes creating Welcome on CLI
+    slowInstalled = true;
+    releaseSlowInstall({ status: 'installed', path: '/home/u/.opencode/bin/opencode' });
+    await timeoutBgDone;
+    expect(timeoutEvents).toEqual(['probe:opencode-sdk:cli', 'launch:cli']);
   });
 });

@@ -59,6 +59,7 @@ import {
   isLoopbackHostname,
   redactProviderError,
   redactSecretText,
+  resetOpenCodeCliCache,
   MIN_EMBEDDED_OPENCODE_NODE_MAJOR,
   parseNodeMajorVersion,
   resolveOpenCodeTransport,
@@ -67,6 +68,7 @@ import {
   type OpenCodeSqliteSessionSnapshot,
   type OpenCodeTransportResolution,
 } from './opencode-cli.js';
+import { WELCOME_SESSION_NAME } from '../../../shared/welcome-sdk-order.js';
 import {
   OpenCodeV1CliProvider,
   evaluateOpenCodePermissionGuard,
@@ -2562,6 +2564,8 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
   private embeddedFallbackConnectPromise: Promise<OpenCodeSdkProvider> | null = null;
   private v1ToEmbeddedFallbackPromise: Promise<ProviderModelList | null> | null = null;
   private v1AdmissionCount = 0;
+  private embeddedAdmissionCount = 0;
+  private transportRefreshPromise: Promise<boolean> | null = null;
   private readonly embeddedFallbackRoutes = new Set<string>();
   private delegateDisposers: Array<() => void> = [];
   private nativeAgentFenceResolver?: NativeAgentFenceResolver;
@@ -2660,19 +2664,43 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     await this.embeddedFallbackDelegate?.endSession(routeId).catch(() => {});
   }
 
-  private async shouldGraduateFreeLimitOnlyEmbeddedSession(resumeId: string): Promise<boolean> {
+  private async shouldGraduateEmbeddedSession(
+    resumeId: string,
+    options: { isWelcomeSession?: boolean; allowMissingWelcome?: boolean } = {},
+  ): Promise<boolean> {
     const embeddedCandidates = resolveOpenCodeEmbeddedDbCandidates(this.databasePath);
     const snapshot = await inspectOpenCodeSqliteSession(resumeId, embeddedCandidates);
-    return isRecoverableFreeLimitOnlyEmbeddedSession(snapshot);
+    if (!snapshot) {
+      return Boolean(options.allowMissingWelcome && options.isWelcomeSession);
+    }
+    if (isRecoverableFreeLimitOnlyEmbeddedSession(snapshot)) {
+      return true;
+    }
+    if (snapshot.messageCount === 0) {
+      return true;
+    }
+    if (snapshot.userMessageCount === 0 && (!snapshot.hasCompletedAssistantTurn || snapshot.hasFreeLimitError || options.isWelcomeSession)) {
+      return true;
+    }
+    if (options.isWelcomeSession && snapshot.userMessageCount <= 1 && (!snapshot.hasCompletedAssistantTurn || snapshot.hasFreeLimitError)) {
+      return true;
+    }
+    return false;
   }
 
-  private async shouldGraduateUnownedV2Session(resumeId: string): Promise<boolean> {
+  private async shouldGraduateUnownedV2Session(
+    resumeId: string,
+    options: { isWelcomeSession?: boolean } = {},
+  ): Promise<boolean> {
     const v1Candidates = resolveOpenCodeV1DbCandidates();
     if (v1Candidates.length > 0) {
       const v1Snapshots = await inspectOpenCodeSqliteSessions(resumeId, v1Candidates);
       if (v1Snapshots.length > 0) return false;
     }
-    return await this.shouldGraduateFreeLimitOnlyEmbeddedSession(resumeId);
+    return await this.shouldGraduateEmbeddedSession(resumeId, {
+      isWelcomeSession: options.isWelcomeSession,
+      allowMissingWelcome: false,
+    });
   }
 
   private async createFreshSessionOnActiveCli(config: SessionConfig): Promise<string> {
@@ -2807,12 +2835,77 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     return this.sessions.size > 0 || this.v1AdmissionCount > 0 || Boolean(v1?.hasActiveSessions());
   }
 
+  private isIdleNoCliEmbedded(): boolean {
+    return (
+      !this.cliEmbeddedFallback
+      && !this.v1Delegate
+      && Boolean(this.client && this.server)
+      && this.transportResolution?.mode === OPENCODE_TRANSPORT_MODES.EMBEDDED
+      && (this.transportResolution.reason === 'cli-not-found' || this.transportResolution.reason === 'no-cli')
+    );
+  }
+
+  private hasActiveNonEmbeddedSessions(): boolean {
+    return this.sessions.size > 0 || this.embeddedAdmissionCount > 0;
+  }
+
+  async refreshTransportIfCliInstalled(): Promise<boolean> {
+    if (this.transportRefreshPromise) {
+      return await this.transportRefreshPromise;
+    }
+    if (this.connectInFlight || !this.isIdleNoCliEmbedded() || this.hasActiveNonEmbeddedSessions()) {
+      return false;
+    }
+    if (evaluateOpenCodeTransportPolicy({ config: this.connectConfig }).kind !== 'cli_search') {
+      return false;
+    }
+    const task = (async (): Promise<boolean> => {
+      resetOpenCodeCliCache();
+      const nextResolution = await resolveOpenCodeTransport({
+        hookOverridden: openCodeSdkRuntimeHooks.start !== defaultOpenCodeSdkStart,
+        config: this.connectConfig,
+      });
+      if (
+        nextResolution.mode !== OPENCODE_TRANSPORT_MODES.V1_CLI
+        && nextResolution.mode !== OPENCODE_TRANSPORT_MODES.V2_CLI
+      ) {
+        return false;
+      }
+      if (this.connectInFlight || !this.isIdleNoCliEmbedded() || this.hasActiveNonEmbeddedSessions()) {
+        return false;
+      }
+      const savedConfig = { ...this.connectConfig };
+      logger.info(
+        { provider: this.id, targetMode: nextResolution.mode },
+        'OpenCode CLI detected after idle embedded connect; upgrading provider transport to CLI mode',
+      );
+      await this.disconnect();
+      await this.connect(savedConfig);
+      return (
+        this.transportResolution?.mode === OPENCODE_TRANSPORT_MODES.V1_CLI
+        || this.transportResolution?.mode === OPENCODE_TRANSPORT_MODES.V2_CLI
+      );
+    })();
+    this.transportRefreshPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (this.transportRefreshPromise === task) {
+        this.transportRefreshPromise = null;
+      }
+    }
+  }
+
   private async runWithStableTransportBoundary<T>(
     fn: (v1: OpenCodeV1CliProvider | null) => Promise<T>,
   ): Promise<T> {
     while (true) {
       if (this.v1ToEmbeddedFallbackPromise) {
         await this.v1ToEmbeddedFallbackPromise.catch(() => {});
+        continue;
+      }
+      if (this.transportRefreshPromise) {
+        await this.transportRefreshPromise.catch(() => {});
         continue;
       }
       const v1 = this.v1Delegate;
@@ -2824,7 +2917,12 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
           this.v1AdmissionCount = Math.max(0, this.v1AdmissionCount - 1);
         }
       }
-      return await fn(null);
+      this.embeddedAdmissionCount += 1;
+      try {
+        return await fn(null);
+      } finally {
+        this.embeddedAdmissionCount = Math.max(0, this.embeddedAdmissionCount - 1);
+      }
     }
   }
 
@@ -3112,10 +3210,14 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     ) > 0;
   }
 
-  createSession(config: SessionConfig): Promise<string> {
-    return this.runWithStableTransportBoundary(async (v1) => {
+  async createSession(config: SessionConfig): Promise<string> {
+    if (this.isIdleNoCliEmbedded() && !this.hasActiveNonEmbeddedSessions()) {
+      await this.refreshTransportIfCliInstalled().catch(() => false);
+    }
+    return await this.runWithStableTransportBoundary(async (v1) => {
       const routeId = config.bindExistingKey ?? config.sessionKey;
       const resumeId = safeString(config.resumeId);
+      const isWelcomeSession = config.sessionName === WELCOME_SESSION_NAME || routeId === WELCOME_SESSION_NAME;
       if (!config.skipCreate || config.fresh) {
         await this.clearEmbeddedFallbackRoute(routeId);
       }
@@ -3127,7 +3229,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
 
       // Centralized storage-owner validation for resumes BEFORE touching any incompatible runtime/store:
       // - compatible stores read directly from that store
-      // - embedded owner under CLI mode reuses embeddedFallbackDelegate (unless only failed with free-limit)
+      // - embedded owner under CLI mode reuses embeddedFallbackDelegate (unless empty/welcome-only/free-limit-only)
       // - v1-cli owner under v2-cli/embedded verifies the v1 source DB first and only updates owner after confirmed migration
       // - v2-cli owner under v1-cli or embedded fails explicitly with CLI recovery guidance without touching embedded DB
       if (config.skipCreate && resumeId) {
@@ -3135,12 +3237,12 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
           activeMode !== OPENCODE_TRANSPORT_MODES.EMBEDDED
           && (this.embeddedFallbackRoutes.has(routeId) || recordedOwner === 'embedded')
         ) {
-          if (isCliMode && await this.shouldGraduateFreeLimitOnlyEmbeddedSession(resumeId)) {
+          if (isCliMode && await this.shouldGraduateEmbeddedSession(resumeId, { isWelcomeSession, allowMissingWelcome: recordedOwner === 'embedded' })) {
             await this.clearEmbeddedFallbackRoute(routeId);
             if (recordedOwner === 'embedded') {
               logger.info(
                 { provider: this.id, routeId, resumeId, activeMode },
-                'Graduating free-limit-only embedded OpenCode session to active CLI runtime',
+                'Graduating embedded OpenCode session to active CLI runtime',
               );
               return await this.createFreshSessionOnActiveCli(config);
             }
@@ -3194,11 +3296,11 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
             throw providerError(PROVIDER_ERROR_CODES.SESSION_NOT_FOUND, `OpenCode session was not found during restore: ${resumeId}`, false);
           }
           if (resolvedOwner === 'embedded') {
-            if (isCliMode && await this.shouldGraduateFreeLimitOnlyEmbeddedSession(resumeId)) {
+            if (isCliMode && await this.shouldGraduateEmbeddedSession(resumeId, { isWelcomeSession, allowMissingWelcome: recordedOwner === 'embedded' })) {
               await this.clearEmbeddedFallbackRoute(routeId);
               logger.info(
                 { provider: this.id, routeId, resumeId, activeMode },
-                'Graduating unowned free-limit-only embedded OpenCode session to v1 CLI runtime',
+                'Graduating unowned embedded OpenCode session to v1 CLI runtime',
               );
               return await this.createFreshSessionOnActiveCli(config);
             }
@@ -3298,7 +3400,8 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
             try {
               info = await sessionRuntime.client.sessions.get({ sessionID: resumeId });
             } catch (getError) {
-              if (isNotFoundError(getError) && await this.shouldGraduateUnownedV2Session(resumeId)) {
+              const isWelcomeSession = config.sessionName === WELCOME_SESSION_NAME || routeId === WELCOME_SESSION_NAME;
+              if (isNotFoundError(getError) && await this.shouldGraduateUnownedV2Session(resumeId, { isWelcomeSession })) {
                 handledViaGraduation = true;
               } else {
                 info = await this.ensureSessionPresentOrImportLegacy(
@@ -3992,7 +4095,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         const owner = await this.resolveV1VsEmbeddedOwner(sessionId, { cwd: this.catalogDirectory });
         if (owner === 'missing') return false;
         if (owner === 'embedded') {
-          if (await this.shouldGraduateFreeLimitOnlyEmbeddedSession(sessionId)) {
+          if (await this.shouldGraduateEmbeddedSession(sessionId)) {
             return true;
           }
           const fallback = await this.ensureEmbeddedFallbackDelegate();
@@ -4059,6 +4162,11 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
   }
 
   async listModels(force = false): Promise<ProviderModelList> {
+    if (this.transportRefreshPromise) {
+      await this.transportRefreshPromise.catch(() => {});
+    } else if (force && this.isIdleNoCliEmbedded() && !this.hasActiveNonEmbeddedSessions()) {
+      await this.refreshTransportIfCliInstalled().catch(() => false);
+    }
     if (this.v1ToEmbeddedFallbackPromise) {
       const pendingFallback = await this.v1ToEmbeddedFallbackPromise;
       if (pendingFallback) return pendingFallback;

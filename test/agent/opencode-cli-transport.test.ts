@@ -33,6 +33,7 @@ import {
   OPENCODE_V1_NATIVE_AGENT_TOOLS,
 } from '../../src/agent/native-agent-fence.js';
 import { AGENT_DELEGATION_NOTIFICATION_RESULTS } from '../../shared/agent-delegation.js';
+import { WELCOME_SESSION_NAME } from '../../shared/welcome-sdk-order.js';
 import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
 import { removeSession, upsertSession, type SessionRecord } from '../../src/store/session-store.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../src/daemon/task-pairs/store.js';
@@ -4861,4 +4862,226 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       else process.env.IMCODES_SUPERVISION_ENGINE = prevEngine;
     }
   });
+
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('upgrades idle cli-not-found embedded OpenCodeSdkProvider to CLI once installed, and graduates empty/welcome-only embedded sessions while keeping multi-turn user history', async () => {
+    const root = mkTemp('oc-upgrade-');
+    const stateHome = join(root, 'imcodes-state');
+    const xdgData = join(root, 'xdg-data');
+    const fakeHome = join(root, 'fake-home');
+    mkdirSync(stateHome, { recursive: true });
+    mkdirSync(xdgData, { recursive: true });
+    mkdirSync(fakeHome, { recursive: true });
+
+    const prevPath = process.env.PATH;
+    const prevHome = process.env.HOME;
+    process.env.IMCODES_HOME = stateHome;
+    process.env.XDG_DATA_HOME = xdgData;
+    process.env.HOME = fakeHome;
+    process.env.PATH = '';
+
+    let pUpgrade: OpenCodeSdkProvider | null = null;
+    let pExplicitEmb: OpenCodeSdkProvider | null = null;
+    let pGrad: OpenCodeSdkProvider | null = null;
+    try {
+      // 1) Connect in auto mode with NO CLI binary on disk -> enters embedded mode with reason 'cli-not-found'
+      pUpgrade = new OpenCodeSdkProvider();
+      await pUpgrade.connect({ cwd: root } as any);
+      expect((pUpgrade as any).transportResolution).toEqual({
+        mode: OPENCODE_TRANSPORT_MODES.EMBEDDED,
+        reason: 'cli-not-found',
+      });
+
+      // Active embedded session must block transport upgrade even after CLI binary appears
+      const activeRoute = await pUpgrade.createSession({ sessionKey: 'active-emb-route', cwd: root });
+      const v1Q = createAsyncQueue<Record<string, any>>();
+      let v1CreatedSeq = 0;
+      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+        opts.signal.addEventListener('abort', v1Q.close, { once: true });
+        return {
+          client: {
+            session: {
+              create: vi.fn(async () => ({ data: { id: `ses-upgraded-v1-${++v1CreatedSeq}` } })),
+              get: vi.fn(async () => {
+                const err: any = new Error('404 session not found');
+                err.status = 404;
+                throw err;
+              }),
+              list: vi.fn(async () => ({ data: [] })),
+              message: vi.fn(async () => ({ data: null })),
+              messages: vi.fn(async () => ({ data: [] })),
+              prompt: vi.fn(async () => ({ data: {} })),
+              promptAsync: vi.fn(async () => ({ data: undefined })),
+              abort: vi.fn(async () => ({ data: true })),
+            },
+            provider: { list: vi.fn(async () => ({ data: { connected: [{ id: 'opencode', name: 'OpenCode' }], all: [], default: {} } })) },
+            event: { subscribe: vi.fn(async () => ({ stream: v1Q.stream })) },
+            postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          } as any,
+          server: { url: 'http://127.0.0.1:42051', close: vi.fn(async () => { v1Q.close(); }) },
+        };
+      });
+
+      makeFakeExecutable(join(fakeHome, '.opencode', 'bin'), 'opencode', '#!/bin/sh\necho "1.18.4"\n');
+      expect(await pUpgrade.refreshTransportIfCliInstalled()).toBe(false);
+      expect((pUpgrade as any).transportResolution?.mode).toBe(OPENCODE_TRANSPORT_MODES.EMBEDDED);
+
+      // Once active embedded session ends, refreshTransportIfCliInstalled upgrades cleanly to v1-cli
+      await pUpgrade.endSession(activeRoute);
+      expect(await pUpgrade.refreshTransportIfCliInstalled()).toBe(true);
+      expect((pUpgrade as any).transportResolution?.mode).toBe(OPENCODE_TRANSPORT_MODES.V1_CLI);
+      await pUpgrade.disconnect();
+      pUpgrade = null;
+
+      // Also verify createSession() auto-upgrades an idle cli-not-found embedded provider
+      const emptyHome = join(root, 'empty-home-2');
+      mkdirSync(emptyHome, { recursive: true });
+      process.env.HOME = emptyHome;
+      resetOpenCodeCliCache();
+      pUpgrade = new OpenCodeSdkProvider();
+      await pUpgrade.connect({ cwd: root } as any);
+      expect((pUpgrade as any).transportResolution).toEqual({
+        mode: OPENCODE_TRANSPORT_MODES.EMBEDDED,
+        reason: 'cli-not-found',
+      });
+      makeFakeExecutable(join(emptyHome, '.opencode', 'bin'), 'opencode', '#!/bin/sh\necho "1.18.4"\n');
+      const infos: Array<{ sid: string; resumeId?: string; owner?: string }> = [];
+      pUpgrade.onSessionInfo((sid, info) => infos.push({ sid, resumeId: info.resumeId, owner: info.openCodeStorageOwner }));
+      await pUpgrade.createSession({ sessionKey: 'auto-upgraded-session', cwd: root });
+      expect((pUpgrade as any).transportResolution?.mode).toBe(OPENCODE_TRANSPORT_MODES.V1_CLI);
+      expect(infos.at(-1)).toMatchObject({ sid: 'auto-upgraded-session', owner: 'v1-cli' });
+      await pUpgrade.disconnect();
+      pUpgrade = null;
+
+      // Explicit transport='embedded' NEVER auto-upgrades even when idle and CLI exists
+      pExplicitEmb = new OpenCodeSdkProvider();
+      await pExplicitEmb.connect({ transport: 'embedded', cwd: root } as any);
+      expect(await pExplicitEmb.refreshTransportIfCliInstalled()).toBe(false);
+      expect((pExplicitEmb as any).transportResolution?.mode).toBe(OPENCODE_TRANSPORT_MODES.EMBEDDED);
+      await pExplicitEmb.disconnect();
+      pExplicitEmb = null;
+
+      // 2) Graduation of empty / welcome-only embedded sessions vs preserving real multi-turn history
+      const { DatabaseSync } = await import('node:sqlite');
+      const embDbPath = join(stateHome, 'opencode-sdk.db');
+      const pSeed = new OpenCodeSdkProvider();
+      const seededIds: string[] = [];
+      pSeed.onSessionInfo((_sid, info) => {
+        if (info.resumeId) seededIds.push(info.resumeId);
+      });
+      await pSeed.connect({ transport: 'embedded', cwd: root } as any);
+      await pSeed.createSession({ sessionKey: 'seed-empty', cwd: root });
+      const emptyEmbId = seededIds.at(-1)!;
+      await pSeed.createSession({ sessionKey: 'seed-welcome-assistant-only', cwd: root });
+      const welcomeAssistantOnlyId = seededIds.at(-1)!;
+      await pSeed.createSession({ sessionKey: 'seed-welcome-multi-turn', cwd: root });
+      const welcomeMultiTurnId = seededIds.at(-1)!;
+      await pSeed.disconnect();
+
+      const now = Date.now();
+      const db = new DatabaseSync(embDbPath);
+      const nextSeq = (sid: string): number => Number(
+        (db.prepare('SELECT COALESCE(MAX(seq), -1) AS m FROM session_message WHERE session_id = ?').get(sid) as { m: number }).m,
+      ) + 1;
+      // welcomeAssistantOnlyId: completed assistant welcome message with 0 user turns
+      db.prepare(
+        'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('sm_wa_1', welcomeAssistantOnlyId, 'assistant', nextSeq(welcomeAssistantOnlyId), now, now, JSON.stringify({
+        finish: 'stop',
+        content: [{ type: 'text', text: 'Welcome to IM.codes' }],
+      }));
+      // welcomeMultiTurnId: 2 real user turns + completed assistant turns + later free-limit error -> MUST NOT graduate!
+      db.prepare(
+        'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('sm_mt_u1', welcomeMultiTurnId, 'user', nextSeq(welcomeMultiTurnId), now, now, JSON.stringify({ text: 'First question' }));
+      db.prepare(
+        'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('sm_mt_a1', welcomeMultiTurnId, 'assistant', nextSeq(welcomeMultiTurnId), now + 10, now + 10, JSON.stringify({
+        finish: 'stop',
+        content: [{ type: 'text', text: 'First answer' }],
+      }));
+      db.prepare(
+        'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('sm_mt_u2', welcomeMultiTurnId, 'user', nextSeq(welcomeMultiTurnId), now + 20, now + 20, JSON.stringify({ text: 'Second question' }));
+      db.prepare(
+        'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('sm_mt_a2', welcomeMultiTurnId, 'assistant', nextSeq(welcomeMultiTurnId), now + 30, now + 30, JSON.stringify({
+        finish: 'error',
+        content: [],
+        error: { type: 'provider.free-limit', message: 'Free usage limit reached.' },
+      }));
+      db.close();
+
+      pGrad = new OpenCodeSdkProvider();
+      const gradInfos: Array<{ sid: string; resumeId?: string; owner?: string }> = [];
+      pGrad.onSessionInfo((sid, info) => gradInfos.push({ sid, resumeId: info.resumeId, owner: info.openCodeStorageOwner }));
+      await pGrad.connect({ cwd: root } as any);
+      expect((pGrad as any).transportResolution?.mode).toBe(OPENCODE_TRANSPORT_MODES.V1_CLI);
+
+      // Empty embedded session (e.g. fresh Welcome before any message) graduates to CLI
+      await pGrad.createSession({
+        sessionKey: WELCOME_SESSION_NAME,
+        sessionName: WELCOME_SESSION_NAME,
+        cwd: root,
+        skipCreate: true,
+        resumeId: emptyEmbId,
+        openCodeStorageOwner: 'embedded',
+      });
+      expect(gradInfos.at(-1)).toMatchObject({ sid: WELCOME_SESSION_NAME, owner: 'v1-cli' });
+      expect(gradInfos.at(-1)?.resumeId).not.toBe(emptyEmbId);
+      expect((pGrad as any).embeddedFallbackDelegate).toBeNull();
+
+      // Welcome-only completed assistant message (0 user turns) graduates to CLI
+      await pGrad.createSession({
+        sessionKey: WELCOME_SESSION_NAME,
+        sessionName: WELCOME_SESSION_NAME,
+        cwd: root,
+        skipCreate: true,
+        resumeId: welcomeAssistantOnlyId,
+        openCodeStorageOwner: 'embedded',
+      });
+      expect(gradInfos.at(-1)).toMatchObject({ sid: WELCOME_SESSION_NAME, owner: 'v1-cli' });
+      expect(gradInfos.at(-1)?.resumeId).not.toBe(welcomeAssistantOnlyId);
+      expect((pGrad as any).embeddedFallbackDelegate).toBeNull();
+
+      // Missing Welcome snapshot with openCodeStorageOwner='embedded' graduates cleanly to CLI
+      await pGrad.createSession({
+        sessionKey: WELCOME_SESSION_NAME,
+        sessionName: WELCOME_SESSION_NAME,
+        cwd: root,
+        skipCreate: true,
+        resumeId: 'ses_missing_welcome_emb',
+        openCodeStorageOwner: 'embedded',
+      });
+      expect(gradInfos.at(-1)).toMatchObject({ sid: WELCOME_SESSION_NAME, owner: 'v1-cli' });
+      expect(gradInfos.at(-1)?.resumeId).not.toBe('ses_missing_welcome_emb');
+      expect((pGrad as any).embeddedFallbackDelegate).toBeNull();
+
+      // Real multi-turn conversation on Welcome MUST NOT be discarded (stays on embeddedFallbackDelegate)
+      await pGrad.createSession({
+        sessionKey: WELCOME_SESSION_NAME,
+        sessionName: WELCOME_SESSION_NAME,
+        cwd: root,
+        skipCreate: true,
+        resumeId: welcomeMultiTurnId,
+        openCodeStorageOwner: 'embedded',
+      });
+      expect(gradInfos.at(-1)).toMatchObject({
+        sid: WELCOME_SESSION_NAME,
+        resumeId: welcomeMultiTurnId,
+        owner: 'embedded',
+      });
+      expect((pGrad as any).embeddedFallbackDelegate).toBeTruthy();
+
+      await pGrad.disconnect();
+      pGrad = null;
+    } finally {
+      await pUpgrade?.disconnect().catch(() => {});
+      await pExplicitEmb?.disconnect().catch(() => {});
+      await pGrad?.disconnect().catch(() => {});
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
+  }, 45_000);
 });

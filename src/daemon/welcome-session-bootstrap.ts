@@ -12,14 +12,15 @@ import {
   WELCOME_FALLBACK_PROVIDER_ID,
   WELCOME_SDK_PROBE_ORDER,
   WELCOME_SENTINEL_FILENAME,
+  WELCOME_SESSION_NAME,
   type WelcomeCandidateSdkId,
   type WelcomePrimarySdkId,
 } from '../../shared/welcome-sdk-order.js';
 import type { AgentAvailabilityMap } from '../../shared/agent-availability.js';
 import type { WorkerSessionSyncStatus } from '../../shared/worker-session-snapshot.js';
 import { detectInstalledAgentsWithMetadata } from '../agent/agent-availability.js';
-import { disconnectOwnedProbeProvider, ensureProviderConnected } from '../agent/provider-registry.js';
-import { resolveOpenCodeCliAsyncForSdk } from '../agent/providers/opencode-cli.js';
+import { disconnectOwnedProbeProvider, ensureProviderConnected, getProvider } from '../agent/provider-registry.js';
+import { resetOpenCodeCliCache, resolveOpenCodeCliAsyncForSdk } from '../agent/providers/opencode-cli.js';
 import { launchTransportSession } from '../agent/session-manager.js';
 import type { ProviderConfig, ProviderModelList, TransportProvider } from '../agent/transport-provider.js';
 import { isOpenCodeOptedOut } from '../node/install-opencode-cli.js';
@@ -32,16 +33,17 @@ export {
   WELCOME_FALLBACK_PROVIDER_ID,
   WELCOME_SDK_PROBE_ORDER,
   WELCOME_SENTINEL_FILENAME,
+  WELCOME_SESSION_NAME,
   type WelcomeCandidateSdkId,
   type WelcomePrimarySdkId,
 };
 
 export const WELCOME_PROJECT_NAME = 'welcome' as const;
-export const WELCOME_SESSION_NAME = 'deck_welcome_brain' as const;
 export const WELCOME_SESSION_LABEL = 'Welcome' as const;
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 12_000;
 export const DEFAULT_FALLBACK_PROBE_TIMEOUT_MS = 30_000;
+export const DEFAULT_CLI_INSTALL_WAIT_MS = 45_000;
 const OPENCODE_PROVIDER_PREFIX = 'opencode/';
 const OPENCODE_BIG_PICKLE_ID = 'opencode/big-pickle';
 const OPENCODE_EXCLUDED_FREE_MODELS = new Set<string>([
@@ -173,12 +175,14 @@ export interface WelcomeBootstrapDeps {
   workerSyncOutcome?: WelcomeWorkerSyncOutcomeLike | null;
   probeTimeoutMs?: number;
   fallbackProbeTimeoutMs?: number;
+  cliInstallWaitMs?: number;
   allowBackgroundInstall?: boolean;
   preDetectedAgents?: Partial<AgentAvailabilityMap>;
   hasOpenCodeCliBinary?: () => Promise<boolean> | boolean;
   listSessions?: () => Pick<SessionRecord, 'name'>[];
   detectInstalledAgents?: () => Promise<Partial<AgentAvailabilityMap>>;
   installOpenCodeCli?: () => Promise<{ status: string; path?: string; reason?: string }>;
+  refreshOpenCodeTransport?: () => Promise<boolean> | boolean;
   onAgentsRefreshed?: (agents: Partial<AgentAvailabilityMap>, checkedAt: number) => Promise<void> | void;
   onBackgroundBootstrapResult?: (result: WelcomeBootstrapResult) => Promise<void> | void;
   ensureProviderConnected?: (
@@ -207,6 +211,7 @@ export interface WelcomeBootstrapDeps {
 
 const singleFlightBySentinel = new Map<string, Promise<WelcomeBootstrapResult>>();
 const openCodeInstallInFlight = new Map<string, Promise<void>>();
+const openCodeInstallPhaseInFlight = new Map<string, Promise<boolean>>();
 
 async function withBoundedTimeout<T>(
   promise: Promise<T>,
@@ -431,17 +436,15 @@ function scheduleBackgroundOpenCodeInstall(
   sentinelPath: string,
   env: NodeJS.ProcessEnv,
   deps?: WelcomeBootstrapDeps,
-): void {
+): Promise<boolean> {
   if (openCodeInstallInFlight.has(stateDir)) {
-    return;
+    return openCodeInstallPhaseInFlight.get(stateDir) ?? Promise.resolve(false);
   }
   const installFn = deps?.installOpenCodeCli ?? (async () => {
     const { installOpenCodeCli } = await import('../node/install-opencode-cli.js');
     return await installOpenCodeCli({ env });
   });
-  let bgTask!: Promise<void>;
-  bgTask = (async () => {
-    let finalResult: WelcomeBootstrapResult = { status: 'no_available_sdk' };
+  const installPhasePromise = (async (): Promise<boolean> => {
     try {
       const installRes = await installFn();
       if (installRes.status !== 'installed' && installRes.status !== 'existing') {
@@ -449,7 +452,36 @@ function scheduleBackgroundOpenCodeInstall(
           { status: installRes.status, reason: installRes.reason ?? null },
           'welcome bootstrap: background OpenCode CLI install did not produce a binary',
         );
+        return false;
+      }
+      return true;
+    } catch (err) {
+      logger.warn({ err }, 'welcome bootstrap: background OpenCode CLI install failed (non-fatal)');
+      return false;
+    }
+  })();
+  openCodeInstallPhaseInFlight.set(stateDir, installPhasePromise);
+  void installPhasePromise.finally(() => {
+    if (openCodeInstallPhaseInFlight.get(stateDir) === installPhasePromise) {
+      openCodeInstallPhaseInFlight.delete(stateDir);
+    }
+  });
+
+  let bgTask!: Promise<void>;
+  bgTask = (async () => {
+    let finalResult: WelcomeBootstrapResult = { status: 'no_available_sdk' };
+    try {
+      const installed = await installPhasePromise;
+      if (!installed) {
         return;
+      }
+
+      // Drain any stale in-flight bootstrap using an older availability snapshot so our refreshed
+      // snapshot runs after the current foreground turn finishes and never races its lock.
+      let inFlight = singleFlightBySentinel.get(sentinelPath);
+      while (inFlight) {
+        await inFlight.catch(() => undefined);
+        inFlight = singleFlightBySentinel.get(sentinelPath);
       }
 
       let refreshedAgents: Partial<AgentAvailabilityMap>;
@@ -463,14 +495,6 @@ function scheduleBackgroundOpenCodeInstall(
         checkedAt = refreshed.checkedAt;
       }
       await deps?.onAgentsRefreshed?.(refreshedAgents, checkedAt);
-
-      // Drain any stale in-flight bootstrap using an older availability snapshot so our refreshed
-      // snapshot is guaranteed an actual probe instead of joining a pre-install single-flight promise.
-      let inFlight = singleFlightBySentinel.get(sentinelPath);
-      while (inFlight) {
-        await inFlight.catch(() => undefined);
-        inFlight = singleFlightBySentinel.get(sentinelPath);
-      }
 
       const readSessions = deps?.listSessions ?? (() => listSessions());
       const localCount = readSessions().length;
@@ -517,6 +541,7 @@ function scheduleBackgroundOpenCodeInstall(
   })();
   openCodeInstallInFlight.set(stateDir, bgTask);
   void bgTask;
+  return installPhasePromise;
 }
 
 /**
@@ -656,11 +681,47 @@ async function runBootstrap(
     if (selected) break;
   }
 
+  let installOutcome: boolean | null = null;
   if (shouldScheduleOpenCodeCliInstall) {
-    scheduleBackgroundOpenCodeInstall(stateDir, sentinelPath, env, deps);
+    const installPhasePromise = scheduleBackgroundOpenCodeInstall(stateDir, sentinelPath, env, deps);
+    if (!selected) {
+      const cliInstallWaitMs = deps?.cliInstallWaitMs ?? DEFAULT_CLI_INSTALL_WAIT_MS;
+      if (cliInstallWaitMs > 0) {
+        installOutcome = await withBoundedTimeout(installPhasePromise, cliInstallWaitMs);
+      }
+    }
   }
 
-  if (!selected) {
+  let postInstallRefreshFailed = false;
+  if (!selected && installOutcome === true) {
+    resetOpenCodeCliCache();
+    if (!deps?.preDetectedAgents) {
+      try {
+        installedAgents = deps?.detectInstalledAgents
+          ? await deps.detectInstalledAgents()
+          : (await detectInstalledAgentsWithMetadata({ forceRefresh: true, afterInstall: true })).agents;
+      } catch (err) {
+        postInstallRefreshFailed = true;
+        logger.warn({ err }, 'welcome bootstrap: failed to refresh installed agents after OpenCode CLI install');
+      }
+    }
+    if (!postInstallRefreshFailed) {
+      try {
+        if (deps?.refreshOpenCodeTransport) {
+          await deps.refreshOpenCodeTransport();
+        } else if (!deps?.ensureProviderConnected) {
+          const existingProvider = getProvider(WELCOME_FALLBACK_PROVIDER_ID) as
+            | (TransportProvider & { refreshTransportIfCliInstalled?: () => Promise<boolean> })
+            | undefined;
+          await existingProvider?.refreshTransportIfCliInstalled?.();
+        }
+      } catch (err) {
+        logger.debug({ err }, 'welcome bootstrap: OpenCode transport refresh after CLI install failed (non-fatal)');
+      }
+    }
+  }
+
+  if (!selected && !postInstallRefreshFailed) {
     let fallbackDiag = 'ok';
     selected = await probeWelcomeSdkCandidate(WELCOME_FALLBACK_PROVIDER_ID, {
       installedAgents,

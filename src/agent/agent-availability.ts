@@ -898,6 +898,14 @@ export async function detectInstalledAgentsWithMetadata(
 
   activeProbe = { epoch: myEpoch, forced: forceRefresh, promise };
   const agents = await promise;
+  if (forceRefresh && agents['opencode-sdk']?.installed === true) {
+    const openCodeProvider = getProvider('opencode-sdk') as
+      | { refreshTransportIfCliInstalled?: () => Promise<boolean> }
+      | undefined;
+    if (openCodeProvider && typeof openCodeProvider.refreshTransportIfCliInstalled === 'function') {
+      await openCodeProvider.refreshTransportIfCliInstalled().catch(() => false);
+    }
+  }
   if (cachedResult && cachedResult.epoch >= myEpoch) {
     return {
       agents: cachedResult.agents,

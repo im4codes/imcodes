@@ -196,6 +196,7 @@ describe('lifecycle welcome bootstrap test-mode guard', () => {
               ...deps,
               stateDir,
               env: {},
+              cliInstallWaitMs: 0,
               listSessions: () => createdSessions,
               detectInstalledAgents: async () => {
                 detectAttempt += 1;

@@ -5,6 +5,7 @@ import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
 import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
 
 export const WELCOME_FALLBACK_PROVIDER_ID = 'opencode-sdk' as const;
+export const WELCOME_SESSION_NAME = 'deck_welcome_brain' as const;
 export const WELCOME_SENTINEL_FILENAME = 'welcome-session-bootstrapped.json' as const;
 
 /**
