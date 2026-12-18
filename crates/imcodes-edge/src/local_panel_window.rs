@@ -2754,15 +2754,16 @@ pub fn parse_plutil_bool(raw: &str) -> bool {
 #[cfg(target_os = "macos")]
 async fn run_macos_open_in_session(args: &[String]) -> Result<(), String> {
     use crate::remote_desktop::ipc::{
-        resolve_macos_aqua_user_session_with, RealMacosSystemCommandRunner, MACOS_ENV_PATH,
-        MACOS_LAUNCHCTL_PATH, MACOS_OPEN_PATH, MACOS_SUDO_PATH,
+        resolve_macos_aqua_user_session_for_ui_or_probe_with, RealMacosSystemCommandRunner,
+        MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_OPEN_PATH, MACOS_SUDO_PATH,
     };
     use std::os::unix::fs::MetadataExt;
     let is_root = crate::config::is_effective_root();
     let res = if is_root {
         let runner = RealMacosSystemCommandRunner;
         let console_uid = fs::metadata("/dev/console").ok().map(|m| m.uid());
-        let user = resolve_macos_aqua_user_session_with(console_uid, &runner).await?;
+        let user =
+            resolve_macos_aqua_user_session_for_ui_or_probe_with(console_uid, &runner).await?;
         let mut cmd_args = vec![
             "asuser".to_string(),
             user.uid.to_string(),
@@ -3904,8 +3905,9 @@ mod linux_impl {
 mod macos_impl {
     use super::*;
     use crate::remote_desktop::ipc::{
-        resolve_macos_aqua_user_session_with, verify_macos_responsible_app_identity_with,
-        MacosAquaUserSession, RealMacosResponsibleAppVerifier, RealMacosSystemCommandRunner,
+        resolve_macos_aqua_user_session_for_ui_or_probe_with,
+        verify_macos_responsible_app_identity_with, MacosAquaUserSession,
+        RealMacosResponsibleAppVerifier, RealMacosSystemCommandRunner,
         MACOS_AIDESK_RESPONSIBLE_APP_PATH, MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_OPEN_PATH,
         MACOS_PGREP_PATH, MACOS_SUDO_PATH,
     };
@@ -3920,7 +3922,7 @@ mod macos_impl {
             }
             let runner = RealMacosSystemCommandRunner;
             let console_uid = fs::metadata("/dev/console").ok().map(|m| m.uid());
-            resolve_macos_aqua_user_session_with(console_uid, &runner)
+            resolve_macos_aqua_user_session_for_ui_or_probe_with(console_uid, &runner)
                 .await
                 .ok()
         }

@@ -2528,7 +2528,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
         match state.callbacks.open_external(target).await {
             Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
             Err(OpenError::NotImplemented) => reply_text(&mut stream, 501, "not_implemented").await,
-            Err(OpenError::Failed(_)) => reply_text(&mut stream, 502, "open_failed").await,
+            Err(OpenError::Failed(err)) => {
+                eprintln!("imcodes-edge: open_external failed: {err}");
+                reply_text(&mut stream, 502, "open_failed").await
+            }
         }
         return;
     }
@@ -2550,7 +2553,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
         match state.callbacks.open_settings(pane).await {
             Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
             Err(OpenError::NotImplemented) => reply_text(&mut stream, 501, "not_implemented").await,
-            Err(OpenError::Failed(_)) => reply_text(&mut stream, 502, "open_failed").await,
+            Err(OpenError::Failed(err)) => {
+                eprintln!("imcodes-edge: open_settings failed: {err}");
+                reply_text(&mut stream, 502, "open_failed").await
+            }
         }
         return;
     }
@@ -5471,5 +5477,43 @@ mod tests {
 
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn open_settings_returns_502_open_failed_when_callback_fails() {
+        let callbacks = Arc::new(TestCallbacks {
+            open_settings_result: Err(OpenError::Failed("macos_no_active_aqua_user".to_string())),
+            ..Default::default()
+        });
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let server = start_local_panel(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            callbacks,
+            stop_rx,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let (code, hdrs, html) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        let body = r#"{"target":"accessibility"}"#;
+        let (code, _, resp_body) = send_raw_http(
+            addr,
+            &format!(
+                "POST {LOCAL_PANEL_OPEN_SETTINGS_PATH} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 502);
+        assert_eq!(resp_body, "open_failed");
+        server.shutdown().await;
     }
 }

@@ -693,12 +693,12 @@ pub(crate) async fn run_bounded_async_command(
 #[cfg(target_os = "macos")]
 pub(crate) async fn resolve_probe_console_user_session() -> Option<MacosAquaUserSession> {
     use crate::remote_desktop::ipc::{
-        resolve_macos_aqua_user_session_with, RealMacosSystemCommandRunner,
+        resolve_macos_aqua_user_session_for_ui_or_probe_with, RealMacosSystemCommandRunner,
     };
     use std::os::unix::fs::MetadataExt;
     let runner = RealMacosSystemCommandRunner;
     let console_uid = std::fs::metadata("/dev/console").ok().map(|m| m.uid());
-    resolve_macos_aqua_user_session_with(console_uid, &runner)
+    resolve_macos_aqua_user_session_for_ui_or_probe_with(console_uid, &runner)
         .await
         .ok()
 }
