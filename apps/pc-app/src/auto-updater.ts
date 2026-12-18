@@ -1,6 +1,16 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tPcApp, type PcAppLocale } from './i18n.js';
+import {
+  PC_APP_AUTO_UPDATE_STATE,
+  PC_APP_INSTALLING_RENDER_DELAY_MS,
+  PC_APP_PROGRESS_BAR_CLEAR,
+  PC_APP_PROGRESS_BAR_INDETERMINATE,
+  PC_APP_UPDATER_CHANNELS,
+  type PcAppAutoUpdateProgress,
+  type PcAppAutoUpdateState,
+  type PcAppAutoUpdateStatus,
+} from './shared-pc-app-updater.js';
 import type { PcAppIpcInvokeEventLike, PcAppIpcMainLike } from './voice-ipc.js';
 
 export const DEFAULT_PC_APP_UPDATE_URL = 'https://dl.im.codes/pc-app';
@@ -9,40 +19,16 @@ export const DEFAULT_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
 export const DEFAULT_PROGRESS_THROTTLE_MS = 250;
 export const DEFAULT_PROGRESS_MIN_DELTA_PCT = 2;
 
-export const PC_APP_UPDATER_CHANNELS = Object.freeze({
-  getStatus: 'imcodes:pc-updater:get-status',
-  check: 'imcodes:pc-updater:check',
-  download: 'imcodes:pc-updater:download',
-  quitAndInstall: 'imcodes:pc-updater:quit-and-install',
-  event: 'imcodes:pc-updater:event',
-} as const);
-
-export type PcAppAutoUpdateState =
-  | 'idle'
-  | 'checking'
-  | 'available'
-  | 'downloading'
-  | 'downloaded'
-  | 'up_to_date'
-  | 'error'
-  | 'unavailable';
-
-export interface PcAppAutoUpdateProgress {
-  percent: number;
-  bytesPerSecond: number;
-  transferred: number;
-  total: number;
-}
-
-export interface PcAppAutoUpdateStatus {
-  enabled: boolean;
-  currentVersion: string;
-  state: PcAppAutoUpdateState;
-  availableVersion: string | null;
-  downloadedVersion: string | null;
-  progress: PcAppAutoUpdateProgress | null;
-  error: string | null;
-}
+export {
+  PC_APP_AUTO_UPDATE_STATE,
+  PC_APP_INSTALLING_RENDER_DELAY_MS,
+  PC_APP_PROGRESS_BAR_CLEAR,
+  PC_APP_PROGRESS_BAR_INDETERMINATE,
+  PC_APP_UPDATER_CHANNELS,
+  type PcAppAutoUpdateProgress,
+  type PcAppAutoUpdateState,
+  type PcAppAutoUpdateStatus,
+};
 
 export interface AutoUpdaterInfoLike {
   version?: string;
@@ -96,10 +82,13 @@ export interface PcAppAutoUpdaterDeps {
   getLocale: () => PcAppLocale | string;
   showMessageBox: (options: AutoUpdateMessageBoxOptions) => Promise<{ response: number }>;
   sendToRenderer?: (channel: string, payload: PcAppAutoUpdateStatus) => void;
+  setProgressBar?: (progress: number) => void;
   logger?: AutoUpdateLoggerLike;
   startupDelayMs?: number;
   checkIntervalMs?: number;
   progressThrottleMs?: number;
+  installDelayMs?: number;
+  winSilentInstall?: boolean;
   now?: () => number;
   setTimeoutFn?: typeof setTimeout;
   clearTimeoutFn?: typeof clearTimeout;
@@ -181,6 +170,8 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
   const startupDelayMs = deps.startupDelayMs ?? DEFAULT_STARTUP_CHECK_DELAY_MS;
   const checkIntervalMs = deps.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS;
   const progressThrottleMs = deps.progressThrottleMs ?? DEFAULT_PROGRESS_THROTTLE_MS;
+  const installDelayMs = Math.max(0, deps.installDelayMs ?? PC_APP_INSTALLING_RENDER_DELAY_MS);
+  const winSilentInstall = deps.winSilentInstall ?? false;
 
   const optedOut = env.IMCODES_PC_APP_DISABLE_AUTO_UPDATE === '1';
   const envOverride = env.IMCODES_PC_APP_UPDATE_URL?.trim();
@@ -204,26 +195,37 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
   let downloadedVersion: string | null = null;
   let restartPromptOpen = false;
   let installing = false;
+  let manualRequestSeq = 0;
   let lastProgressEmitAt = 0;
   let lastProgressEmitPercent = -1;
   let startupTimer: ReturnType<typeof setTimeout> | null = null;
   let intervalTimer: ReturnType<typeof setInterval> | null = null;
+  let installDelayTimer: ReturnType<typeof setTimeout> | null = null;
   let registeredIpc: PcAppIpcMainLike | null = null;
   const listeners = new Set<(status: PcAppAutoUpdateStatus) => void>();
 
   let status: PcAppAutoUpdateStatus = {
     enabled,
     currentVersion,
-    state: enabled ? 'idle' : 'unavailable',
+    state: enabled ? PC_APP_AUTO_UPDATE_STATE.IDLE : PC_APP_AUTO_UPDATE_STATE.UNAVAILABLE,
     availableVersion: null,
     downloadedVersion: null,
     progress: null,
     error: null,
   };
 
+  const updateProgressBar = (value: number): void => {
+    try {
+      deps.setProgressBar?.(value);
+    } catch {
+      // Ignore progress bar errors when the window is closed or destroyed.
+    }
+  };
+
   const snapshotStatus = (): PcAppAutoUpdateStatus => ({
     ...status,
     progress: status.progress ? { ...status.progress } : null,
+    ...(manualRequestSeq > 0 ? { manualRequestSeq } : {}),
   });
 
   const emitStatus = (): void => {
@@ -247,18 +249,28 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
     status = {
       ...status,
       ...patch,
+      ...(manualRequestSeq > 0 ? { manualRequestSeq } : {}),
     };
     if (emit) emitStatus();
   };
 
+  const clearInstallDelayTimer = (): void => {
+    if (installDelayTimer !== null) {
+      clearTimeoutFn(installDelayTimer);
+      installDelayTimer = null;
+    }
+  };
+
   const failUpdate = (err: unknown): string => {
+    clearInstallDelayTimer();
     installing = false;
     downloadedVersion = null;
     lastProgressEmitAt = 0;
     lastProgressEmitPercent = -1;
+    updateProgressBar(PC_APP_PROGRESS_BAR_CLEAR);
     const message = err instanceof Error ? err.message : String(err);
     setStatus({
-      state: 'error',
+      state: PC_APP_AUTO_UPDATE_STATE.ERROR,
       downloadedVersion: null,
       progress: null,
       error: message,
@@ -266,19 +278,40 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
     return message;
   };
 
-  const triggerQuitAndInstall = (): boolean => {
-    if (disposed || !enabled || !updater || installing || !downloadedVersion) {
+  const executeQuitAndInstall = (): boolean => {
+    if (disposed || !enabled || !updater || !installing || !downloadedVersion) {
       return false;
     }
-    installing = true;
     try {
-      updater.quitAndInstall(platform === 'win32', true);
+      updater.quitAndInstall(platform === 'win32' ? winSilentInstall : false, true);
       return true;
     } catch (err) {
       logger.error?.('[pc-app auto-updater] quitAndInstall failed:', err);
       failUpdate(err);
       return false;
     }
+  };
+
+  const triggerQuitAndInstall = (): boolean => {
+    if (disposed || !enabled || !updater || installing || !downloadedVersion) {
+      return false;
+    }
+    installing = true;
+    setStatus({
+      state: PC_APP_AUTO_UPDATE_STATE.INSTALLING,
+      progress: null,
+      error: null,
+    });
+    updateProgressBar(PC_APP_PROGRESS_BAR_INDETERMINATE);
+    if (installDelayMs <= 0) {
+      return executeQuitAndInstall();
+    }
+    clearInstallDelayTimer();
+    installDelayTimer = setTimeoutFn(() => {
+      installDelayTimer = null;
+      executeQuitAndInstall();
+    }, installDelayMs);
+    return true;
   };
 
   const promptRestartToUpdate = async (version: string): Promise<void> => {
@@ -362,24 +395,25 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
       updater.setFeedURL({ provider: 'generic', url: feedUrl });
 
       updater.on('checking-for-update', () => {
-        if (disposed || downloadedVersion) return;
-        if (status.state !== 'checking' || status.error !== null) {
-          setStatus({ state: 'checking', error: null });
+        if (disposed || downloadedVersion || installing) return;
+        if (status.state !== PC_APP_AUTO_UPDATE_STATE.CHECKING || status.error !== null) {
+          setStatus({ state: PC_APP_AUTO_UPDATE_STATE.CHECKING, error: null });
         }
       });
 
       updater.on('update-available', (info) => {
-        if (disposed) return;
+        if (disposed || installing) return;
         const version = info?.version?.trim() || 'latest';
         if (!downloadedVersion) {
           lastProgressEmitAt = 0;
           lastProgressEmitPercent = -1;
           setStatus({
-            state: 'available',
+            state: PC_APP_AUTO_UPDATE_STATE.AVAILABLE,
             availableVersion: version,
             progress: null,
             error: null,
           });
+          updateProgressBar(PC_APP_PROGRESS_BAR_INDETERMINATE);
         }
         if (!manualPending || manualOutcomeHandled) return;
         manualOutcomeHandled = true;
@@ -387,27 +421,32 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
       });
 
       updater.on('download-progress', (info) => {
-        if (disposed || downloadedVersion) return;
+        if (disposed || downloadedVersion || installing) return;
         const progress = normalizeProgress(info);
         const now = nowFn();
-        const enteringDownloading = status.state !== 'downloading';
+        const enteringDownloading = status.state !== PC_APP_AUTO_UPDATE_STATE.DOWNLOADING;
         const reachedComplete = progress.percent >= 100 && lastProgressEmitPercent < 100;
         const elapsedOk = now - lastProgressEmitAt >= progressThrottleMs;
         const deltaOk = Math.abs(progress.percent - lastProgressEmitPercent) >= DEFAULT_PROGRESS_MIN_DELTA_PCT;
         const shouldEmit = enteringDownloading || reachedComplete || elapsedOk || deltaOk;
-        setStatus({ state: 'downloading', progress, error: null }, false);
+        setStatus({ state: PC_APP_AUTO_UPDATE_STATE.DOWNLOADING, progress, error: null }, false);
         if (shouldEmit) {
           lastProgressEmitAt = now;
           lastProgressEmitPercent = progress.percent;
+          const barValue = progress.total <= 0 && progress.percent <= 0
+            ? PC_APP_PROGRESS_BAR_INDETERMINATE
+            : Math.max(0, Math.min(1, progress.percent / 100));
+          updateProgressBar(barValue);
           emitStatus();
         }
       });
 
       updater.on('update-not-available', () => {
-        if (disposed) return;
+        if (disposed || installing) return;
         if (!downloadedVersion) {
+          updateProgressBar(PC_APP_PROGRESS_BAR_CLEAR);
           setStatus({
-            state: 'up_to_date',
+            state: PC_APP_AUTO_UPDATE_STATE.UP_TO_DATE,
             availableVersion: null,
             progress: null,
             error: null,
@@ -419,13 +458,14 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
       });
 
       updater.on('update-downloaded', (info) => {
-        if (disposed) return;
+        if (disposed || installing) return;
         const version = info?.version?.trim() || status.availableVersion || 'latest';
         downloadedVersion = version;
         lastProgressEmitAt = 0;
         lastProgressEmitPercent = -1;
+        updateProgressBar(PC_APP_PROGRESS_BAR_CLEAR);
         setStatus({
-          state: 'downloaded',
+          state: PC_APP_AUTO_UPDATE_STATE.DOWNLOADED,
           availableVersion: status.availableVersion ?? version,
           downloadedVersion: version,
           progress: null,
@@ -459,8 +499,8 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
     }
     manualOutcomeHandled = false;
     checkErrorEmitted = false;
-    if (!downloadedVersion) {
-      setStatus({ state: 'checking', error: null });
+    if (!downloadedVersion && !installing) {
+      setStatus({ state: PC_APP_AUTO_UPDATE_STATE.CHECKING, error: null });
     }
     activeCheck = (async () => {
       try {
@@ -540,6 +580,11 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
         await showManualInfo('updater.unavailable.title', 'updater.unavailable.message');
         return;
       }
+      manualRequestSeq += 1;
+      setStatus({});
+      if (installing) {
+        return;
+      }
       if (downloadedVersion) {
         await promptRestartToUpdate(downloadedVersion);
         return;
@@ -548,19 +593,25 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
     },
     async checkForUpdates(): Promise<PcAppAutoUpdateStatus> {
       if (disposed || !enabled) return snapshotStatus();
-      if (downloadedVersion) return snapshotStatus();
+      if (downloadedVersion || installing) return snapshotStatus();
       await runCheck(false);
       return snapshotStatus();
     },
     async downloadUpdate(): Promise<PcAppAutoUpdateStatus> {
       if (disposed || !enabled) return snapshotStatus();
-      if (downloadedVersion) return snapshotStatus();
+      manualRequestSeq += 1;
+      setStatus({});
+      if (downloadedVersion || installing) return snapshotStatus();
       const activeUpdater = ensureConfigured();
       if (!activeUpdater) return snapshotStatus();
       try {
         if (typeof activeUpdater.downloadUpdate === 'function') {
           await activeUpdater.downloadUpdate();
-        } else if (status.state === 'idle' || status.state === 'error' || status.state === 'up_to_date') {
+        } else if (
+          status.state === PC_APP_AUTO_UPDATE_STATE.IDLE
+          || status.state === PC_APP_AUTO_UPDATE_STATE.ERROR
+          || status.state === PC_APP_AUTO_UPDATE_STATE.UP_TO_DATE
+        ) {
           await runCheck(false);
         }
       } catch (err) {
@@ -607,6 +658,9 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
     unregisterIpc,
     dispose(): void {
       if (disposed) return;
+      clearInstallDelayTimer();
+      installing = false;
+      updateProgressBar(PC_APP_PROGRESS_BAR_CLEAR);
       disposed = true;
       if (startupTimer !== null) {
         clearTimeoutFn(startupTimer);

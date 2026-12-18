@@ -10,6 +10,7 @@ import {
   resolveLocaleDefaultServers,
 } from '../../../shared/locale-default-servers.ts';
 import { writePcAppSharedApiKeyBindJson } from '../src/shared-api-key-bind.ts';
+import { writePcAppSharedUpdaterJson } from '../src/shared-pc-app-updater.ts';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const PC_APP_DIR = resolve(SCRIPT_DIR, '..');
@@ -342,6 +343,9 @@ export function writePcAppBuildConfig({
   writeFileSync(outFile, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   writePcAppSharedApiKeyBindJson({
     outFile: join(dirname(outFile), 'src', 'shared-api-key-bind.json'),
+  });
+  writePcAppSharedUpdaterJson({
+    outFile: join(dirname(outFile), 'src', 'shared-pc-app-updater.json'),
   });
   return payload;
 }

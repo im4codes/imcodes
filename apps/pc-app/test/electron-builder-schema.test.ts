@@ -229,6 +229,17 @@ RequestExecutionLevel user
 !define SHELL_CONTEXT HKCU
 !define isNoDesktopShortcut '"" == "1"'
 !define isKeepShortcuts '"" == "1"'
+!define isUpdated '"" == "1"'
+!define isForceRun '"" == "1"'
+!macro quitSuccess
+  SetErrorLevel 0
+  Quit
+!macroend
+!macro _pcAppStubExecShell OUT TARGET VERB ARGS
+  StrCpy \${OUT} ""
+!macroend
+!define StdUtils.ExecShellAsUser '!insertmacro _pcAppStubExecShell'
+${mode !== 'uninstall' ? '!include "MUI2.nsh"' : ''}
 ${mode === 'install-menu' ? '!define MENU_FILENAME "IM.codes"' : ''}
 ${mode === 'uninstall' ? '!define BUILD_UNINSTALLER' : ''}
 ; Include installer.nsh in exact electron-builder sharedHeader order (before LogicLib.nsh and link/install Vars).
@@ -242,6 +253,9 @@ Var oldMenuDirectory
 !ifndef BUILD_UNINSTALLER
   Var appExe
   Var launchLink
+  !insertmacro MUI_PAGE_INSTFILES
+  !insertmacro customFinishPage
+  !insertmacro MUI_LANGUAGE "English"
 !endif
 !ifmacrodef customHeader
   !insertmacro customHeader
@@ -301,6 +315,10 @@ SectionEnd`
     expect(nsh.indexOf('${IfNot} ${isKeepShortcuts}')).toBeGreaterThan(nsh.indexOf('!macro customUnInstall'));
     expect(nsh).toContain('StrCpy $oldDesktopLink ""');
     expect(nsh).toContain('StrCpy $oldStartMenuLink ""');
+    expect(nsh).toContain('!macro customFinishPage');
+    expect(nsh).toContain('Function pcAppFinishPagePre');
+    expect(nsh).toContain('${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"');
+    expect(nsh).toContain('!insertmacro MUI_PAGE_FINISH');
 
     type LnkEntry = { target: string; locked?: boolean; pinned?: boolean };
     type ShortcutState = {

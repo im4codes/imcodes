@@ -271,4 +271,203 @@ describe('PcAppUpdateBanner', () => {
     const second = render(<PcAppUpdateBanner onOpenDownloads={onOpenDownloads} />);
     expect(second.container.querySelector('[data-testid="pc-app-update-banner"]')).toBeNull();
   });
+
+  it('renders installing state without dismiss actions, recovers from rejected/false quitAndInstall, and handles indeterminate download + manualRequestSeq re-surface + unknown states', async () => {
+    let listener: ((status: PcAppAutoUpdateStatus) => void) | null = null;
+    let shouldRejectInstall = false;
+    let installResult = false;
+    const quitAndInstall = vi.fn(async () => {
+      if (shouldRejectInstall) throw new Error('IPC error');
+      return installResult;
+    });
+
+    win.__IMCODES_PC_APP__ = {
+      isElectron: true,
+      platform: 'win32',
+      downloads: { revealFile: async () => true },
+      updater: {
+        getStatus: async () => ({
+          enabled: true,
+          currentVersion: '0.1.4',
+          state: 'available',
+          availableVersion: '0.1.5',
+          downloadedVersion: null,
+          progress: { percent: 0, bytesPerSecond: 0, transferred: 0, total: 0 },
+          error: null,
+          manualRequestSeq: 0,
+        }),
+        checkForUpdates: async () => ({
+          enabled: true,
+          currentVersion: '0.1.4',
+          state: 'checking',
+          availableVersion: null,
+          downloadedVersion: null,
+          progress: null,
+          error: null,
+          manualRequestSeq: 1,
+        }),
+        quitAndInstall,
+        subscribe: (cb) => {
+          listener = cb;
+          return () => {
+            listener = null;
+          };
+        },
+      },
+    };
+
+    const { container, getByTestId } = render(<PcAppUpdateBanner onOpenDownloads={vi.fn()} />);
+    await waitFor(() => {
+      expect(getByTestId('pc-app-update-banner').getAttribute('data-update-state')).toBe('available');
+    });
+    expect(container.textContent).toContain('pc_app_update.downloading_indeterminate');
+    const indBar = container.querySelector('[role="progressbar"]');
+    expect(indBar?.getAttribute('aria-busy')).toBe('true');
+    expect(container.querySelector('.pc-app-update-progress-fill.is-indeterminate')).not.toBeNull();
+
+    // Dismiss download banner, then manual check increments manualRequestSeq -> re-surfaces
+    fireEvent.click(getByTestId('pc-app-update-dismiss'));
+    expect(container.querySelector('[data-testid="pc-app-update-banner"]')).toBeNull();
+    listener!({
+      enabled: true,
+      currentVersion: '0.1.4',
+      state: 'downloading',
+      availableVersion: '0.1.5',
+      downloadedVersion: null,
+      progress: { percent: 25, bytesPerSecond: 1000, transferred: 250, total: 1000 },
+      error: null,
+      manualRequestSeq: 1,
+    });
+    await waitFor(() => {
+      expect(getByTestId('pc-app-update-banner').getAttribute('data-update-state')).toBe('downloading');
+    });
+    expect(container.textContent).toContain('percent=25');
+
+    // Downloaded -> deferred via Later -> re-surfaced by manualRequestSeq: 2
+    listener!({
+      enabled: true,
+      currentVersion: '0.1.4',
+      state: 'downloaded',
+      availableVersion: '0.1.5',
+      downloadedVersion: '0.1.5',
+      progress: null,
+      error: null,
+      manualRequestSeq: 1,
+    });
+    await waitFor(() => {
+      expect(getByTestId('pc-app-update-banner').getAttribute('data-update-state')).toBe('downloaded');
+    });
+    fireEvent.click(getByTestId('pc-app-update-later'));
+    expect(container.querySelector('[data-testid="pc-app-update-banner"]')).toBeNull();
+    listener!({
+      enabled: true,
+      currentVersion: '0.1.4',
+      state: 'downloaded',
+      availableVersion: '0.1.5',
+      downloadedVersion: '0.1.5',
+      progress: null,
+      error: null,
+      manualRequestSeq: 2,
+    });
+    await waitFor(() => {
+      expect(getByTestId('pc-app-update-banner').getAttribute('data-update-state')).toBe('downloaded');
+    });
+
+    // Error dismissed -> re-surfaced by manualRequestSeq: 3
+    listener!({
+      enabled: true,
+      currentVersion: '0.1.4',
+      state: 'error',
+      availableVersion: null,
+      downloadedVersion: null,
+      progress: null,
+      error: 'Timeout',
+      manualRequestSeq: 2,
+    });
+    await waitFor(() => {
+      expect(getByTestId('pc-app-update-banner').getAttribute('data-update-state')).toBe('error');
+    });
+    fireEvent.click(getByTestId('pc-app-update-dismiss'));
+    expect(container.querySelector('[data-testid="pc-app-update-banner"]')).toBeNull();
+    listener!({
+      enabled: true,
+      currentVersion: '0.1.4',
+      state: 'error',
+      availableVersion: null,
+      downloadedVersion: null,
+      progress: null,
+      error: 'Timeout',
+      manualRequestSeq: 3,
+    });
+    await waitFor(() => {
+      expect(getByTestId('pc-app-update-banner').getAttribute('data-update-state')).toBe('error');
+    });
+
+    // Downloaded: returning false or rejecting recovers button enabled state cleanly
+    listener!({
+      enabled: true,
+      currentVersion: '0.1.4',
+      state: 'downloaded',
+      availableVersion: '0.1.5',
+      downloadedVersion: '0.1.5',
+      progress: null,
+      error: null,
+      manualRequestSeq: 3,
+    });
+    await waitFor(() => {
+      expect(getByTestId('pc-app-update-banner').getAttribute('data-update-state')).toBe('downloaded');
+    });
+
+    installResult = false;
+    fireEvent.click(getByTestId('pc-app-update-restart'));
+    await waitFor(() => {
+      expect((getByTestId('pc-app-update-restart') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    shouldRejectInstall = true;
+    fireEvent.click(getByTestId('pc-app-update-restart'));
+    await waitFor(() => {
+      expect((getByTestId('pc-app-update-restart') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // Succeeding install transitions into 'installing' banner with indeterminate progressbar & no dismiss/later controls
+    shouldRejectInstall = false;
+    installResult = true;
+    fireEvent.click(getByTestId('pc-app-update-restart'));
+    listener!({
+      enabled: true,
+      currentVersion: '0.1.4',
+      state: 'installing',
+      availableVersion: '0.1.5',
+      downloadedVersion: '0.1.5',
+      progress: null,
+      error: null,
+      manualRequestSeq: 3,
+    });
+    await waitFor(() => {
+      expect(getByTestId('pc-app-update-banner').getAttribute('data-update-state')).toBe('installing');
+    });
+    expect(container.textContent).toContain('pc_app_update.installing_title(version=0.1.5)');
+    expect(container.textContent).toContain('pc_app_update.installing_body');
+    expect(container.querySelector('[role="progressbar"]')?.getAttribute('aria-busy')).toBe('true');
+    expect(container.querySelector('.pc-app-update-progress-fill.is-indeterminate')).not.toBeNull();
+    expect(container.querySelector('[data-testid="pc-app-update-dismiss"]')).toBeNull();
+    expect(container.querySelector('[data-testid="pc-app-update-later"]')).toBeNull();
+    expect(container.querySelector('[data-testid="pc-app-update-restart"]')).toBeNull();
+
+    // Unknown future state degrades cleanly to null
+    listener!({
+      enabled: true,
+      currentVersion: '0.1.4',
+      state: 'unknown_future_state' as unknown as PcAppAutoUpdateStatus['state'],
+      availableVersion: null,
+      downloadedVersion: null,
+      progress: null,
+      error: null,
+      manualRequestSeq: 3,
+    });
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="pc-app-update-banner"]')).toBeNull();
+    });
+  });
 });

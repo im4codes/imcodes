@@ -6716,8 +6716,11 @@
   "pc_app_update": {
     "downloading_title": "正在更新 PC App 至 v{{version}}",
     "downloading_body": "后台正在自动下载安装包（{{percent}}%）…",
+    "downloading_indeterminate": "后台正在自动下载安装包（v{{version}}）…",
     "downloaded_title": "PC App v{{version}} 已下载完成",
     "downloaded_body": "立即重启即可自动覆盖安装并重新启动。",
+    "installing_title": "正在安装 PC App v{{version}}",
+    "installing_body": "正在安装更新，完成后将自动重启，请勿关闭。",
     "restart_and_update": "立即重启并更新",
     "restarting": "正在重启更新…",
     "error_title": "PC App 自动更新失败",

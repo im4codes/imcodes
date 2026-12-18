@@ -27,6 +27,7 @@ describe('PcAppUpdateBanner real Chromium layout & overlay non-overlap', () => {
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
     const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
 
+    const lightCss = readFileSync(resolve(webDir, 'src/styles-light.css'), 'utf8');
     const compiled = buildSync({
       absWorkingDir: webDir,
       stdin: {
@@ -58,22 +59,23 @@ describe('PcAppUpdateBanner real Chromium layout & overlay non-overlap', () => {
             );
           }
 
-          window.__mountPcAppBannerHarness = async () => {
+          window.__mountPcAppBannerHarness = async (overrideStatus) => {
             await i18n.changeLanguage('en');
+            const initialStatus = overrideStatus ?? {
+              enabled: true,
+              currentVersion: '0.1.4',
+              state: 'error',
+              availableVersion: '0.1.5',
+              downloadedVersion: null,
+              progress: null,
+              error: 'Network timeout while downloading update package',
+            };
             window.__IMCODES_PC_APP__ = {
               isElectron: true,
               platform: 'win32',
               downloads: { revealFile: async () => true },
               updater: {
-                getStatus: async () => ({
-                  enabled: true,
-                  currentVersion: '0.1.4',
-                  state: 'error',
-                  availableVersion: '0.1.5',
-                  downloadedVersion: null,
-                  progress: null,
-                  error: 'Network timeout while downloading update package',
-                }),
+                getStatus: async () => initialStatus,
                 checkForUpdates: async () => ({
                   enabled: true,
                   currentVersion: '0.1.4',
@@ -162,6 +164,71 @@ describe('PcAppUpdateBanner real Chromium layout & overlay non-overlap', () => {
         expect(modalVisible, `${vp.name} modal visible`).toBe(true);
         await page.click('[data-testid="client-downloads-close"]');
         await page.waitForSelector('[data-testid="client-downloads-modal"]', { state: 'detached' });
+
+        await context.close();
+      }
+
+      // Verify installing state layout & indeterminate progress bar across narrow + desktop viewports in light theme
+      for (const vp of TEST_VIEWPORTS) {
+        const context = await browser.newContext({
+          viewport: { width: vp.width, height: vp.height },
+          colorScheme: 'light',
+        });
+        const page = await context.newPage();
+        await page.route('https://imcodes.test/**', async (route) => {
+          await route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: `<!doctype html><html data-theme="light"><head><style>${css}\n${lightCss}</style></head><body><div id="root"></div></body></html>`,
+          });
+        });
+        await page.goto('https://imcodes.test/', { waitUntil: 'domcontentloaded' });
+        await page.addScriptTag({ content: bundleCode });
+        await page.evaluate(async () => {
+          await (window as unknown as { __mountPcAppBannerHarness: (status?: unknown) => Promise<void> }).__mountPcAppBannerHarness({
+            enabled: true,
+            currentVersion: '0.1.4',
+            state: 'installing',
+            availableVersion: '0.1.5',
+            downloadedVersion: '0.1.5',
+            progress: null,
+            error: null,
+          });
+        });
+        await page.waitForSelector('[data-testid="pc-app-update-banner"][data-update-state="installing"]');
+
+        const geom = await page.evaluate(() => {
+          const banner = document.querySelector('[data-testid="pc-app-update-banner"]')?.getBoundingClientRect();
+          const bar = document.querySelector('.pc-app-update-progress')?.getBoundingClientRect();
+          const fill = document.querySelector('.pc-app-update-progress-fill.is-indeterminate');
+          const tabBar = document.querySelector('[data-testid="test-tab-bar"]')?.getBoundingClientRect();
+          const composer = document.querySelector('[data-testid="test-composer"]')?.getBoundingClientRect();
+          const anim = fill ? getComputedStyle(fill).animationName : null;
+          return {
+            banner: banner ? { top: banner.top, bottom: banner.bottom, width: banner.width, height: banner.height } : null,
+            bar: bar ? { width: bar.width, height: bar.height } : null,
+            hasIndeterminateFill: Boolean(fill),
+            anim,
+            tabBar: tabBar ? { top: tabBar.top, bottom: tabBar.bottom } : null,
+            composer: composer ? { top: composer.top, bottom: composer.bottom } : null,
+            scrollWidth: document.documentElement.scrollWidth,
+            clientWidth: document.documentElement.clientWidth,
+            innerHeight: window.innerHeight,
+          };
+        });
+
+        expect(geom.banner, `${vp.name} installing banner`).not.toBeNull();
+        expect(geom.bar, `${vp.name} installing progressbar`).not.toBeNull();
+        expect(geom.bar!.width).toBeGreaterThan(20);
+        expect(geom.bar!.height).toBeGreaterThanOrEqual(4);
+        expect(geom.hasIndeterminateFill).toBe(true);
+        expect(geom.anim).toContain('pc-app-update-indeterminate');
+        expect(geom.scrollWidth).toBeLessThanOrEqual(geom.clientWidth);
+        expect(geom.banner!.bottom).toBeLessThanOrEqual(geom.tabBar!.top + 0.5);
+        expect(geom.tabBar!.bottom).toBeLessThanOrEqual(geom.composer!.top + 0.5);
+        expect(geom.composer!.bottom).toBeLessThanOrEqual(geom.innerHeight + 0.5);
+        expect(await page.locator('[data-testid="pc-app-update-dismiss"]').count()).toBe(0);
+        expect(await page.locator('[data-testid="pc-app-update-later"]').count()).toBe(0);
 
         await context.close();
       }

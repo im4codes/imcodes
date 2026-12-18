@@ -6716,8 +6716,11 @@
   "pc_app_update": {
     "downloading_title": "PC App を v{{version}} に更新中",
     "downloading_body": "バックグラウンドで自動ダウンロード中（{{percent}}%）…",
+    "downloading_indeterminate": "バックグラウンドで更新 v{{version}} を自動ダウンロード中…",
     "downloaded_title": "PC App v{{version}} のインストール準備が整いました",
     "downloaded_body": "今すぐ再起動すると自動で上書きインストールして再起動します。",
+    "installing_title": "PC App v{{version}} をインストール中",
+    "installing_body": "アップデートをインストールしています。完了後に自動で再起動しますので、閉じないでください。",
     "restart_and_update": "再起動して更新",
     "restarting": "再起動中…",
     "error_title": "PC App の更新に失敗しました",

@@ -8,11 +8,24 @@ import {
   DEFAULT_CHECK_INTERVAL_MS,
   DEFAULT_PC_APP_UPDATE_URL,
   DEFAULT_STARTUP_CHECK_DELAY_MS,
+  PC_APP_AUTO_UPDATE_STATE,
+  PC_APP_INSTALLING_RENDER_DELAY_MS,
+  PC_APP_PROGRESS_BAR_CLEAR,
+  PC_APP_PROGRESS_BAR_INDETERMINATE,
   readBundledAutoUpdateFeedUrl,
   resolveAutoUpdateFeedUrl,
   type AutoUpdateMessageBoxOptions,
   type AutoUpdaterLike,
 } from '../src/auto-updater.js';
+import {
+  PC_APP_AUTO_UPDATE_STATE as SHARED_UPDATE_STATE,
+  PC_APP_INSTALLING_RENDER_DELAY_MS as SHARED_INSTALLING_DELAY_MS,
+  PC_APP_UPDATER_CHANNELS as SHARED_UPDATER_CHANNELS,
+} from '../../../shared/pc-app-updater.js';
+import {
+  getSharedPcAppUpdaterValues,
+  writePcAppSharedUpdaterJson,
+} from '../src/shared-pc-app-updater.js';
 import { tPcApp } from '../src/i18n.js';
 
 class MockUpdater extends EventEmitter implements AutoUpdaterLike {
@@ -162,6 +175,7 @@ describe('PC App shell-only auto-updater', () => {
       env: { IMCODES_PC_APP_UPDATE_URL: 'https://dl.im.codes/pc-app/' },
       updater,
       logger: { error: vi.fn() },
+      installDelayMs: 0,
       getLocale: () => 'zh-CN',
       showMessageBox: async (opts) => {
         dialogs.push(opts);
@@ -277,22 +291,27 @@ describe('PC App shell-only auto-updater', () => {
 
     const makeHarness = (platform: NodeJS.Platform) => {
       const updater = new MockUpdater();
+      const progressBars: number[] = [];
       const controller = createPcAppAutoUpdater({
         isPackaged: true,
         platform,
         currentVersion: '0.1.4',
         updater,
+        installDelayMs: 0,
         now: () => nowMs,
         getLocale: () => 'en',
         showMessageBox: async () => ({ response: 1 }),
         sendToRenderer: (ch, payload) => {
           pushedEvents.push({ ch, payload });
         },
+        setProgressBar: (value) => {
+          progressBars.push(value);
+        },
       });
-      return { updater, controller };
+      return { updater, controller, progressBars };
     };
 
-    const { updater: winUpdater, controller: winController } = makeHarness('win32');
+    const { updater: winUpdater, controller: winController, progressBars: winBars } = makeHarness('win32');
     const seenStates: string[] = [];
     const seenPercents: number[] = [];
     const unsub = winController.subscribe((s) => {
@@ -341,11 +360,13 @@ describe('PC App shell-only auto-updater', () => {
     });
     expect(seenStates).toContain('downloaded');
     expect(pushedEvents.length).toBeGreaterThan(0);
+    // Progress bar showed indeterminate on available, normalized 0..1 during download, and cleared (-1) on downloaded
+    expect(winBars).toEqual([PC_APP_PROGRESS_BAR_INDETERMINATE, 0.01, 0.04, 0.045, 1, PC_APP_PROGRESS_BAR_CLEAR]);
 
-    // Duplicate quitAndInstall calls only trigger once; win32 passes isSilent=true, isForceRunAfter=true
+    // Duplicate quitAndInstall calls only trigger once; win32 passes isSilent=false (visible NSIS progress + customFinishPage auto-relaunch), isForceRunAfter=true
     expect(winController.quitAndInstall()).toBe(true);
     expect(winController.quitAndInstall()).toBe(false);
-    expect(winUpdater.quitAndInstallCalls).toEqual([{ isSilent: true, isForceRunAfter: true }]);
+    expect(winUpdater.quitAndInstallCalls).toEqual([{ isSilent: false, isForceRunAfter: true }]);
     unsub();
     winController.dispose();
 
@@ -374,6 +395,7 @@ describe('PC App shell-only auto-updater', () => {
       platform: 'win32',
       currentVersion: '0.1.4',
       updater,
+      installDelayMs: 0,
       getLocale: () => 'en',
       showMessageBox: async () => ({ response: 1 }),
     });
@@ -405,7 +427,7 @@ describe('PC App shell-only auto-updater', () => {
     updater.emit('update-downloaded', { version: '0.1.5' });
     const installed = await handlers.get('imcodes:pc-updater:quit-and-install')!({ sender: trustedSender });
     expect(installed).toBe(true);
-    expect(updater.quitAndInstallCalls).toEqual([{ isSilent: true, isForceRunAfter: true }]);
+    expect(updater.quitAndInstallCalls).toEqual([{ isSilent: false, isForceRunAfter: true }]);
 
     controller.unregisterIpc(fakeIpc);
     expect(handlers.size).toBe(0);
@@ -427,6 +449,7 @@ describe('PC App shell-only auto-updater', () => {
       platform: 'win32',
       currentVersion: '0.1.4',
       updater,
+      installDelayMs: 0,
       getLocale: () => 'en',
       showMessageBox: async () => ({ response: 1 }),
     });
@@ -480,5 +503,104 @@ describe('PC App shell-only auto-updater', () => {
     expect(controller.quitAndInstall()).toBe(false); // Double-click still only calls once
     expect(updater.quitAndInstallCalls).toHaveLength(3);
     controller.dispose();
+  });
+
+  it('keeps shared constants aligned with shared/pc-app-updater.ts and generated JSON artifact', () => {
+    expect(PC_APP_AUTO_UPDATE_STATE).toEqual(SHARED_UPDATE_STATE);
+    expect(PC_APP_INSTALLING_RENDER_DELAY_MS).toBe(SHARED_INSTALLING_DELAY_MS);
+    const buildRoot = mkdtempSync(join(tmpdir(), 'imcodes-pc-updater-artifact-'));
+    try {
+      const jsonPath = join(buildRoot, 'dist', 'src', 'shared-pc-app-updater.json');
+      writePcAppSharedUpdaterJson({ outFile: jsonPath });
+      const resolved = getSharedPcAppUpdaterValues({
+        generatedJsonPath: jsonPath,
+        sharedSourcePath: join(buildRoot, 'missing.ts'),
+      });
+      expect(resolved.PC_APP_AUTO_UPDATE_STATE).toEqual(SHARED_UPDATE_STATE);
+      expect(resolved.PC_APP_UPDATER_CHANNELS).toEqual(SHARED_UPDATER_CHANNELS);
+      expect(resolved.PC_APP_INSTALLING_RENDER_DELAY_MS).toBe(SHARED_INSTALLING_DELAY_MS);
+    } finally {
+      rmSync(buildRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('enters installing state for 800ms before quitAndInstall, deduplicates, clears progress bar safely, and cancels on dispose', async () => {
+    vi.useFakeTimers();
+    const updater = new MockUpdater();
+    const bars: number[] = [];
+    const seenStates: string[] = [];
+    let throwOnProgressBar = false;
+    let failSyncQuit = false;
+    updater.quitAndInstall = (isSilent, isForceRunAfter) => {
+      updater.quitAndInstallCalls.push({ isSilent, isForceRunAfter });
+      if (failSyncQuit) throw new Error('Install spawn failed');
+    };
+
+    const controller = createPcAppAutoUpdater({
+      isPackaged: true,
+      platform: 'darwin',
+      currentVersion: '0.1.4',
+      updater,
+      getLocale: () => 'en',
+      showMessageBox: async () => ({ response: 1 }),
+      setProgressBar: (value) => {
+        if (throwOnProgressBar) throw new Error('Window destroyed');
+        bars.push(value);
+      },
+    });
+    controller.start();
+    controller.subscribe((s) => seenStates.push(s.state));
+
+    // Unknown total (total=0, percent=0) -> indeterminate progress bar; known total at 0% -> 0; destroyed window never throws
+    updater.emit('update-available', { version: '0.1.5' });
+    updater.emit('download-progress', { percent: 0, bytesPerSecond: 0, transferred: 0, total: 0 });
+    await vi.advanceTimersByTimeAsync(300);
+    updater.emit('download-progress', { percent: 0, bytesPerSecond: 100, transferred: 0, total: 1000 });
+    throwOnProgressBar = true;
+    updater.emit('download-progress', { percent: 50, bytesPerSecond: 100, transferred: 500, total: 1000 });
+    throwOnProgressBar = false;
+    expect(bars).toEqual([
+      PC_APP_PROGRESS_BAR_INDETERMINATE,
+      PC_APP_PROGRESS_BAR_INDETERMINATE,
+      0,
+    ]);
+
+    // Manual check bumps manualRequestSeq even when already downloaded
+    updater.emit('update-downloaded', { version: '0.1.5' });
+    expect(bars.at(-1)).toBe(PC_APP_PROGRESS_BAR_CLEAR);
+    await controller.checkForUpdatesManual();
+    expect(controller.getStatus().manualRequestSeq).toBe(1);
+
+    // Triggering quitAndInstall enters 'installing' immediately and waits 800ms before native quitAndInstall
+    expect(controller.quitAndInstall()).toBe(true);
+    expect(controller.getStatus().state).toBe(PC_APP_AUTO_UPDATE_STATE.INSTALLING);
+    expect(bars.at(-1)).toBe(PC_APP_PROGRESS_BAR_INDETERMINATE);
+    expect(updater.quitAndInstallCalls).toHaveLength(0);
+
+    // Duplicate click during delay is idempotent
+    expect(controller.quitAndInstall()).toBe(false);
+    await vi.advanceTimersByTimeAsync(PC_APP_INSTALLING_RENDER_DELAY_MS - 1);
+    expect(updater.quitAndInstallCalls).toHaveLength(0);
+
+    // Failure after delay reverts state cleanly from installing -> error and clears progress bar
+    failSyncQuit = true;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(updater.quitAndInstallCalls).toHaveLength(1);
+    expect(controller.getStatus()).toMatchObject({
+      state: PC_APP_AUTO_UPDATE_STATE.ERROR,
+      downloadedVersion: null,
+      error: 'Install spawn failed',
+    });
+    expect(bars.at(-1)).toBe(PC_APP_PROGRESS_BAR_CLEAR);
+
+    // Re-download, trigger install, then dispose before 800ms -> timer canceled cleanly (no duplicate install)
+    updater.emit('update-downloaded', { version: '0.1.6' });
+    expect(controller.quitAndInstall()).toBe(true);
+    expect(controller.getStatus().state).toBe(PC_APP_AUTO_UPDATE_STATE.INSTALLING);
+    controller.dispose();
+    expect(bars.at(-1)).toBe(PC_APP_PROGRESS_BAR_CLEAR);
+    await vi.advanceTimersByTimeAsync(PC_APP_INSTALLING_RENDER_DELAY_MS * 2);
+    expect(updater.quitAndInstallCalls).toHaveLength(1);
+    expect(seenStates).toContain(PC_APP_AUTO_UPDATE_STATE.INSTALLING);
   });
 });

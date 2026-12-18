@@ -6716,8 +6716,11 @@
   "pc_app_update": {
     "downloading_title": "Updating PC App to v{{version}}",
     "downloading_body": "Downloading update automatically in the background ({{percent}}%)…",
+    "downloading_indeterminate": "Downloading update v{{version}} automatically in the background…",
     "downloaded_title": "PC App v{{version}} is ready to install",
     "downloaded_body": "Restart now to install automatically and relaunch.",
+    "installing_title": "Installing PC App v{{version}}",
+    "installing_body": "Installing update. The app will restart automatically once complete — please do not close.",
     "restart_and_update": "Restart & Update",
     "restarting": "Restarting…",
     "error_title": "PC App update failed",

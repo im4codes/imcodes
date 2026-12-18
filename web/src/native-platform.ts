@@ -1,3 +1,9 @@
+import {
+  PC_APP_AUTO_UPDATE_STATE,
+  type PcAppAutoUpdateProgress,
+  type PcAppAutoUpdateState,
+  type PcAppAutoUpdateStatus,
+} from '@shared/pc-app-updater.js';
 import type {
   GlobalVoiceSendRequest,
   GlobalVoiceSendResult,
@@ -110,32 +116,12 @@ export interface PcAppDownloadsBridge {
   revealFile?: (options: { handleId: string }) => Promise<boolean>;
 }
 
-export type PcAppAutoUpdateState =
-  | 'idle'
-  | 'checking'
-  | 'available'
-  | 'downloading'
-  | 'downloaded'
-  | 'up_to_date'
-  | 'error'
-  | 'unavailable';
-
-export interface PcAppAutoUpdateProgress {
-  percent: number;
-  bytesPerSecond: number;
-  transferred: number;
-  total: number;
-}
-
-export interface PcAppAutoUpdateStatus {
-  enabled: boolean;
-  currentVersion: string;
-  state: PcAppAutoUpdateState;
-  availableVersion: string | null;
-  downloadedVersion: string | null;
-  progress: PcAppAutoUpdateProgress | null;
-  error: string | null;
-}
+export {
+  PC_APP_AUTO_UPDATE_STATE,
+  type PcAppAutoUpdateProgress,
+  type PcAppAutoUpdateState,
+  type PcAppAutoUpdateStatus,
+};
 
 export interface PcAppUpdaterBridge {
   getStatus?: () => Promise<PcAppAutoUpdateStatus>;

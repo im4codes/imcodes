@@ -164,6 +164,16 @@ export async function startPcApp(): Promise<void> {
         win.webContents.send?.(channel, payload);
       }
     },
+    setProgressBar: (progress) => {
+      try {
+        const win = shellInstance?.getMainWindow() as unknown as BrowserWindow | null;
+        if (win && !win.isDestroyed()) {
+          win.setProgressBar(progress);
+        }
+      } catch {
+        // Ignore progress bar errors when the window is destroyed or unavailable.
+      }
+    },
   });
 
   const attachGlobalVoicePopoverKeyInput = (win: BrowserWindow): BrowserWindow => {

@@ -36759,7 +36759,8 @@ html[data-native-platform="ios"] body .global-task-mode-entry-btn.is-attention {
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.09);
   backdrop-filter: blur(16px) saturate(140%);
 }
-.pc-app-update-banner.is-downloaded {
+.pc-app-update-banner.is-downloaded,
+.pc-app-update-banner.is-installing {
   border-color: rgba(56, 189, 248, 0.56);
 }
 .pc-app-update-banner.is-error {
@@ -36803,6 +36804,20 @@ html[data-native-platform="ios"] body .global-task-mode-entry-btn.is-attention {
   border-radius: 999px;
   background: linear-gradient(90deg, #38bdf8, #818cf8);
   transition: width 0.2s ease-out;
+}
+.pc-app-update-progress-fill.is-indeterminate {
+  width: 40%;
+  animation: pc-app-update-indeterminate 1.2s ease-in-out infinite;
+}
+@keyframes pc-app-update-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(250%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pc-app-update-progress-fill.is-indeterminate {
+    width: 100%;
+    animation: none;
+  }
 }
 .pc-app-update-actions {
   display: flex;

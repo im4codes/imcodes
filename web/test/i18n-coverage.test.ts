@@ -1254,8 +1254,11 @@ describe('generic i18n coverage guard', () => {
     const keys = [
       'pc_app_update.downloading_title',
       'pc_app_update.downloading_body',
+      'pc_app_update.downloading_indeterminate',
       'pc_app_update.downloaded_title',
       'pc_app_update.downloaded_body',
+      'pc_app_update.installing_title',
+      'pc_app_update.installing_body',
       'pc_app_update.restart_and_update',
       'pc_app_update.restarting',
       'pc_app_update.error_title',
@@ -1278,7 +1281,9 @@ describe('generic i18n coverage guard', () => {
       }
       expect(String(readPath(messages, 'pc_app_update.downloading_title'))).toContain('{{version}}');
       expect(String(readPath(messages, 'pc_app_update.downloading_body'))).toContain('{{percent}}');
+      expect(String(readPath(messages, 'pc_app_update.downloading_indeterminate'))).toContain('{{version}}');
       expect(String(readPath(messages, 'pc_app_update.downloaded_title'))).toContain('{{version}}');
+      expect(String(readPath(messages, 'pc_app_update.installing_title'))).toContain('{{version}}');
       expect(String(readPath(messages, 'pc_app_update.error_body'))).toContain('{{error}}');
     }
   });

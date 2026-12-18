@@ -436,3 +436,37 @@ FunctionEnd
   ${EndIf}
 !macroend
 !endif
+
+!ifndef BUILD_UNINSTALLER
+; Auto-relaunch after non-silent assisted-installer auto-updates (`quitAndInstall(false, true)`)
+; so the user sees the NSIS MUI_PAGE_INSTFILES progress bar without pausing on MUI_PAGE_FINISH.
+!macro customFinishPage
+  !ifndef HIDE_RUN_AFTER_FINISH
+    Function StartApp
+      ${if} ${isUpdated}
+        StrCpy $1 "--updated"
+      ${else}
+        StrCpy $1 ""
+      ${endif}
+      ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
+    FunctionEnd
+
+    !define MUI_FINISHPAGE_RUN
+    !define MUI_FINISHPAGE_RUN_FUNCTION "StartApp"
+  !endif
+
+  Function pcAppFinishPagePre
+    ${if} ${isUpdated}
+    ${andIf} ${isForceRun}
+    ${andIfNot} ${Silent}
+      HideWindow
+      StrCpy $1 "--updated"
+      ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
+      !insertmacro quitSuccess
+    ${endif}
+  FunctionEnd
+
+  !define MUI_PAGE_CUSTOMFUNCTION_PRE pcAppFinishPagePre
+  !insertmacro MUI_PAGE_FINISH
+!macroend
+!endif

@@ -6716,8 +6716,11 @@
   "pc_app_update": {
     "downloading_title": "PC App v{{version}} 업데이트 중",
     "downloading_body": "백그라운드에서 자동으로 다운로드 중 ({{percent}}%)…",
+    "downloading_indeterminate": "백그라운드에서 업데이트 v{{version}}을(를) 자동으로 다운로드 중…",
     "downloaded_title": "PC App v{{version}} 설치 준비 완료",
     "downloaded_body": "지금 다시 시작하면 자동으로 설치 후 재실행됩니다.",
+    "installing_title": "PC App v{{version}} 설치 중",
+    "installing_body": "업데이트를 설치하는 중입니다. 완료되면 앱이 자동으로 다시 시작되므로 닫지 마세요.",
     "restart_and_update": "다시 시작 및 업데이트",
     "restarting": "재시작 중…",
     "error_title": "PC App 업데이트 실패",

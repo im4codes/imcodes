@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   getPcAppBridge,
   isPcAppShellOutdated,
+  PC_APP_AUTO_UPDATE_STATE,
   type PcAppAutoUpdateStatus,
 } from '../native-platform.js';
 
@@ -42,18 +43,26 @@ export function PcAppUpdateBanner({ onOpenDownloads }: Props) {
   const [dismissedErrorText, setDismissedErrorText] = useState<string | null>(null);
   const [outdatedDismissed, setOutdatedDismissed] = useState<boolean>(() => readOutdatedDismissed());
   const [restarting, setRestarting] = useState(false);
+  const lastManualSeqRef = useRef<number>(0);
 
   useEffect(() => {
     if (!updater) {
       setStatus(null);
       setRestarting(false);
+      lastManualSeqRef.current = 0;
       return;
     }
     let cancelled = false;
     const applyStatus = (next: PcAppAutoUpdateStatus | null | undefined) => {
       if (cancelled || !next) return;
+      if (typeof next.manualRequestSeq === 'number' && next.manualRequestSeq > lastManualSeqRef.current) {
+        lastManualSeqRef.current = next.manualRequestSeq;
+        setDismissedDownloadVersion(null);
+        setDeferredReadyVersion(null);
+        setDismissedErrorText(null);
+      }
       setStatus(next);
-      if (next.state !== 'downloaded') {
+      if (next.state !== PC_APP_AUTO_UPDATE_STATE.DOWNLOADED) {
         setRestarting(false);
       }
     };
@@ -65,10 +74,39 @@ export function PcAppUpdateBanner({ onOpenDownloads }: Props) {
     };
   }, [updater]);
 
-  const liveStatus = updater && status && status.enabled && status.state !== 'unavailable' ? status : null;
+  const liveStatus = updater && status && status.enabled && status.state !== PC_APP_AUTO_UPDATE_STATE.UNAVAILABLE ? status : null;
 
   if (liveStatus) {
-    if (liveStatus.state === 'downloaded' && canRestartAndInstall) {
+    if (liveStatus.state === PC_APP_AUTO_UPDATE_STATE.INSTALLING) {
+      const version = liveStatus.downloadedVersion ?? liveStatus.availableVersion ?? 'latest';
+      return (
+        <aside
+          class="pc-app-update-banner is-installing"
+          role="status"
+          aria-live="polite"
+          data-testid="pc-app-update-banner"
+          data-update-state={PC_APP_AUTO_UPDATE_STATE.INSTALLING}
+        >
+          <div class="pc-app-update-copy">
+            <div class="pc-app-update-title">
+              {t('pc_app_update.installing_title', { version })}
+            </div>
+            <div class="pc-app-update-body">
+              {t('pc_app_update.installing_body')}
+            </div>
+            <div
+              class="pc-app-update-progress"
+              role="progressbar"
+              aria-busy="true"
+            >
+              <div class="pc-app-update-progress-fill is-indeterminate" />
+            </div>
+          </div>
+        </aside>
+      );
+    }
+
+    if (liveStatus.state === PC_APP_AUTO_UPDATE_STATE.DOWNLOADED && canRestartAndInstall) {
       const version = liveStatus.downloadedVersion ?? liveStatus.availableVersion ?? 'latest';
       if (deferredReadyVersion === version) return null;
       return (
@@ -77,7 +115,7 @@ export function PcAppUpdateBanner({ onOpenDownloads }: Props) {
           role="status"
           aria-live="polite"
           data-testid="pc-app-update-banner"
-          data-update-state="downloaded"
+          data-update-state={PC_APP_AUTO_UPDATE_STATE.DOWNLOADED}
         >
           <div class="pc-app-update-copy">
             <div class="pc-app-update-title">
@@ -118,10 +156,14 @@ export function PcAppUpdateBanner({ onOpenDownloads }: Props) {
       );
     }
 
-    if (liveStatus.state === 'available' || liveStatus.state === 'downloading') {
+    if (liveStatus.state === PC_APP_AUTO_UPDATE_STATE.AVAILABLE || liveStatus.state === PC_APP_AUTO_UPDATE_STATE.DOWNLOADING) {
       const version = liveStatus.availableVersion ?? 'latest';
       if (dismissedDownloadVersion === version) return null;
-      const percent = Math.max(0, Math.min(100, Math.round(liveStatus.progress?.percent ?? 0)));
+      const progress = liveStatus.progress;
+      const hasDeterminateProgress = Boolean(
+        progress && (progress.total > 0 || progress.percent > 0),
+      );
+      const percent = Math.max(0, Math.min(100, Math.round(progress?.percent ?? 0)));
       return (
         <aside
           class="pc-app-update-banner is-downloading"
@@ -135,17 +177,29 @@ export function PcAppUpdateBanner({ onOpenDownloads }: Props) {
               {t('pc_app_update.downloading_title', { version })}
             </div>
             <div class="pc-app-update-body">
-              {t('pc_app_update.downloading_body', { version, percent })}
+              {hasDeterminateProgress
+                ? t('pc_app_update.downloading_body', { version, percent })
+                : t('pc_app_update.downloading_indeterminate', { version })}
             </div>
-            <div
-              class="pc-app-update-progress"
-              role="progressbar"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={percent}
-            >
-              <div class="pc-app-update-progress-fill" style={{ width: `${percent}%` }} />
-            </div>
+            {hasDeterminateProgress ? (
+              <div
+                class="pc-app-update-progress"
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={percent}
+              >
+                <div class="pc-app-update-progress-fill" style={{ width: `${percent}%` }} />
+              </div>
+            ) : (
+              <div
+                class="pc-app-update-progress"
+                role="progressbar"
+                aria-busy="true"
+              >
+                <div class="pc-app-update-progress-fill is-indeterminate" />
+              </div>
+            )}
           </div>
           <div class="pc-app-update-actions">
             <button
@@ -161,7 +215,7 @@ export function PcAppUpdateBanner({ onOpenDownloads }: Props) {
       );
     }
 
-    if (liveStatus.state === 'error') {
+    if (liveStatus.state === PC_APP_AUTO_UPDATE_STATE.ERROR) {
       const errorText = liveStatus.error?.trim() || 'unknown';
       if (dismissedErrorText === errorText) return null;
       return (
@@ -169,7 +223,7 @@ export function PcAppUpdateBanner({ onOpenDownloads }: Props) {
           class="pc-app-update-banner is-error"
           role="alert"
           data-testid="pc-app-update-banner"
-          data-update-state="error"
+          data-update-state={PC_APP_AUTO_UPDATE_STATE.ERROR}
         >
           <div class="pc-app-update-copy">
             <div class="pc-app-update-title">{t('pc_app_update.error_title')}</div>

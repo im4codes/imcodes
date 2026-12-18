@@ -6716,8 +6716,11 @@
   "pc_app_update": {
     "downloading_title": "Обновление PC App до v{{version}}",
     "downloading_body": "Автоматическая загрузка в фоне ({{percent}}%)…",
+    "downloading_indeterminate": "Автоматическая загрузка обновления v{{version}} в фоновом режиме…",
     "downloaded_title": "PC App v{{version}} готово к установке",
     "downloaded_body": "Перезапустите сейчас для автоматической установки и перезапуска.",
+    "installing_title": "Установка PC App v{{version}}",
+    "installing_body": "Установка обновления. Приложение перезапустится автоматически после завершения — пожалуйста, не закрывайте его.",
     "restart_and_update": "Перезапустить и обновить",
     "restarting": "Перезапуск…",
     "error_title": "Ошибка обновления PC App",

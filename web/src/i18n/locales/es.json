@@ -6716,8 +6716,11 @@
   "pc_app_update": {
     "downloading_title": "Actualizando PC App a v{{version}}",
     "downloading_body": "Descargando actualización automáticamente en segundo plano ({{percent}}%)…",
+    "downloading_indeterminate": "Descargando actualización v{{version}} automáticamente en segundo plano…",
     "downloaded_title": "PC App v{{version}} listo para instalar",
     "downloaded_body": "Reinicia ahora para instalar automáticamente y volver a abrir la app.",
+    "installing_title": "Instalando PC App v{{version}}",
+    "installing_body": "Instalando la actualización. La app se reiniciará automáticamente al finalizar; no la cierres.",
     "restart_and_update": "Reiniciar y actualizar",
     "restarting": "Reiniciando…",
     "error_title": "Error al actualizar PC App",
