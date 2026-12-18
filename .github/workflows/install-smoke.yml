@@ -82,7 +82,12 @@ jobs:
       # there — this mirrors a real macOS prerequisite (README requires tmux).
       - name: Install tmux (macOS)
         if: runner.os == 'macOS'
-        run: brew install tmux
+        run: |
+          if command -v tmux >/dev/null 2>&1; then
+            tmux -V
+          else
+            brew install tmux
+          fi
       - name: Install dependencies
         shell: bash
         run: ./scripts/ci-npm-ci.sh .
@@ -90,17 +95,38 @@ jobs:
         run: npm run build
       - name: Pack, global-install the tarball, and verify the CLI
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
+          smoke_prefix="${RUNNER_TEMP}/install-smoke-prefix-${GITHUB_RUN_ID:-local}-${MATRIX_OS:-unknown}"
+          tarball=""
+          cleanup() {
+            rm -rf "$smoke_prefix"
+            if [ -n "$tarball" ]; then
+              rm -f "$tarball"
+            fi
+          }
+          trap cleanup EXIT
+          rm -rf "$smoke_prefix"
+          mkdir -p "$smoke_prefix"
           # `npm pack` prints the tarball filename on its last stdout line.
           tarball="$(npm pack 2>/dev/null | tail -n1)"
           echo "Packed: $tarball"
           test -f "$tarball"
-          npm install -g "./$tarball"
-          # The CLI must launch and report a version. `set -e` fails the step
-          # if `imcodes` is not on PATH or exits non-zero.
-          ver="$(imcodes --version)"
-          echo "imcodes --version -> ${ver}"
+          npm install -g --prefix "$smoke_prefix" "./$tarball"
+          if [ -x "$smoke_prefix/bin/imcodes" ]; then
+            cli_bin="$smoke_prefix/bin/imcodes"
+          elif [ -x "$smoke_prefix/imcodes.cmd" ]; then
+            cli_bin="$smoke_prefix/imcodes.cmd"
+          elif [ -x "$smoke_prefix/imcodes" ]; then
+            cli_bin="$smoke_prefix/imcodes"
+          else
+            echo "Installed CLI binary not found under $smoke_prefix" >&2
+            exit 1
+          fi
+          ver="$("$cli_bin" --version)"
+          echo "$cli_bin --version -> ${ver}"
           test -n "$ver"
 
   # Zero-dependency static syntax check of the one-click install scripts, so a

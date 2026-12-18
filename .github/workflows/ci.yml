@@ -182,10 +182,11 @@ jobs:
 
   macos-unit-tests:
     name: Unit Tests (macOS, shard ${{ matrix.shard }}/2)
-    # Run Wave 1 macOS tests on self-hosted Apple Silicon runners for faster execution and 3-way parallelism.
+    # Run Wave 1 macOS tests on self-hosted Apple Silicon runners for trusted pushes,
+    # workflow_dispatch, and same-repo PRs; fall back to an ephemeral GitHub-hosted runner for external fork PRs.
     needs: [release_version]
     if: needs.release_version.outputs.run_macos_tests == 'true'
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64"]') }}
     # Run both core shards in parallel with macos-remote-desktop-tests (3 concurrent self-hosted ARM64 runners in Wave 1).
     timeout-minutes: 45
     strategy:
@@ -233,7 +234,7 @@ jobs:
     # from general daemon unit shards without requiring Homebrew tmux.
     needs: [release_version]
     if: needs.release_version.outputs.run_macos_tests == 'true'
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64"]') }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -260,7 +261,7 @@ jobs:
     # macOS remote-desktop components on master/main/dev; keep this check for PRs and repro/**.
     if: github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'
     needs: [macos-unit-tests, macos-remote-desktop-tests]
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64"]') }}
     # Bounds a hung execution well below GitHub's 6 h default (normal ~2-4 min).
     timeout-minutes: 60
     steps:

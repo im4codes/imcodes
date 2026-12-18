@@ -74,9 +74,42 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     },
   );
 
+const SELF_HOSTED_MAC_RUNNER = ['self-hosted', 'macOS', 'ARM64'] as const;
+const FORK_PR_FALLBACK_RUNS_ON_EXPR =
+  "${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || fromJSON('[\"self-hosted\",\"macOS\",\"ARM64\"]') }}";
+const MATRIX_FORK_PR_FALLBACK_RUNS_ON_EXPR =
+  "${{ (matrix.os == 'macos-self-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || matrix.runner }}";
+
+function evalPrSafeMacRunsOn(
+  rawRunsOn: string | string[] | undefined,
+  ctx: {
+    eventName: 'push' | 'workflow_dispatch' | 'pull_request';
+    repository: string;
+    headRepoFullName?: string | null;
+    matrixOs?: string;
+    matrixRunner?: string | string[];
+  },
+): string | string[] | undefined {
+  if (typeof rawRunsOn !== 'string') return rawRunsOn;
+  const isForkPr = ctx.eventName === 'pull_request' && (ctx.headRepoFullName ?? '') !== ctx.repository;
+  if (rawRunsOn === FORK_PR_FALLBACK_RUNS_ON_EXPR) {
+    return isForkPr ? 'macos-15' : [...SELF_HOSTED_MAC_RUNNER];
+  }
+  if (rawRunsOn === MATRIX_FORK_PR_FALLBACK_RUNS_ON_EXPR) {
+    return ctx.matrixOs === 'macos-self-hosted' && isForkPr ? 'macos-15' : ctx.matrixRunner;
+  }
+  return rawRunsOn;
+}
+
   it('decomposes macos-remote-desktop-tests cleanly and proves disjoint exhaustive coverage of daemon', () => {
     const rdTests = ci().jobs['macos-remote-desktop-tests']!;
-    expect(rdTests['runs-on']).toEqual(['self-hosted', 'macOS', 'ARM64']);
+    expect(rdTests['runs-on']).toBe(FORK_PR_FALLBACK_RUNS_ON_EXPR);
+    expect(evalPrSafeMacRunsOn(rdTests['runs-on'], {
+      eventName: 'push', repository: 'im4codes/imcodes',
+    })).toEqual([...SELF_HOSTED_MAC_RUNNER]);
+    expect(evalPrSafeMacRunsOn(rdTests['runs-on'], {
+      eventName: 'pull_request', repository: 'im4codes/imcodes', headRepoFullName: 'fork-user/imcodes',
+    })).toBe('macos-15');
     expect(rdTests['timeout-minutes']).toBe(45);
     expect(rdTests['continue-on-error']).not.toBe(true);
     expect(rdTests.steps.some((step) => (step.run ?? '').includes('tmux') || step.name === 'Install tmux')).toBe(false);
@@ -572,20 +605,38 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
   });
 
   it('caps simultaneous macOS jobs on dev pushes below GitHub 5-runner limit while keeping PR/repro RD builds and Windows dev exclusion', () => {
-    const selfHostedMacRunner = ['self-hosted', 'macOS', 'ARM64'];
+    const selfHostedMacRunner = [...SELF_HOSTED_MAC_RUNNER];
     const isArm64MacRunner = (label?: string | string[]) => {
-      if (Array.isArray(label)) {
-        return label.includes('self-hosted') && label.includes('macOS') && label.includes('ARM64');
+      const resolved = evalPrSafeMacRunsOn(label, { eventName: 'push', repository: 'im4codes/imcodes' });
+      if (Array.isArray(resolved)) {
+        return resolved.includes('self-hosted') && resolved.includes('macOS') && resolved.includes('ARM64');
       }
-      if (!label) return false;
-      if (label.includes("'self-hosted'") && label.includes("'macOS'") && label.includes("'ARM64'")) return true;
-      return label.startsWith('macos-') && !label.endsWith('-intel');
+      if (!resolved) return false;
+      if (resolved.includes('self-hosted') && resolved.includes('macOS') && resolved.includes('ARM64')) return true;
+      return resolved.startsWith('macos-') && !resolved.endsWith('-intel');
+    };
+    const assertForkPrMacFallback = (rawRunsOn: string | string[] | undefined, matrixCtx?: { matrixOs: string; matrixRunner: string | string[] }) => {
+      expect(evalPrSafeMacRunsOn(rawRunsOn, {
+        eventName: 'push', repository: 'im4codes/imcodes', ...matrixCtx,
+      })).toEqual(selfHostedMacRunner);
+      expect(evalPrSafeMacRunsOn(rawRunsOn, {
+        eventName: 'workflow_dispatch', repository: 'im4codes/imcodes', ...matrixCtx,
+      })).toEqual(selfHostedMacRunner);
+      expect(evalPrSafeMacRunsOn(rawRunsOn, {
+        eventName: 'pull_request', repository: 'im4codes/imcodes', headRepoFullName: 'im4codes/imcodes', ...matrixCtx,
+      })).toEqual(selfHostedMacRunner);
+      expect(evalPrSafeMacRunsOn(rawRunsOn, {
+        eventName: 'pull_request', repository: 'im4codes/imcodes', headRepoFullName: 'external/imcodes', ...matrixCtx,
+      })).toBe('macos-15');
+      expect(evalPrSafeMacRunsOn(rawRunsOn, {
+        eventName: 'pull_request', repository: 'im4codes/imcodes', headRepoFullName: null, ...matrixCtx,
+      })).toBe('macos-15');
     };
     const workflow = ci();
     const jobs = workflow.jobs;
     const rd = jobs['macos-remote-desktop-components']!;
     expect(rd.if).toBe("github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'");
-    expect(rd['runs-on']).toEqual(selfHostedMacRunner);
+    assertForkPrMacFallback(rd['runs-on']);
     expect(rd['timeout-minutes']).toBe(60);
     const rdRestoreLlvm = rd.steps.find((s) => s.name === 'Restore the pinned Chromium LLVM Intel host toolchain');
     const rdInstallLlvm = rd.steps.find((s) => s.name === 'Install the pinned Chromium LLVM Intel host toolchain');
@@ -614,13 +665,17 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(isRdEnabledForRef('refs/heads/repro/macos-ci')).toBe(true);
 
     const macUnit = jobs['macos-unit-tests']!;
-    expect(macUnit['runs-on']).toEqual(selfHostedMacRunner);
+    assertForkPrMacFallback(macUnit['runs-on']);
     expect(macUnit.strategy?.matrix.shard).toEqual([1, 2]);
     expect(macUnit.strategy?.['max-parallel']).toBe(2);
     expect(macUnit['timeout-minutes']).toBe(45);
     const macRdTests = jobs['macos-remote-desktop-tests']!;
-    expect(macRdTests['runs-on']).toEqual(selfHostedMacRunner);
+    assertForkPrMacFallback(macRdTests['runs-on']);
     expect(macRdTests['timeout-minutes']).toBe(45);
+    // Counterexample: unconditional self-hosted array on a pull_request-reachable macOS job fails fork-PR isolation.
+    expect(evalPrSafeMacRunsOn(['self-hosted', 'macOS', 'ARM64'], {
+      eventName: 'pull_request', repository: 'im4codes/imcodes', headRepoFullName: 'external/imcodes',
+    })).not.toBe('macos-15');
     expect(jobs.docker!.needs).toEqual(expect.arrayContaining(['macos-unit-tests', 'macos-remote-desktop-tests']));
     const tmuxCacheIdx = macUnit.steps.findIndex((s) => s.name === 'Cache bundled macOS tmux');
     const tmuxInstallIdx = macUnit.steps.findIndex((s) => s.name === 'Install tmux');
@@ -652,7 +707,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     };
     const mobileMacJobs = Object.values(mobileSpeech.jobs).filter((job) => isArm64MacRunner(job['runs-on']));
     expect(mobileMacJobs).toHaveLength(1);
-    expect(mobileMacJobs[0]!['runs-on']).toEqual(selfHostedMacRunner);
+    assertForkPrMacFallback(mobileMacJobs[0]!['runs-on']);
     const speechTriggerPaths = ['web/plugins/streaming-speech/**', 'web/ios/**'];
     expect(mobileSpeech.on?.push?.paths).toEqual(expect.arrayContaining(speechTriggerPaths));
     expect(mobileSpeech.on?.pull_request?.paths).toEqual(expect.arrayContaining(speechTriggerPaths));
@@ -663,6 +718,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       concurrency?: { group?: string; 'cancel-in-progress'?: unknown };
       jobs: Record<string, {
         if?: string;
+        'runs-on'?: string | string[];
         needs?: string | string[];
         concurrency?: JobConcurrency;
         strategy?: { matrix?: { include?: Array<{ os?: string; runner?: string | string[]; target?: string; rust_targets?: string; rust_target?: string }> } };
@@ -701,6 +757,14 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(edgeTestMac?.os).toBe('macos-self-hosted');
     expect(edgeTestMac?.runner).toEqual(selfHostedMacRunner);
     expect(edgeTestMatrix.some((entry) => entry.os === 'macos-latest' || entry.os === 'macos-15')).toBe(false);
+    assertForkPrMacFallback(buildEdgeNode.jobs['test-edge']!['runs-on'], {
+      matrixOs: edgeTestMac!.os!,
+      matrixRunner: edgeTestMac!.runner!,
+    });
+    expect(evalPrSafeMacRunsOn(buildEdgeNode.jobs['test-edge']!['runs-on'], {
+      eventName: 'pull_request', repository: 'im4codes/imcodes', headRepoFullName: 'external/imcodes',
+      matrixOs: 'ubuntu-latest', matrixRunner: 'ubuntu-latest',
+    })).toBe('ubuntu-latest');
 
     const edgeBuildJob = buildEdgeNode.jobs['build-edge']!;
     expect(edgeBuildJob.needs).toEqual(['test-edge']);
@@ -768,6 +832,18 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(smokeMac?.runner).toEqual(selfHostedMacRunner);
     expect(smokeInclude.some((entry) => ['macos-latest', 'macos-15', 'macos-15-intel'].includes(String(entry.os)))).toBe(false);
     expect(installSmoke.jobs['install-smoke']!.steps?.some((s) => s.if === "runner.os == 'macOS'")).toBe(true);
+    const smokeVerifyStep = installSmoke.jobs['install-smoke']!.steps?.find((s) => (s.run ?? '').includes('npm pack'));
+    const smokeVerifyRun = smokeVerifyStep?.run ?? '';
+    expect(smokeVerifyRun).toContain('RUNNER_TEMP');
+    expect(smokeVerifyRun).toContain('npm install -g --prefix "$smoke_prefix"');
+    expect(smokeVerifyRun).toContain('trap cleanup EXIT');
+    expect(smokeVerifyRun).toContain('ver="$("$cli_bin" --version)"');
+    const usesBareGlobalNpmInstall = (run: string) =>
+      /\bnpm\s+(?:install|i)\s+-g\b(?![^\n]*--prefix\b)/u.test(run)
+      || (/\bnpm\s+(?:install|i)\s+-g\b/u.test(run) && /\$\(imcodes\s+--version\)/.test(run));
+    expect(usesBareGlobalNpmInstall(smokeVerifyRun)).toBe(false);
+    // Counterexample: mutating install-smoke back to global prefix + PATH `imcodes --version` must fail guard.
+    expect(usesBareGlobalNpmInstall('npm install -g "./$tarball"\nver="$(imcodes --version)"')).toBe(true);
 
     const buildPcApp = parse(readFileSync('.github/workflows/build-pc-app.yml', 'utf8')) as {
       on?: {
@@ -788,11 +864,15 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       branches: ['master', 'dev'],
     });
 
-    // Zero macos-15-intel or macos-15 jobs remain across .github/workflows/; macos-26 only remains as build-pc-app manual fallback.
+    // Zero macos-15-intel jobs remain across .github/workflows/; macos-15 may ONLY appear inside the
+    // fork-PR fallback runs-on expression on pull_request-capable workflows; macos-26 only in build-pc-app manual fallback.
     for (const wfPath of globSync('.github/workflows/*.{yml,yaml}', { cwd: REPO_ROOT })) {
       const raw = readFileSync(join(REPO_ROOT, wfPath), 'utf8');
       expect(raw, `${wfPath} must not reference macos-15-intel`).not.toContain('macos-15-intel');
-      expect(raw, `${wfPath} must not reference macos-15`).not.toContain('macos-15');
+      const strippedFallback = raw
+        .replaceAll(FORK_PR_FALLBACK_RUNS_ON_EXPR, '__FORK_PR_FALLBACK__')
+        .replaceAll(MATRIX_FORK_PR_FALLBACK_RUNS_ON_EXPR, '__MATRIX_FORK_PR_FALLBACK__');
+      expect(strippedFallback, `${wfPath} must only reference macos-15 in fork-PR fallback`).not.toContain('macos-15');
       if (wfPath !== '.github/workflows/build-pc-app.yml') {
         expect(raw, `${wfPath} must not reference macos-26`).not.toContain('macos-26');
       }

@@ -42,7 +42,7 @@ concurrency:
 jobs:
   test-edge:
     name: edge test (${{ matrix.os }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ (matrix.os == 'macos-self-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || matrix.runner }}
     concurrency:
       group: "${{ (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/master') && matrix.os == 'macos-self-hosted') && format('macos-lane-edge-smoke-{0}-{1}', github.ref, github.sha) || format('build-edge-node-test-{0}-{1}', github.run_id, matrix.os) }}"
       cancel-in-progress: false
