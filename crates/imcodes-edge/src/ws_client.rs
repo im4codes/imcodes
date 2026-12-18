@@ -5,7 +5,10 @@ use crate::enrollment::{
     persist_server_endpoints, ControlledNodeCredential,
 };
 use crate::exec::MachineExecWorker;
-use crate::extension::RemoteDesktopBridge;
+use crate::extension::{
+    is_valid_extension_capability, CompositeRemoteDesktopBridge, EdgeExtension,
+    EdgeExtensionContext, NoopEdgeExtension, RemoteDesktopBridge,
+};
 use crate::file_transfer::{handle_file_message, FileTransferState};
 use crate::kvm::KvmPlugin;
 use crate::local_panel::ServerConnectionWarning;
@@ -556,6 +559,47 @@ pub(crate) async fn handle_inbound_text_frame_with_managers(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn handle_inbound_text_frame_with_extension(
+    txt: &str,
+    session: &mut SessionAuthState,
+    auth_tx: &watch::Sender<bool>,
+    auth_rx: &watch::Receiver<bool>,
+    cred_shared: &Arc<Mutex<ControlledNodeCredential>>,
+    cfg: &EdgeConfig,
+    exec_worker: &MachineExecWorker,
+    file_state: &Arc<FileTransferState>,
+    pf_manager: &Arc<PortForwardManager>,
+    upgrader: &UpgradeCoordinator,
+    bridge: &Arc<dyn RemoteDesktopBridge>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    shutdown_tx: &watch::Sender<bool>,
+    edge_ext: &Arc<dyn EdgeExtension>,
+) -> InboundDecision {
+    handle_inbound_text_frame_with_managers_and_kvm_and_ext(
+        txt,
+        session,
+        auth_tx,
+        auth_rx,
+        cred_shared,
+        cfg,
+        exec_worker,
+        file_state,
+        pf_manager,
+        upgrader,
+        bridge,
+        out_tx,
+        shutdown_tx,
+        crate::service::is_upgrade_probe_process(),
+        None,
+        None,
+        None,
+        None,
+        Some(edge_ext),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm(
     txt: &str,
     session: &mut SessionAuthState,
@@ -575,6 +619,52 @@ pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm(
     terminal_manager: Option<&MachineTerminalManager>,
     computer_use: Option<&Arc<ComputerUseManager>>,
     kvm_plugin: Option<&Arc<KvmPlugin>>,
+) -> InboundDecision {
+    handle_inbound_text_frame_with_managers_and_kvm_and_ext(
+        txt,
+        session,
+        auth_tx,
+        auth_rx,
+        cred_shared,
+        cfg,
+        exec_worker,
+        file_state,
+        pf_manager,
+        upgrader,
+        bridge,
+        out_tx,
+        shutdown_tx,
+        is_upgrade_probe,
+        cred_watch_tx,
+        terminal_manager,
+        computer_use,
+        kvm_plugin,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm_and_ext(
+    txt: &str,
+    session: &mut SessionAuthState,
+    auth_tx: &watch::Sender<bool>,
+    auth_rx: &watch::Receiver<bool>,
+    cred_shared: &Arc<Mutex<ControlledNodeCredential>>,
+    cfg: &EdgeConfig,
+    exec_worker: &MachineExecWorker,
+    file_state: &Arc<FileTransferState>,
+    pf_manager: &Arc<PortForwardManager>,
+    upgrader: &UpgradeCoordinator,
+    bridge: &Arc<dyn RemoteDesktopBridge>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    shutdown_tx: &watch::Sender<bool>,
+    is_upgrade_probe: bool,
+    cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
+    terminal_manager: Option<&MachineTerminalManager>,
+    computer_use: Option<&Arc<ComputerUseManager>>,
+    kvm_plugin: Option<&Arc<KvmPlugin>>,
+    edge_ext: Option<&Arc<dyn EdgeExtension>>,
 ) -> InboundDecision {
     let parsed: Value = match serde_json::from_str(txt) {
         Ok(v) => v,
@@ -684,7 +774,7 @@ pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm(
 
         let already_authenticated = session.authenticated && *auth_rx.borrow();
         session.authenticated = true;
-        session.confirmed_server_id = Some(cred_snapshot.server_id);
+        session.confirmed_server_id = Some(cred_snapshot.server_id.clone());
         session.confirmed_node_id = Some(valid_node.to_string());
         session.confirmed_abi_profile = Some(ABI_PROFILE_EDGE.to_string());
         if !*auth_rx.borrow() {
@@ -699,6 +789,17 @@ pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm(
                 kvm.on_authenticated(out_tx.clone(), auth_rx.clone());
             }
             if !is_upgrade_probe {
+                if let Some(ext) = edge_ext {
+                    ext.on_authenticated(EdgeExtensionContext {
+                        config: cfg.clone(),
+                        server_url: cred_snapshot.server_url,
+                        server_id: cred_snapshot.server_id,
+                        node_id: Some(valid_node.to_string()),
+                        out_tx: out_tx.clone(),
+                        auth_rx: auth_rx.clone(),
+                        shutdown_rx: shutdown_tx.subscribe(),
+                    });
+                }
                 upgrader.replay_unacked_result_on_connect(out_tx, auth_rx);
             }
         }
@@ -827,8 +928,14 @@ pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm(
         if let Some(kvm) = kvm_plugin {
             let _ = kvm.dispatch_command(msg_type, &parsed, out_tx, auth_rx);
         }
-    } else {
-        let _ = bridge.dispatch_command(msg_type, &parsed, out_tx, auth_rx);
+    } else if !bridge.dispatch_command(msg_type, &parsed, out_tx, auth_rx)
+        && session.authenticated
+        && *auth_rx.borrow()
+        && !is_upgrade_probe
+    {
+        if let Some(ext) = edge_ext {
+            let _ = ext.dispatch_message(msg_type, &parsed, out_tx, auth_rx);
+        }
     }
     InboundDecision::Continue
 }
@@ -851,10 +958,11 @@ pub fn build_ws_url(server_url: &str, server_id: &str) -> Result<String, String>
     Ok(format!("{ws_scheme}://{host_fmt}{port_part}/api/server/{server_id}/ws"))
 }
 
-pub fn build_advertised_capabilities_for_with_kvm(
+pub fn build_advertised_capabilities_for_with_extension(
     bridge: &dyn RemoteDesktopBridge,
     posix_edge_supported: bool,
     kvm_plugin: Option<&KvmPlugin>,
+    edge_ext: Option<&dyn EdgeExtension>,
 ) -> Vec<String> {
     let mut caps = vec![
         "controlled-node.safe-self-upgrade.v2".to_string(),
@@ -884,7 +992,30 @@ pub fn build_advertised_capabilities_for_with_kvm(
             }
         }
     }
+    if let Some(ext) = edge_ext {
+        for extra in ext.extra_capabilities() {
+            if is_valid_extension_capability(&extra)
+                && !caps.contains(&extra)
+                && caps.len() < MAX_AUTH_CAPABILITIES
+            {
+                caps.push(extra);
+            }
+        }
+    }
     caps
+}
+
+pub fn build_advertised_capabilities_for_with_kvm(
+    bridge: &dyn RemoteDesktopBridge,
+    posix_edge_supported: bool,
+    kvm_plugin: Option<&KvmPlugin>,
+) -> Vec<String> {
+    build_advertised_capabilities_for_with_extension(
+        bridge,
+        posix_edge_supported,
+        kvm_plugin,
+        None,
+    )
 }
 
 pub fn build_advertised_capabilities_for(
@@ -894,11 +1025,12 @@ pub fn build_advertised_capabilities_for(
     build_advertised_capabilities_for_with_kvm(bridge, posix_edge_supported, None)
 }
 
-pub fn build_advertised_capabilities_with_kvm(
+pub fn build_advertised_capabilities_with_kvm_and_extension(
     bridge: &dyn RemoteDesktopBridge,
     kvm_plugin: Option<&KvmPlugin>,
+    edge_ext: Option<&dyn EdgeExtension>,
 ) -> Vec<String> {
-    build_advertised_capabilities_for_with_kvm(
+    build_advertised_capabilities_for_with_extension(
         bridge,
         cfg!(any(
             target_os = "windows",
@@ -906,7 +1038,22 @@ pub fn build_advertised_capabilities_with_kvm(
             target_os = "linux"
         )),
         kvm_plugin,
+        edge_ext,
     )
+}
+
+pub fn build_advertised_capabilities_with_extension(
+    bridge: &dyn RemoteDesktopBridge,
+    edge_ext: &dyn EdgeExtension,
+) -> Vec<String> {
+    build_advertised_capabilities_with_kvm_and_extension(bridge, None, Some(edge_ext))
+}
+
+pub fn build_advertised_capabilities_with_kvm(
+    bridge: &dyn RemoteDesktopBridge,
+    kvm_plugin: Option<&KvmPlugin>,
+) -> Vec<String> {
+    build_advertised_capabilities_with_kvm_and_extension(bridge, kvm_plugin, None)
 }
 
 pub fn build_advertised_capabilities(bridge: &dyn RemoteDesktopBridge) -> Vec<String> {
@@ -925,10 +1072,11 @@ fn insert_worker_telemetry(frame: &mut Value, bridge: &dyn RemoteDesktopBridge) 
     }
 }
 
-pub fn build_auth_frame_with_kvm(
+pub fn build_auth_frame_with_kvm_and_extension(
     cred: &ControlledNodeCredential,
     bridge: &dyn RemoteDesktopBridge,
     kvm_plugin: Option<&KvmPlugin>,
+    edge_ext: Option<&dyn EdgeExtension>,
 ) -> Value {
     let mut frame = json!({
         "type": "auth",
@@ -937,10 +1085,26 @@ pub fn build_auth_frame_with_kvm(
         "daemonVersion": DAEMON_VERSION,
         "abiProfile": ABI_PROFILE_EDGE,
         "runtimeArch": runtime_arch(),
-        "capabilities": build_advertised_capabilities_with_kvm(bridge, kvm_plugin),
+        "capabilities": build_advertised_capabilities_with_kvm_and_extension(bridge, kvm_plugin, edge_ext),
     });
     insert_worker_telemetry(&mut frame, bridge);
     frame
+}
+
+pub fn build_auth_frame_with_extension(
+    cred: &ControlledNodeCredential,
+    bridge: &dyn RemoteDesktopBridge,
+    edge_ext: &dyn EdgeExtension,
+) -> Value {
+    build_auth_frame_with_kvm_and_extension(cred, bridge, None, Some(edge_ext))
+}
+
+pub fn build_auth_frame_with_kvm(
+    cred: &ControlledNodeCredential,
+    bridge: &dyn RemoteDesktopBridge,
+    kvm_plugin: Option<&KvmPlugin>,
+) -> Value {
+    build_auth_frame_with_kvm_and_extension(cred, bridge, kvm_plugin, None)
 }
 
 pub fn build_auth_frame(cred: &ControlledNodeCredential, bridge: &dyn RemoteDesktopBridge) -> Value {
@@ -1070,6 +1234,36 @@ pub async fn run_ws_loop_with_state_lock_warning_and_a11y(
     instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
     linux_a11y_coord: Option<Arc<crate::remote_desktop::linux_desktop::LinuxDesktopA11yCoordination>>,
 ) -> ConnectionExitReason {
+    run_ws_loop_with_state_lock_warning_a11y_and_extension(
+        cfg,
+        cred_shared,
+        bridge,
+        shutdown_rx,
+        shutdown_tx,
+        cred_watch_tx,
+        ws_state_tx,
+        server_conn_tx,
+        instance_lock,
+        linux_a11y_coord,
+        Arc::new(NoopEdgeExtension),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ws_loop_with_state_lock_warning_a11y_and_extension(
+    cfg: EdgeConfig,
+    cred_shared: Arc<Mutex<ControlledNodeCredential>>,
+    bridge: Arc<dyn RemoteDesktopBridge>,
+    shutdown_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+    cred_watch_tx: Option<watch::Sender<ControlledNodeCredential>>,
+    ws_state_tx: Option<watch::Sender<String>>,
+    server_conn_tx: Option<watch::Sender<Option<ServerConnectionWarning>>>,
+    instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
+    linux_a11y_coord: Option<Arc<crate::remote_desktop::linux_desktop::LinuxDesktopA11yCoordination>>,
+    edge_ext: Arc<dyn EdgeExtension>,
+) -> ConnectionExitReason {
     run_ws_loop_with_heartbeat_and_a11y(
         cfg,
         cred_shared,
@@ -1082,6 +1276,7 @@ pub async fn run_ws_loop_with_state_lock_warning_and_a11y(
         HEARTBEAT_INTERVAL_MS,
         instance_lock,
         linux_a11y_coord,
+        edge_ext,
     )
     .await
 }
@@ -1242,6 +1437,7 @@ async fn run_connected_ws_loop<S, R, SE, RE>(
     pf_manager: &Arc<PortForwardManager>,
     upgrader: &UpgradeCoordinator,
     kvm_plugin: &Arc<KvmPlugin>,
+    edge_ext: &Arc<dyn EdgeExtension>,
     shutdown_rx: &mut watch::Receiver<bool>,
     shutdown_tx: &watch::Sender<bool>,
     cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
@@ -1511,7 +1707,7 @@ where
                     Some(Ok(Message::Text(txt))) => {
                         last_inbound = Instant::now();
                         let was_auth = session_auth.authenticated;
-                        let decision = handle_inbound_text_frame_with_managers_and_kvm(
+                        let decision = handle_inbound_text_frame_with_managers_and_kvm_and_ext(
                             &txt,
                             &mut session_auth,
                             auth_tx,
@@ -1530,6 +1726,7 @@ where
                             Some(terminal_manager.as_ref()),
                             Some(computer_use),
                             Some(kvm_plugin),
+                            Some(edge_ext),
                         )
                         .await;
                         if !was_auth && session_auth.authenticated {
@@ -1654,6 +1851,7 @@ async fn run_ws_loop_with_heartbeat(
         heartbeat_interval_ms,
         instance_lock,
         None,
+        Arc::new(NoopEdgeExtension),
     )
     .await
 }
@@ -1671,9 +1869,13 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
     heartbeat_interval_ms: u64,
     instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
     linux_a11y_coord: Option<Arc<crate::remote_desktop::linux_desktop::LinuxDesktopA11yCoordination>>,
+    edge_ext: Arc<dyn EdgeExtension>,
 ) -> ConnectionExitReason {
     #[allow(deprecated)] // ring avoids aws-lc-rs CMake/NASM build requirements across musl/Windows targets
     let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let bridge: Arc<dyn RemoteDesktopBridge> =
+        Arc::new(CompositeRemoteDesktopBridge::new(bridge, Arc::clone(&edge_ext)));
 
     let initial_cred = cred_shared.lock().await.clone();
     let exec_worker = MachineExecWorker::with_bound_user(initial_cred.bound_user.clone());
@@ -1986,6 +2188,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     &pf_manager,
                     &upgrader,
                     &kvm_plugin,
+                    &edge_ext,
                     &mut shutdown_rx,
                     &shutdown_tx,
                     cred_watch_tx.as_ref(),
@@ -4847,6 +5050,7 @@ Connection: close\r\n\r\n"
 
         let tm_for_task = Arc::clone(&terminal_manager);
         let cu_for_task = Arc::new(ComputerUseManager::new());
+        let ext_for_task: Arc<dyn EdgeExtension> = Arc::new(NoopEdgeExtension);
         let shutdown_tx_for_task = shutdown_tx.clone();
         let loop_handle = tokio::spawn(async move {
             let mut backoff_ms = INITIAL_BACKOFF_MS;
@@ -4863,6 +5067,7 @@ Connection: close\r\n\r\n"
                 &pf_manager,
                 &upgrader,
                 &kvm_for_task,
+                &ext_for_task,
                 &mut shutdown_rx,
                 &shutdown_tx_for_task,
                 None,
@@ -7096,6 +7301,368 @@ Connection: close\r\n\r\n"
             .expect("shutdown join timeout")
             .unwrap();
         assert_eq!(exit, ConnectionExitReason::Shutdown);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn edge_extension_capabilities_lifecycle_and_auth_gated_dispatch() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RecordingExtension {
+            caps: Vec<String>,
+            auth_contexts: std::sync::Mutex<Vec<(String, String, Option<String>, bool)>>,
+            dispatched: std::sync::Mutex<Vec<(String, Value)>>,
+            disconnects: AtomicUsize,
+            revocations: AtomicUsize,
+            shutdowns: AtomicUsize,
+            blocked: std::sync::atomic::AtomicBool,
+        }
+
+        impl EdgeExtension for RecordingExtension {
+            fn extra_capabilities(&self) -> Vec<String> {
+                self.caps.clone()
+            }
+
+            fn on_authenticated(&self, ctx: EdgeExtensionContext) {
+                self.auth_contexts.lock().unwrap().push((
+                    ctx.server_url,
+                    ctx.server_id,
+                    ctx.node_id,
+                    *ctx.auth_rx.borrow(),
+                ));
+                let _ = ctx.out_tx.send(json!({ "type": "ext.ready" }));
+            }
+
+            fn on_disconnected(&self) {
+                self.disconnects.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn on_auth_revoked(&self) {
+                self.revocations.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn dispatch_message(
+                &self,
+                msg_type: &str,
+                payload: &Value,
+                out_tx: &mpsc::UnboundedSender<Value>,
+                auth_rx: &watch::Receiver<bool>,
+            ) -> bool {
+                assert!(*auth_rx.borrow());
+                self.dispatched
+                    .lock()
+                    .unwrap()
+                    .push((msg_type.to_string(), payload.clone()));
+                let _ = out_tx.send(json!({ "type": "ext.ack", "for": msg_type }));
+                true
+            }
+
+            fn is_upgrade_blocked(&self) -> bool {
+                self.blocked.load(Ordering::SeqCst)
+            }
+
+            fn shutdown(&self) {
+                self.shutdowns.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("imcodes-ext-ws-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: dir.join("cred.json"),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_ext".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+            claim_state: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred.clone()));
+        let ext = Arc::new(RecordingExtension {
+            caps: vec![
+                "".into(),
+                "bad cap".into(),
+                "ext.feature.v1".into(),
+                "ext.feature.v1".into(),
+                "ext.feature.v2".into(),
+            ],
+            auth_contexts: std::sync::Mutex::new(Vec::new()),
+            dispatched: std::sync::Mutex::new(Vec::new()),
+            disconnects: AtomicUsize::new(0),
+            revocations: AtomicUsize::new(0),
+            shutdowns: AtomicUsize::new(0),
+            blocked: std::sync::atomic::AtomicBool::new(true),
+        });
+        let ext_dyn: Arc<dyn EdgeExtension> = ext.clone();
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(CompositeRemoteDesktopBridge::new(
+            Arc::new(NoopRemoteDesktopBridge),
+            Arc::clone(&ext_dyn),
+        ));
+
+        let auth_frame = build_auth_frame_with_extension(&cred, bridge.as_ref(), ext_dyn.as_ref());
+        let caps: Vec<String> = serde_json::from_value(auth_frame["capabilities"].clone()).unwrap();
+        assert!(caps.len() <= MAX_AUTH_CAPABILITIES);
+        assert_eq!(caps.iter().filter(|c| *c == "ext.feature.v1").count(), 1);
+        assert!(caps.contains(&"ext.feature.v2".to_string()));
+        assert!(!caps.contains(&"".to_string()));
+        assert!(!caps.contains(&"bad cap".to_string()));
+
+        // Enforce MAX_AUTH_CAPABILITIES cap even when extension returns many entries.
+        let many_ext = Arc::new(RecordingExtension {
+            caps: (0..64).map(|i| format!("ext.cap.{i}")).collect(),
+            auth_contexts: std::sync::Mutex::new(Vec::new()),
+            dispatched: std::sync::Mutex::new(Vec::new()),
+            disconnects: AtomicUsize::new(0),
+            revocations: AtomicUsize::new(0),
+            shutdowns: AtomicUsize::new(0),
+            blocked: std::sync::atomic::AtomicBool::new(false),
+        });
+        let capped = build_advertised_capabilities_with_extension(&NoopRemoteDesktopBridge, many_ext.as_ref());
+        assert_eq!(capped.len(), MAX_AUTH_CAPABILITIES);
+
+        let exec_worker = MachineExecWorker::new();
+        let file_state = Arc::new(FileTransferState::new(
+            cred.server_id.clone(),
+            cred.server_url.clone(),
+            cfg.clone(),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let pf_manager = Arc::new(
+            PortForwardManager::new(
+                dir.clone(),
+                out_tx.clone(),
+                Arc::new(AtomicUsize::new(0)),
+                ManagerOptions::default(),
+            )
+            .unwrap(),
+        );
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let (auth_tx, auth_rx) = watch::channel(false);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let mut session = SessionAuthState::default();
+
+        // Pre-auth custom extension messages must be ignored.
+        let pre_auth = handle_inbound_text_frame_with_managers_and_kvm_and_ext(
+            r#"{"type":"ext.ping","seq":1}"#,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&ext_dyn),
+        )
+        .await;
+        assert_eq!(pre_auth, InboundDecision::Continue);
+        assert!(ext.dispatched.lock().unwrap().is_empty());
+
+        // Upgrade probe heartbeat_ack must NOT fire ext.on_authenticated or dispatch_message.
+        let mut probe_session = SessionAuthState::default();
+        let (probe_auth_tx, probe_auth_rx) = watch::channel(false);
+        let ack_json = r#"{"type":"heartbeat_ack","abiProfile":"edge","serverId":"srv_ext","nodeId":"1234567890"}"#;
+        handle_inbound_text_frame_with_managers_and_kvm_and_ext(
+            ack_json,
+            &mut probe_session,
+            &probe_auth_tx,
+            &probe_auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            true,
+            None,
+            None,
+            None,
+            None,
+            Some(&ext_dyn),
+        )
+        .await;
+        assert!(ext.auth_contexts.lock().unwrap().is_empty());
+        handle_inbound_text_frame_with_managers_and_kvm_and_ext(
+            r#"{"type":"ext.ping","seq":2}"#,
+            &mut probe_session,
+            &probe_auth_tx,
+            &probe_auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            true,
+            None,
+            None,
+            None,
+            None,
+            Some(&ext_dyn),
+        )
+        .await;
+        assert!(ext.dispatched.lock().unwrap().is_empty());
+
+        // Real heartbeat_ack triggers on_authenticated once (duplicate ack does not re-fire).
+        handle_inbound_text_frame_with_managers_and_kvm_and_ext(
+            ack_json,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&ext_dyn),
+        )
+        .await;
+        handle_inbound_text_frame_with_managers_and_kvm_and_ext(
+            ack_json,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&ext_dyn),
+        )
+        .await;
+        {
+            let contexts = ext.auth_contexts.lock().unwrap();
+            assert_eq!(contexts.len(), 1);
+            assert_eq!(
+                contexts[0],
+                (
+                    "https://im.example.com".to_string(),
+                    "srv_ext".to_string(),
+                    Some("1234567890".to_string()),
+                    true,
+                )
+            );
+        }
+        assert_eq!(out_rx.recv().await.unwrap()["type"], "ext.ready");
+
+        // Post-auth custom extension message is dispatched.
+        handle_inbound_text_frame_with_managers_and_kvm_and_ext(
+            r#"{"type":"ext.ping","seq":3}"#,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&ext_dyn),
+        )
+        .await;
+        assert_eq!(ext.dispatched.lock().unwrap().len(), 1);
+        assert_eq!(ext.dispatched.lock().unwrap()[0].0, "ext.ping");
+        assert_eq!(out_rx.recv().await.unwrap()["type"], "ext.ack");
+
+        // Upgrade fence, disconnect/revocation, and shutdown propagate via CompositeRemoteDesktopBridge.
+        assert!(!bridge.try_begin_node_upgrade_commit());
+        ext.blocked.store(false, Ordering::SeqCst);
+        assert!(bridge.try_begin_node_upgrade_commit());
+        bridge.end_node_upgrade_commit();
+
+        // Bad heartbeat_ack revokes authority and calls ext.on_auth_revoked().
+        let rev = handle_inbound_text_frame_with_managers_and_kvm_and_ext(
+            r#"{"type":"heartbeat_ack","abiProfile":"wrong","serverId":"srv_ext","nodeId":"1234567890"}"#,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&ext_dyn),
+        )
+        .await;
+        assert_eq!(rev, InboundDecision::Reconnect);
+        assert_eq!(ext.revocations.load(Ordering::SeqCst), 1);
+
+        bridge.on_disconnected();
+        assert_eq!(ext.disconnects.load(Ordering::SeqCst), 1);
+        bridge.shutdown();
+        assert_eq!(ext.shutdowns.load(Ordering::SeqCst), 1);
+
+        // NoopEdgeExtension silently preserves default behavior.
+        let noop_ext: Arc<dyn EdgeExtension> = Arc::new(NoopEdgeExtension);
+        assert_eq!(
+            build_advertised_capabilities_with_extension(&NoopRemoteDesktopBridge, noop_ext.as_ref()),
+            build_advertised_capabilities(&NoopRemoteDesktopBridge)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

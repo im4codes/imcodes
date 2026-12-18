@@ -6,6 +6,10 @@ license = "UNLICENSED"
 publish = false
 description = "IM.codes lightweight pure-Rust edge controlled-node agent"
 
+[lib]
+name = "imcodes_edge"
+path = "src/lib.rs"
+
 [[bin]]
 name = "imcodes-edge"
 path = "src/main.rs"
