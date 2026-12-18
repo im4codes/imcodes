@@ -1313,6 +1313,36 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
       writeSrcFile('sharp/package.json', '{"name":"sharp"}\n');
       writeSrcFile('wrapper/package.json', '{"name":"wrapper"}\n');
       writeSrcFile(`wrapper/node_modules/@microsoft/copilot-sdk-${triple}/runtime.node`, 'nested-native');
+      // Lockless 2-level nested trees under both unscoped and scoped parents:
+      writeSrcFile('wrapper/node_modules/embedded/package.json', '{"name":"embedded"}\n');
+      writeSrcFile(
+        'wrapper/node_modules/embedded/node_modules/@anthropic-ai/claude-agent-sdk/package.json',
+        JSON.stringify({
+          name: '@anthropic-ai/claude-agent-sdk',
+          version: '0.3.330',
+          optionalDependencies: { [`@anthropic-ai/claude-agent-sdk-${triple}`]: '0.3.330' },
+        }),
+      );
+      writeSrcFile(
+        `wrapper/node_modules/embedded/node_modules/@anthropic-ai/claude-agent-sdk-${triple}/claude`,
+        'deep-unscoped-lockless-native',
+      );
+      writeSrcFile('wrapper/node_modules/embedded/node_modules/@opencode/sdk/package.json', '{"name":"@opencode/sdk"}\n');
+      writeSrcFile('@vendor/host/package.json', '{"name":"@vendor/host"}\n');
+      writeSrcFile('@vendor/host/node_modules/embedded/package.json', '{"name":"embedded"}\n');
+      writeSrcFile(
+        '@vendor/host/node_modules/embedded/node_modules/@microsoft/copilot-sdk/package.json',
+        JSON.stringify({
+          name: '@microsoft/copilot-sdk',
+          version: '2.0.4',
+          optionalDependencies: { [`@microsoft/copilot-sdk-${triple}`]: '2.0.4' },
+        }),
+      );
+      writeSrcFile(
+        `@vendor/host/node_modules/embedded/node_modules/@microsoft/copilot-sdk-${triple}/prebuilds/${triple}/runtime.node`,
+        'deep-scoped-lockless-native',
+      );
+      writeSrcFile('@vendor/host/node_modules/embedded/node_modules/@opentui/core/package.json', '{"name":"@opentui/core"}\n');
 
       const fakeLock = {
         packages: {
@@ -1328,6 +1358,7 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
           [`node_modules/@opentui/core-${triple}`]: { optional: true, os: [targetInfo.os], cpu: [targetInfo.arch] },
           'node_modules/sharp': {},
           'node_modules/wrapper': {},
+          'node_modules/@vendor/host': {},
           [`node_modules/wrapper/node_modules/@microsoft/copilot-sdk-${triple}`]: { optional: true, os: [targetInfo.os], cpu: [targetInfo.arch] },
         },
       };
@@ -1338,10 +1369,52 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
       expect(existsSync(join(stagedNm, `@anthropic-ai/claude-agent-sdk-${triple}`))).toBe(false);
       expect(existsSync(join(stagedNm, `@microsoft/copilot-sdk-${triple}`))).toBe(false);
       expect(existsSync(join(stagedNm, 'wrapper', 'node_modules', `@microsoft/copilot-sdk-${triple}`))).toBe(false);
+      expect(
+        existsSync(join(stagedNm, 'wrapper', 'node_modules', 'embedded', 'node_modules', `@anthropic-ai/claude-agent-sdk-${triple}`)),
+      ).toBe(false);
+      expect(
+        existsSync(join(stagedNm, '@vendor', 'host', 'node_modules', 'embedded', 'node_modules', `@microsoft/copilot-sdk-${triple}`)),
+      ).toBe(false);
+      expect(
+        existsSync(join(stagedNm, 'wrapper', 'node_modules', 'embedded', 'node_modules', '@opencode', 'sdk', 'package.json')),
+      ).toBe(true);
+      expect(
+        existsSync(join(stagedNm, '@vendor', 'host', 'node_modules', 'embedded', 'node_modules', '@opentui', 'core', 'package.json')),
+      ).toBe(true);
       for (const base of DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES) {
         const pkg = JSON.parse(readFileSync(join(stagedNm, ...base.split('/'), 'package.json'), 'utf8'));
         expect(Object.keys(pkg.optionalDependencies ?? {})).toEqual([]);
       }
+      const deepNestedClaudePkg = JSON.parse(readFileSync(
+        join(stagedNm, 'wrapper', 'node_modules', 'embedded', 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'package.json'),
+        'utf8',
+      ));
+      expect(Object.keys(deepNestedClaudePkg.optionalDependencies ?? {})).toEqual([]);
+      const deepNestedCopilotPkg = JSON.parse(readFileSync(
+        join(stagedNm, '@vendor', 'host', 'node_modules', 'embedded', 'node_modules', '@microsoft', 'copilot-sdk', 'package.json'),
+        'utf8',
+      ));
+      expect(Object.keys(deepNestedCopilotPkg.optionalDependencies ?? {})).toEqual([]);
+
+      // Direct pruneStagedNodeModulesForTarget pass on an un-lock-filtered 3-level nested tree also strips everything.
+      const deepManualNm = join(work, 'manual-deep-nm');
+      const deepManualExcluded = join(
+        deepManualNm, 'a', 'node_modules', '@b', 'c', 'node_modules', 'd', 'node_modules', `@microsoft/copilot-sdk-${triple}`,
+      );
+      const deepManualJs = join(
+        deepManualNm, 'a', 'node_modules', '@b', 'c', 'node_modules', 'd', 'node_modules', '@anthropic-ai', 'claude-agent-sdk',
+      );
+      mkdirSync(deepManualExcluded, { recursive: true });
+      mkdirSync(deepManualJs, { recursive: true });
+      writeFileSync(join(deepManualExcluded, 'runtime.node'), 'manual-deep-native');
+      writeFileSync(join(deepManualJs, 'package.json'), JSON.stringify({
+        name: '@anthropic-ai/claude-agent-sdk',
+        optionalDependencies: { [`@anthropic-ai/claude-agent-sdk-${triple}`]: '0.3.330' },
+      }));
+      const manualPrune = pruneStagedNodeModulesForTarget(deepManualNm, targetInfo);
+      expect(manualPrune.bytesRemoved).toBeGreaterThan(0);
+      expect(existsSync(deepManualExcluded)).toBe(false);
+      expect(Object.keys(JSON.parse(readFileSync(join(deepManualJs, 'package.json'), 'utf8')).optionalDependencies ?? {})).toEqual([]);
 
       const filesDoc = await createDaemonRuntimeFilesDocument({
         bundleRoot,
@@ -1365,6 +1438,8 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
       expect(paths).toContain('package/node_modules/@opencode-ai/sdk/package.json');
       expect(paths).toContain('package/node_modules/@opentui/core/package.json');
       expect(paths).toContain(`package/node_modules/@opentui/core-${triple}/index.node`);
+      expect(paths).toContain('package/node_modules/wrapper/node_modules/embedded/node_modules/@opencode/sdk/package.json');
+      expect(paths).toContain('package/node_modules/@vendor/host/node_modules/embedded/node_modules/@opentui/core/package.json');
     }
 
     // 5. Base JS SDK packages import cleanly and fail closed (never crash at module load) without platform subpackages.
@@ -1408,6 +1483,128 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
     expect(probeOut.ok).toBe(true);
     expect(probeOut.errMsg).toContain('@microsoft/copilot-sdk-');
   });
+
+  it('boots real staged daemon dist, probes agent availability, and calls provider-registry without native Claude/Copilot platform subpackages', async () => {
+    const distLifecyclePath = join(process.cwd(), 'dist', 'src', 'daemon', 'lifecycle.js');
+    if (!existsSync(distLifecyclePath)) {
+      if (process.env.PREVIEW_DIST_REQUIRED === '1') {
+        throw new Error('Staged daemon dist smoke requires built dist artifacts. Run `npm run build` first.');
+      }
+      return;
+    }
+
+    const work = tempDir('imcodes-dr-dist-smoke-');
+    const stagedPkg = join(work, 'package');
+    const stagedNm = join(stagedPkg, 'node_modules');
+    const isolatedHome = join(work, 'home');
+    mkdirSync(stagedNm, { recursive: true });
+    mkdirSync(isolatedHome, { recursive: true });
+
+    const rootPkg = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'));
+    writeFileSync(join(stagedPkg, 'package.json'), buildRuntimePackageJson(rootPkg, '2026.12.9005'));
+    cpSync(join(process.cwd(), 'dist'), join(stagedPkg, 'dist'), { recursive: true, dereference: true });
+    cpSync(join(process.cwd(), 'config'), join(stagedPkg, 'config'), { recursive: true, dereference: true });
+
+    const repoNm = join(process.cwd(), 'node_modules');
+    // Real-copy the JS SDK packages + direct deps so module resolution cannot climb into repo platform subpackages.
+    mkdirSync(join(stagedNm, '@anthropic-ai'), { recursive: true });
+    mkdirSync(join(stagedNm, '@microsoft'), { recursive: true });
+    for (const [scope, pkgs] of [
+      ['@anthropic-ai', ['claude-agent-sdk', 'sdk', 'tokenizer']],
+      ['@microsoft', ['copilot-sdk']],
+    ] as const) {
+      for (const p of pkgs) {
+        if (existsSync(join(repoNm, scope, p))) {
+          cpSync(join(repoNm, scope, p), join(stagedNm, scope, p), { recursive: true, dereference: true });
+        }
+      }
+    }
+    const excludedCopySet = new Set(['@anthropic-ai', '@microsoft']);
+    for (const entry of readdirSync(repoNm)) {
+      if (entry === '.bin' || entry === '.cache' || excludedCopySet.has(entry)) continue;
+      if (entry.startsWith('@')) {
+        const srcScope = join(repoNm, entry);
+        const dstScope = join(stagedNm, entry);
+        mkdirSync(dstScope, { recursive: true });
+        for (const sub of readdirSync(srcScope)) {
+          if (isExcludedDaemonRuntimePlatformSdkPackage(`${entry}/${sub}`)) continue;
+          symlinkSync(join(srcScope, sub), join(dstScope, sub), process.platform === 'win32' ? 'junction' : 'dir');
+        }
+      } else {
+        symlinkSync(join(repoNm, entry), join(stagedNm, entry), process.platform === 'win32' ? 'junction' : 'dir');
+      }
+    }
+    const hostTarget = `${process.platform}-${process.arch}`;
+    if (DAEMON_RUNTIME_SUPPORTED_TARGETS.includes(hostTarget)) {
+      pruneStagedNodeModulesForTarget(stagedNm, parseDaemonRuntimeTarget(hostTarget));
+    }
+
+    const isolatedBin = join(work, 'bin');
+    mkdirSync(isolatedBin, { recursive: true });
+    if (process.platform !== 'win32') {
+      const stubTmux = join(isolatedBin, 'tmux');
+      writeFileSync(stubTmux, '#!/bin/sh\nexit 0\n', 'utf8');
+      chmodSync(stubTmux, 0o755);
+    }
+
+    const smokeEnv: Record<string, string> = {
+      ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string')),
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      IMCODES_HOME: join(isolatedHome, '.imcodes'),
+      IMCODES_MUX: process.platform === 'win32' ? 'conpty' : 'tmux',
+      NODE_ENV: 'test',
+      IMCODES_SKIP_AGENT_CLIS: '1',
+      PATH: isolatedBin,
+    };
+    delete smokeEnv.VITEST;
+    delete smokeEnv.VITEST_WORKER_ID;
+    delete smokeEnv.COPILOT_CLI_PATH;
+
+    const cliVersion = execFileSync(process.execPath, [join(stagedPkg, 'dist', 'src', 'index.js'), '--version'], {
+      cwd: stagedPkg,
+      env: smokeEnv,
+      encoding: 'utf8',
+    }).trim();
+    expect(cliVersion).toBeTruthy();
+
+    const smokeRunner = join(work, 'smoke-daemon.mjs');
+    writeFileSync(
+      smokeRunner,
+      [
+        "import { pathToFileURL } from 'node:url';",
+        "import { join } from 'node:path';",
+        `const distSrc = ${JSON.stringify(join(stagedPkg, 'dist', 'src'))};`,
+        "const { startup, shutdown } = await import(pathToFileURL(join(distSrc, 'daemon', 'lifecycle.js')).href);",
+        "const { detectInstalledAgents } = await import(pathToFileURL(join(distSrc, 'agent', 'agent-availability.js')).href);",
+        "const { ensureProviderConnected } = await import(pathToFileURL(join(distSrc, 'agent', 'provider-registry.js')).href);",
+        "await import(pathToFileURL(join(distSrc, 'agent', 'providers', 'claude-code-sdk.js')).href);",
+        "await import(pathToFileURL(join(distSrc, 'agent', 'providers', 'copilot-sdk.js')).href);",
+        'await startup();',
+        `const avail = await detectInstalledAgents({ deps: { homeDir: ${JSON.stringify(isolatedHome)}, imcodesHomeDir: ${JSON.stringify(join(isolatedHome, '.imcodes'))}, env: { PATH: '', HOME: ${JSON.stringify(isolatedHome)} }, isProviderConnected: () => false } });`,
+        "const extractErr = (err) => err instanceof Error ? err.message : (err && typeof err === 'object' && typeof err.message === 'string' ? err.message : JSON.stringify(err));",
+        'let claudeErr = "";',
+        "try { await ensureProviderConnected('claude-code-sdk', {}); } catch (err) { claudeErr = extractErr(err); }",
+        'let copilotErr = "";',
+        "try { await ensureProviderConnected('copilot-sdk', {}); } catch (err) { copilotErr = extractErr(err); }",
+        'console.log(JSON.stringify({ booted: true, claudeAvail: avail["claude-code-sdk"], copilotAvail: avail["copilot-sdk"], claudeErr, copilotErr }));',
+        'await shutdown(0);',
+      ].join('\n'),
+    );
+
+    const smokeStdout = execFileSync(process.execPath, [smokeRunner], {
+      cwd: stagedPkg,
+      env: smokeEnv,
+      encoding: 'utf8',
+    });
+    const lastLine = smokeStdout.trim().split(/\r?\n/).at(-1) ?? '{}';
+    const parsed = JSON.parse(lastLine);
+    expect(parsed.booted).toBe(true);
+    expect(parsed.claudeAvail).toMatchObject({ installed: false, reason: 'Claude Code binary not found' });
+    expect(parsed.copilotAvail).toMatchObject({ installed: false, reason: 'Copilot CLI/runtime not found' });
+    expect(parsed.claudeErr).toBeTruthy();
+    expect(parsed.copilotErr).toContain('@microsoft/copilot-sdk-');
+  }, 60_000);
 
   it('stages pruned symlink-free npm/npx with real POSIX wrappers, executes bin/npx --version, and passes verifyDaemonRuntimeArchive', async () => {
     const root = tempDir('imcodes-dr-npm-posix-');

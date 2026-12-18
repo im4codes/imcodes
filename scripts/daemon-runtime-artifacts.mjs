@@ -582,52 +582,59 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
     }
   }
 
-  // 7. Strip optional platform-native Claude/Copilot SDK subpackages and their optionalDependencies declarations.
-  const excludedScopes = [...new Set(DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES.map((base) => base.split('/')[0]))];
-  const pruneExcludedPackagesUnder = (nmDir) => {
+  // 7. Recursively strip optional platform-native Claude/Copilot SDK subpackages and their
+  //    optionalDependencies declarations at arbitrary nesting depths.
+  const excludedBasePrefixes = DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES.map((base) => `${base}-`);
+  const stripExcludedOptionalDepsFromPackageJson = (pkgDir) => {
+    const pkgJsonPath = join(pkgDir, 'package.json');
+    if (!existsSync(pkgJsonPath)) return;
+    const pkgJsonStat = lstatSync(pkgJsonPath);
+    if (pkgJsonStat.isSymbolicLink() || !pkgJsonStat.isFile()) return;
+    const raw = readFileSync(pkgJsonPath, 'utf8');
+    if (!excludedBasePrefixes.some((prefix) => raw.includes(prefix))) return;
+    const pkg = JSON.parse(raw);
+    const filteredOptionalDeps = filterDaemonRuntimeOptionalDependencies(pkg.optionalDependencies);
+    if (!filteredOptionalDeps) return;
+    const prevKeys = Object.keys(pkg.optionalDependencies ?? {});
+    const nextKeys = Object.keys(filteredOptionalDeps);
+    if (prevKeys.length !== nextKeys.length) {
+      pkg.optionalDependencies = filteredOptionalDeps;
+      writeFileSync(pkgJsonPath, `${JSON.stringify(pkg, null, 2)}\n`);
+    }
+  };
+
+  const walkStagedNodeModules = (nmDir) => {
     if (!existsSync(nmDir)) return;
-    for (const scope of excludedScopes) {
-      const scopeDir = join(nmDir, scope);
-      if (!existsSync(scopeDir)) continue;
-      for (const entry of readdirSync(scopeDir)) {
-        if (isExcludedDaemonRuntimePlatformSdkPackage(`${scope}/${entry}`)) {
-          measureAndRemove(join(scopeDir, entry));
+    const nmStat = lstatSync(nmDir);
+    if (nmStat.isSymbolicLink() || !nmStat.isDirectory()) return;
+
+    const visitPackageDir = (pkgName, pkgDir) => {
+      const lst = lstatSync(pkgDir);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return;
+      if (isExcludedDaemonRuntimePlatformSdkPackage(pkgName)) {
+        measureAndRemove(pkgDir);
+        return;
+      }
+      stripExcludedOptionalDepsFromPackageJson(pkgDir);
+      walkStagedNodeModules(join(pkgDir, 'node_modules'));
+    };
+
+    for (const entry of readdirSync(nmDir)) {
+      if (entry === '.bin' || entry === '.cache') continue;
+      const entryPath = join(nmDir, entry);
+      const entryStat = lstatSync(entryPath);
+      if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) continue;
+      if (entry.startsWith('@')) {
+        for (const subEntry of readdirSync(entryPath)) {
+          visitPackageDir(`${entry}/${subEntry}`, join(entryPath, subEntry));
         }
+      } else {
+        visitPackageDir(entry, entryPath);
       }
     }
   };
-  if (existsSync(nodeModulesDir)) {
-    pruneExcludedPackagesUnder(nodeModulesDir);
-    for (const topEntry of readdirSync(nodeModulesDir)) {
-      const topPath = join(nodeModulesDir, topEntry);
-      const topStat = lstatSync(topPath);
-      if (topStat.isSymbolicLink() || !topStat.isDirectory()) continue;
-      if (topEntry.startsWith('@')) {
-        for (const subEntry of readdirSync(topPath)) {
-          const subPath = join(topPath, subEntry);
-          const subStat = lstatSync(subPath);
-          if (subStat.isSymbolicLink() || !subStat.isDirectory()) continue;
-          pruneExcludedPackagesUnder(join(subPath, 'node_modules'));
-        }
-      } else {
-        pruneExcludedPackagesUnder(join(topPath, 'node_modules'));
-      }
-    }
-  }
-  for (const basePkg of DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES) {
-    const pkgJsonPath = join(nodeModulesDir, ...basePkg.split('/'), 'package.json');
-    if (!existsSync(pkgJsonPath)) continue;
-    const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
-    const filteredOptionalDeps = filterDaemonRuntimeOptionalDependencies(pkg.optionalDependencies);
-    if (filteredOptionalDeps) {
-      const prevKeys = Object.keys(pkg.optionalDependencies ?? {});
-      const nextKeys = Object.keys(filteredOptionalDeps);
-      if (prevKeys.length !== nextKeys.length) {
-        pkg.optionalDependencies = filteredOptionalDeps;
-        writeFileSync(pkgJsonPath, `${JSON.stringify(pkg, null, 2)}\n`);
-      }
-    }
-  }
+
+  walkStagedNodeModules(nodeModulesDir);
 
   return { bytesRemoved };
 }

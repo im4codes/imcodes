@@ -52,7 +52,7 @@ import {
   verifyDaemonRuntimeArchive,
   writeDaemonRuntimeJson,
 } from './daemon-runtime-artifacts.mjs';
-import { filterDaemonRuntimeOptionalDependencies } from '../shared/daemon-runtime-packages.ts';
+import { filterDaemonRuntimeOptionalDependencies, isExcludedDaemonRuntimePlatformSdkPackage } from '../shared/daemon-runtime-packages.ts';
 import {
   normalizeNodeExeBuildVersion,
   sha256File,
@@ -246,12 +246,17 @@ export function stageProductionNodeModules(sourceNodeModules, destNodeModules, p
     const relFromSourceNm = relative(sourceNodeModules, src).replaceAll('\\', '/');
     if (!relFromSourceNm) return true;
     const lockKey = `node_modules/${relFromSourceNm}`;
-    // Check nested package boundaries when lockfile explicitly describes them.
-    if (relFromSourceNm.includes('/node_modules/')) {
-      const nestedTail = lockKey.slice(lockKey.lastIndexOf('node_modules/') + 'node_modules/'.length);
-      const segments = nestedTail.split('/');
-      const isPkgRoot = segments.length === 1 || (segments[0].startsWith('@') && segments.length === 2);
-      if (isPkgRoot && lockPackages[lockKey]) {
+    // Check package boundaries at any depth (both lockfile-tracked and lockless nested trees).
+    const packageTail = relFromSourceNm.includes('/node_modules/')
+      ? relFromSourceNm.slice(relFromSourceNm.lastIndexOf('/node_modules/') + '/node_modules/'.length)
+      : relFromSourceNm;
+    const segments = packageTail.split('/');
+    const isPkgRoot = segments.length === 1 || (segments[0].startsWith('@') && segments.length === 2);
+    if (isPkgRoot) {
+      if (isExcludedDaemonRuntimePlatformSdkPackage(packageTail)) {
+        return false;
+      }
+      if (relFromSourceNm.includes('/node_modules/') && lockPackages[lockKey]) {
         return shouldKeepPackageLockEntry(lockKey, lockPackages[lockKey], targetInfo);
       }
     }
