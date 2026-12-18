@@ -923,6 +923,156 @@ pub fn wrap_command_with_systemd_scope(
     (trusted_systemd_run_path().to_string(), out_args)
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnixSystemdScopeSpec {
+    pub extra_scope_args: Vec<String>,
+    pub delegate_priv_drop: bool,
+    pub wrapper_cwd: Option<String>,
+}
+
+#[cfg(unix)]
+pub const UNIX_CWD_WRAPPER_SCRIPT: &str = "cd -- \"$1\" || exit 125; shift; exec \"$@\"";
+
+/// Wraps `(program, args)` in `/bin/sh -c 'cd -- "$1" || exit 125; shift; exec "$@"' sh <cwd> <program> <args...>`
+/// so working directory changes happen after systemd privilege drop without `--working-directory`
+/// and without shell-escaping `<cwd>` (safe for spaces, quotes, `$VAR`, leading `-`, and unicode).
+#[cfg(unix)]
+pub fn wrap_unix_command_with_cwd(
+    program: &str,
+    args: &[String],
+    cwd: &str,
+) -> (String, Vec<String>) {
+    let mut out = Vec::with_capacity(args.len() + 5);
+    out.push("-c".to_string());
+    out.push(UNIX_CWD_WRAPPER_SCRIPT.to_string());
+    out.push("sh".to_string());
+    out.push(cwd.to_string());
+    out.push(program.to_string());
+    out.extend(args.iter().cloned());
+    (
+        crate::user_context::trusted_unix_shell_path("sh").to_string(),
+        out,
+    )
+}
+
+/// Shared Unix systemd transient-scope privilege-drop and cwd preparation for `exec` and `terminal`.
+#[cfg(unix)]
+pub fn prepare_unix_systemd_scope_with_cwd_support(
+    target_user: Option<&crate::user_context::UnixTargetUser>,
+    resolved_cwd: Option<&str>,
+    scope: Option<&SystemdTransientScopeConfig>,
+    supports_working_directory: bool,
+) -> UnixSystemdScopeSpec {
+    let mut extra_scope_args = Vec::new();
+    let mut wrapper_cwd = None;
+    let delegate_priv_drop = match (target_user, scope) {
+        (Some(user), Some(cfg)) if !cfg.is_user => {
+            let uid_target = if user.username.is_empty() {
+                user.uid.to_string()
+            } else {
+                user.username.clone()
+            };
+            extra_scope_args.push(format!("--uid={uid_target}"));
+            extra_scope_args.push(format!("--gid={}", user.gid));
+            if let Some(dir) = resolved_cwd {
+                if supports_working_directory {
+                    extra_scope_args.push(format!("--working-directory={dir}"));
+                } else {
+                    wrapper_cwd = Some(dir.to_string());
+                }
+            }
+            true
+        }
+        _ => false,
+    };
+    UnixSystemdScopeSpec {
+        extra_scope_args,
+        delegate_priv_drop,
+        wrapper_cwd,
+    }
+}
+
+#[cfg(unix)]
+pub fn compose_unix_delegated_child_command(
+    program: &str,
+    args: &[String],
+    delegate_priv_drop: bool,
+    wrapper_cwd: Option<&str>,
+    runtime_plan: Option<&crate::user_context::UnixRuntimeEnvPlan>,
+    extra_env: &[(String, String)],
+) -> (String, Vec<String>) {
+    if !delegate_priv_drop {
+        return (program.to_string(), args.to_vec());
+    }
+    let (cwd_prog, cwd_args) = match wrapper_cwd {
+        Some(dir) => wrap_unix_command_with_cwd(program, args, dir),
+        None => (program.to_string(), args.to_vec()),
+    };
+    match runtime_plan {
+        Some(plan) => crate::user_context::wrap_command_with_child_env(
+            &cwd_prog,
+            &cwd_args,
+            &plan.env,
+            extra_env,
+            &plan.env_remove,
+        ),
+        None => (cwd_prog, cwd_args),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_systemd_run_supports_working_directory(help_output: &str) -> bool {
+    help_output.lines().any(|line| {
+        line.split(|c: char| c.is_whitespace() || c == '=' || c == ',')
+            .any(|tok| tok == "--working-directory")
+    })
+}
+
+#[cfg(target_os = "linux")]
+static SYSTEMD_RUN_SUPPORTS_WORKING_DIRECTORY: std::sync::OnceLock<bool> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_systemd_run_supports_working_directory_with(
+    systemd_run_bin: &Path,
+    timeout: Duration,
+) -> bool {
+    let mut cmd = std::process::Command::new(systemd_run_bin);
+    cmd.arg("--help");
+    match run_command_stdout_with_timeout(&mut cmd, timeout) {
+        SystemdCommandOutput::Ok(stdout) => {
+            let text = String::from_utf8_lossy(&stdout);
+            parse_systemd_run_supports_working_directory(&text)
+        }
+        SystemdCommandOutput::Failed | SystemdCommandOutput::TimedOut => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn cached_systemd_run_supports_working_directory_with(
+    cache: &std::sync::OnceLock<bool>,
+    systemd_run_bin: &Path,
+    timeout: Duration,
+) -> bool {
+    *cache.get_or_init(|| probe_systemd_run_supports_working_directory_with(systemd_run_bin, timeout))
+}
+
+#[cfg(target_os = "linux")]
+pub fn systemd_run_supports_working_directory() -> bool {
+    cached_systemd_run_supports_working_directory_with(
+        &SYSTEMD_RUN_SUPPORTS_WORKING_DIRECTORY,
+        Path::new(trusted_systemd_run_path()),
+        SYSTEMD_SCOPE_PROBE_TIMEOUT,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn systemd_run_supports_working_directory() -> bool {
+    false
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SystemdProbeOutcome {
@@ -5305,5 +5455,281 @@ printf 'MainPID=%s\\n' \"{pid}\"
             3,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn parses_systemd_run_working_directory_capability_from_help() {
+        let systemd_219_help = "\
+systemd-run [OPTIONS...] COMMAND [ARGS...]
+
+Run the specified command in a transient scope or service.
+
+  -h --help               Show this help
+     --version            Show package version
+     --user               Run as user unit
+     --system             Run as system unit
+     --scope              Run this as scope rather than service
+     --unit=UNIT          Run under the specified unit name
+     --description=TEXT   Description for unit
+     --slice=SLICE        Run in the specified slice
+  -r --remain-after-exit  Leave service around until explicitly stopped
+     --send-sighup        Send SIGHUP when terminating
+     --service-type=TYPE  Service type
+     --uid=USER           Run as system user
+     --gid=GROUP          Run as system group
+     --nice=NICE          Nice level
+     --setenv=NAME=VALUE  Set environment
+  -p --property=NAME=VALUE
+                          Set unit property
+     --quiet              Suppress information messages during parsing
+     --pty                Run command on a pseudo-terminal
+";
+        assert!(!parse_systemd_run_supports_working_directory(
+            systemd_219_help
+        ));
+        assert!(!parse_systemd_run_supports_working_directory(""));
+        assert!(!parse_systemd_run_supports_working_directory(
+            "  --working-directory-custom=PATH\n"
+        ));
+
+        let systemd_255_help = "\
+systemd-run [OPTIONS...] COMMAND [ARGS...]
+
+  -h --help                     Show this help
+     --working-directory=PATH   Set working directory
+     --uid=USER                 Run as system user
+";
+        assert!(parse_systemd_run_supports_working_directory(
+            systemd_255_help
+        ));
+        assert!(parse_systemd_run_supports_working_directory(
+            "     --working-directory   Set working directory\n"
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probes_and_caches_systemd_run_working_directory_with_fail_closed_fallbacks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_sd_wd_probe_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let write_script = |name: &str, body: &str| -> PathBuf {
+            let p = dir.join(name);
+            fs::write(
+                &p,
+                format!("#!/bin/sh\nif [ \"$1\" = \"--warmup\" ]; then exit 0; fi\n{body}\n"),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            for _ in 0..10 {
+                match std::process::Command::new(&p).arg("--warmup").status() {
+                    Ok(st) if st.success() => break,
+                    _ => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            p
+        };
+
+        // 1. 219-style --help -> false, cached across repeated calls (no per-exec subprocess).
+        let log_219 = dir.join("calls_219.log");
+        let bin_219 = write_script(
+            "sd_219",
+            &format!(
+                "echo \"$*\" >> '{}'\nprintf '%s\\n' '--uid=USER' '--gid=GROUP'\n",
+                log_219.display()
+            ),
+        );
+        let cache_219 = std::sync::OnceLock::new();
+        for _ in 0..25 {
+            assert!(!cached_systemd_run_supports_working_directory_with(
+                &cache_219,
+                &bin_219,
+                Duration::from_secs(2),
+            ));
+        }
+        assert_eq!(fs::read_to_string(&log_219).unwrap().lines().count(), 1);
+        assert_eq!(fs::read_to_string(&log_219).unwrap().trim(), "--help");
+
+        // 2. 2xx-style --help -> true, cached across repeated calls.
+        let log_2xx = dir.join("calls_2xx.log");
+        let bin_2xx = write_script(
+            "sd_2xx",
+            &format!(
+                "echo \"$*\" >> '{}'\nprintf '%s\\n' '  --working-directory=PATH  Set cwd'\n",
+                log_2xx.display()
+            ),
+        );
+        let cache_2xx = std::sync::OnceLock::new();
+        for _ in 0..25 {
+            assert!(cached_systemd_run_supports_working_directory_with(
+                &cache_2xx,
+                &bin_2xx,
+                Duration::from_secs(2),
+            ));
+        }
+        assert_eq!(fs::read_to_string(&log_2xx).unwrap().lines().count(), 1);
+
+        // 3. Non-zero exit / timeout / missing binary -> safe fallback false.
+        let bin_fail = write_script("sd_fail", "printf '%s\\n' '--working-directory=PATH'; exit 1");
+        assert!(!probe_systemd_run_supports_working_directory_with(
+            &bin_fail,
+            Duration::from_secs(2),
+        ));
+
+        let bin_slow = write_script("sd_slow", "sleep 2");
+        assert!(!probe_systemd_run_supports_working_directory_with(
+            &bin_slow,
+            Duration::from_millis(80),
+        ));
+
+        assert!(!probe_systemd_run_supports_working_directory_with(
+            &dir.join("missing_systemd_run"),
+            Duration::from_secs(2),
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_unix_scope_helper_handles_old_and_modern_systemd_and_executes_special_cwd() {
+        let user = crate::user_context::UnixTargetUser {
+            username: "op".to_string(),
+            uid: 1000,
+            gid: 1000,
+            supplementary_gids: vec![1000],
+            home_dir: "/home/op".to_string(),
+            login_shell: "/bin/sh".to_string(),
+        };
+        let sys_scope = SystemdTransientScopeConfig {
+            is_user: false,
+            expand_environment_no: false,
+            exec_properties: ExecScopeProperties::AccountingAndSlice,
+        };
+        let user_scope = SystemdTransientScopeConfig {
+            is_user: true,
+            expand_environment_no: true,
+            exec_properties: ExecScopeProperties::AccountingAndSlice,
+        };
+
+        // Modern systemd (>= 227): emits --working-directory and no wrapper_cwd.
+        let modern = prepare_unix_systemd_scope_with_cwd_support(
+            Some(&user),
+            Some("/work dir"),
+            Some(&sys_scope),
+            true,
+        );
+        assert!(modern.delegate_priv_drop);
+        assert_eq!(
+            modern.extra_scope_args,
+            vec!["--uid=op", "--gid=1000", "--working-directory=/work dir"]
+        );
+        assert_eq!(modern.wrapper_cwd, None);
+
+        // Old systemd (219): omits --working-directory, delegates cwd to wrapper_cwd.
+        let old = prepare_unix_systemd_scope_with_cwd_support(
+            Some(&user),
+            Some("/work dir"),
+            Some(&sys_scope),
+            false,
+        );
+        assert!(old.delegate_priv_drop);
+        assert_eq!(old.extra_scope_args, vec!["--uid=op", "--gid=1000"]);
+        assert_eq!(old.wrapper_cwd.as_deref(), Some("/work dir"));
+
+        // --user / scope=None / target_user=None / resolved_cwd=None boundaries.
+        assert!(!prepare_unix_systemd_scope_with_cwd_support(
+            Some(&user),
+            Some("/work dir"),
+            Some(&user_scope),
+            false,
+        )
+        .delegate_priv_drop);
+        assert!(!prepare_unix_systemd_scope_with_cwd_support(
+            Some(&user),
+            Some("/work dir"),
+            None,
+            false,
+        )
+        .delegate_priv_drop);
+        assert!(!prepare_unix_systemd_scope_with_cwd_support(
+            None,
+            Some("/work dir"),
+            Some(&sys_scope),
+            false,
+        )
+        .delegate_priv_drop);
+        let no_cwd = prepare_unix_systemd_scope_with_cwd_support(
+            Some(&user),
+            None,
+            Some(&sys_scope),
+            false,
+        );
+        assert!(no_cwd.delegate_priv_drop);
+        assert_eq!(no_cwd.extra_scope_args, vec!["--uid=op", "--gid=1000"]);
+        assert_eq!(no_cwd.wrapper_cwd, None);
+
+        // Executed /bin/sh wrapper test: spaces, single/double quotes, $VAR, leading `-`, unicode.
+        let base_dir = std::env::temp_dir().join(format!("imcodes_cwd_wrap_{}", Uuid::new_v4()));
+        let tricky_dir = base_dir.join("-lead 'single' \"double\" $UNEXPANDED 中文");
+        fs::create_dir_all(&tricky_dir).unwrap();
+        let tricky_str = tricky_dir.to_str().unwrap();
+
+        let (sh_prog, sh_args) = wrap_unix_command_with_cwd(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "pwd -P && printf '%s' \"$1\"".to_string(),
+                "inner".to_string(),
+                "-arg $KEEP".to_string(),
+            ],
+            tricky_str,
+        );
+        assert_eq!(sh_prog, crate::user_context::trusted_unix_shell_path("sh"));
+        assert_eq!(
+            &sh_args[..4],
+            ["-c", UNIX_CWD_WRAPPER_SCRIPT, "sh", tricky_str]
+        );
+
+        let out = std::process::Command::new(&sh_prog)
+            .args(&sh_args)
+            .env("UNEXPANDED", "MUTATED")
+            .env("KEEP", "MUTATED")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "status={:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let canonical = fs::canonicalize(&tricky_dir).unwrap();
+        let expected_stdout = format!("{}\n-arg $KEEP", canonical.to_string_lossy());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected_stdout);
+
+        // Invalid/inaccessible directory fails closed (exit 125) and never runs inner command.
+        let missing_dir = base_dir.join("does-not-exist");
+        let sentinel = base_dir.join("must-not-run");
+        let (bad_prog, bad_args) = wrap_unix_command_with_cwd(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                format!("touch '{}'", sentinel.display()),
+            ],
+            missing_dir.to_str().unwrap(),
+        );
+        let bad_out = std::process::Command::new(&bad_prog)
+            .args(&bad_args)
+            .output()
+            .unwrap();
+        assert!(!bad_out.status.success());
+        assert_eq!(bad_out.status.code(), Some(125));
+        assert!(!sentinel.exists(), "inner command must never execute when cd fails");
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

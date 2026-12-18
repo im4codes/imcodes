@@ -1128,57 +1128,28 @@ pub(crate) fn build_windows_cmd_bootstrap_raw_arg() -> String {
 }
 
 #[cfg(unix)]
-fn build_unix_exec_scope_args(
-    target_user: Option<&crate::user_context::UnixTargetUser>,
-    resolved_cwd: Option<&str>,
-    scope: Option<&crate::service::SystemdTransientScopeConfig>,
-) -> (Vec<String>, bool) {
-    let mut extra_scope_args = Vec::new();
-    let delegate_priv_drop = match (target_user, scope) {
-        (Some(user), Some(cfg)) if !cfg.is_user => {
-            let uid_target = if user.username.is_empty() {
-                user.uid.to_string()
-            } else {
-                user.username.clone()
-            };
-            extra_scope_args.push(format!("--uid={uid_target}"));
-            extra_scope_args.push(format!("--gid={}", user.gid));
-            if let Some(dir) = resolved_cwd {
-                extra_scope_args.push(format!("--working-directory={dir}"));
-            }
-            true
-        }
-        _ => false,
-    };
-    (extra_scope_args, delegate_priv_drop)
-}
-
-#[cfg(unix)]
 fn wrap_unix_exec_scoped_command(
     raw_prog: &str,
     raw_args: Vec<String>,
     scope: Option<&crate::service::SystemdTransientScopeConfig>,
     extra_scope_args: &[String],
-    delegate_priv_drop: bool,
+    scope_spec: &crate::service::UnixSystemdScopeSpec,
     runtime_plan: &crate::user_context::UnixRuntimeEnvPlan,
     effective_user: &crate::user_context::UnixCurrentUser,
 ) -> Command {
-    let (inner_prog, inner_args) = if delegate_priv_drop {
-        let trusted_prog = if raw_prog == "pwsh" {
-            raw_prog
-        } else {
-            crate::user_context::trusted_unix_shell_path(raw_prog)
-        };
-        crate::user_context::wrap_command_with_child_env(
-            trusted_prog,
-            &raw_args,
-            &runtime_plan.env,
-            &[],
-            &runtime_plan.env_remove,
-        )
+    let target_prog = if scope_spec.delegate_priv_drop && raw_prog != "pwsh" {
+        crate::user_context::trusted_unix_shell_path(raw_prog)
     } else {
-        (raw_prog.to_string(), raw_args)
+        raw_prog
     };
+    let (inner_prog, inner_args) = crate::service::compose_unix_delegated_child_command(
+        target_prog,
+        &raw_args,
+        scope_spec.delegate_priv_drop,
+        scope_spec.wrapper_cwd.as_deref(),
+        Some(runtime_plan),
+        &[],
+    );
     let (prog, prog_args) = crate::service::wrap_command_with_systemd_scope(
         scope,
         &inner_prog,
@@ -1190,7 +1161,7 @@ fn wrap_unix_exec_scoped_command(
     for key in &runtime_plan.env_remove {
         c.env_remove(key);
     }
-    let parent_env = if delegate_priv_drop {
+    let parent_env = if scope_spec.delegate_priv_drop {
         crate::user_context::trusted_unix_wrapper_env(effective_user)
     } else {
         runtime_plan.env.clone()
@@ -1226,6 +1197,28 @@ fn build_shell_command_with_user(
     scope_unit: Option<&str>,
     bound_user: Option<&str>,
 ) -> Result<Command, String> {
+    build_shell_command_with_user_and_cwd_support(
+        shell,
+        command,
+        cwd,
+        scope,
+        scope_unit,
+        bound_user,
+        crate::service::systemd_run_supports_working_directory(),
+    )
+}
+
+fn build_shell_command_with_user_and_cwd_support(
+    shell: &str,
+    command: &str,
+    cwd: Option<&str>,
+    scope: Option<&crate::service::SystemdTransientScopeConfig>,
+    scope_unit: Option<&str>,
+    bound_user: Option<&str>,
+    supports_working_directory: bool,
+) -> Result<Command, String> {
+    #[cfg(not(unix))]
+    let _ = supports_working_directory;
     if command.contains('\0') {
         return Err("invalid_command".to_string());
     }
@@ -1236,7 +1229,7 @@ fn build_shell_command_with_user(
     }
 
     #[cfg(unix)]
-    let (target_user, effective_user, runtime_plan, extra_scope_args, delegate_priv_drop) = {
+    let (target_user, effective_user, runtime_plan, extra_scope_args, scope_spec) = {
         let is_root = unsafe { libc::geteuid() == 0 };
         let target_user = crate::user_context::resolve_bound_user_for_spawn_with(is_root, bound_user)
             .map_err(|(code, msg)| format!("{code}:{msg}"))?;
@@ -1279,15 +1272,19 @@ fn build_shell_command_with_user(
             (Some(cfg), Some(unit)) => crate::service::exec_scope_extra_args(unit, cfg.exec_properties),
             _ => Vec::new(),
         };
-        let (priv_scope_args, delegate_priv_drop) =
-            build_unix_exec_scope_args(target_user.as_ref(), runtime_plan.cwd.as_deref(), scope);
-        extra_scope_args.extend(priv_scope_args);
+        let scope_spec = crate::service::prepare_unix_systemd_scope_with_cwd_support(
+            target_user.as_ref(),
+            runtime_plan.cwd.as_deref(),
+            scope,
+            supports_working_directory,
+        );
+        extra_scope_args.extend(scope_spec.extra_scope_args.iter().cloned());
         (
             target_user,
             effective_user,
             runtime_plan,
             extra_scope_args,
-            delegate_priv_drop,
+            scope_spec,
         )
     };
 
@@ -1308,7 +1305,7 @@ fn build_shell_command_with_user(
                     vec!["-l".to_string(), "-c".to_string(), command.to_string()],
                     scope,
                     &extra_scope_args,
-                    delegate_priv_drop,
+                    &scope_spec,
                     &runtime_plan,
                     &effective_user,
                 )
@@ -1327,7 +1324,7 @@ fn build_shell_command_with_user(
                     vec!["-l".to_string(), "-c".to_string(), command.to_string()],
                     scope,
                     &extra_scope_args,
-                    delegate_priv_drop,
+                    &scope_spec,
                     &runtime_plan,
                     &effective_user,
                 )
@@ -1364,7 +1361,7 @@ fn build_shell_command_with_user(
                     ],
                     scope,
                     &extra_scope_args,
-                    delegate_priv_drop,
+                    &scope_spec,
                     &runtime_plan,
                     &effective_user,
                 )
@@ -1395,14 +1392,14 @@ fn build_shell_command_with_user(
 
     #[cfg(unix)]
     let (drop_privs, pre_exec_cwd) = {
-        let drop_privs = if delegate_priv_drop {
+        let drop_privs = if scope_spec.delegate_priv_drop {
             None
         } else {
             target_user
                 .as_ref()
                 .map(|u| (u.uid, u.gid, u.supplementary_gids.clone()))
         };
-        let pre_exec_cwd = if delegate_priv_drop {
+        let pre_exec_cwd = if scope_spec.delegate_priv_drop {
             None
         } else if drop_privs.is_some() {
             match runtime_plan.cwd.as_deref() {
@@ -3201,11 +3198,16 @@ mod tests {
             home_dir: "/home/testuser".to_string(),
             login_shell: "/bin/bash".to_string(),
         };
-        let (scope_args, delegated) =
-            build_unix_exec_scope_args(Some(&target_user), Some("/home/testuser"), Some(&sys));
-        assert!(delegated);
+        let scope_spec_modern = crate::service::prepare_unix_systemd_scope_with_cwd_support(
+            Some(&target_user),
+            Some("/home/testuser"),
+            Some(&sys),
+            true,
+        );
+        assert!(scope_spec_modern.delegate_priv_drop);
+        assert_eq!(scope_spec_modern.wrapper_cwd, None);
         assert_eq!(
-            scope_args,
+            scope_spec_modern.extra_scope_args,
             vec!["--uid=testuser", "--gid=1000", "--working-directory=/home/testuser"]
         );
         let worker_with_user = MachineExecWorker::with_bound_user(Some("testuser".to_string()));
@@ -3239,13 +3241,13 @@ mod tests {
             "imcodes-exec-k1.scope",
             crate::service::ExecScopeProperties::AccountingAndSlice,
         );
-        full_scope_args.extend(scope_args);
+        full_scope_args.extend(scope_spec_modern.extra_scope_args.iter().cloned());
         let delegated_cmd = wrap_unix_exec_scoped_command(
             "bash",
             vec!["-l".to_string(), "-c".to_string(), "id".to_string()],
             Some(&sys),
             &full_scope_args,
-            true,
+            &scope_spec_modern,
             &child_plan,
             &eff_root,
         );
@@ -3290,6 +3292,97 @@ mod tests {
                 "-c",
             ]
         }));
+
+        // Old systemd (219): no --working-directory in argv; cwd wrapper sits inside env.
+        let tricky_cwd = "/tmp/with space 'q' \"$VAR\" -dash 中文";
+        let scope_spec_219 = crate::service::prepare_unix_systemd_scope_with_cwd_support(
+            Some(&target_user),
+            Some(tricky_cwd),
+            Some(&sys),
+            false,
+        );
+        assert!(scope_spec_219.delegate_priv_drop);
+        assert_eq!(scope_spec_219.extra_scope_args, vec!["--uid=testuser", "--gid=1000"]);
+        assert_eq!(scope_spec_219.wrapper_cwd.as_deref(), Some(tricky_cwd));
+        let mut args_219 = crate::service::exec_scope_extra_args(
+            "imcodes-exec-k219.scope",
+            crate::service::ExecScopeProperties::AccountingAndSlice,
+        );
+        args_219.extend(scope_spec_219.extra_scope_args.iter().cloned());
+        let cmd_219 = wrap_unix_exec_scoped_command(
+            "bash",
+            vec!["-l".to_string(), "-c".to_string(), "pwd".to_string()],
+            Some(&sys),
+            &args_219,
+            &scope_spec_219,
+            &child_plan,
+            &eff_root,
+        );
+        let argv_219: Vec<String> = cmd_219
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            argv_219
+                .iter()
+                .all(|a| !a.starts_with("--working-directory")),
+            "219 argv must not emit --working-directory: {argv_219:?}"
+        );
+        let expected_tail = vec![
+            crate::user_context::trusted_unix_shell_path("sh").to_string(),
+            "-c".to_string(),
+            crate::service::UNIX_CWD_WRAPPER_SCRIPT.to_string(),
+            "sh".to_string(),
+            tricky_cwd.to_string(),
+            crate::user_context::trusted_unix_shell_path("bash").to_string(),
+            "-l".to_string(),
+            "-c".to_string(),
+            "pwd".to_string(),
+        ];
+        assert!(
+            argv_219.ends_with(&expected_tail),
+            "expected tail {expected_tail:?}, got {argv_219:?}"
+        );
+
+        // Fail-closed invalid cwd check works on both old and modern systemd paths.
+        assert_eq!(
+            build_shell_command_with_user_and_cwd_support(
+                "sh",
+                "pwd",
+                Some("/nonexistent_imcodes_dir_219"),
+                Some(&sys),
+                None,
+                None,
+                false,
+            )
+            .unwrap_err(),
+            "invalid_cwd"
+        );
+
+        // Verify env + cwd wrapper composition actually executes `pwd -P` in the requested dir.
+        let exec_tmp = std::env::temp_dir().join(format!("imcodes_exec_219_{}", uuid::Uuid::new_v4()));
+        let exec_sub = exec_tmp.join("sub dir $TEST 'a'");
+        std::fs::create_dir_all(&exec_sub).unwrap();
+        let (composed_prog, composed_args) = crate::service::compose_unix_delegated_child_command(
+            crate::user_context::trusted_unix_shell_path("sh"),
+            &["-c".to_string(), "pwd -P && printf '%s' \"$TEST\"".to_string()],
+            true,
+            Some(exec_sub.to_str().unwrap()),
+            Some(&child_plan),
+            &[("TEST".to_string(), "env_ok".to_string())],
+        );
+        let composed_out = std::process::Command::new(&composed_prog)
+            .args(&composed_args)
+            .output()
+            .unwrap();
+        assert!(composed_out.status.success());
+        let expected_exec_out = format!(
+            "{}\nenv_ok",
+            std::fs::canonicalize(&exec_sub).unwrap().to_string_lossy()
+        );
+        assert_eq!(String::from_utf8_lossy(&composed_out.stdout), expected_exec_out);
+        let _ = std::fs::remove_dir_all(&exec_tmp);
 
         #[cfg(target_os = "linux")]
         {

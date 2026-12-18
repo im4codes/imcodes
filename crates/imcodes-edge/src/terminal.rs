@@ -3798,40 +3798,43 @@ mod platform_pty {
         scope: Option<&crate::service::SystemdTransientScopeConfig>,
         runtime_plan: Option<&crate::user_context::UnixRuntimeEnvPlan>,
     ) -> (String, Vec<String>, bool) {
-        let mut extra_scope_args = Vec::new();
-        let delegate_priv_drop = match (shell.target_user.as_ref(), scope) {
-            (Some(user), Some(cfg)) if !cfg.is_user => {
-                let uid_target = if user.username.is_empty() {
-                    user.uid.to_string()
-                } else {
-                    user.username.clone()
-                };
-                extra_scope_args.push(format!("--uid={uid_target}"));
-                extra_scope_args.push(format!("--gid={}", user.gid));
-                if let Some(dir) = resolved_target_cwd {
-                    extra_scope_args.push(format!("--working-directory={dir}"));
-                }
-                true
-            }
-            _ => false,
-        };
-        let (inner_prog, inner_args) = match (delegate_priv_drop, runtime_plan) {
-            (true, Some(plan)) => crate::user_context::wrap_command_with_child_env(
-                &shell.executable,
-                &shell.args,
-                &plan.env,
-                &shell.env,
-                &plan.env_remove,
-            ),
-            _ => (shell.executable.clone(), shell.args.clone()),
-        };
+        build_pty_command_spec_with_env_and_cwd_support(
+            shell,
+            resolved_target_cwd,
+            scope,
+            runtime_plan,
+            crate::service::systemd_run_supports_working_directory(),
+        )
+    }
+
+    pub(super) fn build_pty_command_spec_with_env_and_cwd_support(
+        shell: &ShellSpec,
+        resolved_target_cwd: Option<&str>,
+        scope: Option<&crate::service::SystemdTransientScopeConfig>,
+        runtime_plan: Option<&crate::user_context::UnixRuntimeEnvPlan>,
+        supports_working_directory: bool,
+    ) -> (String, Vec<String>, bool) {
+        let scope_spec = crate::service::prepare_unix_systemd_scope_with_cwd_support(
+            shell.target_user.as_ref(),
+            resolved_target_cwd,
+            scope,
+            supports_working_directory,
+        );
+        let (inner_prog, inner_args) = crate::service::compose_unix_delegated_child_command(
+            &shell.executable,
+            &shell.args,
+            scope_spec.delegate_priv_drop,
+            scope_spec.wrapper_cwd.as_deref(),
+            runtime_plan,
+            &shell.env,
+        );
         let (program, args) = crate::service::wrap_command_with_systemd_scope(
             scope,
             &inner_prog,
             &inner_args,
-            &extra_scope_args,
+            &scope_spec.extra_scope_args,
         );
-        (program, args, delegate_priv_drop)
+        (program, args, scope_spec.delegate_priv_drop)
     }
 
     pub(super) fn apply_unix_pty_command_env(
@@ -8016,7 +8019,13 @@ mod tests {
             ..plain_shell.clone()
         };
         assert_eq!(
-            platform_pty::build_pty_command_spec(&target_shell, Some("/home/op"), Some(&sys_scope)),
+            platform_pty::build_pty_command_spec_with_env_and_cwd_support(
+                &target_shell,
+                Some("/home/op"),
+                Some(&sys_scope),
+                None,
+                true,
+            ),
             (
                 crate::service::trusted_systemd_run_path().to_string(),
                 vec![
@@ -8028,6 +8037,37 @@ mod tests {
                     "--gid=1000".to_string(),
                     "--working-directory=/home/op".to_string(),
                     "--".to_string(),
+                    "/bin/sh".to_string(),
+                    "-l".to_string(),
+                ],
+                true,
+            )
+        );
+
+        // Old systemd (219): no --working-directory in argv; uses positional /bin/sh wrapper.
+        assert_eq!(
+            platform_pty::build_pty_command_spec_with_env_and_cwd_support(
+                &target_shell,
+                Some("/home/op dir 'q'"),
+                Some(&sys_scope),
+                None,
+                false,
+            ),
+            (
+                crate::service::trusted_systemd_run_path().to_string(),
+                vec![
+                    "--scope".to_string(),
+                    "--quiet".to_string(),
+                    "--collect".to_string(),
+                    "--expand-environment=no".to_string(),
+                    "--uid=op".to_string(),
+                    "--gid=1000".to_string(),
+                    "--".to_string(),
+                    crate::user_context::trusted_unix_shell_path("sh").to_string(),
+                    "-c".to_string(),
+                    crate::service::UNIX_CWD_WRAPPER_SCRIPT.to_string(),
+                    "sh".to_string(),
+                    "/home/op dir 'q'".to_string(),
                     "/bin/sh".to_string(),
                     "-l".to_string(),
                 ],
@@ -8059,11 +8099,12 @@ mod tests {
             cwd: Some("/home/op".to_string()),
         };
         let (delegated_prog, delegated_args, is_delegated) =
-            platform_pty::build_pty_command_spec_with_env(
+            platform_pty::build_pty_command_spec_with_env_and_cwd_support(
                 &target_shell,
                 Some("/home/op"),
                 Some(&sys_scope),
                 Some(&target_plan),
+                true,
             );
         assert!(is_delegated);
         assert_eq!(
@@ -8075,6 +8116,52 @@ mod tests {
         assert!(delegated_args
             .iter()
             .any(|a| a == "PATH=/home/op/.local/bin:/usr/local/bin:/usr/bin:/bin"));
+
+        let (pty_219_prog, pty_219_args, pty_219_delegated) =
+            platform_pty::build_pty_command_spec_with_env_and_cwd_support(
+                &target_shell,
+                Some("/home/op/$SPACE dir"),
+                Some(&sys_scope),
+                Some(&target_plan),
+                false,
+            );
+        assert!(pty_219_delegated);
+        assert_eq!(
+            pty_219_prog,
+            crate::service::trusted_systemd_run_path().to_string()
+        );
+        assert!(pty_219_args.iter().all(|a| !a.starts_with("--working-directory")));
+        assert!(pty_219_args.contains(&"--uid=op".to_string()));
+        assert!(pty_219_args.contains(&"--gid=1000".to_string()));
+        assert!(pty_219_args.contains(&crate::user_context::trusted_unix_env_bin().to_string()));
+        assert!(pty_219_args.ends_with(&[
+            crate::user_context::trusted_unix_shell_path("sh").to_string(),
+            "-c".to_string(),
+            crate::service::UNIX_CWD_WRAPPER_SCRIPT.to_string(),
+            "sh".to_string(),
+            "/home/op/$SPACE dir".to_string(),
+            "/bin/sh".to_string(),
+            "-l".to_string(),
+        ]));
+
+        // --user scope ignores target_user delegation and neither sets --working-directory nor wraps cwd.
+        let (user_scope_prog, user_scope_args, user_scope_delegated) =
+            platform_pty::build_pty_command_spec_with_env_and_cwd_support(
+                &target_shell,
+                Some("/home/op"),
+                Some(&user_scope),
+                Some(&target_plan),
+                false,
+            );
+        assert!(!user_scope_delegated);
+        assert_eq!(
+            user_scope_prog,
+            crate::service::trusted_systemd_run_path().to_string()
+        );
+        assert!(user_scope_args
+            .iter()
+            .all(|a| !a.starts_with("--working-directory") && !a.starts_with("--uid=")));
+        assert!(user_scope_args.ends_with(&["/bin/sh".to_string(), "-l".to_string()]));
         let mut pty_cmd = std::process::Command::new(&delegated_prog);
         pty_cmd.args(&delegated_args);
         platform_pty::apply_unix_pty_command_env(
