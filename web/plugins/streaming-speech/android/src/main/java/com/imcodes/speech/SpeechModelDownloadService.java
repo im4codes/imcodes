@@ -13,23 +13,36 @@ import android.os.PowerManager;
 
 /**
  * Keeps on-device speech model downloads alive when the app moves to the background using
- * a low-priority dataSync foreground service and a bounded partial wake lock.
+ * a low-priority dataSync foreground service and a bounded partial wake lock, isolated by
+ * monotonic download generation so stale stops or updates never touch a newer retry.
  */
 public final class SpeechModelDownloadService extends Service {
     public static final String ACTION_START = "com.imcodes.speech.action.MODEL_DOWNLOAD_START";
     public static final String ACTION_STOP = "com.imcodes.speech.action.MODEL_DOWNLOAD_STOP";
     public static final String EXTRA_PROGRESS_PCT = "progressPct";
+    public static final String EXTRA_GENERATION = "generation";
 
     private static final String CHANNEL_ID = "imcodes_speech_model_download";
     private static final int NOTIFICATION_ID = 4208;
     private static final long MAX_WAKE_LOCK_TIMEOUT_MS = 30L * 60L * 1000L;
 
-    private PowerManager.WakeLock wakeLock;
+    private static final Object GENERATION_LOCK = new Object();
+    private static long latestAcceptedGeneration = 0L;
 
-    public static void start(Context context, int progressPct) {
-        if (context == null) return;
+    private PowerManager.WakeLock wakeLock;
+    private long activeServiceGeneration = 0L;
+
+    public static void start(Context context, long generation, int progressPct) {
+        if (context == null || generation <= 0L) return;
+        synchronized (GENERATION_LOCK) {
+            if (generation < latestAcceptedGeneration) {
+                return;
+            }
+            latestAcceptedGeneration = generation;
+        }
         Intent intent = new Intent(context, SpeechModelDownloadService.class);
         intent.setAction(ACTION_START);
+        intent.putExtra(EXTRA_GENERATION, generation);
         intent.putExtra(EXTRA_PROGRESS_PCT, Math.max(0, Math.min(100, progressPct)));
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -42,8 +55,16 @@ public final class SpeechModelDownloadService extends Service {
         }
     }
 
-    public static void stop(Context context) {
+    public static void stop(Context context, long generation) {
         if (context == null) return;
+        synchronized (GENERATION_LOCK) {
+            if (generation > 0L && generation < latestAcceptedGeneration) {
+                return;
+            }
+            if (generation > latestAcceptedGeneration) {
+                latestAcceptedGeneration = generation;
+            }
+        }
         try {
             context.stopService(new Intent(context, SpeechModelDownloadService.class));
         } catch (RuntimeException ignored) {
@@ -53,9 +74,20 @@ public final class SpeechModelDownloadService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        long intentGen = intent != null ? intent.getLongExtra(EXTRA_GENERATION, 0L) : 0L;
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            stopForegroundAndSelf(startId);
+            if (intentGen == 0L || intentGen >= activeServiceGeneration) {
+                stopForegroundAndSelf(startId);
+            }
             return START_NOT_STICKY;
+        }
+        synchronized (GENERATION_LOCK) {
+            if (intentGen > 0L && intentGen < latestAcceptedGeneration) {
+                return START_NOT_STICKY;
+            }
+        }
+        if (intentGen > activeServiceGeneration) {
+            activeServiceGeneration = intentGen;
         }
         int pct = intent != null ? intent.getIntExtra(EXTRA_PROGRESS_PCT, 0) : 0;
         ensureNotificationChannel();

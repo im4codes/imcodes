@@ -2,22 +2,26 @@
 /**
  * Idempotently stage and publish the 9 Android Qwen3-ASR 0.6B INT4 model files
  * defined in `shared/android-speech-model.ts` to Cloudflare R2 under their pinned
- * revision path, verifying exact SHA-256 + byte size both before and after upload.
+ * revision path, verifying exact SHA-256 + byte size on actual object content both
+ * before skipping and after upload (plus optional public CDN fallback URL verification).
  *
  * Credentials are read strictly from environment variables (never hardcoded):
- *   R2_ACCOUNT_ID, R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, [R2_PREFIX]
+ *   R2_ACCOUNT_ID, R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, [R2_PREFIX], [R2_BASE_URL]
  */
 
-import { execFile as execFileCb } from 'node:child_process';
+import { execFile as execFileCb, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   ANDROID_SPEECH_MODEL_FILES,
   ANDROID_SPEECH_MODEL_REVISION,
+  DEFAULT_ANDROID_SPEECH_MODEL_R2_BASE_URL,
+  getAndroidSpeechModelR2BaseUrl,
   getAndroidSpeechModelR2PathPrefix,
 } from '../shared/android-speech-model.ts';
 
@@ -50,6 +54,49 @@ function isAwsNotFoundError(err) {
   return /\b404\b|Not Found|NoSuchKey/i.test(text);
 }
 
+async function defaultVerifyRemoteS3Content({ bucket, key, endpointUrl, awsEnv }) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      'aws',
+      ['s3', 'cp', `s3://${bucket}/${key}`, '-', '--endpoint-url', endpointUrl, '--no-progress'],
+      { env: awsEnv, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    const hash = createHash('sha256');
+    let size = 0;
+    let stderrText = '';
+    child.stdout.on('data', (chunk) => {
+      size += chunk.length;
+      hash.update(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderrText += String(chunk);
+    });
+    child.on('error', rejectPromise);
+    child.on('close', (code) => {
+      if (code !== 0) {
+        rejectPromise(new Error(`s3_stream_failed:${key}:exit=${String(code)}:${stderrText.trim()}`));
+        return;
+      }
+      resolvePromise({ size, sha256: hash.digest('hex').toLowerCase() });
+    });
+  });
+}
+
+async function verifyPublicUrlContent({ url, fetchFn }) {
+  const response = await fetchFn(url, { signal: AbortSignal.timeout(600_000) });
+  if (!response?.ok || !response.body) {
+    throw new Error(`r2_public_url_http_error:${url}:status=${String(response?.status ?? 'none')}`);
+  }
+  const hash = createHash('sha256');
+  let size = 0;
+  for await (const chunk of Readable.fromWeb(response.body)) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buf.length;
+    hash.update(buf);
+  }
+  return { size, sha256: hash.digest('hex').toLowerCase() };
+}
+
 export async function publishAndroidSpeechModelToR2(options = {}) {
   const env = options.env ?? process.env;
   const modelsDir = resolve(
@@ -59,7 +106,10 @@ export async function publishAndroidSpeechModelToR2(options = {}) {
   const bucket = normalizeTrimmed(options.bucket ?? env.R2_BUCKET);
   const accessKeyId = normalizeTrimmed(options.accessKeyId ?? env.R2_ACCESS_KEY_ID);
   const secretAccessKey = normalizeTrimmed(options.secretAccessKey ?? env.R2_SECRET_ACCESS_KEY);
-  const r2Prefix = normalizeTrimmed(options.r2Prefix ?? env.R2_PREFIX);
+  const r2Prefix = normalizeTrimmed(options.r2Prefix ?? env.R2_PREFIX ?? env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX);
+  const r2BaseUrl = normalizeTrimmed(options.r2BaseUrl ?? env.R2_BASE_URL) || DEFAULT_ANDROID_SPEECH_MODEL_R2_BASE_URL;
+  const verifyPublicUrl = options.verifyPublicUrl ?? (normalizeTrimmed(env.VERIFY_PUBLIC_URL) === '1');
+  const fetchFn = options.fetchFn ?? globalThis.fetch;
   const force = Boolean(options.force);
   const retryDelaySeconds = Number.isFinite(options.retryDelaySeconds)
     ? Math.max(0, options.retryDelaySeconds)
@@ -71,6 +121,11 @@ export async function publishAndroidSpeechModelToR2(options = {}) {
   }
 
   const keyPrefix = `${getAndroidSpeechModelR2PathPrefix(ANDROID_SPEECH_MODEL_REVISION, r2Prefix)}/`;
+  const publicBaseUrl = getAndroidSpeechModelR2BaseUrl(r2BaseUrl, ANDROID_SPEECH_MODEL_REVISION, r2Prefix);
+  const expectedBasePrefix = `${r2BaseUrl.replace(/\/+$/u, '')}/${keyPrefix.replace(/\/+$/u, '')}`;
+  if (publicBaseUrl !== expectedBasePrefix) {
+    throw new Error(`r2_prefix_url_mismatch:manifest=${publicBaseUrl}:upload=${expectedBasePrefix}`);
+  }
   const endpointUrl = `https://${accountId}.r2.cloudflarestorage.com`;
 
   // 1. Pre-upload verification gate: all 9 manifest files must exist locally and match exact size + SHA-256.
@@ -110,6 +165,9 @@ export async function publishAndroidSpeechModelToR2(options = {}) {
         stderr: String(result.stderr ?? ''),
       };
     });
+
+  const verifyRemoteContentFn = options.verifyRemoteContentFn
+    ?? ((params) => defaultVerifyRemoteS3Content({ ...params, awsEnv }));
 
   const runWithRetries = async (args, label) => {
     let lastErr;
@@ -153,10 +211,29 @@ export async function publishAndroidSpeechModelToR2(options = {}) {
     }
   };
 
+  const matchesRemoteBytes = async (key, spec) => {
+    try {
+      const remote = await verifyRemoteContentFn({
+        bucket,
+        key,
+        endpointUrl,
+        spec,
+        publicUrl: `${publicBaseUrl}/${spec.path}`,
+      });
+      return (
+        Number.isSafeInteger(remote?.size)
+        && remote.size === spec.size
+        && normalizeTrimmed(remote?.sha256).toLowerCase() === spec.sha256.toLowerCase()
+      );
+    } catch {
+      return false;
+    }
+  };
+
   const uploaded = [];
   const skipped = [];
 
-  // 2. Idempotent upload loop: skip when R2 already has matching ContentLength + sha256 metadata.
+  // 2. Idempotent upload loop: metadata is only an initial pre-screen; skip ONLY after actual remote byte SHA-256 passes.
   for (const spec of ANDROID_SPEECH_MODEL_FILES) {
     const key = `${keyPrefix}${spec.path}`;
     if (!force) {
@@ -168,6 +245,7 @@ export async function publishAndroidSpeechModelToR2(options = {}) {
         && Number.isSafeInteger(existingSize)
         && existingSize === spec.size
         && existingSha === spec.sha256.toLowerCase()
+        && await matchesRemoteBytes(key, spec)
       ) {
         skipped.push(spec.path);
         continue;
@@ -195,9 +273,11 @@ export async function publishAndroidSpeechModelToR2(options = {}) {
     uploaded.push(spec.path);
   }
 
-  // 3. Post-publish verification gate: verify every file's ContentLength & sha256 metadata in R2.
+  // 3. Post-publish verification gate: verify metadata + actual remote byte SHA-256 & optional public CDN URL.
+  const verifiedPublicUrls = [];
   for (const spec of ANDROID_SPEECH_MODEL_FILES) {
     const key = `${keyPrefix}${spec.path}`;
+    const publicUrl = `${publicBaseUrl}/${spec.path}`;
     const { stdout } = await runWithRetries(
       [
         's3api',
@@ -222,14 +302,43 @@ export async function publishAndroidSpeechModelToR2(options = {}) {
     if (actualSha !== spec.sha256.toLowerCase()) {
       throw new Error(`r2_verify_sha256_mismatch:${spec.path}:expected=${spec.sha256}:actual=${actualSha}`);
     }
+
+    const remoteContent = await verifyRemoteContentFn({
+      bucket,
+      key,
+      endpointUrl,
+      spec,
+      publicUrl,
+    });
+    if (!Number.isSafeInteger(remoteContent?.size) || remoteContent.size !== spec.size) {
+      throw new Error(
+        `r2_content_size_mismatch:${spec.path}:expected=${spec.size}:actual=${String(remoteContent?.size)}`,
+      );
+    }
+    const contentSha = normalizeTrimmed(remoteContent?.sha256).toLowerCase();
+    if (contentSha !== spec.sha256.toLowerCase()) {
+      throw new Error(`r2_content_sha256_mismatch:${spec.path}:expected=${spec.sha256}:actual=${contentSha}`);
+    }
+
+    if (verifyPublicUrl) {
+      const pub = await verifyPublicUrlContent({ url: publicUrl, fetchFn });
+      if (pub.size !== spec.size || pub.sha256 !== spec.sha256.toLowerCase()) {
+        throw new Error(
+          `r2_public_url_mismatch:${publicUrl}:expected=${spec.sha256}:${spec.size}:actual=${pub.sha256}:${pub.size}`,
+        );
+      }
+      verifiedPublicUrls.push(publicUrl);
+    }
   }
 
   return {
     revision: ANDROID_SPEECH_MODEL_REVISION,
     keyPrefix,
+    publicBaseUrl,
     uploaded,
     skipped,
     verifiedCount: ANDROID_SPEECH_MODEL_FILES.length,
+    verifiedPublicUrls,
   };
 }
 
@@ -238,7 +347,7 @@ if (isMain) {
   const force = process.argv.includes('--force');
   publishAndroidSpeechModelToR2({ force }).then((res) => {
     process.stdout.write(
-      `Android speech model R2 publish complete (${res.keyPrefix}): uploaded=${res.uploaded.length}, skipped=${res.skipped.length}, verified=${res.verifiedCount}\n`,
+      `Android speech model R2 publish complete (${res.keyPrefix} -> ${res.publicBaseUrl}): uploaded=${res.uploaded.length}, skipped=${res.skipped.length}, verified=${res.verifiedCount}\n`,
     );
   }).catch((err) => {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);

@@ -92,6 +92,8 @@ export function OfflineVoiceModelSection() {
       setStatus(next);
       if (next.status === 'downloading' || next.status === 'ready') {
         setCellularConfirmOpen(false);
+      } else if (next.requiresCellularConfirmation) {
+        setCellularConfirmOpen(true);
       }
       if (next.error) {
         setActionError(next.error);

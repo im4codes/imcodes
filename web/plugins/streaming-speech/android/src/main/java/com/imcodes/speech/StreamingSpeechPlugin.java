@@ -73,12 +73,14 @@ public class StreamingSpeechPlugin extends Plugin {
     private final AtomicLong generation = new AtomicLong();
     private final Object captureLock = new Object();
     private Qwen3OnnxDecoder decoder;
-    private volatile Boolean cachedAssetsAvailable;
     private final AndroidSpeechModelDownloader.StatusListener offlineModelStatusListener = snapshot -> {
-        if (snapshot.status == AndroidSpeechModelDownloader.LifecycleStatus.READY) {
-            cachedAssetsAvailable = Boolean.TRUE;
-        } else {
-            cachedAssetsAvailable = null;
+        if (snapshot.status != AndroidSpeechModelDownloader.LifecycleStatus.READY) {
+            worker.execute(() -> {
+                if (decoder != null) {
+                    decoder.close();
+                    decoder = null;
+                }
+            });
         }
         notifyListeners("offlineModelStatus", snapshot.toJSObject());
     };
@@ -293,7 +295,7 @@ public class StreamingSpeechPlugin extends Plugin {
                 if (downloader != null) {
                     downloader.ensureExistingCacheVerified();
                 }
-                if (SpeechModelExtractor.areAssetsAvailable(getContext())) {
+                if (checkOfflineModelGateError() == null) {
                     ensureDecoder();
                 }
             } catch (Exception | LinkageError ignored) {
@@ -309,17 +311,45 @@ public class StreamingSpeechPlugin extends Plugin {
         return AndroidSpeechModelDownloader.getInstance(getContext());
     }
 
-    private Qwen3OnnxDecoder ensureDecoder() throws IOException, OrtException {
-        if (decoder != null) return decoder;
+    /**
+     * Unified gate shared by {@code available}, {@code prewarm}, {@code start}, {@code startWithoutPrompt},
+     * and {@code ensureDecoder}: returns {@code null} when the verified offline model or a bundled-weight
+     * test harness is ready; otherwise returns a clear unavailable message without touching AudioRecord.
+     */
+    private String checkOfflineModelGateError() {
         AndroidSpeechModelDownloader downloader = getModelDownloaderOrNull();
         if (downloader != null && downloader.isDownloading()) {
-            throw new IOException("Offline speech model is downloading");
+            return "Offline speech model is downloading";
         }
-        if (!SpeechModelExtractor.areAssetsAvailable(getContext())) {
-            throw new IOException("Offline speech model is not downloaded");
+        if (downloader != null && downloader.isModelReadyFast()) {
+            return null;
         }
+        if (SpeechModelExtractor.areAssetsAvailable(getContext())) {
+            return null;
+        }
+        if (downloader != null) {
+            AndroidSpeechModelDownloader.StatusSnapshot quick = downloader.getQuickStatus();
+            if (quick.status == AndroidSpeechModelDownloader.LifecycleStatus.FAILED
+                && quick.error != null
+                && !quick.error.trim().isEmpty()) {
+                return "Offline speech model download failed: " + quick.error;
+            }
+        }
+        return "Offline speech model is not downloaded";
+    }
+
+    private Qwen3OnnxDecoder ensureDecoder() throws IOException, OrtException {
+        String gateError = checkOfflineModelGateError();
+        if (gateError != null) {
+            if (decoder != null) {
+                decoder.close();
+                decoder = null;
+            }
+            throw new IOException(gateError);
+        }
+        if (decoder != null) return decoder;
         // ORT cannot resolve external .weights from an in-memory Android asset.
-        // Coordinate through the shared single-flight extractor so startup warmup and plugin calls never race.
+        // Coordinate through the shared extractor/downloader cache so startup warmup and plugin calls never race.
         File root = SpeechModelExtractor.ensureExtracted(getContext());
         String hotwords = SpeechModelExtractor.readHotwords(getContext());
         decoder = new Qwen3OnnxDecoder(
@@ -352,10 +382,7 @@ public class StreamingSpeechPlugin extends Plugin {
 
     @PluginMethod
     public void prewarm(PluginCall call) {
-        AndroidSpeechModelDownloader downloader = getModelDownloaderOrNull();
-        boolean downloading = downloader != null && downloader.isDownloading();
-        if (!downloading && ((downloader != null && downloader.isModelReadyFast())
-            || SpeechModelExtractor.areAssetsAvailable(getContext()))) {
+        if (checkOfflineModelGateError() == null) {
             SpeechModelExtractor.warmUpAsync(getContext());
             worker.execute(() -> {
                 try {
@@ -372,21 +399,8 @@ public class StreamingSpeechPlugin extends Plugin {
     public void available(PluginCall call) {
         AndroidSpeechModelDownloader downloader = getModelDownloaderOrNull();
         boolean downloading = downloader != null && downloader.isDownloading();
-        boolean ready = false;
-        if (!downloading) {
-            Boolean cached = cachedAssetsAvailable;
-            if (Boolean.TRUE.equals(cached)) {
-                ready = true;
-            } else {
-                ready = (downloader != null && downloader.isModelReadyFast())
-                    || SpeechModelExtractor.areAssetsAvailable(getContext());
-                if (ready) {
-                    cachedAssetsAvailable = Boolean.TRUE;
-                }
-            }
-        } else {
-            cachedAssetsAvailable = null;
-        }
+        String gateError = checkOfflineModelGateError();
+        boolean ready = gateError == null && !downloading;
         AndroidSpeechModelDownloader.StatusSnapshot quick = downloader != null ? downloader.getQuickStatus() : null;
         JSObject result = new JSObject();
         result.put("available", ready);
@@ -421,7 +435,6 @@ public class StreamingSpeechPlugin extends Plugin {
             return;
         }
         boolean allowCellular = Boolean.TRUE.equals(call.getBoolean("allowCellular", Boolean.FALSE));
-        cachedAssetsAvailable = null;
         modelManagementWorker.execute(() -> call.resolve(downloader.startDownload(allowCellular).toJSObject()));
     }
 
@@ -432,7 +445,6 @@ public class StreamingSpeechPlugin extends Plugin {
             call.reject("Speech downloader unavailable");
             return;
         }
-        cachedAssetsAvailable = null;
         modelManagementWorker.execute(() -> call.resolve(downloader.cancelDownload().toJSObject()));
     }
 
@@ -443,14 +455,12 @@ public class StreamingSpeechPlugin extends Plugin {
             call.reject("Speech downloader unavailable");
             return;
         }
-        cachedAssetsAvailable = null;
         worker.execute(() -> {
             if (decoder != null) {
                 decoder.close();
                 decoder = null;
             }
             AndroidSpeechModelDownloader.DeleteResult result = downloader.deleteDownloadedModels();
-            cachedAssetsAvailable = null;
             call.resolve(result.toJSObject());
         });
     }
@@ -488,6 +498,11 @@ public class StreamingSpeechPlugin extends Plugin {
     }
 
     private void start(PluginCall call, boolean allowPrompt) {
+        String gateError = checkOfflineModelGateError();
+        if (gateError != null) {
+            call.reject(gateError);
+            return;
+        }
         final boolean granted = getPermissionState("speechRecognition") == PermissionState.GRANTED;
         dispatchCaptureStart(
             allowPrompt,

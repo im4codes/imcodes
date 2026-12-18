@@ -133,8 +133,12 @@ export async function prepareAndroidManifestAssets(pluginRoot) {
   }
 
   const manifest = buildAndroidSpeechModelManifest({
-    r2BaseUrl: process.env.ANDROID_SPEECH_R2_BASE_URL || undefined,
-    r2Prefix: process.env.ANDROID_SPEECH_R2_PREFIX || undefined,
+    r2BaseUrl: process.env.ANDROID_SPEECH_R2_BASE_URL || process.env.R2_BASE_URL || undefined,
+    r2Prefix:
+      process.env.ANDROID_SPEECH_R2_PREFIX
+      || process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX
+      || process.env.R2_PREFIX
+      || undefined,
   });
   const manifestPath = join(apkAssetsDir, ANDROID_SPEECH_MODEL_MANIFEST_FILENAME);
   await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');

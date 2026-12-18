@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.StatFs;
 import com.getcapacitor.JSObject;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -15,12 +16,15 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
@@ -181,12 +185,46 @@ public final class AndroidSpeechModelDownloader {
     }
 
     public interface ForegroundKeepAlive {
-        void start(int progressPct);
-        void stop();
+        void start(long generation, int progressPct);
+        void stop(long generation);
     }
 
     public interface StatusListener {
         void onStatusChanged(StatusSnapshot snapshot);
+    }
+
+    private static final class VerifiedFileEntry {
+        final long size;
+        final long lastModified;
+        final String sha256;
+
+        VerifiedFileEntry(long size, long lastModified, String sha256) {
+            this.size = size;
+            this.lastModified = lastModified;
+            this.sha256 = sha256;
+        }
+    }
+
+    private static final class VerifiedManifestStamp {
+        final long markerLastModified;
+        final long markerLength;
+        final Map<String, VerifiedFileEntry> entries;
+
+        VerifiedManifestStamp(long markerLastModified, long markerLength, Map<String, VerifiedFileEntry> entries) {
+            this.markerLastModified = markerLastModified;
+            this.markerLength = markerLength;
+            this.entries = entries;
+        }
+    }
+
+    private static final class ActiveConnectionEntry {
+        final long generation;
+        final HttpURLConnection connection;
+
+        ActiveConnectionEntry(long generation, HttpURLConnection connection) {
+            this.generation = generation;
+            this.connection = connection;
+        }
     }
 
     private static final int MAX_REDIRECTS = 5;
@@ -213,13 +251,14 @@ public final class AndroidSpeechModelDownloader {
 
     private final Object stateLock = new Object();
     private final Object fileOpsLock = new Object();
+    private final Object keepAliveLock = new Object();
     private final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "imcodes-speech-model-dl");
         t.setDaemon(true);
         return t;
     });
     private final CopyOnWriteArrayList<StatusListener> listeners = new CopyOnWriteArrayList<>();
-    private final AtomicReference<HttpURLConnection> activeConnection = new AtomicReference<>();
+    private final AtomicReference<ActiveConnectionEntry> activeConnection = new AtomicReference<>();
 
     private LifecycleStatus currentLifecycle = LifecycleStatus.IDLE;
     private boolean inFlight = false;
@@ -230,6 +269,9 @@ public final class AndroidSpeechModelDownloader {
     private String lastError = null;
     private long lastNotifyTimeMs = 0L;
     private double lastNotifiedProgress = -1.0;
+    private long activeKeepAliveGeneration = 0L;
+    private long closedKeepAliveGeneration = 0L;
+    private volatile VerifiedManifestStamp cachedVerifiedStamp = null;
 
     public static AndroidSpeechModelDownloader getInstance(Context context) {
         if (sharedInstance != null) {
@@ -253,7 +295,7 @@ public final class AndroidSpeechModelDownloader {
                     loadedManifest != null ? loadedManifest.cacheDir : SpeechModelExtractor.MODEL_CACHE_DIR
                 );
                 final Context ctxRef = appCtx;
-                sharedInstance = new AndroidSpeechModelDownloader(
+                AndroidSpeechModelDownloader created = new AndroidSpeechModelDownloader(
                     cacheDir,
                     loadedManifest,
                     () -> detectNetworkType(ctxRef),
@@ -261,13 +303,13 @@ public final class AndroidSpeechModelDownloader {
                     path -> ctxRef.getAssets().open(path),
                     new ForegroundKeepAlive() {
                         @Override
-                        public void start(int progressPct) {
-                            SpeechModelDownloadService.start(ctxRef, progressPct);
+                        public void start(long generation, int progressPct) {
+                            SpeechModelDownloadService.start(ctxRef, generation, progressPct);
                         }
 
                         @Override
-                        public void stop() {
-                            SpeechModelDownloadService.stop(ctxRef);
+                        public void stop(long generation) {
+                            SpeechModelDownloadService.stop(ctxRef, generation);
                         }
                     },
                     null,
@@ -275,6 +317,8 @@ public final class AndroidSpeechModelDownloader {
                     AndroidSpeechModelManifest.shouldPreferChinaMirror(),
                     computeDefaultReserveBytes(loadedManifest)
                 );
+                created.registerDefaultNetworkCallback(ctxRef);
+                sharedInstance = created;
             }
             return sharedInstance;
         }
@@ -299,13 +343,21 @@ public final class AndroidSpeechModelDownloader {
         this.freeSpaceProvider = freeSpaceProvider != null ? freeSpaceProvider : dir -> Long.MAX_VALUE;
         this.bundledAssetOpener = bundledAssetOpener;
         this.keepAlive = keepAlive != null ? keepAlive : new ForegroundKeepAlive() {
-            @Override public void start(int progressPct) {}
-            @Override public void stop() {}
+            @Override public void start(long generation, int progressPct) {}
+            @Override public void stop(long generation) {}
         };
         this.overrideBaseUrls = overrideBaseUrls != null ? new ArrayList<>(overrideBaseUrls) : null;
         this.allowLoopbackHttpForTesting = allowLoopbackHttpForTesting;
         this.preferChinaMirror = preferChinaMirror;
         this.storageReserveBytes = Math.max(0L, storageReserveBytes);
+    }
+
+    public boolean hasLoadedManifest() {
+        return supported;
+    }
+
+    public File getCacheRoot() {
+        return cacheRoot;
     }
 
     public void addStatusListener(StatusListener listener) {
@@ -347,21 +399,26 @@ public final class AndroidSpeechModelDownloader {
         }
     }
 
-    /** Fast local-only readiness check without touching network or re-hashing if verified marker exists. */
+    /** Fast local-only readiness check verifying revision + every file's length, mtime, and digest binding. */
     public boolean isModelReadyFast() {
         if (!supported || cacheRoot == null) {
             return false;
         }
         synchronized (stateLock) {
             if (inFlight) return false;
-            if (currentLifecycle == LifecycleStatus.READY && hasVerifiedMarkerAndSizes()) {
-                return true;
+        }
+        if (hasVerifiedMarkerAndMetadata()) {
+            return true;
+        }
+        synchronized (stateLock) {
+            if (!inFlight && currentLifecycle == LifecycleStatus.READY) {
+                currentLifecycle = LifecycleStatus.IDLE;
             }
         }
-        return hasVerifiedMarkerAndSizes();
+        return false;
     }
 
-    /** Returns true if existing cache (including legacy .cache-complete) passes integrity without network. */
+    /** Returns true if existing cache (including legacy .cache-complete) passes SHA-256 integrity without network. */
     public boolean ensureExistingCacheVerified() {
         if (!supported) {
             return false;
@@ -372,7 +429,7 @@ public final class AndroidSpeechModelDownloader {
                 if (inFlight) return false;
                 genBefore = downloadGeneration;
             }
-            if (hasVerifiedMarkerAndSizes()) {
+            if (hasVerifiedMarkerAndMetadata()) {
                 synchronized (stateLock) {
                     if (downloadGeneration == genBefore && !inFlight) {
                         currentLifecycle = LifecycleStatus.READY;
@@ -398,6 +455,16 @@ public final class AndroidSpeechModelDownloader {
                     return true;
                 } catch (IOException ignored) {
                     return false;
+                }
+            }
+            invalidateVerifiedMarkersLocked();
+            synchronized (stateLock) {
+                if (downloadGeneration == genBefore && !inFlight) {
+                    if (currentLifecycle == LifecycleStatus.READY) {
+                        currentLifecycle = LifecycleStatus.IDLE;
+                    }
+                    verifiedBytes = inspection.verifiedBytes;
+                    inProgressPartBytes = inspection.partBytes;
                 }
             }
             return false;
@@ -431,7 +498,7 @@ public final class AndroidSpeechModelDownloader {
                     currentlyInFlight = inFlight;
                 }
                 if (!currentlyInFlight) {
-                    if (hasVerifiedMarkerAndSizes()) {
+                    if (hasVerifiedMarkerAndMetadata()) {
                         synchronized (stateLock) {
                             if (downloadGeneration == genBefore && !inFlight) {
                                 currentLifecycle = LifecycleStatus.READY;
@@ -457,6 +524,7 @@ public final class AndroidSpeechModelDownloader {
                                 // Leave non-ready if marker write failed.
                             }
                         } else {
+                            invalidateVerifiedMarkersLocked();
                             synchronized (stateLock) {
                                 if (downloadGeneration == genBefore && !inFlight) {
                                     if (currentLifecycle == LifecycleStatus.READY) {
@@ -473,7 +541,10 @@ public final class AndroidSpeechModelDownloader {
         }
         NetworkType net = safeNetworkType();
         synchronized (stateLock) {
-            return buildSnapshotLocked(net, false);
+            boolean needsCellularConfirm = !inFlight
+                && currentLifecycle != LifecycleStatus.READY
+                && isCellularOrUnknown(net);
+            return buildSnapshotLocked(net, needsCellularConfirm);
         }
     }
 
@@ -486,7 +557,7 @@ public final class AndroidSpeechModelDownloader {
         // Fast check existing valid cache (including legacy .cache-complete upgrades) with zero HTTP calls.
         boolean readyNow;
         synchronized (stateLock) {
-            readyNow = !inFlight && currentLifecycle == LifecycleStatus.READY && hasVerifiedMarkerAndSizes();
+            readyNow = !inFlight && currentLifecycle == LifecycleStatus.READY && hasVerifiedMarkerAndMetadata();
         }
         if (readyNow || ensureExistingCacheVerified()) {
             StatusSnapshot readySnap = buildReadySnapshot(safeNetworkType());
@@ -511,10 +582,10 @@ public final class AndroidSpeechModelDownloader {
                 currentLifecycle = LifecycleStatus.FAILED;
                 lastError = "Offline: connect to Wi-Fi or allow cellular data to download the speech model";
                 StatusSnapshot failSnap = buildSnapshotLocked(net, false);
-                notifyListenersAsyncOrInline(failSnap);
+                notifyListeners(failSnap);
                 return new DownloadResult(false, false, failSnap);
             }
-            if (!allowCellular && isMeteredOrCellular(net)) {
+            if (!isNetworkAllowedForTransfer(net, allowCellular)) {
                 if (currentLifecycle == LifecycleStatus.FAILED) {
                     currentLifecycle = LifecycleStatus.IDLE;
                 }
@@ -546,6 +617,7 @@ public final class AndroidSpeechModelDownloader {
                 notifyListeners(readySnap);
                 return new DownloadResult(false, false, readySnap);
             }
+            invalidateVerifiedMarkersLocked();
             filesToFetch = inspection.missingOrCorruptFiles;
             initialVerified = inspection.verifiedBytes;
             initialPart = inspection.partBytes;
@@ -588,7 +660,7 @@ public final class AndroidSpeechModelDownloader {
         synchronized (stateLock) {
             startSnap = buildSnapshotLocked(net, false);
         }
-        keepAlive.start((int) Math.round(startSnap.progress * 100.0));
+        activateKeepAlive(workerGen, (int) Math.round(startSnap.progress * 100.0));
         notifyListeners(startSnap);
 
         downloadExecutor.execute(() -> runDownloadWorker(workerGen, filesToFetch, initialVerified));
@@ -597,10 +669,11 @@ public final class AndroidSpeechModelDownloader {
 
     public CancelResult cancelDownload() {
         boolean wasInFlight;
-        HttpURLConnection connToClose;
-        StatusSnapshot snap;
+        long cancelledGen;
+        ActiveConnectionEntry connEntry;
         synchronized (stateLock) {
             wasInFlight = inFlight;
+            cancelledGen = downloadGeneration;
             downloadGeneration++;
             inFlight = false;
             activeAllowCellular = false;
@@ -608,18 +681,22 @@ public final class AndroidSpeechModelDownloader {
                 currentLifecycle = LifecycleStatus.IDLE;
             }
             lastError = null;
-            connToClose = activeConnection.getAndSet(null);
+            connEntry = activeConnection.getAndSet(null);
         }
-        disconnectQuietly(connToClose);
-        keepAlive.stop();
-        snap = getStatus();
+        if (connEntry != null && connEntry.generation <= cancelledGen) {
+            disconnectQuietly(connEntry.connection);
+        }
+        deactivateKeepAlive(cancelledGen);
+        StatusSnapshot snap = getStatus();
         notifyListeners(snap);
         return new CancelResult(wasInFlight, snap);
     }
 
     public DeleteResult deleteDownloadedModels() {
-        HttpURLConnection connToClose;
+        long supersededGen;
+        ActiveConnectionEntry connEntry;
         synchronized (stateLock) {
+            supersededGen = downloadGeneration;
             downloadGeneration++;
             inFlight = false;
             activeAllowCellular = false;
@@ -627,17 +704,22 @@ public final class AndroidSpeechModelDownloader {
             verifiedBytes = 0L;
             inProgressPartBytes = 0L;
             lastError = null;
-            connToClose = activeConnection.getAndSet(null);
+            connEntry = activeConnection.getAndSet(null);
         }
-        disconnectQuietly(connToClose);
-        keepAlive.stop();
+        if (connEntry != null && connEntry.generation <= supersededGen) {
+            disconnectQuietly(connEntry.connection);
+        }
+        deactivateKeepAlive(supersededGen);
 
         boolean deletedAnything = false;
         synchronized (fileOpsLock) {
+            cachedVerifiedStamp = null;
             if (cacheRoot != null && cacheRoot.exists()) {
                 if (supported) {
                     File verifiedMarker = new File(cacheRoot, manifest.verifiedMarkerFilename());
                     if (verifiedMarker.exists() && verifiedMarker.delete()) deletedAnything = true;
+                    File verifiedPart = new File(cacheRoot, manifest.verifiedMarkerFilename() + ".part");
+                    if (verifiedPart.exists() && verifiedPart.delete()) deletedAnything = true;
                 }
                 File completeMarker = new File(cacheRoot, SpeechModelExtractor.CACHE_COMPLETE_MARKER);
                 if (completeMarker.exists() && completeMarker.delete()) deletedAnything = true;
@@ -708,12 +790,32 @@ public final class AndroidSpeechModelDownloader {
                     readySnap = buildSnapshotLocked(safeNetworkType(), false);
                 }
             }
-            keepAlive.stop();
+            deactivateKeepAlive(workerGen);
             if (readySnap != null) {
                 notifyListeners(readySnap);
             }
         } catch (CancelledException ignored) {
-            keepAlive.stop();
+            deactivateKeepAlive(workerGen);
+        } catch (MeteredPauseException paused) {
+            StatusSnapshot pauseSnap = null;
+            synchronized (fileOpsLock) {
+                CacheInspection postPause = inspectLocalCacheLocked();
+                synchronized (stateLock) {
+                    if (downloadGeneration == workerGen && inFlight) {
+                        inFlight = false;
+                        activeAllowCellular = false;
+                        currentLifecycle = LifecycleStatus.IDLE;
+                        verifiedBytes = postPause.verifiedBytes;
+                        inProgressPartBytes = postPause.partBytes;
+                        lastError = paused.getMessage();
+                        pauseSnap = buildSnapshotLocked(paused.networkType, true);
+                    }
+                }
+            }
+            deactivateKeepAlive(workerGen);
+            if (pauseSnap != null) {
+                notifyListeners(pauseSnap);
+            }
         } catch (Exception e) {
             StatusSnapshot failSnap = null;
             synchronized (stateLock) {
@@ -725,7 +827,7 @@ public final class AndroidSpeechModelDownloader {
                     failSnap = buildSnapshotLocked(safeNetworkType(), false);
                 }
             }
-            keepAlive.stop();
+            deactivateKeepAlive(workerGen);
             if (failSnap != null) {
                 notifyListeners(failSnap);
             }
@@ -787,7 +889,6 @@ public final class AndroidSpeechModelDownloader {
         }
         File part = new File(target.getPath() + ".part");
 
-        // Check if a complete .part from an earlier interrupted run already verifies cleanly.
         if (part.isFile()) {
             long existingLen = part.length();
             if (existingLen == spec.size && matchesSizeAndSha256(part, spec.size, spec.sha256)) {
@@ -842,12 +943,12 @@ public final class AndroidSpeechModelDownloader {
                         replaceFileAtomically(part, target);
                     }
                     return;
-                } catch (CancelledException cancelled) {
-                    throw cancelled;
+                } catch (CancelledException | MeteredPauseException abort) {
+                    throw abort;
                 } catch (SecurityException insecure) {
                     part.delete();
                     lastFailure = new IOException(insecure.getMessage(), insecure);
-                    break; // Do not retry insecure URL on same mirror.
+                    break;
                 } catch (IOException ioErr) {
                     lastFailure = ioErr;
                     if (!isGenerationActive(workerGen)) {
@@ -868,15 +969,15 @@ public final class AndroidSpeechModelDownloader {
         long resumeOffset
     ) throws IOException {
         HttpURLConnection conn = openWithSafeRedirects(initialUrl, resumeOffset, workerGen);
-        activeConnection.set(conn);
+        ActiveConnectionEntry connEntry = registerActiveConnectionOrThrow(workerGen, conn);
         try {
             int code = conn.getResponseCode();
             if (code == 416 && resumeOffset > 0L) {
-                conn.disconnect();
-                activeConnection.compareAndSet(conn, null);
+                clearActiveConnection(connEntry);
+                disconnectQuietly(conn);
                 part.delete();
                 conn = openWithSafeRedirects(initialUrl, 0L, workerGen);
-                activeConnection.set(conn);
+                connEntry = registerActiveConnectionOrThrow(workerGen, conn);
                 code = conn.getResponseCode();
                 resumeOffset = 0L;
             }
@@ -904,10 +1005,13 @@ public final class AndroidSpeechModelDownloader {
                  FileOutputStream out = new FileOutputStream(part, appendMode)) {
                 byte[] buffer = new byte[64 * 1024];
                 int read;
-                while ((read = in.read(buffer)) >= 0) {
-                    if (!isGenerationActive(workerGen) || Thread.currentThread().isInterrupted()) {
-                        throw new CancelledException();
+                while (true) {
+                    enforceMeteredPolicy(workerGen);
+                    read = in.read(buffer);
+                    if (read < 0) {
+                        break;
                     }
+                    enforceMeteredPolicy(workerGen);
                     if (read > 0) {
                         writtenForFile += read;
                         if (writtenForFile > spec.size) {
@@ -923,8 +1027,27 @@ public final class AndroidSpeechModelDownloader {
                 out.getFD().sync();
             }
         } finally {
-            activeConnection.compareAndSet(conn, null);
+            clearActiveConnection(connEntry);
             disconnectQuietly(conn);
+        }
+    }
+
+    private ActiveConnectionEntry registerActiveConnectionOrThrow(long workerGen, HttpURLConnection conn)
+        throws CancelledException {
+        synchronized (stateLock) {
+            if (!inFlight || downloadGeneration != workerGen) {
+                disconnectQuietly(conn);
+                throw new CancelledException();
+            }
+            ActiveConnectionEntry entry = new ActiveConnectionEntry(workerGen, conn);
+            activeConnection.set(entry);
+            return entry;
+        }
+    }
+
+    private void clearActiveConnection(ActiveConnectionEntry entry) {
+        if (entry != null) {
+            activeConnection.compareAndSet(entry, null);
         }
     }
 
@@ -932,9 +1055,7 @@ public final class AndroidSpeechModelDownloader {
         throws IOException {
         String current = urlString;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            if (!isGenerationActive(workerGen)) {
-                throw new CancelledException();
-            }
+            enforceMeteredPolicy(workerGen);
             URL parsed = validateDownloadUrl(current);
             HttpURLConnection conn = (HttpURLConnection) parsed.openConnection();
             conn.setInstanceFollowRedirects(false);
@@ -944,21 +1065,30 @@ public final class AndroidSpeechModelDownloader {
             if (rangeOffset > 0L) {
                 conn.setRequestProperty("Range", "bytes=" + rangeOffset + "-");
             }
-            int code = conn.getResponseCode();
-            if (code == HttpURLConnection.HTTP_MOVED_PERM
-                || code == HttpURLConnection.HTTP_MOVED_TEMP
-                || code == HttpURLConnection.HTTP_SEE_OTHER
-                || code == 307
-                || code == 308) {
-                String location = conn.getHeaderField("Location");
-                conn.disconnect();
-                if (location == null || location.trim().isEmpty()) {
-                    throw new IOException("Redirect without Location header");
+            ActiveConnectionEntry hopEntry = registerActiveConnectionOrThrow(workerGen, conn);
+            try {
+                int code = conn.getResponseCode();
+                if (code == HttpURLConnection.HTTP_MOVED_PERM
+                    || code == HttpURLConnection.HTTP_MOVED_TEMP
+                    || code == HttpURLConnection.HTTP_SEE_OTHER
+                    || code == 307
+                    || code == 308) {
+                    String location = conn.getHeaderField("Location");
+                    clearActiveConnection(hopEntry);
+                    conn.disconnect();
+                    if (location == null || location.trim().isEmpty()) {
+                        throw new IOException("Redirect without Location header");
+                    }
+                    current = new URL(parsed, location.trim()).toString();
+                    continue;
                 }
-                current = new URL(parsed, location.trim()).toString();
-                continue;
+                clearActiveConnection(hopEntry);
+                return conn;
+            } catch (IOException | RuntimeException e) {
+                clearActiveConnection(hopEntry);
+                disconnectQuietly(conn);
+                throw e;
             }
-            return conn;
         }
         throw new IOException("Too many redirects downloading speech model");
     }
@@ -986,7 +1116,7 @@ public final class AndroidSpeechModelDownloader {
     private void enforceMeteredPolicy(long workerGen) throws IOException {
         boolean allowCell;
         synchronized (stateLock) {
-            if (downloadGeneration != workerGen || !inFlight) {
+            if (downloadGeneration != workerGen || !inFlight || Thread.currentThread().isInterrupted()) {
                 throw new CancelledException();
             }
             allowCell = activeAllowCellular;
@@ -995,8 +1125,11 @@ public final class AndroidSpeechModelDownloader {
         if (net == NetworkType.OFFLINE) {
             throw new IOException("Network disconnected during offline speech model download");
         }
-        if (!allowCell && isMeteredOrCellular(net)) {
-            throw new IOException("Cellular download paused because Wi-Fi is disconnected");
+        if (!isNetworkAllowedForTransfer(net, allowCell)) {
+            throw new MeteredPauseException(
+                net,
+                "Paused: switched to cellular or metered network; confirm cellular download to resume"
+            );
         }
     }
 
@@ -1029,8 +1162,35 @@ public final class AndroidSpeechModelDownloader {
             }
         }
         if (snapshotToNotify != null) {
-            keepAlive.start(pctForService);
+            activateKeepAlive(workerGen, pctForService);
             notifyListeners(snapshotToNotify);
+        }
+    }
+
+    private void activateKeepAlive(long generation, int progressPct) {
+        synchronized (keepAliveLock) {
+            if (generation <= closedKeepAliveGeneration || generation < activeKeepAliveGeneration) {
+                return;
+            }
+            synchronized (stateLock) {
+                if (!inFlight || downloadGeneration != generation) {
+                    return;
+                }
+            }
+            activeKeepAliveGeneration = generation;
+            keepAlive.start(generation, progressPct);
+        }
+    }
+
+    private void deactivateKeepAlive(long generation) {
+        synchronized (keepAliveLock) {
+            if (generation > closedKeepAliveGeneration) {
+                closedKeepAliveGeneration = generation;
+            }
+            if (activeKeepAliveGeneration == generation) {
+                activeKeepAliveGeneration = 0L;
+                keepAlive.stop(generation);
+            }
         }
     }
 
@@ -1047,18 +1207,37 @@ public final class AndroidSpeechModelDownloader {
         }
     }
 
-    private boolean hasVerifiedMarkerAndSizes() {
+    private boolean hasVerifiedMarkerAndMetadata() {
         if (!supported || cacheRoot == null || !cacheRoot.isDirectory()) {
             return false;
         }
         File verified = new File(cacheRoot, manifest.verifiedMarkerFilename());
         if (!verified.isFile()) {
+            cachedVerifiedStamp = null;
             return false;
         }
+        long markerMod = verified.lastModified();
+        long markerLen = verified.length();
+        VerifiedManifestStamp stamp = cachedVerifiedStamp;
+        if (stamp == null || stamp.markerLastModified != markerMod || stamp.markerLength != markerLen) {
+            stamp = loadVerifiedMarkerStamp(verified, markerMod, markerLen);
+            if (stamp == null) {
+                cachedVerifiedStamp = null;
+                return false;
+            }
+            cachedVerifiedStamp = stamp;
+        }
+
         for (AndroidSpeechModelManifest.ModelFile spec : manifest.files) {
+            VerifiedFileEntry entry = stamp.entries.get(spec.path);
+            if (entry == null
+                || entry.size != spec.size
+                || !spec.sha256.equalsIgnoreCase(entry.sha256)) {
+                return false;
+            }
             try {
                 File f = AndroidSpeechModelManifest.resolveSafeChild(cacheRoot, spec.path);
-                if (!f.isFile() || f.length() != spec.size) {
+                if (!f.isFile() || f.length() != spec.size || f.lastModified() != entry.lastModified) {
                     return false;
                 }
             } catch (IOException e) {
@@ -1066,6 +1245,51 @@ public final class AndroidSpeechModelDownloader {
             }
         }
         return true;
+    }
+
+    private VerifiedManifestStamp loadVerifiedMarkerStamp(File verifiedFile, long markerMod, long markerLen) {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            try (FileInputStream in = new FileInputStream(verifiedFile)) {
+                int read;
+                while ((read = in.read(buf)) >= 0) {
+                    if (read > 0) baos.write(buf, 0, read);
+                }
+            }
+            String raw = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+            String[] lines = raw.split("\\r?\\n");
+            if (lines.length < 1 || !("v1\t" + manifest.revision).equals(lines[0])) {
+                return null;
+            }
+            Map<String, VerifiedFileEntry> entries = new HashMap<>();
+            for (int i = 1; i < lines.length; i++) {
+                String line = lines[i];
+                if (line.isEmpty()) continue;
+                String[] parts = line.split("\\t", -1);
+                if (parts.length != 5 || !"file".equals(parts[0])) {
+                    return null;
+                }
+                long size = Long.parseLong(parts[2]);
+                long lastModified = Long.parseLong(parts[3]);
+                String sha256 = parts[4];
+                if (size < 0L || !AndroidSpeechModelManifest.isValidSha256Hex(sha256)) {
+                    return null;
+                }
+                entries.put(parts[1], new VerifiedFileEntry(size, lastModified, sha256.toLowerCase(Locale.US)));
+            }
+            for (AndroidSpeechModelManifest.ModelFile spec : manifest.files) {
+                if (!entries.containsKey(spec.path)) {
+                    return null;
+                }
+            }
+            if (entries.size() != manifest.files.size()) {
+                return null;
+            }
+            return new VerifiedManifestStamp(markerMod, markerLen, entries);
+        } catch (IOException | NumberFormatException e) {
+            return null;
+        }
     }
 
     private CacheInspection inspectLocalCacheLocked() {
@@ -1117,13 +1341,44 @@ public final class AndroidSpeechModelDownloader {
         if (!cacheRoot.exists() && !cacheRoot.mkdirs() && !cacheRoot.isDirectory()) {
             throw new IOException("Unable to create cache root");
         }
-        writeMarkerAtomically(new File(cacheRoot, manifest.verifiedMarkerFilename()), manifest.revision);
+        StringBuilder sb = new StringBuilder();
+        sb.append("v1\t").append(manifest.revision).append('\n');
+        Map<String, VerifiedFileEntry> stampEntries = new HashMap<>();
+        for (AndroidSpeechModelManifest.ModelFile spec : manifest.files) {
+            File f = AndroidSpeechModelManifest.resolveSafeChild(cacheRoot, spec.path);
+            long mtime = f.lastModified();
+            long len = f.length();
+            sb.append("file\t")
+                .append(spec.path).append('\t')
+                .append(len).append('\t')
+                .append(mtime).append('\t')
+                .append(spec.sha256).append('\n');
+            stampEntries.put(spec.path, new VerifiedFileEntry(len, mtime, spec.sha256));
+        }
+
+        File verifiedMarker = new File(cacheRoot, manifest.verifiedMarkerFilename());
+        writeMarkerAtomically(verifiedMarker, sb.toString());
+        cachedVerifiedStamp = new VerifiedManifestStamp(
+            verifiedMarker.lastModified(),
+            verifiedMarker.length(),
+            stampEntries
+        );
         writeMarkerAtomically(new File(cacheRoot, SpeechModelExtractor.CACHE_COMPLETE_MARKER), manifest.revision);
+    }
+
+    private void invalidateVerifiedMarkersLocked() {
+        cachedVerifiedStamp = null;
+        if (cacheRoot != null && supported) {
+            File verifiedMarker = new File(cacheRoot, manifest.verifiedMarkerFilename());
+            if (verifiedMarker.exists()) {
+                verifiedMarker.delete();
+            }
+        }
     }
 
     private static void writeMarkerAtomically(File marker, String content) throws IOException {
         File part = new File(marker.getPath() + ".part");
-        byte[] data = (content + "\n").getBytes("UTF-8");
+        byte[] data = (content + "\n").getBytes(StandardCharsets.UTF_8);
         try (FileOutputStream out = new FileOutputStream(part, false)) {
             out.write(data);
             out.getFD().sync();
@@ -1258,10 +1513,6 @@ public final class AndroidSpeechModelDownloader {
         }
     }
 
-    private void notifyListenersAsyncOrInline(StatusSnapshot snapshot) {
-        notifyListeners(snapshot);
-    }
-
     private NetworkType safeNetworkType() {
         try {
             NetworkType t = networkStatusProvider.currentNetworkType();
@@ -1301,8 +1552,55 @@ public final class AndroidSpeechModelDownloader {
         return Math.min(DEFAULT_MAX_RESERVE_BYTES, Math.max(4096L, manifest.totalBytes / 10L));
     }
 
-    private static boolean isMeteredOrCellular(NetworkType net) {
-        return net == NetworkType.CELLULAR;
+    private static boolean isCellularOrUnknown(NetworkType net) {
+        return net == NetworkType.CELLULAR || net == NetworkType.UNKNOWN;
+    }
+
+    private static boolean isNetworkAllowedForTransfer(NetworkType net, boolean allowCellular) {
+        if (net == NetworkType.OFFLINE) {
+            return false;
+        }
+        if (allowCellular) {
+            return true;
+        }
+        return net == NetworkType.WIFI;
+    }
+
+    private void registerDefaultNetworkCallback(Context context) {
+        if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            cm.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) {
+                    abortActiveConnectionIfDisallowed();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    abortActiveConnectionIfDisallowed();
+                }
+            });
+        } catch (RuntimeException | LinkageError ignored) {
+            // Degrade safely in restricted test environments.
+        }
+    }
+
+    private void abortActiveConnectionIfDisallowed() {
+        boolean allowCell;
+        long activeGen;
+        ActiveConnectionEntry entry;
+        synchronized (stateLock) {
+            if (!inFlight) return;
+            allowCell = activeAllowCellular;
+            activeGen = downloadGeneration;
+            entry = activeConnection.get();
+        }
+        NetworkType net = safeNetworkType();
+        if (!isNetworkAllowedForTransfer(net, allowCell) && entry != null && entry.generation == activeGen) {
+            disconnectQuietly(entry.connection);
+        }
     }
 
     private static void disconnectQuietly(HttpURLConnection conn) {
@@ -1384,5 +1682,15 @@ public final class AndroidSpeechModelDownloader {
 
     private static final class CancelledException extends IOException {
         private static final long serialVersionUID = 1L;
+    }
+
+    private static final class MeteredPauseException extends IOException {
+        private static final long serialVersionUID = 1L;
+        final NetworkType networkType;
+
+        MeteredPauseException(NetworkType networkType, String message) {
+            super(message);
+            this.networkType = networkType;
+        }
     }
 }

@@ -1140,7 +1140,9 @@ public class Intent {
   public Intent(Context ctx, Class<?> cls){ this.action = cls != null ? cls.getName() : ""; this.data = null; }
   public Intent setAction(String action){ return this; }
   public Intent putExtra(String k, int v){ extras.put(k, v); return this; }
+  public Intent putExtra(String k, long v){ extras.put(k, v); return this; }
   public int getIntExtra(String k, int def){ Object v = extras.get(k); return v instanceof Number ? ((Number)v).intValue() : def; }
+  public long getLongExtra(String k, long def){ Object v = extras.get(k); return v instanceof Number ? ((Number)v).longValue() : def; }
   public String getAction(){ return action; }
   public android.net.Uri getData(){ return data; }
   public Intent addFlags(int flag){ this.flags |= flag; return this; }
@@ -1222,8 +1224,13 @@ public class NetworkCapabilities {
 }`,
       'android/net/ConnectivityManager.java': `package android.net;
 public class ConnectivityManager {
+  public static class NetworkCallback {
+    public void onCapabilitiesChanged(Network network, NetworkCapabilities caps){}
+    public void onLost(Network network){}
+  }
   public Network getActiveNetwork(){ return new Network(); }
   public NetworkCapabilities getNetworkCapabilities(Network n){ return new NetworkCapabilities(); }
+  public void registerDefaultNetworkCallback(NetworkCallback cb){}
 }`,
       'org/json/JSONException.java': `package org.json; public class JSONException extends Exception { public JSONException(String msg){ super(msg); } }`,
       'org/json/JSONArray.java': `package org.json;
@@ -1242,6 +1249,7 @@ public class JSONArray {
 import java.util.*;
 public class JSONObject {
   private final Map<String, Object> map;
+  public JSONObject(){ this.map = new LinkedHashMap<>(); }
   public JSONObject(String json) throws JSONException {
     Object parsed = new Parser(json).parseValue();
     if (!(parsed instanceof Map)) throw new JSONException("expected JSON object");
@@ -1250,10 +1258,49 @@ public class JSONObject {
     this.map = m;
   }
   private JSONObject(Map<String, Object> map){ this.map = map; }
+  public JSONObject put(String k, Object v) throws JSONException { map.put(k, v); return this; }
+  public JSONObject put(String k, long v) throws JSONException { map.put(k, v); return this; }
   public int optInt(String k, int def){ Object v = map.get(k); return v instanceof Number ? ((Number) v).intValue() : def; }
   public long optLong(String k, long def){ Object v = map.get(k); return v instanceof Number ? ((Number) v).longValue() : def; }
   public boolean optBoolean(String k, boolean def){ Object v = map.get(k); return v instanceof Boolean ? (Boolean) v : def; }
   public String optString(String k, String def){ Object v = map.get(k); return v instanceof String ? (String) v : def; }
+  public JSONObject optJSONObject(String k){
+    Object v = map.get(k);
+    if (v instanceof JSONObject) return (JSONObject) v;
+    if (v instanceof Map) {
+      @SuppressWarnings("unchecked")
+      Map<String, Object> m = (Map<String, Object>) v;
+      return new JSONObject(m);
+    }
+    return null;
+  }
+  @Override
+  public String toString(){
+    StringBuilder sb = new StringBuilder("{");
+    boolean first = true;
+    for (Map.Entry<String, Object> e : map.entrySet()) {
+      if (!first) sb.append(',');
+      first = false;
+      sb.append('"').append(escapeJson(e.getKey())).append('"').append(':');
+      sb.append(valueToJson(e.getValue()));
+    }
+    sb.append('}');
+    return sb.toString();
+  }
+  private static String escapeJson(String s){
+    StringBuilder out = new StringBuilder();
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (c == '\\\\' || c == '"') out.append('\\\\');
+      out.append(c);
+    }
+    return out.toString();
+  }
+  private static String valueToJson(Object v){
+    if (v == null) return "null";
+    if (v instanceof Number || v instanceof Boolean || v instanceof JSONObject) return v.toString();
+    return '"' + escapeJson(String.valueOf(v)) + '"';
+  }
   public JSONArray optJSONArray(String k){
     Object v = map.get(k);
     if (!(v instanceof List)) return null;
@@ -1351,7 +1398,9 @@ public final class Assert {
     if (expected != actual) throw new AssertionError("expected " + expected + " got " + actual);
   }
   public static void assertTrue(boolean cond){ if (!cond) throw new AssertionError("expected true"); }
+  public static void assertTrue(String msg, boolean cond){ if (!cond) throw new AssertionError(msg); }
   public static void assertFalse(boolean cond){ if (cond) throw new AssertionError("expected false"); }
+  public static void assertFalse(String msg, boolean cond){ if (cond) throw new AssertionError(msg); }
   public static void assertNotNull(Object o){ if (o == null) throw new AssertionError("expected non-null"); }
   public static void assertNull(Object o){ if (o != null) throw new AssertionError("expected null"); }
   public static void assertArrayEquals(byte[] expected, byte[] actual){
@@ -2217,11 +2266,47 @@ public class Harness {
     @Override public Context getContext(){ return isolatedCtx; }
   };
   try {
+    AudioRecord.latest = null;
     PluginCall availMissing = new PluginCall();
     unbundledPlugin.available(availMissing);
     await(availMissing.done);
     check(availMissing.error == null && availMissing.value != null && availMissing.value.contains("available=false") && availMissing.value.contains("reason=model_not_downloaded"),
       "expected model_not_downloaded available() payload, got " + availMissing.value);
+    // Unified pre-mic gate: direct start() and startWithoutPrompt() must reject BEFORE opening AudioRecord!
+    PluginCall directStartMissing = new PluginCall();
+    unbundledPlugin.start(directStartMissing);
+    await(directStartMissing.done);
+    check(directStartMissing.error != null && directStartMissing.error.contains("not downloaded"),
+      "expected missing-model rejection on direct start(), got " + directStartMissing.error);
+    check(AudioRecord.latest == null, "start() must reject before opening AudioRecord when model is missing");
+    PluginCall directStartNoPrompt = new PluginCall();
+    unbundledPlugin.startWithoutPrompt(directStartNoPrompt);
+    await(directStartNoPrompt.done);
+    check(directStartNoPrompt.error != null && directStartNoPrompt.error.contains("not downloaded"),
+      "expected missing-model rejection on startWithoutPrompt(), got " + directStartNoPrompt.error);
+    check(AudioRecord.latest == null, "startWithoutPrompt() must reject before opening AudioRecord when model is missing");
+
+    // Legacy .cache-complete without verified SHA-256 must NOT fool slimmed-APK areAssetsAvailable()
+    com.getcapacitor.Plugin.Context isolatedCtxRef = unbundledPlugin.getContext();
+    java.io.File isolatedPrivateDirRef = isolatedCtxRef.getNoBackupFilesDir();
+    java.io.File legacyFakeRoot = new java.io.File(isolatedPrivateDirRef, com.imcodes.speech.SpeechModelExtractor.MODEL_CACHE_DIR);
+    new java.io.File(legacyFakeRoot, "tokenizer").mkdirs();
+    for (String fn : com.imcodes.speech.SpeechModelExtractor.MODEL_FILES) {
+      try (java.io.FileOutputStream fos = new java.io.FileOutputStream(new java.io.File(legacyFakeRoot, fn))) {
+        if (!"hotwords.txt".equals(fn)) fos.write(new byte[]{9, 9, 9});
+      }
+    }
+    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(new java.io.File(legacyFakeRoot, com.imcodes.speech.SpeechModelExtractor.CACHE_COMPLETE_MARKER))) {
+      fos.write("legacy".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+    check(!com.imcodes.speech.SpeechModelExtractor.areAssetsAvailable(isolatedCtxRef),
+      "areAssetsAvailable(Context) must reject unverified legacy .cache-complete with wrong hashes in slimmed APK");
+    PluginCall statusAfterCorrupt = new PluginCall();
+    unbundledPlugin.getOfflineModelStatus(statusAfterCorrupt);
+    await(statusAfterCorrupt.done);
+    check(statusAfterCorrupt.error == null && statusAfterCorrupt.value != null && statusAfterCorrupt.value.contains("status=idle"),
+      "expected idle status after corrupt legacy cache check, got " + statusAfterCorrupt.value);
+
     PluginCall statusCall = new PluginCall();
     unbundledPlugin.getOfflineModelStatus(statusCall);
     await(statusCall.done);
@@ -2263,7 +2348,7 @@ public final class AndroidDownloaderTestRunner {
         count++;
       }
     }
-    if (count < 7) throw new AssertionError("expected >= 7 downloader tests, ran " + count);
+    if (count < 10) throw new AssertionError("expected >= 10 downloader tests, ran " + count);
     System.out.println("ANDROID_DOWNLOADER_TESTS:" + count + ":PASS");
   }
 }`,

@@ -7,15 +7,18 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -111,9 +114,11 @@ public final class AndroidSpeechModelDownloaderTest {
     }
 
     private static final class MockMirrorServer implements AutoCloseable {
-        final HttpServer server;
+        final ServerSocket server;
         final ExecutorService httpExecutor;
+        final Thread acceptThread;
         final String baseUrl;
+        final AtomicBoolean closed = new AtomicBoolean(false);
         final AtomicInteger requestCount = new AtomicInteger();
         final List<String> requestedPaths = Collections.synchronizedList(new ArrayList<>());
         final Map<String, byte[]> files = new ConcurrentHashMap<>();
@@ -125,75 +130,99 @@ public final class AndroidSpeechModelDownloaderTest {
 
         MockMirrorServer(Map<String, byte[]> payloads) throws IOException {
             this.files.putAll(payloads);
-            this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-            this.baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
-            this.server.createContext("/", this::handle);
-            this.httpExecutor = Executors.newCachedThreadPool();
-            this.server.setExecutor(this.httpExecutor);
-            this.server.start();
+            this.server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+            this.baseUrl = "http://127.0.0.1:" + server.getLocalPort();
+            this.httpExecutor = Executors.newCachedThreadPool(r -> {
+                Thread t = new Thread(r, "mock-mirror-worker");
+                t.setDaemon(true);
+                return t;
+            });
+            this.acceptThread = new Thread(this::acceptLoop, "mock-mirror-accept");
+            this.acceptThread.setDaemon(true);
+            this.acceptThread.start();
         }
 
-        private void handle(HttpExchange exchange) throws IOException {
-            requestCount.incrementAndGet();
-            String path = exchange.getRequestURI().getPath();
-            if (path.startsWith("/")) path = path.substring(1);
-            requestedPaths.add(path);
-
-            String redir = redirectTarget.get();
-            if (redir != null) {
-                exchange.getResponseHeaders().set("Location", redir + "/" + path);
-                exchange.sendResponseHeaders(302, -1);
-                exchange.close();
-                return;
-            }
-
-            int forced = overrideStatus.get();
-            if (forced > 0) {
-                byte[] msg = ("forced-" + forced).getBytes(StandardCharsets.UTF_8);
-                exchange.sendResponseHeaders(forced, msg.length);
-                try (OutputStream out = exchange.getResponseBody()) {
-                    out.write(msg);
+        private void acceptLoop() {
+            while (!closed.get() && !server.isClosed()) {
+                try {
+                    final Socket sock = server.accept();
+                    httpExecutor.submit(() -> handleSocket(sock));
+                } catch (IOException ignored) {
+                    if (closed.get() || server.isClosed()) break;
                 }
-                return;
             }
+        }
 
-            byte[] data = files.get(path);
-            if (data == null) {
-                exchange.sendResponseHeaders(404, -1);
-                exchange.close();
-                return;
-            }
-
-            String range = exchange.getRequestHeaders().getFirst("Range");
-            long offset = 0L;
-            boolean partial = false;
-            if (!ignoreRangeHeader.get() && range != null && range.startsWith("bytes=")) {
-                String spec = range.substring("bytes=".length());
-                int dash = spec.indexOf('-');
-                if (dash > 0) {
-                    offset = Long.parseLong(spec.substring(0, dash));
-                    if (offset >= data.length) {
-                        exchange.sendResponseHeaders(416, -1);
-                        exchange.close();
-                        return;
+        private void handleSocket(Socket sock) {
+            try (Socket s = sock) {
+                BufferedReader reader = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
+                String requestLine = reader.readLine();
+                if (requestLine == null || requestLine.isEmpty()) return;
+                String[] reqParts = requestLine.split(" ");
+                String rawTarget = reqParts.length >= 2 ? reqParts[1] : "/";
+                String range = null;
+                String hdr;
+                while ((hdr = reader.readLine()) != null && !hdr.isEmpty()) {
+                    int colon = hdr.indexOf(':');
+                    if (colon > 0 && "range".equalsIgnoreCase(hdr.substring(0, colon).trim())) {
+                        range = hdr.substring(colon + 1).trim();
                     }
-                    partial = offset > 0L;
                 }
-            }
 
-            int start = (int) offset;
-            int len = data.length - start;
-            if (partial) {
-                exchange.getResponseHeaders().set(
-                    "Content-Range",
-                    "bytes " + start + "-" + (data.length - 1) + "/" + data.length
-                );
-                exchange.sendResponseHeaders(206, len);
-            } else {
-                exchange.sendResponseHeaders(200, len);
-            }
+                requestCount.incrementAndGet();
+                String path = URI.create(rawTarget).getPath();
+                if (path == null) path = "/";
+                if (path.startsWith("/")) path = path.substring(1);
+                requestedPaths.add(path);
 
-            try (OutputStream out = exchange.getResponseBody()) {
+                OutputStream out = s.getOutputStream();
+                String redir = redirectTarget.get();
+                if (redir != null) {
+                    writeHeaders(out, 302, "Found", 0L, "Location: " + redir + "/" + path + "\r\n");
+                    return;
+                }
+
+                int forced = overrideStatus.get();
+                if (forced > 0) {
+                    byte[] msg = ("forced-" + forced).getBytes(StandardCharsets.UTF_8);
+                    writeHeaders(out, forced, "Forced", msg.length, "");
+                    out.write(msg);
+                    out.flush();
+                    return;
+                }
+
+                byte[] data = files.get(path);
+                if (data == null) {
+                    writeHeaders(out, 404, "Not Found", 0L, "");
+                    return;
+                }
+
+                long offset = 0L;
+                boolean partial = false;
+                if (!ignoreRangeHeader.get() && range != null && range.startsWith("bytes=")) {
+                    String spec = range.substring("bytes=".length());
+                    int dash = spec.indexOf('-');
+                    if (dash > 0) {
+                        offset = Long.parseLong(spec.substring(0, dash));
+                        if (offset >= data.length) {
+                            writeHeaders(out, 416, "Range Not Satisfiable", 0L, "");
+                            return;
+                        }
+                        partial = offset > 0L;
+                    }
+                }
+
+                int start = (int) offset;
+                int len = data.length - start;
+                if (partial) {
+                    writeHeaders(
+                        out, 206, "Partial Content", len,
+                        "Content-Range: bytes " + start + "-" + (data.length - 1) + "/" + data.length + "\r\n"
+                    );
+                } else {
+                    writeHeaders(out, 200, "OK", len, "");
+                }
+
                 if (pauseAfterFirstChunkLatch != null && len > 8) {
                     int half = len / 2;
                     out.write(data, start, half);
@@ -210,12 +239,36 @@ public final class AndroidSpeechModelDownloaderTest {
                 } else {
                     out.write(data, start, len);
                 }
+                out.flush();
+            } catch (IOException ignored) {
+                // Socket closed early by client cancellation or test shutdown.
             }
+        }
+
+        private static void writeHeaders(
+            OutputStream out,
+            int code,
+            String reason,
+            long contentLength,
+            String extraHeaders
+        ) throws IOException {
+            String headerBlock = "HTTP/1.1 " + code + " " + reason + "\r\n"
+                + "Content-Length: " + contentLength + "\r\n"
+                + "Connection: close\r\n"
+                + extraHeaders
+                + "\r\n";
+            out.write(headerBlock.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
         }
 
         @Override
         public void close() {
-            server.stop(0);
+            closed.set(true);
+            try {
+                server.close();
+            } catch (IOException ignored) {
+                // best effort
+            }
             httpExecutor.shutdownNow();
         }
     }
@@ -587,6 +640,213 @@ public final class AndroidSpeechModelDownloaderTest {
             assertEquals(AndroidSpeechModelDownloader.LifecycleStatus.FAILED, s2.status);
             assertTrue(s2.error != null && s2.error.contains("HTTPS"));
             dl2.shutdown();
+        }
+    }
+
+    @Test
+    public void sameLengthTamperInvalidatesVerifiedCacheAndRepairsOnlyTamperedFile() throws Exception {
+        byte[] f1 = "conv-frontend-intact".getBytes(StandardCharsets.UTF_8);
+        byte[] f2 = "{\"hello\":1,\"world\":2}".getBytes(StandardCharsets.UTF_8);
+        Map<String, byte[]> payloads = new java.util.LinkedHashMap<>();
+        payloads.put("conv_frontend.onnx", f1);
+        payloads.put("tokenizer/vocab.json", f2);
+        payloads.put("hotwords.txt", new byte[0]);
+
+        File root = tempFolder.newFolder("same-len-tamper");
+        new File(root, "tokenizer").mkdirs();
+        try (FileOutputStream o1 = new FileOutputStream(new File(root, "conv_frontend.onnx"));
+             FileOutputStream o2 = new FileOutputStream(new File(root, "tokenizer/vocab.json"));
+             FileOutputStream o3 = new FileOutputStream(new File(root, "hotwords.txt"))) {
+            o1.write(f1);
+            o2.write(f2);
+        }
+
+        try (MockMirrorServer srv = new MockMirrorServer(payloads)) {
+            AndroidSpeechModelManifest manifest = buildManifest(srv.baseUrl, srv.baseUrl, srv.baseUrl, payloads);
+            AndroidSpeechModelDownloader dl = new AndroidSpeechModelDownloader(
+                root, manifest,
+                () -> AndroidSpeechModelDownloader.NetworkType.WIFI,
+                d -> 10_000_000L,
+                p -> new ByteArrayInputStream(new byte[0]),
+                null, null, true, false, 0L
+            );
+            assertTrue(dl.ensureExistingCacheVerified());
+            assertTrue(dl.isModelReadyFast());
+            assertEquals(0, srv.requestCount.get());
+
+            // Flip 1 byte in vocab.json keeping exact same byte length; fast readiness must immediately fail.
+            byte[] flipped = Arrays.copyOf(f2, f2.length);
+            flipped[2] = (byte) (flipped[2] ^ 0x01);
+            File vocabFile = new File(root, "tokenizer/vocab.json");
+            long oldMod = vocabFile.lastModified();
+            try (FileOutputStream o2 = new FileOutputStream(vocabFile, false)) {
+                o2.write(flipped);
+            }
+            if (vocabFile.lastModified() == oldMod) {
+                vocabFile.setLastModified(oldMod + 2000L);
+            }
+            assertFalse(dl.isModelReadyFast());
+            assertEquals(AndroidSpeechModelDownloader.LifecycleStatus.IDLE, dl.getStatus().status);
+            assertFalse(new File(root, manifest.verifiedMarkerFilename()).exists());
+
+            // Re-download repairs ONLY vocab.json and leaves intact conv_frontend.onnx untouched.
+            dl.startDownload(false);
+            AndroidSpeechModelDownloader.StatusSnapshot done = waitForTerminal(dl, 10_000L);
+            assertEquals(AndroidSpeechModelDownloader.LifecycleStatus.READY, done.status);
+            assertEquals(Collections.singletonList("tokenizer/vocab.json"), srv.requestedPaths);
+            assertArrayEquals(f2, readBytes(vocabFile));
+            dl.shutdown();
+        }
+    }
+
+    @Test
+    public void midTransferSwitchToCellularOrUnknownPausesAndResumesOnlyWithPermission() throws Exception {
+        byte[] payload = new byte[16 * 1024];
+        for (int i = 0; i < payload.length; i++) payload[i] = (byte) (i * 17 + 3);
+        Map<String, byte[]> payloads = new java.util.LinkedHashMap<>();
+        payloads.put("decoder.int4.weights", payload);
+        payloads.put("hotwords.txt", new byte[0]);
+
+        File root = tempFolder.newFolder("mid-transfer-metered");
+        AtomicReference<AndroidSpeechModelDownloader.NetworkType> netState =
+            new AtomicReference<>(AndroidSpeechModelDownloader.NetworkType.WIFI);
+
+        try (MockMirrorServer srv = new MockMirrorServer(payloads)) {
+            srv.firstChunkSentLatch = new CountDownLatch(1);
+            srv.pauseAfterFirstChunkLatch = new CountDownLatch(1);
+            AndroidSpeechModelManifest manifest = buildManifest(srv.baseUrl, srv.baseUrl, srv.baseUrl, payloads);
+            AndroidSpeechModelDownloader dl = new AndroidSpeechModelDownloader(
+                root, manifest,
+                netState::get,
+                d -> 10_000_000L,
+                p -> new ByteArrayInputStream(new byte[0]),
+                null, null, true, false, 0L
+            );
+
+            // UNKNOWN network must be rejected when allowCellular=false
+            netState.set(AndroidSpeechModelDownloader.NetworkType.UNKNOWN);
+            AndroidSpeechModelDownloader.DownloadResult unknownGated = dl.startDownload(false);
+            assertFalse(unknownGated.started);
+            assertTrue(unknownGated.requiresCellularConfirmation);
+            assertEquals(0, srv.requestCount.get());
+
+            // Start on Wi-Fi, switch to CELLULAR mid-transfer -> pauses safely leaving .part
+            CountDownLatch firstChunkWritten = new CountDownLatch(1);
+            dl.addStatusListener(snap -> {
+                if (snap.downloadedBytes > 0L) {
+                    firstChunkWritten.countDown();
+                }
+            });
+            netState.set(AndroidSpeechModelDownloader.NetworkType.WIFI);
+            assertTrue(dl.startDownload(false).started);
+            assertTrue(srv.firstChunkSentLatch.await(5, TimeUnit.SECONDS));
+            assertTrue(firstChunkWritten.await(5, TimeUnit.SECONDS));
+            netState.set(AndroidSpeechModelDownloader.NetworkType.CELLULAR);
+            srv.pauseAfterFirstChunkLatch.countDown();
+            AndroidSpeechModelDownloader.StatusSnapshot paused = waitForTerminal(dl, 10_000L);
+            assertEquals(AndroidSpeechModelDownloader.LifecycleStatus.IDLE, paused.status);
+            assertTrue(paused.requiresCellularConfirmation);
+            assertFalse(dl.isModelReadyFast());
+            File part = new File(root, "decoder.int4.weights.part");
+            assertTrue(part.isFile() && part.length() > 0 && part.length() < payload.length);
+
+            // Without cellular confirmation, retry stays blocked
+            AndroidSpeechModelDownloader.DownloadResult blocked = dl.startDownload(false);
+            assertFalse(blocked.started);
+            assertTrue(blocked.requiresCellularConfirmation);
+
+            // With explicit allowCellular=true, resumes from .part and completes
+            srv.pauseAfterFirstChunkLatch = null;
+            AndroidSpeechModelDownloader.DownloadResult resumed = dl.startDownload(true);
+            assertTrue(resumed.started);
+            AndroidSpeechModelDownloader.StatusSnapshot done = waitForTerminal(dl, 10_000L);
+            assertEquals(AndroidSpeechModelDownloader.LifecycleStatus.READY, done.status);
+            assertArrayEquals(payload, readBytes(new File(root, "decoder.int4.weights")));
+            dl.shutdown();
+        }
+    }
+
+    @Test
+    public void staleWorkerExitAfterCancelAndRetryDoesNotStopNewGenerationKeepAlive() throws Exception {
+        byte[] payload = new byte[4096];
+        Arrays.fill(payload, (byte) 73);
+        Map<String, byte[]> payloads = new java.util.LinkedHashMap<>();
+        payloads.put("conv_frontend.onnx", payload);
+        payloads.put("hotwords.txt", new byte[0]);
+
+        File root = tempFolder.newFolder("keepalive-gen-isolation");
+        List<String> keepAliveEvents = Collections.synchronizedList(new ArrayList<>());
+        AtomicLong activeKeepAliveGen = new AtomicLong(0L);
+        AndroidSpeechModelDownloader.ForegroundKeepAlive keepAlive = new AndroidSpeechModelDownloader.ForegroundKeepAlive() {
+            @Override
+            public void start(long gen, int pct) {
+                keepAliveEvents.add("start:" + gen);
+                activeKeepAliveGen.set(gen);
+            }
+
+            @Override
+            public void stop(long gen) {
+                keepAliveEvents.add("stop:" + gen);
+                activeKeepAliveGen.compareAndSet(gen, 0L);
+            }
+        };
+
+        try (MockMirrorServer srv1 = new MockMirrorServer(payloads);
+             MockMirrorServer srv2 = new MockMirrorServer(payloads)) {
+            srv1.firstChunkSentLatch = new CountDownLatch(1);
+            srv1.pauseAfterFirstChunkLatch = new CountDownLatch(1);
+            AndroidSpeechModelManifest m1 = buildManifest(srv1.baseUrl, srv1.baseUrl, srv1.baseUrl, payloads);
+            AndroidSpeechModelDownloader dl = new AndroidSpeechModelDownloader(
+                root, m1,
+                () -> AndroidSpeechModelDownloader.NetworkType.WIFI,
+                d -> 10_000_000L,
+                p -> new ByteArrayInputStream(new byte[0]),
+                keepAlive,
+                Collections.singletonList(srv2.baseUrl),
+                true, false, 0L
+            );
+
+            // Wait: use srv1 for gen 1 first via non-override manifest, pause srv1 mid-stream
+            AndroidSpeechModelDownloader dl1 = new AndroidSpeechModelDownloader(
+                root, m1,
+                () -> AndroidSpeechModelDownloader.NetworkType.WIFI,
+                d -> 10_000_000L,
+                p -> new ByteArrayInputStream(new byte[0]),
+                keepAlive,
+                null,
+                true, false, 0L
+            );
+            dl.shutdown();
+
+            srv2.firstChunkSentLatch = new CountDownLatch(1);
+            srv2.pauseAfterFirstChunkLatch = new CountDownLatch(1);
+            // Alternate server requests cleanly: first request blocks on srv1, second runs on srv1 after release!
+            assertTrue(dl1.startDownload(false).started);
+            assertTrue(srv1.firstChunkSentLatch.await(5, TimeUnit.SECONDS));
+
+            // Cancel gen 1 while srv1 worker thread is still blocked in chunk read, then immediately retry gen 2!
+            assertTrue(dl1.cancelDownload().cancelled);
+            srv1.firstChunkSentLatch = null;
+            CountDownLatch gen1Hold = srv1.pauseAfterFirstChunkLatch;
+            srv1.pauseAfterFirstChunkLatch = null;
+            // Hold gen 2 slightly too so both workers overlap in flight before gen 1 releases
+            assertTrue(dl1.startDownload(false).started);
+            long gen2Active = activeKeepAliveGen.get();
+            assertTrue(gen2Active >= 2L);
+
+            // Release blocked gen 1 HTTP thread now that gen 2 is active
+            gen1Hold.countDown();
+            AndroidSpeechModelDownloader.StatusSnapshot done = waitForTerminal(dl1, 10_000L);
+            assertEquals(AndroidSpeechModelDownloader.LifecycleStatus.READY, done.status);
+
+            // Verify gen 1 never stopped gen 2 (only one stop after gen 2 completed, matching gen 2!)
+            int gen2StartIdx = keepAliveEvents.indexOf("start:" + gen2Active);
+            assertTrue(gen2StartIdx >= 0);
+            for (int i = gen2StartIdx + 1; i < keepAliveEvents.size(); i++) {
+                String ev = keepAliveEvents.get(i);
+                assertFalse("stale gen 1 keepalive event after gen 2 start: " + keepAliveEvents, ev.endsWith(":1"));
+            }
+            dl1.shutdown();
         }
     }
 }

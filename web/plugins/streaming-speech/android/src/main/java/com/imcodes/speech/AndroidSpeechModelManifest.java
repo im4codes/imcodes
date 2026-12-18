@@ -8,12 +8,11 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TimeZone;
-import org.json.JSONArray;
-import org.json.JSONException;
-import org.json.JSONObject;
 
 /**
  * Bundled manifest descriptor for the Android on-device Qwen3-ASR 0.6B INT4 ONNX model.
@@ -130,61 +129,246 @@ public final class AndroidSpeechModelManifest {
         return parseJson(json);
     }
 
+    @SuppressWarnings("unchecked")
     public static AndroidSpeechModelManifest parseJson(String json) throws IOException {
-        try {
-            JSONObject obj = new JSONObject(json);
-            int schemaVersion = obj.optInt("schemaVersion", 1);
-            String revision = obj.optString("revision", "").trim();
-            String cacheDir = obj.optString("cacheDir", "").trim();
-            String hfRepo = obj.optString("hfRepo", "").trim();
-            long totalBytes = obj.optLong("totalBytes", -1L);
-            String r2BaseUrl = obj.optString("r2BaseUrl", "").trim();
-            String hfBaseUrl = obj.optString("hfBaseUrl", "").trim();
-            String hfMirrorBaseUrl = obj.optString("hfMirrorBaseUrl", "").trim();
-            JSONArray filesArr = obj.optJSONArray("files");
+        if (json == null) {
+            throw new IOException("Empty speech model manifest JSON");
+        }
+        Object parsed = new SimpleJsonParser(json).parseRoot();
+        if (!(parsed instanceof Map)) {
+            throw new IOException("Speech model manifest root must be a JSON object");
+        }
+        Map<String, Object> obj = (Map<String, Object>) parsed;
+        int schemaVersion = optInt(obj, "schemaVersion", 1);
+        String revision = optString(obj, "revision").trim();
+        String cacheDir = optString(obj, "cacheDir").trim();
+        String hfRepo = optString(obj, "hfRepo").trim();
+        long totalBytes = optLong(obj, "totalBytes", -1L);
+        String r2BaseUrl = optString(obj, "r2BaseUrl").trim();
+        String hfBaseUrl = optString(obj, "hfBaseUrl").trim();
+        String hfMirrorBaseUrl = optString(obj, "hfMirrorBaseUrl").trim();
+        Object filesRaw = obj.get("files");
+        List<Object> filesArr = filesRaw instanceof List ? (List<Object>) filesRaw : null;
 
-            if (isEmpty(revision) || isEmpty(cacheDir) || filesArr == null || filesArr.length() == 0) {
-                throw new IOException("Invalid speech model manifest metadata");
-            }
-            if (!isSafeRelativeSegment(cacheDir)) {
-                throw new IOException("Unsafe cacheDir in speech model manifest: " + cacheDir);
-            }
+        if (isEmpty(revision) || isEmpty(cacheDir) || filesArr == null || filesArr.isEmpty()) {
+            throw new IOException("Invalid speech model manifest metadata");
+        }
+        if (!isSafeRelativeSegment(cacheDir)) {
+            throw new IOException("Unsafe cacheDir in speech model manifest: " + cacheDir);
+        }
 
-            List<ModelFile> parsedFiles = new ArrayList<>(filesArr.length());
-            long computedTotal = 0L;
-            for (int i = 0; i < filesArr.length(); i++) {
-                JSONObject item = filesArr.getJSONObject(i);
-                String path = item.optString("path", "").trim();
-                String sha256 = item.optString("sha256", "").trim().toLowerCase(Locale.US);
-                long size = item.optLong("size", -1L);
-                boolean bundledInApk = item.optBoolean("bundledInApk", false);
-
-                if (!isSafeRelativePath(path)) {
-                    throw new IOException("Unsafe file path in speech model manifest: " + path);
-                }
-                if (!isValidSha256Hex(sha256)) {
-                    throw new IOException("Invalid sha256 in speech model manifest for " + path);
-                }
-                if (size < 0L) {
-                    throw new IOException("Negative size in speech model manifest for " + path);
-                }
-                parsedFiles.add(new ModelFile(path, sha256, size, bundledInApk));
-                computedTotal += size;
+        List<ModelFile> parsedFiles = new ArrayList<>(filesArr.size());
+        long computedTotal = 0L;
+        for (int i = 0; i < filesArr.size(); i++) {
+            Object rawItem = filesArr.get(i);
+            if (!(rawItem instanceof Map)) {
+                throw new IOException("Manifest file entry must be an object at index " + i);
             }
-            long effectiveTotal = totalBytes >= 0L ? totalBytes : computedTotal;
-            return new AndroidSpeechModelManifest(
-                schemaVersion,
-                revision,
-                cacheDir,
-                hfRepo,
-                effectiveTotal,
-                r2BaseUrl,
-                hfBaseUrl,
-                hfMirrorBaseUrl,
-                parsedFiles
-            );
-        } catch (JSONException e) {
-            throw new IOException("Failed to parse speech model manifest", e);
+            Map<String, Object> item = (Map<String, Object>) rawItem;
+            String path = optString(item, "path").trim();
+            String sha256 = optString(item, "sha256").trim().toLowerCase(Locale.US);
+            long size = optLong(item, "size", -1L);
+            boolean bundledInApk = optBoolean(item, "bundledInApk", false);
+
+            if (!isSafeRelativePath(path)) {
+                throw new IOException("Unsafe file path in speech model manifest: " + path);
+            }
+            if (!isValidSha256Hex(sha256)) {
+                throw new IOException("Invalid sha256 in speech model manifest for " + path);
+            }
+            if (size < 0L) {
+                throw new IOException("Negative size in speech model manifest for " + path);
+            }
+            parsedFiles.add(new ModelFile(path, sha256, size, bundledInApk));
+            computedTotal += size;
+        }
+        long effectiveTotal = totalBytes >= 0L ? totalBytes : computedTotal;
+        return new AndroidSpeechModelManifest(
+            schemaVersion,
+            revision,
+            cacheDir,
+            hfRepo,
+            effectiveTotal,
+            r2BaseUrl,
+            hfBaseUrl,
+            hfMirrorBaseUrl,
+            parsedFiles
+        );
+    }
+
+    private static String optString(Map<String, Object> obj, String key) {
+        Object v = obj.get(key);
+        return v instanceof String ? (String) v : "";
+    }
+
+    private static int optInt(Map<String, Object> obj, String key, int def) {
+        Object v = obj.get(key);
+        return v instanceof Number ? ((Number) v).intValue() : def;
+    }
+
+    private static long optLong(Map<String, Object> obj, String key, long def) {
+        Object v = obj.get(key);
+        return v instanceof Number ? ((Number) v).longValue() : def;
+    }
+
+    private static boolean optBoolean(Map<String, Object> obj, String key, boolean def) {
+        Object v = obj.get(key);
+        return v instanceof Boolean ? ((Boolean) v).booleanValue() : def;
+    }
+
+    private static final class SimpleJsonParser {
+        private final String src;
+        private int pos = 0;
+
+        SimpleJsonParser(String src) {
+            this.src = src;
+        }
+
+        Object parseRoot() throws IOException {
+            Object val = parseValue();
+            skipWs();
+            if (pos != src.length()) {
+                throw new IOException("Unexpected trailing JSON content at index " + pos);
+            }
+            return val;
+        }
+
+        private void skipWs() {
+            while (pos < src.length()) {
+                char c = src.charAt(pos);
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                    pos++;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        private Object parseValue() throws IOException {
+            skipWs();
+            if (pos >= src.length()) throw new IOException("Unexpected end of JSON");
+            char c = src.charAt(pos);
+            if (c == '{') return parseObject();
+            if (c == '[') return parseArray();
+            if (c == '"') return parseString();
+            if (c == 't' && src.startsWith("true", pos)) { pos += 4; return Boolean.TRUE; }
+            if (c == 'f' && src.startsWith("false", pos)) { pos += 5; return Boolean.FALSE; }
+            if (c == 'n' && src.startsWith("null", pos)) { pos += 4; return null; }
+            if (c == '-' || (c >= '0' && c <= '9')) return parseNumber();
+            throw new IOException("Unexpected JSON char '" + c + "' at index " + pos);
+        }
+
+        private Map<String, Object> parseObject() throws IOException {
+            pos++; // '{'
+            Map<String, Object> map = new LinkedHashMap<>();
+            skipWs();
+            if (pos < src.length() && src.charAt(pos) == '}') {
+                pos++;
+                return map;
+            }
+            while (true) {
+                skipWs();
+                if (pos >= src.length() || src.charAt(pos) != '"') {
+                    throw new IOException("Expected object key string at index " + pos);
+                }
+                String key = parseString();
+                skipWs();
+                if (pos >= src.length() || src.charAt(pos) != ':') {
+                    throw new IOException("Expected ':' after key at index " + pos);
+                }
+                pos++;
+                Object val = parseValue();
+                map.put(key, val);
+                skipWs();
+                if (pos >= src.length()) throw new IOException("Unterminated JSON object");
+                char sep = src.charAt(pos++);
+                if (sep == '}') return map;
+                if (sep != ',') throw new IOException("Expected ',' or '}' at index " + (pos - 1));
+            }
+        }
+
+        private List<Object> parseArray() throws IOException {
+            pos++; // '['
+            List<Object> list = new ArrayList<>();
+            skipWs();
+            if (pos < src.length() && src.charAt(pos) == ']') {
+                pos++;
+                return list;
+            }
+            while (true) {
+                list.add(parseValue());
+                skipWs();
+                if (pos >= src.length()) throw new IOException("Unterminated JSON array");
+                char sep = src.charAt(pos++);
+                if (sep == ']') return list;
+                if (sep != ',') throw new IOException("Expected ',' or ']' at index " + (pos - 1));
+            }
+        }
+
+        private String parseString() throws IOException {
+            pos++; // '"'
+            StringBuilder sb = new StringBuilder();
+            while (pos < src.length()) {
+                char c = src.charAt(pos++);
+                if (c == '"') return sb.toString();
+                if (c == '\\') {
+                    if (pos >= src.length()) throw new IOException("Unterminated escape");
+                    char e = src.charAt(pos++);
+                    switch (e) {
+                        case '"': sb.append('"'); break;
+                        case '\\': sb.append('\\'); break;
+                        case '/': sb.append('/'); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'n': sb.append('\n'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'u':
+                            if (pos + 4 > src.length()) throw new IOException("Invalid unicode escape");
+                            try {
+                                sb.append((char) Integer.parseInt(src.substring(pos, pos + 4), 16));
+                            } catch (NumberFormatException nfe) {
+                                throw new IOException("Invalid unicode escape", nfe);
+                            }
+                            pos += 4;
+                            break;
+                        default:
+                            throw new IOException("Invalid escape '\\" + e + "'");
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new IOException("Unterminated JSON string");
+        }
+
+        private Number parseNumber() throws IOException {
+            int start = pos;
+            if (src.charAt(pos) == '-') pos++;
+            boolean hasDigits = false;
+            boolean isFloat = false;
+            while (pos < src.length()) {
+                char c = src.charAt(pos);
+                if (c >= '0' && c <= '9') {
+                    hasDigits = true;
+                    pos++;
+                } else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
+                    if (c == '-' || c == '+') {
+                        if (pos == start || (src.charAt(pos - 1) != 'e' && src.charAt(pos - 1) != 'E')) break;
+                    }
+                    isFloat = true;
+                    pos++;
+                } else {
+                    break;
+                }
+            }
+            if (!hasDigits) throw new IOException("Invalid JSON number at index " + start);
+            String num = src.substring(start, pos);
+            try {
+                return isFloat ? (Number) Double.valueOf(num) : (Number) Long.valueOf(num);
+            } catch (NumberFormatException nfe) {
+                throw new IOException("Invalid JSON number: " + num, nfe);
+            }
         }
     }
 
