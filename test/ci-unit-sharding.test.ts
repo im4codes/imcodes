@@ -767,7 +767,8 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       jobs: Record<string, Job>;
     };
     const pcAppMacJob = buildPcApp.jobs['build-macos']!;
-    expect(pcAppMacJob['runs-on']).toBe('macos-26');
+    expect(String(pcAppMacJob['runs-on'])).toContain('self-hosted');
+    expect(String(pcAppMacJob['runs-on'])).toContain('macos-26');
     expect(buildPcApp.on?.push?.branches).toBeUndefined();
     expect(buildPcApp.on?.push?.tags).toEqual(['pc-app-v*']);
     expect(buildPcApp.on?.workflow_run).toEqual({
