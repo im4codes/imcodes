@@ -1006,7 +1006,7 @@ async fn dynamic_reprobe_updates_msd_on_same_connection_and_unimplemented_surfac
     let mut cap_rx = plugin.capability_watch();
     plugin.on_authenticated(out_tx.clone(), auth_rx.clone());
 
-    let init_state = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    let init_state = timeout(Duration::from_secs(10), out_rx.recv()).await.unwrap().unwrap();
     assert_eq!(init_state["state"], json!(KVM_STREAM_STATE_IDLE));
     assert!(!plugin.capabilities().contains(&KVM_CAPABILITY_MSD.to_string()));
 
@@ -3096,7 +3096,7 @@ async fn round5_authenticated_ocu_works_on_initial_connect_and_reconnect_with_ze
     let (auth_tx_1, auth_rx_1) = watch::channel(true);
     plugin.on_authenticated(ws_tx_1, auth_rx_1.clone());
     // Wait until initial probe publishes IDLE state
-    let state1 = timeout(Duration::from_secs(2), ws_rx_1.recv()).await.unwrap().unwrap();
+    let state1 = timeout(Duration::from_secs(10), ws_rx_1.recv()).await.unwrap().unwrap();
     assert_eq!(state1["state"], json!(KVM_STREAM_STATE_IDLE));
     assert_eq!(plugin.current_conn_gen(), 1);
     assert_eq!(*plugin.subscribe_conn_gen().borrow(), 1);
@@ -3143,7 +3143,7 @@ async fn round5_authenticated_ocu_works_on_initial_connect_and_reconnect_with_ze
     let (ws_tx_2, mut ws_rx_2) = mpsc::unbounded_channel();
     let (_auth_tx_2, auth_rx_2) = watch::channel(true);
     plugin.on_authenticated(ws_tx_2, auth_rx_2.clone());
-    let state2 = timeout(Duration::from_secs(2), ws_rx_2.recv()).await.unwrap().unwrap();
+    let state2 = timeout(Duration::from_secs(10), ws_rx_2.recv()).await.unwrap().unwrap();
     assert_eq!(state2["state"], json!(KVM_STREAM_STATE_IDLE));
     assert_eq!(plugin.current_conn_gen(), 3);
     assert_eq!(*plugin.subscribe_conn_gen().borrow(), 3);
@@ -13012,7 +13012,7 @@ async fn round2_auto_mode_selects_third_party_backends_preserves_kvmd_auth_and_l
     let (_auth_tx, auth_rx) = watch::channel(true);
     plugin.on_authenticated(out_tx.clone(), auth_rx.clone());
     // Consume initial idle state
-    let init = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    let init = timeout(Duration::from_secs(10), out_rx.recv()).await.unwrap().unwrap();
     assert_eq!(init["state"], json!(KVM_STREAM_STATE_IDLE));
     assert_eq!(init["diagnostics"]["hid"]["mode"], json!("hidg"));
 

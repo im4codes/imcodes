@@ -3462,12 +3462,33 @@ mod tests {
         );
         let (cred_tx, cred_rx) = watch::channel(cred_missing_node.clone());
         let (ws_tx, ws_rx) = watch::channel("connecting".to_string());
-        let callbacks = Arc::new(EdgeLocalPanelCallbacks::new(
-            dir.clone(),
-            cred_rx,
-            bridge.clone(),
-            ws_rx,
-        ));
+        let daemon_state_dir = dir.join("coding-daemon-state");
+        std::fs::create_dir_all(&daemon_state_dir).unwrap();
+        let daemon_provider = Arc::new(CodingDaemonStatusProvider::with_probe(Arc::new(move || {
+            let daemon_state_dir = daemon_state_dir.clone();
+            Box::pin(async move {
+                // Isolate this test from any real host IM.codes Daemon / ~/.imcodes state.
+                let ctx = CodingDaemonInspectContext {
+                    user_state_dir: Some(daemon_state_dir),
+                    user_name: None,
+                    expected_uid: None,
+                    user_home: None,
+                    bundle_dirs: Some(vec![]),
+                    cli_candidates: Some(vec![]),
+                    self_pid: std::process::id(),
+                };
+                inspect_coding_daemon_status_with(ctx, verify_coding_daemon_pid_live).await
+            })
+        })));
+        let callbacks = Arc::new(
+            EdgeLocalPanelCallbacks::new(
+                dir.clone(),
+                cred_rx,
+                bridge.clone(),
+                ws_rx,
+            )
+            .with_coding_daemon_provider(daemon_provider),
+        );
         let (_tx, rx) = watch::channel(false);
         let server = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), callbacks, rx)
             .await

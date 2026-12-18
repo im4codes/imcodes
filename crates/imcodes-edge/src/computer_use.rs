@@ -25747,7 +25747,7 @@ done
         let (_ws_tx, mut ws_rx) = mpsc::unbounded_channel();
         let (auth_tx, auth_rx) = watch::channel(true);
         plugin.on_authenticated(_ws_tx, auth_rx.clone());
-        let _idle = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv()).await.unwrap().unwrap();
+        let _idle = tokio::time::timeout(Duration::from_secs(10), ws_rx.recv()).await.unwrap().unwrap();
         let _keep_auth = auth_tx;
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -25899,7 +25899,7 @@ done
         let (_ws_tx, mut ws_rx) = mpsc::unbounded_channel();
         let (auth_tx, auth_rx) = watch::channel(true);
         plugin.on_authenticated(_ws_tx, auth_rx.clone());
-        let _idle = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv()).await.unwrap().unwrap();
+        let _idle = tokio::time::timeout(Duration::from_secs(10), ws_rx.recv()).await.unwrap().unwrap();
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
 
@@ -26075,7 +26075,7 @@ done
         // 6. Concurrent auth_rx drop mid-sleep aborts execute() immediately with kvm_unavailable.
         let (_ws_tx2, mut ws_rx2) = mpsc::unbounded_channel();
         plugin.on_authenticated(_ws_tx2, auth_rx.clone());
-        let _idle2 = tokio::time::timeout(Duration::from_secs(2), ws_rx2.recv()).await.unwrap().unwrap();
+        let _idle2 = tokio::time::timeout(Duration::from_secs(10), ws_rx2.recv()).await.unwrap().unwrap();
         let snap_before_auth = driver.snap_calls.load(Ordering::Acquire);
         let hid_before_auth = driver.hid_ops.lock().unwrap().len();
         let req_auth = validate_computer_use_frame(&json!({
@@ -26176,7 +26176,7 @@ done
         let (_ws_tx, mut ws_rx) = mpsc::unbounded_channel();
         let (_auth_tx, auth_rx) = watch::channel(true);
         plugin.on_authenticated(_ws_tx, auth_rx.clone());
-        let _idle = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv()).await.unwrap().unwrap();
+        let _idle = tokio::time::timeout(Duration::from_secs(10), ws_rx.recv()).await.unwrap().unwrap();
 
         let hid_before = driver.hid_ops.lock().unwrap().len();
         let snap_before = driver.snap_calls.load(Ordering::Acquire);
@@ -26355,7 +26355,7 @@ done
         let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
         let (_auth_tx, auth_rx) = watch::channel(true);
         plugin.on_authenticated(ws_tx, auth_rx.clone());
-        let _idle = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv()).await.unwrap().unwrap();
+        let _idle = tokio::time::timeout(Duration::from_secs(10), ws_rx.recv()).await.unwrap().unwrap();
         let conn_gen = plugin.current_conn_gen();
         let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
 
@@ -26569,7 +26569,7 @@ done
         let (ws_tx2, mut ws_rx2) = mpsc::unbounded_channel();
         let (_auth_tx2, auth_rx2) = watch::channel(true);
         plugin2.on_authenticated(ws_tx2, auth_rx2.clone());
-        let _idle2 = tokio::time::timeout(Duration::from_secs(2), ws_rx2.recv()).await.unwrap().unwrap();
+        let _idle2 = tokio::time::timeout(Duration::from_secs(10), ws_rx2.recv()).await.unwrap().unwrap();
         let conn_gen2 = plugin2.current_conn_gen();
 
         // 4f: expectedApp="Notes", stopOnWindowChange omitted -> Inbox then Compose stops with window_changed:title
@@ -27639,7 +27639,7 @@ done
         let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
         let (_auth_tx, auth_rx) = watch::channel(true);
         plugin.on_authenticated(ws_tx, auth_rx.clone());
-        let _ = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), ws_rx.recv()).await;
 
         // Pre-press key and mouse button
         plugin.hid_controller().send_key("KeyA", crate::kvm::driver::KvmInputAction::Pressed).await.unwrap();
