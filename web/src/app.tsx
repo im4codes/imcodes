@@ -1790,6 +1790,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     promise: Promise<void>;
     userId: string;
     endpoint: string;
+    serverLoadGen: number;
+    authGen: number;
   } | null>(null);
   const [serverLoadInFlight, setServerLoadInFlight] = useState(false);
   const serverLoadRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1798,6 +1800,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const sharedEntriesSuccessSeqRef = useRef(0);
   const [sharedEntriesSuccessSeq, setSharedEntriesSuccessSeq] = useState(0);
   const sharedDiscoveryGenerationRef = useRef(0);
+  const serverLoadGenerationRef = useRef(0);
   const sharedFallbackRecoveryEpochRef = useRef(0);
   const downgradedFallbackShareRef = useRef<{
     entryId: string;
@@ -1814,6 +1817,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const resetDiscoveryAndServerLoadState = useCallback(() => {
     sharedDiscoveryAbortRef.current?.abort();
     sharedDiscoveryAbortRef.current = null;
+    sharedDiscoveryInFlightRef.current = null;
     sharedDiscoveryGenerationRef.current += 1;
     if (sharedDiscoveryRetryTimerRef.current) {
       clearTimeout(sharedDiscoveryRetryTimerRef.current);
@@ -1821,6 +1825,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     sharedDiscoveryRetryCountRef.current = 0;
     setSharedDiscoveryRetryPending(false);
+    serverLoadGenerationRef.current += 1;
     if (serverLoadRetryTimerRef.current) {
       clearTimeout(serverLoadRetryTimerRef.current);
       serverLoadRetryTimerRef.current = null;
@@ -1832,6 +1837,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, []);
   useEffect(() => {
     return () => {
+      sharedDiscoveryGenerationRef.current += 1;
+      serverLoadGenerationRef.current += 1;
       sharedDiscoveryAbortRef.current?.abort();
       sharedDiscoveryAbortRef.current = null;
       sharedDiscoveryInFlightRef.current = null;
@@ -4886,9 +4893,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     const requestUserId = auth.userId;
     const requestEndpoint = getApiBaseUrl();
+    const requestAuthGen = authMutationGenerationRef.current;
+    const requestServerLoadGen = serverLoadGenerationRef.current;
     if (options?.coalesceInFlight && !options?.isRetry) {
       const activeInFlight = serverLoadInFlightRef.current;
-      if (activeInFlight && activeInFlight.userId === requestUserId && activeInFlight.endpoint === requestEndpoint) {
+      if (
+        activeInFlight
+        && activeInFlight.userId === requestUserId
+        && activeInFlight.endpoint === requestEndpoint
+        && activeInFlight.serverLoadGen === requestServerLoadGen
+        && activeInFlight.authGen === requestAuthGen
+      ) {
         return activeInFlight.promise;
       }
       if (serverLoadRetryTimerRef.current !== null) {
@@ -4907,20 +4922,31 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const requestSeq = ++serverLoadSeqRef.current;
     lastServerRefreshAtRef.current = requestStartedAt;
     setServerLoadInFlight(true);
-    let inFlightEntry!: { promise: Promise<void>; userId: string; endpoint: string };
+    let inFlightEntry!: {
+      promise: Promise<void>;
+      userId: string;
+      endpoint: string;
+      serverLoadGen: number;
+      authGen: number;
+    };
+    const isCurrentServerLoadRequest = () => {
+      const currentAuth = authRef.current;
+      return Boolean(
+        serverLoadGenerationRef.current === requestServerLoadGen
+        && authMutationGenerationRef.current === requestAuthGen
+        && currentAuth
+        && currentAuth.userId === requestUserId
+        && getApiBaseUrl() === requestEndpoint
+        && requestSeq >= serverLoadAppliedSeqRef.current
+      );
+    };
     const runLoad = (async () => {
       try {
         const [data, machinesData] = await Promise.all([
           apiFetch<{ servers: ServerInfo[] }>('/api/server'),
           apiFetch<{ machines?: Array<{ serverId?: unknown }> }>('/api/machines').catch(() => null),
         ]);
-        const currentAuth = authRef.current;
-        const isAuthValid = Boolean(
-          currentAuth &&
-          currentAuth.userId === requestUserId &&
-          getApiBaseUrl() === requestEndpoint
-        );
-        if (!isAuthValid || requestSeq < serverLoadAppliedSeqRef.current) {
+        if (!isCurrentServerLoadRequest()) {
           return;
         }
         serverLoadAppliedSeqRef.current = requestSeq;
@@ -4942,16 +4968,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       } catch {
         // Preserve the last known list on refresh failures. When initial sync
         // has not succeeded yet, schedule bounded retries before degrading.
-        const currentAuth = authRef.current;
-        const isAuthValid = Boolean(
-          currentAuth &&
-          currentAuth.userId === requestUserId &&
-          getApiBaseUrl() === requestEndpoint
-        );
         if (
-          isAuthValid
+          isCurrentServerLoadRequest()
           && requestSeq === serverLoadSeqRef.current
-          && requestSeq >= serverLoadAppliedSeqRef.current
           && !serversSyncedRef.current
           && serversRef.current.length === 0
         ) {
@@ -4964,15 +4983,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             const delayMs = SHARED_DISCOVERY_RETRY_DELAYS_MS[attempt]!;
             serverLoadRetryCountRef.current = attempt + 1;
             setServerLoadRetryPending(true);
-            const retryAuthGen = authMutationGenerationRef.current;
             serverLoadRetryTimerRef.current = setTimeout(() => {
               serverLoadRetryTimerRef.current = null;
               if (
                 !appMountedRef.current
-                || authMutationGenerationRef.current !== retryAuthGen
-                || authRef.current?.userId !== requestUserId
-                || getApiBaseUrl() !== requestEndpoint
+                || serverLoadGenerationRef.current !== requestServerLoadGen
+                || authMutationGenerationRef.current !== requestAuthGen
               ) {
+                return;
+              }
+              if (authRef.current?.userId !== requestUserId || getApiBaseUrl() !== requestEndpoint) {
                 setServerLoadRetryPending(false);
                 return;
               }
@@ -4983,29 +5003,34 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }
         }
       } finally {
-        if (serverLoadInFlightRef.current === inFlightEntry) {
+        if (
+          serverLoadInFlightRef.current === inFlightEntry
+          && serverLoadGenerationRef.current === requestServerLoadGen
+          && authMutationGenerationRef.current === requestAuthGen
+        ) {
           serverLoadInFlightRef.current = null;
           setServerLoadInFlight(false);
         }
-        const currentAuth = authRef.current;
-        const isAuthValid = Boolean(
-          currentAuth &&
-          currentAuth.userId === requestUserId &&
-          getApiBaseUrl() === requestEndpoint
-        );
-        if (isAuthValid && requestSeq >= serverLoadAppliedSeqRef.current) {
+        if (isCurrentServerLoadRequest()) {
           setServersLoaded(true);
           setPresenceTick((t) => (t + 1) % 1_000_000);
         }
       }
     })();
-    inFlightEntry = { promise: runLoad, userId: requestUserId, endpoint: requestEndpoint };
+    inFlightEntry = {
+      promise: runLoad,
+      userId: requestUserId,
+      endpoint: requestEndpoint,
+      serverLoadGen: requestServerLoadGen,
+      authGen: requestAuthGen,
+    };
     serverLoadInFlightRef.current = inFlightEntry;
     return runLoad;
   }, [auth, nativeReady, applyServerInventory]);
   loadServersRef.current = loadServers;
 
   useEffect(() => {
+    serverLoadGenerationRef.current += 1;
     if (serverLoadRetryTimerRef.current) {
       clearTimeout(serverLoadRetryTimerRef.current);
       serverLoadRetryTimerRef.current = null;
@@ -5022,6 +5047,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setNewDevicePushPrompts([]);
     void loadServers();
     return () => {
+      serverLoadGenerationRef.current += 1;
       if (serverLoadRetryTimerRef.current) {
         clearTimeout(serverLoadRetryTimerRef.current);
         serverLoadRetryTimerRef.current = null;
@@ -5261,6 +5287,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           setSharedDiscoveryRetryPending(true);
           sharedDiscoveryRetryTimerRef.current = setTimeout(() => {
             sharedDiscoveryRetryTimerRef.current = null;
+            if (
+              !appMountedRef.current
+              || sharedDiscoveryGenerationRef.current !== currentDiscoveryGen
+              || authMutationGenerationRef.current !== currentAuthGen
+              || authRef.current?.userId !== currentUserId
+              || authRef.current?.baseUrl !== currentBaseUrl
+            ) {
+              return;
+            }
             void refreshSharedEntriesRef.current?.({ silent: true, isRetry: true });
           }, delayMs);
         } else if (!sharedDiscoveryRetryTimerRef.current) {

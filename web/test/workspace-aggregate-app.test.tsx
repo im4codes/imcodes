@@ -113,11 +113,13 @@ vi.mock('@capacitor/app', () => ({
     }),
   },
 }));
+const nativePreferencesState = new Map<string, string>();
+
 vi.mock('@capacitor/preferences', () => ({
   Preferences: {
-    get: vi.fn(async () => ({ value: null })),
-    set: vi.fn(async () => undefined),
-    remove: vi.fn(async () => undefined),
+    get: vi.fn(async ({ key }: { key: string }) => ({ value: nativePreferencesState.get(key) ?? null })),
+    set: vi.fn(async ({ key, value }: { key: string; value: string }) => { nativePreferencesState.set(key, value); }),
+    remove: vi.fn(async ({ key }: { key: string }) => { nativePreferencesState.delete(key); }),
   },
 }));
 vi.mock('@capacitor/push-notifications', () => ({
@@ -293,6 +295,7 @@ describe('App Workspace Aggregate integration', () => {
     sessionStorage.clear();
     wsInstances.length = 0;
     serverPrefs.clear();
+    nativePreferencesState.clear();
     sharedEntriesState.length = 0;
     openedShareTargets.length = 0;
     sharedOpenOverrides.clear();
@@ -1256,6 +1259,7 @@ describe('App Workspace Aggregate integration', () => {
       sessionStorage.clear();
       wsInstances.length = 0;
       serverPrefs.clear();
+    nativePreferencesState.clear();
       sharedEntriesState.length = 0;
       openedShareTargets.length = 0;
       sharedOpenOverrides.clear();
@@ -4483,4 +4487,178 @@ describe('App Workspace Aggregate integration', () => {
       vi.useRealTimers();
     }
   }, 25_000);
+
+  it('ignores stale pre-logout /api/server success and failure responses after re-logging in as the same user on the same endpoint', async () => {
+    const now = Date.now();
+    const { writeWorkspaceAggregateViewActive, writeWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    nativeState.serverUrl = window.location.origin;
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+    };
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+        ],
+      },
+      t: now,
+    }));
+
+    const baseFetch = fetchMock.getMockImplementation()!;
+    const submitNativeLogin = async (viewContainer: HTMLElement) => {
+      const passwordSigninBtn = await screen.findByText('login.password_signin');
+      fireEvent.click(passwordSigninBtn);
+      const userInput = await waitFor(() => {
+        const el = viewContainer.querySelector<HTMLInputElement>('input[autocomplete="username"]');
+        expect(el).toBeTruthy();
+        return el!;
+      });
+      const passInput = viewContainer.querySelector<HTMLInputElement>('input[autocomplete="current-password"]')!;
+      fireEvent.input(userInput, { target: { value: 'k1' } });
+      fireEvent.input(passInput, { target: { value: 'SecretPass123!' } });
+      fireEvent.submit(userInput.closest('form')!);
+    };
+
+    // Case A: Stale delayed /api/server success arrives after logout + same-user re-login while new session has retry pending.
+    localStorage.setItem('deck_server_url', window.location.origin);
+    localStorage.removeItem('rcc_server');
+    localStorage.removeItem('rcc_session');
+    writeWorkspaceAggregateViewActive('user-ws-1', false);
+    let serverCallsA = 0;
+    let resolveStaleServer1!: (res: Response) => void;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/auth/password/login')) {
+        return makeJsonResponse({ ok: true, apiKey: 'native-routing-test-key', keyId: 'key-1', userId: 'user-ws-1' });
+      }
+      if (url.endsWith('/api/server')) {
+        serverCallsA += 1;
+        if (serverCallsA === 1) {
+          return await new Promise<Response>((resolve) => {
+            resolveStaleServer1 = resolve;
+          });
+        }
+        if (serverCallsA === 2) {
+          throw new TypeError('Failed to fetch');
+        }
+      }
+      return baseFetch(input, init);
+    });
+    vi.resetModules();
+
+    const { App: AppA } = await import('../src/app.js');
+    const viewA = render(<AppA />);
+    await waitFor(() => {
+      expect(resolveStaleServer1).toBeTypeOf('function');
+    });
+    fireEvent.click(await screen.findByText('Log Out'));
+    await waitFor(() => {
+      expect(localStorage.getItem('rcc_auth')).toBeNull();
+    });
+
+    writeWorkspaceAggregateViewActive('user-ws-1', true);
+    writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
+    await submitNativeLogin(viewA.container);
+    await waitFor(() => {
+      expect(serverCallsA).toBe(2);
+      expect(screen.getByTestId('sidebar-workspace-entry').className).toContain('active');
+    });
+
+    // Late resolution of pre-logout request must NOT apply stale inventory, clear new retry, or flip synced.
+    await act(async () => {
+      resolveStaleServer1(makeJsonResponse({
+        servers: [
+          { id: 'srv-stale', name: 'Stale Box', status: 'online', lastHeartbeatAt: now, createdAt: now },
+        ],
+      }));
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    expect(screen.queryByTitle('Stale Box')).toBeNull();
+    expect(screen.queryByTestId('session-pane-deck_alpha_brain')).toBeNull();
+    expect(screen.queryByTestId('workspace-degraded-state')).toBeNull();
+
+    // New login session's retry still fires on schedule and recovers srv-1 cleanly.
+    await waitFor(() => {
+      expect(serverCallsA).toBe(3);
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    }, { timeout: 5_000 });
+    expect(screen.queryByTitle('Stale Box')).toBeNull();
+    viewA.unmount();
+    cleanup();
+
+    // Case B: Stale delayed /api/server failure arrives after logout + same-user re-login while new request is in flight.
+    sessionStorage.clear();
+    window.history.replaceState(null, '', '/');
+    localStorage.setItem('deck_server_url', window.location.origin);
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-ws-1', baseUrl: window.location.origin }));
+    localStorage.removeItem('rcc_server');
+    localStorage.removeItem('rcc_session');
+    writeWorkspaceAggregateViewActive('user-ws-1', false);
+    let serverCallsB = 0;
+    let rejectStaleServer1!: (err: unknown) => void;
+    let resolveFreshServer2!: (res: Response) => void;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/auth/password/login')) {
+        return makeJsonResponse({ ok: true, apiKey: 'native-routing-test-key', keyId: 'key-1', userId: 'user-ws-1' });
+      }
+      if (url.endsWith('/api/server')) {
+        serverCallsB += 1;
+        if (serverCallsB === 1) {
+          return await new Promise<Response>((_, reject) => {
+            rejectStaleServer1 = reject;
+          });
+        }
+        if (serverCallsB === 2) {
+          return await new Promise<Response>((resolve) => {
+            resolveFreshServer2 = resolve;
+          });
+        }
+      }
+      return baseFetch(input, init);
+    });
+    vi.resetModules();
+
+    const { App: AppB } = await import('../src/app.js');
+    const viewB = render(<AppB />);
+    await waitFor(() => {
+      expect(rejectStaleServer1).toBeTypeOf('function');
+    });
+    fireEvent.click(await screen.findByText('Log Out'));
+    await waitFor(() => {
+      expect(localStorage.getItem('rcc_auth')).toBeNull();
+    });
+
+    writeWorkspaceAggregateViewActive('user-ws-1', true);
+    writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
+    await submitNativeLogin(viewB.container);
+    await waitFor(() => {
+      expect(serverCallsB).toBe(2);
+      expect(resolveFreshServer2).toBeTypeOf('function');
+    });
+
+    // Reject stale pre-logout request -> must NOT schedule rogue retry or mark serversLoaded/degraded.
+    await act(async () => {
+      rejectStaleServer1(new TypeError('stale pre-logout failure'));
+      await new Promise((r) => setTimeout(r, 1_700));
+    });
+    expect(serverCallsB).toBe(2);
+    expect(screen.queryByTestId('workspace-degraded-state')).toBeNull();
+
+    act(() => {
+      resolveFreshServer2(makeJsonResponse({
+        servers: [
+          { id: 'srv-1', name: 'k1-srv', status: 'online', lastHeartbeatAt: now, createdAt: now },
+        ],
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+    viewB.unmount();
+  }, 30_000);
 });
