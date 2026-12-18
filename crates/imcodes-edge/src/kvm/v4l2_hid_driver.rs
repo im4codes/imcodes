@@ -1,6 +1,7 @@
+use super::ch9329::{discover_ch9329_client, Ch9329Client, CH9329_DEFAULT_BAUD};
 use super::driver::{
-    KvmCapturedFrame, KvmConfig, KvmDriver, KvmHidCommand, KvmInputAction, KvmMsdRequest,
-    KvmProbeResult,
+    KvmCapturedFrame, KvmConfig, KvmDiagnostics, KvmDriver, KvmHidCommand, KvmInputAction,
+    KvmMsdRequest, KvmProbeResult, KvmSubsystemDiagnostic,
 };
 use super::hid::{char_to_hid_key, normalize_key_name};
 use super::kvmd_driver::KvmdCompatDriver;
@@ -9,17 +10,20 @@ use super::one_kvm_v2::{extract_msd_filename_from_url, resolve_usb_hid_key, scal
 use super::v4l2_capture::{V4l2CaptureEngine, V4l2CapturePixelFormat};
 use super::{
     KvmError, KVM_ATX_ACTION_POWER, KVM_ATX_ACTION_POWER_LONG, KVM_ATX_ACTION_RESET,
-    KVM_ATX_ACTION_STATUS, KVM_BACKEND_V4L2_HID, KVM_ERROR_ATX_UNAVAILABLE,
+    KVM_ATX_ACTION_STATUS, KVM_BACKEND_V4L2_HID, KVM_DIAG_HINT_ATX_UNAVAILABLE,
+    KVM_DIAG_HINT_CH9329_SERIAL_HID, KVM_DIAG_HINT_CONSTRAINED_ENCODER,
+    KVM_DIAG_HINT_HID_DEVICE_MISSING, KVM_DIAG_HINT_NON_OTG_MSD,
+    KVM_DIAG_HINT_WRONG_PORT_OR_NO_CAPTURE, KVM_DIAG_STATUS_OK, KVM_DIAG_STATUS_UNAVAILABLE,
+    KVM_DIAG_STATUS_WARNING, KVM_ERROR_ATX_UNAVAILABLE, KVM_ERROR_CAPTURE_DEVICE_NOT_FOUND,
     KVM_ERROR_HID_UNAVAILABLE, KVM_ERROR_HTTP_ERROR, KVM_ERROR_INVALID_REQUEST,
     KVM_ERROR_INVALID_URL, KVM_ERROR_KVM_UNAVAILABLE, KVM_ERROR_MSD_BUSY,
     KVM_ERROR_MSD_NOT_FOUND, KVM_ERROR_MSD_UNAVAILABLE_NON_OTG, KVM_ERROR_SSRF_BLOCKED,
-    KVM_ERROR_TIMEOUT, KVM_LIMIT_HID_REL_MAX,
-    KVM_LIMIT_HID_REL_MIN, KVM_LIMIT_HID_WHEEL_MAX, KVM_LIMIT_HID_WHEEL_MIN,
-    KVM_MOUSE_BUTTON_BACK, KVM_MOUSE_BUTTON_EXTRA, KVM_MOUSE_BUTTON_FORWARD,
-    KVM_MOUSE_BUTTON_LEFT, KVM_MOUSE_BUTTON_MIDDLE, KVM_MOUSE_BUTTON_RIGHT,
-    KVM_MSD_ACTION_BIND, KVM_MSD_ACTION_LIST, KVM_MSD_ACTION_MOUNT, KVM_MSD_ACTION_REMOVE,
-    KVM_MSD_ACTION_STATUS, KVM_MSD_ACTION_UNMOUNT, KVM_MSD_ACTION_UPLOAD_URL,
-    KVM_MSD_MODE_CDROM, KVM_MSD_MODE_FLASH,
+    KVM_ERROR_TIMEOUT, KVM_LIMIT_HID_REL_MAX, KVM_LIMIT_HID_REL_MIN, KVM_LIMIT_HID_WHEEL_MAX,
+    KVM_LIMIT_HID_WHEEL_MIN, KVM_MOUSE_BUTTON_BACK, KVM_MOUSE_BUTTON_EXTRA,
+    KVM_MOUSE_BUTTON_FORWARD, KVM_MOUSE_BUTTON_LEFT, KVM_MOUSE_BUTTON_MIDDLE,
+    KVM_MOUSE_BUTTON_RIGHT, KVM_MSD_ACTION_BIND, KVM_MSD_ACTION_LIST, KVM_MSD_ACTION_MOUNT,
+    KVM_MSD_ACTION_REMOVE, KVM_MSD_ACTION_STATUS, KVM_MSD_ACTION_UNMOUNT,
+    KVM_MSD_ACTION_UPLOAD_URL, KVM_MSD_MODE_CDROM, KVM_MSD_MODE_FLASH,
 };
 use futures_util::future::BoxFuture;
 use futures_util::StreamExt;
@@ -896,6 +900,7 @@ struct DirectHidController {
     kbd: HidEndpointHandle,
     rel: HidEndpointHandle,
     abs: HidEndpointHandle,
+    ch9329: Option<(PathBuf, Ch9329Client)>,
     kbd_state: HidKeyboardState,
     mouse_state: HidMouseState,
 }
@@ -905,9 +910,140 @@ impl DirectHidController {
         self.kbd.set_path(devs.keyboard.clone());
         self.rel.set_path(devs.mouse_rel.clone());
         self.abs.set_path(devs.mouse_abs.clone());
+        if self.has_hidg_endpoints() && self.ch9329.is_some() {
+            self.ch9329 = None;
+        }
+    }
+
+    fn has_hidg_endpoints(&self) -> bool {
+        self.kbd.path.is_some() || self.rel.path.is_some() || self.abs.path.is_some()
+    }
+
+    fn ch9329_path(&self) -> Option<PathBuf> {
+        self.ch9329.as_ref().map(|(p, _)| p.clone())
+    }
+
+    fn send_cmd_via_ch9329(&mut self, cmd: KvmHidCommand) -> Result<(), KvmError> {
+        let Some((_, ref client)) = self.ch9329 else {
+            return Err(KvmError::new(
+                KVM_ERROR_HID_UNAVAILABLE,
+                "No USB HID gadget or CH9329 serial HID device available",
+            ));
+        };
+        match cmd {
+            KvmHidCommand::MouseMoveAbs { x, y } => {
+                let sx = scale_kvmd_abs_to_onekvm(x);
+                let sy = scale_kvmd_abs_to_onekvm(y);
+                self.mouse_state.last_abs_x = sx;
+                self.mouse_state.last_abs_y = sy;
+                client.send_abs_mouse(self.mouse_state.buttons, sx, sy, 0)
+            }
+            KvmHidCommand::MouseMoveRel { dx, dy } => {
+                client.send_rel_mouse(self.mouse_state.buttons, dx, dy, 0)
+            }
+            KvmHidCommand::MouseButton { button, action } => {
+                let bit = mouse_button_hid_bit(&button)?;
+                match action {
+                    KvmInputAction::Pressed => {
+                        self.mouse_state.buttons |= bit;
+                        client.send_abs_mouse(
+                            self.mouse_state.buttons,
+                            self.mouse_state.last_abs_x,
+                            self.mouse_state.last_abs_y,
+                            0,
+                        )
+                    }
+                    KvmInputAction::Released => {
+                        self.mouse_state.buttons &= !bit;
+                        client.send_abs_mouse(
+                            self.mouse_state.buttons,
+                            self.mouse_state.last_abs_x,
+                            self.mouse_state.last_abs_y,
+                            0,
+                        )
+                    }
+                    KvmInputAction::Click => {
+                        self.mouse_state.buttons |= bit;
+                        let press_res = client.send_abs_mouse(
+                            self.mouse_state.buttons,
+                            self.mouse_state.last_abs_x,
+                            self.mouse_state.last_abs_y,
+                            0,
+                        );
+                        if press_res.is_err() {
+                            self.mouse_state.buttons &= !bit;
+                            return press_res;
+                        }
+                        std::thread::sleep(Duration::from_millis(12));
+                        self.mouse_state.buttons &= !bit;
+                        client.send_abs_mouse(
+                            self.mouse_state.buttons,
+                            self.mouse_state.last_abs_x,
+                            self.mouse_state.last_abs_y,
+                            0,
+                        )
+                    }
+                }
+            }
+            KvmHidCommand::MouseWheel { delta_x: _, delta_y } => client.send_abs_mouse(
+                self.mouse_state.buttons,
+                self.mouse_state.last_abs_x,
+                self.mouse_state.last_abs_y,
+                delta_y,
+            ),
+            KvmHidCommand::Key { key, action } => {
+                let (keycode, mod_bit) = resolve_usb_hid_key(&key)?;
+                match action {
+                    KvmInputAction::Pressed => {
+                        let rep = self.kbd_state.apply(keycode, mod_bit, true);
+                        if let Err(e) = client.send_keyboard_report(rep) {
+                            self.kbd_state.apply(keycode, mod_bit, false);
+                            return Err(e);
+                        }
+                        Ok(())
+                    }
+                    KvmInputAction::Released => {
+                        let rep = self.kbd_state.apply(keycode, mod_bit, false);
+                        client.send_keyboard_report(rep)
+                    }
+                    KvmInputAction::Click => {
+                        let down = self.kbd_state.apply(keycode, mod_bit, true);
+                        if let Err(e) = client.send_keyboard_report(down) {
+                            self.kbd_state.apply(keycode, mod_bit, false);
+                            return Err(e);
+                        }
+                        std::thread::sleep(Duration::from_millis(12));
+                        let up = self.kbd_state.apply(keycode, mod_bit, false);
+                        client.send_keyboard_report(up)
+                    }
+                }
+            }
+            KvmHidCommand::TypeText { text } => {
+                for ch in text.chars() {
+                    let Some((key_name, need_shift)) = char_to_hid_key(ch) else {
+                        continue;
+                    };
+                    let norm = normalize_key_name(key_name);
+                    let (keycode, mod_bit) = resolve_usb_hid_key(&norm)?;
+                    let eff_mod = if need_shift { mod_bit | 0x02 } else { mod_bit };
+                    let down = self.kbd_state.apply(keycode, eff_mod, true);
+                    if let Err(e) = client.send_keyboard_report(down) {
+                        self.kbd_state.apply(keycode, eff_mod, false);
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(8));
+                    let up = self.kbd_state.apply(keycode, eff_mod, false);
+                    client.send_keyboard_report(up)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn send_cmd(&mut self, cmd: KvmHidCommand) -> Result<(), KvmError> {
+        if !self.has_hidg_endpoints() && self.ch9329.is_some() {
+            return self.send_cmd_via_ch9329(cmd);
+        }
         match cmd {
             KvmHidCommand::MouseMoveAbs { x, y } => {
                 let sx = scale_kvmd_abs_to_onekvm(x);
@@ -1016,6 +1152,7 @@ impl DirectHidController {
         self.kbd.clear_fd();
         self.rel.clear_fd();
         self.abs.clear_fd();
+        self.ch9329 = None;
     }
 }
 
@@ -1436,6 +1573,13 @@ impl V4l2HidDriver {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_ch9329_for_test(&self, path: PathBuf, client: Ch9329Client) {
+        if let Ok(mut h) = self.hid_state.lock() {
+            h.ch9329 = Some((path, client));
+        }
+    }
+
     fn msd_images_dir(&self) -> PathBuf {
         self.config
             .msd_dir
@@ -1474,7 +1618,7 @@ impl V4l2HidDriver {
         );
     }
 
-    fn refresh_hid_and_msd(&self) -> DiscoveredHidDevices {
+    fn refresh_hid_and_msd(&self) -> (DiscoveredHidDevices, Option<PathBuf>) {
         let mut devs = discover_hid_devices_from_sysfs(
             &self.sysfs_hidg_root,
             Some(&self.sysfs_gadget_root),
@@ -1492,13 +1636,30 @@ impl V4l2HidDriver {
                 &self.dev_root,
             );
         }
+        let has_hidg =
+            devs.keyboard.is_some() || devs.mouse_rel.is_some() || devs.mouse_abs.is_some();
+        let mut ch9329_path = self.hid_state.lock().ok().and_then(|h| h.ch9329_path());
+        if !has_hidg && ch9329_path.is_none() && cfg!(target_os = "linux") {
+            let baud = self.config.hid_serial_baud.unwrap_or(CH9329_DEFAULT_BAUD);
+            if let Some((path, client)) =
+                discover_ch9329_client(self.config.hid_serial_device.as_deref(), baud)
+            {
+                ch9329_path = Some(path.clone());
+                if let Ok(mut h) = self.hid_state.lock() {
+                    h.ch9329 = Some((path, client));
+                }
+            }
+        }
         if let Ok(mut g) = self.discovered_hid.write() {
             *g = devs.clone();
         }
         if let Ok(mut h) = self.hid_state.lock() {
             h.sync_paths(&devs);
+            if has_hidg {
+                ch9329_path = None;
+            }
         }
-        devs
+        (devs, ch9329_path)
     }
 
     pub async fn probe_impl(&self) -> KvmProbeResult {
@@ -1512,11 +1673,56 @@ impl V4l2HidDriver {
         if let Ok(mut f) = self.chosen_capture_format.write() {
             *f = video_info.as_ref().map(|v| v.chosen_format);
         }
-        let hid_devs = self.refresh_hid_and_msd();
+        let (hid_devs, ch9329_path) = tokio::task::spawn_blocking({
+            let this_hid_state = Arc::clone(&self.hid_state);
+            let sysfs_hidg = self.sysfs_hidg_root.clone();
+            let sysfs_gadget = self.sysfs_gadget_root.clone();
+            let dev_root = self.dev_root.clone();
+            let serial_dev = self.config.hid_serial_device.clone();
+            let serial_baud = self.config.hid_serial_baud.unwrap_or(CH9329_DEFAULT_BAUD);
+            move || {
+                let devs =
+                    discover_hid_devices_from_sysfs(&sysfs_hidg, Some(&sysfs_gadget), &dev_root);
+                let has_hidg = devs.keyboard.is_some()
+                    || devs.mouse_rel.is_some()
+                    || devs.mouse_abs.is_some();
+                let mut ch_path = this_hid_state.lock().ok().and_then(|h| h.ch9329_path());
+                if !has_hidg && ch_path.is_none() && cfg!(target_os = "linux") {
+                    if let Some((path, client)) =
+                        discover_ch9329_client(serial_dev.as_deref(), serial_baud)
+                    {
+                        ch_path = Some(path.clone());
+                        if let Ok(mut h) = this_hid_state.lock() {
+                            h.ch9329 = Some((path, client));
+                        }
+                    }
+                }
+                (devs, ch_path)
+            }
+        })
+        .await
+        .unwrap_or_default();
+        let hid_devs = if hid_devs.keyboard.is_none()
+            && hid_devs.mouse_rel.is_none()
+            && hid_devs.mouse_abs.is_none()
+            && self.config.auto_create_gadget
+        {
+            self.refresh_hid_and_msd().0
+        } else {
+            if let Ok(mut g) = self.discovered_hid.write() {
+                *g = hid_devs.clone();
+            }
+            if let Ok(mut h) = self.hid_state.lock() {
+                h.sync_paths(&hid_devs);
+            }
+            hid_devs
+        };
         let has_video = video_info.is_some();
-        let has_hid = hid_devs.keyboard.is_some()
+        let has_hidg = hid_devs.keyboard.is_some()
             || hid_devs.mouse_abs.is_some()
             || hid_devs.mouse_rel.is_some();
+        let has_ch9329 = !has_hidg && ch9329_path.is_some();
+        let has_hid = has_hidg || has_ch9329;
         let has_msd = hid_devs.msd_lun_dir.is_some();
         let has_atx = has_atx_gpio_config(&self.config);
         let available = has_video || has_hid || has_msd;
@@ -1534,6 +1740,92 @@ impl V4l2HidDriver {
             .is_some_and(|v| v.chosen_format != V4l2CapturePixelFormat::H264 || v.supports_mjpeg);
         let video_h264 = has_video && (capture_h264 || encoder_caps.is_h264_available());
 
+        let mut hints = Vec::new();
+        let video_diag = if let Some(ref info) = video_info {
+            let mode = match info.chosen_format {
+                V4l2CapturePixelFormat::H264 => "v4l2_h264",
+                V4l2CapturePixelFormat::Mjpeg => "v4l2_mjpeg",
+                V4l2CapturePixelFormat::Yuyv => "v4l2_yuyv",
+                V4l2CapturePixelFormat::Nv12 => "v4l2_nv12",
+            };
+            if !capture_h264 && !encoder_caps.is_h264_available() {
+                hints.push(KVM_DIAG_HINT_CONSTRAINED_ENCODER.to_string());
+            }
+            KvmSubsystemDiagnostic {
+                status: KVM_DIAG_STATUS_OK.to_string(),
+                mode: Some(mode.to_string()),
+                code: None,
+                detail: Some(info.path.display().to_string()),
+            }
+        } else {
+            hints.push(KVM_DIAG_HINT_WRONG_PORT_OR_NO_CAPTURE.to_string());
+            KvmSubsystemDiagnostic {
+                status: KVM_DIAG_STATUS_UNAVAILABLE.to_string(),
+                mode: Some("v4l2".to_string()),
+                code: Some(KVM_ERROR_CAPTURE_DEVICE_NOT_FOUND.to_string()),
+                detail: Some("No V4L2 video capture device detected".to_string()),
+            }
+        };
+
+        let hid_diag = if has_hidg {
+            KvmSubsystemDiagnostic {
+                status: KVM_DIAG_STATUS_OK.to_string(),
+                mode: Some("hidg".to_string()),
+                code: None,
+                detail: None,
+            }
+        } else if let Some(ref p) = ch9329_path {
+            hints.push(KVM_DIAG_HINT_CH9329_SERIAL_HID.to_string());
+            KvmSubsystemDiagnostic {
+                status: KVM_DIAG_STATUS_OK.to_string(),
+                mode: Some("ch9329".to_string()),
+                code: None,
+                detail: Some(p.display().to_string()),
+            }
+        } else {
+            hints.push(KVM_DIAG_HINT_HID_DEVICE_MISSING.to_string());
+            KvmSubsystemDiagnostic {
+                status: KVM_DIAG_STATUS_UNAVAILABLE.to_string(),
+                mode: None,
+                code: Some(KVM_ERROR_HID_UNAVAILABLE.to_string()),
+                detail: Some("Neither /dev/hidg* nor CH9329 serial HID detected".to_string()),
+            }
+        };
+
+        let msd_diag = if has_msd {
+            KvmSubsystemDiagnostic {
+                status: KVM_DIAG_STATUS_OK.to_string(),
+                mode: Some("configfs_msd".to_string()),
+                code: None,
+                detail: None,
+            }
+        } else {
+            hints.push(KVM_DIAG_HINT_NON_OTG_MSD.to_string());
+            KvmSubsystemDiagnostic {
+                status: KVM_DIAG_STATUS_UNAVAILABLE.to_string(),
+                mode: Some("non_otg".to_string()),
+                code: Some(KVM_ERROR_MSD_UNAVAILABLE_NON_OTG.to_string()),
+                detail: Some("USB OTG mass storage LUN unavailable".to_string()),
+            }
+        };
+
+        let atx_diag = if has_atx {
+            KvmSubsystemDiagnostic {
+                status: KVM_DIAG_STATUS_OK.to_string(),
+                mode: Some("gpio".to_string()),
+                code: None,
+                detail: None,
+            }
+        } else {
+            hints.push(KVM_DIAG_HINT_ATX_UNAVAILABLE.to_string());
+            KvmSubsystemDiagnostic {
+                status: KVM_DIAG_STATUS_UNAVAILABLE.to_string(),
+                mode: None,
+                code: Some(KVM_ERROR_ATX_UNAVAILABLE.to_string()),
+                detail: None,
+            }
+        };
+
         KvmProbeResult {
             available,
             backend: if available {
@@ -1547,7 +1839,30 @@ impl V4l2HidDriver {
             msd: has_msd,
             msd_non_otg: !has_msd,
             atx: has_atx,
-            diagnostic_error: None,
+            diagnostic_error: (!available).then(|| {
+                KvmError::new(
+                    KVM_ERROR_CAPTURE_DEVICE_NOT_FOUND,
+                    "No V4L2 capture device, HID gadget, or CH9329 serial HID detected",
+                )
+            }),
+            diagnostics: Some(KvmDiagnostics {
+                video: Some(video_diag),
+                hid: Some(hid_diag),
+                msd: Some(msd_diag),
+                atx: Some(atx_diag),
+                backend: Some(KvmSubsystemDiagnostic {
+                    status: if available {
+                        KVM_DIAG_STATUS_OK
+                    } else {
+                        KVM_DIAG_STATUS_WARNING
+                    }
+                    .to_string(),
+                    mode: Some(KVM_BACKEND_V4L2_HID.to_string()),
+                    code: None,
+                    detail: None,
+                }),
+                hints,
+            }),
         }
     }
 
@@ -1715,7 +2030,13 @@ impl KvmDriver for V4l2HidDriver {
                 .discovered_hid
                 .read()
                 .map(|g| g.keyboard.is_none() && g.mouse_abs.is_none() && g.mouse_rel.is_none())
-                .unwrap_or(true);
+                .unwrap_or(true)
+                && self
+                    .hid_state
+                    .lock()
+                    .ok()
+                    .and_then(|h| h.ch9329_path())
+                    .is_none();
             if needs_discovery {
                 self.refresh_hid_and_msd();
             }
@@ -1744,7 +2065,7 @@ impl KvmDriver for V4l2HidDriver {
 
     fn msd(&self, req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
         Box::pin(async move {
-            let devs = self.refresh_hid_and_msd();
+            let (devs, _) = self.refresh_hid_and_msd();
             let Some(lun_dir) = devs.msd_lun_dir else {
                 return Err(KvmError::new(
                     KVM_ERROR_MSD_UNAVAILABLE_NON_OTG,

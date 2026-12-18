@@ -285,6 +285,10 @@ export const KVM_ERROR = {
   ATX_UNAVAILABLE: 'atx_unavailable',
   HID_UNAVAILABLE: 'hid_unavailable',
   STREAMER_UNAVAILABLE: 'streamer_unavailable',
+  NO_SIGNAL: 'no_signal',
+  CAPTURE_DEVICE_NOT_FOUND: 'capture_device_not_found',
+  BACKEND_UNREACHABLE: 'backend_unreachable',
+  WEBRTC_SESSION_REQUIRED: 'webrtc_session_required',
   FRAME_TOO_LARGE: 'frame_too_large',
   TIMEOUT: 'timeout',
   HTTP_ERROR: 'http_error',
@@ -292,6 +296,52 @@ export const KVM_ERROR = {
 } as const;
 
 export type KvmErrorCode = typeof KVM_ERROR[keyof typeof KVM_ERROR];
+
+export const KVM_DIAG_STATUS = {
+  OK: 'ok',
+  WARNING: 'warning',
+  ERROR: 'error',
+  UNAVAILABLE: 'unavailable',
+} as const;
+
+export type KvmDiagStatus = typeof KVM_DIAG_STATUS[keyof typeof KVM_DIAG_STATUS];
+
+export const KVM_DIAG_HINT = {
+  NO_SIGNAL_EDID: 'no_signal_edid',
+  WRONG_PORT_OR_NO_CAPTURE: 'wrong_port_or_no_capture',
+  NON_OTG_MSD: 'non_otg_msd',
+  CH9329_SERIAL_HID: 'ch9329_serial_hid',
+  HID_DEVICE_MISSING: 'hid_device_missing',
+  ATX_UNAVAILABLE: 'atx_unavailable',
+  AUTH_FAILED: 'auth_failed',
+  BACKEND_UNREACHABLE: 'backend_unreachable',
+  WEBRTC_SESSION_REQUIRED: 'webrtc_session_required',
+  CONSTRAINED_ENCODER: 'constrained_encoder',
+} as const;
+
+export type KvmDiagHint = typeof KVM_DIAG_HINT[keyof typeof KVM_DIAG_HINT];
+
+export const KVM_DIAG_LIMITS = {
+  MAX_MODE_CHARS: 64,
+  MAX_DETAIL_CHARS: 256,
+  MAX_HINTS: 16,
+} as const;
+
+export interface KvmSubsystemDiagnostic {
+  status: KvmDiagStatus;
+  mode?: string;
+  code?: KvmErrorCode;
+  detail?: string;
+}
+
+export interface KvmDiagnostics {
+  video?: KvmSubsystemDiagnostic;
+  hid?: KvmSubsystemDiagnostic;
+  msd?: KvmSubsystemDiagnostic;
+  atx?: KvmSubsystemDiagnostic;
+  backend?: KvmSubsystemDiagnostic;
+  hints?: KvmDiagHint[];
+}
 
 export function isKvmNamespaceType(value: unknown): value is string {
   return typeof value === 'string' && value.startsWith(`${KVM_PROTOCOL_NAMESPACE}.`);
@@ -413,6 +463,7 @@ export interface KvmStateMessage {
   codec?: KvmVideoCodec;
   encoder?: KvmEncoderBackend;
   performanceTier?: KvmPerformanceTier;
+  diagnostics?: KvmDiagnostics;
   error?: KvmErrorCode;
   message?: string;
 }
@@ -543,6 +594,8 @@ const VALID_ENCODER_BACKENDS = new Set<string>(KVM_ENCODER_BACKENDS);
 const VALID_PERFORMANCE_TIERS = new Set<string>(KVM_PERFORMANCE_TIERS);
 const VALID_STREAM_STATES = new Set<string>(Object.values(KVM_STREAM_STATE));
 const VALID_ERRORS = new Set<string>(Object.values(KVM_ERROR));
+const VALID_DIAG_STATUSES = new Set<string>(Object.values(KVM_DIAG_STATUS));
+const VALID_DIAG_HINTS = new Set<string>(Object.values(KVM_DIAG_HINT));
 const VALID_MOUSE_BUTTONS = new Set<string>(Object.values(KVM_MOUSE_BUTTON));
 const VALID_INPUT_STATES = new Set<string>(Object.values(KVM_INPUT_STATE));
 const VALID_HID_EVENTS = new Set<string>(Object.values(KVM_HID_EVENT));
@@ -581,6 +634,54 @@ function isNonEmptyBoundedString(value: unknown, maxLen: number): value is strin
 
 function isOptionalRequestId(value: unknown): value is string | undefined {
   return value === undefined || isNonEmptyBoundedString(value, KVM_LIMITS.MAX_REQUEST_ID_CHARS);
+}
+
+function validateSubsystemDiagnostic(raw: unknown): KvmValidationResult<KvmSubsystemDiagnostic> {
+  if (!isRecord(raw)) return { ok: false, error: 'invalid_diagnostics' };
+  if (typeof raw.status !== 'string' || !VALID_DIAG_STATUSES.has(raw.status)) {
+    return { ok: false, error: 'invalid_diagnostics' };
+  }
+  if (raw.mode !== undefined && (typeof raw.mode !== 'string' || raw.mode.length > KVM_DIAG_LIMITS.MAX_MODE_CHARS)) {
+    return { ok: false, error: 'invalid_diagnostics' };
+  }
+  if (raw.code !== undefined && (typeof raw.code !== 'string' || !VALID_ERRORS.has(raw.code))) {
+    return { ok: false, error: 'invalid_diagnostics' };
+  }
+  if (raw.detail !== undefined && (typeof raw.detail !== 'string' || raw.detail.length > KVM_DIAG_LIMITS.MAX_DETAIL_CHARS)) {
+    return { ok: false, error: 'invalid_diagnostics' };
+  }
+  return {
+    ok: true,
+    value: {
+      status: raw.status as KvmDiagStatus,
+      ...(raw.mode !== undefined ? { mode: raw.mode } : {}),
+      ...(raw.code !== undefined ? { code: raw.code as KvmErrorCode } : {}),
+      ...(raw.detail !== undefined ? { detail: raw.detail } : {}),
+    },
+  };
+}
+
+export function validateKvmDiagnostics(raw: unknown): KvmValidationResult<KvmDiagnostics> {
+  if (!isRecord(raw)) return { ok: false, error: 'invalid_diagnostics' };
+  const out: KvmDiagnostics = {};
+  for (const key of ['video', 'hid', 'msd', 'atx', 'backend'] as const) {
+    if (raw[key] !== undefined) {
+      const checked = validateSubsystemDiagnostic(raw[key]);
+      if (!checked.ok) return checked;
+      out[key] = checked.value;
+    }
+  }
+  if (raw.hints !== undefined) {
+    if (
+      !Array.isArray(raw.hints)
+      || raw.hints.length > KVM_DIAG_LIMITS.MAX_HINTS
+      || !raw.hints.every((h) => typeof h === 'string' && VALID_DIAG_HINTS.has(h))
+    ) {
+      return { ok: false, error: 'invalid_diagnostics' };
+    }
+    out.hints = [...new Set(raw.hints as KvmDiagHint[])];
+  }
+  return { ok: true, value: out };
 }
 
 export function isKvmCapability(value: unknown): value is KvmCapability {
@@ -997,6 +1098,12 @@ export function validateKvmOutboundMessage(
       if (raw.performanceTier !== undefined && !isKvmPerformanceTier(raw.performanceTier)) {
         return { ok: false, error: 'invalid_performanceTier' };
       }
+      let diagnostics: KvmDiagnostics | undefined;
+      if (raw.diagnostics !== undefined) {
+        const diagCheck = validateKvmDiagnostics(raw.diagnostics);
+        if (!diagCheck.ok) return diagCheck;
+        diagnostics = diagCheck.value;
+      }
       if (raw.error !== undefined && (typeof raw.error !== 'string' || !VALID_ERRORS.has(raw.error))) {
         return { ok: false, error: 'invalid_error' };
       }
@@ -1021,6 +1128,7 @@ export function validateKvmOutboundMessage(
           ...(raw.codec !== undefined ? { codec: raw.codec } : {}),
           ...(raw.encoder !== undefined ? { encoder: raw.encoder } : {}),
           ...(raw.performanceTier !== undefined ? { performanceTier: raw.performanceTier } : {}),
+          ...(diagnostics !== undefined ? { diagnostics } : {}),
           ...(raw.error !== undefined ? { error: raw.error as KvmErrorCode } : {}),
           ...(raw.message !== undefined ? { message: raw.message } : {}),
         },

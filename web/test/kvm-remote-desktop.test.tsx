@@ -9,6 +9,8 @@ import {
   KVM_ATX_ACTION,
   KVM_BACKEND,
   KVM_CAPABILITY,
+  KVM_DIAG_HINT,
+  KVM_DIAG_STATUS,
   KVM_ENCODER_BACKEND,
   KVM_ERROR,
   KVM_FRAME_MIME_TYPE,
@@ -1604,5 +1606,116 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
     expect(client.current().activeCodec).toBe(KVM_VIDEO_CODEC.MJPEG);
 
     client.dispose();
+  });
+
+  it('renders collapsible diagnostics drawer with backend, tier, encoding path, subsystem states, hints, and old-node fallback', async () => {
+    const sockets: FakeWebSocket[] = [];
+    const fetchTicket = vi.fn(async () => 'diag-ticket');
+    const machine: ControlledMachineRecord = {
+      serverId: 'kvm-diag-node',
+      displayName: 'Lab KVM',
+      platform: 'linux',
+      online: true,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+    };
+
+    const { getByTestId, queryByTestId } = render(h(KvmRemoteDesktopView, {
+      machine,
+      standalone: true,
+      onClose: vi.fn(),
+      clientFactory: (deps) => new KvmRemoteDesktopClient({
+        ...deps,
+        fetchTicket,
+        createSocket: (url) => {
+          const ws = new FakeWebSocket(url);
+          sockets.push(ws);
+          return ws as unknown as WebSocket;
+        },
+      }),
+    }));
+
+    await waitFor(() => expect(sockets.length).toBe(1));
+    sockets[0]!.triggerOpen();
+
+    // Case 1: older node omitting diagnostics -> graceful fallback hints & unavailable badges
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      backend: KVM_BACKEND.KVMD,
+      codec: KVM_VIDEO_CODEC.MJPEG,
+      encoder: KVM_ENCODER_BACKEND.MJPEG_PASSTHROUGH,
+      performanceTier: KVM_PERFORMANCE_TIER.STANDARD,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+      width: 1280,
+      height: 720,
+      fps: 15,
+    });
+
+    expect(queryByTestId('kvm-diag-panel')).toBeNull();
+    fireEvent.click(getByTestId('kvm-diag-toggle'));
+    const fallbackPanel = await waitFor(() => getByTestId('kvm-diag-panel'));
+    expect(fallbackPanel.textContent).toContain('kvm.backend_kvmd');
+    expect(fallbackPanel.textContent).toContain('kvm.tier_standard');
+    expect(fallbackPanel.textContent).toContain('kvm.encoder_mjpeg_passthrough');
+    expect(fallbackPanel.textContent).toContain('kvm.diag_hint_non_otg_msd');
+    expect(fallbackPanel.textContent).toContain('kvm.diag_hint_atx_unavailable');
+
+    // Case 2: structured diagnostics from JetKVM / V4L2+CH9329 node
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      backend: KVM_BACKEND.V4L2_HID,
+      codec: KVM_VIDEO_CODEC.MJPEG,
+      encoder: KVM_ENCODER_BACKEND.MJPEG_PASSTHROUGH,
+      performanceTier: KVM_PERFORMANCE_TIER.CONSTRAINED,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+      diagnostics: {
+        video: {
+          status: KVM_DIAG_STATUS.WARNING,
+          mode: 'v4l2_mjpeg',
+          code: KVM_ERROR.NO_SIGNAL,
+        },
+        hid: {
+          status: KVM_DIAG_STATUS.OK,
+          mode: 'ch9329',
+          detail: '/dev/ttyUSB0',
+        },
+        msd: {
+          status: KVM_DIAG_STATUS.UNAVAILABLE,
+          mode: 'non_otg',
+          code: KVM_ERROR.MSD_UNAVAILABLE_NON_OTG,
+        },
+        atx: {
+          status: KVM_DIAG_STATUS.UNAVAILABLE,
+          code: KVM_ERROR.ATX_UNAVAILABLE,
+        },
+        backend: {
+          status: KVM_DIAG_STATUS.OK,
+          mode: KVM_BACKEND.V4L2_HID,
+        },
+        hints: [
+          KVM_DIAG_HINT.NO_SIGNAL_EDID,
+          KVM_DIAG_HINT.CH9329_SERIAL_HID,
+          KVM_DIAG_HINT.NON_OTG_MSD,
+          KVM_DIAG_HINT.CONSTRAINED_ENCODER,
+        ],
+      },
+    });
+
+    await waitFor(() => {
+      const panel = getByTestId('kvm-diag-panel');
+      expect(panel.textContent).toContain('kvm.backend_v4l2_hid');
+      expect(panel.textContent).toContain('kvm.tier_constrained');
+      expect(panel.textContent).toContain('ch9329');
+      expect(panel.textContent).toContain('/dev/ttyUSB0');
+      expect(panel.textContent).toContain('kvm.err_no_signal');
+      expect(panel.textContent).toContain('kvm.diag_hint_no_signal_edid');
+      expect(panel.textContent).toContain('kvm.diag_hint_ch9329_serial_hid');
+      expect(panel.textContent).toContain('kvm.diag_hint_constrained_encoder');
+    });
+
+    // Toggle closes panel
+    fireEvent.click(getByTestId('kvm-diag-toggle'));
+    expect(queryByTestId('kvm-diag-panel')).toBeNull();
   });
 });

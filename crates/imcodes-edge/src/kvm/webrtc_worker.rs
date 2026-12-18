@@ -1748,6 +1748,7 @@ mod tests {
                     msd_non_otg: false,
                     atx: true,
                     diagnostic_error: None,
+                    diagnostics: None,
                 }
             })
         }

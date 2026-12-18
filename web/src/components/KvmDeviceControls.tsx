@@ -132,6 +132,34 @@ export function parseKvmAtxState(raw: unknown): ParsedAtxState {
   };
 }
 
+export function formatKvmErrorMessage(
+  errorCode: string | null | undefined,
+  fallbackMessage: string | null | undefined,
+  defaultKey: string,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string {
+  switch (errorCode) {
+    case KVM_ERROR.MSD_UNAVAILABLE_NON_OTG:
+      return t('kvm.msd_non_otg_hint');
+    case KVM_ERROR.AUTH_FAILED:
+      return t('kvm.err_auth_failed');
+    case KVM_ERROR.BACKEND_UNREACHABLE:
+      return t('kvm.err_backend_unreachable');
+    case KVM_ERROR.WEBRTC_SESSION_REQUIRED:
+      return t('kvm.err_webrtc_session_required');
+    case KVM_ERROR.CAPTURE_DEVICE_NOT_FOUND:
+      return t('kvm.err_capture_device_not_found');
+    case KVM_ERROR.NO_SIGNAL:
+      return t('kvm.err_no_signal');
+    case KVM_ERROR.ATX_UNAVAILABLE:
+      return t('kvm.atx_unavailable_hint');
+    case KVM_ERROR.HID_UNAVAILABLE:
+      return t('kvm.err_hid_unavailable');
+    default:
+      return fallbackMessage ?? errorCode ?? t(defaultKey);
+  }
+}
+
 export interface KvmMsdActionParams {
   action: KvmMsdAction;
   image?: string;
@@ -253,9 +281,7 @@ export function useKvmDeviceControls({
         setMsdState(parseKvmMsdState(res.result));
       } else {
         setMsdErrorCode(res.error ?? null);
-        setMsdError(res.error === KVM_ERROR.MSD_UNAVAILABLE_NON_OTG
-          ? t('kvm.msd_non_otg_hint')
-          : (res.message ?? res.error ?? t('kvm.msd_failed')));
+        setMsdError(formatKvmErrorMessage(res.error, res.message, 'kvm.msd_failed', t));
       }
     } catch (err) {
       if (
@@ -305,9 +331,7 @@ export function useKvmDeviceControls({
         await refreshMsd();
       } else {
         setMsdErrorCode(res.error ?? null);
-        setMsdError(res.error === KVM_ERROR.MSD_UNAVAILABLE_NON_OTG
-          ? t('kvm.msd_non_otg_hint')
-          : (res.message ?? res.error ?? t('kvm.msd_failed')));
+        setMsdError(formatKvmErrorMessage(res.error, res.message, 'kvm.msd_failed', t));
       }
     } catch (err) {
       if (
@@ -345,7 +369,7 @@ export function useKvmDeviceControls({
         return;
       }
       if (res.ok) setAtxState(parseKvmAtxState(res.result));
-      else setAtxError(res.message ?? res.error ?? t('kvm.atx_failed'));
+      else setAtxError(formatKvmErrorMessage(res.error, res.message, 'kvm.atx_failed', t));
     } catch (err) {
       if (
         atxOpSeqRef.current === opSeq
@@ -386,7 +410,7 @@ export function useKvmDeviceControls({
         onToast?.(t(`kvm.atx_done_${action}`));
         await refreshAtx();
       } else {
-        setAtxError(res.message ?? res.error ?? t('kvm.atx_failed'));
+        setAtxError(formatKvmErrorMessage(res.error, res.message, 'kvm.atx_failed', t));
       }
     } catch (err) {
       if (

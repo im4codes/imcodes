@@ -1,20 +1,27 @@
+use super::jetkvm_driver::JetKvmDriver;
 use super::kvmd_driver::KvmdCompatDriver;
+use super::nanokvm_driver::NanoKvmDriver;
 use super::v4l2_hid_driver::{AutoKvmDriver, V4l2HidDriver};
 use super::{
-    KvmError, KVM_BACKEND_AUTO, KVM_BACKEND_BLIKVM, KVM_BACKEND_CUSTOM, KVM_BACKEND_JETKVM,
-    KVM_BACKEND_KVMD, KVM_BACKEND_NANOKVM, KVM_BACKEND_ONEKVM, KVM_BACKEND_PIKVM,
-    KVM_BACKEND_V4L2_HID, KVM_CAPABILITY_AIKVM, KVM_CAPABILITY_ATX, KVM_CAPABILITY_HID,
-    KVM_CAPABILITY_MSD, KVM_CAPABILITY_VIDEO_H264, KVM_CAPABILITY_VIDEO_MJPEG,
-    KVM_ERROR_DRIVER_NOT_IMPLEMENTED, KVM_ERROR_INVALID_URL, KVM_ERROR_INVALID_URL_SCHEME,
-    KVM_ERROR_SSRF_BLOCKED,
+    truncate_utf16_units, KvmError, KVM_BACKEND_AUTO, KVM_BACKEND_BLIKVM, KVM_BACKEND_CUSTOM,
+    KVM_BACKEND_JETKVM, KVM_BACKEND_KVMD, KVM_BACKEND_NANOKVM, KVM_BACKEND_ONEKVM,
+    KVM_BACKEND_PIKVM, KVM_BACKEND_V4L2_HID, KVM_CAPABILITY_AIKVM, KVM_CAPABILITY_ATX,
+    KVM_CAPABILITY_HID, KVM_CAPABILITY_MSD, KVM_CAPABILITY_VIDEO_H264,
+    KVM_CAPABILITY_VIDEO_MJPEG, KVM_DIAG_LIMIT_MAX_DETAIL_CHARS, KVM_DIAG_LIMIT_MAX_HINTS,
+    KVM_DIAG_LIMIT_MAX_MODE_CHARS, KVM_ERROR_AUTH_FAILED, KVM_ERROR_BACKEND_UNREACHABLE,
+    KVM_ERROR_DRIVER_NOT_IMPLEMENTED, KVM_ERROR_HTTP_ERROR, KVM_ERROR_INVALID_URL,
+    KVM_ERROR_INVALID_URL_SCHEME, KVM_ERROR_SSRF_BLOCKED, KVM_ERROR_TIMEOUT,
 };
 use futures_util::future::BoxFuture;
+use reqwest::redirect::Policy;
+use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use std::fmt;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
@@ -32,6 +39,10 @@ pub struct KvmFileConfig {
     pub username: Option<String>,
     #[serde(alias = "passwd")]
     pub password: Option<String>,
+    #[serde(alias = "token")]
+    pub auth_token: Option<String>,
+    #[serde(alias = "cookie")]
+    pub auth_cookie: Option<String>,
     #[serde(default, alias = "insecureTls")]
     pub allow_insecure_tls: bool,
     #[serde(default)]
@@ -49,6 +60,8 @@ pub struct KvmFileConfig {
     pub auto_create_gadget: bool,
     pub ui_serial_dev: Option<String>,
     pub enable_ui_serial: Option<bool>,
+    pub hid_serial_device: Option<String>,
+    pub hid_serial_baud: Option<u32>,
     pub atx_power_gpio: Option<String>,
     pub atx_reset_gpio: Option<String>,
     pub atx_power_led: Option<String>,
@@ -61,6 +74,8 @@ pub struct KvmConfig {
     pub explicit_url: Option<String>,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub auth_token: Option<String>,
+    pub auth_cookie: Option<String>,
     pub allow_insecure_tls: bool,
     pub allow_non_loopback: bool,
     pub allowed_hosts: Vec<String>,
@@ -73,6 +88,8 @@ pub struct KvmConfig {
     pub auto_create_gadget: bool,
     pub ui_serial_dev: Option<String>,
     pub enable_ui_serial: bool,
+    pub hid_serial_device: Option<String>,
+    pub hid_serial_baud: Option<u32>,
     pub atx_power_gpio: Option<String>,
     pub atx_reset_gpio: Option<String>,
     pub atx_power_led: Option<String>,
@@ -86,6 +103,8 @@ impl Default for KvmConfig {
             explicit_url: None,
             username: None,
             password: None,
+            auth_token: None,
+            auth_cookie: None,
             allow_insecure_tls: false,
             allow_non_loopback: false,
             allowed_hosts: Vec::new(),
@@ -98,6 +117,8 @@ impl Default for KvmConfig {
             auto_create_gadget: false,
             ui_serial_dev: None,
             enable_ui_serial: true,
+            hid_serial_device: None,
+            hid_serial_baud: None,
             atx_power_gpio: None,
             atx_reset_gpio: None,
             atx_power_led: None,
@@ -113,6 +134,8 @@ impl fmt::Debug for KvmConfig {
             .field("explicit_url", &self.explicit_url)
             .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
+            .field("auth_cookie", &self.auth_cookie.as_ref().map(|_| "[REDACTED]"))
             .field("allow_insecure_tls", &self.allow_insecure_tls)
             .field("allow_non_loopback", &self.allow_non_loopback)
             .field("allowed_hosts", &self.allowed_hosts)
@@ -190,6 +213,12 @@ impl KvmConfig {
                     if let Some(p) = parsed.password.filter(|s| !s.is_empty()) {
                         cfg.password = Some(p);
                     }
+                    if let Some(t) = parsed.auth_token.filter(|s| !s.trim().is_empty()) {
+                        cfg.auth_token = Some(t.trim().to_string());
+                    }
+                    if let Some(c) = parsed.auth_cookie.filter(|s| !s.trim().is_empty()) {
+                        cfg.auth_cookie = Some(c.trim().to_string());
+                    }
                     cfg.allow_insecure_tls = parsed.allow_insecure_tls;
                     cfg.allow_non_loopback = parsed.allow_non_loopback;
                     cfg.allowed_hosts = parsed
@@ -243,6 +272,16 @@ impl KvmConfig {
                     if let Some(eus) = parsed.enable_ui_serial {
                         cfg.enable_ui_serial = eus;
                     }
+                    if let Some(hsd) = parsed
+                        .hid_serial_device
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        cfg.hid_serial_device = Some(hsd);
+                    }
+                    if let Some(baud) = parsed.hid_serial_baud {
+                        cfg.hid_serial_baud = Some(baud);
+                    }
                     cfg.atx_power_gpio = parsed.atx_power_gpio.filter(|s| !s.trim().is_empty());
                     cfg.atx_reset_gpio = parsed.atx_reset_gpio.filter(|s| !s.trim().is_empty());
                     cfg.atx_power_led = parsed.atx_power_led.filter(|s| !s.trim().is_empty());
@@ -266,6 +305,12 @@ impl KvmConfig {
             "IMCODES_ONEKVM_PASSWORD",
         ]) {
             cfg.password = Some(p);
+        }
+        if let Some(t) = read_first_env(&["IMCODES_KVM_TOKEN", "IMCODES_KVM_AUTH_TOKEN"]) {
+            cfg.auth_token = Some(t);
+        }
+        if let Some(c) = read_first_env(&["IMCODES_KVM_COOKIE", "IMCODES_KVM_AUTH_COOKIE"]) {
+            cfg.auth_cookie = Some(c);
         }
         if let Some(b) = parse_env_bool(read_first_env(&[
             "IMCODES_KVM_INSECURE_TLS",
@@ -319,6 +364,14 @@ impl KvmConfig {
         }
         if let Some(eus) = parse_env_bool(read_first_env(&["IMCODES_KVM_ENABLE_UI_SERIAL"])) {
             cfg.enable_ui_serial = eus;
+        }
+        if let Some(hsd) = read_first_env(&[super::ch9329::ENV_KVM_HID_SERIAL_DEV]) {
+            cfg.hid_serial_device = Some(hsd);
+        }
+        if let Some(baud) = read_first_env(&[super::ch9329::ENV_KVM_HID_SERIAL_BAUD])
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            cfg.hid_serial_baud = Some(baud);
         }
         if let Some(p) = read_first_env(&["IMCODES_KVM_ATX_POWER_GPIO"]) {
             cfg.atx_power_gpio = Some(p);
@@ -394,6 +447,169 @@ pub fn validate_kvm_endpoint_url(
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KvmSubsystemDiagnostic {
+    pub status: String,
+    pub mode: Option<String>,
+    pub code: Option<String>,
+    pub detail: Option<String>,
+}
+
+impl KvmSubsystemDiagnostic {
+    pub fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("status".to_string(), json!(self.status));
+        if let Some(ref mode) = self.mode {
+            let t = truncate_utf16_units(mode.trim(), KVM_DIAG_LIMIT_MAX_MODE_CHARS);
+            if !t.is_empty() {
+                obj.insert("mode".to_string(), json!(t));
+            }
+        }
+        if let Some(ref code) = self.code {
+            let t = code.trim();
+            if !t.is_empty() {
+                obj.insert("code".to_string(), json!(t));
+            }
+        }
+        if let Some(ref detail) = self.detail {
+            let t = truncate_utf16_units(detail.trim(), KVM_DIAG_LIMIT_MAX_DETAIL_CHARS);
+            if !t.is_empty() {
+                obj.insert("detail".to_string(), json!(t));
+            }
+        }
+        Value::Object(obj)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KvmDiagnostics {
+    pub video: Option<KvmSubsystemDiagnostic>,
+    pub hid: Option<KvmSubsystemDiagnostic>,
+    pub msd: Option<KvmSubsystemDiagnostic>,
+    pub atx: Option<KvmSubsystemDiagnostic>,
+    pub backend: Option<KvmSubsystemDiagnostic>,
+    pub hints: Vec<String>,
+}
+
+impl KvmDiagnostics {
+    pub fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        if let Some(ref v) = self.video {
+            obj.insert("video".to_string(), v.to_json());
+        }
+        if let Some(ref h) = self.hid {
+            obj.insert("hid".to_string(), h.to_json());
+        }
+        if let Some(ref m) = self.msd {
+            obj.insert("msd".to_string(), m.to_json());
+        }
+        if let Some(ref a) = self.atx {
+            obj.insert("atx".to_string(), a.to_json());
+        }
+        if let Some(ref b) = self.backend {
+            obj.insert("backend".to_string(), b.to_json());
+        }
+        if !self.hints.is_empty() {
+            let capped: Vec<String> = self
+                .hints
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(KVM_DIAG_LIMIT_MAX_HINTS)
+                .collect();
+            if !capped.is_empty() {
+                obj.insert("hints".to_string(), json!(capped));
+            }
+        }
+        Value::Object(obj)
+    }
+}
+
+pub(crate) fn build_kvm_http_client(
+    allow_insecure_tls: bool,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Client {
+    Client::builder()
+        .redirect(Policy::none())
+        .danger_accept_invalid_certs(allow_insecure_tls)
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+pub(crate) fn map_kvm_http_connect_error(err: &reqwest::Error, context: &str) -> KvmError {
+    if err.is_timeout() {
+        KvmError::new(KVM_ERROR_TIMEOUT, format!("{context} timed out: {err}"))
+    } else if err.is_connect() {
+        KvmError::new(
+            KVM_ERROR_BACKEND_UNREACHABLE,
+            format!("{context} unreachable: {err}"),
+        )
+    } else {
+        KvmError::new(KVM_ERROR_HTTP_ERROR, format!("{context} failed: {err}"))
+    }
+}
+
+pub(crate) fn map_kvm_http_status_error(
+    status: StatusCode,
+    detail: &str,
+    context: &str,
+) -> KvmError {
+    let suffix = if detail.trim().is_empty() {
+        String::new()
+    } else {
+        format!(": {}", detail.trim())
+    };
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        KvmError::new(
+            KVM_ERROR_AUTH_FAILED,
+            format!("{context} authentication failed (HTTP {}){suffix}", status.as_u16()),
+        )
+    } else {
+        KvmError::new(
+            KVM_ERROR_HTTP_ERROR,
+            format!("{context} HTTP {}{suffix}", status.as_u16()),
+        )
+    }
+}
+
+pub(crate) async fn read_bounded_json(
+    mut resp: Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<Value, KvmError> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(KvmError::new(
+                KVM_ERROR_HTTP_ERROR,
+                format!("{context} response exceeds {max_bytes} byte limit"),
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| map_kvm_http_connect_error(&e, context))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(KvmError::new(
+                KVM_ERROR_HTTP_ERROR,
+                format!("{context} response exceeds {max_bytes} byte limit"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| {
+        KvmError::new(
+            KVM_ERROR_HTTP_ERROR,
+            format!("{context} returned invalid JSON: {e}"),
+        )
+    })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KvmProbeResult {
     pub available: bool,
     pub backend: Option<String>,
@@ -404,6 +620,7 @@ pub struct KvmProbeResult {
     pub msd_non_otg: bool,
     pub atx: bool,
     pub diagnostic_error: Option<KvmError>,
+    pub diagnostics: Option<KvmDiagnostics>,
 }
 
 impl KvmProbeResult {
@@ -579,9 +796,9 @@ pub fn create_kvm_driver(config: KvmConfig) -> Arc<dyn KvmDriver> {
             Arc::new(KvmdCompatDriver::new(config))
         }
         KVM_BACKEND_V4L2_HID => Arc::new(V4l2HidDriver::new(config)),
-        other @ (KVM_BACKEND_JETKVM | KVM_BACKEND_NANOKVM | KVM_BACKEND_CUSTOM) => {
-            Arc::new(UnimplementedKvmDriver::new(other))
-        }
+        KVM_BACKEND_NANOKVM => Arc::new(NanoKvmDriver::new(config)),
+        KVM_BACKEND_JETKVM => Arc::new(JetKvmDriver::new(config)),
+        KVM_BACKEND_CUSTOM => Arc::new(UnimplementedKvmDriver::new(KVM_BACKEND_CUSTOM)),
         unknown => Arc::new(UnimplementedKvmDriver::new(unknown)),
     }
 }

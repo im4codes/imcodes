@@ -13363,6 +13363,66 @@ html[data-theme="light"] .kvm-telemetry-pill.is-constrained {
   color: #92400e;
 }
 
+html[data-theme="light"] .kvm-diag-toggle.is-active {
+  background: rgba(2, 132, 199, 0.14);
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .kvm-diag-toggle.has-alert {
+  border-color: rgba(180, 83, 9, 0.45);
+  color: #92400e;
+}
+
+html[data-theme="light"] .kvm-diag-panel {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #1e293b;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .kvm-diag-row {
+  background: rgba(241, 245, 249, 0.92);
+}
+
+html[data-theme="light"] .kvm-diag-name {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .kvm-diag-status.is-ok {
+  background: #dcfce7;
+  border-color: rgba(21, 128, 61, 0.3);
+  color: #166534;
+}
+
+html[data-theme="light"] .kvm-diag-status.is-warning {
+  background: #fef3c7;
+  border-color: rgba(180, 83, 9, 0.35);
+  color: #92400e;
+}
+
+html[data-theme="light"] .kvm-diag-status.is-error {
+  background: #fee2e2;
+  border-color: rgba(185, 28, 28, 0.35);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .kvm-diag-status.is-unavailable {
+  background: #e2e8f0;
+  border-color: rgba(71, 85, 105, 0.25);
+  color: #334155;
+}
+
+html[data-theme="light"] .kvm-diag-mode,
+html[data-theme="light"] .kvm-diag-detail,
+html[data-theme="light"] .kvm-diag-code {
+  color: #475569;
+}
+
+html[data-theme="light"] .kvm-diag-hints {
+  color: #92400e;
+}
+
 html[data-theme="light"] .kvm-msd-trigger.is-active,
 html[data-theme="light"] .kvm-atx-trigger.is-active {
   background: rgba(2, 132, 199, 0.14);

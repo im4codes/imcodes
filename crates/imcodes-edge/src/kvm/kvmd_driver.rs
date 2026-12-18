@@ -590,7 +590,7 @@ impl KvmdCompatDriver {
         Ok(parsed.unwrap_or(Value::Null))
     }
 
-    async fn read_bounded_jpeg_response(mut resp: Response) -> Result<KvmCapturedFrame, KvmError> {
+    pub(crate) async fn read_bounded_jpeg_response(mut resp: Response) -> Result<KvmCapturedFrame, KvmError> {
         if let Some(len) = resp.content_length() {
             if len as usize > KVM_LIMIT_MAX_FRAME_BYTES {
                 return Err(KvmError::new(

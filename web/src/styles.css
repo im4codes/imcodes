@@ -22386,6 +22386,108 @@ button.quick-agent-delegation-preset.active {
   color: #fcd34d;
 }
 
+.kvm-diag-toggle.is-active {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+}
+
+.kvm-diag-toggle.has-alert {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+
+.kvm-diag-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 10px 12px;
+  max-width: min(760px, calc(100vw - 24px));
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  color: #e2e8f0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.kvm-diag-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.kvm-diag-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 6px 10px;
+}
+
+.kvm-diag-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: rgba(30, 41, 59, 0.72);
+}
+
+.kvm-diag-name {
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.kvm-diag-status {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid transparent;
+}
+
+.kvm-diag-status.is-ok {
+  background: rgba(34, 197, 94, 0.16);
+  border-color: rgba(34, 197, 94, 0.4);
+  color: #86efac;
+}
+
+.kvm-diag-status.is-warning {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: #fde68a;
+}
+
+.kvm-diag-status.is-error {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.kvm-diag-status.is-unavailable {
+  background: rgba(148, 163, 184, 0.16);
+  border-color: rgba(148, 163, 184, 0.35);
+  color: #cbd5e1;
+}
+
+.kvm-diag-mode,
+.kvm-diag-detail,
+.kvm-diag-code {
+  font-size: 11px;
+  color: #cbd5e1;
+  word-break: break-word;
+}
+
+.kvm-diag-hints {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: #fcd34d;
+}
+
 .kvm-msd-trigger.is-active,
 .kvm-atx-trigger.is-active {
   background: rgba(56, 189, 248, 0.2);

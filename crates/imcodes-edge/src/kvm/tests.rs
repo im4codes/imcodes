@@ -349,11 +349,19 @@ fn ssrf_and_driver_registry_enforce_loopback_and_unimplemented_bounds() {
     let mut jet_cfg = KvmConfig::with_explicit_url("http://127.0.0.1:8080");
     jet_cfg.driver = KVM_BACKEND_JETKVM.to_string();
     let jet = create_kvm_driver(jet_cfg);
-    assert_eq!(jet.driver_id(), "unimplemented");
+    assert_eq!(jet.driver_id(), KVM_BACKEND_JETKVM);
 
     let mut nano_cfg = KvmConfig::with_explicit_url("http://127.0.0.1:8080");
     nano_cfg.driver = KVM_BACKEND_NANOKVM.to_string();
-    assert_eq!(create_kvm_driver(nano_cfg).driver_id(), "unimplemented");
+    assert_eq!(create_kvm_driver(nano_cfg).driver_id(), KVM_BACKEND_NANOKVM);
+
+    let mut custom_cfg = KvmConfig::with_explicit_url("http://127.0.0.1:8080");
+    custom_cfg.driver = KVM_BACKEND_CUSTOM.to_string();
+    assert_eq!(create_kvm_driver(custom_cfg).driver_id(), "unimplemented");
+
+    let mut unknown_cfg = KvmConfig::with_explicit_url("http://127.0.0.1:8080");
+    unknown_cfg.driver = "unknown_vendor".to_string();
+    assert_eq!(create_kvm_driver(unknown_cfg).driver_id(), "unimplemented");
 }
 
 #[test]
@@ -429,14 +437,14 @@ fn hid_and_msd_validators_cover_coordinate_scaling_keys_and_path_safety() {
 #[tokio::test]
 async fn unimplemented_driver_returns_driver_not_implemented_and_no_capabilities() {
     let mut cfg = KvmConfig::with_explicit_url("http://127.0.0.1:8080");
-    cfg.driver = KVM_BACKEND_JETKVM.to_string();
+    cfg.driver = KVM_BACKEND_CUSTOM.to_string();
     let plugin = KvmPlugin::from_config(cfg);
     let probed = plugin.probe_capabilities().await;
     assert!(!probed.available);
     assert!(plugin.capabilities().is_empty());
 
     let driver = create_kvm_driver(KvmConfig {
-        driver: KVM_BACKEND_NANOKVM.to_string(),
+        driver: KVM_BACKEND_CUSTOM.to_string(),
         ..KvmConfig::with_explicit_url("http://127.0.0.1:8080")
     });
     assert_eq!(
@@ -1028,7 +1036,7 @@ async fn dynamic_reprobe_updates_msd_on_same_connection_and_unimplemented_surfac
 
     // 3. Unimplemented driver diagnostics propagate through ALL plugin WS + OCU entrypoints
     let mut jet_cfg = KvmConfig::with_explicit_url("http://127.0.0.1:8080");
-    jet_cfg.driver = KVM_BACKEND_JETKVM.to_string();
+    jet_cfg.driver = KVM_BACKEND_CUSTOM.to_string();
     let jet_plugin = Arc::new(KvmPlugin::from_config(jet_cfg));
 
     let (jtx, mut jrx) = mpsc::unbounded_channel::<Value>();
@@ -2505,9 +2513,9 @@ async fn round3_unconfigured_desktop_ocu_does_not_bypass_to_kvm_not_configured()
     let msd_res = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
     assert!(msd_res["error"].as_str().unwrap_or("").contains(KVM_ERROR_KVM_NOT_CONFIGURED));
 
-    // Explicit unimplemented driver (driver="jetkvm") STILL surfaces driver_not_implemented on OCU too
+    // Explicit unimplemented driver (driver="custom") STILL surfaces driver_not_implemented on OCU too
     let jet_plugin = Arc::new(KvmPlugin::from_config(KvmConfig {
-        driver: KVM_BACKEND_JETKVM.to_string(),
+        driver: KVM_BACKEND_CUSTOM.to_string(),
         ..KvmConfig::load(None)
     }));
     assert!(!jet_plugin.probe_capabilities().await.available);
@@ -12654,5 +12662,100 @@ async fn kvm_plugin_routes_accessibility_tree_via_ui_bridge_and_guards_action_ba
             .contains("imcodes-aikvm-bridge"),
         "{err_res:?}"
     );
+}
+
+#[tokio::test]
+async fn v4l2_hid_ch9329_fallback_routes_hid_reports_non_otg_msd_and_diagnostics() {
+    use super::ch9329::{Ch9329Client, Ch9329Transport, CH9329_CMD_SEND_KB_GENERAL_DATA, CH9329_CMD_SEND_MS_ABS_DATA};
+    use super::driver::{KvmHidCommand, KvmInputAction, KvmMsdRequest};
+    use super::v4l2_hid_driver::V4l2HidDriver;
+
+    struct RecordingCh9329 {
+        frames: Arc<StdMutex<Vec<Vec<u8>>>>,
+    }
+    impl Ch9329Transport for RecordingCh9329 {
+        fn device_label(&self) -> String {
+            "mock://ttyUSB-test".to_string()
+        }
+        fn write_frame(&mut self, frame: &[u8]) -> Result<(), KvmError> {
+            self.frames.lock().unwrap().push(frame.to_vec());
+            Ok(())
+        }
+        fn read_bytes(&mut self, _buf: &mut [u8], _timeout: Duration) -> Result<usize, KvmError> {
+            Ok(0)
+        }
+        fn disconnect(&mut self) {}
+    }
+
+    let tmp = std::env::temp_dir().join(format!("imcodes-kvm-ch9329-{}", uuid::Uuid::new_v4()));
+    let hidg = tmp.join("hidg");
+    let gadget = tmp.join("gadget");
+    let udc = tmp.join("udc");
+    let usb_role = tmp.join("usb_role");
+    let dev = tmp.join("dev");
+    for d in [&hidg, &gadget, &udc, &usb_role, &dev] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let frames = Arc::new(StdMutex::new(Vec::<Vec<u8>>::new()));
+    let client = Ch9329Client::new(Box::new(RecordingCh9329 {
+        frames: Arc::clone(&frames),
+    }));
+    let cfg = KvmConfig {
+        driver: KVM_BACKEND_V4L2_HID.to_string(),
+        video_device: Some(tmp.join("no-such-video").display().to_string()),
+        auto_discover: false,
+        ..KvmConfig::default()
+    };
+    let driver = V4l2HidDriver::new(cfg).with_sysfs_roots(hidg, gadget, udc, usb_role, dev);
+    driver.set_ch9329_for_test(PathBuf::from("/dev/ttyUSB99-mock"), client);
+
+    let probed = driver.probe().await;
+    assert!(probed.available);
+    assert_eq!(probed.backend.as_deref(), Some(KVM_BACKEND_V4L2_HID));
+    assert!(probed.hid);
+    assert!(!probed.msd);
+    assert!(probed.msd_non_otg);
+    let diag = probed.diagnostics.expect("expected diagnostics");
+    assert_eq!(diag.hid.as_ref().and_then(|d| d.mode.as_deref()), Some("ch9329"));
+    assert_eq!(
+        diag.video.as_ref().and_then(|d| d.code.as_deref()),
+        Some(KVM_ERROR_CAPTURE_DEVICE_NOT_FOUND)
+    );
+    assert_eq!(
+        diag.msd.as_ref().and_then(|d| d.code.as_deref()),
+        Some(KVM_ERROR_MSD_UNAVAILABLE_NON_OTG)
+    );
+    assert!(diag.hints.iter().any(|h| h == KVM_DIAG_HINT_CH9329_SERIAL_HID));
+    assert!(diag.hints.iter().any(|h| h == KVM_DIAG_HINT_NON_OTG_MSD));
+    assert!(diag.hints.iter().any(|h| h == KVM_DIAG_HINT_WRONG_PORT_OR_NO_CAPTURE));
+
+    driver
+        .send_hid(KvmHidCommand::MouseMoveAbs { x: 0, y: 0 })
+        .await
+        .unwrap();
+    driver
+        .send_hid(KvmHidCommand::Key {
+            key: "Enter".to_string(),
+            action: KvmInputAction::Click,
+        })
+        .await
+        .unwrap();
+    let msd_err = driver
+        .msd(KvmMsdRequest {
+            action: KVM_MSD_ACTION_STATUS.to_string(),
+            image: None,
+            url: None,
+            mode: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(msd_err.code, KVM_ERROR_MSD_UNAVAILABLE_NON_OTG);
+
+    let sent = frames.lock().unwrap();
+    assert!(sent.iter().any(|f| f.get(3) == Some(&CH9329_CMD_SEND_MS_ABS_DATA)));
+    assert!(sent.iter().any(|f| f.get(3) == Some(&CH9329_CMD_SEND_KB_GENERAL_DATA)));
+    drop(sent);
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 

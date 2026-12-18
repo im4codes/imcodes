@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
+  KVM_DIAG_HINT,
+  KVM_DIAG_STATUS,
   KVM_ERROR,
   KVM_INPUT_STATE,
   KVM_MOUSE_BUTTON,
@@ -8,7 +10,11 @@ import {
   KVM_PERFORMANCE_TIER,
   KVM_STREAM_STATE,
   KVM_VIDEO_CODEC,
+  type KvmDiagHint,
+  type KvmDiagStatus,
+  type KvmErrorCode,
   type KvmMouseButton,
+  type KvmSubsystemDiagnostic,
 } from '@shared/kvm.js';
 import { mapRemoteDesktopVideoPoint } from '@shared/remote-desktop.js';
 import type { RemoteDesktopPanelProps } from './RemoteDesktopPanel.js';
@@ -42,6 +48,7 @@ import { resolveExplicitTargetAccountScope } from '../api.js';
 import {
   KvmAtxPopover,
   KvmMsdDrawer,
+  formatKvmErrorMessage,
   parseKvmAtxState,
   parseKvmMsdState,
   useKvmDeviceControls,
@@ -152,6 +159,7 @@ export function KvmRemoteDesktopView({
   const [heldModifiers, setHeldModifiers] = useState<HeldMobileModifier[]>([]);
 
   const [quickInputOpen, setQuickInputOpen] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
 
   const [toastText, setToastText] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -277,7 +285,7 @@ export function KvmRemoteDesktopView({
           setMsdErrorCode(null);
         } else if (!msg.ok) {
           setMsdErrorCode(msg.error ?? KVM_ERROR.KVM_UNAVAILABLE);
-          setMsdError(msg.message ?? msg.error ?? t('kvm.msd_failed'));
+          setMsdError(formatKvmErrorMessage(msg.error, msg.message, 'kvm.msd_failed', t));
         }
       },
       onAtxEvent: (msg) => {
@@ -285,7 +293,7 @@ export function KvmRemoteDesktopView({
           setAtxState(parseKvmAtxState(msg.result));
           setAtxError(null);
         } else if (!msg.ok) {
-          setAtxError(msg.message ?? msg.error ?? t('kvm.atx_failed'));
+          setAtxError(formatKvmErrorMessage(msg.error, msg.message, 'kvm.atx_failed', t));
         }
       },
     };
@@ -682,6 +690,72 @@ export function KvmRemoteDesktopView({
     ? t(`kvm.codec_${snapshot.activeCodec}`, { defaultValue: snapshot.activeCodec.toUpperCase() })
     : t(`kvm.codec_${snapshot.requestedCodec}`, { defaultValue: snapshot.requestedCodec.toUpperCase() });
   const fpsDisplay = snapshot.measuredFps > 0 ? snapshot.measuredFps : snapshot.fps;
+  const tierLabel = snapshot.performanceTier === KVM_PERFORMANCE_TIER.CONSTRAINED
+    ? t('kvm.tier_constrained')
+    : (snapshot.performanceTier === KVM_PERFORMANCE_TIER.STANDARD
+        ? t('kvm.tier_standard')
+        : t('kvm.diag_unknown'));
+  const encodePathLabel = encoderLabel ? `${codecLabel} (${encoderLabel})` : codecLabel;
+
+  const diag = snapshot.diagnostics ?? null;
+  const fallbackSubsystem = (
+    ready: boolean,
+    errCode?: KvmErrorCode,
+  ): KvmSubsystemDiagnostic => ({
+    status: ready ? KVM_DIAG_STATUS.OK : KVM_DIAG_STATUS.UNAVAILABLE,
+    ...(errCode ? { code: errCode } : {}),
+  });
+  const videoDiag: KvmSubsystemDiagnostic = diag?.video ?? fallbackSubsystem(
+    effectiveCaps.videoMjpeg || effectiveCaps.videoH264,
+    snapshot.error === KVM_ERROR.NO_SIGNAL
+      || snapshot.error === KVM_ERROR.CAPTURE_DEVICE_NOT_FOUND
+      || snapshot.error === KVM_ERROR.WEBRTC_SESSION_REQUIRED
+      ? snapshot.error
+      : undefined,
+  );
+  const hidDiag: KvmSubsystemDiagnostic = diag?.hid ?? fallbackSubsystem(
+    effectiveCaps.hid,
+    !effectiveCaps.hid ? KVM_ERROR.HID_UNAVAILABLE : undefined,
+  );
+  const msdDiag: KvmSubsystemDiagnostic = diag?.msd ?? fallbackSubsystem(
+    effectiveCaps.msd,
+    !effectiveCaps.msd ? KVM_ERROR.MSD_UNAVAILABLE_NON_OTG : undefined,
+  );
+  const atxDiag: KvmSubsystemDiagnostic = diag?.atx ?? fallbackSubsystem(
+    effectiveCaps.atx,
+    !effectiveCaps.atx ? KVM_ERROR.ATX_UNAVAILABLE : undefined,
+  );
+  const diagHints: KvmDiagHint[] = (() => {
+    const out: KvmDiagHint[] = [];
+    const push = (h: KvmDiagHint) => {
+      if (!out.includes(h)) out.push(h);
+    };
+    if (diag?.hints) {
+      for (const h of diag.hints) push(h);
+    } else {
+      if (snapshot.error === KVM_ERROR.NO_SIGNAL) push(KVM_DIAG_HINT.NO_SIGNAL_EDID);
+      if (snapshot.error === KVM_ERROR.CAPTURE_DEVICE_NOT_FOUND) push(KVM_DIAG_HINT.WRONG_PORT_OR_NO_CAPTURE);
+      if (snapshot.error === KVM_ERROR.AUTH_FAILED) push(KVM_DIAG_HINT.AUTH_FAILED);
+      if (snapshot.error === KVM_ERROR.BACKEND_UNREACHABLE) push(KVM_DIAG_HINT.BACKEND_UNREACHABLE);
+      if (snapshot.error === KVM_ERROR.WEBRTC_SESSION_REQUIRED) push(KVM_DIAG_HINT.WEBRTC_SESSION_REQUIRED);
+      if (!effectiveCaps.msd) push(KVM_DIAG_HINT.NON_OTG_MSD);
+      if (!effectiveCaps.atx) push(KVM_DIAG_HINT.ATX_UNAVAILABLE);
+      if (!effectiveCaps.hid) push(KVM_DIAG_HINT.HID_DEVICE_MISSING);
+      if (snapshot.performanceTier === KVM_PERFORMANCE_TIER.CONSTRAINED) push(KVM_DIAG_HINT.CONSTRAINED_ENCODER);
+    }
+    return out;
+  })();
+  const diagRows: Array<{ key: 'video' | 'hid' | 'msd' | 'atx'; entry: KvmSubsystemDiagnostic }> = [
+    { key: 'video', entry: videoDiag },
+    { key: 'hid', entry: hidDiag },
+    { key: 'msd', entry: msdDiag },
+    { key: 'atx', entry: atxDiag },
+  ];
+  const diagHasAlert = Boolean(
+    snapshot.error
+    || diagRows.some((r) => r.entry.status === KVM_DIAG_STATUS.ERROR || r.entry.status === KVM_DIAG_STATUS.WARNING),
+  );
+  const diagStatusClass = (status: KvmDiagStatus) => `is-${status}`;
 
   const panelClass = `remote-desktop-panel kvm-remote-desktop-panel${standalone ? ' is-standalone' : ''}${embedded ? ' is-embedded' : ''}${active ? '' : ' is-inactive'}`;
 
@@ -847,12 +921,19 @@ export function KvmRemoteDesktopView({
             >{t('kvm.reconnect')}</button>
 
             <span class="kvm-telemetry-pill" data-testid="kvm-telemetry">
-              {backendLabel} · {codecLabel}
-              {encoderLabel ? ` (${encoderLabel})` : ''}
+              {backendLabel} · {encodePathLabel}
               {snapshot.performanceTier === KVM_PERFORMANCE_TIER.CONSTRAINED ? ` · ${t('kvm.tier_constrained')}` : ''}
               {snapshot.width > 0 && snapshot.height > 0 ? ` · ${snapshot.width}×${snapshot.height}` : ''}
               {fpsDisplay > 0 ? ` · ${fpsDisplay} fps` : ''}
             </span>
+
+            <button
+              type="button"
+              class={`remote-desktop-files-trigger kvm-diag-toggle${diagOpen ? ' is-active' : ''}${diagHasAlert ? ' has-alert' : ''}`}
+              data-testid="kvm-diag-toggle"
+              aria-expanded={diagOpen}
+              onClick={() => setDiagOpen((v) => !v)}
+            >{t('kvm.diag_toggle')}</button>
 
             {fullscreen.supported && (
               <button
@@ -871,6 +952,39 @@ export function KvmRemoteDesktopView({
             >{t('common.close')}</button>
           </div>
         </div>
+        {diagOpen && (
+          <div class="kvm-diag-panel" data-testid="kvm-diag-panel" role="region" aria-label={t('kvm.diag_title')}>
+            <div class="kvm-diag-summary">
+              <span><strong>{t('kvm.diag_backend')}:</strong> {backendLabel}</span>
+              <span><strong>{t('kvm.diag_tier')}:</strong> {tierLabel}</span>
+              <span><strong>{t('kvm.diag_encoding')}:</strong> {encodePathLabel}</span>
+            </div>
+            <div class="kvm-diag-grid">
+              {diagRows.map(({ key, entry }) => (
+                <div key={key} class="kvm-diag-row">
+                  <span class="kvm-diag-name">{t(`kvm.diag_sub_${key}`)}</span>
+                  <span class={`kvm-diag-status ${diagStatusClass(entry.status)}`}>
+                    {t(`kvm.diag_status_${entry.status}`, { defaultValue: entry.status })}
+                  </span>
+                  {entry.mode && <span class="kvm-diag-mode">{entry.mode}</span>}
+                  {entry.code && (
+                    <span class="kvm-diag-code">
+                      {formatKvmErrorMessage(entry.code, entry.detail ?? entry.code, 'kvm.diag_unknown', t)}
+                    </span>
+                  )}
+                  {!entry.code && entry.detail && <span class="kvm-diag-detail">{entry.detail}</span>}
+                </div>
+              ))}
+            </div>
+            {diagHints.length > 0 && (
+              <ul class="kvm-diag-hints">
+                {diagHints.map((hint) => (
+                  <li key={hint}>{t(`kvm.diag_hint_${hint}`, { defaultValue: hint })}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
         {(toastText || snapshot.codecFallbackReason) && (
           <div class="remote-desktop-clipboard-toast" role="status">
             {toastText ?? (snapshot.codecFallbackReason === 'webcodecs_unsupported'
@@ -941,7 +1055,7 @@ export function KvmRemoteDesktopView({
               {snapshot.connectionState === 'reconnecting'
                 ? t('common.reconnecting')
                 : (snapshot.error
-                    ? `${snapshot.message ?? snapshot.error}`
+                    ? formatKvmErrorMessage(snapshot.error, snapshot.message, 'kvm.connecting', t)
                     : t('kvm.connecting'))}
             </span>
             {(snapshot.connectionState === 'error'

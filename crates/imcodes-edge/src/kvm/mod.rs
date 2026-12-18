@@ -1,9 +1,12 @@
 pub mod atx;
+pub mod ch9329;
 pub mod driver;
 pub mod encoder;
 pub mod hid;
+pub mod jetkvm_driver;
 pub mod kvmd_driver;
 pub mod msd;
+pub mod nanokvm_driver;
 pub mod one_kvm_v2;
 pub mod usb_ui_bridge;
 pub mod v4l2_capture;
@@ -161,6 +164,30 @@ pub const KVM_ERROR_STREAMER_UNAVAILABLE: &str = "streamer_unavailable";
 pub const KVM_ERROR_FRAME_TOO_LARGE: &str = "frame_too_large";
 pub const KVM_ERROR_TIMEOUT: &str = "timeout";
 pub const KVM_ERROR_HTTP_ERROR: &str = "http_error";
+pub const KVM_ERROR_NO_SIGNAL: &str = "no_signal";
+pub const KVM_ERROR_CAPTURE_DEVICE_NOT_FOUND: &str = "capture_device_not_found";
+pub const KVM_ERROR_BACKEND_UNREACHABLE: &str = "backend_unreachable";
+pub const KVM_ERROR_WEBRTC_SESSION_REQUIRED: &str = "webrtc_session_required";
+
+pub const KVM_DIAG_STATUS_OK: &str = "ok";
+pub const KVM_DIAG_STATUS_WARNING: &str = "warning";
+pub const KVM_DIAG_STATUS_ERROR: &str = "error";
+pub const KVM_DIAG_STATUS_UNAVAILABLE: &str = "unavailable";
+
+pub const KVM_DIAG_HINT_NO_SIGNAL_EDID: &str = "no_signal_edid";
+pub const KVM_DIAG_HINT_WRONG_PORT_OR_NO_CAPTURE: &str = "wrong_port_or_no_capture";
+pub const KVM_DIAG_HINT_NON_OTG_MSD: &str = "non_otg_msd";
+pub const KVM_DIAG_HINT_CH9329_SERIAL_HID: &str = "ch9329_serial_hid";
+pub const KVM_DIAG_HINT_HID_DEVICE_MISSING: &str = "hid_device_missing";
+pub const KVM_DIAG_HINT_ATX_UNAVAILABLE: &str = "atx_unavailable";
+pub const KVM_DIAG_HINT_AUTH_FAILED: &str = "auth_failed";
+pub const KVM_DIAG_HINT_BACKEND_UNREACHABLE: &str = "backend_unreachable";
+pub const KVM_DIAG_HINT_WEBRTC_SESSION_REQUIRED: &str = "webrtc_session_required";
+pub const KVM_DIAG_HINT_CONSTRAINED_ENCODER: &str = "constrained_encoder";
+
+pub const KVM_DIAG_LIMIT_MAX_MODE_CHARS: usize = 64;
+pub const KVM_DIAG_LIMIT_MAX_DETAIL_CHARS: usize = 256;
+pub const KVM_DIAG_LIMIT_MAX_HINTS: usize = 16;
 
 pub const KVM_OCU_TOOL_SCREENSHOT: &str = "screenshot";
 pub const KVM_OCU_TOOL_ACCESSIBILITY_TREE: &str = "accessibility_tree";
@@ -482,6 +509,11 @@ impl KvmPlugin {
                     {
                         obj.insert("backend".to_string(), json!(backend));
                     }
+                    if let (Some(diag), Some(obj)) =
+                        (probed.diagnostics.as_ref(), state_msg.as_object_mut())
+                    {
+                        obj.insert("diagnostics".to_string(), diag.to_json());
+                    }
                     let _ = out_tx.send(state_msg);
                 }
 
@@ -637,6 +669,7 @@ impl KvmPlugin {
                         None,
                         err.code,
                         &err.message,
+                        None,
                     )
                 } else {
                     build_error_reply(msg_type, payload, err.code, &err.message)
@@ -674,6 +707,7 @@ impl KvmPlugin {
                             req_id.as_deref(),
                             diag.code,
                             &diag.message,
+                            probed.diagnostics.as_ref(),
                         ));
                     }
                     return;
@@ -703,6 +737,7 @@ impl KvmPlugin {
                                 req_id.as_deref(),
                                 err.code,
                                 &err.message,
+                                probed.diagnostics.as_ref(),
                             ));
                         }
                     }
@@ -728,6 +763,7 @@ impl KvmPlugin {
                                 req_id.as_deref(),
                                 err.code,
                                 &err.message,
+                                probed.diagnostics.as_ref(),
                             ));
                         }
                     }
@@ -1079,6 +1115,7 @@ fn build_state_error_reply(
     req_id: Option<&str>,
     code: &str,
     message: &str,
+    diagnostics: Option<&driver::KvmDiagnostics>,
 ) -> Value {
     let mut obj = Map::new();
     obj.insert("type".to_string(), json!(KVM_MSG_STATE));
@@ -1092,6 +1129,9 @@ fn build_state_error_reply(
     );
     if let Some(id) = req_id.filter(|s| !s.trim().is_empty()) {
         obj.insert("requestId".to_string(), json!(id));
+    }
+    if let Some(diag) = diagnostics {
+        obj.insert("diagnostics".to_string(), diag.to_json());
     }
     Value::Object(obj)
 }

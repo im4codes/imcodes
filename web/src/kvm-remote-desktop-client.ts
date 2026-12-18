@@ -14,6 +14,7 @@ import {
   type KvmAtxResponseMessage,
   type KvmBackend,
   type KvmCapability,
+  type KvmDiagnostics,
   type KvmEncoderBackend,
   type KvmErrorCode,
   type KvmFrameMessage,
@@ -49,6 +50,7 @@ export interface KvmSnapshot {
   codecFallbackReason?: 'webcodecs_unsupported' | 'decoder_failed' | null;
   error?: KvmErrorCode | string | null;
   message?: string | null;
+  diagnostics?: KvmDiagnostics | null;
   reconnectAttempt: number;
 }
 
@@ -735,6 +737,7 @@ export class KvmRemoteDesktopClient {
         firstFramePresented: false,
         error: errCode ?? KVM_ERROR.OFFLINE,
         message: msg.message ?? null,
+        ...(msg.diagnostics !== undefined ? { diagnostics: msg.diagnostics } : {}),
       });
       if (!this.disposed && !this.manualDisconnected) {
         this.scheduleReconnect();
@@ -773,6 +776,7 @@ export class KvmRemoteDesktopClient {
       ...(typeof msg.viewerCount === 'number' ? { viewerCount: msg.viewerCount } : {}),
       error: errCode,
       message: msg.message ?? null,
+      ...(msg.diagnostics !== undefined ? { diagnostics: msg.diagnostics } : {}),
       reconnectAttempt: 0,
     });
 

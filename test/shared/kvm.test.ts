@@ -8,6 +8,9 @@ import {
   KVM_BACKENDS,
   KVM_CAPABILITIES,
   KVM_CAPABILITY,
+  KVM_DIAG_HINT,
+  KVM_DIAG_LIMITS,
+  KVM_DIAG_STATUS,
   KVM_ENCODER_BACKEND,
   KVM_ENCODER_BACKENDS,
   KVM_ERROR,
@@ -39,6 +42,7 @@ import {
   isValidKvmMsdImageName,
   isValidKvmMsdImageUrl,
   normalizeHidCoordinateToAbs,
+  validateKvmDiagnostics,
   validateKvmInboundMessage,
   validateKvmOutboundMessage,
 } from '../../shared/kvm.js';
@@ -614,5 +618,70 @@ describe('shared/kvm protocol contract', () => {
       requestId: `${exactEmojiId}a`,
       viewerId: exactEmojiId,
     })).toMatchObject({ ok: false, error: 'invalid_requestId' });
+  });
+
+  it('validates structured kvm.state diagnostics and keeps backward compatibility when omitted', () => {
+    expect(KVM_ERROR.NO_SIGNAL).toBe('no_signal');
+    expect(KVM_ERROR.CAPTURE_DEVICE_NOT_FOUND).toBe('capture_device_not_found');
+    expect(KVM_ERROR.BACKEND_UNREACHABLE).toBe('backend_unreachable');
+    expect(KVM_ERROR.WEBRTC_SESSION_REQUIRED).toBe('webrtc_session_required');
+
+    // Older nodes omitting diagnostics remain valid
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.IDLE,
+      capabilities: [KVM_CAPABILITY.AIKVM],
+      backend: KVM_BACKEND.KVMD,
+    })).toMatchObject({ ok: true });
+
+    // Valid structured diagnostics pass
+    const diag = {
+      video: {
+        status: KVM_DIAG_STATUS.WARNING,
+        mode: 'webrtc_only',
+        code: KVM_ERROR.WEBRTC_SESSION_REQUIRED,
+        detail: 'JetKVM requires WebRTC',
+      },
+      hid: { status: KVM_DIAG_STATUS.OK, mode: 'ch9329', detail: '/dev/ttyUSB0' },
+      msd: {
+        status: KVM_DIAG_STATUS.UNAVAILABLE,
+        mode: 'non_otg',
+        code: KVM_ERROR.MSD_UNAVAILABLE_NON_OTG,
+      },
+      atx: { status: KVM_DIAG_STATUS.UNAVAILABLE, code: KVM_ERROR.ATX_UNAVAILABLE },
+      backend: { status: KVM_DIAG_STATUS.OK, mode: KVM_BACKEND.V4L2_HID },
+      hints: [
+        KVM_DIAG_HINT.CH9329_SERIAL_HID,
+        KVM_DIAG_HINT.NON_OTG_MSD,
+        KVM_DIAG_HINT.WEBRTC_SESSION_REQUIRED,
+      ],
+    };
+    expect(validateKvmDiagnostics(diag)).toMatchObject({ ok: true });
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.IDLE,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.HID],
+      backend: KVM_BACKEND.V4L2_HID,
+      diagnostics: diag,
+    })).toMatchObject({ ok: true, value: { diagnostics: diag } });
+
+    // Rejects invalid status, unknown hint, oversized detail/mode, and too many hints
+    expect(validateKvmDiagnostics({ video: { status: 'bogus' } })).toMatchObject({ ok: false });
+    expect(validateKvmDiagnostics({ hints: ['not_a_real_hint'] })).toMatchObject({ ok: false });
+    expect(validateKvmDiagnostics({
+      video: { status: KVM_DIAG_STATUS.OK, mode: 'm'.repeat(KVM_DIAG_LIMITS.MAX_MODE_CHARS + 1) },
+    })).toMatchObject({ ok: false });
+    expect(validateKvmDiagnostics({
+      video: { status: KVM_DIAG_STATUS.OK, detail: 'd'.repeat(KVM_DIAG_LIMITS.MAX_DETAIL_CHARS + 1) },
+    })).toMatchObject({ ok: false });
+    expect(validateKvmDiagnostics({
+      hints: Array.from({ length: KVM_DIAG_LIMITS.MAX_HINTS + 1 }, () => KVM_DIAG_HINT.NO_SIGNAL_EDID),
+    })).toMatchObject({ ok: false });
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.IDLE,
+      capabilities: [KVM_CAPABILITY.AIKVM],
+      diagnostics: { video: { status: 'invalid' } },
+    })).toMatchObject({ ok: false, error: 'invalid_diagnostics' });
   });
 });
