@@ -83,6 +83,7 @@ import {
   invalidateRemoteMicPermissionCache,
   isPendingRemoteNativeMicRelease,
   isPrimaryRemoteProviderInCooldown,
+  isPrimaryRemoteProviderPendingRecovery,
   isRemoteMicPermissionKnownGranted,
   isWebMicPermissionKnownGranted,
   markNativeRawPcmPermissionKnownGranted,
@@ -240,7 +241,13 @@ function isWebSpeechAvailable(): boolean {
 }
 
 export function isAvailable(): boolean {
-  return isNative() || isWebSpeechAvailable() || hasOnlinePrimaryRemoteProvider() || isPrimaryRemoteProviderInCooldown();
+  return (
+    isNative()
+    || isWebSpeechAvailable()
+    || hasOnlinePrimaryRemoteProvider()
+    || isPrimaryRemoteProviderInCooldown()
+    || isPrimaryRemoteProviderPendingRecovery()
+  );
 }
 
 let _pcAppDeniedTarget: 'mic' | 'speech' | null = null;

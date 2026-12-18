@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import type { RemoteVoiceProvidersSnapshot } from '@shared/remote-voice.js';
+import { AUTH_IDENTITY_ERRORS } from '@shared/auth-identity.js';
 
 const { streamingBridge, platformBridge, apiMocks } = vi.hoisted(() => {
   const make = () => ({
@@ -53,7 +54,7 @@ vi.mock('../src/api.js', async (importOriginal) => {
 });
 
 import * as VoiceInput from '../src/components/VoiceInput.js';
-import { configure as configureApi, configureExpectedUserId } from '../src/api.js';
+import { ApiError, configure as configureApi, configureExpectedUserId } from '../src/api.js';
 import { VoiceOverlay } from '../src/components/VoiceOverlay.js';
 import { SessionControls } from '../src/components/SessionControls.js';
 import { SharedVoiceSection } from '../src/components/SharedVoiceSection.js';
@@ -82,6 +83,7 @@ import {
   getRemoteVoiceState,
   hasOnlinePrimaryRemoteProvider,
   isPrimaryRemoteProviderInCooldown,
+  isPrimaryRemoteProviderPendingRecovery,
   REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS,
   REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS,
   REMOTE_VOICE_OFFLINE_COOLDOWN_MS,
@@ -11148,6 +11150,130 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(apiMocks.fetchRemoteVoiceProviders).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
+      setLocalPcAppRemoteDeviceIdForTesting(null);
+      resetRemoteVoiceClientForTesting();
+    }
+  });
+
+  it('counterexamples (Round 1 P0): busy backoff crossing deadline ends as provider_busy, ApiError auth/cancel skips cooldown, and no-WebSpeech browser recovers via real entry after 20s cooldown', async () => {
+    vi.useFakeTimers();
+    try {
+      const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+      void audio;
+      const makeSnap = (ready: boolean, busy = false, deviceId = 'pc-rework'): RemoteVoiceProvidersSnapshot => ({
+        primaryDeviceId: deviceId,
+        canManageServerSharing: false,
+        providers: [{
+          deviceId,
+          displayName: 'Rework PC',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready,
+          busy,
+          shareScope: 'account',
+          isOwnDevice: true,
+        }],
+      });
+
+      // 1. Busy backoff crossing deadline ends with provider_busy (no 20s offline cooldown)
+      resetRemoteVoiceClientForTesting({ ...makeSnap(true), fetchedAt: Date.now() });
+      FakeWebSocket.instances.length = 0;
+      const busyDeadlineP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-rework',
+        readyTimeoutMs: 80,
+        fetchTicket: async () => ({ ticket: 't-busy-deadline' }),
+        onResult: vi.fn(),
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      const wsBusyDeadline = FakeWebSocket.instances[0]!;
+      wsBusyDeadline.emitOpen();
+      const busyStartFrame = JSON.parse(wsBusyDeadline.sent[0]!) as { sessionId: string };
+      wsBusyDeadline.emitMessage({ type: 'voice.session.error', sessionId: busyStartFrame.sessionId, code: 'provider_busy' });
+      // Deadline expires at 80ms while client is sleeping on 250ms busy retry backoff
+      await vi.advanceTimersByTimeAsync(80);
+      await expect(busyDeadlineP).resolves.toMatchObject({ ok: false, cancelled: false, reason: 'provider_busy' });
+      expect(isPrimaryRemoteProviderInCooldown()).toBe(false);
+      expect(hasOnlinePrimaryRemoteProvider()).toBe(true);
+      await expect(resolveRemoteVoiceRoute()).resolves.toMatchObject({ route: 'remote', targetDeviceId: 'pc-rework' });
+
+      // 2. Ticket rejections with ApiError(409 auth_identity_changed), 401/403, AbortError, and Error('cancelled') never trip offline cooldown;
+      //    real server/network unavailability (503 / TypeError) still trips cooldown.
+      const nonOfflineTicketRejections: unknown[] = [
+        new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED),
+        new ApiError(409, JSON.stringify({ error: AUTH_IDENTITY_ERRORS.CHANGED })),
+        new ApiError(401, 'unauthorized'),
+        new ApiError(403, 'forbidden'),
+        new DOMException('This operation was aborted', 'AbortError'),
+        new Error('cancelled'),
+      ];
+      for (const err of nonOfflineTicketRejections) {
+        resetRemoteVoiceClientForTesting({ ...makeSnap(true), fetchedAt: Date.now() });
+        apiMocks.fetchRemoteVoiceWsTicket.mockRejectedValueOnce(err);
+        const r = await startRemoteVoiceSession({
+          targetDeviceId: 'pc-rework',
+          onResult: vi.fn(),
+        });
+        expect(r.ok).toBe(false);
+        expect(isPrimaryRemoteProviderInCooldown()).toBe(false);
+        expect(hasOnlinePrimaryRemoteProvider()).toBe(true);
+      }
+
+      // Server 503 ApiError on ticket DOES trigger offline cooldown
+      resetRemoteVoiceClientForTesting({ ...makeSnap(true), fetchedAt: Date.now() });
+      apiMocks.fetchRemoteVoiceWsTicket.mockRejectedValueOnce(new ApiError(503, 'service_unavailable'));
+      const serverDownRes = await startRemoteVoiceSession({
+        targetDeviceId: 'pc-rework',
+        onResult: vi.fn(),
+      });
+      expect(serverDownRes.ok).toBe(false);
+      expect(isPrimaryRemoteProviderInCooldown()).toBe(true);
+
+      // 3. Browser without Web Speech (no Capacitor, no SpeechRecognition): keeps entry usable during & right after 20s cooldown and recovers remote WS!
+      vi.stubGlobal('Capacitor', { isNativePlatform: () => false, getPlatform: () => 'web', isPluginAvailable: () => false });
+      vi.stubGlobal('SpeechRecognition', undefined);
+      vi.stubGlobal('webkitSpeechRecognition', undefined);
+      resetRemoteVoiceClientForTesting({ ...makeSnap(true), fetchedAt: Date.now() });
+      expect(VoiceInput.isAvailable()).toBe(true);
+
+      // Trip offline cooldown on utterance #1
+      apiMocks.fetchRemoteVoiceWsTicket.mockRejectedValueOnce(new Error('provider_offline'));
+      await startRemoteVoiceSession({ targetDeviceId: 'pc-rework', onResult: vi.fn() });
+      expect(isPrimaryRemoteProviderInCooldown()).toBe(true);
+      expect(VoiceInput.isAvailable()).toBe(true);
+
+      // Cooldown expires before any user/browser event; simulate pending/in-flight recovery check so isAvailable() must still expose entry
+      let resolveRecoveryRefresh!: (snap: RemoteVoiceProvidersSnapshot) => void;
+      apiMocks.fetchRemoteVoiceProviders.mockImplementation(
+        () => new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveRecoveryRefresh = res; }),
+      );
+      await vi.advanceTimersByTimeAsync(REMOTE_VOICE_OFFLINE_COOLDOWN_MS + 20);
+      expect(isPrimaryRemoteProviderInCooldown()).toBe(false);
+      expect(isPrimaryRemoteProviderPendingRecovery()).toBe(true);
+      expect(VoiceInput.isAvailable()).toBe(true);
+
+      // Now recovery refresh completes with ready=true -> entry stays available, hasOnlinePrimaryRemoteProvider=true, and real VoiceInput.startListening connects!
+      resolveRecoveryRefresh(makeSnap(true));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(isPrimaryRemoteProviderPendingRecovery()).toBe(false);
+      expect(hasOnlinePrimaryRemoteProvider()).toBe(true);
+      expect(VoiceInput.isAvailable()).toBe(true);
+
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-recovered-entry' });
+      const recoveredStartP = VoiceInput.startListening(vi.fn());
+      for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i += 1) {
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      const wsRec = FakeWebSocket.instances[0]!;
+      wsRec.emitOpen();
+      const sfRec = JSON.parse(wsRec.sent[0]!) as { sessionId: string };
+      wsRec.emitMessage({ type: 'voice.session.ready', sessionId: sfRec.sessionId });
+      await expect(recoveredStartP).resolves.toBe(true);
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
       setLocalPcAppRemoteDeviceIdForTesting(null);
       resetRemoteVoiceClientForTesting();
     }

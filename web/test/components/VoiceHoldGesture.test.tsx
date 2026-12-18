@@ -1595,7 +1595,14 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
                 document.querySelector(`.voice-hold-zone-${k}`)!.classList.toggle('is-active', k === z);
               }
               if (waitMs > 0) {
+                const transcript = document.querySelector('.voice-hold-hud-transcript');
                 await new Promise((resolve) => setTimeout(resolve, waitMs));
+                if (transcript && typeof transcript.getAnimations === 'function') {
+                  await Promise.race([
+                    Promise.allSettled(transcript.getAnimations().map((a) => a.finished)),
+                    new Promise((resolve) => setTimeout(resolve, 1_500)),
+                  ]);
+                }
               }
               const gs = (sel: string, pseudo?: string) => getComputedStyle(document.querySelector(sel)!, pseudo);
               return {
