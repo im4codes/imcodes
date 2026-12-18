@@ -3430,6 +3430,9 @@ done
             ws.send(JSON.stringify({ id: req.id, result: { result: { value: val } } }));
             return;
           }
+          if (bbMode === 'hang') {
+            return;
+          }
           if (bbMode === 'invalid_sel') {
             ws.send(JSON.stringify({
               id: req.id,
@@ -3597,6 +3600,47 @@ done
         timeoutMs: 5_000,
       });
       expect(b5.ok).toBe(false);
+      expect(bbEvalCalls).toBe(1);
+
+      // 2f. R3 P0 #2: mock CDP never replies to browser_wait_for until batch deadline expires -> timedOut=true, wait_timeout:#ready, 1 call, trailing step skipped
+      bbMode = 'hang';
+      bbEvalCalls = 0;
+      const bHangWait = await runComputerUseTool({
+        correlationId: 'corr_bb_hang_wait_deadline',
+        tool: 'browser_batch',
+        arguments: {
+          returnSnapshotAfter: false,
+          retryDelayMs: 0,
+          steps: [
+            { tool: 'browser_wait_for', arguments: { selector: '#ready', timeoutMs: 5_000 } },
+            { tool: 'browser_click', arguments: { selector: '#after' } },
+          ],
+        },
+        timeoutMs: 1_000,
+      });
+      expect(bHangWait.ok).toBe(false);
+      expect(bHangWait.timedOut).toBe(true);
+      expect(bHangWait.error).toContain('wait_timeout:#ready');
+      expect(bbEvalCalls).toBe(1);
+
+      // 2g. R3 P0 #2: mock CDP never replies to browser_click until batch deadline expires -> timedOut=true, 1 call
+      bbMode = 'hang';
+      bbEvalCalls = 0;
+      const bHangClick = await runComputerUseTool({
+        correlationId: 'corr_bb_hang_click_deadline',
+        tool: 'browser_batch',
+        arguments: {
+          returnSnapshotAfter: false,
+          retryDelayMs: 0,
+          steps: [
+            { tool: 'browser_click', arguments: { selector: '#hang' } },
+            { tool: 'browser_click', arguments: { selector: '#after' } },
+          ],
+        },
+        timeoutMs: 1_000,
+      });
+      expect(bHangClick.ok).toBe(false);
+      expect(bHangClick.timedOut).toBe(true);
       expect(bbEvalCalls).toBe(1);
 
       await runComputerUseTool({ correlationId: 'corr_bb_retry_close', tool: 'browser_close', arguments: {}, timeoutMs: 2_000 });

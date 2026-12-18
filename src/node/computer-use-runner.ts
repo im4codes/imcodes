@@ -31,6 +31,7 @@ import {
   computerUseBatchMinRetryStepMarginMs,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
+  extractLeadingBatchErrorCode,
   isCdpTimeoutBatchError,
   resolveComputerUseBatchExplicitRetries,
   resolveComputerUseBatchRetryDelayRange,
@@ -3596,6 +3597,7 @@ class BrowserUseController {
       while (true) {
         stepAttempts += 1;
         totalAttempts += 1;
+        let stepHitBatchDeadline = false;
         try {
           if (stepTool === 'sleep') {
             const ms = Number(stepArgs.ms ?? step.ms);
@@ -3630,7 +3632,10 @@ class BrowserUseController {
                 found = await this.evalInPage(client, script, waitDeadline, signal);
               } catch (waitErr) {
                 const waitMsg = waitErr instanceof Error ? waitErr.message : String(waitErr);
-                if (isCdpTimeoutBatchError(waitMsg) && Date.now() < deadlineMs) {
+                if (isCdpTimeoutBatchError(waitMsg)) {
+                  if (waitDeadline >= deadlineMs || Date.now() >= deadlineMs) {
+                    stepHitBatchDeadline = true;
+                  }
                   const target = optionalStringArg(stepArgs, 'selector') ?? optionalStringArg(stepArgs, 'text') ?? 'target';
                   throw new Error(`wait_timeout:${target}`);
                 }
@@ -3676,7 +3681,7 @@ class BrowserUseController {
             explicitRetries,
             error: msg,
           });
-          if (!signal?.aborted && stepAttempts <= maxRetries) {
+          if (!signal?.aborted && !stepHitBatchDeadline && stepAttempts <= maxRetries) {
             const retryDelayMs = sampleComputerUseStepDelayMs(retryDelayRange);
             const minStepMarginMs = computerUseBatchMinRetryStepMarginMs(stepTool, stepArgs);
             const remBeforeRetry = deadlineMs - Date.now();
@@ -3714,8 +3719,11 @@ class BrowserUseController {
             }
           }
           stoppedEarly = true;
-          if (msg === 'browser_timeout' || /^wait_timeout(?::|$)/i.test(msg)) {
-            if (deadlineMs - Date.now() <= 0 || msg === 'browser_timeout') timedOut = true;
+          if (msg === 'browser_timeout'
+            || isCdpTimeoutBatchError(msg)
+            || stepHitBatchDeadline
+            || (extractLeadingBatchErrorCode(msg) === 'wait_timeout' && deadlineMs - Date.now() <= 0)) {
+            timedOut = true;
           }
           stopReason = `step_failed:${idx}:${msg}`;
           failedStepIndex = idx;

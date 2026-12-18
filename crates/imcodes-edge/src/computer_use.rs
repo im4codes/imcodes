@@ -12924,11 +12924,7 @@ async fn run_ocu_action_batch(
         return Ok((ComputerUseResultPayload::failure("invalid_steps", false), false));
     };
     let explicit_stop_on_window_change = args.get("stopOnWindowChange").and_then(|v| v.as_bool());
-    let stop_on_window_change = if backend.is_kvm() {
-        explicit_stop_on_window_change.unwrap_or(false)
-    } else {
-        explicit_stop_on_window_change.unwrap_or(true)
-    };
+    let stop_on_window_change = explicit_stop_on_window_change.unwrap_or(true);
     let expected_app = optional_nonempty_str(args, "expectedApp");
     let expected_window_title = optional_nonempty_str(args, "expectedWindowTitle");
     let explicit_target_app = optional_nonempty_str(args, "app");
@@ -25296,7 +25292,146 @@ done
         assert!(p_kvm_guard.error.as_deref().unwrap_or("").contains("foreground_context_unavailable"));
         assert_eq!(driver.hid_ops.lock().unwrap().len(), 0);
 
+        // 4h. Legacy KVM with no expectedApp/Title and omitted stopOnWindowChange skips probe & succeeds
+        driver.hid_ops.lock().unwrap().clear();
+        let args_kvm_legacy = json!({
+            "returnStateAfter": "none",
+            "retryDelayMs": 0,
+            "steps": [{ "tool": "click", "arguments": { "x": 10, "y": 20 } }]
+        });
+        let (p_kvm_legacy, _) = run_ocu_action_batch(
+            ActionBatchBackend::Kvm {
+                manager: mgr.as_ref(),
+                auth_rx: auth_rx.clone(),
+                expected_conn_gen: Some(conn_gen),
+            },
+            args_kvm_legacy.as_object().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert!(p_kvm_legacy.ok, "{:?}", p_kvm_legacy.error);
+        assert_eq!(driver.hid_ops.lock().unwrap().len(), 3);
+
         plugin.on_disconnected().await;
+
+        // 4f & 4g. R3 P0 #1: KVM with expectedApp + omitted stopOnWindowChange detects title change; explicit false allows title change
+        struct SequenceUiTransport {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            titles: Vec<&'static str>,
+        }
+        impl crate::kvm::usb_ui_bridge::SerialBridgeTransport for SequenceUiTransport {
+            fn device_label(&self) -> String {
+                "/dev/ttyGS-r3".to_string()
+            }
+            fn roundtrip(
+                &self,
+                _request_frame: &[u8],
+                request_id: &str,
+                _timeout: Duration,
+            ) -> Result<imcodes_aikvm_bridge::protocol::BridgeResponse, crate::kvm::KvmError> {
+                let idx = self.calls.fetch_add(1, Ordering::AcqRel);
+                let title = self.titles.get(idx).copied().unwrap_or(*self.titles.last().unwrap());
+                Ok(imcodes_aikvm_bridge::protocol::BridgeResponse::ok_tree(
+                    request_id.to_string(),
+                    true,
+                    Some("Notes".to_string()),
+                    Some(title.to_string()),
+                    Some(100),
+                    imcodes_aikvm_bridge::protocol::UiNode {
+                        role: "window".into(),
+                        name: title.into(),
+                        class_name: "NotesWnd".into(),
+                        automation_id: String::new(),
+                        pid: Some(100),
+                        enabled: true,
+                        focused: true,
+                        offscreen: false,
+                        bounds: None,
+                        children: vec![],
+                    },
+                    imcodes_aikvm_bridge::protocol::TreeLimits::default(),
+                    false,
+                ))
+            }
+        }
+        let ui_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let kvm_driver2 = Arc::new(MockBatchKvmDriver::new());
+        let mut plugin2_inner = crate::kvm::KvmPlugin::from_driver(
+            Arc::clone(&kvm_driver2) as Arc<dyn crate::kvm::driver::KvmDriver>,
+        );
+        plugin2_inner.set_ui_bridge_for_test(Arc::new(
+            crate::kvm::usb_ui_bridge::UsbUiBridgeClient::from_transport(Arc::new(
+                SequenceUiTransport {
+                    calls: Arc::clone(&ui_calls),
+                    titles: vec!["Inbox", "Compose"],
+                },
+            )),
+        ));
+        let plugin2 = Arc::new(plugin2_inner);
+        let mgr2 = Arc::new(ComputerUseManager::new().with_kvm_plugin(Arc::clone(&plugin2)));
+        let (ws_tx2, mut ws_rx2) = mpsc::unbounded_channel();
+        let (_auth_tx2, auth_rx2) = watch::channel(true);
+        plugin2.on_authenticated(ws_tx2, auth_rx2.clone());
+        let _idle2 = tokio::time::timeout(Duration::from_secs(2), ws_rx2.recv()).await.unwrap().unwrap();
+        let conn_gen2 = plugin2.current_conn_gen();
+
+        // 4f: expectedApp="Notes", stopOnWindowChange omitted -> Inbox then Compose stops with window_changed:title
+        let args_title_chg = json!({
+            "expectedApp": "Notes",
+            "returnStateAfter": "none",
+            "retryDelayMs": 0,
+            "steps": [
+                { "tool": "click", "arguments": { "x": 10, "y": 20 } },
+                { "tool": "click", "arguments": { "x": 30, "y": 40 } }
+            ]
+        });
+        let (p_tc, _) = run_ocu_action_batch(
+            ActionBatchBackend::Kvm {
+                manager: mgr2.as_ref(),
+                auth_rx: auth_rx2.clone(),
+                expected_conn_gen: Some(conn_gen2),
+            },
+            args_title_chg.as_object().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert!(!p_tc.ok);
+        assert!(p_tc.error.as_deref().unwrap_or("").contains("window_changed:title"), "{:?}", p_tc.error);
+        assert_eq!(kvm_driver2.hid_ops.lock().unwrap().len(), 3); // only step 0 ran
+
+        // 4g: expectedApp="Notes", explicit stopOnWindowChange=false -> Inbox then Compose succeeds
+        ui_calls.store(0, Ordering::Release);
+        kvm_driver2.hid_ops.lock().unwrap().clear();
+        let args_allow_title = json!({
+            "expectedApp": "Notes",
+            "stopOnWindowChange": false,
+            "returnStateAfter": "none",
+            "retryDelayMs": 0,
+            "steps": [
+                { "tool": "click", "arguments": { "x": 10, "y": 20 } },
+                { "tool": "click", "arguments": { "x": 30, "y": 40 } }
+            ]
+        });
+        let (p_allow, _) = run_ocu_action_batch(
+            ActionBatchBackend::Kvm {
+                manager: mgr2.as_ref(),
+                auth_rx: auth_rx2,
+                expected_conn_gen: Some(conn_gen2),
+            },
+            args_allow_title.as_object().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert!(p_allow.ok, "{:?}", p_allow.error);
+        assert_eq!(kvm_driver2.hid_ops.lock().unwrap().len(), 6); // both steps ran
+
+        plugin2.on_disconnected().await;
 
         // 5. Desktop action_batch retry behavior (element_not_found default 1, explicit 0 disables, window_changed never retries)
         #[cfg(unix)]
