@@ -131,7 +131,7 @@ describe('opencode BYOK preset integration & isolation', () => {
     vi.unstubAllEnvs();
     vi.resetModules();
     for (const dir of tempDirs.splice(0)) {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -541,7 +541,7 @@ describe('opencode BYOK preset integration & isolation', () => {
     const initializedConfigs: any[] = [];
     const providerRegistry = await import('../../src/agent/provider-registry.js');
     const { launchTransportSession, stopTransportRuntimeSession, getTransportRuntime } = await import('../../src/agent/session-manager.js');
-    const { getSession, removeSession } = await import('../../src/store/session-store.js');
+    const { getSession, removeSession, flushStore } = await import('../../src/store/session-store.js');
     const { OPENCODE_UNSUPPORTED_PRESET_ERROR_CODE } = await import('../../shared/cc-presets.js');
     const { switchSessionModelNow, listSessionModelsNow } = await import('../../src/daemon/command-handler.js');
 
@@ -655,6 +655,8 @@ describe('opencode BYOK preset integration & isolation', () => {
       await stopTransportRuntimeSession(sessionName).catch(() => {});
       removeSession(sessionName);
       removeSession(`${sessionName}_bad`);
+      // removeSession() persists asynchronously into the temp IMCODES_HOME; drain it before afterEach removes the dir.
+      await flushStore().catch(() => {});
     }
   });
 
@@ -1100,7 +1102,7 @@ describe('opencode BYOK preset integration & isolation', () => {
     const endCalls: string[] = [];
     const providerRegistry = await import('../../src/agent/provider-registry.js');
     const { launchTransportSession, stopTransportRuntimeSession, getTransportRuntime, relaunchSessionWithSettings } = await import('../../src/agent/session-manager.js');
-    const { getSession, removeSession } = await import('../../src/store/session-store.js');
+    const { getSession, removeSession, flushStore } = await import('../../src/store/session-store.js');
     const { switchSessionModelNow, listSessionModelsNow } = await import('../../src/daemon/command-handler.js');
 
     let seq = 0;
@@ -1205,6 +1207,7 @@ describe('opencode BYOK preset integration & isolation', () => {
     } finally {
       await stopTransportRuntimeSession(sessionName).catch(() => {});
       removeSession(sessionName);
+      await flushStore().catch(() => {});
     }
   });
 });
