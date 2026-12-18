@@ -1440,13 +1440,14 @@ export async function provisionHost(scanResult, options = {}) {
   const cleanupWarnings = [];
   const lockOwnerPaths = [];
 
-  const releaseSingleLock = async (lockPath) => {
-    const ownerFile = `${lockPath}/owner`;
+  const releaseSingleLock = async ({ lockPath, tmpOwner }) => {
+    // Single-step ownership-verified unlink; never touches foreign locks, always removes our unique tmpOwner.
     const releaseCmd = [
-      `if test ! -e ${shellQuote(lockPath)}; then exit 0;`,
-      `elif test -f ${shellQuote(ownerFile)} && test "$(cat ${shellQuote(ownerFile)} 2>/dev/null)" = ${shellQuote(nonce)}; then rm -f ${shellQuote(ownerFile)} && rmdir ${shellQuote(lockPath)};`,
+      `rm -f ${shellQuote(tmpOwner)}`,
+      `if test ! -e ${shellQuote(lockPath)} && test ! -L ${shellQuote(lockPath)}; then exit 0`,
+      `elif test -f ${shellQuote(lockPath)} && test ! -L ${shellQuote(lockPath)} && test "$(cat ${shellQuote(lockPath)} 2>/dev/null)" = ${shellQuote(nonce)}; then rm -f ${shellQuote(lockPath)}`,
       `else echo LOCK_NOT_OWNED; exit 2; fi`,
-    ].join(' ');
+    ].join('; ');
     try {
       const res = await sshExec({
         hostIp: scanResult.ip,
@@ -1603,17 +1604,25 @@ export async function provisionHost(scanResult, options = {}) {
 
   let lockedExited = false;
   try {
-    // 3. Acquire per-resource locks in deterministic sorted order with ownership nonce.
+    // 3. Acquire per-resource locks atomically in deterministic sorted order:
+    //    write & verify unique tmpOwner first, then publish fixed lockPath via non-overwriting `ln`.
     for (const lockPath of resourceLocks) {
       const parent = pathPosix.dirname(lockPath);
-      const ownerFile = `${lockPath}/owner`;
-      // Record lock candidate before sshExec so an uncertain/thrown failure still attempts owner-verified release.
-      lockOwnerPaths.push(lockPath);
+      const tmpOwner = `${lockPath}.${nonce}.tmp`;
+      lockOwnerPaths.push({ lockPath, tmpOwner });
+      const acquireCmd = [
+        `mkdir -p ${shellQuote(parent)}`,
+        `umask 077`,
+        `printf '%s\\n' ${shellQuote(nonce)} > ${shellQuote(tmpOwner)}`,
+        `test "$(cat ${shellQuote(tmpOwner)} 2>/dev/null)" = ${shellQuote(nonce)}`,
+        `ln ${shellQuote(tmpOwner)} ${shellQuote(lockPath)}`,
+        `rm -f ${shellQuote(tmpOwner)}`,
+      ].join(' && ');
       let lockRes;
       try {
         lockRes = await sshExec({
           hostIp: scanResult.ip,
-          remoteCommand: `mkdir -p ${shellQuote(parent)} && mkdir ${shellQuote(lockPath)} && printf '%s\\n' ${shellQuote(nonce)} > ${shellQuote(ownerFile)}`,
+          remoteCommand: acquireCmd,
           options,
         });
       } catch (err) {
@@ -1630,8 +1639,6 @@ export async function provisionHost(scanResult, options = {}) {
         });
       }
       if (lockRes.code !== 0) {
-        // Only check/release owner for the lock that returned non-zero if we may have created it,
-        // plus every lock acquired earlier in this loop.
         lockedExited = true;
         await releaseLocks();
         return withCleanupMeta({

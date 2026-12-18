@@ -1,5 +1,6 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -730,13 +731,13 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
               stderr: '',
             };
           }
-          const mkMatch = remoteCommand.match(/&& mkdir '([^']+)' && printf/);
-          if (mkMatch) {
-            if (locks.has(mkMatch[1])) return { code: 1, stdout: '', stderr: 'exists' };
-            locks.add(mkMatch[1]);
+          const lnMatch = remoteCommand.match(/&& ln '[^']+' '([^']+)' && rm -f /);
+          if (lnMatch) {
+            if (locks.has(lnMatch[1])) return { code: 1, stdout: '', stderr: 'exists' };
+            locks.add(lnMatch[1]);
             return { code: 0, stdout: '', stderr: '' };
           }
-          const rmOwnerMatch = remoteCommand.match(/rmdir '([^']+)'; else echo LOCK_NOT_OWNED/);
+          const rmOwnerMatch = remoteCommand.match(/then rm -f '([^']+)'; else echo LOCK_NOT_OWNED/);
           if (rmOwnerMatch) {
             locks.delete(rmOwnerMatch[1]);
             return { code: 0, stdout: '', stderr: '' };
@@ -803,17 +804,17 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
               stderr: '',
             };
           }
-          const mkMatch = remoteCommand.match(/&& mkdir '([^']+)' && printf '%s\\n' '([^']+)' > '([^']+)'$/);
+          const mkMatch = remoteCommand.match(/printf '%s\\n' '([^']+)' > '[^']+' && .* && ln '[^']+' '([^']+)'/);
           if (mkMatch) {
             lockAttempts += 1;
-            const [, lockPath, owner] = mkMatch;
+            const [, owner, lockPath] = mkMatch;
             if (lockAttempts === 2) {
               throw new Error('lock_ssh_drop');
             }
             lockOwners.set(lockPath, owner);
             return { code: 0, stdout: '', stderr: '' };
           }
-          const relMatch = remoteCommand.match(/if test ! -e '([^']+)'; then exit 0; elif test -f '[^']+' && test "\$\(cat '[^']+' 2>\/dev\/null\)" = '([^']+)'/);
+          const relMatch = remoteCommand.match(/if test ! -e '([^']+)' && test ! -L '[^']+'; then exit 0; elif test -f '[^']+' && test ! -L '[^']+' && test "\$\(cat '[^']+' 2>\/dev\/null\)" = '([^']+)'/);
           if (relMatch) {
             const [, lockPath, owner] = relMatch;
             if (!lockOwners.has(lockPath)) return { code: 0, stdout: '', stderr: '' };
@@ -847,19 +848,19 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
               stderr: '',
             };
           }
-          const mkMatch = remoteCommand.match(/&& mkdir '([^']+)' && printf '%s\\n' '([^']+)' > '([^']+)'$/);
+          const mkMatch = remoteCommand.match(/printf '%s\\n' '([^']+)' > '[^']+' && .* && ln '[^']+' '([^']+)'/);
           if (mkMatch) {
             foreignAttempts += 1;
-            const [, lockPath, owner] = mkMatch;
+            const [, owner, lockPath] = mkMatch;
             if (foreignAttempts === 2) {
               foreignPath = lockPath;
               foreignLockOwners.set(lockPath, 'other-process-nonce');
-              return { code: 1, stdout: '', stderr: 'mkdir: File exists' };
+              return { code: 1, stdout: '', stderr: 'ln: failed to create hard link: File exists' };
             }
             foreignLockOwners.set(lockPath, owner);
             return { code: 0, stdout: '', stderr: '' };
           }
-          const relMatch = remoteCommand.match(/if test ! -e '([^']+)'; then exit 0; elif test -f '[^']+' && test "\$\(cat '[^']+' 2>\/dev\/null\)" = '([^']+)'/);
+          const relMatch = remoteCommand.match(/if test ! -e '([^']+)' && test ! -L '[^']+'; then exit 0; elif test -f '[^']+' && test ! -L '[^']+' && test "\$\(cat '[^']+' 2>\/dev\/null\)" = '([^']+)'/);
           if (relMatch) {
             const [, lockPath, owner] = relMatch;
             if (!foreignLockOwners.has(lockPath)) return { code: 0, stdout: '', stderr: '' };
@@ -947,6 +948,128 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
     expect(retry).toMatchObject({ status: 'pending_binding', bindingStatus: 'unbound', serviceInstanceVerified: true });
     expect(fsState.unit).toBe(true);
     expect(fsState.bin).toBe(true);
+  });
+
+  it('publishes locks atomically via /bin/sh hard link so ulimit -f 0 leaves no permanent lock and foreign locks stay intact', async () => {
+    const binDir = makeTempDir('aikvm-sh-lock-');
+    const lockRoot = makeTempDir('aikvm-sh-lockroot-');
+    const cleanBin = Buffer.from('#!/bin/sh\necho atomic\n');
+    const sha256 = createHash('sha256').update(cleanBin).digest('hex');
+    writeFileSync(join(binDir, 'imcodes-edge-linux-armv7'), cleanBin);
+
+    const runSh = (cmd: string) =>
+      new Promise<{ code: number; stdout: string; stderr: string }>((resolveSh) => {
+        execFile('/bin/sh', ['-c', cmd], { encoding: 'utf8' }, (err, stdout, stderr) => {
+          resolveSh({
+            code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+            stdout: stdout ?? '',
+            stderr: stderr ?? '',
+          });
+        });
+      });
+
+    const remapToTmp = (cmd: string) =>
+      cmd
+        .replaceAll('/usr/local/bin', join(lockRoot, 'bin'))
+        .replaceAll('/var/lib', join(lockRoot, 'varlib'))
+        .replaceAll('/etc/systemd/system', join(lockRoot, 'systemd'));
+
+    // 1. Inject `ulimit -f 0` on first lock publish: printf fails, NO fixed lock file created, tmpOwner cleaned.
+    let injectedFail = false;
+    const failedRun = await provisionHost(
+      { ip: '192.168.1.95', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/k',
+        edgeBinDir: binDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
+          }
+          if (remoteCommand.includes("ln '") && !injectedFail) {
+            injectedFail = true;
+            return runSh(`ulimit -f 0; ${remapToTmp(remoteCommand)}`);
+          }
+          if (remoteCommand.includes("ln '") || remoteCommand.includes('LOCK_NOT_OWNED')) {
+            return runSh(remapToTmp(remoteCommand));
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(failedRun).toMatchObject({ status: 'failed', action: 'lock', reason: 'device_locked' });
+    expect((failedRun as { cleanupWarnings?: string[] }).cleanupWarnings).toBeUndefined();
+    expect(existsSync(join(lockRoot, 'systemd'))).toBe(true);
+    expect(readdirSync(join(lockRoot, 'systemd'))).toEqual([]);
+    expect(existsSync(join(lockRoot, 'bin'))).toBe(false);
+    expect(existsSync(join(lockRoot, 'varlib'))).toBe(false);
+
+    // 2. Retry immediately after fault clears -> acquires atomically, completes cleanly, and leaves zero locks/tmps.
+    const retryRun = await provisionHost(
+      { ip: '192.168.1.95', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/k',
+        edgeBinDir: binDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
+          }
+          if (remoteCommand.includes("ln '") || remoteCommand.includes('LOCK_NOT_OWNED')) {
+            return runSh(remapToTmp(remoteCommand));
+          }
+          if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${sha256}\n`, stderr: '' };
+          if (remoteCommand.includes('systemctl show')) {
+            return { code: 0, stdout: 'ActiveState=active\nMainPID=1234\nExecMainStartTimestampMonotonic=5678\nCRED_STATE=missing\n', stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(retryRun).toMatchObject({ status: 'pending_binding', bindingStatus: 'unbound', serviceInstanceVerified: true });
+    expect(readdirSync(join(lockRoot, 'bin'))).toEqual([]);
+    expect(readdirSync(join(lockRoot, 'varlib'))).toEqual([]);
+    expect(readdirSync(join(lockRoot, 'systemd'))).toEqual([]);
+
+    // 3. Pre-existing foreign lock file is preserved untouched on real /bin/sh collision.
+    const foreignLockPath = join(lockRoot, 'systemd', '.edge-ctl.service.provision.lock');
+    writeFileSync(foreignLockPath, 'foreign-owner\n');
+    const collided = await provisionHost(
+      { ip: '192.168.1.95', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/k',
+        edgeBinDir: binDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
+          }
+          if (remoteCommand.includes("ln '") || remoteCommand.includes('LOCK_NOT_OWNED')) {
+            return runSh(remapToTmp(remoteCommand));
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(collided).toMatchObject({ status: 'failed', action: 'lock', reason: 'device_locked', cleanupStatus: 'warning' });
+    expect(readFileSync(foreignLockPath, 'utf8')).toBe('foreign-owner\n');
+    expect(readdirSync(join(lockRoot, 'bin'))).toEqual([]);
+    expect(readdirSync(join(lockRoot, 'varlib'))).toEqual([]);
   });
 
   it('rolls back bin/config/cred/identity/unit/service across enroll, write_unit, start_service, and reports rollback failure & enrollmentCommitted', async () => {
