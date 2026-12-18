@@ -182,11 +182,11 @@ jobs:
 
   macos-unit-tests:
     name: Unit Tests (macOS, shard ${{ matrix.shard }}/2)
-    # Run Wave 1 macOS tests on Apple Silicon (macos-15) for faster execution and 3-way parallelism.
+    # Run Wave 1 macOS tests on self-hosted Apple Silicon runners for faster execution and 3-way parallelism.
     needs: [release_version]
     if: needs.release_version.outputs.run_macos_tests == 'true'
-    runs-on: macos-15
-    # Run both core shards in parallel with macos-remote-desktop-tests (3 concurrent macos-15 ARM64 VMs in Wave 1), leaving headroom under GitHub's 5-runner repo cap.
+    runs-on: [self-hosted, macOS, ARM64]
+    # Run both core shards in parallel with macos-remote-desktop-tests (3 concurrent self-hosted ARM64 runners in Wave 1).
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -233,7 +233,7 @@ jobs:
     # from general daemon unit shards without requiring Homebrew tmux.
     needs: [release_version]
     if: needs.release_version.outputs.run_macos_tests == 'true'
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -250,7 +250,7 @@ jobs:
   # a runner with no WebRTC checkout, no gn and no ninja. Before this existed
   # nothing in CI built the macOS components at all.
   #
-  # Runs on macos-15 (ARM64) using the SDK's built-in arm64 host toolchain
+  # Runs on self-hosted macOS ARM64 using the SDK's built-in arm64 host toolchain
   # (with optional Intel fallback if run on x86_64) to cross-build both x64 and
   # arm64 components, statically verify Mach-O arch + minos on both slices, and
   # execute the host-architecture probe.
@@ -260,7 +260,7 @@ jobs:
     # macOS remote-desktop components on master/main/dev; keep this check for PRs and repro/**.
     if: github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'
     needs: [macos-unit-tests, macos-remote-desktop-tests]
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64]
     # Bounds a hung execution well below GitHub's 6 h default (normal ~2-4 min).
     timeout-minutes: 60
     steps:
@@ -1282,7 +1282,7 @@ jobs:
           # Windows 2025 no longer includes the WDK/Inf2Cat tool required to
           # produce the signed IddCx catalog. Keep the release toolchain on
           # the current GitHub image that publishes WDK 10.1.26100.4202.
-          CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":"macos-15","artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
+          CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":["self-hosted","macOS","ARM64"],"artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
 
           APP_VERSION="$APP_VERSION" \
           CONTROLLED_NODE_MATRIX="$CONTROLLED_NODE_MATRIX" \
@@ -2590,7 +2590,7 @@ jobs:
             rust_target: armv7-unknown-linux-musleabihf
             artifact: imcodes-edge-linux-armv7
           - target: macos
-            runner: macos-15
+            runner: [self-hosted, macOS, ARM64]
             rust_target: aarch64-apple-darwin,x86_64-apple-darwin
             artifact: imcodes-edge-macos
           - target: win-x64

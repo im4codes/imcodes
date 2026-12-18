@@ -123,13 +123,14 @@ describe('controlled-node executable release wiring', () => {
     expect(workflow).toContain("IMCODES_REQUIRE_COMPUTER_USE_HELPER: '1'");
     expect(workflow).toContain('IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}');
     expect(workflow).toContain('APP_VERSION=${{ needs.release_version.outputs.app_version }}');
-    expect(workflow).toContain('"runner":"macos-15"');
+    expect(workflow).toContain('"runner":["self-hosted","macOS","ARM64"]');
     expect(workflow).toContain("if: runner.os == 'macOS' && runner.arch == 'X64'");
     expect(workflow).toContain('node scripts/install-chromium-llvm-host-toolchain.mjs');
     expect(workflow).toContain('host_toolchain_args=(--host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host")');
     expect(workflow).toContain('${host_toolchain_args[@]+"${host_toolchain_args[@]}"}');
     const standaloneWorkflow = readFileSync('.github/workflows/build-node-exe.yml', 'utf8');
-    expect(standaloneWorkflow).toContain('- os: macos-15');
+    expect(standaloneWorkflow).toContain('- os: macos-self-hosted');
+    expect(standaloneWorkflow).toContain('runner: [self-hosted, macOS, ARM64]');
     expect(standaloneWorkflow).toContain("if: runner.os == 'macOS' && runner.arch == 'X64'");
     expect(standaloneWorkflow).toContain('node scripts/install-chromium-llvm-host-toolchain.mjs');
     expect(standaloneWorkflow).toContain('host_toolchain_args=(--host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host")');
@@ -838,7 +839,7 @@ describe('headless compatibility release wiring', () => {
       expect(devResult.appVersion).toMatch(/^\d+\.\d+\.\d+-dev\.42$/);
       expect(devResult.matrix).toEqual([
         { key: 'linux', runner: 'ubuntu-latest', artifact: 'imcodes-node-linux' },
-        { key: 'macos', runner: 'macos-15', artifact: 'imcodes-node-macos' },
+        { key: 'macos', runner: ['self-hosted', 'macOS', 'ARM64'], artifact: 'imcodes-node-macos' },
         { key: 'windows', runner: 'windows-2022', artifact: 'imcodes-node.exe' },
       ]);
 
@@ -847,7 +848,7 @@ describe('headless compatibility release wiring', () => {
         expect(relResult.appVersion).toMatch(/^\d+\.\d+\.\d+$/);
         expect(relResult.matrix).toEqual([
           { key: 'linux', runner: 'ubuntu-latest', artifact: 'imcodes-node-linux' },
-          { key: 'macos', runner: 'macos-15', artifact: 'imcodes-node-macos' },
+          { key: 'macos', runner: ['self-hosted', 'macOS', 'ARM64'], artifact: 'imcodes-node-macos' },
           { key: 'windows', runner: 'windows-2022', artifact: 'imcodes-node.exe' },
         ]);
       }

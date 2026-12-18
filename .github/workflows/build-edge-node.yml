@@ -42,9 +42,9 @@ concurrency:
 jobs:
   test-edge:
     name: edge test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     concurrency:
-      group: "${{ (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/master') && matrix.os == 'macos-15') && format('macos-lane-edge-smoke-{0}-{1}', github.ref, github.sha) || format('build-edge-node-test-{0}-{1}', github.run_id, matrix.os) }}"
+      group: "${{ (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/master') && matrix.os == 'macos-self-hosted') && format('macos-lane-edge-smoke-{0}-{1}', github.ref, github.sha) || format('build-edge-node-test-{0}-{1}', github.run_id, matrix.os) }}"
       cancel-in-progress: false
     timeout-minutes: 30
     strategy:
@@ -52,12 +52,15 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            runner: ubuntu-latest
             rust_targets: x86_64-unknown-linux-musl
             build_flags: --target linux-x64
-          - os: macos-15
+          - os: macos-self-hosted
+            runner: [self-hosted, macOS, ARM64]
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             build_flags: --target macos --smoke
           - os: windows-2022
+            runner: windows-2022
             rust_targets: x86_64-pc-windows-msvc
             build_flags: --target win-x64 --smoke
     steps:
@@ -122,7 +125,7 @@ jobs:
             rust_target: armv7-unknown-linux-musleabihf
             artifact: imcodes-edge-linux-armv7
           - target: macos
-            runner: macos-15
+            runner: [self-hosted, macOS, ARM64]
             rust_target: aarch64-apple-darwin,x86_64-apple-darwin
             artifact: imcodes-edge-macos
           - target: win-x64

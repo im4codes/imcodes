@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   ios-simulator:
-    runs-on: macos-26
+    runs-on: [self-hosted, macOS, ARM64]
     concurrency:
       group: "${{ (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/master')) && format('macos-lane-app-speech-{0}-{1}', github.ref, github.sha) || format('mobile-speech-job-{0}', github.run_id) }}"
       cancel-in-progress: false

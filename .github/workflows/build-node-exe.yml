@@ -28,7 +28,7 @@ env:
 jobs:
   build:
     name: build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 1-7 min; the Windows leg may wait up to 250 min for the SDK producer (--wait-seconds 15000), then builds for up to 30).
     timeout-minutes: 330
     env:
@@ -44,10 +44,13 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            runner: ubuntu-latest
             artifact: imcodes-node-linux
-          - os: macos-15
+          - os: macos-self-hosted
+            runner: [self-hosted, macOS, ARM64]
             artifact: imcodes-node-macos
           - os: windows-2022
+            runner: windows-2022
             artifact: imcodes-node.exe
     steps:
       - uses: actions/checkout@v4
@@ -180,7 +183,7 @@ jobs:
       # immutable SDK. Both architectures are produced here because each ships
       # thin -- the build plan sets universalBinary = false and the runtime
       # verifier rejects a fat Mach-O -- using the SDK's built-in arm64 host
-      # toolchain on macos-15 (with optional Intel fallback if run on x86_64).
+      # toolchain on self-hosted macOS ARM64 (with optional Intel fallback if run on x86_64).
       - name: Restore the pinned Chromium LLVM Intel host toolchain
         if: runner.os == 'macOS' && runner.arch == 'X64'
         uses: actions/cache@v4

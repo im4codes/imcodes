@@ -27,7 +27,7 @@ type JobConcurrency = {
 type Job = {
   name?: string;
   if?: string;
-  'runs-on'?: string;
+  'runs-on'?: string | string[];
   needs?: string | string[];
   concurrency?: JobConcurrency;
   'timeout-minutes'?: number;
@@ -38,7 +38,7 @@ type Job = {
     matrix: {
       node?: string[] | string;
       shard: number[];
-      include?: Array<{ target?: string; runner?: string; rust_target?: string }>;
+      include?: Array<{ target?: string; os?: string; runner?: string | string[]; rust_target?: string }>;
     };
   };
   steps: Array<{
@@ -76,7 +76,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
   it('decomposes macos-remote-desktop-tests cleanly and proves disjoint exhaustive coverage of daemon', () => {
     const rdTests = ci().jobs['macos-remote-desktop-tests']!;
-    expect(rdTests['runs-on']).toBe('macos-15');
+    expect(rdTests['runs-on']).toEqual(['self-hosted', 'macOS', 'ARM64']);
     expect(rdTests['timeout-minutes']).toBe(45);
     expect(rdTests['continue-on-error']).not.toBe(true);
     expect(rdTests.steps.some((step) => (step.run ?? '').includes('tmux') || step.name === 'Install tmux')).toBe(false);
@@ -572,11 +572,20 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
   });
 
   it('caps simultaneous macOS jobs on dev pushes below GitHub 5-runner limit while keeping PR/repro RD builds and Windows dev exclusion', () => {
+    const selfHostedMacRunner = ['self-hosted', 'macOS', 'ARM64'];
+    const isArm64MacRunner = (label?: string | string[]) => {
+      if (Array.isArray(label)) {
+        return label.includes('self-hosted') && label.includes('macOS') && label.includes('ARM64');
+      }
+      if (!label) return false;
+      if (label.includes("'self-hosted'") && label.includes("'macOS'") && label.includes("'ARM64'")) return true;
+      return label.startsWith('macos-') && !label.endsWith('-intel');
+    };
     const workflow = ci();
     const jobs = workflow.jobs;
     const rd = jobs['macos-remote-desktop-components']!;
     expect(rd.if).toBe("github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'");
-    expect(rd['runs-on']).toBe('macos-15');
+    expect(rd['runs-on']).toEqual(selfHostedMacRunner);
     expect(rd['timeout-minutes']).toBe(60);
     const rdRestoreLlvm = rd.steps.find((s) => s.name === 'Restore the pinned Chromium LLVM Intel host toolchain');
     const rdInstallLlvm = rd.steps.find((s) => s.name === 'Install the pinned Chromium LLVM Intel host toolchain');
@@ -605,12 +614,12 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(isRdEnabledForRef('refs/heads/repro/macos-ci')).toBe(true);
 
     const macUnit = jobs['macos-unit-tests']!;
-    expect(macUnit['runs-on']).toBe('macos-15');
+    expect(macUnit['runs-on']).toEqual(selfHostedMacRunner);
     expect(macUnit.strategy?.matrix.shard).toEqual([1, 2]);
     expect(macUnit.strategy?.['max-parallel']).toBe(2);
     expect(macUnit['timeout-minutes']).toBe(45);
     const macRdTests = jobs['macos-remote-desktop-tests']!;
-    expect(macRdTests['runs-on']).toBe('macos-15');
+    expect(macRdTests['runs-on']).toEqual(selfHostedMacRunner);
     expect(macRdTests['timeout-minutes']).toBe(45);
     expect(jobs.docker!.needs).toEqual(expect.arrayContaining(['macos-unit-tests', 'macos-remote-desktop-tests']));
     const tmuxCacheIdx = macUnit.steps.findIndex((s) => s.name === 'Cache bundled macOS tmux');
@@ -641,9 +650,9 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       on?: { push?: { branches?: string[]; paths?: string[] }; pull_request?: { paths?: string[] } };
       jobs: Record<string, Job>;
     };
-    const mobileMacJobs = Object.values(mobileSpeech.jobs).filter((job) => (job['runs-on'] ?? '').startsWith('macos-'));
+    const mobileMacJobs = Object.values(mobileSpeech.jobs).filter((job) => isArm64MacRunner(job['runs-on']));
     expect(mobileMacJobs).toHaveLength(1);
-    expect(mobileMacJobs[0]!['runs-on']).toBe('macos-26');
+    expect(mobileMacJobs[0]!['runs-on']).toEqual(selfHostedMacRunner);
     const speechTriggerPaths = ['web/plugins/streaming-speech/**', 'web/ios/**'];
     expect(mobileSpeech.on?.push?.paths).toEqual(expect.arrayContaining(speechTriggerPaths));
     expect(mobileSpeech.on?.pull_request?.paths).toEqual(expect.arrayContaining(speechTriggerPaths));
@@ -656,7 +665,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
         if?: string;
         needs?: string | string[];
         concurrency?: JobConcurrency;
-        strategy?: { matrix?: { include?: Array<{ os?: string; runner?: string; target?: string; rust_targets?: string; rust_target?: string }> } };
+        strategy?: { matrix?: { include?: Array<{ os?: string; runner?: string | string[]; target?: string; rust_targets?: string; rust_target?: string }> } };
       }>;
     };
     const edgeGroupExpr = buildEdgeNode.concurrency?.group ?? '';
@@ -688,26 +697,27 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
     const edgeTestMatrix = buildEdgeNode.jobs['test-edge']!.strategy!.matrix!.include!;
     const edgeTestMac = edgeTestMatrix.find((entry) => entry.rust_targets?.includes('apple-darwin'));
-    expect(edgeTestMac?.os).toBe('macos-15');
-    expect(edgeTestMac?.rust_targets).toBe('aarch64-apple-darwin,x86_64-apple-darwin');
-    expect(edgeTestMatrix.some((entry) => entry.os === 'macos-latest')).toBe(false);
+    expect(typeof edgeTestMac?.os).toBe('string');
+    expect(edgeTestMac?.os).toBe('macos-self-hosted');
+    expect(edgeTestMac?.runner).toEqual(selfHostedMacRunner);
+    expect(edgeTestMatrix.some((entry) => entry.os === 'macos-latest' || entry.os === 'macos-15')).toBe(false);
 
     const edgeBuildJob = buildEdgeNode.jobs['build-edge']!;
     expect(edgeBuildJob.needs).toEqual(['test-edge']);
     expect(edgeBuildJob.if).toBe("github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/edge-node-v')");
     const edgeBuildMatrix = edgeBuildJob.strategy!.matrix!.include!;
     const edgeBuildMac = edgeBuildMatrix.find((entry) => entry.target === 'macos');
-    expect(edgeBuildMac?.runner).toBe('macos-15');
+    expect(edgeBuildMac?.runner).toEqual(selfHostedMacRunner);
     expect(edgeBuildMac?.rust_target).toBe('aarch64-apple-darwin,x86_64-apple-darwin');
-    expect(edgeBuildMatrix.some((entry) => entry.runner === 'macos-latest')).toBe(false);
+    expect(edgeBuildMatrix.some((entry) => entry.runner === 'macos-latest' || entry.runner === 'macos-15')).toBe(false);
 
     const edgeExecutablesJob = jobs['controlled-node-edge-executables']!;
     expect(edgeExecutablesJob.needs).toEqual(['release_version', 'macos-unit-tests', 'macos-remote-desktop-tests']);
     const edgeExecInclude = edgeExecutablesJob.strategy!.matrix.include!;
     const edgeExecMac = edgeExecInclude.find((entry) => entry.target === 'macos');
-    expect(edgeExecMac?.runner).toBe('macos-15');
+    expect(edgeExecMac?.runner).toEqual(selfHostedMacRunner);
     expect(edgeExecMac?.rust_target).toBe('aarch64-apple-darwin,x86_64-apple-darwin');
-    expect(edgeExecInclude.some((entry) => entry.runner === 'macos-latest')).toBe(false);
+    expect(edgeExecInclude.some((entry) => entry.runner === 'macos-latest' || entry.runner === 'macos-15')).toBe(false);
 
     // Total simultaneous repo-wide macOS jobs (Intel + arm64) must stay <= GitHub's 5-runner cap
     // across BOTH Wave 1 (macOS unit + remote-desktop specs + independent workflows) AND Wave 2
@@ -740,22 +750,23 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     })).toBe(false);
 
     const macUnitMaxParallel = macUnit.strategy?.['max-parallel'] ?? macUnit.strategy!.matrix.shard.length;
-    const ciWave1MacCount = hasParallelWave1Start(jobs) ? macUnitMaxParallel + 1 : 1; // 2 concurrent core shards (max-parallel: 2) + 1 remote-desktop spec job = 3 Wave 1 macos-15 runners
+    const ciWave1MacCount = hasParallelWave1Start(jobs) ? macUnitMaxParallel + 1 : 1; // 2 concurrent core shards (max-parallel: 2) + 1 remote-desktop spec job = 3 Wave 1 self-hosted ARM64 runners
     expect(ciWave1MacCount).toBe(3);
-    const isArm64MacRunner = (label?: string) => Boolean(label && label.startsWith('macos-') && !label.endsWith('-intel'));
 
     const installSmoke = parse(readFileSync('.github/workflows/install-smoke.yml', 'utf8')) as {
       on?: { push?: { branches?: string[]; paths?: string[] }; pull_request?: { paths?: string[] } };
       jobs: Record<string, {
         concurrency?: JobConcurrency;
-        strategy?: { matrix?: { os?: string[] } };
+        strategy?: { matrix?: { os?: string[]; include?: Array<{ os: string; runner: string | string[] }> } };
         steps?: Array<{ if?: string; run?: string }>;
       }>;
     };
-    const smokeOs = installSmoke.jobs['install-smoke']!.strategy?.matrix?.os ?? [];
-    expect(smokeOs).toContain('macos-15');
-    expect(smokeOs).not.toContain('macos-latest');
-    expect(smokeOs).not.toContain('macos-15-intel');
+    const smokeInclude = installSmoke.jobs['install-smoke']!.strategy?.matrix?.include ?? [];
+    const smokeMac = smokeInclude.find((entry) => isArm64MacRunner(entry.runner));
+    expect(typeof smokeMac?.os).toBe('string');
+    expect(smokeMac?.os).toBe('macos-self-hosted');
+    expect(smokeMac?.runner).toEqual(selfHostedMacRunner);
+    expect(smokeInclude.some((entry) => ['macos-latest', 'macos-15', 'macos-15-intel'].includes(String(entry.os)))).toBe(false);
     expect(installSmoke.jobs['install-smoke']!.steps?.some((s) => s.if === "runner.os == 'macOS'")).toBe(true);
 
     const buildPcApp = parse(readFileSync('.github/workflows/build-pc-app.yml', 'utf8')) as {
@@ -777,18 +788,23 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       branches: ['master', 'dev'],
     });
 
-    // Zero macos-15-intel jobs remain across .github/workflows/.
+    // Zero macos-15-intel or macos-15 jobs remain across .github/workflows/; macos-26 only remains as build-pc-app manual fallback.
     for (const wfPath of globSync('.github/workflows/*.{yml,yaml}', { cwd: REPO_ROOT })) {
       const raw = readFileSync(join(REPO_ROOT, wfPath), 'utf8');
       expect(raw, `${wfPath} must not reference macos-15-intel`).not.toContain('macos-15-intel');
+      expect(raw, `${wfPath} must not reference macos-15`).not.toContain('macos-15');
+      if (wfPath !== '.github/workflows/build-pc-app.yml') {
+        expect(raw, `${wfPath} must not reference macos-26`).not.toContain('macos-26');
+      }
     }
 
-    // Controlled-node executable matrix stays enabled across dev, main, and master, and macOS leg uses macos-15 (ARM64).
+    // Controlled-node executable matrix stays enabled across dev, main, and master, and macOS leg uses self-hosted ARM64.
     const releaseVersionScript = jobs.release_version!.steps.map((s) => s.run ?? '').join('\n');
     expect(releaseVersionScript).toMatch(
-      /CONTROLLED_NODE_MATRIX='\[\{"key":"linux"[^'\n]*\{"key":"macos","runner":"macos-15"[^'\n]*\{"key":"windows"[^'\n]*\]'/u,
+      /CONTROLLED_NODE_MATRIX='\[\{"key":"linux"[^'\n]*\{"key":"macos","runner":\["self-hosted","macOS","ARM64"\][^'\n]*\{"key":"windows"[^'\n]*\]'/u,
     );
     expect(releaseVersionScript).not.toContain('"runner":"macos-15-intel"');
+    expect(releaseVersionScript).not.toContain('"runner":"macos-15"');
     expect(releaseVersionScript).not.toContain('"runner":"macos-26"');
 
     // Evaluate cross-workflow job-level concurrency groups on side macOS jobs:
@@ -881,10 +897,10 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       const sha1 = '11111111';
       const sha2 = '22222222';
       const edgeGroup = evalJobConcurrencyGroup(edgeTestJob.concurrency, {
-        eventName: 'push', ref, sha: sha1, runId: 'r1', matrixOs: 'macos-15',
+        eventName: 'push', ref, sha: sha1, runId: 'r1', matrixOs: 'macos-self-hosted',
       });
       const smokeGroup = evalJobConcurrencyGroup(installSmokeJob.concurrency, {
-        eventName: 'push', ref, sha: sha1, runId: 'r2', matrixOs: 'macos-15',
+        eventName: 'push', ref, sha: sha1, runId: 'r2', matrixOs: 'macos-self-hosted',
       });
       const speechGroup = evalJobConcurrencyGroup(mobileSpeechJob.concurrency, {
         eventName: 'push', ref, sha: sha1, runId: 'r3',
@@ -903,7 +919,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
       // Different commits isolate cleanly, and non-macOS matrix legs stay independent.
       expect(evalJobConcurrencyGroup(edgeTestJob.concurrency, {
-        eventName: 'push', ref, sha: sha2, runId: 'r5', matrixOs: 'macos-15',
+        eventName: 'push', ref, sha: sha2, runId: 'r5', matrixOs: 'macos-self-hosted',
       })).not.toBe(edgeGroup);
       expect(evalJobConcurrencyGroup(edgeTestJob.concurrency, {
         eventName: 'push', ref, sha: sha1, runId: 'r1', matrixOs: 'ubuntu-latest',
@@ -915,8 +931,8 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
     // PR, main push, tags, and workflow_dispatch keep distinct per-run groups.
     expect(evalJobConcurrencyGroup(edgeTestJob.concurrency, {
-      eventName: 'pull_request', ref: 'refs/pull/42/merge', sha: '11111111', runId: 'r10', matrixOs: 'macos-15',
-    })).toBe('build-edge-node-test-r10-macos-15');
+      eventName: 'pull_request', ref: 'refs/pull/42/merge', sha: '11111111', runId: 'r10', matrixOs: 'macos-self-hosted',
+    })).toBe('build-edge-node-test-r10-macos-self-hosted');
     expect(evalJobConcurrencyGroup(mobileSpeechJob.concurrency, {
       eventName: 'pull_request', ref: 'refs/pull/42/merge', sha: '11111111', runId: 'r11',
     })).toBe('mobile-speech-job-r11');
@@ -924,12 +940,13 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       eventName: 'push', ref: 'refs/tags/pc-app-v1.0.0', sha: '11111111', runId: 'r12',
     })).toBe('build-pc-app-macos-r12');
     expect(evalJobConcurrencyGroup(installSmokeJob.concurrency, {
-      eventName: 'workflow_dispatch', ref: 'refs/heads/dev', sha: '11111111', runId: 'r13', matrixOs: 'macos-15',
-    })).toBe('install-smoke-job-r13-macos-15');
+      eventName: 'workflow_dispatch', ref: 'refs/heads/dev', sha: '11111111', runId: 'r13', matrixOs: 'macos-self-hosted',
+    })).toBe('install-smoke-job-r13-macos-self-hosted');
 
-    const cneMacMatch = releaseVersionScript.match(/\{"key":"macos","runner":"([^"]+)","artifact":"imcodes-node-macos"\}/u);
-    const cneMacRunner = cneMacMatch?.[1];
-    expect(cneMacRunner).toBe('macos-15');
+    const cneMatrixMatch = releaseVersionScript.match(/CONTROLLED_NODE_MATRIX='([^']+)'/u);
+    const cneMatrixParsed = JSON.parse(cneMatrixMatch?.[1] ?? '[]') as Array<{ key: string; runner: string | string[]; artifact: string }>;
+    const cneMacRunner = cneMatrixParsed.find((e) => e.key === 'macos')?.runner;
+    expect(cneMacRunner).toEqual(selfHostedMacRunner);
 
     type OverlapDrop = Partial<Record<'edgeTest' | 'installSmoke' | 'mobileSpeech' | 'buildPcApp', boolean>>;
     const countWorstCaseConcurrentMacosRunners = (
@@ -958,15 +975,15 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       const sideJobs: Array<{ key: keyof OverlapDrop; active: boolean; concurrency?: JobConcurrency; matrixOs?: string }> = [
         {
           key: 'edgeTest',
-          active: matchesTrigger(buildEdgeNode.on) && isArm64MacRunner(edgeTestMac?.os),
+          active: matchesTrigger(buildEdgeNode.on) && isArm64MacRunner(edgeTestMac?.runner),
           concurrency: dropConcurrency.edgeTest ? undefined : edgeTestJob.concurrency,
           matrixOs: edgeTestMac?.os,
         },
         {
           key: 'installSmoke',
-          active: matchesTrigger(installSmoke.on) && smokeOs.some((os) => isArm64MacRunner(os)),
+          active: matchesTrigger(installSmoke.on) && Boolean(smokeMac),
           concurrency: dropConcurrency.installSmoke ? undefined : installSmokeJob.concurrency,
-          matrixOs: smokeOs.find((os) => isArm64MacRunner(os)),
+          matrixOs: smokeMac?.os,
         },
         {
           key: 'mobileSpeech',
@@ -1020,13 +1037,15 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     const buildNodeExe = parse(readFileSync('.github/workflows/build-node-exe.yml', 'utf8')) as {
       jobs: {
         build: {
-          strategy: { matrix: { include: Array<{ os: string; artifact: string }> } };
+          strategy: { matrix: { include: Array<{ os: string; runner: string | string[]; artifact: string }> } };
           steps: Array<{ name?: string; if?: string }>;
         };
       };
     };
     const macBuildEntry = buildNodeExe.jobs.build.strategy.matrix.include.find((entry) => entry.artifact === 'imcodes-node-macos');
-    expect(macBuildEntry?.os).toBe('macos-15');
+    expect(typeof macBuildEntry?.os).toBe('string');
+    expect(macBuildEntry?.os).toBe('macos-self-hosted');
+    expect(macBuildEntry?.runner).toEqual(selfHostedMacRunner);
     const bneRestoreLlvm = buildNodeExe.jobs.build.steps.find((s) => s.name === 'Restore the pinned Chromium LLVM Intel host toolchain');
     const bneInstallLlvm = buildNodeExe.jobs.build.steps.find((s) => s.name === 'Install the pinned Chromium LLVM Intel host toolchain');
     expect(bneRestoreLlvm?.if).toBe("runner.os == 'macOS' && runner.arch == 'X64'");
