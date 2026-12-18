@@ -1636,6 +1636,7 @@ export interface PreparedProcessPresetLaunch {
   env: Record<string, string>;
   resolvedModel?: string;
   contextWindow?: number;
+  presetInitMessage?: string;
   availableCodexModels?: string[];
   codexContextWindow?: number;
   codexAutoCompactTokenLimit?: number;
@@ -1720,6 +1721,7 @@ async function prepareProcessLaunchBeforeTeardown(params: {
     env: launchPresetState.env,
     resolvedModel: launchPresetState.resolvedModel,
     contextWindow: launchPresetState.contextWindow,
+    ...(launchPresetState.presetInitMessage ? { presetInitMessage: launchPresetState.presetInitMessage } : {}),
     ...(launchPresetState.availableCodexModels?.length ? { availableCodexModels: launchPresetState.availableCodexModels } : {}),
     ...(launchPresetState.codexContextWindow !== undefined ? { codexContextWindow: launchPresetState.codexContextWindow } : {}),
     ...(launchPresetState.codexAutoCompactTokenLimit !== undefined ? { codexAutoCompactTokenLimit: launchPresetState.codexAutoCompactTokenLimit } : {}),

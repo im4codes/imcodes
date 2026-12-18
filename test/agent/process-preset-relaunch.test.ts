@@ -1346,17 +1346,71 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
     expect(customRespawnCalls[0]?.[1]).toContain('Always check internal docs first.');
     expect(customRespawnCalls[0]?.[1]).toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
 
-    // 4. Clearing ccPreset via relaunchSessionWithSettings stops injecting BYOK guidance.
+    // 4. relaunchSessionWithSettings: native -> BYOK -> BYOK (custom init) -> native (clear)
     tmuxMocks.sendKeys.mockClear();
-    tmuxMocks.sessionExists.mockResolvedValueOnce(true);
-    await relaunchSessionWithSettings(storeMocks.records.get('deck_proc_cc_custom_brain')!, {
+    await relaunchSessionWithSettings(storeMocks.records.get('deck_proc_native_brain')!, {
+      agentType: 'claude-code',
+      ccPreset: 'PresetEmptyInit',
+    });
+    await launches.drain();
+    const nativeToByokCalls = tmuxMocks.sendKeys.mock.calls.filter(([s]) => s === 'deck_proc_native_brain');
+    expect(nativeToByokCalls).toHaveLength(1);
+    expect(nativeToByokCalls[0]?.[1]).toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
+    expect(String(nativeToByokCalls[0]?.[1]).split(BYOK_OCU_WEB_SEARCH_GUIDANCE)).toHaveLength(2);
+
+    tmuxMocks.sendKeys.mockClear();
+    await relaunchSessionWithSettings(storeMocks.records.get('deck_proc_native_brain')!, {
+      agentType: 'claude-code',
+      ccPreset: 'PresetCustomInit',
+    });
+    await launches.drain();
+    const switchCustomCalls = tmuxMocks.sendKeys.mock.calls.filter(([s]) => s === 'deck_proc_native_brain');
+    expect(switchCustomCalls).toHaveLength(1);
+    expect(switchCustomCalls[0]?.[1]).toContain('Always check internal docs first.');
+    expect(switchCustomCalls[0]?.[1]).toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
+    expect(String(switchCustomCalls[0]?.[1]).split(BYOK_OCU_WEB_SEARCH_GUIDANCE)).toHaveLength(2);
+
+    tmuxMocks.sendKeys.mockClear();
+    await relaunchSessionWithSettings(storeMocks.records.get('deck_proc_native_brain')!, {
+      agentType: 'claude-code',
       ccPreset: null,
+      requestedModel: null,
+    });
+    await launches.drain();
+    expect(tmuxMocks.sendKeys.mock.calls.filter(([s]) => s === 'deck_proc_native_brain')).toHaveLength(0);
+
+    // 5. codex main & sub-session: launch -> relaunchSessionWithSettings (native <-> BYOK) -> respawnSession
+    tmuxMocks.sendKeys.mockClear();
+    await launchSession({
+      name: 'deck_proc_codex_native_brain',
+      projectName: 'proccodexnative',
+      role: 'brain',
+      agentType: 'codex',
+      projectDir: stateDir,
       fresh: true,
     });
     await launches.drain();
-    expect(tmuxMocks.sendKeys.mock.calls.filter(([s]) => s === 'deck_proc_cc_custom_brain')).toHaveLength(0);
+    expect(tmuxMocks.sendKeys.mock.calls.filter(([s]) => s === 'deck_proc_codex_native_brain')).toHaveLength(0);
 
-    // 5. codex sub-session + respawnSession with ccPreset receives BYOK_OCU_WEB_SEARCH_GUIDANCE once.
+    tmuxMocks.sendKeys.mockClear();
+    await relaunchSessionWithSettings(storeMocks.records.get('deck_proc_codex_native_brain')!, {
+      agentType: 'codex',
+      ccPreset: 'CodexPreset',
+    });
+    await launches.drain();
+    const codexToByokCalls = tmuxMocks.sendKeys.mock.calls.filter(([s]) => s === 'deck_proc_codex_native_brain');
+    expect(codexToByokCalls).toHaveLength(1);
+    expect(codexToByokCalls[0]?.[1]).toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
+
+    tmuxMocks.sendKeys.mockClear();
+    await relaunchSessionWithSettings(storeMocks.records.get('deck_proc_codex_native_brain')!, {
+      agentType: 'codex',
+      ccPreset: null,
+      requestedModel: null,
+    });
+    await launches.drain();
+    expect(tmuxMocks.sendKeys.mock.calls.filter(([s]) => s === 'deck_proc_codex_native_brain')).toHaveLength(0);
+
     tmuxMocks.sendKeys.mockClear();
     await startSubSession({
       id: 'codexbyok1',
