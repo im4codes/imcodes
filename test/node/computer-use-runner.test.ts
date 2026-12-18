@@ -3784,10 +3784,23 @@ done
     const prevExe = process.env.IMCODES_COMPUTER_USE_EXE;
     process.env.IMCODES_COMPUTER_USE_EXE = stub;
     await closeComputerUseRuntimeForProcessExit();
+    const warmStubRuntime = async () => {
+      await closeComputerUseRuntimeForProcessExit();
+      writeFileSync(countFile, '0');
+      writeFileSync(modeFile, 'static');
+      const warmRes = await runComputerUseTool({
+        correlationId: `corr_wait_warmup_${Date.now()}`,
+        tool: 'screenshot',
+        arguments: {},
+        timeoutMs: 5_000,
+      });
+      expect(warmRes.ok, warmRes.error).toBe(true);
+      writeFileSync(countFile, '0');
+    };
 
     try {
       // 1. Static screen times out with changed:false and zero image content items
-      writeFileSync(countFile, '0');
+      await warmStubRuntime();
       writeFileSync(modeFile, 'static');
       const staticRes = await runComputerUseTool({
         correlationId: 'corr_wait_static_01',
@@ -3930,8 +3943,7 @@ done
       expect(Date.now() - t0).toBeLessThan(1_500);
 
       // 8. R2 P0 #2: slow baseline exceeding timeoutMs (with 30s outer timeout) times out promptly
-      await closeComputerUseRuntimeForProcessExit();
-      writeFileSync(countFile, '0');
+      await warmStubRuntime();
       writeFileSync(modeFile, 'slow_baseline');
       const tSlowBase = Date.now();
       const slowBaseRes = await runComputerUseTool({
@@ -3946,8 +3958,7 @@ done
       expect(Date.now() - tSlowBase).toBeLessThan(1_500);
 
       // 9. R2 P0 #2: late changing frame past wait deadline is NOT accepted as changed:true
-      await closeComputerUseRuntimeForProcessExit();
-      writeFileSync(countFile, '0');
+      await warmStubRuntime();
       writeFileSync(modeFile, 'late_change_on_2');
       const tLate = Date.now();
       const lateRes = await runComputerUseTool({
@@ -3967,8 +3978,7 @@ done
       expect(Date.now() - tLate).toBeLessThan(1_200);
 
       // 10. R2 P0 #2: abort during slow in-flight capture exits promptly
-      await closeComputerUseRuntimeForProcessExit();
-      writeFileSync(countFile, '0');
+      await warmStubRuntime();
       writeFileSync(modeFile, 'slow_baseline');
       const acMid = new AbortController();
       const midTimer = setTimeout(() => acMid.abort(), 150);
@@ -3985,8 +3995,7 @@ done
       expect(Date.now() - tMid).toBeLessThan(1_000);
 
       // 11. R2 P0 #3: region ignores full-frame resize when region pixels match, detects content change, rejects shrink OOB, and full-frame resize still triggers without region
-      await closeComputerUseRuntimeForProcessExit();
-      writeFileSync(countFile, '0');
+      await warmStubRuntime();
       writeFileSync(modeFile, 'wide_same_on_2');
       const wideSameRegion = await runComputerUseTool({
         correlationId: 'corr_wait_wide_same_region',

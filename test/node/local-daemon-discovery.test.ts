@@ -7,12 +7,23 @@ import { CONTROLLED_NODE_LOCAL_DAEMON_CREDENTIAL_MAX_BYTES } from '../../shared/
 import { discoverLocalDaemonServerIds, localUserHomes } from '../../src/node/local-daemon-discovery.js';
 
 let mockReaddir: ((root: unknown) => Promise<Dirent[]>) | null = null;
+let mockPosixJoin = false;
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
     readdir: (...args: Parameters<typeof actual.readdir>) =>
       mockReaddir ? mockReaddir(args[0]) : actual.readdir(...args),
+  };
+});
+vi.mock('node:path', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:path')>();
+  return {
+    ...actual,
+    join: (...segments: string[]) =>
+      mockPosixJoin && (segments[0] === '/home' || segments[0] === '/Users')
+        ? actual.posix.join(...segments)
+        : actual.join(...segments),
   };
 });
 
@@ -33,6 +44,7 @@ function binding(serverId: unknown, workerUrl: string): string {
 
 afterEach(async () => {
   mockReaddir = null;
+  mockPosixJoin = false;
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -63,6 +75,7 @@ describe('local daemon discovery', () => {
       isDirectory: () => isDirectory,
     }) as Dirent;
     const seenRoots: string[] = [];
+    mockPosixJoin = true;
     mockReaddir = async (root) => {
       const rootPath = String(root);
       seenRoots.push(rootPath);
