@@ -1605,7 +1605,8 @@ export async function provisionHost(scanResult, options = {}) {
   let lockedExited = false;
   try {
     // 3. Acquire per-resource locks atomically in deterministic sorted order:
-    //    write & verify unique tmpOwner first, then publish fixed lockPath via non-overwriting `ln`.
+    //    write & verify unique tmpOwner first, then publish fixed lockPath via non-overwriting,
+    //    no-target-directory `ln -T` (never descends into existing directories or symlinks; fails closed if unsupported).
     for (const lockPath of resourceLocks) {
       const parent = pathPosix.dirname(lockPath);
       const tmpOwner = `${lockPath}.${nonce}.tmp`;
@@ -1615,7 +1616,8 @@ export async function provisionHost(scanResult, options = {}) {
         `umask 077`,
         `printf '%s\\n' ${shellQuote(nonce)} > ${shellQuote(tmpOwner)}`,
         `test "$(cat ${shellQuote(tmpOwner)} 2>/dev/null)" = ${shellQuote(nonce)}`,
-        `ln ${shellQuote(tmpOwner)} ${shellQuote(lockPath)}`,
+        `ln -T ${shellQuote(tmpOwner)} ${shellQuote(lockPath)}`,
+        `test -f ${shellQuote(lockPath)} && test ! -L ${shellQuote(lockPath)} && test "$(cat ${shellQuote(lockPath)} 2>/dev/null)" = ${shellQuote(nonce)}`,
         `rm -f ${shellQuote(tmpOwner)}`,
       ].join(' && ');
       let lockRes;
@@ -1641,6 +1643,10 @@ export async function provisionHost(scanResult, options = {}) {
       if (lockRes.code !== 0) {
         lockedExited = true;
         await releaseLocks();
+        const rawErr = lockRes.stderr || `exit_${lockRes.code}`;
+        const formattedErr = /(?:invalid|unrecognized|illegal|unknown)\s+option\b|\busage:\s*ln\b/i.test(rawErr)
+          ? `ln_no_target_directory_unsupported:${rawErr}`
+          : rawErr;
         return withCleanupMeta({
           ...plan,
           arch: preSnap.unameMachine,
@@ -1648,7 +1654,7 @@ export async function provisionHost(scanResult, options = {}) {
           action: 'lock',
           status: 'failed',
           reason: 'device_locked',
-          error: redactSecrets(lockRes.stderr || `exit_${lockRes.code}`, secrets),
+          error: redactSecrets(formattedErr, secrets),
         });
       }
     }
