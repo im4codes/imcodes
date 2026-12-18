@@ -69,10 +69,12 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         clearBackgroundEnterForActiveSession();
+        AndroidApkUpdaterPlugin.setHostForeground(true);
     }
 
     @Override
     public void onPause() {
+        AndroidApkUpdaterPlugin.setHostForeground(false);
         recordBackgroundEnterForWarmLaunch();
         super.onPause();
         FileTransferKeepAlivePlugin.resumeWebViewTimersIfActive(getBridge());

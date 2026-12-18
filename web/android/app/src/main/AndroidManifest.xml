@@ -37,6 +37,7 @@
 
     <!-- In-app APK update installation -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
 
     <application
         android:name=".AppApplication"
@@ -101,6 +102,10 @@
 
         <receiver
             android:name=".NotificationActionReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".ApkUpdateInstallReceiver"
             android:exported="false" />
 
         <provider

@@ -264,6 +264,62 @@ final class ApkUpdateVerifier {
         return VerificationResult.success();
     }
 
+    static boolean isTrustedDownloadHost(String rawUrl, String expectedServerOrigin) {
+        if (!isSafeDownloadUrl(rawUrl)) return false;
+        try {
+            URL parsed = new URL(rawUrl.trim());
+            String host = parsed.getHost() == null ? "" : parsed.getHost().trim().toLowerCase(Locale.US);
+            if (host.isEmpty()) return false;
+            boolean isHttps = "https".equalsIgnoreCase(parsed.getProtocol());
+            if ("dl.im.codes".equals(host)
+                    || host.endsWith(".r2.cloudflarestorage.com")
+                    || host.endsWith(".r2.dev")) {
+                return isHttps;
+            }
+            if (expectedServerOrigin != null && !expectedServerOrigin.trim().isEmpty()) {
+                URL expectedUrl = new URL(expectedServerOrigin.trim());
+                String expectedHost = expectedUrl.getHost() == null
+                        ? ""
+                        : expectedUrl.getHost().trim().toLowerCase(Locale.US);
+                if (!expectedHost.isEmpty() && expectedHost.equals(host)) {
+                    return isHttps || "127.0.0.1".equals(host) || "localhost".equals(host);
+                }
+            }
+            return false;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static VerificationResult verifyVersionCodeAdvance(long installedVersionCode, long archiveVersionCode) {
+        if (archiveVersionCode <= 0L) {
+            return VerificationResult.fail("invalid_version_code", "APK archive versionCode is missing or non-positive");
+        }
+        if (installedVersionCode > 0L && archiveVersionCode <= installedVersionCode) {
+            return VerificationResult.fail(
+                    "version_downgrade",
+                    "APK versionCode (" + archiveVersionCode + ") is not newer than installed (" + installedVersionCode + ")"
+            );
+        }
+        return VerificationResult.success();
+    }
+
+    static VerificationResult verifySigningCertDigests(
+            Set<String> installedCertDigests,
+            Set<String> archiveCertDigests
+    ) {
+        if (installedCertDigests == null || installedCertDigests.isEmpty()
+                || archiveCertDigests == null || archiveCertDigests.isEmpty()) {
+            return VerificationResult.fail("signature_unavailable", "APK signing certificate metadata unavailable");
+        }
+        for (String digest : archiveCertDigests) {
+            if (digest != null && installedCertDigests.contains(digest.trim().toLowerCase(Locale.US))) {
+                return VerificationResult.success();
+            }
+        }
+        return VerificationResult.fail("signature_mismatch", "APK signing certificate does not match installed app");
+    }
+
     static boolean prepareCacheAndCheckHit(
             File cacheDir,
             File finalFile,

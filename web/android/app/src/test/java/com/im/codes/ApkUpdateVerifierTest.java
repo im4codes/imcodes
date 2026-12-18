@@ -270,6 +270,38 @@ public class ApkUpdateVerifierTest {
         }
     }
 
+    @Test
+    public void verifyVersionCodeAdvanceSigningDigestsAndTrustedDownloadHostEnforceSecurityBoundaries() {
+        assertTrue(ApkUpdateVerifier.verifyVersionCodeAdvance(2L, 3L).ok);
+        ApkUpdateVerifier.VerificationResult sameVer = ApkUpdateVerifier.verifyVersionCodeAdvance(3L, 3L);
+        assertFalse(sameVer.ok);
+        assertEquals("version_downgrade", sameVer.errorCode);
+        ApkUpdateVerifier.VerificationResult downgrade = ApkUpdateVerifier.verifyVersionCodeAdvance(5L, 4L);
+        assertFalse(downgrade.ok);
+        assertEquals("version_downgrade", downgrade.errorCode);
+
+        java.util.Set<String> installedSigs = new java.util.HashSet<>(Arrays.asList("aabbcc", "112233"));
+        assertTrue(ApkUpdateVerifier.verifySigningCertDigests(installedSigs, Collections.singleton("aabbcc")).ok);
+        ApkUpdateVerifier.VerificationResult mismatch = ApkUpdateVerifier.verifySigningCertDigests(
+                installedSigs,
+                Collections.singleton("deadbeef")
+        );
+        assertFalse(mismatch.ok);
+        assertEquals("signature_mismatch", mismatch.errorCode);
+        ApkUpdateVerifier.VerificationResult emptySig = ApkUpdateVerifier.verifySigningCertDigests(
+                installedSigs,
+                Collections.emptySet()
+        );
+        assertFalse(emptySig.ok);
+        assertEquals("signature_unavailable", emptySig.errorCode);
+
+        assertTrue(ApkUpdateVerifier.isTrustedDownloadHost("https://dl.im.codes/master/android/imcodes-with-fcm-latest.apk", "https://srv.imcodes.example"));
+        assertTrue(ApkUpdateVerifier.isTrustedDownloadHost("https://bucket.r2.cloudflarestorage.com/app.apk", "https://srv.imcodes.example"));
+        assertTrue(ApkUpdateVerifier.isTrustedDownloadHost("https://srv.imcodes.example/api/downloads/latest/android-with-fcm", "https://srv.imcodes.example"));
+        assertFalse(ApkUpdateVerifier.isTrustedDownloadHost("http://dl.im.codes/master/android/imcodes-with-fcm-latest.apk", "https://srv.imcodes.example"));
+        assertFalse(ApkUpdateVerifier.isTrustedDownloadHost("https://evil.example/imcodes-with-fcm-latest.apk", "https://srv.imcodes.example"));
+    }
+
     private static String sha256Of(byte[] data) throws Exception {
         java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
         return ApkUpdateVerifier.toHex(md.digest(data));

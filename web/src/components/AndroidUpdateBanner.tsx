@@ -3,9 +3,11 @@ import { useTranslation } from 'react-i18next';
 import {
   cancelAndroidApkDownload,
   checkForAndroidApkUpdates,
+  confirmPendingAndroidApkInstall,
   getAndroidApkUpdateStatus,
   installDownloadedAndroidApk,
   isCapacitorAndroid,
+  setAndroidAutoUpdateEnabled,
   startAndroidApkDownload,
   startAndroidApkUpdateMonitoring,
   subscribeAndroidApkUpdateStatus,
@@ -63,7 +65,12 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
     setStatus(getAndroidApkUpdateStatus());
     const unsubscribeStatus = subscribeAndroidApkUpdateStatus((next) => {
       setStatus(next);
-      if (next.state !== 'downloaded' && next.state !== 'permission_required') {
+      if (
+        next.state !== 'downloaded' &&
+        next.state !== 'permission_required' &&
+        next.state !== 'pending_user_action' &&
+        next.state !== 'installing'
+      ) {
         setInstalling(false);
       }
     });
@@ -75,6 +82,20 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
   }, [isAndroid]);
 
   if (!isAndroid) return null;
+
+  const renderAutoUpdateToggle = () => (
+    <button
+      type="button"
+      class="btn pc-app-update-secondary"
+      data-testid="android-app-update-auto-toggle"
+      aria-pressed={status.autoUpdateEnabled}
+      onClick={() => {
+        setAndroidAutoUpdateEnabled(!status.autoUpdateEnabled);
+      }}
+    >
+      {status.autoUpdateEnabled ? t('android_app_update.auto_update_on') : t('android_app_update.auto_update_off')}
+    </button>
+  );
 
   if (status.state === 'available') {
     const version = status.availableVersion ?? 'latest';
@@ -92,7 +113,9 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
             {t('android_app_update.available_title', { version })}
           </div>
           <div class="pc-app-update-body">
-            {t('android_app_update.available_body', { version })}
+            {status.isMeteredConnection
+              ? t('android_app_update.available_metered_body', { version })
+              : t('android_app_update.available_body', { version })}
           </div>
         </div>
         <div class="pc-app-update-actions">
@@ -109,6 +132,7 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
           >
             {t('android_app_update.update_now')}
           </button>
+          {renderAutoUpdateToggle()}
           <button
             type="button"
             class="btn pc-app-update-secondary"
@@ -146,7 +170,7 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
             onClick={() => {
               if (installing) return;
               setInstalling(true);
-              void installDownloadedAndroidApk().finally(() => {
+              void installDownloadedAndroidApk({ openSettingsOnMissing: true }).finally(() => {
                 setInstalling(false);
               });
             }}
@@ -166,9 +190,84 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
     );
   }
 
+  if (status.state === 'pending_user_action') {
+    const version = status.availableVersion ?? 'latest';
+    if (deferredVersion === version) return null;
+    return (
+      <aside
+        class="pc-app-update-banner android-app-update-banner is-downloaded"
+        role="status"
+        aria-live="polite"
+        data-testid="android-app-update-banner"
+        data-update-state="pending_user_action"
+      >
+        <div class="pc-app-update-copy">
+          <div class="pc-app-update-title">
+            {t('android_app_update.pending_confirm_title', { version })}
+          </div>
+          <div class="pc-app-update-body">
+            {t('android_app_update.pending_confirm_body', { version })}
+          </div>
+        </div>
+        <div class="pc-app-update-actions">
+          <button
+            type="button"
+            class="btn btn-primary pc-app-update-primary"
+            data-testid="android-app-update-install"
+            disabled={installing}
+            onClick={() => {
+              if (installing) return;
+              setInstalling(true);
+              void confirmPendingAndroidApkInstall().finally(() => {
+                setInstalling(false);
+              });
+            }}
+          >
+            {installing ? t('android_app_update.installing') : t('android_app_update.confirm_install')}
+          </button>
+          <button
+            type="button"
+            class="btn pc-app-update-secondary"
+            data-testid="android-app-update-later"
+            onClick={() => deferVersion(version)}
+          >
+            {t('android_app_update.later')}
+          </button>
+        </div>
+      </aside>
+    );
+  }
+
+  if (status.state === 'installing') {
+    const version = status.availableVersion ?? 'latest';
+    return (
+      <aside
+        class="pc-app-update-banner android-app-update-banner is-downloading"
+        role="status"
+        aria-live="polite"
+        data-testid="android-app-update-banner"
+        data-update-state="installing"
+      >
+        <div class="pc-app-update-copy">
+          <div class="pc-app-update-title">
+            {t('android_app_update.installing_title', { version })}
+          </div>
+          <div class="pc-app-update-body">
+            {t('android_app_update.installing_body', { version })}
+          </div>
+        </div>
+      </aside>
+    );
+  }
+
   if (status.state === 'downloaded' && status.downloadedFilePath) {
     const version = status.availableVersion ?? 'latest';
     if (deferredVersion === version) return null;
+    const bodyText = status.autoInstallDeferredReason === 'busy'
+      ? t('android_app_update.downloaded_deferred_body', { version })
+      : (status.installMethod === 'action_view' || status.requiresUserConfirmation)
+        ? t('android_app_update.downloaded_action_view_body', { version })
+        : t('android_app_update.downloaded_body', { version });
     return (
       <aside
         class="pc-app-update-banner android-app-update-banner is-downloaded"
@@ -181,9 +280,7 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
           <div class="pc-app-update-title">
             {t('android_app_update.downloaded_title', { version })}
           </div>
-          <div class="pc-app-update-body">
-            {t('android_app_update.downloaded_body', { version })}
-          </div>
+          <div class="pc-app-update-body">{bodyText}</div>
         </div>
         <div class="pc-app-update-actions">
           <button
@@ -194,13 +291,14 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
             onClick={() => {
               if (installing) return;
               setInstalling(true);
-              void installDownloadedAndroidApk().finally(() => {
+              void installDownloadedAndroidApk({ openSettingsOnMissing: true }).finally(() => {
                 setInstalling(false);
               });
             }}
           >
             {installing ? t('android_app_update.installing') : t('android_app_update.install_now')}
           </button>
+          {renderAutoUpdateToggle()}
           <button
             type="button"
             class="btn pc-app-update-secondary"
@@ -255,6 +353,7 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
           >
             {t('android_app_update.cancel')}
           </button>
+          {renderAutoUpdateToggle()}
           <button
             type="button"
             class="btn pc-app-update-secondary"
@@ -291,7 +390,11 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
               clearDeferredVersion();
               setDeferredVersion(null);
               setDismissedErrorText(null);
-              void checkForAndroidApkUpdates({ force: true });
+              if (status.downloadedFilePath) {
+                void installDownloadedAndroidApk({ openSettingsOnMissing: true });
+              } else {
+                void checkForAndroidApkUpdates({ force: true });
+              }
             }}
           >
             {t('android_app_update.retry')}

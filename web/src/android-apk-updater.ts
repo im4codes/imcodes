@@ -11,17 +11,20 @@ import {
   type AndroidReleaseVariant,
   type ClientDownloadResolveResponse,
 } from '@shared/client-downloads.js';
+import { getBackgroundTransferKeepAliveCount } from './background-transfer-keepalive.js';
 import {
   isSafeHttpDownloadUrl,
   normalizeHttpOrigin,
   resolveDownloadOrigin,
 } from './client-downloads.js';
+import { getActiveVoiceService } from './components/VoiceInput.js';
 import { getServerUrl } from './native.js';
 
 export type AndroidReleaseChannel = 'master' | 'dev';
 
 const DIRECT_MANIFEST_BASE_URL = 'https://dl.im.codes';
 const ANDROID_RELEASE_CHANNEL_KEY_PREFIX = 'imcodes:android-release-channel:';
+const ANDROID_AUTO_UPDATE_STORAGE_KEY = 'imcodes:android-auto-update-enabled';
 
 export type AndroidApkUpdateState =
   | 'idle'
@@ -29,10 +32,22 @@ export type AndroidApkUpdateState =
   | 'available'
   | 'downloading'
   | 'downloaded'
+  | 'installing'
+  | 'pending_user_action'
   | 'permission_required'
   | 'up_to_date'
   | 'error'
   | 'unavailable';
+
+export interface AndroidApkRecoveredDownload {
+  filePath: string;
+  sha256: string;
+  sizeBytes: number;
+  version: string;
+  versionCode: number;
+  installState: string;
+  hasPendingConfirmationIntent?: boolean;
+}
 
 export interface AndroidApkAppInfo {
   versionCode: number;
@@ -40,6 +55,13 @@ export interface AndroidApkAppInfo {
   flavor: AndroidFlavor;
   packageName: string;
   canRequestPackageInstalls: boolean;
+  isPlayStoreManaged?: boolean;
+  installerPackageName?: string | null;
+  sdkInt?: number;
+  supportsUnpromptedUpdate?: boolean;
+  isMeteredConnection?: boolean;
+  isAppInForeground?: boolean;
+  recoveredDownload?: AndroidApkRecoveredDownload | null;
 }
 
 export interface AndroidApkDownloadProgress {
@@ -55,7 +77,17 @@ export interface AndroidApkDownloadResult {
 }
 
 export interface AndroidApkInstallResult {
-  status: 'installer_launched' | 'permission_required';
+  status: 'installer_launched' | 'permission_required' | 'session_committed';
+  method?: 'package_installer' | 'action_view';
+  requiresUserAction?: boolean;
+}
+
+export interface AndroidApkInstallStatusEvent {
+  status: 'pending_user_action' | 'succeeded' | 'cancelled' | 'failed' | 'fallback_action_view';
+  launched?: boolean;
+  fallbackRecommended?: boolean;
+  message?: string;
+  filePath?: string;
 }
 
 export interface AndroidApkUpdaterPlugin {
@@ -65,12 +97,25 @@ export interface AndroidApkUpdaterPlugin {
     expectedSha256: string;
     expectedSizeBytes: number;
     version?: string;
+    expectedServerOrigin?: string;
   }): Promise<AndroidApkDownloadResult>;
   cancelDownload(): Promise<{ cancelled: boolean }>;
-  installDownloadedApk(options: { filePath: string }): Promise<AndroidApkInstallResult>;
+  installDownloadedApk(options: {
+    filePath: string;
+    preferFallback?: boolean;
+    openSettingsOnMissing?: boolean;
+  }): Promise<AndroidApkInstallResult>;
+  confirmPendingUserAction?(options?: { filePath?: string }): Promise<{
+    status: string;
+    method?: 'package_installer' | 'action_view';
+  }>;
   addListener(
     eventName: 'apkDownloadProgress',
     listener: (data: AndroidApkDownloadProgress) => void,
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener(
+    eventName: 'apkInstallStatusChanged',
+    listener: (data: AndroidApkInstallStatusEvent) => void,
   ): Promise<{ remove: () => Promise<void> }>;
 }
 
@@ -84,6 +129,12 @@ export interface AndroidApkUpdateStatus {
   downloadedFilePath: string | null;
   progress: AndroidApkDownloadProgress | null;
   error: string | null;
+  autoUpdateEnabled: boolean;
+  isMeteredConnection: boolean;
+  installMethod: 'package_installer' | 'action_view' | null;
+  autoInstallDeferredReason: 'busy' | 'metered' | 'manual_only' | null;
+  requiresUserConfirmation: boolean;
+  requiredUpdate: boolean;
 }
 
 interface PendingAndroidRelease {
@@ -93,12 +144,20 @@ interface PendingAndroidRelease {
   versionCode: number | null;
   variant: AndroidReleaseVariant;
   versionKey: string;
+  required: boolean;
 }
 
 type GlobalCapacitorBridge = {
   isNativePlatform?: () => boolean;
   getPlatform?: () => string;
   isPluginAvailable?: (name: string) => boolean;
+};
+
+type NetworkInfoLike = {
+  type?: string;
+  saveData?: boolean;
+  addEventListener?: (type: 'change', listener: () => void) => void;
+  removeEventListener?: (type: 'change', listener: () => void) => void;
 };
 
 // Server endpoint may spend up to 10s (R2_MANIFEST_FETCH_TIMEOUT_MS) waiting on
@@ -123,20 +182,77 @@ const INITIAL_STATUS: AndroidApkUpdateStatus = {
   downloadedFilePath: null,
   progress: null,
   error: null,
+  autoUpdateEnabled: true,
+  isMeteredConnection: false,
+  installMethod: null,
+  autoInstallDeferredReason: null,
+  requiresUserConfirmation: false,
+  requiredUpdate: false,
 };
 
-let status: AndroidApkUpdateStatus = { ...INITIAL_STATUS };
+let status: AndroidApkUpdateStatus = { ...INITIAL_STATUS, autoUpdateEnabled: readAutoUpdateEnabled() };
 let pluginOverrideForTests: AndroidApkUpdaterPlugin | null = null;
 let cachedPlugin: AndroidApkUpdaterPlugin | null = null;
 let lastCheckedAt = 0;
 let checkInFlight: Promise<AndroidApkUpdateStatus> | null = null;
+let installInFlight: Promise<'installer_launched' | 'session_committed' | 'permission_required' | 'failed'> | null = null;
+let installStatusListenerHandle: { remove: () => Promise<void> } | null = null;
+let installStatusListenerPlugin: AndroidApkUpdaterPlugin | null = null;
 let generation = 0;
 let downloadRequestSeq = 0;
 let activeDownloadRequestId = 0;
 let activeResolveAbortController: AbortController | null = null;
 let downloadedSha256: string | null = null;
 let pendingRelease: PendingAndroidRelease | null = null;
+let requiredUpdateFlag = false;
+let hostInBackground = false;
+const autoDownloadAttemptedKeys = new Set<string>();
+const autoInstallAttemptedKeys = new Set<string>();
+const permissionPromptedKeys = new Set<string>();
+const confirmedPendingActionKeys = new Set<string>();
 const listeners = new Set<(next: AndroidApkUpdateStatus) => void>();
+
+function readAutoUpdateEnabled(): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return true;
+    const raw = localStorage.getItem(ANDROID_AUTO_UPDATE_STORAGE_KEY);
+    if (raw === '0' || raw === 'false') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function isAndroidAutoUpdateEnabled(): boolean {
+  return readAutoUpdateEnabled();
+}
+
+export function setAndroidAutoUpdateEnabled(enabled: boolean): AndroidApkUpdateStatus {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(ANDROID_AUTO_UPDATE_STORAGE_KEY, enabled ? '1' : '0');
+    }
+  } catch {
+    // Ignore storage failures.
+  }
+  setStatus({
+    ...status,
+    autoUpdateEnabled: enabled,
+    ...(enabled ? {} : { autoInstallDeferredReason: status.downloadedFilePath ? 'manual_only' : null }),
+  });
+  if (enabled && status.state === 'available' && !status.isMeteredConnection && pendingRelease) {
+    autoDownloadAttemptedKeys.delete(pendingRelease.versionKey);
+    void checkForAndroidApkUpdates({ force: true });
+  }
+  return status;
+}
+
+export function setAndroidApkRequiredUpdate(required: boolean): void {
+  requiredUpdateFlag = required;
+  if (status.requiredUpdate !== required) {
+    setStatus({ ...status, requiredUpdate: required });
+  }
+}
 
 export function isCapacitorAndroid(): boolean {
   try {
@@ -180,7 +296,11 @@ async function getUpdaterPlugin(): Promise<AndroidApkUpdaterPlugin | null> {
       downloadApk: (options) => raw.downloadApk(options),
       cancelDownload: () => raw.cancelDownload(),
       installDownloadedApk: (options) => raw.installDownloadedApk(options),
-      addListener: (eventName, listener) => raw.addListener(eventName, listener),
+      ...(typeof raw.confirmPendingUserAction === 'function'
+        ? { confirmPendingUserAction: (options) => raw.confirmPendingUserAction!(options) }
+        : {}),
+      addListener: ((eventName: 'apkDownloadProgress' | 'apkInstallStatusChanged', listener: never) =>
+        raw.addListener(eventName as never, listener)) as AndroidApkUpdaterPlugin['addListener'],
     };
     return cachedPlugin;
   } catch {
@@ -224,20 +344,30 @@ export function resetAndroidApkUpdaterForTests(): void {
     activeResolveAbortController.abort();
     activeResolveAbortController = null;
   }
+  if (installStatusListenerHandle) {
+    void installStatusListenerHandle.remove().catch(() => {});
+    installStatusListenerHandle = null;
+  }
+  installStatusListenerPlugin = null;
   pluginOverrideForTests = null;
   cachedPlugin = null;
   lastCheckedAt = 0;
   checkInFlight = null;
+  installInFlight = null;
   downloadedSha256 = null;
   pendingRelease = null;
-  status = { ...INITIAL_STATUS };
-  listeners.clear();
+  requiredUpdateFlag = false;
+  hostInBackground = false;
+  autoDownloadAttemptedKeys.clear();
+  autoInstallAttemptedKeys.clear();
+  permissionPromptedKeys.clear();
+  confirmedPendingActionKeys.clear();
   try {
     if (typeof localStorage !== 'undefined') {
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i += 1) {
         const key = localStorage.key(i);
-        if (key && key.startsWith(ANDROID_RELEASE_CHANNEL_KEY_PREFIX)) {
+        if (key && (key.startsWith(ANDROID_RELEASE_CHANNEL_KEY_PREFIX) || key === ANDROID_AUTO_UPDATE_STORAGE_KEY)) {
           keysToRemove.push(key);
         }
       }
@@ -248,6 +378,89 @@ export function resetAndroidApkUpdaterForTests(): void {
   } catch {
     // Ignore storage access errors in non-DOM tests.
   }
+  status = { ...INITIAL_STATUS, autoUpdateEnabled: true };
+  listeners.clear();
+}
+
+function getNavigatorConnection(): NetworkInfoLike | null {
+  try {
+    const nav = (globalThis as { navigator?: { connection?: NetworkInfoLike } }).navigator;
+    return nav?.connection ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function isAndroidConnectionMetered(appInfo?: AndroidApkAppInfo | null): boolean {
+  const conn = getNavigatorConnection();
+  if (conn?.saveData === true || conn?.type === 'cellular') {
+    return true;
+  }
+  if (typeof appInfo?.isMeteredConnection === 'boolean') {
+    return appInfo.isMeteredConnection;
+  }
+  return false;
+}
+
+/**
+ * Evaluates whether automatic APK installation would disrupt an active user operation.
+ * - Never interrupts active voice recording/recognition or active background file transfers.
+ * - Defers in visible foreground while typing/editing, streaming a reply, or viewing an open
+ *   non-required session until the app transitions to background or idle next launch.
+ */
+export function isAndroidApkAutoInstallBlockedByForeground(): {
+  blocked: boolean;
+  reason: 'voice' | 'transfer' | 'session_input' | null;
+} {
+  try {
+    if (getActiveVoiceService() !== null) {
+      return { blocked: true, reason: 'voice' };
+    }
+  } catch {
+    // Ignore in environments without voice state.
+  }
+  try {
+    if (getBackgroundTransferKeepAliveCount() > 0) {
+      return { blocked: true, reason: 'transfer' };
+    }
+  } catch {
+    // Ignore in environments without keep-alive counter.
+  }
+
+  const isEffectiveRequired = requiredUpdateFlag || status.requiredUpdate || pendingRelease?.required === true;
+  if (isEffectiveRequired) {
+    return { blocked: false, reason: null };
+  }
+
+  if (hostInBackground) {
+    return { blocked: false, reason: null };
+  }
+
+  if (typeof document !== 'undefined') {
+    if (document.visibilityState === 'hidden') {
+      return { blocked: false, reason: null };
+    }
+    const active = document.activeElement as HTMLElement | null;
+    if (active) {
+      const tag = active.tagName?.toUpperCase();
+      if (
+        tag === 'TEXTAREA' ||
+        tag === 'INPUT' ||
+        active.isContentEditable ||
+        (typeof active.closest === 'function' && Boolean(active.closest('.xterm')))
+      ) {
+        return { blocked: true, reason: 'session_input' };
+      }
+    }
+    if (
+      typeof document.querySelector === 'function' &&
+      document.querySelector('[data-streaming="true"], .chat-stop-btn, .session-running-dot')
+    ) {
+      return { blocked: true, reason: 'session_input' };
+    }
+  }
+
+  return { blocked: false, reason: null };
 }
 
 function isAndroidFlavor(value: unknown): value is AndroidFlavor {
@@ -297,6 +510,25 @@ export function isSafeFlavorResolvedUrl(url: string, flavor: AndroidFlavor): boo
   return !lower.includes('android-with-fcm') && !lower.includes('imcodes-with-fcm');
 }
 
+export function isTrustedApkDownloadOrigin(rawUrl: string, baseOrigin: string): boolean {
+  if (!isSafeHttpDownloadUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const isHttps = parsed.protocol === 'https:';
+    if (host === 'dl.im.codes' || host.endsWith('.r2.cloudflarestorage.com') || host.endsWith('.r2.dev')) {
+      return isHttps;
+    }
+    const base = new URL(baseOrigin);
+    if (parsed.origin === base.origin) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function parseManifestVariant(value: unknown): AndroidReleaseVariant | null {
   if (!value || typeof value !== 'object') return null;
   const obj = value as Record<string, unknown>;
@@ -310,7 +542,9 @@ function parseManifestVariant(value: unknown): AndroidReleaseVariant | null {
   };
 }
 
-function parseAndroidManifestPayload(raw: unknown): AndroidReleaseManifestResponse | null {
+type ParsedManifestWithOptionalRequired = AndroidReleaseManifestResponse & { required?: boolean };
+
+function parseAndroidManifestPayload(raw: unknown): ParsedManifestWithOptionalRequired | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   if (obj.schemaVersion !== 1) return null;
@@ -333,6 +567,7 @@ function parseAndroidManifestPayload(raw: unknown): AndroidReleaseManifestRespon
     schemaVersion: 1,
     version: obj.version.trim(),
     ...(versionCode !== undefined ? { versionCode } : {}),
+    ...(obj.required === true ? { required: true } : {}),
     tag: obj.tag.trim(),
     updatedAt: obj.updatedAt.trim(),
     variants: { withFcm, withoutFcm },
@@ -370,7 +605,7 @@ function parseR2VariantMeta(value: unknown): { sha256: string; sizeBytes: number
 function parseR2AndroidManifestPayload(
   raw: unknown,
   channel?: 'master' | 'dev',
-): AndroidReleaseManifestResponse | null {
+): ParsedManifestWithOptionalRequired | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   if (obj.schemaVersion !== 1) return null;
@@ -394,6 +629,7 @@ function parseR2AndroidManifestPayload(
     schemaVersion: 1,
     version: obj.version.trim(),
     ...(versionCode !== undefined ? { versionCode } : {}),
+    ...(obj.required === true ? { required: true } : {}),
     tag: obj.tag.trim(),
     updatedAt: obj.updatedAt.trim(),
     variants: {
@@ -483,7 +719,7 @@ function detectChannelFromServerManifest(
 async function fetchDirectFallbackManifest(
   fallbackUrl: string,
   channel: AndroidReleaseChannel | undefined,
-): Promise<AndroidReleaseManifestResponse> {
+): Promise<ParsedManifestWithOptionalRequired> {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), DIRECT_MANIFEST_FETCH_TIMEOUT_MS) : null;
   try {
@@ -509,7 +745,7 @@ async function fetchDirectFallbackManifest(
 async function fetchManifestFromServer(
   baseOrigin: string,
   options?: { channel?: AndroidReleaseChannel; inferredChannel?: AndroidReleaseChannel },
-): Promise<AndroidReleaseManifestResponse> {
+): Promise<ParsedManifestWithOptionalRequired> {
   const knownChannel = options?.channel ?? readCachedReleaseChannel(baseOrigin) ?? options?.inferredChannel;
   let triedDirectUrl = '';
   if (knownChannel) {
@@ -633,7 +869,7 @@ async function resolveApkDownloadUrl(
       throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
     }
     if (payload?.ok === true && payload.mode === CLIENT_DOWNLOAD_RESOLVE_MODES.REDIRECT && typeof payload.url === 'string') {
-      if (!isSafeFlavorResolvedUrl(payload.url, flavor)) {
+      if (!isSafeFlavorResolvedUrl(payload.url, flavor) || !isTrustedApkDownloadOrigin(payload.url, baseOrigin)) {
         throw Object.assign(new Error('flavor_mismatch'), { code: 'flavor_mismatch' });
       }
       return payload.url;
@@ -653,17 +889,122 @@ async function resolveApkDownloadUrl(
   }
 }
 
+async function ensureInstallStatusListener(plugin: AndroidApkUpdaterPlugin, runGen: number): Promise<void> {
+  if (installStatusListenerHandle && installStatusListenerPlugin === plugin) {
+    return;
+  }
+  if (installStatusListenerHandle) {
+    await installStatusListenerHandle.remove().catch(() => {});
+    installStatusListenerHandle = null;
+    installStatusListenerPlugin = null;
+  }
+  try {
+    const handle = await plugin.addListener('apkInstallStatusChanged', (event: AndroidApkInstallStatusEvent) => {
+      if (runGen !== generation) return;
+      handleNativeInstallStatusEvent(event);
+    });
+    if (runGen !== generation) {
+      await handle.remove().catch(() => {});
+      return;
+    }
+    installStatusListenerHandle = handle;
+    installStatusListenerPlugin = plugin;
+  } catch {
+    // Older/minimal test mocks may only register apkDownloadProgress or return undefined.
+  }
+}
+
+function handleNativeInstallStatusEvent(event: AndroidApkInstallStatusEvent): void {
+  const filePath = event.filePath ?? status.downloadedFilePath;
+  if (event.status === 'succeeded') {
+    downloadedSha256 = null;
+    pendingRelease = null;
+    setStatus({
+      ...status,
+      state: 'up_to_date',
+      availableVersion: null,
+      availableVersionCode: null,
+      downloadedFilePath: null,
+      progress: null,
+      error: null,
+      installMethod: 'package_installer',
+      autoInstallDeferredReason: null,
+      requiresUserConfirmation: false,
+    });
+    return;
+  }
+  if (event.status === 'pending_user_action') {
+    setStatus({
+      ...status,
+      state: 'pending_user_action',
+      downloadedFilePath: filePath ?? null,
+      installMethod: 'package_installer',
+      autoInstallDeferredReason: null,
+      requiresUserConfirmation: true,
+      error: null,
+    });
+    return;
+  }
+  if (event.status === 'cancelled') {
+    // Keep verified cached APK and defer to explicit user Install Now so we never loop prompts.
+    setStatus({
+      ...status,
+      state: 'downloaded',
+      downloadedFilePath: filePath ?? null,
+      installMethod: 'package_installer',
+      autoInstallDeferredReason: 'manual_only',
+      requiresUserConfirmation: true,
+      error: null,
+    });
+    return;
+  }
+  if (event.status === 'fallback_action_view') {
+    setStatus({
+      ...status,
+      state: 'downloaded',
+      downloadedFilePath: filePath ?? null,
+      installMethod: 'action_view',
+      autoInstallDeferredReason: 'manual_only',
+      requiresUserConfirmation: true,
+      error: null,
+    });
+    return;
+  }
+  if (event.status === 'failed') {
+    const canFallbackInForeground = event.fallbackRecommended === true && Boolean(filePath) && !hostInBackground;
+    if (canFallbackInForeground) {
+      void installDownloadedAndroidApk({ automatic: true, preferFallback: true });
+      return;
+    }
+    setStatus({
+      ...status,
+      state: 'error',
+      downloadedFilePath: filePath ?? status.downloadedFilePath,
+      installMethod: status.installMethod,
+      autoInstallDeferredReason: 'manual_only',
+      requiresUserConfirmation: true,
+      error: event.message?.trim() || 'install_failed',
+    });
+  }
+}
+
 /**
- * Checks whether a newer APK exists on the configured server and updates status
- * to `available` (or `up_to_date`), WITHOUT automatically downloading the APK.
+ * Checks whether a newer APK exists on the configured server and automatically downloads
+ * and installs updates on unmetered networks when enabled (unless Play Store-managed or metered).
  */
 export async function checkForAndroidApkUpdates(
-  options?: { force?: boolean; channel?: AndroidReleaseChannel },
+  options?: { force?: boolean; channel?: AndroidReleaseChannel; autoDownload?: boolean; required?: boolean },
 ): Promise<AndroidApkUpdateStatus> {
   const force = options?.force === true;
+  const allowAutoDownload = options?.autoDownload !== false;
+  if (options?.required === true) {
+    requiredUpdateFlag = true;
+  }
   const explicitChannel = normalizeReleaseChannel(options?.channel);
+  const autoEnabled = isAndroidAutoUpdateEnabled();
+
   if (!isUpdaterPluginSupported()) {
-    setStatus({ ...INITIAL_STATUS, state: 'unavailable' });
+    setStatus({ ...INITIAL_STATUS, state: 'unavailable', autoUpdateEnabled: autoEnabled });
     return status;
   }
 
@@ -675,6 +1016,8 @@ export async function checkForAndroidApkUpdates(
     if (
       status.state === 'downloading' ||
       status.state === 'downloaded' ||
+      status.state === 'installing' ||
+      status.state === 'pending_user_action' ||
       status.state === 'permission_required'
     ) {
       return status;
@@ -689,10 +1032,12 @@ export async function checkForAndroidApkUpdates(
     const plugin = await getUpdaterPlugin();
     if (!plugin) {
       if (runGen === generation) {
-        setStatus({ ...INITIAL_STATUS, state: 'unavailable' });
+        setStatus({ ...INITIAL_STATUS, state: 'unavailable', autoUpdateEnabled: isAndroidAutoUpdateEnabled() });
       }
       return status;
     }
+
+    await ensureInstallStatusListener(plugin, runGen);
 
     let appInfo: AndroidApkAppInfo;
     try {
@@ -703,27 +1048,35 @@ export async function checkForAndroidApkUpdates(
           ...status,
           state: 'error',
           error: extractErrorMessage(err),
+          autoUpdateEnabled: isAndroidAutoUpdateEnabled(),
         });
       }
       return status;
     }
 
     if (runGen !== generation) return status;
-    if (!isAndroidFlavor(appInfo.flavor)) {
-      setStatus({ ...INITIAL_STATUS, state: 'unavailable' });
+    if (appInfo.isPlayStoreManaged === true || !isAndroidFlavor(appInfo.flavor)) {
+      pendingRelease = null;
+      downloadedSha256 = null;
+      setStatus({ ...INITIAL_STATUS, state: 'unavailable', autoUpdateEnabled: isAndroidAutoUpdateEnabled() });
       return status;
     }
 
+    const metered = isAndroidConnectionMetered(appInfo);
+    const currentAutoEnabled = isAndroidAutoUpdateEnabled();
     const baseStatus: AndroidApkUpdateStatus = {
       ...status,
       currentVersionCode: Number.isSafeInteger(appInfo.versionCode) ? appInfo.versionCode : null,
       currentVersionName: typeof appInfo.versionName === 'string' ? appInfo.versionName : null,
       flavor: appInfo.flavor,
       error: null,
+      autoUpdateEnabled: currentAutoEnabled,
+      isMeteredConnection: metered,
+      requiredUpdate: requiredUpdateFlag,
     };
     setStatus({ ...baseStatus, state: 'checking' });
 
-    let manifest: AndroidReleaseManifestResponse;
+    let manifest: ParsedManifestWithOptionalRequired;
     let baseOrigin: string;
     try {
       const configuredServerUrl = await getServerUrl();
@@ -735,11 +1088,29 @@ export async function checkForAndroidApkUpdates(
     } catch (err) {
       if (runGen === generation) {
         lastCheckedAt = Date.now();
-        setStatus({
-          ...baseStatus,
-          state: 'error',
-          error: extractErrorMessage(err),
-        });
+        // Preserve already-verified downloaded APK across offline manifest check errors.
+        if (appInfo.recoveredDownload && appInfo.recoveredDownload.filePath) {
+          downloadedSha256 = appInfo.recoveredDownload.sha256.toLowerCase();
+          setStatus({
+            ...baseStatus,
+            state: appInfo.recoveredDownload.installState === 'pending_user_action'
+              ? 'pending_user_action'
+              : (appInfo.recoveredDownload.installState === 'permission_required' && !appInfo.canRequestPackageInstalls
+                ? 'permission_required'
+                : 'downloaded'),
+            availableVersion: appInfo.recoveredDownload.version,
+            availableVersionCode: appInfo.recoveredDownload.versionCode,
+            downloadedFilePath: appInfo.recoveredDownload.filePath,
+            progress: { percent: 100, loadedBytes: appInfo.recoveredDownload.sizeBytes, totalBytes: appInfo.recoveredDownload.sizeBytes },
+            error: null,
+          });
+        } else {
+          setStatus({
+            ...baseStatus,
+            state: 'error',
+            error: extractErrorMessage(err),
+          });
+        }
       }
       return status;
     }
@@ -770,11 +1141,17 @@ export async function checkForAndroidApkUpdates(
         downloadedFilePath: null,
         progress: null,
         error: null,
+        installMethod: null,
+        autoInstallDeferredReason: null,
+        requiresUserConfirmation: false,
       });
       return status;
     }
 
-    if (!isExpectedFlavorDownloadPath(variant.downloadPath, appInfo.flavor, baseOrigin)) {
+    if (
+      !isExpectedFlavorDownloadPath(variant.downloadPath, appInfo.flavor, baseOrigin) ||
+      !isTrustedApkDownloadOrigin(new URL(variant.downloadPath, baseOrigin).toString(), baseOrigin)
+    ) {
       pendingRelease = null;
       setStatus({
         ...baseStatus,
@@ -789,6 +1166,7 @@ export async function checkForAndroidApkUpdates(
     }
 
     const versionKey = `${manifest.versionCode ?? ''}:${manifest.version}:${variant.sha256}`;
+    const isRequired = requiredUpdateFlag || manifest.required === true;
     pendingRelease = {
       baseOrigin,
       flavor: appInfo.flavor,
@@ -796,15 +1174,56 @@ export async function checkForAndroidApkUpdates(
       versionCode: manifest.versionCode ?? null,
       variant,
       versionKey,
+      required: isRequired,
     };
+
+    // Recover existing verified APK across process restart or kill before initiating another download.
+    if (
+      appInfo.recoveredDownload &&
+      appInfo.recoveredDownload.filePath &&
+      appInfo.recoveredDownload.sha256.toLowerCase() === variant.sha256.toLowerCase()
+    ) {
+      downloadedSha256 = variant.sha256.toLowerCase();
+      const recState: AndroidApkUpdateState =
+        appInfo.recoveredDownload.installState === 'pending_user_action'
+          ? 'pending_user_action'
+          : appInfo.recoveredDownload.installState === 'permission_required' && !appInfo.canRequestPackageInstalls
+            ? 'permission_required'
+            : 'downloaded';
+      setStatus({
+        ...baseStatus,
+        state: recState,
+        availableVersion: manifest.version,
+        availableVersionCode: manifest.versionCode ?? null,
+        downloadedFilePath: appInfo.recoveredDownload.filePath,
+        progress: { percent: 100, loadedBytes: variant.sizeBytes, totalBytes: variant.sizeBytes },
+        error: null,
+        requiresUserConfirmation: recState === 'pending_user_action' || recState === 'permission_required',
+        requiredUpdate: isRequired,
+      });
+      if (recState === 'downloaded' && currentAutoEnabled && !autoInstallAttemptedKeys.has(versionKey)) {
+        queueMicrotask(() => {
+          if (runGen === generation) {
+            void installDownloadedAndroidApk({ automatic: true });
+          }
+        });
+      }
+      return status;
+    }
 
     if (
       status.downloadedFilePath &&
       downloadedSha256 === variant.sha256 &&
-      (status.state === 'downloaded' || status.state === 'permission_required')
+      (status.state === 'downloaded' || status.state === 'permission_required' || status.state === 'pending_user_action')
     ) {
       return status;
     }
+
+    const willAutoDownload =
+      allowAutoDownload &&
+      currentAutoEnabled &&
+      !metered &&
+      !autoDownloadAttemptedKeys.has(versionKey);
 
     setStatus({
       ...baseStatus,
@@ -814,7 +1233,19 @@ export async function checkForAndroidApkUpdates(
       downloadedFilePath: null,
       progress: null,
       error: null,
+      autoInstallDeferredReason: metered ? 'metered' : (!currentAutoEnabled ? 'manual_only' : null),
+      requiredUpdate: isRequired,
     });
+
+    if (willAutoDownload) {
+      autoDownloadAttemptedKeys.add(versionKey);
+      queueMicrotask(() => {
+        if (runGen === generation && status.state === 'available') {
+          void startAndroidApkDownload({ automatic: true });
+        }
+      });
+    }
+
     return status;
   })().finally(() => {
     checkInFlight = null;
@@ -824,15 +1255,19 @@ export async function checkForAndroidApkUpdates(
 }
 
 /**
- * Starts downloading the currently available APK update after explicit user consent.
+ * Starts downloading the available APK update and triggers automatic installation
+ * once verified (respecting foreground activity guardrails).
  */
-export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus> {
+export async function startAndroidApkDownload(
+  options?: { automatic?: boolean },
+): Promise<AndroidApkUpdateStatus> {
   if (!isUpdaterPluginSupported()) {
     return status;
   }
 
+  const isAutomatic = options?.automatic === true;
   if (!pendingRelease) {
-    const checked = await checkForAndroidApkUpdates({ force: true });
+    const checked = await checkForAndroidApkUpdates({ force: true, autoDownload: false });
     if (checked.state !== 'available' || !pendingRelease) {
       return checked;
     }
@@ -841,11 +1276,40 @@ export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus>
   const release = pendingRelease;
   const plugin = await getUpdaterPlugin();
   if (!plugin) {
-    setStatus({ ...INITIAL_STATUS, state: 'unavailable' });
+    setStatus({ ...INITIAL_STATUS, state: 'unavailable', autoUpdateEnabled: isAndroidAutoUpdateEnabled() });
     return status;
   }
 
-  if (!isExpectedFlavorDownloadPath(release.variant.downloadPath, release.flavor, release.baseOrigin)) {
+  const runGen = generation;
+  await ensureInstallStatusListener(plugin, runGen);
+
+  let appInfo: AndroidApkAppInfo | null = null;
+  try {
+    appInfo = await plugin.getAppInfo();
+    if (appInfo.isPlayStoreManaged === true) {
+      setStatus({ ...INITIAL_STATUS, state: 'unavailable', autoUpdateEnabled: isAndroidAutoUpdateEnabled() });
+      return status;
+    }
+  } catch {
+    // Allow explicit fallback if getAppInfo transiently threw after check succeeded.
+  }
+
+  const metered = isAndroidConnectionMetered(appInfo);
+  if (isAutomatic && (metered || !isAndroidAutoUpdateEnabled())) {
+    setStatus({
+      ...status,
+      state: 'available',
+      isMeteredConnection: metered,
+      autoUpdateEnabled: isAndroidAutoUpdateEnabled(),
+      autoInstallDeferredReason: metered ? 'metered' : 'manual_only',
+    });
+    return status;
+  }
+
+  if (
+    !isExpectedFlavorDownloadPath(release.variant.downloadPath, release.flavor, release.baseOrigin) ||
+    !isTrustedApkDownloadOrigin(new URL(release.variant.downloadPath, release.baseOrigin).toString(), release.baseOrigin)
+  ) {
     setStatus({
       ...status,
       state: 'error',
@@ -861,7 +1325,6 @@ export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus>
     activeResolveAbortController = null;
   }
 
-  const runGen = generation;
   const requestId = ++downloadRequestSeq;
   activeDownloadRequestId = requestId;
   const resolveController = typeof AbortController !== 'undefined'
@@ -889,9 +1352,12 @@ export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus>
     downloadedFilePath: null,
     progress: { percent: 0, loadedBytes: 0, totalBytes: release.variant.sizeBytes },
     error: null,
+    isMeteredConnection: metered,
+    autoInstallDeferredReason: null,
   });
 
   let listenerHandle: { remove: () => Promise<void> } | null = null;
+  let downloadedOk = false;
   try {
     const downloadUrl = await resolveApkDownloadUrl(
       release.baseOrigin,
@@ -903,7 +1369,7 @@ export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus>
       return status;
     }
 
-    if (!isSafeFlavorResolvedUrl(downloadUrl, release.flavor)) {
+    if (!isSafeFlavorResolvedUrl(downloadUrl, release.flavor) || !isTrustedApkDownloadOrigin(downloadUrl, release.baseOrigin)) {
       throw Object.assign(new Error('flavor_mismatch'), { code: 'flavor_mismatch' });
     }
 
@@ -927,6 +1393,7 @@ export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus>
       expectedSha256: release.variant.sha256,
       expectedSizeBytes: release.variant.sizeBytes,
       version: release.version,
+      expectedServerOrigin: release.baseOrigin,
     });
 
     if (isStaleOrCancelled()) {
@@ -938,6 +1405,7 @@ export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus>
     }
 
     downloadedSha256 = downloaded.sha256.toLowerCase();
+    downloadedOk = true;
     setStatus({
       ...status,
       state: 'downloaded',
@@ -946,6 +1414,7 @@ export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus>
       downloadedFilePath: downloaded.filePath,
       progress: { percent: 100, loadedBytes: release.variant.sizeBytes, totalBytes: release.variant.sizeBytes },
       error: null,
+      autoInstallDeferredReason: null,
     });
   } catch (err) {
     if (isStaleOrCancelled()) {
@@ -964,6 +1433,7 @@ export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus>
           downloadedFilePath: null,
           progress: null,
           error: null,
+          autoInstallDeferredReason: 'manual_only',
         });
       }
     } else {
@@ -989,6 +1459,13 @@ export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus>
     }
   }
 
+  // Automatically trigger installation once verified APK is ready (non-disruptive guard applies for background/automatic trigger).
+  if (downloadedOk && status.state === 'downloaded' && status.downloadedFilePath) {
+    if (!isAutomatic || isAndroidAutoUpdateEnabled()) {
+      await installDownloadedAndroidApk({ automatic: isAutomatic });
+    }
+  }
+
   return status;
 }
 
@@ -1006,6 +1483,7 @@ export async function cancelAndroidApkDownload(): Promise<void> {
       downloadedFilePath: null,
       progress: null,
       error: null,
+      autoInstallDeferredReason: 'manual_only',
     });
   }
   const plugin = await getUpdaterPlugin();
@@ -1023,54 +1501,225 @@ export async function cancelAndroidApkDownload(): Promise<void> {
       downloadedFilePath: null,
       progress: null,
       error: null,
+      autoInstallDeferredReason: 'manual_only',
     });
   }
 }
 
-export async function installDownloadedAndroidApk(): Promise<'installer_launched' | 'permission_required' | 'failed'> {
+export async function installDownloadedAndroidApk(
+  options?: { automatic?: boolean; preferFallback?: boolean; openSettingsOnMissing?: boolean },
+): Promise<'installer_launched' | 'session_committed' | 'permission_required' | 'failed'> {
   const filePath = status.downloadedFilePath;
   if (!filePath) return 'failed';
+  if (installInFlight) return installInFlight;
+
+  const isAutomatic = options?.automatic === true;
+  const versionKey = pendingRelease?.versionKey ?? `${status.availableVersionCode ?? ''}:${status.availableVersion ?? ''}:${downloadedSha256 ?? ''}`;
+
+  if (isAutomatic) {
+    const fgCheck = isAndroidApkAutoInstallBlockedByForeground();
+    if (fgCheck.blocked) {
+      setStatus({
+        ...status,
+        state: 'downloaded',
+        autoInstallDeferredReason: 'busy',
+        error: null,
+      });
+      return 'failed';
+    }
+    if (autoInstallAttemptedKeys.has(versionKey) && !options?.preferFallback) {
+      return 'failed';
+    }
+  }
+
   const plugin = await getUpdaterPlugin();
   if (!plugin) return 'failed';
-  try {
-    const res = await plugin.installDownloadedApk({ filePath });
-    if (res.status === 'permission_required') {
-      setStatus({ ...status, state: 'permission_required', error: null });
-      return 'permission_required';
+
+  const runGen = generation;
+  installInFlight = (async () => {
+    await ensureInstallStatusListener(plugin, runGen);
+
+    if (isAutomatic) {
+      autoInstallAttemptedKeys.add(versionKey);
     }
-    setStatus({ ...status, state: 'downloaded', error: null });
-    return 'installer_launched';
-  } catch (err) {
-    setStatus({
-      ...status,
-      state: 'error',
-      error: extractErrorMessage(err),
-    });
-    return 'failed';
+
+    const openSettingsOnMissing =
+      options?.openSettingsOnMissing !== undefined
+        ? options.openSettingsOnMissing
+        : !isAutomatic;
+
+    // On automatic checks, avoid looping Settings if unknown-apps permission was already prompted once.
+    if (isAutomatic && permissionPromptedKeys.has(versionKey)) {
+      try {
+        const info = await plugin.getAppInfo();
+        if (!info.canRequestPackageInstalls) {
+          setStatus({
+            ...status,
+            state: 'permission_required',
+            requiresUserConfirmation: true,
+            error: null,
+          });
+          return 'permission_required';
+        }
+      } catch {
+        // Proceed cleanly to install call.
+      }
+    }
+
+    try {
+      const res = await plugin.installDownloadedApk({
+        filePath,
+        ...(options?.preferFallback ? { preferFallback: true } : {}),
+        openSettingsOnMissing,
+      });
+      if (runGen !== generation) return 'failed';
+
+      if (res.status === 'permission_required') {
+        permissionPromptedKeys.add(versionKey);
+        setStatus({
+          ...status,
+          state: 'permission_required',
+          requiresUserConfirmation: true,
+          error: null,
+        });
+        return 'permission_required';
+      }
+
+      if (res.status === 'session_committed') {
+        setStatus({
+          ...status,
+          state: 'installing',
+          installMethod: 'package_installer',
+          autoInstallDeferredReason: null,
+          requiresUserConfirmation: false,
+          error: null,
+        });
+        return 'session_committed';
+      }
+
+      setStatus({
+        ...status,
+        state: 'downloaded',
+        installMethod: res.method ?? 'action_view',
+        autoInstallDeferredReason: null,
+        requiresUserConfirmation: res.requiresUserAction !== false,
+        error: null,
+      });
+      return 'installer_launched';
+    } catch (err) {
+      if (runGen !== generation) return 'failed';
+      const code = extractErrorCode(err);
+      const invalidArtifact =
+        code === 'unverified_apk' ||
+        code === 'file_not_found' ||
+        code === 'sha256_mismatch' ||
+        code === 'version_downgrade' ||
+        code === 'signature_mismatch' ||
+        code === 'flavor_mismatch';
+      if (invalidArtifact) {
+        downloadedSha256 = null;
+      }
+      setStatus({
+        ...status,
+        state: 'error',
+        downloadedFilePath: invalidArtifact ? null : filePath,
+        error: extractErrorMessage(err),
+      });
+      return 'failed';
+    }
+  })().finally(() => {
+    installInFlight = null;
+  });
+
+  return installInFlight;
+}
+
+export async function confirmPendingAndroidApkInstall(): Promise<boolean> {
+  const plugin = await getUpdaterPlugin();
+  if (!plugin) return false;
+  const filePath = status.downloadedFilePath ?? undefined;
+  if (typeof plugin.confirmPendingUserAction === 'function') {
+    try {
+      await plugin.confirmPendingUserAction(filePath ? { filePath } : undefined);
+      setStatus({ ...status, state: 'pending_user_action', requiresUserConfirmation: true, error: null });
+      return true;
+    } catch {
+      // Fall back cleanly to ACTION_VIEW / installDownloadedApk if confirmation intent expired.
+    }
+  }
+  const outcome = await installDownloadedAndroidApk({ automatic: false, preferFallback: true });
+  return outcome === 'installer_launched' || outcome === 'session_committed';
+}
+
+export async function handleAndroidApkBackgroundTransition(): Promise<void> {
+  hostInBackground = true;
+  if (!isUpdaterPluginSupported()) return;
+  if (status.state === 'downloaded' && status.downloadedFilePath && isAndroidAutoUpdateEnabled()) {
+    const versionKey = pendingRelease?.versionKey ?? `${status.availableVersionCode ?? ''}:${status.availableVersion ?? ''}:${downloadedSha256 ?? ''}`;
+    if (status.autoInstallDeferredReason === 'busy') {
+      autoInstallAttemptedKeys.delete(versionKey);
+    }
+    await installDownloadedAndroidApk({ automatic: true });
   }
 }
 
 /**
  * Handles Capacitor foreground resume:
- * - If returning from install-permission Settings with permission now granted,
- *   updates status back to `downloaded` so the user explicitly taps Install Now.
- * - Otherwise performs a throttled metadata-only update check (`available` only).
+ * - Recovers pending PackageInstaller user confirmation once in foreground (avoiding Android 14+ BAL block).
+ * - If returning from install-permission Settings with permission now granted, transitions to downloaded
+ *   and auto-triggers installation once (without looping if still ungranted).
+ * - Otherwise performs a throttled update check / auto-download cycle.
  */
 export async function handleAndroidApkForegroundResume(): Promise<void> {
+  hostInBackground = false;
   if (!isUpdaterPluginSupported()) return;
+
+  if (status.state === 'pending_user_action' && status.downloadedFilePath) {
+    const versionKey = pendingRelease?.versionKey ?? `${status.availableVersionCode ?? ''}:${status.availableVersion ?? ''}:${downloadedSha256 ?? ''}`;
+    if (!confirmedPendingActionKeys.has(versionKey)) {
+      confirmedPendingActionKeys.add(versionKey);
+      const plugin = await getUpdaterPlugin();
+      if (plugin?.confirmPendingUserAction) {
+        try {
+          await plugin.confirmPendingUserAction({ filePath: status.downloadedFilePath });
+          return;
+        } catch {
+          // Keep pending_user_action banner visible for 1-tap retry/confirm.
+        }
+      }
+    }
+    return;
+  }
+
   if (status.state === 'permission_required' && status.downloadedFilePath) {
     const plugin = await getUpdaterPlugin();
     if (!plugin) return;
     try {
       const info = await plugin.getAppInfo();
       if (info.canRequestPackageInstalls) {
-        setStatus({ ...status, state: 'downloaded', error: null });
+        setStatus({ ...status, state: 'downloaded', requiresUserConfirmation: false, error: null });
+        if (isAndroidAutoUpdateEnabled()) {
+          const versionKey = pendingRelease?.versionKey ?? `${status.availableVersionCode ?? ''}:${status.availableVersion ?? ''}:${downloadedSha256 ?? ''}`;
+          autoInstallAttemptedKeys.delete(versionKey);
+          await installDownloadedAndroidApk({ automatic: true });
+        }
       }
     } catch {
-      // Keep waiting in permission_required state.
+      // Keep waiting in permission_required state without opening Settings again.
     }
     return;
   }
+
+  if (status.state === 'downloaded' && status.downloadedFilePath && status.autoInstallDeferredReason === 'busy' && isAndroidAutoUpdateEnabled()) {
+    const fgCheck = isAndroidApkAutoInstallBlockedByForeground();
+    if (!fgCheck.blocked) {
+      const versionKey = pendingRelease?.versionKey ?? `${status.availableVersionCode ?? ''}:${status.availableVersion ?? ''}:${downloadedSha256 ?? ''}`;
+      autoInstallAttemptedKeys.delete(versionKey);
+      await installDownloadedAndroidApk({ automatic: true });
+      return;
+    }
+  }
+
   await checkForAndroidApkUpdates();
 }
 
@@ -1081,6 +1730,30 @@ export function startAndroidApkUpdateMonitoring(): () => void {
 
   let disposed = false;
   let appListenerHandle: { remove: () => Promise<void> } | null = null;
+  const conn = getNavigatorConnection();
+  const onConnectionChange = () => {
+    if (disposed) return;
+    const metered = isAndroidConnectionMetered();
+    if (status.isMeteredConnection !== metered) {
+      setStatus({ ...status, isMeteredConnection: metered });
+    }
+    if (!metered && status.state === 'available' && isAndroidAutoUpdateEnabled()) {
+      void checkForAndroidApkUpdates({ force: true });
+    }
+  };
+  conn?.addEventListener?.('change', onConnectionChange);
+
+  const onVisibilityChange = () => {
+    if (disposed || typeof document === 'undefined') return;
+    if (document.visibilityState === 'hidden') {
+      void handleAndroidApkBackgroundTransition();
+    } else if (document.visibilityState === 'visible') {
+      void handleAndroidApkForegroundResume();
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
 
   type CapacitorRuntimeWithApp = {
     registerPlugin?: unknown;
@@ -1103,8 +1776,11 @@ export function startAndroidApkUpdateMonitoring(): () => void {
   const attachAppListener = async () => {
     if (injectedApp && typeof injectedApp.addListener === 'function') {
       return injectedApp.addListener('appStateChange', ({ isActive }) => {
-        if (!disposed && isActive) {
+        if (disposed) return;
+        if (isActive) {
           void handleAndroidApkForegroundResume();
+        } else {
+          void handleAndroidApkBackgroundTransition();
         }
       });
     }
@@ -1114,8 +1790,11 @@ export function startAndroidApkUpdateMonitoring(): () => void {
     const { App } = await import('@capacitor/app');
     if (disposed) return null;
     return App.addListener('appStateChange', ({ isActive }) => {
-      if (!disposed && isActive) {
+      if (disposed) return;
+      if (isActive) {
         void handleAndroidApkForegroundResume();
+      } else {
+        void handleAndroidApkBackgroundTransition();
       }
     });
   };
@@ -1133,6 +1812,10 @@ export function startAndroidApkUpdateMonitoring(): () => void {
 
   return () => {
     disposed = true;
+    conn?.removeEventListener?.('change', onConnectionChange);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
     if (appListenerHandle) {
       void appListenerHandle.remove().catch(() => {});
       appListenerHandle = null;
