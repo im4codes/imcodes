@@ -753,6 +753,77 @@ describe('KvmRouter unit behavior', () => {
     });
     expect(unauthReply?.diagnostics).toBeUndefined();
   });
+
+  it('replies OFFLINE with original requestId when unavailable device disconnects during START authorization', async () => {
+    const serverId = 'srv-kvm-unavail-disc-1';
+    const { db } = makeControlledDb(serverId, { ownerId: 'owner-1', execEnabled: true, shares: {} });
+    const browserSent = new Map<MockWs, Array<Record<string, unknown>>>();
+    let available = true;
+    let generation = 1;
+    let releaseGate!: () => void;
+    const gatePromise = new Promise<void>((r) => { releaseGate = r; });
+
+    const router = new KvmRouter({
+      serverId: () => serverId,
+      database: () => db,
+      daemonAvailable: () => available,
+      daemonSupportsKvm: () => available,
+      daemonCapabilities: () => [],
+      daemonGeneration: () => generation,
+      sendDaemon: () => true,
+      sendBrowser: (ws, msg) => {
+        const sock = ws as unknown as MockWs;
+        const list = browserSent.get(sock) ?? [];
+        list.push(msg);
+        browserSent.set(sock, list);
+      },
+      authorizeKvmAction: async () => {
+        await gatePromise;
+        return { allowed: true };
+      },
+    });
+    router.setDaemonGeneration(1);
+
+    router.handleDaemon({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.UNAVAILABLE,
+      capabilities: [],
+      backend: KVM_BACKEND.V4L2_HID,
+      error: KVM_ERROR.KVM_UNAVAILABLE,
+      message: 'No V4L2 capture device',
+      diagnostics: {
+        video: {
+          status: 'unavailable',
+          mode: 'v4l2',
+          code: KVM_ERROR.CAPTURE_DEVICE_NOT_FOUND,
+        },
+        hints: ['wrong_port_or_no_capture'],
+      },
+    }, 1);
+
+    const ws = new MockWs();
+    const startPromise = router.handleBrowser(ws as never, 'owner-1', {
+      type: KVM_MSG.START,
+      viewerId: 'v-disc-mid-auth',
+      codec: KVM_VIDEO_CODEC.AUTO,
+      requestId: 'req-disc-mid-auth',
+    });
+
+    // Disconnect daemon mid-authorization (clears lastState to null and bumps generation)
+    available = false;
+    generation = 2;
+    router.suspendDaemonGeneration(1);
+    releaseGate();
+    await startPromise;
+
+    const reply = browserSent.get(ws)?.find((m) => m.requestId === 'req-disc-mid-auth');
+    expect(reply).toMatchObject({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.UNAVAILABLE,
+      error: KVM_ERROR.OFFLINE,
+      requestId: 'req-disc-mid-auth',
+    });
+  });
 });
 
 describe('WsBridge AIKVM integration', () => {

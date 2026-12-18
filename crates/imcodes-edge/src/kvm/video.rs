@@ -595,6 +595,7 @@ pub struct KvmVideoController {
     probe_env: Arc<RwLock<DeviceProbeEnv>>,
     mem_available_probe: Arc<RwLock<Arc<dyn Fn() -> Option<u64> + Send + Sync>>>,
     write_timeout: Arc<RwLock<Duration>>,
+    latest_diagnostics: Arc<RwLock<Option<super::driver::KvmDiagnostics>>>,
 }
 
 impl Drop for KvmVideoController {
@@ -673,7 +674,19 @@ impl KvmVideoController {
             probe_env: Arc::new(RwLock::new(probe_env)),
             mem_available_probe: Arc::new(RwLock::new(Arc::new(read_mem_available_mib))),
             write_timeout: Arc::new(RwLock::new(DEFAULT_ENCODER_WRITE_TIMEOUT)),
+            latest_diagnostics: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub(crate) fn set_latest_diagnostics(&self, diagnostics: Option<super::driver::KvmDiagnostics>) {
+        if let Ok(mut guard) = self.latest_diagnostics.write() {
+            *guard = diagnostics;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn latest_diagnostics_for_test(&self) -> Option<super::driver::KvmDiagnostics> {
+        self.latest_diagnostics.read().ok().and_then(|g| g.clone())
     }
 
     pub fn is_h264_probed(&self) -> bool {
@@ -1219,6 +1232,7 @@ impl KvmVideoController {
                 .read()
                 .map(|d| *d)
                 .unwrap_or(DEFAULT_ENCODER_WRITE_TIMEOUT);
+            let latest_diagnostics = Arc::clone(&self.latest_diagnostics);
 
             let task = tokio::spawn(async move {
                 run_video_capture_loop(
@@ -1246,6 +1260,7 @@ impl KvmVideoController {
                     ffmpeg_bin,
                     mem_probe,
                     write_timeout,
+                    latest_diagnostics,
                 )
                 .await;
             });
@@ -1526,6 +1541,7 @@ struct FrameEmitter {
     last_emit_at: Option<Instant>,
     active_plan: EncoderPlan,
     overload_fps_cap: Option<u64>,
+    latest_diagnostics: Arc<RwLock<Option<super::driver::KvmDiagnostics>>>,
 }
 
 impl FrameEmitter {
@@ -1775,6 +1791,7 @@ impl FrameEmitter {
         }
         let vc = st.viewers.len();
         self.viewer_count_atomic.store(vc, Ordering::Release);
+        let diag = self.latest_diagnostics.read().ok().and_then(|g| g.clone());
         emit_video_streaming_state(
             auth_rx,
             out_tx,
@@ -1784,6 +1801,7 @@ impl FrameEmitter {
             clamped_fps,
             &self.active_plan,
             Some(reason),
+            diag.as_ref(),
         );
         true
     }
@@ -1839,6 +1857,7 @@ impl FrameEmitter {
         }
         let vc = st.viewers.len();
         self.viewer_count_atomic.store(vc, Ordering::Release);
+        let diag = self.latest_diagnostics.read().ok().and_then(|g| g.clone());
         emit_video_streaming_state(
             auth_rx,
             out_tx,
@@ -1848,6 +1867,7 @@ impl FrameEmitter {
             fallback_fps,
             &self.active_plan,
             Some(reason),
+            diag.as_ref(),
         );
         true
     }
@@ -2253,6 +2273,7 @@ async fn run_video_capture_loop(
     ffmpeg_bin: Option<String>,
     mem_probe: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     write_timeout: Duration,
+    latest_diagnostics: Arc<RwLock<Option<super::driver::KvmDiagnostics>>>,
 ) {
     let mut overload = OverloadMonitor::new(initial_plan.fps);
     let mut emitter = FrameEmitter {
@@ -2277,6 +2298,7 @@ async fn run_video_capture_loop(
         last_emit_at: None,
         active_plan: initial_plan,
         overload_fps_cap: None,
+        latest_diagnostics,
     };
     let mut encoder_proc: Option<KvmH264EncoderProcess> = None;
     let mut h264_aus_emitted = 0u64;
@@ -2849,7 +2871,7 @@ async fn run_video_capture_loop(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_video_streaming_state(
+pub(super) fn emit_video_streaming_state(
     auth_rx: &watch::Receiver<bool>,
     out_tx: &mpsc::UnboundedSender<Value>,
     capabilities: &[String],
@@ -2858,6 +2880,7 @@ fn emit_video_streaming_state(
     fps: u64,
     plan: &EncoderPlan,
     message: Option<&str>,
+    diagnostics: Option<&super::driver::KvmDiagnostics>,
 ) {
     if *auth_rx.borrow() {
         let mut payload = json!({
@@ -2874,6 +2897,11 @@ fn emit_video_streaming_state(
         if let Some(msg) = message {
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("message".to_string(), json!(msg));
+            }
+        }
+        if let Some(diag) = diagnostics {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("diagnostics".to_string(), diag.to_json());
             }
         }
         let _ = out_tx.send(payload);

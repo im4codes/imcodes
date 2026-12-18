@@ -761,6 +761,12 @@ export class KvmRemoteDesktopClient {
       this.resetH264Decoder();
     }
 
+    const sameBackendStreaming = msg.state === KVM_STREAM_STATE.STREAMING
+      && (msg.backend === undefined || msg.backend === this.snapshot.backend);
+    const nextDiagnostics = msg.diagnostics !== undefined
+      ? (msg.diagnostics ?? null)
+      : (sameBackendStreaming ? this.snapshot.diagnostics : null);
+
     this.updateSnapshot({
       connectionState: 'connected',
       streamState: msg.state,
@@ -777,7 +783,7 @@ export class KvmRemoteDesktopClient {
       ...(typeof msg.viewerCount === 'number' ? { viewerCount: msg.viewerCount } : {}),
       error: errCode,
       message: msg.message ?? null,
-      diagnostics: msg.diagnostics ?? null,
+      diagnostics: nextDiagnostics,
       reconnectAttempt: 0,
     });
 

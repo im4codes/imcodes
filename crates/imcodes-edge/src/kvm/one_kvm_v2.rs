@@ -355,7 +355,7 @@ impl ServerCertVerifier for InsecureTlsVerifier {
     }
 }
 
-fn insecure_ws_connector() -> Connector {
+pub fn insecure_ws_connector() -> Connector {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cfg = rustls::ClientConfig::builder()
         .dangerous()
@@ -364,7 +364,7 @@ fn insecure_ws_connector() -> Connector {
     Connector::Rustls(Arc::new(cfg))
 }
 
-fn build_ws_url(base: &Url, suffix_path: &str) -> Result<Url, KvmError> {
+pub fn build_ws_url(base: &Url, suffix_path: &str) -> Result<Url, KvmError> {
     let mut url = base.clone();
     let ws_scheme = match base.scheme().to_ascii_lowercase().as_str() {
         "http" => "ws",

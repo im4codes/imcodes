@@ -1714,6 +1714,58 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       expect(panel.textContent).toContain('kvm.diag_hint_constrained_encoder');
     });
 
+    // Case 2b: same-backend STREAMING update omitting diagnostics (fps step-down / MJPEG fallback) preserves diagnostics
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      backend: KVM_BACKEND.V4L2_HID,
+      codec: KVM_VIDEO_CODEC.MJPEG,
+      encoder: KVM_ENCODER_BACKEND.MJPEG_PASSTHROUGH,
+      performanceTier: KVM_PERFORMANCE_TIER.CONSTRAINED,
+      fps: 10,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+      message: 'fps step-down',
+    });
+    await waitFor(() => {
+      const panel = getByTestId('kvm-diag-panel');
+      expect(panel.textContent).toContain('ch9329');
+      expect(panel.textContent).toContain('/dev/ttyUSB0');
+    });
+
+    // Case 2c: same-state STREAMING with a different backend omitting diagnostics clears stale diagnostics
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      backend: KVM_BACKEND.JETKVM,
+      codec: KVM_VIDEO_CODEC.MJPEG,
+      encoder: KVM_ENCODER_BACKEND.MJPEG_PASSTHROUGH,
+      performanceTier: KVM_PERFORMANCE_TIER.STANDARD,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+    });
+    await waitFor(() => {
+      const panel = getByTestId('kvm-diag-panel');
+      expect(panel.textContent).toContain('kvm.backend_jetkvm');
+      expect(panel.textContent).not.toContain('/dev/ttyUSB0');
+    });
+
+    // Restore v4l2_hid diagnostics before testing UNAVAILABLE clearing
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      backend: KVM_BACKEND.V4L2_HID,
+      codec: KVM_VIDEO_CODEC.MJPEG,
+      encoder: KVM_ENCODER_BACKEND.MJPEG_PASSTHROUGH,
+      performanceTier: KVM_PERFORMANCE_TIER.CONSTRAINED,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+      diagnostics: {
+        hid: { status: KVM_DIAG_STATUS.OK, mode: 'ch9329', detail: '/dev/ttyUSB0' },
+        hints: [KVM_DIAG_HINT.CH9329_SERIAL_HID],
+      },
+    });
+    await waitFor(() => {
+      expect(getByTestId('kvm-diag-panel').textContent).toContain('/dev/ttyUSB0');
+    });
+
     // Case 3: UNAVAILABLE state propagates msg.backend and clears stale diagnostics when omitted
     sockets[0]!.triggerJson({
       type: KVM_MSG.STATE,

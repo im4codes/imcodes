@@ -720,42 +720,16 @@ export class KvmRouter {
       return;
     }
     if (!this.hooks.daemonSupportsKvm() || !hasKvmMessageCapability(this.effectiveCapabilities(), msg)) {
-      if (msg.type === KVM_MSG.START && (this.lastState?.diagnostics || this.lastState?.backend)) {
-        const summaryPayload = { type: msg.type, codec: msg.codec ?? null, fps: msg.fps ?? null };
-        const gateDecision = await this.evaluateGatedAction(
-          userId,
-          msg.type,
-          describeActionPayload(JSON.stringify(summaryPayload)),
-        );
-        if (this.isSocketInvalidated(socket, ctx.entrySocketEpoch)) return;
-        if (this.getUserRevokeEpoch(userId) !== ctx.entryUserRevokeEpoch) {
-          this.sendActionError(socket, msg.type, KVM_ERROR.AUTHORITY_REVOKED, 'KVM access revoked', msg.requestId);
-          return;
-        }
-        if (!gateDecision.allowed) {
-          this.audit('kvm.action_denied', { userId, type: msg.type, code: gateDecision.code });
-          this.sendActionError(socket, msg.type, gateDecision.code, 'KVM access denied', msg.requestId);
-          return;
-        }
-        this.sendStateError(
+      if (!(msg.type === KVM_MSG.START && (this.lastState?.diagnostics || this.lastState?.backend))) {
+        this.sendActionError(
           socket,
-          KVM_STREAM_STATE.UNAVAILABLE,
+          msg.type,
           KVM_ERROR.KVM_UNAVAILABLE,
-          this.lastState.message ?? 'required KVM capability is not advertised by controlled node',
+          'required KVM capability is not advertised by controlled node',
           msg.requestId,
-          this.lastState.backend,
-          this.lastState.diagnostics,
         );
         return;
       }
-      this.sendActionError(
-        socket,
-        msg.type,
-        KVM_ERROR.KVM_UNAVAILABLE,
-        'required KVM capability is not advertised by controlled node',
-        msg.requestId,
-      );
-      return;
     }
 
     const now = Date.now();
@@ -841,7 +815,7 @@ export class KvmRouter {
     }
 
     // START, MSD, and ATX always pass through full gateMachineAction (rate limit + audit).
-    if (msg.type === KVM_MSG.START) {
+    if (msg.type === KVM_MSG.START && this.hooks.daemonSupportsKvm() && hasKvmMessageCapability(this.effectiveCapabilities(), msg)) {
       const existing = this.viewersBySocket.get(socket)?.get(msg.viewerId);
       if (!existing && this.viewersByServerId.size >= KVM_LIMITS.MAX_CONCURRENT_VIEWERS) {
         this.sendStateError(
@@ -885,15 +859,16 @@ export class KvmRouter {
     }
 
     if (!this.hooks.daemonSupportsKvm() || !hasKvmMessageCapability(this.effectiveCapabilities(), msg)) {
-      if (msg.type === KVM_MSG.START && (this.lastState?.diagnostics || this.lastState?.backend)) {
+      const snap = this.lastState;
+      if (msg.type === KVM_MSG.START && (snap?.diagnostics || snap?.backend)) {
         this.sendStateError(
           socket,
           KVM_STREAM_STATE.UNAVAILABLE,
           KVM_ERROR.KVM_UNAVAILABLE,
-          this.lastState.message ?? 'required KVM capability unavailable',
+          snap.message ?? 'required KVM capability unavailable',
           msg.requestId,
-          this.lastState.backend,
-          this.lastState.diagnostics,
+          snap.backend,
+          snap.diagnostics,
         );
         return;
       }

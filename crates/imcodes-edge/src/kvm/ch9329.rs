@@ -18,9 +18,14 @@ pub const CH9329_CMD_SEND_MS_ABS_DATA: u8 = 0x04;
 pub const CH9329_CMD_SEND_MS_REL_DATA: u8 = 0x05;
 
 pub const CH9329_RESP_GET_INFO: u8 = 0x81;
+pub const CH9329_RESP_SEND_KB_GENERAL_DATA: u8 = 0x82;
+pub const CH9329_RESP_SEND_MS_ABS_DATA: u8 = 0x84;
+pub const CH9329_RESP_SEND_MS_REL_DATA: u8 = 0x85;
 pub const CH9329_ABS_COORD_MAX: u16 = 4_095;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
+const ACK_TIMEOUT: Duration = Duration::from_millis(120);
+const RX_BUFFER_MAX: usize = 512;
 const DEFAULT_DEV_ROOT: &str = "/dev";
 
 pub fn validate_ch9329_baud(baud: u32) -> Result<u32, KvmError> {
@@ -382,8 +387,141 @@ impl Ch9329Transport for LinuxCh9329SerialTransport {
     }
 }
 
+struct Ch9329Inner {
+    transport: Box<dyn Ch9329Transport>,
+    rx_buf: Vec<u8>,
+}
+
+fn is_ch9329_hid_ack(cmd: u8) -> bool {
+    matches!(
+        cmd,
+        CH9329_RESP_SEND_KB_GENERAL_DATA
+            | CH9329_RESP_SEND_MS_ABS_DATA
+            | CH9329_RESP_SEND_MS_REL_DATA
+    )
+}
+
+fn consume_next_frame(rx_buf: &mut Vec<u8>) -> Result<Option<Ch9329Frame>, KvmError> {
+    if let Some(start) = rx_buf.windows(2).position(|w| w == CH9329_FRAME_HEADER) {
+        if start > 0 {
+            rx_buf.drain(..start);
+        }
+    } else if rx_buf.len() > 1 {
+        // Keep trailing byte in case it is the leading 0x57 of a split header.
+        let keep = *rx_buf.last().unwrap();
+        rx_buf.clear();
+        if keep == CH9329_FRAME_HEADER[0] {
+            rx_buf.push(keep);
+        }
+        return Ok(None);
+    } else {
+        return Ok(None);
+    }
+    match decode_response(rx_buf) {
+        Ok(Some((frame, consumed))) => {
+            let drain_len = consumed.min(rx_buf.len());
+            rx_buf.drain(..drain_len);
+            Ok(Some(frame))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => {
+            // Drop corrupt header so subsequent frames can resync cleanly.
+            if rx_buf.len() >= 2 {
+                rx_buf.drain(..2);
+            } else {
+                rx_buf.clear();
+            }
+            Err(err)
+        }
+    }
+}
+
+fn wait_for_response(
+    inner: &mut Ch9329Inner,
+    expected_cmd: u8,
+    timeout: Duration,
+    ignore_timeout: bool,
+) -> Result<Option<Ch9329Frame>, KvmError> {
+    let err_cmd = expected_cmd.wrapping_add(0x40); // WCH error response: cmd | 0xC0 == resp + 0x40
+    let deadline = Instant::now() + timeout;
+    let mut tmp = [0u8; 64];
+    loop {
+        loop {
+            let frame = match consume_next_frame(&mut inner.rx_buf) {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(e) => {
+                    if ignore_timeout {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            if frame.cmd == expected_cmd {
+                if is_ch9329_hid_ack(expected_cmd) {
+                    if let Some(&status) = frame.payload.first() {
+                        if status != 0 {
+                            return Err(KvmError::new(
+                                KVM_ERROR_HID_UNAVAILABLE,
+                                format!(
+                                    "CH9329 command 0x{expected_cmd:02x} returned status 0x{status:02x}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                return Ok(Some(frame));
+            }
+            if frame.cmd == err_cmd {
+                let status = frame.payload.first().copied().unwrap_or(0xFF);
+                return Err(KvmError::new(
+                    KVM_ERROR_HID_UNAVAILABLE,
+                    format!(
+                        "CH9329 error response cmd 0x{:02x} status 0x{status:02x}",
+                        frame.cmd
+                    ),
+                ));
+            }
+            // Skip unrelated/stale HID ACKs (0x82/0x84/0x85) or stale GET_INFO (0x81).
+            if is_ch9329_hid_ack(frame.cmd) || frame.cmd == CH9329_RESP_GET_INFO {
+                continue;
+            }
+            return Err(KvmError::new(
+                KVM_ERROR_HID_UNAVAILABLE,
+                format!("Unexpected CH9329 response cmd 0x{:02x}", frame.cmd),
+            ));
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if ignore_timeout {
+                return Ok(None);
+            }
+            return Err(KvmError::new(
+                KVM_ERROR_TIMEOUT,
+                format!("CH9329 response 0x{expected_cmd:02x} timed out"),
+            ));
+        }
+        let n = inner.transport.read_bytes(&mut tmp, remaining)?;
+        if n == 0 {
+            if ignore_timeout {
+                return Ok(None);
+            }
+            continue;
+        }
+        if inner.rx_buf.len().saturating_add(n) > RX_BUFFER_MAX {
+            inner.rx_buf.clear();
+            return Err(KvmError::new(
+                KVM_ERROR_HID_UNAVAILABLE,
+                "CH9329 response buffer exceeded limit",
+            ));
+        }
+        inner.rx_buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
 pub struct Ch9329Client {
-    transport: Arc<StdMutex<Box<dyn Ch9329Transport>>>,
+    inner: Arc<StdMutex<Ch9329Inner>>,
     armed: AtomicBool,
     released: AtomicBool,
 }
@@ -391,7 +529,10 @@ pub struct Ch9329Client {
 impl Ch9329Client {
     pub fn new(transport: Box<dyn Ch9329Transport>) -> Self {
         Self {
-            transport: Arc::new(StdMutex::new(transport)),
+            inner: Arc::new(StdMutex::new(Ch9329Inner {
+                transport,
+                rx_buf: Vec::with_capacity(64),
+            })),
             armed: AtomicBool::new(false),
             released: AtomicBool::new(false),
         }
@@ -412,109 +553,124 @@ impl Ch9329Client {
     }
 
     pub fn device_label(&self) -> String {
-        self.transport
+        self.inner
             .lock()
-            .map(|t| t.device_label())
+            .map(|t| t.transport.device_label())
             .unwrap_or_else(|_| "ch9329".to_string())
     }
 
     pub fn probe_chip_info(&self, timeout: Duration) -> Result<Ch9329ChipInfo, KvmError> {
-        let mut t = self
-            .transport
+        let mut inner = self
+            .inner
             .lock()
             .map_err(|_| KvmError::new(KVM_ERROR_HID_UNAVAILABLE, "CH9329 lock poisoned"))?;
-        t.write_frame(&encode_get_info_frame())?;
-        let deadline = Instant::now() + timeout;
-        let mut acc = Vec::with_capacity(64);
-        let mut tmp = [0u8; 64];
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(KvmError::new(
-                    KVM_ERROR_TIMEOUT,
-                    "CH9329 GET_INFO probe timed out",
-                ));
-            }
-            let n = t.read_bytes(&mut tmp, remaining)?;
-            if n == 0 {
-                continue;
-            }
-            acc.extend_from_slice(&tmp[..n]);
-            if acc.len() > 256 {
-                return Err(KvmError::new(
-                    KVM_ERROR_HID_UNAVAILABLE,
-                    "CH9329 probe response exceeded buffer limit",
-                ));
-            }
-            if let Some((frame, _consumed)) = decode_response(&acc)? {
-                if let Some(info) = parse_chip_info_response(&frame) {
-                    return Ok(info);
-                }
-                return Err(KvmError::new(
-                    KVM_ERROR_HID_UNAVAILABLE,
-                    format!("Unexpected CH9329 probe response cmd 0x{:02x}", frame.cmd),
-                ));
-            }
-        }
+        inner.transport.write_frame(&encode_get_info_frame())?;
+        let Some(frame) = wait_for_response(&mut inner, CH9329_RESP_GET_INFO, timeout, false)? else {
+            return Err(KvmError::new(
+                KVM_ERROR_TIMEOUT,
+                "CH9329 GET_INFO probe timed out",
+            ));
+        };
+        parse_chip_info_response(&frame).ok_or_else(|| {
+            KvmError::new(
+                KVM_ERROR_HID_UNAVAILABLE,
+                "Malformed CH9329 GET_INFO payload",
+            )
+        })
     }
 
     pub fn send_keyboard_report(&self, report: [u8; 8]) -> Result<(), KvmError> {
-        let mut t = self
-            .transport
+        let mut inner = self
+            .inner
             .lock()
             .map_err(|_| KvmError::new(KVM_ERROR_HID_UNAVAILABLE, "CH9329 lock poisoned"))?;
-        t.write_frame(&encode_keyboard_frame(report))
+        inner.transport.write_frame(&encode_keyboard_frame(report))?;
+        let _ = wait_for_response(
+            &mut inner,
+            CH9329_RESP_SEND_KB_GENERAL_DATA,
+            ACK_TIMEOUT,
+            true,
+        )?;
+        Ok(())
     }
 
     pub fn send_abs_mouse(&self, buttons: u8, abs_x_0_32767: i16, abs_y_0_32767: i16, wheel: i32) -> Result<(), KvmError> {
         let sx = scale_abs_to_ch9329(abs_x_0_32767);
         let sy = scale_abs_to_ch9329(abs_y_0_32767);
         let cw = wheel.clamp(-127, 127) as i8;
-        let mut t = self
-            .transport
+        let mut inner = self
+            .inner
             .lock()
             .map_err(|_| KvmError::new(KVM_ERROR_HID_UNAVAILABLE, "CH9329 lock poisoned"))?;
-        t.write_frame(&encode_abs_mouse_frame(buttons, sx, sy, cw))
+        inner
+            .transport
+            .write_frame(&encode_abs_mouse_frame(buttons, sx, sy, cw))?;
+        let _ = wait_for_response(
+            &mut inner,
+            CH9329_RESP_SEND_MS_ABS_DATA,
+            ACK_TIMEOUT,
+            true,
+        )?;
+        Ok(())
     }
 
     pub fn send_rel_mouse(&self, buttons: u8, dx: i32, dy: i32, wheel: i32) -> Result<(), KvmError> {
         let cx = dx.clamp(-127, 127) as i8;
         let cy = dy.clamp(-127, 127) as i8;
         let cw = wheel.clamp(-127, 127) as i8;
-        let mut t = self
-            .transport
+        let mut inner = self
+            .inner
             .lock()
             .map_err(|_| KvmError::new(KVM_ERROR_HID_UNAVAILABLE, "CH9329 lock poisoned"))?;
-        t.write_frame(&encode_rel_mouse_frame(buttons, cx, cy, cw))
+        inner
+            .transport
+            .write_frame(&encode_rel_mouse_frame(buttons, cx, cy, cw))?;
+        let _ = wait_for_response(
+            &mut inner,
+            CH9329_RESP_SEND_MS_REL_DATA,
+            ACK_TIMEOUT,
+            true,
+        )?;
+        Ok(())
     }
 
     pub fn release_all(&self) -> Result<(), KvmError> {
-        let mut t = self
-            .transport
+        let mut inner = self
+            .inner
             .lock()
             .map_err(|_| KvmError::new(KVM_ERROR_HID_UNAVAILABLE, "CH9329 lock poisoned"))?;
-        let kb_res = t.write_frame(&encode_keyboard_release_all_frame());
-        let ms_res = t.write_frame(&encode_mouse_release_all_frame());
+        let kb_res = inner
+            .transport
+            .write_frame(&encode_keyboard_release_all_frame());
+        let ms_res = inner
+            .transport
+            .write_frame(&encode_mouse_release_all_frame());
         kb_res.and(ms_res)
     }
 
     pub fn disconnect(&self) {
         let should_release =
             self.armed.load(Ordering::Acquire) && !self.released.swap(true, Ordering::AcqRel);
-        if let Ok(mut t) = self.transport.lock() {
+        if let Ok(mut inner) = self.inner.lock() {
             if should_release {
-                let _ = t.write_frame(&encode_keyboard_release_all_frame());
-                let _ = t.write_frame(&encode_mouse_release_all_frame());
+                let _ = inner
+                    .transport
+                    .write_frame(&encode_keyboard_release_all_frame());
+                let _ = inner
+                    .transport
+                    .write_frame(&encode_mouse_release_all_frame());
             }
-            t.disconnect();
+            inner.rx_buf.clear();
+            inner.transport.disconnect();
         }
     }
 
     /// Closes the underlying transport without sending release frames (used when device disconnected).
     pub fn close_without_release(&self) {
         self.released.store(true, Ordering::Release);
-        if let Ok(mut t) = self.transport.lock() {
-            t.disconnect();
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.rx_buf.clear();
+            inner.transport.disconnect();
         }
     }
 }
@@ -742,5 +898,44 @@ mod tests {
         assert!(st.disconnected);
         assert_eq!(st.written.len(), 1, "unidentified serial port must ONLY receive GET_INFO");
         assert_eq!(st.written[0], encode_get_info_frame());
+    }
+
+    #[test]
+    fn consumes_coalesced_and_split_hid_acks_before_get_info_without_false_disconnect() {
+        let kb_ack = encode_frame(0x00, CH9329_RESP_SEND_KB_GENERAL_DATA, &[0x00]).unwrap();
+        let ms_ack = encode_frame(0x00, CH9329_RESP_SEND_MS_ABS_DATA, &[0x00]).unwrap();
+        let info_resp = encode_frame(0x00, CH9329_RESP_GET_INFO, &[0x31, 0x01, 0x00]).unwrap();
+
+        // Coalesce stale keyboard ACK + split GET_INFO response across chunks.
+        let mut combined = kb_ack.clone();
+        combined.extend_from_slice(&info_resp);
+
+        let state = Arc::new(StdMutex::new(MockSerialState {
+            written: Vec::new(),
+            read_chunks: VecDeque::from(vec![
+                ms_ack[..3].to_vec(),
+                ms_ack[3..].to_vec(),
+                combined[..4].to_vec(),
+                combined[4..].to_vec(),
+            ]),
+            disconnected: false,
+        }));
+        let client = Ch9329Client::new(Box::new(MockSerialTransport {
+            state: Arc::clone(&state),
+        }));
+        client.mark_active();
+
+        // Mouse write consumes its split 0x84 ACK cleanly.
+        client.send_abs_mouse(0x01, 1000, 2000, 0).unwrap();
+        // Probe skips the coalesced 0x82 keyboard ACK and parses the following 0x81 GET_INFO!
+        let info = client.probe_chip_info(Duration::from_millis(200)).unwrap();
+        assert_eq!(info.version, 0x31);
+        assert!(info.usb_connected);
+
+        // Non-zero error ACK (0xC2) surfaces an error.
+        state.lock().unwrap().read_chunks.push_back(
+            encode_frame(0x00, 0xC2, &[0xE1]).unwrap(),
+        );
+        assert!(client.send_keyboard_report([0x01, 0, 0x06, 0, 0, 0, 0, 0]).is_err());
     }
 }

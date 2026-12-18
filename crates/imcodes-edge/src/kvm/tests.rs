@@ -12677,7 +12677,7 @@ async fn kvm_plugin_routes_accessibility_tree_via_ui_bridge_and_guards_action_ba
 async fn v4l2_hid_ch9329_fallback_routes_hid_reports_non_otg_msd_and_diagnostics() {
     use super::ch9329::{
         encode_frame, Ch9329Client, Ch9329Transport, CH9329_CMD_SEND_KB_GENERAL_DATA,
-        CH9329_CMD_SEND_MS_ABS_DATA, CH9329_RESP_GET_INFO,
+        CH9329_CMD_SEND_MS_ABS_DATA, CH9329_RESP_GET_INFO, CH9329_RESP_SEND_KB_GENERAL_DATA,
     };
     use super::driver::{KvmHidCommand, KvmInputAction, KvmMsdRequest};
     use super::v4l2_hid_driver::V4l2HidDriver;
@@ -12686,6 +12686,7 @@ async fn v4l2_hid_ch9329_fallback_routes_hid_reports_non_otg_msd_and_diagnostics
     struct RecordingCh9329 {
         frames: Arc<StdMutex<Vec<Vec<u8>>>>,
         usb_connected: Arc<AtomicBool>,
+        rx_queue: Arc<StdMutex<Vec<u8>>>,
     }
     impl Ch9329Transport for RecordingCh9329 {
         fn device_label(&self) -> String {
@@ -12696,6 +12697,15 @@ async fn v4l2_hid_ch9329_fallback_routes_hid_reports_non_otg_msd_and_diagnostics
             Ok(())
         }
         fn read_bytes(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<usize, KvmError> {
+            {
+                let mut q = self.rx_queue.lock().unwrap();
+                if !q.is_empty() {
+                    let n = q.len().min(buf.len());
+                    buf[..n].copy_from_slice(&q[..n]);
+                    q.drain(..n);
+                    return Ok(n);
+                }
+            }
             let connected = if self.usb_connected.load(Ordering::Acquire) { 0x01 } else { 0x00 };
             let resp = encode_frame(0x00, CH9329_RESP_GET_INFO, &[0x31, connected, 0x00]).unwrap();
             let n = resp.len().min(buf.len());
@@ -12717,9 +12727,11 @@ async fn v4l2_hid_ch9329_fallback_routes_hid_reports_non_otg_msd_and_diagnostics
 
     let frames = Arc::new(StdMutex::new(Vec::<Vec<u8>>::new()));
     let usb_connected = Arc::new(AtomicBool::new(true));
+    let rx_queue = Arc::new(StdMutex::new(Vec::<u8>::new()));
     let client = Ch9329Client::new(Box::new(RecordingCh9329 {
         frames: Arc::clone(&frames),
         usb_connected: Arc::clone(&usb_connected),
+        rx_queue: Arc::clone(&rx_queue),
     }));
     let cfg = KvmConfig {
         driver: KVM_BACKEND_V4L2_HID.to_string(),
@@ -12776,6 +12788,39 @@ async fn v4l2_hid_ch9329_fallback_routes_hid_reports_non_otg_msd_and_diagnostics
     assert!(sent.iter().any(|f| f.get(3) == Some(&CH9329_CMD_SEND_MS_ABS_DATA)));
     assert!(sent.iter().any(|f| f.get(3) == Some(&CH9329_CMD_SEND_KB_GENERAL_DATA)));
     drop(sent);
+
+    // Coalesced 0x82 ACK followed by 0x81 GET_INFO during re-probe must NOT falsely disconnect or drop held keys.
+    driver
+        .send_hid(KvmHidCommand::Key {
+            key: "ControlLeft".to_string(),
+            action: KvmInputAction::Pressed,
+        })
+        .await
+        .unwrap();
+    {
+        let mut q = rx_queue.lock().unwrap();
+        q.extend_from_slice(&encode_frame(0x00, CH9329_RESP_SEND_KB_GENERAL_DATA, &[0x00]).unwrap());
+        q.extend_from_slice(&encode_frame(0x00, CH9329_RESP_GET_INFO, &[0x31, 0x01, 0x00]).unwrap());
+    }
+    let reprobed_ok = driver.probe().await;
+    assert!(reprobed_ok.hid, "coalesced 0x82 ACK before 0x81 must keep CH9329 hid ready");
+    frames.lock().unwrap().clear();
+    driver
+        .send_hid(KvmHidCommand::Key {
+            key: "KeyC".to_string(),
+            action: KvmInputAction::Pressed,
+        })
+        .await
+        .unwrap();
+    {
+        let sent_after = frames.lock().unwrap();
+        let kb = sent_after
+            .iter()
+            .find(|f| f.get(3) == Some(&CH9329_CMD_SEND_KB_GENERAL_DATA))
+            .expect("expected keyboard report after re-probe");
+        assert_eq!(kb[5], 0x01, "held LeftCtrl modifier must survive coalesced ACK re-probe");
+        assert_eq!(kb[7], 0x06, "KeyC usage must be set alongside held LeftCtrl");
+    }
 
     // Unplugging USB target flips probe to unavailable/warning instead of staying falsely ready!
     usb_connected.store(false, Ordering::Release);
@@ -13018,6 +13063,44 @@ async fn round2_auto_mode_selects_third_party_backends_preserves_kvmd_auth_and_l
     }).await.unwrap();
     assert_eq!(unavail["error"], json!(KVM_ERROR_KVM_UNAVAILABLE));
     assert_eq!(unavail["diagnostics"]["backend"]["code"], json!(KVM_ERROR_CAPTURE_DEVICE_NOT_FOUND));
+
+    // probe_capabilities stores latest diagnostics on KvmVideoController, and emit_video_streaming_state includes them.
+    let stored_diag = plugin.video.latest_diagnostics_for_test();
+    assert_eq!(
+        stored_diag.as_ref().and_then(|d| d.hid.as_ref()).and_then(|h| h.mode.as_deref()),
+        Some("ch9329")
+    );
+    let (diag_tx, mut diag_rx) = mpsc::unbounded_channel();
+    let (diag_auth_tx, diag_auth_rx) = watch::channel(true);
+    let plan = super::encoder::EncoderPlan {
+        codec: super::encoder::KvmVideoCodec::Mjpeg,
+        backend: super::encoder::KvmEncoderBackend::MjpegPassthrough,
+        performance_tier: super::encoder::KvmPerformanceTier::Standard,
+        fps: 10,
+        max_width: 1280,
+        max_height: 720,
+        max_bitrate_kbps: 0,
+        threads: None,
+        vaapi_device: None,
+        v4l2_m2m_device: None,
+        hw_mjpeg_decoder: None,
+    };
+    super::video::emit_video_streaming_state(
+        &diag_auth_rx,
+        &diag_tx,
+        &[KVM_CAPABILITY_AIKVM.to_string(), KVM_CAPABILITY_VIDEO_MJPEG.to_string()],
+        KVM_BACKEND_V4L2_HID,
+        1,
+        10,
+        &plan,
+        Some("fps step-down"),
+        stored_diag.as_ref(),
+    );
+    drop(diag_auth_tx);
+    let emitted = diag_rx.recv().await.expect("expected emitted streaming state");
+    assert_eq!(emitted["state"], json!(KVM_STREAM_STATE_STREAMING));
+    assert_eq!(emitted["message"], json!("fps step-down"));
+    assert_eq!(emitted["diagnostics"]["hid"]["mode"], json!("ch9329"));
 
     plugin.on_disconnected().await;
 }

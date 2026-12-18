@@ -449,6 +449,7 @@ impl KvmPlugin {
             } else {
                 false
             };
+            self.video.set_latest_diagnostics(res.diagnostics.clone());
             if changed {
                 let next_gen = self.cap_watch_tx.borrow().wrapping_add(1);
                 let _ = self.cap_watch_tx.send(next_gen);

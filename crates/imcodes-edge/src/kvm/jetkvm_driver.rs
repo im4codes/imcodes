@@ -122,6 +122,42 @@ impl JetKvmDriver {
             || self.config.password.is_some()
     }
 
+    async fn has_configured_or_session_auth(&self) -> bool {
+        self.has_configured_auth() || self.session_cookie.lock().await.is_some()
+    }
+
+    /// Validates current credentials against JetKVM's protected `GET /device` endpoint.
+    /// If unauthorized and a password is configured, attempts login and retries once.
+    async fn verify_protected_device_access(&self, base: &Url) -> Result<(), KvmError> {
+        let url = self.endpoint(base, "/device")?;
+        let mut attempted_login = false;
+        loop {
+            let resp = self
+                .http
+                .get(url.clone())
+                .headers(self.auth_headers().await)
+                .send()
+                .await
+                .map_err(|e| map_kvm_http_connect_error(&e, "JetKVM device check"))?;
+            let status = resp.status();
+            if status.is_success() {
+                let _ = read_bounded_json(resp, MAX_JETKVM_JSON_BYTES, "JetKVM device check").await?;
+                return Ok(());
+            }
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                if !attempted_login && self.try_login(base).await? {
+                    attempted_login = true;
+                    continue;
+                }
+                return Err(KvmError::new(
+                    KVM_ERROR_AUTH_FAILED,
+                    "JetKVM authentication required or session invalid",
+                ));
+            }
+            return Err(map_kvm_http_status_error(status, "", "JetKVM device check"));
+        }
+    }
+
     async fn auth_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         if let Some(ref token) = self.config.auth_token {
@@ -457,13 +493,16 @@ impl KvmDriver for JetKvmDriver {
             }
 
             // Upstream JetKVM public GET /device/status only returns { isSetup, sku }.
-            // Never treat public identification as authentication or full capability readiness!
+            // Validate existing cookie/token (or login password) against protected GET /device
+            // before distinguishing auth_failed from webrtc_session_required.
             if Self::is_public_identification_only(&status) {
-                if self.has_configured_auth() && self.config.password.is_some() {
-                    if let Ok(base) = self.base_url() {
-                        if let Err(err) = self.try_login(&base).await {
-                            return self.unavailable_probe(err, Some(KVM_DIAG_HINT_AUTH_FAILED));
-                        }
+                if self.has_configured_or_session_auth().await {
+                    let base = match self.base_url() {
+                        Ok(b) => b,
+                        Err(err) => return self.unavailable_probe(err, None),
+                    };
+                    if let Err(err) = self.verify_protected_device_access(&base).await {
+                        return self.unavailable_probe(err, Some(KVM_DIAG_HINT_AUTH_FAILED));
                     }
                     // Authenticated on upstream JetKVM whose media/HID run over WebRTC DataChannel.
                     return KvmProbeResult {
@@ -471,7 +510,7 @@ impl KvmDriver for JetKvmDriver {
                         backend: Some(KVM_BACKEND_JETKVM.to_string()),
                         diagnostic_error: Some(KvmError::new(
                             KVM_ERROR_WEBRTC_SESSION_REQUIRED,
-                            "JetKVM firmware identified; media/control require a WebRTC session",
+                            "JetKVM firmware authenticated; media/control require a WebRTC session",
                         )),
                         diagnostics: Some(KvmDiagnostics {
                             video: Some(KvmSubsystemDiagnostic {
@@ -1066,11 +1105,63 @@ mod tests {
                 };
                 let payload = Arc::clone(&payload_srv);
                 tokio::spawn(async move {
-                    let (_m, path, _b) = read_http_request(&mut stream).await;
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 1024];
+                    let header_end = loop {
+                        let n = stream.read(&mut tmp).await.unwrap();
+                        if n == 0 {
+                            break None;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(end) = header_end else { return; };
+                    let header_str = String::from_utf8_lossy(&buf[..end]).to_string();
+                    let mut lines = header_str.lines();
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    while buf.len() < end + content_len {
+                        let n = stream.read(&mut tmp).await.unwrap();
+                        if n == 0 { break; }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(&buf[end..buf.len().min(end + content_len)]).to_string();
+                    let has_valid_cookie = header_str.contains("authToken=good-cookie");
+
                     if path == "/device/status" {
-                        let body = payload.lock().await.clone();
-                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let resp_body = payload.lock().await.clone();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp_body.len(), resp_body);
                         let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if path == "/device" && method == "GET" {
+                        if has_valid_cookie {
+                            let resp_body = r#"{"deviceId":"jk-1","sku":"jetkvm-v1"}"#;
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp_body.len(), resp_body);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else {
+                            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    } else if path == "/auth/login-local" && method == "POST" {
+                        if body.contains("\"correct-pw\"") {
+                            let resp_body = r#"{"ok":true}"#;
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: authToken=good-cookie; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp_body.len(), resp_body);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else {
+                            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
                     } else {
                         let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = stream.write_all(resp.as_bytes()).await;
@@ -1090,6 +1181,56 @@ mod tests {
         let p_pub = driver.probe().await;
         assert!(!p_pub.available);
         assert_eq!(p_pub.diagnostic_error.unwrap().code, KVM_ERROR_AUTH_FAILED);
+
+        // Public { isSetup, sku } + valid auth_cookie -> authenticates via GET /device and reports webrtc_session_required (NO default caps true!)
+        let cookie_ok = JetKvmDriver::new(KvmConfig {
+            driver: KVM_BACKEND_JETKVM.to_string(),
+            explicit_url: Some(format!("http://{addr}")),
+            auth_cookie: Some("authToken=good-cookie".to_string()),
+            auto_discover: false,
+            ..KvmConfig::default()
+        });
+        let p_cookie_ok = cookie_ok.probe().await;
+        assert!(!p_cookie_ok.available);
+        assert!(!p_cookie_ok.video_mjpeg && !p_cookie_ok.hid && !p_cookie_ok.msd && !p_cookie_ok.atx);
+        assert_eq!(p_cookie_ok.diagnostic_error.unwrap().code, KVM_ERROR_WEBRTC_SESSION_REQUIRED);
+
+        // Public { isSetup, sku } + stale/invalid cookie -> auth_failed
+        let cookie_bad = JetKvmDriver::new(KvmConfig {
+            driver: KVM_BACKEND_JETKVM.to_string(),
+            explicit_url: Some(format!("http://{addr}")),
+            auth_cookie: Some("authToken=expired".to_string()),
+            auto_discover: false,
+            ..KvmConfig::default()
+        });
+        let p_cookie_bad = cookie_bad.probe().await;
+        assert!(!p_cookie_bad.available);
+        assert_eq!(p_cookie_bad.diagnostic_error.unwrap().code, KVM_ERROR_AUTH_FAILED);
+
+        // Public { isSetup, sku } + valid password -> logs in, verifies GET /device, returns webrtc_session_required
+        let pw_ok = JetKvmDriver::new(KvmConfig {
+            driver: KVM_BACKEND_JETKVM.to_string(),
+            explicit_url: Some(format!("http://{addr}")),
+            password: Some("correct-pw".to_string()),
+            auto_discover: false,
+            ..KvmConfig::default()
+        });
+        let p_pw_ok = pw_ok.probe().await;
+        assert!(!p_pw_ok.available);
+        assert!(!p_pw_ok.video_mjpeg && !p_pw_ok.hid && !p_pw_ok.msd && !p_pw_ok.atx);
+        assert_eq!(p_pw_ok.diagnostic_error.unwrap().code, KVM_ERROR_WEBRTC_SESSION_REQUIRED);
+
+        // Public { isSetup, sku } + wrong password -> auth_failed
+        let pw_bad = JetKvmDriver::new(KvmConfig {
+            driver: KVM_BACKEND_JETKVM.to_string(),
+            explicit_url: Some(format!("http://{addr}")),
+            password: Some("wrong-pw".to_string()),
+            auto_discover: false,
+            ..KvmConfig::default()
+        });
+        let p_pw_bad = pw_bad.probe().await;
+        assert!(!p_pw_bad.available);
+        assert_eq!(p_pw_bad.diagnostic_error.unwrap().code, KVM_ERROR_AUTH_FAILED);
 
         // Empty {} -> MUST fail closed, no capabilities true
         *payload.lock().await = "{}".to_string();
