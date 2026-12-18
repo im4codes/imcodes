@@ -4130,4 +4130,357 @@ describe('App Workspace Aggregate integration', () => {
     expect(localStorage.getItem('rcc_session_srv-1')).toBe('deck_alpha_other');
     second.unmount();
   }, 20_000);
+
+  it('shows waiting state instead of server_missing when reopening Workspace while /api/shares is pending or retrying, and auto-selects remembered shared tab on discovery', async () => {
+    const now = Date.now();
+    sharedEntriesState.push({
+      id: 'entry-b',
+      shareId: 'sh-b',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      target: { kind: 'main', sessionName: 'deck_shared_b' },
+      targetLabel: 'Shared B',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 2 },
+        ],
+      },
+      t: now,
+    }));
+
+    const { writeWorkspaceAggregateLastTarget, writeWorkspaceAggregateViewActive } = await import('../src/workspace-aggregate.js');
+    writeWorkspaceAggregateViewActive('user-ws-1', false);
+    writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-shared', sessionName: 'deck_shared_b' });
+    localStorage.setItem('rcc_server', 'srv-2');
+    localStorage.setItem('rcc_session', 'deck_decoy_brain');
+
+    // Case A: Reopen Workspace while /api/shares is still in flight (serversLoaded=true, sharedEntriesLoaded=false).
+    let resolveDelayedShares!: (res: Response) => void;
+    const baseFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/shares')) {
+        return await new Promise<Response>((resolve) => {
+          resolveDelayedShares = resolve;
+        });
+      }
+      return baseFetch(input, init);
+    });
+    vi.resetModules();
+
+    const { App: App1 } = await import('../src/app.js');
+    const first = render(<App1 />);
+    await waitFor(() => {
+      expect(resolveDelayedShares).toBeTypeOf('function');
+      expect(screen.getByTestId('session-pane-deck_decoy_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByText(/正在连接\.\.\.|等待守护进程响应\.\.\./)).toBeTruthy();
+    });
+    expect(screen.queryByTestId('workspace-degraded-state')).toBeNull();
+    expect(screen.queryByText('Server missing')).toBeNull();
+    expect(screen.queryByText('Remove from Workspace')).toBeNull();
+    expect(screen.queryByTestId('session-pane-deck_alpha_brain')).toBeNull();
+
+    act(() => {
+      resolveDelayedShares(makeJsonResponse({ entries: sharedEntriesState }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+    });
+    first.unmount();
+    cleanup();
+
+    // Case B: Reopen Workspace while /api/shares failed once and sharedDiscoveryRetryPending=true.
+    let shareCalls = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/shares')) {
+        shareCalls += 1;
+        if (shareCalls === 1) {
+          throw new TypeError('Failed to fetch');
+        }
+        return makeJsonResponse({ entries: sharedEntriesState });
+      }
+      return baseFetch(input, init);
+    });
+    writeWorkspaceAggregateViewActive('user-ws-1', false);
+    writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-shared', sessionName: 'deck_shared_b' });
+    vi.resetModules();
+
+    const { App: App2 } = await import('../src/app.js');
+    const second = render(<App2 />);
+    await waitFor(() => {
+      expect(shareCalls).toBe(1);
+    });
+
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 120));
+    });
+    expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('workspace-degraded-state')).toBeNull();
+    expect(screen.queryByText('Server missing')).toBeNull();
+    expect(screen.queryByText('Remove from Workspace')).toBeNull();
+    expect(screen.queryByTestId('session-pane-deck_alpha_brain')).toBeNull();
+
+    await waitFor(() => {
+      expect(shareCalls).toBe(2);
+      expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+    }, { timeout: 5_000 });
+    second.unmount();
+  }, 25_000);
+
+  it('recovers Workspace on transient initial /api/server failure for both reopen and cold restore, and drops pending intent when returning to Dashboard', async () => {
+    const now = Date.now();
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+        ],
+      },
+      t: now,
+    }));
+
+    const { writeWorkspaceAggregateViewActive, writeWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
+    const baseFetch = fetchMock.getMockImplementation()!;
+
+    // Part A: Cold startup restore holds waiting state across /api/server retry without locking out restore.
+    writeWorkspaceAggregateViewActive('user-ws-1', true);
+    writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
+    let serverCalls = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/server')) {
+        serverCalls += 1;
+        if (serverCalls === 1) {
+          throw new TypeError('NetworkError when attempting to fetch resource');
+        }
+      }
+      return baseFetch(input, init);
+    });
+    vi.resetModules();
+
+    const { App: AppCold } = await import('../src/app.js');
+    const coldView = render(<AppCold />);
+    await waitFor(() => {
+      expect(serverCalls).toBe(1);
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 120));
+    });
+    expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('workspace-degraded-state')).toBeNull();
+    expect(screen.queryByText('Server missing')).toBeNull();
+    expect(screen.queryByText('Remove from Workspace')).toBeNull();
+
+    await waitFor(() => {
+      expect(serverCalls).toBe(2);
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    }, { timeout: 5_000 });
+    coldView.unmount();
+    cleanup();
+
+    // Part B: Reopen Workspace while initial /api/server failed once -> waits, then recovers on retry.
+    writeWorkspaceAggregateViewActive('user-ws-1', false);
+    localStorage.removeItem('rcc_server');
+    localStorage.removeItem('rcc_session');
+    serverCalls = 0;
+    vi.resetModules();
+
+    const { App: AppReopen } = await import('../src/app.js');
+    const reopenView = render(<AppReopen />);
+    await waitFor(() => {
+      expect(serverCalls).toBe(1);
+    });
+
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 120));
+    });
+    expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('workspace-degraded-state')).toBeNull();
+    expect(screen.queryByText('Server missing')).toBeNull();
+
+    await waitFor(() => {
+      expect(serverCalls).toBe(2);
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    }, { timeout: 5_000 });
+    reopenView.unmount();
+    cleanup();
+
+    // Part C: Leaving for Dashboard mid-wait cancels pending restore intent so later sync never pulls user back.
+    writeWorkspaceAggregateViewActive('user-ws-1', false);
+    localStorage.removeItem('rcc_server');
+    localStorage.removeItem('rcc_session');
+    serverCalls = 0;
+    vi.resetModules();
+
+    const { App: AppCancel } = await import('../src/app.js');
+    const cancelView = render(<AppCancel />);
+    await waitFor(() => {
+      expect(serverCalls).toBe(1);
+      expect(screen.getByTestId('server-icon-workspace')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    });
+    fireEvent.click(screen.getByTitle('Home'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(cancelView.container.querySelector('#dashboard-tab-devices')).toBeTruthy();
+    });
+
+    await waitFor(() => {
+      expect(serverCalls).toBe(2);
+    }, { timeout: 5_000 });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+    expect(cancelView.container.querySelector('#dashboard-tab-devices')).toBeTruthy();
+    expect(screen.queryByTestId('session-pane-deck_alpha_brain')).toBeNull();
+    cancelView.unmount();
+  }, 30_000);
+
+  it('degrades missing servers and exhausted retries accurately, and clears loadServers retry timers on logout', async () => {
+    const now = Date.now();
+    const { writeWorkspaceAggregateViewActive, writeWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
+    const baseFetch = fetchMock.getMockImplementation()!;
+
+    // Case A: Confirmed deleted owned server (serversSynced=true, sharedEntriesLoaded=true) promptly degrades.
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-deleted', sessionName: 'deck_deleted_brain', serverName: 'Ghost', label: 'Ghost', project: 'ghost', agentType: 'claude-code', addedAt: 1 },
+        ],
+      },
+      t: now,
+    }));
+    writeWorkspaceAggregateViewActive('user-ws-1', false);
+    writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-deleted', sessionName: 'deck_deleted_brain' });
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_unlisted_origin');
+    vi.resetModules();
+
+    const { App: AppDeleted } = await import('../src/app.js');
+    const deletedView = render(<AppDeleted />);
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith('/api/shares'))).toBe(true);
+    });
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-degraded-state')).toBeTruthy();
+      expect(screen.getByText('Server missing')).toBeTruthy();
+      expect(screen.getByTestId('workspace-degraded-remove-btn')).toBeTruthy();
+    });
+    deletedView.unmount();
+    cleanup();
+    sessionStorage.clear();
+    window.history.replaceState(null, '', '/');
+    localStorage.removeItem('rcc_server');
+    localStorage.removeItem('rcc_session');
+
+    // Case B: Exhausting all bounded /api/server retries transitions from waiting to workspace-degraded-state.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let failedServerCalls = 0;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/api/server')) {
+          failedServerCalls += 1;
+          throw new TypeError('Failed to fetch');
+        }
+        return baseFetch(input, init);
+      });
+      writeWorkspaceAggregateViewActive('user-ws-1', true);
+      vi.resetModules();
+
+      const { App: AppExhausted } = await import('../src/app.js');
+      const exhaustedView = render(<AppExhausted />);
+      await waitFor(() => {
+        expect(failedServerCalls).toBe(1);
+      });
+      expect(screen.queryByTestId('workspace-degraded-state')).toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      await waitFor(() => {
+        expect(failedServerCalls).toBe(2);
+      });
+      expect(screen.queryByTestId('workspace-degraded-state')).toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_600);
+      });
+      await waitFor(() => {
+        expect(failedServerCalls).toBe(3);
+      });
+      expect(screen.queryByTestId('workspace-degraded-state')).toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(7_200);
+      });
+      await waitFor(() => {
+        expect(failedServerCalls).toBe(4);
+        expect(screen.getByTestId('workspace-degraded-state')).toBeTruthy();
+        expect(screen.getByText('Server missing')).toBeTruthy();
+        expect(screen.getByTestId('workspace-degraded-remove-btn')).toBeTruthy();
+      });
+      exhaustedView.unmount();
+      cleanup();
+
+      // Case C: Logging out while a loadServers retry timer is pending clears the timer (no post-logout /api/server call).
+      let logoutServerCalls = 0;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/api/server')) {
+          logoutServerCalls += 1;
+          throw new TypeError('Failed to fetch');
+        }
+        return baseFetch(input, init);
+      });
+      writeWorkspaceAggregateViewActive('user-ws-1', true);
+      vi.resetModules();
+
+      const { App: AppLogout } = await import('../src/app.js');
+      const logoutView = render(<AppLogout />);
+      await waitFor(() => {
+        expect(logoutServerCalls).toBe(1);
+      });
+
+      const logoutBtn = await screen.findByText('Log Out');
+      expect(logoutServerCalls).toBe(1);
+
+      fireEvent.click(logoutBtn);
+      await waitFor(() => {
+        expect(localStorage.getItem('rcc_auth')).toBeNull();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(logoutServerCalls).toBe(1);
+      logoutView.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 25_000);
 });
