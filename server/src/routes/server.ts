@@ -122,12 +122,15 @@ import { sanitizePostgresJson, PostgresJsonSafetyError } from '../../../shared/p
 import { sanitizeNonPersonalContentObject, sanitizeSharedText } from '../../../shared/shared-memory-sanitization.js';
 import logger from '../util/logger.js';
 import {
-  DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
+  SUPERVISION_USER_DEFAULT_PREF_KEY,
+  SUPERVISION_WRITABLE_SCOPES,
   formatAccountDefaultsDowngradeNotice,
   normalizeSupervisorDefaultConfig,
   parseSupervisorDefaultConfig,
+  resolveEffectiveSupervisorDefaults,
   supervisorServerOverridePrefKey,
   type SupervisorDefaultsWritableScope,
 } from '../../../shared/supervision-config.js';
@@ -1719,16 +1722,35 @@ serverRoutes.get('/:id/supervision/user-defaults/daemon', async (c) => {
   const access = await resolveDaemonSelfAccess(c, authed.auth, { blockSharedHost: true, denyParticipant: false });
   if (!access.ok) return access.response;
   const serverRow = authed.auth;
-  const resolution = await withOwnerSupervisionPrefsTransaction(c.env.DB, serverRow.userId, (tx) => (
-    readEffectiveServerSupervisionDefaults(tx, serverRow.userId, serverId)
-  ));
+  const isParticipant = access.authority.kind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT;
+  const { resolution, isSharedHost } = await withOwnerSupervisionPrefsTransaction(
+    c.env.DB,
+    serverRow.userId,
+    async (tx) => ({
+      resolution: await readEffectiveServerSupervisionDefaults(tx, serverRow.userId, serverId),
+      isSharedHost: await isSharedOrContributedServer(tx, serverId),
+    }),
+  );
+  const canWriteAccount = !isSharedHost && !isParticipant;
+  const writableScope = canWriteAccount
+    ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+    : SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+  const supportedScopes = canWriteAccount
+    ? [...SUPERVISION_WRITABLE_SCOPES]
+    : [SUPERVISION_DEFAULTS_SCOPE.DEVICE];
   return c.json({
     defaults: resolution.defaults,
+    ...(canWriteAccount
+      ? {
+          accountDefaults: resolution.accountDefaults,
+          deviceDefaults: resolution.deviceOverrideEnabled ? resolution.deviceDefaults : null,
+        }
+      : {}),
     nonDeveloperMode: resolution.nonDeveloperMode,
     deviceOverrideEnabled: resolution.deviceOverrideEnabled,
     scope: resolution.effectiveScope,
-    writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
-    supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+    writableScope,
+    supportedScopes,
     revision: resolution.revision ?? 0,
   });
 });
@@ -1771,15 +1793,21 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     requestedScope = body.scope;
   }
   const isParticipant = access.authority.kind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT;
-  const accountUpdateFailureReason = isParticipant
-    ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
-    : DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
-  const downgradedFromAccount = requestedScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
-  const writableScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
-  const supportedScopes = [SUPERVISION_DEFAULTS_SCOPE.DEVICE] as const;
   const defaults = normalizeSupervisorDefaultConfig(parsed);
   const overrideKey = supervisorServerOverridePrefKey(serverId);
   const committed = await withOwnerSupervisionPrefsTransaction(c.env.DB, authed.auth.userId, async (tx) => {
+    const isSharedHost = await isSharedOrContributedServer(tx, serverId);
+    const canWriteAccount = !isSharedHost && !isParticipant;
+    const accountUpdateFailureReason = isParticipant
+      ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+      : SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
+    const downgradedFromAccount = !canWriteAccount && requestedScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+    const writableScope = canWriteAccount
+      ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+      : SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+    const supportedScopes = canWriteAccount
+      ? [...SUPERVISION_WRITABLE_SCOPES]
+      : [SUPERVISION_DEFAULTS_SCOPE.DEVICE];
     const current = await readEffectiveServerSupervisionDefaults(tx, authed.auth.userId, serverId);
     const currentRevision = current.revision ?? 0;
     if (
@@ -1789,31 +1817,71 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
       return {
         conflict: true as const,
         defaults: current.defaults,
+        accountDefaults: current.accountDefaults,
+        deviceDefaults: current.deviceOverrideEnabled ? current.deviceDefaults : null,
         deviceOverrideEnabled: current.deviceOverrideEnabled,
         scope: current.effectiveScope,
         revision: currentRevision,
+        canWriteAccount,
+        writableScope,
+        supportedScopes,
       };
     }
-    await setUserPref(
-      tx,
-      authed.auth.userId,
-      overrideKey,
-      JSON.stringify({ enabled: true, defaults }),
-    );
+    const writeDeviceOverride = !canWriteAccount || requestedScope !== SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+    if (writeDeviceOverride) {
+      await setUserPref(
+        tx,
+        authed.auth.userId,
+        overrideKey,
+        JSON.stringify({ enabled: true, defaults }),
+      );
+      const revision = await allocateSupervisionDefaultsRevision(tx, authed.auth.userId);
+      return {
+        conflict: false as const,
+        accountChanged: false,
+        effectiveDefaults: defaults,
+        accountDefaults: current.accountDefaults,
+        deviceDefaults: defaults,
+        savedDefaults: defaults,
+        savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+        deviceOverrideEnabled: true,
+        scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+        nonDeveloperMode: current.nonDeveloperMode,
+        revision,
+        beforeForScope: current.deviceOverrideEnabled ? current.deviceDefaults : current.defaults,
+        deviceOverrideEnabledBefore: current.deviceOverrideEnabled,
+        canWriteAccount,
+        downgradedFromAccount,
+        accountUpdateFailureReason,
+        writableScope,
+        supportedScopes,
+      };
+    }
+    await setUserPref(tx, authed.auth.userId, SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(defaults));
     const revision = await allocateSupervisionDefaultsRevision(tx, authed.auth.userId);
+    const resolution = resolveEffectiveSupervisorDefaults(
+      defaults,
+      current.deviceOverrideEnabled ? { enabled: true, defaults: current.deviceDefaults } : null,
+    );
     return {
       conflict: false as const,
-      accountChanged: false,
-      effectiveDefaults: defaults,
-      accountDefaults: current.accountDefaults,
+      accountChanged: true,
+      effectiveDefaults: resolution.defaults ?? defaults,
+      accountDefaults: defaults,
+      deviceDefaults: current.deviceOverrideEnabled ? current.deviceDefaults : null,
       savedDefaults: defaults,
-      savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
-      deviceOverrideEnabled: true,
-      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      deviceOverrideEnabled: resolution.deviceOverrideEnabled,
+      scope: resolution.effectiveScope,
       nonDeveloperMode: current.nonDeveloperMode,
       revision,
-      beforeForScope: current.deviceOverrideEnabled ? current.deviceDefaults : current.defaults,
+      beforeForScope: current.accountDefaults,
       deviceOverrideEnabledBefore: current.deviceOverrideEnabled,
+      canWriteAccount,
+      downgradedFromAccount,
+      accountUpdateFailureReason,
+      writableScope,
+      supportedScopes,
     };
   });
   if (committed.conflict) {
@@ -1821,10 +1889,16 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
       error: 'supervision_conflict',
       message: 'Supervision defaults or effective scope changed concurrently; re-read before updating.',
       defaults: committed.defaults,
+      ...(committed.canWriteAccount
+        ? {
+            accountDefaults: committed.accountDefaults,
+            deviceDefaults: committed.deviceDefaults,
+          }
+        : {}),
       deviceOverrideEnabled: committed.deviceOverrideEnabled,
       scope: committed.scope,
-      writableScope,
-      supportedScopes,
+      writableScope: committed.writableScope,
+      supportedScopes: committed.supportedScopes,
       revision: committed.revision,
     }, 409);
   }
@@ -1848,10 +1922,10 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     deviceOverrideEnabledBefore: committed.deviceOverrideEnabledBefore,
     deviceOverrideEnabledAfter: committed.deviceOverrideEnabled,
     sourceServerId: serverId,
-    ...(downgradedFromAccount
+    ...(committed.downgradedFromAccount
       ? {
           downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
-          accountUpdateFailureReason,
+          accountUpdateFailureReason: committed.accountUpdateFailureReason,
         }
       : {}),
     ...(auditSource ? { auditSource } : {}),
@@ -1870,20 +1944,26 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
   return c.json({
     ok: true,
     defaults: committed.effectiveDefaults,
+    ...(committed.canWriteAccount
+      ? {
+          accountDefaults: committed.accountDefaults,
+          deviceDefaults: committed.deviceDefaults,
+        }
+      : {}),
     nonDeveloperMode: committed.nonDeveloperMode,
     deviceOverrideEnabled: committed.deviceOverrideEnabled,
     scope: committed.scope,
     savedScope: committed.savedScope,
     savedDefaults: committed.savedDefaults,
-    writableScope,
-    supportedScopes,
+    writableScope: committed.writableScope,
+    supportedScopes: committed.supportedScopes,
     revision: committed.revision,
-    ...(downgradedFromAccount
+    ...(committed.downgradedFromAccount
       ? {
           accountUpdateFailed: true,
           downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
-          accountUpdateFailureReason,
-          notice: formatAccountDefaultsDowngradeNotice(accountUpdateFailureReason),
+          accountUpdateFailureReason: committed.accountUpdateFailureReason,
+          notice: formatAccountDefaultsDowngradeNotice(committed.accountUpdateFailureReason),
         }
       : {}),
   });

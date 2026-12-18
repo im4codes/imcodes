@@ -630,6 +630,65 @@ describe('supervision defaults & execution pool server audit logging', () => {
       before: { model: 'gpt-6-luna' },
       after: { model: 'gpt-6-sol', pairMaxConcurrency: 2 },
     });
+
+    // Non-shared owner explicit scope='account' writes account scope and audits actorKind='mcp' (with auditSource) / 'daemon' (without).
+    auditState.daemonAuthorityKind = 'owner';
+    const accountCfgMcp = makePoolConfig({ model: 'gpt-6-pro', concurrency: 5 });
+    const accountMcpRes = await app.request(
+      '/api/server/srv-1/supervision/user-defaults/daemon',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner' },
+        body: JSON.stringify({
+          defaults: accountCfgMcp,
+          scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+          auditSource: {
+            toolName: SUPERVISION_AUDIT_SOURCE_TOOL_NAMES.EXECUTION_POOL_SET,
+            sourceSessionName: 'deck_app_brain',
+            sourceProjectName: 'imcodes',
+          },
+        }),
+      },
+      { DB: db, JWT_SIGNING_KEY: 'secret' },
+    );
+    expect(accountMcpRes.status).toBe(200);
+    const accountMcpRow = parseLastAuditRow();
+    expect(accountMcpRow.details).toMatchObject({
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.MCP,
+      actorUserId: 'owner-1',
+      after: { model: 'gpt-6-pro', pairMaxConcurrency: 5 },
+      source: {
+        route: 'PUT /api/server/:id/supervision/user-defaults/daemon',
+        sourceServerId: 'srv-1',
+        toolName: 'execution_pool_set',
+      },
+    });
+    expect(accountMcpRow.details).not.toHaveProperty('downgradedFromScope');
+
+    const accountCfgDaemon = makePoolConfig({ model: 'gpt-6-luna', concurrency: 6 });
+    const accountDaemonRes = await app.request(
+      '/api/server/srv-1/supervision/user-defaults/daemon',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner' },
+        body: JSON.stringify({
+          defaults: accountCfgDaemon,
+          scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+        }),
+      },
+      { DB: db, JWT_SIGNING_KEY: 'secret' },
+    );
+    expect(accountDaemonRes.status).toBe(200);
+    const accountDaemonRow = parseLastAuditRow();
+    expect(accountDaemonRow.details).toMatchObject({
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      actorKind: SUPERVISION_AUDIT_ACTOR_KINDS.DAEMON,
+      actorUserId: 'owner-1',
+      before: { model: 'gpt-6-pro', pairMaxConcurrency: 5 },
+      after: { model: 'gpt-6-luna', pairMaxConcurrency: 6 },
+    });
+    expect(accountDaemonRow.details).not.toHaveProperty('downgradedFromScope');
   });
 
   it('audits session-mgmt defaults updates (including share_participant actorUserId and deviceOverride toggle) and auto-resolve only when wrote=true', async () => {

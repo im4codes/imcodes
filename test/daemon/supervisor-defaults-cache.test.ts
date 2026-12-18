@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildSupervisionExecutionCapabilityId, DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS } from '../../shared/supervision-execution-pool.js';
 import {
-  DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_MODE,
@@ -880,7 +879,7 @@ describe('supervisor defaults cache', () => {
         writableScope: 'device',
         accountUpdateFailed: true,
         downgradedFromScope: 'account',
-        accountUpdateFailureReason: DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+        accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
         notice: expect.stringContaining('device-local override'),
       });
       const putCall = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT');

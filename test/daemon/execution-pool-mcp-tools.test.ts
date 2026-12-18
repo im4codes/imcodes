@@ -31,7 +31,7 @@ import { SHARED_MACHINE_ACTIVITY_KIND, SHARED_MACHINE_AUTHORITY_HEADER } from '.
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import {
-  DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
 } from '../../shared/supervision-config.js';
@@ -879,10 +879,10 @@ describe('execution pool MCP tools', () => {
       writableScope: 'device',
       accountUpdateFailed: true,
       downgradedFromScope: 'account',
-      accountUpdateFailureReason: DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
       notice: expect.stringContaining('device-local override'),
     });
-    expect(seenSetOpts.at(-1)?.scope).toBe('device');
+    expect(seenSetOpts.at(-1)?.scope).toBe('account');
     const sharedOwnerOmitRes = await sharedOwnerHandlers.execution_pool_set({ concurrencyCap: 5 });
     expect(sharedOwnerOmitRes).toMatchObject({
       status: 'ok',
@@ -894,12 +894,12 @@ describe('execution pool MCP tools', () => {
     });
     expect(sharedOwnerOmitRes.accountUpdateFailed).toBeUndefined();
 
-    // 1c. Unshared-host counterexample: even when the server is NOT shared and live cache is un-overridden,
-    //     daemon execution_pool_get reads inherited defaults (without accountDefaults) and execution_pool_set
-    //     with explicit scope='account' STILL downgrades to device override with DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON.
+    // 1c. Unshared-host owner: writableScope='account', supportedScopes=['account','device'].
+    //     GET omits device-only notice; explicit scope='account' updates account defaults directly (even with active device override);
+    //     omitted scope and explicit scope='device' still write device-local override.
     try {
       __resetSupervisorDefaultsCacheForTests();
-      const liveAccount = defaults();
+      let liveAccount = defaults();
       vi.spyOn(bindFlow, 'loadCredentials').mockResolvedValue({
         workerUrl: 'http://127.0.0.1:9',
         serverId: 's-unshared',
@@ -911,30 +911,50 @@ describe('execution pool MCP tools', () => {
         if ((init?.method ?? 'GET') === 'GET') {
           return Response.json({
             defaults: deviceOverride ?? liveAccount,
+            accountDefaults: liveAccount,
+            deviceDefaults: deviceOverride,
             deviceOverrideEnabled: deviceOverride != null,
             scope: deviceOverride != null ? 'device' : 'account',
-            writableScope: 'device',
-            supportedScopes: ['device'],
-            revision: deviceOverride != null ? 2 : 1,
+            writableScope: 'account',
+            supportedScopes: ['account', 'device'],
+            revision: 1,
           });
         }
         const body = JSON.parse(String(init?.body ?? '{}')) as { defaults?: Record<string, unknown>; scope?: string };
         putScopes.push(body.scope);
+        if (body.scope === 'account') {
+          liveAccount = normalizeSupervisorDefaultConfig(body.defaults ?? liveAccount);
+          return Response.json({
+            ok: true,
+            defaults: deviceOverride ?? liveAccount,
+            accountDefaults: liveAccount,
+            deviceDefaults: deviceOverride,
+            savedDefaults: liveAccount,
+            scope: deviceOverride != null ? 'device' : 'account',
+            savedScope: 'account',
+            deviceOverrideEnabled: deviceOverride != null,
+            writableScope: 'account',
+            supportedScopes: ['account', 'device'],
+            revision: 2,
+          });
+        }
         deviceOverride = normalizeSupervisorDefaultConfig(body.defaults ?? liveAccount);
         return Response.json({
           ok: true,
           defaults: deviceOverride,
+          accountDefaults: liveAccount,
+          deviceDefaults: deviceOverride,
           savedDefaults: deviceOverride,
           scope: 'device',
           savedScope: 'device',
           deviceOverrideEnabled: true,
-          writableScope: 'device',
-          supportedScopes: ['device'],
+          writableScope: 'account',
+          supportedScopes: ['account', 'device'],
           revision: 3,
         });
       }));
       await refreshSupervisorDefaultsCache();
-      expect(getCachedSupervisorDefaultsMeta()?.writableScope).toBe('device');
+      expect(getCachedSupervisorDefaultsMeta()?.writableScope).toBe('account');
 
       const unsharedOwnerHandlers = createExecutionPoolMcpToolHandlers(caller, {
         getDefaults: () => getCachedSupervisorDefaults() ?? liveAccount,
@@ -947,27 +967,58 @@ describe('execution pool MCP tools', () => {
       expect(unsharedGet).toMatchObject({
         status: 'ok',
         concurrencyCap: liveAccount.pairMaxConcurrency,
-        writableScope: 'device',
+        writableScope: 'account',
       });
-      const unsharedResult = await unsharedOwnerHandlers.execution_pool_set({
+      expect(unsharedGet.notice).toBeUndefined();
+
+      const unsharedAccountRes = await unsharedOwnerHandlers.execution_pool_set({
         concurrencyCap: 9,
         scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
       });
-      expect(unsharedResult).toMatchObject({
+      expect(unsharedAccountRes).toMatchObject({
         status: 'ok',
         concurrencyCap: 9,
+        scope: 'account',
+        savedScope: 'account',
+        deviceOverrideEnabled: false,
+        writableScope: 'account',
+      });
+      expect(unsharedAccountRes.accountUpdateFailed).toBeUndefined();
+      expect(liveAccount.pairMaxConcurrency).toBe(9);
+      expect(deviceOverride).toBeNull();
+
+      // Omitted scope still writes device-local override.
+      const unsharedOmitRes = await unsharedOwnerHandlers.execution_pool_set({ concurrencyCap: 4 });
+      expect(unsharedOmitRes).toMatchObject({
+        status: 'ok',
+        concurrencyCap: 4,
         scope: 'device',
         savedScope: 'device',
         deviceOverrideEnabled: true,
-        writableScope: 'device',
-        accountUpdateFailed: true,
-        downgradedFromScope: 'account',
-        accountUpdateFailureReason: DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+        writableScope: 'account',
         notice: expect.stringContaining('device-local override'),
       });
-      expect(putScopes).toEqual(['device']);
-      expect(liveAccount.pairMaxConcurrency).not.toBe(9);
-      expect(getCachedSupervisorDefaultsMeta()?.writableScope).toBe('device');
+      expect(liveAccount.pairMaxConcurrency).toBe(9);
+      expect(deviceOverride?.pairMaxConcurrency).toBe(4);
+
+      // Explicit scope='account' while device override is active updates account and preserves device override with clear notice.
+      const unsharedAccountWithOverrideRes = await unsharedOwnerHandlers.execution_pool_set({
+        concurrencyCap: 6,
+        scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      });
+      expect(unsharedAccountWithOverrideRes).toMatchObject({
+        status: 'ok',
+        concurrencyCap: 6,
+        scope: 'account',
+        savedScope: 'account',
+        effectiveScope: 'device',
+        deviceOverrideEnabled: true,
+        writableScope: 'account',
+        notice: expect.stringContaining('retains its active device-local override'),
+      });
+      expect(liveAccount.pairMaxConcurrency).toBe(6);
+      expect(deviceOverride?.pairMaxConcurrency).toBe(4);
+      expect(putScopes).toEqual(['account', 'device', 'account']);
     } finally {
       __resetSupervisorDefaultsCacheForTests();
       vi.unstubAllGlobals();
@@ -1064,19 +1115,19 @@ describe('execution pool MCP tools', () => {
       writableScope: 'device',
       accountUpdateFailed: true,
       downgradedFromScope: 'account',
-      accountUpdateFailureReason: DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
       notice: expect.stringContaining('device-local override'),
     });
   });
 
-  it('routes all delegated writes through SET_SCOPED(device), fails closed on old main daemons (even when scope is omitted), and normalizes delegated GET metadata', async () => {
+  it('routes delegated writes through SET_SCOPED (preserving owner account scope, defaulting omitted to device), fails closed on old main daemons, and normalizes participant GET metadata', async () => {
     const saved = defaults();
     const accountWrites: Array<Record<string, unknown>> = [];
     const rpcCalls: Array<{ name: string; input: unknown }> = [];
     const fallbackSet = vi.fn(async () => saved);
 
     // Test double simulating a 32ece24d4 daemon hook-server:
-    // - execution_pool_get returns stale writableScope='account' + legacy notice;
+    // - execution_pool_get returns writableScope='account';
     // - execution_pool_set strips scope and writes account (must NEVER be called);
     // - execution_pool_set_scoped rejects with HTTP 400 daemon_execution_pool_tool_forbidden.
     const oldDaemonRpc = async (name: string, input?: unknown): Promise<Record<string, unknown>> => {
@@ -1086,7 +1137,6 @@ describe('execution pool MCP tools', () => {
           status: 'ok',
           concurrencyCap: saved.pairMaxConcurrency,
           writableScope: 'account',
-          notice: 'Legacy daemon says account is writable',
         };
       }
       if (name === 'execution_pool_set') {
@@ -1108,16 +1158,15 @@ describe('execution pool MCP tools', () => {
       invokeDaemonTool: oldDaemonRpc,
     });
 
-    // Delegated GET normalizes stale writableScope='account' and legacy notice to device-only boundary.
+    // Delegated GET preserves owner writableScope='account' from the main daemon.
     await expect(ownerOldDaemonHandlers.execution_pool_get()).resolves.toMatchObject({
       status: 'ok',
       concurrencyCap: saved.pairMaxConcurrency,
-      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
-      notice: expect.stringContaining('AI/MCP restriction'),
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
     });
 
-    // All delegated write variants (explicit 'device', explicit 'account', AND omitted scope) route to
-    // execution_pool_set_scoped(scope='device'), fail closed with FEATURE_DISABLED, and NEVER call unscoped SET.
+    // All delegated write variants route to execution_pool_set_scoped (preserving owner scope='account',
+    // defaulting omitted scope to 'device'), fail closed with FEATURE_DISABLED on old daemons, and NEVER call unscoped SET.
     await expect(ownerOldDaemonHandlers.execution_pool_set({ concurrencyCap: 7, scope: 'device' })).resolves.toMatchObject({
       status: 'error',
       reason: MCP_ERROR_REASONS.FEATURE_DISABLED,
@@ -1135,11 +1184,43 @@ describe('execution pool MCP tools', () => {
     expect(rpcCalls).toEqual([
       { name: 'execution_pool_get', input: {} },
       { name: 'execution_pool_set_scoped', input: { concurrencyCap: 7, scope: 'device' } },
-      { name: 'execution_pool_set_scoped', input: { concurrencyCap: 7, scope: 'device' } },
+      { name: 'execution_pool_set_scoped', input: { concurrencyCap: 7, scope: 'account' } },
       { name: 'execution_pool_set_scoped', input: { concurrencyCap: 6, scope: 'device' } },
     ]);
 
-    // Participant turns also normalize GET to participant device-only notice and fail closed on SET_SCOPED.
+    // Current main daemon delegated write: owner scope='account' forwards and preserves savedScope='account'.
+    const currentDaemonCalls: Array<{ name: string; input: unknown }> = [];
+    const ownerCurrentDaemonHandlers = createExecutionPoolMcpToolHandlers(caller, {
+      getDefaults: () => saved,
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+      invokeDaemonTool: async (name, input) => {
+        currentDaemonCalls.push({ name, input });
+        return {
+          status: 'ok',
+          concurrencyCap: (input as Record<string, unknown>).concurrencyCap,
+          writableScope: 'account',
+          scope: 'account',
+          savedScope: 'account',
+          deviceOverrideEnabled: false,
+        };
+      },
+    });
+    const delegatedAccountRes = await ownerCurrentDaemonHandlers.execution_pool_set({ concurrencyCap: 5, scope: 'account' });
+    expect(delegatedAccountRes).toMatchObject({
+      status: 'ok',
+      concurrencyCap: 5,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+    });
+    expect(delegatedAccountRes.accountUpdateFailed).toBeUndefined();
+    expect(currentDaemonCalls).toEqual([
+      { name: 'execution_pool_set_scoped', input: { concurrencyCap: 5, scope: 'account' } },
+    ]);
+
+    // Participant turns still normalize GET to participant device-only notice, force SET_SCOPED(device),
+    // and attach participant downgrade metadata when caller passed scope='account'.
     const participantCaller: McpRuntimeCaller = {
       ...caller,
       userId: 'participant-user-1',
@@ -1169,12 +1250,10 @@ describe('execution pool MCP tools', () => {
     expect(accountWrites).toHaveLength(0);
     expect(fallbackSet).not.toHaveBeenCalled();
 
-    // Skewed daemon accepting SET_SCOPED(device) but returning stale writableScope='account' still normalizes to 'device'
-    // and attaches downgrade metadata when caller passed scope='account'.
-    const skewedAcceptingDaemon = createExecutionPoolMcpToolHandlers(caller, {
+    const partAcceptingDaemon = createExecutionPoolMcpToolHandlers(participantCaller, {
       getDefaults: () => saved,
       isProjectBrain: () => true,
-      resolveTurnAccess: async () => ({ kind: 'owner' }),
+      resolveTurnAccess: async () => ({ kind: 'participant' }),
       invokeDaemonTool: async (name, input) => {
         expect(name).toBe('execution_pool_set_scoped');
         expect((input as Record<string, unknown>).scope).toBe('device');
@@ -1187,18 +1266,44 @@ describe('execution pool MCP tools', () => {
         };
       },
     });
-    await expect(skewedAcceptingDaemon.execution_pool_set({ concurrencyCap: 4 })).resolves.toMatchObject({
-      status: 'ok',
-      concurrencyCap: 4,
-      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
-    });
-    await expect(skewedAcceptingDaemon.execution_pool_set({ concurrencyCap: 5, scope: 'account' })).resolves.toMatchObject({
+    await expect(partAcceptingDaemon.execution_pool_set({ concurrencyCap: 5, scope: 'account' })).resolves.toMatchObject({
       status: 'ok',
       concurrencyCap: 5,
       writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
       accountUpdateFailed: true,
       downgradedFromScope: 'account',
-      accountUpdateFailureReason: DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      accountUpdateFailureReason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      notice: expect.stringContaining('device-local override'),
+    });
+
+    // Owner against a shared-host main daemon preserves the daemon's device-only downgrade result.
+    const sharedHostAcceptingDaemon = createExecutionPoolMcpToolHandlers(caller, {
+      getDefaults: () => saved,
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+      invokeDaemonTool: async (name, input) => {
+        expect(name).toBe('execution_pool_set_scoped');
+        expect((input as Record<string, unknown>).scope).toBe('account');
+        return {
+          status: 'ok',
+          concurrencyCap: (input as Record<string, unknown>).concurrencyCap,
+          writableScope: 'device',
+          scope: 'device',
+          savedScope: 'device',
+          accountUpdateFailed: true,
+          downgradedFromScope: 'account',
+          accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+          notice: 'Account-wide defaults could not be updated; saved as device-local override instead.',
+        };
+      },
+    });
+    await expect(sharedHostAcceptingDaemon.execution_pool_set({ concurrencyCap: 5, scope: 'account' })).resolves.toMatchObject({
+      status: 'ok',
+      concurrencyCap: 5,
+      writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+      accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
       notice: expect.stringContaining('device-local override'),
     });
 

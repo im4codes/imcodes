@@ -34,7 +34,7 @@ import {
   type SupervisionDefaultsAuditSource,
 } from '../../shared/supervision-audit.js';
 import {
-  DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_MODE,
@@ -371,7 +371,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
   const deviceOnlyGetNotice = (turnAccessKind: 'owner' | 'participant'): string => (
     turnAccessKind === 'participant'
       ? 'Shared session participant turn: execution_pool_set writes only this machine\'s device-local override (scope="device") and never changes account-wide defaults.'
-      : 'AI/MCP restriction: execution_pool_set writes only this machine\'s device-local override (scope="device") and never changes account-wide defaults (use the web/app settings page for account-wide changes).'
+      : 'Shared host restriction: execution_pool_set writes only this machine\'s device-local override (scope="device") and never changes account-wide defaults.'
   );
 
   const invokeGetThroughDaemon = async (localFallback: () => Promise<ToolResult>): Promise<ToolResult> => {
@@ -385,7 +385,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     if (!deps.invokeDaemonTool) return localFallback();
     try {
       const rpcResult = await deps.invokeDaemonTool(EXECUTION_POOL_MCP_TOOLS.GET, {});
-      if (rpcResult.status === 'ok') {
+      if (rpcResult.status === 'ok' && turnAccess.kind === 'participant') {
         return {
           ...rpcResult,
           writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
@@ -415,33 +415,29 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     }
     const parsed = validateExecutionPoolMcpPatch(input);
     if ('error' in parsed) return error(parsed.error);
-    const downgradedFromAccount = parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
-    const targetScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+    const participantDowngradedFromAccount = turnAccess.kind === 'participant'
+      && parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+    // Always route delegated writes through SET_SCOPED with an explicit scope so older main
+    // daemons never strip scope or default an omitted write to account-wide defaults.
+    // Non-participant owners requesting scope="account" keep scope="account" so the main daemon
+    // and server enforce shared-host/account policy authoritatively.
+    const targetScope: SupervisorDefaultsWritableScope = turnAccess.kind === 'participant'
+      ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
+      : (parsed.scope ?? SUPERVISION_DEFAULTS_SCOPE.DEVICE);
     if (!deps.invokeDaemonTool) return localFallback();
     try {
-      // Every delegated write (including omitted scope) must explicitly route through SET_SCOPED(device)
-      // so version-skewed main daemons can never strip scope or dispatch to an account-write branch.
       const scopedInput = input && typeof input === 'object' && !Array.isArray(input)
         ? { ...(input as Record<string, unknown>), scope: targetScope }
         : { scope: targetScope };
       const rpcResult = await deps.invokeDaemonTool(EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED, scopedInput);
-      if (rpcResult.status === 'ok') {
-        if (downgradedFromAccount && rpcResult.accountUpdateFailed !== true) {
-          const reason = turnAccess.kind === 'participant'
-            ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
-            : DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
-          return {
-            ...rpcResult,
-            writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
-            accountUpdateFailed: true,
-            downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
-            accountUpdateFailureReason: reason,
-            notice: formatAccountDefaultsDowngradeNotice(reason),
-          };
-        }
+      if (rpcResult.status === 'ok' && participantDowngradedFromAccount && rpcResult.accountUpdateFailed !== true) {
         return {
           ...rpcResult,
           writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+          accountUpdateFailed: true,
+          downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+          accountUpdateFailureReason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+          notice: formatAccountDefaultsDowngradeNotice(SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON),
         };
       }
       return rpcResult;
@@ -498,13 +494,17 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       readContext(),
     ]);
     const meta = deps.getDefaultsMeta?.(caller) ?? null;
-    const writableScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
-    const getNotice = deviceOnlyGetNotice(turnAccess.kind);
+    const writableScope = turnAccess.kind === 'participant'
+      ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
+      : (meta?.writableScope ?? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT);
+    const getNotice = (turnAccess.kind === 'participant' || writableScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE)
+      ? deviceOnlyGetNotice(turnAccess.kind)
+      : undefined;
     return poolOutput(defaults, context.probe, context.knowledge, {
       ...(meta?.scope ? { scope: meta.scope } : {}),
       ...(meta?.deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: meta.deviceOverrideEnabled } : {}),
       writableScope,
-      notice: getNotice,
+      ...(getNotice ? { notice: getNotice } : {}),
     });
   };
 
@@ -526,7 +526,12 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       || parsed.auditByDefault !== undefined
       || parsed.concurrencyCap !== undefined;
 
-    const targetScope: SupervisorDefaultsWritableScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+    const preMeta = deps.getDefaultsMeta?.(caller) ?? null;
+    const participantDowngradedFromAccount = turnAccess.kind === 'participant'
+      && parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+    const targetScope: SupervisorDefaultsWritableScope = turnAccess.kind === 'participant'
+      ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
+      : (parsed.scope ?? SUPERVISION_DEFAULTS_SCOPE.DEVICE);
 
     let targetDefaults: SupervisorDefaultConfig | null;
     let resultMeta: SupervisorDefaultsMetadata | null = null;
@@ -578,23 +583,32 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       ?? (hasPoolOrPolicyChange ? targetScope : resultMeta?.scope);
     const effectiveScope = resultMeta?.scope ?? savedScope;
     const effectiveDeviceOverrideEnabled = resultMeta?.deviceOverrideEnabled
-      ?? (hasPoolOrPolicyChange ? true : undefined);
-    const writableScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+      ?? (hasPoolOrPolicyChange && savedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
+        ? true
+        : undefined);
+    const writableScope = turnAccess.kind === 'participant'
+      ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
+      : (resultMeta?.writableScope ?? preMeta?.writableScope ?? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT);
     const downgradedFromAccount = Boolean(
-      parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
-      || writeResult?.accountUpdateFailed,
+      participantDowngradedFromAccount
+      || writeResult?.accountUpdateFailed
+      || (hasPoolOrPolicyChange && parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && savedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE),
     );
     const accountUpdateFailureReason = writeResult?.accountUpdateFailureReason
       ?? (downgradedFromAccount
         ? (turnAccess.kind === 'participant'
           ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
-          : DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON)
+          : SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON)
         : undefined);
     let notice: string | undefined;
     if (downgradedFromAccount) {
       notice = writeResult?.notice ?? formatAccountDefaultsDowngradeNotice(accountUpdateFailureReason);
     } else if (hasPoolOrPolicyChange) {
-      notice = 'Updated device-local override (scope="device") for this machine only; account-wide defaults were not modified.';
+      if (turnAccess.kind === 'participant' || savedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
+        notice = 'Updated device-local override (scope="device") for this machine only; account-wide defaults were not modified.';
+      } else if (savedScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && effectiveDeviceOverrideEnabled === true) {
+        notice = 'Updated account-wide defaults (scope="account"); this machine retains its active device-local override.';
+      }
     }
     return poolOutput(
       targetDefaults,
