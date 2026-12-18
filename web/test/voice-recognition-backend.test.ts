@@ -114,7 +114,7 @@ describe('shared native voice bridge', () => {
     delete (bridges.streaming as Record<string, unknown>).addListener;
   });
 
-  it('exposes getNativeOfflineSpeechModelManager only on iOS native shells with offline model methods', async () => {
+  it('exposes getNativeOfflineSpeechModelManager on iOS and Android native shells with offline model methods', async () => {
     vi.stubGlobal('Capacitor', { getPlatform: () => 'ios', isPluginAvailable: (name: string) => name === 'StreamingSpeech' });
     const modMissing = await import('../src/voice-recognition-backend.js');
     expect(modMissing.getNativeOfflineSpeechModelManager()).toBeNull();
@@ -130,9 +130,10 @@ describe('shared native voice bridge', () => {
     expect(modIos.getNativeOfflineSpeechModelManager()).toBe(bridges.streaming);
 
     vi.resetModules();
-    vi.stubGlobal('Capacitor', { getPlatform: () => 'android', isPluginAvailable: () => true });
+    vi.stubGlobal('Capacitor', { getPlatform: () => 'android', isPluginAvailable: (name: string) => name === 'StreamingSpeech' });
     const modAndroid = await import('../src/voice-recognition-backend.js');
-    expect(modAndroid.getNativeOfflineSpeechModelManager()).toBeNull();
+    expect(modAndroid.isAndroidNativePlatform()).toBe(true);
+    expect(modAndroid.getNativeOfflineSpeechModelManager()).toBe(bridges.streaming);
 
     vi.resetModules();
     vi.stubGlobal('Capacitor', { getPlatform: () => 'web', isPluginAvailable: () => true });
@@ -144,11 +145,11 @@ describe('shared native voice bridge', () => {
     }
   });
 
-  it('rejects Capacitor Proxy methods on older iOS shells using Capacitor.PluginHeaders and reports shell outdated', async () => {
+  it('rejects Capacitor Proxy methods on older iOS and Android shells using Capacitor.PluginHeaders and reports shell outdated', async () => {
     const proxyPlugin = new Proxy({}, {
       get(_target, prop) {
         if (prop === 'then') return undefined;
-        return () => Promise.reject(new Error(`"StreamingSpeech.${String(prop)}()" is not implemented on ios`));
+        return () => Promise.reject(new Error(`"StreamingSpeech.${String(prop)}()" is not implemented`));
       },
     });
     bridges.register.mockReturnValue(proxyPlugin);
@@ -188,18 +189,88 @@ describe('shared native voice bridge', () => {
       expect(newIos.getNativeOfflineSpeechModelManager()).toBe(proxyPlugin);
       expect(newIos.isNativeOfflineModelShellOutdated()).toBe(false);
 
-      // Android or web shells are never flagged as outdated iOS shells
+      // Old Android shell: missing 4 offline methods -> reports outdated without calling missing methods
       vi.resetModules();
       vi.stubGlobal('Capacitor', {
         getPlatform: () => 'android',
         isPluginAvailable: (name: string) => name === 'StreamingSpeech',
         PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'available' }] }],
       });
-      const androidMod = await import('../src/voice-recognition-backend.js');
-      expect(androidMod.getNativeOfflineSpeechModelManager()).toBeNull();
-      expect(androidMod.isNativeOfflineModelShellOutdated()).toBe(false);
+      const oldAndroidMod = await import('../src/voice-recognition-backend.js');
+      expect(oldAndroidMod.getNativeOfflineSpeechModelManager()).toBeNull();
+      expect(oldAndroidMod.isNativeOfflineModelShellOutdated()).toBe(true);
+
+      // New Android shell: exposes all 4 offline model management methods
+      vi.resetModules();
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'android',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [
+          {
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available' },
+              { name: 'getOfflineModelStatus' },
+              { name: 'downloadOfflineModel' },
+              { name: 'cancelOfflineModelDownload' },
+              { name: 'deleteOfflineModel' },
+            ],
+          },
+        ],
+      });
+      const newAndroidMod = await import('../src/voice-recognition-backend.js');
+      expect(newAndroidMod.getNativeOfflineSpeechModelManager()).toBe(proxyPlugin);
+      expect(newAndroidMod.isNativeOfflineModelShellOutdated()).toBe(false);
+
+      // Web platform is never flagged as outdated native shell
+      vi.resetModules();
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'web',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'available' }] }],
+      });
+      const webMod = await import('../src/voice-recognition-backend.js');
+      expect(webMod.getNativeOfflineSpeechModelManager()).toBeNull();
+      expect(webMod.isNativeOfflineModelShellOutdated()).toBe(false);
     } finally {
       bridges.register.mockReturnValue(bridges.streaming);
+    }
+  });
+
+  it('auto-triggers Android Wi-Fi background download only when idle, Wi-Fi, and not suppressed', async () => {
+    const getOfflineModelStatus = vi.fn();
+    const downloadOfflineModel = vi.fn(async () => ({ started: true, status: { status: 'downloading' } }));
+    Object.assign(bridges.streaming, {
+      getOfflineModelStatus,
+      downloadOfflineModel,
+      cancelOfflineModelDownload: vi.fn(),
+      deleteOfflineModel: vi.fn(),
+    });
+    try {
+      vi.resetModules();
+      vi.stubGlobal('Capacitor', { getPlatform: () => 'android', isPluginAvailable: (name: string) => name === 'StreamingSpeech' });
+      const mod = await import('../src/voice-recognition-backend.js');
+
+      // Cellular does not auto-start
+      getOfflineModelStatus.mockResolvedValueOnce({ status: 'idle', networkType: 'cellular', supported: true });
+      expect(await mod.maybeTriggerAndroidOfflineModelAutoDownload()).toBe(false);
+      expect(downloadOfflineModel).not.toHaveBeenCalled();
+
+      // Suppressed flag blocks auto-start
+      mod.setOfflineModelAutoDownloadSuppressed(true);
+      getOfflineModelStatus.mockResolvedValueOnce({ status: 'idle', networkType: 'wifi', supported: true });
+      expect(await mod.maybeTriggerAndroidOfflineModelAutoDownload()).toBe(false);
+      expect(downloadOfflineModel).not.toHaveBeenCalled();
+
+      // Unsuppressed Wi-Fi + idle starts background download
+      mod.setOfflineModelAutoDownloadSuppressed(false);
+      getOfflineModelStatus.mockResolvedValueOnce({ status: 'idle', networkType: 'wifi', supported: true });
+      expect(await mod.maybeTriggerAndroidOfflineModelAutoDownload()).toBe(true);
+      expect(downloadOfflineModel).toHaveBeenCalledWith({ allowCellular: false });
+    } finally {
+      for (const key of ['getOfflineModelStatus', 'downloadOfflineModel', 'cancelOfflineModelDownload', 'deleteOfflineModel']) {
+        delete (bridges.streaming as Record<string, unknown>)[key];
+      }
     }
   });
 

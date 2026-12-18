@@ -74,6 +74,8 @@ const IGNORED_PATH_PREFIXES = [
   'web/android/app/build/',
   'web/android/.gradle/',
   'web/android/build/',
+  'web/plugins/streaming-speech/ios-models/',
+  'web/plugins/streaming-speech/models/tokenizer/',
 ];
 const IGNORED_EXACT_PATHS = new Set([
   'web/android/app/google-services.json',
@@ -82,6 +84,7 @@ const IGNORED_EXACT_PATHS = new Set([
 ]);
 const IGNORED_FILE_NAMES = new Set(['.DS_Store', 'Thumbs.db']);
 const TEST_OR_IDE_FILE_RE = /\.(?:test|spec)\.[^/]+$|\.iml$/i;
+const STAGED_SPEECH_WEIGHT_RE = /^web\/plugins\/streaming-speech\/models\/.*\.(?:onnx|weights|safetensors|part)$/i;
 
 /**
  * Strictly server/daemon/native/desktop-only `shared/*.ts` modules with zero direct or transitive
@@ -253,6 +256,7 @@ function compareAscii(a, b) {
 function shouldSkipPath(relPath) {
   if (IGNORED_EXACT_PATHS.has(relPath)) return true;
   if (ANDROID_EXCLUDED_SHARED_FILES.has(relPath)) return true;
+  if (STAGED_SPEECH_WEIGHT_RE.test(relPath)) return true;
   for (const prefix of IGNORED_PATH_PREFIXES) {
     if (relPath === prefix.slice(0, -1) || relPath.startsWith(prefix)) {
       return true;

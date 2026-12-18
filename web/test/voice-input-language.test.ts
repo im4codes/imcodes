@@ -818,6 +818,39 @@ describe('active voice service tracking & formatting', () => {
     }
   });
 
+  it('falls back to Android system recognizer while offline model downloads, then switches to local_builtin on ready', async () => {
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      isPluginAvailable: () => true,
+    });
+    try {
+      bridges.streaming.available.mockResolvedValue({
+        available: false,
+        downloading: true,
+        progress: 0.4,
+        reason: 'model_downloading',
+      });
+      expect(await input.startListening(vi.fn())).toBe(true);
+      expect(input.getActiveVoiceService()).toEqual({ kind: 'local_system', isFallback: true });
+      expect(input.formatActiveVoiceServiceLabel(input.getActiveVoiceService(), (k) => k, false))
+        .toBe('voice.engine_system (voice.service_fallback_tag)');
+      await input.stopListening();
+
+      bridges.streaming.available.mockResolvedValue({
+        available: true,
+        downloading: false,
+        progress: 1.0,
+      });
+      await input.prewarm({ requestPermission: false, forceRefresh: true });
+      expect(await input.startListening(vi.fn())).toBe(true);
+      expect(input.getActiveVoiceService()).toEqual({ kind: 'local_builtin' });
+      await input.stopListening();
+    } finally {
+      bridges.streaming.available.mockResolvedValue({ available: true });
+    }
+  });
+
   it('tracks PC App local speech models (1.7B, 0.6B, system), blocks stale system status overwrite, and preserves 25s final drain', async () => {
     vi.stubGlobal('Capacitor', undefined);
     let resolveFirstStatus!: (status: any) => void;

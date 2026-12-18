@@ -60,11 +60,28 @@ public class StreamingSpeechPlugin extends Plugin {
     private static final int TTS_FALLBACK_MAX_INPUT_LENGTH = 3900;
     private static final long TTS_INIT_TIMEOUT_MS = 5000L;
 
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "imcodes-speech-worker");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ExecutorService modelManagementWorker = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "imcodes-speech-model-mgmt");
+        t.setDaemon(true);
+        return t;
+    });
     private final AtomicLong generation = new AtomicLong();
     private final Object captureLock = new Object();
     private Qwen3OnnxDecoder decoder;
     private volatile Boolean cachedAssetsAvailable;
+    private final AndroidSpeechModelDownloader.StatusListener offlineModelStatusListener = snapshot -> {
+        if (snapshot.status == AndroidSpeechModelDownloader.LifecycleStatus.READY) {
+            cachedAssetsAvailable = Boolean.TRUE;
+        } else {
+            cachedAssetsAvailable = null;
+        }
+        notifyListeners("offlineModelStatus", snapshot.toJSObject());
+    };
     private CaptureSession activeSession;
     private volatile AudioRecord recorder;
     private volatile boolean listening;
@@ -267,17 +284,40 @@ public class StreamingSpeechPlugin extends Plugin {
 
     @Override
     public void load() {
+        AndroidSpeechModelDownloader downloader = getModelDownloaderOrNull();
+        if (downloader != null) {
+            downloader.addStatusListener(offlineModelStatusListener);
+        }
         worker.execute(() -> {
             try {
-                ensureDecoder();
+                if (downloader != null) {
+                    downloader.ensureExistingCacheVerified();
+                }
+                if (SpeechModelExtractor.areAssetsAvailable(getContext())) {
+                    ensureDecoder();
+                }
             } catch (Exception | LinkageError ignored) {
                 // Deferred to start() where initialization errors surface to the caller.
             }
         });
     }
 
+    private AndroidSpeechModelDownloader getModelDownloaderOrNull() {
+        if (getContext() == null) {
+            return null;
+        }
+        return AndroidSpeechModelDownloader.getInstance(getContext());
+    }
+
     private Qwen3OnnxDecoder ensureDecoder() throws IOException, OrtException {
         if (decoder != null) return decoder;
+        AndroidSpeechModelDownloader downloader = getModelDownloaderOrNull();
+        if (downloader != null && downloader.isDownloading()) {
+            throw new IOException("Offline speech model is downloading");
+        }
+        if (!SpeechModelExtractor.areAssetsAvailable(getContext())) {
+            throw new IOException("Offline speech model is not downloaded");
+        }
         // ORT cannot resolve external .weights from an in-memory Android asset.
         // Coordinate through the shared single-flight extractor so startup warmup and plugin calls never race.
         File root = SpeechModelExtractor.ensureExtracted(getContext());
@@ -312,30 +352,107 @@ public class StreamingSpeechPlugin extends Plugin {
 
     @PluginMethod
     public void prewarm(PluginCall call) {
-        SpeechModelExtractor.warmUpAsync(getContext());
-        worker.execute(() -> {
-            try {
-                ensureDecoder();
-            } catch (Exception | LinkageError ignored) {
-                // Deferred to start() where initialization errors surface to the caller.
-            }
-        });
+        AndroidSpeechModelDownloader downloader = getModelDownloaderOrNull();
+        boolean downloading = downloader != null && downloader.isDownloading();
+        if (!downloading && ((downloader != null && downloader.isModelReadyFast())
+            || SpeechModelExtractor.areAssetsAvailable(getContext()))) {
+            SpeechModelExtractor.warmUpAsync(getContext());
+            worker.execute(() -> {
+                try {
+                    ensureDecoder();
+                } catch (Exception | LinkageError ignored) {
+                    // Deferred to start() where initialization errors surface to the caller.
+                }
+            });
+        }
         call.resolve();
     }
 
     @PluginMethod
     public void available(PluginCall call) {
-        Boolean cached = cachedAssetsAvailable;
-        if (cached == null) {
-            boolean ready = SpeechModelExtractor.areAssetsAvailable(getContext());
-            cached = ready;
-            if (ready) {
-                cachedAssetsAvailable = cached;
+        AndroidSpeechModelDownloader downloader = getModelDownloaderOrNull();
+        boolean downloading = downloader != null && downloader.isDownloading();
+        boolean ready = false;
+        if (!downloading) {
+            Boolean cached = cachedAssetsAvailable;
+            if (Boolean.TRUE.equals(cached)) {
+                ready = true;
+            } else {
+                ready = (downloader != null && downloader.isModelReadyFast())
+                    || SpeechModelExtractor.areAssetsAvailable(getContext());
+                if (ready) {
+                    cachedAssetsAvailable = Boolean.TRUE;
+                }
             }
+        } else {
+            cachedAssetsAvailable = null;
         }
+        AndroidSpeechModelDownloader.StatusSnapshot quick = downloader != null ? downloader.getQuickStatus() : null;
         JSObject result = new JSObject();
-        result.put("available", cached);
+        result.put("available", ready);
+        result.put("downloading", downloading);
+        result.put("progress", ready ? 1.0 : (quick != null ? quick.progress : 0.0));
+        if (!ready) {
+            String reason = downloading
+                ? "model_downloading"
+                : (quick != null && quick.status == AndroidSpeechModelDownloader.LifecycleStatus.FAILED
+                    ? "model_download_failed"
+                    : "model_not_downloaded");
+            result.put("reason", reason);
+        }
         call.resolve(result);
+    }
+
+    @PluginMethod
+    public void getOfflineModelStatus(PluginCall call) {
+        AndroidSpeechModelDownloader downloader = getModelDownloaderOrNull();
+        if (downloader == null) {
+            call.reject("Speech downloader unavailable");
+            return;
+        }
+        modelManagementWorker.execute(() -> call.resolve(downloader.getStatus().toJSObject()));
+    }
+
+    @PluginMethod
+    public void downloadOfflineModel(PluginCall call) {
+        AndroidSpeechModelDownloader downloader = getModelDownloaderOrNull();
+        if (downloader == null) {
+            call.reject("Speech downloader unavailable");
+            return;
+        }
+        boolean allowCellular = Boolean.TRUE.equals(call.getBoolean("allowCellular", Boolean.FALSE));
+        cachedAssetsAvailable = null;
+        modelManagementWorker.execute(() -> call.resolve(downloader.startDownload(allowCellular).toJSObject()));
+    }
+
+    @PluginMethod
+    public void cancelOfflineModelDownload(PluginCall call) {
+        AndroidSpeechModelDownloader downloader = getModelDownloaderOrNull();
+        if (downloader == null) {
+            call.reject("Speech downloader unavailable");
+            return;
+        }
+        cachedAssetsAvailable = null;
+        modelManagementWorker.execute(() -> call.resolve(downloader.cancelDownload().toJSObject()));
+    }
+
+    @PluginMethod
+    public void deleteOfflineModel(PluginCall call) {
+        AndroidSpeechModelDownloader downloader = getModelDownloaderOrNull();
+        if (downloader == null) {
+            call.reject("Speech downloader unavailable");
+            return;
+        }
+        cachedAssetsAvailable = null;
+        worker.execute(() -> {
+            if (decoder != null) {
+                decoder.close();
+                decoder = null;
+            }
+            AndroidSpeechModelDownloader.DeleteResult result = downloader.deleteDownloadedModels();
+            cachedAssetsAvailable = null;
+            call.resolve(result.toJSObject());
+        });
     }
 
     // Both fast-start entrypoints must reject before acquiring a new ownership
@@ -1778,6 +1895,10 @@ public class StreamingSpeechPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        AndroidSpeechModelDownloader downloader = getModelDownloaderOrNull();
+        if (downloader != null) {
+            downloader.removeStatusListener(offlineModelStatusListener);
+        }
         ownership.stopAll(() -> {
             stopCapture(true);
             stopRawPcmRecorderOnlyLocked(false);
@@ -1790,5 +1911,6 @@ public class StreamingSpeechPlugin extends Plugin {
             }
         });
         worker.shutdown();
+        modelManagementWorker.shutdown();
     }
 }

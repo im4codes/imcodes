@@ -11,7 +11,7 @@ android {
         sourceCompatibility JavaVersion.VERSION_21
         targetCompatibility JavaVersion.VERSION_21
     }
-    sourceSets.main.assets.srcDirs = ['../models']
+    sourceSets.main.assets.srcDirs = ['src/main/assets']
 }
 
 dependencies {
@@ -22,9 +22,9 @@ dependencies {
     testImplementation "junit:junit:${rootProject.findProperty('junitVersion') ?: '4.13.2'}"
 }
 
-// Do not silently ship an APK missing its offline recognizer/model.
+// Ship only the tiny manifest/notices in the APK; ONNX weights are downloaded on-device from R2/mirrors.
 tasks.register('prepareStreamingSpeech', Exec) {
     workingDir rootProject.projectDir.parentFile
-    commandLine 'node', 'scripts/prepare-streaming-speech.mjs', '--android'
+    commandLine 'node', 'scripts/prepare-streaming-speech.mjs', '--android-manifest'
 }
 preBuild.dependsOn prepareStreamingSpeech

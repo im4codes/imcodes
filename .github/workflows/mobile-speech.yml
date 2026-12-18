@@ -6,6 +6,7 @@ on:
     paths:
       - 'web/plugins/streaming-speech/**'
       - 'web/scripts/prepare-streaming-speech.mjs'
+      - 'shared/android-speech-model.ts'
       - 'web/ios/**'
       - 'web/package*.json'
       - '.github/workflows/mobile-speech.yml'
@@ -13,6 +14,7 @@ on:
     paths:
       - 'web/plugins/streaming-speech/**'
       - 'web/scripts/prepare-streaming-speech.mjs'
+      - 'shared/android-speech-model.ts'
       - 'web/ios/**'
       - 'web/package*.json'
       - '.github/workflows/mobile-speech.yml'

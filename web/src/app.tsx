@@ -14,6 +14,12 @@ import {
   type VoiceHotwordProjectInput,
 } from './voice-hotwords.js';
 import { setFileRelayUser, setServerHttpFileRelayEnabled, setServerR2RelayEnabled } from './r2-relay-preference.js';
+import { STREAMING_SPEECH_OFFLINE_MODEL_EVENT } from '@shared/voice-recognition.js';
+import {
+  getNativeOfflineSpeechModelManager,
+  isAndroidNativePlatform,
+  maybeTriggerAndroidOfflineModelAutoDownload,
+} from './voice-recognition-backend.js';
 import { suppressHoverPreviewsUntilPointerMove } from './hover-preview-gate.js';
 import { DesktopAuthBridge } from './pages/DesktopAuthBridge.js';
 import { DESKTOP_SETUP_CALLBACK_QUERY_PARAM, parseDesktopSetupCallbackUrl } from '@shared/desktop-setup-auth.js';
@@ -4164,6 +4170,37 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (exitTimer) clearTimeout(exitTimer);
     };
   }, [nativeUiReady]);
+
+  // Android native: trigger Wi-Fi-only offline speech model background download on launch
+  // and refresh VoiceInput prewarm cache as soon as download state settles.
+  useEffect(() => {
+    if (!isAndroidNativePlatform()) return undefined;
+    const manager = getNativeOfflineSpeechModelManager();
+    if (!manager) return undefined;
+    void maybeTriggerAndroidOfflineModelAutoDownload();
+    let disposed = false;
+    let removeListener: (() => Promise<void>) | undefined;
+    void manager.addListener?.(STREAMING_SPEECH_OFFLINE_MODEL_EVENT, (next) => {
+      if (disposed) return;
+      if (next.status === 'ready' || next.status === 'idle') {
+        void import('./components/VoiceInput.js')
+          .then((mod) => mod.prewarm({ requestPermission: false, forceRefresh: true }))
+          .catch(() => {});
+      }
+    }).then((handle) => {
+      if (disposed) {
+        void handle.remove();
+      } else {
+        removeListener = handle.remove;
+      }
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      if (removeListener) {
+        void removeListener();
+      }
+    };
+  }, []);
 
   // Native: init push notifications after login
   useEffect(() => {

@@ -4007,6 +4007,34 @@ jobs:
             fi
           done
 
+      - name: Verify built Android APKs exclude speech weights
+        shell: bash
+        env:
+          ANDROID_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - "imcodes-with-fcm-${ANDROID_TAG}.apk" "imcodes-without-fcm-${ANDROID_TAG}.apk" <<'PY'
+          import sys, zipfile
+          for apk_path in sys.argv[1:]:
+            with zipfile.ZipFile(apk_path, 'r') as zf:
+              names = zf.namelist()
+              if 'assets/speech-model-manifest.json' not in names:
+                sys.exit(f"Missing assets/speech-model-manifest.json in {apk_path}")
+              leaked = [n for n in names if n.startswith('assets/') and (n.endswith('.onnx') or n.endswith('.weights') or n.endswith('.safetensors'))]
+              if leaked:
+                sys.exit(f"Speech model weights leaked into {apk_path}: {leaked}")
+              speech_asset_bytes = sum(zf.getinfo(n).file_size for n in names if n in (
+                'assets/speech-model-manifest.json',
+                'assets/hotwords.txt',
+                'assets/NOTICE.txt',
+                'assets/LICENSE.onnxruntime.txt',
+                'assets/LICENSE.sherpa.txt',
+              ))
+              if speech_asset_bytes >= 1024 * 1024:
+                sys.exit(f"Bundled speech assets exceeded 1 MiB in {apk_path}: {speech_asset_bytes}")
+              print(f"{apk_path}: speech assets verified clean ({speech_asset_bytes} bytes)")
+          PY
+
       - name: Upload with-FCM APK artifact
         uses: actions/upload-artifact@v4
         with:

@@ -4,23 +4,29 @@ import {
   STREAMING_SPEECH_OFFLINE_MODEL_EVENT,
   type OfflineSpeechModelStatus,
 } from '@shared/voice-recognition.js';
+import { ANDROID_SPEECH_MODEL_TOTAL_BYTES } from '@shared/android-speech-model.js';
 import {
   getNativeOfflineSpeechModelManager,
+  isAndroidNativePlatform,
   isCapacitorUnimplementedError,
   isNativeOfflineModelShellOutdated,
+  isOfflineModelAutoDownloadSuppressed,
+  setOfflineModelAutoDownloadSuppressed,
 } from '../voice-recognition-backend.js';
 
-const DEFAULT_MODEL_SIZE_MB = 712;
+const DEFAULT_IOS_MODEL_SIZE_MB = 712;
+const DEFAULT_ANDROID_MODEL_SIZE_MB = Math.floor(ANDROID_SPEECH_MODEL_TOTAL_BYTES / 1_000_000);
 
-export function formatOfflineModelSizeMb(totalBytes?: number | null): number {
+export function formatOfflineModelSizeMb(totalBytes?: number | null, isAndroid = isAndroidNativePlatform()): number {
   if (typeof totalBytes === 'number' && Number.isFinite(totalBytes) && totalBytes > 0) {
     return Math.max(1, Math.floor(totalBytes / 1_000_000));
   }
-  return DEFAULT_MODEL_SIZE_MB;
+  return isAndroid ? DEFAULT_ANDROID_MODEL_SIZE_MB : DEFAULT_IOS_MODEL_SIZE_MB;
 }
 
 export function OfflineVoiceModelSection() {
   const { t } = useTranslation();
+  const isAndroid = isAndroidNativePlatform();
   const manager = getNativeOfflineSpeechModelManager();
   const shellOutdated = isNativeOfflineModelShellOutdated();
   const [status, setStatus] = useState<OfflineSpeechModelStatus | null>(null);
@@ -29,6 +35,7 @@ export function OfflineVoiceModelSection() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [appUpdateRequired, setAppUpdateRequired] = useState(false);
   const mountedRef = useRef(true);
+  const autoDownloadTriggeredRef = useRef(false);
 
   const showAppUpdateRequired = shellOutdated || appUpdateRequired;
 
@@ -48,6 +55,22 @@ export function OfflineVoiceModelSection() {
       const next = await manager.getOfflineModelStatus();
       if (!mountedRef.current) return;
       setStatus(next);
+      if (
+        isAndroid
+        && !autoDownloadTriggeredRef.current
+        && !isOfflineModelAutoDownloadSuppressed()
+        && next.supported !== false
+        && next.status === 'idle'
+        && next.networkType === 'wifi'
+      ) {
+        autoDownloadTriggeredRef.current = true;
+        try {
+          const started = await manager.downloadOfflineModel({ allowCellular: false });
+          if (mountedRef.current && started?.status) {
+            setStatus(started.status);
+          }
+        } catch { /* user can retry manually from this section */ }
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       if (isCapacitorUnimplementedError(err)) {
@@ -56,7 +79,7 @@ export function OfflineVoiceModelSection() {
         setCellularConfirmOpen(false);
       }
     }
-  }, [manager]);
+  }, [isAndroid, manager]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -94,7 +117,7 @@ export function OfflineVoiceModelSection() {
 
   if (!manager && !showAppUpdateRequired) return null;
 
-  const sizeMb = formatOfflineModelSizeMb(status?.totalBytes);
+  const sizeMb = formatOfflineModelSizeMb(status?.totalBytes, isAndroid);
   const downloadedMb = status && status.downloadedBytes > 0
     ? Math.floor(status.downloadedBytes / 1_000_000)
     : 0;
@@ -107,6 +130,7 @@ export function OfflineVoiceModelSection() {
     if (!manager || busy) return;
     setBusy(true);
     setActionError(null);
+    setOfflineModelAutoDownloadSuppressed(false);
     try {
       const res = await manager.downloadOfflineModel({ allowCellular });
       if (!mountedRef.current) return;
@@ -129,6 +153,7 @@ export function OfflineVoiceModelSection() {
     if (!manager || busy) return;
     setBusy(true);
     setActionError(null);
+    setOfflineModelAutoDownloadSuppressed(true);
     try {
       const res = await manager.cancelOfflineModelDownload();
       if (!mountedRef.current) return;
@@ -146,6 +171,7 @@ export function OfflineVoiceModelSection() {
     if (!manager || busy) return;
     setBusy(true);
     setActionError(null);
+    setOfflineModelAutoDownloadSuppressed(true);
     try {
       const res = await manager.deleteOfflineModel();
       if (!mountedRef.current) return;
@@ -198,7 +224,7 @@ export function OfflineVoiceModelSection() {
       </div>
 
       <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.5, marginBottom: 12 }}>
-        {t('settings.offline_voice_model_desc', { sizeMb })}
+        {t(isAndroid ? 'settings.offline_voice_model_desc_android' : 'settings.offline_voice_model_desc', { sizeMb })}
       </div>
 
       {showAppUpdateRequired ? (
@@ -206,14 +232,14 @@ export function OfflineVoiceModelSection() {
           data-testid="settings-offline-voice-update-required"
           style={{ fontSize: '12px', color: 'var(--light-text-muted, #94a3b8)' }}
         >
-          {t('settings.offline_voice_model_app_update_required')}
+          {t(isAndroid ? 'settings.offline_voice_model_app_update_required_android' : 'settings.offline_voice_model_app_update_required')}
         </div>
       ) : !supported ? (
         <div
           data-testid="settings-offline-voice-unsupported"
           style={{ fontSize: '12px', color: 'var(--light-text-muted, #94a3b8)' }}
         >
-          {t('settings.offline_voice_model_unsupported')}
+          {t(isAndroid ? 'settings.offline_voice_model_unsupported_android' : 'settings.offline_voice_model_unsupported')}
         </div>
       ) : lifecycle === 'downloading' ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

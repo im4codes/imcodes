@@ -1,31 +1,35 @@
 #!/usr/bin/env node
-// Build-time only: checksum-pinned Qwen3-ASR-0.6B weights (ONNX for Android, MLX safetensors for iOS Metal GPU).
+// Build-time only: checksum-pinned Qwen3-ASR-0.6B weights (ONNX for Android R2 staging, MLX safetensors for iOS Metal GPU).
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  ANDROID_SPEECH_MODEL_FILES,
+  ANDROID_SPEECH_MODEL_MANIFEST_FILENAME,
+  ANDROID_SPEECH_MODEL_REVISION,
+  ANDROID_SPEECH_NOTICE_ASSETS,
+  buildAndroidSpeechModelManifest,
+  getAndroidSpeechModelHfBaseUrl,
+} from '../../shared/android-speech-model.ts';
 
 const HF_DEFAULT_ORIGIN = 'https://huggingface.co';
 const HF_MIRROR_ORIGIN = 'https://hf-mirror.com';
 const hfOrigin = (process.env.HF_ENDPOINT || HF_DEFAULT_ORIGIN).replace(/\/+$/, '');
-export const MODEL_REVISION = '9012f07ac1ce43c7e9fbd3afd8cad90fe147f88e';
+export const MODEL_REVISION = ANDROID_SPEECH_MODEL_REVISION;
 export const IOS_MODEL_REVISION = 'bc441bd1e4295c1f42d9879f056049a925b6e013';
-const modelBase = `${hfOrigin}/goodpixelltd/qwen3-asr-0.6b-int4-sherpa-onnx/resolve/${MODEL_REVISION}`;
+const modelBase = getAndroidSpeechModelHfBaseUrl(hfOrigin, MODEL_REVISION);
 const iosModelBase = `${hfOrigin}/aufklarer/Qwen3-ASR-0.6B-MLX-4bit/resolve/${IOS_MODEL_REVISION}`;
 
-export const ANDROID_SPEECH_ASSETS = [
-  ['models/conv_frontend.onnx', `${modelBase}/conv_frontend.onnx`, 'd22dc4423e0940e49884e903d2ea2f7e5567c14fc1aed97e4e26d6b8f208ef9e', 44148281],
-  ['models/encoder.int4.onnx', `${modelBase}/encoder.int4.onnx`, '774e997d23a2f06c3f544666625c93a3b824fdd83d04c6acd88ee25f4e3b6e2e', 5622024],
-  ['models/encoder.int4.weights', `${modelBase}/encoder.int4.weights`, 'dc66975d9be10fbd31f89c76d33dd0bf4a8059ef14da4abf545bbf9895a5293d', 110308864],
-  ['models/decoder.int4.onnx', `${modelBase}/decoder.int4.onnx`, 'c588d2a89460315f51ca8c65dbe85a0619891500fc853e5b673e3c914c25b2d3', 891837],
-  ['models/decoder.int4.weights', `${modelBase}/decoder.int4.weights`, '126c8e16074cc87250dacbf07602315e3bc5239c93ea414773b6e3a6fd4bf466', 469962752],
-  ['models/tokenizer/vocab.json', `${modelBase}/tokenizer/vocab.json`, 'ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910', 2776833],
-  ['models/tokenizer/merges.txt', `${modelBase}/tokenizer/merges.txt`, '8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5', 1671853],
-  ['models/tokenizer/tokenizer_config.json', `${modelBase}/tokenizer/tokenizer_config.json`, '4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c', 12487],
-  ['models/hotwords.txt', null, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 0],
-];
+export const ANDROID_SPEECH_ASSETS = ANDROID_SPEECH_MODEL_FILES.map((file) => [
+  `models/${file.path}`,
+  file.bundledInApk ? null : `${modelBase}/${file.path}`,
+  file.sha256,
+  file.size,
+]);
 
 export const IOS_SPEECH_ASSETS = [
   ['ios-models/config.json', `${iosModelBase}/config.json`, '923618cf5ca452fda0253a6be5c1a17f94a2e4851d3b98beb45848565587bd72', 7187],
@@ -38,6 +42,18 @@ export const IOS_SPEECH_ASSETS = [
 ];
 
 export const SPEECH_ASSETS = [...ANDROID_SPEECH_ASSETS, ...IOS_SPEECH_ASSETS];
+
+export const ANDROID_APK_MAX_ASSET_BYTES = 1024 * 1024;
+const OBSOLETE_ANDROID_ASSET_NAMES = [
+  'encoder.int8.onnx',
+  'decoder.onnx',
+  'decoder.int8.onnx',
+  'joiner.int8.onnx',
+  'punct.int8.onnx',
+  'tokens.txt',
+  'bpe.vocab',
+];
+const FORBIDDEN_APK_WEIGHT_SUFFIXES = ['.onnx', '.weights', '.safetensors', '.part'];
 
 export async function matchesAsset(file, hash, size) {
   try {
@@ -76,10 +92,70 @@ export async function prepareSpeechAssets(root, download = fetch, assets = SPEEC
   }
   // Retire only known obsolete assets, and only after the replacement verifies.
   if (assets.some(([relative]) => relative === 'models/conv_frontend.onnx')) {
-    for (const name of ['encoder.int8.onnx', 'decoder.onnx', 'decoder.int8.onnx', 'joiner.int8.onnx', 'punct.int8.onnx', 'tokens.txt', 'bpe.vocab']) {
+    for (const name of OBSOLETE_ANDROID_ASSET_NAMES) {
       await rm(new URL(`models/${name}`, root), { force: true });
     }
   }
+}
+
+/**
+ * Populate APK-bundled Android assets (`android/src/main/assets/`) strictly with small
+ * notices/licenses, hotwords.txt, and the generated `speech-model-manifest.json`.
+ * Never places model weight files inside APK assets and removes any stale weight artifacts.
+ */
+export async function prepareAndroidManifestAssets(pluginRoot) {
+  const rootPath = pluginRoot instanceof URL ? fileURLToPath(pluginRoot) : String(pluginRoot);
+  const modelsDir = join(rootPath, 'models');
+  const apkAssetsDir = join(rootPath, 'android', 'src', 'main', 'assets');
+  await mkdir(apkAssetsDir, { recursive: true });
+
+  const allowedNames = new Set([
+    ...ANDROID_SPEECH_NOTICE_ASSETS,
+    ANDROID_SPEECH_MODEL_MANIFEST_FILENAME,
+  ]);
+
+  // Remove any stale or unintended files/directories (e.g. stray weights) from APK assets dir.
+  for (const entry of await readdir(apkAssetsDir, { withFileTypes: true })) {
+    if (!allowedNames.has(entry.name) || entry.isDirectory()) {
+      await rm(join(apkAssetsDir, entry.name), { recursive: true, force: true });
+    }
+  }
+
+  for (const assetName of ANDROID_SPEECH_NOTICE_ASSETS) {
+    const src = join(modelsDir, assetName);
+    const dest = join(apkAssetsDir, assetName);
+    await copyFile(src, dest);
+  }
+
+  const hotwordsSpec = ANDROID_SPEECH_MODEL_FILES.find((f) => f.path === 'hotwords.txt');
+  if (!hotwordsSpec || !(await matchesAsset(join(apkAssetsDir, 'hotwords.txt'), hotwordsSpec.sha256, hotwordsSpec.size))) {
+    throw new Error('Bundled speech asset missing/corrupt: hotwords.txt');
+  }
+
+  const manifest = buildAndroidSpeechModelManifest({
+    r2BaseUrl: process.env.ANDROID_SPEECH_R2_BASE_URL || undefined,
+    r2Prefix: process.env.ANDROID_SPEECH_R2_PREFIX || undefined,
+  });
+  const manifestPath = join(apkAssetsDir, ANDROID_SPEECH_MODEL_MANIFEST_FILENAME);
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+
+  // Verify APK assets stay strictly below 1 MiB and contain zero weight binaries.
+  let totalBytes = 0;
+  for (const entry of await readdir(apkAssetsDir, { withFileTypes: true })) {
+    if (!entry.isFile()) {
+      throw new Error(`Unexpected directory in Android APK speech assets: ${entry.name}`);
+    }
+    const lower = entry.name.toLowerCase();
+    if (FORBIDDEN_APK_WEIGHT_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
+      throw new Error(`Weight file forbidden in Android APK assets: ${entry.name}`);
+    }
+    totalBytes += (await stat(join(apkAssetsDir, entry.name))).size;
+  }
+  if (totalBytes >= ANDROID_APK_MAX_ASSET_BYTES) {
+    throw new Error(`Android APK speech assets too large: ${totalBytes} bytes`);
+  }
+
+  return { apkAssetsDir, manifestPath, totalBytes, manifest };
 }
 
 export function selectSpeechAssets(argv = []) {
@@ -90,9 +166,18 @@ export function selectSpeechAssets(argv = []) {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === fileURLToPath(pathToFileURL(process.argv[1]))) {
-  await prepareSpeechAssets(
-    new URL('../plugins/streaming-speech/', import.meta.url),
-    fetch,
-    selectSpeechAssets(process.argv.slice(2)),
-  );
+  const argv = process.argv.slice(2);
+  const pluginRootUrl = new URL('../plugins/streaming-speech/', import.meta.url);
+  if (argv.includes('--android-manifest') && !argv.includes('--android') && !argv.includes('--ios')) {
+    await prepareAndroidManifestAssets(pluginRootUrl);
+  } else {
+    if (argv.includes('--android-manifest')) {
+      await prepareAndroidManifestAssets(pluginRootUrl);
+    }
+    await prepareSpeechAssets(
+      pluginRootUrl,
+      fetch,
+      selectSpeechAssets(argv),
+    );
+  }
 }

@@ -156,6 +156,31 @@ export function isIosNativePlatform(): boolean {
   return capacitor?.getPlatform?.() === 'ios';
 }
 
+export function isAndroidNativePlatform(): boolean {
+  const capacitor = (globalThis as { Capacitor?: { getPlatform?: () => string } }).Capacitor;
+  return capacitor?.getPlatform?.() === 'android';
+}
+
+export const OFFLINE_MODEL_AUTO_DOWNLOAD_SUPPRESSED_KEY = 'imcodes_offline_voice_model_auto_suppressed';
+
+export function isOfflineModelAutoDownloadSuppressed(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(OFFLINE_MODEL_AUTO_DOWNLOAD_SUPPRESSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setOfflineModelAutoDownloadSuppressed(suppressed: boolean): void {
+  try {
+    if (suppressed) {
+      globalThis.localStorage?.setItem(OFFLINE_MODEL_AUTO_DOWNLOAD_SUPPRESSED_KEY, '1');
+    } else {
+      globalThis.localStorage?.removeItem(OFFLINE_MODEL_AUTO_DOWNLOAD_SUPPRESSED_KEY);
+    }
+  } catch { /* localStorage may be unavailable in restricted contexts */ }
+}
+
 /** Read the persisted native speech engine preference ('system' by default on iOS, 'builtin' on Android). */
 export function getVoiceRecognitionEngine(): VoiceRecognitionEngine {
   const defaultEngine: VoiceRecognitionEngine = isIosNativePlatform() ? 'system' : 'builtin';
@@ -320,9 +345,9 @@ export function isCapacitorUnimplementedError(err: unknown): boolean {
   return typeof record.message === 'string' && /\bis not implemented\b/i.test(record.message);
 }
 
-/** Native iOS offline speech model download & storage manager (only available on iOS native shells with updated plugin). */
+/** Native offline speech model download & storage manager (iOS and Android native shells with updated plugin). */
 export function getNativeOfflineSpeechModelManager(): NativeOfflineSpeechModelManager | null {
-  if (!isIosNativePlatform() || !isStreamingSpeechAvailable()) return null;
+  if ((!isIosNativePlatform() && !isAndroidNativePlatform()) || !isStreamingSpeechAvailable()) return null;
   const candidate = StreamingSpeech as unknown as Partial<NativeOfflineSpeechModelManager> & Record<string, unknown>;
   if (!hasNativePluginMethods(STREAMING_SPEECH_PLUGIN_NAME, candidate, OFFLINE_MODEL_PLUGIN_METHODS)) {
     return null;
@@ -330,9 +355,28 @@ export function getNativeOfflineSpeechModelManager(): NativeOfflineSpeechModelMa
   return candidate as NativeOfflineSpeechModelManager;
 }
 
-/** True on older iOS native shells that expose StreamingSpeech without the offline model management methods. */
+/** True on older iOS or Android native shells that expose StreamingSpeech without the offline model management methods. */
 export function isNativeOfflineModelShellOutdated(): boolean {
-  return isIosNativePlatform() && isStreamingSpeechAvailable() && getNativeOfflineSpeechModelManager() === null;
+  return (isIosNativePlatform() || isAndroidNativePlatform())
+    && isStreamingSpeechAvailable()
+    && getNativeOfflineSpeechModelManager() === null;
+}
+
+/** Trigger background Wi-Fi-only offline model download on Android native shells on initial launch or settings entry. */
+export async function maybeTriggerAndroidOfflineModelAutoDownload(): Promise<boolean> {
+  if (!isAndroidNativePlatform()) return false;
+  const manager = getNativeOfflineSpeechModelManager();
+  if (!manager || isOfflineModelAutoDownloadSuppressed()) return false;
+  try {
+    const status = await manager.getOfflineModelStatus();
+    if (!status || status.supported === false || status.status !== 'idle' || status.networkType !== 'wifi') {
+      return false;
+    }
+    const res = await manager.downloadOfflineModel({ allowCellular: false });
+    return res?.started === true;
+  } catch {
+    return false;
+  }
 }
 
 /** True when active (or requested) native engine exposes offline PCM buffer finalization (`transcribeSystemPcm` for `'system'`, `transcribePcm` for `'builtin'`). */

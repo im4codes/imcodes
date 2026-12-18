@@ -236,4 +236,46 @@ describe('OfflineVoiceModelSection', () => {
     expect(screen.getByTestId('settings-offline-voice-download')).toBeTruthy();
     expect(screen.queryByTestId('settings-offline-voice-update-required')).toBeNull();
   });
+
+  it('auto-triggers Wi-Fi download on Android entry, respects cancel/delete suppression, and keeps 7 locales synced', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    for (const locale of ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko']) {
+      const json = JSON.parse(
+        fs.readFileSync(path.resolve(__dirname, `../src/i18n/locales/${locale}.json`), 'utf8'),
+      ) as { settings?: Record<string, string> };
+      expect(json.settings?.offline_voice_model_desc_android).toBeTruthy();
+      expect(json.settings?.offline_voice_model_unsupported_android).toBeTruthy();
+      expect(json.settings?.offline_voice_model_app_update_required_android).toBeTruthy();
+    }
+
+    vi.stubGlobal('Capacitor', { getPlatform: () => 'android', isPluginAvailable: () => true });
+    localStorage.clear();
+    mockManagerState.manager!.getOfflineModelStatus.mockResolvedValue(
+      makeStatus({ status: 'idle', networkType: 'wifi', bundled: false, totalBytes: 630_933_031 }),
+    );
+    mockManagerState.manager!.downloadOfflineModel.mockResolvedValue({
+      started: true,
+      requiresCellularConfirmation: false,
+      status: makeStatus({ status: 'downloading', progress: 0.1, downloadedBytes: 63_000_000, totalBytes: 630_933_031, networkType: 'wifi', bundled: false }),
+    });
+    render(<OfflineVoiceModelSection />);
+    await waitFor(() => {
+      expect(mockManagerState.manager!.downloadOfflineModel).toHaveBeenCalledWith({ allowCellular: false });
+    });
+    expect(document.body.textContent).toContain('settings.offline_voice_model_desc_android');
+
+    // Cancel sets suppression so re-mount does not re-trigger download behind user's back
+    mockManagerState.manager!.cancelOfflineModelDownload.mockResolvedValueOnce({
+      cancelled: true,
+      status: makeStatus({ status: 'idle', networkType: 'wifi', bundled: false }),
+    });
+    const cancelBtn = await screen.findByTestId('settings-offline-voice-cancel');
+    fireEvent.click(cancelBtn);
+    await waitFor(() => {
+      expect(mockManagerState.manager!.cancelOfflineModelDownload).toHaveBeenCalledTimes(1);
+    });
+    expect(localStorage.getItem('imcodes_offline_voice_model_auto_suppressed')).toBe('1');
+    vi.unstubAllGlobals();
+  });
 });

@@ -10,6 +10,16 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 import { runNativeOrThrow } from '../spec/support/native-exec.js';
 import {
+  ANDROID_SPEECH_MODEL_CACHE_DIR,
+  ANDROID_SPEECH_MODEL_FILES,
+  ANDROID_SPEECH_MODEL_MANIFEST_FILENAME,
+  ANDROID_SPEECH_MODEL_REVISION,
+  ANDROID_SPEECH_MODEL_TOTAL_BYTES,
+  ANDROID_SPEECH_NOTICE_ASSETS,
+  buildAndroidSpeechModelManifest,
+} from '../../shared/android-speech-model.js';
+import {
+  STREAMING_SPEECH_OFFLINE_MODEL_EVENT,
   STREAMING_SPEECH_PLUGIN_NAME,
   STREAMING_SPEECH_TTS_STATE_EVENT,
   STREAMING_SPEECH_TTS_STATUS,
@@ -24,12 +34,14 @@ import {
 } from '../../web/scripts/package-ios-speech-asset-pack.mjs';
 // @ts-ignore plain build script
 import {
+  ANDROID_APK_MAX_ASSET_BYTES,
   ANDROID_SPEECH_ASSETS,
   IOS_MODEL_REVISION,
   IOS_SPEECH_ASSETS,
   MODEL_REVISION,
   SPEECH_ASSETS,
   matchesAsset,
+  prepareAndroidManifestAssets,
   prepareSpeechAssets,
   selectSpeechAssets,
 } from '../../web/scripts/prepare-streaming-speech.mjs';
@@ -101,7 +113,37 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(selectSpeechAssets(['--android', '--ios'])).toEqual(SPEECH_ASSETS);
 
     const gradle = await readFile(new URL('../../web/plugins/streaming-speech/android/build.gradle', import.meta.url), 'utf8');
-    expect(gradle).toContain("'--android'");
+    expect(gradle).toContain("'--android-manifest'");
+    expect(gradle).toContain("sourceSets.main.assets.srcDirs = ['src/main/assets']");
+    expect(gradle).not.toContain("sourceSets.main.assets.srcDirs = ['../models']");
+    const androidPluginManifest = await readFile(
+      new URL('../../web/plugins/streaming-speech/android/src/main/AndroidManifest.xml', import.meta.url),
+      'utf8',
+    );
+    expect(androidPluginManifest).toContain('com.imcodes.speech.SpeechModelDownloadService');
+    expect(androidPluginManifest).toContain('foregroundServiceType="dataSync"');
+    const androidApkAssetsDir = fileURLToPath(
+      new URL('../../web/plugins/streaming-speech/android/src/main/assets', import.meta.url),
+    );
+    const androidApkAssetFiles = (await readdir(androidApkAssetsDir)).sort();
+    expect(androidApkAssetFiles).toEqual(
+      [...ANDROID_SPEECH_NOTICE_ASSETS, ANDROID_SPEECH_MODEL_MANIFEST_FILENAME].sort(),
+    );
+    let androidAssetsBytes = 0;
+    for (const name of androidApkAssetFiles) {
+      expect(name).not.toMatch(/\.(?:onnx|weights|safetensors|part)$/i);
+      androidAssetsBytes += (await stat(join(androidApkAssetsDir, name))).size;
+    }
+    expect(androidAssetsBytes).toBeGreaterThan(0);
+    expect(androidAssetsBytes).toBeLessThan(ANDROID_APK_MAX_ASSET_BYTES);
+    const bundledAndroidManifest = JSON.parse(
+      await readFile(join(androidApkAssetsDir, ANDROID_SPEECH_MODEL_MANIFEST_FILENAME), 'utf8'),
+    );
+    expect(bundledAndroidManifest).toEqual(buildAndroidSpeechModelManifest());
+    expect(bundledAndroidManifest.revision).toBe(ANDROID_SPEECH_MODEL_REVISION);
+    expect(bundledAndroidManifest.cacheDir).toBe(ANDROID_SPEECH_MODEL_CACHE_DIR);
+    expect(bundledAndroidManifest.totalBytes).toBe(ANDROID_SPEECH_MODEL_TOTAL_BYTES);
+    expect(bundledAndroidManifest.files).toHaveLength(ANDROID_SPEECH_MODEL_FILES.length);
     const workflow = await readFile(new URL('../../.github/workflows/mobile-speech.yml', import.meta.url), 'utf8');
     expect(workflow).toContain('--ios');
     expect(workflow).toContain('MetalToolchain');
@@ -236,7 +278,13 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(ios).toContain(`jsName = "${STREAMING_SPEECH_PLUGIN_NAME}"`);
     for (const name of modelFiles) { expect(extractor).toContain('"' + name + '"'); }
     for (const name of iosModelFiles) { expect(ios).toContain('"' + name + '"'); }
-    for (const name of ['listeningState', 'audioLevel', 'partialResults', 'recognitionError']) { expect(android).toContain('"' + name + '"'); expect(ios).toContain('"' + name + '"'); }
+    for (const name of ['listeningState', 'audioLevel', 'partialResults', 'recognitionError', STREAMING_SPEECH_OFFLINE_MODEL_EVENT]) {
+      expect(android).toContain('"' + name + '"');
+      expect(ios).toContain('"' + name + '"');
+    }
+    for (const methodName of ['getOfflineModelStatus', 'downloadOfflineModel', 'cancelOfflineModelDownload', 'deleteOfflineModel']) {
+      expect(android).toContain(`public void ${methodName}(`);
+    }
     const androidPluginAndExtractor = `${android}\n${extractor}`;
     expect(androidPluginAndExtractor).toContain('getNoBackupFilesDir()');
     expect(androidPluginAndExtractor).toContain('.cache-complete');
@@ -747,6 +795,26 @@ print("BA_PROBE_TESTS:PASS")
     expect(existsSync(outputPath)).toBe(true);
     expect(existsSync(manifestPath)).toBe(true);
   });
+  it('prepares slim Android APK manifest assets under 1 MiB and strips any leaked weights', async () => {
+    const url = await setup();
+    await mkdir(join(root, 'models'), { recursive: true });
+    for (const name of ANDROID_SPEECH_NOTICE_ASSETS) {
+      await writeFile(join(root, 'models', name), name === 'hotwords.txt' ? '' : `license:${name}\n`);
+    }
+    const leakedAssetsDir = join(root, 'android', 'src', 'main', 'assets');
+    await mkdir(join(leakedAssetsDir, 'tokenizer'), { recursive: true });
+    await writeFile(join(leakedAssetsDir, 'decoder.int4.weights'), 'stale-weights');
+    await writeFile(join(leakedAssetsDir, 'conv_frontend.onnx'), 'stale-onnx');
+    await writeFile(join(leakedAssetsDir, 'tokenizer', 'vocab.json'), 'stale-vocab');
+
+    const prepared = await prepareAndroidManifestAssets(url);
+    expect(prepared.totalBytes).toBeLessThan(ANDROID_APK_MAX_ASSET_BYTES);
+    expect(prepared.manifest).toEqual(buildAndroidSpeechModelManifest());
+    expect((await readdir(leakedAssetsDir)).sort()).toEqual(
+      [...ANDROID_SPEECH_NOTICE_ASSETS, ANDROID_SPEECH_MODEL_MANIFEST_FILENAME].sort(),
+    );
+    expect(JSON.parse(await readFile(prepared.manifestPath, 'utf8'))).toEqual(buildAndroidSpeechModelManifest());
+  });
   it('compiles and executes the production Android plugin through cold/warm/stop/segmentation/overflow/destroy', async () => {
     await setup(); const srcDir = join(root, 'src'), classesDir = join(root, 'classes'); await mkdir(classesDir, { recursive: true });
     const minimalVocabJson = JSON.stringify({
@@ -769,6 +837,7 @@ print("BA_PROBE_TESTS:PASS")
       },
     });
     const files: Record<string, string> = {
+      'android/R.java': `package android; public final class R { public static final class drawable { public static final int stat_sys_download = 1; } }`,
       'android/Manifest.java': `package android; public class Manifest { public static class permission { public static final String RECORD_AUDIO="mic"; } }`,
       'android/view/HapticFeedbackConstants.java': `package android.view; public class HapticFeedbackConstants { public static final int LONG_PRESS=0, VIRTUAL_KEY=1, FLAG_IGNORE_VIEW_SETTING=1, CLOCK_TICK=4, CONFIRM=16; }`,
       'android/view/View.java': `package android.view;
@@ -924,7 +993,7 @@ public class Uri {
       'com/getcapacitor/JSArray.java': `package com.getcapacitor; public class JSArray extends java.util.ArrayList<Object>{ public JSArray put(Object x){ add(x); return this; } }`,
       'com/getcapacitor/JSObject.java': `package com.getcapacitor; public class JSObject extends java.util.TreeMap<String,Object>{}`,
       'com/getcapacitor/PermissionState.java': `package com.getcapacitor; public enum PermissionState{ GRANTED }`,
-      'com/getcapacitor/PluginCall.java': `package com.getcapacitor; public class PluginCall { public final java.util.concurrent.CountDownLatch done=new java.util.concurrent.CountDownLatch(1); public String error,value; private final java.util.Map<String,Object> args=new java.util.HashMap<>(); public PluginCall setArg(String k,Object v){ args.put(k,v); return this; } public String getString(String key){ Object v=args.get(key); return v instanceof String ? (String)v : null; } public Double getDouble(String key){ Object v=args.get(key); return v instanceof Number ? ((Number)v).doubleValue() : null; } public void resolve(){ done.countDown(); } public void resolve(JSObject o){ value=o.toString(); resolve(); } public void reject(String e){ error=e; done.countDown(); } public void reject(String e,Exception x){ reject(e); } }`,
+      'com/getcapacitor/PluginCall.java': `package com.getcapacitor; public class PluginCall { public final java.util.concurrent.CountDownLatch done=new java.util.concurrent.CountDownLatch(1); public String error,value; private final java.util.Map<String,Object> args=new java.util.HashMap<>(); public PluginCall setArg(String k,Object v){ args.put(k,v); return this; } public String getString(String key){ Object v=args.get(key); return v instanceof String ? (String)v : null; } public Double getDouble(String key){ Object v=args.get(key); return v instanceof Number ? ((Number)v).doubleValue() : null; } public Boolean getBoolean(String key, Boolean defaultValue){ Object v=args.get(key); return v instanceof Boolean ? (Boolean)v : defaultValue; } public void resolve(){ done.countDown(); } public void resolve(JSObject o){ value=o.toString(); resolve(); } public void reject(String e){ error=e; done.countDown(); } public void reject(String e,Exception x){ reject(e); } }`,
       'com/getcapacitor/Bridge.java': `package com.getcapacitor;
 public class Bridge {
   private final android.view.View webView;
@@ -935,7 +1004,7 @@ public class Bridge {
 public class AssetManager {
   public java.io.InputStream open(String path) throws java.io.IOException { throw new java.io.IOException("unimplemented"); }
 }`,
-      'android/os/Build.java': `package android.os; public class Build { public static class VERSION { public static int SDK_INT = 28; } public static class VERSION_CODES { public static final int LOLLIPOP = 21; public static final int M = 23; public static final int O = 26; public static final int R = 30; } }`,
+      'android/os/Build.java': `package android.os; public class Build { public static class VERSION { public static int SDK_INT = 28; } public static class VERSION_CODES { public static final int LOLLIPOP = 21; public static final int M = 23; public static final int N = 24; public static final int O = 26; public static final int Q = 29; public static final int R = 30; } }`,
       'android/os/Bundle.java': `package android.os; public class Bundle {}`,
       'android/os/Looper.java': `package android.os; public class Looper { private static final Looper MAIN = new Looper(); public static Looper getMainLooper(){ return MAIN; } }`,
       'android/os/Handler.java': `package android.os; public class Handler { public Handler(Looper l){} public boolean postDelayed(Runnable r, long delay){ return true; } public void removeCallbacks(Runnable r){} public void removeCallbacksAndMessages(Object token){} }`,
@@ -1065,12 +1134,244 @@ public class Intent {
   private final String action;
   private final android.net.Uri data;
   private int flags = 0;
+  private final java.util.Map<String, Object> extras = new java.util.HashMap<>();
   public Intent(String action){ this(action, null); }
   public Intent(String action, android.net.Uri data){ this.action = action; this.data = data; }
+  public Intent(Context ctx, Class<?> cls){ this.action = cls != null ? cls.getName() : ""; this.data = null; }
+  public Intent setAction(String action){ return this; }
+  public Intent putExtra(String k, int v){ extras.put(k, v); return this; }
+  public int getIntExtra(String k, int def){ Object v = extras.get(k); return v instanceof Number ? ((Number)v).intValue() : def; }
   public String getAction(){ return action; }
   public android.net.Uri getData(){ return data; }
   public Intent addFlags(int flag){ this.flags |= flag; return this; }
   public int getFlags(){ return flags; }
+}`,
+      'android/content/pm/ServiceInfo.java': `package android.content.pm;
+public class ServiceInfo {
+  public static final int FOREGROUND_SERVICE_TYPE_DATA_SYNC = 1;
+}`,
+      'android/os/IBinder.java': `package android.os; public interface IBinder {}`,
+      'android/os/PowerManager.java': `package android.os;
+public class PowerManager {
+  public static final int PARTIAL_WAKE_LOCK = 1;
+  public WakeLock newWakeLock(int level, String tag){ return new WakeLock(); }
+  public static class WakeLock {
+    private boolean held = false;
+    public void setReferenceCounted(boolean r){}
+    public void acquire(long timeout){ held = true; }
+    public boolean isHeld(){ return held; }
+    public void release(){ held = false; }
+  }
+}`,
+      'android/os/StatFs.java': `package android.os;
+public class StatFs {
+  private final java.io.File dir;
+  public StatFs(String path){ this.dir = new java.io.File(path); }
+  public long getAvailableBytes(){ return Math.max(10_000_000_000L, dir.getUsableSpace()); }
+}`,
+      'android/app/Notification.java': `package android.app;
+public class Notification {
+  public static class Builder {
+    public Builder(android.content.Context ctx){}
+    public Builder(android.content.Context ctx, String channelId){}
+    public Builder setContentTitle(CharSequence t){ return this; }
+    public Builder setContentText(CharSequence t){ return this; }
+    public Builder setSmallIcon(int i){ return this; }
+    public Builder setOngoing(boolean o){ return this; }
+    public Builder setOnlyAlertOnce(boolean o){ return this; }
+    public Builder setProgress(int max, int p, boolean ind){ return this; }
+    public Notification build(){ return new Notification(); }
+  }
+}`,
+      'android/app/NotificationChannel.java': `package android.app;
+public class NotificationChannel {
+  public NotificationChannel(String id, CharSequence name, int importance){}
+  public void setShowBadge(boolean show){}
+}`,
+      'android/app/NotificationManager.java': `package android.app;
+public class NotificationManager {
+  public static final int IMPORTANCE_LOW = 2;
+  public NotificationChannel getNotificationChannel(String id){ return null; }
+  public void createNotificationChannel(NotificationChannel c){}
+}`,
+      'android/app/Service.java': `package android.app;
+import android.content.*;
+import android.os.IBinder;
+public abstract class Service extends Context {
+  public static final int START_NOT_STICKY = 2;
+  public static final int STOP_FOREGROUND_REMOVE = 1;
+  public int onStartCommand(Intent intent, int flags, int startId){ return START_NOT_STICKY; }
+  public void onDestroy(){}
+  public abstract IBinder onBind(Intent intent);
+  public void startForeground(int id, Notification n){}
+  public void startForeground(int id, Notification n, int type){}
+  public void stopForeground(int flags){}
+  public void stopForeground(boolean remove){}
+  public void stopSelf(int startId){}
+}`,
+      'android/net/Network.java': `package android.net; public class Network {}`,
+      'android/net/NetworkCapabilities.java': `package android.net;
+public class NetworkCapabilities {
+  public static final int NET_CAPABILITY_INTERNET = 12;
+  public static final int NET_CAPABILITY_NOT_METERED = 11;
+  public static final int TRANSPORT_WIFI = 1;
+  public static final int TRANSPORT_CELLULAR = 0;
+  public static final int TRANSPORT_ETHERNET = 3;
+  public boolean hasCapability(int cap){ return cap == NET_CAPABILITY_INTERNET || cap == NET_CAPABILITY_NOT_METERED; }
+  public boolean hasTransport(int tr){ return tr == TRANSPORT_WIFI; }
+}`,
+      'android/net/ConnectivityManager.java': `package android.net;
+public class ConnectivityManager {
+  public Network getActiveNetwork(){ return new Network(); }
+  public NetworkCapabilities getNetworkCapabilities(Network n){ return new NetworkCapabilities(); }
+}`,
+      'org/json/JSONException.java': `package org.json; public class JSONException extends Exception { public JSONException(String msg){ super(msg); } }`,
+      'org/json/JSONArray.java': `package org.json;
+import java.util.*;
+public class JSONArray {
+  final List<Object> items;
+  public JSONArray(List<Object> items){ this.items = items; }
+  public int length(){ return items.size(); }
+  public JSONObject getJSONObject(int index) throws JSONException {
+    Object v = items.get(index);
+    if (v instanceof JSONObject) return (JSONObject) v;
+    throw new JSONException("not an object at " + index);
+  }
+}`,
+      'org/json/JSONObject.java': `package org.json;
+import java.util.*;
+public class JSONObject {
+  private final Map<String, Object> map;
+  public JSONObject(String json) throws JSONException {
+    Object parsed = new Parser(json).parseValue();
+    if (!(parsed instanceof Map)) throw new JSONException("expected JSON object");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> m = (Map<String, Object>) parsed;
+    this.map = m;
+  }
+  private JSONObject(Map<String, Object> map){ this.map = map; }
+  public int optInt(String k, int def){ Object v = map.get(k); return v instanceof Number ? ((Number) v).intValue() : def; }
+  public long optLong(String k, long def){ Object v = map.get(k); return v instanceof Number ? ((Number) v).longValue() : def; }
+  public boolean optBoolean(String k, boolean def){ Object v = map.get(k); return v instanceof Boolean ? (Boolean) v : def; }
+  public String optString(String k, String def){ Object v = map.get(k); return v instanceof String ? (String) v : def; }
+  public JSONArray optJSONArray(String k){
+    Object v = map.get(k);
+    if (!(v instanceof List)) return null;
+    @SuppressWarnings("unchecked")
+    List<Object> list = (List<Object>) v;
+    List<Object> out = new ArrayList<>();
+    for (Object item : list) {
+      if (item instanceof Map) {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> child = (Map<String, Object>) item;
+        out.add(new JSONObject(child));
+      } else out.add(item);
+    }
+    return new JSONArray(out);
+  }
+  private static final class Parser {
+    private final String s; private int pos = 0;
+    Parser(String s){ this.s = s; }
+    private void skipWs(){ while (pos < s.length() && Character.isWhitespace(s.charAt(pos))) pos++; }
+    Object parseValue() throws JSONException {
+      skipWs();
+      if (pos >= s.length()) throw new JSONException("EOF");
+      char c = s.charAt(pos);
+      if (c == '{') return parseObj();
+      if (c == '[') return parseArr();
+      if (c == '"') return parseStr();
+      if (c == 't' && s.startsWith("true", pos)) { pos += 4; return Boolean.TRUE; }
+      if (c == 'f' && s.startsWith("false", pos)) { pos += 5; return Boolean.FALSE; }
+      if (c == 'n' && s.startsWith("null", pos)) { pos += 4; return null; }
+      return parseNum();
+    }
+    private Map<String, Object> parseObj() throws JSONException {
+      pos++; Map<String, Object> m = new LinkedHashMap<>(); skipWs();
+      if (pos < s.length() && s.charAt(pos) == '}') { pos++; return m; }
+      while (true) {
+        skipWs(); String k = parseStr(); skipWs();
+        if (pos >= s.length() || s.charAt(pos) != ':') throw new JSONException("expected :");
+        pos++; Object v = parseValue(); m.put(k, v); skipWs();
+        if (pos < s.length() && s.charAt(pos) == ',') { pos++; continue; }
+        if (pos < s.length() && s.charAt(pos) == '}') { pos++; return m; }
+        throw new JSONException("expected , or }");
+      }
+    }
+    private List<Object> parseArr() throws JSONException {
+      pos++; List<Object> l = new ArrayList<>(); skipWs();
+      if (pos < s.length() && s.charAt(pos) == ']') { pos++; return l; }
+      while (true) {
+        l.add(parseValue()); skipWs();
+        if (pos < s.length() && s.charAt(pos) == ',') { pos++; continue; }
+        if (pos < s.length() && s.charAt(pos) == ']') { pos++; return l; }
+        throw new JSONException("expected , or ]");
+      }
+    }
+    private String parseStr() throws JSONException {
+      if (s.charAt(pos) != '"') throw new JSONException("expected string");
+      pos++; StringBuilder sb = new StringBuilder();
+      while (pos < s.length()) {
+        char c = s.charAt(pos++);
+        if (c == '"') return sb.toString();
+        if (c == '\\\\') {
+          char e = s.charAt(pos++);
+          if (e == '"' || e == '\\\\' || e == '/') sb.append(e);
+          else if (e == 'n') sb.append('\\n');
+          else if (e == 'r') sb.append('\\r');
+          else if (e == 't') sb.append('\\t');
+          else if (e == 'u') { sb.append((char) Integer.parseInt(s.substring(pos, pos + 4), 16)); pos += 4; }
+          else sb.append(e);
+        } else sb.append(c);
+      }
+      throw new JSONException("unterminated string");
+    }
+    private Number parseNum() throws JSONException {
+      int start = pos;
+      if (s.charAt(pos) == '-') pos++;
+      while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+      boolean isDouble = false;
+      if (pos < s.length() && s.charAt(pos) == '.') { isDouble = true; pos++; while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++; }
+      String raw = s.substring(start, pos);
+      return isDouble ? (Number) Double.parseDouble(raw) : (Number) Long.parseLong(raw);
+    }
+  }
+}`,
+      'org/junit/Test.java': `package org.junit;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) public @interface Test {}`,
+      'org/junit/Rule.java': `package org.junit;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME) @Target(ElementType.FIELD) public @interface Rule {}`,
+      'org/junit/Assert.java': `package org.junit;
+public final class Assert {
+  public static void assertEquals(Object expected, Object actual){
+    if (!(expected == null ? actual == null : expected.equals(actual))) throw new AssertionError("expected " + expected + " got " + actual);
+  }
+  public static void assertEquals(long expected, long actual){
+    if (expected != actual) throw new AssertionError("expected " + expected + " got " + actual);
+  }
+  public static void assertTrue(boolean cond){ if (!cond) throw new AssertionError("expected true"); }
+  public static void assertFalse(boolean cond){ if (cond) throw new AssertionError("expected false"); }
+  public static void assertNotNull(Object o){ if (o == null) throw new AssertionError("expected non-null"); }
+  public static void assertNull(Object o){ if (o != null) throw new AssertionError("expected null"); }
+  public static void assertArrayEquals(byte[] expected, byte[] actual){
+    if (!java.util.Arrays.equals(expected, actual)) throw new AssertionError("byte arrays differ");
+  }
+}`,
+      'org/junit/rules/TemporaryFolder.java': `package org.junit.rules;
+import java.io.*;
+public class TemporaryFolder {
+  private final File root;
+  public TemporaryFolder(){
+    try {
+      this.root = java.nio.file.Files.createTempDirectory("imcodes-junit-").toFile();
+    } catch (IOException e) { throw new RuntimeException(e); }
+  }
+  public File newFolder(String name) throws IOException {
+    File f = new File(root, name);
+    if (!f.exists() && !f.mkdirs()) throw new IOException("mkdir failed: " + f);
+    return f;
+  }
 }`,
       'android/provider/Settings.java': `package android.provider;
 public class Settings {
@@ -1080,7 +1381,13 @@ public class Settings {
       'android/content/Context.java': `package android.content;
 public class Context {
   public static final String AUDIO_SERVICE = "audio";
+  public static final String CONNECTIVITY_SERVICE = "connectivity";
+  public static final String POWER_SERVICE = "power";
+  public static final String NOTIFICATION_SERVICE = "notification";
   private static final android.media.AudioManager AUDIO_MANAGER = new android.media.AudioManager();
+  private static final android.net.ConnectivityManager CONN_MANAGER = new android.net.ConnectivityManager();
+  private static final android.os.PowerManager POWER_MANAGER = new android.os.PowerManager();
+  private static final android.app.NotificationManager NOTIF_MANAGER = new android.app.NotificationManager();
   public static final java.util.List<String> startedActions = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
   public static final java.util.List<Integer> startedFlags = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
   public static final java.util.Set<String> failingActions = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
@@ -1088,9 +1395,18 @@ public class Context {
   public static void resetIntents(){ startedActions.clear(); startedFlags.clear(); failingActions.clear(); throwSecurityOnInstallTts = false; }
   public Context getApplicationContext(){ return this; }
   public String getPackageName(){ return "com.imcodes.test"; }
-  public Object getSystemService(String name){ return AUDIO_SERVICE.equals(name) ? AUDIO_MANAGER : null; }
+  public Object getSystemService(String name){
+    if (AUDIO_SERVICE.equals(name)) return AUDIO_MANAGER;
+    if (CONNECTIVITY_SERVICE.equals(name)) return CONN_MANAGER;
+    if (POWER_SERVICE.equals(name)) return POWER_MANAGER;
+    if (NOTIFICATION_SERVICE.equals(name)) return NOTIF_MANAGER;
+    return null;
+  }
   public android.content.res.AssetManager getAssets(){ return new android.content.res.AssetManager(); }
   public java.io.File getNoBackupFilesDir(){ return new java.io.File(System.getProperty("java.io.tmpdir"),"speech-private"); }
+  public Object startForegroundService(Intent intent){ return null; }
+  public Object startService(Intent intent){ return null; }
+  public boolean stopService(Intent intent){ return true; }
   public void startActivity(Intent intent){
     String action = intent.getAction();
     startedActions.add(action);
@@ -1121,10 +1437,12 @@ public class Plugin {
   public static class Assets extends android.content.res.AssetManager {
     private static final String VOCAB_JSON = ${JSON.stringify(minimalVocabJson)};
     private static final String CONFIG_JSON = ${JSON.stringify(minimalConfigJson)};
+    private static final String MANIFEST_JSON = ${JSON.stringify(JSON.stringify(buildAndroidSpeechModelManifest()))};
     @Override
     public java.io.InputStream open(String path) throws java.io.IOException {
       byte[] bytes;
       if (path.equals("hotwords.txt")) bytes = new byte[0];
+      else if (path.equals("speech-model-manifest.json")) bytes = MANIFEST_JSON.getBytes(java.nio.charset.StandardCharsets.UTF_8);
       else if (path.equals("tokenizer/vocab.json")) bytes = VOCAB_JSON.getBytes(java.nio.charset.StandardCharsets.UTF_8);
       else if (path.equals("tokenizer/merges.txt")) bytes = "#version: 0.2\\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
       else if (path.equals("tokenizer/tokenizer_config.json")) bytes = CONFIG_JSON.getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -1882,24 +2200,101 @@ public class Harness {
   await(sttStop.done);
   rawPlugin.destroy();
   System.out.println("RAW_PCM_AND_BUILTIN_MIC_OK");
+  // Missing-weights StreamingSpeechPlugin offline model methods + available() non-crash check
+  Subject unbundledPlugin = new Subject() {
+    private final java.io.File isolatedPrivateDir = new java.io.File(System.getProperty("java.io.tmpdir"), "unbundled-speech-" + System.nanoTime());
+    private final com.getcapacitor.Plugin.Context isolatedCtx = new com.getcapacitor.Plugin.Context() {
+      @Override public java.io.File getNoBackupFilesDir(){ return isolatedPrivateDir; }
+      @Override public com.getcapacitor.Plugin.Assets getAssets(){
+        return new com.getcapacitor.Plugin.Assets() {
+          @Override public java.io.InputStream open(String p) throws java.io.IOException {
+            if ("hotwords.txt".equals(p) || "speech-model-manifest.json".equals(p)) return super.open(p);
+            throw new java.io.FileNotFoundException(p);
+          }
+        };
+      }
+    };
+    @Override public Context getContext(){ return isolatedCtx; }
+  };
+  try {
+    PluginCall availMissing = new PluginCall();
+    unbundledPlugin.available(availMissing);
+    await(availMissing.done);
+    check(availMissing.error == null && availMissing.value != null && availMissing.value.contains("available=false") && availMissing.value.contains("reason=model_not_downloaded"),
+      "expected model_not_downloaded available() payload, got " + availMissing.value);
+    PluginCall statusCall = new PluginCall();
+    unbundledPlugin.getOfflineModelStatus(statusCall);
+    await(statusCall.done);
+    check(statusCall.error == null && statusCall.value != null && statusCall.value.contains("status=idle") && statusCall.value.contains("bundled=false"),
+      "expected idle getOfflineModelStatus, got " + statusCall.value);
+    PluginCall cancelIdle = new PluginCall();
+    unbundledPlugin.cancelOfflineModelDownload(cancelIdle);
+    await(cancelIdle.done);
+    check(cancelIdle.error == null && cancelIdle.value != null && cancelIdle.value.contains("cancelled=false"),
+      "expected cancelled=false, got " + cancelIdle.value);
+    PluginCall deleteFirst = new PluginCall();
+    unbundledPlugin.deleteOfflineModel(deleteFirst);
+    await(deleteFirst.done);
+    check(deleteFirst.error == null && deleteFirst.value != null && deleteFirst.value.contains("status=idle"),
+      "expected idle after deleteOfflineModel, got " + deleteFirst.value);
+    PluginCall deleteEmpty = new PluginCall();
+    unbundledPlugin.deleteOfflineModel(deleteEmpty);
+    await(deleteEmpty.done);
+    check(deleteEmpty.error == null && deleteEmpty.value != null && deleteEmpty.value.contains("deleted=false"),
+      "expected deleted=false on already-empty cache, got " + deleteEmpty.value);
+  } finally {
+    unbundledPlugin.destroy();
+  }
+  System.out.println("OFFLINE_MODEL_PLUGIN_OK");
   SpeechGainTest.main(new String[0]);
  }
 }
 `,
+      'AndroidDownloaderTestRunner.java': `import com.imcodes.speech.AndroidSpeechModelDownloaderTest;
+import java.lang.reflect.Method;
+import org.junit.Test;
+public final class AndroidDownloaderTestRunner {
+  public static void main(String[] args) throws Exception {
+    int count = 0;
+    for (Method m : AndroidSpeechModelDownloaderTest.class.getDeclaredMethods()) {
+      if (m.getAnnotation(Test.class) != null) {
+        AndroidSpeechModelDownloaderTest instance = new AndroidSpeechModelDownloaderTest();
+        m.invoke(instance);
+        count++;
+      }
+    }
+    if (count < 7) throw new AssertionError("expected >= 7 downloader tests, ran " + count);
+    System.out.println("ANDROID_DOWNLOADER_TESTS:" + count + ":PASS");
+  }
+}`,
     };
     const sources: string[] = [];
     for (const [relative, content] of Object.entries(files)) { const full=join(srcDir, relative); await mkdir(dirname(full),{recursive:true});await writeFile(full,content);sources.push(full); }
-    for (const name of ['SpeechGain.java', 'SpeechModelExtractor.java', 'StreamingSpeechPlugin.java', 'Qwen3OnnxDecoder.java', 'Qwen3SpeechWindow.java', 'Qwen3Tokenizer.java', 'WhisperMelExtractor.java']) {
+    for (const name of [
+      'AndroidSpeechModelManifest.java',
+      'SpeechModelDownloadService.java',
+      'AndroidSpeechModelDownloader.java',
+      'SpeechGain.java',
+      'SpeechModelExtractor.java',
+      'StreamingSpeechPlugin.java',
+      'Qwen3OnnxDecoder.java',
+      'Qwen3SpeechWindow.java',
+      'Qwen3Tokenizer.java',
+      'WhisperMelExtractor.java',
+    ]) {
       sources.push(fileURLToPath(new URL(`../../web/plugins/streaming-speech/android/src/main/java/com/imcodes/speech/${name}`, import.meta.url)));
     }
     sources.push(fileURLToPath(new URL('../../web/plugins/streaming-speech/android/src/test/java/com/imcodes/speech/SpeechGainTest.java', import.meta.url)));
     sources.push(fileURLToPath(new URL('../../web/plugins/streaming-speech/android/src/test/java/com/imcodes/speech/Qwen3SpeechTests.java', import.meta.url)));
+    sources.push(fileURLToPath(new URL('../../web/plugins/streaming-speech/android/src/test/java/com/imcodes/speech/AndroidSpeechModelDownloaderTest.java', import.meta.url)));
     await runNativeOrThrow('javac', ['-d', classesDir, ...sources], { timeout: 30000 });
     const unitOut = (await runNativeOrThrow('java', ['-cp', classesDir, 'com.imcodes.speech.Qwen3SpeechTests'], { timeout: 15000 })).trim();
     expect(unitOut).toBe('QWEN3_JAVA_UNIT_TESTS:PASS');
+    const downloaderOut = (await runNativeOrThrow('java', ['-Djava.io.tmpdir=' + root, '-cp', classesDir, 'AndroidDownloaderTestRunner'], { timeout: 30000 })).trim();
+    expect(downloaderOut).toMatch(/^ANDROID_DOWNLOADER_TESTS:\d+:PASS$/);
     for (const dtype of ['FLOAT', 'FLOAT16']) {
       const output = (await runNativeOrThrow('java', ['-Djava.io.tmpdir=' + root, '-DortDtype=' + dtype, '-cp', classesDir, 'Harness'], { timeout: 15000 })).trim().split('\n');
-      expect(output, `ORT dtype ${dtype}`).toEqual(['COLD_STOP_OK','WARM_REUSE_OK','SINGLE_TAIL_DRAIN_OK','SILENCE_SEGMENT_OK','WINDOW_AND_RELEASE_OK','NO_AGC_OK','SOURCE_FALLBACK_OK','OVERFLOW_OK','OWNER_RETIRE_OK','HAPTIC_OK','TTS_ANDROID_OK','RAW_PCM_AND_BUILTIN_MIC_OK','SpeechGainTest: ALL 7 TESTS PASSED']);
+      expect(output, `ORT dtype ${dtype}`).toEqual(['COLD_STOP_OK','WARM_REUSE_OK','SINGLE_TAIL_DRAIN_OK','SILENCE_SEGMENT_OK','WINDOW_AND_RELEASE_OK','NO_AGC_OK','SOURCE_FALLBACK_OK','OVERFLOW_OK','OWNER_RETIRE_OK','HAPTIC_OK','TTS_ANDROID_OK','RAW_PCM_AND_BUILTIN_MIC_OK','OFFLINE_MODEL_PLUGIN_OK','SpeechGainTest: ALL 7 TESTS PASSED']);
     }
   }, 95000);
 });
