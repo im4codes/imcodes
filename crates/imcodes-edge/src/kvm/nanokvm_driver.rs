@@ -43,6 +43,7 @@ const MAX_NANOKVM_JSON_BYTES: usize = 1024 * 1024;
 const NANOKVM_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_000);
 const NANOKVM_REQUEST_TIMEOUT: Duration = Duration::from_millis(5_000);
 const NANOKVM_WS_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_500);
+const NANOKVM_WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const NANOKVM_WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const NANOKVM_WS_EVENT_HEARTBEAT: u8 = 0;
 const NANOKVM_WS_EVENT_KEYBOARD: u8 = 1;
@@ -271,6 +272,9 @@ impl NanoKvmDriver {
         }
         if let Some(cookie) = set_cookie.or(token) {
             *self.session_cookie.lock().await = Some(cookie);
+            // Fail-closed: a new authenticated session may belong to a read-only account.
+            self.hid_read_only.store(true, Ordering::Release);
+            self.hid_perm_checked.store(false, Ordering::Release);
             return Ok(true);
         }
         Err(KvmError::new(
@@ -407,25 +411,39 @@ impl NanoKvmDriver {
         let alive_r = Arc::clone(&alive);
         let live_gen_r = Arc::clone(&self.live_ws_gen);
         let stop_tx_r = stop_tx.clone();
+        let mut stop_rx_r = stop_rx.clone();
         tokio::spawn(async move {
-            while let Some(msg) = stream.next().await {
-                match msg {
-                    Ok(Message::Close(_)) | Err(_) => break,
-                    Ok(_) => {}
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx_r.changed() => {
+                        if *stop_rx_r.borrow() {
+                            break;
+                        }
+                    }
+                    item = stream.next() => {
+                        match item {
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                            Some(Ok(_)) => {}
+                        }
+                    }
                 }
             }
             alive_r.store(false, Ordering::Release);
             let _ = live_gen_r.compare_exchange(my_gen, 0, Ordering::AcqRel, Ordering::Acquire);
             let _ = stop_tx_r.send(true);
+            drop(stream);
         });
 
         let alive_w = Arc::clone(&alive);
         let live_gen_w = Arc::clone(&self.live_ws_gen);
+        let stop_tx_w = stop_tx.clone();
         let hb_interval = self.ws_heartbeat_interval;
         tokio::spawn(async move {
             let mut hb_timer = tokio::time::interval(hb_interval);
             hb_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             hb_timer.tick().await;
+            let mut close_sent = false;
             loop {
                 tokio::select! {
                     biased;
@@ -460,7 +478,11 @@ impl NanoKvmDriver {
                                 }
                             }
                             Some(WsOutgoing::Close) | None => {
-                                let _ = sink.close().await;
+                                let _ = tokio::time::timeout(
+                                    NANOKVM_WS_CLOSE_TIMEOUT,
+                                    sink.close(),
+                                ).await;
+                                close_sent = true;
                                 break;
                             }
                         }
@@ -476,8 +498,13 @@ impl NanoKvmDriver {
                     }
                 }
             }
+            if !close_sent {
+                let _ = tokio::time::timeout(NANOKVM_WS_CLOSE_TIMEOUT, sink.close()).await;
+            }
+            drop(sink);
             alive_w.store(false, Ordering::Release);
             let _ = live_gen_w.compare_exchange(my_gen, 0, Ordering::AcqRel, Ordering::Acquire);
+            let _ = stop_tx_w.send(true);
         });
 
         Ok(NanoKvmWsConn {
@@ -502,41 +529,95 @@ impl NanoKvmDriver {
 
     async fn close_hid_ws(&self, st: &mut NanoKvmHidState) {
         if let Some(conn) = st.ws.take() {
-            let _ = conn.cmd_tx.try_send(WsOutgoing::Close);
+            conn.alive.store(false, Ordering::Release);
             let _ = self.live_ws_gen.compare_exchange(conn.gen, 0, Ordering::AcqRel, Ordering::Acquire);
+            let _ = conn.stop_tx.send(true);
+            let _ = conn.cmd_tx.try_send(WsOutgoing::Close);
         }
         st.kbd.release_all();
         st.mouse.buttons = 0;
     }
 
-    async fn ensure_hid_ws(&self, st: &mut NanoKvmHidState) -> Result<(), KvmError> {
-        self.prune_dead_ws(st);
-        if st.ws.is_some() {
-            return Ok(());
+    async fn require_hid_control_permission(&self) -> Result<(), KvmError> {
+        match self.check_hid_control_permission().await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(KvmError::new(
+                KVM_ERROR_AUTH_FAILED,
+                "NanoKVM account lacks console.control permission",
+            )),
+            Err(err) => Err(err),
         }
+    }
+
+    /// Ensures a live, permission-verified HID WS connection exists and returns its generation ID.
+    /// Any dead previous connection is pruned (clearing held keyboard/mouse state) before returning,
+    /// so callers always encode reports strictly from the current generation's state.
+    async fn ensure_hid_ws(&self, st: &mut NanoKvmHidState) -> Result<u64, KvmError> {
+        self.prune_dead_ws(st);
+        if let Some(ref conn) = st.ws {
+            if self.hid_perm_checked.load(Ordering::Acquire) {
+                if self.hid_read_only.load(Ordering::Acquire) {
+                    self.close_hid_ws(st).await;
+                    return Err(KvmError::new(
+                        KVM_ERROR_AUTH_FAILED,
+                        "NanoKVM account lacks console.control permission",
+                    ));
+                }
+                return Ok(conn.gen);
+            }
+            // Session changed (e.g. re-login invalidated permission cache): verify before reusing.
+            match self.require_hid_control_permission().await {
+                Ok(()) => return Ok(conn.gen),
+                Err(err) => {
+                    self.close_hid_ws(st).await;
+                    return Err(err);
+                }
+            }
+        }
+        // Establishing a new connection: verify current session's control permission first.
+        self.require_hid_control_permission().await?;
         let base = self.base_url()?;
         let conn = match self.connect_hid_ws_once(&base).await {
             Ok(c) => c,
             Err(err) if err.code == KVM_ERROR_AUTH_FAILED && self.try_login(&base).await? => {
+                // Re-login invalidated hid_perm_checked; re-verify control permission on the new session!
+                self.require_hid_control_permission().await?;
                 self.connect_hid_ws_once(&base).await?
             }
             Err(err) => return Err(err),
         };
+        let gen = conn.gen;
         st.ws = Some(conn);
-        Ok(())
+        Ok(gen)
     }
 
-    async fn send_ws_binary(&self, st: &mut NanoKvmHidState, bytes: Vec<u8>) -> Result<(), KvmError> {
-        self.ensure_hid_ws(st).await?;
-        let Some(ref conn) = st.ws else {
+    /// Sends an already-encoded frame strictly on `expected_gen`. Never reconnects or forwards
+    /// bytes encoded for an older generation onto a new connection.
+    async fn send_ws_binary_on_gen(
+        &self,
+        st: &mut NanoKvmHidState,
+        expected_gen: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), KvmError> {
+        let same_live = st
+            .ws
+            .as_ref()
+            .is_some_and(|c| c.gen == expected_gen && c.is_alive(&self.live_ws_gen));
+        if !same_live {
+            if st.ws.as_ref().is_some_and(|c| c.gen == expected_gen) {
+                self.close_hid_ws(st).await;
+            }
             return Err(KvmError::new(
                 KVM_ERROR_HID_UNAVAILABLE,
-                "NanoKVM /api/ws unavailable",
+                "NanoKVM /api/ws generation changed or disconnected before send",
             ));
-        };
+        }
+        let cmd_tx = st.ws.as_ref().unwrap().cmd_tx.clone();
         let (ack_tx, ack_rx) = oneshot::channel();
-        if conn.cmd_tx.send(WsOutgoing::Frame(bytes, ack_tx)).await.is_err() {
-            self.close_hid_ws(st).await;
+        if cmd_tx.send(WsOutgoing::Frame(bytes, ack_tx)).await.is_err() {
+            if st.ws.as_ref().is_some_and(|c| c.gen == expected_gen) {
+                self.close_hid_ws(st).await;
+            }
             return Err(KvmError::new(
                 KVM_ERROR_HID_UNAVAILABLE,
                 "NanoKVM /api/ws disconnected",
@@ -545,18 +626,24 @@ impl NanoKvmDriver {
         match tokio::time::timeout(NANOKVM_REQUEST_TIMEOUT, ack_rx).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(err))) => {
-                self.close_hid_ws(st).await;
+                if st.ws.as_ref().is_some_and(|c| c.gen == expected_gen) {
+                    self.close_hid_ws(st).await;
+                }
                 Err(err)
             }
             Ok(Err(_)) => {
-                self.close_hid_ws(st).await;
+                if st.ws.as_ref().is_some_and(|c| c.gen == expected_gen) {
+                    self.close_hid_ws(st).await;
+                }
                 Err(KvmError::new(
                     KVM_ERROR_HID_UNAVAILABLE,
                     "NanoKVM /api/ws disconnected before send completed",
                 ))
             }
             Err(_) => {
-                self.close_hid_ws(st).await;
+                if st.ws.as_ref().is_some_and(|c| c.gen == expected_gen) {
+                    self.close_hid_ws(st).await;
+                }
                 Err(KvmError::new(
                     KVM_ERROR_TIMEOUT,
                     "NanoKVM /api/ws send timed out",
@@ -654,6 +741,9 @@ impl NanoKvmDriver {
             let status = resp.status();
             if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
                 if !attempted_login && self.try_login(&base).await? {
+                    if path == "/api/hid/paste" {
+                        self.require_hid_control_permission().await?;
+                    }
                     attempted_login = true;
                     continue;
                 }
@@ -1001,7 +1091,7 @@ impl KvmDriver for NanoKvmDriver {
                 Ok(true) => {
                     let mut st = self.hid_state.lock().await;
                     match self.ensure_hid_ws(&mut st).await {
-                        Ok(()) => (
+                        Ok(_) => (
                             true,
                             KvmSubsystemDiagnostic {
                                 status: KVM_DIAG_STATUS_OK.to_string(),
@@ -1168,25 +1258,16 @@ impl KvmDriver for NanoKvmDriver {
 
     fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
         Box::pin(async move {
-            if !self.hid_perm_checked.load(Ordering::Acquire) {
-                match self.check_hid_control_permission().await {
-                    Ok(true) => {}
-                    Ok(false) => {
+            match cmd {
+                KvmHidCommand::TypeText { text } => {
+                    if !self.hid_perm_checked.load(Ordering::Acquire) {
+                        self.require_hid_control_permission().await?;
+                    } else if self.hid_read_only.load(Ordering::Acquire) {
                         return Err(KvmError::new(
                             KVM_ERROR_AUTH_FAILED,
                             "NanoKVM account lacks console.control permission",
                         ));
                     }
-                    Err(err) => return Err(err),
-                }
-            } else if self.hid_read_only.load(Ordering::Acquire) {
-                return Err(KvmError::new(
-                    KVM_ERROR_AUTH_FAILED,
-                    "NanoKVM account lacks console.control permission",
-                ));
-            }
-            match cmd {
-                KvmHidCommand::TypeText { text } => {
                     let _ = self
                         .request_json(
                             Method::POST,
@@ -1199,36 +1280,39 @@ impl KvmDriver for NanoKvmDriver {
                 }
                 KvmHidCommand::MouseMoveAbs { x, y } => {
                     let mut st = self.hid_state.lock().await;
+                    let gen = self.ensure_hid_ws(&mut st).await?;
                     let nx = Self::scale_abs_to_nanokvm(x);
                     let ny = Self::scale_abs_to_nanokvm(y);
                     let frame = Self::encode_abs_mouse_frame(st.mouse.buttons, nx, ny, 0);
-                    self.send_ws_binary(&mut st, frame).await?;
+                    self.send_ws_binary_on_gen(&mut st, gen, frame).await?;
                     st.last_abs_x = nx;
                     st.last_abs_y = ny;
                     Ok(())
                 }
                 KvmHidCommand::MouseMoveRel { dx, dy } => {
                     let mut st = self.hid_state.lock().await;
+                    let gen = self.ensure_hid_ws(&mut st).await?;
                     let frame = Self::encode_rel_mouse_frame(st.mouse.buttons, dx, dy, 0);
-                    self.send_ws_binary(&mut st, frame).await
+                    self.send_ws_binary_on_gen(&mut st, gen, frame).await
                 }
                 KvmHidCommand::MouseButton { button, action } => {
                     let bit = mouse_button_hid_bit(&button)?;
                     let mut st = self.hid_state.lock().await;
+                    let gen = self.ensure_hid_ws(&mut st).await?;
                     let nx = st.last_abs_x;
                     let ny = st.last_abs_y;
                     match action {
                         KvmInputAction::Pressed => {
                             let next = st.mouse.buttons | bit;
                             let frame = Self::encode_abs_mouse_frame(next, nx, ny, 0);
-                            self.send_ws_binary(&mut st, frame).await?;
+                            self.send_ws_binary_on_gen(&mut st, gen, frame).await?;
                             st.mouse.buttons = next;
                             Ok(())
                         }
                         KvmInputAction::Released => {
                             let next = st.mouse.buttons & !bit;
                             let frame = Self::encode_abs_mouse_frame(next, nx, ny, 0);
-                            self.send_ws_binary(&mut st, frame).await?;
+                            self.send_ws_binary_on_gen(&mut st, gen, frame).await?;
                             st.mouse.buttons = next;
                             Ok(())
                         }
@@ -1236,11 +1320,11 @@ impl KvmDriver for NanoKvmDriver {
                             let prev = st.mouse.buttons;
                             let down = prev | bit;
                             let frame_down = Self::encode_abs_mouse_frame(down, nx, ny, 0);
-                            self.send_ws_binary(&mut st, frame_down).await?;
+                            self.send_ws_binary_on_gen(&mut st, gen, frame_down).await?;
                             st.mouse.buttons = down;
                             tokio::time::sleep(Duration::from_millis(12)).await;
                             let frame_up = Self::encode_abs_mouse_frame(prev, nx, ny, 0);
-                            let res = self.send_ws_binary(&mut st, frame_up).await;
+                            let res = self.send_ws_binary_on_gen(&mut st, gen, frame_up).await;
                             if res.is_ok() {
                                 st.mouse.buttons = prev;
                             }
@@ -1250,41 +1334,39 @@ impl KvmDriver for NanoKvmDriver {
                 }
                 KvmHidCommand::MouseWheel { delta_x: _, delta_y } => {
                     let mut st = self.hid_state.lock().await;
+                    let gen = self.ensure_hid_ws(&mut st).await?;
                     let frame = Self::encode_rel_mouse_frame(st.mouse.buttons, 0, 0, delta_y);
-                    self.send_ws_binary(&mut st, frame).await
+                    self.send_ws_binary_on_gen(&mut st, gen, frame).await
                 }
                 KvmHidCommand::Key { key, action } => {
                     let (keycode, mod_bit) = resolve_usb_hid_key(&key)?;
                     let mut st = self.hid_state.lock().await;
+                    let gen = self.ensure_hid_ws(&mut st).await?;
                     match action {
                         KvmInputAction::Pressed => {
-                            let prev = st.kbd.clone();
                             let rep = st.kbd.apply(keycode, mod_bit, true);
                             let frame = Self::encode_keyboard_frame(rep);
-                            if let Err(err) = self.send_ws_binary(&mut st, frame).await {
-                                st.kbd = prev;
-                                return Err(err);
-                            }
-                            Ok(())
+                            // On failure close_hid_ws has already reset state cleanly; never restore stale gen state.
+                            self.send_ws_binary_on_gen(&mut st, gen, frame).await
                         }
                         KvmInputAction::Released => {
                             let rep = st.kbd.apply(keycode, mod_bit, false);
                             let frame = Self::encode_keyboard_frame(rep);
-                            self.send_ws_binary(&mut st, frame).await
+                            self.send_ws_binary_on_gen(&mut st, gen, frame).await
                         }
                         KvmInputAction::Click => {
                             let prev = st.kbd.clone();
                             let down = st.kbd.apply(keycode, mod_bit, true);
                             let frame_down = Self::encode_keyboard_frame(down);
-                            if let Err(err) = self.send_ws_binary(&mut st, frame_down).await {
-                                st.kbd = prev;
-                                return Err(err);
-                            }
+                            self.send_ws_binary_on_gen(&mut st, gen, frame_down).await?;
                             tokio::time::sleep(Duration::from_millis(12)).await;
                             let prev_rep = prev.to_report();
-                            st.kbd = prev;
                             let frame_up = Self::encode_keyboard_frame(prev_rep);
-                            self.send_ws_binary(&mut st, frame_up).await
+                            let res = self.send_ws_binary_on_gen(&mut st, gen, frame_up).await;
+                            if res.is_ok() {
+                                st.kbd = prev;
+                            }
+                            res
                         }
                     }
                 }
@@ -2014,6 +2096,310 @@ mod tests {
         let _ = driver.start_stream(tx2, stop_rx2).await;
         let err_item = rx2.recv().await.unwrap().unwrap_err();
         assert_eq!(err_item.code, KVM_ERROR_TIMEOUT);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn nanokvm_direct_reconnect_resets_state_rechecks_relogin_perm_and_local_close_reaches_silent_peer() {
+        use tokio::sync::Notify;
+
+        let conn_seq = Arc::new(AtomicU64::new(0));
+        let frames_by_conn: Arc<Mutex<Vec<(u64, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let closed_conns: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let close_conn1 = Arc::new(Notify::new());
+        let account_mode = Arc::new(Mutex::new("control"));
+        let token_version = Arc::new(AtomicU64::new(1));
+        let paste_count = Arc::new(AtomicU64::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let conn_seq_srv = Arc::clone(&conn_seq);
+        let frames_srv = Arc::clone(&frames_by_conn);
+        let closed_srv = Arc::clone(&closed_conns);
+        let close_conn1_srv = Arc::clone(&close_conn1);
+        let account_mode_srv = Arc::clone(&account_mode);
+        let token_version_srv = Arc::clone(&token_version);
+        let paste_count_srv = Arc::clone(&paste_count);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_seq = Arc::clone(&conn_seq_srv);
+                let frames = Arc::clone(&frames_srv);
+                let closed = Arc::clone(&closed_srv);
+                let close_conn1 = Arc::clone(&close_conn1_srv);
+                let account_mode = Arc::clone(&account_mode_srv);
+                let token_version = Arc::clone(&token_version_srv);
+                let paste_count = Arc::clone(&paste_count_srv);
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 512];
+                    let n = stream.peek(&mut peek).await.unwrap_or(0);
+                    let peek_str = String::from_utf8_lossy(&peek[..n]);
+                    if peek_str.starts_with("GET /api/ws ") {
+                        let expected_tok = format!("nano-kvm-token=tok-v{}", token_version.load(Ordering::Acquire));
+                        let Ok(ws_stream) = accept_hdr_async(stream, move |req: &Request, resp: Response| {
+                            let cookie = req
+                                .headers()
+                                .get("cookie")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            if cookie.contains(&expected_tok) {
+                                Ok(resp)
+                            } else {
+                                let err_resp = tokio_tungstenite::tungstenite::http::Response::builder()
+                                    .status(401)
+                                    .body(None)
+                                    .unwrap();
+                                Err(err_resp)
+                            }
+                        })
+                        .await
+                        else {
+                            return;
+                        };
+                        let id = conn_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                        let (mut write, mut read) = ws_stream.split();
+                        let notify = close_conn1.notified();
+                        tokio::pin!(notify);
+                        loop {
+                            tokio::select! {
+                                _ = &mut notify, if id == 1 => {
+                                    let _ = write.close().await;
+                                    break;
+                                }
+                                item = read.next() => {
+                                    match item {
+                                        Some(Ok(Message::Binary(bin))) => {
+                                            let b = bin.to_vec();
+                                            if b.first().copied() != Some(NANOKVM_WS_EVENT_HEARTBEAT) {
+                                                frames.lock().await.push((id, b));
+                                            }
+                                        }
+                                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                                            // Record peer observing client-initiated Close or EOF.
+                                            closed.lock().await.push(id);
+                                            break;
+                                        }
+                                        Some(Ok(_)) => {}
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+
+                    let (method, path, headers, _body) = read_http_request(&mut stream).await;
+                    if method.is_empty() {
+                        return;
+                    }
+                    let cur_tok = token_version.load(Ordering::Acquire);
+                    if path == "/api/auth/login" && method == "POST" {
+                        let next_tok = token_version.fetch_add(1, Ordering::AcqRel) + 1;
+                        let body = format!(r#"{{"code":0,"msg":"success","data":{{"token":"tok-v{next_tok}"}}}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: nano-kvm-token=tok-v{next_tok}; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(), body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if !headers.contains(&format!("nano-kvm-token=tok-v{cur_tok}")) {
+                        let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    match (method.as_str(), path.as_str()) {
+                        ("GET", "/api/auth/account") => {
+                            let mode = *account_mode.lock().await;
+                            let body = if mode == "readonly" {
+                                r#"{"code":0,"msg":"success","data":{"username":"viewer","role":"user","permissions":["console.view"]}}"#
+                            } else {
+                                r#"{"code":0,"msg":"success","data":{"username":"op","role":"user","permissions":["console.view","console.control"]}}"#
+                            };
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        ("GET", "/api/vm/info") => {
+                            let body = r#"{"code":0,"msg":"success","data":{"ips":["10.0.0.2"],"application":"2.2.0"}}"#;
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        ("GET", "/api/storage/image") => {
+                            let body = r#"{"code":0,"msg":"success","data":{"files":[]}}"#;
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        ("GET", "/api/storage/image/mounted") => {
+                            let body = r#"{"code":0,"msg":"success","data":{"file":""}}"#;
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        ("GET", "/api/storage/cdrom") => {
+                            let body = r#"{"code":0,"msg":"success","data":{"cdrom":0}}"#;
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        ("GET", "/api/vm/gpio") => {
+                            let body = r#"{"code":0,"msg":"success","data":{"pwr":true,"hdd":false}}"#;
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        ("POST", "/api/hid/paste") => {
+                            paste_count.fetch_add(1, Ordering::AcqRel);
+                            let body = r#"{"code":0,"msg":"success","data":null}"#;
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        _ => {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let driver = NanoKvmDriver::new(KvmConfig {
+            driver: KVM_BACKEND_NANOKVM.to_string(),
+            explicit_url: Some(format!("http://{addr}")),
+            auth_cookie: Some("nano-kvm-token=tok-v1".to_string()),
+            username: Some("op".to_string()),
+            password: Some("pw".to_string()),
+            auto_discover: false,
+            ..KvmConfig::default()
+        });
+
+        // 1. Connect WS conn #1, hold LeftCtrl and LeftMouseButton.
+        assert!(driver.probe().await.hid);
+        driver.send_hid(KvmHidCommand::Key { key: "ControlLeft".to_string(), action: KvmInputAction::Pressed }).await.unwrap();
+        driver.send_hid(KvmHidCommand::MouseButton { button: "left".to_string(), action: KvmInputAction::Pressed }).await.unwrap();
+
+        // Server closes conn #1.
+        close_conn1.notify_waiters();
+        let wait_dead = tokio::time::Instant::now() + Duration::from_secs(2);
+        while driver.live_ws_gen.load(Ordering::Acquire) != 0 && tokio::time::Instant::now() < wait_dead {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(driver.live_ws_gen.load(Ordering::Acquire), 0);
+
+        // WITHOUT calling probe(), directly send KeyC, KeyD, and MouseMoveAbs!
+        driver.send_hid(KvmHidCommand::Key { key: "KeyC".to_string(), action: KvmInputAction::Pressed }).await.unwrap();
+        driver.send_hid(KvmHidCommand::Key { key: "KeyD".to_string(), action: KvmInputAction::Pressed }).await.unwrap();
+        driver.send_hid(KvmHidCommand::MouseMoveAbs { x: 0, y: 0 }).await.unwrap();
+
+        let wait_c2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        let conn2_frames: Vec<Vec<u8>> = loop {
+            let v: Vec<Vec<u8>> = frames_by_conn
+                .lock()
+                .await
+                .iter()
+                .filter(|(id, _)| *id == 2)
+                .map(|(_, b)| b.clone())
+                .collect();
+            if v.len() >= 3 || tokio::time::Instant::now() >= wait_c2 {
+                break v;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(conn2_frames.len(), 3, "expected 3 frames on conn #2, got {conn2_frames:?}");
+        assert_eq!(
+            conn2_frames[0],
+            vec![1, 0x00, 0, 0x06, 0, 0, 0, 0, 0],
+            "first key on reconnected WS MUST NOT carry stale LeftCtrl from conn #1"
+        );
+        assert_eq!(
+            conn2_frames[1],
+            vec![1, 0x00, 0, 0x06, 0x07, 0, 0, 0, 0],
+            "second key on conn #2 MUST retain KeyC from conn #2"
+        );
+        assert_eq!(conn2_frames[2][1], 0x00, "mouse move on conn #2 MUST NOT carry stale left button from conn #1");
+
+        // 2. Local permission revoke against a SILENT peer MUST close conn #2 (peer observes Close/EOF).
+        *account_mode.lock().await = "readonly";
+        assert!(!driver.probe().await.hid);
+        let wait_close2 = tokio::time::Instant::now() + Duration::from_secs(1);
+        let saw_close2 = loop {
+            if closed_conns.lock().await.contains(&2) {
+                break true;
+            }
+            if tokio::time::Instant::now() >= wait_close2 {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(saw_close2, "silent peer MUST observe Close/EOF when permission is revoked locally");
+
+        // 3. Restoring permission opens conn #3, and dropping the driver MUST close conn #3 on silent peer!
+        *account_mode.lock().await = "control";
+        assert!(driver.probe().await.hid);
+        assert_eq!(conn_seq.load(Ordering::Acquire), 3);
+        drop(driver);
+        let wait_close3 = tokio::time::Instant::now() + Duration::from_secs(1);
+        let saw_close3 = loop {
+            if closed_conns.lock().await.contains(&3) {
+                break true;
+            }
+            if tokio::time::Instant::now() >= wait_close3 {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(saw_close3, "silent peer MUST observe Close/EOF when NanoKvmDriver is dropped");
+
+        // 4. Token expires & re-login yields a READ-ONLY account -> direct send_hid(Key) and TypeText fail closed!
+        let driver_relogin_ro = NanoKvmDriver::new(KvmConfig {
+            driver: KVM_BACKEND_NANOKVM.to_string(),
+            explicit_url: Some(format!("http://{addr}")),
+            auth_cookie: Some("nano-kvm-token=tok-v1".to_string()),
+            username: Some("op".to_string()),
+            password: Some("pw".to_string()),
+            auto_discover: false,
+            ..KvmConfig::default()
+        });
+        assert!(driver_relogin_ro.probe().await.hid); // conn #4 (tok-v1, control)
+        // Rotate token server-side and downgrade re-logged-in session to readonly.
+        token_version.fetch_add(1, Ordering::AcqRel);
+        *account_mode.lock().await = "readonly";
+        // Direct TypeText triggers 401 -> try_login -> MUST re-check permission and refuse paste!
+        let paste_before = paste_count.load(Ordering::Acquire);
+        assert_eq!(
+            driver_relogin_ro
+                .send_hid(KvmHidCommand::TypeText { text: "must-not-paste".to_string() })
+                .await
+                .unwrap_err()
+                .code,
+            KVM_ERROR_AUTH_FAILED
+        );
+        assert_eq!(paste_count.load(Ordering::Acquire), paste_before, "read-only re-login MUST NOT paste");
+
+        // Now even calling send_hid(Key) on the stale live WS conn #4 sees invalidated permission and refuses + closes!
+        assert_eq!(
+            driver_relogin_ro
+                .send_hid(KvmHidCommand::Key { key: "KeyA".to_string(), action: KvmInputAction::Pressed })
+                .await
+                .unwrap_err()
+                .code,
+            KVM_ERROR_AUTH_FAILED
+        );
+        let wait_close4 = tokio::time::Instant::now() + Duration::from_secs(1);
+        let saw_close4 = loop {
+            if closed_conns.lock().await.contains(&4) {
+                break true;
+            }
+            if tokio::time::Instant::now() >= wait_close4 {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(saw_close4, "old conn #4 MUST be closed after re-login downgraded session to read-only");
+        assert!(
+            !frames_by_conn.lock().await.iter().any(|(id, _)| *id == 5),
+            "no HID frame may be sent on a read-only re-logged-in WS session"
+        );
 
         server.abort();
     }
