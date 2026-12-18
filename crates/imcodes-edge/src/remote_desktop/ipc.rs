@@ -573,133 +573,225 @@ pub(crate) async fn resolve_macos_aqua_user_session_with(
 }
 
 #[cfg(unix)]
+const MACOS_UI_OR_PROBE_AQUA_RESOLUTION_BUDGET: Duration = Duration::from_secs(6);
+
+#[cfg(unix)]
 #[allow(dead_code)]
 pub(crate) async fn resolve_macos_aqua_user_session_for_ui_or_probe_with(
     console_dev_uid: Option<u32>,
     runner: &dyn MacosSystemCommandRunner,
 ) -> Result<MacosAquaUserSession, String> {
-    if let Ok(session) = resolve_macos_aqua_user_session_with(console_dev_uid, runner).await {
-        return Ok(session);
-    }
-    // Never bypass an explicit non-root /dev/console mismatch; only fall back
-    // when /dev/console is root (uid=0) or unavailable (e.g. Tart / virtual display).
-    if matches!(console_dev_uid, Some(uid) if uid > 0) {
-        return Err("macos_no_active_aqua_user".to_string());
-    }
+    resolve_macos_aqua_user_session_for_ui_or_probe_with_budget(
+        console_dev_uid,
+        runner,
+        MACOS_UI_OR_PROBE_AQUA_RESOLUTION_BUDGET,
+    )
+    .await
+}
 
-    const MAX_UI_USER_CANDIDATES: usize = 32;
-    let mut candidate_names: Vec<String> = Vec::new();
-    let mut console_tty_names: Vec<String> = Vec::new();
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) async fn resolve_macos_aqua_user_session_for_ui_or_probe_with_budget(
+    console_dev_uid: Option<u32>,
+    runner: &dyn MacosSystemCommandRunner,
+    total_budget: Duration,
+) -> Result<MacosAquaUserSession, String> {
+    tokio::time::timeout(total_budget, async {
+        if let Ok(session) = resolve_macos_aqua_user_session_with(console_dev_uid, runner).await {
+            return Ok(session);
+        }
+        // Never bypass an explicit non-root /dev/console mismatch; only fall back
+        // when /dev/console is root (uid=0) or unavailable (e.g. Tart / virtual display).
+        if matches!(console_dev_uid, Some(uid) if uid > 0) {
+            return Err("macos_no_active_aqua_user".to_string());
+        }
 
-    if let Ok(who_out) = runner.run(MACOS_WHO_PATH, &[]).await {
+        const MAX_CONSOLE_ATTEMPTS: usize = 8;
+        const MAX_ID_LOOKUP_ATTEMPTS: usize = 16;
+        const MAX_LAUNCHCTL_PROBE_ATTEMPTS: usize = 16;
+
+        let mut console_names: Vec<String> = Vec::new();
         let mut other_who_names: Vec<String> = Vec::new();
-        for line in who_out.lines() {
-            let mut parts = line.split_whitespace();
-            let Some(user) = parts.next() else {
-                continue;
-            };
-            let tty = parts.next().unwrap_or("");
-            if !is_eligible_macos_user_name(user) {
-                continue;
-            }
-            if tty == "console" {
-                if !console_tty_names.iter().any(|existing| existing == user) {
-                    console_tty_names.push(user.to_string());
-                }
-            } else if !other_who_names.iter().any(|existing| existing == user) {
-                other_who_names.push(user.to_string());
-            }
-        }
-        candidate_names.extend(console_tty_names.iter().cloned());
-        for name in other_who_names {
-            if !candidate_names.iter().any(|existing| existing == &name) {
-                candidate_names.push(name);
-            }
-        }
-    }
 
-    let mut candidates: Vec<(String, u32)> = Vec::new();
-    for name in candidate_names {
-        if candidates.len() >= MAX_UI_USER_CANDIDATES {
-            break;
+        if let Ok(who_out) = runner.run(MACOS_WHO_PATH, &[]).await {
+            for line in who_out.lines() {
+                let mut parts = line.split_whitespace();
+                let Some(user) = parts.next() else {
+                    continue;
+                };
+                let tty = parts.next().unwrap_or("");
+                if !is_eligible_macos_user_name(user) {
+                    continue;
+                }
+                if tty == "console" {
+                    if !console_names.iter().any(|existing| existing == user) {
+                        console_names.push(user.to_string());
+                    }
+                } else if !other_who_names.iter().any(|existing| existing == user) {
+                    other_who_names.push(user.to_string());
+                }
+            }
         }
-        if let Ok(uid_str) = runner.run(MACOS_ID_PATH, &["-u", &name]).await {
-            if let Some(uid) = parse_macos_user_id(uid_str.trim()).filter(|&id| id >= 500) {
-                if !candidates.iter().any(|(_, existing_uid)| *existing_uid == uid) {
+
+        // Tier 1: Verify `who` `console` attribution directly before scanning tty/dscl users.
+        // If one unique console entry resolves to an active Aqua session, return immediately.
+        // If >= 2 distinct console entries are active Aqua sessions, fail closed immediately.
+        if !console_names.is_empty() {
+            let mut console_candidates: Vec<(String, u32)> = Vec::new();
+            let mut console_active: Vec<(String, u32, u32)> = Vec::new();
+            for name in console_names.into_iter().take(MAX_CONSOLE_ATTEMPTS) {
+                let Ok(uid_str) = runner.run(MACOS_ID_PATH, &["-u", &name]).await else {
+                    continue;
+                };
+                let Some(uid) = parse_macos_user_id(uid_str.trim()).filter(|&id| id >= 500) else {
+                    continue;
+                };
+                if console_candidates
+                    .iter()
+                    .any(|(_, existing_uid)| *existing_uid == uid)
+                {
+                    continue;
+                }
+                console_candidates.push((name.clone(), uid));
+                let domain = format!("gui/{uid}");
+                let Ok(print_out) = runner.run(MACOS_LAUNCHCTL_PATH, &["print", &domain]).await
+                else {
+                    continue;
+                };
+                if let Ok(asid) = parse_launchctl_aqua_asid(&print_out) {
+                    console_active.push((name, uid, asid));
+                }
+            }
+            if console_active.len() == 1 {
+                let chosen = console_active.remove(0);
+                return build_macos_aqua_user_session_for_verified_user_with(
+                    chosen.0,
+                    chosen.1,
+                    Some(chosen.2),
+                    runner,
+                )
+                .await;
+            }
+            if console_active.len() > 1 {
+                return Err("macos_no_active_aqua_user".to_string());
+            }
+        }
+
+        // Tier 2: No active `who console` attribution. Ordinary `ttys*` logins are only candidate
+        // hints alongside `dscl` local accounts, never an attribution priority signal.
+        let mut candidates: Vec<(String, u32)> = Vec::new();
+        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        if let Ok(dscl_users) = runner
+            .run(MACOS_DSCL_PATH, &[".", "-list", "/Users", "UniqueID"])
+            .await
+        {
+            let mut dscl_pairs: Vec<(String, u32)> = Vec::new();
+            for line in dscl_users.lines() {
+                let mut parts = line.split_whitespace();
+                let (Some(name), Some(uid_raw)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                if !is_eligible_macos_user_name(name) {
+                    continue;
+                }
+                if let Some(uid) = parse_macos_user_id(uid_raw).filter(|&id| id >= 500) {
+                    dscl_pairs.push((name.to_string(), uid));
+                }
+            }
+            dscl_pairs.sort_by_key(|(_, uid)| *uid);
+            for (name, uid) in dscl_pairs {
+                if candidates.len() >= MAX_LAUNCHCTL_PROBE_ATTEMPTS {
+                    break;
+                }
+                seen_names.insert(name.clone());
+                if !candidates
+                    .iter()
+                    .any(|(_, existing_uid)| *existing_uid == uid)
+                {
                     candidates.push((name, uid));
                 }
             }
         }
-    }
 
-    if let Ok(dscl_users) = runner
-        .run(MACOS_DSCL_PATH, &[".", "-list", "/Users", "UniqueID"])
-        .await
-    {
-        let mut dscl_pairs: Vec<(String, u32)> = Vec::new();
-        for line in dscl_users.lines() {
-            let mut parts = line.split_whitespace();
-            let (Some(name), Some(uid_raw)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            if !is_eligible_macos_user_name(name) {
+        let mut id_lookup_attempts: usize = 0;
+        for name in other_who_names {
+            if seen_names.contains(&name) {
                 continue;
             }
-            if let Some(uid) = parse_macos_user_id(uid_raw).filter(|&id| id >= 500) {
-                dscl_pairs.push((name.to_string(), uid));
-            }
-        }
-        dscl_pairs.sort_by_key(|(_, uid)| *uid);
-        for (name, uid) in dscl_pairs {
-            if candidates.len() >= MAX_UI_USER_CANDIDATES {
+            if id_lookup_attempts >= MAX_ID_LOOKUP_ATTEMPTS
+                || candidates.len() >= MAX_LAUNCHCTL_PROBE_ATTEMPTS
+            {
                 break;
             }
-            if !candidates.iter().any(|(_, existing_uid)| *existing_uid == uid) {
+            id_lookup_attempts += 1;
+            seen_names.insert(name.clone());
+            let Ok(uid_str) = runner.run(MACOS_ID_PATH, &["-u", &name]).await else {
+                continue;
+            };
+            let Some(uid) = parse_macos_user_id(uid_str.trim()).filter(|&id| id >= 500) else {
+                continue;
+            };
+            if !candidates
+                .iter()
+                .any(|(_, existing_uid)| *existing_uid == uid)
+            {
                 candidates.push((name, uid));
             }
         }
-    }
 
-    let mut active_aqua: Vec<(String, u32, u32)> = Vec::new();
-    for (name, uid) in candidates {
-        let domain = format!("gui/{uid}");
-        let Ok(print_out) = runner.run(MACOS_LAUNCHCTL_PATH, &["print", &domain]).await else {
-            continue;
-        };
-        if let Ok(asid) = parse_launchctl_aqua_asid(&print_out) {
-            active_aqua.push((name, uid, asid));
-        }
-    }
-
-    if active_aqua.is_empty() {
-        return Err("macos_no_active_aqua_user".to_string());
-    }
-
-    let chosen = if active_aqua.len() == 1 || console_tty_names.contains(&active_aqua[0].0) {
-        active_aqua.remove(0)
-    } else {
-        let mut finder_idx = None;
-        for (idx, (_, uid, _)) in active_aqua.iter().enumerate() {
-            let uid_str = uid.to_string();
-            if runner
-                .run(MACOS_PGREP_PATH, &["-u", &uid_str, "-x", "Finder"])
-                .await
-                .is_ok()
-            {
-                finder_idx = Some(idx);
+        let mut active_aqua: Vec<(String, u32, u32)> = Vec::new();
+        let mut launchctl_attempts: usize = 0;
+        for (name, uid) in candidates {
+            if launchctl_attempts >= MAX_LAUNCHCTL_PROBE_ATTEMPTS {
                 break;
             }
+            launchctl_attempts += 1;
+            let domain = format!("gui/{uid}");
+            let Ok(print_out) = runner.run(MACOS_LAUNCHCTL_PATH, &["print", &domain]).await else {
+                continue;
+            };
+            if let Ok(asid) = parse_launchctl_aqua_asid(&print_out) {
+                active_aqua.push((name, uid, asid));
+            }
         }
-        active_aqua.remove(finder_idx.unwrap_or(0))
-    };
 
-    build_macos_aqua_user_session_for_verified_user_with(
-        chosen.0,
-        chosen.1,
-        Some(chosen.2),
-        runner,
-    )
+        if active_aqua.is_empty() {
+            return Err("macos_no_active_aqua_user".to_string());
+        }
+
+        let chosen = if active_aqua.len() == 1 {
+            active_aqua.remove(0)
+        } else {
+            // Multiple concurrent active Aqua users without `/dev/console` or `who console`:
+            // only accept if strictly one active Aqua user owns an active Finder foreground GUI.
+            let mut finder_matches: Vec<usize> = Vec::new();
+            for (idx, (_, uid, _)) in active_aqua.iter().enumerate() {
+                let uid_str = uid.to_string();
+                if runner
+                    .run(MACOS_PGREP_PATH, &["-u", &uid_str, "-x", "Finder"])
+                    .await
+                    .is_ok()
+                {
+                    finder_matches.push(idx);
+                }
+            }
+            if finder_matches.len() != 1 {
+                return Err("macos_no_active_aqua_user".to_string());
+            }
+            active_aqua.remove(finder_matches[0])
+        };
+
+        build_macos_aqua_user_session_for_verified_user_with(
+            chosen.0,
+            chosen.1,
+            Some(chosen.2),
+            runner,
+        )
+        .await
+    })
     .await
+    .unwrap_or_else(|_| Err("macos_no_active_aqua_user".to_string()))
 }
 
 #[cfg(unix)]
@@ -9023,6 +9115,8 @@ gui/501 = {
     #[cfg(unix)]
     #[tokio::test]
     async fn macos_ui_or_probe_aqua_fallback_handles_root_console_and_rejects_inactive_sessions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         struct FallbackMockRunner {
             stat_user: String,
             who_out: Result<String, String>,
@@ -9033,6 +9127,10 @@ gui/501 = {
             tmp_map: std::collections::HashMap<String, String>,
             launchctl_map: std::collections::HashMap<String, Result<String, String>>,
             pgrep_finder_uids: std::collections::HashSet<String>,
+            id_u_calls: AtomicUsize,
+            launchctl_calls: AtomicUsize,
+            dscl_list_calls: AtomicUsize,
+            cmd_delay: Duration,
         }
         impl MacosSystemCommandRunner for FallbackMockRunner {
             fn run(
@@ -9040,17 +9138,21 @@ gui/501 = {
                 program: &str,
                 args: &[&str],
             ) -> BoxFuture<'static, Result<String, String>> {
+                let delay = self.cmd_delay;
                 let res = match (program, args) {
                     (MACOS_STAT_PATH, ["-f", "%Su", "/dev/console"]) => Ok(self.stat_user.clone()),
                     (MACOS_WHO_PATH, []) => self.who_out.clone(),
                     (MACOS_DSCL_PATH, [".", "-list", "/Users", "UniqueID"]) => {
+                        self.dscl_list_calls.fetch_add(1, Ordering::AcqRel);
                         self.dscl_list_out.clone()
                     }
-                    (MACOS_ID_PATH, ["-u", user]) => self
-                        .uid_map
-                        .get(*user)
-                        .cloned()
-                        .ok_or_else(|| "no_such_user".to_string()),
+                    (MACOS_ID_PATH, ["-u", user]) => {
+                        self.id_u_calls.fetch_add(1, Ordering::AcqRel);
+                        self.uid_map
+                            .get(*user)
+                            .cloned()
+                            .ok_or_else(|| "no_such_user".to_string())
+                    }
                     (MACOS_ID_PATH, ["-g", user]) => self
                         .gid_map
                         .get(*user)
@@ -9069,11 +9171,13 @@ gui/501 = {
                             .cloned()
                             .ok_or_else(|| "no_tmp".to_string())
                     }
-                    (MACOS_LAUNCHCTL_PATH, ["print", domain]) => self
-                        .launchctl_map
-                        .get(*domain)
-                        .cloned()
-                        .unwrap_or_else(|| Err("no_domain".to_string())),
+                    (MACOS_LAUNCHCTL_PATH, ["print", domain]) => {
+                        self.launchctl_calls.fetch_add(1, Ordering::AcqRel);
+                        self.launchctl_map
+                            .get(*domain)
+                            .cloned()
+                            .unwrap_or_else(|| Err("no_domain".to_string()))
+                    }
                     (MACOS_PGREP_PATH, ["-u", uid, "-x", "Finder"]) => {
                         if self.pgrep_finder_uids.contains(*uid) {
                             Ok("1234\n".to_string())
@@ -9083,7 +9187,12 @@ gui/501 = {
                     }
                     _ => Err(format!("unexpected_cmd:{program}")),
                 };
-                Box::pin(async move { res })
+                Box::pin(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    res
+                })
             }
         }
 
@@ -9103,6 +9212,10 @@ gui/501 = {
             tmp_map: [("admin".to_string(), "/var/folders/ad/T/".to_string())].into(),
             launchctl_map: [("gui/501".to_string(), aqua_out(100019))].into(),
             pgrep_finder_uids: Default::default(),
+            id_u_calls: AtomicUsize::new(0),
+            launchctl_calls: AtomicUsize::new(0),
+            dscl_list_calls: AtomicUsize::new(0),
+            cmd_delay: Duration::ZERO,
         };
 
         // Strict resolver still rejects /dev/console owned by root (0) or missing (None).
@@ -9132,7 +9245,41 @@ gui/501 = {
             assert_eq!(resolved.audit_session_id, 100019);
         }
 
+        // Valid `who` `console` user + 70 unresolvable tty entries: returns immediately without scanning tty or dscl!
+        let mut noisy_who = String::from("admin console Dec 18 10:00\n");
+        for i in 0..70 {
+            noisy_who.push_str(&format!("baduser_{i} ttys{i:03} Dec 18 10:01\n"));
+        }
+        base_runner.who_out = Ok(noisy_who.clone());
+        base_runner.id_u_calls.store(0, Ordering::Release);
+        base_runner.dscl_list_calls.store(0, Ordering::Release);
+        base_runner.launchctl_calls.store(0, Ordering::Release);
+        let fast_console = resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+            .await
+            .expect("unique valid console user should short-circuit before scanning 70 tty users");
+        assert_eq!(fast_console.uid, 501);
+        assert_eq!(base_runner.id_u_calls.load(Ordering::Acquire), 1);
+        assert_eq!(base_runner.dscl_list_calls.load(Ordering::Acquire), 0);
+        assert_eq!(base_runner.launchctl_calls.load(Ordering::Acquire), 1);
+
+        // No `console` user + 70 unresolvable tty entries: failed id -u queries are strictly capped (never 70+).
+        let mut tty_only_who = String::new();
+        for i in 0..70 {
+            tty_only_who.push_str(&format!("baduser_{i} ttys{i:03} Dec 18 10:01\n"));
+        }
+        base_runner.who_out = Ok(tty_only_who);
+        base_runner.dscl_list_out = Ok(String::new());
+        base_runner.id_u_calls.store(0, Ordering::Release);
+        assert_eq!(
+            resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+                .await
+                .unwrap_err(),
+            "macos_no_active_aqua_user"
+        );
+        assert!(base_runner.id_u_calls.load(Ordering::Acquire) <= 16);
+
         // Virtual display / Screen Sharing case: `who` is empty, `dscl` discovers uid >= 500 with active Aqua gui/501.
+        base_runner.dscl_list_out = Ok("root 0\n_mbsetupuser 248\nadmin 501\n".to_string());
         base_runner.who_out = Ok(String::new());
         let resolved_dscl = resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
             .await
@@ -9140,19 +9287,98 @@ gui/501 = {
         assert_eq!(resolved_dscl.name, "admin");
         assert_eq!(resolved_dscl.uid, 501);
 
-        // Fast User Switching / multiple active Aqua users without `who console`: prefer active Finder uid.
+        // Multi-Aqua attribution & fail-closed checks:
         base_runner.dscl_list_out = Ok("admin 501\nbob 502\n".to_string());
         base_runner.uid_map.insert("bob".to_string(), "502".to_string());
         base_runner.gid_map.insert("bob".to_string(), "20".to_string());
         base_runner.home_map.insert("bob".to_string(), "/Users/bob".to_string());
         base_runner.tmp_map.insert("bob".to_string(), "/var/folders/bb/T/".to_string());
         base_runner.launchctl_map.insert("gui/502".to_string(), aqua_out(100022));
+
+        // 1) Neither has Finder -> fails closed, regardless of who ttys* order!
+        base_runner.pgrep_finder_uids.clear();
+        for tty_order in [
+            "",
+            "bob ttys001\nadmin ttys002\n",
+            "admin ttys002\nbob ttys001\n",
+        ] {
+            base_runner.who_out = Ok(tty_order.to_string());
+            assert_eq!(
+                resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+                    .await
+                    .unwrap_err(),
+                "macos_no_active_aqua_user",
+                "dual Aqua with no Finder must fail closed regardless of tty order `{tty_order}`"
+            );
+        }
+
+        // 2) Dual Finder -> fails closed, regardless of who ttys* order!
+        base_runner.pgrep_finder_uids.insert("501".to_string());
         base_runner.pgrep_finder_uids.insert("502".to_string());
-        let resolved_finder = resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+        for tty_order in [
+            "",
+            "bob ttys001\nadmin ttys002\n",
+            "admin ttys002\nbob ttys001\n",
+        ] {
+            base_runner.who_out = Ok(tty_order.to_string());
+            assert_eq!(
+                resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+                    .await
+                    .unwrap_err(),
+                "macos_no_active_aqua_user",
+                "dual Finder must fail closed regardless of tty order `{tty_order}`"
+            );
+        }
+
+        // 3) Unique Finder (only 502 has Finder) -> resolves bob regardless of ttys* order!
+        base_runner.pgrep_finder_uids.clear();
+        base_runner.pgrep_finder_uids.insert("502".to_string());
+        for tty_order in [
+            "",
+            "admin ttys001\nbob ttys002\n",
+            "bob ttys002\nadmin ttys001\n",
+        ] {
+            base_runner.who_out = Ok(tty_order.to_string());
+            let resolved_finder =
+                resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+                    .await
+                    .unwrap();
+            assert_eq!(resolved_finder.name, "bob");
+            assert_eq!(resolved_finder.uid, 502);
+        }
+
+        // 4) Multiple active `console` entries -> fails closed!
+        base_runner.who_out = Ok("admin console\nbob console\n".to_string());
+        assert_eq!(
+            resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+                .await
+                .unwrap_err(),
+            "macos_no_active_aqua_user"
+        );
+
+        // 5) Unique active `console` user wins cleanly even if another dscl user is active Aqua!
+        base_runner.who_out = Ok("admin console\nbob ttys001\n".to_string());
+        let resolved_unique_console =
+            resolve_macos_aqua_user_session_for_ui_or_probe_with(Some(0), &base_runner)
+                .await
+                .unwrap();
+        assert_eq!(resolved_unique_console.name, "admin");
+        assert_eq!(resolved_unique_console.uid, 501);
+
+        // 6) Total wall-clock budget caps slow fallback resolution cleanly without hanging.
+        base_runner.who_out = Ok(String::new());
+        base_runner.cmd_delay = Duration::from_millis(25);
+        assert_eq!(
+            resolve_macos_aqua_user_session_for_ui_or_probe_with_budget(
+                Some(0),
+                &base_runner,
+                Duration::from_millis(15),
+            )
             .await
-            .unwrap();
-        assert_eq!(resolved_finder.name, "bob");
-        assert_eq!(resolved_finder.uid, 502);
+            .unwrap_err(),
+            "macos_no_active_aqua_user"
+        );
+        base_runner.cmd_delay = Duration::ZERO;
 
         // Explicit non-root /dev/console mismatch MUST still fail closed (do not fall back!).
         base_runner.stat_user = "admin".to_string();
