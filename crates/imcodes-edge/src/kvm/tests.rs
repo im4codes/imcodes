@@ -9096,36 +9096,65 @@ fn flv_h264_demuxer_handles_empty_avcc_with_annexb_and_strict_avcc_after_config(
     // 0-byte avc_packet_type=0 sequence header (as emitted by h264_v4l2m2m)
     push_flv_tag(&mut flv, &[0x17, 0x00, 0x00, 0x00, 0x00]);
 
-    // Tag 1 (keyframe): 4-byte SPS + 3-byte PPS + 4-byte IDR with 00 00 03 inside
+    // Parameter-set-only tag (mixed 4-byte SPS + 3-byte PPS, NO VCL slice) MUST emit 0 AUs
+    // while still caching SPS/PPS and dimensions for the next IDR.
+    let mut sps_pps_only_tag = vec![0x17, 0x01, 0x00, 0x00, 0x00];
+    sps_pps_only_tag.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+    sps_pps_only_tag.extend_from_slice(&sps_720p);
+    sps_pps_only_tag.extend_from_slice(&[0x00, 0x00, 0x01]);
+    sps_pps_only_tag.extend_from_slice(&pps);
+    push_flv_tag(&mut flv, &sps_pps_only_tag);
+
+    // AUD + SEI metadata-only tag (NO VCL slice) MUST also emit 0 AUs.
+    let mut aud_sei_only_tag = vec![0x27, 0x01, 0x00, 0x00, 0x00];
+    aud_sei_only_tag.extend_from_slice(&[0x00, 0x00, 0x01, 0x09, 0x10]);
+    aud_sei_only_tag.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x06, 0x05, 0x01, 0x80]);
+    push_flv_tag(&mut flv, &aud_sei_only_tag);
+
+    let mut demuxer = FlvH264Demuxer::new();
+    for chunk in flv.chunks(7) {
+        let non_vcl_aus = demuxer.push_bytes(chunk).unwrap();
+        assert!(
+            non_vcl_aus.is_empty(),
+            "non-VCL Annex-B tags (SPS/PPS or AUD/SEI) must never emit an AU, got {}",
+            non_vcl_aus.len()
+        );
+    }
+
+    // Tag 1 (standalone IDR after SPS/PPS-only tag): cached SPS/PPS MUST be prepended!
+    let mut tag1_body = Vec::new();
     let mut tag1 = vec![0x17, 0x01, 0x00, 0x00, 0x00];
     tag1.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-    tag1.extend_from_slice(&sps_720p);
-    tag1.extend_from_slice(&[0x00, 0x00, 0x01]);
-    tag1.extend_from_slice(&pps);
-    tag1.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
     tag1.extend_from_slice(&idr_with_epb);
-    push_flv_tag(&mut flv, &tag1);
+    push_flv_tag(&mut tag1_body, &tag1);
 
     // Tag 2 (P-frame): 3-byte AUD + 4-byte P-slice with 00 00 03 preserved
     let mut tag2 = vec![0x27, 0x01, 0x00, 0x00, 0x00];
     tag2.extend_from_slice(&[0x00, 0x00, 0x01, 0x09, 0x30]);
     tag2.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
     tag2.extend_from_slice(&p_with_epb);
-    push_flv_tag(&mut flv, &tag2);
+    push_flv_tag(&mut tag1_body, &tag2);
 
-    // Tag 3 (standalone keyframe missing SPS/PPS): 3-byte IDR -> cached SPS/PPS must be prepended!
+    // Tag 3 (standalone keyframe missing SPS/PPS): 3-byte IDR -> cached SPS/PPS must still be prepended!
     let mut tag3 = vec![0x17, 0x01, 0x00, 0x00, 0x00];
     tag3.extend_from_slice(&[0x00, 0x00, 0x01, 0x65, 0x88, 0x99]);
-    push_flv_tag(&mut flv, &tag3);
+    push_flv_tag(&mut tag1_body, &tag3);
 
-    let mut demuxer = FlvH264Demuxer::new();
     let mut aus = Vec::new();
-    for chunk in flv.chunks(7) {
+    for chunk in tag1_body.chunks(7) {
         aus.extend(demuxer.push_bytes(chunk).unwrap());
     }
     assert_eq!(aus.len(), 3);
     assert!(aus[0].keyframe);
     assert_eq!((aus[0].width, aus[0].height), (Some(1280), Some(720)));
+    assert!(
+        aus[0].data.windows(sps_720p.len()).any(|w| w == sps_720p),
+        "AU1 after SPS/PPS-only tag must prepend cached SPS"
+    );
+    assert!(
+        aus[0].data.windows(pps.len()).any(|w| w == pps),
+        "AU1 after SPS/PPS-only tag must prepend cached PPS"
+    );
     assert!(
         aus[0].data.windows(idr_with_epb.len()).any(|w| w == idr_with_epb),
         "intra-NAL 00 00 03 emulation prevention bytes must be preserved in AU1"
@@ -9184,6 +9213,16 @@ fn flv_h264_demuxer_handles_empty_avcc_with_annexb_and_strict_avcc_after_config(
         expected_avcc.extend_from_slice(nal);
     }
     assert_eq!(avcc_aus[0].data, expected_avcc);
+
+    // Non-VCL AVCC tag (AUD + SEI without VCL) must also emit 0 AUs.
+    let mut avcc_non_vcl_flv = Vec::new();
+    let mut avcc_aud_sei = vec![0x27, 0x01, 0x00, 0x00, 0x00];
+    avcc_aud_sei.extend_from_slice(&2u32.to_be_bytes());
+    avcc_aud_sei.extend_from_slice(&[0x09, 0x10]);
+    avcc_aud_sei.extend_from_slice(&4u32.to_be_bytes());
+    avcc_aud_sei.extend_from_slice(&[0x06, 0x05, 0x01, 0x80]);
+    push_flv_tag(&mut avcc_non_vcl_flv, &avcc_aud_sei);
+    assert!(avcc_demuxer.push_bytes(&avcc_non_vcl_flv).unwrap().is_empty());
 }
 
 #[cfg(unix)]
@@ -9455,6 +9494,202 @@ while True:
             ev.get("codec").and_then(|v| v.as_str()),
             Some(KVM_VIDEO_CODEC_MJPEG),
             "1.85s cold start must NOT trip H.264 -> MJPEG circuit breaker: {ev}"
+        );
+    }
+
+    plugin.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn smoke_probe_rejects_annexb_parameter_sets_without_vcl_frame() {
+    use super::encoder::{
+        probe_ffmpeg_capabilities, DeviceProbeEnv, KvmEncoderOptions,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-novclprobe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock_ffmpeg = dir.join("mock-ffmpeg");
+
+    // Emit FLV header + 0-byte avc_packet_type=0 + mixed 3/4-byte SPS/PPS-only Annex-B tag,
+    // and NEVER emit any VCL frame -> smoke_probe_encoder MUST wait budget and reject.
+    let script = r#"#!/usr/bin/env python3
+import sys, time
+args = sys.argv[1:]
+if "-encoders" in args:
+    sys.stdout.write("Encoders:\n V..... h264_v4l2m2m         V4L2 mem2mem H.264\n")
+    sys.exit(0)
+sys.stdin.buffer.read(128 * 128 * 3 // 2)
+def flv_tag(body):
+    sz = len(body)
+    return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+flv_hdr = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00])
+param_tag = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80])
+sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(param_tag))
+sys.stdout.buffer.flush()
+time.sleep(5)
+"#;
+    std::fs::write(&mock_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env = DeviceProbeEnv {
+        v4l2_nodes: vec![std::path::PathBuf::from("/dev/video0")],
+        vaapi_render_nodes: Vec::new(),
+        is_macos: false,
+    };
+    let t0 = std::time::Instant::now();
+    let caps = probe_ffmpeg_capabilities(
+        &KvmEncoderOptions {
+            ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+            allow_constrained_1080p: false,
+        },
+        &env,
+    )
+    .await;
+    let elapsed = t0.elapsed();
+
+    assert_eq!(
+        caps.selected_h264, None,
+        "parameter-set-only Annex-B output without a VCL frame must fail smoke probe"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(2_400),
+        "probe without VCL frame should exhaust LIVE_FLUSH_PROBE_TIMEOUT budget (~2500ms), elapsed={:?}",
+        elapsed
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_h264_pipeline_ignores_early_annexb_param_sets_until_delayed_1900ms_idr() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-paramfirst-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock_ffmpeg = dir.join("mock-ffmpeg-paramfirst");
+
+    let sps_720p: [u8; 25] = [
+        0x67, 0x42, 0xC0, 0x1F, 0xD9, 0x00, 0x50, 0x05, 0xBB, 0x01, 0x10, 0x00, 0x00, 0x03,
+        0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0x20, 0xF1, 0x83, 0x19, 0x60,
+    ];
+    let pps: [u8; 4] = [0x68, 0xCE, 0x3C, 0x80];
+    let idr_nal: [u8; 4] = [0x65, 0x88, 0x84, 0x21];
+
+    // Live encoder immediately emits empty avc_packet_type=0 + mixed 4/3-byte SPS/PPS-only tag on Frame 1,
+    // then sleeps 1.90s (> 1.5s steady stall limit, < 3.5s cold-start grace) before emitting standalone IDR.
+    let script = r#"#!/usr/bin/env python3
+import sys, time
+args = sys.argv[1:]
+if "-encoders" in args:
+    sys.stdout.write("Encoders:\n V..... libx264              libx264 H.264\n")
+    sys.exit(0)
+def flv_tag(body):
+    sz = len(body)
+    return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+if "-s" in args and "128x128" in args:
+    sys.stdin.buffer.read(128 * 128 * 3 // 2)
+    flv_hdr = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+    seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00])
+    tag1 = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84])
+    sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(tag1))
+    sys.stdout.buffer.flush()
+    time.sleep(5)
+    sys.exit(0)
+
+sps = bytes([0x67, 0x42, 0xC0, 0x1F, 0xD9, 0x00, 0x50, 0x05, 0xBB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0x20, 0xF1, 0x83, 0x19, 0x60])
+pps = bytes([0x68, 0xCE, 0x3C, 0x80])
+idr = bytes([0x65, 0x88, 0x84, 0x21])
+sys.stdout.buffer.write(b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00" + flv_tag(bytes([0x17, 0x00, 0x00, 0x00, 0x00])))
+sys.stdout.buffer.flush()
+buf = b""
+first = True
+while True:
+    chunk = sys.stdin.buffer.read1(65536) if hasattr(sys.stdin.buffer, "read1") else sys.stdin.buffer.read(65536)
+    if not chunk:
+        break
+    buf += chunk
+    while b"Content-Length: " in buf:
+        idx = buf.index(b"Content-Length: ")
+        eol = buf.find(b"\r\n\r\n", idx)
+        if eol == -1:
+            break
+        hdr = buf[idx:eol].decode()
+        length = int(hdr.split("Content-Length: ")[1].split("\r\n")[0])
+        if len(buf) < eol + 4 + length + 2:
+            break
+        buf = buf[eol + 4 + length + 2:]
+        if first:
+            first = False
+            # Immediately emit SPS/PPS-only tag (mixed 4-byte/3-byte start codes, NO VCL)
+            param_tag = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 1]) + sps + bytes([0, 0, 1]) + pps
+            sys.stdout.buffer.write(flv_tag(param_tag))
+            sys.stdout.buffer.flush()
+            time.sleep(1.90)
+        # Emit standalone IDR-only tag without inline SPS/PPS
+        idr_tag = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 1]) + idr
+        sys.stdout.buffer.write(flv_tag(idr_tag))
+        sys.stdout.buffer.flush()
+"#;
+    std::fs::write(&mock_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let f1 = minimal_jpeg_with_dimensions(1280, 720);
+    let mut f2 = f1.clone();
+    f2.push(0x01);
+    let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+        Arc::new(SequenceMockDriver {
+            frames: vec![(f1.clone(), 1280, 720), (f2.clone(), 1280, 720)],
+            latest_raw: f2.clone(),
+            frame_interval: Duration::from_millis(200),
+            repeat_tail: true,
+            fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
+        encoder::KvmEncoderOptions {
+            ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+            allow_constrained_1080p: false,
+        },
+    ));
+    plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+    let _ = plugin.probe_capabilities().await;
+    let (auth_tx, auth_rx) = tokio::sync::watch::channel(true);
+    let _keep = auth_tx;
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let q = plugin.frame_queue();
+
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-param-first", "requestId": "rpf", "codec": "h264", "fps": 5 }),
+        &out_tx,
+        &auth_rx,
+    );
+
+    // During the first ~1.0s when ONLY SPS/PPS has been emitted, NO frame may be published.
+    let early = timeout(Duration::from_millis(1_000), q.pop()).await;
+    assert!(
+        early.is_err(),
+        "parameter-set-only Annex-B tag must not emit a frame or confirm first AU early"
+    );
+
+    // After the ~1.90s delayed IDR arrives, the first real H.264 frame emits with cached SPS/PPS + IDR.
+    let frame = timeout(Duration::from_secs(4), q.pop())
+        .await
+        .expect("delayed ~1.9s IDR after early SPS/PPS must survive cold-start grace without tripping")
+        .unwrap();
+    assert_eq!(frame.mime_type.as_str(), KVM_FRAME_MIME_H264);
+    assert!(frame.payload_bytes.windows(sps_720p.len()).any(|w| w == sps_720p));
+    assert!(frame.payload_bytes.windows(pps.len()).any(|w| w == pps));
+    assert!(frame.payload_bytes.windows(idr_nal.len()).any(|w| w == idr_nal));
+
+    while let Ok(ev) = out_rx.try_recv() {
+        assert_ne!(
+            ev.get("codec").and_then(|v| v.as_str()),
+            Some(KVM_VIDEO_CODEC_MJPEG),
+            "1.9s IDR after early SPS/PPS must NOT trip H.264 -> MJPEG: {ev}"
         );
     }
 

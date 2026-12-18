@@ -1431,7 +1431,10 @@ impl FlvH264Demuxer {
             nals.push(nal);
         }
 
-        if !has_vcl && nals.is_empty() {
+        // Parameter-set / metadata-only tags (SPS/PPS/SEI/AUD without any VCL slice 1..=5)
+        // update cached codec state above, but must NOT emit a synthetic AU that satisfies
+        // smoke probes or prematurely clears first-frame cold-start grace.
+        if !has_vcl {
             return None;
         }
 
