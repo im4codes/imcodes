@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -731,7 +731,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
               stderr: '',
             };
           }
-          const lnMatch = remoteCommand.match(/&& ln -T '[^']+' '([^']+)' && /);
+          const lnMatch = remoteCommand.match(/ln -T '[^']+' '([^']+)'/);
           if (lnMatch) {
             if (locks.has(lnMatch[1])) return { code: 1, stdout: '', stderr: 'exists' };
             locks.add(lnMatch[1]);
@@ -804,7 +804,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
               stderr: '',
             };
           }
-          const mkMatch = remoteCommand.match(/printf '%s\\n' '([^']+)' > '[^']+' && .* && ln -T '[^']+' '([^']+)'/);
+          const mkMatch = remoteCommand.match(/printf '%s\\n' '([^']+)' > '[^']+' && .*ln -T '[^']+' '([^']+)'/);
           if (mkMatch) {
             lockAttempts += 1;
             const [, owner, lockPath] = mkMatch;
@@ -848,7 +848,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
               stderr: '',
             };
           }
-          const mkMatch = remoteCommand.match(/printf '%s\\n' '([^']+)' > '[^']+' && .* && ln -T '[^']+' '([^']+)'/);
+          const mkMatch = remoteCommand.match(/printf '%s\\n' '([^']+)' > '[^']+' && .*ln -T '[^']+' '([^']+)'/);
           if (mkMatch) {
             foreignAttempts += 1;
             const [, owner, lockPath] = mkMatch;
@@ -1180,11 +1180,15 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
     expect(readlinkSync(foreignLockPath)).toBe(danglingTarget);
     rmSync(foreignLockPath);
 
-    // 7. Unsupported `ln -T` fails closed with explicit error and zero fallback or leftover tmp files.
+    // 7a. Unsupported `ln -T` with no POSIX `link` utility fails closed with explicit error and zero leftover tmp files.
     const fakeBinDir = makeTempDir('aikvm-no-ln-t-');
     const fakeLn = join(fakeBinDir, 'ln');
     writeFileSync(fakeLn, "#!/bin/sh\necho \"ln: invalid option -- 'T'\" >&2\nexit 2\n");
     chmodSync(fakeLn, 0o755);
+    for (const tool of ['mkdir', 'cat', 'rm']) {
+      const resolvedTool = execFileSync('/bin/sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).trim();
+      symlinkSync(resolvedTool, join(fakeBinDir, tool));
+    }
     let noLnTProbes = 0;
     const noLnTRes = await provisionHost(
       { ip: '192.168.1.95', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
@@ -1203,7 +1207,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
             };
           }
           if (remoteCommand.includes("ln -T '")) {
-            return runSh(`PATH='${fakeBinDir}':"$PATH"; ${remapToTmp(remoteCommand)}`);
+            return runSh(`PATH='${fakeBinDir}'; export PATH; ${remapToTmp(remoteCommand)}`);
           }
           if (remoteCommand.includes('LOCK_NOT_OWNED')) {
             return runSh(remapToTmp(remoteCommand));
@@ -1219,6 +1223,114 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
     expect(readdirSync(join(lockRoot, 'systemd'))).toEqual([]);
     expect(readdirSync(join(lockRoot, 'bin'))).toEqual([]);
     expect(readdirSync(join(lockRoot, 'varlib'))).toEqual([]);
+
+    // 7b. Unsupported `ln -T` with an unsupported/applet-missing `link` stub also fails closed preserving ln error.
+    const fakeLinkStub = join(fakeBinDir, 'link');
+    writeFileSync(fakeLinkStub, "#!/bin/sh\necho \"link: applet not found\" >&2\nexit 127\n");
+    chmodSync(fakeLinkStub, 0o755);
+    const appletMissingRes = await provisionHost(
+      { ip: '192.168.1.95', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/k',
+        edgeBinDir: binDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
+          }
+          if (remoteCommand.includes("ln -T '")) {
+            return runSh(`PATH='${fakeBinDir}'; export PATH; ${remapToTmp(remoteCommand)}`);
+          }
+          if (remoteCommand.includes('LOCK_NOT_OWNED')) {
+            return runSh(remapToTmp(remoteCommand));
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(appletMissingRes).toMatchObject({ status: 'failed', action: 'lock', reason: 'device_locked' });
+    expect((appletMissingRes as { error?: string }).error).toContain('ln_no_target_directory_unsupported');
+    expect((appletMissingRes as { cleanupWarnings?: string[] }).cleanupWarnings).toBeUndefined();
+    expect(readdirSync(join(lockRoot, 'systemd'))).toEqual([]);
+
+    // 7c. macOS BSD `ln` (no `-T`) falls back cleanly to POSIX `link` while preserving all collision & ulimit invariants.
+    const bsdLnDir = makeTempDir('aikvm-bsd-ln-');
+    const bsdLn = join(bsdLnDir, 'ln');
+    writeFileSync(
+      bsdLn,
+      '#!/bin/sh\necho "ln: illegal option -- T" >&2\necho "usage: ln [-s [-F] | -L | -P] [-f | -i] [-hnv] source_file [target_file]" >&2\nexit 1\n',
+    );
+    chmodSync(bsdLn, 0o755);
+    const bsdRun = await provisionHost(
+      { ip: '192.168.1.95', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/k',
+        edgeBinDir: binDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
+          }
+          if (remoteCommand.includes("ln -T '")) {
+            return runSh(`PATH='${bsdLnDir}':"$PATH"; ${remapToTmp(remoteCommand)}`);
+          }
+          if (remoteCommand.includes('LOCK_NOT_OWNED')) {
+            return runSh(remapToTmp(remoteCommand));
+          }
+          if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${sha256}\n`, stderr: '' };
+          if (remoteCommand.includes('systemctl show')) {
+            return { code: 0, stdout: 'ActiveState=active\nMainPID=1234\nExecMainStartTimestampMonotonic=5678\nCRED_STATE=missing\n', stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(bsdRun).toMatchObject({ status: 'pending_binding', bindingStatus: 'unbound', serviceInstanceVerified: true });
+    expect(readdirSync(join(lockRoot, 'systemd'))).toEqual([]);
+    expect(readdirSync(join(lockRoot, 'bin'))).toEqual([]);
+    expect(readdirSync(join(lockRoot, 'varlib'))).toEqual([]);
+
+    // BSD `ln` + `link` still rejects dangling symlink without following it.
+    symlinkSync(danglingTarget, foreignLockPath);
+    const bsdDangling = await provisionHost(
+      { ip: '192.168.1.95', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/k',
+        edgeBinDir: binDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
+          }
+          if (remoteCommand.includes("ln -T '")) {
+            return runSh(`PATH='${bsdLnDir}':"$PATH"; ${remapToTmp(remoteCommand)}`);
+          }
+          if (remoteCommand.includes('LOCK_NOT_OWNED')) {
+            return runSh(remapToTmp(remoteCommand));
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(bsdDangling).toMatchObject({ status: 'failed', action: 'lock', reason: 'device_locked', cleanupStatus: 'warning' });
+    expect(lstatSync(foreignLockPath).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(foreignLockPath)).toBe(danglingTarget);
+    rmSync(foreignLockPath);
   });
 
   it('rolls back bin/config/cred/identity/unit/service across enroll, write_unit, start_service, and reports rollback failure & enrollmentCommitted', async () => {

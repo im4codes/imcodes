@@ -1606,17 +1606,39 @@ export async function provisionHost(scanResult, options = {}) {
   try {
     // 3. Acquire per-resource locks atomically in deterministic sorted order:
     //    write & verify unique tmpOwner first, then publish fixed lockPath via non-overwriting,
-    //    no-target-directory `ln -T` (never descends into existing directories or symlinks; fails closed if unsupported).
+    //    no-target-directory `ln -T` (falling back strictly to POSIX `link` when `ln -T` is unsupported,
+    //    since both invoke link(2) directly and never descend into directories or follow symlinks;
+    //    fails closed if neither primitive is supported).
     for (const lockPath of resourceLocks) {
       const parent = pathPosix.dirname(lockPath);
       const tmpOwner = `${lockPath}.${nonce}.tmp`;
       lockOwnerPaths.push({ lockPath, tmpOwner });
+      const publishLockCmd = [
+        `{ ln_err=$(ln -T ${shellQuote(tmpOwner)} ${shellQuote(lockPath)} 2>&1) || {`,
+        `ln_rc=$?;`,
+        `case "$ln_err" in`,
+        `*"invalid option"*|*"unrecognized option"*|*"illegal option"*|*"unknown option"*|*"usage: ln"*|*"Usage: ln"*)`,
+        `if command -v link >/dev/null 2>&1; then`,
+        `link_err=$(link ${shellQuote(tmpOwner)} ${shellQuote(lockPath)} 2>&1) || {`,
+        `link_rc=$?;`,
+        `case "$link_err" in`,
+        `*"not found"*|*"invalid option"*|*"unrecognized option"*|*"illegal option"*|*"unknown option"*|*"applet not found"*|*"usage: link"*|*"Usage: link"*) printf '%s\\n' "$ln_err" >&2; exit "$ln_rc" ;;`,
+        `*) printf '%s\\n' "$link_err" >&2; exit "$link_rc" ;;`,
+        `esac;`,
+        `};`,
+        `else`,
+        `printf '%s\\n' "$ln_err" >&2; exit "$ln_rc";`,
+        `fi ;;`,
+        `*) printf '%s\\n' "$ln_err" >&2; exit "$ln_rc" ;;`,
+        `esac;`,
+        `}; }`,
+      ].join(' ');
       const acquireCmd = [
         `mkdir -p ${shellQuote(parent)}`,
         `umask 077`,
         `printf '%s\\n' ${shellQuote(nonce)} > ${shellQuote(tmpOwner)}`,
         `test "$(cat ${shellQuote(tmpOwner)} 2>/dev/null)" = ${shellQuote(nonce)}`,
-        `ln -T ${shellQuote(tmpOwner)} ${shellQuote(lockPath)}`,
+        publishLockCmd,
         `test -f ${shellQuote(lockPath)} && test ! -L ${shellQuote(lockPath)} && test "$(cat ${shellQuote(lockPath)} 2>/dev/null)" = ${shellQuote(nonce)}`,
         `rm -f ${shellQuote(tmpOwner)}`,
       ].join(' && ');

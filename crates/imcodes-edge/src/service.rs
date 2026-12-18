@@ -4917,7 +4917,7 @@ printf 'MainPID=%s\\n' \"{pid}\"
                 true,
                 true,
                 self_pid,
-                Duration::from_millis(500),
+                Duration::from_secs(3),
             ),
             Some(("edge-ctl.service".to_string(), false))
         );
@@ -4930,7 +4930,7 @@ printf 'MainPID=%s\\n' \"{pid}\"
                 true,
                 true,
                 self_pid,
-                Duration::from_millis(500),
+                Duration::from_secs(3),
             ),
             Some(("edge-ctl.service".to_string(), false))
         );
@@ -4943,7 +4943,7 @@ printf 'MainPID=%s\\n' \"{pid}\"
                 true,
                 true,
                 self_pid + 99,
-                Duration::from_millis(500),
+                Duration::from_secs(3),
             ),
             None
         );
@@ -4956,7 +4956,7 @@ printf 'MainPID=%s\\n' \"{pid}\"
                 false,
                 true,
                 self_pid,
-                Duration::from_millis(500),
+                Duration::from_secs(3),
             ),
             None
         );

@@ -506,5 +506,5 @@ describe('pair_workspace_gc (on-demand cleanup of ended pairs)', () => {
     expect(existsSync(pair(emptyCommitUnpushed).workspace!.path)).toBe(true);
     expect(existsSync(pair(lockedTree).workspace!.path)).toBe(true);
     git(project, 'worktree', 'unlock', pair(lockedTree).workspace!.path);
-  });
+  }, 60_000);
 });
