@@ -193,6 +193,7 @@ async function transpileStrippedRuntime(targetDir: string): Promise<{
       join(process.cwd(), 'src', 'util', 'suppress-sqlite-warning.ts'),
       join(process.cwd(), 'shared', 'imcodes-home-env.ts'),
       join(process.cwd(), 'shared', 'agent-install-progress.ts'),
+      join(process.cwd(), 'shared', 'opencode-cli.ts'),
     ],
     outdir: targetDir,
     outbase: process.cwd(),
