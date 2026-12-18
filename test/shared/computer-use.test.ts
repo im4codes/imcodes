@@ -40,6 +40,7 @@ describe('computer use protocol', () => {
       'browser_evaluate',
     ]));
     expect(computerUseDocs('browser')).toContain('Chrome DevTools Protocol');
+    expect(computerUseDocs('browser')).toContain('about:blank');
   });
 
   it('classifies accessibility_tree as read-only and documents the native fallback', async () => {

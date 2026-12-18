@@ -266,6 +266,7 @@ describe('ensureDefaultBuiltinSkills', () => {
       'browser_batch',
       'returnSnapshotAfter: true',
       'action_batch',
+      'about:blank',
       'fetch_file_from_machine',
     ]) {
       expect(remoteRaw).toContain(token);

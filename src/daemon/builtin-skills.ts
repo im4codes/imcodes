@@ -105,7 +105,7 @@ Use this specification whenever a task depends on a host-bound CLI, OS-specific 
   - Use \`computer_use_call\` with \`machine: "<nodeId from name>"\` and \`tool: "shell_session1"\` so the command executes in the logged-in desktop session.
   - If \`computer_use_call\` or \`computer_use_docs\` is not yet loaded in your callable schema, inspect \`computer_use_docs\` first per MCP instructions.
   - Do **not** use \`exec_remote\` for interactive desktop/GUI commands—\`exec_remote\` runs in Session 0 / SYSTEM without access to the user's active desktop session.
-  - When chaining known GUI or browser steps (such as fill + click + snapshot), prefer \`browser_batch\` (\`returnSnapshotAfter: true\`) or \`action_batch\` (\`returnStateAfter: "app_state"\`) in one \`computer_use_call\` instead of separate round-trips.
+  - When chaining known GUI or browser steps (such as fill + click + snapshot), prefer \`browser_batch\` (\`returnSnapshotAfter: true\`) or \`action_batch\` (\`returnStateAfter: "app_state"\`) in one \`computer_use_call\` instead of separate round-trips. Never start \`browser_batch\` with \`browser_wait_for(selector)\` on a freshly opened/restarted \`about:blank\` page—call \`browser_open\` / \`browser_navigate\` to load the target URL first (or put \`browser_navigate\` before \`browser_wait_for\` with sufficient \`timeoutMs\`).
 - **Headless or system-level CLIs** (such as \`playwright-cli\`, \`agent-browser\`, \`xcodebuild\`, \`xcrun\`, build/test/diagnostic CLIs):
   - Use \`exec_remote\` with \`machine: "<nodeId from name>"\` (the target machine's canonical \`nodeId\`).
 - **Live agent session on the target host**:
