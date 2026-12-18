@@ -5,7 +5,9 @@
  * - Fail-closed route isolation for bind_only keys (allowlist for imcodes bind + controlled node setup; 403 elsewhere)
  * - Mandatory, un-mutable device bind security push notifications (bind/direct, bind/rebind, bind/confirm, enroll/v2/*)
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/index.js';
@@ -15,6 +17,7 @@ import { randomHex, sha256Hex, signJwt } from '../src/security/crypto.js';
 import {
   BIND_ONLY_KEY_SCOPE_REFUSAL,
   COMPANION_CREDENTIAL_REFUSAL,
+  CREDENTIAL_KIND_REFUSAL,
 } from '../src/security/authorization.js';
 import { nextSessionValidAfter } from '../src/security/user-status.js';
 import { COOKIE_SESSION, COOKIE_CSRF, HEADER_CSRF } from '../../shared/cookie-names.js';
@@ -169,6 +172,50 @@ function makeTestDb() {
           }
         }
         return null;
+      }
+
+      if (s.startsWith('insert into controlled_node_enrollments_v2')) {
+        const [
+          ticketHash, codeHash, ownerUserId, os, arch, artifactSha256,
+          encryptedCode, delivery, maxConsumes, ticketExpiresAt, createdAt,
+          hostServerId, installCodeHash, abiProfile, abiVariantsRaw, targetTeamId,
+        ] = params as [
+          string, string, string, string, string, string,
+          string, string, number | null, number | null, number,
+          string | null, string | null, string, string, string | null,
+        ];
+        void ticketHash;
+        void maxConsumes;
+        void ticketExpiresAt;
+        void createdAt;
+        void installCodeHash;
+        const id = `enr_${enrollments.size + 1}`;
+        enrollments.set(id, {
+          id,
+          owner_user_id: ownerUserId,
+          code_hash: codeHash,
+          expires_at: null,
+          reusable: true,
+          revoked_at: null,
+          used_at: null,
+          redeemed_server_id: null,
+          host_server_id: hostServerId,
+          target_team_id: targetTeamId,
+          install_id: null,
+          node_token_hash: null,
+          os,
+          arch,
+          abi_profile: abiProfile,
+          abi_variants: JSON.parse(abiVariantsRaw),
+          artifact_sha256: artifactSha256,
+          delivery,
+        });
+        return {
+          id,
+          ticket_hash: ticketHash,
+          issued_encrypted_ticket: null,
+          encrypted_code: encryptedCode,
+        } as T;
       }
 
       if (s.includes('from controlled_node_enrollments_v2') && s.includes('where code_hash = $1')) {
@@ -1389,6 +1436,20 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
     expect(selfMintRes.status).toBe(403);
     expect(await selfMintRes.json()).toMatchObject({ error: 'forbidden', reason: BIND_ONLY_KEY_SCOPE_REFUSAL });
 
+    // full API key must be refused on POST /api/bind/ephemeral-token (interactive login only)
+    const createFullRes = await app.request('/api/auth/user/me/keys', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt1}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'full-key', scope: 'full' }),
+    });
+    const { apiKey: fullApiKey } = await createFullRes.json() as { apiKey: string };
+    const fullMintRes = await app.request(EPHEMERAL_BIND_TOKEN_ROUTE, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fullApiKey}` },
+    });
+    expect(fullMintRes.status).toBe(403);
+    expect(await fullMintRes.json()).toMatchObject({ error: 'forbidden', reason: CREDENTIAL_KIND_REFUSAL });
+
     // bind_only API key also cannot mint ephemeral bind tokens
     const bindKeyRes = await app.request('/api/auth/user/me/keys', {
       method: 'POST',
@@ -1442,17 +1503,52 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
     });
     expect(machinesRes.status).toBe(200);
 
-    const ticketRes = await app.request('/api/enroll/v2/ticket', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${mintJson.token}`,
-        'Content-Type': 'application/json',
-        'X-IMCodes-Expected-User-Id': 'u-1',
-        Origin: 'https://app.im.codes',
-      },
-      body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64', hostServerId: serverId }),
-    });
-    expect(ticketRes.status).not.toBe(403);
+    // Real POST /api/enroll/v2/ticket success path using isolated artifact dir & ticket persistence (zero api_keys added)
+    const artifactDir = mkdtempSync(join(tmpdir(), 'imcodes-ephemeral-enroll-'));
+    const prevExeDir = process.env.IMCODES_NODE_EXE_DIR;
+    const prevAppVersion = process.env.APP_VERSION;
+    const apiKeysCountBeforeTicket = apiKeys.size;
+    try {
+      const dummyBin = Buffer.from('linux-edge-test-bin');
+      writeFileSync(join(artifactDir, 'imcodes-edge-linux'), dummyBin);
+      writeFileSync(join(artifactDir, 'imcodes-edge-linux.manifest.json'), JSON.stringify({
+        schemaVersion: 1,
+        artifact: {
+          os: 'linux',
+          arch: 'x64',
+          abiProfile: 'edge',
+          fileName: 'imcodes-edge-linux',
+          size: dummyBin.length,
+          sha256: sha256Hex(dummyBin.toString()),
+        },
+        build: { version: '2026.12.0-test.1' },
+      }));
+      process.env.IMCODES_NODE_EXE_DIR = artifactDir;
+      process.env.APP_VERSION = '2026.12.0-test.1';
+
+      const ticketRes = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${mintJson.token}`,
+          'Content-Type': 'application/json',
+          'X-IMCodes-Expected-User-Id': 'u-1',
+          Origin: 'https://app.im.codes',
+        },
+        body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64', hostServerId: serverId }),
+      });
+      expect(ticketRes.status).toBe(200);
+      const ticketJson = await ticketRes.json() as { version: number; ticket: string; expiresAt: number };
+      expect(ticketJson.version).toBe(2);
+      expect(typeof ticketJson.ticket).toBe('string');
+      expect(ticketJson.ticket.length).toBeGreaterThan(10);
+      expect(apiKeys.size).toBe(apiKeysCountBeforeTicket);
+    } finally {
+      if (prevExeDir === undefined) delete process.env.IMCODES_NODE_EXE_DIR;
+      else process.env.IMCODES_NODE_EXE_DIR = prevExeDir;
+      if (prevAppVersion === undefined) delete process.env.APP_VERSION;
+      else process.env.APP_VERSION = prevAppVersion;
+      rmSync(artifactDir, { recursive: true, force: true });
+    }
 
     // 5. Ephemeral bind token fails closed on non-bind routes
     for (const [path, init] of [
@@ -1547,5 +1643,93 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
       body: JSON.stringify({ serverName: 'disabled' }),
     });
     expect(disabledRes.status).toBe(403);
+  });
+
+  it('enforces exact <=600s TTL (including same-second sva bump), rejects at now >= exp, and rejects mid-request sva bump', async () => {
+    const { db, users } = makeTestDb();
+    const env = makeEnv(db);
+    const app = buildApp(env);
+
+    vi.useFakeTimers();
+    try {
+      const baseNowMs = 1_750_000_000_123;
+      vi.setSystemTime(baseNowMs);
+      const bumpedSva = baseNowMs + 377; // same second as baseNowMs!
+      users.set('u-ttl', {
+        id: 'u-ttl',
+        username: 'bob',
+        display_name: 'Bob',
+        status: 'active',
+        role: 'owner',
+        password_must_change: false,
+        sessions_valid_after: bumpedSva,
+        push_notification_types: null,
+        push_enabled_server_ids: null,
+        badge_count: 0,
+        created_at: baseNowMs,
+      });
+
+      const loginJwt = signJwt(
+        { sub: 'u-ttl', role: 'owner', type: 'web', iat: Math.ceil(bumpedSva / 1000) },
+        env.JWT_SIGNING_KEY,
+        3600,
+      );
+      const mintRes = await app.request(EPHEMERAL_BIND_TOKEN_ROUTE, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${loginJwt}` },
+      });
+      expect(mintRes.status).toBe(201);
+      const { token, expiresAt } = await mintRes.json() as { token: string; expiresAt: number };
+      expect(expiresAt - baseNowMs).toBeLessThanOrEqual(EPHEMERAL_BIND_TOKEN_TTL_SECONDS * 1000);
+      expect(expiresAt - baseNowMs).toBeGreaterThan(EPHEMERAL_BIND_TOKEN_TTL_SECONDS * 1000 - 1000);
+
+      // Accepted at exp - 1ms
+      vi.setSystemTime(expiresAt - 1);
+      const beforeExpRes = await app.request('/api/auth/user/me', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(beforeExpRes.status).toBe(200);
+
+      // Rejected at exact exp AND exp + 1ms
+      vi.setSystemTime(expiresAt);
+      const atExpRes = await app.request('/api/auth/user/me', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(atExpRes.status).toBe(401);
+
+      vi.setSystemTime(expiresAt + 1);
+      const afterExpRes = await app.request('/api/auth/user/me', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(afterExpRes.status).toBe(401);
+
+      // Mid-request TOCTOU race: sessions_valid_after bumped between middleware auth and route loadUserAccess -> 403
+      vi.setSystemTime(baseNowMs + 5_000);
+      let userAccessReads = 0;
+      const origQueryOne = db.queryOne.bind(db);
+      vi.spyOn(db, 'queryOne').mockImplementation(async (sql: string, params?: unknown[]) => {
+        const result = await origQueryOne(sql, params);
+        if (isUserAccessQuery(sql) && params?.[0] === 'u-ttl') {
+          userAccessReads += 1;
+          if (userAccessReads === 1) {
+            // Bump user's sessions_valid_after right after middleware auth succeeds
+            users.get('u-ttl')!.sessions_valid_after = nextSessionValidAfter(bumpedSva, Date.now());
+          }
+        }
+        return result;
+      });
+      const raceJwt = signJwt(
+        { sub: 'u-ttl', role: 'owner', type: 'web', iat: Math.ceil(bumpedSva / 1000) },
+        env.JWT_SIGNING_KEY,
+        3600,
+      );
+      const raceRes = await app.request(EPHEMERAL_BIND_TOKEN_ROUTE, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${raceJwt}` },
+      });
+      expect(raceRes.status).toBe(403);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

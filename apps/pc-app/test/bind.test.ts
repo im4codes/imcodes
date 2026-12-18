@@ -744,14 +744,27 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       expect(calls).toHaveLength(1);
     }
 
-    // Case 4: CLI timeout -> NO DELETE (retain key!)
+    // Case 4: CLI timeout WITH resolvable manualCommand -> NO DELETE (retain key for manual recovery!)
     {
       const shownBoxes: BindMessageBoxOptions[] = [];
       const calls: Array<{ method: string; url: string }> = [];
-      const coord = createCoord({
-        shownBoxes,
+      const coord = new BindCoordinator({
+        platform: 'darwin',
+        imcodesHome,
+        resourcesPath,
+        plistPath,
+        imcodesBinPath: '/mock/bin/imcodes',
         env: { PATH: '' },
-        fetchImpl: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+        hostname: () => 'host-err',
+        getCurrentTrustedOrigin: () => 'https://err.im.codes',
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async (box) => {
+          shownBoxes.push(box);
+          return { response: 0 };
+        },
+        showNotification: () => {},
+        probeSystemTmux: () => true,
+        fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
           calls.push({ method: init?.method ?? 'GET', url });
           return new Response(JSON.stringify({ id: 'key_timeout', apiKey: 'deck_t1' }), { status: 201 });
         }),
@@ -766,18 +779,32 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const out = await coord.maybeBind('https://err.im.codes', cookies);
       expect(out.status).toBe('failed');
       expect(out.error?.kind).toBe('cli_failed_uncertain');
-      expect(calls).toHaveLength(1); // No DELETE!
+      expect(calls).toHaveLength(1); // Retained because manualCommand is available!
       expect(shownBoxes[0]?.title).toContain('Uncertain');
+      expect(shownBoxes[0]?.detail).toContain('Manual command');
     }
 
-    // Case 5: CLI non-0 exit AFTER server.json appeared -> NO DELETE (retain key!)
+    // Case 5: CLI non-0 exit AFTER server.json appeared WITH resolvable manualCommand -> NO DELETE (retain key!)
     {
       const shownBoxes: BindMessageBoxOptions[] = [];
       const calls: Array<{ method: string; url: string }> = [];
-      const coord = createCoord({
-        shownBoxes,
+      const coord = new BindCoordinator({
+        platform: 'darwin',
+        imcodesHome,
+        resourcesPath,
+        plistPath,
+        imcodesBinPath: '/mock/bin/imcodes',
         env: { PATH: '' },
-        fetchImpl: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+        hostname: () => 'host-err',
+        getCurrentTrustedOrigin: () => 'https://err.im.codes',
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async (box) => {
+          shownBoxes.push(box);
+          return { response: 0 };
+        },
+        showNotification: () => {},
+        probeSystemTmux: () => true,
+        fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
           calls.push({ method: init?.method ?? 'GET', url });
           return new Response(JSON.stringify({ id: 'key_present', apiKey: 'deck_p1' }), { status: 201 });
         }),
@@ -798,11 +825,11 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const out = await coord.maybeBind('https://err.im.codes', cookies);
       expect(out.status).toBe('failed');
       expect(out.error?.kind).toBe('cli_failed_uncertain');
-      expect(calls).toHaveLength(1); // No DELETE!
+      expect(calls).toHaveLength(1); // Retained because manualCommand is available!
       expect(shownBoxes[0]?.detail).toContain('launchctl load failed');
     }
 
-    // Case 6: CLI spawn error (e.g. ENOENT, status null, error set) -> NO DELETE (retain key as uncertain!)
+    // Case 6: Confirmed pre-launch CLI spawn error (ENOENT) without manualCommand when user closes dialog -> revokes key on exit!
     rmSync(path.join(imcodesHome, 'server.json'), { force: true });
     {
       const shownBoxes: BindMessageBoxOptions[] = [];
@@ -818,22 +845,26 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
           status: null,
           signal: null,
           timedOut: false,
+          spawned: false,
           stdout: '',
           stderr: '',
-          error: new Error('spawn ENOENT'),
+          error: Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }),
         }),
       });
       const out = await coord.maybeBind('https://err.im.codes', cookies);
       expect(out.status).toBe('failed');
       expect(out.error?.kind).toBe('cli_failed_uncertain');
-      expect(calls).toHaveLength(1); // POST only — DELETE must NOT be called!
+      expect(calls).toEqual([
+        { method: 'POST', url: 'https://err.im.codes/api/auth/user/me/keys' },
+        { method: 'DELETE', url: 'https://err.im.codes/api/auth/user/me/keys/key_enoent' },
+      ]);
       expect(shownBoxes[0]?.title).toContain('Uncertain');
       expect(shownBoxes[0]?.detail).toContain('spawn ENOENT');
       expect(shownBoxes[0]?.detail).not.toContain('<api-key>');
       expect(shownBoxes[0]?.detail).toContain('Retry Bind');
     }
 
-    // Case 7: CLI returns status null without error -> NO DELETE (retain key as uncertain!)
+    // Case 7: Non-reusable status null without manualCommand -> revokes owned minted key so nothing is leaked!
     {
       const shownBoxes: BindMessageBoxOptions[] = [];
       const calls: Array<{ method: string; url: string }> = [];
@@ -855,7 +886,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       const out = await coord.maybeBind('https://err.im.codes', cookies);
       expect(out.status).toBe('failed');
       expect(out.error?.kind).toBe('cli_failed_uncertain');
-      expect(calls).toHaveLength(1);
+      expect(calls).toEqual([
+        { method: 'POST', url: 'https://err.im.codes/api/auth/user/me/keys' },
+        { method: 'DELETE', url: 'https://err.im.codes/api/auth/user/me/keys/key_null_status' },
+      ]);
     }
   });
 
@@ -3160,14 +3194,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         expect(promptSpy).not.toHaveBeenCalled();
         expect(boxSpy).not.toHaveBeenCalled();
         expect(coord.isInFlight('https://app.im.codes')).toBe(false);
-        if (reason === 'dispose') {
-          expect(fetchCalls).toEqual([{ method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' }]);
-        } else {
-          expect(fetchCalls).toEqual([
-            { method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' },
-            { method: 'DELETE', url: 'https://app.im.codes/api/auth/user/me/keys/k_mint_abort' },
-          ]);
-        }
+        expect(fetchCalls).toEqual([
+          { method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' },
+          { method: 'DELETE', url: 'https://app.im.codes/api/auth/user/me/keys/k_mint_abort' },
+        ]);
       }
 
       // 3c) Origin switch during EACCES retry backoff sleep stops subsequent spawn retries
@@ -3416,12 +3446,13 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         expect(out).toEqual({ status: 'bound' });
         expect(fetchCalls).toEqual([
           { method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' },
+          { method: 'DELETE', url: 'https://app.im.codes/api/auth/user/me/keys/k_unk_1' },
           { method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' },
-          { method: 'DELETE', url: 'https://app.im.codes/api/auth/user/me/keys/k_unk_2' },
+          { method: 'DELETE', url: 'https://app.im.codes/api/auth/user/me/keys/k_unk_3' },
         ]);
         expect(cliKeys).toEqual([
           'https://app.im.codes/bind/deck_unk_1',
-          'https://app.im.codes/bind/deck_unk_2',
+          'https://app.im.codes/bind/deck_unk_3',
         ]);
       }
 
@@ -4608,6 +4639,333 @@ setInterval(() => {}, 1000);
         { method: 'GET', url: SHARED_USER_API_KEYS_ROUTE },
         { method: 'GET', url: `${SHARED_USER_API_KEYS_ROUTE}/k-host-bind/bind-credential` },
       ]);
+    }
+  });
+
+  it('tries remaining active bind_only candidates on 403/404/410 and fails closed without minting on transient/malformed lookup errors', async () => {
+    const origin = 'https://legacy-multi.im.codes';
+    const cookies = createFakeCookies({
+      [origin]: [
+        { name: COOKIE_SESSION, value: 'jwt-multi-1' },
+        { name: COOKIE_CSRF, value: 'csrf-multi-1' },
+      ],
+    });
+
+    // 1. Preferred candidate returns 404 -> falls through to second active candidate without calling POST /keys.
+    {
+      const fetchCalls: Array<{ method: string; url: string }> = [];
+      const cliArgs: string[][] = [];
+      const coord = new BindCoordinator({
+        platform: 'linux',
+        imcodesHome: path.join(tempRoot, 'home-multi-candidate-reuse'),
+        resourcesPath,
+        plistPath,
+        hostname: () => 'box-a',
+        getCurrentTrustedOrigin: () => origin,
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async () => ({ response: 0 }),
+        showNotification: () => {},
+        probeSystemTmux: () => true,
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          const pathname = new URL(String(input)).pathname;
+          fetchCalls.push({ method, url: pathname });
+          if (pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE) return new Response(null, { status: 404 });
+          if (pathname === SHARED_USER_API_KEYS_ROUTE && method === 'GET') {
+            return Response.json({
+              keys: [
+                { id: 'k-second', label: 'web-key', revokedAt: null, scope: 'bind_only', canCopyBindCommand: true },
+                { id: 'k-pref', label: 'PC App · box-a', revokedAt: null, scope: 'bind_only', canCopyBindCommand: true },
+              ],
+            });
+          }
+          if (pathname === `${SHARED_USER_API_KEYS_ROUTE}/k-pref/bind-credential`) {
+            return new Response(null, { status: 404 });
+          }
+          if (pathname === `${SHARED_USER_API_KEYS_ROUTE}/k-second/bind-credential`) {
+            return Response.json({ id: 'k-second', apiKey: 'deck_second_candidate' });
+          }
+          throw new Error(`Unexpected ${method} ${pathname}`);
+        }) as typeof globalThis.fetch,
+        runCli: async (_cmd, args) => {
+          cliArgs.push([...args]);
+          return { status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' };
+        },
+      });
+      expect(await coord.maybeBind(origin, cookies)).toEqual({ status: 'bound' });
+      expect(cliArgs[0]).toEqual(['bind', `${origin}/bind/deck_second_candidate`, 'box-a', '--skip-controlled-node']);
+      expect(fetchCalls).toEqual([
+        { method: 'POST', url: SHARED_EPHEMERAL_BIND_TOKEN_ROUTE },
+        { method: 'GET', url: SHARED_USER_API_KEYS_ROUTE },
+        { method: 'GET', url: `${SHARED_USER_API_KEYS_ROUTE}/k-pref/bind-credential` },
+        { method: 'GET', url: `${SHARED_USER_API_KEYS_ROUTE}/k-second/bind-credential` },
+      ]);
+    }
+
+    // 2. Transient 5xx / 429 / malformed JSON at ephemeral, keys-list, or bind-credential NEVER falls back to POST /keys.
+    for (const scenario of [
+      {
+        name: 'ephemeral-503',
+        handle: (pathname: string) =>
+          pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE ? new Response(null, { status: 503 }) : null,
+      },
+      {
+        name: 'keys-503',
+        handle: (pathname: string, method: string) =>
+          pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE
+            ? new Response(null, { status: 404 })
+            : pathname === SHARED_USER_API_KEYS_ROUTE && method === 'GET'
+              ? new Response(null, { status: 503 })
+              : null,
+      },
+      {
+        name: 'keys-bad-json',
+        handle: (pathname: string, method: string) =>
+          pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE
+            ? new Response(null, { status: 404 })
+            : pathname === SHARED_USER_API_KEYS_ROUTE && method === 'GET'
+              ? new Response('not-json', { status: 200 })
+              : null,
+      },
+      {
+        name: 'credential-502',
+        handle: (pathname: string, method: string) =>
+          pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE
+            ? new Response(null, { status: 404 })
+            : pathname === SHARED_USER_API_KEYS_ROUTE && method === 'GET'
+              ? Response.json({
+                  keys: [{ id: 'k-1', label: 'web', revokedAt: null, scope: 'bind_only', canCopyBindCommand: true }],
+                })
+              : pathname === `${SHARED_USER_API_KEYS_ROUTE}/k-1/bind-credential`
+                ? new Response(null, { status: 502 })
+                : null,
+      },
+      {
+        name: 'credential-malformed-200',
+        handle: (pathname: string, method: string) =>
+          pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE
+            ? new Response(null, { status: 404 })
+            : pathname === SHARED_USER_API_KEYS_ROUTE && method === 'GET'
+              ? Response.json({
+                  keys: [{ id: 'k-1', label: 'web', revokedAt: null, scope: 'bind_only', canCopyBindCommand: true }],
+                })
+              : pathname === `${SHARED_USER_API_KEYS_ROUTE}/k-1/bind-credential`
+                ? Response.json({ apiKey: '' })
+                : null,
+      },
+    ]) {
+      const shownBoxes: BindMessageBoxOptions[] = [];
+      const postCalls: string[] = [];
+      const coord = new BindCoordinator({
+        platform: 'linux',
+        imcodesHome: path.join(tempRoot, `home-fail-closed-${scenario.name}`),
+        resourcesPath,
+        plistPath,
+        hostname: () => 'box-fail-closed',
+        getCurrentTrustedOrigin: () => origin,
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async (box) => {
+          shownBoxes.push(box);
+          return { response: 0 };
+        },
+        showNotification: () => {},
+        probeSystemTmux: () => true,
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          const pathname = new URL(String(input)).pathname;
+          if (pathname === SHARED_USER_API_KEYS_ROUTE && method === 'POST') {
+            postCalls.push(pathname);
+          }
+          return scenario.handle(pathname, method) ?? new Response(null, { status: 500 });
+        }) as typeof globalThis.fetch,
+      });
+      const out = await coord.maybeBind(origin, cookies);
+      expect(out.status, scenario.name).toBe('failed');
+      expect(out.error?.kind, scenario.name).toBe('mint_key_unknown');
+      expect(postCalls, `${scenario.name} must not POST /keys`).toEqual([]);
+      expect(shownBoxes[0]?.message, scenario.name).toContain('no new API key was created');
+      expect(shownBoxes[0]?.detail, scenario.name).not.toContain('check your API keys');
+    }
+  });
+
+  it('prevents minting on mid-reuse cancellation, revokes owned keys if callbacks throw or manualCommand is missing, and omits minted-key copy on ephemeral/reused errors', async () => {
+    const origin = 'https://cleanup.im.codes';
+    const cookies = createFakeCookies({
+      [origin]: [
+        { name: COOKIE_SESSION, value: 'jwt-cleanup-1' },
+        { name: COOKIE_CSRF, value: 'csrf-cleanup-1' },
+      ],
+    });
+
+    // 1. Mid-credential cancellation stops before POST /keys when all candidates return 404 or session drops in-flight.
+    {
+      let credStarted!: () => void;
+      const credStartedPromise = new Promise<void>((r) => {
+        credStarted = r;
+      });
+      let resolveCred!: (res: Response) => void;
+      const postCalls: string[] = [];
+      const coord = new BindCoordinator({
+        platform: 'linux',
+        imcodesHome: path.join(tempRoot, 'home-mid-reuse-cancel'),
+        resourcesPath,
+        plistPath,
+        hostname: () => 'box-cancel',
+        getCurrentTrustedOrigin: () => origin,
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async () => ({ response: 0 }),
+        showNotification: () => {},
+        probeSystemTmux: () => true,
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          const pathname = new URL(String(input)).pathname;
+          if (pathname === SHARED_USER_API_KEYS_ROUTE && method === 'POST') {
+            postCalls.push(pathname);
+            return Response.json({ id: 'should-never-mint', apiKey: 'deck_never' }, { status: 201 });
+          }
+          if (pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE) return new Response(null, { status: 404 });
+          if (pathname === SHARED_USER_API_KEYS_ROUTE && method === 'GET') {
+            return Response.json({
+              keys: [{ id: 'k-race', label: 'web', revokedAt: null, scope: 'bind_only', canCopyBindCommand: true }],
+            });
+          }
+          if (pathname === `${SHARED_USER_API_KEYS_ROUTE}/k-race/bind-credential`) {
+            credStarted();
+            return await new Promise<Response>((r) => {
+              resolveCred = r;
+            });
+          }
+          return new Response(null, { status: 404 });
+        }) as typeof globalThis.fetch,
+      });
+
+      const pending = coord.maybeBind(origin, cookies);
+      await credStartedPromise;
+      coord.clearAskedState(origin);
+      resolveCred(new Response(null, { status: 404 }));
+      const out = await pending;
+      expect(out.status).toBe('failed');
+      expect(postCalls).toEqual([]);
+    }
+
+    // 2. Callback error on status === 0 still awaits bounded DELETE of the legacy owned minted key.
+    {
+      const calls: Array<{ method: string; url: string }> = [];
+      const homeCallbackErr = path.join(tempRoot, 'home-callback-throws');
+      mkdirSync(homeCallbackErr, { recursive: true });
+      const coord = new BindCoordinator({
+        platform: 'linux',
+        imcodesHome: homeCallbackErr,
+        resourcesPath,
+        plistPath,
+        hostname: () => 'box-cb-err',
+        getCurrentTrustedOrigin: () => origin,
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async () => ({ response: 0 }),
+        showNotification: () => {
+          throw new Error('notification toast failed');
+        },
+        onStateChanged: () => {
+          // ensure notification path still gets reached or callback error doesn't skip finally DELETE
+        },
+        probeSystemTmux: () => true,
+        fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          calls.push({ method, url: new URL(url).pathname });
+          if (method === 'POST') {
+            return Response.json({ id: 'k_cb_err', apiKey: 'deck_cb_err' }, { status: 201 });
+          }
+          return new Response('{}', { status: 200 });
+        }),
+        runCli: async () => ({ status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' }),
+      });
+
+      const out = await coord.maybeBind(origin, cookies);
+      expect(out.status).toBe('failed'); // showNotification throw bubbles out after finally revokes k_cb_err!
+      expect(calls).toEqual([
+        { method: 'POST', url: SHARED_USER_API_KEYS_ROUTE },
+        { method: 'DELETE', url: `${SHARED_USER_API_KEYS_ROUTE}/k_cb_err` },
+      ]);
+    }
+
+    // 3. Unreusable cli_failed_uncertain (timeout) with no resolvable manualCommand revokes owned minted key AND reports no-new-key copy.
+    {
+      const shownBoxes: BindMessageBoxOptions[] = [];
+      const calls: Array<{ method: string; url: string }> = [];
+      const coord = new BindCoordinator({
+        platform: 'linux',
+        imcodesHome: path.join(tempRoot, 'home-no-manual-cmd'),
+        resourcesPath: path.join(tempRoot, 'missing-resources'),
+        plistPath,
+        env: { PATH: '' },
+        hostname: () => 'box-no-cmd',
+        getCurrentTrustedOrigin: () => origin,
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async (box) => {
+          shownBoxes.push(box);
+          return { response: 0 };
+        },
+        showNotification: () => {},
+        probeSystemTmux: () => true,
+        fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          calls.push({ method, url: new URL(url).pathname });
+          if (method === 'POST') {
+            return Response.json({ id: 'k_no_manual', apiKey: 'deck_no_manual' }, { status: 201 });
+          }
+          return new Response('{}', { status: 200 });
+        }),
+        runCli: async () => ({ status: null, signal: 'SIGTERM', timedOut: true, stdout: '', stderr: 'timed out' }),
+      });
+
+      const out = await coord.maybeBind(origin, cookies);
+      expect(out.status).toBe('failed');
+      expect(out.error?.kind).toBe('cli_failed_uncertain');
+      expect(out.error?.manualCommand).toBeUndefined();
+      expect(calls).toEqual([
+        { method: 'POST', url: SHARED_USER_API_KEYS_ROUTE },
+        { method: 'DELETE', url: `${SHARED_USER_API_KEYS_ROUTE}/k_no_manual` },
+      ]);
+      expect(shownBoxes[0]?.message).toContain('no new API key was created');
+      expect(shownBoxes[0]?.detail).not.toContain('revoke unused keys');
+    }
+
+    // 4. Ephemeral bind cli_failed_uncertain never emits DELETE and never claims a minted API key was kept.
+    {
+      const shownBoxes: BindMessageBoxOptions[] = [];
+      const calls: Array<{ method: string; url: string }> = [];
+      const coord = new BindCoordinator({
+        platform: 'linux',
+        imcodesHome: path.join(tempRoot, 'home-ephemeral-uncertain'),
+        resourcesPath,
+        plistPath,
+        hostname: () => 'box-ephemeral-uncertain',
+        getCurrentTrustedOrigin: () => origin,
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async (box) => {
+          shownBoxes.push(box);
+          return { response: 0 };
+        },
+        showNotification: () => {},
+        probeSystemTmux: () => true,
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          const pathname = new URL(String(input)).pathname;
+          calls.push({ method, url: pathname });
+          if (pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE && method === 'POST') {
+            return Response.json({ token: 'eyJephemeral_uncertain', expiresAt: Date.now() + 600_000 });
+          }
+          throw new Error(`Unexpected ${method} ${pathname}`);
+        }) as typeof globalThis.fetch,
+        runCli: async () => ({ status: null, signal: 'SIGTERM', timedOut: true, stdout: '', stderr: 'timed out' }),
+      });
+
+      const out = await coord.maybeBind(origin, cookies);
+      expect(out.status).toBe('failed');
+      expect(out.error?.kind).toBe('cli_failed_uncertain');
+      expect(calls).toEqual([{ method: 'POST', url: SHARED_EPHEMERAL_BIND_TOKEN_ROUTE }]);
+      expect(shownBoxes[0]?.message).toContain('no new API key was created');
+      expect(shownBoxes[0]?.detail).not.toContain('revoke unused keys');
     }
   });
 });

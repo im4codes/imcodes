@@ -89,11 +89,19 @@ export class BindError extends Error {
   readonly keyId?: string;
   readonly manualCommand?: string;
   readonly stderr?: string;
+  readonly retainedOwnedKey?: boolean;
+  readonly noNewKeyCreated?: boolean;
 
   constructor(
     kind: BindErrorKind,
     message: string,
-    extra?: { keyId?: string; manualCommand?: string; stderr?: string },
+    extra?: {
+      keyId?: string;
+      manualCommand?: string;
+      stderr?: string;
+      retainedOwnedKey?: boolean;
+      noNewKeyCreated?: boolean;
+    },
   ) {
     super(message);
     this.name = 'BindError';
@@ -101,6 +109,8 @@ export class BindError extends Error {
     this.keyId = extra?.keyId;
     this.manualCommand = extra?.manualCommand;
     this.stderr = extra?.stderr;
+    this.retainedOwnedKey = extra?.retainedOwnedKey;
+    this.noNewKeyCreated = extra?.noNewKeyCreated;
   }
 }
 
@@ -1270,11 +1280,19 @@ export class BindCoordinator {
         origin: string;
         epoch: number;
         sessionValue: string;
+        csrfValue: string;
         credential: BindCredential;
       } | null = null;
+      const revokeOwnedReusableKey = async (target: typeof reusableKey): Promise<void> => {
+        if (target && target.credential.ownsKeyRow && target.credential.keyId) {
+          await this.revokeMintedKey(origin, target.sessionValue, target.csrfValue, target.credential.keyId);
+        }
+      };
       while (true) {
         const epochAtAttempt = this.clearEpochs.get(origin) ?? 0;
         if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+          await revokeOwnedReusableKey(reusableKey);
+          reusableKey = null;
           outcome = { status: 'failed' };
           return outcome;
         }
@@ -1289,6 +1307,8 @@ export class BindCoordinator {
                 defaultId: 0,
               });
             }
+            await revokeOwnedReusableKey(reusableKey);
+            reusableKey = null;
             outcome = { status: 'no_cookie' };
             return outcome;
           }
@@ -1305,6 +1325,8 @@ export class BindCoordinator {
                 defaultId: 0,
               });
             }
+            await revokeOwnedReusableKey(reusableKey);
+            reusableKey = null;
             outcome = { status: 'no_cookie' };
             return outcome;
           }
@@ -1315,6 +1337,7 @@ export class BindCoordinator {
             this.askedThisLogin.delete(origin);
             this.clearPersistedKeptBinding(targetOrigin);
             if (boundAttemptSessionValue !== null) {
+              await revokeOwnedReusableKey(reusableKey);
               reusableKey = null;
               confirmedReplace = false;
               retrying = false;
@@ -1342,11 +1365,15 @@ export class BindCoordinator {
                 defaultId: 0,
               });
             }
+            await revokeOwnedReusableKey(reusableKey);
+            reusableKey = null;
             outcome = { status: 'no_csrf_cookie' };
             return outcome;
           }
 
           if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+            await revokeOwnedReusableKey(reusableKey);
+            reusableKey = null;
             outcome = { status: 'failed' };
             return outcome;
           }
@@ -1359,6 +1386,8 @@ export class BindCoordinator {
           if (existing && !confirmedReplace) {
             const existingOrigin = tryNormalizeServerOrigin(existing.workerUrl);
             if (!manualFlow && !retrying && existingOrigin !== null && existingOrigin === targetOrigin) {
+              await revokeOwnedReusableKey(reusableKey);
+              reusableKey = null;
               outcome = { status: 'kept_existing' };
               return outcome;
             }
@@ -1368,6 +1397,8 @@ export class BindCoordinator {
               !retrying &&
               (this.askedThisLogin.has(origin) || this.hasPersistedKeptBinding(existingKey, targetOrigin))
             ) {
+              await revokeOwnedReusableKey(reusableKey);
+              reusableKey = null;
               outcome = { status: 'already_asked' };
               return outcome;
             }
@@ -1381,10 +1412,14 @@ export class BindCoordinator {
               }
             }
             if (!replace) {
+              await revokeOwnedReusableKey(reusableKey);
+              reusableKey = null;
               outcome = { status: 'kept_existing' };
               return outcome;
             }
             if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+              await revokeOwnedReusableKey(reusableKey);
+              reusableKey = null;
               outcome = { status: 'failed' };
               return outcome;
             }
@@ -1392,6 +1427,8 @@ export class BindCoordinator {
           }
 
           if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+            await revokeOwnedReusableKey(reusableKey);
+            reusableKey = null;
             outcome = { status: 'failed' };
             return outcome;
           }
@@ -1404,6 +1441,9 @@ export class BindCoordinator {
             isReusableCredentialValid(reusableKey.credential)
               ? reusableKey.credential
               : null;
+          if (!reusableForAttempt && reusableKey) {
+            await revokeOwnedReusableKey(reusableKey);
+          }
           reusableKey = null;
 
           const bindResult = await this.performBindInternal(
@@ -1419,16 +1459,19 @@ export class BindCoordinator {
             return outcome;
           }
           if (bindResult.reusableKey) {
-            if (!this.isSessionStillActive(origin, epochAtAttempt)) {
-              outcome = { status: 'failed', error: bindResult.error };
-              return outcome;
-            }
-            reusableKey = {
+            const nextReusable = {
               origin: targetOrigin,
               epoch: epochAtAttempt,
               sessionValue: authoritative.value,
+              csrfValue: authoritativeCsrf.value,
               credential: bindResult.reusableKey,
             };
+            if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+              await revokeOwnedReusableKey(nextReusable);
+              outcome = { status: 'failed', error: bindResult.error };
+              return outcome;
+            }
+            reusableKey = nextReusable;
             throw bindResult.error;
           }
           this.clearPersistedKeptBinding(targetOrigin);
@@ -1440,6 +1483,8 @@ export class BindCoordinator {
               ? err
               : new BindError('cli_failed_uncertain', err instanceof Error ? err.message : String(err));
           if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+            await revokeOwnedReusableKey(reusableKey);
+            reusableKey = null;
             outcome = { status: 'failed', error: bindErr };
             return outcome;
           }
@@ -1448,6 +1493,10 @@ export class BindCoordinator {
             retrying = true;
             continue;
           }
+          if (!this.isSessionStillActive(origin, epochAtAttempt) || !bindErr.manualCommand) {
+            await revokeOwnedReusableKey(reusableKey);
+          }
+          reusableKey = null;
           outcome = { status: 'failed', error: bindErr };
           return outcome;
         }
@@ -1535,11 +1584,15 @@ export class BindCoordinator {
     }
 
     const credential =
-      reusableKey ?? (await this.acquireBindCredential(origin, sessionValue, csrfValue, host));
+      reusableKey ??
+      (await this.acquireBindCredential(origin, sessionValue, csrfValue, host, ensureSessionReady));
+    if (!credential) {
+      return { aborted: true };
+    }
     const apiKey = credential.secret;
     const keyId = credential.keyId;
     if (!(await ensureSessionReady())) {
-      if (credential.ownsKeyRow && keyId && !this.disposed) {
+      if (credential.ownsKeyRow && keyId) {
         await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
       }
       return { aborted: true };
@@ -1569,28 +1622,31 @@ export class BindCoordinator {
       },
     );
     if (result.abortedBeforeLaunch) {
-      if (credential.ownsKeyRow && keyId && !this.disposed) {
+      if (credential.ownsKeyRow && keyId) {
         await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
       }
       return { aborted: true };
     }
 
     if (result.status === 0 && !result.timedOut && !result.signal && !result.error) {
-      const updated = readServerJsonOrNull(this.imcodesHome, {
-        existsSync: this.checkExists,
-        readFileSync: this.readFile,
-      });
-      const serverName = updated?.serverName ?? host;
-      this.deps.onStateChanged?.();
-      if (!this.disposed && (!isActive || isActive())) {
-        this.deps.showNotification({
-          title: tPcApp(this.locale, 'bind.success.title'),
-          body: tPcApp(this.locale, 'bind.success.body', { serverName }),
+      try {
+        const updated = readServerJsonOrNull(this.imcodesHome, {
+          existsSync: this.checkExists,
+          readFileSync: this.readFile,
         });
-      }
-      // On legacy servers where a one-time bind_only key was minted, await bounded cleanup after notifying.
-      if (credential.ownsKeyRow && keyId) {
-        await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
+        const serverName = updated?.serverName ?? host;
+        this.deps.onStateChanged?.();
+        if (!this.disposed && (!isActive || isActive())) {
+          this.deps.showNotification({
+            title: tPcApp(this.locale, 'bind.success.title'),
+            body: tPcApp(this.locale, 'bind.success.body', { serverName }),
+          });
+        }
+      } finally {
+        // On legacy servers where a one-time bind_only key was minted, await bounded cleanup after notifying.
+        if (credential.ownsKeyRow && keyId) {
+          await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
+        }
       }
       return {};
     }
@@ -1643,11 +1699,28 @@ export class BindCoordinator {
       apiKey,
       host,
     });
+    const sessionActiveAtEnd = isActive ? isActive() : !this.disposed;
+    const shouldRevokeUnreusableOwnedKey =
+      credential.ownsKeyRow &&
+      Boolean(keyId) &&
+      !preLaunchNotStarted &&
+      (!manualCommand || !sessionActiveAtEnd);
+    if (shouldRevokeUnreusableOwnedKey && keyId) {
+      await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
+    }
+    const retainedOwnedKey =
+      credential.ownsKeyRow && (preLaunchNotStarted || (Boolean(manualCommand) && sessionActiveAtEnd));
 
     const bindError = new BindError(
       'cli_failed_uncertain',
       stderrText ? `${uncertainReason}: ${stderrText}` : uncertainReason,
-      { ...(keyId ? { keyId } : {}), ...(manualCommand ? { manualCommand } : {}), stderr: stderrText },
+      {
+        ...(keyId ? { keyId } : {}),
+        ...(manualCommand ? { manualCommand } : {}),
+        stderr: stderrText,
+        retainedOwnedKey,
+        noNewKeyCreated: !credential.ownsKeyRow || shouldRevokeUnreusableOwnedKey,
+      },
     );
 
     if (preLaunchNotStarted) {
@@ -1661,16 +1734,39 @@ export class BindCoordinator {
     sessionValue: string,
     csrfValue: string,
     host: string,
-  ): Promise<BindCredential> {
+    ensureSessionReady: () => Promise<boolean>,
+  ): Promise<BindCredential | null> {
+    if (!(await ensureSessionReady())) {
+      return null;
+    }
     const ephemeral = await this.tryMintEphemeralBindToken(origin, sessionValue, csrfValue);
     if (ephemeral) {
       return ephemeral;
     }
-    const reused = await this.tryReuseExistingBindKey(origin, sessionValue, csrfValue, host);
-    if (reused) {
-      return reused;
+    if (!(await ensureSessionReady())) {
+      return null;
+    }
+    const reused = await this.tryReuseExistingBindKey(
+      origin,
+      sessionValue,
+      csrfValue,
+      host,
+      ensureSessionReady,
+    );
+    if (reused.status === 'aborted') {
+      return null;
+    }
+    if (reused.status === 'credential') {
+      return reused.credential;
+    }
+    if (!(await ensureSessionReady())) {
+      return null;
     }
     const minted = await this.mintBindKey(origin, sessionValue, csrfValue, host);
+    if (!(await ensureSessionReady())) {
+      await this.revokeMintedKey(origin, sessionValue, csrfValue, minted.id);
+      return null;
+    }
     return { secret: minted.apiKey, keyId: minted.id, ownsKeyRow: true };
   }
 
@@ -1700,6 +1796,7 @@ export class BindCoordinator {
       throw new BindError(
         'mint_key_unknown',
         err instanceof Error ? err.message : String(err),
+        { noNewKeyCreated: true },
       );
     } finally {
       clearTimeout(timer);
@@ -1707,6 +1804,14 @@ export class BindCoordinator {
 
     if (response.status === 404 || response.status === 405 || response.status === 501) {
       return null;
+    }
+
+    if (response.status === 429 || response.status >= 500) {
+      throw new BindError(
+        'mint_key_unknown',
+        `Ephemeral bind token unavailable with HTTP ${response.status}`,
+        { noNewKeyCreated: true },
+      );
     }
 
     if (response.status !== 200 && response.status !== 201) {
@@ -1728,6 +1833,7 @@ export class BindCoordinator {
       throw new BindError(
         'mint_key_unknown',
         'Unexpected response shape from ephemeral bind token endpoint',
+        { noNewKeyCreated: true },
       );
     }
 
@@ -1745,7 +1851,12 @@ export class BindCoordinator {
     sessionValue: string,
     csrfValue: string,
     host: string,
-  ): Promise<BindCredential | null> {
+    ensureSessionReady: () => Promise<boolean>,
+  ): Promise<
+    | { status: 'credential'; credential: BindCredential }
+    | { status: 'no_reusable' }
+    | { status: 'aborted' }
+  > {
     const keysRoute = getUserApiKeysRoute();
     const bindOnlyScope = getApiKeyScopeBindOnly();
     const listController = new AbortController();
@@ -1762,6 +1873,7 @@ export class BindCoordinator {
       throw new BindError(
         'mint_key_unknown',
         err instanceof Error ? err.message : String(err),
+        { noNewKeyCreated: true },
       );
     } finally {
       clearTimeout(listTimer);
@@ -1773,15 +1885,26 @@ export class BindCoordinator {
         `API key listing rejected with HTTP ${listRes.status}`,
       );
     }
+    if (listRes.status === 404 || listRes.status === 405 || listRes.status === 501) {
+      return { status: 'no_reusable' };
+    }
     if (listRes.status !== 200) {
-      return null;
+      throw new BindError(
+        'mint_key_unknown',
+        `API key listing failed with HTTP ${listRes.status}`,
+        { noNewKeyCreated: true },
+      );
     }
 
     const listBody = (await listRes.json().catch(() => null)) as
       | { keys?: unknown }
       | null;
     if (!listBody || !Array.isArray(listBody.keys)) {
-      return null;
+      throw new BindError(
+        'mint_key_unknown',
+        'Unexpected response shape from API key listing endpoint',
+        { noNewKeyCreated: true },
+      );
     }
 
     const now = Date.now();
@@ -1798,52 +1921,80 @@ export class BindCoordinator {
       if (k.scope !== undefined && k.scope !== bindOnlyScope) return false;
       return true;
     });
-    const selected = candidates.find((k) => k.label === preferredLabel) ?? candidates[0];
-    if (!selected) {
-      return null;
-    }
+    const preferred = candidates.find((k) => k.label === preferredLabel);
+    const orderedCandidates = preferred
+      ? [preferred, ...candidates.filter((c) => c !== preferred)]
+      : candidates;
 
-    const credController = new AbortController();
-    const credTimer = setTimeout(() => credController.abort(), this.mintTimeoutMs);
-    let credRes: Response;
-    try {
-      credRes = await this.fetchImpl(
-        `${requestOrigin}${keysRoute}/${encodeURIComponent(selected.id)}/bind-credential`,
-        {
-          method: 'GET',
-          headers,
-          signal: credController.signal,
+    for (const candidate of orderedCandidates) {
+      if (!(await ensureSessionReady())) {
+        return { status: 'aborted' };
+      }
+      const credController = new AbortController();
+      const credTimer = setTimeout(() => credController.abort(), this.mintTimeoutMs);
+      let credRes: Response;
+      try {
+        credRes = await this.fetchImpl(
+          `${requestOrigin}${keysRoute}/${encodeURIComponent(candidate.id)}/bind-credential`,
+          {
+            method: 'GET',
+            headers,
+            signal: credController.signal,
+          },
+        );
+      } catch (err) {
+        throw new BindError(
+          'mint_key_unknown',
+          err instanceof Error ? err.message : String(err),
+          { noNewKeyCreated: true },
+        );
+      } finally {
+        clearTimeout(credTimer);
+      }
+
+      if (credRes.status === 401) {
+        throw new BindError(
+          'mint_key_rejected',
+          `Bind credential fetch rejected with HTTP ${credRes.status}`,
+        );
+      }
+      if (credRes.status === 403 || credRes.status === 404 || credRes.status === 410) {
+        continue;
+      }
+      if (credRes.status !== 200) {
+        throw new BindError(
+          'mint_key_unknown',
+          `Bind credential fetch failed with HTTP ${credRes.status}`,
+          { noNewKeyCreated: true },
+        );
+      }
+      const credBody = (await credRes.json().catch(() => null)) as
+        | { apiKey?: unknown }
+        | null;
+      if (
+        !credBody ||
+        typeof credBody.apiKey !== 'string' ||
+        credBody.apiKey.length === 0 ||
+        /[\s/]/u.test(credBody.apiKey)
+      ) {
+        throw new BindError(
+          'mint_key_unknown',
+          'Unexpected response shape from bind credential endpoint',
+          { noNewKeyCreated: true },
+        );
+      }
+
+      return {
+        status: 'credential',
+        credential: {
+          secret: credBody.apiKey,
+          keyId: candidate.id,
+          ownsKeyRow: false,
         },
-      );
-    } catch (err) {
-      throw new BindError(
-        'mint_key_unknown',
-        err instanceof Error ? err.message : String(err),
-      );
-    } finally {
-      clearTimeout(credTimer);
+      };
     }
 
-    if (credRes.status !== 200) {
-      return null;
-    }
-    const credBody = (await credRes.json().catch(() => null)) as
-      | { apiKey?: unknown }
-      | null;
-    if (
-      !credBody ||
-      typeof credBody.apiKey !== 'string' ||
-      credBody.apiKey.length === 0 ||
-      /[\s/]/u.test(credBody.apiKey)
-    ) {
-      return null;
-    }
-
-    return {
-      secret: credBody.apiKey,
-      keyId: selected.id,
-      ownsKeyRow: false,
-    };
+    return { status: 'no_reusable' };
   }
 
   private async mintBindKey(
@@ -1971,14 +2122,36 @@ export class BindCoordinator {
     if (err.kind === 'mint_key_unknown') {
       severity = 'warning';
       title = tPcApp(this.locale, 'bind.failure.uncertainTitle');
-      message = tPcApp(this.locale, 'bind.failure.mintUnknownMessage');
-      checkNote = tPcApp(this.locale, 'bind.failure.mintUnknownCheck', { origin });
+      message = tPcApp(
+        this.locale,
+        err.noNewKeyCreated
+          ? 'bind.failure.mintUnknownNoNewKeyMessage'
+          : 'bind.failure.mintUnknownMessage',
+      );
+      checkNote = tPcApp(
+        this.locale,
+        err.noNewKeyCreated
+          ? 'bind.failure.mintUnknownCheckNoNewKey'
+          : 'bind.failure.mintUnknownCheck',
+        { origin },
+      );
       errorText = err.message;
     } else if (err.kind === 'cli_failed_uncertain') {
       severity = 'warning';
       title = tPcApp(this.locale, 'bind.failure.uncertainTitle');
-      message = tPcApp(this.locale, 'bind.failure.cliUncertainMessage');
-      checkNote = tPcApp(this.locale, 'bind.failure.cliUncertainCheck', { origin });
+      message = tPcApp(
+        this.locale,
+        err.retainedOwnedKey
+          ? 'bind.failure.cliUncertainMessage'
+          : 'bind.failure.cliUncertainNoNewKeyMessage',
+      );
+      checkNote = tPcApp(
+        this.locale,
+        err.retainedOwnedKey
+          ? 'bind.failure.cliUncertainCheck'
+          : 'bind.failure.cliUncertainCheckOnlineOnly',
+        { origin },
+      );
       errorText = err.stderr || err.message;
     } else {
       severity = 'error';

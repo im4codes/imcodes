@@ -7,7 +7,7 @@ import { scheduleDeviceBindNotification } from '../services/device-bind-notifica
 import { requireAuth } from '../security/authorization.js';
 import { rateLimiter } from '../security/lockout.js';
 import { activeUserExistsSql, alignedSessionIssuedAt, loadUserAccess } from '../security/user-status.js';
-import { isUserStatusActive } from '../../../shared/user-status.js';
+import { isUserStatusActive, USER_STATUS, userStatusDenialCode } from '../../../shared/user-status.js';
 import {
   EPHEMERAL_BIND_TOKEN_SUBROUTE,
   EPHEMERAL_BIND_TOKEN_TTL_SECONDS,
@@ -81,41 +81,58 @@ bindRoutes.post('/confirm', async (c) => {
 });
 
 // POST /api/bind/ephemeral-token — mint short-lived bind credential without writing to api_keys
-bindRoutes.post(EPHEMERAL_BIND_TOKEN_SUBROUTE, requireAuth({ refuseDaemonCredential: true, refuseCompanionCredential: true }), async (c) => {
-  if (!c.env.JWT_SIGNING_KEY) {
-    return c.json({ error: 'server_misconfigured' }, 500);
-  }
-  const userId = c.get('userId' as never) as string;
-  const access = await loadUserAccess(c.env.DB, userId);
-  if (!access || !isUserStatusActive(access.status)) {
-    return c.json({ error: 'unauthorized' }, 401);
-  }
+bindRoutes.post(
+  EPHEMERAL_BIND_TOKEN_SUBROUTE,
+  requireAuth({
+    refuseDaemonCredential: true,
+    refuseCompanionCredential: true,
+    allowedCredentialKinds: ['interactive'],
+  }),
+  async (c) => {
+    if (!c.env.JWT_SIGNING_KEY) {
+      return c.json({ error: 'server_misconfigured' }, 500);
+    }
+    const userId = c.get('userId' as never) as string;
+    const authSva = c.get('authSessionsValidAfter' as never) as number | undefined;
+    const authIssuedAt = c.get('authIssuedAt' as never) as number | undefined;
+    const access = await loadUserAccess(c.env.DB, userId);
+    if (!access || !isUserStatusActive(access.status)) {
+      return c.json({ error: 'unauthorized' }, 401);
+    }
+    if (
+      (authSva !== undefined && access.sessionsValidAfter !== authSva)
+      || (authIssuedAt !== undefined && access.sessionsValidAfter > 0 && authIssuedAt * 1000 < access.sessionsValidAfter)
+    ) {
+      return c.json({ error: userStatusDenialCode(USER_STATUS.DISABLED) }, 403);
+    }
 
-  const nowMs = Date.now();
-  const iat = alignedSessionIssuedAt(access.sessionsValidAfter, nowMs);
-  const exp = iat + EPHEMERAL_BIND_TOKEN_TTL_SECONDS;
-  const token = signJwt(
-    {
-      type: EPHEMERAL_BIND_JWT_TYPE,
-      sub: userId,
-      sva: access.sessionsValidAfter,
-      jti: randomHex(16),
-      iat,
-      exp,
-    },
-    c.env.JWT_SIGNING_KEY,
-    EPHEMERAL_BIND_TOKEN_TTL_SECONDS,
-  );
-  const rawServerUrl = typeof c.env.SERVER_URL === 'string' ? c.env.SERVER_URL.trim() : '';
-  const baseUrl = (rawServerUrl || new URL(c.req.url).origin).replace(/\/+$/, '');
-  c.header('Cache-Control', 'no-store');
-  c.header('Pragma', 'no-cache');
-  return c.json({
-    token,
-    expiresAt: exp * 1000,
-    bindUrl: `${baseUrl}/bind/${token}`,
-  }, 201);
-});
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const iat = alignedSessionIssuedAt(access.sessionsValidAfter, nowMs);
+    const exp = nowSec + EPHEMERAL_BIND_TOKEN_TTL_SECONDS;
+    const token = signJwt(
+      {
+        type: EPHEMERAL_BIND_JWT_TYPE,
+        sub: userId,
+        sva: access.sessionsValidAfter,
+        jti: randomHex(16),
+        iat,
+        exp,
+      },
+      c.env.JWT_SIGNING_KEY,
+      EPHEMERAL_BIND_TOKEN_TTL_SECONDS,
+    );
+    const rawServerUrl = typeof c.env.SERVER_URL === 'string' ? c.env.SERVER_URL.trim() : '';
+    const baseUrl = (rawServerUrl || new URL(c.req.url).origin).replace(/\/+$/, '');
+    c.header('Cache-Control', 'no-store');
+    c.header('Pragma', 'no-cache');
+    return c.json({
+      token,
+      expiresAt: exp * 1000,
+      bindUrl: `${baseUrl}/bind/${token}`,
+    }, 201);
+  },
+);
 
 // POST /api/bind/direct — single-step bind for web-authenticated users (API key already in hand)
 bindRoutes.post('/direct', requireAuth({ refuseDaemonCredential: true, refuseCompanionCredential: true, allowBindOnlyKey: true }), async (c) => {

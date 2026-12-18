@@ -54,6 +54,7 @@ export function isCompanionAccountSessionJwt(
 
 export function isEphemeralBindJwt(
   payload: Record<string, unknown> | null | undefined,
+  nowMs = Date.now(),
 ): payload is EphemeralBindJwtPayload {
   if (!payload || payload.type !== EPHEMERAL_BIND_JWT_TYPE) return false;
   if (typeof payload.sub !== 'string' || !payload.sub) return false;
@@ -62,6 +63,9 @@ export function isEphemeralBindJwt(
   if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat)) return false;
   if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) return false;
   if (payload.exp < payload.iat || payload.exp - payload.iat > EPHEMERAL_BIND_TOKEN_TTL_SECONDS) {
+    return false;
+  }
+  if (nowMs >= payload.exp * 1000) {
     return false;
   }
   return true;
