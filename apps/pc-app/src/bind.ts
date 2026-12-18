@@ -1283,12 +1283,14 @@ export class BindCoordinator {
         csrfValue: string;
         credential: BindCredential;
       } | null = null;
+      let retainReusableOnExit = false;
       const revokeOwnedReusableKey = async (target: typeof reusableKey): Promise<void> => {
         if (target && target.credential.ownsKeyRow && target.credential.keyId) {
           await this.revokeMintedKey(origin, target.sessionValue, target.csrfValue, target.credential.keyId);
         }
       };
-      while (true) {
+      try {
+        while (true) {
         const epochAtAttempt = this.clearEpochs.get(origin) ?? 0;
         if (!this.isSessionStillActive(origin, epochAtAttempt)) {
           await revokeOwnedReusableKey(reusableKey);
@@ -1481,7 +1483,9 @@ export class BindCoordinator {
           const bindErr =
             err instanceof BindError
               ? err
-              : new BindError('cli_failed_uncertain', err instanceof Error ? err.message : String(err));
+              : new BindError('cli_failed_uncertain', err instanceof Error ? err.message : String(err), {
+                  noNewKeyCreated: !reusableKey?.credential.ownsKeyRow,
+                });
           if (!this.isSessionStillActive(origin, epochAtAttempt)) {
             await revokeOwnedReusableKey(reusableKey);
             reusableKey = null;
@@ -1493,12 +1497,20 @@ export class BindCoordinator {
             retrying = true;
             continue;
           }
-          if (!this.isSessionStillActive(origin, epochAtAttempt) || !bindErr.manualCommand) {
+          if (this.isSessionStillActive(origin, epochAtAttempt) && Boolean(bindErr.manualCommand)) {
+            retainReusableOnExit = true;
+          } else {
             await revokeOwnedReusableKey(reusableKey);
           }
           reusableKey = null;
           outcome = { status: 'failed', error: bindErr };
           return outcome;
+        }
+      }
+      } finally {
+        if (!retainReusableOnExit) {
+          await revokeOwnedReusableKey(reusableKey);
+          reusableKey = null;
         }
       }
     } finally {
@@ -1572,161 +1584,176 @@ export class BindCoordinator {
       return isActive ? isActive() : !this.disposed;
     };
     const host = this.getHostname();
-    const { env: preparedEnv } = await ensureBundledTmuxEnv({
-      platform: this.deps.platform,
-      env: this.baseEnv,
-      resourcesPath: this.deps.resourcesPath,
-      existsSync: this.checkExists,
-      probeSystemTmux: this.deps.probeSystemTmux,
-    });
-    if (!(await ensureSessionReady())) {
-      return { aborted: true };
-    }
-
-    const credential =
-      reusableKey ??
-      (await this.acquireBindCredential(origin, sessionValue, csrfValue, host, ensureSessionReady));
-    if (!credential) {
-      return { aborted: true };
-    }
-    const apiKey = credential.secret;
-    const keyId = credential.keyId;
-    if (!(await ensureSessionReady())) {
-      if (credential.ownsKeyRow && keyId) {
-        await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
+    let ownedCredential: { keyId: string; released: boolean } | null =
+      reusableKey?.ownsKeyRow && reusableKey.keyId
+        ? { keyId: reusableKey.keyId, released: false }
+        : null;
+    const revokeOwnedIfStillHeld = async (): Promise<void> => {
+      if (ownedCredential && !ownedCredential.released) {
+        ownedCredential.released = true;
+        await this.revokeMintedKey(origin, sessionValue, csrfValue, ownedCredential.keyId);
       }
-      return { aborted: true };
-    }
-    const imcodesPath = resolveImcodesBinPath({
-      platform: this.deps.platform,
-      imcodesBinPath: this.deps.imcodesBinPath,
-      resourcesPath: this.deps.resourcesPath,
-      env: preparedEnv,
-      existsSync: this.checkExists,
-    });
-    const explicitBinOverride = Boolean(this.deps.imcodesBinPath?.trim() || preparedEnv.IMCODES_BIN_PATH?.trim());
+    };
+    const releaseOwnedTransfer = (): void => {
+      if (ownedCredential) {
+        ownedCredential.released = true;
+      }
+    };
 
-    const result = await this.runCli(
-      imcodesPath,
-      ['bind', `${origin}/bind/${apiKey}`, host, '--skip-controlled-node'],
-      {
-        env: preparedEnv,
-        timeoutMs: this.cliTimeoutMs,
+    try {
+      const { env: preparedEnv } = await ensureBundledTmuxEnv({
         platform: this.deps.platform,
+        env: this.baseEnv,
+        resourcesPath: this.deps.resourcesPath,
         existsSync: this.checkExists,
-        ...(this.deps.spawnRetryDelaysMs ? { retryDelaysMs: this.deps.spawnRetryDelaysMs } : {}),
-        ...(this.deps.sleep ? { sleep: this.deps.sleep } : {}),
-        ...(this.deps.spawnImpl ? { spawnImpl: this.deps.spawnImpl } : {}),
-        ...(isActive ? { shouldAbort: () => !isActive() } : {}),
-        ...(waitUntilSessionActive || isActive ? { waitBeforeLaunch: ensureSessionReady } : {}),
-      },
-    );
-    if (result.abortedBeforeLaunch) {
-      if (credential.ownsKeyRow && keyId) {
-        await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
+        probeSystemTmux: this.deps.probeSystemTmux,
+      });
+      if (!(await ensureSessionReady())) {
+        return { aborted: true };
       }
-      return { aborted: true };
-    }
 
-    if (result.status === 0 && !result.timedOut && !result.signal && !result.error) {
-      try {
-        const updated = readServerJsonOrNull(this.imcodesHome, {
+      const credential =
+        reusableKey ??
+        (await this.acquireBindCredential(origin, sessionValue, csrfValue, host, ensureSessionReady));
+      if (!credential) {
+        return { aborted: true };
+      }
+      if (!ownedCredential && credential.ownsKeyRow && credential.keyId) {
+        ownedCredential = { keyId: credential.keyId, released: false };
+      }
+      const apiKey = credential.secret;
+      const keyId = credential.keyId;
+      if (!(await ensureSessionReady())) {
+        return { aborted: true };
+      }
+      const imcodesPath = resolveImcodesBinPath({
+        platform: this.deps.platform,
+        imcodesBinPath: this.deps.imcodesBinPath,
+        resourcesPath: this.deps.resourcesPath,
+        env: preparedEnv,
+        existsSync: this.checkExists,
+      });
+      const explicitBinOverride = Boolean(this.deps.imcodesBinPath?.trim() || preparedEnv.IMCODES_BIN_PATH?.trim());
+
+      const result = await this.runCli(
+        imcodesPath,
+        ['bind', `${origin}/bind/${apiKey}`, host, '--skip-controlled-node'],
+        {
+          env: preparedEnv,
+          timeoutMs: this.cliTimeoutMs,
+          platform: this.deps.platform,
           existsSync: this.checkExists,
-          readFileSync: this.readFile,
-        });
-        const serverName = updated?.serverName ?? host;
-        this.deps.onStateChanged?.();
-        if (!this.disposed && (!isActive || isActive())) {
-          this.deps.showNotification({
-            title: tPcApp(this.locale, 'bind.success.title'),
-            body: tPcApp(this.locale, 'bind.success.body', { serverName }),
-          });
-        }
-      } finally {
-        // On legacy servers where a one-time bind_only key was minted, await bounded cleanup after notifying.
-        if (credential.ownsKeyRow && keyId) {
-          await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
-        }
-      }
-      return {};
-    }
-
-    const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
-    const errorDetail = result.error
-      ? errCode && !result.error.message.includes(errCode)
-        ? `${result.error.message} (${errCode})`
-        : result.error.message
-      : '';
-    const rawStderrText = (result.stderr || errorDetail).trim();
-    const stderrText = redactBindSecret(rawStderrText, apiKey);
-    const serverJsonPresent = serverJsonExistsOnDisk(this.imcodesHome, this.checkExists);
-    const normalNonZeroExit =
-      result.error == null &&
-      typeof result.status === 'number' &&
-      result.status !== 0 &&
-      !result.timedOut &&
-      result.signal === null;
-    const deterministicNotCommitted = normalNonZeroExit && !serverJsonPresent;
-
-    if (deterministicNotCommitted) {
-      if (credential.ownsKeyRow && keyId) {
-        await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
-      }
-      throw new BindError(
-        'cli_failed_revoked',
-        stderrText || `imcodes bind exited with status ${String(result.status)}`,
-        { ...(keyId ? { keyId } : {}), stderr: stderrText },
+          ...(this.deps.spawnRetryDelaysMs ? { retryDelaysMs: this.deps.spawnRetryDelaysMs } : {}),
+          ...(this.deps.sleep ? { sleep: this.deps.sleep } : {}),
+          ...(this.deps.spawnImpl ? { spawnImpl: this.deps.spawnImpl } : {}),
+          ...(isActive ? { shouldAbort: () => !isActive() } : {}),
+          ...(waitUntilSessionActive || isActive ? { waitBeforeLaunch: ensureSessionReady } : {}),
+        },
       );
+      if (result.abortedBeforeLaunch) {
+        return { aborted: true };
+      }
+
+      if (result.status === 0 && !result.timedOut && !result.signal && !result.error) {
+        try {
+          const updated = readServerJsonOrNull(this.imcodesHome, {
+            existsSync: this.checkExists,
+            readFileSync: this.readFile,
+          });
+          const serverName = updated?.serverName ?? host;
+          this.deps.onStateChanged?.();
+          if (!this.disposed && (!isActive || isActive())) {
+            this.deps.showNotification({
+              title: tPcApp(this.locale, 'bind.success.title'),
+              body: tPcApp(this.locale, 'bind.success.body', { serverName }),
+            });
+          }
+        } finally {
+          // On legacy servers where a one-time bind_only key was minted, await bounded cleanup after notifying.
+          await revokeOwnedIfStillHeld();
+        }
+        return {};
+      }
+
+      const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+      const errorDetail = result.error
+        ? errCode && !result.error.message.includes(errCode)
+          ? `${result.error.message} (${errCode})`
+          : result.error.message
+        : '';
+      const rawStderrText = (result.stderr || errorDetail).trim();
+      const stderrText = redactBindSecret(rawStderrText, apiKey);
+      const serverJsonPresent = serverJsonExistsOnDisk(this.imcodesHome, this.checkExists);
+      const normalNonZeroExit =
+        result.error == null &&
+        typeof result.status === 'number' &&
+        result.status !== 0 &&
+        !result.timedOut &&
+        result.signal === null;
+      const deterministicNotCommitted = normalNonZeroExit && !serverJsonPresent;
+
+      if (deterministicNotCommitted) {
+        await revokeOwnedIfStillHeld();
+        throw new BindError(
+          'cli_failed_revoked',
+          stderrText || `imcodes bind exited with status ${String(result.status)}`,
+          { ...(keyId ? { keyId } : {}), stderr: stderrText },
+        );
+      }
+
+      const preLaunchNotStarted = isConfirmedPreLaunchFailure(result);
+
+      const uncertainReason = result.timedOut
+        ? 'imcodes bind timed out before completion'
+        : result.signal
+          ? `imcodes bind terminated with signal ${result.signal}`
+          : result.error != null || result.status === null
+            ? `imcodes bind failed to execute cleanly (${errorDetail || 'no exit status'})`
+            : `imcodes bind exited with status ${String(result.status)} after server.json appeared`;
+
+      const manualCommand = formatManualBindCommand({
+        platform: this.deps.platform,
+        imcodesPath,
+        explicitOverride: explicitBinOverride,
+        env: preparedEnv,
+        existsSync: this.checkExists,
+        origin,
+        apiKey,
+        host,
+      });
+      const sessionActiveAtEnd = isActive ? isActive() : !this.disposed;
+      const retainForManualOrRetry =
+        credential.ownsKeyRow &&
+        sessionActiveAtEnd &&
+        (preLaunchNotStarted || Boolean(manualCommand));
+      if (!retainForManualOrRetry) {
+        await revokeOwnedIfStillHeld();
+      } else {
+        releaseOwnedTransfer();
+      }
+
+      const bindError = new BindError(
+        'cli_failed_uncertain',
+        stderrText ? `${uncertainReason}: ${stderrText}` : uncertainReason,
+        {
+          ...(keyId ? { keyId } : {}),
+          ...(manualCommand ? { manualCommand } : {}),
+          stderr: stderrText,
+          retainedOwnedKey: retainForManualOrRetry,
+          noNewKeyCreated: !credential.ownsKeyRow,
+        },
+      );
+
+      if (preLaunchNotStarted) {
+        if (!sessionActiveAtEnd) {
+          return { aborted: true };
+        }
+        return { error: bindError, reusableKey: credential };
+      }
+      throw bindError;
+    } finally {
+      await revokeOwnedIfStillHeld();
     }
-
-    const preLaunchNotStarted = isConfirmedPreLaunchFailure(result);
-
-    const uncertainReason = result.timedOut
-      ? 'imcodes bind timed out before completion'
-      : result.signal
-        ? `imcodes bind terminated with signal ${result.signal}`
-        : result.error != null || result.status === null
-          ? `imcodes bind failed to execute cleanly (${errorDetail || 'no exit status'})`
-          : `imcodes bind exited with status ${String(result.status)} after server.json appeared`;
-
-    const manualCommand = formatManualBindCommand({
-      platform: this.deps.platform,
-      imcodesPath,
-      explicitOverride: explicitBinOverride,
-      env: preparedEnv,
-      existsSync: this.checkExists,
-      origin,
-      apiKey,
-      host,
-    });
-    const sessionActiveAtEnd = isActive ? isActive() : !this.disposed;
-    const shouldRevokeUnreusableOwnedKey =
-      credential.ownsKeyRow &&
-      Boolean(keyId) &&
-      !preLaunchNotStarted &&
-      (!manualCommand || !sessionActiveAtEnd);
-    if (shouldRevokeUnreusableOwnedKey && keyId) {
-      await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
-    }
-    const retainedOwnedKey =
-      credential.ownsKeyRow && (preLaunchNotStarted || (Boolean(manualCommand) && sessionActiveAtEnd));
-
-    const bindError = new BindError(
-      'cli_failed_uncertain',
-      stderrText ? `${uncertainReason}: ${stderrText}` : uncertainReason,
-      {
-        ...(keyId ? { keyId } : {}),
-        ...(manualCommand ? { manualCommand } : {}),
-        stderr: stderrText,
-        retainedOwnedKey,
-        noNewKeyCreated: !credential.ownsKeyRow || shouldRevokeUnreusableOwnedKey,
-      },
-    );
-
-    if (preLaunchNotStarted) {
-      return { error: bindError, reusableKey: credential };
-    }
-    throw bindError;
   }
 
   private async acquireBindCredential(
@@ -2143,13 +2170,15 @@ export class BindCoordinator {
         this.locale,
         err.retainedOwnedKey
           ? 'bind.failure.cliUncertainMessage'
-          : 'bind.failure.cliUncertainNoNewKeyMessage',
+          : err.noNewKeyCreated
+            ? 'bind.failure.cliUncertainNoNewKeyMessage'
+            : 'bind.failure.cliUncertainCleanedUpMessage',
       );
       checkNote = tPcApp(
         this.locale,
-        err.retainedOwnedKey
-          ? 'bind.failure.cliUncertainCheck'
-          : 'bind.failure.cliUncertainCheckOnlineOnly',
+        err.noNewKeyCreated
+          ? 'bind.failure.cliUncertainCheckOnlineOnly'
+          : 'bind.failure.cliUncertainCheck',
         { origin },
       );
       errorText = err.stderr || err.message;

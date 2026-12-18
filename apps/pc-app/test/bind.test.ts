@@ -4926,8 +4926,9 @@ setInterval(() => {}, 1000);
         { method: 'POST', url: SHARED_USER_API_KEYS_ROUTE },
         { method: 'DELETE', url: `${SHARED_USER_API_KEYS_ROUTE}/k_no_manual` },
       ]);
-      expect(shownBoxes[0]?.message).toContain('no new API key was created');
-      expect(shownBoxes[0]?.detail).not.toContain('revoke unused keys');
+      expect(shownBoxes[0]?.message).toContain('cleanup of the temporary bind key was attempted');
+      expect(shownBoxes[0]?.message).not.toContain('no new API key was created');
+      expect(shownBoxes[0]?.detail).toContain('revoke unused keys');
     }
 
     // 4. Ephemeral bind cli_failed_uncertain never emits DELETE and never claims a minted API key was kept.
@@ -4966,6 +4967,249 @@ setInterval(() => {}, 1000);
       expect(calls).toEqual([{ method: 'POST', url: SHARED_EPHEMERAL_BIND_TOKEN_ROUTE }]);
       expect(shownBoxes[0]?.message).toContain('no new API key was created');
       expect(shownBoxes[0]?.detail).not.toContain('revoke unused keys');
+    }
+  });
+
+  it('revokes owned minted keys if cancelled during second probeSystemTmux after Retry, while preserving normal Retry and never revoking shared keys', async () => {
+    const origin = 'https://retry-cancel.im.codes';
+    const cookies = createFakeCookies({
+      [origin]: [
+        { name: COOKIE_SESSION, value: 'jwt-retry-cancel' },
+        { name: COOKIE_CSRF, value: 'csrf-retry-cancel' },
+      ],
+    });
+
+    // 1. Legacy minted key cancelled during second probeSystemTmux (dispose & logout) -> 1 bounded DELETE, 1 CLI launch, status 'failed'
+    for (const reason of ['dispose', 'logout'] as const) {
+      const fetchCalls: Array<{ method: string; url: string }> = [];
+      let probeCount = 0;
+      let cliCount = 0;
+      const imcodesHome = path.join(tempRoot, `home-retry-cancel-${reason}`);
+      mkdirSync(imcodesHome, { recursive: true });
+
+      const coord = new BindCoordinator({
+        platform: 'linux',
+        imcodesHome,
+        resourcesPath: path.join(tempRoot, 'missing-resources'),
+        plistPath,
+        env: { PATH: '' },
+        hostname: () => `box-retry-${reason}`,
+        getCurrentTrustedOrigin: () => origin,
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async () => {
+          throw new Error('showMessageBox must not run');
+        },
+        showNotification: () => {},
+        createPromptWindow: () => {
+          const wEmitter = new EventEmitter();
+          const wWc = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+          return {
+            isDestroyed: () => false,
+            close: () => wEmitter.emit('closed'),
+            on: (ev, fn) => wEmitter.on(ev, fn),
+            loadURL: () => {
+              queueMicrotask(() => {
+                wWc.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/retry`);
+              });
+            },
+            webContents: wWc,
+          };
+        },
+        probeSystemTmux: async () => {
+          probeCount += 1;
+          if (probeCount === 2) {
+            if (reason === 'dispose') {
+              coord.dispose();
+            } else {
+              coord.clearAskedState(origin);
+            }
+          }
+          return true;
+        },
+        fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          fetchCalls.push({ method, url: new URL(url).pathname });
+          if (method === 'POST') {
+            return Response.json({ id: `k_retry_${reason}`, apiKey: `deck_retry_${reason}` }, { status: 201 });
+          }
+          return new Response('{}', { status: 200 });
+        }),
+        runCli: async () => {
+          cliCount += 1;
+          return {
+            status: null,
+            signal: null,
+            timedOut: false,
+            spawned: false,
+            stdout: '',
+            stderr: '',
+            error: Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }),
+          };
+        },
+      });
+
+      const out = await coord.maybeBind(origin, cookies);
+      expect(out.status, reason).toBe('failed');
+      expect(probeCount, reason).toBe(2);
+      expect(cliCount, reason).toBe(1);
+      expect(fetchCalls, reason).toEqual([
+        { method: 'POST', url: SHARED_USER_API_KEYS_ROUTE },
+        { method: 'DELETE', url: `${SHARED_USER_API_KEYS_ROUTE}/k_retry_${reason}` },
+      ]);
+    }
+
+    // 2. Normal Retry control -> 1 POST, 2 probes, 2 CLI launches, bound + 1 bounded DELETE
+    {
+      const fetchCalls: Array<{ method: string; url: string }> = [];
+      let probeCount = 0;
+      let cliCount = 0;
+      const imcodesHome = path.join(tempRoot, 'home-retry-normal-ctrl');
+      mkdirSync(imcodesHome, { recursive: true });
+      const coord = new BindCoordinator({
+        platform: 'linux',
+        imcodesHome,
+        resourcesPath: path.join(tempRoot, 'missing-resources'),
+        plistPath,
+        env: { PATH: '' },
+        hostname: () => 'box-retry-ok',
+        getCurrentTrustedOrigin: () => origin,
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async () => ({ response: 0 }),
+        showNotification: () => {},
+        createPromptWindow: () => {
+          const wEmitter = new EventEmitter();
+          const wWc = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+          return {
+            isDestroyed: () => false,
+            close: () => wEmitter.emit('closed'),
+            on: (ev, fn) => wEmitter.on(ev, fn),
+            loadURL: () => {
+              queueMicrotask(() => {
+                wWc.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/retry`);
+              });
+            },
+            webContents: wWc,
+          };
+        },
+        probeSystemTmux: async () => {
+          probeCount += 1;
+          return true;
+        },
+        fetch: wrapLegacyMintFetch(async (url: string, init?: RequestInit) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          fetchCalls.push({ method, url: new URL(url).pathname });
+          if (method === 'POST') {
+            return Response.json({ id: 'k_retry_ok', apiKey: 'deck_retry_ok' }, { status: 201 });
+          }
+          return new Response('{}', { status: 200 });
+        }),
+        runCli: async () => {
+          cliCount += 1;
+          if (cliCount === 1) {
+            return {
+              status: null,
+              signal: null,
+              timedOut: false,
+              spawned: false,
+              stdout: '',
+              stderr: '',
+              error: Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }),
+            };
+          }
+          return { status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' };
+        },
+      });
+      const out = await coord.maybeBind(origin, cookies);
+      expect(out).toEqual({ status: 'bound' });
+      expect(probeCount).toBe(2);
+      expect(cliCount).toBe(2);
+      expect(fetchCalls).toEqual([
+        { method: 'POST', url: SHARED_USER_API_KEYS_ROUTE },
+        { method: 'DELETE', url: `${SHARED_USER_API_KEYS_ROUTE}/k_retry_ok` },
+      ]);
+    }
+
+    // 3. Shared reused key cancelled during second probeSystemTmux -> NEVER issues POST or DELETE
+    for (const reason of ['dispose', 'logout'] as const) {
+      const fetchCalls: Array<{ method: string; url: string }> = [];
+      let probeCount = 0;
+      let cliCount = 0;
+      const imcodesHome = path.join(tempRoot, `home-retry-shared-${reason}`);
+      mkdirSync(imcodesHome, { recursive: true });
+      const coord = new BindCoordinator({
+        platform: 'linux',
+        imcodesHome,
+        resourcesPath: path.join(tempRoot, 'missing-resources'),
+        plistPath,
+        env: { PATH: '' },
+        hostname: () => `box-shared-${reason}`,
+        getCurrentTrustedOrigin: () => origin,
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async () => ({ response: 0 }),
+        showNotification: () => {},
+        createPromptWindow: () => {
+          const wEmitter = new EventEmitter();
+          const wWc = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+          return {
+            isDestroyed: () => false,
+            close: () => wEmitter.emit('closed'),
+            on: (ev, fn) => wEmitter.on(ev, fn),
+            loadURL: () => {
+              queueMicrotask(() => {
+                wWc.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/retry`);
+              });
+            },
+            webContents: wWc,
+          };
+        },
+        probeSystemTmux: async () => {
+          probeCount += 1;
+          if (probeCount === 2) {
+            if (reason === 'dispose') {
+              coord.dispose();
+            } else {
+              coord.clearAskedState(origin);
+            }
+          }
+          return true;
+        },
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          const pathname = new URL(String(input)).pathname;
+          fetchCalls.push({ method, url: pathname });
+          if (pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE) return new Response(null, { status: 404 });
+          if (pathname === SHARED_USER_API_KEYS_ROUTE && method === 'GET') {
+            return Response.json({
+              keys: [{ id: 'k-shared-retry', label: 'web', revokedAt: null, scope: 'bind_only', canCopyBindCommand: true }],
+            });
+          }
+          if (pathname === `${SHARED_USER_API_KEYS_ROUTE}/k-shared-retry/bind-credential`) {
+            return Response.json({ id: 'k-shared-retry', apiKey: 'deck_shared_retry' });
+          }
+          throw new Error(`Unexpected ${method} ${pathname}`);
+        }) as typeof globalThis.fetch,
+        runCli: async () => {
+          cliCount += 1;
+          return {
+            status: null,
+            signal: null,
+            timedOut: false,
+            spawned: false,
+            stdout: '',
+            stderr: '',
+            error: Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }),
+          };
+        },
+      });
+      const out = await coord.maybeBind(origin, cookies);
+      expect(out.status, reason).toBe('failed');
+      expect(probeCount, reason).toBe(2);
+      expect(cliCount, reason).toBe(1);
+      expect(fetchCalls, reason).toEqual([
+        { method: 'POST', url: SHARED_EPHEMERAL_BIND_TOKEN_ROUTE },
+        { method: 'GET', url: SHARED_USER_API_KEYS_ROUTE },
+        { method: 'GET', url: `${SHARED_USER_API_KEYS_ROUTE}/k-shared-retry/bind-credential` },
+      ]);
     }
   });
 });
