@@ -762,6 +762,9 @@ describe('KvmRouter unit behavior', () => {
     let generation = 1;
     let releaseGate!: () => void;
     const gatePromise = new Promise<void>((r) => { releaseGate = r; });
+    let markEntered!: () => void;
+    const entered = new Promise<void>((r) => { markEntered = r; });
+    let authCalls = 0;
 
     const router = new KvmRouter({
       serverId: () => serverId,
@@ -778,6 +781,8 @@ describe('KvmRouter unit behavior', () => {
         browserSent.set(sock, list);
       },
       authorizeKvmAction: async () => {
+        authCalls += 1;
+        markEntered();
         await gatePromise;
         return { allowed: true };
       },
@@ -809,15 +814,18 @@ describe('KvmRouter unit behavior', () => {
       requestId: 'req-disc-mid-auth',
     });
 
-    // Disconnect daemon mid-authorization (clears lastState to null and bumps generation)
+    // Wait until handleBrowser actually enters authorizeKvmAction before disconnecting daemon
+    await entered;
     available = false;
     generation = 2;
     router.suspendDaemonGeneration(1);
     releaseGate();
     await startPromise;
 
-    const reply = browserSent.get(ws)?.find((m) => m.requestId === 'req-disc-mid-auth');
-    expect(reply).toMatchObject({
+    expect(authCalls).toBe(1);
+    const replies = (browserSent.get(ws) ?? []).filter((m) => m.requestId === 'req-disc-mid-auth');
+    expect(replies).toHaveLength(1);
+    expect(replies[0]).toMatchObject({
       type: KVM_MSG.STATE,
       state: KVM_STREAM_STATE.UNAVAILABLE,
       error: KVM_ERROR.OFFLINE,

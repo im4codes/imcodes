@@ -160,15 +160,20 @@ impl JetKvmDriver {
 
     async fn auth_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
+        // Prefer a freshly obtained runtime session cookie over stale configured credentials.
+        if let Some(runtime_cookie) = self.session_cookie.lock().await.clone() {
+            if let Ok(val) = HeaderValue::from_str(&runtime_cookie) {
+                headers.insert(COOKIE, val);
+            }
+            return headers;
+        }
         if let Some(ref token) = self.config.auth_token {
             if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
                 headers.insert(AUTHORIZATION, val);
             }
             return headers;
         }
-        let runtime_cookie = self.session_cookie.lock().await.clone();
-        let cookie_opt = self.config.auth_cookie.as_deref().or(runtime_cookie.as_deref());
-        if let Some(cookie) = cookie_opt {
+        if let Some(ref cookie) = self.config.auth_cookie {
             if let Ok(val) = HeaderValue::from_str(cookie) {
                 headers.insert(COOKIE, val);
             }
@@ -1231,6 +1236,50 @@ mod tests {
         let p_pw_bad = pw_bad.probe().await;
         assert!(!p_pw_bad.available);
         assert_eq!(p_pw_bad.diagnostic_error.unwrap().code, KVM_ERROR_AUTH_FAILED);
+
+        // Stale configured auth_cookie + valid password -> retry MUST use freshly issued session cookie!
+        let stale_cookie_valid_pw = JetKvmDriver::new(KvmConfig {
+            driver: KVM_BACKEND_JETKVM.to_string(),
+            explicit_url: Some(format!("http://{addr}")),
+            auth_cookie: Some("authToken=expired".to_string()),
+            password: Some("correct-pw".to_string()),
+            auto_discover: false,
+            ..KvmConfig::default()
+        });
+        let p_stale_cookie = stale_cookie_valid_pw.probe().await;
+        assert!(!p_stale_cookie.available);
+        assert_eq!(
+            p_stale_cookie.diagnostic_error.unwrap().code,
+            KVM_ERROR_WEBRTC_SESSION_REQUIRED,
+            "fresh login cookie must override stale configured auth_cookie"
+        );
+        assert_eq!(
+            stale_cookie_valid_pw.auth_headers().await.get(COOKIE).and_then(|v| v.to_str().ok()),
+            Some("authToken=good-cookie")
+        );
+
+        // Stale configured auth_token + valid password -> retry MUST replace stale Bearer token with fresh session cookie!
+        let stale_token_valid_pw = JetKvmDriver::new(KvmConfig {
+            driver: KVM_BACKEND_JETKVM.to_string(),
+            explicit_url: Some(format!("http://{addr}")),
+            auth_token: Some("expired-bearer".to_string()),
+            password: Some("correct-pw".to_string()),
+            auto_discover: false,
+            ..KvmConfig::default()
+        });
+        let p_stale_token = stale_token_valid_pw.probe().await;
+        assert!(!p_stale_token.available);
+        assert_eq!(
+            p_stale_token.diagnostic_error.unwrap().code,
+            KVM_ERROR_WEBRTC_SESSION_REQUIRED,
+            "fresh login cookie must override stale configured auth_token"
+        );
+        let refreshed_hdrs = stale_token_valid_pw.auth_headers().await;
+        assert!(refreshed_hdrs.get(AUTHORIZATION).is_none(), "stale Bearer token must not be sent after re-login");
+        assert_eq!(
+            refreshed_hdrs.get(COOKIE).and_then(|v| v.to_str().ok()),
+            Some("authToken=good-cookie")
+        );
 
         // Empty {} -> MUST fail closed, no capabilities true
         *payload.lock().await = "{}".to_string();
