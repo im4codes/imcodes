@@ -53,8 +53,10 @@ import {
   extractOpenCodePresetEnv,
   extractOpenCodePresetSecrets,
   inspectOpenCodeSqliteSession,
+  inspectOpenCodeSqliteSessionDetailed,
   inspectOpenCodeSqliteSessions,
   isEmbeddedOpenCodeRuntimeSupported,
+  isGraduatableEmbeddedSession,
   isRecoverableFreeLimitOnlyEmbeddedSession,
   isLoopbackHostname,
   redactProviderError,
@@ -2669,23 +2671,8 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     options: { isWelcomeSession?: boolean; allowMissingWelcome?: boolean } = {},
   ): Promise<boolean> {
     const embeddedCandidates = resolveOpenCodeEmbeddedDbCandidates(this.databasePath);
-    const snapshot = await inspectOpenCodeSqliteSession(resumeId, embeddedCandidates);
-    if (!snapshot) {
-      return Boolean(options.allowMissingWelcome && options.isWelcomeSession);
-    }
-    if (isRecoverableFreeLimitOnlyEmbeddedSession(snapshot)) {
-      return true;
-    }
-    if (snapshot.messageCount === 0) {
-      return true;
-    }
-    if (snapshot.userMessageCount === 0 && (!snapshot.hasCompletedAssistantTurn || snapshot.hasFreeLimitError || options.isWelcomeSession)) {
-      return true;
-    }
-    if (options.isWelcomeSession && snapshot.userMessageCount <= 1 && (!snapshot.hasCompletedAssistantTurn || snapshot.hasFreeLimitError)) {
-      return true;
-    }
-    return false;
+    const inspection = await inspectOpenCodeSqliteSessionDetailed(resumeId, embeddedCandidates);
+    return isGraduatableEmbeddedSession(inspection, options);
   }
 
   private async shouldGraduateUnownedV2Session(

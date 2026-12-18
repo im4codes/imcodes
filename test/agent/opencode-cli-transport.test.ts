@@ -8,7 +8,9 @@ import {
   buildOpenCodeCliCommand,
   classifyOpenCodeVersion,
   inspectOpenCodeSqliteSession,
+  inspectOpenCodeSqliteSessionDetailed,
   inspectOpenCodeSqliteSessions,
+  isGraduatableEmbeddedSession,
   isLoopbackHostname,
   isRecoverableFreeLimitOnlyEmbeddedSession,
   probeOpenCodeCli,
@@ -4975,6 +4977,10 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       const welcomeAssistantOnlyId = seededIds.at(-1)!;
       await pSeed.createSession({ sessionKey: 'seed-welcome-multi-turn', cwd: root });
       const welcomeMultiTurnId = seededIds.at(-1)!;
+      await pSeed.createSession({ sessionKey: 'seed-two-user-uncompleted-fl', cwd: root });
+      const twoUserUncompletedFreeLimitId = seededIds.at(-1)!;
+      await pSeed.createSession({ sessionKey: 'seed-welcome-single-qa-fl', cwd: root });
+      const welcomeSingleQaFreeLimitId = seededIds.at(-1)!;
       await pSeed.disconnect();
 
       const now = Date.now();
@@ -5009,7 +5015,49 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
         content: [],
         error: { type: 'provider.free-limit', message: 'Free usage limit reached.' },
       }));
+      // twoUserUncompletedFreeLimitId: 2 user messages, NO completed assistant turn, WITH free-limit error -> MUST NOT graduate!
+      db.prepare(
+        'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('sm_2u_1', twoUserUncompletedFreeLimitId, 'user', nextSeq(twoUserUncompletedFreeLimitId), now, now, JSON.stringify({ text: 'User msg 1' }));
+      db.prepare(
+        'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('sm_2u_2', twoUserUncompletedFreeLimitId, 'user', nextSeq(twoUserUncompletedFreeLimitId), now + 10, now + 10, JSON.stringify({ text: 'User msg 2' }));
+      db.prepare(
+        'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('sm_2u_err', twoUserUncompletedFreeLimitId, 'assistant', nextSeq(twoUserUncompletedFreeLimitId), now + 20, now + 20, JSON.stringify({
+        finish: 'error',
+        content: [],
+        error: { type: 'provider.free-limit', message: 'Free usage limit reached.' },
+      }));
+      // welcomeSingleQaFreeLimitId: 1 user turn + 1 completed assistant reply + later free-limit error -> real Q&A, MUST NOT graduate!
+      db.prepare(
+        'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('sm_1qa_u1', welcomeSingleQaFreeLimitId, 'user', nextSeq(welcomeSingleQaFreeLimitId), now, now, JSON.stringify({ text: 'Real question' }));
+      db.prepare(
+        'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('sm_1qa_a1', welcomeSingleQaFreeLimitId, 'assistant', nextSeq(welcomeSingleQaFreeLimitId), now + 10, now + 10, JSON.stringify({
+        finish: 'stop',
+        content: [{ type: 'text', text: 'Real answer' }],
+      }));
+      db.prepare(
+        'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('sm_1qa_err', welcomeSingleQaFreeLimitId, 'assistant', nextSeq(welcomeSingleQaFreeLimitId), now + 20, now + 20, JSON.stringify({
+        finish: 'error',
+        content: [],
+        error: { type: 'provider.free-limit', message: 'Free usage limit reached.' },
+      }));
       db.close();
+
+      // Classifier checks: 2-user uncompleted free-limit & 1-user Q&A free-limit are both protected
+      const twoUserSnap = await inspectOpenCodeSqliteSessionDetailed(twoUserUncompletedFreeLimitId, [embDbPath]);
+      expect(twoUserSnap.hadReadError).toBe(false);
+      expect(twoUserSnap.snapshot).toMatchObject({ userMessageCount: 2, hasCompletedAssistantTurn: false, hasFreeLimitError: true });
+      expect(isRecoverableFreeLimitOnlyEmbeddedSession(twoUserSnap.snapshot)).toBe(false);
+      expect(isGraduatableEmbeddedSession(twoUserSnap, { isWelcomeSession: true, allowMissingWelcome: true })).toBe(false);
+
+      const singleQaSnap = await inspectOpenCodeSqliteSessionDetailed(welcomeSingleQaFreeLimitId, [embDbPath]);
+      expect(singleQaSnap.hadReadError).toBe(false);
+      expect(isGraduatableEmbeddedSession(singleQaSnap, { isWelcomeSession: true, allowMissingWelcome: true })).toBe(false);
 
       pGrad = new OpenCodeSdkProvider();
       const gradInfos: Array<{ sid: string; resumeId?: string; owner?: string }> = [];
@@ -5017,7 +5065,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       await pGrad.connect({ cwd: root } as any);
       expect((pGrad as any).transportResolution?.mode).toBe(OPENCODE_TRANSPORT_MODES.V1_CLI);
 
-      // Empty embedded session (e.g. fresh Welcome before any message) graduates to CLI
+      // Empty embedded session (positive control) graduates to CLI
       await pGrad.createSession({
         sessionKey: WELCOME_SESSION_NAME,
         sessionName: WELCOME_SESSION_NAME,
@@ -5043,7 +5091,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       expect(gradInfos.at(-1)?.resumeId).not.toBe(welcomeAssistantOnlyId);
       expect((pGrad as any).embeddedFallbackDelegate).toBeNull();
 
-      // Missing Welcome snapshot with openCodeStorageOwner='embedded' graduates cleanly to CLI
+      // Confirmed-absent Welcome snapshot with openCodeStorageOwner='embedded' graduates cleanly to CLI
       await pGrad.createSession({
         sessionKey: WELCOME_SESSION_NAME,
         sessionName: WELCOME_SESSION_NAME,
@@ -5055,6 +5103,39 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       expect(gradInfos.at(-1)).toMatchObject({ sid: WELCOME_SESSION_NAME, owner: 'v1-cli' });
       expect(gradInfos.at(-1)?.resumeId).not.toBe('ses_missing_welcome_emb');
       expect((pGrad as any).embeddedFallbackDelegate).toBeNull();
+
+      // Counterexample 1: 2 user messages (no completed assistant turn) + free-limit error MUST NOT graduate!
+      await pGrad.createSession({
+        sessionKey: WELCOME_SESSION_NAME,
+        sessionName: WELCOME_SESSION_NAME,
+        cwd: root,
+        skipCreate: true,
+        resumeId: twoUserUncompletedFreeLimitId,
+        openCodeStorageOwner: 'embedded',
+      });
+      expect(gradInfos.at(-1)).toMatchObject({
+        sid: WELCOME_SESSION_NAME,
+        resumeId: twoUserUncompletedFreeLimitId,
+        owner: 'embedded',
+      });
+      expect((pGrad as any).embeddedFallbackDelegate).toBeTruthy();
+      await pGrad.endSession(WELCOME_SESSION_NAME);
+
+      // Counterexample 2: 1 user message + completed Q&A + free-limit error on Welcome MUST NOT graduate!
+      await pGrad.createSession({
+        sessionKey: WELCOME_SESSION_NAME,
+        sessionName: WELCOME_SESSION_NAME,
+        cwd: root,
+        skipCreate: true,
+        resumeId: welcomeSingleQaFreeLimitId,
+        openCodeStorageOwner: 'embedded',
+      });
+      expect(gradInfos.at(-1)).toMatchObject({
+        sid: WELCOME_SESSION_NAME,
+        resumeId: welcomeSingleQaFreeLimitId,
+        owner: 'embedded',
+      });
+      await pGrad.endSession(WELCOME_SESSION_NAME);
 
       // Real multi-turn conversation on Welcome MUST NOT be discarded (stays on embeddedFallbackDelegate)
       await pGrad.createSession({
@@ -5074,6 +5155,37 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
 
       await pGrad.disconnect();
       pGrad = null;
+
+      // Counterexample 3: Transiently unreadable/corrupt candidate DB (hadReadError=true) MUST NOT graduate/rebind Welcome!
+      writeFileSync(embDbPath, 'not-a-valid-sqlite-database', 'utf8');
+      const corruptInspection = await inspectOpenCodeSqliteSessionDetailed('ses_unreadable_welcome', [embDbPath]);
+      expect(corruptInspection).toEqual({ snapshot: null, hadReadError: true });
+      expect(isGraduatableEmbeddedSession(corruptInspection, { isWelcomeSession: true, allowMissingWelcome: true })).toBe(false);
+
+      const pCorrupt = new OpenCodeSdkProvider();
+      let corruptCliCreateCount = 0;
+      const prevV1Start = openCodeV1RuntimeHooks.start;
+      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+        const baseRes = await prevV1Start(opts);
+        const origCreate = baseRes.client.session.create;
+        baseRes.client.session.create = vi.fn(async (...args: any[]) => {
+          corruptCliCreateCount += 1;
+          return await (origCreate as any)(...args);
+        });
+        return baseRes;
+      });
+      await pCorrupt.connect({ cwd: root } as any);
+      expect((pCorrupt as any).transportResolution?.mode).toBe(OPENCODE_TRANSPORT_MODES.V1_CLI);
+      await expect(pCorrupt.createSession({
+        sessionKey: WELCOME_SESSION_NAME,
+        sessionName: WELCOME_SESSION_NAME,
+        cwd: root,
+        skipCreate: true,
+        resumeId: 'ses_unreadable_welcome',
+        openCodeStorageOwner: 'embedded',
+      })).rejects.toBeDefined();
+      expect(corruptCliCreateCount).toBe(0);
+      await pCorrupt.disconnect();
     } finally {
       await pUpgrade?.disconnect().catch(() => {});
       await pExplicitEmb?.disconnect().catch(() => {});

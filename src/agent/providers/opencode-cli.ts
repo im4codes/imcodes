@@ -1784,9 +1784,55 @@ function isFreeLimitErrorRecord(error: unknown): boolean {
 }
 
 export function isRecoverableFreeLimitOnlyEmbeddedSession(
-  snapshot: Pick<OpenCodeSqliteSessionSnapshot, 'hasCompletedAssistantTurn' | 'hasFreeLimitError'> | null,
+  snapshot: Pick<OpenCodeSqliteSessionSnapshot, 'hasCompletedAssistantTurn' | 'hasFreeLimitError'> & { userMessageCount?: number } | null,
 ): boolean {
-  return Boolean(snapshot && !snapshot.hasCompletedAssistantTurn && snapshot.hasFreeLimitError);
+  return Boolean(
+    snapshot
+    && (snapshot.userMessageCount ?? 0) <= 1
+    && !snapshot.hasCompletedAssistantTurn
+    && snapshot.hasFreeLimitError,
+  );
+}
+
+export interface OpenCodeSqliteInspectionListResult {
+  snapshots: OpenCodeSqliteSessionSnapshot[];
+  hadReadError: boolean;
+}
+
+export interface OpenCodeSqliteInspectionResult {
+  snapshot: OpenCodeSqliteSessionSnapshot | null;
+  hadReadError: boolean;
+}
+
+/**
+ * Shared conservative classifier for whether an embedded OpenCode session may be
+ * graduated onto a fresh CLI session without discarding user conversation.
+ */
+export function isGraduatableEmbeddedSession(
+  inspection: OpenCodeSqliteInspectionResult,
+  options: { isWelcomeSession?: boolean; allowMissingWelcome?: boolean } = {},
+): boolean {
+  if (inspection.hadReadError) {
+    return false;
+  }
+  const snapshot = inspection.snapshot;
+  if (!snapshot) {
+    return Boolean(options.allowMissingWelcome && options.isWelcomeSession);
+  }
+  // Never discard multi-user-turn sessions or any session with real Q&A (user message + completed assistant turn).
+  if (snapshot.userMessageCount > 1) {
+    return false;
+  }
+  if (snapshot.userMessageCount > 0 && snapshot.hasCompletedAssistantTurn) {
+    return false;
+  }
+  if (snapshot.messageCount === 0) {
+    return true;
+  }
+  if (snapshot.userMessageCount === 0 && (!snapshot.hasCompletedAssistantTurn || snapshot.hasFreeLimitError || options.isWelcomeSession)) {
+    return true;
+  }
+  return isRecoverableFreeLimitOnlyEmbeddedSession(snapshot);
 }
 
 /** Compare completeness of two copies of the same session ID.
@@ -1801,19 +1847,28 @@ export function compareOpenCodeSessionSnapshots(
   return a.latestMessageTime - b.latestMessageTime;
 }
 
-export async function inspectOpenCodeSqliteSessions(
+export async function inspectOpenCodeSqliteSessionsDetailed(
   sessionId: string,
   dbPaths: readonly string[],
-): Promise<OpenCodeSqliteSessionSnapshot[]> {
-  if (!sessionId.trim() || dbPaths.length === 0) return [];
+): Promise<OpenCodeSqliteInspectionListResult> {
+  if (!sessionId.trim() || dbPaths.length === 0) return { snapshots: [], hadReadError: false };
   let DatabaseSyncCtor: typeof import('node:sqlite')['DatabaseSync'];
   try {
     ({ DatabaseSync: DatabaseSyncCtor } = await import('node:sqlite'));
   } catch {
-    return [];
+    return { snapshots: [], hadReadError: true };
   }
   const results: OpenCodeSqliteSessionSnapshot[] = [];
+  let hadReadError = false;
   for (const dbFile of dbPaths) {
+    try {
+      statSync(dbFile);
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
+        hadReadError = true;
+      }
+      continue;
+    }
     let db: import('node:sqlite').DatabaseSync | null = null;
     try {
       db = new DatabaseSyncCtor(dbFile, { readOnly: true });
@@ -1916,7 +1971,7 @@ export async function inspectOpenCodeSqliteSessions(
         }
       }
     } catch {
-      // Ignore corrupt/unreadable candidate and continue searching
+      hadReadError = true;
     } finally {
       try {
         db?.close();
@@ -1925,17 +1980,31 @@ export async function inspectOpenCodeSqliteSessions(
       }
     }
   }
-  return results;
+  return { snapshots: results, hadReadError };
+}
+
+export async function inspectOpenCodeSqliteSessions(
+  sessionId: string,
+  dbPaths: readonly string[],
+): Promise<OpenCodeSqliteSessionSnapshot[]> {
+  return (await inspectOpenCodeSqliteSessionsDetailed(sessionId, dbPaths)).snapshots;
+}
+
+export async function inspectOpenCodeSqliteSessionDetailed(
+  sessionId: string,
+  dbPaths: readonly string[],
+): Promise<OpenCodeSqliteInspectionResult> {
+  const { snapshots, hadReadError } = await inspectOpenCodeSqliteSessionsDetailed(sessionId, dbPaths);
+  if (snapshots.length === 0) return { snapshot: null, hadReadError };
+  snapshots.sort((a, b) => compareOpenCodeSessionSnapshots(b, a));
+  return { snapshot: snapshots[0] ?? null, hadReadError };
 }
 
 export async function inspectOpenCodeSqliteSession(
   sessionId: string,
   dbPaths: readonly string[],
 ): Promise<OpenCodeSqliteSessionSnapshot | null> {
-  const snapshots = await inspectOpenCodeSqliteSessions(sessionId, dbPaths);
-  if (snapshots.length === 0) return null;
-  snapshots.sort((a, b) => compareOpenCodeSessionSnapshots(b, a));
-  return snapshots[0] ?? null;
+  return (await inspectOpenCodeSqliteSessionDetailed(sessionId, dbPaths)).snapshot;
 }
 
 export async function hasSessionInOpenCodeSqliteDb(
