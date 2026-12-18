@@ -81,12 +81,24 @@ NSString* BundleIdForPid(pid_t pid) {
 }
 
 bool QueryFrontWindowInfo(FrontWindowInfo* out) {
+  NSRunningApplication* activeApp = [NSWorkspace sharedWorkspace].frontmostApplication;
+  if (!activeApp || activeApp.processIdentifier <= 0) return false;
+  pid_t activePid = activeApp.processIdentifier;
+  out->pid = activePid;
+  out->app_name = activeApp.localizedName.length > 0 ? activeApp.localizedName
+                                                     : activeApp.bundleIdentifier;
+  out->bundle_id = activeApp.bundleIdentifier.length > 0 ? activeApp.bundleIdentifier : nil;
+  out->window_id = 0;
+  out->window_title = nil;
+
   CFArrayRef list = CGWindowListCopyWindowInfo(
       kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
       kCGNullWindowID);
-  if (!list) return false;
+  if (!list) return out->app_name.length > 0;
   NSArray* arr = CFBridgingRelease(list);
   for (NSDictionary* entry in arr) {
+    NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
+    if (!pidNum || pidNum.intValue != activePid) continue;
     NSNumber* layer = entry[(id)kCGWindowLayer];
     if (!layer || layer.intValue != 0) continue;
     NSNumber* alpha = entry[(id)kCGWindowAlpha];
@@ -99,13 +111,11 @@ bool QueryFrontWindowInfo(FrontWindowInfo* out) {
     }
     if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
     NSString* owner = entry[(id)kCGWindowOwnerName];
-    if (![owner isKindOfClass:[NSString class]] || owner.length == 0) continue;
-    NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
+    if ([owner isKindOfClass:[NSString class]] && owner.length > 0) {
+      out->app_name = owner;
+    }
     NSNumber* widNum = entry[(id)kCGWindowNumber];
     NSString* title = entry[(id)kCGWindowName];
-    out->app_name = owner;
-    out->pid = pidNum ? pidNum.intValue : 0;
-    out->bundle_id = BundleIdForPid(out->pid);
     out->window_id = (widNum && widNum.longLongValue > 0)
                          ? static_cast<uint32_t>(widNum.unsignedIntValue)
                          : 0;
@@ -116,7 +126,7 @@ bool QueryFrontWindowInfo(FrontWindowInfo* out) {
     }
     return true;
   }
-  return false;
+  return out->app_name.length > 0;
 }
 
 pid_t ResolveTargetAppPid(NSString* targetApp, NSString** resolvedAppName) {
@@ -169,6 +179,33 @@ pid_t ResolveTargetAppPid(NSString* targetApp, NSString** resolvedAppName) {
     }
   }
   return 0;
+}
+
+bool PointHitsExpectedPidWindow(CGPoint pt, pid_t expectedPid) {
+  if (expectedPid <= 0) return false;
+  CFArrayRef list = CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+      kCGNullWindowID);
+  if (!list) return false;
+  NSArray* arr = CFBridgingRelease(list);
+  for (NSDictionary* entry in arr) {
+    NSNumber* layer = entry[(id)kCGWindowLayer];
+    if (!layer || layer.intValue != 0) continue;
+    NSNumber* alpha = entry[(id)kCGWindowAlpha];
+    if (alpha && alpha.doubleValue <= 0.01) continue;
+    NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
+    CGRect bounds = CGRectZero;
+    if (!boundsDict ||
+        !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+      continue;
+    }
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
+    if (CGRectContainsPoint(bounds, pt)) {
+      NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
+      return pidNum && pidNum.intValue == expectedPid;
+    }
+  }
+  return false;
 }
 
 NSString* SanitizeInlineText(NSString* raw, NSUInteger maxLen) {
@@ -259,13 +296,15 @@ void HandleForeground(id reqId) {
 }
 
 void HandleListApps(id reqId) {
+  NSRunningApplication* frontApp = [NSWorkspace sharedWorkspace].frontmostApplication;
+  pid_t frontPid = frontApp ? frontApp.processIdentifier : 0;
   CFArrayRef list = CGWindowListCopyWindowInfo(
       kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
       kCGNullWindowID);
   NSArray* arr = list ? CFBridgingRelease(list) : @[];
   NSMutableArray<NSString*>* lines = [NSMutableArray array];
   NSMutableSet<NSNumber*>* seenPids = [NSMutableSet set];
-  BOOL markedFront = NO;
+  BOOL hasFrontWin = NO;
   for (NSDictionary* entry in arr) {
     NSNumber* layer = entry[(id)kCGWindowLayer];
     if (!layer || layer.intValue != 0) continue;
@@ -282,22 +321,28 @@ void HandleListApps(id reqId) {
     if (![owner isKindOfClass:[NSString class]] || owner.length == 0) continue;
     NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
     pid_t pid = pidNum ? pidNum.intValue : 0;
-    if (pid > 0) [seenPids addObject:@(pid)];
+    if (pid > 0 && ![seenPids containsObject:@(pid)]) {
+      [seenPids addObject:@(pid)];
+    } else if (pid > 0) {
+      continue;
+    }
     NSString* bid = BundleIdForPid(pid);
     NSString* title = SanitizeInlineText(entry[(id)kCGWindowName], 120);
     NSNumber* widNum = entry[(id)kCGWindowNumber];
     NSMutableArray<NSString*>* meta = [NSMutableArray array];
-    if (!markedFront) {
-      [meta addObject:@"frontmost"];
-      markedFront = YES;
-    } else {
-      [meta addObject:@"running"];
-    }
+    BOOL isFront = (frontPid > 0 && pid == frontPid);
+    if (isFront) hasFrontWin = YES;
+    [meta addObject:isFront ? @"frontmost" : @"running"];
     if (pid > 0) [meta addObject:[NSString stringWithFormat:@"pid=%d", pid]];
     if (widNum) [meta addObject:[NSString stringWithFormat:@"wid=%u", widNum.unsignedIntValue]];
     if (title.length > 0) [meta addObject:[NSString stringWithFormat:@"window=%@", title]];
     NSString* left = bid.length > 0 ? [NSString stringWithFormat:@"%@ \u2014 %@", owner, bid] : owner;
-    [lines addObject:[NSString stringWithFormat:@"%@ (%@)", left, [meta componentsJoinedByString:@", "]]];
+    NSString* formatted = [NSString stringWithFormat:@"%@ (%@)", left, [meta componentsJoinedByString:@", "]];
+    if (isFront) {
+      [lines insertObject:formatted atIndex:0];
+    } else {
+      [lines addObject:formatted];
+    }
   }
   for (NSRunningApplication* ra in [NSWorkspace sharedWorkspace].runningApplications) {
     if (ra.activationPolicy != NSApplicationActivationPolicyRegular) continue;
@@ -307,8 +352,14 @@ void HandleListApps(id reqId) {
     NSString* left = ra.bundleIdentifier.length > 0
                          ? [NSString stringWithFormat:@"%@ \u2014 %@", name, ra.bundleIdentifier]
                          : name;
-    NSString* flag = ra.active ? @"frontmost" : @"running";
-    [lines addObject:[NSString stringWithFormat:@"%@ (%@, pid=%d)", left, flag, ra.processIdentifier]];
+    BOOL isFront = (!hasFrontWin && frontPid > 0 && ra.processIdentifier == frontPid);
+    NSString* flag = isFront ? @"frontmost" : @"running";
+    NSString* formatted = [NSString stringWithFormat:@"%@ (%@, pid=%d)", left, flag, ra.processIdentifier];
+    if (isFront) {
+      [lines insertObject:formatted atIndex:0];
+    } else {
+      [lines addObject:formatted];
+    }
   }
   if (lines.count == 0) {
     WriteJsonLine(@{
@@ -375,13 +426,38 @@ void HandleAxTree(
   }
   id appAxObj = CFBridgingRelease(rawAppAx);
   AXUIElementRef appAx = (__bridge AXUIElementRef)appAxObj;
-  float msgTimeoutSec = std::clamp(static_cast<float>(timeoutMs) / 1000.0f, 0.1f, 1.5f);
-  AXUIElementSetMessagingTimeout(appAx, msgTimeoutSec);
+  auto remTimeoutSec = [&]() -> float {
+    auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     deadline - std::chrono::steady_clock::now())
+                     .count();
+    if (remMs <= 0) return 0.01f;
+    return std::clamp(static_cast<float>(remMs) / 1000.0f, 0.02f, 1.5f);
+  };
+  AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
 
   id focusedWindow = CopyAxAttr(appAx, kAXFocusedWindowAttribute);
+  if (std::chrono::steady_clock::now() >= deadline) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+    return;
+  }
+  AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
   id mainWindow = focusedWindow ? nil : CopyAxAttr(appAx, kAXMainWindowAttribute);
+  if (std::chrono::steady_clock::now() >= deadline) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+    return;
+  }
+  AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
   id allWindowsObj = CopyAxAttr(appAx, kAXWindowsAttribute);
+  if (std::chrono::steady_clock::now() >= deadline) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+    return;
+  }
+  AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
   id focusedEl = CopyAxAttr(appAx, kAXFocusedUIElementAttribute);
+  if (std::chrono::steady_clock::now() >= deadline) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+    return;
+  }
 
   NSMutableArray* roots = [NSMutableArray array];
   if (focusedWindow) [roots addObject:focusedWindow];
@@ -452,8 +528,14 @@ void HandleAxTree(
     qIdx++;
 
     AXUIElementRef el = (__bridge AXUIElementRef)elObj;
+    AXUIElementSetMessagingTimeout(el, remTimeoutSec());
     CFArrayRef rawValues = nullptr;
     AXError axErr = AXUIElementCopyMultipleAttributeValues(el, attrsRef, 0, &rawValues);
+    if (std::chrono::steady_clock::now() >= deadline) {
+      if (rawValues) CFRelease(rawValues);
+      timedOut = YES;
+      break;
+    }
     if (axErr != kAXErrorSuccess || !rawValues) {
       if (axErr == kAXErrorAPIDisabled) {
         WriteJsonLine(@{
@@ -545,12 +627,20 @@ void HandleAxTree(
     }
   }
 
-  if (timedOut && capturedEls.count == 0) {
+  if (timedOut) {
     WriteJsonLine(@{
       @"id" : reqId,
       @"ok" : @(false),
       @"code" : @"deadline_exceeded",
       @"timedOut" : @(true),
+    });
+    return;
+  }
+  if (capturedEls.count == 0) {
+    WriteJsonLine(@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : @"ax_root_unreadable",
     });
     return;
   }
@@ -611,10 +701,26 @@ void HandleElementAction(NSDictionary* req, const std::vector<CachedSnapshot>& s
   uint64_t gen = [req[@"generation"] respondsToSelector:@selector(unsignedLongLongValue)]
                      ? [req[@"generation"] unsignedLongLongValue]
                      : 0;
+  pid_t reqPid = [req[@"pid"] respondsToSelector:@selector(intValue)]
+                     ? static_cast<pid_t>([req[@"pid"] intValue])
+                     : 0;
   NSInteger index = [req[@"elementIndex"] respondsToSelector:@selector(integerValue)]
                         ? [req[@"elementIndex"] integerValue]
                         : -1;
   NSString* action = [req[@"action"] isKindOfClass:[NSString class]] ? req[@"action"] : @"";
+  int64_t timeoutMs = [req[@"timeoutMs"] respondsToSelector:@selector(longLongValue)]
+                          ? [req[@"timeoutMs"] longLongValue]
+                          : 5000;
+  if (timeoutMs <= 0) timeoutMs = 5000;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  auto remTimeoutSec = [&]() -> float {
+    auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     deadline - std::chrono::steady_clock::now())
+                     .count();
+    if (remMs <= 0) return 0.01f;
+    return std::clamp(static_cast<float>(remMs) / 1000.0f, 0.02f, 1.5f);
+  };
+
   const CachedSnapshot* snap = nullptr;
   for (auto it = snapshots.rbegin(); it != snapshots.rend(); ++it) {
     if (it->generation == gen) {
@@ -624,6 +730,10 @@ void HandleElementAction(NSDictionary* req, const std::vector<CachedSnapshot>& s
   }
   if (!snap) {
     WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"element_index_stale:missing_snapshot"});
+    return;
+  }
+  if (reqPid > 0 && snap->pid != reqPid) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"element_index_stale:process_changed"});
     return;
   }
   uint64_t curSec = 0;
@@ -639,9 +749,13 @@ void HandleElementAction(NSDictionary* req, const std::vector<CachedSnapshot>& s
   }
 
   AXUIElementRef el = (__bridge AXUIElementRef)snap->elements[static_cast<NSUInteger>(index)];
-  AXUIElementSetMessagingTimeout(el, 1.5f);
+  AXUIElementSetMessagingTimeout(el, remTimeoutSec());
 
   id liveRole = CopyAxAttr(el, kAXRoleAttribute);
+  if (std::chrono::steady_clock::now() >= deadline) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+    return;
+  }
   if (!liveRole) {
     WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"element_index_stale:element_invalid"});
     return;
@@ -651,18 +765,61 @@ void HandleElementAction(NSDictionary* req, const std::vector<CachedSnapshot>& s
     CFStringRef axAct = [action isEqualToString:@"perform_secondary_action"]
                             ? kAXShowMenuAction
                             : kAXPressAction;
-    if (AXUIElementPerformAction(el, axAct) == kAXErrorSuccess) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+      return;
+    }
+    AXUIElementSetMessagingTimeout(el, remTimeoutSec());
+    AXError perfErr = AXUIElementPerformAction(el, axAct);
+    if (perfErr == kAXErrorSuccess) {
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
       return;
     }
+    if (perfErr != kAXErrorActionUnsupported && perfErr != kAXErrorAttributeUnsupported) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"ax_action_failed"});
+      return;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+      return;
+    }
+    AXUIElementSetMessagingTimeout(el, remTimeoutSec());
     CGRect frame = CGRectZero;
     id pos = CopyAxAttr(el, kAXPositionAttribute);
     id sz = CopyAxAttr(el, kAXSizeAttribute);
+    if (std::chrono::steady_clock::now() >= deadline) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+      return;
+    }
     if (!ExtractAxFrame(pos, sz, &frame) || frame.size.width <= 0 || frame.size.height <= 0) {
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"ax_action_failed"});
       return;
     }
     CGPoint pt = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+    if (!PointHitsExpectedPidWindow(pt, snap->pid)) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"element_occluded"});
+      return;
+    }
+    AXUIElementRef rawAppAx = AXUIElementCreateApplication(snap->pid);
+    if (!rawAppAx) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"ax_action_target_unverified"});
+      return;
+    }
+    id appAxObj = CFBridgingRelease(rawAppAx);
+    AXUIElementRef appAx = (__bridge AXUIElementRef)appAxObj;
+    AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
+    AXUIElementRef rawHit = nullptr;
+    AXError hitErr = AXUIElementCopyElementAtPosition(
+        appAx, static_cast<float>(pt.x), static_cast<float>(pt.y), &rawHit);
+    id hitObj = rawHit ? CFBridgingRelease(rawHit) : nil;
+    if (std::chrono::steady_clock::now() >= deadline) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+      return;
+    }
+    if (hitErr != kAXErrorSuccess || !hitObj || !CFEqual((__bridge CFTypeRef)hitObj, el)) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"element_occluded"});
+      return;
+    }
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
     BOOL secondary = [action isEqualToString:@"perform_secondary_action"];
     CGEventRef down = CGEventCreateMouseEvent(
@@ -698,6 +855,11 @@ void HandleElementAction(NSDictionary* req, const std::vector<CachedSnapshot>& s
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"ax_value_not_settable"});
       return;
     }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+      return;
+    }
+    AXUIElementSetMessagingTimeout(el, remTimeoutSec());
     AXError setErr = AXUIElementSetAttributeValue(el, kAXValueAttribute, (__bridge CFTypeRef)value);
     if (setErr == kAXErrorSuccess) {
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
@@ -711,6 +873,10 @@ void HandleElementAction(NSDictionary* req, const std::vector<CachedSnapshot>& s
     CGRect frame = CGRectZero;
     id pos = CopyAxAttr(el, kAXPositionAttribute);
     id sz = CopyAxAttr(el, kAXSizeAttribute);
+    if (std::chrono::steady_clock::now() >= deadline) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+      return;
+    }
     if (!ExtractAxFrame(pos, sz, &frame) || frame.size.width <= 0 || frame.size.height <= 0) {
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"ax_frame_unavailable"});
       return;

@@ -380,6 +380,7 @@ const COMPUTER_USE_INTERNAL_ARG_KEYS = new Set([
   'smooth',
   'maxNodes',
   'maxDepth',
+  'snapshotId',
 ]);
 
 function stripInternalArgs(args: Record<string, unknown> | null): Record<string, unknown> | null {
