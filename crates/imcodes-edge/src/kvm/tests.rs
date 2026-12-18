@@ -9001,3 +9001,463 @@ async fn onekvm_v2_msd_unmount_routes_image_vs_drive_and_mixed_mounts() {
 
     srv.abort();
 }
+
+#[test]
+fn v4l2m2m_build_ffmpeg_args_uses_nv12_and_preserves_other_backends() {
+    use super::encoder::{
+        build_ffmpeg_args, EncoderPlan, KvmEncoderBackend, KvmPerformanceTier, KvmVideoCodec,
+        LIVE_FLUSH_PROBE_TIMEOUT,
+    };
+
+    assert!(
+        LIVE_FLUSH_PROBE_TIMEOUT >= Duration::from_millis(2_500),
+        "LIVE_FLUSH_PROBE_TIMEOUT must be >= 2500ms for ARMv7 cold starts"
+    );
+
+    let make_plan = |backend: KvmEncoderBackend| EncoderPlan {
+        codec: KvmVideoCodec::H264,
+        backend,
+        performance_tier: KvmPerformanceTier::Constrained,
+        fps: 5,
+        max_bitrate_kbps: 400,
+        max_width: 1280,
+        max_height: 720,
+        threads: Some(2),
+        vaapi_device: (backend == KvmEncoderBackend::FfmpegVaapi)
+            .then(|| "/dev/dri/renderD128".to_string()),
+    };
+
+    let v4l2_args = build_ffmpeg_args(&make_plan(KvmEncoderBackend::FfmpegV4l2m2m));
+    assert!(
+        !v4l2_args.iter().any(|a| a == "yuv420p"),
+        "h264_v4l2m2m args must never force yuv420p: {:?}",
+        v4l2_args
+    );
+    let v4l2_vf = v4l2_args
+        .windows(2)
+        .find(|w| w[0] == "-vf")
+        .map(|w| w[1].as_str())
+        .unwrap();
+    assert!(
+        v4l2_vf.ends_with(",format=nv12"),
+        "h264_v4l2m2m -vf must convert output to nv12: {v4l2_vf}"
+    );
+
+    let vaapi_args = build_ffmpeg_args(&make_plan(KvmEncoderBackend::FfmpegVaapi));
+    let vaapi_vf = vaapi_args
+        .windows(2)
+        .find(|w| w[0] == "-vf")
+        .map(|w| w[1].as_str())
+        .unwrap();
+    assert!(vaapi_vf.ends_with(",format=nv12,hwupload"));
+    assert!(vaapi_args.windows(2).any(|w| w == ["-vaapi_device", "/dev/dri/renderD128"]));
+
+    for sw_backend in [
+        KvmEncoderBackend::FfmpegLibx264,
+        KvmEncoderBackend::FfmpegOpenh264,
+        KvmEncoderBackend::FfmpegVideotoolbox,
+        KvmEncoderBackend::FfmpegQsv,
+    ] {
+        let args = build_ffmpeg_args(&make_plan(sw_backend));
+        assert!(
+            args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]),
+            "backend {:?} must preserve -pix_fmt yuv420p: {:?}",
+            sw_backend,
+            args
+        );
+    }
+}
+
+#[test]
+fn flv_h264_demuxer_handles_empty_avcc_with_annexb_and_strict_avcc_after_config() {
+    use super::encoder::FlvH264Demuxer;
+
+    let push_flv_tag = |out: &mut Vec<u8>, body: &[u8]| {
+        let sz = body.len() as u32;
+        out.push(0x09);
+        out.extend_from_slice(&sz.to_be_bytes()[1..4]);
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&(11 + sz).to_be_bytes());
+    };
+    let flv_header = [b'F', b'L', b'V', 0x01, 0x01, 0, 0, 0, 9, 0, 0, 0, 0];
+
+    // 1. Real Baseline 1280x720 SPS + empty 0-byte avc_packet_type=0 + mixed 3/4-byte Annex-B tags
+    //    containing intra-NAL 00 00 03 emulation prevention bytes, followed by standalone IDR & P-frame.
+    let sps_720p = [
+        0x67u8, 0x42, 0xC0, 0x1F, 0xD9, 0x00, 0x50, 0x05, 0xBB, 0x01, 0x10, 0x00, 0x00, 0x03,
+        0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0x20, 0xF1, 0x83, 0x19, 0x60,
+    ];
+    let pps = [0x68u8, 0xCE, 0x3C, 0x80];
+    let idr_with_epb = [0x65u8, 0x88, 0x84, 0x00, 0x00, 0x03, 0x00, 0x01, 0xAA, 0xBB];
+    let p_with_epb = [0x41u8, 0x9A, 0x00, 0x00, 0x03, 0x01, 0x22, 0x33];
+
+    let mut flv = flv_header.to_vec();
+    // 0-byte avc_packet_type=0 sequence header (as emitted by h264_v4l2m2m)
+    push_flv_tag(&mut flv, &[0x17, 0x00, 0x00, 0x00, 0x00]);
+
+    // Tag 1 (keyframe): 4-byte SPS + 3-byte PPS + 4-byte IDR with 00 00 03 inside
+    let mut tag1 = vec![0x17, 0x01, 0x00, 0x00, 0x00];
+    tag1.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+    tag1.extend_from_slice(&sps_720p);
+    tag1.extend_from_slice(&[0x00, 0x00, 0x01]);
+    tag1.extend_from_slice(&pps);
+    tag1.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+    tag1.extend_from_slice(&idr_with_epb);
+    push_flv_tag(&mut flv, &tag1);
+
+    // Tag 2 (P-frame): 3-byte AUD + 4-byte P-slice with 00 00 03 preserved
+    let mut tag2 = vec![0x27, 0x01, 0x00, 0x00, 0x00];
+    tag2.extend_from_slice(&[0x00, 0x00, 0x01, 0x09, 0x30]);
+    tag2.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+    tag2.extend_from_slice(&p_with_epb);
+    push_flv_tag(&mut flv, &tag2);
+
+    // Tag 3 (standalone keyframe missing SPS/PPS): 3-byte IDR -> cached SPS/PPS must be prepended!
+    let mut tag3 = vec![0x17, 0x01, 0x00, 0x00, 0x00];
+    tag3.extend_from_slice(&[0x00, 0x00, 0x01, 0x65, 0x88, 0x99]);
+    push_flv_tag(&mut flv, &tag3);
+
+    let mut demuxer = FlvH264Demuxer::new();
+    let mut aus = Vec::new();
+    for chunk in flv.chunks(7) {
+        aus.extend(demuxer.push_bytes(chunk).unwrap());
+    }
+    assert_eq!(aus.len(), 3);
+    assert!(aus[0].keyframe);
+    assert_eq!((aus[0].width, aus[0].height), (Some(1280), Some(720)));
+    assert!(
+        aus[0].data.windows(idr_with_epb.len()).any(|w| w == idr_with_epb),
+        "intra-NAL 00 00 03 emulation prevention bytes must be preserved in AU1"
+    );
+
+    assert!(!aus[1].keyframe);
+    assert_eq!((aus[1].width, aus[1].height), (Some(1280), Some(720)));
+    assert!(
+        aus[1].data.windows(p_with_epb.len()).any(|w| w == p_with_epb),
+        "intra-NAL 00 00 03 emulation prevention bytes must be preserved in P frame"
+    );
+
+    assert!(aus[2].keyframe);
+    assert!(aus[2].data.windows(sps_720p.len()).any(|w| w == sps_720p));
+    assert!(aus[2].data.windows(pps.len()).any(|w| w == pps));
+
+    // 2. Non-empty truncated avcC (1..=6 bytes) MUST still fail
+    for bad_len in 1..=6 {
+        let mut bad_flv = flv_header.to_vec();
+        let mut bad_seq = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+        bad_seq.extend(vec![0x01u8; bad_len]);
+        push_flv_tag(&mut bad_flv, &bad_seq);
+        let mut d = FlvH264Demuxer::new();
+        let err = d.push_bytes(&bad_flv).unwrap_err();
+        assert!(
+            err.contains("Truncated AVCDecoderConfigurationRecord"),
+            "truncated {bad_len}-byte avcC must fail, got {err}"
+        );
+    }
+
+    // 3. Once valid non-empty avcC is parsed (has_avcc_config == true), an AVCC NAL whose 4-byte
+    //    length prefix is 0x00000105 (261 bytes -> starts with 00 00 01!) MUST use AVCC length parsing.
+    let mut avcc_flv = flv_header.to_vec();
+    let mut seq = vec![0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x42, 0xC0, 0x1F, 0xFF, 0xE1];
+    seq.extend_from_slice(&(sps_720p.len() as u16).to_be_bytes());
+    seq.extend_from_slice(&sps_720p);
+    seq.push(0x01);
+    seq.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    seq.extend_from_slice(&pps);
+    push_flv_tag(&mut avcc_flv, &seq);
+
+    let mut nal_261 = vec![0x65u8; 0x0105];
+    nal_261[1] = 0x88;
+    let mut avcc_idr = vec![0x17, 0x01, 0x00, 0x00, 0x00];
+    avcc_idr.extend_from_slice(&(nal_261.len() as u32).to_be_bytes()); // [0x00, 0x00, 0x01, 0x05]
+    avcc_idr.extend_from_slice(&nal_261);
+    push_flv_tag(&mut avcc_flv, &avcc_idr);
+
+    let mut avcc_demuxer = FlvH264Demuxer::new();
+    let avcc_aus = avcc_demuxer.push_bytes(&avcc_flv).unwrap();
+    assert_eq!(avcc_aus.len(), 1);
+    assert!(avcc_aus[0].keyframe);
+    let mut expected_avcc = Vec::new();
+    for nal in [&sps_720p[..], &pps[..], &nal_261[..]] {
+        expected_avcc.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        expected_avcc.extend_from_slice(nal);
+    }
+    assert_eq!(avcc_aus[0].data, expected_avcc);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn smoke_probe_v4l2m2m_uses_nv12_and_accepts_cold_start_empty_avcc_annexb() {
+    use super::encoder::{
+        probe_ffmpeg_capabilities, DeviceProbeEnv, KvmEncoderBackend, KvmEncoderOptions,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-v4l2probe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock_ffmpeg = dir.join("mock-ffmpeg");
+    let args_log = dir.join("v4l2-probe-args.log");
+
+    // Emit FLV header + empty 0-byte avc_packet_type=0 + Annex-B keyframe tag after 1.25s cold start
+    // (> old 1100ms timeout, < 2500ms LIVE_FLUSH_PROBE_TIMEOUT) ONLY when -pix_fmt nv12 is passed.
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import sys, time
+args = sys.argv[1:]
+if "-encoders" in args:
+    sys.stdout.write("Encoders:\n V..... h264_v4l2m2m         V4L2 mem2mem H.264\n V..... libx264              libx264\n")
+    sys.exit(0)
+if "h264_v4l2m2m" in args:
+    with open({log_path:?}, "w") as f:
+        f.write(" ".join(args))
+    if "-pix_fmt" in args:
+        idx = args.index("-pix_fmt")
+        if idx + 1 >= len(args) or args[idx + 1] != "nv12":
+            sys.exit(1)
+    frame = sys.stdin.buffer.read(128 * 128 * 3 // 2)
+    if len(frame) != 128 * 128 * 3 // 2:
+        sys.exit(1)
+    time.sleep(1.25)
+    def flv_tag(body):
+        sz = len(body)
+        return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+    flv_hdr = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+    seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00])
+    tag1 = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84])
+    sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(tag1))
+    sys.stdout.buffer.flush()
+    time.sleep(5)
+elif "libx264" in args:
+    sys.exit(1)
+"#,
+        log_path = args_log.to_string_lossy().to_string()
+    );
+    std::fs::write(&mock_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env = DeviceProbeEnv {
+        v4l2_nodes: vec![std::path::PathBuf::from("/dev/video0")],
+        vaapi_render_nodes: Vec::new(),
+        is_macos: false,
+    };
+    let caps = probe_ffmpeg_capabilities(
+        &KvmEncoderOptions {
+            ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+            allow_constrained_1080p: false,
+        },
+        &env,
+    )
+    .await;
+
+    assert_eq!(caps.selected_h264, Some(KvmEncoderBackend::FfmpegV4l2m2m));
+    let logged = std::fs::read_to_string(&args_log).unwrap();
+    assert!(logged.contains("-pix_fmt nv12"), "logged probe args: {logged}");
+    assert!(!logged.contains("yuv420p"), "logged probe args: {logged}");
+
+    // Also verify fatal ffmpeg stderr ("Error while opening encoder" while pipe:0 stays open)
+    // aborts smoke_probe_encoder immediately without stalling LIVE_FLUSH_PROBE_TIMEOUT (2500ms).
+    let fatal_script = r#"#!/usr/bin/env python3
+import sys, time
+args = sys.argv[1:]
+if "-encoders" in args:
+    sys.stdout.write("Encoders:\n V..... h264_v4l2m2m         V4L2 mem2mem H.264\n V..... libx264              libx264\n")
+    sys.exit(0)
+if "h264_v4l2m2m" in args:
+    sys.stdin.buffer.read(128 * 128 * 3 // 2)
+    sys.stderr.write("[vost#0:0/h264_v4l2m2m] Error while opening encoder\n")
+    sys.stderr.flush()
+    time.sleep(5)
+elif "libx264" in args:
+    sys.stdin.buffer.read(128 * 128 * 3 // 2)
+    def flv_tag(body):
+        sz = len(body)
+        return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+    flv_hdr = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+    seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x42, 0xC0, 0x1F, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0xC0, 0x1F, 0x01, 0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80])
+    tag1 = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 3, 0x65, 0x88, 0x84])
+    sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(tag1))
+    sys.stdout.buffer.flush()
+    time.sleep(5)
+"#;
+    std::fs::write(&mock_ffmpeg, fatal_script).unwrap();
+    let t0 = std::time::Instant::now();
+    let fallback_caps = probe_ffmpeg_capabilities(
+        &KvmEncoderOptions {
+            ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+            allow_constrained_1080p: false,
+        },
+        &env,
+    )
+    .await;
+    let elapsed = t0.elapsed();
+    assert_eq!(fallback_caps.selected_h264, Some(KvmEncoderBackend::FfmpegLibx264));
+    assert!(
+        elapsed < Duration::from_millis(1_200),
+        "fatal stderr probe should fail fast well before 2500ms timeout, took {:?}",
+        elapsed
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn encoder_stall_limit_grants_cold_start_grace_until_first_au_then_drops_to_steady_limit() {
+    use super::encoder::FfmpegEncoderProcess;
+    use super::video::compute_encoder_stall_limit;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-stallgrace-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sink_bin = dir.join("cat-sink");
+    std::fs::write(&sink_bin, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+    std::fs::set_permissions(&sink_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut proc = FfmpegEncoderProcess::spawn(sink_bin.to_string_lossy().as_ref(), &[]).unwrap();
+    assert!(!proc.has_emitted_au());
+
+    // Without encoder_proc -> steady 1500ms floor (or min_interval * 3 when larger)
+    assert_eq!(
+        compute_encoder_stall_limit(Duration::from_millis(100), None),
+        Duration::from_millis(1_500)
+    );
+    // Before first AU -> 3500ms cold-start grace
+    assert_eq!(
+        compute_encoder_stall_limit(Duration::from_millis(100), Some(&proc)),
+        Duration::from_millis(3_500)
+    );
+    assert_eq!(
+        compute_encoder_stall_limit(Duration::from_millis(1_500), Some(&proc)),
+        Duration::from_millis(4_500)
+    );
+
+    // After first AU completes -> drops back to steady limit (1500ms at 10fps)
+    let _ = proc.record_au_completed();
+    assert!(proc.has_emitted_au());
+    assert_eq!(
+        compute_encoder_stall_limit(Duration::from_millis(100), Some(&proc)),
+        Duration::from_millis(1_500)
+    );
+
+    proc.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_h264_pipeline_survives_1850ms_cold_start_first_frame_without_tripping_to_mjpeg() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-coldstart-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock_ffmpeg = dir.join("mock-ffmpeg-coldstart");
+    let pid_file = dir.join("ffmpeg.pid");
+
+    // Probe succeeds immediately with standard encoders; live encode pauses 1.85s (> old 1.5s limit,
+    // < 3.5s cold-start grace) before emitting Frame 1 Annex-B AU inside empty-avcC FLV tags.
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os, sys, time
+args = sys.argv[1:]
+if "-encoders" in args:
+    sys.stdout.write("Encoders:\n V..... libx264              libx264 H.264\n")
+    sys.exit(0)
+if "-s" in args and "128x128" in args:
+    sys.stdin.read(128 * 128 * 3 // 2)
+    def flv_tag(body):
+        sz = len(body)
+        return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+    flv_hdr = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+    seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00])
+    tag1 = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84])
+    sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(tag1))
+    sys.stdout.buffer.flush()
+    time.sleep(5)
+    sys.exit(0)
+
+with open({pid_path:?}, "w") as f:
+    f.write(str(os.getpid()))
+def flv_tag(body):
+    sz = len(body)
+    return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+sys.stdout.buffer.write(b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00" + flv_tag(bytes([0x17, 0x00, 0x00, 0x00, 0x00])))
+sys.stdout.buffer.flush()
+buf = b""
+first = True
+while True:
+    chunk = sys.stdin.buffer.read1(65536) if hasattr(sys.stdin.buffer, "read1") else sys.stdin.buffer.read(65536)
+    if not chunk:
+        break
+    buf += chunk
+    while b"Content-Length: " in buf:
+        idx = buf.index(b"Content-Length: ")
+        eol = buf.find(b"\r\n\r\n", idx)
+        if eol == -1:
+            break
+        hdr = buf[idx:eol].decode()
+        length = int(hdr.split("Content-Length: ")[1].split("\r\n")[0])
+        if len(buf) < eol + 4 + length + 2:
+            break
+        buf = buf[eol + 4 + length + 2:]
+        if first:
+            first = False
+            time.sleep(1.85)
+        tag = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84])
+        sys.stdout.buffer.write(flv_tag(tag))
+        sys.stdout.buffer.flush()
+"#,
+        pid_path = pid_file.to_string_lossy().to_string()
+    );
+    std::fs::write(&mock_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let f1 = minimal_jpeg_with_dimensions(1280, 720);
+    let mut f2 = f1.clone();
+    f2.push(0x01);
+    let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+        Arc::new(SequenceMockDriver {
+            frames: vec![(f1.clone(), 1280, 720), (f2.clone(), 1280, 720)],
+            latest_raw: f2.clone(),
+            frame_interval: Duration::from_millis(200),
+            repeat_tail: true,
+            fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
+        encoder::KvmEncoderOptions {
+            ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+            allow_constrained_1080p: false,
+        },
+    ));
+    plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+    let _ = plugin.probe_capabilities().await;
+    let (auth_tx, auth_rx) = tokio::sync::watch::channel(true);
+    let _keep = auth_tx;
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let q = plugin.frame_queue();
+
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-cold", "requestId": "rcold", "codec": "h264", "fps": 5 }),
+        &out_tx,
+        &auth_rx,
+    );
+
+    let frame = timeout(Duration::from_secs(5), q.pop())
+        .await
+        .expect("must emit H.264 first frame within 5s even after 1.85s cold start")
+        .unwrap();
+    assert_eq!(frame.mime_type.as_str(), KVM_FRAME_MIME_H264);
+
+    // Confirm no fallback event to MJPEG was emitted
+    while let Ok(ev) = out_rx.try_recv() {
+        assert_ne!(
+            ev.get("codec").and_then(|v| v.as_str()),
+            Some(KVM_VIDEO_CODEC_MJPEG),
+            "1.85s cold start must NOT trip H.264 -> MJPEG circuit breaker: {ev}"
+        );
+    }
+
+    plugin.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

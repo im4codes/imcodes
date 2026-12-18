@@ -33,7 +33,7 @@ pub const ENCODE_LATENCY_OVERLOAD_FACTOR: f64 = 1.5;
 pub const MAX_IN_FLIGHT_ENCODE_FRAMES: usize = 16;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
-const LIVE_FLUSH_PROBE_TIMEOUT: Duration = Duration::from_millis(1_100);
+pub(crate) const LIVE_FLUSH_PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
 const DEFAULT_STDERR_TAIL_BYTES: usize = 1_024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,6 +448,18 @@ async fn run_command_with_timeout(
     }
 }
 
+fn is_ffmpeg_probe_fatal_stderr(stderr: &str) -> bool {
+    [
+        "Error while opening encoder",
+        "Error initializing output stream",
+        "Nothing was written into output file",
+        "Conversion failed",
+        "Device creation failed",
+    ]
+    .iter()
+    .any(|needle| stderr.contains(needle))
+}
+
 async fn smoke_probe_encoder(
     ffmpeg_bin: &str,
     backend: KvmEncoderBackend,
@@ -467,11 +479,16 @@ async fn smoke_probe_encoder(
             args.push(dev.to_string());
         }
     }
+    let input_pix_fmt = if backend == KvmEncoderBackend::FfmpegV4l2m2m {
+        "nv12"
+    } else {
+        "yuv420p"
+    };
     args.extend([
         "-f".into(),
         "rawvideo".into(),
         "-pix_fmt".into(),
-        "yuv420p".into(),
+        input_pix_fmt.into(),
         "-s".into(),
         "128x128".into(),
         "-i".into(),
@@ -515,7 +532,7 @@ async fn smoke_probe_encoder(
     cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     let Ok(mut child) = cmd.spawn() else {
         return false;
@@ -530,24 +547,53 @@ async fn smoke_probe_encoder(
         let _ = child.wait().await;
         return false;
     };
+    let mut stderr = child.stderr.take();
 
-    let dummy_yuv420 = vec![0u8; 128 * 128 * 3 / 2];
+    let dummy_raw_frame = vec![0u8; 128 * 128 * 3 / 2];
     let probe_fut = async {
-        if stdin.write_all(&dummy_yuv420).await.is_err() || stdin.flush().await.is_err() {
+        if stdin.write_all(&dummy_raw_frame).await.is_err() || stdin.flush().await.is_err() {
             return false;
         }
         // Keep stdin open to confirm the encoder flushes Frame 1 live without buffering until
         // Frame 2 or EOF (required for static KVM screens).
         let mut demuxer = FlvH264Demuxer::new();
         let mut buf = [0u8; 16 * 1024];
+        let mut err_buf = [0u8; 4096];
+        let mut stderr_open = stderr.is_some();
+        let mut stderr_acc = String::new();
         loop {
-            match stdout.read(&mut buf).await {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => match demuxer.push_bytes(&buf[..n]) {
-                    Ok(aus) if !aus.is_empty() => return true,
-                    Ok(_) => continue,
-                    Err(_) => return false,
-                },
+            tokio::select! {
+                res = stdout.read(&mut buf) => {
+                    match res {
+                        Ok(0) | Err(_) => return false,
+                        Ok(n) => match demuxer.push_bytes(&buf[..n]) {
+                            Ok(aus) if !aus.is_empty() => return true,
+                            Ok(_) => continue,
+                            Err(_) => return false,
+                        },
+                    }
+                }
+                res = async {
+                    if let Some(ref mut err_rx) = stderr {
+                        err_rx.read(&mut err_buf).await
+                    } else {
+                        std::future::pending().await
+                    }
+                }, if stderr_open => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            stderr_open = false;
+                        }
+                        Ok(n) => {
+                            if stderr_acc.len() < 16 * 1024 {
+                                stderr_acc.push_str(&String::from_utf8_lossy(&err_buf[..n]));
+                            }
+                            if is_ffmpeg_probe_fatal_stderr(&stderr_acc) {
+                                return false;
+                            }
+                        }
+                    }
+                }
             }
         }
     };
@@ -808,6 +854,8 @@ pub fn build_ffmpeg_args(plan: &EncoderPlan) -> Vec<String> {
     );
     if plan.backend == KvmEncoderBackend::FfmpegVaapi {
         args.extend(["-vf".to_string(), format!("{scale_expr},format=nv12,hwupload")]);
+    } else if plan.backend == KvmEncoderBackend::FfmpegV4l2m2m {
+        args.extend(["-vf".to_string(), format!("{scale_expr},format=nv12")]);
     } else {
         args.extend([
             "-vf".to_string(),
@@ -1119,6 +1167,7 @@ fn find_start_code(buf: &[u8], from: usize) -> Option<StartCodeMatch> {
 pub struct FlvH264Demuxer {
     buf: Vec<u8>,
     header_parsed: bool,
+    has_avcc_config: bool,
     nal_len_size: usize,
     sps_nals: Vec<Vec<u8>>,
     pps_nals: Vec<Vec<u8>>,
@@ -1136,6 +1185,7 @@ impl FlvH264Demuxer {
         Self {
             buf: Vec::new(),
             header_parsed: false,
+            has_avcc_config: false,
             nal_len_size: 4,
             sps_nals: Vec::new(),
             pps_nals: Vec::new(),
@@ -1208,7 +1258,15 @@ impl FlvH264Demuxer {
                     self.parse_avc_decoder_config(body)?;
                 }
                 1 => {
-                    if let Some(au) = self.decode_avcc_nals(body, frame_type == 1)? {
+                    let au = if !self.has_avcc_config
+                        && (body.starts_with(&[0x00, 0x00, 0x00, 0x01])
+                            || body.starts_with(&[0x00, 0x00, 0x01]))
+                    {
+                        self.decode_annex_b_nals(body, frame_type == 1)?
+                    } else {
+                        self.decode_avcc_nals(body, frame_type == 1)?
+                    };
+                    if let Some(au) = au {
                         out.push(au);
                     }
                 }
@@ -1219,6 +1277,10 @@ impl FlvH264Demuxer {
     }
 
     fn parse_avc_decoder_config(&mut self, rec: &[u8]) -> Result<(), String> {
+        if rec.is_empty() {
+            // Some HW encoders (e.g. h264_v4l2m2m) emit an empty 0-byte sequence header before inline Annex-B tags.
+            return Ok(());
+        }
         if rec.len() < 7 {
             return Err("Truncated AVCDecoderConfigurationRecord".to_string());
         }
@@ -1270,7 +1332,34 @@ impl FlvH264Demuxer {
         if !pps_list.is_empty() {
             self.pps_nals = pps_list;
         }
+        self.has_avcc_config = true;
         Ok(())
+    }
+
+    fn decode_annex_b_nals(
+        &mut self,
+        body: &[u8],
+        flv_keyframe: bool,
+    ) -> Result<Option<AnnexBAccessUnit>, String> {
+        let mut nals = Vec::new();
+        let Some(mut sc) = find_start_code(body, 0) else {
+            return Ok(None);
+        };
+        loop {
+            let nal_start = sc.offset + sc.len;
+            if let Some(next_sc) = find_start_code(body, nal_start) {
+                if next_sc.offset > nal_start {
+                    nals.push(&body[nal_start..next_sc.offset]);
+                }
+                sc = next_sc;
+            } else {
+                if nal_start < body.len() {
+                    nals.push(&body[nal_start..]);
+                }
+                break;
+            }
+        }
+        Ok(self.assemble_access_unit(nals, flv_keyframe, body.len()))
     }
 
     fn decode_avcc_nals(
@@ -1281,10 +1370,6 @@ impl FlvH264Demuxer {
         let len_size = self.nal_len_size.clamp(1, 4);
         let mut cursor = 0usize;
         let mut nals: Vec<&[u8]> = Vec::new();
-        let mut has_sps = false;
-        let mut has_pps = false;
-        let mut has_idr = false;
-        let mut has_vcl = false;
 
         while cursor < avcc.len() {
             if cursor + len_size > avcc.len() {
@@ -1299,38 +1384,59 @@ impl FlvH264Demuxer {
                 return Err("Truncated AVCC NAL payload".to_string());
             }
             if nal_len > 0 {
-                let nal = &avcc[cursor..cursor + nal_len];
-                let nal_type = nal[0] & 0x1F;
-                match nal_type {
-                    7 => {
-                        has_sps = true;
-                        self.encoded_dims = parse_h264_sps_dimensions(nal).or(self.encoded_dims);
-                        self.sps_nals = vec![nal.to_vec()];
-                    }
-                    8 => {
-                        has_pps = true;
-                        self.pps_nals = vec![nal.to_vec()];
-                    }
-                    5 => {
-                        has_idr = true;
-                        has_vcl = true;
-                    }
-                    1..=4 => {
-                        has_vcl = true;
-                    }
-                    _ => {}
-                }
-                nals.push(nal);
+                nals.push(&avcc[cursor..cursor + nal_len]);
             }
             cursor += nal_len;
         }
 
+        Ok(self.assemble_access_unit(nals, flv_keyframe, avcc.len()))
+    }
+
+    fn assemble_access_unit<'a>(
+        &mut self,
+        raw_nals: Vec<&'a [u8]>,
+        flv_keyframe: bool,
+        raw_len_hint: usize,
+    ) -> Option<AnnexBAccessUnit> {
+        let mut nals: Vec<&'a [u8]> = Vec::with_capacity(raw_nals.len());
+        let mut has_sps = false;
+        let mut has_pps = false;
+        let mut has_idr = false;
+        let mut has_vcl = false;
+
+        for nal in raw_nals {
+            if nal.is_empty() {
+                continue;
+            }
+            let nal_type = nal[0] & 0x1F;
+            match nal_type {
+                7 => {
+                    has_sps = true;
+                    self.encoded_dims = parse_h264_sps_dimensions(nal).or(self.encoded_dims);
+                    self.sps_nals = vec![nal.to_vec()];
+                }
+                8 => {
+                    has_pps = true;
+                    self.pps_nals = vec![nal.to_vec()];
+                }
+                5 => {
+                    has_idr = true;
+                    has_vcl = true;
+                }
+                1..=4 => {
+                    has_vcl = true;
+                }
+                _ => {}
+            }
+            nals.push(nal);
+        }
+
         if !has_vcl && nals.is_empty() {
-            return Ok(None);
+            return None;
         }
 
         let is_keyframe = flv_keyframe || has_idr;
-        let mut annex_b = Vec::with_capacity(avcc.len() + 128);
+        let mut annex_b = Vec::with_capacity(raw_len_hint + 128);
         if is_keyframe && !has_sps {
             for sps in &self.sps_nals {
                 annex_b.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
@@ -1348,18 +1454,18 @@ impl FlvH264Demuxer {
             annex_b.extend_from_slice(nal);
         }
         if annex_b.is_empty() || annex_b.len() > KVM_LIMIT_MAX_FRAME_BYTES {
-            return Ok(None);
+            return None;
         }
         let (width, height) = self
             .encoded_dims
             .map(|(w, h)| (Some(w), Some(h)))
             .unwrap_or((None, None));
-        Ok(Some(AnnexBAccessUnit {
+        Some(AnnexBAccessUnit {
             data: annex_b,
             keyframe: is_keyframe,
             width,
             height,
-        }))
+        })
     }
 }
 
@@ -1662,6 +1768,7 @@ pub struct FfmpegEncoderProcess {
     pid: Option<u32>,
     stdin: Option<ChildStdin>,
     in_flight_frames: VecDeque<(Instant, Option<(u32, u32)>)>,
+    has_emitted_au: bool,
     stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
     pub out_rx: mpsc::Receiver<EncoderOutputEvent>,
@@ -1762,6 +1869,7 @@ impl FfmpegEncoderProcess {
             pid,
             stdin: Some(stdin),
             in_flight_frames: VecDeque::new(),
+            has_emitted_au: false,
             stdout_task: Some(stdout_task),
             stderr_task: Some(stderr_task),
             out_rx,
@@ -1772,7 +1880,12 @@ impl FfmpegEncoderProcess {
         self.pid
     }
 
+    pub fn has_emitted_au(&self) -> bool {
+        self.has_emitted_au
+    }
+
     pub fn record_au_completed(&mut self) -> (Option<Duration>, Option<(u32, u32)>) {
+        self.has_emitted_au = true;
         match self.in_flight_frames.pop_front() {
             Some((t, dims)) => (Some(t.elapsed()), dims),
             None => (None, None),

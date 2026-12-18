@@ -36,6 +36,20 @@ const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_STREAM_RETRY_MIN: Duration = Duration::from_millis(1_500);
 const DEFAULT_STREAM_RETRY_MAX: Duration = Duration::from_millis(15_000);
 const DEFAULT_ENCODER_WRITE_TIMEOUT: Duration = Duration::from_millis(750);
+const DEFAULT_ENCODER_STEADY_STALL_MIN: Duration = Duration::from_millis(1_500);
+const DEFAULT_ENCODER_COLD_START_STALL_GRACE: Duration = Duration::from_millis(3_500);
+
+pub(crate) fn compute_encoder_stall_limit(
+    min_interval: Duration,
+    encoder_proc: Option<&FfmpegEncoderProcess>,
+) -> Duration {
+    let base = min_interval.saturating_mul(3).max(DEFAULT_ENCODER_STEADY_STALL_MIN);
+    if encoder_proc.is_some_and(|proc| !proc.has_emitted_au()) {
+        base.max(DEFAULT_ENCODER_COLD_START_STALL_GRACE)
+    } else {
+        base
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedJpegFrame {
@@ -1456,14 +1470,12 @@ impl FrameEmitter {
         Some(Duration::from_millis((1_000 / target_fps).max(1)))
     }
 
-    async fn stall_limit(&self) -> Duration {
+    async fn stall_limit(&self, encoder_proc: Option<&FfmpegEncoderProcess>) -> Duration {
         let min_interval = self
             .min_interval_ms()
             .await
             .unwrap_or_else(|| Duration::from_millis(1_000 / KVM_LIMIT_MIN_FPS));
-        min_interval
-            .saturating_mul(3)
-            .max(Duration::from_millis(1_500))
+        compute_encoder_stall_limit(min_interval, encoder_proc)
     }
 
     async fn emit_mjpeg_frame(
@@ -1764,7 +1776,7 @@ impl FrameEmitter {
 
         if self.active_plan.codec == KvmVideoCodec::H264 {
             // Check in-flight encoder stall or full queue before feeding more work.
-            let stall_limit = min_interval.saturating_mul(3).max(Duration::from_millis(1_500));
+            let stall_limit = compute_encoder_stall_limit(min_interval, encoder_proc.as_ref());
             if let Some(ref proc) = encoder_proc {
                 let stalled = proc.in_flight_count() >= MAX_IN_FLIGHT_ENCODE_FRAMES
                     || proc
@@ -2160,7 +2172,7 @@ async fn run_video_capture_loop(
             } else {
                 idle_deadline
             };
-            let stall_limit = emitter.stall_limit().await;
+            let stall_limit = emitter.stall_limit(encoder_proc.as_ref()).await;
             let stall_deadline = encoder_proc
                 .as_ref()
                 .and_then(|p| p.in_flight_stall_deadline(stall_limit));
@@ -2342,7 +2354,7 @@ async fn run_video_capture_loop(
                 let snap_fut = driver.snapshot();
                 tokio::pin!(snap_fut);
                 loop {
-                    let stall_limit = emitter.stall_limit().await;
+                    let stall_limit = emitter.stall_limit(encoder_proc.as_ref()).await;
                     let stall_deadline = encoder_proc
                         .as_ref()
                         .and_then(|p| p.in_flight_stall_deadline(stall_limit));
@@ -2451,7 +2463,7 @@ async fn run_video_capture_loop(
                 if tokio::time::Instant::now() >= next_snap_at {
                     break;
                 }
-                let stall_limit = emitter.stall_limit().await;
+                let stall_limit = emitter.stall_limit(encoder_proc.as_ref()).await;
                 let stall_deadline = encoder_proc
                     .as_ref()
                     .and_then(|p| p.in_flight_stall_deadline(stall_limit));
