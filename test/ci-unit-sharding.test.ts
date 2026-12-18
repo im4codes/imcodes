@@ -75,8 +75,11 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
   );
 
 const SELF_HOSTED_MAC_RUNNER = ['self-hosted', 'macOS', 'ARM64'] as const;
+const SELF_HOSTED_MAC_M3_RUNNER = ['self-hosted', 'macOS', 'ARM64', 'm3'] as const;
 const FORK_PR_FALLBACK_RUNS_ON_EXPR =
   "${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || fromJSON('[\"self-hosted\",\"macOS\",\"ARM64\"]') }}";
+const FORK_PR_FALLBACK_M3_RUNS_ON_EXPR =
+  "${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || fromJSON('[\"self-hosted\",\"macOS\",\"ARM64\",\"m3\"]') }}";
 const MATRIX_FORK_PR_FALLBACK_RUNS_ON_EXPR =
   "${{ (matrix.os == 'macos-self-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || matrix.runner }}";
 
@@ -94,6 +97,9 @@ function evalPrSafeMacRunsOn(
   const isForkPr = ctx.eventName === 'pull_request' && (ctx.headRepoFullName ?? '') !== ctx.repository;
   if (rawRunsOn === FORK_PR_FALLBACK_RUNS_ON_EXPR) {
     return isForkPr ? 'macos-15' : [...SELF_HOSTED_MAC_RUNNER];
+  }
+  if (rawRunsOn === FORK_PR_FALLBACK_M3_RUNS_ON_EXPR) {
+    return isForkPr ? 'macos-15' : [...SELF_HOSTED_MAC_M3_RUNNER];
   }
   if (rawRunsOn === MATRIX_FORK_PR_FALLBACK_RUNS_ON_EXPR) {
     return ctx.matrixOs === 'macos-self-hosted' && isForkPr ? 'macos-15' : ctx.matrixRunner;
@@ -615,16 +621,20 @@ function evalPrSafeMacRunsOn(
       if (resolved.includes('self-hosted') && resolved.includes('macOS') && resolved.includes('ARM64')) return true;
       return resolved.startsWith('macos-') && !resolved.endsWith('-intel');
     };
-    const assertForkPrMacFallback = (rawRunsOn: string | string[] | undefined, matrixCtx?: { matrixOs: string; matrixRunner: string | string[] }) => {
+    const assertForkPrMacFallback = (
+      rawRunsOn: string | string[] | undefined,
+      matrixCtx?: { matrixOs: string; matrixRunner: string | string[] },
+      expectedSelfHosted: string[] = selfHostedMacRunner,
+    ) => {
       expect(evalPrSafeMacRunsOn(rawRunsOn, {
         eventName: 'push', repository: 'im4codes/imcodes', ...matrixCtx,
-      })).toEqual(selfHostedMacRunner);
+      })).toEqual(expectedSelfHosted);
       expect(evalPrSafeMacRunsOn(rawRunsOn, {
         eventName: 'workflow_dispatch', repository: 'im4codes/imcodes', ...matrixCtx,
-      })).toEqual(selfHostedMacRunner);
+      })).toEqual(expectedSelfHosted);
       expect(evalPrSafeMacRunsOn(rawRunsOn, {
         eventName: 'pull_request', repository: 'im4codes/imcodes', headRepoFullName: 'im4codes/imcodes', ...matrixCtx,
-      })).toEqual(selfHostedMacRunner);
+      })).toEqual(expectedSelfHosted);
       expect(evalPrSafeMacRunsOn(rawRunsOn, {
         eventName: 'pull_request', repository: 'im4codes/imcodes', headRepoFullName: 'external/imcodes', ...matrixCtx,
       })).toBe('macos-15');
@@ -708,7 +718,7 @@ function evalPrSafeMacRunsOn(
     const mobileMacJobs = Object.values(mobileSpeech.jobs).filter((job) => isArm64MacRunner(job['runs-on']));
     expect(mobileMacJobs).toHaveLength(1);
     const mobileMacJob = mobileMacJobs[0]!;
-    assertForkPrMacFallback(mobileMacJob['runs-on']);
+    assertForkPrMacFallback(mobileMacJob['runs-on'], undefined, [...SELF_HOSTED_MAC_M3_RUNNER]);
     const selectXcodeIdx = mobileMacJob.steps.findIndex((s) => (s.name ?? '').includes('Select Xcode 26'));
     const recordToolchainIdx = mobileMacJob.steps.findIndex((s) => s.name === 'Record Capacitor 8 toolchain');
     const metalIdx = mobileMacJob.steps.findIndex((s) => (s.run ?? '').includes('MetalToolchain'));
@@ -903,6 +913,7 @@ function evalPrSafeMacRunsOn(
       expect(raw, `${wfPath} must not reference macos-15-intel`).not.toContain('macos-15-intel');
       const strippedFallback = raw
         .replaceAll(FORK_PR_FALLBACK_RUNS_ON_EXPR, '__FORK_PR_FALLBACK__')
+        .replaceAll(FORK_PR_FALLBACK_M3_RUNS_ON_EXPR, '__FORK_PR_FALLBACK_M3__')
         .replaceAll(MATRIX_FORK_PR_FALLBACK_RUNS_ON_EXPR, '__MATRIX_FORK_PR_FALLBACK__');
       expect(strippedFallback, `${wfPath} must only reference macos-15 in fork-PR fallback`).not.toContain('macos-15');
       if (wfPath !== '.github/workflows/build-pc-app.yml') {
