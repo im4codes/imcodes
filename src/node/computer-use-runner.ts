@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants as fsConstants, realpathSync } from 'node:fs';
+import { chmodSync, constants as fsConstants, lstatSync, mkdtempSync, realpathSync } from 'node:fs';
 import { access, chmod, chown, lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ import { inflateSync } from 'node:zlib';
 import WebSocket from 'ws';
 import { attachPipeStdinErrorHandler } from '../util/child-stdin.js';
 import {
+  chunkUtf16UnitsForMacos,
   COMPUTER_USE_BROWSER_SNAPSHOT_DEFAULT_MAX_NODES,
   COMPUTER_USE_DRAG_DURATION_MAX_MS,
   COMPUTER_USE_DRAG_DURATION_MIN_MS,
@@ -20,7 +21,6 @@ import {
   COMPUTER_USE_IMAGE_QUALITY_MAX,
   COMPUTER_USE_IMAGE_QUALITY_MIN,
   COMPUTER_USE_MAX_ERROR_BYTES,
-  COMPUTER_USE_MAX_TIMEOUT_MS,
   COMPUTER_USE_MAX_TEXT_BYTES,
   COMPUTER_USE_MAX_IMAGE_BASE64_BYTES,
   COMPUTER_USE_MAX_ARGUMENT_BYTES,
@@ -36,23 +36,31 @@ import {
   COMPUTER_USE_STATE_MAX_DEPTH,
   COMPUTER_USE_STATE_MAX_NODES,
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
+  DIRECT_INPUT_PARTIAL_DELIVERY_ERROR,
   computerUseBatchMinRetryStepMarginMs,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   extractLeadingBatchErrorCode,
+  hasNonAsciiChars,
   isCdpTimeoutBatchError,
   parseComputerUseScreenRegion,
+  MACOS_CGEVENT_MAX_UNICODE_UNITS,
+  parseFastCoordinateClickArgs,
   resolveComputerUseBatchExplicitRetries,
   resolveComputerUseBatchRetryDelayRange,
   resolveComputerUseBatchStepDelayRange,
   resolveComputerUseBatchStepMaxRetries,
   sampleComputerUseStepDelayMs,
+  tokenizeKeyboardTextSegments,
   validateComputerUseArguments,
   type ComputerUseContentItem,
   type ComputerUseRequest,
   type ComputerUseResult,
   type ComputerUseScreenRegion,
   type ComputerUseToolName,
+  type CoordinateClickButton,
+  type CoordinateClickParams,
+  type KeyboardTextSegment,
 } from '../../shared/computer-use.js';
 import {
   WINDOWS_COMPILED_RELEASE_SIGNER_SHA256,
@@ -369,6 +377,7 @@ const COMPUTER_USE_INTERNAL_ARG_KEYS = new Set([
   'imageQuality',
   'imageMaxWidth',
   'duration_ms',
+  'smooth',
   'maxNodes',
   'maxDepth',
 ]);
@@ -481,6 +490,20 @@ export function shouldUseMacosLsappinfoForegroundProbeForTest(opts: {
   return isOfficialMacosOcuHelperBinary(opts.binary);
 }
 
+function extractLsappinfoLeadingHeaderName(text: string): string | undefined {
+  for (const line of text.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('"')) continue;
+    const closeIdx = trimmed.indexOf('"', 1);
+    if (closeIdx <= 1) continue;
+    const rest = trimmed.slice(closeIdx + 1).trim();
+    if (rest.startsWith('ASN:')) {
+      return trimmed.slice(1, closeIdx);
+    }
+  }
+  return undefined;
+}
+
 export function parseMacosLsappinfoForegroundForTest(text: string): ForegroundContext | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
@@ -521,7 +544,9 @@ export function parseMacosLsappinfoForegroundForTest(text: string): ForegroundCo
     }
   }
 
-  const app = displayName ?? plainName ?? bundleName;
+  const headerName = extractLsappinfoLeadingHeaderName(trimmed);
+  const validHeaderName = headerName && !isPlaceholder(headerName) ? headerName.trim() : undefined;
+  const app = displayName ?? plainName ?? bundleName ?? validHeaderName;
   if (!app) return null;
   return {
     app,
@@ -837,6 +862,11 @@ class OpenComputerUseMcpClient {
       }
       child.stdout.setEncoding('utf8');
       child.stderr.setEncoding('utf8');
+      attachPipeStdinErrorHandler(child.stdin, (error) => {
+        if (this.child === child) this.child = null;
+        void this.releaseResource();
+        this.rejectAll(error);
+      });
       child.stdout.on('data', (chunk) => this.onStdout(String(chunk)));
       child.stderr.on('data', () => {});
       child.on('error', (error) => {
@@ -1004,6 +1034,15 @@ async function openComputerUseMcpClient(owner: SessionResourceOwner | null): Pro
   return mcpClient;
 }
 
+let ocuMcpCallHookForTest: ((tool: string, args: Record<string, unknown>) => Promise<unknown> | unknown) | null = null;
+
+export function setOcuMcpCallHookForTest(
+  fn: ((tool: string, args: Record<string, unknown>) => Promise<unknown> | unknown) | null,
+): void {
+  if (!process.env.VITEST) throw new Error('test_only_hook');
+  ocuMcpCallHookForTest = fn;
+}
+
 async function callOpenComputerUseMcpTool(
   tool: string,
   args: Record<string, unknown>,
@@ -1011,6 +1050,10 @@ async function callOpenComputerUseMcpTool(
   owner: SessionResourceOwner | null,
   options?: { deadlineMs?: number; skipNoAppStateRetry?: boolean; signal?: AbortSignal },
 ): Promise<unknown> {
+  if (ocuMcpCallHookForTest) {
+    throwIfSignalAborted(options?.signal);
+    return await ocuMcpCallHookForTest(tool, args);
+  }
   if (owner) ensureComputerUseExpirySweep();
   throwIfSignalAborted(options?.signal);
   const deadlineMs = options?.deadlineMs ?? (Date.now() + timeoutMs);
@@ -1074,7 +1117,97 @@ function isActionTool(tool: string): tool is Exclude<ComputerUseToolName, 'list_
   return ACTION_TOOLS.has(tool);
 }
 
-type ExecOutcome = { stdout: string; stderr: string; timedOut: boolean; error?: string };
+type ExecOutcome = {
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  aborted?: boolean;
+  errnoCode?: string;
+  exitCode?: number | null;
+  stdinDispatched?: boolean;
+  error?: string;
+};
+
+export class DirectInputFailure extends Error {
+  constructor(
+    public readonly code: string,
+    public readonly opts: {
+      partialOrUncertain?: boolean;
+      aborted?: boolean;
+      timedOut?: boolean;
+    } = {},
+  ) {
+    super(code);
+    this.name = 'DirectInputFailure';
+  }
+}
+
+let nodeDesktopExecTail: Promise<void> = Promise.resolve();
+
+async function withNodeDesktopExecLock<T>(
+  deadlineMs: number,
+  signal: AbortSignal | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  throwIfSignalAborted(signal);
+  if (deadlineMs - Date.now() <= 0) {
+    throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+  }
+  const prev = nodeDesktopExecTail;
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  nodeDesktopExecTail = prev.then(() => current, () => current);
+  try {
+    const waitMs = deadlineMs - Date.now();
+    if (waitMs <= 0) {
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await raceWithAbort(
+        Promise.race([
+          prev.catch(() => undefined),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true })),
+              Math.max(1, waitMs),
+            );
+            timer.unref?.();
+          }),
+        ]),
+        signal,
+      );
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    throwIfSignalAborted(signal);
+    if (deadlineMs - Date.now() <= 0) {
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    }
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+function mapExecFailureToSafeDirectCode(
+  res: ExecOutcome,
+  fallbackCode: string,
+  signal?: AbortSignal,
+): { code: string; aborted: boolean; timedOut: boolean } {
+  if (res.aborted || signal?.aborted || res.error === 'aborted') {
+    return { code: 'aborted', aborted: true, timedOut: false };
+  }
+  if (res.timedOut || res.error === 'deadline_exceeded') {
+    return { code: TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, aborted: false, timedOut: true };
+  }
+  if (res.errnoCode === 'ENOENT') {
+    return { code: 'linux_keyboard_tool_missing', aborted: false, timedOut: false };
+  }
+  return { code: fallbackCode, aborted: false, timedOut: false };
+}
 
 function execFileBounded(
   file: string,
@@ -1084,7 +1217,7 @@ function execFileBounded(
   signal?: AbortSignal,
 ): Promise<ExecOutcome> {
   if (signal?.aborted) {
-    return Promise.resolve({ stdout: '', stderr: '', timedOut: true, error: 'aborted' });
+    return Promise.resolve({ stdout: '', stderr: '', timedOut: false, aborted: true, error: 'aborted' });
   }
   return new Promise((resolve) => {
     execFile(file, args, {
@@ -1095,11 +1228,16 @@ function execFileBounded(
       ...(signal ? { signal } : {}),
       ...(env ? { env } : {}),
     }, (error, stdout, stderr) => {
-      const anyErr = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string } | null;
+      const anyErr = error as (NodeJS.ErrnoException & { killed?: boolean; signal?: string; code?: string | number }) | null;
+      const aborted = Boolean(signal?.aborted || anyErr?.name === 'AbortError');
+      const timedOut = !aborted && Boolean(anyErr?.killed || anyErr?.signal === 'SIGTERM' || anyErr?.code === 'ETIMEDOUT');
       resolve({
         stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
         stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
-        timedOut: Boolean(anyErr?.killed || anyErr?.signal === 'SIGTERM' || anyErr?.name === 'AbortError'),
+        timedOut,
+        ...(aborted ? { aborted: true } : {}),
+        ...(typeof anyErr?.code === 'string' ? { errnoCode: anyErr.code } : {}),
+        ...(typeof anyErr?.code === 'number' ? { exitCode: anyErr.code } : {}),
         ...(anyErr ? { error: anyErr.message } : {}),
       });
     });
@@ -1230,16 +1368,11 @@ export function isFastWindowsCoordinatePointerActionForTest(
   args: Record<string, unknown>,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  if (platform !== 'win32'
-    || typeof args.app !== 'string'
-    || !args.app.trim()) return false;
+  if (platform !== 'win32') return false;
   if (tool === 'click') {
-    return typeof args.x === 'number'
-      && Number.isFinite(args.x)
-      && typeof args.y === 'number'
-      && Number.isFinite(args.y)
-      && args.element_index === undefined;
+    return parseFastCoordinateClickArgs(tool, args) !== null;
   }
+  if (typeof args.app !== 'string' || !args.app.trim()) return false;
   if (tool === 'drag') {
     return typeof args.from_x === 'number'
       && Number.isFinite(args.from_x)
@@ -1258,72 +1391,218 @@ type PendingFastPointerAction = {
   resolve: (ok: boolean) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  stdinWritten: boolean;
 };
 
-class FastWindowsPointerClient {
-  private child: ChildProcessWithoutNullStreams | null = null;
-  private buffer = '';
-  private nextId = 1;
-  private pending = new Map<number, PendingFastPointerAction>();
-  private starting: Promise<void> | null = null;
-
-  async click(args: Record<string, unknown>, timeoutMs: number): Promise<boolean> {
-    await this.ensureStarted();
-    const clickCountRaw = typeof args.click_count === 'number' ? args.click_count : args.clicks;
-    return await this.request({
-      action: 'click',
-      app: args.app,
-      x: args.x,
-      y: args.y,
-      button: typeof args.mouse_button === 'string' ? args.mouse_button : (typeof args.button === 'string' ? args.button : 'left'),
-      clickCount: typeof clickCountRaw === 'number' && Number.isFinite(clickCountRaw)
-        ? Math.min(Math.max(Math.round(clickCountRaw), 1), 3)
-        : 1,
-    }, timeoutMs);
-  }
-
-  async drag(args: Record<string, unknown>, timeoutMs: number): Promise<boolean> {
-    await this.ensureStarted();
-    return await this.request({
-      action: 'drag',
-      app: args.app,
-      fromX: args.from_x,
-      fromY: args.from_y,
-      toX: args.to_x,
-      toY: args.to_y,
-      durationMs: typeof args.duration_ms === 'number' ? args.duration_ms : 500,
-    }, timeoutMs);
-  }
-
-  close(): void {
-    this.rejectAll(new Error('fast_pointer_helper_closed'));
-    this.child?.kill();
-    this.child = null;
-    this.buffer = '';
-    this.starting = null;
-  }
-
-  private async ensureStarted(): Promise<void> {
-    if (this.child && !this.child.killed && this.child.exitCode === null) return;
-    if (this.starting) return this.starting;
-    this.starting = this.start();
-    try { await this.starting; } finally { this.starting = null; }
-  }
-
-  private async start(): Promise<void> {
-    this.close();
-    const script = String.raw`
+const WINDOWS_FAST_POINTER_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $src = @'
 using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading;
 public static class ImcodesFastPointer {
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)] public struct HARDWAREINPUT { public uint uMsg; public ushort wParamL; public ushort wParamH; }
+  [StructLayout(LayoutKind.Explicit)] public struct InputUnion { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public HARDWAREINPUT hi; }
+  [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public InputUnion u; }
   [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int awareness);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT Point);
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
   [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+  [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, [In] INPUT[] pInputs, int cbSize);
+  const uint GA_ROOT = 2;
+  const uint INPUT_MOUSE = 0;
+  const uint INPUT_KEYBOARD = 1;
+  const uint KEYEVENTF_KEYUP = 0x0002;
+  const uint KEYEVENTF_UNICODE = 0x0004;
+  const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+  const uint MOUSEEVENTF_LEFTUP = 0x0004;
+  const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+  const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+  const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+  const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+  public class FastResult {
+    public bool ok;
+    public string code;
+    public bool partial;
+    public bool timedOut;
+  }
+  static FastResult MakeErr(string code, bool partial, bool timedOut) {
+    return new FastResult { ok = false, code = code ?? "", partial = partial, timedOut = timedOut };
+  }
+  static FastResult CheckBudget(Stopwatch sw, int timeoutMs, bool dispatchedAny) {
+    if (timeoutMs > 0 && sw.ElapsedMilliseconds >= timeoutMs) {
+      return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : "windows_not_dispatched:deadline_exceeded", dispatchedAny, true);
+    }
+    return null;
+  }
+  static FastResult Flush(List<INPUT> batch, Stopwatch sw, int timeoutMs, ref bool dispatchedAny) {
+    if (batch.Count == 0) return null;
+    FastResult b = CheckBudget(sw, timeoutMs, dispatchedAny);
+    if (b != null) return b;
+    INPUT[] arr = batch.ToArray();
+    uint sent = SendInput((uint)arr.Length, arr, Marshal.SizeOf(typeof(INPUT)));
+    if (sent > 0) dispatchedAny = true;
+    if (sent != arr.Length) {
+      int err = Marshal.GetLastWin32Error();
+      return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:sendinput_" + err), dispatchedAny, false);
+    }
+    batch.Clear();
+    return null;
+  }
+  static FastResult PushVk(List<INPUT> batch, ushort vk, Stopwatch sw, int timeoutMs, ref bool dispatchedAny) {
+    var down = new INPUT { type = INPUT_KEYBOARD };
+    down.u.ki = new KEYBDINPUT { wVk = vk, wScan = 0, dwFlags = 0 };
+    var up = new INPUT { type = INPUT_KEYBOARD };
+    up.u.ki = new KEYBDINPUT { wVk = vk, wScan = 0, dwFlags = KEYEVENTF_KEYUP };
+    batch.Add(down);
+    batch.Add(up);
+    if (batch.Count >= 128) return Flush(batch, sw, timeoutMs, ref dispatchedAny);
+    return null;
+  }
+  static FastResult PushUnicode(List<INPUT> batch, string s, Stopwatch sw, int timeoutMs, ref bool dispatchedAny) {
+    for (int i = 0; i < s.Length; i++) {
+      ushort unit = (ushort)s[i];
+      var down = new INPUT { type = INPUT_KEYBOARD };
+      down.u.ki = new KEYBDINPUT { wVk = 0, wScan = unit, dwFlags = KEYEVENTF_UNICODE };
+      var up = new INPUT { type = INPUT_KEYBOARD };
+      up.u.ki = new KEYBDINPUT { wVk = 0, wScan = unit, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP };
+      batch.Add(down);
+      batch.Add(up);
+      if (batch.Count >= 128) {
+        FastResult f = Flush(batch, sw, timeoutMs, ref dispatchedAny);
+        if (f != null) return f;
+      }
+    }
+    return null;
+  }
+  public static FastResult SendSegments(string[] kinds, string[] textB64s, int timeoutMs) {
+    Stopwatch sw = Stopwatch.StartNew();
+    bool dispatchedAny = false;
+    var batch = new List<INPUT>(128);
+    for (int i = 0; i < kinds.Length; i++) {
+      FastResult b = CheckBudget(sw, timeoutMs, dispatchedAny);
+      if (b != null) return b;
+      string k = kinds[i];
+      FastResult stepErr = null;
+      if (k == "tab") stepErr = PushVk(batch, 0x09, sw, timeoutMs, ref dispatchedAny);
+      else if (k == "return") stepErr = PushVk(batch, 0x0D, sw, timeoutMs, ref dispatchedAny);
+      else {
+        byte[] raw = Convert.FromBase64String(textB64s[i]);
+        string decoded = System.Text.Encoding.UTF8.GetString(raw);
+        if (!string.IsNullOrEmpty(decoded)) stepErr = PushUnicode(batch, decoded, sw, timeoutMs, ref dispatchedAny);
+      }
+      if (stepErr != null) return stepErr;
+      FastResult f = Flush(batch, sw, timeoutMs, ref dispatchedAny);
+      if (f != null) return f;
+    }
+    FastResult tail = Flush(batch, sw, timeoutMs, ref dispatchedAny);
+    if (tail != null) return tail;
+    return new FastResult { ok = true, code = "", partial = false, timedOut = false };
+  }
+  public static bool VerifyHitTarget(IntPtr targetHwnd, int screenX, int screenY) {
+    if (!IsWindowVisible(targetHwnd) || IsIconic(targetHwnd)) return false;
+    IntPtr hit = WindowFromPoint(new POINT { X = screenX, Y = screenY });
+    if (hit == IntPtr.Zero) return false;
+    IntPtr root = GetAncestor(hit, GA_ROOT);
+    return hit == targetHwnd || root == targetHwnd;
+  }
+  public static FastResult ClickCoordinate(IntPtr targetHwnd, double relX, double relY, string button, int clickCount, bool smooth, int timeoutMs) {
+    Stopwatch sw = Stopwatch.StartNew();
+    bool dispatchedAny = false;
+    FastResult b0 = CheckBudget(sw, timeoutMs, dispatchedAny);
+    if (b0 != null) return b0;
+    if (!IsWindowVisible(targetHwnd) || IsIconic(targetHwnd)) {
+      return MakeErr("windows_not_dispatched:window_not_visible", false, false);
+    }
+    RECT r;
+    if (!GetWindowRect(targetHwnd, out r)) {
+      return MakeErr("windows_not_dispatched:get_window_rect_failed", false, false);
+    }
+    int width = r.Right - r.Left;
+    int height = r.Bottom - r.Top;
+    if (width <= 0 || height <= 0 || relX < 0 || relY < 0 || relX > width || relY > height) {
+      return MakeErr("windows_not_dispatched:coords_out_of_window", false, false);
+    }
+    int screenX = r.Left + (int)Math.Round(relX);
+    int screenY = r.Top + (int)Math.Round(relY);
+    if (!SetForegroundWindow(targetHwnd)) {
+      IntPtr fg = GetForegroundWindow();
+      IntPtr fgRoot = fg != IntPtr.Zero ? GetAncestor(fg, GA_ROOT) : IntPtr.Zero;
+      if (fg != targetHwnd && fgRoot != targetHwnd) {
+        return MakeErr("windows_not_dispatched:set_foreground_failed", false, false);
+      }
+    }
+    Thread.Sleep(15);
+    FastResult b1 = CheckBudget(sw, timeoutMs, dispatchedAny);
+    if (b1 != null) return b1;
+    if (!VerifyHitTarget(targetHwnd, screenX, screenY)) {
+      return MakeErr("windows_not_dispatched:window_occluded", false, false);
+    }
+    if (smooth) {
+      POINT cur;
+      if (GetCursorPos(out cur)) {
+        int steps = 12;
+        int availMs = timeoutMs > 0 ? Math.Max(0, timeoutMs - (int)sw.ElapsedMilliseconds - 30) : 160;
+        int totalGlideMs = Math.Min(160, availMs);
+        int stepDelay = steps > 0 ? Math.Max(1, totalGlideMs / steps) : 0;
+        if (totalGlideMs >= steps) {
+          for (int s = 1; s < steps; s++) {
+            FastResult bg = CheckBudget(sw, timeoutMs, dispatchedAny);
+            if (bg != null) return bg;
+            int gx = cur.X + (int)Math.Round((screenX - cur.X) * ((double)s / steps));
+            int gy = cur.Y + (int)Math.Round((screenY - cur.Y) * ((double)s / steps));
+            SetCursorPos(gx, gy);
+            Thread.Sleep(stepDelay);
+          }
+        }
+      }
+    }
+    FastResult b2 = CheckBudget(sw, timeoutMs, dispatchedAny);
+    if (b2 != null) return b2;
+    if (!SetCursorPos(screenX, screenY)) {
+      return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
+    }
+    if (!VerifyHitTarget(targetHwnd, screenX, screenY)) {
+      return MakeErr("windows_not_dispatched:window_occluded", false, false);
+    }
+    uint downFlag = MOUSEEVENTF_LEFTDOWN;
+    uint upFlag = MOUSEEVENTF_LEFTUP;
+    if (button == "right") { downFlag = MOUSEEVENTF_RIGHTDOWN; upFlag = MOUSEEVENTF_RIGHTUP; }
+    else if (button == "middle") { downFlag = MOUSEEVENTF_MIDDLEDOWN; upFlag = MOUSEEVENTF_MIDDLEUP; }
+    int count = Math.Min(Math.Max(clickCount, 1), 3);
+    int cb = Marshal.SizeOf(typeof(INPUT));
+    for (int i = 0; i < count; i++) {
+      FastResult bi = CheckBudget(sw, timeoutMs, dispatchedAny);
+      if (bi != null) return bi;
+      INPUT[] pair = new INPUT[2];
+      pair[0] = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } };
+      pair[1] = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } };
+      uint sent = SendInput(2, pair, cb);
+      if (sent > 0) dispatchedAny = true;
+      if (sent != 2) {
+        int err = Marshal.GetLastWin32Error();
+        return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:mouse_sendinput_" + err), dispatchedAny, false);
+      }
+    }
+    return new FastResult { ok = true, code = "", partial = false, timedOut = false };
+  }
 }
 '@
 Add-Type -TypeDefinition $src
@@ -1334,113 +1613,461 @@ try { [void][ImcodesFastPointer]::SetProcessDpiAwareness(2) } catch {}
 [Console]::Out.WriteLine('{"ready":true}')
 while (($line = [Console]::In.ReadLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  $payload = $null
+  $dragDispatched = $false
   try {
     $payload = $line | ConvertFrom-Json
     $id = [int]$payload.id
+    $reqTimeoutMs = if ($null -ne $payload.timeoutMs) { [int]$payload.timeoutMs } else { 0 }
+    if ([string]$payload.action -eq 'typeText') {
+      $kinds = @()
+      $b64s = @()
+      foreach ($seg in $payload.segments) {
+        $kinds += [string]$seg.kind
+        $b64s += [string]($seg.b64)
+      }
+      if ($kinds.Length -gt 0) {
+        $res = [ImcodesFastPointer]::SendSegments([string[]]$kinds, [string[]]$b64s, $reqTimeoutMs)
+        [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+      } else {
+        [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $true; code = ''; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+      }
+      continue
+    }
     $app = [string]$payload.app
     $processName = [System.IO.Path]::GetFileNameWithoutExtension($app)
     $windows = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
     $p = $windows | Where-Object { $_.ProcessName -ieq $processName } | Select-Object -First 1
     if ($null -eq $p) { $p = $windows | Where-Object { $_.MainWindowTitle -like "*$app*" } | Select-Object -First 1 }
-    if ($null -eq $p) { throw "window_not_found:$app" }
-    $r = New-Object ImcodesFastPointer+RECT
-    if (-not [ImcodesFastPointer]::GetWindowRect($p.MainWindowHandle, [ref]$r)) { throw 'get_window_rect_failed' }
-    [ImcodesFastPointer]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
-    Start-Sleep -Milliseconds 20
+    if ($null -eq $p) {
+      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+      continue
+    }
     if ([string]$payload.action -eq 'drag') {
+      $sw = [System.Diagnostics.Stopwatch]::StartNew()
+      $r = New-Object ImcodesFastPointer+RECT
+      if (-not [ImcodesFastPointer]::GetWindowRect($p.MainWindowHandle, [ref]$r)) {
+        [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:get_window_rect_failed'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+        continue
+      }
+      [ImcodesFastPointer]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+      Start-Sleep -Milliseconds 20
       $fromX = $r.Left + [int][Math]::Round([double]$payload.fromX)
       $fromY = $r.Top + [int][Math]::Round([double]$payload.fromY)
       $toX = $r.Left + [int][Math]::Round([double]$payload.toX)
       $toY = $r.Top + [int][Math]::Round([double]$payload.toY)
-      [ImcodesFastPointer]::SetCursorPos($fromX, $fromY) | Out-Null
+      if (-not [ImcodesFastPointer]::SetCursorPos($fromX, $fromY)) {
+        [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:set_cursor_pos_failed'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+        continue
+      }
       Start-Sleep -Milliseconds 100
       $dragging = $false
+      $dragTimedOut = $false
       try {
         [ImcodesFastPointer]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
         $dragging = $true
+        $dragDispatched = $true
         Start-Sleep -Milliseconds 150
         $durationMs = [int]$payload.durationMs
         $steps = [int][Math]::Min(240, [Math]::Max(4, [Math]::Round($durationMs / 30)))
         $stepDelayMs = [int][Math]::Max(1, [Math]::Round($durationMs / $steps))
         for ($i = 1; $i -le $steps; $i++) {
+          if ($reqTimeoutMs -gt 0 -and $sw.ElapsedMilliseconds -ge $reqTimeoutMs) {
+            $dragTimedOut = $true
+            break
+          }
           $x = [int][Math]::Round($fromX + (($toX - $fromX) * $i / $steps))
           $y = [int][Math]::Round($fromY + (($toY - $fromY) * $i / $steps))
           [ImcodesFastPointer]::SetCursorPos($x, $y) | Out-Null
           Start-Sleep -Milliseconds $stepDelayMs
         }
-        Start-Sleep -Milliseconds 250
+        if (-not $dragTimedOut) { Start-Sleep -Milliseconds 250 }
       } finally {
         if ($dragging) { [ImcodesFastPointer]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero) }
       }
+      if ($dragTimedOut) {
+        [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'direct_input_partial_delivery'; partial = $true; timedOut = $true } | ConvertTo-Json -Compress))
+      } else {
+        [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $true; code = ''; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+      }
     } else {
-      $screenX = $r.Left + [int][Math]::Round([double]$payload.x)
-      $screenY = $r.Top + [int][Math]::Round([double]$payload.y)
-      [ImcodesFastPointer]::SetCursorPos($screenX, $screenY) | Out-Null
-      $down = 0x0002; $up = 0x0004
-      switch ([string]$payload.button) {
-        'right' { $down = 0x0008; $up = 0x0010 }
-        'middle' { $down = 0x0020; $up = 0x0040 }
-      }
-      for ($i = 0; $i -lt [int]$payload.clickCount; $i++) {
-        [ImcodesFastPointer]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
-        [ImcodesFastPointer]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
-        if ($i + 1 -lt [int]$payload.clickCount) { Start-Sleep -Milliseconds 80 }
-      }
+      $smooth = [bool]($payload.smooth -eq $true)
+      $res = [ImcodesFastPointer]::ClickCoordinate($p.MainWindowHandle, [double]$payload.x, [double]$payload.y, [string]$payload.button, [int]$payload.clickCount, $smooth, $reqTimeoutMs)
+      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
     }
-    [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $true } | ConvertTo-Json -Compress))
   } catch {
-    $message = $_.Exception.Message
+    $ex = $_.Exception
+    while ($null -ne $ex.InnerException) { $ex = $ex.InnerException }
+    $msg = [string]$ex.Message
+    $isPartial = $dragDispatched -or ($msg -eq 'direct_input_partial_delivery') -or ($msg -like '*direct_input_partial_delivery*')
+    $isTimedOut = ($msg -like '*deadline_exceeded*')
+    $code = if ($isPartial) { 'direct_input_partial_delivery' } elseif ($isTimedOut) { 'windows_not_dispatched:deadline_exceeded' } elseif (-not [string]::IsNullOrWhiteSpace($msg)) { $msg } else { 'windows_fast_input_exception' }
     $outId = if ($null -ne $payload -and $null -ne $payload.id) { [int]$payload.id } else { -1 }
-    [Console]::Out.WriteLine(([pscustomobject]@{ id = $outId; ok = $false; error = $message } | ConvertTo-Json -Compress))
+    [Console]::Out.WriteLine(([pscustomobject]@{ id = $outId; ok = $false; code = $code; partial = $isPartial; timedOut = $isTimedOut } | ConvertTo-Json -Compress))
   }
 }
 `;
-    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+
+const WINDOWS_FAST_POINTER_BOOTSTRAP_PS =
+  '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$b=[Console]::In.ReadLine();if([string]::IsNullOrWhiteSpace($b)){exit 1};&([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))))';
+
+export function encodePowerShellEncodedCommandForTest(script: string): string {
+  return Buffer.from(script, 'utf16le').toString('base64');
+}
+
+export function getWindowsFastPointerScriptForTest(): string {
+  return WINDOWS_FAST_POINTER_SCRIPT;
+}
+
+export function buildWindowsFastPointerLaunchSpecForTest(): { args: string[]; bootstrapLine: string } {
+  return {
+    args: [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-EncodedCommand',
+      encodePowerShellEncodedCommandForTest(WINDOWS_FAST_POINTER_BOOTSTRAP_PS),
+    ],
+    bootstrapLine: `${Buffer.from(WINDOWS_FAST_POINTER_SCRIPT, 'utf8').toString('base64')}\n`,
+  };
+}
+
+let windowsFastPointerSpawnOverrideForTest: typeof spawn | null = null;
+
+export function setWindowsFastPointerSpawnOverrideForTest(fn: typeof spawn | null): void {
+  if (!process.env.VITEST) throw new Error('test_only_hook');
+  windowsFastPointerSpawnOverrideForTest = fn;
+}
+
+export async function runFastWindowsPointerTypeTextViaSpawnForTest(
+  text: string,
+  deadlineMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (!process.env.VITEST) throw new Error('test_only_hook');
+  const client = new FastWindowsPointerClient();
+  try {
+    return await client.typeText(text, deadlineMs, signal);
+  } finally {
+    client.close();
+  }
+}
+
+class FastWindowsPointerClient {
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private buffer = '';
+  private nextId = 1;
+  private pending = new Map<number, PendingFastPointerAction>();
+  private starting: Promise<void> | null = null;
+
+  async click(args: Record<string, unknown>, deadlineMs: number, signal?: AbortSignal): Promise<boolean> {
+    throwIfSignalAborted(signal);
+    if (deadlineMs - Date.now() <= 0) {
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    }
+    await this.ensureStarted(deadlineMs, signal);
+    const clickCountRaw = typeof args.click_count === 'number' ? args.click_count : args.clicks;
+    return await this.request({
+      action: 'click',
+      app: args.app,
+      x: args.x,
+      y: args.y,
+      button: typeof args.mouse_button === 'string' ? args.mouse_button : (typeof args.button === 'string' ? args.button : 'left'),
+      clickCount: typeof clickCountRaw === 'number' && Number.isFinite(clickCountRaw)
+        ? Math.min(Math.max(Math.round(clickCountRaw), 1), 3)
+        : 1,
+      smooth: args.smooth === true,
+    }, deadlineMs, signal);
+  }
+
+  async drag(args: Record<string, unknown>, deadlineMs: number, signal?: AbortSignal): Promise<boolean> {
+    throwIfSignalAborted(signal);
+    if (deadlineMs - Date.now() <= 0) {
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    }
+    await this.ensureStarted(deadlineMs, signal);
+    return await this.request({
+      action: 'drag',
+      app: args.app,
+      fromX: args.from_x,
+      fromY: args.from_y,
+      toX: args.to_x,
+      toY: args.to_y,
+      durationMs: typeof args.duration_ms === 'number' ? args.duration_ms : 500,
+    }, deadlineMs, signal);
+  }
+
+  async typeText(text: string, deadlineMs: number, signal?: AbortSignal): Promise<boolean> {
+    if (!text) return true;
+    throwIfSignalAborted(signal);
+    if (deadlineMs - Date.now() <= 0) {
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    }
+    const segments = tokenizeKeyboardTextSegments(text).map((seg) => {
+      if (seg.kind === 'tab') return { kind: 'tab', b64: '' };
+      if (seg.kind === 'return') return { kind: 'return', b64: '' };
+      return { kind: 'text', b64: Buffer.from(seg.text, 'utf8').toString('base64') };
+    });
+    if (segments.length === 0) return true;
+    await this.ensureStarted(deadlineMs, signal);
+    return await this.request({ action: 'typeText', segments }, deadlineMs, signal);
+  }
+
+  close(): void {
+    this.rejectAll(new DirectInputFailure('fast_pointer_helper_closed', { partialOrUncertain: false }));
+    this.child?.kill();
+    this.child = null;
+    this.buffer = '';
+    this.starting = null;
+  }
+
+  private async ensureStarted(deadlineMs: number, signal?: AbortSignal): Promise<void> {
+    throwIfSignalAborted(signal);
+    const rem = deadlineMs - Date.now();
+    if (rem <= 0) {
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    }
+    if (this.child && !this.child.killed && this.child.exitCode === null) return;
+    if (!this.starting) {
+      this.starting = this.start(deadlineMs).finally(() => {
+        this.starting = null;
+      });
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await raceWithAbort(
+        Promise.race([
+          this.starting,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true })),
+              Math.max(1, rem),
+            );
+            timer.unref?.();
+          }),
+        ]),
+        signal,
+        () => {
+          this.close();
+        },
+      );
+    } catch (err) {
+      this.close();
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    throwIfSignalAborted(signal);
+    if (deadlineMs - Date.now() <= 0) {
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    }
+  }
+
+  private async start(deadlineMs: number): Promise<void> {
+    this.close();
+    const rem = deadlineMs - Date.now();
+    if (rem <= 0) {
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    }
+    const launch = buildWindowsFastPointerLaunchSpecForTest();
+    const spawnFn = windowsFastPointerSpawnOverrideForTest ?? spawn;
+    const child = spawnFn('powershell.exe', launch.args, {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;
+    let bootstrapPhaseActive = true;
+    let onBootstrapStdinError: (() => void) | null = null;
+    const handlePipeStdinError = (err: Error) => {
+      if (bootstrapPhaseActive && onBootstrapStdinError) {
+        onBootstrapStdinError();
+        return;
+      }
+      if (this.child === child) {
+        this.child = null;
+        try {
+          child.kill();
+        } catch {
+          /* best effort */
+        }
+      }
+      this.rejectAll(new DirectInputFailure(`fast_pointer_stdin_error:${err.message || 'pipe_error'}`, { partialOrUncertain: false }));
+    };
+    if (child.stdin && typeof child.stdin.on === 'function') {
+      child.stdin.on('error', (err) => handlePipeStdinError(err instanceof Error ? err : new Error(String(err))));
+    }
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => this.onStdout(String(chunk)));
     child.stderr.on('data', () => {});
-    child.on('error', (error) => {
+    child.on('error', () => {
       if (this.child === child) this.child = null;
-      this.rejectAll(error instanceof Error ? error : new Error(String(error)));
+      this.rejectAll(new DirectInputFailure('fast_pointer_helper_spawn_failed'));
     });
-    child.on('exit', (code, signal) => {
+    child.on('exit', (code, sig) => {
       if (this.child === child) this.child = null;
-      this.rejectAll(new Error(`fast_pointer_helper_exited:${code ?? signal ?? 'unknown'}`));
+      this.rejectAll(new DirectInputFailure(`fast_pointer_helper_exited:${code ?? sig ?? 'unknown'}`));
     });
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('fast_pointer_helper_ready_timeout')), 5_000);
-      timer.unref?.();
-      const onReady = (chunk: string) => {
-        if (!chunk.includes('"ready":true')) return;
-        clearTimeout(timer);
-        child.stdout.off('data', onReady);
-        resolve();
-      };
-      child.stdout.on('data', onReady);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const waitMs = Math.min(Math.max(1, deadlineMs - Date.now()), 5_000);
+        const failBootstrap = (error: DirectInputFailure) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (this.child === child) this.child = null;
+          try {
+            child.kill();
+          } catch {
+            /* best effort */
+          }
+          reject(error);
+        };
+        onBootstrapStdinError = () => failBootstrap(new DirectInputFailure('fast_pointer_helper_bootstrap_write_failed', { partialOrUncertain: false }));
+        const timer = setTimeout(() => {
+          failBootstrap(new DirectInputFailure('fast_pointer_helper_ready_timeout', { partialOrUncertain: false, timedOut: true }));
+        }, waitMs);
+        timer.unref?.();
+        const onReady = (chunk: string) => {
+          if (!chunk.includes('"ready":true')) return;
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+        const onError = () => failBootstrap(new DirectInputFailure('fast_pointer_helper_spawn_failed', { partialOrUncertain: false }));
+        const onExit = (code: number | null, sig: NodeJS.Signals | null) => {
+          failBootstrap(new DirectInputFailure(`fast_pointer_helper_exited:${code ?? sig ?? 'unknown'}`, { partialOrUncertain: false }));
+        };
+        const cleanup = () => {
+          clearTimeout(timer);
+          child.stdout.off('data', onReady);
+          child.off('error', onError);
+          child.off('exit', onExit);
+        };
+        child.stdout.on('data', onReady);
+        child.once('error', onError);
+        child.once('exit', onExit);
+        if (!child.stdin) {
+          failBootstrap(new DirectInputFailure('fast_pointer_helper_stdin_missing', { partialOrUncertain: false }));
+          return;
+        }
+        try {
+          child.stdin.write(launch.bootstrapLine, 'utf8', (err) => {
+            if (err) {
+              failBootstrap(new DirectInputFailure('fast_pointer_helper_bootstrap_write_failed', { partialOrUncertain: false }));
+            }
+          });
+        } catch {
+          failBootstrap(new DirectInputFailure('fast_pointer_helper_bootstrap_write_failed', { partialOrUncertain: false }));
+        }
+      });
+    } finally {
+      bootstrapPhaseActive = false;
+      onBootstrapStdinError = null;
+    }
   }
 
-  private request(payload: Record<string, unknown>, timeoutMs: number): Promise<boolean> {
+  private request(payload: Record<string, unknown>, deadlineMs: number, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) {
+      return Promise.reject(new DirectInputFailure('aborted', { aborted: true }));
+    }
+    const rem = deadlineMs - Date.now();
+    if (rem <= 0) {
+      return Promise.reject(new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true }));
+    }
     const child = this.child;
-    if (!child || child.killed || child.exitCode !== null) return Promise.reject(new Error('fast_pointer_helper_not_running'));
+    if (!child || child.killed || child.exitCode !== null) {
+      return Promise.reject(new DirectInputFailure('fast_pointer_helper_not_running'));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      const cleanup = () => {
+        if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+      };
+      const entry: PendingFastPointerAction = {
+        resolve: (ok) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(ok);
+        },
+        reject: (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        },
+        timer: setTimeout(() => {
+          this.pending.delete(id);
+          const partial = entry.stdinWritten;
+          this.child?.kill();
+          this.child = null;
+          entry.reject(new DirectInputFailure(
+            partial ? DIRECT_INPUT_PARTIAL_DELIVERY_ERROR : TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED,
+            { partialOrUncertain: partial, timedOut: true },
+          ));
+        }, Math.max(1, rem)),
+        stdinWritten: false,
+      };
+      entry.timer.unref?.();
+      const onAbort = () => {
+        clearTimeout(entry.timer);
         this.pending.delete(id);
-        reject(new Error('fast_pointer_action_timeout'));
-      }, Math.min(Math.max(timeoutMs, COMPUTER_USE_MIN_TIMEOUT_MS), COMPUTER_USE_MAX_TIMEOUT_MS));
-      timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
-      try { child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`); }
-      catch (error) {
-        clearTimeout(timer);
+        const partial = entry.stdinWritten;
+        this.child?.kill();
+        this.child = null;
+        entry.reject(new DirectInputFailure(
+          partial ? DIRECT_INPUT_PARTIAL_DELIVERY_ERROR : 'aborted',
+          { partialOrUncertain: partial, aborted: true },
+        ));
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      this.pending.set(id, entry);
+      if (signal?.aborted || deadlineMs - Date.now() <= 0) {
+        clearTimeout(entry.timer);
         this.pending.delete(id);
-        reject(error instanceof Error ? error : new Error(String(error)));
+        if (signal?.aborted) entry.reject(new DirectInputFailure('aborted', { aborted: true }));
+        else entry.reject(new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true }));
+        return;
+      }
+      let syncWriteFailed = false;
+      let syncWriteDone = false;
+      try {
+        child.stdin.write(
+          `${JSON.stringify({ id, timeoutMs: Math.max(1, deadlineMs - Date.now()), ...payload })}\n`,
+          'utf8',
+          (err) => {
+            if (!err) return;
+            if (!syncWriteDone) {
+              syncWriteFailed = true;
+              clearTimeout(entry.timer);
+              this.pending.delete(id);
+              entry.reject(new DirectInputFailure('fast_pointer_stdin_write_failed', { partialOrUncertain: false }));
+              return;
+            }
+            if (this.child === child) {
+              this.child = null;
+              try {
+                child.kill();
+              } catch {
+                /* best effort */
+              }
+            }
+            this.rejectAll(new DirectInputFailure(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR, { partialOrUncertain: true }));
+          },
+        );
+        syncWriteDone = true;
+        if (!syncWriteFailed) {
+          entry.stdinWritten = true;
+        }
+      } catch {
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        entry.reject(new DirectInputFailure('fast_pointer_stdin_write_failed', { partialOrUncertain: false }));
       }
     });
   }
@@ -1452,40 +2079,1141 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       if (newline < 0) return;
       const line = this.buffer.slice(0, newline).trim();
       this.buffer = this.buffer.slice(newline + 1);
-      if (!line || line.includes('"ready":true')) continue;
-      let parsed: { id?: unknown; ok?: unknown; error?: unknown };
-      try { parsed = JSON.parse(line) as { id?: unknown; ok?: unknown; error?: unknown }; } catch { continue; }
-      if (typeof parsed.id !== 'number') continue;
+      const parsed = parseFastWindowsPointerResponseForTest(line);
+      if (!parsed) continue;
       const pending = this.pending.get(parsed.id);
       if (!pending) continue;
       clearTimeout(pending.timer);
       this.pending.delete(parsed.id);
-      if (parsed.ok === true) pending.resolve(true);
-      else pending.reject(new Error(typeof parsed.error === 'string' ? parsed.error : 'fast_pointer_action_failed'));
+      if (parsed.ok) {
+        pending.resolve(true);
+      } else if (parsed.partial || parsed.code === DIRECT_INPUT_PARTIAL_DELIVERY_ERROR) {
+        pending.reject(new DirectInputFailure(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR, { partialOrUncertain: true, timedOut: parsed.timedOut }));
+      } else if (parsed.timedOut) {
+        pending.reject(new DirectInputFailure(parsed.code || TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { partialOrUncertain: false, timedOut: true }));
+      } else {
+        pending.reject(new DirectInputFailure(parsed.code || 'fast_pointer_action_failed', { partialOrUncertain: false }));
+      }
     }
   }
 
   private rejectAll(error: Error): void {
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer);
-      pending.reject(error);
+      if (pending.stdinWritten) {
+        pending.reject(new DirectInputFailure(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR, { partialOrUncertain: true }));
+      } else {
+        pending.reject(error);
+      }
       this.pending.delete(id);
     }
   }
 }
 
+export function parseFastWindowsPointerResponseForTest(line: string): {
+  id: number;
+  ok: boolean;
+  code: string;
+  partial: boolean;
+  timedOut: boolean;
+} | null {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.includes('"ready":true')) return null;
+  let raw: { id?: unknown; ok?: unknown; code?: unknown; error?: unknown; partial?: unknown; timedOut?: unknown };
+  try {
+    raw = JSON.parse(trimmed) as { id?: unknown; ok?: unknown; code?: unknown; error?: unknown; partial?: unknown; timedOut?: unknown };
+  } catch {
+    return null;
+  }
+  if (typeof raw.id !== 'number') return null;
+  const ok = raw.ok === true;
+  const rawCode = typeof raw.code === 'string' && raw.code.trim()
+    ? raw.code.trim()
+    : (typeof raw.error === 'string' ? raw.error.trim() : '');
+  const partial = !ok && (
+    raw.partial === true
+    || rawCode === DIRECT_INPUT_PARTIAL_DELIVERY_ERROR
+    || rawCode.includes(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR)
+  );
+  const timedOut = !ok && (raw.timedOut === true || rawCode.includes('deadline_exceeded'));
+  return {
+    id: raw.id,
+    ok,
+    code: partial ? DIRECT_INPUT_PARTIAL_DELIVERY_ERROR : (rawCode || (ok ? '' : 'fast_pointer_action_failed')),
+    partial,
+    timedOut,
+  };
+}
+
 let fastPointerClient: FastWindowsPointerClient | null = null;
 
 function runFastWindowsCoordinatePointerAction(
-  tool: 'click' | 'drag',
+  tool: 'click' | 'drag' | 'type_text',
   args: Record<string, unknown>,
+  deadlineMsOrTimeout: number,
+  signal?: AbortSignal,
+  isAbsoluteDeadline = false,
+): Promise<boolean> {
+  if (signal?.aborted) return Promise.reject(new DirectInputFailure('aborted', { aborted: true }));
+  const deadlineMs = isAbsoluteDeadline ? deadlineMsOrTimeout : (Date.now() + deadlineMsOrTimeout);
+  if (deadlineMs - Date.now() <= 0) {
+    return Promise.reject(new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true }));
+  }
+  fastPointerClient ??= new FastWindowsPointerClient();
+  if (tool === 'drag') return fastPointerClient.drag(args, deadlineMs, signal);
+  if (tool === 'type_text') return fastPointerClient.typeText(String(args.text ?? ''), deadlineMs, signal);
+  return fastPointerClient.click(args, deadlineMs, signal);
+}
+
+function execFileWithStdinBounded(
+  file: string,
+  args: string[],
+  stdinText: string,
   timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<ExecOutcome> {
+  if (signal?.aborted) {
+    return Promise.resolve({ stdout: '', stderr: '', timedOut: false, aborted: true, stdinDispatched: false, error: 'aborted' });
+  }
+  if (timeoutMs <= 0) {
+    return Promise.resolve({ stdout: '', stderr: '', timedOut: true, aborted: false, stdinDispatched: false, error: 'deadline_exceeded' });
+  }
+  return new Promise((resolveOutcome) => {
+    let settled = false;
+    let stdinDispatched = false;
+    const child = spawn(file, args, {
+      env: env ?? process.env,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    attachPipeStdinErrorHandler(child.stdin, (err) => finish(err.message));
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let aborted = false;
+    let exitCode: number | null = null;
+    let errnoCode: string | undefined;
+    const finish = (err?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      resolveOutcome({
+        stdout,
+        stderr,
+        timedOut,
+        aborted,
+        exitCode,
+        ...(errnoCode ? { errnoCode } : {}),
+        stdinDispatched,
+        ...(err ? { error: err } : {}),
+      });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+      finish('deadline_exceeded');
+    }, Math.max(1, timeoutMs));
+    timer.unref?.();
+    const onAbort = () => {
+      aborted = true;
+      child.kill('SIGKILL');
+      finish('aborted');
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { if (stdout.length < 64 * 1024) stdout += String(chunk); });
+    child.stderr.on('data', (chunk) => { if (stderr.length < 64 * 1024) stderr += String(chunk); });
+    child.on('error', (err) => {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (typeof code === 'string') errnoCode = code;
+      finish(err.message);
+    });
+    child.on('close', (code) => {
+      exitCode = code;
+      if (code === 0) finish();
+      else finish(`exit:${code ?? -1}`);
+    });
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    try {
+      stdinDispatched = true;
+      child.stdin.end(stdinText, 'utf8');
+    } catch (err) {
+      finish(err instanceof Error ? err.message : String(err));
+    }
+  });
+}
+
+export function shouldUseDirectCoordinateClickForPlatformForTest(
+  parsed: CoordinateClickParams,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform === 'darwin') return !parsed.smooth;
+  return platform === 'win32' || platform === 'linux';
+}
+
+const MACOS_TRUSTED_HELPER_CLEANUP_REGISTERED = { done: false };
+let macosTrustedHelperState: { dir: string; bin: string; uid: number; allowAqua: boolean } | null = null;
+let macosDirectInputCompilePromise: Promise<string> | null = null;
+
+export function verifyTrustedMacosInputBinaryForTest(
+  dirPath: string,
+  binPath: string,
+  expectedUid: number,
+  allowWorldReadExecForAqua = false,
+): boolean {
+  try {
+    const dirSt = lstatSync(dirPath);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return false;
+    if (dirSt.uid !== expectedUid) return false;
+    if ((dirSt.mode & 0o022) !== 0) return false;
+    if (!allowWorldReadExecForAqua && (dirSt.mode & 0o077) !== 0) return false;
+
+    const binSt = lstatSync(binPath);
+    if (binSt.isSymbolicLink() || !binSt.isFile()) return false;
+    if (binSt.uid !== expectedUid) return false;
+    if ((binSt.mode & 0o022) !== 0) return false;
+    if (!allowWorldReadExecForAqua && (binSt.mode & 0o077) !== 0) return false;
+    if ((binSt.mode & 0o100) === 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const MACOS_DIRECT_INPUT_OBJC_SOURCE = String.raw`
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint64_t monotonicMsNow(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+}
+
+static int deadlineExceeded(uint64_t deadlineMs) {
+  return deadlineMs > 0 && monotonicMsNow() >= deadlineMs;
+}
+
+static int postKeycode(CGEventSourceRef src, CGKeyCode kc) {
+  CGEventRef down = CGEventCreateKeyboardEvent(src, kc, true);
+  CGEventRef up = CGEventCreateKeyboardEvent(src, kc, false);
+  if (!down || !up) {
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    return 0;
+  }
+  CGEventSetFlags(down, 0);
+  CGEventSetFlags(up, 0);
+  CGEventPost(kCGHIDEventTap, down);
+  CGEventPost(kCGHIDEventTap, up);
+  CFRelease(down);
+  CFRelease(up);
+  return 1;
+}
+
+static int postUnicode(CGEventSourceRef src, const UniChar *units, UniCharCount len) {
+  CGEventRef down = CGEventCreateKeyboardEvent(src, 0, true);
+  CGEventRef up = CGEventCreateKeyboardEvent(src, 0, false);
+  if (!down || !up) {
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    return 0;
+  }
+  CGEventKeyboardSetUnicodeString(down, len, units);
+  CGEventKeyboardSetUnicodeString(up, len, units);
+  CGEventSetFlags(down, 0);
+  CGEventSetFlags(up, 0);
+  CGEventPost(kCGHIDEventTap, down);
+  CGEventPost(kCGHIDEventTap, up);
+  CFRelease(down);
+  CFRelease(up);
+  return 1;
+}
+
+static int appMatchesOwner(NSString *owner, NSString *target) {
+  if (!owner.length || !target.length) return 0;
+  if ([owner compare:target options:NSCaseInsensitiveSearch] == NSOrderedSame) return 1;
+  if ([target.lowercaseString hasSuffix:@".app"] && target.length > 4) {
+    NSString *trimmed = [target substringToIndex:target.length - 4];
+    if ([owner compare:trimmed options:NSCaseInsensitiveSearch] == NSOrderedSame) return 1;
+  }
+  return 0;
+}
+
+static int handleClickCommand(CGEventSourceRef src, const char *line, uint64_t deadlineMs, int *dispatchedAny) {
+  double relX = 0, relY = 0;
+  int button = 0, clicks = 1;
+  char b64[2048];
+  memset(b64, 0, sizeof(b64));
+  if (sscanf(line + 2, "%lf %lf %d %d %2047s", &relX, &relY, &button, &clicks, b64) < 5) {
+    fprintf(stderr, "macos_cgevent_bad_click_line\n");
+    return 4;
+  }
+  if (deadlineExceeded(deadlineMs)) {
+    fprintf(stderr, "deadline_exceeded\n");
+    return *dispatchedAny ? 5 : 6;
+  }
+  if (clicks < 1) clicks = 1;
+  if (clicks > 3) clicks = 3;
+  NSString *b64Str = [NSString stringWithUTF8String:b64];
+  NSData *appData = [[NSData alloc] initWithBase64EncodedString:b64Str options:0];
+  NSString *appName = appData ? [[NSString alloc] initWithData:appData encoding:NSUTF8StringEncoding] : nil;
+  appName = [appName stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if (!appName.length) {
+    fprintf(stderr, "window_not_found\n");
+    return 4;
+  }
+  pid_t bundlePid = 0;
+  if ([appName containsString:@"."]) {
+    NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:appName];
+    if (apps.count > 0) bundlePid = apps.firstObject.processIdentifier;
+  }
+  CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+  if (!list) {
+    fprintf(stderr, "macos_window_list_unavailable\n");
+    return 4;
+  }
+  NSArray *arr = CFBridgingRelease(list);
+  CGRect matchedBounds = CGRectZero;
+  NSInteger matchedIdx = -1;
+  NSInteger count = (NSInteger)arr.count;
+  for (NSInteger idx = 0; idx < count; idx++) {
+    NSDictionary *entry = arr[idx];
+    NSNumber *layerNum = entry[(id)kCGWindowLayer];
+    if (!layerNum || layerNum.intValue != 0) continue;
+    NSDictionary *boundsDict = entry[(id)kCGWindowBounds];
+    CGRect bounds = CGRectZero;
+    if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) continue;
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
+    NSString *owner = entry[(id)kCGWindowOwnerName];
+    if (appMatchesOwner(owner, appName)) {
+      matchedBounds = bounds;
+      matchedIdx = idx;
+      break;
+    }
+  }
+  if (matchedIdx < 0 && bundlePid > 0) {
+    for (NSInteger idx = 0; idx < count; idx++) {
+      NSDictionary *entry = arr[idx];
+      NSNumber *layerNum = entry[(id)kCGWindowLayer];
+      if (!layerNum || layerNum.intValue != 0) continue;
+      NSNumber *pidNum = entry[(id)kCGWindowOwnerPID];
+      if (!pidNum || pidNum.intValue != bundlePid) continue;
+      NSDictionary *boundsDict = entry[(id)kCGWindowBounds];
+      CGRect bounds = CGRectZero;
+      if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) continue;
+      if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
+      matchedBounds = bounds;
+      matchedIdx = idx;
+      break;
+    }
+  }
+  if (matchedIdx < 0) {
+    fprintf(stderr, "window_not_found\n");
+    return 4;
+  }
+  if (relX < 0 || relY < 0 || relX > matchedBounds.size.width || relY > matchedBounds.size.height) {
+    fprintf(stderr, "coords_out_of_window\n");
+    return 4;
+  }
+  CGPoint screenPt = CGPointMake(matchedBounds.origin.x + relX, matchedBounds.origin.y + relY);
+  for (NSInteger idx = 0; idx < matchedIdx; idx++) {
+    NSDictionary *front = arr[idx];
+    NSNumber *layerNum = front[(id)kCGWindowLayer];
+    if (!layerNum || layerNum.intValue < 0) continue;
+    NSNumber *alphaNum = front[(id)kCGWindowAlpha];
+    if (alphaNum && alphaNum.doubleValue <= 0.01) continue;
+    NSDictionary *boundsDict = front[(id)kCGWindowBounds];
+    CGRect fBounds = CGRectZero;
+    if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &fBounds)) continue;
+    if (fBounds.size.width <= 0 || fBounds.size.height <= 0) continue;
+    if (CGRectContainsPoint(fBounds, screenPt)) {
+      fprintf(stderr, "window_occluded\n");
+      return 4;
+    }
+  }
+  CGEventType downType = kCGEventLeftMouseDown, upType = kCGEventLeftMouseUp;
+  CGMouseButton cgBtn = kCGMouseButtonLeft;
+  if (button == 1) {
+    downType = kCGEventRightMouseDown; upType = kCGEventRightMouseUp; cgBtn = kCGMouseButtonRight;
+  } else if (button == 2) {
+    downType = kCGEventOtherMouseDown; upType = kCGEventOtherMouseUp; cgBtn = kCGMouseButtonCenter;
+  }
+  for (int i = 1; i <= clicks; i++) {
+    if (deadlineExceeded(deadlineMs)) {
+      fprintf(stderr, "deadline_exceeded\n");
+      return *dispatchedAny ? 5 : 6;
+    }
+    CGEventRef down = CGEventCreateMouseEvent(src, downType, screenPt, cgBtn);
+    CGEventRef up = CGEventCreateMouseEvent(src, upType, screenPt, cgBtn);
+    if (!down || !up) {
+      if (down) CFRelease(down);
+      if (up) CFRelease(up);
+      return *dispatchedAny ? 5 : 3;
+    }
+    CGEventSetFlags(down, 0);
+    CGEventSetFlags(up, 0);
+    CGEventSetIntegerValueField(down, kCGMouseEventClickState, i);
+    CGEventSetIntegerValueField(up, kCGMouseEventClickState, i);
+    CGEventPost(kCGHIDEventTap, down);
+    CGEventPost(kCGHIDEventTap, up);
+    *dispatchedAny = 1;
+    CFRelease(down);
+    CFRelease(up);
+  }
+  return 0;
+}
+
+int main(void) {
+  if (!CGPreflightPostEventAccess() || !AXIsProcessTrusted()) {
+    fprintf(stderr, "macos_post_event_access_denied\n");
+    return 2;
+  }
+  CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  char buf[2400];
+  uint64_t deadlineMs = 0;
+  int dispatchedAny = 0;
+  while (fgets(buf, sizeof(buf), stdin) != NULL) {
+    if (buf[0] == 'D' && buf[1] == ' ') {
+      unsigned long long budgetMs = strtoull(buf + 2, NULL, 10);
+      if (budgetMs > 0) deadlineMs = monotonicMsNow() + (uint64_t)budgetMs;
+      continue;
+    }
+    if (deadlineExceeded(deadlineMs)) {
+      if (src) CFRelease(src);
+      fprintf(stderr, "deadline_exceeded\n");
+      return dispatchedAny ? 5 : 6;
+    }
+    if (buf[0] == 'K' && buf[1] == ' ') {
+      long kc = strtol(buf + 2, NULL, 10);
+      if (!postKeycode(src, (CGKeyCode)kc)) {
+        if (src) CFRelease(src);
+        return dispatchedAny ? 5 : 3;
+      }
+      dispatchedAny = 1;
+    } else if (buf[0] == 'U' && buf[1] == ' ') {
+      UniChar units[20];
+      UniCharCount count = 0;
+      char *p = buf + 2;
+      while (*p && *p != '\n' && count < 20) {
+        char *next = NULL;
+        unsigned long val = strtoul(p, &next, 16);
+        if (next == p) break;
+        units[count++] = (UniChar)(val & 0xFFFF);
+        if (*next == ',') p = next + 1;
+        else break;
+      }
+      if (count > 0) {
+        if (!postUnicode(src, units, count)) {
+          if (src) CFRelease(src);
+          return dispatchedAny ? 5 : 3;
+        }
+        dispatchedAny = 1;
+      }
+    } else if (buf[0] == 'C' && buf[1] == ' ') {
+      int rc = handleClickCommand(src, buf, deadlineMs, &dispatchedAny);
+      if (rc != 0) {
+        if (src) CFRelease(src);
+        return rc;
+      }
+    }
+  }
+  if (src) CFRelease(src);
+  return 0;
+}
+`;
+
+async function ensureMacosDirectInputHelperBinary(deadlineMs: number, signal?: AbortSignal): Promise<string> {
+  throwIfSignalAborted(signal);
+  const currentUid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  const allowAqua = currentUid === 0;
+  if (macosTrustedHelperState && verifyTrustedMacosInputBinaryForTest(
+    macosTrustedHelperState.dir,
+    macosTrustedHelperState.bin,
+    macosTrustedHelperState.uid,
+    macosTrustedHelperState.allowAqua,
+  )) {
+    return macosTrustedHelperState.bin;
+  }
+  macosTrustedHelperState = null;
+  const remCheck = deadlineMs - Date.now();
+  if (remCheck <= 0) {
+    throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+  }
+  if (macosDirectInputCompilePromise) {
+    return macosDirectInputCompilePromise;
+  }
+  macosDirectInputCompilePromise = (async () => {
+    const privDir = mkdtempSync(join(tmpdir(), 'imcodes-macos-input-'));
+    const dirMode = allowAqua ? 0o755 : 0o700;
+    const binMode = allowAqua ? 0o755 : 0o700;
+    chmodSync(privDir, dirMode);
+    if (!MACOS_TRUSTED_HELPER_CLEANUP_REGISTERED.done) {
+      MACOS_TRUSTED_HELPER_CLEANUP_REGISTERED.done = true;
+      process.once('exit', () => {
+        if (macosTrustedHelperState) {
+          try { void rm(macosTrustedHelperState.dir, { recursive: true, force: true }); } catch {}
+        }
+      });
+    }
+    const helperBin = join(privDir, 'input-helper');
+    const remCompile = deadlineMs - Date.now();
+    if (remCompile <= 0) {
+      await rm(privDir, { recursive: true, force: true }).catch(() => undefined);
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    }
+    const res = await execFileWithStdinBounded(
+      '/usr/bin/clang',
+      [
+        '-x', 'objective-c',
+        '-O2',
+        '-fobjc-arc',
+        '-',
+        '-o', helperBin,
+        '-framework', 'AppKit',
+        '-framework', 'CoreGraphics',
+        '-framework', 'CoreFoundation',
+        '-framework', 'ApplicationServices',
+      ],
+      MACOS_DIRECT_INPUT_OBJC_SOURCE,
+      Math.max(1, remCompile),
+      process.env,
+      signal,
+    );
+    if (res.error) {
+      await rm(privDir, { recursive: true, force: true }).catch(() => undefined);
+      const mapped = mapExecFailureToSafeDirectCode(res, 'macos_cgevent_compile_failed', signal);
+      throw new DirectInputFailure(mapped.code, { aborted: mapped.aborted, timedOut: mapped.timedOut, partialOrUncertain: false });
+    }
+    await chmod(helperBin, binMode);
+    if (!verifyTrustedMacosInputBinaryForTest(privDir, helperBin, currentUid, allowAqua)) {
+      await rm(privDir, { recursive: true, force: true }).catch(() => undefined);
+      throw new DirectInputFailure('macos_untrusted_helper_binary', { partialOrUncertain: false });
+    }
+    macosTrustedHelperState = { dir: privDir, bin: helperBin, uid: currentUid, allowAqua };
+    return helperBin;
+  })();
+  try {
+    return await macosDirectInputCompilePromise;
+  } finally {
+    macosDirectInputCompilePromise = null;
+  }
+}
+
+async function runMacosDirectInputCommands(
+  commandsText: string,
+  deadlineMs: number,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  if (signal?.aborted) return Promise.reject(new Error('aborted'));
-  fastPointerClient ??= new FastWindowsPointerClient();
-  const pending = tool === 'drag' ? fastPointerClient.drag(args, timeoutMs) : fastPointerClient.click(args, timeoutMs);
-  return raceWithAbort(pending, signal);
+  const helperBin = await ensureMacosDirectInputHelperBinary(deadlineMs, signal);
+  throwIfSignalAborted(signal);
+  const remExec = deadlineMs - Date.now();
+  if (remExec <= 0) {
+    throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+  }
+  const currentUid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  const isRoot = currentUid === 0;
+  if (!macosTrustedHelperState || !verifyTrustedMacosInputBinaryForTest(
+    macosTrustedHelperState.dir,
+    helperBin,
+    currentUid,
+    isRoot,
+  )) {
+    throw new DirectInputFailure('macos_untrusted_helper_binary', { partialOrUncertain: false });
+  }
+  let file = helperBin;
+  let argv: string[] = [];
+  if (isRoot) {
+    const aquaUser = await resolveMacosUserSession();
+    throwIfSignalAborted(signal);
+    const remPostAqua = deadlineMs - Date.now();
+    if (remPostAqua <= 0) {
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    }
+    file = MACOS_LAUNCHCTL_PATH;
+    argv = macosUserSessionLaunchctlArgs(aquaUser, { executable: helperBin });
+  }
+  const remFinal = Math.max(1, deadlineMs - Date.now());
+  const payload = `D ${remFinal}\n${commandsText}`;
+  const res = await execFileWithStdinBounded(file, argv, payload, remFinal, process.env, signal);
+  if (res.error) {
+    if (res.aborted || signal?.aborted) {
+      throw new DirectInputFailure(
+        res.stdinDispatched ? DIRECT_INPUT_PARTIAL_DELIVERY_ERROR : 'aborted',
+        { partialOrUncertain: Boolean(res.stdinDispatched), aborted: true },
+      );
+    }
+    if (res.timedOut) {
+      throw new DirectInputFailure(
+        res.stdinDispatched ? DIRECT_INPUT_PARTIAL_DELIVERY_ERROR : TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED,
+        { partialOrUncertain: Boolean(res.stdinDispatched), timedOut: true },
+      );
+    }
+    if (res.exitCode === 5) {
+      throw new DirectInputFailure(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR, { partialOrUncertain: true });
+    }
+    if (res.exitCode === 6) {
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { partialOrUncertain: false, timedOut: true });
+    }
+    throw new DirectInputFailure('macos_cgevent_not_dispatched', { partialOrUncertain: false });
+  }
+  return true;
+}
+
+export type LinuxKeyboardBackendSpec =
+  | { kind: 'xdotool'; binary: string }
+  | { kind: 'wtype'; binary: string }
+  | { kind: 'ydotool'; binary: string };
+
+export function linuxLocaleIsUtf8ForTest(val: string): boolean {
+  const lower = val.trim().toLowerCase();
+  return lower.includes('utf-8') || lower.includes('utf8');
+}
+
+export function resolveLinuxUtf8LocaleOverrideForTest(
+  env: Record<string, string | undefined>,
+  installedLocales: readonly string[],
+): string | null {
+  const effective = (env.LC_ALL?.trim() || env.LC_CTYPE?.trim() || env.LANG?.trim() || '');
+  if (linuxLocaleIsUtf8ForTest(effective)) return null;
+  const preferred = ['c.utf-8', 'c.utf8', 'en_us.utf-8', 'en_us.utf8', 'zh_cn.utf-8', 'zh_cn.utf8'];
+  for (const target of preferred) {
+    const found = installedLocales.find((loc) => loc.trim().toLowerCase() === target);
+    if (found) return found.trim();
+  }
+  const anyUtf8 = installedLocales.find((loc) => linuxLocaleIsUtf8ForTest(loc));
+  return anyUtf8 ? anyUtf8.trim() : null;
+}
+
+export type LinuxDesktopProtocol = 'wayland' | 'x11' | 'none';
+
+export function resolveLinuxDesktopProtocolForTest(
+  env: Record<string, string | undefined>,
+): LinuxDesktopProtocol {
+  const hasDisplay = Boolean(env.DISPLAY?.trim());
+  const hasWayland = Boolean(env.WAYLAND_DISPLAY?.trim());
+  const xdg = env.XDG_SESSION_TYPE?.trim().toLowerCase() ?? '';
+  if (xdg === 'wayland') return 'wayland';
+  if (hasWayland && xdg !== 'x11') return 'wayland';
+  if (hasDisplay) return 'x11';
+  if (hasWayland) return 'wayland';
+  return 'none';
+}
+
+export function selectLinuxKeyboardBackendForTest(
+  env: Record<string, string | undefined>,
+  text: string,
+  findBin: (name: string) => string | null,
+): LinuxKeyboardBackendSpec {
+  const protocol = resolveLinuxDesktopProtocolForTest(env);
+  const hasWayland = Boolean(env.WAYLAND_DISPLAY?.trim());
+  const nonAscii = hasNonAsciiChars(text);
+  if (protocol === 'wayland') {
+    if (hasWayland) {
+      const wtype = findBin('wtype');
+      if (wtype) return { kind: 'wtype', binary: wtype };
+    }
+    // Never fall back to X11/XWayland xdotool under Wayland: XTEST silently drops input
+    // on native Wayland windows while exiting 0.
+  } else if (protocol === 'x11') {
+    const xdotool = findBin('xdotool');
+    if (xdotool) return { kind: 'xdotool', binary: xdotool };
+  }
+  if (!nonAscii) {
+    const ydotool = findBin('ydotool');
+    if (ydotool) return { kind: 'ydotool', binary: ydotool };
+    throw new DirectInputFailure('linux_keyboard_tool_unavailable', { partialOrUncertain: false });
+  }
+  throw new DirectInputFailure('linux_unicode_keyboard_unavailable', { partialOrUncertain: false });
+}
+
+export function buildLinuxKeyboardCommandArgsForTest(
+  backend: LinuxKeyboardBackendSpec,
+  seg: KeyboardTextSegment,
+): { binary: string; args: string[] } {
+  if (backend.kind === 'xdotool') {
+    if (seg.kind === 'tab') return { binary: backend.binary, args: ['key', '--clearmodifiers', 'Tab'] };
+    if (seg.kind === 'return') return { binary: backend.binary, args: ['key', '--clearmodifiers', 'Return'] };
+    return { binary: backend.binary, args: ['type', '--clearmodifiers', '--delay', '0', '--', seg.text] };
+  }
+  if (backend.kind === 'wtype') {
+    if (seg.kind === 'tab') return { binary: backend.binary, args: ['-k', 'Tab'] };
+    if (seg.kind === 'return') return { binary: backend.binary, args: ['-k', 'Return'] };
+    return { binary: backend.binary, args: ['--', seg.text] };
+  }
+  if (seg.kind === 'tab') return { binary: backend.binary, args: ['key', '15:1', '15:0'] };
+  if (seg.kind === 'return') return { binary: backend.binary, args: ['key', '28:1', '28:0'] };
+  return { binary: backend.binary, args: ['type', '--key-delay', '0', '--', seg.text] };
+}
+
+export interface LinuxWindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export function parseX11ClientListStackingForTest(text: string): number[] {
+  const idx = text.indexOf('#');
+  const raw = idx >= 0 ? text.slice(idx + 1) : text;
+  const out: number[] = [];
+  for (const token of raw.split(/[\s,]+/u)) {
+    const trimmed = token.trim();
+    if (!trimmed) continue;
+    const val = /^0x[0-9a-f]+$/iu.test(trimmed)
+      ? Number.parseInt(trimmed.slice(2), 16)
+      : (/^\d+$/u.test(trimmed) ? Number.parseInt(trimmed, 10) : Number.NaN);
+    if (Number.isFinite(val) && val > 0) out.push(val);
+  }
+  return out;
+}
+
+export function checkX11WindowOcclusionForTest(
+  stackingIdsBottomToTop: readonly number[],
+  targetWinId: number,
+  boundsByWinId: ReadonlyMap<number, LinuxWindowBounds>,
+  screenX: number,
+  screenY: number,
+): 'ok' | 'window_occluded' | 'window_not_in_stacking' | 'occlusion_unverified' {
+  const pos = stackingIdsBottomToTop.indexOf(targetWinId);
+  if (pos < 0) return 'window_not_in_stacking';
+  for (let i = pos + 1; i < stackingIdsBottomToTop.length; i += 1) {
+    const aboveId = stackingIdsBottomToTop[i]!;
+    const b = boundsByWinId.get(aboveId);
+    if (!b || !Number.isFinite(b.width) || !Number.isFinite(b.height) || b.width <= 0 || b.height <= 0) {
+      return 'occlusion_unverified';
+    }
+    if (screenX >= b.x && screenX <= b.x + b.width && screenY >= b.y && screenY <= b.y + b.height) {
+      return 'window_occluded';
+    }
+  }
+  return 'ok';
+}
+
+export function buildLinuxSmoothMouseMoveStepsForTest(
+  startX: number,
+  startY: number,
+  targetX: number,
+  targetY: number,
+  steps = 8,
+): Array<{ x: number; y: number }> {
+  const count = Math.max(2, Math.min(20, Math.round(steps)));
+  const out: Array<{ x: number; y: number }> = [];
+  for (let i = 1; i <= count; i += 1) {
+    const t = i / count;
+    out.push({
+      x: Math.round(startX + (targetX - startX) * t),
+      y: Math.round(startY + (targetY - startY) * t),
+    });
+  }
+  return out;
+}
+
+export function parseXdotoolMouseLocationShellForTest(text: string): { x: number; y: number } | null {
+  let x: number | undefined;
+  let y: number | undefined;
+  for (const line of text.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('X=')) x = Number(trimmed.slice(2).trim());
+    else if (trimmed.startsWith('Y=')) y = Number(trimmed.slice(2).trim());
+  }
+  if (x === undefined || !Number.isFinite(x) || y === undefined || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+
+export function parseXdotoolWindowGeometryShellForTest(text: string): LinuxWindowBounds | null {
+  let x: number | undefined;
+  let y: number | undefined;
+  let width: number | undefined;
+  let height: number | undefined;
+  for (const line of text.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('X=')) x = Number(trimmed.slice(2).trim());
+    else if (trimmed.startsWith('Y=')) y = Number(trimmed.slice(2).trim());
+    else if (trimmed.startsWith('WIDTH=')) width = Number(trimmed.slice(6).trim());
+    else if (trimmed.startsWith('HEIGHT=')) height = Number(trimmed.slice(7).trim());
+  }
+  if (
+    x === undefined || !Number.isFinite(x)
+    || y === undefined || !Number.isFinite(y)
+    || width === undefined || !Number.isFinite(width) || width <= 0
+    || height === undefined || !Number.isFinite(height) || height <= 0
+  ) {
+    return null;
+  }
+  return { x, y, width, height };
+}
+
+export function resolveWindowRelativeClickForTest(
+  bounds: LinuxWindowBounds,
+  relX: number,
+  relY: number,
+): { x: number; y: number } | null {
+  if (!Number.isFinite(relX) || !Number.isFinite(relY)) return null;
+  if (relX < 0 || relY < 0 || relX > bounds.width || relY > bounds.height) return null;
+  return { x: Math.round(bounds.x + relX), y: Math.round(bounds.y + relY) };
+}
+
+export function buildLinuxXdotoolClickArgsForTest(
+  absX: number,
+  absY: number,
+  button: CoordinateClickButton,
+  clicks: 1 | 2 | 3,
+): string[] {
+  const btn = button === 'right' ? '3' : button === 'middle' ? '2' : '1';
+  const args = ['mousemove', '--sync', String(absX), String(absY), 'click', '--clearmodifiers'];
+  if (clicks > 1) {
+    args.push('--repeat', String(clicks), '--delay', '0');
+  }
+  args.push(btn);
+  return args;
+}
+
+function findExecutableInPathSync(pathVar: string | undefined, bin: string): string | null {
+  const dirs = (pathVar || '/usr/local/bin:/usr/bin:/bin').split(':').filter(Boolean);
+  for (const dir of dirs) {
+    const candidate = join(dir, bin);
+    try {
+      const st = realpathSync(candidate);
+      if (st) return candidate;
+    } catch {
+      // continue searching PATH
+    }
+  }
+  return null;
+}
+
+type DirectKeyboardTestFn = (text: string) => Promise<boolean> | boolean;
+type DirectClickTestFn = (params: CoordinateClickParams) => Promise<boolean> | boolean;
+
+let directKeyboardTestHook: DirectKeyboardTestFn | null = null;
+let directClickTestHook: DirectClickTestFn | null = null;
+let directClickPlatformOverrideForTest: NodeJS.Platform | null = null;
+let linuxExecRunnerOverrideForTest: ((file: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<ExecOutcome>) | null = null;
+
+export function setDirectKeyboardTypeTextForTest(fn: DirectKeyboardTestFn | null): void {
+  if (!process.env.VITEST) throw new Error('test_only_hook');
+  directKeyboardTestHook = fn;
+}
+
+export function setDirectCoordinateClickForTest(fn: DirectClickTestFn | null): void {
+  if (!process.env.VITEST) throw new Error('test_only_hook');
+  directClickTestHook = fn;
+}
+
+export function setDirectClickPlatformOverrideForTest(platform: NodeJS.Platform | null): void {
+  if (!process.env.VITEST) throw new Error('test_only_hook');
+  directClickPlatformOverrideForTest = platform;
+}
+
+export function setLinuxExecRunnerOverrideForTest(
+  fn: ((file: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<ExecOutcome>) | null,
+): void {
+  if (!process.env.VITEST) throw new Error('test_only_hook');
+  linuxExecRunnerOverrideForTest = fn;
+}
+
+async function runDirectLinuxTypeText(
+  text: string,
+  deadlineMs: number,
+  signal?: AbortSignal,
+  deps?: { env?: NodeJS.ProcessEnv; findBin?: (name: string) => string | null },
+): Promise<boolean> {
+  const execFn = linuxExecRunnerOverrideForTest ?? execFileBounded;
+  const env = deps?.env ?? resolveLinuxDesktopSessionEnv(process.env);
+  const findBin = deps?.findBin ?? ((name: string) => findExecutableInPathSync(env.PATH, name));
+  const backend = selectLinuxKeyboardBackendForTest(env, text, findBin);
+  let childEnv: NodeJS.ProcessEnv = env;
+  if (hasNonAsciiChars(text)) {
+    const effective = (env.LC_ALL?.trim() || env.LC_CTYPE?.trim() || env.LANG?.trim() || '');
+    if (!linuxLocaleIsUtf8ForTest(effective)) {
+      throwIfSignalAborted(signal);
+      const remLoc = deadlineMs - Date.now();
+      if (remLoc <= 0) {
+        throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+      }
+      const localeBin = findBin('locale') ?? '/usr/bin/locale';
+      const locRes = await execFn(localeBin, ['-a'], Math.min(remLoc, 1_500), env, signal);
+      if (locRes.aborted || signal?.aborted) {
+        throw new DirectInputFailure('aborted', { aborted: true });
+      }
+      if (locRes.timedOut || deadlineMs - Date.now() <= 0) {
+        throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+      }
+      const installed = locRes.error ? [] : locRes.stdout.split(/\r?\n/u).map((s) => s.trim()).filter(Boolean);
+      const utf8Loc = resolveLinuxUtf8LocaleOverrideForTest(env, installed);
+      if (!utf8Loc) throw new DirectInputFailure('linux_non_utf8_locale_fallback', { partialOrUncertain: false });
+      childEnv = { ...env, LC_ALL: utf8Loc, LC_CTYPE: utf8Loc };
+    }
+  }
+  let dispatchedAny = false;
+  for (const seg of tokenizeKeyboardTextSegments(text)) {
+    if (signal?.aborted) {
+      throw new DirectInputFailure(
+        dispatchedAny ? DIRECT_INPUT_PARTIAL_DELIVERY_ERROR : 'aborted',
+        { partialOrUncertain: dispatchedAny, aborted: true },
+      );
+    }
+    const rem = deadlineMs - Date.now();
+    if (rem <= 0) {
+      throw new DirectInputFailure(
+        dispatchedAny ? DIRECT_INPUT_PARTIAL_DELIVERY_ERROR : TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED,
+        { partialOrUncertain: dispatchedAny, timedOut: true },
+      );
+    }
+    const { binary, args } = buildLinuxKeyboardCommandArgsForTest(backend, seg);
+    const res = await execFn(binary, args, rem, childEnv, signal);
+    if (res.error) {
+      const mapped = mapExecFailureToSafeDirectCode(res, 'linux_keyboard_exec_failed', signal);
+      const partial = dispatchedAny || mapped.aborted || mapped.timedOut;
+      if (mapped.aborted) {
+        throw new DirectInputFailure(partial ? DIRECT_INPUT_PARTIAL_DELIVERY_ERROR : 'aborted', { partialOrUncertain: partial, aborted: true });
+      }
+      if (mapped.timedOut) {
+        throw new DirectInputFailure(partial ? DIRECT_INPUT_PARTIAL_DELIVERY_ERROR : TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { partialOrUncertain: partial, timedOut: true });
+      }
+      if (dispatchedAny) {
+        throw new DirectInputFailure(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR, { partialOrUncertain: true });
+      }
+      throw new DirectInputFailure(mapped.code, { partialOrUncertain: false });
+    }
+    dispatchedAny = true;
+  }
+  return true;
+}
+
+export async function runDirectLinuxTypeTextForTest(
+  text: string,
+  deadlineMs: number,
+  signal: AbortSignal | undefined,
+  deps: { env?: NodeJS.ProcessEnv; findBin?: (name: string) => string | null },
+): Promise<boolean> {
+  return runDirectLinuxTypeText(text, deadlineMs, signal, deps);
+}
+
+async function runDirectLinuxClick(
+  params: CoordinateClickParams,
+  deadlineMs: number,
+  signal?: AbortSignal,
+  deps?: { env?: NodeJS.ProcessEnv; findBin?: (name: string) => string | null },
+): Promise<boolean> {
+  const execFn = linuxExecRunnerOverrideForTest ?? execFileBounded;
+  const env = deps?.env ?? resolveLinuxDesktopSessionEnv(process.env);
+  if (resolveLinuxDesktopProtocolForTest(env) !== 'x11' || !env.DISPLAY?.trim()) {
+    throw new DirectInputFailure('linux_x11_display_required');
+  }
+  const findBin = deps?.findBin ?? ((name: string) => findExecutableInPathSync(env.PATH, name));
+  const xdotool = findBin('xdotool');
+  if (!xdotool) throw new DirectInputFailure('linux_xdotool_unavailable');
+  const escaped = params.app.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  const pattern = `^${escaped}$`;
+  let winId: string | null = null;
+  for (const flag of ['--classname', '--class', '--name']) {
+    throwIfSignalAborted(signal);
+    const rem = deadlineMs - Date.now();
+    if (rem <= 0) throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    const searchRes = await execFn(xdotool, ['search', '--onlyvisible', flag, '--', pattern], rem, env, signal);
+    if (!searchRes.error) {
+      const ids = searchRes.stdout.split(/\r?\n/u).map((l) => l.trim()).filter((l) => /^\d+$/u.test(l));
+      if (ids.length === 1) {
+        winId = ids[0]!;
+        break;
+      }
+    } else if (searchRes.aborted || signal?.aborted) {
+      throw new DirectInputFailure('aborted', { aborted: true });
+    } else if (searchRes.timedOut) {
+      throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    }
+  }
+  if (!winId) throw new DirectInputFailure('linux_window_origin_unavailable');
+  const geomRem = deadlineMs - Date.now();
+  if (geomRem <= 0) throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+  const geomRes = await execFn(xdotool, ['getwindowgeometry', '--shell', winId], geomRem, env, signal);
+  if (geomRes.error) {
+    const mapped = mapExecFailureToSafeDirectCode(geomRes, 'linux_window_geometry_failed', signal);
+    throw new DirectInputFailure(mapped.code, { aborted: mapped.aborted, timedOut: mapped.timedOut });
+  }
+  const bounds = parseXdotoolWindowGeometryShellForTest(geomRes.stdout);
+  if (!bounds) throw new DirectInputFailure('linux_window_geometry_unparseable');
+  const pt = resolveWindowRelativeClickForTest(bounds, params.x, params.y);
+  if (!pt) throw new DirectInputFailure('coords_out_of_window');
+
+  // Verify X11 Z-order / occlusion BEFORE moving or clicking.
+  const targetNum = Number.parseInt(winId, 10);
+  const xprop = findBin('xprop');
+  let occlusionVerified = false;
+  if (xprop && Number.isFinite(targetNum)) {
+    const stackRem = deadlineMs - Date.now();
+    if (stackRem <= 0) throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    const stackRes = await execFn(xprop, ['-root', '_NET_CLIENT_LIST_STACKING'], stackRem, env, signal);
+    if (stackRes.aborted || signal?.aborted) throw new DirectInputFailure('aborted', { aborted: true });
+    if (stackRes.timedOut) throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    if (!stackRes.error) {
+      const stacking = parseX11ClientListStackingForTest(stackRes.stdout);
+      const targetPos = stacking.indexOf(targetNum);
+      if (targetPos >= 0) {
+        const boundsById = new Map<number, LinuxWindowBounds>();
+        boundsById.set(targetNum, bounds);
+        for (let i = targetPos + 1; i < stacking.length; i += 1) {
+          const aboveId = stacking[i]!;
+          const abRem = deadlineMs - Date.now();
+          if (abRem <= 0) throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+          const abRes = await execFn(xdotool, ['getwindowgeometry', '--shell', String(aboveId)], abRem, env, signal);
+          if (abRes.aborted || signal?.aborted) throw new DirectInputFailure('aborted', { aborted: true });
+          if (abRes.timedOut) throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+          if (!abRes.error) {
+            const abBounds = parseXdotoolWindowGeometryShellForTest(abRes.stdout);
+            if (abBounds) boundsById.set(aboveId, abBounds);
+          }
+        }
+        const check = checkX11WindowOcclusionForTest(stacking, targetNum, boundsById, pt.x, pt.y);
+        if (check === 'window_occluded') throw new DirectInputFailure('window_occluded');
+        if (check === 'occlusion_unverified') throw new DirectInputFailure('linux_occlusion_unverified');
+        if (check === 'ok') occlusionVerified = true;
+      }
+    }
+  }
+  if (!occlusionVerified) {
+    const activeRem = deadlineMs - Date.now();
+    if (activeRem <= 0) throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    const activeRes = await execFn(xdotool, ['getactivewindow'], activeRem, env, signal);
+    if (activeRes.aborted || signal?.aborted) throw new DirectInputFailure('aborted', { aborted: true });
+    if (activeRes.timedOut) throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    if (activeRes.error || activeRes.stdout.trim() !== winId) {
+      throw new DirectInputFailure('linux_occlusion_unverified');
+    }
+  }
+
+  if (params.smooth) {
+    const locRem = deadlineMs - Date.now();
+    if (locRem <= 0) throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    const locRes = await execFn(xdotool, ['getmouselocation', '--shell'], locRem, env, signal);
+    if (locRes.aborted || signal?.aborted) throw new DirectInputFailure('aborted', { aborted: true });
+    if (locRes.timedOut) throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+    const cur = !locRes.error ? parseXdotoolMouseLocationShellForTest(locRes.stdout) : null;
+    if (cur) {
+      const steps = buildLinuxSmoothMouseMoveStepsForTest(cur.x, cur.y, pt.x, pt.y, 8);
+      for (const stepPt of steps) {
+        throwIfSignalAborted(signal);
+        const stepRem = deadlineMs - Date.now();
+        if (stepRem <= 0) throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+        const mvRes = await execFn(xdotool, ['mousemove', '--sync', String(stepPt.x), String(stepPt.y)], stepRem, env, signal);
+        if (mvRes.error) {
+          const mapped = mapExecFailureToSafeDirectCode(mvRes, 'linux_xdotool_move_failed', signal);
+          throw new DirectInputFailure(mapped.code, { aborted: mapped.aborted, timedOut: mapped.timedOut });
+        }
+        await sleepCancellable(15, signal);
+      }
+    }
+  }
+
+  const clickRem = deadlineMs - Date.now();
+  if (clickRem <= 0) throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+  const clickArgs = buildLinuxXdotoolClickArgsForTest(pt.x, pt.y, params.button, params.clicks);
+  const clickRes = await execFn(xdotool, clickArgs, clickRem, env, signal);
+  if (clickRes.error) {
+    const mapped = mapExecFailureToSafeDirectCode(clickRes, 'linux_xdotool_click_failed', signal);
+    const spawned = !clickRes.errnoCode;
+    const partial = params.clicks > 1 && (mapped.aborted || mapped.timedOut || spawned);
+    throw new DirectInputFailure(
+      partial ? DIRECT_INPUT_PARTIAL_DELIVERY_ERROR : mapped.code,
+      { partialOrUncertain: partial, aborted: mapped.aborted, timedOut: mapped.timedOut },
+    );
+  }
+  return true;
+}
+
+export async function runDirectLinuxClickForTest(
+  params: CoordinateClickParams,
+  deadlineMs: number,
+  signal?: AbortSignal,
+  deps?: { env?: NodeJS.ProcessEnv; findBin?: (name: string) => string | null },
+): Promise<boolean> {
+  return runDirectLinuxClick(params, deadlineMs, signal, deps);
+}
+
+async function tryDirectKeyboardTypeText(
+  args: Record<string, unknown>,
+  deadlineMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  throwIfSignalAborted(signal);
+  if (deadlineMs - Date.now() <= 0) {
+    throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+  }
+  if (typeof args.text !== 'string') return false;
+  if (args.text === '') return true;
+  if (directKeyboardTestHook) {
+    return await directKeyboardTestHook(args.text);
+  }
+  if (process.env.VITEST) return false;
+  if (process.platform === 'darwin') {
+    const lines: string[] = [];
+    for (const seg of tokenizeKeyboardTextSegments(args.text)) {
+      if (seg.kind === 'tab') lines.push('K 48');
+      else if (seg.kind === 'return') lines.push('K 36');
+      else {
+        for (const chunk of chunkUtf16UnitsForMacos(seg.text, MACOS_CGEVENT_MAX_UNICODE_UNITS)) {
+          lines.push(`U ${chunk.map((u) => u.toString(16)).join(',')}`);
+        }
+      }
+    }
+    if (lines.length === 0) return true;
+    return await runMacosDirectInputCommands(`${lines.join('\n')}\n`, deadlineMs, signal);
+  }
+  if (process.platform === 'win32') {
+    return await runFastWindowsCoordinatePointerAction('type_text', args, deadlineMs, signal, true);
+  }
+  if (process.platform === 'linux') {
+    return await runDirectLinuxTypeText(args.text, deadlineMs, signal);
+  }
+  return false;
+}
+
+async function tryDirectCoordinateClick(
+  args: Record<string, unknown>,
+  deadlineMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  throwIfSignalAborted(signal);
+  if (deadlineMs - Date.now() <= 0) {
+    throw new DirectInputFailure(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED, { timedOut: true });
+  }
+  const parsed = parseFastCoordinateClickArgs('click', args);
+  if (!parsed) return false;
+  const effectivePlatform = directClickPlatformOverrideForTest ?? process.platform;
+  if (!shouldUseDirectCoordinateClickForPlatformForTest(parsed, effectivePlatform)) {
+    return false;
+  }
+  if (directClickTestHook) {
+    return await directClickTestHook(parsed);
+  }
+  if (process.env.VITEST) return false;
+  if (process.platform === 'darwin') {
+    const btnInt = parsed.button === 'right' ? 1 : parsed.button === 'middle' ? 2 : 0;
+    const appB64 = Buffer.from(parsed.app, 'utf8').toString('base64');
+    return await runMacosDirectInputCommands(`C ${parsed.x} ${parsed.y} ${btnInt} ${parsed.clicks} ${appB64}\n`, deadlineMs, signal);
+  }
+  if (process.platform === 'win32') {
+    return await runFastWindowsCoordinatePointerAction('click', args, deadlineMs, signal, true);
+  }
+  if (process.platform === 'linux') {
+    return await runDirectLinuxClick(parsed, deadlineMs, signal);
+  }
+  return false;
 }
 
 
@@ -4782,7 +6510,7 @@ async function runActionBatchTool(
   const deadlineMs = started + timeoutMs;
   const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
   const steps = Array.isArray(argsObject.steps) ? argsObject.steps as Record<string, unknown>[] : [];
-  const stopOnWindowChange = argsObject.stopOnWindowChange !== false;
+  const stopOnWindowChange = argsObject.stopOnWindowChange === true;
   const expectedApp = optionalStringArg(argsObject, 'expectedApp');
   const expectedWindowTitle = optionalStringArg(argsObject, 'expectedWindowTitle');
   const explicitTargetApp = optionalStringArg(argsObject, 'app');
@@ -5003,10 +6731,53 @@ async function runActionBatchTool(
         throwIfSignalAborted(signal);
         const stepRem = deadlineMs - Date.now();
         if (stepRem <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+        if (stepTool === 'type_text') {
+          let kbOk = false;
+          try {
+            kbOk = await tryDirectKeyboardTypeText(stepArgs, deadlineMs, signal);
+          } catch (kbErr) {
+            if (kbErr instanceof DirectInputFailure && (kbErr.opts.partialOrUncertain || kbErr.opts.aborted || kbErr.opts.timedOut)) {
+              if (kbErr.opts.aborted) throw new Error('aborted');
+              if (kbErr.opts.timedOut && !kbErr.opts.partialOrUncertain) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+              errCode = kbErr.code;
+              throw new Error(kbErr.code);
+            }
+            if (signal?.aborted || (kbErr instanceof Error && /abort|timeout|deadline|partial/i.test(kbErr.message)) || deadlineMs - Date.now() <= 0) {
+              throw kbErr;
+            }
+          }
+          if (kbOk) {
+            stepSucceeded = true;
+            completedSteps += 1;
+            break;
+          }
+        } else if (stepTool === 'click') {
+          let clickOk = false;
+          try {
+            clickOk = await tryDirectCoordinateClick(stepArgs, deadlineMs, signal);
+          } catch (clickErr) {
+            if (clickErr instanceof DirectInputFailure && (clickErr.opts.partialOrUncertain || clickErr.opts.aborted || clickErr.opts.timedOut)) {
+              if (clickErr.opts.aborted) throw new Error('aborted');
+              if (clickErr.opts.timedOut && !clickErr.opts.partialOrUncertain) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+              errCode = clickErr.code;
+              throw new Error(clickErr.code);
+            }
+            if (signal?.aborted || (clickErr instanceof Error && /abort|timeout|deadline|partial/i.test(clickErr.message)) || deadlineMs - Date.now() <= 0) {
+              throw clickErr;
+            }
+          }
+          if (clickOk) {
+            stepSucceeded = true;
+            completedSteps += 1;
+            break;
+          }
+        }
+        const stepRemMcp = deadlineMs - Date.now();
+        if (stepRemMcp <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
         const parsed = await callOpenComputerUseMcpTool(
           helperToolName(stepTool),
           forwardedComputerUseArgs(stepTool, stepArgs),
-          stepRem,
+          stepRemMcp,
           owner,
           { deadlineMs, skipNoAppStateRetry: true, signal },
         );
@@ -5822,9 +7593,28 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
   }
   if (request.tool === 'shell_session1') return runShellSession1(request, timeoutMs, started, signal);
   if (isBrowserUseTool(request.tool)) return runBrowserUseTool(request, timeoutMs, started, signal);
-  if (request.tool === 'action_batch') return runActionBatchTool(request, argsObject, timeoutMs, started, signal);
   if (request.tool === COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL) {
     return runWaitForScreenChangeTool(request, argsObject, timeoutMs, started, signal);
+  }
+  if (request.tool === 'action_batch') {
+    const deadlineMs = started + timeoutMs;
+    try {
+      return await withNodeDesktopExecLock(deadlineMs, signal, () =>
+        runActionBatchTool(request, argsObject, timeoutMs, started, signal));
+    } catch (lockErr) {
+      const code = signal?.aborted ? 'aborted' : (lockErr instanceof DirectInputFailure ? lockErr.code : TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+      const normalized = normalizeError(code, request.tool);
+      return {
+        correlationId: request.correlationId,
+        ok: false,
+        tool: request.tool,
+        content: [],
+        durationMs: Date.now() - started,
+        error: normalized.error,
+        ...(code === TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED ? { timedOut: true } : {}),
+        ...(normalized.truncated ? { truncated: true } : {}),
+      };
+    }
   }
 
   if (request.tool === 'drag' && argsObject.duration_ms !== undefined) {
@@ -5864,13 +7654,266 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
     }
   }
 
-  if (isFastWindowsCoordinatePointerActionForTest(request.tool, argsObject)) {
-    let completed = false;
-    try {
-      completed = await runFastWindowsCoordinatePointerAction(request.tool as 'click' | 'drag', argsObject, timeoutMs, signal);
-    } catch (fastErr) {
-      if (signal?.aborted) {
-        const normalized = normalizeError('aborted', request.tool);
+  const runStandaloneFastResult = async (doneLabel: string): Promise<ComputerUseResult> => {
+    const returnOptions = parseReturnOptions(request.tool, argsObject);
+    if ((returnOptions.includeState || returnOptions.includeImage) && !signal?.aborted) {
+      try {
+        const snapshotArgs = forwardedComputerUseArgs('get_app_state', {
+          ...(typeof argsObject.app === 'string' && argsObject.app.trim() ? { app: argsObject.app } : {}),
+          ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
+          ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
+        });
+        const remFast = started + timeoutMs - Date.now();
+        if (remFast > 50) {
+          const snapshot = await callOpenComputerUseMcpTool(
+            'get_app_state', snapshotArgs, remFast,
+            request.resourceOwner ?? sessionResourceOwnerFromEnv(),
+            { deadlineMs: started + timeoutMs, signal },
+          );
+          const normalized = await normalizeContent(
+            snapshot,
+            returnOptions,
+            returnOptions.includeState ? argsObject : undefined,
+            { deadlineMs: started + timeoutMs, signal },
+          );
+          return {
+            correlationId: request.correlationId,
+            ok: true,
+            tool: request.tool,
+            content: normalized.content.length > 0
+              ? normalized.content
+              : [{ type: 'text', text: doneLabel }],
+            durationMs: Date.now() - started,
+            ...(normalized.truncated ? { truncated: true } : {}),
+          };
+        }
+      } catch {
+        // The fast OS action already completed; an optional snapshot failure must not replay it.
+      }
+    }
+    return {
+      correlationId: request.correlationId,
+      ok: true,
+      tool: request.tool,
+      content: [{ type: 'text', text: doneLabel }],
+      durationMs: Date.now() - started,
+    };
+  };
+
+  const deadlineMs = started + timeoutMs;
+  try {
+    return await withNodeDesktopExecLock(deadlineMs, signal, async () => {
+      if (request.tool === 'type_text') {
+        let completed = false;
+        try {
+          completed = await tryDirectKeyboardTypeText(argsObject, deadlineMs, signal);
+        } catch (fastErr) {
+          const fatal = (fastErr instanceof DirectInputFailure && (fastErr.opts.partialOrUncertain || fastErr.opts.aborted || fastErr.opts.timedOut))
+            || signal?.aborted
+            || (fastErr instanceof Error && /abort|timeout|deadline|partial/i.test(fastErr.message))
+            || deadlineMs - Date.now() <= 0;
+          if (fatal) {
+            const rawErr = signal?.aborted
+              ? 'aborted'
+              : (fastErr instanceof DirectInputFailure ? fastErr.code : (fastErr instanceof Error ? fastErr.message : String(fastErr)));
+            const normalized = normalizeError(rawErr, request.tool);
+            const isTimedOut = fastErr instanceof DirectInputFailure
+              ? Boolean(fastErr.opts.timedOut)
+              : /timeout|deadline/i.test(rawErr);
+            return {
+              correlationId: request.correlationId,
+              ok: false,
+              tool: request.tool,
+              content: [],
+              durationMs: Date.now() - started,
+              error: normalized.error,
+              ...(isTimedOut ? { timedOut: true } : {}),
+              ...(normalized.truncated ? { truncated: true } : {}),
+            };
+          }
+          // Fall back to open-computer-use MCP when OS keyboard injection is unavailable before dispatch.
+        }
+        if (completed) return await runStandaloneFastResult('type_text completed');
+      }
+
+      if (request.tool === 'click') {
+        let completed = false;
+        try {
+          completed = await tryDirectCoordinateClick(argsObject, deadlineMs, signal);
+        } catch (fastErr) {
+          const fatal = (fastErr instanceof DirectInputFailure && (fastErr.opts.partialOrUncertain || fastErr.opts.aborted || fastErr.opts.timedOut))
+            || signal?.aborted
+            || (fastErr instanceof Error && /abort|timeout|deadline|partial/i.test(fastErr.message))
+            || deadlineMs - Date.now() <= 0;
+          if (fatal) {
+            const rawErr = signal?.aborted
+              ? 'aborted'
+              : (fastErr instanceof DirectInputFailure ? fastErr.code : (fastErr instanceof Error ? fastErr.message : String(fastErr)));
+            const normalized = normalizeError(rawErr, request.tool);
+            const isTimedOut = fastErr instanceof DirectInputFailure
+              ? Boolean(fastErr.opts.timedOut)
+              : /timeout|deadline/i.test(rawErr);
+            return {
+              correlationId: request.correlationId,
+              ok: false,
+              tool: request.tool,
+              content: [],
+              durationMs: Date.now() - started,
+              error: normalized.error,
+              ...(isTimedOut ? { timedOut: true } : {}),
+              ...(normalized.truncated ? { truncated: true } : {}),
+            };
+          }
+          // Fall back to open-computer-use MCP when OS coordinate click is skipped/unavailable before dispatch.
+        }
+        if (completed) return await runStandaloneFastResult('click completed');
+      }
+
+      if (request.tool === 'drag' && isFastWindowsCoordinatePointerActionForTest(request.tool, argsObject)) {
+        let completed = false;
+        try {
+          completed = await runFastWindowsCoordinatePointerAction('drag', argsObject, deadlineMs, signal, true);
+        } catch (fastErr) {
+          const fatal = signal?.aborted
+            || (fastErr instanceof DirectInputFailure && (fastErr.opts.partialOrUncertain || fastErr.opts.aborted || fastErr.opts.timedOut))
+            || deadlineMs - Date.now() <= 0;
+          if (fatal) {
+            const rawErr = signal?.aborted ? 'aborted' : (fastErr instanceof DirectInputFailure ? fastErr.code : 'deadline_exceeded');
+            const normalized = normalizeError(rawErr, request.tool);
+            return {
+              correlationId: request.correlationId,
+              ok: false,
+              tool: request.tool,
+              content: [],
+              durationMs: Date.now() - started,
+              error: normalized.error,
+              ...(fastErr instanceof DirectInputFailure && fastErr.opts.timedOut ? { timedOut: true } : {}),
+              ...(normalized.truncated ? { truncated: true } : {}),
+            };
+          }
+          // Fall back to open-computer-use for apps/windows that the fast Win32 path cannot target.
+        }
+        if (completed) return await runStandaloneFastResult(`${request.tool} completed`);
+      }
+
+      try {
+        throwIfSignalAborted(signal);
+        let parsed: unknown;
+        try {
+          parsed = await callOpenComputerUseMcpTool(
+            request.tool,
+            forwardedComputerUseArgs(request.tool, argsObject),
+            Math.max(1, deadlineMs - Date.now()),
+            request.resourceOwner ?? sessionResourceOwnerFromEnv(),
+            { deadlineMs, signal },
+          );
+        } catch (mcpErr) {
+          if (signal?.aborted) throw mcpErr;
+          const remFallback = deadlineMs - Date.now();
+          if (remFallback <= 0) throw mcpErr;
+          const bin = await resolveOpenComputerUseBinary();
+          throwIfSignalAborted(signal);
+          const proc = await execFileBounded(bin, openComputerUseCallArgs(request.tool, argsJson), remFallback + 1_000, openComputerUseEnv(request.tool), signal);
+          throwIfSignalAborted(signal);
+          const durationMs = Date.now() - started;
+          try { parsed = JSON.parse(proc.stdout); } catch {
+            if (proc.error) {
+              const safeProcErr = request.tool === 'type_text'
+                ? mapExecFailureToSafeDirectCode(proc, 'computer_use_cli_failed', signal).code
+                : (proc.stderr || proc.error);
+              const normalized = normalizeError(safeProcErr, request.tool);
+              return {
+                correlationId: request.correlationId,
+                ok: false,
+                tool: request.tool,
+                content: [],
+                durationMs,
+                error: normalized.error,
+                ...(proc.timedOut ? { timedOut: true } : {}),
+                ...(normalized.truncated ? { truncated: true } : {}),
+              };
+            }
+            const normalized = normalizeError(proc.stderr || proc.stdout || 'computer use tool returned non-json output', request.tool);
+            return {
+              correlationId: request.correlationId,
+              ok: false,
+              tool: request.tool,
+              content: [],
+              durationMs,
+              error: normalized.error,
+              ...(normalized.truncated ? { truncated: true } : {}),
+            };
+          }
+          parsed = selectOpenComputerUseResult(parsed);
+        }
+        throwIfSignalAborted(signal);
+        const durationMs = Date.now() - started;
+        const normalizedResult = await normalizeOpenComputerUseParsedResult(
+          request.tool,
+          argsObject,
+          parsed,
+          { deadlineMs, signal },
+        );
+        if (normalizedResult.isError) {
+          const text = normalizedResult.content.find((item) => item.type === 'text')?.text ?? 'computer use tool failed';
+          const normalized = normalizeError(text, request.tool);
+          const content = normalizedResult.content.some((item) => item.type === 'text')
+            ? normalizedResult.content.map((item) => item.type === 'text' ? { ...item, text: normalized.error } : item)
+            : [{ type: 'text' as const, text: normalized.error }, ...normalizedResult.content];
+          return {
+            correlationId: request.correlationId,
+            ok: false,
+            tool: request.tool,
+            content,
+            durationMs,
+            error: normalized.error,
+            ...(normalizedResult.truncated || normalized.truncated ? { truncated: true } : {}),
+          };
+        }
+        const returnStateAfter = typeof argsObject.returnStateAfter === 'string' ? argsObject.returnStateAfter : 'none';
+        const hasRichStateText = hasUsefulStructuredState(normalizedResult.content);
+        const hasImage = normalizedResult.content.some((item) => item.type === 'image');
+        const needFollowUp = isActionTool(request.tool)
+          && returnStateAfter !== 'none'
+          && (!hasRichStateText || (returnStateAfter === 'snapshot' && !hasImage));
+        const remMs = deadlineMs - Date.now();
+        if (needFollowUp && !signal?.aborted && remMs > 100) {
+          try {
+            const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
+            const stateRaw = await callOpenComputerUseMcpTool(
+              'get_app_state',
+              forwardedComputerUseArgs('get_app_state', {
+                ...(typeof argsObject.app === 'string' && argsObject.app.trim() ? { app: argsObject.app.trim() } : {}),
+                ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
+                ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
+              }),
+              remMs,
+              owner,
+              { deadlineMs, signal },
+            );
+            const stateNorm = await normalizeOpenComputerUseParsedResult('get_app_state', {
+              ...argsObject,
+              includeState: true,
+              ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
+            }, stateRaw, { deadlineMs, signal });
+            if (!stateNorm.isError) {
+              normalizedResult.content.push(...stateNorm.content);
+              normalizedResult.truncated ||= stateNorm.truncated;
+            }
+          } catch {
+            // Action already completed; ignore optional post-action state error.
+          }
+        }
+        return {
+          correlationId: request.correlationId,
+          ok: true,
+          tool: request.tool,
+          content: normalizedResult.content,
+          durationMs,
+          ...(normalizedResult.truncated ? { truncated: true } : {}),
+        };
+      } catch (error) {
+        const normalized = normalizeError(error instanceof Error ? error.message : String(error), request.tool);
         return {
           correlationId: request.correlationId,
           ok: false,
@@ -5881,170 +7924,10 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
           ...(normalized.truncated ? { truncated: true } : {}),
         };
       }
-      // Fall back to open-computer-use for apps/windows that the fast Win32 path cannot target.
-    }
-    if (completed) {
-      const returnOptions = parseReturnOptions(request.tool, argsObject);
-      if ((returnOptions.includeState || returnOptions.includeImage) && !signal?.aborted) {
-        try {
-          const snapshotArgs = forwardedComputerUseArgs('get_app_state', {
-            app: argsObject.app,
-            ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
-            ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
-          });
-          const remFast = started + timeoutMs - Date.now();
-          if (remFast > 50) {
-            const snapshot = await callOpenComputerUseMcpTool(
-              'get_app_state', snapshotArgs, remFast,
-              request.resourceOwner ?? sessionResourceOwnerFromEnv(),
-              { deadlineMs: started + timeoutMs, signal },
-            );
-            const normalized = await normalizeContent(
-              snapshot,
-              returnOptions,
-              returnOptions.includeState ? argsObject : undefined,
-              { deadlineMs: started + timeoutMs, signal },
-            );
-            return {
-              correlationId: request.correlationId,
-              ok: true,
-              tool: request.tool,
-              content: normalized.content.length > 0
-                ? normalized.content
-                : [{ type: 'text', text: `${request.tool} completed` }],
-              durationMs: Date.now() - started,
-              ...(normalized.truncated ? { truncated: true } : {}),
-            };
-          }
-        } catch {
-          // The pointer action already completed; an optional snapshot failure must not replay it.
-        }
-      }
-      return {
-        correlationId: request.correlationId,
-        ok: true,
-        tool: request.tool,
-        content: [{ type: 'text', text: `${request.tool} completed` }],
-        durationMs: Date.now() - started,
-      };
-    }
-  }
-
-  try {
-    throwIfSignalAborted(signal);
-    let parsed: unknown;
-    try {
-      parsed = await callOpenComputerUseMcpTool(
-        request.tool,
-        forwardedComputerUseArgs(request.tool, argsObject),
-        timeoutMs,
-        request.resourceOwner ?? sessionResourceOwnerFromEnv(),
-        { deadlineMs: started + timeoutMs, signal },
-      );
-    } catch (mcpErr) {
-      if (signal?.aborted) throw mcpErr;
-      const remFallback = started + timeoutMs - Date.now();
-      if (remFallback <= 0) throw mcpErr;
-      const bin = await resolveOpenComputerUseBinary();
-      throwIfSignalAborted(signal);
-      const proc = await execFileBounded(bin, openComputerUseCallArgs(request.tool, argsJson), remFallback + 1_000, openComputerUseEnv(request.tool), signal);
-      throwIfSignalAborted(signal);
-      const durationMs = Date.now() - started;
-      try { parsed = JSON.parse(proc.stdout); } catch {
-        if (proc.error) {
-          const normalized = normalizeError(proc.stderr || proc.error, request.tool);
-          return {
-            correlationId: request.correlationId,
-            ok: false,
-            tool: request.tool,
-            content: [],
-            durationMs,
-            error: normalized.error,
-            ...(proc.timedOut ? { timedOut: true } : {}),
-            ...(normalized.truncated ? { truncated: true } : {}),
-          };
-        }
-        const normalized = normalizeError(proc.stderr || proc.stdout || 'computer use tool returned non-json output', request.tool);
-        return {
-          correlationId: request.correlationId,
-          ok: false,
-          tool: request.tool,
-          content: [],
-          durationMs,
-          error: normalized.error,
-          ...(normalized.truncated ? { truncated: true } : {}),
-        };
-      }
-      parsed = selectOpenComputerUseResult(parsed);
-    }
-    throwIfSignalAborted(signal);
-    const durationMs = Date.now() - started;
-    const normalizedResult = await normalizeOpenComputerUseParsedResult(
-      request.tool,
-      argsObject,
-      parsed,
-      { deadlineMs: started + timeoutMs, signal },
-    );
-    if (normalizedResult.isError) {
-      const text = normalizedResult.content.find((item) => item.type === 'text')?.text ?? 'computer use tool failed';
-      const normalized = normalizeError(text, request.tool);
-      const content = normalizedResult.content.some((item) => item.type === 'text')
-        ? normalizedResult.content.map((item) => item.type === 'text' ? { ...item, text: normalized.error } : item)
-        : [{ type: 'text' as const, text: normalized.error }, ...normalizedResult.content];
-      return {
-        correlationId: request.correlationId,
-        ok: false,
-        tool: request.tool,
-        content,
-        durationMs,
-        error: normalized.error,
-        ...(normalizedResult.truncated || normalized.truncated ? { truncated: true } : {}),
-      };
-    }
-    const returnStateAfter = typeof argsObject.returnStateAfter === 'string' ? argsObject.returnStateAfter : 'none';
-    const hasRichStateText = hasUsefulStructuredState(normalizedResult.content);
-    const hasImage = normalizedResult.content.some((item) => item.type === 'image');
-    const needFollowUp = isActionTool(request.tool)
-      && returnStateAfter !== 'none'
-      && (!hasRichStateText || (returnStateAfter === 'snapshot' && !hasImage));
-    const remMs = started + timeoutMs - Date.now();
-    if (needFollowUp && !signal?.aborted && remMs > 100) {
-      try {
-        const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
-        const stateRaw = await callOpenComputerUseMcpTool(
-          'get_app_state',
-          forwardedComputerUseArgs('get_app_state', {
-            ...(typeof argsObject.app === 'string' && argsObject.app.trim() ? { app: argsObject.app.trim() } : {}),
-            ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
-            ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
-          }),
-          remMs,
-          owner,
-          { deadlineMs: started + timeoutMs, signal },
-        );
-        const stateNorm = await normalizeOpenComputerUseParsedResult('get_app_state', {
-          ...argsObject,
-          includeState: true,
-          ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
-        }, stateRaw, { deadlineMs: started + timeoutMs, signal });
-        if (!stateNorm.isError) {
-          normalizedResult.content.push(...stateNorm.content);
-          normalizedResult.truncated ||= stateNorm.truncated;
-        }
-      } catch {
-        // Action already completed; ignore optional post-action state error.
-      }
-    }
-    return {
-      correlationId: request.correlationId,
-      ok: true,
-      tool: request.tool,
-      content: normalizedResult.content,
-      durationMs,
-      ...(normalizedResult.truncated ? { truncated: true } : {}),
-    };
-  } catch (error) {
-    const normalized = normalizeError(error instanceof Error ? error.message : String(error), request.tool);
+    });
+  } catch (lockErr) {
+    const code = signal?.aborted ? 'aborted' : (lockErr instanceof DirectInputFailure ? lockErr.code : TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
+    const normalized = normalizeError(code, request.tool);
     return {
       correlationId: request.correlationId,
       ok: false,
@@ -6052,6 +7935,7 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
       content: [],
       durationMs: Date.now() - started,
       error: normalized.error,
+      ...(code === TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED ? { timedOut: true } : {}),
       ...(normalized.truncated ? { truncated: true } : {}),
     };
   }

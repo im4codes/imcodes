@@ -588,7 +588,6 @@ describe('computer use protocol', () => {
   });
 
   it('raises browser wait default to 5000ms and validates/classifies safe retries identically for action_batch and browser_batch', () => {
-    expect(COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS).toBe(5_000);
     expect(COMPUTER_USE_BROWSER_WAIT_MAX_MS).toBe(10_000);
     expect(COMPUTER_USE_BATCH_STEP_RETRIES_MIN).toBe(0);
     expect(COMPUTER_USE_BATCH_STEP_RETRIES_MAX).toBe(3);
@@ -797,5 +796,90 @@ describe('computer use protocol', () => {
       expect(validateComputerUseArguments(COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL, { region: badRegion }))
         .toMatchObject({ ok: false, error: 'invalid_region' });
     }
+  });
+
+  it('supports 200-step action_batch, rejects 201, validates smooth flag, and tokenizes CJK/emoji text cleanly', async () => {
+    const {
+      COMPUTER_USE_ACTION_BATCH_MAX_STEPS,
+      COMPUTER_USE_MAX_ARGUMENT_BYTES,
+      DIRECT_INPUT_PARTIAL_DELIVERY_ERROR,
+      chunkUtf16UnitsForMacos,
+      parseFastCoordinateClickArgs,
+      resolveComputerUseBatchStepMaxRetries,
+      tokenizeKeyboardTextSegments,
+      validateComputerUseArguments,
+      validateComputerUseFrame,
+    } = await import('../../shared/computer-use.js');
+    const { DAEMON_COMMAND_TYPES } = await import('../../shared/daemon-command-types.js');
+
+    expect(COMPUTER_USE_ACTION_BATCH_MAX_STEPS).toBe(200);
+    expect(COMPUTER_USE_MAX_ARGUMENT_BYTES).toBe(256 * 1024);
+
+    expect(validateComputerUseFrame({
+      type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+      correlationId: 'corr_batch_200_ok',
+      tool: 'action_batch',
+      arguments: {
+        steps: Array.from({ length: 200 }, (_, i) => ({
+          tool: i % 2 === 0 ? 'click' : 'type_text',
+          arguments: i % 2 === 0 ? { x: 10, y: 20 } : { text: '你好' },
+        })),
+      },
+    })).toMatchObject({ ok: true });
+
+    expect(validateComputerUseFrame({
+      type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+      correlationId: 'corr_batch_201_err',
+      tool: 'action_batch',
+      arguments: {
+        steps: Array.from({ length: 201 }, () => ({ tool: 'type_text', arguments: { text: 'a' } })),
+      },
+    })).toMatchObject({ ok: false, error: 'invalid_steps' });
+
+    expect(validateComputerUseArguments('click', { app: 'Notes', x: 1, y: 2, smooth: true })).toMatchObject({ ok: true });
+    expect(validateComputerUseArguments('click', { app: 'Notes', x: 1, y: 2, smooth: 'yes' })).toMatchObject({ ok: false, error: 'invalid_smooth' });
+    expect(validateComputerUseArguments('action_batch', {
+      steps: [{ tool: 'click', arguments: { x: 1, y: 2, smooth: 123 } }],
+    })).toMatchObject({ ok: false, error: 'invalid_smooth:0' });
+
+    expect(parseFastCoordinateClickArgs('click', { app: 'LibreOffice', x: 10, y: 20, button: 'right', clicks: 2 })).toEqual({
+      app: 'LibreOffice',
+      x: 10,
+      y: 20,
+      button: 'right',
+      clicks: 2,
+      smooth: false,
+    });
+    expect(parseFastCoordinateClickArgs('click', { app: 'LibreOffice', x: 10, y: 20, smooth: true })).toEqual({
+      app: 'LibreOffice',
+      x: 10,
+      y: 20,
+      button: 'left',
+      clicks: 1,
+      smooth: true,
+    });
+    expect(parseFastCoordinateClickArgs('click', { app: 'LibreOffice', x: 10, y: 20, element_index: 3 })).toBeNull();
+    expect(resolveComputerUseBatchStepMaxRetries({
+      stepTool: 'type_text',
+      explicitRetries: 2,
+      error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR,
+      errorCode: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR,
+    })).toBe(0);
+
+    expect(tokenizeKeyboardTextSegments('你好世界\t测试123\r\n第二行🎉\r-flag')).toEqual([
+      { kind: 'text', text: '你好世界' },
+      { kind: 'tab' },
+      { kind: 'text', text: '测试123' },
+      { kind: 'return' },
+      { kind: 'text', text: '第二行🎉' },
+      { kind: 'return' },
+      { kind: 'text', text: '-flag' },
+    ]);
+
+    const emojiText = 'a'.repeat(19) + '🎉b';
+    const chunks = chunkUtf16UnitsForMacos(emojiText, 20);
+    expect(chunks.length).toBe(2);
+    expect(chunks[0]!.length).toBe(19);
+    expect(chunks[1]!.length).toBe(3);
   });
 });

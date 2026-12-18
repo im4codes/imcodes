@@ -1,8 +1,12 @@
 import { join, resolve } from 'node:path';
+import { EventEmitter } from 'node:events';
+import { createServer } from 'node:net';
+import { PassThrough, Writable } from 'node:stream';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { deflateSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
+import { resolveLinuxDesktopSessionEnv } from '../../src/node/linux-desktop-session.js';
 import {
   verifyMacosComputerUseExecutable,
 } from '../../src/node/macos-computer-use.js';
@@ -12,17 +16,25 @@ import {
   browserAutomationEndpointForTest,
   browserAttachEndpointForTest,
   browserLaunchArgsForTest,
+  buildLinuxKeyboardCommandArgsForTest,
+  buildLinuxSmoothMouseMoveStepsForTest,
+  buildLinuxXdotoolClickArgsForTest,
+  buildWindowsFastPointerLaunchSpecForTest,
   buildMacosBrowserLaunchCommandForTest,
   browserCdpExceptionMessageForTest,
   browserSelectorScriptForTest,
   browserSnapshotPayloadForTest,
   boundComputerUseStateTextForTest,
   captureBrowserViewportForTest,
+  checkX11WindowOcclusionForTest,
   compressImageBase64WithWindowsDrawingForTest,
+  DirectInputFailure,
   evaluateBrowserExpressionForTest,
+  getWindowsFastPointerScriptForTest,
   isFastWindowsCoordinatePointerActionForTest,
   isLinuxSnapBrowserWrapperForTest,
   isSoleMemberPrivateGroupForTest,
+  linuxLocaleIsUtf8ForTest,
   macosDisclaimedTrampolineCandidatesForTest,
   normalizeBrowserUserAgent,
   normalizeComputerUseErrorForTest,
@@ -31,11 +43,30 @@ import {
   openComputerUseBinaryIdentityForTest,
   openComputerUseCandidateBinariesForTest,
   openComputerUseEnv,
+  parseFastWindowsPointerResponseForTest,
+  parseMacosLsappinfoForegroundForTest,
+  parseX11ClientListStackingForTest,
+  parseXdotoolWindowGeometryShellForTest,
+  resolveLinuxDesktopProtocolForTest,
+  resolveLinuxUtf8LocaleOverrideForTest,
   resolveOpenComputerUseBinaryForCurrentProcessForTest,
   resolveOpenComputerUseBinaryForTest,
+  resolveWindowRelativeClickForTest,
+  runDirectLinuxClickForTest,
+  runDirectLinuxTypeTextForTest,
+  runFastWindowsPointerTypeTextViaSpawnForTest,
+  selectLinuxKeyboardBackendForTest,
   selectOpenComputerUseBinaryForTest,
+  setDirectClickPlatformOverrideForTest,
+  setDirectCoordinateClickForTest,
+  setDirectKeyboardTypeTextForTest,
+  setLinuxExecRunnerOverrideForTest,
+  setOcuMcpCallHookForTest,
+  setWindowsFastPointerSpawnOverrideForTest,
+  shouldUseDirectCoordinateClickForPlatformForTest,
   verifyMacosBrowserBinaryForTest,
   verifyOpenComputerUseBinaryForLaunchForTest,
+  verifyTrustedMacosInputBinaryForTest,
 } from '../../src/node/computer-use-runner.js';
 import {
   buildBrowserUserAgentMetadata,
@@ -1690,7 +1721,7 @@ done
       const rErr = await runComputerUseTool({
         correlationId: 'corr_node_ab_err',
         tool: 'action_batch',
-        arguments: { app: 'Notes', steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] },
+        arguments: { app: 'Notes', stopOnWindowChange: true, steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] },
         timeoutMs: 3000,
       });
       expect(rErr.ok).toBe(false);
@@ -1701,7 +1732,7 @@ done
       const rNoTitle = await runComputerUseTool({
         correlationId: 'corr_node_ab_notitle',
         tool: 'action_batch',
-        arguments: { steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] },
+        arguments: { stopOnWindowChange: true, steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] },
         timeoutMs: 3000,
       });
       expect(rNoTitle.ok).toBe(false);
@@ -1716,6 +1747,7 @@ done
         correlationId: 'corr_node_ab_modal',
         tool: 'action_batch',
         arguments: {
+          stopOnWindowChange: true,
           steps: [
             { tool: 'click', arguments: { x: 1, y: 1 } },
             { tool: 'press_key', arguments: { key: 'Return' } },
@@ -1771,7 +1803,7 @@ done
       const rPostApp = await runComputerUseTool({
         correlationId: 'corr_node_post_app',
         tool: 'action_batch',
-        arguments: { steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] },
+        arguments: { stopOnWindowChange: true, steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] },
         timeoutMs: 3000,
       });
       expect(rPostApp.ok).toBe(true);
@@ -4057,6 +4089,771 @@ done
       if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
       else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('parses LibreOffice macOS lsappinfo header, enforces Windows/Linux UTF-8 & xdotool guards, and routes click/type_text fast paths', async () => {
+    expect(
+      parseMacosLsappinfoForegroundForTest('"LibreOffice" ASN:0x0-0x6e4ea47c: (in front)\n    bundleID="org.libreoffice.script"'),
+    ).toEqual({ app: 'LibreOffice', appId: 'org.libreoffice.script' });
+
+    const psScript = getWindowsFastPointerScriptForTest();
+    const launchSpec = buildWindowsFastPointerLaunchSpecForTest();
+    const simulatedWinCmd = `powershell.exe ${launchSpec.args.join(' ')}`;
+    expect(simulatedWinCmd.length).toBeLessThan(2048);
+    expect(launchSpec.bootstrapLine.endsWith('\n')).toBe(true);
+    expect(Buffer.from(launchSpec.bootstrapLine.trim(), 'base64').toString('utf8')).toBe(psScript);
+
+    // Exercise FastWindowsPointerClient stdin bootstrap + CJK typeText via mock spawn streams (no desktop/PowerShell)
+    let capturedLaunchArgs: string[] = [];
+    let sentBootstrap = '';
+    const capturedReqLines: string[] = [];
+    setWindowsFastPointerSpawnOverrideForTest(((_cmd: string, args: readonly string[]) => {
+      capturedLaunchArgs = [...args];
+      const child = new EventEmitter() as EventEmitter & {
+        stdin: PassThrough;
+        stdout: PassThrough;
+        stderr: PassThrough;
+        killed: boolean;
+        exitCode: number | null;
+        kill: () => boolean;
+      };
+      const stdinStream = new PassThrough();
+      const stdoutStream = new PassThrough();
+      const stderrStream = new PassThrough();
+      child.stdin = stdinStream;
+      child.stdout = stdoutStream;
+      child.stderr = stderrStream;
+      child.killed = false;
+      child.exitCode = null;
+      child.kill = () => {
+        child.killed = true;
+        child.exitCode = 0;
+        return true;
+      };
+      let buf = '';
+      let bootstrapped = false;
+      stdinStream.setEncoding('utf8');
+      stdinStream.on('data', (chunk) => {
+        buf += String(chunk);
+        while (buf.includes('\n')) {
+          const idx = buf.indexOf('\n');
+          const line = buf.slice(0, idx);
+          buf = buf.slice(idx + 1);
+          if (!bootstrapped) {
+            bootstrapped = true;
+            sentBootstrap = line;
+            stdoutStream.write('{"ready":true}\n');
+          } else {
+            capturedReqLines.push(line);
+            const parsed = JSON.parse(line) as { id: number };
+            stdoutStream.write(`${JSON.stringify({ id: parsed.id, ok: true, code: '', partial: false, timedOut: false })}\n`);
+          }
+        }
+      });
+      return child as unknown as ReturnType<typeof import('node:child_process').spawn>;
+    }) as unknown as typeof import('node:child_process').spawn);
+    try {
+      const okSpawn = await runFastWindowsPointerTypeTextViaSpawnForTest('你好世界\t测试123\n第二行🎉', Date.now() + 3000);
+      expect(okSpawn).toBe(true);
+      expect(capturedLaunchArgs).toEqual(launchSpec.args);
+      expect(Buffer.from(sentBootstrap, 'base64').toString('utf8')).toBe(psScript);
+      expect(capturedReqLines).toHaveLength(1);
+      const reqPayload = JSON.parse(capturedReqLines[0]!) as { action: string; segments: Array<{ kind: string; b64: string }> };
+      expect(reqPayload.action).toBe('typeText');
+      expect(Buffer.from(reqPayload.segments[0]!.b64, 'base64').toString('utf8')).toBe('你好世界');
+      expect(reqPayload.segments[1]!.kind).toBe('tab');
+      expect(Buffer.from(reqPayload.segments[2]!.b64, 'base64').toString('utf8')).toBe('测试123');
+      expect(reqPayload.segments[3]!.kind).toBe('return');
+      expect(Buffer.from(reqPayload.segments[4]!.b64, 'base64').toString('utf8')).toBe('第二行🎉');
+
+      // Counterexample 1: EPIPE on bootstrap stdin write must NOT emit unhandled 'error' event; fails fast as fallback-safe error (partialOrUncertain=false)
+      let bootstrapKillCount = 0;
+      setWindowsFastPointerSpawnOverrideForTest((() => {
+        const child = new EventEmitter() as EventEmitter & {
+          stdin: Writable;
+          stdout: PassThrough;
+          stderr: PassThrough;
+          killed: boolean;
+          exitCode: number | null;
+          kill: () => boolean;
+        };
+        const failingStdin = new Writable({
+          write(_chunk, _enc, cb) {
+            const err = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+            cb(err);
+          },
+        });
+        child.stdin = failingStdin;
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.exitCode = null;
+        child.kill = () => {
+          bootstrapKillCount += 1;
+          child.killed = true;
+          child.exitCode = 0;
+          return true;
+        };
+        return child as unknown as ReturnType<typeof import('node:child_process').spawn>;
+      }) as unknown as typeof import('node:child_process').spawn);
+      let bootstrapErr: unknown = null;
+      try {
+        await runFastWindowsPointerTypeTextViaSpawnForTest('你好', Date.now() + 3000);
+      } catch (e) {
+        bootstrapErr = e;
+      }
+      expect(bootstrapErr).toBeInstanceOf(DirectInputFailure);
+      expect((bootstrapErr as DirectInputFailure).code).toBe('fast_pointer_helper_bootstrap_write_failed');
+      expect((bootstrapErr as DirectInputFailure).opts.partialOrUncertain).toBe(false);
+      expect(bootstrapKillCount).toBeGreaterThanOrEqual(1);
+
+      // Counterexample 2: async EPIPE after payload enters stdin during request() must NOT crash and MUST report partial delivery (partialOrUncertain=true)
+      setWindowsFastPointerSpawnOverrideForTest((() => {
+        const child = new EventEmitter() as EventEmitter & {
+          stdin: Writable;
+          stdout: PassThrough;
+          stderr: PassThrough;
+          killed: boolean;
+          exitCode: number | null;
+          kill: () => boolean;
+        };
+        const stdoutStream = new PassThrough();
+        let writeCount = 0;
+        const runtimeEpipeStdin = new Writable({
+          write(_chunk, _enc, cb) {
+            writeCount += 1;
+            if (writeCount === 1) {
+              cb();
+              stdoutStream.write('{"ready":true}\n');
+            } else {
+              setTimeout(() => {
+                cb(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+              }, 15);
+            }
+          },
+        });
+        child.stdin = runtimeEpipeStdin;
+        child.stdout = stdoutStream;
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.exitCode = null;
+        child.kill = () => {
+          child.killed = true;
+          child.exitCode = 0;
+          return true;
+        };
+        return child as unknown as ReturnType<typeof import('node:child_process').spawn>;
+      }) as unknown as typeof import('node:child_process').spawn);
+      let runtimeErr: unknown = null;
+      try {
+        await runFastWindowsPointerTypeTextViaSpawnForTest('NEVER_REPLAY_ON_EPIPE', Date.now() + 3000);
+      } catch (e) {
+        runtimeErr = e;
+      }
+      expect(runtimeErr).toBeInstanceOf(DirectInputFailure);
+      expect((runtimeErr as DirectInputFailure).code).toBe('direct_input_partial_delivery');
+      expect((runtimeErr as DirectInputFailure).opts.partialOrUncertain).toBe(true);
+    } finally {
+      setWindowsFastPointerSpawnOverrideForTest(null);
+    }
+
+    const psScriptCheck = psScript;
+    expect(psScriptCheck).toContain('[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)');
+    expect(psScript).toContain('Convert.FromBase64String');
+    expect(psScript).toContain('KEYEVENTF_UNICODE');
+    expect(psScript).toContain('MOUSEINPUT');
+    expect(psScript).toContain('KEYBDINPUT');
+    expect(psScript).toContain('HARDWAREINPUT');
+    expect(psScript).toContain('WindowFromPoint');
+    expect(psScript).toContain('GetAncestor');
+    expect(psScript).toContain('VerifyHitTarget');
+    expect(psScript).toContain('FastResult');
+    expect(psScript).toContain('InnerException');
+    expect(psScript).not.toContain('hitPid == targetPid');
+    expect(psScript).toContain('direct_input_partial_delivery');
+    expect(psScript).toContain('windows_not_dispatched:window_occluded');
+
+    // PowerShell structured JSON response & MethodInvocationException-wrapped fallback parser
+    expect(
+      parseFastWindowsPointerResponseForTest(
+        '{"id":3,"ok":false,"code":"Exception calling \\"TypeText\\" with \\"2\\" argument(s): \\"direct_input_partial_delivery\\"","partial":true,"timedOut":false}',
+      ),
+    ).toEqual({
+      id: 3,
+      ok: false,
+      code: 'direct_input_partial_delivery',
+      partial: true,
+      timedOut: false,
+    });
+    expect(
+      parseFastWindowsPointerResponseForTest(
+        '{"id":4,"ok":false,"error":"Exception calling \\"SendSegments\\": \\"direct_input_partial_delivery\\""}',
+      ),
+    ).toEqual({
+      id: 4,
+      ok: false,
+      code: 'direct_input_partial_delivery',
+      partial: true,
+      timedOut: false,
+    });
+
+    expect(isFastWindowsCoordinatePointerActionForTest('click', { app: 'Notes', x: 10, y: 20 }, 'win32')).toBe(true);
+    expect(isFastWindowsCoordinatePointerActionForTest('click', { app: 'Notes', x: 10, y: 20, smooth: true }, 'win32')).toBe(true);
+    expect(shouldUseDirectCoordinateClickForPlatformForTest({ app: 'Notes', x: 10, y: 20, button: 'left', clicks: 1, smooth: false }, 'darwin')).toBe(true);
+    expect(shouldUseDirectCoordinateClickForPlatformForTest({ app: 'Notes', x: 10, y: 20, button: 'left', clicks: 1, smooth: true }, 'darwin')).toBe(false);
+    expect(shouldUseDirectCoordinateClickForPlatformForTest({ app: 'Notes', x: 10, y: 20, button: 'left', clicks: 1, smooth: true }, 'win32')).toBe(true);
+    expect(shouldUseDirectCoordinateClickForPlatformForTest({ app: 'Notes', x: 10, y: 20, button: 'left', clicks: 1, smooth: true }, 'linux')).toBe(true);
+
+    // X11 stacking occlusion and smooth step generation
+    const stacking = parseX11ClientListStackingForTest('_NET_CLIENT_LIST_STACKING(WINDOW): window id # 0x100, 0x200');
+    expect(stacking).toEqual([0x100, 0x200]);
+    const boundsMap = new Map([
+      [0x100, { x: 100, y: 50, width: 800, height: 600 }],
+      [0x200, { x: 150, y: 100, width: 300, height: 200 }],
+    ]);
+    expect(checkX11WindowOcclusionForTest(stacking, 0x100, boundsMap, 200, 150)).toBe('window_occluded');
+    expect(checkX11WindowOcclusionForTest(stacking, 0x100, boundsMap, 120, 60)).toBe('ok');
+    // Missing upper window geometry in [100, 101] must NOT return ok!
+    expect(
+      checkX11WindowOcclusionForTest(
+        [100, 101],
+        100,
+        new Map([[100, { x: 100, y: 50, width: 800, height: 600 }]]),
+        120,
+        60,
+      ),
+    ).toBe('occlusion_unverified');
+    expect(buildLinuxSmoothMouseMoveStepsForTest(0, 0, 100, 50, 4)).toEqual([
+      { x: 25, y: 13 },
+      { x: 50, y: 25 },
+      { x: 75, y: 38 },
+      { x: 100, y: 50 },
+    ]);
+
+    // Wayland + XWayland coexistence must prefer wtype and NEVER silently drop input via xdotool
+    expect(resolveLinuxDesktopProtocolForTest({ DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0' })).toBe('wayland');
+    expect(resolveLinuxDesktopProtocolForTest({ DISPLAY: ':1', XDG_SESSION_TYPE: 'wayland' })).toBe('wayland');
+    expect(resolveLinuxDesktopProtocolForTest({ DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0', XDG_SESSION_TYPE: 'x11' })).toBe('x11');
+    expect(() =>
+      selectLinuxKeyboardBackendForTest(
+        { DISPLAY: ':1', XDG_SESSION_TYPE: 'wayland' },
+        '你好🎉',
+        (b) => (b === 'xdotool' ? '/usr/bin/xdotool' : b === 'wtype' ? '/usr/bin/wtype' : b === 'ydotool' ? '/usr/bin/ydotool' : null),
+      ),
+    ).toThrow('linux_unicode_keyboard_unavailable');
+    expect(
+      selectLinuxKeyboardBackendForTest(
+        { DISPLAY: ':1', XDG_SESSION_TYPE: 'wayland' },
+        'ascii',
+        (b) => (b === 'xdotool' ? '/usr/bin/xdotool' : b === 'wtype' ? '/usr/bin/wtype' : b === 'ydotool' ? '/usr/bin/ydotool' : null),
+      ),
+    ).toEqual({ kind: 'ydotool', binary: '/usr/bin/ydotool' });
+
+    // Full Linux env resolution -> dispatch pipeline: XDG_SESSION_TYPE=wayland without WAYLAND_DISPLAY + Unix socket discovery
+    const tempWlSockets = mkdtempSync(join(tmpdir(), 'cu-wl-socks-'));
+    const tempWlRunUser = mkdtempSync(join('/tmp', 'cu-wl-run-'));
+    const wlServer = createServer();
+    try {
+      mkdirSync(join(tempWlRunUser, '1000'));
+      writeFileSync(join(tempWlRunUser, '1000', 'bus'), '');
+      // Regular file wayland-0 must NOT be treated as a Wayland socket!
+      writeFileSync(join(tempWlRunUser, '1000', 'wayland-0'), '');
+      const wlUser = { uid: 1000, gid: 1000, username: 'wluser', home: '/home/wluser' };
+      const envNoSocket = resolveLinuxDesktopSessionEnv(
+        { PATH: '/usr/bin:/bin', DISPLAY: ':1', XDG_SESSION_TYPE: 'wayland' },
+        { user: wlUser, socketDir: tempWlSockets, runUserDir: tempWlRunUser },
+      );
+      expect(envNoSocket.WAYLAND_DISPLAY).toBeUndefined();
+      const spawnedNoSocket: string[] = [];
+      setLinuxExecRunnerOverrideForTest(async (file) => {
+        spawnedNoSocket.push(file);
+        return { stdout: '', stderr: '', timedOut: false };
+      });
+      await expect(
+        runDirectLinuxTypeTextForTest('你好世界🎉', Date.now() + 3000, undefined, {
+          env: envNoSocket,
+          findBin: (b) => (b === 'xdotool' ? '/usr/bin/xdotool' : b === 'wtype' ? '/usr/bin/wtype' : null),
+        }),
+      ).rejects.toThrow('linux_unicode_keyboard_unavailable');
+      await expect(
+        runDirectLinuxClickForTest(
+          { app: 'LibreOffice', x: 10, y: 20, button: 'left', clicks: 1, smooth: false },
+          Date.now() + 3000,
+          undefined,
+          { env: envNoSocket, findBin: () => '/usr/bin/xdotool' },
+        ),
+      ).rejects.toThrow('linux_x11_display_required');
+      expect(spawnedNoSocket).toEqual([]);
+
+      // When runtime dir contains real Unix socket wayland-1 (alongside smaller regular file wayland-0),
+      // resolveLinuxDesktopSessionEnv picks wayland-1 and dispatches wtype
+      await new Promise<void>((resolve, reject) => {
+        wlServer.once('error', reject);
+        wlServer.listen(join(tempWlRunUser, '1000', 'wayland-1'), () => resolve());
+      });
+      const envWithSocket = resolveLinuxDesktopSessionEnv(
+        { PATH: '/usr/bin:/bin', DISPLAY: ':1', XDG_SESSION_TYPE: 'wayland' },
+        { user: wlUser, socketDir: tempWlSockets, runUserDir: tempWlRunUser },
+      );
+      expect(envWithSocket.WAYLAND_DISPLAY).toBe('wayland-1');
+      const wtypeCalls: Array<{ file: string; wayland?: string }> = [];
+      setLinuxExecRunnerOverrideForTest(async (file, _args, _t, env) => {
+        if (file.endsWith('locale')) {
+          return { stdout: 'C\nen_US.utf8\n', stderr: '', timedOut: false };
+        }
+        wtypeCalls.push({ file, wayland: env?.WAYLAND_DISPLAY });
+        return { stdout: '', stderr: '', timedOut: false };
+      });
+      const typedWayland = await runDirectLinuxTypeTextForTest('你好🎉', Date.now() + 3000, undefined, {
+        env: envWithSocket,
+        findBin: (b) => (b === 'xdotool' ? '/usr/bin/xdotool' : b === 'wtype' ? '/usr/bin/wtype' : null),
+      });
+      expect(typedWayland).toBe(true);
+      expect(wtypeCalls).toEqual([{ file: '/usr/bin/wtype', wayland: 'wayland-1' }]);
+    } finally {
+      await new Promise<void>((resolve) => wlServer.close(() => resolve()));
+      setLinuxExecRunnerOverrideForTest(null);
+      rmSync(tempWlSockets, { recursive: true, force: true });
+      rmSync(tempWlRunUser, { recursive: true, force: true });
+    }
+    expect(
+      selectLinuxKeyboardBackendForTest(
+        { DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0' },
+        '你好世界\t🎉',
+        (b) => (b === 'xdotool' ? '/usr/bin/xdotool' : b === 'wtype' ? '/usr/bin/wtype' : null),
+      ),
+    ).toEqual({ kind: 'wtype', binary: '/usr/bin/wtype' });
+    expect(
+      selectLinuxKeyboardBackendForTest(
+        { DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0' },
+        'hello',
+        (b) => (b === 'xdotool' ? '/usr/bin/xdotool' : b === 'wtype' ? '/usr/bin/wtype' : null),
+      ),
+    ).toEqual({ kind: 'wtype', binary: '/usr/bin/wtype' });
+    expect(() =>
+      selectLinuxKeyboardBackendForTest(
+        { DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0' },
+        '你好',
+        (b) => (b === 'xdotool' ? '/usr/bin/xdotool' : b === 'ydotool' ? '/usr/bin/ydotool' : null),
+      ),
+    ).toThrow('linux_unicode_keyboard_unavailable');
+    expect(
+      selectLinuxKeyboardBackendForTest(
+        { DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0', XDG_SESSION_TYPE: 'x11' },
+        '你好',
+        (b) => (b === 'xdotool' ? '/usr/bin/xdotool' : b === 'wtype' ? '/usr/bin/wtype' : null),
+      ),
+    ).toEqual({ kind: 'xdotool', binary: '/usr/bin/xdotool' });
+    expect(() =>
+      selectLinuxKeyboardBackendForTest({ WAYLAND_DISPLAY: 'wayland-0' }, '你好', (b) => (b === 'ydotool' ? '/usr/bin/ydotool' : null)),
+    ).toThrow('linux_unicode_keyboard_unavailable');
+    const x11Backend = selectLinuxKeyboardBackendForTest({ DISPLAY: ':0' }, '-flag', (b) => (b === 'xdotool' ? '/usr/bin/xdotool' : null));
+    expect(buildLinuxKeyboardCommandArgsForTest(x11Backend, { kind: 'text', text: '-flag' })).toEqual({
+      binary: '/usr/bin/xdotool',
+      args: ['type', '--clearmodifiers', '--delay', '0', '--', '-flag'],
+    });
+    expect(linuxLocaleIsUtf8ForTest('zh_CN.GBK')).toBe(false);
+    expect(resolveLinuxUtf8LocaleOverrideForTest({ LC_CTYPE: 'zh_CN.GBK' }, ['C', 'zh_CN.gbk', 'zh_CN.utf8'])).toBe('zh_CN.utf8');
+    expect(resolveLinuxUtf8LocaleOverrideForTest({ LC_CTYPE: 'zh_CN.GBK' }, ['C', 'zh_CN.gbk'])).toBeNull();
+
+    const bounds = parseXdotoolWindowGeometryShellForTest('WINDOW=99\nX=100\nY=50\nWIDTH=800\nHEIGHT=600\n');
+    expect(bounds).toEqual({ x: 100, y: 50, width: 800, height: 600 });
+    expect(resolveWindowRelativeClickForTest(bounds!, 25, 40)).toEqual({ x: 125, y: 90 });
+    expect(resolveWindowRelativeClickForTest(bounds!, 850, 40)).toBeNull();
+    expect(buildLinuxXdotoolClickArgsForTest(125, 90, 'right', 2)).toEqual([
+      'mousemove', '--sync', '125', '90', 'click', '--clearmodifiers', '--repeat', '2', '--delay', '0', '3',
+    ]);
+
+    // Untrusted macOS temp binary verification (non-executable fixture)
+    const secRoot = mkdtempSync(join(tmpdir(), 'imcodes-sec-helper-'));
+    try {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+      const privDir = join(secRoot, 'priv');
+      mkdirSync(privDir, { mode: 0o700 });
+      chmodSync(privDir, 0o700);
+      const binFile = join(privDir, 'helper');
+      writeFileSync(binFile, '#!/bin/sh\n');
+      chmodSync(binFile, 0o700);
+      expect(verifyTrustedMacosInputBinaryForTest(privDir, binFile, uid, false)).toBe(true);
+      expect(verifyTrustedMacosInputBinaryForTest(privDir, binFile, uid + 1, false)).toBe(false);
+      chmodSync(binFile, 0o755);
+      expect(verifyTrustedMacosInputBinaryForTest(privDir, binFile, uid, false)).toBe(false);
+      chmodSync(binFile, 0o777);
+      expect(verifyTrustedMacosInputBinaryForTest(privDir, binFile, uid, true)).toBe(false);
+      chmodSync(binFile, 0o700);
+      const symBin = join(privDir, 'sym-helper');
+      symlinkSync(binFile, symBin);
+      expect(verifyTrustedMacosInputBinaryForTest(privDir, symBin, uid, false)).toBe(false);
+      const openDir = join(secRoot, 'world-dir');
+      mkdirSync(openDir, { mode: 0o777 });
+      chmodSync(openDir, 0o777);
+      const binInOpen = join(openDir, 'helper');
+      writeFileSync(binInOpen, '#!/bin/sh\n');
+      chmodSync(binInOpen, 0o700);
+      expect(verifyTrustedMacosInputBinaryForTest(openDir, binInOpen, uid, true)).toBe(false);
+    } finally {
+      rmSync(secRoot, { recursive: true, force: true });
+    }
+
+    // Linux partial delivery & plaintext redaction on timeout
+    const linuxCalls: Array<{ file: string; args: string[]; timeoutMs: number }> = [];
+    setLinuxExecRunnerOverrideForTest(async (file, args, timeoutMs) => {
+      linuxCalls.push({ file, args, timeoutMs });
+      if (file.endsWith('locale')) {
+        return { stdout: 'en_US.utf8\n', stderr: '', timedOut: false };
+      }
+      if (args.includes('Return') || args.includes('second')) {
+        return {
+          stdout: '',
+          stderr: '',
+          timedOut: true,
+          error: `Command failed: ${file} ${args.join(' ')}`,
+        };
+      }
+      return { stdout: '', stderr: '', timedOut: false };
+    });
+    try {
+      let caught: unknown = null;
+      try {
+        await runDirectLinuxTypeTextForTest(
+          'SUPER_SECRET_ALPHA\tsecond',
+          Date.now() + 2000,
+          undefined,
+          {
+            env: { DISPLAY: ':0', LC_CTYPE: 'zh_CN.GBK', PATH: '/usr/bin' },
+            findBin: (name) => (name === 'xdotool' ? '/usr/bin/xdotool' : name === 'locale' ? '/usr/bin/locale' : null),
+          },
+        );
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(DirectInputFailure);
+      const df = caught as DirectInputFailure;
+      expect(df.code).toBe('direct_input_partial_delivery');
+      expect(df.opts.partialOrUncertain).toBe(true);
+      expect(df.message).not.toContain('SUPER_SECRET_ALPHA');
+
+      // Single deadline shared across locale -a and segments (expired locale skips typing segments)
+      linuxCalls.length = 0;
+      const startDl = Date.now() + 20;
+      setLinuxExecRunnerOverrideForTest(async (file, args, timeoutMs) => {
+        linuxCalls.push({ file, args, timeoutMs });
+        await new Promise((r) => setTimeout(r, 30));
+        return { stdout: 'en_US.utf8\n', stderr: '', timedOut: false };
+      });
+      await expect(
+        runDirectLinuxTypeTextForTest(
+          '中文载荷\tTab',
+          startDl,
+          undefined,
+          {
+            env: { DISPLAY: ':0', LC_CTYPE: 'zh_CN.GBK', PATH: '/usr/bin' },
+            findBin: (name) => (name === 'xdotool' ? '/usr/bin/xdotool' : name === 'locale' ? '/usr/bin/locale' : null),
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'deadline_exceeded' });
+      expect(linuxCalls.some((c) => c.file.includes('xdotool'))).toBe(false);
+
+      // Coexistence click (Wayland+XWayland) rejects X11 click cleanly so OCU handles Wayland windows
+      await expect(
+        runDirectLinuxClickForTest(
+          { app: 'LibreOffice', x: 20, y: 20, button: 'left', clicks: 1, smooth: false },
+          Date.now() + 2000,
+          undefined,
+          {
+            env: { DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0', PATH: '/usr/bin' },
+            findBin: (name) => (name === 'xdotool' ? '/usr/bin/xdotool' : null),
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'linux_x11_display_required' });
+
+      // X11 click with missing upper window geometry fails with linux_occlusion_unverified without invoking getactivewindow
+      linuxCalls.length = 0;
+      setLinuxExecRunnerOverrideForTest(async (file, args) => {
+        linuxCalls.push({ file, args, timeoutMs: 0 });
+        if (args[0] === 'search') return { stdout: '100\n', stderr: '', timedOut: false };
+        if (args[0] === 'getwindowgeometry' && args[2] === '100') {
+          return { stdout: 'WINDOW=100\nX=0\nY=0\nWIDTH=500\nHEIGHT=500\n', stderr: '', timedOut: false };
+        }
+        if (args[0] === '-root') return { stdout: '_NET_CLIENT_LIST_STACKING(WINDOW): window id # 0x64, 0x65\n', stderr: '', timedOut: false };
+        if (args[0] === 'getwindowgeometry' && args[2] === '101') {
+          return { stdout: '', stderr: 'BadWindow', timedOut: false, exitCode: 1, error: 'Command failed' };
+        }
+        return { stdout: '100\n', stderr: '', timedOut: false };
+      });
+      await expect(
+        runDirectLinuxClickForTest(
+          { app: 'LibreOffice', x: 20, y: 20, button: 'left', clicks: 1, smooth: false },
+          Date.now() + 2000,
+          undefined,
+          {
+            env: { DISPLAY: ':0', PATH: '/usr/bin' },
+            findBin: (name) => (name === 'xdotool' ? '/usr/bin/xdotool' : name === 'xprop' ? '/usr/bin/xprop' : null),
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'linux_occlusion_unverified' });
+      expect(linuxCalls.some((c) => c.args[0] === 'getactivewindow')).toBe(false);
+
+      // X11 click --repeat 2 non-zero exit after launch returns direct_input_partial_delivery (never fallback)
+      setLinuxExecRunnerOverrideForTest(async (_file, args) => {
+        if (args[0] === 'search') return { stdout: '100\n', stderr: '', timedOut: false };
+        if (args[0] === 'getwindowgeometry') return { stdout: 'WINDOW=100\nX=0\nY=0\nWIDTH=500\nHEIGHT=500\n', stderr: '', timedOut: false };
+        if (args[0] === '-root') return { stdout: '_NET_CLIENT_LIST_STACKING(WINDOW): window id # 0x64\n', stderr: '', timedOut: false };
+        if (args.includes('--repeat')) return { stdout: '', stderr: 'xdo error', timedOut: false, exitCode: 1, error: 'Command failed' };
+        return { stdout: '', stderr: '', timedOut: false };
+      });
+      let caughtRepeat: unknown;
+      try {
+        await runDirectLinuxClickForTest(
+          { app: 'LibreOffice', x: 20, y: 20, button: 'left', clicks: 2, smooth: false },
+          Date.now() + 2000,
+          undefined,
+          {
+            env: { DISPLAY: ':0', PATH: '/usr/bin' },
+            findBin: (name) => (name === 'xdotool' ? '/usr/bin/xdotool' : name === 'xprop' ? '/usr/bin/xprop' : null),
+          },
+        );
+      } catch (e) {
+        caughtRepeat = e;
+      }
+      expect(caughtRepeat).toBeInstanceOf(DirectInputFailure);
+      expect((caughtRepeat as DirectInputFailure).code).toBe('direct_input_partial_delivery');
+      expect((caughtRepeat as DirectInputFailure).opts.partialOrUncertain).toBe(true);
+    } finally {
+      setLinuxExecRunnerOverrideForTest(null);
+    }
+
+    const { runComputerUseTool } = await import('../../src/node/computer-use-runner.js');
+    const ocuCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const typedCalls: string[] = [];
+    const clickCalls: Array<{ app: string; x: number; y: number; button: string; clicks: number; smooth: boolean }> = [];
+    let kbHookMode: 'ok' | 'fallback' | 'partial' | 'leak_timeout' = 'ok';
+    let failClick = false;
+    setOcuMcpCallHookForTest((tool, args) => {
+      ocuCalls.push({ tool, args });
+      if (tool === 'list_apps') {
+        return { content: [{ type: 'text', text: '{"activeApp":"LibreOffice","windowTitle":"Sheet1"}' }] };
+      }
+      if (tool === 'get_app_state') {
+        return { content: [{ type: 'text', text: 'App: LibreOffice\nWindow: Sheet1' }] };
+      }
+      return { content: [{ type: 'text', text: `ok_${tool}` }] };
+    });
+    setDirectKeyboardTypeTextForTest((t) => {
+      if (kbHookMode === 'fallback') return false;
+      if (kbHookMode === 'partial') {
+        throw new DirectInputFailure('direct_input_partial_delivery', { partialOrUncertain: true });
+      }
+      if (kbHookMode === 'leak_timeout') {
+        throw new DirectInputFailure('deadline_exceeded', { partialOrUncertain: true, timedOut: true });
+      }
+      typedCalls.push(t);
+      return true;
+    });
+    setDirectCoordinateClickForTest((c) => {
+      if (failClick) return false;
+      clickCalls.push(c);
+      return true;
+    });
+
+    try {
+      const secret = '你好世界\t测试123\n第二行🎉';
+      const rType = await runComputerUseTool({
+        correlationId: 'corr_node_fast_type',
+        tool: 'type_text',
+        arguments: { text: secret },
+        timeoutMs: 3000,
+      });
+      expect(rType.ok).toBe(true);
+      expect(typedCalls).toEqual([secret]);
+      expect(JSON.stringify(rType)).not.toContain('你好世界');
+      expect(ocuCalls).toHaveLength(0);
+
+      const rClick = await runComputerUseTool({
+        correlationId: 'corr_node_fast_click',
+        tool: 'click',
+        arguments: { app: 'LibreOffice', x: 10, y: 20, button: 'right', clicks: 2 },
+        timeoutMs: 3000,
+      });
+      expect(rClick.ok).toBe(true);
+      expect(clickCalls).toEqual([{ app: 'LibreOffice', x: 10, y: 20, button: 'right', clicks: 2, smooth: false }]);
+      expect(ocuCalls).toHaveLength(0);
+
+      // macOS: smooth=true routes to OCU MCP with smooth stripped; win32: smooth=true goes to direct backend with smooth=true
+      const rSmoothMac = await runComputerUseTool({
+        correlationId: 'corr_node_smooth_click_mac',
+        tool: 'click',
+        arguments: { app: 'LibreOffice', x: 15, y: 25, smooth: true },
+        timeoutMs: 3000,
+      });
+      expect(rSmoothMac.ok).toBe(true);
+      expect(clickCalls).toHaveLength(1);
+      expect(ocuCalls).toHaveLength(1);
+      expect(ocuCalls[0]!.tool).toBe('click');
+      expect(ocuCalls[0]!.args.smooth).toBeUndefined();
+
+      setDirectClickPlatformOverrideForTest('win32');
+      try {
+        ocuCalls.length = 0;
+        clickCalls.length = 0;
+        await runComputerUseTool({
+          correlationId: 'corr_node_win_smooth_default',
+          tool: 'click',
+          arguments: { app: 'LibreOffice', x: 1, y: 2 },
+          timeoutMs: 3000,
+        });
+        await runComputerUseTool({
+          correlationId: 'corr_node_win_smooth_false',
+          tool: 'click',
+          arguments: { app: 'LibreOffice', x: 3, y: 4, smooth: false },
+          timeoutMs: 3000,
+        });
+        await runComputerUseTool({
+          correlationId: 'corr_node_win_smooth_true',
+          tool: 'click',
+          arguments: { app: 'LibreOffice', x: 5, y: 6, smooth: true },
+          timeoutMs: 3000,
+        });
+        expect(clickCalls.map((c) => c.smooth)).toEqual([false, false, true]);
+        expect(ocuCalls).toHaveLength(0);
+
+        clickCalls.length = 0;
+        const rWinBatchSmooth = await runComputerUseTool({
+          correlationId: 'corr_node_win_batch_smooth',
+          tool: 'action_batch',
+          arguments: {
+            app: 'LibreOffice',
+            returnStateAfter: 'none',
+            steps: [
+              { tool: 'click', arguments: { x: 1, y: 2 } },
+              { tool: 'click', arguments: { x: 3, y: 4, smooth: false } },
+              { tool: 'click', arguments: { x: 5, y: 6, smooth: true } },
+            ],
+          },
+          timeoutMs: 3000,
+        });
+        expect(rWinBatchSmooth.ok).toBe(true);
+        expect(clickCalls.map((c) => c.smooth)).toEqual([false, false, true]);
+      } finally {
+        setDirectClickPlatformOverrideForTest(null);
+      }
+
+      ocuCalls.length = 0;
+      typedCalls.length = 0;
+      clickCalls.length = 0;
+      const rBatch = await runComputerUseTool({
+        correlationId: 'corr_node_batch_fast_noprobes',
+        tool: 'action_batch',
+        arguments: {
+          app: 'LibreOffice',
+          returnStateAfter: 'none',
+          steps: [
+            { tool: 'click', arguments: { x: 10, y: 20 } },
+            { tool: 'type_text', arguments: { text: 'cell1' } },
+          ],
+        },
+        timeoutMs: 3000,
+      });
+      expect(rBatch.ok).toBe(true);
+      expect(clickCalls).toHaveLength(1);
+      expect(typedCalls).toEqual(['cell1']);
+      expect(ocuCalls).toHaveLength(0);
+
+      // Partial delivery must NEVER replay to OCU MCP and must NEVER retry even with stepRetries=2!
+      ocuCalls.length = 0;
+      kbHookMode = 'partial';
+      const rPartialSingle = await runComputerUseTool({
+        correlationId: 'corr_node_partial_single',
+        tool: 'type_text',
+        arguments: { text: 'NEVER_REPLAY_SECRET' },
+        timeoutMs: 3000,
+      });
+      expect(rPartialSingle.ok).toBe(false);
+      expect(rPartialSingle.error).toBe('direct_input_partial_delivery');
+      expect(JSON.stringify(rPartialSingle)).not.toContain('NEVER_REPLAY_SECRET');
+      expect(ocuCalls).toHaveLength(0);
+
+      const rPartialBatch = await runComputerUseTool({
+        correlationId: 'corr_node_partial_batch',
+        tool: 'action_batch',
+        arguments: {
+          app: 'LibreOffice',
+          returnStateAfter: 'none',
+          stepRetries: 2,
+          steps: [
+            { tool: 'type_text', arguments: { text: 'NEVER_REPLAY_BATCH_SECRET' } },
+          ],
+        },
+        timeoutMs: 3000,
+      });
+      expect(rPartialBatch.ok).toBe(false);
+      expect(rPartialBatch.error).toContain('direct_input_partial_delivery');
+      expect(JSON.stringify(rPartialBatch)).not.toContain('NEVER_REPLAY_BATCH_SECRET');
+      expect(ocuCalls).toHaveLength(0);
+
+      kbHookMode = 'fallback';
+      failClick = true;
+      ocuCalls.length = 0;
+      const rFb = await runComputerUseTool({
+        correlationId: 'corr_node_fb',
+        tool: 'action_batch',
+        arguments: {
+          app: 'LibreOffice',
+          returnStateAfter: 'none',
+          steps: [
+            { tool: 'click', arguments: { x: 10, y: 20 } },
+            { tool: 'type_text', arguments: { text: 'fb' } },
+          ],
+        },
+        timeoutMs: 3000,
+      });
+      expect(rFb.ok).toBe(true);
+      expect(ocuCalls.map((c) => c.tool)).toEqual(['click', 'type_text']);
+
+      // Serialization lock: concurrent standalone type_text waits for in-flight action_batch to finish
+      const seqEvents: string[] = [];
+      kbHookMode = 'ok';
+      setOcuMcpCallHookForTest(async (tool) => {
+        if (tool === 'press_key') {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        seqEvents.push(`ocu:${tool}`);
+        return { content: [{ type: 'text', text: 'ok' }] };
+      });
+      setDirectKeyboardTypeTextForTest((t) => {
+        seqEvents.push(`kb:${t}`);
+        return true;
+      });
+      const pBatch = runComputerUseTool({
+        correlationId: 'corr_node_ser_batch',
+        tool: 'action_batch',
+        arguments: {
+          app: 'LibreOffice',
+          returnStateAfter: 'none',
+          steps: [
+            { tool: 'press_key', arguments: { key: 'a' } },
+            { tool: 'type_text', arguments: { text: 'step2' } },
+          ],
+        },
+        timeoutMs: 3000,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      const pStandalone = runComputerUseTool({
+        correlationId: 'corr_node_ser_stand',
+        tool: 'type_text',
+        arguments: { text: 'after_batch' },
+        timeoutMs: 3000,
+      });
+      const [resSeqB, resSeqS] = await Promise.all([pBatch, pStandalone]);
+      expect(resSeqB.ok).toBe(true);
+      expect(resSeqS.ok).toBe(true);
+      expect(seqEvents).toEqual(['ocu:press_key', 'kb:step2', 'kb:after_batch']);
+    } finally {
+      setDirectClickPlatformOverrideForTest(null);
+      setDirectKeyboardTypeTextForTest(null);
+      setDirectCoordinateClickForTest(null);
+      setOcuMcpCallHookForTest(null);
     }
   });
 });

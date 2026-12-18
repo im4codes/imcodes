@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { chmod } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
@@ -11,6 +11,29 @@ export interface LinuxDesktopUser {
 
 export const X11_UNIX_SOCKET_DIR = '/tmp/.X11-unix';
 const X11_SOCKET_PATTERN = /^X(\d+)$/;
+const WAYLAND_SOCKET_PATTERN = /^wayland-(\d+)$/;
+
+export function listWaylandDisplaySockets(runtimeDir: string): string[] {
+  try {
+    return readdirSync(runtimeDir)
+      .map((name) => {
+        const match = WAYLAND_SOCKET_PATTERN.exec(name);
+        if (!match) return null;
+        try {
+          const st = lstatSync(join(runtimeDir, name));
+          if (st.isSymbolicLink() || !st.isSocket()) return null;
+        } catch {
+          return null;
+        }
+        return { name, num: Number(match[1]) };
+      })
+      .filter((entry): entry is { name: string; num: number } => entry !== null && Number.isSafeInteger(entry.num))
+      .sort((a, b) => a.num - b.num)
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
 
 export function listX11DisplayNumbers(socketDir: string = X11_UNIX_SOCKET_DIR): number[] {
   try {
@@ -127,6 +150,15 @@ export function resolveLinuxDesktopSessionEnv(
     const candidate = join(options.runUserDir ?? '/run/user', String(user.uid));
     if (existsSync(candidate)) {
       env.XDG_RUNTIME_DIR = candidate;
+    }
+  }
+
+  // 2b. WAYLAND_DISPLAY (discover Wayland compositor socket when inherited env lacks it, unless explicitly X11)
+  const sessionType = env.XDG_SESSION_TYPE?.trim().toLowerCase() ?? '';
+  if (!env.WAYLAND_DISPLAY?.trim() && sessionType !== 'x11' && env.XDG_RUNTIME_DIR?.trim()) {
+    const waylandSockets = listWaylandDisplaySockets(env.XDG_RUNTIME_DIR);
+    if (waylandSockets.length > 0) {
+      env.WAYLAND_DISPLAY = waylandSockets[0];
     }
   }
 

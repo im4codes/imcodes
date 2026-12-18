@@ -1934,6 +1934,16 @@ pub fn run_cli_with_extension(ext: Arc<dyn EdgeExtension>) {
         let code = computer_use::run_disclaimed_macos_spawn_cli(&args[1..]);
         std::process::exit(code);
     }
+    #[cfg(target_os = "macos")]
+    if args.first().map(|s| s.as_str()) == Some(computer_use::INTERNAL_MACOS_TYPE_TEXT_FLAG) {
+        let code = computer_use::run_macos_cgevent_type_text_cli();
+        std::process::exit(code);
+    }
+    #[cfg(target_os = "macos")]
+    if args.first().map(|s| s.as_str()) == Some(computer_use::INTERNAL_MACOS_CLICK_FLAG) {
+        let code = computer_use::run_macos_cgevent_click_cli();
+        std::process::exit(code);
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -75,9 +76,10 @@ describe('linux desktop session discovery', () => {
     }
   });
 
-  it('populates missing DISPLAY, XDG_RUNTIME_DIR, and DBUS_SESSION_BUS_ADDRESS in env', () => {
-    const tempRunUser = mkdtempSync(join(tmpdir(), 'run-user-env-test-'));
+  it('populates missing DISPLAY, XDG_RUNTIME_DIR, and DBUS_SESSION_BUS_ADDRESS in env', async () => {
+    const tempRunUser = mkdtempSync(join('/tmp', 'wl-env-'));
     const tempSockets = mkdtempSync(join(tmpdir(), 'sockets-env-test-'));
+    const wlServer = createServer();
     try {
       writeFileSync(join(tempSockets, 'X1'), '');
       mkdirSync(join(tempRunUser, '1000'));
@@ -97,7 +99,30 @@ describe('linux desktop session discovery', () => {
       expect(resolved.DBUS_SESSION_BUS_ADDRESS).toBe(`unix:path=${join(tempRunUser, '1000', 'bus')}`);
       expect(resolved.USER).toBe('ai');
       expect(resolved.HOME).toBe('/home/ai');
+      expect(resolved.WAYLAND_DISPLAY).toBeUndefined();
+
+      // Wayland socket discovery must ignore regular files (even smaller-numbered wayland-0) and lockfiles,
+      // picking actual Unix domain socket wayland-1.
+      writeFileSync(join(tempRunUser, '1000', 'wayland-0'), '');
+      writeFileSync(join(tempRunUser, '1000', 'wayland-1.lock'), '');
+      await new Promise<void>((resolve, reject) => {
+        wlServer.once('error', reject);
+        wlServer.listen(join(tempRunUser, '1000', 'wayland-1'), () => resolve());
+      });
+      const waylandResolved = resolveLinuxDesktopSessionEnv(
+        { PATH: '/usr/bin:/bin', DISPLAY: ':1', XDG_SESSION_TYPE: 'wayland' },
+        { user, socketDir: tempSockets, runUserDir: tempRunUser },
+      );
+      expect(waylandResolved.WAYLAND_DISPLAY).toBe('wayland-1');
+
+      // Explicit XDG_SESSION_TYPE=x11 must NOT inject WAYLAND_DISPLAY
+      const x11Resolved = resolveLinuxDesktopSessionEnv(
+        { PATH: '/usr/bin:/bin', DISPLAY: ':1', XDG_SESSION_TYPE: 'x11' },
+        { user, socketDir: tempSockets, runUserDir: tempRunUser },
+      );
+      expect(x11Resolved.WAYLAND_DISPLAY).toBeUndefined();
     } finally {
+      await new Promise<void>((resolve) => wlServer.close(() => resolve()));
       rmSync(tempRunUser, { recursive: true, force: true });
       rmSync(tempSockets, { recursive: true, force: true });
     }

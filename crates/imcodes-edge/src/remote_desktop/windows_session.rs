@@ -1648,7 +1648,7 @@ mod win32 {
             .collect()
     }
 
-    fn current_process_session_id() -> Result<u32, String> {
+    pub(crate) fn current_process_session_id() -> Result<u32, String> {
         let mut sid: DWORD = 0;
         let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) };
         if ok == 0 {
@@ -2719,6 +2719,67 @@ mod win32 {
             return Err("active_user_session_pipe_connect_timeout".to_string());
         }
         let (primary_token, user_sid) = prepare_active_user_primary_token()?;
+        spawn_piped_with_user_token(
+            primary_token,
+            user_sid,
+            executable,
+            args,
+            raw_args_suffix,
+            working_dir,
+            hidden,
+            pipe_stdin,
+            extra_env,
+            deadline,
+        )
+        .await
+    }
+
+    /// Spawns `executable` inside an explicit interactive desktop `session_id`
+    /// using an ACL-protected Named Pipe + same-session proxy.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_piped_in_session(
+        session_id: u32,
+        executable: &Path,
+        args: &[String],
+        raw_args_suffix: Option<&str>,
+        working_dir: Option<&Path>,
+        hidden: bool,
+        pipe_stdin: bool,
+        extra_env: &[(&str, &str)],
+        deadline: Instant,
+    ) -> Result<ActiveUserPipedProcess, String> {
+        if Instant::now() >= deadline {
+            return Err("active_user_session_pipe_connect_timeout".to_string());
+        }
+        let (primary_token, user_sid) = prepare_primary_token_for_session(session_id)?;
+        spawn_piped_with_user_token(
+            primary_token,
+            user_sid,
+            executable,
+            args,
+            raw_args_suffix,
+            working_dir,
+            hidden,
+            pipe_stdin,
+            extra_env,
+            deadline,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_piped_with_user_token(
+        primary_token: OwnedHandle,
+        user_sid: String,
+        executable: &Path,
+        args: &[String],
+        raw_args_suffix: Option<&str>,
+        working_dir: Option<&Path>,
+        hidden: bool,
+        pipe_stdin: bool,
+        extra_env: &[(&str, &str)],
+        deadline: Instant,
+    ) -> Result<ActiveUserPipedProcess, String> {
         let self_exe = std::env::current_exe()
             .map_err(|e| format!("cu_session_proxy_current_exe:{e}"))?;
         let uid_str = Uuid::new_v4().simple().to_string();
@@ -3521,12 +3582,12 @@ mod win32 {
 #[allow(unused_imports)]
 pub(crate) use win32::{
     active_desktop_user_sid, create_process_as_user_raw, create_restricted_temp_file,
-    grant_path_access_to_user_sid, has_active_desktop_user_session, is_service_process,
-    launch_windows_user_host, launch_windows_user_host_for_session,
+    current_process_session_id, grant_path_access_to_user_sid, has_active_desktop_user_session,
+    is_service_process, launch_windows_user_host, launch_windows_user_host_for_session,
     launch_windows_user_host_with_args, prepare_system_session_launch,
     query_console_session_locked, resolve_active_desktop_user_session_id, run_cu_session_proxy_cli,
     run_windows_unlock_worker_flag, spawn_in_active_user_session,
-    spawn_piped_in_active_user_session, spawn_piped_in_current_session,
+    spawn_piped_in_active_user_session, spawn_piped_in_current_session, spawn_piped_in_session,
     stop_windows_host_processes_for_exe, ActiveUserPipedProcess, ActiveUserProcessGuard,
     OwnedHandle, WindowsHostLaunchOutcome,
 };

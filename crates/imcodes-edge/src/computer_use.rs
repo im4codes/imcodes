@@ -37,7 +37,7 @@ pub const COMPUTER_USE_MAX_TIMEOUT_MS: u64 = 120_000;
 pub const COMPUTER_USE_SHELL_DEFAULT_TIMEOUT_MS: u64 = 1_800_000;
 pub const COMPUTER_USE_SHELL_MAX_TIMEOUT_MS: u64 = 3_600_000;
 pub const COMPUTER_USE_SHELL_CONCURRENCY_LIMIT: usize = 8;
-pub const COMPUTER_USE_MAX_ARGUMENT_BYTES: usize = 64 * 1024;
+pub const COMPUTER_USE_MAX_ARGUMENT_BYTES: usize = 256 * 1024;
 pub const COMPUTER_USE_MAX_TEXT_BYTES: usize = 256 * 1024;
 pub const COMPUTER_USE_MAX_IMAGE_BASE64_BYTES: usize = 2 * 1024 * 1024;
 pub const COMPUTER_USE_MAX_ERROR_BYTES: usize = 8 * 1024;
@@ -240,7 +240,7 @@ const COMPUTER_USE_UNLOCK_ATTEMPTS_FILE: &str = "mcp-unlock-attempts.json";
 const COMPUTER_USE_UNLOCK_POLL_MAX_MS: u64 = 10_000;
 const COMPUTER_USE_UNLOCK_POLL_INTERVAL_MS: u64 = 250;
 
-pub const COMPUTER_USE_ACTION_BATCH_MAX_STEPS: usize = 12;
+pub const COMPUTER_USE_ACTION_BATCH_MAX_STEPS: usize = 200;
 pub const COMPUTER_USE_BROWSER_BATCH_MAX_STEPS: usize = 16;
 pub const COMPUTER_USE_BATCH_SLEEP_MIN_MS: u64 = 10;
 pub const COMPUTER_USE_BATCH_SLEEP_MAX_MS: u64 = 2_000;
@@ -1438,6 +1438,8 @@ fn is_cdp_timeout_batch_error(raw_error: &str) -> bool {
     extract_leading_batch_error_code(raw_error) == "browser_cdp_timeout"
 }
 
+const DIRECT_INPUT_PARTIAL_DELIVERY_ERROR: &str = "direct_input_partial_delivery";
+
 fn is_hard_non_retryable_batch_error(raw_error: &str, error_code: Option<&str>) -> bool {
     let trimmed = raw_error.trim();
     let code = match error_code {
@@ -1449,7 +1451,8 @@ fn is_hard_non_retryable_batch_error(raw_error: &str, error_code: Option<&str>) 
     }
     if matches!(
         code.as_str(),
-        "aborted"
+        "direct_input_partial_delivery"
+            | "aborted"
             | "cancelled"
             | "authority_revoked"
             | "deadline_exceeded"
@@ -1642,7 +1645,13 @@ fn validate_computer_use_arguments(
         }
     }
 
-    if tool == "action_batch" {
+    if tool == "click" {
+        if let Some(v) = args.get("smooth") {
+            if !v.is_boolean() {
+                return Err("invalid_smooth".to_string());
+            }
+        }
+    } else if tool == "action_batch" {
         if let Some(v) = args.get("stopOnWindowChange") {
             if !v.is_boolean() {
                 return Err("invalid_stopOnWindowChange".to_string());
@@ -1704,6 +1713,12 @@ fn validate_computer_use_arguments(
             };
             if step_tool == "sleep" {
                 let _ = validate_sleep_ms(step, step_args).map_err(str::to_string)?;
+            } else if step_tool == "click" {
+                if let Some(v) = step_args.get("smooth") {
+                    if !v.is_boolean() {
+                        return Err("invalid_smooth".to_string());
+                    }
+                }
             } else if step_tool == "drag" {
                 if let Some(d_val) = step_args.get("duration_ms") {
                     let Some(d) = d_val.as_i64() else {
@@ -2148,7 +2163,10 @@ pub struct ComputerUseManager {
     browsers: Arc<Mutex<HashMap<String, Arc<Mutex<BrowserController>>>>>,
     browser_order: Arc<Mutex<Vec<String>>>,
     browser_cleanups: BrowserCleanupTracker,
+    desktop_exec_lock: Arc<Mutex<()>>,
     ocu_client: Arc<Mutex<Option<OcuMcpClient>>>,
+    #[cfg(all(windows, not(test)))]
+    win_fast_input_client: Arc<Mutex<Option<SessionBoundClient<WindowsFastInputClient>>>>,
     ocu_provision_lock: Arc<Mutex<()>>,
     unlock_mutex: Arc<Mutex<()>>,
     state_dir: Option<PathBuf>,
@@ -2204,7 +2222,10 @@ impl ComputerUseManager {
             browsers: Arc::new(Mutex::new(HashMap::new())),
             browser_order: Arc::new(Mutex::new(Vec::new())),
             browser_cleanups: BrowserCleanupTracker::default(),
+            desktop_exec_lock: Arc::new(Mutex::new(())),
             ocu_client: Arc::new(Mutex::new(None)),
+            #[cfg(all(windows, not(test)))]
+            win_fast_input_client: Arc::new(Mutex::new(None)),
             ocu_provision_lock: Arc::new(Mutex::new(())),
             unlock_mutex: Arc::new(Mutex::new(())),
             state_dir: None,
@@ -2956,107 +2977,11 @@ impl ComputerUseManager {
             }
         }
 
-        let state_dir = self.state_dir.as_deref();
-        let bound_user = self.configured_bound_user().await;
-        #[cfg(test)]
-        let allow_headless_linux_test = self.test_allow_headless_linux_ocu;
-        #[cfg(not(test))]
-        let allow_headless_linux_test = false;
-
-        #[cfg(target_os = "linux")]
-        let (binary, pre_resolved_linux_ctx) = match self
-            .prepare_linux_ocu_launch(
-                state_dir,
-                bound_user.as_deref(),
-                deadline,
-                &mut cancel_rx,
-                allow_headless_linux_test,
-            )
-            .await
-        {
-            Ok((bin, ctx)) => (bin, Some(ctx)),
-            Err((err, timed_out)) => return ComputerUseResultPayload::failure(err, timed_out),
-        };
-        #[cfg(not(target_os = "linux"))]
-        let binary = match resolve_open_computer_use_binary_for_unix_user(state_dir, None) {
-            Ok(b) => b,
-            Err(code) => {
-                let explicit_set = std::env::var("IMCODES_COMPUTER_USE_EXE")
-                    .ok()
-                    .is_some_and(|s| !s.trim().is_empty());
-                if !explicit_set {
-                    if let (Some(sd), Some(cs)) = (state_dir, self.cred_shared.as_ref()) {
-                        let _prov_guard = match Self::acquire_mutex_with_deadline(
-                            &self.ocu_provision_lock,
-                            deadline,
-                            &mut cancel_rx,
-                            "open_computer_use_provision_timeout",
-                        )
-                        .await
-                        {
-                            Ok(g) => g,
-                            Err(("authority_revoked", msg)) => {
-                                return ComputerUseResultPayload::failure(msg, false);
-                            }
-                            Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
-                        };
-                        if let Ok(b) = resolve_open_computer_use_binary_for_unix_user(Some(sd), None) {
-                            b
-                        } else {
-                            let cred = match Self::acquire_mutex_with_deadline(
-                                cs,
-                                deadline,
-                                &mut cancel_rx,
-                                "open_computer_use_provision_timeout",
-                            )
-                            .await
-                            {
-                                Ok(g) => g.clone(),
-                                Err(("authority_revoked", msg)) => {
-                                    return ComputerUseResultPayload::failure(msg, false);
-                                }
-                                Err((_, msg)) => {
-                                    return ComputerUseResultPayload::failure(msg, true);
-                                }
-                            };
-                            let inst_res = tokio::select! {
-                                _ = wait_cancel_changed(&mut cancel_rx) => {
-                                    return ComputerUseResultPayload::failure("authority_revoked", false);
-                                }
-                                res = tokio::time::timeout_at(
-                                    tokio::time::Instant::from_std(deadline),
-                                    ensure_computer_use_helper_installed(sd, &cred),
-                                ) => res,
-                            };
-                            if inst_res.is_err() {
-                                return ComputerUseResultPayload::failure(
-                                    "open_computer_use_provision_timeout",
-                                    true,
-                                );
-                            }
-                            match resolve_open_computer_use_binary_for_unix_user(Some(sd), None) {
-                                Ok(b) => b,
-                                Err(c) => return ComputerUseResultPayload::failure(c, false),
-                            }
-                        }
-                    } else {
-                        return ComputerUseResultPayload::failure(code, false);
-                    }
-                } else {
-                    return ComputerUseResultPayload::failure(code, false);
-                }
-            }
-        };
-
-        if let Err(err) = verify_open_computer_use_binary_for_launch(&binary) {
-            return ComputerUseResultPayload::failure(err, false);
-        }
-
-        let mut guard = match Self::acquire_mutex_with_deadline(
-            &self.ocu_client,
+        let _desktop_exec_guard = match Self::acquire_mutex_with_deadline(
+            &self.desktop_exec_lock,
             deadline,
             &mut cancel_rx,
-            "open_computer_use_mcp_timeout",
+            "desktop_execution_timeout",
         )
         .await
         {
@@ -3066,87 +2991,153 @@ impl ComputerUseManager {
             }
             Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
         };
-        #[cfg(target_os = "linux")]
-        let desired_linux_uid = pre_resolved_linux_ctx
-            .as_ref()
-            .and_then(|c| c.user.as_ref().map(|u| u.uid));
-        #[cfg(target_os = "linux")]
-        let desired_linux_a11y_epoch = self.linux_a11y_coord.current_bus_epoch();
-        let mut replace_reason: Option<&'static str> = None;
-        if let Some(ref mut existing) = *guard {
-            let dead = !existing.process.is_alive();
-            let mismatch = existing.binary != binary
-                || existing.owner_key != owner_key
-                || {
-                    #[cfg(target_os = "linux")]
-                    {
-                        existing.linux_uid != desired_linux_uid
-                            || existing.linux_a11y_bus_epoch != desired_linux_a11y_epoch
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        false
-                    }
-                };
-            if dead {
-                replace_reason = Some("replaced_after_exit");
-            } else if mismatch {
-                replace_reason = Some("replaced");
-            }
-        }
-        if let Some(reason) = replace_reason {
-            if let Some(mut old) = guard.take() {
-                old.close_with_reason(reason).await;
-            }
-        }
-        if guard.is_none() {
-            #[cfg(target_os = "linux")]
-            let start_res = OcuMcpClient::start_with_linux_context_and_state_dir(
-                binary.clone(),
-                owner_key.to_string(),
+
+        let state_dir = self.state_dir.as_deref();
+        let bound_user = self.configured_bound_user().await;
+        let return_state_after = parse_return_state_after(args, "none").unwrap_or("none");
+        let mut pre_completed_direct_tool: Option<&'static str> = None;
+        #[cfg(all(windows, not(test)))]
+        let win_fast_slot = Some(&self.win_fast_input_client);
+        #[cfg(not(all(windows, not(test))))]
+        let win_fast_slot: Option<&Arc<Mutex<Option<()>>>> = None;
+        if tool == "type_text" {
+            match try_direct_keyboard_type_text(
+                args,
                 bound_user.as_deref(),
-                pre_resolved_linux_ctx,
+                win_fast_slot,
                 deadline,
                 &mut cancel_rx,
-                allow_headless_linux_test,
-                self.state_dir.clone(),
             )
-            .await;
-            #[cfg(not(target_os = "linux"))]
-            let start_res = {
-                let _ = allow_headless_linux_test;
-                OcuMcpClient::start_with_state_dir(
-                    binary.clone(),
-                    owner_key.to_string(),
-                    bound_user.as_deref(),
-                    deadline,
-                    &mut cancel_rx,
-                    self.state_dir.clone(),
-                )
-                .await
-            };
-            match start_res {
-                #[cfg(target_os = "linux")]
-                Ok(mut client) => {
-                    client.linux_a11y_bus_epoch = desired_linux_a11y_epoch;
-                    *guard = Some(client);
+            .await
+            {
+                DirectInputOutcome::Completed => {
+                    if return_state_after == "none" {
+                        return ComputerUseResultPayload::success(
+                            vec![json!({ "type": "text", "text": "type_text completed" })],
+                            false,
+                        );
+                    }
+                    pre_completed_direct_tool = Some("type_text completed");
                 }
-                #[cfg(not(target_os = "linux"))]
-                Ok(client) => {
-                    *guard = Some(client);
+                DirectInputOutcome::Fatal { error, timed_out, .. } => {
+                    return ComputerUseResultPayload::failure(error, timed_out);
                 }
-                Err(e) => {
-                    let timed_out = e.contains("timeout");
-                    return ComputerUseResultPayload::failure(e, timed_out);
+                DirectInputOutcome::Fallback(_) => {
+                    // Direct keyboard injection unavailable or failed before dispatch -> fall through to OCU MCP.
+                }
+            }
+        } else if tool == "click" {
+            match try_direct_coordinate_click(
+                args,
+                bound_user.as_deref(),
+                win_fast_slot,
+                deadline,
+                &mut cancel_rx,
+            )
+            .await
+            {
+                DirectInputOutcome::Completed => {
+                    if return_state_after == "none" {
+                        return ComputerUseResultPayload::success(
+                            vec![json!({ "type": "text", "text": "click completed" })],
+                            false,
+                        );
+                    }
+                    pre_completed_direct_tool = Some("click completed");
+                }
+                DirectInputOutcome::Fatal { error, timed_out, .. } => {
+                    return ComputerUseResultPayload::failure(error, timed_out);
+                }
+                DirectInputOutcome::Fallback(_) => {
+                    // Direct coordinate click skipped (macOS smooth=true) or unavailable before dispatch -> fall through to OCU MCP.
                 }
             }
         }
+        #[cfg(test)]
+        let has_test_ocu_hook = ocu_call_test_hook_slot().lock().unwrap().is_some();
+        #[cfg(not(test))]
+        let has_test_ocu_hook = false;
+
+        #[cfg(test)]
+        let allow_headless_linux_test = self.test_allow_headless_linux_ocu;
+        #[cfg(not(test))]
+        let allow_headless_linux_test = false;
+
+        if let Some(done_msg) = pre_completed_direct_tool {
+            let mut payload = ComputerUseResultPayload::success(
+                vec![json!({ "type": "text", "text": done_msg })],
+                false,
+            );
+            if remaining_until(deadline) > Duration::from_millis(100)
+                && !cancel_rx.has_changed().unwrap_or(false)
+            {
+                if let Ok(mut guard) = self
+                    .prepare_ocu_client_guard(
+                        owner_key,
+                        state_dir,
+                        bound_user.as_deref(),
+                        deadline,
+                        &mut cancel_rx,
+                        has_test_ocu_hook,
+                        allow_headless_linux_test,
+                    )
+                    .await
+                {
+                    if let Some(client) = guard.as_mut() {
+                        let outcome = tokio::select! {
+                            res = fetch_trailing_app_state(
+                                client,
+                                optional_nonempty_str(args, "app"),
+                                args,
+                                deadline,
+                            ) => Ok(res),
+                            _ = wait_cancel_changed(&mut cancel_rx) => Err(()),
+                        };
+                        match outcome {
+                            Ok(Ok(state_raw)) => {
+                                let state_payload =
+                                    normalize_ocu_result("get_app_state", args, &state_raw);
+                                if state_payload.ok {
+                                    payload.content.extend(state_payload.content);
+                                    payload.truncated |= state_payload.truncated;
+                                }
+                            }
+                            Ok(Err(_)) | Err(()) => {
+                                if let Some(mut broken) = guard.take() {
+                                    broken.close_with_reason("client_broken").await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            compress_desktop_images_if_needed(&mut payload, args, deadline, &mut cancel_rx).await;
+            return payload;
+        }
+
+        let mut guard = match self
+            .prepare_ocu_client_guard(
+                owner_key,
+                state_dir,
+                bound_user.as_deref(),
+                deadline,
+                &mut cancel_rx,
+                has_test_ocu_hook,
+                allow_headless_linux_test,
+            )
+            .await
+        {
+            Ok(g) => g,
+            Err((err, timed_out)) => return ComputerUseResultPayload::failure(err, timed_out),
+        };
 
         let client = guard.as_mut().unwrap();
         if tool == "action_batch" {
-            return match run_ocu_action_batch(
+            return match run_ocu_action_batch_with_user(
                 ActionBatchBackend::Desktop(client),
                 args,
+                bound_user.as_deref(),
+                win_fast_slot,
                 deadline,
                 &mut cancel_rx,
             )
@@ -3172,7 +3163,6 @@ impl ComputerUseManager {
             };
         }
 
-        let return_state_after = parse_return_state_after(args, "none").unwrap_or("none");
         let helper_tool = helper_tool_name(tool);
         let forwarded = forwarded_ocu_args(tool, args);
         let outcome = tokio::select! {
@@ -3260,6 +3250,196 @@ impl ComputerUseManager {
                 ComputerUseResultPayload::failure(e, timed_out)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_ocu_client_guard<'a>(
+        &'a self,
+        owner_key: &str,
+        state_dir: Option<&Path>,
+        bound_user: Option<&str>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+        has_test_ocu_hook: bool,
+        allow_headless_linux_test: bool,
+    ) -> Result<tokio::sync::MutexGuard<'a, Option<OcuMcpClient>>, (String, bool)> {
+        #[cfg(target_os = "linux")]
+        let (binary, pre_resolved_linux_ctx) = if has_test_ocu_hook {
+            (PathBuf::from("/test/mock-ocu"), None)
+        } else {
+            self.prepare_linux_ocu_launch(
+                state_dir,
+                bound_user,
+                deadline,
+                cancel_rx,
+                allow_headless_linux_test,
+            )
+            .await
+            .map(|(bin, ctx)| (bin, Some(ctx)))?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let binary = if has_test_ocu_hook {
+            PathBuf::from("/test/mock-ocu")
+        } else {
+            match resolve_open_computer_use_binary_for_unix_user(state_dir, None) {
+                Ok(b) => b,
+                Err(code) => {
+                    let explicit_set = std::env::var("IMCODES_COMPUTER_USE_EXE")
+                        .ok()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !explicit_set {
+                        if let (Some(sd), Some(cs)) = (state_dir, self.cred_shared.as_ref()) {
+                            let _prov_guard = Self::acquire_mutex_with_deadline(
+                                &self.ocu_provision_lock,
+                                deadline,
+                                cancel_rx,
+                                "open_computer_use_provision_timeout",
+                            )
+                            .await
+                            .map_err(|(kind, msg)| (msg, kind != "authority_revoked"))?;
+                            if let Ok(b) = resolve_open_computer_use_binary_for_unix_user(Some(sd), None) {
+                                b
+                            } else {
+                                let cred = Self::acquire_mutex_with_deadline(
+                                    cs,
+                                    deadline,
+                                    cancel_rx,
+                                    "open_computer_use_provision_timeout",
+                                )
+                                .await
+                                .map_err(|(kind, msg)| (msg, kind != "authority_revoked"))?
+                                .clone();
+                                let inst_res = tokio::select! {
+                                    _ = wait_cancel_changed(cancel_rx) => {
+                                        return Err(("authority_revoked".to_string(), false));
+                                    }
+                                    res = tokio::time::timeout_at(
+                                        tokio::time::Instant::from_std(deadline),
+                                        ensure_computer_use_helper_installed(sd, &cred),
+                                    ) => res,
+                                };
+                                if inst_res.is_err() {
+                                    return Err(("open_computer_use_provision_timeout".to_string(), true));
+                                }
+                                resolve_open_computer_use_binary_for_unix_user(Some(sd), None)
+                                    .map_err(|c| (c.to_string(), false))?
+                            }
+                        } else {
+                            return Err((code.to_string(), false));
+                        }
+                    } else {
+                        return Err((code.to_string(), false));
+                    }
+                }
+            }
+        };
+
+        if !has_test_ocu_hook {
+            if let Err(err) = verify_open_computer_use_binary_for_launch(&binary) {
+                return Err((err.to_string(), false));
+            }
+        }
+
+        let mut guard = Self::acquire_mutex_with_deadline(
+            &self.ocu_client,
+            deadline,
+            cancel_rx,
+            "open_computer_use_mcp_timeout",
+        )
+        .await
+        .map_err(|(kind, msg)| (msg, kind != "authority_revoked"))?;
+
+        #[cfg(target_os = "linux")]
+        let desired_linux_uid = pre_resolved_linux_ctx
+            .as_ref()
+            .and_then(|c| c.user.as_ref().map(|u| u.uid));
+        #[cfg(target_os = "linux")]
+        let desired_linux_a11y_epoch = self.linux_a11y_coord.current_bus_epoch();
+        let mut replace_reason: Option<&'static str> = None;
+        if let Some(ref mut existing) = *guard {
+            let dead = !existing.process.is_alive();
+            let mismatch = existing.binary != binary
+                || existing.owner_key != owner_key
+                || {
+                    #[cfg(target_os = "linux")]
+                    {
+                        existing.linux_uid != desired_linux_uid
+                            || existing.linux_a11y_bus_epoch != desired_linux_a11y_epoch
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        false
+                    }
+                };
+            if dead {
+                replace_reason = Some("replaced_after_exit");
+            } else if mismatch {
+                replace_reason = Some("replaced");
+            }
+        }
+        if let Some(reason) = replace_reason {
+            if let Some(mut old) = guard.take() {
+                old.close_with_reason(reason).await;
+            }
+        }
+        if guard.is_none() {
+            #[cfg(test)]
+            let mock_client = if has_test_ocu_hook {
+                Some(OcuMcpClient::new_test_mock(
+                    owner_key.to_string(),
+                    self.state_dir.clone(),
+                ))
+            } else {
+                None
+            };
+            #[cfg(not(test))]
+            let mock_client: Option<OcuMcpClient> = None;
+            if let Some(client) = mock_client {
+                *guard = Some(client);
+            } else {
+                #[cfg(target_os = "linux")]
+                let start_res = OcuMcpClient::start_with_linux_context_and_state_dir(
+                    binary.clone(),
+                    owner_key.to_string(),
+                    bound_user,
+                    pre_resolved_linux_ctx,
+                    deadline,
+                    cancel_rx,
+                    allow_headless_linux_test,
+                    self.state_dir.clone(),
+                )
+                .await;
+                #[cfg(not(target_os = "linux"))]
+                let start_res = {
+                    let _ = allow_headless_linux_test;
+                    OcuMcpClient::start_with_state_dir(
+                        binary.clone(),
+                        owner_key.to_string(),
+                        bound_user,
+                        deadline,
+                        cancel_rx,
+                        self.state_dir.clone(),
+                    )
+                    .await
+                };
+                match start_res {
+                    #[cfg(target_os = "linux")]
+                    Ok(mut client) => {
+                        client.linux_a11y_bus_epoch = desired_linux_a11y_epoch;
+                        *guard = Some(client);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    Ok(client) => {
+                        *guard = Some(client);
+                    }
+                    Err(e) => {
+                        let timed_out = e.contains("timeout");
+                        return Err((e, timed_out));
+                    }
+                }
+            }
+        }
+        Ok(guard)
     }
 
     #[cfg(target_os = "linux")]
@@ -10696,7 +10876,7 @@ where
 }
 
 fn resolve_open_computer_use_binary_for_unix_user(
-    state_dir: Option<&Path>,
+    #[cfg_attr(target_os = "macos", allow(unused_variables))] state_dir: Option<&Path>,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] target_user: Option<(u32, u32)>,
 ) -> Result<PathBuf, &'static str> {
     let explicit = std::env::var("IMCODES_COMPUTER_USE_EXE")
@@ -10809,6 +10989,8 @@ enum OcuProcessHandle {
         process: Arc<crate::remote_desktop::windows_session::ActiveUserProcessGuard>,
         ctl: Option<AsyncBufReader<tokio::net::windows::named_pipe::NamedPipeServer>>,
     },
+    #[cfg(test)]
+    TestMock,
 }
 
 fn exit_status_parts(status: std::process::ExitStatus) -> (Option<i32>, Option<i32>) {
@@ -10831,6 +11013,8 @@ impl OcuProcessHandle {
             Self::TokioChild(child) => child.id(),
             #[cfg(windows)]
             Self::ActiveUser { process, .. } => process.pid(),
+            #[cfg(test)]
+            Self::TestMock => None,
         }
     }
 
@@ -10854,6 +11038,8 @@ impl OcuProcessHandle {
                 .map(exit_status_parts),
             #[cfg(windows)]
             Self::ActiveUser { process, .. } => process.try_wait_exit().map(|code| (Some(code), None)),
+            #[cfg(test)]
+            Self::TestMock => None,
         }
     }
 
@@ -10887,6 +11073,8 @@ impl OcuProcessHandle {
                     _ => Err(()),
                 }
             }
+            #[cfg(test)]
+            Self::TestMock => Ok((Some(0), None)),
         }
     }
 
@@ -10912,6 +11100,8 @@ impl OcuProcessHandle {
                 drop(ctl.take());
                 process.terminate();
             }
+            #[cfg(test)]
+            Self::TestMock => {}
         }
     }
 }
@@ -10924,6 +11114,3146 @@ impl Drop for OcuProcessHandle {
 
 #[cfg(any(target_os = "macos", test))]
 pub const INTERNAL_SPAWN_DISCLAIMED_FLAG: &str = "--internal-spawn-disclaimed";
+#[cfg(any(target_os = "macos", test))]
+pub const INTERNAL_MACOS_TYPE_TEXT_FLAG: &str = "--internal-macos-type-text";
+#[cfg(any(target_os = "macos", test))]
+pub const INTERNAL_MACOS_CLICK_FLAG: &str = "--internal-macos-click";
+
+const MACOS_CGEVENT_MAX_UNICODE_UNITS: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyboardTextSegment {
+    Text(String),
+    Tab,
+    Return,
+}
+
+fn tokenize_keyboard_text_segments(text: &str) -> Vec<KeyboardTextSegment> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut buf_start = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\t' => {
+                if i > buf_start {
+                    out.push(KeyboardTextSegment::Text(text[buf_start..i].to_string()));
+                }
+                out.push(KeyboardTextSegment::Tab);
+                i += 1;
+                buf_start = i;
+            }
+            b'\r' => {
+                if i > buf_start {
+                    out.push(KeyboardTextSegment::Text(text[buf_start..i].to_string()));
+                }
+                out.push(KeyboardTextSegment::Return);
+                i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
+                buf_start = i;
+            }
+            b'\n' => {
+                if i > buf_start {
+                    out.push(KeyboardTextSegment::Text(text[buf_start..i].to_string()));
+                }
+                out.push(KeyboardTextSegment::Return);
+                i += 1;
+                buf_start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if buf_start < bytes.len() {
+        out.push(KeyboardTextSegment::Text(text[buf_start..].to_string()));
+    }
+    out
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn chunk_utf16_for_macos(text: &str, max_units: usize) -> Vec<Vec<u16>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_units.max(2);
+    let mut chunks: Vec<Vec<u16>> = Vec::new();
+    let mut current: Vec<u16> = Vec::new();
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let units = ch.encode_utf16(&mut buf);
+        if !current.is_empty() && current.len() + units.len() > limit {
+            chunks.push(current);
+            current = Vec::new();
+        }
+        current.extend_from_slice(units);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+#[cfg(all(windows, not(test)))]
+type WinFastInputSlot<'a> = &'a Arc<Mutex<Option<SessionBoundClient<WindowsFastInputClient>>>>;
+#[cfg(not(all(windows, not(test))))]
+type WinFastInputSlot<'a> = &'a Arc<Mutex<Option<()>>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirectInputOutcome {
+    Completed,
+    Fallback(String),
+    Fatal {
+        error: String,
+        timed_out: bool,
+        cancelled: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoordinateClickButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CoordinateClickArgs {
+    app: String,
+    x: f64,
+    y: f64,
+    button: CoordinateClickButton,
+    clicks: u32,
+    smooth: bool,
+}
+
+fn parse_fast_coordinate_click_args(tool: &str, args: &Map<String, Value>) -> Option<CoordinateClickArgs> {
+    if tool != "click" {
+        return None;
+    }
+    let smooth = match args.get("smooth") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return None,
+    };
+    if matches!(args.get("element_index"), Some(v) if !v.is_null()) {
+        return None;
+    }
+    let app = optional_nonempty_str(args, "app")?.to_string();
+    let x = args.get("x").and_then(|v| v.as_f64()).filter(|n| n.is_finite())?;
+    let y = args.get("y").and_then(|v| v.as_f64()).filter(|n| n.is_finite())?;
+    let raw_button = args.get("mouse_button").or_else(|| args.get("button"));
+    let button = match raw_button {
+        None => CoordinateClickButton::Left,
+        Some(v) => match v.as_str() {
+            Some("left") => CoordinateClickButton::Left,
+            Some("right") => CoordinateClickButton::Right,
+            Some("middle") => CoordinateClickButton::Middle,
+            _ => return None,
+        },
+    };
+    let raw_clicks = args.get("click_count").or_else(|| args.get("clicks"));
+    let clicks = match raw_clicks {
+        None => 1,
+        Some(v) => {
+            let n = v.as_f64().filter(|n| n.is_finite())?;
+            (n.round() as i64).clamp(1, 3) as u32
+        }
+    };
+    Some(CoordinateClickArgs {
+        app,
+        x,
+        y,
+        button,
+        clicks,
+        smooth,
+    })
+}
+
+fn should_use_direct_coordinate_click_for_platform(is_macos: bool, parsed: &CoordinateClickArgs) -> bool {
+    if is_macos {
+        !parsed.smooth
+    } else {
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct WindowBoundsEntry {
+    layer: i64,
+    pid: i64,
+    owner_name: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    alpha: f64,
+}
+
+fn app_name_matches_owner(owner_name: &str, app: &str) -> bool {
+    let owner = owner_name.trim();
+    let target = app.trim();
+    if owner.is_empty() || target.is_empty() {
+        return false;
+    }
+    if owner.eq_ignore_ascii_case(target) {
+        return true;
+    }
+    if let Some(stripped) = target.strip_suffix(".app").or_else(|| target.strip_suffix(".APP")) {
+        if !stripped.trim().is_empty() && owner.eq_ignore_ascii_case(stripped.trim()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_target_window_screen_point(
+    windows: &[WindowBoundsEntry],
+    app: &str,
+    rel_x: f64,
+    rel_y: f64,
+    bundle_pid: Option<i64>,
+) -> Result<(f64, f64), &'static str> {
+    if !rel_x.is_finite() || !rel_y.is_finite() {
+        return Err("invalid_click_coordinates");
+    }
+    let matched_idx = windows
+        .iter()
+        .position(|w| w.layer == 0 && w.width > 0.0 && w.height > 0.0 && app_name_matches_owner(&w.owner_name, app))
+        .or_else(|| {
+            bundle_pid.and_then(|pid| {
+                windows
+                    .iter()
+                    .position(|w| w.layer == 0 && w.width > 0.0 && w.height > 0.0 && w.pid == pid)
+            })
+        })
+        .ok_or("window_not_found")?;
+    let matched = &windows[matched_idx];
+    if rel_x < 0.0 || rel_y < 0.0 || rel_x > matched.width || rel_y > matched.height {
+        return Err("coords_out_of_window");
+    }
+    let screen_x = matched.x + rel_x;
+    let screen_y = matched.y + rel_y;
+    for front in &windows[..matched_idx] {
+        if front.layer < 0 || front.alpha <= 0.01 || front.width <= 0.0 || front.height <= 0.0 {
+            continue;
+        }
+        if screen_x >= front.x
+            && screen_x <= front.x + front.width
+            && screen_y >= front.y
+            && screen_y <= front.y + front.height
+        {
+            return Err("window_occluded");
+        }
+    }
+    Ok((screen_x, screen_y))
+}
+
+#[cfg(target_os = "macos")]
+mod macos_cgevent {
+    use std::ffi::c_void;
+
+    pub type CGEventRef = *mut c_void;
+    pub type CGEventSourceRef = *mut c_void;
+    pub type CGEventTapLocation = u32;
+    pub type CGEventFlags = u64;
+    pub type CGEventField = u32;
+    pub type CGEventType = u32;
+    pub type CGMouseButton = u32;
+    pub type CGWindowID = u32;
+    pub type CGWindowListOption = u32;
+    pub type CGKeyCode = u16;
+    pub type UniCharCount = std::os::raw::c_ulong;
+    pub type UniChar = u16;
+    pub type CGEventSourceStateID = i32;
+    pub type CFArrayRef = *const c_void;
+    pub type CFDictionaryRef = *const c_void;
+    pub type CFStringRef = *const c_void;
+    pub type CFNumberRef = *const c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CGPoint {
+        pub x: f64,
+        pub y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct CGSize {
+        pub width: f64,
+        pub height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct CGRect {
+        pub origin: CGPoint,
+        pub size: CGSize,
+    }
+
+    impl Default for CGPoint {
+        fn default() -> Self {
+            Self { x: 0.0, y: 0.0 }
+        }
+    }
+
+    pub const K_CG_EVENT_SOURCE_STATE_PRIVATE: CGEventSourceStateID = -1;
+    pub const K_CG_HID_EVENT_TAP: CGEventTapLocation = 0;
+    pub const K_CG_KEY_TAB: CGKeyCode = 48;
+    pub const K_CG_KEY_RETURN: CGKeyCode = 36;
+    pub const K_CG_MOUSE_EVENT_CLICK_STATE: CGEventField = 1;
+    pub const K_CG_EVENT_LEFT_MOUSE_DOWN: CGEventType = 1;
+    pub const K_CG_EVENT_LEFT_MOUSE_UP: CGEventType = 2;
+    pub const K_CG_EVENT_RIGHT_MOUSE_DOWN: CGEventType = 3;
+    pub const K_CG_EVENT_RIGHT_MOUSE_UP: CGEventType = 4;
+    pub const K_CG_EVENT_OTHER_MOUSE_DOWN: CGEventType = 25;
+    pub const K_CG_EVENT_OTHER_MOUSE_UP: CGEventType = 26;
+    pub const K_CG_MOUSE_BUTTON_LEFT: CGMouseButton = 0;
+    pub const K_CG_MOUSE_BUTTON_RIGHT: CGMouseButton = 1;
+    pub const K_CG_MOUSE_BUTTON_CENTER: CGMouseButton = 2;
+    pub const K_CG_NULL_WINDOW_ID: CGWindowID = 0;
+    pub const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: CGWindowListOption = 1 << 0;
+    pub const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: CGWindowListOption = 1 << 4;
+    pub const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
+    pub const K_CF_NUMBER_FLOAT64_TYPE: i32 = 6;
+    pub const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        pub fn AXIsProcessTrusted() -> u8;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        pub static kCGWindowLayer: CFStringRef;
+        pub static kCGWindowOwnerName: CFStringRef;
+        pub static kCGWindowOwnerPID: CFStringRef;
+        pub static kCGWindowBounds: CFStringRef;
+        pub static kCGWindowAlpha: CFStringRef;
+
+        pub fn CGPreflightPostEventAccess() -> bool;
+        pub fn CGEventSourceCreate(stateID: CGEventSourceStateID) -> CGEventSourceRef;
+        pub fn CGEventCreateKeyboardEvent(
+            source: CGEventSourceRef,
+            virtualKey: CGKeyCode,
+            keyDown: bool,
+        ) -> CGEventRef;
+        pub fn CGEventKeyboardSetUnicodeString(
+            event: CGEventRef,
+            stringLength: UniCharCount,
+            unicodeString: *const UniChar,
+        );
+        pub fn CGEventCreateMouseEvent(
+            source: CGEventSourceRef,
+            mouseType: CGEventType,
+            mouseCursorPosition: CGPoint,
+            mouseButton: CGMouseButton,
+        ) -> CGEventRef;
+        pub fn CGEventSetIntegerValueField(event: CGEventRef, field: CGEventField, value: i64);
+        pub fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
+        pub fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
+        pub fn CGWindowListCopyWindowInfo(
+            option: CGWindowListOption,
+            relativeToWindow: CGWindowID,
+        ) -> CFArrayRef;
+        pub fn CGRectMakeWithDictionaryRepresentation(
+            dict: CFDictionaryRef,
+            rect: *mut CGRect,
+        ) -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        pub fn CFRelease(cf: *const c_void);
+        pub fn CFArrayGetCount(theArray: CFArrayRef) -> isize;
+        pub fn CFArrayGetValueAtIndex(theArray: CFArrayRef, idx: isize) -> *const c_void;
+        pub fn CFDictionaryGetValue(theDict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        pub fn CFNumberGetValue(number: CFNumberRef, theType: i32, valuePtr: *mut c_void) -> bool;
+        pub fn CFStringGetLength(theString: CFStringRef) -> isize;
+        pub fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+        pub fn CFStringGetCString(
+            theString: CFStringRef,
+            buffer: *mut std::os::raw::c_char,
+            bufferSize: isize,
+            encoding: u32,
+        ) -> u8;
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct MacosCgSourceGuard(macos_cgevent::CGEventSourceRef);
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosCgSourceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                macos_cgevent::CFRelease(self.0.cast());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn post_macos_unicode_chunk(
+    source: macos_cgevent::CGEventSourceRef,
+    units: &[u16],
+) -> Result<(), String> {
+    unsafe {
+        let down = macos_cgevent::CGEventCreateKeyboardEvent(source, 0, true);
+        let up = macos_cgevent::CGEventCreateKeyboardEvent(source, 0, false);
+        if down.is_null() || up.is_null() {
+            if !down.is_null() {
+                macos_cgevent::CFRelease(down.cast());
+            }
+            if !up.is_null() {
+                macos_cgevent::CFRelease(up.cast());
+            }
+            return Err("macos_cgevent_create_failed".to_string());
+        }
+        macos_cgevent::CGEventKeyboardSetUnicodeString(
+            down,
+            units.len() as macos_cgevent::UniCharCount,
+            units.as_ptr(),
+        );
+        macos_cgevent::CGEventKeyboardSetUnicodeString(
+            up,
+            units.len() as macos_cgevent::UniCharCount,
+            units.as_ptr(),
+        );
+        macos_cgevent::CGEventSetFlags(down, 0);
+        macos_cgevent::CGEventSetFlags(up, 0);
+        macos_cgevent::CGEventPost(macos_cgevent::K_CG_HID_EVENT_TAP, down);
+        macos_cgevent::CGEventPost(macos_cgevent::K_CG_HID_EVENT_TAP, up);
+        macos_cgevent::CFRelease(down.cast());
+        macos_cgevent::CFRelease(up.cast());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn post_macos_keycode(
+    source: macos_cgevent::CGEventSourceRef,
+    keycode: macos_cgevent::CGKeyCode,
+) -> Result<(), String> {
+    unsafe {
+        let down = macos_cgevent::CGEventCreateKeyboardEvent(source, keycode, true);
+        let up = macos_cgevent::CGEventCreateKeyboardEvent(source, keycode, false);
+        if down.is_null() || up.is_null() {
+            if !down.is_null() {
+                macos_cgevent::CFRelease(down.cast());
+            }
+            if !up.is_null() {
+                macos_cgevent::CFRelease(up.cast());
+            }
+            return Err("macos_cgevent_create_failed".to_string());
+        }
+        macos_cgevent::CGEventSetFlags(down, 0);
+        macos_cgevent::CGEventSetFlags(up, 0);
+        macos_cgevent::CGEventPost(macos_cgevent::K_CG_HID_EVENT_TAP, down);
+        macos_cgevent::CGEventPost(macos_cgevent::K_CG_HID_EVENT_TAP, up);
+        macos_cgevent::CFRelease(down.cast());
+        macos_cgevent::CFRelease(up.cast());
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn execute_keyboard_segments_cancellable<Fu, Fk>(
+    text: &str,
+    deadline: Instant,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+    mut emit_unicode: Fu,
+    mut emit_keycode: Fk,
+) -> DirectInputOutcome
+where
+    Fu: FnMut(&[u16]) -> Result<(), String>,
+    Fk: FnMut(u16) -> Result<(), String>,
+{
+    let mut dispatched_any = false;
+    let check_stop = |dispatched: bool| -> Option<DirectInputOutcome> {
+        if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return Some(DirectInputOutcome::Fatal {
+                error: if dispatched {
+                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                } else {
+                    "authority_revoked".to_string()
+                },
+                timed_out: false,
+                cancelled: true,
+            });
+        }
+        if Instant::now() >= deadline {
+            return Some(DirectInputOutcome::Fatal {
+                error: if dispatched {
+                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                } else {
+                    "deadline_exceeded".to_string()
+                },
+                timed_out: true,
+                cancelled: false,
+            });
+        }
+        None
+    };
+
+    for seg in tokenize_keyboard_text_segments(text) {
+        match seg {
+            KeyboardTextSegment::Text(chunk) => {
+                for units in chunk_utf16_for_macos(&chunk, MACOS_CGEVENT_MAX_UNICODE_UNITS) {
+                    if units.is_empty() {
+                        continue;
+                    }
+                    if let Some(stop) = check_stop(dispatched_any) {
+                        return stop;
+                    }
+                    if let Err(err) = emit_unicode(&units) {
+                        return if dispatched_any {
+                            DirectInputOutcome::Fatal {
+                                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                                timed_out: false,
+                                cancelled: false,
+                            }
+                        } else {
+                            DirectInputOutcome::Fallback(err)
+                        };
+                    }
+                    dispatched_any = true;
+                }
+            }
+            KeyboardTextSegment::Tab => {
+                if let Some(stop) = check_stop(dispatched_any) {
+                    return stop;
+                }
+                if let Err(err) = emit_keycode(48) {
+                    return if dispatched_any {
+                        DirectInputOutcome::Fatal {
+                            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                            timed_out: false,
+                            cancelled: false,
+                        }
+                    } else {
+                        DirectInputOutcome::Fallback(err)
+                    };
+                }
+                dispatched_any = true;
+            }
+            KeyboardTextSegment::Return => {
+                if let Some(stop) = check_stop(dispatched_any) {
+                    return stop;
+                }
+                if let Err(err) = emit_keycode(36) {
+                    return if dispatched_any {
+                        DirectInputOutcome::Fatal {
+                            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                            timed_out: false,
+                            cancelled: false,
+                        }
+                    } else {
+                        DirectInputOutcome::Fallback(err)
+                    };
+                }
+                dispatched_any = true;
+            }
+        }
+    }
+    DirectInputOutcome::Completed
+}
+
+#[cfg(target_os = "macos")]
+fn macos_cgevent_type_text_cancellable(
+    text: &str,
+    deadline: Instant,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> DirectInputOutcome {
+    if text.is_empty() {
+        return DirectInputOutcome::Completed;
+    }
+    if unsafe { !macos_cgevent::CGPreflightPostEventAccess() || macos_cgevent::AXIsProcessTrusted() == 0 } {
+        return DirectInputOutcome::Fallback("macos_post_event_access_denied".to_string());
+    }
+    let source = MacosCgSourceGuard(unsafe {
+        macos_cgevent::CGEventSourceCreate(macos_cgevent::K_CG_EVENT_SOURCE_STATE_PRIVATE)
+    });
+    execute_keyboard_segments_cancellable(
+        text,
+        deadline,
+        cancel_flag,
+        |units| post_macos_unicode_chunk(source.0, units),
+        |kc| post_macos_keycode(source.0, kc),
+    )
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn cfstring_to_rust(cf_str: macos_cgevent::CFStringRef) -> Option<String> {
+    if cf_str.is_null() {
+        return None;
+    }
+    let len = macos_cgevent::CFStringGetLength(cf_str);
+    let max_size =
+        macos_cgevent::CFStringGetMaximumSizeForEncoding(len, macos_cgevent::K_CF_STRING_ENCODING_UTF8);
+    if max_size < 0 || max_size > 16 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; (max_size as usize) + 1];
+    if macos_cgevent::CFStringGetCString(
+        cf_str,
+        buf.as_mut_ptr().cast(),
+        buf.len() as isize,
+        macos_cgevent::K_CF_STRING_ENCODING_UTF8,
+    ) != 0
+    {
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8(buf[..nul].to_vec()).ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_on_screen_windows() -> Result<Vec<WindowBoundsEntry>, String> {
+    let arr = unsafe {
+        macos_cgevent::CGWindowListCopyWindowInfo(
+            macos_cgevent::K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY
+                | macos_cgevent::K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            macos_cgevent::K_CG_NULL_WINDOW_ID,
+        )
+    };
+    if arr.is_null() {
+        return Err("macos_window_list_unavailable".to_string());
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let count = macos_cgevent::CFArrayGetCount(arr);
+        for idx in 0..count {
+            let dict = macos_cgevent::CFArrayGetValueAtIndex(arr, idx) as macos_cgevent::CFDictionaryRef;
+            if dict.is_null() {
+                continue;
+            }
+            let layer_ref =
+                macos_cgevent::CFDictionaryGetValue(dict, macos_cgevent::kCGWindowLayer.cast())
+                    as macos_cgevent::CFNumberRef;
+            let mut layer: i64 = -1;
+            if layer_ref.is_null()
+                || !macos_cgevent::CFNumberGetValue(
+                    layer_ref,
+                    macos_cgevent::K_CF_NUMBER_SINT64_TYPE,
+                    (&mut layer as *mut i64).cast(),
+                )
+            {
+                continue;
+            }
+            let pid_ref =
+                macos_cgevent::CFDictionaryGetValue(dict, macos_cgevent::kCGWindowOwnerPID.cast())
+                    as macos_cgevent::CFNumberRef;
+            let mut pid: i64 = 0;
+            if !pid_ref.is_null() {
+                let _ = macos_cgevent::CFNumberGetValue(
+                    pid_ref,
+                    macos_cgevent::K_CF_NUMBER_SINT64_TYPE,
+                    (&mut pid as *mut i64).cast(),
+                );
+            }
+            let alpha_ref =
+                macos_cgevent::CFDictionaryGetValue(dict, macos_cgevent::kCGWindowAlpha.cast())
+                    as macos_cgevent::CFNumberRef;
+            let mut alpha: f64 = 1.0;
+            if !alpha_ref.is_null() {
+                let _ = macos_cgevent::CFNumberGetValue(
+                    alpha_ref,
+                    macos_cgevent::K_CF_NUMBER_FLOAT64_TYPE,
+                    (&mut alpha as *mut f64).cast(),
+                );
+            }
+            let owner_ref =
+                macos_cgevent::CFDictionaryGetValue(dict, macos_cgevent::kCGWindowOwnerName.cast())
+                    as macos_cgevent::CFStringRef;
+            let owner_name = cfstring_to_rust(owner_ref).unwrap_or_default();
+            let bounds_ref =
+                macos_cgevent::CFDictionaryGetValue(dict, macos_cgevent::kCGWindowBounds.cast())
+                    as macos_cgevent::CFDictionaryRef;
+            let mut rect = macos_cgevent::CGRect::default();
+            if bounds_ref.is_null()
+                || !macos_cgevent::CGRectMakeWithDictionaryRepresentation(bounds_ref, &mut rect)
+            {
+                continue;
+            }
+            out.push(WindowBoundsEntry {
+                layer,
+                pid,
+                owner_name,
+                x: rect.origin.x,
+                y: rect.origin.y,
+                width: rect.size.width,
+                height: rect.size.height,
+                alpha,
+            });
+        }
+        macos_cgevent::CFRelease(arr);
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_bundle_pid(bundle_id: &str) -> Option<i64> {
+    if !bundle_id.contains('.') || bundle_id.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let find_out = std::process::Command::new(MACOS_LSAPPINFO_PATH)
+        .args(["find", &format!("bundleID={bundle_id}")])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !find_out.status.success() {
+        return None;
+    }
+    let asn = String::from_utf8_lossy(&find_out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_string();
+    if asn.is_empty() {
+        return None;
+    }
+    let info_out = std::process::Command::new(MACOS_LSAPPINFO_PATH)
+        .args(["info", "-only", "pid", &asn])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !info_out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&info_out.stdout);
+    for line in text.lines() {
+        if let Some((_, rest)) = line.split_once("pid=") {
+            if let Ok(pid) = rest.trim().trim_matches('"').parse::<i64>() {
+                if pid > 0 {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_cgevent_click_cancellable(
+    args: &CoordinateClickArgs,
+    deadline: Instant,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> DirectInputOutcome {
+    if unsafe { !macos_cgevent::CGPreflightPostEventAccess() || macos_cgevent::AXIsProcessTrusted() == 0 } {
+        return DirectInputOutcome::Fallback("macos_post_event_access_denied".to_string());
+    }
+    if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+        return DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        };
+    }
+    if Instant::now() >= deadline {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    let windows = match query_macos_on_screen_windows() {
+        Ok(w) => w,
+        Err(e) => return DirectInputOutcome::Fallback(e),
+    };
+    let direct_match = resolve_target_window_screen_point(&windows, &args.app, args.x, args.y, None);
+    let (screen_x, screen_y) = match direct_match {
+        Ok(pt) => pt,
+        Err("window_not_found") => {
+            let pid = resolve_macos_bundle_pid(&args.app);
+            match resolve_target_window_screen_point(&windows, &args.app, args.x, args.y, pid) {
+                Ok(pt) => pt,
+                Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+            }
+        }
+        Err(other) => return DirectInputOutcome::Fallback(other.to_string()),
+    };
+
+    let (down_type, up_type, cg_button) = match args.button {
+        CoordinateClickButton::Left => (
+            macos_cgevent::K_CG_EVENT_LEFT_MOUSE_DOWN,
+            macos_cgevent::K_CG_EVENT_LEFT_MOUSE_UP,
+            macos_cgevent::K_CG_MOUSE_BUTTON_LEFT,
+        ),
+        CoordinateClickButton::Right => (
+            macos_cgevent::K_CG_EVENT_RIGHT_MOUSE_DOWN,
+            macos_cgevent::K_CG_EVENT_RIGHT_MOUSE_UP,
+            macos_cgevent::K_CG_MOUSE_BUTTON_RIGHT,
+        ),
+        CoordinateClickButton::Middle => (
+            macos_cgevent::K_CG_EVENT_OTHER_MOUSE_DOWN,
+            macos_cgevent::K_CG_EVENT_OTHER_MOUSE_UP,
+            macos_cgevent::K_CG_MOUSE_BUTTON_CENTER,
+        ),
+    };
+    let point = macos_cgevent::CGPoint {
+        x: screen_x,
+        y: screen_y,
+    };
+    let source = MacosCgSourceGuard(unsafe {
+        macos_cgevent::CGEventSourceCreate(macos_cgevent::K_CG_EVENT_SOURCE_STATE_PRIVATE)
+    });
+    let mut dispatched_any = false;
+    for click_state in 1..=args.clicks {
+        if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return DirectInputOutcome::Fatal {
+                error: if dispatched_any {
+                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                } else {
+                    "authority_revoked".to_string()
+                },
+                timed_out: false,
+                cancelled: true,
+            };
+        }
+        if Instant::now() >= deadline {
+            return DirectInputOutcome::Fatal {
+                error: if dispatched_any {
+                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                } else {
+                    "deadline_exceeded".to_string()
+                },
+                timed_out: true,
+                cancelled: false,
+            };
+        }
+        unsafe {
+            let down = macos_cgevent::CGEventCreateMouseEvent(
+                source.0,
+                down_type,
+                point,
+                cg_button,
+            );
+            let up = macos_cgevent::CGEventCreateMouseEvent(
+                source.0,
+                up_type,
+                point,
+                cg_button,
+            );
+            if down.is_null() || up.is_null() {
+                if !down.is_null() {
+                    macos_cgevent::CFRelease(down.cast());
+                }
+                if !up.is_null() {
+                    macos_cgevent::CFRelease(up.cast());
+                }
+                return if dispatched_any {
+                    DirectInputOutcome::Fatal {
+                        error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                        timed_out: false,
+                        cancelled: false,
+                    }
+                } else {
+                    DirectInputOutcome::Fallback("macos_cgevent_mouse_create_failed".to_string())
+                };
+            }
+            macos_cgevent::CGEventSetFlags(down, 0);
+            macos_cgevent::CGEventSetFlags(up, 0);
+            macos_cgevent::CGEventSetIntegerValueField(
+                down,
+                macos_cgevent::K_CG_MOUSE_EVENT_CLICK_STATE,
+                click_state as i64,
+            );
+            macos_cgevent::CGEventSetIntegerValueField(
+                up,
+                macos_cgevent::K_CG_MOUSE_EVENT_CLICK_STATE,
+                click_state as i64,
+            );
+            macos_cgevent::CGEventPost(macos_cgevent::K_CG_HID_EVENT_TAP, down);
+            macos_cgevent::CGEventPost(macos_cgevent::K_CG_HID_EVENT_TAP, up);
+            dispatched_any = true;
+            macos_cgevent::CFRelease(down.cast());
+            macos_cgevent::CFRelease(up.cast());
+        }
+    }
+    DirectInputOutcome::Completed
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_macos_cgevent_click_cli() -> i32 {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    if std::io::stdin().read_to_end(&mut bytes).is_err() {
+        eprintln!("macos_cgevent_stdin_read_failed");
+        return 2;
+    }
+    let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
+        eprintln!("macos_cgevent_invalid_click_json");
+        return 2;
+    };
+    let Some(obj) = raw.as_object() else {
+        eprintln!("macos_cgevent_invalid_click_json");
+        return 2;
+    };
+    let timeout_ms = obj
+        .get("timeoutMs")
+        .and_then(|v| v.as_u64())
+        .filter(|&m| m > 0)
+        .unwrap_or(30_000);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let Some(parsed) = parse_fast_coordinate_click_args("click", obj) else {
+        eprintln!("macos_cgevent_invalid_click_args");
+        return 2;
+    };
+    let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+    match macos_cgevent_click_cancellable(&parsed, deadline, &cancel_flag) {
+        DirectInputOutcome::Completed => 0,
+        DirectInputOutcome::Fallback(code) => {
+            eprintln!("{code}");
+            4
+        }
+        DirectInputOutcome::Fatal { error, timed_out, .. } => {
+            eprintln!("{error}");
+            if error == DIRECT_INPUT_PARTIAL_DELIVERY_ERROR {
+                5
+            } else if timed_out {
+                6
+            } else {
+                3
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_macos_cgevent_type_text_cli() -> i32 {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    if std::io::stdin().read_to_end(&mut bytes).is_err() {
+        eprintln!("macos_cgevent_stdin_read_failed");
+        return 2;
+    }
+    let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
+        eprintln!("macos_cgevent_invalid_type_json");
+        return 2;
+    };
+    let Some(obj) = raw.as_object() else {
+        eprintln!("macos_cgevent_invalid_type_json");
+        return 2;
+    };
+    let Some(text) = obj.get("text").and_then(|v| v.as_str()) else {
+        eprintln!("macos_cgevent_missing_text");
+        return 2;
+    };
+    let timeout_ms = obj
+        .get("timeoutMs")
+        .and_then(|v| v.as_u64())
+        .filter(|&m| m > 0)
+        .unwrap_or(30_000);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+    match macos_cgevent_type_text_cancellable(text, deadline, &cancel_flag) {
+        DirectInputOutcome::Completed => 0,
+        DirectInputOutcome::Fallback(code) => {
+            eprintln!("{code}");
+            4
+        }
+        DirectInputOutcome::Fatal { error, timed_out, .. } => {
+            eprintln!("{error}");
+            if error == DIRECT_INPUT_PARTIAL_DELIVERY_ERROR {
+                5
+            } else if timed_out {
+                6
+            } else {
+                3
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+async fn run_macos_cgevent_internal_via_aqua(
+    flag: &str,
+    stdin_bytes: &[u8],
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    use crate::remote_desktop::ipc::{MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH};
+    use std::os::unix::fs::MetadataExt;
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        };
+    }
+    if remaining_until(deadline).is_zero() {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    let aqua = match resolve_macos_execution_identity().await {
+        Ok(MacosExecutionIdentity::RootAqua(aqua)) => aqua,
+        Ok(MacosExecutionIdentity::NonRootCurrentUser) => {
+            return DirectInputOutcome::Fallback("macos_cgevent_unexpected_identity".to_string());
+        }
+        Err(code) => return DirectInputOutcome::Fallback(code.to_string()),
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return DirectInputOutcome::Fallback("macos_cgevent_current_exe_failed".to_string());
+    };
+    let Ok(canon_exe) = std::fs::canonicalize(&exe) else {
+        return DirectInputOutcome::Fallback("macos_cgevent_exe_unreadable".to_string());
+    };
+    let gid = unsafe {
+        let pwd = libc::getpwuid(aqua.uid as libc::uid_t);
+        if pwd.is_null() {
+            return DirectInputOutcome::Fallback("macos_cgevent_aqua_gid_missing".to_string());
+        }
+        (*pwd).pw_gid as u32
+    };
+    if !is_path_executable_by_unix_user_with(&canon_exe, aqua.uid, gid, |p| {
+        std::fs::metadata(p)
+            .ok()
+            .map(|m| (m.is_dir(), m.is_file(), m.mode(), m.uid(), m.gid()))
+    }) {
+        return DirectInputOutcome::Fallback("macos_cgevent_exe_inaccessible_by_aqua".to_string());
+    }
+    let mut cmd = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH);
+    cmd.args([
+        "asuser",
+        &aqua.uid.to_string(),
+        MACOS_SUDO_PATH,
+        "-u",
+        &aqua.name,
+        "-H",
+        &canon_exe.to_string_lossy(),
+        flag,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return DirectInputOutcome::Fallback("macos_cgevent_spawn_failed".to_string());
+    };
+    let mut stdin_dispatched = false;
+    if let Some(mut stdin) = child.stdin.take() {
+        let write_res = tokio::select! {
+            _ = wait_cancel_changed(cancel_rx) => {
+                let _ = child.kill().await;
+                return DirectInputOutcome::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                    cancelled: true,
+                };
+            }
+            res = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                async {
+                    stdin.write_all(stdin_bytes).await?;
+                    stdin.shutdown().await
+                },
+            ) => res,
+        };
+        match write_res {
+            Ok(Ok(())) => {
+                stdin_dispatched = true;
+            }
+            Ok(Err(_)) => {
+                let _ = child.kill().await;
+                return DirectInputOutcome::Fallback("macos_cgevent_stdin_write_failed".to_string());
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                return DirectInputOutcome::Fatal {
+                    error: "deadline_exceeded".to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                };
+            }
+        }
+    }
+    let mut stderr = child.stderr.take();
+    let status = tokio::select! {
+        _ = wait_cancel_changed(cancel_rx) => {
+            let _ = child.kill().await;
+            return DirectInputOutcome::Fatal {
+                error: if stdin_dispatched {
+                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                } else {
+                    "authority_revoked".to_string()
+                },
+                timed_out: false,
+                cancelled: true,
+            };
+        }
+        res = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            child.wait(),
+        ) => match res {
+            Ok(Ok(st)) => st,
+            Ok(Err(_)) => return DirectInputOutcome::Fatal {
+                error: if stdin_dispatched {
+                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                } else {
+                    "macos_cgevent_wait_failed".to_string()
+                },
+                timed_out: false,
+                cancelled: false,
+            },
+            Err(_) => {
+                let _ = child.kill().await;
+                return DirectInputOutcome::Fatal {
+                    error: if stdin_dispatched {
+                        DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                    } else {
+                        "deadline_exceeded".to_string()
+                    },
+                    timed_out: true,
+                    cancelled: false,
+                };
+            }
+        }
+    };
+    if status.success() {
+        return DirectInputOutcome::Completed;
+    }
+    let code_num = status.code().unwrap_or(3);
+    if code_num == 5 {
+        return DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out: false,
+            cancelled: false,
+        };
+    }
+    if code_num == 6 {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    let mut stderr_buf = Vec::new();
+    if let Some(ref mut err_pipe) = stderr {
+        use tokio::io::AsyncReadExt;
+        let _ = err_pipe.take(512).read_to_end(&mut stderr_buf).await;
+    }
+    let tag = String::from_utf8_lossy(&stderr_buf)
+        .lines()
+        .next()
+        .unwrap_or("macos_cgevent_failed")
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+        .take(64)
+        .collect::<String>();
+    let safe_tag = if tag.is_empty() {
+        "macos_cgevent_failed".to_string()
+    } else {
+        tag
+    };
+    if code_num == 2 || code_num == 4 {
+        DirectInputOutcome::Fallback(safe_tag)
+    } else {
+        DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out: false,
+            cancelled: false,
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+async fn run_direct_macos_type_text(
+    text: &str,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    if unsafe { libc::geteuid() } != 0 {
+        if remaining_until(deadline).is_zero() {
+            return DirectInputOutcome::Fatal {
+                error: "deadline_exceeded".to_string(),
+                timed_out: true,
+                cancelled: false,
+            };
+        }
+        let text_owned = text.to_string();
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel_flag);
+        let mut join = tokio::task::spawn_blocking(move || {
+            macos_cgevent_type_text_cancellable(&text_owned, deadline, &thread_cancel)
+        });
+        return tokio::select! {
+            _ = wait_cancel_changed(cancel_rx) => {
+                cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                match tokio::time::timeout(Duration::from_millis(150), &mut join).await {
+                    Ok(Ok(outcome @ DirectInputOutcome::Fatal { .. })) => outcome,
+                    _ => DirectInputOutcome::Fatal {
+                        error: "authority_revoked".to_string(),
+                        timed_out: false,
+                        cancelled: true,
+                    },
+                }
+            }
+            res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), &mut join) => match res {
+                Ok(Ok(inner)) => inner,
+                Ok(Err(_)) => DirectInputOutcome::Fallback("macos_cgevent_worker_panicked".to_string()),
+                Err(_) => {
+                    cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                    match tokio::time::timeout(Duration::from_millis(150), &mut join).await {
+                        Ok(Ok(outcome @ DirectInputOutcome::Fatal { .. })) => outcome,
+                        _ => DirectInputOutcome::Fatal {
+                            error: "deadline_exceeded".to_string(),
+                            timed_out: true,
+                            cancelled: false,
+                        },
+                    }
+                }
+            }
+        };
+    }
+    let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
+    let Ok(payload) = serde_json::to_vec(&json!({ "text": text, "timeoutMs": rem_ms })) else {
+        return DirectInputOutcome::Fallback("macos_cgevent_serialize_failed".to_string());
+    };
+    run_macos_cgevent_internal_via_aqua(
+        INTERNAL_MACOS_TYPE_TEXT_FLAG,
+        &payload,
+        deadline,
+        cancel_rx,
+    )
+    .await
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+async fn run_direct_macos_click(
+    args: &CoordinateClickArgs,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    if unsafe { libc::geteuid() } != 0 {
+        if remaining_until(deadline).is_zero() {
+            return DirectInputOutcome::Fatal {
+                error: "deadline_exceeded".to_string(),
+                timed_out: true,
+                cancelled: false,
+            };
+        }
+        let args_owned = args.clone();
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel_flag);
+        let mut join = tokio::task::spawn_blocking(move || {
+            macos_cgevent_click_cancellable(&args_owned, deadline, &thread_cancel)
+        });
+        return tokio::select! {
+            _ = wait_cancel_changed(cancel_rx) => {
+                cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                match tokio::time::timeout(Duration::from_millis(150), &mut join).await {
+                    Ok(Ok(outcome @ DirectInputOutcome::Fatal { .. })) => outcome,
+                    _ => DirectInputOutcome::Fatal {
+                        error: "authority_revoked".to_string(),
+                        timed_out: false,
+                        cancelled: true,
+                    },
+                }
+            }
+            res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), &mut join) => match res {
+                Ok(Ok(inner)) => inner,
+                Ok(Err(_)) => DirectInputOutcome::Fallback("macos_cgevent_worker_panicked".to_string()),
+                Err(_) => {
+                    cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                    match tokio::time::timeout(Duration::from_millis(150), &mut join).await {
+                        Ok(Ok(outcome @ DirectInputOutcome::Fatal { .. })) => outcome,
+                        _ => DirectInputOutcome::Fatal {
+                            error: "deadline_exceeded".to_string(),
+                            timed_out: true,
+                            cancelled: false,
+                        },
+                    }
+                }
+            }
+        };
+    }
+    let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
+    let Ok(payload) = serde_json::to_vec(&json!({
+        "app": args.app,
+        "x": args.x,
+        "y": args.y,
+        "button": match args.button {
+            CoordinateClickButton::Left => "left",
+            CoordinateClickButton::Right => "right",
+            CoordinateClickButton::Middle => "middle",
+        },
+        "clicks": args.clicks,
+        "smooth": args.smooth,
+        "timeoutMs": rem_ms,
+    })) else {
+        return DirectInputOutcome::Fallback("macos_cgevent_click_serialize_failed".to_string());
+    };
+    run_macos_cgevent_internal_via_aqua(INTERNAL_MACOS_CLICK_FLAG, &payload, deadline, cancel_rx)
+        .await
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn build_windows_sendinput_ps_script() -> &'static str {
+    r#"$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$src = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+public static class ImcodesWinFastInput {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)] public struct HARDWAREINPUT { public uint uMsg; public ushort wParamL; public ushort wParamH; }
+  [StructLayout(LayoutKind.Explicit)] public struct InputUnion { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public HARDWAREINPUT hi; }
+  [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public InputUnion u; }
+  [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int awareness);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT Point);
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, [In] INPUT[] pInputs, int cbSize);
+  const uint GA_ROOT = 2;
+  const uint INPUT_MOUSE = 0;
+  const uint INPUT_KEYBOARD = 1;
+  const uint KEYEVENTF_KEYUP = 0x0002;
+  const uint KEYEVENTF_UNICODE = 0x0004;
+  const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+  const uint MOUSEEVENTF_LEFTUP = 0x0004;
+  const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+  const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+  const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+  const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+  const ushort VK_TAB = 0x09;
+  const ushort VK_RETURN = 0x0D;
+  public class FastResult {
+    public bool ok;
+    public string code;
+    public bool partial;
+    public bool timedOut;
+  }
+  static FastResult MakeErr(string code, bool partial, bool timedOut) {
+    return new FastResult { ok = false, code = code ?? "", partial = partial, timedOut = timedOut };
+  }
+  static FastResult CheckBudget(Stopwatch sw, int timeoutMs, bool dispatchedAny) {
+    if (timeoutMs > 0 && sw.ElapsedMilliseconds >= timeoutMs) {
+      return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : "windows_not_dispatched:deadline_exceeded", dispatchedAny, true);
+    }
+    return null;
+  }
+  static FastResult Flush(List<INPUT> list, Stopwatch sw, int timeoutMs, ref bool dispatchedAny) {
+    if (list.Count == 0) return null;
+    FastResult b = CheckBudget(sw, timeoutMs, dispatchedAny);
+    if (b != null) return b;
+    INPUT[] arr = list.ToArray();
+    uint sent = SendInput((uint)arr.Length, arr, Marshal.SizeOf(typeof(INPUT)));
+    if (sent > 0) dispatchedAny = true;
+    if (sent != arr.Length) {
+      int err = Marshal.GetLastWin32Error();
+      return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:sendinput_" + err), dispatchedAny, false);
+    }
+    list.Clear();
+    return null;
+  }
+  static FastResult AddVk(List<INPUT> list, ushort vk, Stopwatch sw, int timeoutMs, ref bool dispatchedAny) {
+    list.Add(new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = vk, wScan = 0, dwFlags = 0 } } });
+    list.Add(new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = vk, wScan = 0, dwFlags = KEYEVENTF_KEYUP } } });
+    if (list.Count >= 128) return Flush(list, sw, timeoutMs, ref dispatchedAny);
+    return null;
+  }
+  static FastResult AddUnicode(List<INPUT> list, ushort unit, Stopwatch sw, int timeoutMs, ref bool dispatchedAny) {
+    list.Add(new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = unit, dwFlags = KEYEVENTF_UNICODE } } });
+    list.Add(new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = unit, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } });
+    if (list.Count >= 128) return Flush(list, sw, timeoutMs, ref dispatchedAny);
+    return null;
+  }
+  public static FastResult TypeText(string text, int timeoutMs) {
+    if (string.IsNullOrEmpty(text)) return new FastResult { ok = true, code = "", partial = false, timedOut = false };
+    Stopwatch sw = Stopwatch.StartNew();
+    bool dispatchedAny = false;
+    var events = new List<INPUT>(128);
+    for (int i = 0; i < text.Length; i++) {
+      FastResult b = CheckBudget(sw, timeoutMs, dispatchedAny);
+      if (b != null) return b;
+      char ch = text[i];
+      FastResult stepErr = null;
+      if (ch == '\r') {
+        stepErr = AddVk(events, VK_RETURN, sw, timeoutMs, ref dispatchedAny);
+        if (stepErr == null) stepErr = Flush(events, sw, timeoutMs, ref dispatchedAny);
+        if (i + 1 < text.Length && text[i + 1] == '\n') i++;
+      } else if (ch == '\n') {
+        stepErr = AddVk(events, VK_RETURN, sw, timeoutMs, ref dispatchedAny);
+        if (stepErr == null) stepErr = Flush(events, sw, timeoutMs, ref dispatchedAny);
+      } else if (ch == '\t') {
+        stepErr = AddVk(events, VK_TAB, sw, timeoutMs, ref dispatchedAny);
+        if (stepErr == null) stepErr = Flush(events, sw, timeoutMs, ref dispatchedAny);
+      } else {
+        stepErr = AddUnicode(events, (ushort)ch, sw, timeoutMs, ref dispatchedAny);
+      }
+      if (stepErr != null) return stepErr;
+    }
+    FastResult tail = Flush(events, sw, timeoutMs, ref dispatchedAny);
+    if (tail != null) return tail;
+    return new FastResult { ok = true, code = "", partial = false, timedOut = false };
+  }
+  public static bool VerifyHitTarget(IntPtr targetHwnd, int screenX, int screenY) {
+    if (!IsWindowVisible(targetHwnd) || IsIconic(targetHwnd)) return false;
+    IntPtr hit = WindowFromPoint(new POINT { X = screenX, Y = screenY });
+    if (hit == IntPtr.Zero) return false;
+    IntPtr root = GetAncestor(hit, GA_ROOT);
+    return hit == targetHwnd || root == targetHwnd;
+  }
+  public static FastResult ClickCoordinate(IntPtr targetHwnd, double relX, double relY, string button, int clickCount, bool smooth, int timeoutMs) {
+    Stopwatch sw = Stopwatch.StartNew();
+    bool dispatchedAny = false;
+    FastResult b0 = CheckBudget(sw, timeoutMs, dispatchedAny);
+    if (b0 != null) return b0;
+    if (!IsWindowVisible(targetHwnd) || IsIconic(targetHwnd)) {
+      return MakeErr("windows_not_dispatched:window_not_visible", false, false);
+    }
+    RECT r;
+    if (!GetWindowRect(targetHwnd, out r)) {
+      return MakeErr("windows_not_dispatched:get_window_rect_failed", false, false);
+    }
+    int width = r.Right - r.Left;
+    int height = r.Bottom - r.Top;
+    if (width <= 0 || height <= 0 || relX < 0 || relY < 0 || relX > width || relY > height) {
+      return MakeErr("windows_not_dispatched:coords_out_of_window", false, false);
+    }
+    int screenX = r.Left + (int)Math.Round(relX);
+    int screenY = r.Top + (int)Math.Round(relY);
+    if (!SetForegroundWindow(targetHwnd)) {
+      IntPtr fg = GetForegroundWindow();
+      IntPtr fgRoot = fg != IntPtr.Zero ? GetAncestor(fg, GA_ROOT) : IntPtr.Zero;
+      if (fg != targetHwnd && fgRoot != targetHwnd) {
+        return MakeErr("windows_not_dispatched:set_foreground_failed", false, false);
+      }
+    }
+    Thread.Sleep(15);
+    FastResult b1 = CheckBudget(sw, timeoutMs, dispatchedAny);
+    if (b1 != null) return b1;
+    if (!VerifyHitTarget(targetHwnd, screenX, screenY)) {
+      return MakeErr("windows_not_dispatched:window_occluded", false, false);
+    }
+    if (smooth) {
+      POINT cur;
+      if (GetCursorPos(out cur)) {
+        int steps = 12;
+        int availMs = timeoutMs > 0 ? Math.Max(0, timeoutMs - (int)sw.ElapsedMilliseconds - 30) : 160;
+        int totalGlideMs = Math.Min(160, availMs);
+        int stepDelay = steps > 0 ? Math.Max(1, totalGlideMs / steps) : 0;
+        if (totalGlideMs >= steps) {
+          for (int s = 1; s < steps; s++) {
+            FastResult bg = CheckBudget(sw, timeoutMs, dispatchedAny);
+            if (bg != null) return bg;
+            int gx = cur.X + (int)Math.Round((screenX - cur.X) * ((double)s / steps));
+            int gy = cur.Y + (int)Math.Round((screenY - cur.Y) * ((double)s / steps));
+            SetCursorPos(gx, gy);
+            Thread.Sleep(stepDelay);
+          }
+        }
+      }
+    }
+    FastResult b2 = CheckBudget(sw, timeoutMs, dispatchedAny);
+    if (b2 != null) return b2;
+    if (!SetCursorPos(screenX, screenY)) {
+      return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
+    }
+    if (!VerifyHitTarget(targetHwnd, screenX, screenY)) {
+      return MakeErr("windows_not_dispatched:window_occluded", false, false);
+    }
+    uint downFlag = MOUSEEVENTF_LEFTDOWN;
+    uint upFlag = MOUSEEVENTF_LEFTUP;
+    if (button == "right") { downFlag = MOUSEEVENTF_RIGHTDOWN; upFlag = MOUSEEVENTF_RIGHTUP; }
+    else if (button == "middle") { downFlag = MOUSEEVENTF_MIDDLEDOWN; upFlag = MOUSEEVENTF_MIDDLEUP; }
+    int count = Math.Min(Math.Max(clickCount, 1), 3);
+    int cb = Marshal.SizeOf(typeof(INPUT));
+    for (int i = 0; i < count; i++) {
+      FastResult bi = CheckBudget(sw, timeoutMs, dispatchedAny);
+      if (bi != null) return bi;
+      INPUT[] pair = new INPUT[2];
+      pair[0] = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } };
+      pair[1] = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } };
+      uint sent = SendInput(2, pair, cb);
+      if (sent > 0) dispatchedAny = true;
+      if (sent != 2) {
+        int err = Marshal.GetLastWin32Error();
+        return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:mouse_sendinput_" + err), dispatchedAny, false);
+      }
+    }
+    return new FastResult { ok = true, code = "", partial = false, timedOut = false };
+  }
+}
+'@
+Add-Type -TypeDefinition $src
+try { [void][ImcodesWinFastInput]::SetProcessDpiAwareness(2) } catch {}
+[Console]::Out.WriteLine('{"ready":true}')
+while (($line = [Console]::In.ReadLine()) -ne $null) {
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  $payload = $null
+  try {
+    $payload = $line | ConvertFrom-Json
+    $id = [int]$payload.id
+    $reqTimeoutMs = if ($null -ne $payload.timeoutMs) { [int]$payload.timeoutMs } else { 0 }
+    if ([string]$payload.action -eq 'typeText') {
+      $bytes = [Convert]::FromBase64String([string]$payload.textB64)
+      $decoded = [System.Text.Encoding]::UTF8.GetString($bytes)
+      $res = [ImcodesWinFastInput]::TypeText($decoded, $reqTimeoutMs)
+      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+      continue
+    }
+    $app = [string]$payload.app
+    $processName = [System.IO.Path]::GetFileNameWithoutExtension($app)
+    $windows = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
+    $p = $windows | Where-Object { $_.ProcessName -ieq $processName } | Select-Object -First 1
+    if ($null -eq $p) { $p = $windows | Where-Object { $_.MainWindowTitle -like "*$app*" } | Select-Object -First 1 }
+    if ($null -eq $p) {
+      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+      continue
+    }
+    $smooth = [bool]($payload.smooth -eq $true)
+    $res = [ImcodesWinFastInput]::ClickCoordinate($p.MainWindowHandle, [double]$payload.x, [double]$payload.y, [string]$payload.button, [int]$payload.clickCount, $smooth, $reqTimeoutMs)
+    [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+  } catch {
+    $ex = $_.Exception
+    while ($null -ne $ex.InnerException) { $ex = $ex.InnerException }
+    $msg = [string]$ex.Message
+    $isPartial = ($msg -eq 'direct_input_partial_delivery') -or ($msg -like '*direct_input_partial_delivery*')
+    $isTimedOut = ($msg -like '*deadline_exceeded*')
+    $code = if ($isPartial) { 'direct_input_partial_delivery' } elseif ($isTimedOut) { 'windows_not_dispatched:deadline_exceeded' } elseif (-not [string]::IsNullOrWhiteSpace($msg)) { $msg } else { 'windows_fast_input_exception' }
+    $outId = if ($null -ne $payload -and $null -ne $payload.id) { [int]$payload.id } else { -1 }
+    [Console]::Out.WriteLine(([pscustomobject]@{ id = $outId; ok = $false; code = $code; partial = $isPartial; timedOut = $isTimedOut } | ConvertTo-Json -Compress))
+  }
+}
+"#
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn encode_powershell_encoded_command(script: &str) -> String {
+    let mut utf16_bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    BASE64_STANDARD.encode(&utf16_bytes)
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const WINDOWS_FAST_INPUT_BOOTSTRAP_PS: &str = "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$b=[Console]::In.ReadLine();if([string]::IsNullOrWhiteSpace($b)){exit 1};&([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))))";
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn build_windows_fast_input_command_args() -> Vec<String> {
+    vec![
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-EncodedCommand".to_string(),
+        encode_powershell_encoded_command(WINDOWS_FAST_INPUT_BOOTSTRAP_PS),
+    ]
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn build_windows_fast_input_bootstrap_line(script: &str) -> String {
+    let mut line = BASE64_STANDARD.encode(script.as_bytes());
+    line.push('\n');
+    line
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+async fn bootstrap_windows_fast_input_io<W, R>(
+    stdin: &mut W,
+    stdout: &mut R,
+    script: &str,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<(), DirectInputOutcome>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let bootstrap_line = build_windows_fast_input_bootstrap_line(script);
+    let write_res = tokio::select! {
+        _ = wait_cancel_changed(cancel_rx) => {
+            return Err(DirectInputOutcome::Fatal {
+                error: "authority_revoked".to_string(),
+                timed_out: false,
+                cancelled: true,
+            });
+        }
+        res = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            async {
+                stdin.write_all(bootstrap_line.as_bytes()).await?;
+                stdin.flush().await
+            },
+        ) => res,
+    };
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            return Err(DirectInputOutcome::Fallback(
+                "windows_fast_input_bootstrap_write_failed".to_string(),
+            ));
+        }
+        Err(_) => {
+            return Err(DirectInputOutcome::Fatal {
+                error: "deadline_exceeded".to_string(),
+                timed_out: true,
+                cancelled: false,
+            });
+        }
+    }
+    let mut ready_line = String::new();
+    loop {
+        ready_line.clear();
+        let read_res = tokio::select! {
+            _ = wait_cancel_changed(cancel_rx) => {
+                return Err(DirectInputOutcome::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                    cancelled: true,
+                });
+            }
+            res = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                stdout.read_line(&mut ready_line),
+            ) => res,
+        };
+        match read_res {
+            Ok(Ok(0)) => {
+                return Err(DirectInputOutcome::Fallback(
+                    "windows_fast_input_eof_before_ready".to_string(),
+                ));
+            }
+            Ok(Ok(_)) => {
+                if ready_line.contains("\"ready\":true") {
+                    return Ok(());
+                }
+            }
+            Ok(Err(_)) => {
+                return Err(DirectInputOutcome::Fallback(
+                    "windows_fast_input_ready_read_failed".to_string(),
+                ));
+            }
+            Err(_) => {
+                return Err(DirectInputOutcome::Fatal {
+                    error: "deadline_exceeded".to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct SessionBoundClient<T> {
+    session_id: u32,
+    client: T,
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn reconcile_session_bound_slot<T>(
+    slot: &mut Option<SessionBoundClient<T>>,
+    desired_session: Option<u32>,
+) -> Result<Option<T>, DirectInputOutcome> {
+    let Some(sid) = desired_session else {
+        return Err(DirectInputOutcome::Fallback(
+            "no_active_windows_user_session".to_string(),
+        ));
+    };
+    if let Some(existing) = slot.as_ref() {
+        if existing.session_id == sid {
+            return Ok(None);
+        }
+    }
+    Ok(slot.take().map(|stale| stale.client))
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_fast_input_response(trimmed: &str, expected_id: u64) -> Option<DirectInputOutcome> {
+    if trimmed.is_empty() || trimmed.contains("\"ready\":true") {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
+    if parsed.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
+        return None;
+    }
+    if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        return Some(DirectInputOutcome::Completed);
+    }
+    let code = parsed
+        .get("code")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("windows_fast_input_failed");
+    let partial = parsed.get("partial").and_then(|v| v.as_bool()) == Some(true)
+        || code == DIRECT_INPUT_PARTIAL_DELIVERY_ERROR
+        || code.contains(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR);
+    let timed_out =
+        parsed.get("timedOut").and_then(|v| v.as_bool()) == Some(true) || code.contains("deadline_exceeded");
+    if partial {
+        return Some(DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out,
+            cancelled: false,
+        });
+    }
+    if timed_out {
+        return Some(DirectInputOutcome::Fatal {
+            error: code.to_string(),
+            timed_out: true,
+            cancelled: false,
+        });
+    }
+    Some(DirectInputOutcome::Fallback(code.to_string()))
+}
+
+#[cfg(all(windows, not(test)))]
+struct WindowsFastInputClient {
+    process: crate::remote_desktop::windows_session::ActiveUserProcessGuard,
+    stdin: tokio::net::windows::named_pipe::NamedPipeServer,
+    stdout: tokio::io::BufReader<tokio::net::windows::named_pipe::NamedPipeServer>,
+    next_id: u64,
+    _ctl_drain: tokio::task::JoinHandle<()>,
+    _stderr_drain: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(all(windows, not(test)))]
+impl WindowsFastInputClient {
+    fn resolve_target_session_id() -> Option<u32> {
+        use crate::remote_desktop::windows_session;
+        if windows_session::is_service_process() {
+            windows_session::resolve_active_desktop_user_session_id()
+        } else {
+            windows_session::current_process_session_id().ok()
+        }
+    }
+
+    async fn start(
+        session_id: u32,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Self, DirectInputOutcome> {
+        use crate::remote_desktop::windows_session;
+        use tokio::io::AsyncBufReadExt;
+        if cancel_rx.has_changed().unwrap_or(false) {
+            return Err(DirectInputOutcome::Fatal {
+                error: "authority_revoked".to_string(),
+                timed_out: false,
+                cancelled: true,
+            });
+        }
+        if remaining_until(deadline).is_zero() {
+            return Err(DirectInputOutcome::Fatal {
+                error: "deadline_exceeded".to_string(),
+                timed_out: true,
+                cancelled: false,
+            });
+        }
+        let ps_sys = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let exe_path = if ps_sys.is_file() {
+            ps_sys
+        } else {
+            find_in_path_env(std::env::var("PATH").ok().as_deref(), "powershell.exe").unwrap_or(ps_sys)
+        };
+        let cmd_args = build_windows_fast_input_command_args();
+        let spawned = tokio::select! {
+            _ = wait_cancel_changed(cancel_rx) => {
+                return Err(DirectInputOutcome::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                    cancelled: true,
+                });
+            }
+            res = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                if windows_session::is_service_process() {
+                    futures_util::future::Either::Left(windows_session::spawn_piped_in_session(
+                        session_id,
+                        &exe_path,
+                        &cmd_args,
+                        None,
+                        None,
+                        true,
+                        true,
+                        &[],
+                        deadline,
+                    ))
+                } else {
+                    futures_util::future::Either::Right(windows_session::spawn_piped_in_current_session(
+                        &exe_path,
+                        &cmd_args,
+                        None,
+                        None,
+                        true,
+                        true,
+                        &[],
+                        deadline,
+                    ))
+                },
+            ) => match res {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => return Err(DirectInputOutcome::Fallback(e)),
+                Err(_) => return Err(DirectInputOutcome::Fatal {
+                    error: "deadline_exceeded".to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                }),
+            },
+        };
+        let mut ctl = spawned.ctl;
+        let ctl_drain = tokio::spawn(async move {
+            let mut line = String::new();
+            while matches!(ctl.read_line(&mut line).await, Ok(n) if n > 0) {
+                line.clear();
+            }
+        });
+        let mut err_pipe = spawned.stderr;
+        let stderr_drain = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut discard = [0u8; 1024];
+            while matches!(err_pipe.read(&mut discard).await, Ok(n) if n > 0) {}
+        });
+        let Some(mut stdin) = spawned.stdin else {
+            spawned.process.terminate();
+            ctl_drain.abort();
+            stderr_drain.abort();
+            return Err(DirectInputOutcome::Fallback("windows_sendinput_stdin_missing".to_string()));
+        };
+        let mut stdout = tokio::io::BufReader::new(spawned.stdout);
+        if let Err(outcome) = bootstrap_windows_fast_input_io(
+            &mut stdin,
+            &mut stdout,
+            build_windows_sendinput_ps_script(),
+            deadline,
+            cancel_rx,
+        )
+        .await
+        {
+            spawned.process.terminate();
+            ctl_drain.abort();
+            stderr_drain.abort();
+            return Err(outcome);
+        }
+        Ok(Self {
+            process: spawned.process,
+            stdin,
+            stdout,
+            next_id: 1,
+            _ctl_drain: ctl_drain,
+            _stderr_drain: stderr_drain,
+        })
+    }
+
+    async fn request_with_slot(
+        slot: &Arc<Mutex<Option<SessionBoundClient<Self>>>>,
+        mut payload: Map<String, Value>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> DirectInputOutcome {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let mut guard = slot.lock().await;
+        let target_sid = Self::resolve_target_session_id();
+        match reconcile_session_bound_slot(&mut guard, target_sid) {
+            Ok(Some(stale)) => stale.terminate(),
+            Ok(None) => {}
+            Err(outcome) => {
+                if let Some(stale) = guard.take() {
+                    stale.client.terminate();
+                }
+                return outcome;
+            }
+        }
+        let sid = target_sid.unwrap();
+        if guard.is_none() {
+            match Self::start(sid, deadline, cancel_rx).await {
+                Ok(client) => {
+                    *guard = Some(SessionBoundClient {
+                        session_id: sid,
+                        client,
+                    });
+                }
+                Err(outcome) => return outcome,
+            }
+        }
+        if Self::resolve_target_session_id() != Some(sid) {
+            if let Some(stale) = guard.take() {
+                stale.client.terminate();
+            }
+            return DirectInputOutcome::Fallback("windows_session_changed_before_write".to_string());
+        }
+        if cancel_rx.has_changed().unwrap_or(false) {
+            return DirectInputOutcome::Fatal {
+                error: "authority_revoked".to_string(),
+                timed_out: false,
+                cancelled: true,
+            };
+        }
+        let rem_ms = remaining_until(deadline).as_millis() as u64;
+        if rem_ms == 0 {
+            return DirectInputOutcome::Fatal {
+                error: "deadline_exceeded".to_string(),
+                timed_out: true,
+                cancelled: false,
+            };
+        }
+        let client = &mut guard.as_mut().unwrap().client;
+        let id = client.next_id;
+        client.next_id = client.next_id.saturating_add(1);
+        payload.insert("id".to_string(), json!(id));
+        payload.insert("timeoutMs".to_string(), json!(rem_ms));
+        let Ok(mut line) = serde_json::to_string(&Value::Object(payload)) else {
+            return DirectInputOutcome::Fallback("windows_fast_input_serialize_failed".to_string());
+        };
+        line.push('\n');
+
+        let write_res = tokio::select! {
+            _ = wait_cancel_changed(cancel_rx) => {
+                if let Some(c) = guard.take() {
+                    c.client.terminate();
+                }
+                return DirectInputOutcome::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                    cancelled: true,
+                };
+            }
+            res = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                async {
+                    client.stdin.write_all(line.as_bytes()).await?;
+                    client.stdin.flush().await
+                },
+            ) => res,
+        };
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                if let Some(c) = guard.take() {
+                    c.client.terminate();
+                }
+                return DirectInputOutcome::Fallback("windows_fast_input_stdin_write_failed".to_string());
+            }
+            Err(_) => {
+                if let Some(c) = guard.take() {
+                    c.client.terminate();
+                }
+                return DirectInputOutcome::Fatal {
+                    error: "deadline_exceeded".to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                };
+            }
+        }
+
+        let mut resp_line = String::new();
+        loop {
+            resp_line.clear();
+            let read_res = tokio::select! {
+                _ = wait_cancel_changed(cancel_rx) => {
+                    if let Some(c) = guard.take() {
+                        c.client.terminate();
+                    }
+                    return DirectInputOutcome::Fatal {
+                        error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                        timed_out: false,
+                        cancelled: true,
+                    };
+                }
+                res = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    client.stdout.read_line(&mut resp_line),
+                ) => res,
+            };
+            match read_res {
+                Ok(Ok(0)) | Ok(Err(_)) => {
+                    if let Some(c) = guard.take() {
+                        c.client.terminate();
+                    }
+                    return DirectInputOutcome::Fatal {
+                        error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                        timed_out: false,
+                        cancelled: false,
+                    };
+                }
+                Ok(Ok(_)) => {
+                    let Some(outcome) = parse_windows_fast_input_response(resp_line.trim(), id) else {
+                        continue;
+                    };
+                    return outcome;
+                }
+                Err(_) => {
+                    if let Some(c) = guard.take() {
+                        c.client.terminate();
+                    }
+                    return DirectInputOutcome::Fatal {
+                        error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                        timed_out: true,
+                        cancelled: false,
+                    };
+                }
+            }
+        }
+    }
+
+    fn terminate(self) {
+        self.process.terminate();
+        self._ctl_drain.abort();
+        self._stderr_drain.abort();
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+async fn run_direct_windows_type_text(
+    text: &str,
+    win_fast: Option<WinFastInputSlot<'_>>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    let Some(slot) = win_fast else {
+        return DirectInputOutcome::Fallback("windows_fast_input_slot_missing".to_string());
+    };
+    let mut payload = Map::new();
+    payload.insert("action".to_string(), json!("typeText"));
+    payload.insert("textB64".to_string(), json!(BASE64_STANDARD.encode(text.as_bytes())));
+    WindowsFastInputClient::request_with_slot(slot, payload, deadline, cancel_rx).await
+}
+
+#[cfg(all(windows, not(test)))]
+async fn run_direct_windows_click(
+    args: &CoordinateClickArgs,
+    win_fast: Option<WinFastInputSlot<'_>>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    let Some(slot) = win_fast else {
+        return DirectInputOutcome::Fallback("windows_fast_input_slot_missing".to_string());
+    };
+    let mut payload = Map::new();
+    payload.insert("action".to_string(), json!("click"));
+    payload.insert("app".to_string(), json!(args.app));
+    payload.insert("x".to_string(), json!(args.x));
+    payload.insert("y".to_string(), json!(args.y));
+    payload.insert(
+        "button".to_string(),
+        json!(match args.button {
+            CoordinateClickButton::Left => "left",
+            CoordinateClickButton::Right => "right",
+            CoordinateClickButton::Middle => "middle",
+        }),
+    );
+    payload.insert("clickCount".to_string(), json!(args.clicks));
+    payload.insert("smooth".to_string(), json!(args.smooth));
+    WindowsFastInputClient::request_with_slot(slot, payload, deadline, cancel_rx).await
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LinuxKeyboardBackend {
+    Xdotool(PathBuf),
+    Wtype(PathBuf),
+    Ydotool(PathBuf),
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+#[cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
+fn find_in_path_env(path_var: Option<&str>, bin: &str) -> Option<PathBuf> {
+    let paths = path_var.unwrap_or("/usr/local/bin:/usr/bin:/bin");
+    for dir in std::env::split_paths(paths) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxDesktopProtocol {
+    Wayland,
+    X11,
+    None,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_desktop_protocol(env: &HashMap<String, String>) -> LinuxDesktopProtocol {
+    let has_display = env.get("DISPLAY").is_some_and(|v| !v.trim().is_empty());
+    let has_wayland = env
+        .get("WAYLAND_DISPLAY")
+        .is_some_and(|v| !v.trim().is_empty());
+    let xdg = env
+        .get("XDG_SESSION_TYPE")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if xdg == "wayland" {
+        LinuxDesktopProtocol::Wayland
+    } else if has_wayland && xdg != "x11" {
+        LinuxDesktopProtocol::Wayland
+    } else if has_display {
+        LinuxDesktopProtocol::X11
+    } else if has_wayland {
+        LinuxDesktopProtocol::Wayland
+    } else {
+        LinuxDesktopProtocol::None
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn select_linux_keyboard_backend_with<F>(
+    env: &HashMap<String, String>,
+    text: &str,
+    mut find_bin: F,
+) -> Result<LinuxKeyboardBackend, &'static str>
+where
+    F: FnMut(&str) -> Option<PathBuf>,
+{
+    let protocol = resolve_linux_desktop_protocol(env);
+    let has_wayland = env
+        .get("WAYLAND_DISPLAY")
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_non_ascii = !text.is_ascii();
+
+    if protocol == LinuxDesktopProtocol::Wayland {
+        if has_wayland {
+            if let Some(p) = find_bin("wtype") {
+                return Ok(LinuxKeyboardBackend::Wtype(p));
+            }
+        }
+        // Never fall back to X11/XWayland xdotool in a Wayland session: XTEST events are
+        // discarded by native Wayland windows while xdotool still exits 0.
+    } else if protocol == LinuxDesktopProtocol::X11 {
+        if let Some(p) = find_bin("xdotool") {
+            return Ok(LinuxKeyboardBackend::Xdotool(p));
+        }
+    }
+    if !has_non_ascii {
+        if let Some(p) = find_bin("ydotool") {
+            return Ok(LinuxKeyboardBackend::Ydotool(p));
+        }
+        return Err("linux_keyboard_tool_unavailable");
+    }
+    Err("linux_unicode_keyboard_unavailable")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_keyboard_command_args(
+    backend: &LinuxKeyboardBackend,
+    seg: &KeyboardTextSegment,
+) -> (PathBuf, Vec<String>) {
+    match (backend, seg) {
+        (LinuxKeyboardBackend::Xdotool(bin), KeyboardTextSegment::Text(chunk)) => (
+            bin.clone(),
+            vec![
+                "type".to_string(),
+                "--clearmodifiers".to_string(),
+                "--delay".to_string(),
+                "0".to_string(),
+                "--".to_string(),
+                chunk.clone(),
+            ],
+        ),
+        (LinuxKeyboardBackend::Xdotool(bin), KeyboardTextSegment::Tab) => (
+            bin.clone(),
+            vec![
+                "key".to_string(),
+                "--clearmodifiers".to_string(),
+                "Tab".to_string(),
+            ],
+        ),
+        (LinuxKeyboardBackend::Xdotool(bin), KeyboardTextSegment::Return) => (
+            bin.clone(),
+            vec![
+                "key".to_string(),
+                "--clearmodifiers".to_string(),
+                "Return".to_string(),
+            ],
+        ),
+        (LinuxKeyboardBackend::Wtype(bin), KeyboardTextSegment::Text(chunk)) => (
+            bin.clone(),
+            vec!["--".to_string(), chunk.clone()],
+        ),
+        (LinuxKeyboardBackend::Wtype(bin), KeyboardTextSegment::Tab) => (
+            bin.clone(),
+            vec!["-k".to_string(), "Tab".to_string()],
+        ),
+        (LinuxKeyboardBackend::Wtype(bin), KeyboardTextSegment::Return) => (
+            bin.clone(),
+            vec!["-k".to_string(), "Return".to_string()],
+        ),
+        (LinuxKeyboardBackend::Ydotool(bin), KeyboardTextSegment::Text(chunk)) => (
+            bin.clone(),
+            vec![
+                "type".to_string(),
+                "--key-delay".to_string(),
+                "0".to_string(),
+                "--".to_string(),
+                chunk.clone(),
+            ],
+        ),
+        (LinuxKeyboardBackend::Ydotool(bin), KeyboardTextSegment::Tab) => (
+            bin.clone(),
+            vec!["key".to_string(), "15:1".to_string(), "15:0".to_string()],
+        ),
+        (LinuxKeyboardBackend::Ydotool(bin), KeyboardTextSegment::Return) => (
+            bin.clone(),
+            vec!["key".to_string(), "28:1".to_string(), "28:0".to_string()],
+        ),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_locale_is_utf8(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    lower.contains("utf-8") || lower.contains("utf8")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_utf8_locale_override(
+    env: &HashMap<String, String>,
+    installed_locales: &[String],
+) -> Option<String> {
+    let effective = env
+        .get("LC_ALL")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env.get("LC_CTYPE").filter(|s| !s.trim().is_empty()))
+        .or_else(|| env.get("LANG").filter(|s| !s.trim().is_empty()))
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    if linux_locale_is_utf8(effective) {
+        return None;
+    }
+    let preferred = ["c.utf-8", "c.utf8", "en_us.utf-8", "en_us.utf8", "zh_cn.utf-8", "zh_cn.utf8"];
+    for target in preferred {
+        if let Some(found) = installed_locales
+            .iter()
+            .find(|l| l.trim().eq_ignore_ascii_case(target))
+        {
+            return Some(found.trim().to_string());
+        }
+    }
+    installed_locales
+        .iter()
+        .find(|l| linux_locale_is_utf8(l))
+        .map(|s| s.trim().to_string())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn xdotool_escape_regex(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_xdotool_window_geometry_shell(text: &str) -> Option<WindowBoundsEntry> {
+    let mut x: Option<f64> = None;
+    let mut y: Option<f64> = None;
+    let mut width: Option<f64> = None;
+    let mut height: Option<f64> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("X=") {
+            x = v.trim().parse::<f64>().ok();
+        } else if let Some(v) = trimmed.strip_prefix("Y=") {
+            y = v.trim().parse::<f64>().ok();
+        } else if let Some(v) = trimmed.strip_prefix("WIDTH=") {
+            width = v.trim().parse::<f64>().ok();
+        } else if let Some(v) = trimmed.strip_prefix("HEIGHT=") {
+            height = v.trim().parse::<f64>().ok();
+        }
+    }
+    match (x, y, width, height) {
+        (Some(x), Some(y), Some(width), Some(height))
+            if x.is_finite() && y.is_finite() && width > 0.0 && height > 0.0 =>
+        {
+            Some(WindowBoundsEntry {
+                layer: 0,
+                pid: 0,
+                owner_name: String::new(),
+                x,
+                y,
+                width,
+                height,
+                alpha: 1.0,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_x11_client_list_stacking(text: &str) -> Vec<i64> {
+    let raw = text.split_once('#').map(|(_, r)| r).unwrap_or(text);
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| c.is_whitespace() || c == ',') {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+            i64::from_str_radix(hex, 16).ok()
+        } else {
+            trimmed.parse::<i64>().ok()
+        };
+        if let Some(id) = parsed.filter(|&v| v > 0) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn check_x11_window_occlusion(
+    stacking_bottom_to_top: &[i64],
+    target_wid: i64,
+    bounds_by_wid: &HashMap<i64, WindowBoundsEntry>,
+    screen_x: f64,
+    screen_y: f64,
+) -> Result<(), &'static str> {
+    let Some(pos) = stacking_bottom_to_top.iter().position(|&id| id == target_wid) else {
+        return Err("window_not_in_stacking");
+    };
+    for &above_id in &stacking_bottom_to_top[pos + 1..] {
+        let Some(b) = bounds_by_wid
+            .get(&above_id)
+            .filter(|b| b.width.is_finite() && b.height.is_finite() && b.width > 0.0 && b.height > 0.0)
+        else {
+            return Err("linux_occlusion_unverified");
+        };
+        if screen_x >= b.x
+            && screen_x <= b.x + b.width
+            && screen_y >= b.y
+            && screen_y <= b.y + b.height
+        {
+            return Err("window_occluded");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_smooth_mousemove_steps(
+    start_x: f64,
+    start_y: f64,
+    target_x: f64,
+    target_y: f64,
+    steps: usize,
+) -> Vec<(i64, i64)> {
+    let count = steps.clamp(2, 20);
+    let mut out = Vec::with_capacity(count);
+    for i in 1..=count {
+        let t = (i as f64) / (count as f64);
+        out.push((
+            (start_x + (target_x - start_x) * t).round() as i64,
+            (start_y + (target_y - start_y) * t).round() as i64,
+        ));
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
+fn parse_xdotool_mouselocation_shell(text: &str) -> Option<(f64, f64)> {
+    let mut x: Option<f64> = None;
+    let mut y: Option<f64> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("X=") {
+            x = v.trim().parse::<f64>().ok();
+        } else if let Some(v) = trimmed.strip_prefix("Y=") {
+            y = v.trim().parse::<f64>().ok();
+        }
+    }
+    match (x, y) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_xdotool_click_args(
+    abs_x: i64,
+    abs_y: i64,
+    button: CoordinateClickButton,
+    clicks: u32,
+) -> Vec<String> {
+    let btn = match button {
+        CoordinateClickButton::Left => "1",
+        CoordinateClickButton::Middle => "2",
+        CoordinateClickButton::Right => "3",
+    };
+    let mut args = vec![
+        "mousemove".to_string(),
+        "--sync".to_string(),
+        abs_x.to_string(),
+        abs_y.to_string(),
+        "click".to_string(),
+        "--clearmodifiers".to_string(),
+    ];
+    if clicks > 1 {
+        args.push("--repeat".to_string());
+        args.push(clicks.clamp(1, 3).to_string());
+        args.push("--delay".to_string());
+        args.push("0".to_string());
+    }
+    args.push(btn.to_string());
+    args
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+async fn query_linux_installed_locales(
+    ctx: &LinuxOcuSpawnContext,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<Vec<String>, DirectInputOutcome> {
+    let locale_bin = find_in_path_env(ctx.env.get("PATH").map(|s| s.as_str()), "locale")
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/locale"));
+    let drop_user = ctx.user.as_ref().map(|u| (u.uid, u.gid));
+    let mut cmd = tokio::process::Command::new(&locale_bin);
+    cmd.arg("-a")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for (k, v) in &ctx.env {
+        cmd.env(k, v);
+    }
+    apply_unix_pgid_and_drop(&mut cmd, drop_user);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return Err(DirectInputOutcome::Fallback("linux_locale_spawn_failed".to_string())),
+    };
+    let mut stdout = child.stdout.take();
+    let status = tokio::select! {
+        _ = wait_cancel_changed(cancel_rx) => {
+            let _ = child.kill().await;
+            return Err(DirectInputOutcome::Fatal {
+                error: "authority_revoked".to_string(),
+                timed_out: false,
+                cancelled: true,
+            });
+        }
+        res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), child.wait()) => match res {
+            Ok(Ok(st)) => st,
+            Ok(Err(_)) => return Err(DirectInputOutcome::Fallback("linux_locale_wait_failed".to_string())),
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(DirectInputOutcome::Fatal {
+                    error: "deadline_exceeded".to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                });
+            }
+        }
+    };
+    if !status.success() {
+        return Ok(Vec::new());
+    }
+    let mut buf = Vec::new();
+    if let Some(ref mut out) = stdout {
+        use tokio::io::AsyncReadExt;
+        let _ = out.take(64 * 1024).read_to_end(&mut buf).await;
+    }
+    Ok(String::from_utf8_lossy(&buf)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect())
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+async fn run_linux_desktop_cmd_output(
+    ctx: &LinuxOcuSpawnContext,
+    prog: &Path,
+    argv: &[String],
+    utf8_override: Option<&str>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<(bool, String), (&'static str, bool, bool)> {
+    let drop_user = ctx.user.as_ref().map(|u| (u.uid, u.gid));
+    let mut cmd = tokio::process::Command::new(prog);
+    cmd.args(argv)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for (k, v) in &ctx.env {
+        cmd.env(k, v);
+    }
+    if let Some(loc) = utf8_override {
+        cmd.env("LC_ALL", loc);
+        cmd.env("LC_CTYPE", loc);
+    }
+    if let Some(ref u) = ctx.user {
+        if Path::new(&u.home).is_dir() {
+            cmd.current_dir(&u.home);
+        }
+    }
+    apply_unix_pgid_and_drop(&mut cmd, drop_user);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return Err(("linux_desktop_tool_spawn_failed", false, false)),
+    };
+    let mut stdout = child.stdout.take();
+    let status = tokio::select! {
+        _ = wait_cancel_changed(cancel_rx) => {
+            let _ = child.kill().await;
+            return Err(("authority_revoked", false, true));
+        }
+        res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), child.wait()) => match res {
+            Ok(Ok(st)) => st,
+            Ok(Err(_)) => return Err(("linux_desktop_tool_wait_failed", false, false)),
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(("deadline_exceeded", true, false));
+            }
+        }
+    };
+    let mut buf = Vec::new();
+    if let Some(ref mut out) = stdout {
+        use tokio::io::AsyncReadExt;
+        let _ = out.take(16 * 1024).read_to_end(&mut buf).await;
+    }
+    Ok((status.success(), String::from_utf8_lossy(&buf).to_string()))
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+async fn run_direct_linux_type_text(
+    text: &str,
+    bound_user: Option<&str>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    let ctx = match resolve_linux_desktop_context(true, false, bound_user).await {
+        Ok(c) => c,
+        Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+    };
+    let path_var = ctx.env.get("PATH").map(|s| s.as_str());
+    let backend = match select_linux_keyboard_backend_with(&ctx.env, text, |name| {
+        find_in_path_env(path_var, name)
+    }) {
+        Ok(b) => b,
+        Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+    };
+    let mut utf8_override: Option<String> = None;
+    if !text.is_ascii() {
+        let effective = ctx
+            .env
+            .get("LC_ALL")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| ctx.env.get("LC_CTYPE").filter(|s| !s.trim().is_empty()))
+            .or_else(|| ctx.env.get("LANG").filter(|s| !s.trim().is_empty()))
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        if !linux_locale_is_utf8(effective) {
+            let installed = match query_linux_installed_locales(&ctx, deadline, cancel_rx).await {
+                Ok(i) => i,
+                Err(outcome) => return outcome,
+            };
+            let Some(loc) = resolve_linux_utf8_locale_override(&ctx.env, &installed) else {
+                return DirectInputOutcome::Fallback("linux_non_utf8_locale_fallback".to_string());
+            };
+            utf8_override = Some(loc);
+        }
+    }
+    let mut dispatched_any = false;
+    for seg in tokenize_keyboard_text_segments(text) {
+        if cancel_rx.has_changed().unwrap_or(false) {
+            return DirectInputOutcome::Fatal {
+                error: if dispatched_any {
+                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                } else {
+                    "authority_revoked".to_string()
+                },
+                timed_out: false,
+                cancelled: true,
+            };
+        }
+        if remaining_until(deadline).is_zero() {
+            return DirectInputOutcome::Fatal {
+                error: if dispatched_any {
+                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                } else {
+                    "deadline_exceeded".to_string()
+                },
+                timed_out: true,
+                cancelled: false,
+            };
+        }
+        let (prog, argv) = build_linux_keyboard_command_args(&backend, &seg);
+        match run_linux_desktop_cmd_output(
+            &ctx,
+            &prog,
+            &argv,
+            utf8_override.as_deref(),
+            deadline,
+            cancel_rx,
+        )
+        .await
+        {
+            Ok((true, _)) => {
+                dispatched_any = true;
+            }
+            Ok((false, _)) => {
+                return if dispatched_any {
+                    DirectInputOutcome::Fatal {
+                        error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                        timed_out: false,
+                        cancelled: false,
+                    }
+                } else {
+                    DirectInputOutcome::Fallback("linux_keyboard_exit_nonzero".to_string())
+                };
+            }
+            Err((code, timed_out, cancelled)) => {
+                let partial = dispatched_any || timed_out || cancelled;
+                return if partial {
+                    DirectInputOutcome::Fatal {
+                        error: if dispatched_any {
+                            DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                        } else {
+                            code.to_string()
+                        },
+                        timed_out,
+                        cancelled,
+                    }
+                } else {
+                    DirectInputOutcome::Fallback(code.to_string())
+                };
+            }
+        }
+    }
+    DirectInputOutcome::Completed
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+async fn run_direct_linux_click(
+    args: &CoordinateClickArgs,
+    bound_user: Option<&str>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    let ctx = match resolve_linux_desktop_context(true, false, bound_user).await {
+        Ok(c) => c,
+        Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+    };
+    if resolve_linux_desktop_protocol(&ctx.env) != LinuxDesktopProtocol::X11 {
+        return DirectInputOutcome::Fallback("linux_x11_display_required".to_string());
+    }
+    let path_var = ctx.env.get("PATH").map(|s| s.as_str());
+    let Some(xdotool) = find_in_path_env(path_var, "xdotool") else {
+        return DirectInputOutcome::Fallback("linux_xdotool_unavailable".to_string());
+    };
+    let pattern = format!("^{}$", xdotool_escape_regex(&args.app));
+    let mut matched_win_id: Option<String> = None;
+    for flag in ["--classname", "--class", "--name"] {
+        let argv = vec![
+            "search".to_string(),
+            "--onlyvisible".to_string(),
+            flag.to_string(),
+            "--".to_string(),
+            pattern.clone(),
+        ];
+        match run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await {
+            Ok((true, out)) => {
+                let ids: Vec<String> = out
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_digit()))
+                    .map(ToString::to_string)
+                    .collect();
+                if ids.len() == 1 {
+                    matched_win_id = ids.into_iter().next();
+                    break;
+                }
+            }
+            Ok((false, _)) => {}
+            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                return DirectInputOutcome::Fatal {
+                    error: code.to_string(),
+                    timed_out,
+                    cancelled,
+                };
+            }
+            Err(_) => {}
+        }
+    }
+    let Some(win_id) = matched_win_id else {
+        return DirectInputOutcome::Fallback("linux_window_origin_unavailable".to_string());
+    };
+    let geom_argv = vec![
+        "getwindowgeometry".to_string(),
+        "--shell".to_string(),
+        win_id.clone(),
+    ];
+    let (ok, geom_out) = match run_linux_desktop_cmd_output(&ctx, &xdotool, &geom_argv, None, deadline, cancel_rx).await {
+        Ok(v) => v,
+        Err((code, timed_out, cancelled)) => {
+            return if timed_out || cancelled {
+                DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
+            } else {
+                DirectInputOutcome::Fallback(code.to_string())
+            };
+        }
+    };
+    if !ok {
+        return DirectInputOutcome::Fallback("linux_window_geometry_failed".to_string());
+    }
+    let Some(bounds) = parse_xdotool_window_geometry_shell(&geom_out) else {
+        return DirectInputOutcome::Fallback("linux_window_geometry_unparseable".to_string());
+    };
+    let (abs_x, abs_y) = match resolve_target_window_screen_point(
+        &[bounds.clone()],
+        "",
+        args.x,
+        args.y,
+        Some(0),
+    ) {
+        Ok(pt) => pt,
+        Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+    };
+
+    // Occlusion / Z-order check via _NET_CLIENT_LIST_STACKING before moving or clicking.
+    let target_num = win_id.parse::<i64>().unwrap_or(0);
+    let mut occlusion_verified = false;
+    if target_num > 0 {
+        if let Some(xprop) = find_in_path_env(path_var, "xprop") {
+            let xprop_argv = vec!["-root".to_string(), "_NET_CLIENT_LIST_STACKING".to_string()];
+            match run_linux_desktop_cmd_output(&ctx, &xprop, &xprop_argv, None, deadline, cancel_rx).await {
+                Ok((true, stack_out)) => {
+                    let stacking = parse_x11_client_list_stacking(&stack_out);
+                    if let Some(pos) = stacking.iter().position(|&id| id == target_num) {
+                        let mut bounds_map = HashMap::new();
+                        bounds_map.insert(target_num, bounds);
+                        for &above_id in &stacking[pos + 1..] {
+                            let ab_argv = vec!["getwindowgeometry".to_string(), "--shell".to_string(), above_id.to_string()];
+                            match run_linux_desktop_cmd_output(&ctx, &xdotool, &ab_argv, None, deadline, cancel_rx).await {
+                                Ok((true, ab_out)) => {
+                                    if let Some(ab) = parse_xdotool_window_geometry_shell(&ab_out) {
+                                        bounds_map.insert(above_id, ab);
+                                    }
+                                }
+                                Ok((false, _)) => {}
+                                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                                    return DirectInputOutcome::Fatal {
+                                        error: code.to_string(),
+                                        timed_out,
+                                        cancelled,
+                                    };
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if let Err(e) = check_x11_window_occlusion(&stacking, target_num, &bounds_map, abs_x, abs_y) {
+                            return DirectInputOutcome::Fallback(e.to_string());
+                        }
+                        occlusion_verified = true;
+                    }
+                }
+                Ok((false, _)) => {}
+                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                    return DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled };
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    if !occlusion_verified {
+        let active_argv = vec!["getactivewindow".to_string()];
+        match run_linux_desktop_cmd_output(&ctx, &xdotool, &active_argv, None, deadline, cancel_rx).await {
+            Ok((true, active_out)) if active_out.trim() == win_id => {}
+            Ok(_) => return DirectInputOutcome::Fallback("linux_occlusion_unverified".to_string()),
+            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                return DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled };
+            }
+            Err(e) => return DirectInputOutcome::Fallback(e.0.to_string()),
+        }
+    }
+
+    if args.smooth {
+        let loc_argv = vec!["getmouselocation".to_string(), "--shell".to_string()];
+        match run_linux_desktop_cmd_output(&ctx, &xdotool, &loc_argv, None, deadline, cancel_rx).await {
+            Ok((true, loc_out)) => {
+                if let Some((cur_x, cur_y)) = parse_xdotool_mouselocation_shell(&loc_out) {
+                    for (sx, sy) in build_linux_smooth_mousemove_steps(cur_x, cur_y, abs_x, abs_y, 8) {
+                        if cancel_rx.has_changed().unwrap_or(false) {
+                            return DirectInputOutcome::Fatal {
+                                error: "authority_revoked".to_string(),
+                                timed_out: false,
+                                cancelled: true,
+                            };
+                        }
+                        if remaining_until(deadline).is_zero() {
+                            return DirectInputOutcome::Fatal {
+                                error: "deadline_exceeded".to_string(),
+                                timed_out: true,
+                                cancelled: false,
+                            };
+                        }
+                        let mv_argv = vec![
+                            "mousemove".to_string(),
+                            "--sync".to_string(),
+                            sx.to_string(),
+                            sy.to_string(),
+                        ];
+                        match run_linux_desktop_cmd_output(&ctx, &xdotool, &mv_argv, None, deadline, cancel_rx).await {
+                            Ok((true, _)) => {}
+                            Ok((false, _)) => return DirectInputOutcome::Fallback("linux_xdotool_move_failed".to_string()),
+                            Err((code, timed_out, cancelled)) => {
+                                return if timed_out || cancelled {
+                                    DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
+                                } else {
+                                    DirectInputOutcome::Fallback(code.to_string())
+                                };
+                            }
+                        }
+                        tokio::select! {
+                            _ = wait_cancel_changed(cancel_rx) => {
+                                return DirectInputOutcome::Fatal {
+                                    error: "authority_revoked".to_string(),
+                                    timed_out: false,
+                                    cancelled: true,
+                                };
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+                        }
+                    }
+                }
+            }
+            Ok((false, _)) => {}
+            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                return DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled };
+            }
+            Err(_) => {}
+        }
+    }
+
+    let click_argv = linux_xdotool_click_args(
+        abs_x.round() as i64,
+        abs_y.round() as i64,
+        args.button,
+        args.clicks,
+    );
+    match run_linux_desktop_cmd_output(&ctx, &xdotool, &click_argv, None, deadline, cancel_rx).await {
+        Ok((true, _)) => DirectInputOutcome::Completed,
+        Ok((false, _)) => {
+            if args.clicks > 1 {
+                DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                }
+            } else {
+                DirectInputOutcome::Fallback("linux_xdotool_click_failed".to_string())
+            }
+        }
+        Err((code, timed_out, cancelled)) => {
+            if timed_out || cancelled {
+                DirectInputOutcome::Fatal {
+                    error: if args.clicks > 1 {
+                        DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                    } else {
+                        code.to_string()
+                    },
+                    timed_out,
+                    cancelled,
+                }
+            } else {
+                DirectInputOutcome::Fallback(code.to_string())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+type DirectKeyboardTestFn = Arc<dyn Fn(&str) -> DirectInputOutcome + Send + Sync>;
+
+#[cfg(test)]
+type DirectClickTestFn = Arc<dyn Fn(&CoordinateClickArgs) -> DirectInputOutcome + Send + Sync>;
+
+#[cfg(test)]
+type OcuCallTestFn = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
+
+#[cfg(test)]
+static TEST_DIRECT_KEYBOARD_HOOK: OnceLock<std::sync::Mutex<Option<DirectKeyboardTestFn>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+static TEST_DIRECT_CLICK_HOOK: OnceLock<std::sync::Mutex<Option<DirectClickTestFn>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+static TEST_DIRECT_CLICK_IS_MACOS_OVERRIDE: OnceLock<std::sync::Mutex<Option<bool>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+static TEST_OCU_CALL_HOOK: OnceLock<std::sync::Mutex<Option<OcuCallTestFn>>> = OnceLock::new();
+
+#[cfg(test)]
+fn direct_keyboard_test_hook_slot() -> &'static std::sync::Mutex<Option<DirectKeyboardTestFn>> {
+    TEST_DIRECT_KEYBOARD_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+fn direct_click_test_hook_slot() -> &'static std::sync::Mutex<Option<DirectClickTestFn>> {
+    TEST_DIRECT_CLICK_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+fn direct_click_is_macos_override_slot() -> &'static std::sync::Mutex<Option<bool>> {
+    TEST_DIRECT_CLICK_IS_MACOS_OVERRIDE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+fn ocu_call_test_hook_slot() -> &'static std::sync::Mutex<Option<OcuCallTestFn>> {
+    TEST_OCU_CALL_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+struct DirectKeyboardTestHookGuard;
+
+#[cfg(test)]
+impl DirectKeyboardTestHookGuard {
+    fn install(handler: DirectKeyboardTestFn) -> Self {
+        *direct_keyboard_test_hook_slot().lock().unwrap() = Some(handler);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for DirectKeyboardTestHookGuard {
+    fn drop(&mut self) {
+        *direct_keyboard_test_hook_slot().lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+struct DirectClickTestHookGuard;
+
+#[cfg(test)]
+impl DirectClickTestHookGuard {
+    fn install(handler: DirectClickTestFn) -> Self {
+        *direct_click_test_hook_slot().lock().unwrap() = Some(handler);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for DirectClickTestHookGuard {
+    fn drop(&mut self) {
+        *direct_click_test_hook_slot().lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+struct DirectClickPlatformOverrideGuard;
+
+#[cfg(test)]
+impl DirectClickPlatformOverrideGuard {
+    fn install(is_macos: bool) -> Self {
+        *direct_click_is_macos_override_slot().lock().unwrap() = Some(is_macos);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for DirectClickPlatformOverrideGuard {
+    fn drop(&mut self) {
+        *direct_click_is_macos_override_slot().lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+struct OcuCallTestHookGuard;
+
+#[cfg(test)]
+impl OcuCallTestHookGuard {
+    fn install(handler: OcuCallTestFn) -> Self {
+        *ocu_call_test_hook_slot().lock().unwrap() = Some(handler);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for OcuCallTestHookGuard {
+    fn drop(&mut self) {
+        *ocu_call_test_hook_slot().lock().unwrap() = None;
+    }
+}
+
+async fn try_direct_coordinate_click(
+    args: &Map<String, Value>,
+    bound_user: Option<&str>,
+    win_fast: Option<WinFastInputSlot<'_>>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        };
+    }
+    if remaining_until(deadline).is_zero() {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    let Some(parsed) = parse_fast_coordinate_click_args("click", args) else {
+        return DirectInputOutcome::Fallback("direct_click_not_eligible".to_string());
+    };
+    #[cfg(test)]
+    let effective_is_macos = direct_click_is_macos_override_slot()
+        .lock()
+        .unwrap()
+        .unwrap_or(cfg!(target_os = "macos"));
+    #[cfg(not(test))]
+    let effective_is_macos = cfg!(target_os = "macos");
+    if !should_use_direct_coordinate_click_for_platform(effective_is_macos, &parsed) {
+        return DirectInputOutcome::Fallback("macos_smooth_uses_ocu".to_string());
+    }
+    #[cfg(test)]
+    {
+        let _ = (bound_user, win_fast);
+        let handler = direct_click_test_hook_slot().lock().unwrap().clone();
+        return match handler {
+            Some(f) => f(&parsed),
+            None => DirectInputOutcome::Fallback("direct_click_disabled_in_unit_tests".to_string()),
+        };
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (bound_user, win_fast);
+            return run_direct_macos_click(&parsed, deadline, cancel_rx).await;
+        }
+        #[cfg(windows)]
+        {
+            let _ = bound_user;
+            return run_direct_windows_click(&parsed, win_fast, deadline, cancel_rx).await;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = win_fast;
+            return run_direct_linux_click(&parsed, bound_user, deadline, cancel_rx).await;
+        }
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+        {
+            let _ = (bound_user, win_fast, parsed);
+            DirectInputOutcome::Fallback("direct_click_unsupported_platform".to_string())
+        }
+    }
+}
+
+async fn try_direct_keyboard_type_text(
+    args: &Map<String, Value>,
+    bound_user: Option<&str>,
+    win_fast: Option<WinFastInputSlot<'_>>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        };
+    }
+    if remaining_until(deadline).is_zero() {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    let Some(text) = args.get("text").and_then(|v| v.as_str()) else {
+        return DirectInputOutcome::Fallback("invalid_type_text_args".to_string());
+    };
+    if text.is_empty() {
+        return DirectInputOutcome::Completed;
+    }
+    #[cfg(test)]
+    {
+        let _ = (bound_user, win_fast);
+        let handler = direct_keyboard_test_hook_slot().lock().unwrap().clone();
+        return match handler {
+            Some(f) => f(text),
+            None => DirectInputOutcome::Fallback("direct_keyboard_disabled_in_unit_tests".to_string()),
+        };
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (bound_user, win_fast);
+            return run_direct_macos_type_text(text, deadline, cancel_rx).await;
+        }
+        #[cfg(windows)]
+        {
+            let _ = bound_user;
+            return run_direct_windows_type_text(text, win_fast, deadline, cancel_rx).await;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = win_fast;
+            return run_direct_linux_type_text(text, bound_user, deadline, cancel_rx).await;
+        }
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+        {
+            let _ = (bound_user, win_fast, text);
+            DirectInputOutcome::Fallback("direct_keyboard_unsupported_platform".to_string())
+        }
+    }
+}
 
 #[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
@@ -12012,12 +15342,43 @@ impl OcuMcpClient {
         let _ = self.write_line(&value, deadline).await;
     }
 
+    #[cfg(test)]
+    fn new_test_mock(owner_key: String, state_dir: Option<PathBuf>) -> Self {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        Self {
+            client_id: format!("ocu_test_mock_{}", OCU_CLIENT_SEQ.fetch_add(1, Ordering::Relaxed)),
+            started_at: Instant::now(),
+            binary: PathBuf::from("/test/mock-ocu"),
+            owner_key,
+            state_dir,
+            #[cfg(target_os = "linux")]
+            linux_uid: None,
+            #[cfg(target_os = "linux")]
+            linux_a11y_bus_epoch: 0,
+            process: OcuProcessHandle::TestMock,
+            stdin: None,
+            line_rx: rx,
+            next_id: 1,
+            reader_task: None,
+            stderr_task: None,
+            exit_logged: true,
+        }
+    }
+
     async fn request(
         &mut self,
         method: &str,
         params: Value,
         deadline: Instant,
     ) -> Result<Value, String> {
+        #[cfg(test)]
+        if method == "tools/call" {
+            if let Some(hook) = ocu_call_test_hook_slot().lock().unwrap().clone() {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                return hook(name, &args);
+            }
+        }
         let id = self.next_id;
         self.next_id += 1;
         let payload = json!({
@@ -12153,6 +15514,7 @@ fn forwarded_ocu_args(tool: &str, args: &Map<String, Value>) -> Map<String, Valu
                 | "imageQuality"
                 | "imageMaxWidth"
                 | "duration_ms"
+                | "smooth"
                 | "maxNodes"
                 | "maxDepth"
         ) {
@@ -13485,11 +16847,52 @@ fn is_lsappinfo_placeholder(raw: &str) -> bool {
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn extract_lsappinfo_leading_header_name(trimmed: &str) -> Option<String> {
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut pos = 1usize;
+    let mut name = String::new();
+    let mut closed = false;
+    while pos < bytes.len() {
+        if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+            let next_char = trimmed[pos + 1..].chars().next()?;
+            name.push(next_char);
+            pos += 1 + next_char.len_utf8();
+        } else if bytes[pos] == b'"' {
+            pos += 1;
+            closed = true;
+            break;
+        } else {
+            let ch = trimmed[pos..].chars().next()?;
+            name.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    if !closed {
+        return None;
+    }
+    let rest = &trimmed[pos..];
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    if !rest.trim_start().starts_with("ASN:") {
+        return None;
+    }
+    if is_lsappinfo_placeholder(&name) {
+        return None;
+    }
+    Some(name.trim().to_string())
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn parse_macos_lsappinfo_foreground(text: &str) -> Option<ForegroundContext> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
+    let header_name = extract_lsappinfo_leading_header_name(trimmed);
     let bytes = trimmed.as_bytes();
     let mut pos = 0usize;
     let mut display_name: Option<String> = None;
@@ -13600,7 +17003,10 @@ fn parse_macos_lsappinfo_foreground(text: &str) -> Option<ForegroundContext> {
         }
     }
 
-    let app = display_name.or(plain_name).or(bundle_name)?;
+    let app = display_name
+        .or(plain_name)
+        .or(bundle_name)
+        .or(header_name)?;
     Some(ForegroundContext {
         app: Some(app),
         app_id: bundle_id,
@@ -14091,8 +17497,19 @@ async fn probe_and_guard_action_batch_backend(
 }
 
 async fn run_ocu_action_batch(
+    backend: ActionBatchBackend<'_>,
+    args: &Map<String, Value>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<(ComputerUseResultPayload, bool), String> {
+    run_ocu_action_batch_with_user(backend, args, None, None, deadline, cancel_rx).await
+}
+
+async fn run_ocu_action_batch_with_user(
     mut backend: ActionBatchBackend<'_>,
     args: &Map<String, Value>,
+    bound_user: Option<&str>,
+    win_fast: Option<WinFastInputSlot<'_>>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<(ComputerUseResultPayload, bool), String> {
@@ -14100,9 +17517,9 @@ async fn run_ocu_action_batch(
         return Ok((ComputerUseResultPayload::failure("invalid_steps", false), false));
     };
     let explicit_stop_on_window_change = args.get("stopOnWindowChange").and_then(|v| v.as_bool());
-    let stop_on_window_change = explicit_stop_on_window_change.unwrap_or(true);
     let expected_app = optional_nonempty_str(args, "expectedApp");
     let expected_window_title = optional_nonempty_str(args, "expectedWindowTitle");
+    let stop_on_window_change = explicit_stop_on_window_change.unwrap_or(backend.is_kvm());
     let explicit_target_app = optional_nonempty_str(args, "app");
     let batch_app = explicit_target_app.or(expected_app);
     let return_state_after = match parse_return_state_after(args, "app_state") {
@@ -14333,44 +17750,68 @@ async fn run_ocu_action_batch(
             let step_err: Option<(String, Option<&'static str>, bool, bool, bool, bool)> = match &mut backend {
                 // Err((detail, error_code, needs_app_state_refresh, timed_out, cancelled, mark_client_broken_on_give_up))
                 ActionBatchBackend::Desktop(client) => {
-                    let helper_tool = helper_tool_name(step_tool);
-                    let forwarded = forwarded_ocu_args(step_tool, &step_args);
-                    let step_call_res: Result<Value, String> = tokio::select! {
-                        res = client.request(
-                            "tools/call",
-                            json!({ "name": helper_tool, "arguments": forwarded }),
-                            deadline,
-                        ) => res,
-                        _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
+                    let mut kb_cancel = cancel_rx.clone();
+                    let direct_outcome: Option<DirectInputOutcome> = if step_tool == "type_text" {
+                        Some(try_direct_keyboard_type_text(&step_args, bound_user, win_fast, deadline, &mut kb_cancel).await)
+                    } else if step_tool == "click" {
+                        Some(try_direct_coordinate_click(&step_args, bound_user, win_fast, deadline, &mut kb_cancel).await)
+                    } else {
+                        None
                     };
-
-                    match step_call_res {
-                        Err(err) if err == "authority_revoked" => {
-                            Some(("authority_revoked".to_string(), Some("authority_revoked"), false, false, true, true))
-                        }
-                        Err(err) => {
-                            // Preserve completedSteps so callers know 0..idx succeeded before transport/step error.
-                            let broken = !err.starts_with("window_changed")
-                                && !err.starts_with("unexpected_")
-                                && !err.starts_with("foreground_");
-                            let to = err.contains("timeout") || remaining_until(deadline).is_zero();
-                            Some((err, None, false, to, false, broken))
-                        }
-                        Ok(step_res) => {
-                            if step_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
-                                let err_detail = extract_mcp_text(&step_res);
-                                let detail = if err_detail.trim().is_empty() {
-                                    "step_failed".to_string()
-                                } else {
-                                    err_detail.trim().chars().take(160).collect::<String>()
-                                };
-                                let needs_refresh = is_action_tool(step_tool)
-                                    && optional_nonempty_str(&step_args, "app").is_some()
-                                    && is_no_app_state_error(&step_res);
-                                let code = if needs_refresh { Some("no_app_state") } else { None };
-                                Some((detail, code, needs_refresh, false, false, false))
+                    match direct_outcome {
+                        Some(DirectInputOutcome::Completed) => None,
+                        Some(DirectInputOutcome::Fatal { error, timed_out, cancelled }) => {
+                            let code = if error == DIRECT_INPUT_PARTIAL_DELIVERY_ERROR {
+                                Some(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR)
+                            } else if cancelled {
+                                Some("authority_revoked")
+                            } else if timed_out {
+                                Some("deadline_exceeded")
                             } else {
                                 None
+                            };
+                            Some((error, code, false, timed_out, cancelled, cancelled))
+                        }
+                        _ => {
+                            let helper_tool = helper_tool_name(step_tool);
+                            let forwarded = forwarded_ocu_args(step_tool, &step_args);
+                            let step_call_res: Result<Value, String> = tokio::select! {
+                                res = client.request(
+                                    "tools/call",
+                                    json!({ "name": helper_tool, "arguments": forwarded }),
+                                    deadline,
+                                ) => res,
+                                _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
+                            };
+                            match step_call_res {
+                                Err(err) if err == "authority_revoked" => {
+                                    Some(("authority_revoked".to_string(), Some("authority_revoked"), false, false, true, true))
+                                }
+                                Err(err) => {
+                                    // Preserve completedSteps so callers know 0..idx succeeded before transport/step error.
+                                    let broken = !err.starts_with("window_changed")
+                                        && !err.starts_with("unexpected_")
+                                        && !err.starts_with("foreground_");
+                                    let to = err.contains("timeout") || remaining_until(deadline).is_zero();
+                                    Some((err, None, false, to, false, broken))
+                                }
+                                Ok(step_res) => {
+                                    if step_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                                        let err_detail = extract_mcp_text(&step_res);
+                                        let detail = if err_detail.trim().is_empty() {
+                                            "step_failed".to_string()
+                                        } else {
+                                            err_detail.trim().chars().take(160).collect::<String>()
+                                        };
+                                        let needs_refresh = is_action_tool(step_tool)
+                                            && optional_nonempty_str(&step_args, "app").is_some()
+                                            && is_no_app_state_error(&step_res);
+                                        let code = if needs_refresh { Some("no_app_state") } else { None };
+                                        Some((detail, code, needs_refresh, false, false, false))
+                                    } else {
+                                        None
+                                    }
+                                }
                             }
                         }
                     }
@@ -21180,7 +24621,7 @@ pub(crate) mod tests {
         });
         assert_eq!(validate_computer_use_frame(&bad_nested).unwrap_err().2, "invalid_step_tool");
 
-        let too_many: Vec<Value> = (0..13)
+        let too_many: Vec<Value> = (0..(COMPUTER_USE_ACTION_BATCH_MAX_STEPS + 1))
             .map(|_| json!({ "tool": "press_key", "arguments": { "key": "Tab" } }))
             .collect();
         let bad_len = json!({
@@ -21355,6 +24796,7 @@ done
                 "tool": "action_batch",
                 "arguments": {
                     "app": "Notes",
+                    "stopOnWindowChange": true,
                     "steps": [
                         { "tool": "click", "arguments": { "x": 10, "y": 10 } },
                         { "tool": "type_text", "arguments": { "text": "must-not-run" } }
@@ -21847,7 +25289,7 @@ done
                     "type": "computer.use",
                     "correlationId": format!("corr_ce_1a_{mode}"),
                     "tool": "action_batch",
-                    "arguments": { "app": "Notes", "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
+                    "arguments": { "app": "Notes", "stopOnWindowChange": true, "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
                     "timeoutMs": 5000
                 }),
                 out_tx.clone(),
@@ -21870,7 +25312,7 @@ done
                 "type": "computer.use",
                 "correlationId": "corr_ce_1b_notitle",
                 "tool": "action_batch",
-                "arguments": { "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
+                "arguments": { "stopOnWindowChange": true, "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
                 "timeoutMs": 5000
             }),
             out_tx.clone(),
@@ -21891,6 +25333,7 @@ done
                 "correlationId": "corr_ce_1c_modal",
                 "tool": "action_batch",
                 "arguments": {
+                    "stopOnWindowChange": true,
                     "steps": [
                         { "tool": "click", "arguments": { "x": 1, "y": 1 } },
                         { "tool": "press_key", "arguments": { "key": "Return" } }
@@ -21916,7 +25359,7 @@ done
                 "type": "computer.use",
                 "correlationId": "corr_ce_1d_conflict",
                 "tool": "action_batch",
-                "arguments": { "app": "Notes", "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
+                "arguments": { "app": "Notes", "stopOnWindowChange": true, "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
                 "timeoutMs": 5000
             }),
             out_tx.clone(),
@@ -21936,7 +25379,7 @@ done
                 "type": "computer.use",
                 "correlationId": "corr_ce_1e_retry",
                 "tool": "action_batch",
-                "arguments": { "app": "Notes", "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
+                "arguments": { "app": "Notes", "stopOnWindowChange": true, "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
                 "timeoutMs": 5000
             }),
             out_tx.clone(),
@@ -22007,7 +25450,7 @@ done
                 "type": "computer.use",
                 "correlationId": "corr_ce_6b_post_app",
                 "tool": "action_batch",
-                "arguments": { "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
+                "arguments": { "stopOnWindowChange": true, "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
                 "timeoutMs": 5000
             }),
             out_tx.clone(),
@@ -24860,6 +28303,171 @@ done
 
         assert!(parse_macos_lsappinfo_foreground(r#"name=!!none "bundleID"="com.only.id""#).is_none());
         assert!(parse_macos_lsappinfo_foreground("").is_none());
+        assert!(parse_macos_lsappinfo_foreground(r#""" ASN:0x0-0x1: bundleID="org.x""#).is_none());
+        assert!(parse_macos_lsappinfo_foreground(r#""!!none" ASN:0x0-0x1: bundleID="org.x""#).is_none());
+        assert!(parse_macos_lsappinfo_foreground(r#""[NULL]" ASN:0x0-0x1: bundleID="org.x""#).is_none());
+
+        // Live LibreOffice Calc lsappinfo output (quoted app header before ASN:, no LSDisplayName/name)
+        let libreoffice = parse_macos_lsappinfo_foreground(
+            "\"LibreOffice\" ASN:0x0-0x6e4ea47c: (in front) \n    bundleID=\"org.libreoffice.script\"",
+        )
+        .expect("must parse leading quoted LibreOffice header before ASN:");
+        assert_eq!(libreoffice.app.as_deref(), Some("LibreOffice"));
+        assert_eq!(libreoffice.app_id.as_deref(), Some("org.libreoffice.script"));
+
+        // Explicit LSDisplayName / name / CFBundleName keeps precedence over leading ASN header name
+        let precedent = parse_macos_lsappinfo_foreground(
+            "\"soffice\" ASN:0x0-0x6e4ea47c: (in front) LSDisplayName=\"LibreOffice Calc\" bundleID=\"org.libreoffice.script\"",
+        )
+        .expect("must preserve LSDisplayName precedence");
+        assert_eq!(precedent.app.as_deref(), Some("LibreOffice Calc"));
+        assert_eq!(precedent.app_id.as_deref(), Some("org.libreoffice.script"));
+
+        // Tokenizer & macOS UTF-16 chunker checks
+        assert!(tokenize_keyboard_text_segments("").is_empty());
+        assert!(chunk_utf16_for_macos("", 20).is_empty());
+        let mixed = "你好世界\t测试123\r\n第二行🎉\r-123";
+        assert_eq!(
+            tokenize_keyboard_text_segments(mixed),
+            vec![
+                KeyboardTextSegment::Text("你好世界".to_string()),
+                KeyboardTextSegment::Tab,
+                KeyboardTextSegment::Text("测试123".to_string()),
+                KeyboardTextSegment::Return,
+                KeyboardTextSegment::Text("第二行🎉".to_string()),
+                KeyboardTextSegment::Return,
+                KeyboardTextSegment::Text("-123".to_string()),
+            ]
+        );
+
+        // Surrogate pair boundary check: 19 BMP chars + 1 emoji (2 UTF-16 units) MUST flush before emoji
+        let boundary_str = format!("{}🎉end", "a".repeat(19));
+        let chunks = chunk_utf16_for_macos(&boundary_str, 20);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 19);
+        assert_eq!(chunks[1].len(), 5); // 2 (🎉) + 3 (end)
+        for chunk in &chunks {
+            assert!(chunk.len() <= 20);
+            assert!(String::from_utf16(chunk).is_ok(), "must never split surrogate pair");
+        }
+        assert_eq!(
+            String::from_utf16(&chunks.concat()).unwrap(),
+            boundary_str
+        );
+
+        // CJK + emoji UTF-16 round-trip
+        let cjk_chunks = chunk_utf16_for_macos("你好世界测试123第二行🎉", 20);
+        assert_eq!(
+            String::from_utf16(&cjk_chunks.concat()).unwrap(),
+            "你好世界测试123第二行🎉"
+        );
+
+        // Linux backend selection & CLI safety (non-ASCII forbids ydotool; '--' protects leading '-')
+        let x11_env: HashMap<String, String> = [("DISPLAY".into(), ":0".into())].into();
+        let x11 = select_linux_keyboard_backend_with(&x11_env, "你好世界\t🎉", |n| {
+            (n == "xdotool").then(|| PathBuf::from("/usr/bin/xdotool"))
+        })
+        .unwrap();
+        assert_eq!(x11, LinuxKeyboardBackend::Xdotool(PathBuf::from("/usr/bin/xdotool")));
+        let (_prog, x_args) =
+            build_linux_keyboard_command_args(&x11, &KeyboardTextSegment::Text("--flag".into()));
+        assert_eq!(
+            x_args,
+            vec!["type", "--clearmodifiers", "--delay", "0", "--", "--flag"]
+        );
+
+        // Coexistence: DISPLAY + WAYLAND_DISPLAY with both xdotool and wtype installed MUST pick wtype (never xdotool)
+        let coexist_env: HashMap<String, String> = [
+            ("DISPLAY".into(), ":0".into()),
+            ("WAYLAND_DISPLAY".into(), "wayland-0".into()),
+        ]
+        .into();
+        let coexist_wtype_zh = select_linux_keyboard_backend_with(&coexist_env, "你好世界\t🎉", |n| {
+            match n {
+                "xdotool" => Some(PathBuf::from("/usr/bin/xdotool")),
+                "wtype" => Some(PathBuf::from("/usr/bin/wtype")),
+                _ => None,
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            coexist_wtype_zh,
+            LinuxKeyboardBackend::Wtype(PathBuf::from("/usr/bin/wtype"))
+        );
+        let coexist_wtype_ascii = select_linux_keyboard_backend_with(&coexist_env, "hello", |n| {
+            match n {
+                "xdotool" => Some(PathBuf::from("/usr/bin/xdotool")),
+                "wtype" => Some(PathBuf::from("/usr/bin/wtype")),
+                _ => None,
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            coexist_wtype_ascii,
+            LinuxKeyboardBackend::Wtype(PathBuf::from("/usr/bin/wtype"))
+        );
+        // When wtype is missing under Wayland+XWayland, non-ASCII falls back cleanly instead of selecting xdotool/ydotool
+        assert_eq!(
+            select_linux_keyboard_backend_with(&coexist_env, "你好", |n| {
+                match n {
+                    "xdotool" => Some(PathBuf::from("/usr/bin/xdotool")),
+                    "ydotool" => Some(PathBuf::from("/usr/bin/ydotool")),
+                    _ => None,
+                }
+            }),
+            Err("linux_unicode_keyboard_unavailable")
+        );
+        // Explicit XDG_SESSION_TYPE=x11 uses xdotool
+        let explicit_x11_env: HashMap<String, String> = [
+            ("DISPLAY".into(), ":0".into()),
+            ("WAYLAND_DISPLAY".into(), "wayland-0".into()),
+            ("XDG_SESSION_TYPE".into(), "x11".into()),
+        ]
+        .into();
+        assert_eq!(
+            select_linux_keyboard_backend_with(&explicit_x11_env, "你好", |n| {
+                match n {
+                    "xdotool" => Some(PathBuf::from("/usr/bin/xdotool")),
+                    "wtype" => Some(PathBuf::from("/usr/bin/wtype")),
+                    _ => None,
+                }
+            }),
+            Ok(LinuxKeyboardBackend::Xdotool(PathBuf::from("/usr/bin/xdotool")))
+        );
+
+        let wayland_env: HashMap<String, String> = [("WAYLAND_DISPLAY".into(), "wayland-0".into())].into();
+        let wtype = select_linux_keyboard_backend_with(&wayland_env, "你好🎉", |n| {
+            (n == "wtype").then(|| PathBuf::from("/usr/bin/wtype"))
+        })
+        .unwrap();
+        assert_eq!(wtype, LinuxKeyboardBackend::Wtype(PathBuf::from("/usr/bin/wtype")));
+        let (_wprog, w_args) =
+            build_linux_keyboard_command_args(&wtype, &KeyboardTextSegment::Text("-123".into()));
+        assert_eq!(w_args, vec!["--", "-123"]);
+
+        // ydotool refuses non-ASCII so Chinese/emoji falls back cleanly to OCU instead of corrupting
+        assert_eq!(
+            select_linux_keyboard_backend_with(&wayland_env, "你好世界\t测试", |n| {
+                (n == "ydotool").then(|| PathBuf::from("/usr/bin/ydotool"))
+            }),
+            Err("linux_unicode_keyboard_unavailable")
+        );
+        // Pure ASCII may use ydotool when xdotool/wtype are absent
+        assert_eq!(
+            select_linux_keyboard_backend_with(&wayland_env, "hello-123\t456\n", |n| {
+                (n == "ydotool").then(|| PathBuf::from("/usr/bin/ydotool"))
+            }),
+            Ok(LinuxKeyboardBackend::Ydotool(PathBuf::from("/usr/bin/ydotool")))
+        );
+
+        // Windows SendInput script sanity: declares MOUSEINPUT/KEYBDINPUT/HARDWAREINPUT + UTF-8 Base64 decode
+        let win_ps = build_windows_sendinput_ps_script();
+        assert!(win_ps.contains("MOUSEINPUT"));
+        assert!(win_ps.contains("KEYBDINPUT"));
+        assert!(win_ps.contains("KEYEVENTF_UNICODE"));
+        assert!(win_ps.contains("UTF8Encoding"));
+        assert!(win_ps.contains("FromBase64String"));
+        assert!(!encode_powershell_encoded_command(win_ps).is_empty());
 
         let official_aidesk = PathBuf::from(format!(
             "/Library/Application Support/imcodes-node/{MACOS_AIDESK_APP_NAME}/Contents/MacOS/{MACOS_AIDESK_EXECUTABLE}"
@@ -27784,5 +31392,747 @@ done
         assert!(!scratch_dl.exists(), "scratch dir must be cleaned on deadline");
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(!scratch_dl.exists(), "scratch dir must remain absent after deadline");
+    }
+
+    #[test]
+    fn fast_coordinate_click_helpers_and_linux_utf8_locale_work_safely() {
+        let mut click_args = Map::new();
+        click_args.insert("app".to_string(), json!("LibreOffice"));
+        click_args.insert("x".to_string(), json!(120.5));
+        click_args.insert("y".to_string(), json!(240.0));
+        click_args.insert("button".to_string(), json!("right"));
+        click_args.insert("clicks".to_string(), json!(2));
+        let parsed = parse_fast_coordinate_click_args("click", &click_args).unwrap();
+        assert_eq!(parsed.app, "LibreOffice");
+        assert_eq!(parsed.button, CoordinateClickButton::Right);
+        assert_eq!(parsed.clicks, 2);
+        assert!(!parsed.smooth);
+
+        let mut smooth_args = click_args.clone();
+        smooth_args.insert("smooth".to_string(), json!(true));
+        let parsed_smooth = parse_fast_coordinate_click_args("click", &smooth_args).unwrap();
+        assert!(parsed_smooth.smooth);
+        assert!(!should_use_direct_coordinate_click_for_platform(true, &parsed_smooth));
+        assert!(should_use_direct_coordinate_click_for_platform(false, &parsed_smooth));
+        assert!(should_use_direct_coordinate_click_for_platform(true, &parsed));
+
+        let mut elem_args = click_args.clone();
+        elem_args.insert("element_index".to_string(), json!(4));
+        assert!(parse_fast_coordinate_click_args("click", &elem_args).is_none());
+
+        let ps_script = build_windows_sendinput_ps_script();
+        assert!(ps_script.contains("ClickCoordinate"));
+        assert!(ps_script.contains("VerifyHitTarget"));
+        assert!(ps_script.contains("FastResult"));
+        assert!(ps_script.contains("InnerException"));
+        assert!(!ps_script.contains("hitPid == targetPid"));
+        assert!(ps_script.contains("WindowFromPoint"));
+        assert!(ps_script.contains("direct_input_partial_delivery"));
+
+        // Windows fast-input response parsing preserves partial delivery & PowerShell MethodInvocationException-wrapped messages
+        assert_eq!(
+            parse_windows_fast_input_response(
+                r#"{"id":7,"ok":false,"code":"Exception calling \"TypeText\" with \"2\" argument(s): \"direct_input_partial_delivery\"","partial":true,"timedOut":false}"#,
+                7
+            ),
+            Some(DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: false,
+                cancelled: false,
+            })
+        );
+        assert_eq!(
+            parse_windows_fast_input_response(
+                r#"{"id":8,"ok":false,"error":"Exception calling \"SendSegments\": \"direct_input_partial_delivery\""}"#,
+                8
+            ),
+            Some(DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: false,
+                cancelled: false,
+            })
+        );
+
+        // Session-bound Windows helper invalidation across session A -> session B -> no active session
+        let mut slot: Option<SessionBoundClient<&'static str>> = Some(SessionBoundClient {
+            session_id: 1,
+            client: "helper_A",
+        });
+        assert_eq!(reconcile_session_bound_slot(&mut slot, Some(1)), Ok(None));
+        assert_eq!(reconcile_session_bound_slot(&mut slot, Some(2)), Ok(Some("helper_A")));
+        assert!(slot.is_none());
+        slot = Some(SessionBoundClient {
+            session_id: 2,
+            client: "helper_B",
+        });
+        assert_eq!(reconcile_session_bound_slot(&mut slot, Some(2)), Ok(None));
+        assert_eq!(
+            reconcile_session_bound_slot(&mut slot, None),
+            Err(DirectInputOutcome::Fallback(
+                "no_active_windows_user_session".to_string()
+            ))
+        );
+
+        let windows = vec![
+            WindowBoundsEntry {
+                layer: 0,
+                pid: 9999,
+                owner_name: "FrontModal".to_string(),
+                x: 200.0,
+                y: 250.0,
+                width: 150.0,
+                height: 150.0,
+                alpha: 1.0,
+            },
+            WindowBoundsEntry {
+                layer: 0,
+                pid: 4242,
+                owner_name: "LibreOffice".to_string(),
+                x: 100.0,
+                y: 50.0,
+                width: 1200.0,
+                height: 800.0,
+                alpha: 1.0,
+            },
+        ];
+        // Occluded point inside LibreOffice fails pre-dispatch before sending mouse events
+        assert_eq!(
+            resolve_target_window_screen_point(&windows, "LibreOffice", 120.0, 240.0, None),
+            Err("window_occluded")
+        );
+        // Non-occluded point in same non-zero-origin window succeeds
+        assert_eq!(
+            resolve_target_window_screen_point(&windows, "libreoffice.app", 20.0, 20.0, None),
+            Ok((120.0, 70.0))
+        );
+        assert_eq!(
+            resolve_target_window_screen_point(&windows, "org.libreoffice.script", 10.0, 20.0, Some(4242)),
+            Ok((110.0, 70.0))
+        );
+        assert_eq!(
+            resolve_target_window_screen_point(&windows, "LibreOffice", 1250.0, 20.0, None),
+            Err("coords_out_of_window")
+        );
+
+        let stacking = parse_x11_client_list_stacking("_NET_CLIENT_LIST_STACKING(WINDOW): window id # 0x100, 0x200");
+        assert_eq!(stacking, vec![0x100, 0x200]);
+        let mut x11_map = HashMap::new();
+        x11_map.insert(0x100, WindowBoundsEntry { layer: 0, pid: 0, owner_name: String::new(), x: 100.0, y: 50.0, width: 800.0, height: 600.0, alpha: 1.0 });
+        x11_map.insert(0x200, WindowBoundsEntry { layer: 0, pid: 0, owner_name: String::new(), x: 150.0, y: 100.0, width: 200.0, height: 200.0, alpha: 1.0 });
+        assert_eq!(check_x11_window_occlusion(&stacking, 0x100, &x11_map, 200.0, 150.0), Err("window_occluded"));
+        assert_eq!(check_x11_window_occlusion(&stacking, 0x100, &x11_map, 110.0, 60.0), Ok(()));
+        // Unverified upper window geometry (e.g. stacking [100, 101] with 101 missing) must NEVER return Ok(())
+        let mut incomplete_x11_map = HashMap::new();
+        incomplete_x11_map.insert(0x100, WindowBoundsEntry { layer: 0, pid: 0, owner_name: String::new(), x: 100.0, y: 50.0, width: 800.0, height: 600.0, alpha: 1.0 });
+        assert_eq!(
+            check_x11_window_occlusion(&[0x100, 0x101], 0x100, &incomplete_x11_map, 110.0, 60.0),
+            Err("linux_occlusion_unverified")
+        );
+        assert_eq!(build_linux_smooth_mousemove_steps(0.0, 0.0, 100.0, 50.0, 4), vec![(25, 13), (50, 25), (75, 38), (100, 50)]);
+
+        // Partial delivery & mid-stream cancellation/deadline tests for keyboard chunk loop
+        let cancel_false = std::sync::atomic::AtomicBool::new(false);
+        let mut chunk_count = 0usize;
+        let partial_res = execute_keyboard_segments_cancellable(
+            "abc\tdef",
+            Instant::now() + Duration::from_secs(5),
+            &cancel_false,
+            |_units| {
+                chunk_count += 1;
+                if chunk_count == 2 {
+                    Err("device_error".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |_kc| Ok(()),
+        );
+        assert_eq!(
+            partial_res,
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: false,
+                cancelled: false,
+            }
+        );
+
+        let cancel_mid = std::sync::atomic::AtomicBool::new(false);
+        let mut seen_units = 0usize;
+        let cancel_res = execute_keyboard_segments_cancellable(
+            "first\tsecond",
+            Instant::now() + Duration::from_secs(5),
+            &cancel_mid,
+            |_| {
+                seen_units += 1;
+                cancel_mid.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        assert_eq!(seen_units, 1);
+        assert_eq!(
+            cancel_res,
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: false,
+                cancelled: true,
+            }
+        );
+
+        let geom = parse_xdotool_window_geometry_shell("WINDOW=12345\nX=80\nY=40\nWIDTH=900\nHEIGHT=700\nSCREEN=0\n").unwrap();
+        assert_eq!(
+            resolve_target_window_screen_point(&[geom], "", 50.0, 60.0, Some(0)),
+            Ok((130.0, 100.0))
+        );
+        assert_eq!(xdotool_escape_regex("App.v2 (1)"), r"App\.v2 \(1\)");
+        assert_eq!(
+            linux_xdotool_click_args(130, 100, CoordinateClickButton::Right, 2),
+            vec!["mousemove", "--sync", "130", "100", "click", "--clearmodifiers", "--repeat", "2", "--delay", "0", "3"]
+        );
+
+        let gbk_env = HashMap::from([
+            ("LANG".to_string(), "zh_CN.GBK".to_string()),
+            ("LC_CTYPE".to_string(), "zh_CN.GBK".to_string()),
+        ]);
+        assert_eq!(
+            resolve_linux_utf8_locale_override(&gbk_env, &["C".into(), "zh_CN.gbk".into(), "en_US.utf8".into()]),
+            Some("en_US.utf8".to_string())
+        );
+        assert_eq!(
+            resolve_linux_utf8_locale_override(&gbk_env, &["C".into(), "zh_CN.gbk".into()]),
+            None
+        );
+
+        let batch_200 = json!({
+            "type": "computer.use",
+            "correlationId": "corr_batch_200",
+            "tool": "action_batch",
+            "arguments": {
+                "steps": (0..200).map(|_| json!({ "tool": "type_text", "arguments": { "text": "a" } })).collect::<Vec<_>>()
+            }
+        });
+        assert!(validate_computer_use_frame(&batch_200).is_ok());
+
+        let batch_201 = json!({
+            "type": "computer.use",
+            "correlationId": "corr_batch_201",
+            "tool": "action_batch",
+            "arguments": {
+                "steps": (0..201).map(|_| json!({ "tool": "type_text", "arguments": { "text": "a" } })).collect::<Vec<_>>()
+            }
+        });
+        assert_eq!(validate_computer_use_frame(&batch_201).unwrap_err().2, "invalid_steps");
+
+        let bad_smooth = json!({
+            "type": "computer.use",
+            "correlationId": "corr_bad_smooth",
+            "tool": "click",
+            "arguments": { "app": "Notes", "x": 10, "y": 10, "smooth": "yes" }
+        });
+        assert_eq!(validate_computer_use_frame(&bad_smooth).unwrap_err().2, "invalid_smooth");
+    }
+
+    #[tokio::test]
+    async fn keyboard_first_type_text_skips_ocu_when_ok_and_falls_back_cleanly_on_error() {
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+        let ocu_calls: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ocu_calls_clone = Arc::clone(&ocu_calls);
+        let _ocu_guard = OcuCallTestHookGuard::install(Arc::new(move |tool: &str, args: &Value| {
+            ocu_calls_clone.lock().unwrap().push((tool.to_string(), args.clone()));
+            if tool == "list_apps" {
+                Ok(json!({ "content": [{ "type": "text", "text": r#"{"activeApp":"LibreOffice","windowTitle":"Sheet1"}"# }] }))
+            } else if tool == "get_app_state" {
+                Ok(json!({ "content": [{ "type": "text", "text": "App: LibreOffice\nWindow: Sheet1" }] }))
+            } else {
+                Ok(json!({ "content": [{ "type": "text", "text": format!("ocu_{tool}") }] }))
+            }
+        }));
+
+        let typed_calls: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let typed_calls_clone = Arc::clone(&typed_calls);
+        let fail_direct_kb = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let fail_direct_kb_clone = Arc::clone(&fail_direct_kb);
+        let _kb_guard = DirectKeyboardTestHookGuard::install(Arc::new(move |text: &str| {
+            match fail_direct_kb_clone.load(Ordering::SeqCst) {
+                1 => DirectInputOutcome::Fallback("macos_post_event_access_denied".to_string()),
+                2 => DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                },
+                _ => {
+                    typed_calls_clone.lock().unwrap().push(text.to_string());
+                    DirectInputOutcome::Completed
+                }
+            }
+        }));
+
+        let click_calls: Arc<std::sync::Mutex<Vec<CoordinateClickArgs>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let click_calls_clone = Arc::clone(&click_calls);
+        let fail_direct_click = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_direct_click_clone = Arc::clone(&fail_direct_click);
+        let _click_guard = DirectClickTestHookGuard::install(Arc::new(move |args: &CoordinateClickArgs| {
+            if fail_direct_click_clone.load(Ordering::SeqCst) {
+                return DirectInputOutcome::Fallback("window_not_found".to_string());
+            }
+            click_calls_clone.lock().unwrap().push(args.clone());
+            DirectInputOutcome::Completed
+        }));
+
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // 1. Standalone type_text succeeds via direct keyboard -> 0 OCU calls & hides plaintext!
+        let secret_payload = "你好世界\t测试123\n第二行🎉";
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_kb_standalone_ok",
+                "tool": "type_text",
+                "arguments": { "text": secret_payload },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res1 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res1["ok"], true, "{res1}");
+        assert_eq!(typed_calls.lock().unwrap().as_slice(), &[secret_payload]);
+        assert!(!res1.to_string().contains("你好世界"), "must not echo plaintext: {res1}");
+        assert!(ocu_calls.lock().unwrap().is_empty(), "{:?}", ocu_calls.lock().unwrap());
+
+        // 2. Standalone coordinate click succeeds via direct CGEvent/xdotool -> 0 OCU calls!
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_click_standalone_ok",
+                "tool": "click",
+                "arguments": { "app": "LibreOffice", "x": 120, "y": 240, "button": "right", "clicks": 2 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_click = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_click["ok"], true, "{res_click}");
+        assert_eq!(click_calls.lock().unwrap().len(), 1);
+        assert!(ocu_calls.lock().unwrap().is_empty());
+
+        // 3. click with smooth=true bypasses fast path & forwards to OCU with smooth stripped!
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_click_smooth_ocu",
+                "tool": "click",
+                "arguments": { "app": "LibreOffice", "x": 15, "y": 25, "smooth": true },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_smooth = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_smooth["ok"], true, "{res_smooth}");
+        assert_eq!(click_calls.lock().unwrap().len(), 1, "smooth=true must skip direct click");
+        {
+            let recorded = ocu_calls.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, "click");
+            assert!(recorded[0].1.get("smooth").is_none(), "smooth must be stripped: {:?}", recorded[0].1);
+        }
+
+        // 3b. On Windows/Linux, omitted / smooth=false / smooth=true all route into direct click with smooth flag preserved!
+        {
+            let _win_plat = DirectClickPlatformOverrideGuard::install(false);
+            click_calls.lock().unwrap().clear();
+            ocu_calls.lock().unwrap().clear();
+            for (cid, extra) in [
+                ("corr_win_click_omitted", json!({ "app": "LibreOffice", "x": 1, "y": 2 })),
+                ("corr_win_click_false", json!({ "app": "LibreOffice", "x": 3, "y": 4, "smooth": false })),
+                ("corr_win_click_true", json!({ "app": "LibreOffice", "x": 5, "y": 6, "smooth": true })),
+            ] {
+                mgr.dispatch(
+                    json!({
+                        "type": "computer.use",
+                        "correlationId": cid,
+                        "tool": "click",
+                        "arguments": extra,
+                        "timeoutMs": 3000
+                    }),
+                    out_tx.clone(),
+                    auth_rx.clone(),
+                ).await;
+                let r = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+                assert_eq!(r["ok"], true, "{r}");
+            }
+            let smooth_flags: Vec<bool> = click_calls.lock().unwrap().iter().map(|c| c.smooth).collect();
+            assert_eq!(smooth_flags, vec![false, false, true]);
+            assert!(ocu_calls.lock().unwrap().is_empty());
+
+            click_calls.lock().unwrap().clear();
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_win_batch_smooth",
+                    "tool": "action_batch",
+                    "arguments": {
+                        "app": "LibreOffice",
+                        "returnStateAfter": "none",
+                        "steps": [
+                            { "tool": "click", "arguments": { "x": 1, "y": 2 } },
+                            { "tool": "click", "arguments": { "x": 3, "y": 4, "smooth": false } },
+                            { "tool": "click", "arguments": { "x": 5, "y": 6, "smooth": true } }
+                        ]
+                    },
+                    "timeoutMs": 3000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            ).await;
+            let rb = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(rb["ok"], true, "{rb}");
+            let batch_flags: Vec<bool> = click_calls.lock().unwrap().iter().map(|c| c.smooth).collect();
+            assert_eq!(batch_flags, vec![false, false, true]);
+            assert!(ocu_calls.lock().unwrap().is_empty());
+        }
+
+        // 4. action_batch with omitted stopOnWindowChange defaults to false -> 0 list_apps/get_app_state & 0 OCU step calls!
+        typed_calls.lock().unwrap().clear();
+        click_calls.lock().unwrap().clear();
+        ocu_calls.lock().unwrap().clear();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_kb_batch_default_no_probe",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "LibreOffice",
+                    "returnStateAfter": "none",
+                    "steps": [
+                        { "tool": "click", "arguments": { "x": 100, "y": 200 } },
+                        { "tool": "type_text", "arguments": { "text": "1" } },
+                        { "tool": "click", "arguments": { "x": 150, "y": 200 } },
+                        { "tool": "type_text", "arguments": { "text": "2" } }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res4 = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res4["ok"], true, "{res4}");
+        assert_eq!(typed_calls.lock().unwrap().as_slice(), &["1", "2"]);
+        assert_eq!(click_calls.lock().unwrap().len(), 2);
+        assert!(ocu_calls.lock().unwrap().is_empty(), "{:?}", ocu_calls.lock().unwrap());
+
+        // 5. Partial delivery fails closed (0 OCU replay, 0 step retries)!
+        fail_direct_kb.store(2, Ordering::SeqCst);
+        ocu_calls.lock().unwrap().clear();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_kb_partial_no_replay",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "LibreOffice",
+                    "returnStateAfter": "none",
+                    "stepRetries": 2,
+                    "steps": [
+                        { "tool": "type_text", "arguments": { "text": "NEVER_REPLAY_SECRET" } }
+                    ]
+                },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let res_partial = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_partial["ok"], false, "{res_partial}");
+        assert!(res_partial["error"].as_str().unwrap().contains("direct_input_partial_delivery"), "{res_partial}");
+        assert!(!res_partial.to_string().contains("NEVER_REPLAY_SECRET"), "{res_partial}");
+        assert!(ocu_calls.lock().unwrap().is_empty());
+
+        // 6. Pre-dispatch failures in direct keyboard & direct click fall back cleanly to OCU MCP!
+        fail_direct_kb.store(1, Ordering::SeqCst);
+        fail_direct_click.store(true, Ordering::SeqCst);
+        ocu_calls.lock().unwrap().clear();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_kb_and_click_fallback",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "LibreOffice",
+                    "stopOnWindowChange": true,
+                    "returnStateAfter": "app_state",
+                    "steps": [
+                        { "tool": "click", "arguments": { "x": 100, "y": 200 } },
+                        { "tool": "type_text", "arguments": { "text": "fallback_text" } }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res5 = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res5["ok"], true, "{res5}");
+        let recorded5: Vec<String> = ocu_calls.lock().unwrap().iter().map(|(t, _)| t.clone()).collect();
+        assert!(recorded5.contains(&"click".to_string()), "{recorded5:?}");
+        assert!(recorded5.contains(&"type_text".to_string()), "{recorded5:?}");
+        assert!(recorded5.contains(&"list_apps".to_string()), "{recorded5:?}");
+
+        // 7. Standalone fast-path serialization: blocking batch holds desktop_exec_lock until finished!
+        drop(_ocu_guard);
+        drop(_kb_guard);
+        drop(_click_guard);
+        let events: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_ocu = Arc::clone(&events);
+        let _ser_ocu = OcuCallTestHookGuard::install(Arc::new(move |tool: &str, _args: &Value| {
+            if tool == "press_key" {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            events_ocu.lock().unwrap().push(format!("ocu:{tool}"));
+            Ok(json!({ "content": [{ "type": "text", "text": "ok" }] }))
+        }));
+        let events_kb = Arc::clone(&events);
+        let _ser_kb = DirectKeyboardTestHookGuard::install(Arc::new(move |text: &str| {
+            events_kb.lock().unwrap().push(format!("kb:{text}"));
+            DirectInputOutcome::Completed
+        }));
+        let _ser_click = DirectClickTestHookGuard::install(Arc::new(|_| {
+            DirectInputOutcome::Fallback("force_ocu".to_string())
+        }));
+
+        let mgr_batch = Arc::clone(&mgr);
+        let mgr_standalone = Arc::clone(&mgr);
+        let tx_batch = out_tx.clone();
+        let tx_stand = out_tx.clone();
+        let auth_batch = auth_rx.clone();
+        let auth_stand = auth_rx.clone();
+        let h_batch = tokio::spawn(async move {
+            mgr_batch.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_ser_batch",
+                    "tool": "action_batch",
+                    "arguments": {
+                        "app": "LibreOffice",
+                        "returnStateAfter": "none",
+                        "steps": [
+                            { "tool": "press_key", "arguments": { "key": "a" } },
+                            { "tool": "type_text", "arguments": { "text": "batch_step2" } }
+                        ]
+                    },
+                    "timeoutMs": 5000
+                }),
+                tx_batch,
+                auth_batch,
+            ).await;
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let h_stand = tokio::spawn(async move {
+            mgr_standalone.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_ser_standalone",
+                    "tool": "type_text",
+                    "arguments": { "text": "standalone_after" },
+                    "timeoutMs": 5000
+                }),
+                tx_stand,
+                auth_stand,
+            ).await;
+        });
+        let _ = h_batch.await;
+        let _ = h_stand.await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &["ocu:press_key", "kb:batch_step2", "kb:standalone_after"]
+        );
+
+        // 8. Standalone direct type_text/click keeps ok:true even if optional trailing get_app_state fails (missing binary OR OCU error)
+        drop(_ser_ocu);
+        drop(_ser_kb);
+        drop(_ser_click);
+        let _opt_kb = DirectKeyboardTestHookGuard::install(Arc::new(|_| DirectInputOutcome::Completed));
+        let _opt_click = DirectClickTestHookGuard::install(Arc::new(|_| DirectInputOutcome::Completed));
+        let _opt_ocu = OcuCallTestHookGuard::install(Arc::new(|tool: &str, _| {
+            if tool == "get_app_state" {
+                Err("get_app_state_unavailable".to_string())
+            } else {
+                Ok(json!({ "content": [{ "type": "text", "text": "ok" }] }))
+            }
+        }));
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_standalone_opt_state_err",
+                "tool": "type_text",
+                "arguments": { "text": "already_typed", "returnStateAfter": "app_state" },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_opt_err = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_opt_err["ok"], true, "already-typed action must stay ok even when trailing state fails: {res_opt_err}");
+        drop(_opt_ocu);
+        let prev_ocu_exe = std::env::var_os("IMCODES_COMPUTER_USE_EXE");
+        unsafe { std::env::set_var("IMCODES_COMPUTER_USE_EXE", "/nonexistent/imcodes-missing-ocu"); }
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_standalone_opt_state_missing_bin",
+                "tool": "click",
+                "arguments": { "app": "LibreOffice", "x": 10, "y": 20, "returnStateAfter": "app_state" },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_opt_missing = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        match prev_ocu_exe {
+            Some(v) => unsafe { std::env::set_var("IMCODES_COMPUTER_USE_EXE", v); },
+            None => unsafe { std::env::remove_var("IMCODES_COMPUTER_USE_EXE"); },
+        }
+        assert_eq!(res_opt_missing["ok"], true, "already-clicked action must stay ok even when OCU helper is missing: {res_opt_missing}");
+
+        // 9. P0-2 & P0-3 Round 4 regressions:
+        // (a) Windows PowerShell launch cmdline stays well below Win32 CreateProcessW 32,767 UTF-16 char limit,
+        // and stdin bootstrap sends base64(UTF-8) full script before consuming {"ready":true}.
+        let win_args = build_windows_fast_input_command_args();
+        let simulated_cmdline = format!(
+            "\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" {}",
+            win_args.join(" ")
+        );
+        assert!(
+            simulated_cmdline.encode_utf16().count() < 2048,
+            "Windows helper command line must stay compact (got {} chars, CreateProcessW limit is 32767)",
+            simulated_cmdline.encode_utf16().count()
+        );
+        let full_ps = build_windows_sendinput_ps_script();
+        let bootstrap_line = build_windows_fast_input_bootstrap_line(full_ps);
+        assert!(bootstrap_line.ends_with('\n'));
+        assert!(bootstrap_line.is_ascii());
+        let decoded_ps = BASE64_STANDARD
+            .decode(bootstrap_line.trim_end_matches('\n').as_bytes())
+            .unwrap();
+        assert_eq!(String::from_utf8(decoded_ps).unwrap(), full_ps);
+
+        // No-desktop stdin bootstrap handshake (happy path, EOF before ready, cancel, expired deadline)
+        {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let (mut client_in, ps_in) = tokio::io::duplex(128 * 1024);
+            let (ps_out, client_out) = tokio::io::duplex(4096);
+            let mut client_out_reader = tokio::io::BufReader::new(client_out);
+            let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
+            let server = tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(ps_in);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let mut writer = ps_out;
+                writer.write_all(b"{\"ready\":true}\n").await.unwrap();
+                writer.flush().await.unwrap();
+                line
+            });
+            let boot = bootstrap_windows_fast_input_io(
+                &mut client_in,
+                &mut client_out_reader,
+                full_ps,
+                Instant::now() + Duration::from_secs(5),
+                &mut cancel_rx,
+            )
+            .await;
+            assert!(matches!(boot, Ok(())), "expected bootstrap ok, got {:?}", boot);
+            let received_line = server.await.unwrap();
+            let decoded = BASE64_STANDARD.decode(received_line.trim().as_bytes()).unwrap();
+            assert_eq!(String::from_utf8(decoded).unwrap(), full_ps);
+        }
+        {
+            let (mut client_in, _ps_in) = tokio::io::duplex(128 * 1024);
+            let (ps_out, client_out) = tokio::io::duplex(1024);
+            drop(ps_out);
+            let mut client_out_reader = tokio::io::BufReader::new(client_out);
+            let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
+            let eof_res = bootstrap_windows_fast_input_io(
+                &mut client_in,
+                &mut client_out_reader,
+                full_ps,
+                Instant::now() + Duration::from_secs(5),
+                &mut cancel_rx,
+            )
+            .await;
+            assert_eq!(
+                eof_res,
+                Err(DirectInputOutcome::Fallback("windows_fast_input_eof_before_ready".to_string()))
+            );
+        }
+        {
+            let (mut client_in, _ps_in) = tokio::io::duplex(128 * 1024);
+            let (_ps_out, client_out) = tokio::io::duplex(1024);
+            let mut client_out_reader = tokio::io::BufReader::new(client_out);
+            let (cancel_tx, mut cancel_rx) = watch::channel(0u64);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = cancel_tx.send(1);
+            });
+            let cancel_res = bootstrap_windows_fast_input_io(
+                &mut client_in,
+                &mut client_out_reader,
+                full_ps,
+                Instant::now() + Duration::from_secs(5),
+                &mut cancel_rx,
+            )
+            .await;
+            assert_eq!(
+                cancel_res,
+                Err(DirectInputOutcome::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                    cancelled: true,
+                })
+            );
+        }
+
+        // (b) Linux XDG_SESSION_TYPE=wayland without WAYLAND_DISPLAY + inherited DISPLAY must classify as Wayland
+        // and must NEVER run XWayland xdotool or display-less wtype.
+        let wayland_no_wl_disp: HashMap<String, String> = [
+            ("DISPLAY".into(), ":1".into()),
+            ("XDG_SESSION_TYPE".into(), " wayland ".into()),
+        ]
+        .into();
+        assert_eq!(resolve_linux_desktop_protocol(&wayland_no_wl_disp), LinuxDesktopProtocol::Wayland);
+        assert_eq!(
+            select_linux_keyboard_backend_with(&wayland_no_wl_disp, "你好🎉", |n| match n {
+                "xdotool" => Some(PathBuf::from("/usr/bin/xdotool")),
+                "wtype" => Some(PathBuf::from("/usr/bin/wtype")),
+                "ydotool" => Some(PathBuf::from("/usr/bin/ydotool")),
+                _ => None,
+            }),
+            Err("linux_unicode_keyboard_unavailable")
+        );
+        assert_eq!(
+            select_linux_keyboard_backend_with(&wayland_no_wl_disp, "ascii-only", |n| match n {
+                "xdotool" => Some(PathBuf::from("/usr/bin/xdotool")),
+                "wtype" => Some(PathBuf::from("/usr/bin/wtype")),
+                "ydotool" => Some(PathBuf::from("/usr/bin/ydotool")),
+                _ => None,
+            }),
+            Ok(LinuxKeyboardBackend::Ydotool(PathBuf::from("/usr/bin/ydotool")))
+        );
     }
 }
