@@ -1703,7 +1703,7 @@ mod tests {
         }
 
         let parsed = parse_stun_binding_response(&resp, &tx_id).unwrap();
-        assert_eq!(parsed, "203.0.113.42:54321".parse().unwrap());
+        assert_eq!(parsed, "203.0.113.42:54321".parse::<std::net::SocketAddr>().unwrap());
     }
 
     #[tokio::test]

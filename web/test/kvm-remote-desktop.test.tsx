@@ -30,6 +30,16 @@ import {
   type KvmClientDeps,
   type KvmSnapshot,
 } from '../src/kvm-remote-desktop-client.js';
+import {
+  REMOTE_DESKTOP_CAPTURE_CAPABILITY,
+  REMOTE_DESKTOP_ENCODER_CAPABILITY,
+  REMOTE_DESKTOP_PLATFORM_CAPABILITY,
+  REMOTE_DESKTOP_SESSION_CAPABILITY,
+} from '@shared/remote-desktop-platform.js';
+import {
+  REMOTE_DESKTOP_INPUT_CAPABILITY,
+  REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+} from '@shared/remote-desktop-access.js';
 import { KvmRemoteDesktopView, parseKvmMsdState } from '../src/components/KvmRemoteDesktopView.js';
 import { RemoteDesktopPanel } from '../src/components/RemoteDesktopPanel.js';
 import type { ControlledMachineRecord } from '../src/controlled-node-remote-desktop.js';
@@ -566,12 +576,110 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
     expect(presentationMock).toHaveBeenCalled();
     expect(startMock).toHaveBeenCalled();
     expect(document.querySelector('.kvm-remote-desktop-panel')).toBeNull();
+
+    // WebRTC-capable Linux KVM node routes into WebRtcRemoteDesktopPanel while keeping MSD/ATX controls
+    cleanup();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, result: { drive: { connected: false }, storage: { images: [] }, leds: { power: true, hdd: false } } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    const kvmRtcStartMock = vi.fn().mockResolvedValue(undefined);
+    const kvmRtcPresentationMock = vi.fn(() => {
+      const snap = {
+        state: 'direct',
+        connectionState: 'direct',
+        route: 'direct',
+        videoWidth: 1920,
+        videoHeight: 1080,
+        latencyMs: 12,
+        bitrateBps: 4_000_000,
+        fps: 15,
+        reconnectAttempt: 0,
+        reconnectCount: 0,
+        displays: [],
+        activeDisplayId: null,
+        clipboardSupported: false,
+        audioSupported: false,
+        audioEnabled: false,
+        audioMuted: false,
+        audioVolume: 1,
+        audioAutoplayBlocked: false,
+        inputEnabled: true,
+        lastError: null,
+        errorCode: null,
+        controlRejectedReason: null,
+      };
+      return {
+        current: () => snap,
+        subscribe: (_id: unknown, onSnapshot: (s: unknown) => void) => {
+          onSnapshot(snap);
+          return () => {};
+        },
+        attachVideo: vi.fn(),
+        start: kvmRtcStartMock,
+        stop: vi.fn(),
+        setQualityPreference: vi.fn(),
+      };
+    });
+    const kvmRtcRendered = render(
+      h(RemoteDesktopPanel, {
+        machine: {
+          serverId: 'srv_kvm_webrtc_1',
+          displayName: 'KvmWebRtcBox',
+          online: true,
+          execEnabled: true,
+          platform: 'linux',
+          capabilities: [
+            REMOTE_DESKTOP_SESSION_CAPABILITY,
+            REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+            REMOTE_DESKTOP_CAPTURE_CAPABILITY.KVM,
+            REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+            REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+            REMOTE_DESKTOP_INPUT_CAPABILITY,
+            KVM_CAPABILITY.AIKVM,
+            KVM_CAPABILITY.VIDEO_H264,
+            KVM_CAPABILITY.HID,
+            KVM_CAPABILITY.MSD,
+            KVM_CAPABILITY.ATX,
+          ],
+          accessRole: 'owner',
+        },
+        standalone: true,
+        connectionManager: { presentation: kvmRtcPresentationMock } as unknown as RemoteDesktopConnectionManager,
+      }),
+    );
+    expect(kvmRtcPresentationMock).toHaveBeenCalled();
+    expect(kvmRtcStartMock).toHaveBeenCalled();
+    expect(document.querySelector('.kvm-remote-desktop-panel')).toBeNull();
+    expect(document.querySelector('.remote-desktop-audio-switch')).toBeNull();
+    expect(document.querySelector('.remote-desktop-clipboard-sync-toggle')).toBeNull();
+    const webrtcMsdBtn = kvmRtcRendered.getByText('kvm.msd_title');
+    fireEvent.click(webrtcMsdBtn);
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        expect.stringContaining('/api/kvm/msd?serverId=srv_kvm_webrtc_1'),
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+    const webrtcAtxBtn = kvmRtcRendered.getByText('kvm.atx_title');
+    fireEvent.click(webrtcAtxBtn);
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        expect.stringContaining('/api/kvm/atx?serverId=srv_kvm_webrtc_1'),
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+    fetchSpy.mockRestore();
   });
 
-  it('has complete 7-locale key coverage for every kvm.* key used in KvmRemoteDesktopView', () => {
+  it('has complete 7-locale key coverage for every kvm.* key used in KvmRemoteDesktopView and KvmDeviceControls', () => {
     const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
     const locales = ['en', 'es', 'ja', 'ko', 'ru', 'zh-CN', 'zh-TW'] as const;
-    const src = readFileSync(resolve(webRoot, 'src/components/KvmRemoteDesktopView.tsx'), 'utf8');
+    const src = readFileSync(resolve(webRoot, 'src/components/KvmRemoteDesktopView.tsx'), 'utf8')
+      + '\n'
+      + readFileSync(resolve(webRoot, 'src/components/KvmDeviceControls.tsx'), 'utf8');
     const staticKeys = [...src.matchAll(/\bt\(\s*["']([^"']+)["']/g)].map((m) => m[1]!);
 
     const localeMaps = new Map<string, Record<string, unknown>>();

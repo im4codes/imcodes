@@ -50,6 +50,10 @@ pub trait RemoteDesktopBridge: Send + Sync {
         Vec::new()
     }
 
+    /// Attach an optional KVM plugin so headless KVM nodes without an external desktop
+    /// worker can expose canonical `remote.desktop.*` WebRTC sessions.
+    fn attach_kvm_plugin(&self, _kvm: std::sync::Arc<crate::kvm::KvmPlugin>) {}
+
     /// Returns true when an active RD session or atomic commit fence must defer self-upgrade.
     fn is_upgrade_blocked(&self) -> bool {
         false

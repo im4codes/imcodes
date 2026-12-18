@@ -342,4 +342,68 @@ describe('remote desktop Web session profile', () => {
       capabilities: aikvmCaps,
     })).toBe(false);
   });
+
+  it('resolves canonical WebRTC profile for Linux KVM capture with and without HID', () => {
+    const kvmControl = [
+      REMOTE_DESKTOP_SESSION_CAPABILITY,
+      REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+      REMOTE_DESKTOP_CAPTURE_CAPABILITY.KVM,
+      REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+      REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+      REMOTE_DESKTOP_INPUT_CAPABILITY,
+      KVM_CAPABILITY.AIKVM,
+      KVM_CAPABILITY.VIDEO_H264,
+      KVM_CAPABILITY.HID,
+      KVM_CAPABILITY.MSD,
+      KVM_CAPABILITY.ATX,
+    ];
+    expect(isAikvmOnlyMachine({ capabilities: kvmControl })).toBe(false);
+    expect(canOpenRemoteDesktopMachine({
+      online: true,
+      execEnabled: true,
+      accessRole: 'owner',
+      capabilities: kvmControl,
+    })).toBe(true);
+    const controlReadiness = resolveRemoteDesktopWebReadiness(kvmControl);
+    expect(controlReadiness.kind).toBe(REMOTE_DESKTOP_WEB_READINESS.READY);
+    expect(controlReadiness.profile?.profile).toMatchObject({
+      kind: 'common_v3',
+      platform: 'linux',
+      capture: 'kvm',
+      input: true,
+      displayControl: false,
+      capturePrivacy: false,
+      lockScreen: false,
+      explicitClipboard: false,
+    });
+
+    const kvmViewOnly = kvmControl.filter((c) => c !== REMOTE_DESKTOP_INPUT_CAPABILITY && c !== KVM_CAPABILITY.HID);
+    expect(canOpenRemoteDesktopMachine({
+      online: true,
+      execEnabled: true,
+      accessRole: 'owner',
+      capabilities: kvmViewOnly,
+    })).toBe(true);
+    const viewReadiness = resolveRemoteDesktopWebReadiness(kvmViewOnly);
+    expect(viewReadiness.kind).toBe(REMOTE_DESKTOP_WEB_READINESS.VIEW_ONLY);
+    expect(viewReadiness.viewOnly).toBe(true);
+
+    // Fail closed when unsupported desktop refinements are claimed for KVM capture
+    for (const extra of [
+      REMOTE_DESKTOP_DISPLAY_CONTROL_CAPABILITY,
+      REMOTE_DESKTOP_CAPTURE_PRIVACY_CAPABILITY,
+      REMOTE_DESKTOP_LOCK_SCREEN_CAPABILITY,
+      REMOTE_DESKTOP_EXPLICIT_CLIPBOARD_CAPABILITY,
+    ]) {
+      expect(resolveRemoteDesktopWebProfile([...kvmControl, extra])).toBeNull();
+    }
+    // Fail closed when cross-platform Windows/macOS pairs with KVM capture
+    expect(resolveRemoteDesktopWebProfile([
+      REMOTE_DESKTOP_SESSION_CAPABILITY,
+      REMOTE_DESKTOP_PLATFORM_CAPABILITY.WINDOWS,
+      REMOTE_DESKTOP_CAPTURE_CAPABILITY.KVM,
+      REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+      REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+    ])).toBeNull();
+  });
 });

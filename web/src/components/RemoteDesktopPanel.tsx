@@ -46,7 +46,7 @@ import {
   stageLocalCssToClientPoint,
 } from '../remote-desktop-coords.js';
 import { WINDOW_DRAGGING_CLASS } from './window-drag.js';
-import { downloadAttachment, getApiBaseUrl, resolveExplicitTargetAccountScope } from '../api.js';
+import { downloadAttachment, getApiBaseUrl, kvmAtxRequest, kvmMsdRequest, resolveExplicitTargetAccountScope } from '../api.js';
 import { isHttpFileRelayDisabledError } from '../upload-error.js';
 import { isElectronPcApp } from '../desktop-notifications.js';
 import { isNative } from '../native.js';
@@ -128,7 +128,8 @@ import {
   type UseQuickDataResult,
 } from './QuickInputPanel.js';
 import { remoteDesktopDisplayName } from '../remote-desktop-display-name.js';
-import { isAikvmOnlyMachine } from '../remote-desktop-profile.js';
+import { isAikvmOnlyMachine, resolveAikvmCapabilities } from '../remote-desktop-profile.js';
+import { KvmAtxPopover, KvmMsdDrawer, useKvmDeviceControls } from './KvmDeviceControls.js';
 import { KvmRemoteDesktopView } from './KvmRemoteDesktopView.js';
 import {
   INITIAL_REMOTE_DESKTOP_VIEWPORT,
@@ -580,6 +581,38 @@ function WebRtcRemoteDesktopPanel({
   recordPerfRender('RemoteDesktopPanel');
   const { t } = useTranslation();
   const [snapshot, setSnapshot] = useState<RemoteDesktopSnapshot>(INITIAL_SNAPSHOT);
+  const sessionProfile = useMemo(
+    () => resolveRemoteDesktopSessionProfile(machine.capabilities),
+    [machine.capabilities],
+  );
+  const aikvmCaps = useMemo(
+    () => resolveAikvmCapabilities(machine.capabilities),
+    [machine.capabilities],
+  );
+  const isKvmCapture = sessionProfile?.capture === 'kvm' || aikvmCaps.aikvm;
+  const kvmSurfaceOperable = Boolean(
+    isSurfaceVisible
+    && inputActive
+    && (snapshot.state === REMOTE_DESKTOP_STATE.DIRECT
+      || snapshot.state === REMOTE_DESKTOP_STATE.RELAYED),
+  );
+  const [kvmToastText, setKvmToastText] = useState<string | null>(null);
+  useEffect(() => {
+    if (!kvmToastText) return;
+    const timer = setTimeout(() => setKvmToastText(null), 2_200);
+    return () => clearTimeout(timer);
+  }, [kvmToastText]);
+  const kvmControls = useKvmDeviceControls({
+    serverId: machine.serverId,
+    msdAllowedByDevice: aikvmCaps.aikvm && aikvmCaps.msd,
+    atxAllowedByDevice: aikvmCaps.aikvm && aikvmCaps.atx,
+    surfaceOperable: kvmSurfaceOperable,
+    connected: snapshot.state === REMOTE_DESKTOP_STATE.DIRECT || snapshot.state === REMOTE_DESKTOP_STATE.RELAYED,
+    connectionGeneration: snapshot.reconnectCount ?? 0,
+    sendMsdAction: (params) => kvmMsdRequest(machine.serverId, params),
+    sendAtxAction: (action) => kvmAtxRequest(machine.serverId, action),
+    onToast: setKvmToastText,
+  });
   // Computed once, lazily, rather than on every render: what this machine's
   // display scale was left at last time, if anything was ever saved for it.
   const [storedZoomPreference] = useState(() => loadRemoteDesktopZoomPreference(machine.serverId));
@@ -4600,6 +4633,32 @@ function WebRtcRemoteDesktopPanel({
               setFilePanelOpen((open) => !open);
             }}
           >{t('remote_desktop.files')}</button>
+          {isKvmCapture && (
+            <>
+              <button
+                type="button"
+                class="remote-desktop-files-trigger kvm-msd-trigger"
+                aria-expanded={kvmControls.msdDrawerOpen}
+                onClick={() => {
+                  setToolsTrayOpen(false);
+                  setFilePanelOpen(false);
+                  kvmControls.toggleMsdDrawer();
+                }}
+              >{t('kvm.msd_title')}</button>
+              <button
+                ref={kvmControls.atxTriggerRef}
+                type="button"
+                class="remote-desktop-files-trigger kvm-atx-trigger"
+                disabled={!kvmSurfaceOperable}
+                aria-expanded={kvmControls.atxMenuOpen && kvmSurfaceOperable}
+                onClick={() => {
+                  setToolsTrayOpen(false);
+                  setFilePanelOpen(false);
+                  kvmControls.toggleAtxMenu();
+                }}
+              >{t('kvm.atx_title')}</button>
+            </>
+          )}
           </div>
           <div
             ref={toolsTrayRef}
@@ -4623,19 +4682,23 @@ function WebRtcRemoteDesktopPanel({
               </div>
             )}
             <div class="remote-desktop-clipboard-switch" role="group" aria-label={t('remote_desktop.clipboard_label')}>
-              <button
-                type="button"
-                class={`remote-desktop-clipboard-sync-toggle${clipboardSyncEnabled ? ' is-active' : ''}`}
-                aria-pressed={clipboardSyncEnabled}
-                title={t(clipboardSyncEnabled ? 'remote_desktop.clipboard_sync_hint_on' : 'remote_desktop.clipboard_sync_hint_off')}
-                onClick={toggleClipboardSync}
-              >{t('remote_desktop.clipboard_sync')}</button>
-              <button
-                type="button"
-                disabled={!snapshot.inputEnabled || clipboardStatus === 'copying'}
-                title={inputBlockedHint()}
-                onClick={() => { void copyRemoteSelection(); }}
-              >{t('common.copy')}</button>
+              {!isKvmCapture && (
+                <>
+                  <button
+                    type="button"
+                    class={`remote-desktop-clipboard-sync-toggle${clipboardSyncEnabled ? ' is-active' : ''}`}
+                    aria-pressed={clipboardSyncEnabled}
+                    title={t(clipboardSyncEnabled ? 'remote_desktop.clipboard_sync_hint_on' : 'remote_desktop.clipboard_sync_hint_off')}
+                    onClick={toggleClipboardSync}
+                  >{t('remote_desktop.clipboard_sync')}</button>
+                  <button
+                    type="button"
+                    disabled={!snapshot.inputEnabled || clipboardStatus === 'copying'}
+                    title={inputBlockedHint()}
+                    onClick={() => { void copyRemoteSelection(); }}
+                  >{t('common.copy')}</button>
+                </>
+              )}
               <button
                 ref={pasteButtonRef}
                 type="button"
@@ -4644,6 +4707,7 @@ function WebRtcRemoteDesktopPanel({
                 onClick={() => { void pasteLocalClipboard(); }}
               >{t('remote_desktop.paste_local_clipboard')}</button>
             </div>
+            {!isKvmCapture && (
             <div class="remote-desktop-audio-switch" role="group" aria-label={t('remote_desktop.audio_label')}>
               <button
                 type="button"
@@ -4692,6 +4756,7 @@ function WebRtcRemoteDesktopPanel({
                 onChange={(event) => handleAudioVolumeChange(Number((event.target as HTMLInputElement).value))}
               />
             </div>
+            )}
             {!mobileDevice && (
               <div class="remote-desktop-zoom-switch" role="group" aria-label={t('remote_desktop.zoom_label')}>
                 <button type="button" aria-label={t('remote_desktop.zoom_out')} disabled={viewport.scale <= 1} onClick={() => changeZoom(-0.5)}>−</button>
@@ -4780,9 +4845,9 @@ function WebRtcRemoteDesktopPanel({
             </div>
           )}
         </div>
-        {clipboardStatus !== 'idle' && (
+        {(clipboardStatus !== 'idle' || kvmToastText) && (
           <span class="remote-desktop-clipboard-toast" role="status" aria-live="polite">
-            {t(`remote_desktop.clipboard_${clipboardStatus}`)}
+            {clipboardStatus !== 'idle' ? t(`remote_desktop.clipboard_${clipboardStatus}`) : kvmToastText}
           </span>
         )}
         </div>
@@ -5750,6 +5815,45 @@ function WebRtcRemoteDesktopPanel({
             projectKey={null}
             sessionLabel={machine.displayName}
           />
+        )}
+        {isKvmCapture && (
+          <>
+            <KvmAtxPopover
+              open={kvmControls.atxMenuOpen}
+              surfaceOperable={kvmSurfaceOperable}
+              atxAllowedByDevice={aikvmCaps.aikvm && aikvmCaps.atx}
+              atxTriggerRef={kvmControls.atxTriggerRef}
+              atxState={kvmControls.atxState}
+              atxBusy={kvmControls.atxBusy}
+              atxError={kvmControls.atxError}
+              atxConfirmAction={kvmControls.atxConfirmAction}
+              setAtxConfirmAction={kvmControls.setAtxConfirmAction}
+              onClose={() => { kvmControls.setAtxMenuOpen(false); kvmControls.setAtxConfirmAction(null); }}
+              onRefresh={() => { void kvmControls.refreshAtx(); }}
+              onRunAction={(action) => { void kvmControls.runAtxAction(action); }}
+            />
+            <KvmMsdDrawer
+              open={kvmControls.msdDrawerOpen}
+              isSurfaceVisible={isSurfaceVisible}
+              inputActive={inputActive}
+              mobileDevice={mobileDevice}
+              displayName={machine.displayName}
+              msdAllowedByDevice={aikvmCaps.aikvm && aikvmCaps.msd}
+              surfaceOperable={kvmSurfaceOperable}
+              msdState={kvmControls.msdState}
+              msdBusy={kvmControls.msdBusy}
+              msdError={kvmControls.msdError}
+              msdErrorCode={kvmControls.msdErrorCode}
+              msdUrlInput={kvmControls.msdUrlInput}
+              setMsdUrlInput={kvmControls.setMsdUrlInput}
+              msdImageNameInput={kvmControls.msdImageNameInput}
+              setMsdImageNameInput={kvmControls.setMsdImageNameInput}
+              setMsdError={kvmControls.setMsdError}
+              onRefresh={() => { void kvmControls.refreshMsd(); }}
+              onClose={() => kvmControls.setMsdDrawerOpen(false)}
+              onRunAction={(params) => { void kvmControls.runMsdAction(params); }}
+            />
+          </>
         )}
       </div>
   );

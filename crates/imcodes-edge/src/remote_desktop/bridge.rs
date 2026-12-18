@@ -303,6 +303,9 @@ struct BridgeInner {
     feature_enabled: bool,
     override_exe: Option<PathBuf>,
     capabilities: StdMutex<Vec<String>>,
+    platform_capabilities: StdMutex<Vec<String>>,
+    has_external_worker: Arc<AtomicBool>,
+    kvm_launcher: Arc<StdMutex<Option<Arc<crate::kvm::webrtc_worker::KvmWorkerLauncher>>>>,
     installed_version: Mutex<Option<String>>,
     worker_telemetry: StdMutex<(Option<String>, Option<String>)>,
     installable: StdMutex<bool>,
@@ -342,6 +345,46 @@ struct BridgeInner {
     fail_next_local_password_persists: AtomicU64,
     #[cfg(test)]
     refresh_hook: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+struct PlatformOrKvmWorkerLauncher {
+    platform: Arc<dyn WorkerLauncher>,
+    has_external_worker: Arc<AtomicBool>,
+    kvm_launcher: Arc<StdMutex<Option<Arc<crate::kvm::webrtc_worker::KvmWorkerLauncher>>>>,
+}
+
+impl WorkerLauncher for PlatformOrKvmWorkerLauncher {
+    fn start_worker(
+        &self,
+        connection_generation: u64,
+        event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    ) -> futures_util::future::BoxFuture<'_, Result<(WorkerSessionHandle, Option<String>), String>>
+    {
+        if !self.has_external_worker.load(Ordering::Acquire) {
+            let kvm_opt = self.kvm_launcher.lock().unwrap().clone();
+            if let Some(kvm) = kvm_opt {
+                if !kvm.runtime_capabilities().is_empty() {
+                    return Box::pin(async move {
+                        kvm.start_worker(connection_generation, event_tx).await
+                    });
+                }
+            }
+        }
+        self.platform.start_worker(connection_generation, event_tx)
+    }
+
+    fn runtime_capabilities(&self) -> Vec<String> {
+        if !self.has_external_worker.load(Ordering::Acquire) {
+            let kvm_opt = self.kvm_launcher.lock().unwrap().clone();
+            if let Some(kvm) = kvm_opt {
+                let caps = kvm.runtime_capabilities();
+                if !caps.is_empty() {
+                    return caps;
+                }
+            }
+        }
+        self.platform.runtime_capabilities()
+    }
 }
 
 impl EdgeRemoteDesktopBridge {
@@ -385,6 +428,14 @@ impl EdgeRemoteDesktopBridge {
             Arc::new(move || caps_read.lock().unwrap().clone()),
         ));
         let has_worker = state.executable_path.is_some();
+        let has_external_worker_flag = Arc::new(AtomicBool::new(has_worker));
+        let kvm_launcher_slot: Arc<StdMutex<Option<Arc<crate::kvm::webrtc_worker::KvmWorkerLauncher>>>> =
+            Arc::new(StdMutex::new(None));
+        let delegating_launcher: Arc<dyn WorkerLauncher> = Arc::new(PlatformOrKvmWorkerLauncher {
+            platform: platform_launcher,
+            has_external_worker: Arc::clone(&has_external_worker_flag),
+            kvm_launcher: Arc::clone(&kvm_launcher_slot),
+        });
         let opener: LocalPanelOpener = Arc::new(|state_dir: &Path| {
             let dir = state_dir.to_path_buf();
             Box::pin(async move {
@@ -404,7 +455,9 @@ impl EdgeRemoteDesktopBridge {
             state.artifact_sha256,
             state.installable,
             has_worker,
-            platform_launcher,
+            has_external_worker_flag,
+            kvm_launcher_slot,
+            delegating_launcher,
             opener,
             true,
             Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS),
@@ -433,6 +486,8 @@ impl EdgeRemoteDesktopBridge {
         let opener: LocalPanelOpener = Arc::new(|_state_dir: &Path| {
             Box::pin(async { Ok(LocalPanelWindowReason::OpenedAppMode) })
         });
+        let has_external_worker_flag = Arc::new(AtomicBool::new(has_runnable_worker));
+        let kvm_launcher_slot = Arc::new(StdMutex::new(None));
         Self::with_components(
             cfg,
             cred,
@@ -443,6 +498,8 @@ impl EdgeRemoteDesktopBridge {
             None,
             false,
             has_runnable_worker,
+            has_external_worker_flag,
+            kvm_launcher_slot,
             launcher,
             opener,
             false,
@@ -463,6 +520,8 @@ impl EdgeRemoteDesktopBridge {
         artifact_sha256: Option<String>,
         installable: bool,
         has_runnable_worker: bool,
+        has_external_worker: Arc<AtomicBool>,
+        kvm_launcher: Arc<StdMutex<Option<Arc<crate::kvm::webrtc_worker::KvmWorkerLauncher>>>>,
         launcher: Arc<dyn WorkerLauncher>,
         local_panel_opener: LocalPanelOpener,
         has_platform_launcher: bool,
@@ -488,7 +547,10 @@ impl EdgeRemoteDesktopBridge {
                 cred,
                 feature_enabled,
                 override_exe,
+                platform_capabilities: StdMutex::new(initial_caps.clone()),
                 capabilities: StdMutex::new(initial_caps),
+                has_external_worker,
+                kvm_launcher,
                 installed_version: Mutex::new(installed_version),
                 worker_telemetry: StdMutex::new(initial_telemetry),
                 installable: StdMutex::new(installable),
@@ -3816,14 +3878,39 @@ fn refresh_local_worker_state_with_seq(inner: &BridgeInner, expected_seq: u64) {
     if inner.refresh_seq.load(Ordering::Acquire) != expected_seq {
         return;
     }
-    inner
-        .has_runnable_worker
-        .store(state.executable_path.is_some(), Ordering::Release);
+    let has_ext = state.executable_path.is_some();
+    inner.has_external_worker.store(has_ext, Ordering::Release);
     *inner.installable.lock().unwrap() = state.installable;
     *inner.worker_telemetry.lock().unwrap() = (state.installed_version, state.artifact_sha256);
+    *inner.platform_capabilities.lock().unwrap() = state.capabilities;
+    sync_effective_capabilities_locked(inner);
+}
+
+fn sync_effective_capabilities_locked(inner: &BridgeInner) {
+    let has_ext = inner.has_external_worker.load(Ordering::Acquire);
+    let platform_caps = inner.platform_capabilities.lock().unwrap().clone();
+    let (next_caps, runnable) = if !inner.feature_enabled {
+        (platform_caps, false)
+    } else if has_ext {
+        (platform_caps, true)
+    } else {
+        let kvm_caps = inner
+            .kvm_launcher
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|k| k.runtime_capabilities())
+            .unwrap_or_default();
+        if !kvm_caps.is_empty() {
+            (kvm_caps, true)
+        } else {
+            (platform_caps, false)
+        }
+    };
+    inner.has_runnable_worker.store(runnable, Ordering::Release);
     let mut cur = inner.capabilities.lock().unwrap();
-    if *cur != state.capabilities {
-        *cur = state.capabilities;
+    if *cur != next_caps {
+        *cur = next_caps;
         let next = *inner.cap_version_tx.borrow() + 1;
         let _ = inner.cap_version_tx.send(next);
     }
@@ -5708,6 +5795,28 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             out.push(REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY.to_string());
         }
         out
+    }
+
+    fn attach_kvm_plugin(&self, kvm: Arc<crate::kvm::KvmPlugin>) {
+        let launcher = Arc::new(crate::kvm::webrtc_worker::KvmWorkerLauncher::new(Arc::clone(&kvm)));
+        {
+            let _apply_guard = self.inner.refresh_apply_lock.lock().unwrap();
+            *self.inner.kvm_launcher.lock().unwrap() = Some(launcher);
+            sync_effective_capabilities_locked(&self.inner);
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let mut rx = kvm.capability_watch();
+            let inner = Arc::clone(&self.inner);
+            rt.spawn(async move {
+                while rx.changed().await.is_ok() {
+                    if inner.shutting_down.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _apply_guard = inner.refresh_apply_lock.lock().unwrap();
+                    sync_effective_capabilities_locked(&inner);
+                }
+            });
+        }
     }
 
     fn is_upgrade_blocked(&self) -> bool {

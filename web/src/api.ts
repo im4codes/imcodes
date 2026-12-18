@@ -69,6 +69,7 @@ import {
  */
 
 import { COOKIE_SESSION, COOKIE_CSRF, HEADER_CSRF } from '@shared/cookie-names.js';
+import type { KvmAtxResponseMessage, KvmMsdResponseMessage } from '@shared/kvm.js';
 import type {
   AccountsListResponse,
   CompanionTokenEntry,
@@ -7338,4 +7339,39 @@ export async function fetchServerSessions(
     },
   );
   return Array.isArray(data.sessions) ? data.sessions : [];
+}
+
+async function postKvmControl<T extends { ok: boolean; error?: string; message?: string }>(
+  path: string,
+  serverId: string,
+  body: Record<string, unknown>,
+): Promise<T> {
+  try {
+    return await apiFetch<T>(`${path}?serverId=${encodeURIComponent(serverId)}`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    if (err instanceof ApiError) {
+      try {
+        const parsed = JSON.parse(err.body) as T;
+        if (parsed && typeof parsed === 'object') return parsed;
+      } catch { /* fall through */ }
+    }
+    throw err;
+  }
+}
+
+export async function kvmMsdRequest(
+  serverId: string,
+  params: { action: string; image?: string; url?: string; mode?: string },
+): Promise<KvmMsdResponseMessage> {
+  return postKvmControl<KvmMsdResponseMessage>('/api/kvm/msd', serverId, { ...params });
+}
+
+export async function kvmAtxRequest(
+  serverId: string,
+  action: string,
+): Promise<KvmAtxResponseMessage> {
+  return postKvmControl<KvmAtxResponseMessage>('/api/kvm/atx', serverId, { action });
 }

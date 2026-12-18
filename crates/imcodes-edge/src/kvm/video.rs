@@ -78,6 +78,20 @@ pub struct CapturedBase64Frame {
 }
 
 #[derive(Debug, Clone)]
+pub struct KvmH264Sample {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: u64,
+    pub bitrate_kbps: u32,
+    pub backend: KvmEncoderBackend,
+    pub decode_threads: u32,
+    pub dropped_frames: u64,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct PendingVideoFrame {
     pub payload_bytes: Vec<u8>,
     pub mime_type: KvmFrameMimeType,
@@ -127,6 +141,7 @@ struct ViewerSubscription {
     max_width: Option<u32>,
     max_height: Option<u32>,
     max_bitrate_kbps: Option<u32>,
+    webrtc_only: bool,
 }
 
 struct StreamSession {
@@ -559,6 +574,7 @@ pub struct KvmVideoController {
     session_handle: Arc<Mutex<Option<StreamSession>>>,
     lifecycle_stop_tx: watch::Sender<bool>,
     outbound_queue: Arc<StdMutex<Arc<BoundedDropOldestFrameQueue>>>,
+    h264_subscribers: Arc<StdMutex<Vec<mpsc::UnboundedSender<KvmH264Sample>>>>,
     queue_gen_atomic: Arc<AtomicU64>,
     latest_frame: Arc<Mutex<Option<CachedJpegFrame>>>,
     viewer_count_atomic: Arc<AtomicUsize>,
@@ -636,6 +652,7 @@ impl KvmVideoController {
             outbound_queue: Arc::new(StdMutex::new(Arc::new(BoundedDropOldestFrameQueue::new(
                 KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES,
             )))),
+            h264_subscribers: Arc::new(StdMutex::new(Vec::new())),
             queue_gen_atomic: Arc::new(AtomicU64::new(0)),
             latest_frame: Arc::new(Mutex::new(None)),
             viewer_count_atomic: Arc::new(AtomicUsize::new(0)),
@@ -796,6 +813,101 @@ impl KvmVideoController {
                     KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES,
                 ))
             })
+    }
+
+    pub fn subscribe_h264_samples(&self) -> mpsc::UnboundedReceiver<KvmH264Sample> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Ok(mut subs) = self.h264_subscribers.lock() {
+            subs.retain(|s| !s.is_closed());
+            subs.push(tx);
+        }
+        rx
+    }
+
+    #[cfg(test)]
+    pub fn push_h264_sample_for_test(&self, sample: KvmH264Sample) {
+        if let Ok(mut subs) = self.h264_subscribers.lock() {
+            subs.retain(|tx| tx.send(sample.clone()).is_ok());
+        }
+    }
+
+    pub async fn request_force_idr(&self) {
+        let mut st = self.state.lock().await;
+        st.force_idr_seq = st.force_idr_seq.wrapping_add(1);
+    }
+
+    pub async fn replay_cached_h264_gop_to(&self, tx: &mpsc::UnboundedSender<KvmH264Sample>) {
+        let st = self.state.lock().await;
+        let Some(rt) = st.runtime.as_ref() else {
+            return;
+        };
+        if rt.actual_codec != KvmVideoCodec::H264 || rt.gop_incomplete || rt.cached_gop.is_empty() {
+            return;
+        }
+        let dropped = self.dropped_frames_total.load(Ordering::Relaxed);
+        let ts_ms = now_epoch_ms();
+        for au in &rt.cached_gop {
+            let sample = KvmH264Sample {
+                data: au.data.clone(),
+                keyframe: au.keyframe,
+                width: rt.cached_dims.map(|(w, _)| w),
+                height: rt.cached_dims.map(|(_, h)| h),
+                fps: rt.actual_fps,
+                bitrate_kbps: rt.requested_plan.max_bitrate_kbps,
+                backend: rt.actual_backend,
+                decode_threads: rt.requested_plan.threads.unwrap_or(0) as u32,
+                dropped_frames: dropped,
+                timestamp_ms: ts_ms,
+            };
+            if tx.send(sample).is_err() {
+                break;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_viewer_constraints(
+        &self,
+        viewer_id: &str,
+        max_bitrate_kbps: Option<u32>,
+        active_fps: Option<u64>,
+        max_height: Option<u32>,
+        capabilities: Vec<String>,
+        out_tx: mpsc::UnboundedSender<Value>,
+        auth_rx: watch::Receiver<bool>,
+    ) -> Result<(), KvmError> {
+        let existing = {
+            let st = self.state.lock().await;
+            st.viewers.get(viewer_id).cloned()
+        };
+        let Some(prev) = existing else {
+            return Ok(());
+        };
+        let mut payload = json!({
+            "viewerId": viewer_id,
+            "fps": active_fps.unwrap_or(prev.active_fps).clamp(KVM_LIMIT_MIN_FPS, KVM_LIMIT_MAX_FPS),
+            "idleFps": prev.idle_fps,
+            "codec": prev.requested_codec.map(|c| c.as_str()).unwrap_or("h264"),
+            "webrtcOnly": prev.webrtc_only,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(w) = prev.max_width {
+                obj.insert("maxWidth".to_string(), json!(w));
+            }
+            if let Some(h) = max_height.or(prev.max_height) {
+                obj.insert("maxHeight".to_string(), json!(h));
+            }
+            if let Some(br) = max_bitrate_kbps {
+                obj.insert(
+                    "maxBitrateKbps".to_string(),
+                    json!(br.clamp(KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MAX_BITRATE_KBPS)),
+                );
+            }
+        }
+        let _ = self
+            .start_viewer_for_conn(None, &payload, capabilities, out_tx, auth_rx)
+            .await?;
+        Ok(())
     }
 
     pub fn bind_frame_queue(&self, queue: Arc<BoundedDropOldestFrameQueue>) {
@@ -973,6 +1085,10 @@ impl KvmVideoController {
                 ));
             }
         }
+        let webrtc_only = payload
+            .get("webrtcOnly")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         st.viewers.insert(
             viewer_id,
             ViewerSubscription {
@@ -982,6 +1098,7 @@ impl KvmVideoController {
                 max_width,
                 max_height,
                 max_bitrate_kbps,
+                webrtc_only,
             },
         );
         let viewer_count = st.viewers.len();
@@ -1078,6 +1195,7 @@ impl KvmVideoController {
             let state = Arc::clone(&self.state);
             let session_handle_weak = Arc::downgrade(&self.session_handle);
             let outbound_queue_ref = Arc::clone(&self.outbound_queue);
+            let h264_subscribers_ref = Arc::clone(&self.h264_subscribers);
             let queue_gen_atomic = Arc::clone(&self.queue_gen_atomic);
             let latest_frame = Arc::clone(&self.latest_frame);
             let last_input = Arc::clone(&self.last_input_epoch_ms);
@@ -1110,6 +1228,7 @@ impl KvmVideoController {
                     state,
                     session_handle_weak,
                     outbound_queue_ref,
+                    h264_subscribers_ref,
                     queue_gen_atomic,
                     latest_frame,
                     last_input,
@@ -1147,8 +1266,10 @@ impl KvmVideoController {
             // Serialize cached IDR replay and late-joiner JPEG preview boundary directly under
             // `st` lock + queue lock so live `enqueue_h264_au` calls cannot interleave and leave
             // orphan P-frames or evict the late-joiner JPEG preview.
+            let has_ws_queue_viewers = st.viewers.values().any(|v| !v.webrtc_only);
             let q = self.frame_queue();
-            if rt.actual_codec == KvmVideoCodec::H264
+            if has_ws_queue_viewers
+                && rt.actual_codec == KvmVideoCodec::H264
                 && !rt.gop_incomplete
                 && rt.cached_gop.len() == 1
             {
@@ -1173,33 +1294,35 @@ impl KvmVideoController {
                         .fetch_add(outcome.dropped as u64, Ordering::Relaxed);
                 }
             } else {
-                if let Some(cached) = self.latest_frame.lock().await.clone() {
-                    let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    let preview_frame = PendingVideoFrame {
-                        payload_bytes: cached.bytes,
-                        mime_type: KvmFrameMimeType::Jpeg,
-                        codec: Some(KvmVideoCodec::Mjpeg),
-                        keyframe: None,
-                        width: cached.width,
-                        height: cached.height,
-                        seq: seq_num,
-                        timestamp_ms: now_epoch_ms(),
-                        heartbeat: false,
-                    };
-                    if rt.actual_codec == KvmVideoCodec::H264 {
-                        let dropped = q.push_h264_preview_boundary_for_gen(
-                            rt.queue_gen,
-                            preview_frame,
-                        );
-                        if dropped > 0 {
-                            self.dropped_frames_total
-                                .fetch_add(dropped as u64, Ordering::Relaxed);
-                        }
-                    } else {
-                        let outcome = q.push_drop_oldest_for_gen(rt.queue_gen, preview_frame);
-                        if outcome.dropped > 0 {
-                            self.dropped_frames_total
-                                .fetch_add(outcome.dropped as u64, Ordering::Relaxed);
+                if has_ws_queue_viewers {
+                    if let Some(cached) = self.latest_frame.lock().await.clone() {
+                        let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        let preview_frame = PendingVideoFrame {
+                            payload_bytes: cached.bytes,
+                            mime_type: KvmFrameMimeType::Jpeg,
+                            codec: Some(KvmVideoCodec::Mjpeg),
+                            keyframe: None,
+                            width: cached.width,
+                            height: cached.height,
+                            seq: seq_num,
+                            timestamp_ms: now_epoch_ms(),
+                            heartbeat: false,
+                        };
+                        if rt.actual_codec == KvmVideoCodec::H264 {
+                            let dropped = q.push_h264_preview_boundary_for_gen(
+                                rt.queue_gen,
+                                preview_frame,
+                            );
+                            if dropped > 0 {
+                                self.dropped_frames_total
+                                    .fetch_add(dropped as u64, Ordering::Relaxed);
+                            }
+                        } else {
+                            let outcome = q.push_drop_oldest_for_gen(rt.queue_gen, preview_frame);
+                            if outcome.dropped > 0 {
+                                self.dropped_frames_total
+                                    .fetch_add(outcome.dropped as u64, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -1384,6 +1507,7 @@ struct FrameEmitter {
     my_gen: u64,
     queue_gen: u64,
     outbound_queue_ref: Arc<StdMutex<Arc<BoundedDropOldestFrameQueue>>>,
+    h264_subscribers_ref: Arc<StdMutex<Vec<mpsc::UnboundedSender<KvmH264Sample>>>>,
     queue_gen_atomic: Arc<AtomicU64>,
     latest_frame: Arc<Mutex<Option<CachedJpegFrame>>>,
     last_input: Arc<AtomicU64>,
@@ -1543,16 +1667,18 @@ impl FrameEmitter {
     ) -> bool {
         let (width, height) = dims.map(|(w, h)| (Some(w), Some(h))).unwrap_or((None, None));
         let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let pending = PendingVideoFrame {
-            payload_bytes: au.data.clone(),
-            mime_type: KvmFrameMimeType::H264,
-            codec: Some(KvmVideoCodec::H264),
-            keyframe: Some(au.keyframe),
+        let ts_ms = now_epoch_ms();
+        let webrtc_sample = KvmH264Sample {
+            data: au.data.clone(),
+            keyframe: au.keyframe,
             width,
             height,
-            seq: seq_num,
-            timestamp_ms: now_epoch_ms(),
-            heartbeat: false,
+            fps: self.active_plan.fps,
+            bitrate_kbps: self.active_plan.max_bitrate_kbps,
+            backend: self.active_plan.backend,
+            decode_threads: self.active_plan.threads.unwrap_or(0) as u32,
+            dropped_frames: self.dropped_total.load(Ordering::Relaxed),
+            timestamp_ms: ts_ms,
         };
         let queue_ref = self.current_queue();
         let outcome = {
@@ -1564,8 +1690,27 @@ impl FrameEmitter {
             if !is_current {
                 return false;
             }
-            let outcome = if let Some(q) = queue_ref {
-                q.push_drop_oldest_for_gen(self.queue_gen, pending)
+            if let Ok(mut subs) = self.h264_subscribers_ref.lock() {
+                subs.retain(|tx| tx.send(webrtc_sample.clone()).is_ok());
+            }
+            let has_ws_queue_viewers = st.viewers.values().any(|v| !v.webrtc_only);
+            let outcome = if has_ws_queue_viewers {
+                if let Some(q) = queue_ref {
+                    let pending = PendingVideoFrame {
+                        payload_bytes: au.data.clone(),
+                        mime_type: KvmFrameMimeType::H264,
+                        codec: Some(KvmVideoCodec::H264),
+                        keyframe: Some(au.keyframe),
+                        width,
+                        height,
+                        seq: seq_num,
+                        timestamp_ms: ts_ms,
+                        heartbeat: false,
+                    };
+                    q.push_drop_oldest_for_gen(self.queue_gen, pending)
+                } else {
+                    QueuePushOutcome::default()
+                }
             } else {
                 QueuePushOutcome::default()
             };
@@ -2097,6 +2242,7 @@ async fn run_video_capture_loop(
     state: Arc<Mutex<VideoSessionState>>,
     session_handle_weak: Weak<Mutex<Option<StreamSession>>>,
     outbound_queue_ref: Arc<StdMutex<Arc<BoundedDropOldestFrameQueue>>>,
+    h264_subscribers_ref: Arc<StdMutex<Vec<mpsc::UnboundedSender<KvmH264Sample>>>>,
     queue_gen_atomic: Arc<AtomicU64>,
     latest_frame: Arc<Mutex<Option<CachedJpegFrame>>>,
     last_input: Arc<AtomicU64>,
@@ -2119,6 +2265,7 @@ async fn run_video_capture_loop(
         my_gen,
         queue_gen: initial_queue_gen,
         outbound_queue_ref,
+        h264_subscribers_ref,
         queue_gen_atomic: Arc::clone(&queue_gen_atomic),
         latest_frame,
         last_input,

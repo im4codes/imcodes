@@ -1,0 +1,2193 @@
+use super::driver::KvmInputAction;
+use super::hid::{normalize_hid_coord, normalize_mouse_button};
+use super::video::KvmH264Sample;
+use super::{
+    KvmPlugin, KVM_CAPABILITY_AIKVM, KVM_CAPABILITY_HID,
+    KVM_CAPABILITY_VIDEO_H264, KVM_LIMIT_ACTIVE_DEFAULT_FPS, KVM_LIMIT_MAX_BITRATE_KBPS,
+    KVM_LIMIT_MAX_FPS, KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MIN_FPS,
+};
+use crate::remote_desktop::ipc::{WorkerEvent, WorkerLauncher, WorkerSessionHandle};
+use crate::remote_desktop::{
+    REMOTE_DESKTOP_ADAPTER_INPUT, REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE,
+    REMOTE_DESKTOP_CAPTURE_KVM, REMOTE_DESKTOP_ENCODER_H264,
+    REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG, REMOTE_DESKTOP_MSG_ANSWER,
+    REMOTE_DESKTOP_MSG_CANCEL, REMOTE_DESKTOP_MSG_ICE, REMOTE_DESKTOP_MSG_LEASE,
+    REMOTE_DESKTOP_MSG_MODE_SET, REMOTE_DESKTOP_MSG_MODE_STATE, REMOTE_DESKTOP_MSG_OFFER,
+    REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_RENEGOTIATE, REMOTE_DESKTOP_MSG_STATUS,
+    REMOTE_DESKTOP_MSG_STOP, REMOTE_DESKTOP_MSG_TERMINAL, REMOTE_DESKTOP_PLATFORM_LINUX,
+    REMOTE_DESKTOP_PROTOCOL_VERSION, REMOTE_DESKTOP_RELAY_CAP_CAPABILITY,
+    REMOTE_DESKTOP_SESSION_CAPABILITY, REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+    REMOTE_DESKTOP_TERMINAL_STOPPED_BY_CONTROLLER, REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+    REMOTE_DESKTOP_TRAFFIC_WORKER_MSG,
+};
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio::task::JoinHandle;
+use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264};
+use webrtc::api::APIBuilder;
+use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice::candidate::CandidateType as IceCandidateType;
+use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
+use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
+use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::interceptor::registry::Registry;
+use webrtc::media::Sample;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+use webrtc::stats::StatsReportType;
+use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+use webrtc::track::track_local::TrackLocal;
+
+const RD_CHANNEL_CONTROL: &str = "imcodes-rd-control";
+const RD_CHANNEL_KEYBOARD: &str = "imcodes-rd-keyboard";
+const RD_CHANNEL_POINTER: &str = "imcodes-rd-pointer";
+const KVM_DISPLAY_ID: &str = "kvm0";
+const KVM_DISPLAY_LABEL: &str = "KVM Display";
+const DEFAULT_KVM_FPS: u64 = KVM_LIMIT_ACTIVE_DEFAULT_FPS;
+const MAX_VIDEO_BITRATE_BPS: u64 = 50_000_000;
+
+/// Compute canonical Remote Desktop capabilities advertised for a headless KVM node
+/// when no external desktop worker (`aidesk-worker`) is present.
+pub fn kvm_remote_desktop_capabilities(kvm_caps: &[String]) -> Vec<String> {
+    let has_aikvm = kvm_caps.iter().any(|c| c == KVM_CAPABILITY_AIKVM);
+    let has_h264 = kvm_caps.iter().any(|c| c == KVM_CAPABILITY_VIDEO_H264);
+    if !has_aikvm || !has_h264 {
+        return Vec::new();
+    }
+    let has_hid = kvm_caps.iter().any(|c| c == KVM_CAPABILITY_HID);
+    let mut caps = vec![
+        REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+        REMOTE_DESKTOP_PLATFORM_LINUX.to_string(),
+        REMOTE_DESKTOP_CAPTURE_KVM.to_string(),
+        REMOTE_DESKTOP_ENCODER_H264.to_string(),
+        REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE.to_string(),
+        REMOTE_DESKTOP_RELAY_CAP_CAPABILITY.to_string(),
+    ];
+    if has_hid {
+        caps.push(REMOTE_DESKTOP_ADAPTER_INPUT.to_string());
+    }
+    caps
+}
+
+/// In-process `WorkerLauncher` that serves canonical `remote_desktop.*` WebRTC P2P
+/// sessions backed by `KvmPlugin` (`KvmVideoController` H.264 + `KvmHidController`).
+pub struct KvmWorkerLauncher {
+    kvm: Arc<KvmPlugin>,
+}
+
+impl KvmWorkerLauncher {
+    pub fn new(kvm: Arc<KvmPlugin>) -> Self {
+        Self { kvm }
+    }
+}
+
+impl WorkerLauncher for KvmWorkerLauncher {
+    fn start_worker(
+        &self,
+        connection_generation: u64,
+        event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    ) -> BoxFuture<'_, Result<(WorkerSessionHandle, Option<String>), String>> {
+        let kvm = Arc::clone(&self.kvm);
+        Box::pin(async move {
+            let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<Value>();
+            let closed = Arc::new(StdMutex::new(false));
+            let (closed_tx, closed_rx) = watch::channel(false);
+            let (exit_tx, exit_rx) = watch::channel(false);
+            let (terminate_tx, terminate_rx) = watch::channel(false);
+
+            let terminate_closed = Arc::clone(&closed);
+            let terminate_tx_cb = terminate_tx.clone();
+            let terminate_action: crate::remote_desktop::ipc::WorkerTerminateFn =
+                Arc::new(move |_force| {
+                    *terminate_closed.lock().unwrap() = true;
+                    let _ = terminate_tx_cb.send(true);
+                });
+
+            tokio::spawn(run_kvm_worker_actor(
+                kvm,
+                outbound_rx,
+                event_tx,
+                Arc::clone(&closed),
+                closed_tx,
+                exit_tx,
+                terminate_rx,
+            ));
+
+            let handle = WorkerSessionHandle::from_in_process(
+                outbound_tx,
+                connection_generation,
+                closed,
+                closed_rx,
+                Some(exit_rx),
+                Some(terminate_action),
+            );
+            Ok((handle, None))
+        })
+    }
+
+    fn runtime_capabilities(&self) -> Vec<String> {
+        kvm_remote_desktop_capabilities(&self.kvm.capabilities())
+    }
+}
+
+struct ActiveKvmSession {
+    session_id: String,
+    request_id: String,
+    capability: String,
+    mode: Arc<StdMutex<String>>,
+    input_epoch: Arc<AtomicU64>,
+    layout_revision: Arc<AtomicU64>,
+    data_seq: Arc<AtomicU64>,
+    ice_servers: Arc<Mutex<Vec<RTCIceServer>>>,
+    relay_bitrate_cap_bps: Arc<AtomicU64>,
+    requested_fps: Arc<AtomicU64>,
+    requested_max_bitrate_kbps: Arc<StdMutex<Option<u32>>>,
+    requested_max_height: Arc<StdMutex<Option<u32>>>,
+    peer_connected: Arc<AtomicBool>,
+    data_channels_ready: Arc<AtomicBool>,
+    media_started: Arc<AtomicBool>,
+    first_frame_presented: Arc<AtomicBool>,
+    route_kind: Arc<StdMutex<String>>,
+    peer_conn: Arc<Mutex<Option<Arc<RTCPeerConnection>>>>,
+    pending_remote_ice: Arc<Mutex<Vec<RTCIceCandidateInit>>>,
+    control_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    open_channels: Arc<StdMutex<HashSet<String>>>,
+    stop_tx: watch::Sender<bool>,
+    video_viewer_started: Arc<AtomicBool>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    held_keys: Arc<StdMutex<HashSet<String>>>,
+    held_buttons: Arc<StdMutex<HashSet<String>>>,
+}
+
+impl ActiveKvmSession {
+    fn new(
+        session_id: String,
+        request_id: String,
+        capability: String,
+        mode: String,
+        input_epoch: u64,
+        ice_servers: Vec<RTCIceServer>,
+        relay_bitrate_cap_bps: Option<u64>,
+    ) -> Self {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        Self {
+            session_id,
+            request_id,
+            capability,
+            mode: Arc::new(StdMutex::new(mode)),
+            input_epoch: Arc::new(AtomicU64::new(input_epoch)),
+            layout_revision: Arc::new(AtomicU64::new(1)),
+            data_seq: Arc::new(AtomicU64::new(0)),
+            ice_servers: Arc::new(Mutex::new(ice_servers)),
+            relay_bitrate_cap_bps: Arc::new(AtomicU64::new(relay_bitrate_cap_bps.unwrap_or(0))),
+            requested_fps: Arc::new(AtomicU64::new(DEFAULT_KVM_FPS)),
+            requested_max_bitrate_kbps: Arc::new(StdMutex::new(None)),
+            requested_max_height: Arc::new(StdMutex::new(None)),
+            peer_connected: Arc::new(AtomicBool::new(false)),
+            data_channels_ready: Arc::new(AtomicBool::new(false)),
+            media_started: Arc::new(AtomicBool::new(false)),
+            first_frame_presented: Arc::new(AtomicBool::new(false)),
+            route_kind: Arc::new(StdMutex::new(String::new())),
+            peer_conn: Arc::new(Mutex::new(None)),
+            pending_remote_ice: Arc::new(Mutex::new(Vec::new())),
+            control_dc: Arc::new(Mutex::new(None)),
+            open_channels: Arc::new(StdMutex::new(HashSet::new())),
+            stop_tx,
+            video_viewer_started: Arc::new(AtomicBool::new(false)),
+            tasks: Mutex::new(Vec::new()),
+            held_keys: Arc::new(StdMutex::new(HashSet::new())),
+            held_buttons: Arc::new(StdMutex::new(HashSet::new())),
+        }
+    }
+
+    fn viewer_id(&self) -> String {
+        format!("webrtc_{}", self.session_id)
+    }
+
+    fn has_hid(kvm: &KvmPlugin) -> bool {
+        kvm.capabilities()
+            .iter()
+            .any(|c| c == KVM_CAPABILITY_HID)
+    }
+
+    fn next_data_seq(&self) -> u64 {
+        self.data_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn current_mode(&self) -> String {
+        self.mode.lock().unwrap().clone()
+    }
+
+    fn effective_bitrate_kbps(&self, is_relayed: bool) -> Option<u32> {
+        let user_kbps = *self.requested_max_bitrate_kbps.lock().unwrap();
+        let relay_bps = self.relay_bitrate_cap_bps.load(Ordering::Acquire);
+        let relay_kbps = if is_relayed && relay_bps > 0 {
+            Some(
+                ((relay_bps / 1000) as u32)
+                    .clamp(KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MAX_BITRATE_KBPS),
+            )
+        } else {
+            None
+        };
+        match (user_kbps, relay_kbps) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn status_payload(&self, kvm: &KvmPlugin, explicit_state: Option<&str>) -> Value {
+        let mode = self.current_mode();
+        let epoch = self.input_epoch.load(Ordering::Acquire);
+        let peer_connected = self.peer_connected.load(Ordering::Acquire);
+        let dc_ready = self.data_channels_ready.load(Ordering::Acquire);
+        let media_started = self.media_started.load(Ordering::Acquire);
+        let first_frame = self.first_frame_presented.load(Ordering::Acquire);
+        let has_hid = Self::has_hid(kvm);
+        let route = self.route_kind.lock().unwrap().clone();
+        let state = explicit_state.unwrap_or_else(|| {
+            if peer_connected {
+                if route == "relay" {
+                    "relayed"
+                } else {
+                    "direct"
+                }
+            } else {
+                "connecting"
+            }
+        });
+        let can_control = mode == "control" && epoch > 0;
+        let input_enabled = can_control && peer_connected && dc_ready && has_hid;
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".to_string(), json!(REMOTE_DESKTOP_MSG_STATUS));
+        obj.insert("requestId".to_string(), json!(self.request_id));
+        obj.insert("sessionId".to_string(), json!(self.session_id));
+        obj.insert("capability".to_string(), json!(self.capability));
+        obj.insert("mode".to_string(), json!(mode));
+        obj.insert("inputEpoch".to_string(), json!(epoch));
+        obj.insert("state".to_string(), json!(state));
+        obj.insert("inputEnabled".to_string(), json!(input_enabled));
+        obj.insert(
+            "selectedDisplayId".to_string(),
+            json!(KVM_DISPLAY_ID),
+        );
+        obj.insert(
+            "layoutRevision".to_string(),
+            json!(self.layout_revision.load(Ordering::Acquire)),
+        );
+        obj.insert("viewerCount".to_string(), json!(1));
+        obj.insert(
+            "controllerCount".to_string(),
+            json!(if can_control { 1 } else { 0 }),
+        );
+        obj.insert("peerConnected".to_string(), json!(peer_connected));
+        obj.insert("dataChannelsReady".to_string(), json!(dc_ready));
+        obj.insert("mediaStarted".to_string(), json!(media_started));
+        obj.insert("firstFramePresented".to_string(), json!(first_frame));
+        if !route.is_empty() {
+            obj.insert("route".to_string(), json!(route));
+        }
+        if !input_enabled {
+            let blocked = if !can_control {
+                "no_control"
+            } else if !has_hid {
+                "input_unavailable"
+            } else {
+                "channels"
+            };
+            obj.insert("inputBlocked".to_string(), json!(blocked));
+        }
+        Value::Object(obj)
+    }
+
+    async fn push_task(&self, handle: JoinHandle<()>) {
+        self.tasks.lock().await.push(handle);
+    }
+
+    async fn send_control_msg(&self, msg: &Value) {
+        let dc_opt = self.control_dc.lock().await.clone();
+        if let Some(dc) = dc_opt {
+            if let Ok(text) = serde_json::to_string(msg) {
+                let _ = dc.send_text(text).await;
+            }
+        }
+    }
+
+    async fn shutdown(&self, kvm: &KvmPlugin) {
+        let _ = self.stop_tx.send(true);
+        let tasks = {
+            let mut g = self.tasks.lock().await;
+            std::mem::take(&mut *g)
+        };
+        for task in tasks {
+            task.abort();
+        }
+        if let Some(pc) = self.peer_conn.lock().await.take() {
+            let _ = pc.close().await;
+        }
+        let had_held = !self.held_keys.lock().unwrap().is_empty()
+            || !self.held_buttons.lock().unwrap().is_empty();
+        self.held_keys.lock().unwrap().clear();
+        self.held_buttons.lock().unwrap().clear();
+        if had_held {
+            let _ = kvm.hid_controller().release_all().await;
+        }
+        if self.video_viewer_started.swap(false, Ordering::AcqRel) {
+            let caps = kvm.capabilities();
+            let stop_payload = json!({ "viewerId": self.viewer_id() });
+            let _ = kvm
+                .video_controller()
+                .stop_viewer(&stop_payload, caps)
+                .await;
+        }
+    }
+}
+
+async fn run_kvm_worker_actor(
+    kvm: Arc<KvmPlugin>,
+    mut outbound_rx: mpsc::UnboundedReceiver<Value>,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    closed: Arc<StdMutex<bool>>,
+    closed_tx: watch::Sender<bool>,
+    exit_tx: watch::Sender<bool>,
+    mut terminate_rx: watch::Receiver<bool>,
+) {
+    let sessions: Arc<Mutex<HashMap<String, Arc<ActiveKvmSession>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    loop {
+        tokio::select! {
+            _ = terminate_rx.changed() => {
+                if *terminate_rx.borrow() {
+                    break;
+                }
+            }
+            cmd_opt = outbound_rx.recv() => {
+                let Some(cmd) = cmd_opt else {
+                    break;
+                };
+                handle_worker_command(&kvm, &sessions, &event_tx, cmd).await;
+            }
+        }
+    }
+
+    let remaining = {
+        let mut guard = sessions.lock().await;
+        guard.drain().map(|(_, s)| s).collect::<Vec<_>>()
+    };
+    for sess in remaining {
+        sess.shutdown(&kvm).await;
+    }
+    *closed.lock().unwrap() = true;
+    let _ = closed_tx.send(true);
+    let _ = exit_tx.send(true);
+}
+
+fn emit_worker_msg(event_tx: &mpsc::UnboundedSender<WorkerEvent>, msg: &Value) {
+    if let Ok(line) = serde_json::to_string(msg) {
+        let _ = event_tx.send(WorkerEvent::Line(line));
+    }
+}
+
+fn parse_ice_servers(val: Option<&Value>) -> Vec<RTCIceServer> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut servers = Vec::new();
+    for entry in arr {
+        if let Some(single_url) = entry.as_str() {
+            servers.push(RTCIceServer {
+                urls: vec![single_url.to_string()],
+                ..Default::default()
+            });
+            continue;
+        }
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let urls = match obj.get("urls") {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if urls.is_empty() {
+            continue;
+        }
+        let username = obj
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let credential = obj
+            .get("credential")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        servers.push(RTCIceServer {
+            urls,
+            username,
+            credential,
+        });
+    }
+    servers
+}
+
+async fn handle_worker_command(
+    kvm: &Arc<KvmPlugin>,
+    sessions: &Arc<Mutex<HashMap<String, Arc<ActiveKvmSession>>>>,
+    event_tx: &mpsc::UnboundedSender<WorkerEvent>,
+    cmd: Value,
+) {
+    let msg_type = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if msg_type == REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG {
+        if cmd.get("paused").and_then(|v| v.as_bool()) == Some(true) {
+            let active = {
+                let mut guard = sessions.lock().await;
+                guard.drain().map(|(_, s)| s).collect::<Vec<_>>()
+            };
+            for sess in active {
+                sess.shutdown(kvm).await;
+                emit_worker_msg(
+                    event_tx,
+                    &json!({
+                        "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                        "requestId": sess.request_id,
+                        "sessionId": sess.session_id,
+                        "capability": sess.capability,
+                        "reason": REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+                    }),
+                );
+            }
+        }
+        return;
+    }
+
+    let Some(sid) = cmd.get("sessionId").and_then(|v| v.as_str()).map(str::to_string) else {
+        return;
+    };
+    let req_id = cmd
+        .get("requestId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let cap = cmd
+        .get("capability")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    match msg_type {
+        REMOTE_DESKTOP_MSG_PREPARE => {
+            if kvm_remote_desktop_capabilities(&kvm.capabilities()).is_empty() {
+                emit_worker_msg(
+                    event_tx,
+                    &json!({
+                        "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                        "requestId": req_id,
+                        "sessionId": sid,
+                        "capability": cap,
+                        "reason": REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+                    }),
+                );
+                return;
+            }
+            let prev = sessions.lock().await.remove(&sid);
+            if let Some(old) = prev {
+                old.shutdown(kvm).await;
+            }
+            let mode = cmd
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("view")
+                .to_string();
+            let input_epoch = cmd
+                .get("inputEpoch")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let ice_servers = parse_ice_servers(cmd.get("iceServers"));
+            let relay_cap = cmd.get("relayBitrateCapBps").and_then(|v| v.as_u64());
+            let sess = Arc::new(ActiveKvmSession::new(
+                sid.clone(),
+                req_id.clone(),
+                cap.clone(),
+                mode.clone(),
+                input_epoch,
+                ice_servers,
+                relay_cap,
+            ));
+            sessions.lock().await.insert(sid.clone(), Arc::clone(&sess));
+            emit_worker_msg(
+                event_tx,
+                &json!({
+                    "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+                    "requestId": req_id,
+                    "sessionId": sid,
+                    "capability": cap,
+                    "mode": mode,
+                    "inputEpoch": input_epoch,
+                    "reason": "initial",
+                }),
+            );
+            emit_worker_msg(event_tx, &sess.status_payload(kvm, Some("preparing")));
+        }
+        REMOTE_DESKTOP_MSG_OFFER => {
+            let Some(sess) = sessions.lock().await.get(&sid).cloned() else {
+                return;
+            };
+            let Some(sdp) = cmd.get("sdp").and_then(|v| v.as_str()).map(str::to_string) else {
+                return;
+            };
+            if let Err(err) = handle_offer(kvm, sessions, &sess, event_tx, &req_id, sdp).await {
+                let mut g = sessions.lock().await;
+                let removed = g.remove(&sid);
+                drop(g);
+                if let Some(s) = removed {
+                    s.shutdown(kvm).await;
+                }
+                emit_worker_msg(
+                    event_tx,
+                    &json!({
+                        "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                        "requestId": req_id,
+                        "sessionId": sid,
+                        "capability": cap,
+                        "reason": REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        "detail": err,
+                    }),
+                );
+            }
+        }
+        REMOTE_DESKTOP_MSG_ICE => {
+            let Some(sess) = sessions.lock().await.get(&sid).cloned() else {
+                return;
+            };
+            let Some(cand_str) = cmd.get("candidate").and_then(|v| v.as_str()) else {
+                return;
+            };
+            let mid = cmd
+                .get("mid")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            let mline_idx = mid.as_deref().and_then(|m| m.parse::<u16>().ok());
+            let init = RTCIceCandidateInit {
+                candidate: cand_str.to_string(),
+                sdp_mid: mid,
+                sdp_mline_index: mline_idx.or(Some(0)),
+                username_fragment: None,
+            };
+            if let Some(pc) = sess.peer_conn.lock().await.clone() {
+                if pc.remote_description().await.is_some() {
+                    let _ = pc.add_ice_candidate(init).await;
+                    return;
+                }
+            }
+            sess.pending_remote_ice.lock().await.push(init);
+        }
+        REMOTE_DESKTOP_MSG_RENEGOTIATE => {
+            let Some(sess) = sessions.lock().await.get(&sid).cloned() else {
+                return;
+            };
+            if cmd.get("iceServers").is_some() {
+                let ice_servers = parse_ice_servers(cmd.get("iceServers"));
+                *sess.ice_servers.lock().await = ice_servers.clone();
+                if let Some(pc) = sess.peer_conn.lock().await.clone() {
+                    let _ = pc
+                        .set_configuration(RTCConfiguration {
+                            ice_servers,
+                            ..Default::default()
+                        })
+                        .await;
+                }
+            }
+            if let Some(cap_bps) = cmd.get("relayBitrateCapBps").and_then(|v| v.as_u64()) {
+                sess.relay_bitrate_cap_bps.store(cap_bps, Ordering::Release);
+                apply_video_constraints(kvm, &sess).await;
+            }
+        }
+        REMOTE_DESKTOP_MSG_MODE_SET => {
+            let Some(sess) = sessions.lock().await.get(&sid).cloned() else {
+                return;
+            };
+            let mode = cmd
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("view")
+                .to_string();
+            let input_epoch = cmd
+                .get("inputEpoch")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let reason = cmd
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("user_selected");
+            *sess.mode.lock().unwrap() = mode.clone();
+            sess.input_epoch.store(input_epoch, Ordering::Release);
+            if mode != "control" || input_epoch == 0 {
+                sess.held_keys.lock().unwrap().clear();
+                sess.held_buttons.lock().unwrap().clear();
+                let _ = kvm.hid_controller().release_all().await;
+            }
+            emit_worker_msg(
+                event_tx,
+                &json!({
+                    "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+                    "requestId": req_id,
+                    "sessionId": sid,
+                    "capability": cap,
+                    "mode": mode,
+                    "inputEpoch": input_epoch,
+                    "reason": reason,
+                }),
+            );
+            emit_worker_msg(event_tx, &sess.status_payload(kvm, None));
+        }
+        REMOTE_DESKTOP_MSG_LEASE => {
+            // Core tracks lease deadline; no extra work required here.
+        }
+        REMOTE_DESKTOP_MSG_STOP | REMOTE_DESKTOP_MSG_CANCEL => {
+            let removed = sessions.lock().await.remove(&sid);
+            if let Some(sess) = removed {
+                sess.shutdown(kvm).await;
+            }
+            emit_worker_msg(
+                event_tx,
+                &json!({
+                    "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                    "requestId": req_id,
+                    "sessionId": sid,
+                    "capability": cap,
+                    "reason": REMOTE_DESKTOP_TERMINAL_STOPPED_BY_CONTROLLER,
+                }),
+            );
+        }
+        _ => {}
+    }
+}
+
+async fn apply_video_constraints(kvm: &KvmPlugin, sess: &ActiveKvmSession) {
+    if !sess.video_viewer_started.load(Ordering::Acquire) {
+        return;
+    }
+    let is_relayed = sess.route_kind.lock().unwrap().as_str() == "relay";
+    let bitrate_kbps = sess.effective_bitrate_kbps(is_relayed);
+    let fps = Some(sess.requested_fps.load(Ordering::Acquire));
+    let max_height = *sess.requested_max_height.lock().unwrap();
+    let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel();
+    let (_auth_tx, auth_rx) = watch::channel(true);
+    let _ = kvm
+        .video_controller()
+        .update_viewer_constraints(
+            &sess.viewer_id(),
+            bitrate_kbps,
+            fps,
+            max_height,
+            kvm.capabilities(),
+            dummy_tx,
+            auth_rx,
+        )
+        .await;
+}
+
+async fn handle_offer(
+    kvm: &Arc<KvmPlugin>,
+    sessions: &Arc<Mutex<HashMap<String, Arc<ActiveKvmSession>>>>,
+    sess: &Arc<ActiveKvmSession>,
+    event_tx: &mpsc::UnboundedSender<WorkerEvent>,
+    req_id: &str,
+    sdp: String,
+) -> Result<(), String> {
+    if let Some(existing_pc) = sess.peer_conn.lock().await.as_ref() {
+        let offer = RTCSessionDescription::offer(sdp)
+            .map_err(|e| format!("invalid_offer_sdp:{e}"))?;
+        existing_pc
+            .set_remote_description(offer)
+            .await
+            .map_err(|e| format!("set_remote_description:{e}"))?;
+        let pending = {
+            let mut g = sess.pending_remote_ice.lock().await;
+            std::mem::take(&mut *g)
+        };
+        for cand in pending {
+            let _ = existing_pc.add_ice_candidate(cand).await;
+        }
+        let answer = existing_pc
+            .create_answer(None)
+            .await
+            .map_err(|e| format!("create_answer:{e}"))?;
+        let answer_sdp = answer.sdp.clone();
+        existing_pc
+            .set_local_description(answer)
+            .await
+            .map_err(|e| format!("set_local_description:{e}"))?;
+        emit_worker_msg(
+            event_tx,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_ANSWER,
+                "requestId": req_id,
+                "sessionId": sess.session_id,
+                "capability": sess.capability,
+                "sdp": answer_sdp,
+            }),
+        );
+        return Ok(());
+    }
+
+    let mut media_engine = MediaEngine::default();
+    media_engine
+        .register_default_codecs()
+        .map_err(|e| format!("register_default_codecs:{e}"))?;
+    let registry = register_default_interceptors(Registry::new(), &mut media_engine)
+        .map_err(|e| format!("register_interceptors:{e}"))?;
+    let api = APIBuilder::new()
+        .with_media_engine(media_engine)
+        .with_interceptor_registry(registry)
+        .build();
+
+    let ice_servers = sess.ice_servers.lock().await.clone();
+    let pc = Arc::new(
+        api.new_peer_connection(RTCConfiguration {
+            ice_servers,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("new_peer_connection:{e}"))?,
+    );
+
+    let video_track = Arc::new(TrackLocalStaticSample::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            ..Default::default()
+        },
+        "video".to_string(),
+        format!("imcodes-kvm-{}", sess.session_id),
+    ));
+    let rtp_sender = pc
+        .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
+        .await
+        .map_err(|e| format!("add_track:{e}"))?;
+
+    *sess.peer_conn.lock().await = Some(Arc::clone(&pc));
+
+    let (ready_tx, ready_rx) = watch::channel(false);
+
+    // Trickle ICE callback
+    let ice_ev_tx = event_tx.clone();
+    let ice_req_id = req_id.to_string();
+    let ice_sid = sess.session_id.clone();
+    let ice_cap = sess.capability.clone();
+    pc.on_ice_candidate(Box::new(move |cand: Option<RTCIceCandidate>| {
+        let ev_tx = ice_ev_tx.clone();
+        let req_id = ice_req_id.clone();
+        let sid = ice_sid.clone();
+        let cap = ice_cap.clone();
+        Box::pin(async move {
+            if let Some(c) = cand {
+                if let Ok(init) = c.to_json() {
+                    let mid = init
+                        .sdp_mid
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| init.sdp_mline_index.map(|i| i.to_string()))
+                        .unwrap_or_else(|| "0".to_string());
+                    emit_worker_msg(
+                        &ev_tx,
+                        &json!({
+                            "type": REMOTE_DESKTOP_MSG_ICE,
+                            "requestId": req_id,
+                            "sessionId": sid,
+                            "capability": cap,
+                            "candidate": init.candidate,
+                            "mid": mid,
+                        }),
+                    );
+                }
+            }
+        })
+    }));
+
+    // Peer connection state monitor
+    let state_sess = Arc::clone(sess);
+    let state_kvm = Arc::clone(kvm);
+    let state_sessions = Arc::clone(sessions);
+    let state_ev_tx = event_tx.clone();
+    let state_pc_weak = Arc::downgrade(&pc);
+    let state_ready_tx = ready_tx.clone();
+    pc.on_peer_connection_state_change(Box::new(move |pc_state: RTCPeerConnectionState| {
+        let sess = Arc::clone(&state_sess);
+        let kvm = Arc::clone(&state_kvm);
+        let sessions = Arc::clone(&state_sessions);
+        let ev_tx = state_ev_tx.clone();
+        let pc_weak = state_pc_weak.clone();
+        let ready_tx = state_ready_tx.clone();
+        Box::pin(async move {
+            match pc_state {
+                RTCPeerConnectionState::Connected => {
+                    sess.peer_connected.store(true, Ordering::Release);
+                    if let Some(pc_strong) = pc_weak.upgrade() {
+                        let (_, _, is_relayed) = inspect_peer_stats(&pc_strong).await;
+                        *sess.route_kind.lock().unwrap() = if is_relayed {
+                            "relay".to_string()
+                        } else {
+                            "direct".to_string()
+                        };
+                        if is_relayed {
+                            apply_video_constraints(&kvm, &sess).await;
+                        }
+                    }
+                    let _ = ready_tx.send(true);
+                    kvm.video_controller().request_force_idr().await;
+                    emit_worker_msg(&ev_tx, &sess.status_payload(&kvm, None));
+                }
+                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                    sess.peer_connected.store(false, Ordering::Release);
+                    let removed = {
+                        let mut guard = sessions.lock().await;
+                        if guard
+                            .get(&sess.session_id)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &sess))
+                        {
+                            guard.remove(&sess.session_id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(active) = removed {
+                        active.shutdown(&kvm).await;
+                        emit_worker_msg(
+                            &ev_tx,
+                            &json!({
+                                "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                                "requestId": active.request_id,
+                                "sessionId": active.session_id,
+                                "capability": active.capability,
+                                "reason": REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                                "detail": format!("peer_state={pc_state}"),
+                            }),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        })
+    }));
+
+    // DataChannel handler (browser creates imcodes-rd-control, imcodes-rd-keyboard, imcodes-rd-pointer)
+    let dc_sess = Arc::clone(sess);
+    let dc_kvm = Arc::clone(kvm);
+    let dc_ev_tx = event_tx.clone();
+    let dc_ready_tx = ready_tx.clone();
+    pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
+        let sess = Arc::clone(&dc_sess);
+        let kvm = Arc::clone(&dc_kvm);
+        let ev_tx = dc_ev_tx.clone();
+        let ready_tx = dc_ready_tx.clone();
+        Box::pin(async move {
+            let label = dc.label().to_string();
+            if label == RD_CHANNEL_CONTROL {
+                *sess.control_dc.lock().await = Some(Arc::clone(&dc));
+            }
+            let open_sess = Arc::clone(&sess);
+            let open_kvm = Arc::clone(&kvm);
+            let open_ev_tx = ev_tx.clone();
+            let open_dc = Arc::clone(&dc);
+            let open_label = label.clone();
+            let open_ready_tx = ready_tx.clone();
+            dc.on_open(Box::new(move || {
+                let sess = Arc::clone(&open_sess);
+                let kvm = Arc::clone(&open_kvm);
+                let ev_tx = open_ev_tx.clone();
+                let dc = Arc::clone(&open_dc);
+                let ch_label = open_label.clone();
+                let ready_tx = open_ready_tx.clone();
+                Box::pin(async move {
+                    let all_ready = {
+                        let mut set = sess.open_channels.lock().unwrap();
+                        set.insert(ch_label.clone());
+                        set.contains(RD_CHANNEL_CONTROL)
+                            && set.contains(RD_CHANNEL_KEYBOARD)
+                            && set.contains(RD_CHANNEL_POINTER)
+                    };
+                    if all_ready {
+                        sess.data_channels_ready.store(true, Ordering::Release);
+                    }
+                    if ch_label == RD_CHANNEL_CONTROL {
+                        let (w, h) = kvm
+                            .video_controller()
+                            .latest_dimensions()
+                            .await
+                            .unwrap_or((1920, 1080));
+                        let topo = build_display_topology_msg(
+                            &sess.session_id,
+                            sess.next_data_seq(),
+                            sess.layout_revision.load(Ordering::Acquire),
+                            w,
+                            h,
+                        );
+                        if let Ok(text) = serde_json::to_string(&topo) {
+                            let _ = dc.send_text(text).await;
+                        }
+                        let _ = ready_tx.send(true);
+                        kvm.video_controller().request_force_idr().await;
+                    }
+                    emit_worker_msg(&ev_tx, &sess.status_payload(&kvm, None));
+                })
+            }));
+
+            let msg_sess = Arc::clone(&sess);
+            let msg_kvm = Arc::clone(&kvm);
+            let msg_ev_tx = ev_tx.clone();
+            let msg_label = label.clone();
+            dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                let sess = Arc::clone(&msg_sess);
+                let kvm = Arc::clone(&msg_kvm);
+                let ev_tx = msg_ev_tx.clone();
+                let ch_label = msg_label.clone();
+                Box::pin(async move {
+                    handle_data_channel_message(&kvm, &sess, &ev_tx, &ch_label, &msg).await;
+                })
+            }));
+        })
+    }));
+
+    // Set remote offer & emit SDP answer
+    let offer = RTCSessionDescription::offer(sdp)
+        .map_err(|e| format!("invalid_offer_sdp:{e}"))?;
+    pc.set_remote_description(offer)
+        .await
+        .map_err(|e| format!("set_remote_description:{e}"))?;
+    let pending = {
+        let mut g = sess.pending_remote_ice.lock().await;
+        std::mem::take(&mut *g)
+    };
+    for cand in pending {
+        let _ = pc.add_ice_candidate(cand).await;
+    }
+    let answer = pc
+        .create_answer(None)
+        .await
+        .map_err(|e| format!("create_answer:{e}"))?;
+    let answer_sdp = answer.sdp.clone();
+    pc.set_local_description(answer)
+        .await
+        .map_err(|e| format!("set_local_description:{e}"))?;
+
+    emit_worker_msg(
+        event_tx,
+        &json!({
+            "type": REMOTE_DESKTOP_MSG_ANSWER,
+            "requestId": req_id,
+            "sessionId": sess.session_id,
+            "capability": sess.capability,
+            "sdp": answer_sdp,
+        }),
+    );
+
+    // Subscribe and start KvmVideoController H.264 stream
+    let sample_tx_and_rx = {
+        let vc = kvm.video_controller();
+        let rx = vc.subscribe_h264_samples();
+        let caps = kvm.capabilities();
+        let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let mut start_payload = json!({
+            "viewerId": sess.viewer_id(),
+            "fps": sess.requested_fps.load(Ordering::Acquire),
+            "codec": "h264",
+            "webrtcOnly": true,
+        });
+        if let Some(br) = sess.effective_bitrate_kbps(false) {
+            start_payload
+                .as_object_mut()
+                .unwrap()
+                .insert("maxBitrateKbps".to_string(), json!(br));
+        }
+        vc.start_viewer(&start_payload, caps, dummy_tx, auth_rx)
+            .await
+            .map_err(|e| format!("kvm_video_start_failed:{}:{}", e.code, e.message))?;
+        sess.video_viewer_started.store(true, Ordering::Release);
+        rx
+    };
+
+    // Spawn RTCP PLI/FIR listener task
+    let rtcp_kvm = Arc::clone(kvm);
+    let mut rtcp_stop = sess.stop_tx.subscribe();
+    let rtcp_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = rtcp_stop.changed() => {
+                    if *rtcp_stop.borrow() {
+                        break;
+                    }
+                }
+                res = rtp_sender.read_rtcp() => {
+                    let Ok((pkts, _attrs)) = res else {
+                        break;
+                    };
+                    let needs_idr = pkts.iter().any(|p| {
+                        p.as_any().downcast_ref::<PictureLossIndication>().is_some()
+                            || p.as_any().downcast_ref::<FullIntraRequest>().is_some()
+                    });
+                    if needs_idr {
+                        rtcp_kvm.video_controller().request_force_idr().await;
+                    }
+                }
+            }
+        }
+    });
+    sess.push_task(rtcp_task).await;
+
+    // Spawn H.264 RTP + DC telemetry pump task
+    let video_kvm = Arc::clone(kvm);
+    let video_sess = Arc::clone(sess);
+    let video_ev_tx = event_tx.clone();
+    let video_stop = sess.stop_tx.subscribe();
+    let video_task = tokio::spawn(run_video_rtp_pump(
+        video_kvm,
+        video_sess,
+        video_ev_tx,
+        video_track,
+        sample_tx_and_rx,
+        ready_rx,
+        video_stop,
+    ));
+    sess.push_task(video_task).await;
+
+    // Spawn WebRTC stats & traffic reporting task
+    let stats_kvm = Arc::clone(kvm);
+    let stats_sess = Arc::clone(sess);
+    let stats_ev_tx = event_tx.clone();
+    let stats_pc = Arc::clone(&pc);
+    let stats_stop = sess.stop_tx.subscribe();
+    let stats_task = tokio::spawn(run_peer_stats_pump(
+        stats_kvm,
+        stats_sess,
+        stats_ev_tx,
+        stats_pc,
+        stats_stop,
+    ));
+    sess.push_task(stats_task).await;
+
+    Ok(())
+}
+
+async fn run_video_rtp_pump(
+    kvm: Arc<KvmPlugin>,
+    sess: Arc<ActiveKvmSession>,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    video_track: Arc<TrackLocalStaticSample>,
+    mut sample_rx: mpsc::UnboundedReceiver<KvmH264Sample>,
+    mut ready_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    // Wait until PeerConnection is Connected (or control DC opens) so DTLS/SRTP packetizer
+    // is bound before pushing initial keyframe samples.
+    while !*ready_rx.borrow() {
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    return;
+                }
+            }
+            res = ready_rx.changed() => {
+                if res.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Drain stale pre-connect samples, then replay any cached IDR GOP + force fresh IDR
+    while sample_rx.try_recv().is_ok() {}
+    let (replay_tx, mut replay_rx) = mpsc::unbounded_channel();
+    kvm.video_controller().replay_cached_h264_gop_to(&replay_tx).await;
+    drop(replay_tx);
+    kvm.video_controller().request_force_idr().await;
+
+    let mut seen_idr = false;
+    let mut last_dims: Option<(u32, u32)> = None;
+    let mut last_encoder_key: Option<(String, bool, u32)> = None;
+    let mut last_quality_emit = Instant::now() - Duration::from_secs(10);
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        let sample = if let Ok(s) = replay_rx.try_recv() {
+            s
+        } else {
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                maybe_sample = sample_rx.recv() => {
+                    let Some(s) = maybe_sample else {
+                        break;
+                    };
+                    s
+                }
+            }
+        };
+
+        if !seen_idr {
+            if !sample.keyframe {
+                continue;
+            }
+            seen_idr = true;
+        }
+
+        if let (Some(w), Some(h)) = (sample.width, sample.height) {
+            if w > 0 && h > 0 && last_dims != Some((w, h)) {
+                let rev = if last_dims.is_none() {
+                    sess.layout_revision.load(Ordering::Acquire)
+                } else {
+                    sess.layout_revision.fetch_add(1, Ordering::AcqRel) + 1
+                };
+                last_dims = Some((w, h));
+                let topo = build_display_topology_msg(
+                    &sess.session_id,
+                    sess.next_data_seq(),
+                    rev,
+                    w,
+                    h,
+                );
+                sess.send_control_msg(&topo).await;
+            }
+        }
+
+        let is_hw = sample.backend.is_hardware();
+        let enc_name = sample.backend.as_str().to_string();
+        let enc_key = (enc_name.clone(), is_hw, sample.decode_threads);
+        if last_encoder_key.as_ref() != Some(&enc_key) {
+            last_encoder_key = Some(enc_key);
+            let enc_msg = build_encoder_info_msg(
+                &sess.session_id,
+                sess.next_data_seq(),
+                &enc_name,
+                is_hw,
+                sample.decode_threads,
+            );
+            sess.send_control_msg(&enc_msg).await;
+        }
+
+        let frame_duration = Duration::from_millis((1000 / sample.fps.max(1)).clamp(16, 1000));
+        let rtp_sample = Sample {
+            data: Bytes::from(sample.data),
+            duration: frame_duration,
+            ..Default::default()
+        };
+        if let Err(_err) = video_track.write_sample(&rtp_sample).await {
+            continue;
+        }
+
+        let was_started = sess.media_started.swap(true, Ordering::AcqRel);
+        if !was_started {
+            sess.first_frame_presented.store(true, Ordering::Release);
+            emit_worker_msg(&event_tx, &sess.status_payload(&kvm, None));
+        }
+
+        if last_quality_emit.elapsed() >= Duration::from_secs(1) {
+            last_quality_emit = Instant::now();
+            let (qw, qh) = last_dims.unwrap_or((1920, 1080));
+            let quality_msg = build_quality_msg(
+                &sess.session_id,
+                sess.next_data_seq(),
+                qw,
+                qh,
+                sample.fps,
+                sample.bitrate_kbps,
+                is_hw,
+                sample.dropped_frames,
+            );
+            sess.send_control_msg(&quality_msg).await;
+        }
+    }
+}
+
+async fn run_peer_stats_pump(
+    kvm: Arc<KvmPlugin>,
+    sess: Arc<ActiveKvmSession>,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    pc: Arc<RTCPeerConnection>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_relayed = false;
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {}
+        }
+        if *stop_rx.borrow() {
+            break;
+        }
+        if pc.ice_connection_state() == RTCIceConnectionState::Closed {
+            break;
+        }
+        let (bytes_sent, bytes_received, is_relayed) = inspect_peer_stats(&pc).await;
+        if bytes_sent > 0 || bytes_received > 0 {
+            emit_worker_msg(
+                &event_tx,
+                &json!({
+                    "type": REMOTE_DESKTOP_TRAFFIC_WORKER_MSG,
+                    "requestId": sess.request_id,
+                    "sessionId": sess.session_id,
+                    "capability": sess.capability,
+                    "transportId": "ice0",
+                    "bytesSent": bytes_sent,
+                    "bytesReceived": bytes_received,
+                }),
+            );
+        }
+        if is_relayed != last_relayed {
+            last_relayed = is_relayed;
+            *sess.route_kind.lock().unwrap() = if is_relayed {
+                "relay".to_string()
+            } else if sess.peer_connected.load(Ordering::Acquire) {
+                "direct".to_string()
+            } else {
+                String::new()
+            };
+            if is_relayed {
+                apply_video_constraints(&kvm, &sess).await;
+            }
+            if sess.peer_connected.load(Ordering::Acquire) {
+                emit_worker_msg(&event_tx, &sess.status_payload(&kvm, None));
+            }
+        }
+    }
+}
+
+async fn inspect_peer_stats(pc: &RTCPeerConnection) -> (u64, u64, bool) {
+    let report = pc.get_stats().await;
+    let mut bytes_sent = 0u64;
+    let mut bytes_received = 0u64;
+    let mut relay_candidate_ids = HashSet::new();
+    let mut nominated_pair: Option<(String, String, u64, u64)> = None;
+
+    for (_id, stat) in &report.reports {
+        match stat {
+            StatsReportType::LocalCandidate(cand) | StatsReportType::RemoteCandidate(cand) => {
+                if cand.candidate_type == IceCandidateType::Relay {
+                    relay_candidate_ids.insert(cand.id.clone());
+                }
+            }
+            StatsReportType::CandidatePair(pair) => {
+                if pair.nominated {
+                    nominated_pair = Some((
+                        pair.local_candidate_id.clone(),
+                        pair.remote_candidate_id.clone(),
+                        pair.bytes_sent,
+                        pair.bytes_received,
+                    ));
+                }
+            }
+            StatsReportType::Transport(tr) => {
+                bytes_sent = bytes_sent.max(tr.bytes_sent as u64);
+                bytes_received = bytes_received.max(tr.bytes_received as u64);
+            }
+            _ => {}
+        }
+    }
+
+    let is_relayed = if let Some((local_id, remote_id, psent, precv)) = nominated_pair {
+        if bytes_sent == 0 {
+            bytes_sent = psent;
+        }
+        if bytes_received == 0 {
+            bytes_received = precv;
+        }
+        relay_candidate_ids.contains(&local_id) || relay_candidate_ids.contains(&remote_id)
+    } else {
+        false
+    };
+    (bytes_sent, bytes_received, is_relayed)
+}
+
+async fn handle_data_channel_message(
+    kvm: &Arc<KvmPlugin>,
+    sess: &Arc<ActiveKvmSession>,
+    event_tx: &mpsc::UnboundedSender<WorkerEvent>,
+    _channel_label: &str,
+    msg: &DataChannelMessage,
+) {
+    let Ok(text) = std::str::from_utf8(&msg.data) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if obj.get("sessionId").and_then(|v| v.as_str()) != Some(sess.session_id.as_str()) {
+        return;
+    }
+    let msg_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let seq = obj.get("sequence").and_then(|v| v.as_u64());
+    let epoch = sess.input_epoch.load(Ordering::Acquire);
+    let msg_epoch = obj.get("inputEpoch").and_then(|v| v.as_u64()).unwrap_or(0);
+    let rev = sess.layout_revision.load(Ordering::Acquire);
+    let can_control =
+        sess.current_mode() == "control" && epoch > 0 && msg_epoch == epoch && ActiveKvmSession::has_hid(kvm);
+
+    match msg_type {
+        "remote_desktop.data.control" => {
+            let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "hello" => {
+                    let (w, h) = kvm
+                        .video_controller()
+                        .latest_dimensions()
+                        .await
+                        .unwrap_or((1920, 1080));
+                    let topo = build_display_topology_msg(
+                        &sess.session_id,
+                        sess.next_data_seq(),
+                        rev,
+                        w,
+                        h,
+                    );
+                    sess.send_control_msg(&topo).await;
+                    kvm.video_controller().request_force_idr().await;
+                }
+                "frame_presented" => {
+                    if !sess.first_frame_presented.swap(true, Ordering::AcqRel) {
+                        emit_worker_msg(event_tx, &sess.status_payload(kvm, None));
+                    }
+                    if let Some(s) = seq {
+                        send_input_ack(sess, s).await;
+                    }
+                }
+                "set_quality_preference" => {
+                    let max_fps = obj
+                        .get("maxFps")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&f| f > 0)
+                        .map(|f| f.clamp(KVM_LIMIT_MIN_FPS, KVM_LIMIT_MAX_FPS));
+                    let max_height = obj
+                        .get("maxHeight")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&h| h > 0)
+                        .and_then(|h| u32::try_from(h).ok());
+                    let max_bitrate_kbps = obj
+                        .get("maxBitrateBps")
+                        .and_then(|v| v.as_u64())
+                        .map(|bps| {
+                            ((bps / 1000) as u32)
+                                .clamp(KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MAX_BITRATE_KBPS)
+                        });
+                    if let Some(fps) = max_fps {
+                        sess.requested_fps.store(fps, Ordering::Release);
+                    }
+                    *sess.requested_max_height.lock().unwrap() = max_height;
+                    *sess.requested_max_bitrate_kbps.lock().unwrap() = max_bitrate_kbps;
+                    apply_video_constraints(kvm, sess).await;
+                }
+                _ => {}
+            }
+        }
+        "remote_desktop.data.release_all" => {
+            if sess.current_mode() == "control" && epoch > 0 {
+                sess.held_keys.lock().unwrap().clear();
+                sess.held_buttons.lock().unwrap().clear();
+                let _ = kvm.hid_controller().release_all().await;
+                if let Some(s) = seq {
+                    send_input_ack(sess, s).await;
+                }
+            }
+        }
+        "remote_desktop.data.held_input" => {
+            if can_control {
+                let keys_csv = obj.get("keys").and_then(|v| v.as_str()).unwrap_or("");
+                let buttons_csv = obj.get("buttons").and_then(|v| v.as_str()).unwrap_or("");
+                let wanted_keys: HashSet<String> = keys_csv
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let wanted_buttons: HashSet<String> = buttons_csv
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let to_release_keys: Vec<String> = sess
+                    .held_keys
+                    .lock()
+                    .unwrap()
+                    .difference(&wanted_keys)
+                    .cloned()
+                    .collect();
+                let to_release_buttons: Vec<String> = sess
+                    .held_buttons
+                    .lock()
+                    .unwrap()
+                    .difference(&wanted_buttons)
+                    .cloned()
+                    .collect();
+                for k in to_release_keys {
+                    sess.held_keys.lock().unwrap().remove(&k);
+                    let _ = kvm
+                        .hid_controller()
+                        .send_key(&k, KvmInputAction::Released)
+                        .await;
+                }
+                for b in to_release_buttons {
+                    sess.held_buttons.lock().unwrap().remove(&b);
+                    if let Some(norm) = normalize_mouse_button(&b) {
+                        let _ = kvm
+                            .hid_controller()
+                            .send_mouse_button(norm, KvmInputAction::Released)
+                            .await;
+                    }
+                }
+                if let Some(s) = seq {
+                    send_input_ack(sess, s).await;
+                }
+            }
+        }
+        "remote_desktop.data.keyboard" => {
+            if !can_control {
+                return;
+            }
+            let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "key_down" | "key_up" => {
+                    let Some(code) = obj.get("code").and_then(|v| v.as_str()) else {
+                        return;
+                    };
+                    let down = kind == "key_down";
+                    let action = if down {
+                        sess.held_keys.lock().unwrap().insert(code.to_string());
+                        KvmInputAction::Pressed
+                    } else {
+                        sess.held_keys.lock().unwrap().remove(code);
+                        KvmInputAction::Released
+                    };
+                    let _ = kvm.hid_controller().send_key(code, action).await;
+                    if let Some(s) = seq {
+                        send_input_ack(sess, s).await;
+                    }
+                }
+                "text" => {
+                    if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
+                        let _ = kvm.hid_controller().send_type_text(t).await;
+                        if let Some(s) = seq {
+                            send_input_ack(sess, s).await;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "remote_desktop.data.pointer" => {
+            if !can_control {
+                return;
+            }
+            let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            if let (Some(x), Some(y)) = (
+                obj.get("x").and_then(|v| v.as_f64()),
+                obj.get("y").and_then(|v| v.as_f64()),
+            ) {
+                let hx = normalize_hid_coord(x);
+                let hy = normalize_hid_coord(y);
+                let _ = kvm.hid_controller().send_mouse_move_abs(hx, hy).await;
+            }
+            match kind {
+                "move" => {}
+                "button_down" | "button_up" => {
+                    let Some(btn_raw) = obj.get("button").and_then(|v| v.as_str()) else {
+                        return;
+                    };
+                    let Some(btn) = normalize_mouse_button(btn_raw) else {
+                        return;
+                    };
+                    let action = if kind == "button_down" {
+                        sess.held_buttons.lock().unwrap().insert(btn.to_string());
+                        KvmInputAction::Pressed
+                    } else {
+                        sess.held_buttons.lock().unwrap().remove(btn);
+                        KvmInputAction::Released
+                    };
+                    let _ = kvm.hid_controller().send_mouse_button(btn, action).await;
+                    if let Some(s) = seq {
+                        send_input_ack(sess, s).await;
+                    }
+                }
+                "button_click" => {
+                    let Some(btn_raw) = obj.get("button").and_then(|v| v.as_str()) else {
+                        return;
+                    };
+                    let Some(btn) = normalize_mouse_button(btn_raw) else {
+                        return;
+                    };
+                    let _ = kvm
+                        .hid_controller()
+                        .send_mouse_button(btn, KvmInputAction::Click)
+                        .await;
+                    if let Some(s) = seq {
+                        send_input_ack(sess, s).await;
+                    }
+                }
+                "wheel" => {
+                    let dx = obj
+                        .get("deltaX")
+                        .and_then(|v| v.as_f64())
+                        .map(|d| d.round().clamp(-127.0, 127.0) as i32)
+                        .unwrap_or(0);
+                    let dy = obj
+                        .get("deltaY")
+                        .and_then(|v| v.as_f64())
+                        .map(|d| d.round().clamp(-127.0, 127.0) as i32)
+                        .unwrap_or(0);
+                    if dx != 0 || dy != 0 {
+                        let _ = kvm.hid_controller().send_mouse_wheel(dx, dy).await;
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn send_input_ack(sess: &ActiveKvmSession, acknowledged_sequence: u64) {
+    let ack = json!({
+        "type": "remote_desktop.data.control",
+        "protocolVersion": REMOTE_DESKTOP_PROTOCOL_VERSION,
+        "sessionId": sess.session_id,
+        "sequence": sess.next_data_seq(),
+        "layoutRevision": sess.layout_revision.load(Ordering::Acquire),
+        "inputEpoch": sess.input_epoch.load(Ordering::Acquire),
+        "kind": "input_ack",
+        "acknowledgedSequence": acknowledged_sequence,
+    });
+    sess.send_control_msg(&ack).await;
+}
+
+fn build_display_topology_msg(
+    session_id: &str,
+    sequence: u64,
+    layout_revision: u64,
+    width: u32,
+    height: u32,
+) -> Value {
+    let w = width.max(1).min(16_384);
+    let h = height.max(1).min(16_384);
+    json!({
+        "type": "remote_desktop.data.display_topology",
+        "protocolVersion": REMOTE_DESKTOP_PROTOCOL_VERSION,
+        "sessionId": session_id,
+        "sequence": sequence,
+        "layoutRevision": layout_revision.max(1),
+        "selectedDisplayId": KVM_DISPLAY_ID,
+        "displays": [{
+            "id": KVM_DISPLAY_ID,
+            "label": KVM_DISPLAY_LABEL,
+            "primary": true,
+            "available": true,
+            "width": w,
+            "height": h,
+            "dpiScale": 1,
+            "rotation": 0,
+            "inputBounds": {
+                "x": 0,
+                "y": 0,
+                "width": w,
+                "height": h,
+            },
+            "operations": {
+                "setMode": false,
+                "setScale": false,
+            }
+        }],
+    })
+}
+
+fn build_encoder_info_msg(
+    session_id: &str,
+    sequence: u64,
+    name: &str,
+    is_hardware: bool,
+    threads: u32,
+) -> Value {
+    let impl_class = if is_hardware { "hardware" } else { "software" };
+    let raw_codecs = if is_hardware {
+        "hardware_h264"
+    } else {
+        "disabled_by_setting"
+    };
+    let clean_name: String = name.chars().take(64).collect();
+    json!({
+        "type": "remote_desktop.data.encoder",
+        "protocolVersion": REMOTE_DESKTOP_PROTOCOL_VERSION,
+        "sessionId": session_id,
+        "sequence": sequence,
+        "codec": "h264",
+        "implementation": impl_class,
+        "name": clean_name,
+        "threads": threads.min(256),
+        "rawCodecs": raw_codecs,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_quality_msg(
+    session_id: &str,
+    sequence: u64,
+    width: u32,
+    height: u32,
+    fps: u64,
+    bitrate_kbps: u32,
+    is_hardware: bool,
+    dropped_frames: u64,
+) -> Value {
+    let preset = match (height, fps) {
+        (h, f) if h >= 2160 && f >= 60 => "2160p60",
+        (h, f) if h >= 2160 && f >= 30 => "2160p30",
+        (h, _) if h >= 2160 => "2160p15",
+        (h, f) if h >= 1440 && f >= 60 => "1440p60",
+        (h, _) if h >= 1440 => "1440p30",
+        (h, f) if h >= 1080 && f >= 60 => "1080p60",
+        (h, f) if h >= 1080 && f >= 30 => "1080p30",
+        (h, _) if h >= 1080 => "1080p15",
+        (h, f) if h >= 720 && f >= 60 => "720p60",
+        (h, f) if h >= 720 && f >= 30 => "720p30",
+        (h, _) if h >= 720 => "720p15",
+        (h, _) if h >= 540 => "540p30",
+        _ => "360p30",
+    };
+    let encoder_class = if is_hardware { "hardware" } else { "software" };
+    let bitrate_bps = (u64::from(bitrate_kbps) * 1000).clamp(100_000, MAX_VIDEO_BITRATE_BPS);
+    json!({
+        "type": "remote_desktop.data.quality",
+        "protocolVersion": REMOTE_DESKTOP_PROTOCOL_VERSION,
+        "sessionId": session_id,
+        "sequence": sequence,
+        "preset": preset,
+        "encoderClass": encoder_class,
+        "width": width.max(1).min(16_384),
+        "height": height.max(1).min(16_384),
+        "fps": (fps.min(240)) as u64,
+        "bitrateBps": bitrate_bps,
+        "droppedFrames": dropped_frames,
+        "rttMs": 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{default_credential_path, EdgeConfig};
+    use crate::enrollment::ControlledNodeCredential;
+    use crate::extension::RemoteDesktopBridge;
+    use crate::kvm::driver::{
+        KvmCapturedFrame, KvmDriver, KvmHidCommand, KvmMsdRequest, KvmProbeResult,
+    };
+    use crate::kvm::encoder::{FfmpegCapabilities, KvmEncoderBackend};
+    use crate::kvm::{KvmError, KVM_CAPABILITY_MSD, KVM_CAPABILITY_VIDEO_MJPEG};
+    use crate::remote_desktop::bridge::EdgeRemoteDesktopBridge;
+    use crate::ws_client::{build_advertised_capabilities_with_kvm, MAX_AUTH_CAPABILITIES};
+    use std::path::PathBuf;
+    use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+
+    struct LoopbackKvmDriver {
+        has_hid: bool,
+        hid_log: Arc<StdMutex<Vec<KvmHidCommand>>>,
+    }
+
+    impl KvmDriver for LoopbackKvmDriver {
+        fn driver_id(&self) -> &'static str {
+            "mock_loopback"
+        }
+
+        fn backend_id(&self) -> String {
+            "mock_loopback".to_string()
+        }
+
+        fn has_explicit_configuration(&self) -> bool {
+            true
+        }
+
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            let has_hid = self.has_hid;
+            Box::pin(async move {
+                KvmProbeResult {
+                    available: true,
+                    backend: Some("mock_loopback".to_string()),
+                    video_mjpeg: true,
+                    video_h264: true,
+                    hid: has_hid,
+                    msd: true,
+                    msd_non_otg: false,
+                    atx: true,
+                    diagnostic_error: None,
+                }
+            })
+        }
+
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            Box::pin(async {
+                Ok(KvmCapturedFrame {
+                    jpeg_bytes: vec![0xff, 0xd8, 0xff, 0xd9],
+                    width: Some(1280),
+                    height: Some(720),
+                })
+            })
+        }
+
+        fn start_stream(
+            &self,
+            _frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+            mut stop_rx: watch::Receiver<bool>,
+        ) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async move {
+                while !*stop_rx.borrow() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            })
+        }
+
+        fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+            let log = Arc::clone(&self.hid_log);
+            Box::pin(async move {
+                log.lock().unwrap().push(cmd);
+                Ok(())
+            })
+        }
+
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    fn test_cfg(dir: &PathBuf) -> EdgeConfig {
+        EdgeConfig {
+            credential_path: default_credential_path(dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        }
+    }
+
+    fn test_cred() -> ControlledNodeCredential {
+        ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_test_kvm".into(),
+            server_url: "https://example.test".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: Some("owner".into()),
+            claim_state: None,
+        }
+    }
+
+    #[test]
+    fn kvm_remote_desktop_capabilities_gate_on_h264_hid_and_fit_auth_cap_bound() {
+        let mjpeg_only = vec![
+            KVM_CAPABILITY_AIKVM.to_string(),
+            KVM_CAPABILITY_VIDEO_MJPEG.to_string(),
+            KVM_CAPABILITY_HID.to_string(),
+        ];
+        assert!(kvm_remote_desktop_capabilities(&mjpeg_only).is_empty());
+
+        let video_only = vec![
+            KVM_CAPABILITY_AIKVM.to_string(),
+            KVM_CAPABILITY_VIDEO_H264.to_string(),
+        ];
+        let view_caps = kvm_remote_desktop_capabilities(&video_only);
+        assert!(view_caps.contains(&REMOTE_DESKTOP_CAPTURE_KVM.to_string()));
+        assert!(view_caps.contains(&REMOTE_DESKTOP_SESSION_CAPABILITY.to_string()));
+        assert!(!view_caps.contains(&REMOTE_DESKTOP_ADAPTER_INPUT.to_string()));
+
+        let full_kvm = vec![
+            KVM_CAPABILITY_AIKVM.to_string(),
+            KVM_CAPABILITY_VIDEO_MJPEG.to_string(),
+            KVM_CAPABILITY_VIDEO_H264.to_string(),
+            KVM_CAPABILITY_HID.to_string(),
+            KVM_CAPABILITY_MSD.to_string(),
+        ];
+        let full_caps = kvm_remote_desktop_capabilities(&full_kvm);
+        assert!(full_caps.contains(&REMOTE_DESKTOP_ADAPTER_INPUT.to_string()));
+        assert!(full_caps.contains(&REMOTE_DESKTOP_RELAY_CAP_CAPABILITY.to_string()));
+    }
+
+    #[tokio::test]
+    async fn bridge_advertises_kvm_webrtc_and_runs_loopback_peer_hid_and_h264_rtp() {
+        let dir = std::env::temp_dir().join(format!("kvm_rd_loopback_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hid_log = Arc::new(StdMutex::new(Vec::new()));
+        let driver = Arc::new(LoopbackKvmDriver {
+            has_hid: true,
+            hid_log: Arc::clone(&hid_log),
+        });
+        let kvm = Arc::new(KvmPlugin::from_driver(driver));
+        kvm.probe_capabilities().await;
+        kvm.video_controller()
+            .set_encoder_caps_for_test(FfmpegCapabilities {
+                ffmpeg_bin: None,
+                selected_h264: Some(KvmEncoderBackend::NativeV4l2m2m),
+                available_h264_encoders: vec![KvmEncoderBackend::NativeV4l2m2m],
+                vaapi_device: None,
+                v4l2_m2m_device: Some("/dev/video0".into()),
+                hw_mjpeg_decoders: Vec::new(),
+            });
+
+        let bridge = EdgeRemoteDesktopBridge::new(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+        );
+        bridge.attach_kvm_plugin(Arc::clone(&kvm));
+
+        let rd_caps = bridge.capabilities();
+        assert!(rd_caps.contains(&REMOTE_DESKTOP_CAPTURE_KVM.to_string()));
+        assert!(rd_caps.contains(&REMOTE_DESKTOP_SESSION_CAPABILITY.to_string()));
+        let advertised = build_advertised_capabilities_with_kvm(&bridge, Some(&kvm));
+        assert!(advertised.len() <= MAX_AUTH_CAPABILITIES);
+        assert!(advertised.contains(&REMOTE_DESKTOP_CAPTURE_KVM.to_string()));
+        assert!(advertised.contains(&KVM_CAPABILITY_AIKVM.to_string()));
+
+        // Prepare & start WebRTC offer/answer loopback with a pure-Rust browser peer
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        let sid = "sess_kvm_loop_1";
+        let cap = "A".repeat(43);
+        let req_id = "req_kvm_loop_1";
+        let now_ms = 1_700_000_000_000u64;
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_PREPARE,
+                "requestId": req_id,
+                "sessionId": sid,
+                "capability": cap,
+                "expiresAt": now_ms + 60_000,
+                "leaseExpiresAt": now_ms + 30_000,
+                "daemonGeneration": 1,
+                "mode": "control",
+                "inputEpoch": 1,
+                "iceServers": []
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+
+        // Wait for initial mode_state
+        let mut saw_mode_state = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_mode_state {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
+                if msg.get("type").and_then(|v| v.as_str()) == Some(REMOTE_DESKTOP_MSG_MODE_STATE) {
+                    saw_mode_state = true;
+                }
+            }
+        }
+        assert!(saw_mode_state, "expected mode_state after PREPARE");
+
+        // Build browser-side PeerConnection
+        let mut me = MediaEngine::default();
+        me.register_default_codecs().unwrap();
+        let reg = register_default_interceptors(Registry::new(), &mut me).unwrap();
+        let api = APIBuilder::new().with_media_engine(me).with_interceptor_registry(reg).build();
+        let browser_pc = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap());
+        let (rtp_tx, mut rtp_rx) = mpsc::unbounded_channel::<usize>();
+        browser_pc.on_track(Box::new(move |track, _rx, _transceiver| {
+            let rtp_tx = rtp_tx.clone();
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    while let Ok((pkt, _)) = track.read_rtp().await {
+                        if !pkt.payload.is_empty() {
+                            let _ = rtp_tx.send(pkt.payload.len());
+                        }
+                    }
+                });
+            })
+        }));
+        browser_pc
+            .add_transceiver_from_kind(RTPCodecType::Video, None)
+            .await
+            .unwrap();
+        let dc_control = browser_pc
+            .create_data_channel(RD_CHANNEL_CONTROL, None)
+            .await
+            .unwrap();
+        let dc_keyboard = browser_pc
+            .create_data_channel(RD_CHANNEL_KEYBOARD, None)
+            .await
+            .unwrap();
+        let dc_pointer = browser_pc
+            .create_data_channel(RD_CHANNEL_POINTER, None)
+            .await
+            .unwrap();
+
+        let (topo_tx, mut topo_rx) = mpsc::unbounded_channel::<Value>();
+        dc_control.on_message(Box::new(move |msg: DataChannelMessage| {
+            let tx = topo_tx.clone();
+            Box::pin(async move {
+                if let Ok(v) = serde_json::from_slice::<Value>(&msg.data) {
+                    let _ = tx.send(v);
+                }
+            })
+        }));
+
+        let out_tx_ice = out_tx.clone();
+        let auth_rx_ice = auth_rx.clone();
+        let cap_ice = cap.clone();
+        let bridge_ice = bridge.clone();
+        browser_pc.on_ice_candidate(Box::new(move |cand: Option<RTCIceCandidate>| {
+            let out_tx = out_tx_ice.clone();
+            let auth_rx = auth_rx_ice.clone();
+            let cap = cap_ice.clone();
+            let bridge = bridge_ice.clone();
+            Box::pin(async move {
+                if let Some(c) = cand {
+                    if let Ok(init) = c.to_json() {
+                        bridge.dispatch_command(
+                            REMOTE_DESKTOP_MSG_ICE,
+                            &json!({
+                                "type": REMOTE_DESKTOP_MSG_ICE,
+                                "requestId": req_id,
+                                "sessionId": sid,
+                                "capability": cap,
+                                "candidate": init.candidate,
+                                "mid": "0",
+                            }),
+                            &out_tx,
+                            &auth_rx,
+                        );
+                    }
+                }
+            })
+        }));
+
+        let offer = browser_pc.create_offer(None).await.unwrap();
+        let offer_sdp = offer.sdp.clone();
+        browser_pc.set_local_description(offer).await.unwrap();
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_OFFER,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_OFFER,
+                "requestId": req_id,
+                "sessionId": sid,
+                "capability": cap,
+                "sdp": offer_sdp,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+
+        let mut got_answer = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await {
+                match msg.get("type").and_then(|v| v.as_str()) {
+                    Some(REMOTE_DESKTOP_MSG_ANSWER) => {
+                        let ans_sdp = msg["sdp"].as_str().unwrap().to_string();
+                        browser_pc
+                            .set_remote_description(RTCSessionDescription::answer(ans_sdp).unwrap())
+                            .await
+                            .unwrap();
+                        got_answer = true;
+                    }
+                    Some(REMOTE_DESKTOP_MSG_ICE) => {
+                        if let Some(c) = msg.get("candidate").and_then(|v| v.as_str()) {
+                            let _ = browser_pc
+                                .add_ice_candidate(RTCIceCandidateInit {
+                                    candidate: c.to_string(),
+                                    sdp_mid: Some("0".to_string()),
+                                    sdp_mline_index: Some(0),
+                                    username_fragment: None,
+                                })
+                                .await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if got_answer
+                && dc_control.ready_state()
+                    == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+                && dc_keyboard.ready_state()
+                    == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+                && dc_pointer.ready_state()
+                    == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+            {
+                break;
+            }
+        }
+        assert!(got_answer, "expected SDP answer");
+
+        // Verify display_topology arrives over imcodes-rd-control
+        let mut saw_topology = false;
+        let topo_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < topo_deadline && !saw_topology {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(300), topo_rx.recv()).await {
+                if msg.get("type").and_then(|v| v.as_str()) == Some("remote_desktop.data.display_topology") {
+                    assert_eq!(msg["selectedDisplayId"], KVM_DISPLAY_ID);
+                    saw_topology = true;
+                }
+            }
+        }
+        assert!(saw_topology, "expected display_topology over imcodes-rd-control");
+
+        // Push a real Annex-B H.264 SPS/PPS+IDR access unit and verify RTP receipt + encoder msg
+        kvm.video_controller().push_h264_sample_for_test(KvmH264Sample {
+            data: vec![
+                0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0xd9, 0x01, 0xe0, 0x11, 0x72,
+                0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80,
+                0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xa0,
+            ],
+            keyframe: true,
+            width: Some(1280),
+            height: Some(720),
+            fps: 15,
+            bitrate_kbps: 2000,
+            backend: KvmEncoderBackend::NativeV4l2m2m,
+            decode_threads: 2,
+            dropped_frames: 0,
+            timestamp_ms: 1_700_000_000_000,
+        });
+        let mut saw_encoder = false;
+        let mut rtp_bytes = 0usize;
+        let media_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < media_deadline && (!saw_encoder || rtp_bytes == 0) {
+            tokio::select! {
+                Some(msg) = topo_rx.recv() => {
+                    if msg.get("type").and_then(|v| v.as_str()) == Some("remote_desktop.data.encoder") {
+                        assert_eq!(msg["codec"], "h264");
+                        saw_encoder = true;
+                    }
+                }
+                Some(n) = rtp_rx.recv() => {
+                    rtp_bytes += n;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+        assert!(saw_encoder, "expected remote_desktop.data.encoder message");
+        assert!(rtp_bytes > 0, "expected real H.264 RTP packet payload on browser on_track");
+
+        // Send keyboard & pointer over DataChannels and assert KvmDriver::send_hid receives them
+        dc_keyboard
+            .send_text(
+                serde_json::to_string(&json!({
+                    "type": "remote_desktop.data.keyboard",
+                    "protocolVersion": 2,
+                    "sessionId": sid,
+                    "sequence": 1,
+                    "layoutRevision": 1,
+                    "inputEpoch": 1,
+                    "kind": "key_down",
+                    "code": "KeyA",
+                    "key": "a",
+                    "repeat": false,
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        dc_pointer
+            .send_text(
+                serde_json::to_string(&json!({
+                    "type": "remote_desktop.data.pointer",
+                    "protocolVersion": 2,
+                    "sessionId": sid,
+                    "sequence": 2,
+                    "layoutRevision": 1,
+                    "inputEpoch": 1,
+                    "kind": "button_click",
+                    "button": "left",
+                    "x": 0.5,
+                    "y": 0.5,
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let hid_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < hid_deadline {
+            if hid_log.lock().unwrap().len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        {
+            let recorded = hid_log.lock().unwrap();
+            assert!(
+                recorded.iter().any(|c| matches!(c, KvmHidCommand::Key { key, .. } if key == "KeyA")),
+                "expected KeyA forwarded via DataChannel, got {recorded:?}"
+            );
+            assert!(
+                recorded.iter().any(|c| matches!(c, KvmHidCommand::MouseButton { button, .. } if button == "left")),
+                "expected MouseButton forwarded via DataChannel, got {recorded:?}"
+            );
+        }
+
+        // Stop session and assert clean terminal + no leaked video viewers
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": req_id,
+                "sessionId": sid,
+                "capability": cap,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let mut saw_terminal = false;
+        let stop_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < stop_deadline && !saw_terminal {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(250), out_rx.recv()).await {
+                if msg.get("type").and_then(|v| v.as_str()) == Some(REMOTE_DESKTOP_MSG_TERMINAL) {
+                    assert_eq!(msg["reason"], REMOTE_DESKTOP_TERMINAL_STOPPED_BY_CONTROLLER);
+                    saw_terminal = true;
+                }
+            }
+        }
+        assert!(saw_terminal, "expected terminal message on STOP");
+        assert!(!kvm.has_active_viewers(), "stopped session must release video viewer");
+        let _ = browser_pc.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

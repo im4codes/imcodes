@@ -1881,6 +1881,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
     let exec_worker = MachineExecWorker::with_bound_user(initial_cred.bound_user.clone());
     let kvm_plugin = Arc::new(KvmPlugin::from_state_dir(Some(cfg.state_dir.clone())));
     kvm_plugin.probe_if_explicitly_configured().await;
+    bridge.attach_kvm_plugin(Arc::clone(&kvm_plugin));
     let mut cu_mgr =
         ComputerUseManager::with_provisioning(cfg.state_dir.clone(), cred_shared.clone())
             .with_remote_desktop_bridge(Arc::clone(&bridge))

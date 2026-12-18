@@ -287,6 +287,32 @@ impl KvmHidController {
             .await
     }
 
+    pub async fn send_mouse_move_abs(&self, x: i32, y: i32) -> Result<(), KvmError> {
+        self.run_op(HidSerializedOp::MouseMoveAbs { x, y }, &HidCancelContext::default())
+            .await
+    }
+
+    pub async fn send_mouse_wheel(&self, delta_x: i32, delta_y: i32) -> Result<(), KvmError> {
+        self.run_op(
+            HidSerializedOp::MouseWheel { delta_x, delta_y },
+            &HidCancelContext::default(),
+        )
+        .await
+    }
+
+    pub async fn send_type_text(&self, text: &str) -> Result<(), KvmError> {
+        if text.is_empty() || text.len() > KVM_LIMIT_HID_MAX_TYPE_TEXT_BYTES {
+            return Err(KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid text"));
+        }
+        self.run_op(
+            HidSerializedOp::TypeText {
+                text: text.to_string(),
+            },
+            &HidCancelContext::default(),
+        )
+        .await
+    }
+
     async fn send_mouse_button_cancellable(
         &self,
         button: &str,

@@ -83,12 +83,14 @@ export const REMOTE_DESKTOP_CAPTURE_CAPABILITY = {
   MACOS_SCREEN_CAPTURE_KIT: 'remote.desktop.capture.macos.screencapturekit.v1',
   LINUX_PORTAL_PIPEWIRE: 'remote.desktop.capture.linux.portal-pipewire.v1',
   LINUX_X11: 'remote.desktop.capture.linux.x11.v1',
+  KVM: 'remote.desktop.capture.kvm.v1',
 } as const;
 
 export type RemoteDesktopCaptureBackend = 'windows_dxgi'
   | 'macos_screencapturekit'
   | 'linux_portal_pipewire'
-  | 'linux_x11';
+  | 'linux_x11'
+  | 'kvm';
 export type RemoteDesktopCaptureCapability = typeof REMOTE_DESKTOP_CAPTURE_CAPABILITY[
   keyof typeof REMOTE_DESKTOP_CAPTURE_CAPABILITY
 ];
@@ -172,6 +174,7 @@ function captureForCapability(capability: string): RemoteDesktopCaptureBackend |
     return 'linux_portal_pipewire';
   }
   if (capability === REMOTE_DESKTOP_CAPTURE_CAPABILITY.LINUX_X11) return 'linux_x11';
+  if (capability === REMOTE_DESKTOP_CAPTURE_CAPABILITY.KVM) return 'kvm';
   return null;
 }
 
@@ -181,7 +184,7 @@ function platformCaptureCompatible(
 ): boolean {
   if (platform === 'windows') return capture === 'windows_dxgi';
   if (platform === 'macos') return capture === 'macos_screencapturekit';
-  return capture === 'linux_portal_pipewire' || capture === 'linux_x11';
+  return capture === 'linux_portal_pipewire' || capture === 'linux_x11' || capture === 'kvm';
 }
 
 /**
@@ -255,6 +258,9 @@ export function resolveRemoteDesktopSessionProfile(
   // frame shield; the signed shell remains unsupported there.
   if (platform === 'macos' && (known.has(REMOTE_DESKTOP_SIGNED_SHELL_CAPABILITY)
     || (!input && (lockScreen || displayControl)))) return null;
+  if (capture === 'kvm' && (displayControl || capturePrivacy || lockScreen || explicitClipboard)) {
+    return null;
+  }
 
   return {
     kind: 'common_v3',

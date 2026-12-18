@@ -37,6 +37,8 @@ hmac = "0.12"
 aes-gcm = "0.10"
 rand = "0.8"
 zune-jpeg = "0.4"
+bytes = "1"
+webrtc = "0.17"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

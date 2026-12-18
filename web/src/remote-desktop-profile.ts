@@ -186,7 +186,7 @@ export function resolveRemoteDesktopWebReadiness(
   const profile = resolveRemoteDesktopWebProfile(capabilities);
   if (profile) {
     const macos = profile.profile.platform === 'macos';
-    const viewOnly = macos && !profile.input;
+    const viewOnly = (macos || profile.profile.capture === 'kvm') && !profile.input;
     return {
       kind: viewOnly
         ? REMOTE_DESKTOP_WEB_READINESS.VIEW_ONLY

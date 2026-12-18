@@ -19,6 +19,26 @@ const OTHER_PLATFORMS: Record<string, string[]> = {
   macos: ['.windows.', '.linux.', 'windows', 'linux', 'kvm.'],
   linux: ['.windows.', '.macos.', 'windows', 'macos', 'kvm.'],
   linux_aikvm: ['remote.desktop.', 'remote_desktop.'],
+  linux_kvm_webrtc: [
+    '.windows.',
+    '.macos.',
+    'windows',
+    'macos',
+    '.portal-pipewire.',
+    '.x11.',
+    '.installable.',
+    '.worker_refresh.',
+    '.auto_unlock.',
+    '.lock_screen.',
+    '.privacy.',
+    '.consent.',
+    '.branding.',
+    '.shell.',
+    '.display.control.',
+    '.clipboard.explicit.',
+    'remote.desktop.windows.',
+    'remote.desktop.configuring.',
+  ],
 };
 
 describe('controlled node capability advertisement bound', () => {

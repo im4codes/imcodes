@@ -33,6 +33,7 @@ pub const REMOTE_DESKTOP_CAPTURE_MAC_SCK: &str =
     "remote.desktop.capture.macos.screencapturekit.v1";
 #[allow(dead_code)]
 pub const REMOTE_DESKTOP_CAPTURE_LINUX_X11: &str = "remote.desktop.capture.linux.x11.v1";
+pub const REMOTE_DESKTOP_CAPTURE_KVM: &str = "remote.desktop.capture.kvm.v1";
 
 pub const REMOTE_DESKTOP_ENCODER_H264: &str = "remote.desktop.encoder.h264.v1";
 pub const REMOTE_DESKTOP_EXPLICIT_CLIPBOARD_CAPABILITY: &str =

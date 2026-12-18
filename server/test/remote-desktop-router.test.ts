@@ -1065,6 +1065,37 @@ describe('RemoteDesktopRouter', () => {
     });
   });
 
+  it('admits a Linux KVM controlled node advertising remote.desktop.capture.kvm.v1 and rejects unsupported refinements', async () => {
+    const kvmProfile = [
+      REMOTE_DESKTOP_SESSION_CAPABILITY,
+      REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+      REMOTE_DESKTOP_CAPTURE_CAPABILITY.KVM,
+      REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+      REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+      REMOTE_DESKTOP_INPUT_CAPABILITY,
+    ];
+    const f = fixture({
+      access: { ...validAccess(), os: 'linux', controlled_capabilities: kvmProfile } as ControlledMachineAccessRow,
+    });
+    const authority = await authorize(f);
+    expect(f.daemonMessages[0]).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.PREPARE,
+      requestId,
+      sessionId: authority.sessionId,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+    });
+
+    const fWin = fixture({
+      access: { ...validAccess(), os: 'win', controlled_capabilities: kvmProfile } as ControlledMachineAccessRow,
+    });
+    await fWin.router.handleBrowser(fWin.browserA, 'owner-user', start);
+    expect(fWin.daemonMessages).toHaveLength(0);
+    expect(fWin.messages(fWin.browserA)[0]).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.ERROR,
+      error: REMOTE_DESKTOP_ERROR.UNSUPPORTED_PLATFORM,
+    });
+  });
+
   it.each([
     ['a macOS profile on a node enrolled as Windows', 'win', [
       REMOTE_DESKTOP_SESSION_CAPABILITY,

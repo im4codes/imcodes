@@ -7,6 +7,7 @@ pub mod msd;
 pub mod one_kvm_v2;
 pub mod v4l2_m2m;
 pub mod video;
+pub mod webrtc_worker;
 #[cfg(test)]
 mod tests;
 
@@ -347,6 +348,10 @@ impl KvmPlugin {
 
     pub fn hid_controller(&self) -> &Arc<KvmHidController> {
         &self.hid
+    }
+
+    pub fn video_controller(&self) -> &Arc<KvmVideoController> {
+        &self.video
     }
 
     pub fn current_conn_gen(&self) -> u64 {

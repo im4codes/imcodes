@@ -4055,6 +4055,31 @@ impl WorkerSessionHandle {
         self.async_terminate_action = Some(action);
     }
 
+    pub fn from_in_process(
+        outbound_tx: mpsc::UnboundedSender<Value>,
+        connection_generation: u64,
+        closed: Arc<StdMutex<bool>>,
+        closed_rx: watch::Receiver<bool>,
+        exit_rx: Option<watch::Receiver<bool>>,
+        terminate_action: Option<WorkerTerminateFn>,
+    ) -> Self {
+        Self {
+            outbound_tx: Arc::new(StdMutex::new(Some(outbound_tx))),
+            worker_pid: None,
+            #[cfg(unix)]
+            worker_identity: None,
+            connection_generation,
+            closed,
+            closed_rx,
+            exit_rx,
+            session_check: None,
+            revoke_action: None,
+            terminate_action,
+            #[cfg(test)]
+            async_terminate_action: None,
+        }
+    }
+
     #[cfg(test)]
     pub fn from_raw_with_close_for_test(
         outbound_tx: mpsc::UnboundedSender<Value>,
