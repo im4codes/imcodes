@@ -10063,3 +10063,344 @@ while True:
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn onekvm_v2_hid_health_allows_only_stale_otg_eshutdown_on_configured_udc() {
+    use super::one_kvm_v2::{
+        check_onekvm_hid_status_health, is_stale_otg_eshutdown_on_configured_udc,
+    };
+
+    // Recoverable stale eshutdown observed on 192.168.2.108 after OTG cable replug:
+    // udc_state="configured", gadget_active=true, otg.error=null, error_code="eshutdown".
+    let recoverable = json!({
+        "available": true,
+        "backend": "otg",
+        "otg": {
+            "enabled": true,
+            "health": "healthy",
+            "gadget_active": true,
+            "udc_state": "configured",
+            "error": null
+        },
+        "online": false,
+        "error": "Failed to write keyboard report: Cannot send after transport endpoint shutdown (os error 108)",
+        "error_code": "eshutdown"
+    });
+    assert!(is_stale_otg_eshutdown_on_configured_udc(&recoverable));
+    assert!(check_onekvm_hid_status_health(&recoverable).is_ok());
+
+    // Case-insensitive variant with whitespace-empty otg.error also recovers.
+    let recoverable_case = json!({
+        "available": true,
+        "backend": " OTG ",
+        "otg": {
+            "gadget_active": true,
+            "udc_state": "Configured",
+            "error": "  "
+        },
+        "online": false,
+        "error_code": "ESHUTDOWN"
+    });
+    assert!(is_stale_otg_eshutdown_on_configured_udc(&recoverable_case));
+    assert!(check_onekvm_hid_status_health(&recoverable_case).is_ok());
+
+    // Counterexamples that MUST still be rejected with KVM_ERROR_KVM_UNAVAILABLE:
+    let rejected_cases = [
+        (
+            "not attached with eshutdown",
+            json!({
+                "available": true,
+                "backend": "otg",
+                "otg": { "enabled": true, "gadget_active": true, "udc_state": "not attached", "error": null },
+                "online": false,
+                "error_code": "eshutdown"
+            }),
+        ),
+        (
+            "configured udc with non-eshutdown error_code",
+            json!({
+                "available": true,
+                "backend": "otg",
+                "otg": { "enabled": true, "gadget_active": true, "udc_state": "configured", "error": null },
+                "online": false,
+                "error_code": "udc_not_configured"
+            }),
+        ),
+        (
+            "configured udc with online=false and no error_code",
+            json!({
+                "available": true,
+                "backend": "otg",
+                "otg": { "enabled": true, "gadget_active": true, "udc_state": "configured", "error": null },
+                "online": false,
+                "error_code": null
+            }),
+        ),
+        (
+            "configured udc with gadget_active=false",
+            json!({
+                "available": true,
+                "backend": "otg",
+                "otg": { "enabled": true, "gadget_active": false, "udc_state": "configured", "error": null },
+                "online": false,
+                "error_code": "eshutdown"
+            }),
+        ),
+        (
+            "configured udc with non-empty otg.error",
+            json!({
+                "available": true,
+                "backend": "otg",
+                "otg": { "enabled": true, "gadget_active": true, "udc_state": "configured", "error": "gadget bind failed" },
+                "online": false,
+                "error_code": "eshutdown"
+            }),
+        ),
+        (
+            "available=false",
+            json!({
+                "available": false,
+                "backend": "otg",
+                "otg": { "enabled": true, "gadget_active": true, "udc_state": "configured", "error": null },
+                "online": false,
+                "error_code": "eshutdown"
+            }),
+        ),
+        (
+            "non-otg ch9329 backend with online=false and eshutdown",
+            json!({
+                "available": true,
+                "backend": "ch9329",
+                "otg": { "enabled": true, "gadget_active": true, "udc_state": "configured", "error": null },
+                "online": false,
+                "error_code": "eshutdown"
+            }),
+        ),
+        (
+            "non-otg ch9329 backend with online=false only",
+            json!({
+                "available": true,
+                "backend": "ch9329",
+                "otg": { "enabled": true, "gadget_active": true, "udc_state": "configured", "error": null },
+                "online": false,
+                "error_code": null
+            }),
+        ),
+    ];
+
+    for (label, payload) in rejected_cases {
+        assert!(
+            !is_stale_otg_eshutdown_on_configured_udc(&payload),
+            "{label}: must not classify as recoverable stale OTG eshutdown"
+        );
+        let err = check_onekvm_hid_status_health(&payload)
+            .expect_err(&format!("{label}: must be rejected"));
+        assert_eq!(err.code, KVM_ERROR_KVM_UNAVAILABLE, "{label}: unexpected code");
+    }
+}
+
+#[tokio::test]
+async fn onekvm_v2_hid_recovers_from_stale_otg_eshutdown_without_caching_stale_ttl_and_rejects_ws_unavailable() {
+    use futures_util::{SinkExt, StreamExt};
+
+    #[derive(Clone, Copy)]
+    enum StaleScenario {
+        OtgNotAttached,
+        OtgStaleEshutdownKeepStale,
+        OtgStaleEshutdownAutoHealsOnWs,
+        OtgStaleEshutdownWithWsUnavailable,
+    }
+    struct MockState {
+        scenario: StaleScenario,
+        hid_status_hits: usize,
+        ws_connects: usize,
+        ws_frames_received: usize,
+    }
+    let state = Arc::new(StdMutex::new(MockState {
+        scenario: StaleScenario::OtgNotAttached,
+        hid_status_hits: 0,
+        ws_connects: 0,
+        ws_frames_received: 0,
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let st_srv = Arc::clone(&state);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break; };
+            let st = Arc::clone(&st_srv);
+            tokio::spawn(async move {
+                let mut peek = [0u8; 4096];
+                let Ok(n) = stream.peek(&mut peek).await else { return; };
+                if n == 0 { return; }
+                let head_p = String::from_utf8_lossy(&peek[..n]);
+                if head_p.starts_with("GET /api/ws/hid ") {
+                    let greeting = {
+                        let mut g = st.lock().unwrap();
+                        g.ws_connects += 1;
+                        match g.scenario {
+                            StaleScenario::OtgStaleEshutdownWithWsUnavailable => 1u8,
+                            StaleScenario::OtgStaleEshutdownAutoHealsOnWs => 0u8,
+                            _ => 0u8,
+                        }
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                    let _ = ws.send(tokio_tungstenite::tungstenite::Message::Binary(vec![greeting].into())).await;
+                    while let Some(Ok(msg)) = ws.next().await {
+                        match msg {
+                            tokio_tungstenite::tungstenite::Message::Binary(_) => {
+                                st.lock().unwrap().ws_frames_received += 1;
+                            }
+                            tokio_tungstenite::tungstenite::Message::Ping(p) => {
+                                let _ = ws.send(tokio_tungstenite::tungstenite::Message::Pong(p)).await;
+                            }
+                            tokio_tungstenite::tungstenite::Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                let mut buf = [0u8; 4096];
+                let rn = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..rn]);
+                let path = head.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let payload = match path {
+                    "/api/info" => json!({
+                        "version": "0.2.9",
+                        "platform": { "mode": "linux" },
+                        "capabilities": { "hid": { "available": true, "backend": "Otg" } }
+                    }),
+                    "/api/hid/status" => {
+                        let mut g = st.lock().unwrap();
+                        g.hid_status_hits += 1;
+                        match g.scenario {
+                            StaleScenario::OtgNotAttached => json!({
+                                "available": true,
+                                "backend": "otg",
+                                "online": false,
+                                "error": "UDC is not in configured state",
+                                "error_code": "udc_not_configured",
+                                "otg": { "enabled": true, "health": "healthy", "gadget_active": true, "udc_state": "not attached", "error": null }
+                            }),
+                            StaleScenario::OtgStaleEshutdownKeepStale
+                            | StaleScenario::OtgStaleEshutdownWithWsUnavailable => json!({
+                                "available": true,
+                                "backend": "otg",
+                                "online": false,
+                                "error": "Failed to write keyboard report: Cannot send after transport endpoint shutdown (os error 108)",
+                                "error_code": "eshutdown",
+                                "otg": { "enabled": true, "health": "healthy", "gadget_active": true, "udc_state": "configured", "error": null }
+                            }),
+                            StaleScenario::OtgStaleEshutdownAutoHealsOnWs => {
+                                if g.ws_connects > 0 {
+                                    json!({
+                                        "available": true,
+                                        "backend": "otg",
+                                        "online": true,
+                                        "error": null,
+                                        "error_code": null,
+                                        "otg": { "enabled": true, "health": "healthy", "gadget_active": true, "udc_state": "configured", "error": null }
+                                    })
+                                } else {
+                                    json!({
+                                        "available": true,
+                                        "backend": "otg",
+                                        "online": false,
+                                        "error": "Failed to write keyboard report: Cannot send after transport endpoint shutdown (os error 108)",
+                                        "error_code": "eshutdown",
+                                        "otg": { "enabled": true, "health": "healthy", "gadget_active": true, "udc_state": "configured", "error": null }
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    _ => json!({}),
+                };
+                let bytes = serde_json::to_vec(&payload).unwrap();
+                let h = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", bytes.len());
+                let _ = stream.write_all(h.as_bytes()).await;
+                let _ = stream.write_all(&bytes).await;
+            });
+        }
+    });
+
+    let mut cfg = KvmConfig::with_explicit_url(&base_url);
+    cfg.driver = KVM_BACKEND_ONEKVM.to_string();
+    let driver = super::kvmd_driver::KvmdCompatDriver::new(cfg);
+
+    // 1. Initial probe under stale eshutdown (configured UDC) must not poison health_cache with a positive TTL!
+    state.lock().unwrap().scenario = StaleScenario::OtgStaleEshutdownKeepStale;
+    assert!(driver.probe().await.available);
+    let hits_after_probe = state.lock().unwrap().hid_status_hits;
+
+    // 2. Switching to not-attached immediately after stale-eshutdown probe MUST re-probe and reject without opening WS.
+    state.lock().unwrap().scenario = StaleScenario::OtgNotAttached;
+    let err_not_attached = driver
+        .send_hid(KvmHidCommand::Key { key: "ShiftLeft".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert_eq!(err_not_attached.code, KVM_ERROR_KVM_UNAVAILABLE);
+    assert!(err_not_attached.message.contains("udc_not_configured"));
+    assert_eq!(state.lock().unwrap().ws_connects, 0);
+    assert!(state.lock().unwrap().hid_status_hits > hits_after_probe);
+
+    // 3. Replug cable: configured UDC + stale eshutdown -> opens fresh WS, sends HID frames, and STILL does NOT cache positive TTL.
+    state.lock().unwrap().scenario = StaleScenario::OtgStaleEshutdownKeepStale;
+    let hits_before_stale1 = state.lock().unwrap().hid_status_hits;
+    driver
+        .send_hid(KvmHidCommand::Key { key: "ShiftLeft".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap();
+    let hits_after_stale1 = state.lock().unwrap().hid_status_hits;
+    assert!(hits_after_stale1 > hits_before_stale1);
+    assert_eq!(state.lock().unwrap().ws_connects, 1);
+    assert!(state.lock().unwrap().ws_frames_received >= 2);
+
+    // Next call while still reporting stale eshutdown MUST re-probe /api/hid/status (no stale positive cache) and reopen WS!
+    driver
+        .send_hid(KvmHidCommand::MouseMoveRel { dx: 10, dy: -5 })
+        .await
+        .unwrap();
+    let hits_after_stale2 = state.lock().unwrap().hid_status_hits;
+    assert!(hits_after_stale2 > hits_after_stale1, "stale eshutdown must not cache positive health TTL");
+    assert_eq!(state.lock().unwrap().ws_connects, 2, "stale eshutdown must reopen WS until status becomes online=true");
+
+    // 4. Once WS reopen heals status to online:true, next send caches normal positive TTL.
+    state.lock().unwrap().scenario = StaleScenario::OtgStaleEshutdownAutoHealsOnWs;
+    driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap();
+    let hits_after_healed = state.lock().unwrap().hid_status_hits;
+    assert!(hits_after_healed > hits_after_stale2);
+    driver
+        .send_hid(KvmHidCommand::MouseMoveRel { dx: 4, dy: 4 })
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().hid_status_hits, hits_after_healed, "genuine online:true uses TTL cache");
+
+    // 5. Boundary check: when WS reports ONEKVM_HID_STATUS_UNAVAILABLE (1) on fresh connect during stale eshutdown,
+    // command MUST fail with KVM_ERROR_KVM_UNAVAILABLE and MUST NOT cache positive health.
+    driver.test_disconnect_onekvm_hid_ws().await;
+    state.lock().unwrap().scenario = StaleScenario::OtgStaleEshutdownWithWsUnavailable;
+    let err_ws_unavail = driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert_eq!(err_ws_unavail.code, KVM_ERROR_KVM_UNAVAILABLE);
+    let hits_after_ws_unavail = state.lock().unwrap().hid_status_hits;
+
+    // Following call when cable unplugs again immediately sees NotAttached without skipping probe.
+    state.lock().unwrap().scenario = StaleScenario::OtgNotAttached;
+    let err_recheck = driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert_eq!(err_recheck.code, KVM_ERROR_KVM_UNAVAILABLE);
+    assert!(state.lock().unwrap().hid_status_hits > hits_after_ws_unavail);
+
+    srv.abort();
+}

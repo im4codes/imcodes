@@ -467,9 +467,59 @@ pub enum WsConnectAttemptError {
     Kvm(KvmError),
 }
 
+fn trimmed_non_empty_str<'a>(val: Option<&'a Value>) -> Option<&'a str> {
+    val.and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn format_otg_error(otg: Option<&Value>) -> Option<String> {
+    match otg.and_then(|o| o.get("error")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(other) => Some(other.to_string()),
+    }
+}
+
+/// Returns `true` when One-KVM `/api/hid/status` reports a recoverable stale `eshutdown`
+/// from an earlier OTG disconnect even though the active OTG UDC is already back in
+/// `configured` state with healthy gadget configuration (reopening `/api/ws/hid` reopens
+/// `/dev/hidg0` and clears the stale `eshutdown` state).
+pub fn is_stale_otg_eshutdown_on_configured_udc(hid_status: &Value) -> bool {
+    if hid_status.get("available").and_then(|v| v.as_bool()) == Some(false) {
+        return false;
+    }
+    if !trimmed_non_empty_str(hid_status.get("backend"))
+        .is_some_and(|b| b.eq_ignore_ascii_case("otg"))
+    {
+        return false;
+    }
+    let otg = hid_status.get("otg");
+    let udc_configured = trimmed_non_empty_str(otg.and_then(|o| o.get("udc_state")))
+        .is_some_and(|s| s.eq_ignore_ascii_case("configured"));
+    let gadget_active = otg
+        .and_then(|o| o.get("gadget_active"))
+        .and_then(|v| v.as_bool())
+        != Some(false);
+    let otg_error_clear = format_otg_error(otg).is_none();
+    let is_eshutdown = trimmed_non_empty_str(hid_status.get("error_code"))
+        .is_some_and(|c| c.eq_ignore_ascii_case("eshutdown"));
+
+    udc_configured && gadget_active && otg_error_clear && is_eshutdown
+}
+
 /// Evaluates One-KVM `/api/hid/status` readiness so `udc_not_configured` / `online: false`
 /// rejects HID commands even when `/api/ws/hid` handshakes with greeting byte `0`,
-/// while keeping online non-OTG backends (e.g. `ch9329`) functional when `otg.udc_state` is unattached.
+/// allows a non-cached reconnect attempt when OTG UDC is already `configured` with only a
+/// stale `eshutdown` error, and keeps online non-OTG backends (e.g. `ch9329`) functional when
+/// `otg.udc_state` is unattached.
 pub fn check_onekvm_hid_status_health(hid_status: &Value) -> Result<(), KvmError> {
     if hid_status.get("available").and_then(|v| v.as_bool()) == Some(false) {
         return Err(KvmError::new(
@@ -477,39 +527,30 @@ pub fn check_onekvm_hid_status_health(hid_status: &Value) -> Result<(), KvmError
             "One-KVM HID backend is unavailable",
         ));
     }
-    let active_backend = hid_status
-        .get("backend")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let active_backend = trimmed_non_empty_str(hid_status.get("backend"));
     if active_backend.is_some_and(|b| b.eq_ignore_ascii_case("none")) {
         return Err(KvmError::new(
             KVM_ERROR_KVM_UNAVAILABLE,
             "One-KVM HID backend is disabled (none)",
         ));
     }
+    if is_stale_otg_eshutdown_on_configured_udc(hid_status) {
+        return Ok(());
+    }
     let is_otg_backend = active_backend.is_some_and(|b| b.eq_ignore_ascii_case("otg"));
-    let error_code = hid_status
-        .get("error_code")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let error_msg = hid_status
-        .get("error")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let udc_state = hid_status
-        .get("otg")
-        .and_then(|o| o.get("udc_state"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let error_code = trimmed_non_empty_str(hid_status.get("error_code"));
+    let error_msg = trimmed_non_empty_str(hid_status.get("error"));
+    let otg = hid_status.get("otg");
+    let udc_state = trimmed_non_empty_str(otg.and_then(|o| o.get("udc_state")));
+    let otg_gadget_inactive =
+        otg.and_then(|o| o.get("gadget_active")).and_then(|v| v.as_bool()) == Some(false);
+    let otg_error = format_otg_error(otg);
     let online_false = hid_status.get("online").and_then(|v| v.as_bool()) == Some(false);
     let udc_unattached =
         is_otg_backend && udc_state.is_some_and(|s| s.eq_ignore_ascii_case("not attached"));
+    let otg_unhealthy = is_otg_backend && (otg_gadget_inactive || otg_error.is_some());
 
-    if online_false || error_code.is_some() || udc_unattached {
+    if online_false || error_code.is_some() || udc_unattached || otg_unhealthy {
         let mut details = Vec::new();
         if let Some(code) = error_code {
             details.push(code.to_string());
@@ -520,6 +561,12 @@ pub fn check_onekvm_hid_status_health(hid_status: &Value) -> Result<(), KvmError
         if is_otg_backend {
             if let Some(udc) = udc_state {
                 details.push(format!("udc_state={udc}"));
+            }
+            if otg_gadget_inactive {
+                details.push("gadget_active=false".to_string());
+            }
+            if let Some(err) = otg_error {
+                details.push(format!("otg_error={err}"));
             }
         }
         let suffix = if details.is_empty() {
@@ -542,10 +589,25 @@ pub struct OneKvmHidWsState {
 }
 
 impl OneKvmHidWsState {
-    pub async fn record_hid_status_probe(&self, hid_status: &Value) {
+    async fn evaluate_and_update_health_cache(
+        &self,
+        hid_status: &Value,
+    ) -> Result<bool, KvmError> {
         let res = check_onekvm_hid_status_health(hid_status);
-        let mut cache = self.health_cache.lock().await;
-        *cache = Some((tokio::time::Instant::now(), res));
+        let stale_otg_eshutdown =
+            res.is_ok() && is_stale_otg_eshutdown_on_configured_udc(hid_status);
+        // Never persist a positive TTL cache entry for stale `eshutdown` recovery so
+        // subsequent calls keep re-checking `/api/hid/status` until `online: true` returns.
+        *self.health_cache.lock().await = if stale_otg_eshutdown {
+            None
+        } else {
+            Some((tokio::time::Instant::now(), res.clone()))
+        };
+        res.map(|()| stale_otg_eshutdown)
+    }
+
+    pub async fn record_hid_status_probe(&self, hid_status: &Value) {
+        let _ = self.evaluate_and_update_health_cache(hid_status).await;
     }
 
     pub async fn connect_fresh(
@@ -603,14 +665,19 @@ impl OneKvmHidWsState {
                 _ => true,
             }
         };
-        if need_health_probe {
+        let force_fresh_ws = if need_health_probe {
             let status_val = fetch_hid_status().await?;
-            let health_res = check_onekvm_hid_status_health(&status_val);
-            *self.health_cache.lock().await = Some((tokio::time::Instant::now(), health_res.clone()));
-            health_res?;
-        }
+            self.evaluate_and_update_health_cache(&status_val).await?
+        } else {
+            false
+        };
 
         let mut guard = self.conn.lock().await;
+        if force_fresh_ws {
+            // Force a fresh `/api/ws/hid` connection when recovering from stale `eshutdown`
+            // so One-KVM reopens `/dev/hidg0` and resets HID state.
+            guard.take();
+        }
         if let Some(ref mut existing) = *guard {
             let mut drop_existing = existing.closed;
             while let Ok(ev) = existing.event_rx.try_recv() {
@@ -627,6 +694,7 @@ impl OneKvmHidWsState {
             }
             if drop_existing {
                 guard.take();
+                *self.health_cache.lock().await = None;
             }
         }
         if guard.is_none() {
@@ -644,10 +712,14 @@ impl OneKvmHidWsState {
                             WsConnectAttemptError::Kvm(err) => err,
                         })?
                 }
-                Err(WsConnectAttemptError::Kvm(err)) => return Err(err),
+                Err(WsConnectAttemptError::Kvm(err)) => {
+                    *self.health_cache.lock().await = None;
+                    return Err(err);
+                }
             };
             if conn.last_connect_status == ONEKVM_HID_STATUS_UNAVAILABLE {
                 drop(conn);
+                *self.health_cache.lock().await = None;
                 return Err(KvmError::new(
                     KVM_ERROR_KVM_UNAVAILABLE,
                     "One-KVM HID reports unavailable (udc_not_configured or device offline)",
@@ -675,6 +747,7 @@ impl OneKvmHidWsState {
             if conn.sink.send(Message::Binary(frame.clone().into())).await.is_err() {
                 conn.closed = true;
                 guard.take();
+                *self.health_cache.lock().await = None;
                 return Err(KvmError::new(
                     KVM_ERROR_KVM_UNAVAILABLE,
                     "Failed to send binary HID frame to One-KVM",
@@ -689,6 +762,7 @@ impl OneKvmHidWsState {
         {
             conn.closed = true;
             guard.take();
+            *self.health_cache.lock().await = None;
             return Err(KvmError::new(
                 KVM_ERROR_KVM_UNAVAILABLE,
                 "Failed to flush HID command barrier to One-KVM",
