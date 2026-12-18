@@ -6,7 +6,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
-import { join, resolve, basename } from 'node:path';
+import { basename, join, posix as pathPosix, resolve } from 'node:path';
 import edgeTargets from '../shared/controlled-node-edge-targets.json' with { type: 'json' };
 import { isModuleEntry } from './module-entry.mjs';
 
@@ -24,12 +24,24 @@ export const MAX_SCAN_TARGETS = 1_024;
 export const MAX_HTTP_BODY_BYTES = 64 * 1024;
 export const MAX_SSH_BANNER_BYTES = 256;
 
+export const ENROLLMENT_BLOB_MAGIC = Buffer.from('IMCODESENROLLv1', 'ascii');
+export const ENROLLMENT_BLOB_VERSION = 1;
+export const ENROLLMENT_BLOB_MAX_BODY_BYTES = 32 * 1024;
+export const ENROLLMENT_FOOTER_LEN = 4 + ENROLLMENT_BLOB_MAGIC.length + 1;
+
 export const AIKVM_CONFIG_FILENAME = 'aikvm.json';
 export const CREDENTIAL_FILENAME = 'credential.json';
-export const ENROLL_TEMP_FILENAME = 'enroll.json';
+export const PUBLIC_IDENTITY_FILENAME = 'public-identity.json';
+export const LEGACY_ENROLL_FILENAME = 'enroll.json';
 export const DEFAULT_BIN_DEST = '/usr/local/bin/imcodes-edge';
 export const DEFAULT_STATE_DIR = '/var/lib/imcodes-node';
 export const DEFAULT_UNIT_NAME = 'edge-ctl.service';
+export const DEFAULT_SYSTEMD_DIR = '/etc/systemd/system';
+export const DEFAULT_KVMD_DISCOVERY_PORTS = Object.freeze([
+  { protocol: 'http:', port: '80' },
+  { protocol: 'http:', port: '8080' },
+  { protocol: 'https:', port: '443' },
+]);
 
 export const ALLOWED_STRICT_HOST_KEY_MODES = Object.freeze(['yes', 'accept-new', 'no']);
 export const ALLOWED_KVM_DRIVERS = Object.freeze([
@@ -55,6 +67,29 @@ const UNIT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}\.service$/;
 const SSH_USER_RE = /^[A-Za-z_][A-Za-z0-9._-]{0,31}$/;
 const ENV_VAR_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const FORBIDDEN_STATE_DIRS = new Set([
+  '/',
+  '/bin',
+  '/boot',
+  '/dev',
+  '/etc',
+  '/home',
+  '/lib',
+  '/lib64',
+  '/opt',
+  '/proc',
+  '/root',
+  '/run',
+  '/sbin',
+  '/srv',
+  '/sys',
+  '/tmp',
+  '/usr',
+  '/usr/local',
+  '/var',
+  '/var/lib',
+  '/var/tmp',
+]);
 
 const ALLOWED_PRIVATE_BLOCKS = Object.freeze([
   { name: 'rfc1918_10', start: ipv4ToInt('10.0.0.0'), end: ipv4ToInt('10.255.255.255') },
@@ -111,8 +146,7 @@ export function isAllowedScanRange(start, end) {
 
 export function isAllowedScanIp(ip) {
   if (!isValidIpv4(ip)) return false;
-  const n = ipv4ToInt(ip);
-  return isIntInRanges(n, ALLOWED_PRIVATE_BLOCKS);
+  return isIntInRanges(ipv4ToInt(ip), ALLOWED_PRIVATE_BLOCKS);
 }
 
 export function prefixToMask(prefix) {
@@ -223,6 +257,8 @@ export function expandTargets({ autoLan = false, cidrs = [], ips = [], interface
     }
   }
 
+  const explicitIps = [];
+  const explicitSet = new Set();
   for (const rawIp of ips) {
     if (!isValidIpv4(rawIp)) {
       throw new Error(`invalid_ip:${String(rawIp)}`);
@@ -230,6 +266,10 @@ export function expandTargets({ autoLan = false, cidrs = [], ips = [], interface
     const normalized = rawIp.trim();
     if (normalized === '0.0.0.0' || normalized === '255.255.255.255') {
       throw new Error(`forbidden_ip:${normalized}`);
+    }
+    if (!explicitSet.has(normalized)) {
+      explicitSet.add(normalized);
+      explicitIps.push(normalized);
     }
     if (!seen.has(normalized)) {
       seen.add(normalized);
@@ -243,6 +283,7 @@ export function expandTargets({ autoLan = false, cidrs = [], ips = [], interface
   return {
     cidrs: effectiveCidrs,
     ips: ordered,
+    explicitIps,
   };
 }
 
@@ -273,10 +314,14 @@ export function validateRemotePath(rawPath, label = 'path') {
   if (!REMOTE_PATH_RE.test(rawPath) || rawPath.includes('..') || rawPath.includes('//')) {
     throw new Error(`invalid_${label}`);
   }
-  if (rawPath.length > 1 && rawPath.endsWith('/')) {
-    return rawPath.slice(0, -1);
+  const normalized = rawPath.length > 1 && rawPath.endsWith('/') ? rawPath.slice(0, -1) : rawPath;
+  if (label === 'state_dir' && (FORBIDDEN_STATE_DIRS.has(normalized) || normalized.split('/').filter(Boolean).length < 2)) {
+    throw new Error('invalid_state_dir');
   }
-  return rawPath;
+  if (label === 'bin_dest' && (normalized === '/' || pathPosix.basename(normalized) === '' || FORBIDDEN_STATE_DIRS.has(normalized))) {
+    throw new Error('invalid_bin_dest');
+  }
+  return normalized;
 }
 
 export function validateUnitName(rawUnit) {
@@ -308,6 +353,15 @@ export function validateStrictHostKeyChecking(rawMode) {
   return mode;
 }
 
+export function isLoopbackHostname(rawHost) {
+  const host = String(rawHost ?? '').trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host === '::1') return true;
+  if (isValidIpv4(host)) {
+    return (ipv4ToInt(host) >>> 24) === 127;
+  }
+  return false;
+}
+
 export function normalizeServerOrigin(rawUrl) {
   if (typeof rawUrl !== 'string') {
     throw new Error('invalid_server_url');
@@ -318,15 +372,62 @@ export function normalizeServerOrigin(rawUrl) {
   } catch {
     throw new Error('invalid_server_url');
   }
-  const hostname = parsed.hostname.toLowerCase();
-  const isLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]';
-  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname))) {
     throw new Error(`disallowed_server_scheme:${parsed.protocol.replace(':', '')}`);
   }
   if (parsed.username || parsed.password) {
     throw new Error('credentials_in_url_forbidden');
   }
   return parsed.origin;
+}
+
+/**
+ * Mirrors `validate_kvm_endpoint_url` in `crates/imcodes-edge/src/kvm/driver.rs`.
+ */
+export function validateKvmEndpointUrl(rawUrl, { allowNonLoopback = false, allowedHosts = [] } = {}) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new Error('invalid_kvm_url');
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('invalid_kvm_url');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('invalid_kvm_url_scheme');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('invalid_kvm_url');
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host) {
+    throw new Error('invalid_kvm_url');
+  }
+  const normalizedAllow = Array.isArray(allowedHosts)
+    ? allowedHosts.map((h) => String(h).trim().toLowerCase()).filter(Boolean)
+    : [];
+  const allowlisted = normalizedAllow.includes(host);
+  if (!isLoopbackHostname(host) && !allowNonLoopback && !allowlisted) {
+    throw new Error('kvm_url_ssrf_blocked');
+  }
+  return parsed.toString().replace(/\/$/, '');
+}
+
+export function hasEmbeddedEnrollmentTrailer(bytes) {
+  if (!Buffer.isBuffer(bytes) && !(bytes instanceof Uint8Array)) return false;
+  const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (buf.length < ENROLLMENT_FOOTER_LEN) return false;
+  const footerStart = buf.length - ENROLLMENT_FOOTER_LEN;
+  const version = buf[buf.length - 1];
+  if (version !== ENROLLMENT_BLOB_VERSION) return false;
+  const magic = buf.subarray(footerStart + 4, buf.length - 1);
+  if (!magic.equals(ENROLLMENT_BLOB_MAGIC)) return false;
+  const bodyLen = buf.readUInt32LE(footerStart);
+  if (bodyLen === 0 || bodyLen > ENROLLMENT_BLOB_MAX_BODY_BYTES || bodyLen > footerStart) {
+    return false;
+  }
+  return true;
 }
 
 export function shellQuote(value) {
@@ -347,6 +448,23 @@ export function redactSecrets(input, secrets = []) {
   return out;
 }
 
+export function redactValue(value, secrets = []) {
+  if (typeof value === 'string') {
+    return redactSecrets(value, secrets);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValue(item, secrets));
+  }
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = redactValue(v, secrets);
+    }
+    return out;
+  }
+  return value;
+}
+
 export function mapRemoteArchToTarget(unameMachine) {
   const arch = String(unameMachine ?? '').trim().toLowerCase();
   if (arch === 'armv7l' || arch === 'armv7' || arch === 'armhf' || arch === 'arm') {
@@ -361,6 +479,17 @@ export function mapRemoteArchToTarget(unameMachine) {
   return null;
 }
 
+function isStandardDiscoveryEndpoint(parsedUrl) {
+  const effPort = parsedUrl.port || (parsedUrl.protocol === 'https:' ? '443' : '80');
+  return DEFAULT_KVMD_DISCOVERY_PORTS.some(
+    (entry) => entry.protocol === parsedUrl.protocol && entry.port === effPort,
+  );
+}
+
+/**
+ * Generates an `aikvm.json` matching `KvmFileConfig` in `crates/imcodes-edge/src/kvm/driver.rs`
+ * AND accepted by `validate_kvm_endpoint_url` on the target device itself.
+ */
 export function buildAikvmConfig(scanResult, options = {}) {
   const requested = typeof options.driver === 'string' ? options.driver.trim().toLowerCase() : '';
   const detected = scanResult?.detectedBackend && ALLOWED_KVM_DRIVERS.includes(scanResult.detectedBackend)
@@ -370,18 +499,47 @@ export function buildAikvmConfig(scanResult, options = {}) {
   if (!ALLOWED_KVM_DRIVERS.includes(driver)) {
     throw new Error(`invalid_kvm_driver:${driver}`);
   }
+  const allowInsecureTls = Boolean(options.allowInsecureTls);
+  const allowNonLoopback = Boolean(options.allowNonLoopback);
+  const allowedHosts = Array.isArray(options.allowedHosts)
+    ? options.allowedHosts.map((h) => String(h).trim().toLowerCase()).filter(Boolean)
+    : [];
+
   const cfg = {
     driver,
     autoDiscover: driver === 'auto',
-    allowInsecureTls: Boolean(options.allowInsecureTls),
-    allowNonLoopback: Boolean(options.allowNonLoopback),
-    allowedHosts: Array.isArray(options.allowedHosts) ? options.allowedHosts.map((h) => String(h).trim().toLowerCase()).filter(Boolean) : [],
+    allowInsecureTls,
+    allowNonLoopback,
+    allowedHosts,
   };
+
   if (options.kvmUrl) {
-    cfg.url = String(options.kvmUrl).trim();
-  } else if (scanResult?.httpUrl && driver !== 'auto' && driver !== 'v4l2_hid') {
-    cfg.url = scanResult.httpUrl;
+    cfg.url = validateKvmEndpointUrl(options.kvmUrl, { allowNonLoopback, allowedHosts });
+    cfg.autoDiscover = false;
+    return cfg;
   }
+
+  if (scanResult?.httpUrl && driver !== 'auto' && driver !== 'v4l2_hid') {
+    let parsed;
+    try {
+      parsed = new URL(scanResult.httpUrl);
+    } catch {
+      throw new Error('invalid_kvm_url');
+    }
+    if (isLoopbackHostname(parsed.hostname)) {
+      cfg.url = validateKvmEndpointUrl(scanResult.httpUrl, { allowNonLoopback, allowedHosts });
+      cfg.autoDiscover = false;
+    } else if (isStandardDiscoveryEndpoint(parsed)) {
+      // imcodes-edge runs locally on the KVM box; omit LAN IP so Rust probes loopback DEFAULT_DISCOVERY_ENDPOINTS.
+      cfg.autoDiscover = true;
+    } else {
+      const effPort = parsed.port ? `:${parsed.port}` : '';
+      const loopbackUrl = `${parsed.protocol}//127.0.0.1${effPort}`;
+      cfg.url = validateKvmEndpointUrl(loopbackUrl, { allowNonLoopback, allowedHosts });
+      cfg.autoDiscover = false;
+    }
+  }
+
   return cfg;
 }
 
@@ -530,17 +688,22 @@ export function defaultProbeTcpBanner(ip, port, timeoutMs) {
   return new Promise((resolveProbe) => {
     let settled = false;
     let banner = '';
+    let bannerTimer = null;
+    const deadlineTimer = setTimeout(() => done({ open: false, banner: null, error: 'timeout' }), timeoutMs);
     const socket = net.createConnection({ host: ip, port });
     const done = (result) => {
       if (settled) return;
       settled = true;
+      clearTimeout(deadlineTimer);
+      if (bannerTimer) clearTimeout(bannerTimer);
       socket.destroy();
       resolveProbe(result);
     };
-    socket.setTimeout(timeoutMs, () => done({ open: false, banner: null, error: 'timeout' }));
     socket.on('connect', () => {
-      // Wait briefly for SSH banner; close cleanly if peer sends nothing.
-      setTimeout(() => done({ open: true, banner: banner.trim() || null, error: null }), Math.min(timeoutMs, 350));
+      bannerTimer = setTimeout(
+        () => done({ open: true, banner: banner.trim() || null, error: null }),
+        Math.min(timeoutMs, 350),
+      );
     });
     socket.on('data', (chunk) => {
       if (banner.length < MAX_SSH_BANNER_BYTES) {
@@ -550,6 +713,8 @@ export function defaultProbeTcpBanner(ip, port, timeoutMs) {
         done({ open: true, banner: banner.slice(0, MAX_SSH_BANNER_BYTES).trim() || null, error: null });
       }
     });
+    socket.on('end', () => done({ open: Boolean(banner), banner: banner.trim() || null, error: banner ? null : 'closed' }));
+    socket.on('close', () => done({ open: Boolean(banner), banner: banner.trim() || null, error: banner ? null : 'closed' }));
     socket.on('error', (err) => done({ open: false, banner: null, error: err?.code || 'connect_error' }));
   });
 }
@@ -561,18 +726,32 @@ export function defaultHttpGet(urlStr, timeoutMs) {
     try {
       parsed = new URL(urlStr);
     } catch {
-      resolveReq({ ok: false, status: null, contentType: '', body: '', error: 'invalid_url' });
+      resolveReq({ ok: false, status: null, contentType: '', body: '', error: 'invalid_url', truncated: false });
       return;
     }
     const isHttps = parsed.protocol === 'https:';
     const lib = isHttps ? https : http;
-    const req = lib.request(
+    let req = null;
+    const done = (result, shouldDestroy = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      if (shouldDestroy && req) {
+        req.destroy();
+      }
+      resolveReq(result);
+    };
+    // Hard wall-clock deadline covers slow-drip streams and aborted responses.
+    const deadlineTimer = setTimeout(
+      () => done({ ok: false, status: null, contentType: '', body: '', error: 'timeout', truncated: false }, true),
+      timeoutMs,
+    );
+    req = lib.request(
       {
         hostname: parsed.hostname,
         port: parsed.port || (isHttps ? 443 : 80),
         path: `${parsed.pathname}${parsed.search}`,
         method: 'GET',
-        timeout: timeoutMs,
         headers: {
           Accept: 'application/json,text/html;q=0.9,*/*;q=0.1',
           'User-Agent': 'imcodes-aikvm-lan-provision/1.0',
@@ -583,36 +762,60 @@ export function defaultHttpGet(urlStr, timeoutMs) {
       (res) => {
         const chunks = [];
         let total = 0;
+        let ended = false;
+        const status = res.statusCode ?? null;
+        const contentType = String(res.headers['content-type'] ?? '');
         res.on('data', (chunk) => {
-          if (total < MAX_HTTP_BODY_BYTES) {
-            const slice = chunk.subarray(0, MAX_HTTP_BODY_BYTES - total);
+          if (settled) return;
+          const remaining = MAX_HTTP_BODY_BYTES - total;
+          if (remaining > 0) {
+            const slice = chunk.subarray(0, remaining);
             chunks.push(slice);
             total += slice.length;
           }
+          if (total >= MAX_HTTP_BODY_BYTES) {
+            done(
+              {
+                ok: true,
+                status,
+                contentType,
+                body: Buffer.concat(chunks).toString('utf8'),
+                error: null,
+                truncated: true,
+              },
+              true,
+            );
+          }
         });
         res.on('end', () => {
-          if (settled) return;
-          settled = true;
-          resolveReq({
+          ended = true;
+          done({
             ok: true,
-            status: res.statusCode ?? null,
-            contentType: String(res.headers['content-type'] ?? ''),
+            status,
+            contentType,
             body: Buffer.concat(chunks).toString('utf8'),
             error: null,
+            truncated: false,
           });
+        });
+        res.on('aborted', () => {
+          done({ ok: false, status, contentType, body: '', error: 'response_aborted', truncated: false }, true);
+        });
+        res.on('error', (err) => {
+          done({ ok: false, status, contentType, body: '', error: err?.code || 'response_error', truncated: false }, true);
+        });
+        res.on('close', () => {
+          if (!ended) {
+            done({ ok: false, status, contentType, body: '', error: 'response_closed', truncated: false }, true);
+          }
         });
       },
     );
-    req.on('timeout', () => {
-      if (settled) return;
-      settled = true;
-      req.destroy();
-      resolveReq({ ok: false, status: null, contentType: '', body: '', error: 'timeout' });
-    });
     req.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      resolveReq({ ok: false, status: null, contentType: '', body: '', error: err?.code || 'http_error' });
+      done({ ok: false, status: null, contentType: '', body: '', error: err?.code || 'http_error', truncated: false }, true);
+    });
+    req.on('close', () => {
+      done({ ok: false, status: null, contentType: '', body: '', error: 'request_closed', truncated: false });
     });
     req.end();
   });
@@ -659,7 +862,7 @@ export async function probeSingleHost(ip, options = {}) {
     const baseUrl = `${scheme}://${ip}:${port}`;
 
     const apiInfo = await httpGet(`${baseUrl}/api/info`, timeoutMs);
-    if (apiInfo.ok) {
+    if (apiInfo.ok && !apiInfo.truncated) {
       result.httpUrl ??= baseUrl;
       result.httpStatus ??= apiInfo.status;
       const match = classifyKvmApiInfoPayload(tryParseJson(apiInfo.body));
@@ -670,7 +873,7 @@ export async function probeSingleHost(ip, options = {}) {
     }
 
     const nano = await httpGet(`${baseUrl}/api/vm/info`, timeoutMs);
-    if (nano.ok) {
+    if (nano.ok && !nano.truncated) {
       result.httpUrl ??= baseUrl;
       result.httpStatus ??= nano.status;
       const match = classifyNanoKvmPayload(tryParseJson(nano.body));
@@ -681,7 +884,7 @@ export async function probeSingleHost(ip, options = {}) {
     }
 
     const state = await httpGet(`${baseUrl}/state`, timeoutMs);
-    if (state.ok) {
+    if (state.ok && !state.truncated) {
       result.httpUrl ??= baseUrl;
       result.httpStatus ??= state.status;
       const match = classifyKvmStatePayload(tryParseJson(state.body));
@@ -848,16 +1051,33 @@ export async function defaultSshExec({ hostIp, remoteCommand, stdin, options }) 
         });
       },
     );
-    if (stdin !== undefined && child.stdin) {
-      child.stdin.end(stdin);
+    if (child.stdin) {
+      // Prevent EPIPE when remote closes early before consuming all stdin.
+      child.stdin.on('error', () => {});
+      if (stdin !== undefined) {
+        child.stdin.end(stdin);
+      }
     }
   });
 }
 
 export function buildEnrollmentPayload({ serverUrl, enrollToken, enrollFile, ownerName, withRemoteDesktop }) {
   if (enrollFile) {
-    const raw = readFileSync(enrollFile, 'utf8');
-    const parsed = JSON.parse(raw.trim());
+    let raw;
+    try {
+      raw = readFileSync(enrollFile, 'utf8');
+    } catch {
+      throw new Error('enroll_file_read_failed');
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw.trim());
+    } catch {
+      throw new Error('enroll_file_invalid_json');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('enroll_file_invalid_shape');
+    }
     const normalizedUrl = normalizeServerOrigin(parsed.serverUrl);
     if (typeof parsed.enrollToken !== 'string' || !parsed.enrollToken.trim() || parsed.enrollToken.length > 4096) {
       throw new Error('invalid_enroll_token');
@@ -884,20 +1104,45 @@ export function buildEnrollmentPayload({ serverUrl, enrollToken, enrollFile, own
     enrollToken: trimmedToken,
     abiProfile: 'edge',
     ...(ownerName ? { ownerName: String(ownerName) } : {}),
-    ...(typeof withRemoteDesktop === 'boolean' ? { withRemoteDesktop } : {}),
+    ...(typeof withRemoteDesktop === 'boolean' ? { withRemoteDesktop: withRemoteDesktop } : {}),
   };
+}
+
+function parseKeyValues(stdout) {
+  const kv = new Map();
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const eq = line.indexOf('=');
+    if (eq > 0) {
+      kv.set(line.slice(0, eq), line.slice(eq + 1));
+    }
+  }
+  return kv;
+}
+
+function parseInstallJsonResponse(stdout) {
+  const lines = String(stdout ?? '').trim().split(/\r?\n/).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const parsed = tryParseJson(lines[i]);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  }
+  return tryParseJson(String(stdout ?? '').trim());
 }
 
 export async function provisionHost(scanResult, options = {}) {
   const apply = Boolean(options.apply);
   const binDest = validateRemotePath(options.binDest ?? DEFAULT_BIN_DEST, 'bin_dest');
+  const binDir = pathPosix.dirname(binDest);
   const stateDir = validateRemotePath(options.stateDir ?? DEFAULT_STATE_DIR, 'state_dir');
   const unitName = validateUnitName(options.unitName ?? DEFAULT_UNIT_NAME);
-  const unitPath = `/etc/systemd/system/${unitName}`;
+  const unitPath = `${DEFAULT_SYSTEMD_DIR}/${unitName}`;
+  const defaultUnitPath = `${DEFAULT_SYSTEMD_DIR}/${DEFAULT_UNIT_NAME}`;
   const credentialPath = `${stateDir}/${CREDENTIAL_FILENAME}`;
+  const identityPath = `${stateDir}/${PUBLIC_IDENTITY_FILENAME}`;
   const aikvmConfigPath = `${stateDir}/${AIKVM_CONFIG_FILENAME}`;
-  const enrollTempPath = `${stateDir}/${ENROLL_TEMP_FILENAME}`;
-  const backupPath = `${binDest}.bak`;
+  const legacyEnrollPath = `${stateDir}/${LEGACY_ENROLL_FILENAME}`;
   const secrets = [options.sshPassword, options.enrollmentPayload?.enrollToken, options.kvmPassword].filter(Boolean);
 
   const plan = {
@@ -916,31 +1161,64 @@ export async function provisionHost(scanResult, options = {}) {
     return { ...plan, action: 'skipped', status: 'skipped', reason: 'ssh_closed', error: null };
   }
 
+  // Batch-discovered unknown SSH hosts are listed only; explicit --ip targets remain eligible.
+  if (scanResult.detectedBackend === 'unknown' && !options.explicitTarget && !options.allowUnknown) {
+    return { ...plan, action: 'skipped', status: 'skipped', reason: 'unrecognized_host', error: null };
+  }
+
+  let plannedAikvmConfig = null;
+  try {
+    plannedAikvmConfig = buildAikvmConfig(scanResult, options);
+  } catch (err) {
+    return {
+      ...plan,
+      action: 'validate_config',
+      status: 'failed',
+      reason: err instanceof Error ? err.message : 'invalid_aikvm_config',
+      error: null,
+    };
+  }
+
   if (!apply) {
     return {
       ...plan,
       action: 'dry_run',
       status: 'planned',
       reason: 'dry_run_only',
-      aikvmConfig: buildAikvmConfig(scanResult, options),
+      aikvmConfig: plannedAikvmConfig,
       error: null,
     };
   }
 
-  if (!options.sshUser) {
-    return { ...plan, action: 'skipped', status: 'skipped', reason: 'missing_ssh_credentials', error: null };
+  const hasExplicitCredential = Boolean(options.sshKey || options.sshPassword);
+  if (!options.sshUser || !hasExplicitCredential) {
+    return {
+      ...plan,
+      action: 'skipped',
+      status: 'skipped',
+      reason: 'missing_ssh_credentials',
+      nextStep: 'Provide --ssh-user <user> together with --ssh-key <path> or --ssh-password-env <VAR> and --apply.',
+      error: null,
+    };
   }
   validateSshUser(options.sshUser);
   const sshExec = options.sshExec ?? defaultSshExec;
 
-  // 1. Read-only probe: remote arch + existing installation detection
+  // 1. Read-only pre-flight probe: arch, every destination we could touch, and current systemd instance identity.
   const probeCmd = [
-    'uname -m',
-    `printf '\\nBIN=%s\\n' "$(test -e ${shellQuote(binDest)} && echo 1 || echo 0)"`,
-    `printf 'UNIT=%s\\n' "$(test -e ${shellQuote(unitPath)} && echo 1 || echo 0)"`,
-    `printf 'CRED=%s\\n' "$(test -e ${shellQuote(credentialPath)} && echo 1 || echo 0)"`,
-    `printf 'ACTIVE=%s\\n' "$(command -v systemctl >/dev/null 2>&1 && systemctl is-active ${shellQuote(unitName)} 2>/dev/null || echo unknown)"`,
+    'printf "ARCH=%s\\n" "$(uname -m)"',
+    `printf "BIN=%s\\n" "$(test -e ${shellQuote(binDest)} && echo 1 || echo 0)"`,
+    `printf "UNIT=%s\\n" "$(test -e ${shellQuote(unitPath)} && echo 1 || echo 0)"`,
+    `printf "DEFAULT_UNIT=%s\\n" "$(test -e ${shellQuote(defaultUnitPath)} && echo 1 || echo 0)"`,
+    `printf "CRED=%s\\n" "$(test -e ${shellQuote(credentialPath)} && echo 1 || echo 0)"`,
+    `printf "IDENTITY=%s\\n" "$(test -e ${shellQuote(identityPath)} && echo 1 || echo 0)"`,
+    `printf "AIKVM=%s\\n" "$(test -e ${shellQuote(aikvmConfigPath)} && echo 1 || echo 0)"`,
+    `printf "LEGACY_ENROLL=%s\\n" "$(test -e ${shellQuote(legacyEnrollPath)} && echo 1 || echo 0)"`,
+    `printf "STATE_EXISTS=%s\\n" "$(test -e ${shellQuote(stateDir)} && echo 1 || echo 0)"`,
+    `printf "ACTIVE=%s\\n" "$(command -v systemctl >/dev/null 2>&1 && systemctl is-active ${shellQuote(unitName)} 2>/dev/null || echo unknown)"`,
+    `if command -v systemctl >/dev/null 2>&1; then systemctl show -p MainPID -p ExecMainStartTimestampMonotonic ${shellQuote(unitName)} 2>/dev/null || true; fi`,
   ].join('; ');
+
   const probeRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: probeCmd, options });
   if (probeRes.code !== 0) {
     return {
@@ -952,13 +1230,8 @@ export async function provisionHost(scanResult, options = {}) {
     };
   }
 
-  const lines = String(probeRes.stdout ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const unameMachine = lines[0] ?? '';
-  const kv = new Map();
-  for (const line of lines.slice(1)) {
-    const eq = line.indexOf('=');
-    if (eq > 0) kv.set(line.slice(0, eq), line.slice(eq + 1));
-  }
+  const kv = parseKeyValues(probeRes.stdout);
+  const unameMachine = kv.get('ARCH') ?? '';
   const target = mapRemoteArchToTarget(unameMachine);
   if (!target) {
     return {
@@ -971,13 +1244,25 @@ export async function provisionHost(scanResult, options = {}) {
     };
   }
 
-  const hasExisting = kv.get('BIN') === '1' || kv.get('UNIT') === '1' || kv.get('CRED') === '1';
+  const hadBin = kv.get('BIN') === '1';
+  const hadUnit = kv.get('UNIT') === '1';
+  const hadCred = kv.get('CRED') === '1';
+  const hadIdentity = kv.get('IDENTITY') === '1';
+  const hadAikvm = kv.get('AIKVM') === '1';
+  const hadLegacyEnroll = kv.get('LEGACY_ENROLL') === '1';
+  const stateExisted = kv.get('STATE_EXISTS') === '1';
+  const hadActive = kv.get('ACTIVE') === 'active';
+  const prevMainPid = kv.get('MainPID') ?? '';
+  const prevStartTs = kv.get('ExecMainStartTimestampMonotonic') ?? '';
+
+  const hasExisting =
+    hadBin || hadUnit || hadCred || hadIdentity || hadAikvm || hadLegacyEnroll || hadActive;
   if (hasExisting && !options.force) {
     return {
       ...plan,
       arch: unameMachine,
       rustTriple: target.rustTriples[0],
-      existingServiceActive: kv.get('ACTIVE') === 'active',
+      existingServiceActive: hadActive,
       action: 'skipped',
       status: 'skipped',
       reason: 'already_provisioned',
@@ -985,7 +1270,7 @@ export async function provisionHost(scanResult, options = {}) {
     };
   }
 
-  // 2. Match binary by remote architecture and hash locally
+  // 2. Match binary by arch and hash locally.
   const localBinPath = resolveEdgeBinaryForTarget(target, {
     edgeBin: options.edgeBin,
     edgeBinDir: options.edgeBinDir,
@@ -1002,199 +1287,382 @@ export async function provisionHost(scanResult, options = {}) {
     };
   }
   const { sha256: expectedSha256, bytes: binBytes } = computeFileSha256(localBinPath);
+  const embeddedEnrollment = hasEmbeddedEnrollmentTrailer(binBytes);
+  const willRunInstaller = Boolean(options.enrollmentPayload) || embeddedEnrollment;
 
   const nonce = randomBytes(6).toString('hex');
-  const tmpBin = `/tmp/.imcodes-edge-${nonce}.tmp`;
+  const lockDir = `${binDir}/.imcodes-edge-provision.lock`;
+  // Stage in the SAME directory/filesystem as binDest so mv -f is truly atomic.
+  const stagedBin = `${binDir}/.imcodes-edge-stage-${nonce}.tmp`;
   const tmpAikvm = `${stateDir}/.aikvm-${nonce}.tmp`;
-  const tmpUnit = `/etc/systemd/system/.${unitName}-${nonce}.tmp`;
+  const tmpEnroll = `${stateDir}/.enroll-${nonce}.tmp`;
+  const tmpServiceDir = `${stateDir}/.svc-stage-${nonce}`;
+  const tmpUnit = `${DEFAULT_SYSTEMD_DIR}/.${unitName}-${nonce}.tmp`;
+  const backupDir = `${stateDir}/.backup-${nonce}`;
 
-  // 3. Upload binary via stdin (zero argv leakage)
-  const uploadCmd = `umask 077 && cat > ${shellQuote(tmpBin)} && chmod 0700 ${shellQuote(tmpBin)}`;
-  const uploadRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: uploadCmd, stdin: binBytes, options });
-  if (uploadRes.code !== 0) {
+  // 3. Acquire per-device lock (portable mkdir atomic lock).
+  const lockRes = await sshExec({
+    hostIp: scanResult.ip,
+    remoteCommand: `mkdir -p ${shellQuote(binDir)} && mkdir ${shellQuote(lockDir)}`,
+    options,
+  });
+  if (lockRes.code !== 0) {
     return {
       ...plan,
       arch: unameMachine,
       rustTriple: target.rustTriples[0],
-      action: 'upload',
+      action: 'lock',
       status: 'failed',
-      reason: 'upload_failed',
-      error: redactSecrets(uploadRes.stderr || `exit_${uploadRes.code}`, secrets),
+      reason: 'device_locked',
+      error: redactSecrets(lockRes.stderr || `exit_${lockRes.code}`, secrets),
     };
   }
 
-  // 4. Verify SHA-256 on remote before touching destination binary
-  const verifyCmd = `if command -v sha256sum >/dev/null 2>&1; then sha256sum ${shellQuote(tmpBin)} | awk '{print $1}'; else openssl dgst -sha256 ${shellQuote(tmpBin)} | awk '{print $NF}'; fi`;
-  const verifyRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: verifyCmd, options });
-  const remoteSha256 = String(verifyRes.stdout ?? '').trim().toLowerCase().split(/\s+/)[0] ?? '';
-  if (verifyRes.code !== 0 || !SHA256_HEX_RE.test(remoteSha256) || remoteSha256 !== expectedSha256) {
+  let mutationStarted = false;
+  let backupCreated = false;
+  let enrollmentCommitted = false;
+  let unitWritten = false;
+  let serviceStarted = false;
+
+  const releaseLock = async () => {
     await sshExec({
       hostIp: scanResult.ip,
-      remoteCommand: `rm -f ${shellQuote(tmpBin)}`,
+      remoteCommand: `rmdir ${shellQuote(lockDir)} 2>/dev/null || true`,
       options,
     });
+  };
+
+  const cleanupTemps = async () => {
+    await sshExec({
+      hostIp: scanResult.ip,
+      remoteCommand: `rm -f ${shellQuote(stagedBin)} ${shellQuote(tmpEnroll)} ${shellQuote(tmpAikvm)} ${shellQuote(tmpUnit)} && rm -rf ${shellQuote(tmpServiceDir)}`,
+      options,
+    });
+  };
+
+  const rollbackAll = async () => {
+    if (!mutationStarted) return { status: 'not_needed', error: null };
+    const cmds = [];
+    if (hadBin) {
+      cmds.push(`test -f ${shellQuote(`${backupDir}/bin`)} && mv -f ${shellQuote(`${backupDir}/bin`)} ${shellQuote(binDest)}`);
+    } else {
+      cmds.push(`rm -f ${shellQuote(binDest)}`);
+    }
+    if (hadAikvm) {
+      cmds.push(`test -f ${shellQuote(`${backupDir}/aikvm.json`)} && mv -f ${shellQuote(`${backupDir}/aikvm.json`)} ${shellQuote(aikvmConfigPath)}`);
+    } else {
+      cmds.push(`rm -f ${shellQuote(aikvmConfigPath)}`);
+    }
+    if (hadCred) {
+      cmds.push(`test -f ${shellQuote(`${backupDir}/credential.json`)} && mv -f ${shellQuote(`${backupDir}/credential.json`)} ${shellQuote(credentialPath)}`);
+    } else {
+      cmds.push(`rm -f ${shellQuote(credentialPath)}`);
+    }
+    if (hadIdentity) {
+      cmds.push(`test -f ${shellQuote(`${backupDir}/public-identity.json`)} && mv -f ${shellQuote(`${backupDir}/public-identity.json`)} ${shellQuote(identityPath)}`);
+    } else {
+      cmds.push(`rm -f ${shellQuote(identityPath)}`);
+    }
+    if (hadUnit) {
+      cmds.push(`test -f ${shellQuote(`${backupDir}/unit`)} && mv -f ${shellQuote(`${backupDir}/unit`)} ${shellQuote(unitPath)}`);
+    } else if (unitWritten) {
+      cmds.push(`rm -f ${shellQuote(unitPath)}`);
+    }
+    if (hadUnit || unitWritten) {
+      cmds.push('systemctl daemon-reload');
+    }
+    if (hadActive) {
+      cmds.push(`systemctl restart ${shellQuote(unitName)}`);
+    } else if (serviceStarted) {
+      cmds.push(`systemctl disable --now ${shellQuote(unitName)}`);
+    }
+    const rbRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: cmds.join(' && '), options });
+    if (rbRes.code !== 0) {
+      return {
+        status: 'failed',
+        error: redactSecrets(rbRes.stderr || rbRes.stdout || `exit_${rbRes.code}`, secrets),
+      };
+    }
+    if (backupCreated) {
+      await sshExec({
+        hostIp: scanResult.ip,
+        remoteCommand: `rm -rf ${shellQuote(backupDir)}`,
+        options,
+      });
+    }
+    return { status: 'ok', error: null };
+  };
+
+  try {
+    // 4. Upload staged binary into target's filesystem directory via stdin (0700).
+    const uploadCmd = `umask 077 && cat > ${shellQuote(stagedBin)} && chmod 0700 ${shellQuote(stagedBin)}`;
+    const uploadRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: uploadCmd, stdin: binBytes, options });
+    if (uploadRes.code !== 0) {
+      return {
+        ...plan,
+        arch: unameMachine,
+        rustTriple: target.rustTriples[0],
+        action: 'upload',
+        status: 'failed',
+        reason: 'upload_failed',
+        error: redactSecrets(uploadRes.stderr || `exit_${uploadRes.code}`, secrets),
+      };
+    }
+
+    // 5. Verify remote SHA-256 before mutating anything.
+    const verifyCmd = `if command -v sha256sum >/dev/null 2>&1; then sha256sum ${shellQuote(stagedBin)} | awk '{print $1}'; else openssl dgst -sha256 ${shellQuote(stagedBin)} | awk '{print $NF}'; fi`;
+    const verifyRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: verifyCmd, options });
+    const remoteSha256 = String(verifyRes.stdout ?? '').trim().toLowerCase().split(/\s+/)[0] ?? '';
+    if (verifyRes.code !== 0 || !SHA256_HEX_RE.test(remoteSha256) || remoteSha256 !== expectedSha256) {
+      return {
+        ...plan,
+        arch: unameMachine,
+        rustTriple: target.rustTriples[0],
+        action: 'verify',
+        status: 'failed',
+        reason: 'sha256_mismatch',
+        error: null,
+      };
+    }
+
+    // 6. Prepare stateDir (chmod 0700 ONLY if newly created by us) and full backup snapshot before mutating.
+    const prepCmds = [];
+    if (!stateExisted) {
+      prepCmds.push(`mkdir -p ${shellQuote(stateDir)} && chmod 0700 ${shellQuote(stateDir)}`);
+    }
+    prepCmds.push(`mkdir -p ${shellQuote(backupDir)} && chmod 0700 ${shellQuote(backupDir)}`);
+    if (hadBin) prepCmds.push(`cp -pf ${shellQuote(binDest)} ${shellQuote(`${backupDir}/bin`)}`);
+    if (hadAikvm) prepCmds.push(`cp -pf ${shellQuote(aikvmConfigPath)} ${shellQuote(`${backupDir}/aikvm.json`)}`);
+    if (hadCred) prepCmds.push(`cp -pf ${shellQuote(credentialPath)} ${shellQuote(`${backupDir}/credential.json`)}`);
+    if (hadIdentity) prepCmds.push(`cp -pf ${shellQuote(identityPath)} ${shellQuote(`${backupDir}/public-identity.json`)}`);
+    if (hadUnit) prepCmds.push(`cp -pf ${shellQuote(unitPath)} ${shellQuote(`${backupDir}/unit`)}`);
+    const prepRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: prepCmds.join(' && '), options });
+    if (prepRes.code !== 0) {
+      return {
+        ...plan,
+        arch: unameMachine,
+        rustTriple: target.rustTriples[0],
+        action: 'backup',
+        status: 'failed',
+        reason: 'backup_failed',
+        error: redactSecrets(prepRes.stderr || `exit_${prepRes.code}`, secrets),
+      };
+    }
+    backupCreated = true;
+    mutationStarted = true;
+
+    // 7. Write aikvm.json (0600, atomic replace within stateDir).
+    const aikvmJson = `${JSON.stringify(plannedAikvmConfig, null, 2)}\n`;
+    const writeCfgCmd = `umask 077 && cat > ${shellQuote(tmpAikvm)} && chmod 0600 ${shellQuote(tmpAikvm)} && mv -f ${shellQuote(tmpAikvm)} ${shellQuote(aikvmConfigPath)}`;
+    const cfgRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: writeCfgCmd, stdin: aikvmJson, options });
+    if (cfgRes.code !== 0) {
+      const rb = await rollbackAll();
+      return {
+        ...plan,
+        arch: unameMachine,
+        rustTriple: target.rustTriples[0],
+        action: 'write_config',
+        status: 'failed',
+        reason: 'write_aikvm_config_failed',
+        rollbackStatus: rb.status,
+        ...(rb.error ? { rollbackError: rb.error } : {}),
+        error: redactSecrets(cfgRes.stderr || `exit_${cfgRes.code}`, secrets),
+      };
+    }
+
+    // 8. Install binary (and redeem enrollment if explicit payload OR embedded trailer is present).
+    //    When running the installer, pass an isolated --service-dir so --no-os-register NEVER touches
+    //    a pre-existing /etc/systemd/system/edge-ctl.service, and Rust copies a clean binary without trailer.
+    let installJson = null;
+    if (willRunInstaller) {
+      if (options.enrollmentPayload) {
+        const enrollJson = `${JSON.stringify(options.enrollmentPayload)}\n`;
+        const writeEnrollCmd = `umask 077 && cat > ${shellQuote(tmpEnroll)} && chmod 0600 ${shellQuote(tmpEnroll)}`;
+        const writeEnrollRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: writeEnrollCmd, stdin: enrollJson, options });
+        if (writeEnrollRes.code !== 0) {
+          const rb = await rollbackAll();
+          return {
+            ...plan,
+            arch: unameMachine,
+            rustTriple: target.rustTriples[0],
+            action: 'enroll',
+            status: 'failed',
+            reason: 'write_enroll_payload_failed',
+            rollbackStatus: rb.status,
+            ...(rb.error ? { rollbackError: rb.error } : {}),
+            error: redactSecrets(writeEnrollRes.stderr || `exit_${writeEnrollRes.code}`, secrets),
+          };
+        }
+      }
+
+      const installArgs = [
+        `${shellQuote(stagedBin)} install`,
+        ...(options.enrollmentPayload ? [`--enroll-file ${shellQuote(tmpEnroll)}`] : []),
+        `--state-dir ${shellQuote(stateDir)}`,
+        `--credential ${shellQuote(credentialPath)}`,
+        `--bin-dest ${shellQuote(binDest)}`,
+        `--service-dir ${shellQuote(tmpServiceDir)}`,
+        '--no-os-register',
+        '--json',
+      ];
+      const enrollCmd = `mkdir -p ${shellQuote(tmpServiceDir)} && chmod 0700 ${shellQuote(tmpServiceDir)} && ${installArgs.join(' ')}`;
+      const enrollRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: enrollCmd, options });
+      if (enrollRes.code !== 0) {
+        const rb = await rollbackAll();
+        return {
+          ...plan,
+          arch: unameMachine,
+          rustTriple: target.rustTriples[0],
+          action: 'enroll',
+          status: 'failed',
+          reason: 'enroll_failed',
+          rollbackStatus: rb.status,
+          ...(rb.error ? { rollbackError: rb.error } : {}),
+          error: redactSecrets(enrollRes.stderr || enrollRes.stdout || `exit_${enrollRes.code}`, secrets),
+        };
+      }
+      installJson = parseInstallJsonResponse(enrollRes.stdout);
+      enrollmentCommitted = Boolean(installJson?.ok === true);
+
+      // Verify clean binary was installed without embedded enrollment trailer.
+      if (embeddedEnrollment) {
+        const trailerCheckCmd = `if test "$(tail -c 16 ${shellQuote(binDest)} 2>/dev/null | head -c 15)" = "IMCODESENROLLv1"; then echo TRAILER=1; else echo TRAILER=0; fi`;
+        const trailerRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: trailerCheckCmd, options });
+        const trailerKv = parseKeyValues(trailerRes.stdout);
+        if (trailerRes.code !== 0 || trailerKv.get('TRAILER') !== '0') {
+          const rb = await rollbackAll();
+          return {
+            ...plan,
+            arch: unameMachine,
+            rustTriple: target.rustTriples[0],
+            action: 'verify_clean_bin',
+            status: 'failed',
+            reason: 'embedded_enrollment_not_stripped',
+            enrollmentCommitted,
+            ...(enrollmentCommitted ? { manualActionRequired: 'enrollment_may_have_been_redeemed_remotely' } : {}),
+            rollbackStatus: rb.status,
+            ...(rb.error ? { rollbackError: rb.error } : {}),
+            error: null,
+          };
+        }
+      }
+    } else {
+      const installBinCmd = `chmod 0755 ${shellQuote(stagedBin)} && mv -f ${shellQuote(stagedBin)} ${shellQuote(binDest)}`;
+      const installBinRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: installBinCmd, options });
+      if (installBinRes.code !== 0) {
+        const rb = await rollbackAll();
+        return {
+          ...plan,
+          arch: unameMachine,
+          rustTriple: target.rustTriples[0],
+          action: 'install_bin',
+          status: 'failed',
+          reason: 'install_binary_failed',
+          rollbackStatus: rb.status,
+          ...(rb.error ? { rollbackError: rb.error } : {}),
+          error: redactSecrets(installBinRes.stderr || `exit_${installBinRes.code}`, secrets),
+        };
+      }
+    }
+
+    // 9. Install canonical systemd unit (0644, atomic replace within /etc/systemd/system).
+    const unitBody = renderLinuxSystemdUnit(binDest, credentialPath, stateDir);
+    const writeUnitCmd = `cat > ${shellQuote(tmpUnit)} && chmod 0644 ${shellQuote(tmpUnit)} && mv -f ${shellQuote(tmpUnit)} ${shellQuote(unitPath)}`;
+    const unitRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: writeUnitCmd, stdin: unitBody, options });
+    if (unitRes.code !== 0) {
+      const rb = await rollbackAll();
+      return {
+        ...plan,
+        arch: unameMachine,
+        rustTriple: target.rustTriples[0],
+        action: 'write_unit',
+        status: 'failed',
+        reason: 'write_unit_failed',
+        enrollmentCommitted,
+        ...(enrollmentCommitted ? { manualActionRequired: 'enrollment_may_have_been_redeemed_remotely' } : {}),
+        rollbackStatus: rb.status,
+        ...(rb.error ? { rollbackError: rb.error } : {}),
+        error: redactSecrets(unitRes.stderr || `exit_${unitRes.code}`, secrets),
+      };
+    }
+    unitWritten = true;
+
+    // 10. Reload, enable/restart, and inspect actual service instance + binding state (never echoing secrets).
+    const startCmd = [
+      'systemctl daemon-reload',
+      `systemctl enable ${shellQuote(unitName)}`,
+      `systemctl restart ${shellQuote(unitName)}`,
+      `systemctl show -p ActiveState -p MainPID -p ExecMainStartTimestampMonotonic ${shellQuote(unitName)}`,
+      `printf "CRED_OK=%s\\n" "$(test -s ${shellQuote(credentialPath)} && grep -q '\"serverId\"' ${shellQuote(credentialPath)} && grep -q '\"token\"' ${shellQuote(credentialPath)} && echo 1 || echo 0)"`,
+    ].join(' && ');
+    serviceStarted = true;
+    const startRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: startCmd, options });
+    if (startRes.code !== 0) {
+      const rb = await rollbackAll();
+      return {
+        ...plan,
+        arch: unameMachine,
+        rustTriple: target.rustTriples[0],
+        action: 'start_service',
+        status: 'failed',
+        reason: 'service_activate_failed',
+        enrollmentCommitted,
+        ...(enrollmentCommitted ? { manualActionRequired: 'enrollment_may_have_been_redeemed_remotely' } : {}),
+        rollbackStatus: rb.status,
+        ...(rb.error ? { rollbackError: rb.error } : {}),
+        error: redactSecrets(startRes.stderr || startRes.stdout || `exit_${startRes.code}`, secrets),
+      };
+    }
+
+    const postKv = parseKeyValues(startRes.stdout);
+    const serviceActive = postKv.get('ActiveState') === 'active';
+    const newMainPid = postKv.get('MainPID') ?? '';
+    const newStartTs = postKv.get('ExecMainStartTimestampMonotonic') ?? '';
+    const pidValid = /^\d+$/.test(newMainPid) && Number(newMainPid) > 0;
+    const instanceChanged = !hadActive || newMainPid !== prevMainPid || (Boolean(newStartTs) && newStartTs !== prevStartTs);
+    const serviceInstanceVerified = serviceActive && pidValid && instanceChanged;
+    const credOk = postKv.get('CRED_OK') === '1';
+
+    let bindingStatus = 'unbound';
+    if (credOk && (!willRunInstaller || installJson?.ok === true) && serviceInstanceVerified) {
+      bindingStatus = 'bound';
+    } else if (willRunInstaller || credOk || hadCred) {
+      bindingStatus = 'unverified';
+    }
+
+    await sshExec({
+      hostIp: scanResult.ip,
+      remoteCommand: `rm -rf ${shellQuote(backupDir)}`,
+      options,
+    });
+
+    const finalStatus =
+      bindingStatus === 'bound' && serviceInstanceVerified
+        ? 'ok'
+        : bindingStatus === 'unbound'
+          ? 'pending_binding'
+          : 'pending_verification';
+
     return {
       ...plan,
       arch: unameMachine,
       rustTriple: target.rustTriples[0],
-      action: 'verify',
-      status: 'failed',
-      reason: 'sha256_mismatch',
+      edgeBinary: basename(localBinPath),
+      sha256: expectedSha256,
+      embeddedEnrollment,
+      serviceActive,
+      serviceInstanceVerified,
+      bindingStatus,
+      enrollmentCommitted,
+      action: 'provisioned',
+      status: finalStatus,
+      reason: finalStatus === 'ok' ? null : (finalStatus === 'pending_binding' ? 'not_bound' : 'binding_or_instance_unverified'),
       error: null,
     };
+  } finally {
+    await cleanupTemps().catch(() => {});
+    await releaseLock().catch(() => {});
   }
-
-  // 5. Atomic install with backup for rollback on failure
-  const hadBin = kv.get('BIN') === '1';
-  const installBinCmd = [
-    `mkdir -p ${shellQuote(stateDir)} && chmod 0700 ${shellQuote(stateDir)}`,
-    ...(hadBin ? [`cp -f ${shellQuote(binDest)} ${shellQuote(backupPath)}`] : []),
-    `chmod 0755 ${shellQuote(tmpBin)} && mv -f ${shellQuote(tmpBin)} ${shellQuote(binDest)}`,
-  ].join(' && ');
-  const installBinRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: installBinCmd, options });
-  if (installBinRes.code !== 0) {
-    await sshExec({ hostIp: scanResult.ip, remoteCommand: `rm -f ${shellQuote(tmpBin)}`, options });
-    return {
-      ...plan,
-      arch: unameMachine,
-      rustTriple: target.rustTriples[0],
-      action: 'install_bin',
-      status: 'failed',
-      reason: 'install_binary_failed',
-      error: redactSecrets(installBinRes.stderr || `exit_${installBinRes.code}`, secrets),
-    };
-  }
-
-  const rollbackBin = async () => {
-    if (hadBin) {
-      await sshExec({
-        hostIp: scanResult.ip,
-        remoteCommand: `if test -f ${shellQuote(backupPath)}; then mv -f ${shellQuote(backupPath)} ${shellQuote(binDest)}; fi`,
-        options,
-      });
-    } else {
-      await sshExec({
-        hostIp: scanResult.ip,
-        remoteCommand: `rm -f ${shellQuote(binDest)}`,
-        options,
-      });
-    }
-  };
-
-  // 6. Write aikvm.json (0600, atomic replace)
-  const aikvmCfg = buildAikvmConfig(scanResult, options);
-  const aikvmJson = `${JSON.stringify(aikvmCfg, null, 2)}\n`;
-  const writeCfgCmd = `umask 077 && cat > ${shellQuote(tmpAikvm)} && chmod 0600 ${shellQuote(tmpAikvm)} && mv -f ${shellQuote(tmpAikvm)} ${shellQuote(aikvmConfigPath)}`;
-  const cfgRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: writeCfgCmd, stdin: aikvmJson, options });
-  if (cfgRes.code !== 0) {
-    await rollbackBin();
-    return {
-      ...plan,
-      arch: unameMachine,
-      rustTriple: target.rustTriples[0],
-      action: 'write_config',
-      status: 'failed',
-      reason: 'write_aikvm_config_failed',
-      error: redactSecrets(cfgRes.stderr || `exit_${cfgRes.code}`, secrets),
-    };
-  }
-
-  // 7. Optional enrollment binding (token delivered strictly over stdin, temp file always removed)
-  if (options.enrollmentPayload) {
-    const enrollJson = `${JSON.stringify(options.enrollmentPayload)}\n`;
-    const writeEnrollCmd = `umask 077 && cat > ${shellQuote(enrollTempPath)} && chmod 0600 ${shellQuote(enrollTempPath)}`;
-    const writeEnrollRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: writeEnrollCmd, stdin: enrollJson, options });
-    if (writeEnrollRes.code !== 0) {
-      await sshExec({ hostIp: scanResult.ip, remoteCommand: `rm -f ${shellQuote(enrollTempPath)}`, options });
-      await rollbackBin();
-      return {
-        ...plan,
-        arch: unameMachine,
-        rustTriple: target.rustTriples[0],
-        action: 'enroll',
-        status: 'failed',
-        reason: 'write_enroll_payload_failed',
-        error: redactSecrets(writeEnrollRes.stderr || `exit_${writeEnrollRes.code}`, secrets),
-      };
-    }
-
-    const enrollCmd = [
-      `${shellQuote(binDest)} install`,
-      `--enroll-file ${shellQuote(enrollTempPath)}`,
-      `--state-dir ${shellQuote(stateDir)}`,
-      `--credential ${shellQuote(credentialPath)}`,
-      `--bin-dest ${shellQuote(binDest)}`,
-      '--no-os-register',
-      '--json',
-    ].join(' ');
-    const enrollRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: enrollCmd, options });
-    await sshExec({ hostIp: scanResult.ip, remoteCommand: `rm -f ${shellQuote(enrollTempPath)}`, options });
-    if (enrollRes.code !== 0) {
-      await rollbackBin();
-      return {
-        ...plan,
-        arch: unameMachine,
-        rustTriple: target.rustTriples[0],
-        action: 'enroll',
-        status: 'failed',
-        reason: 'enroll_failed',
-        error: redactSecrets(enrollRes.stderr || enrollRes.stdout || `exit_${enrollRes.code}`, secrets),
-      };
-    }
-  }
-
-  // 8. Install canonical systemd unit (0644), enable & verify active
-  const unitBody = renderLinuxSystemdUnit(binDest, credentialPath, stateDir);
-  const writeUnitCmd = `cat > ${shellQuote(tmpUnit)} && chmod 0644 ${shellQuote(tmpUnit)} && mv -f ${shellQuote(tmpUnit)} ${shellQuote(unitPath)}`;
-  const unitRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: writeUnitCmd, stdin: unitBody, options });
-  if (unitRes.code !== 0) {
-    await rollbackBin();
-    return {
-      ...plan,
-      arch: unameMachine,
-      rustTriple: target.rustTriples[0],
-      action: 'write_unit',
-      status: 'failed',
-      reason: 'write_unit_failed',
-      error: redactSecrets(unitRes.stderr || `exit_${unitRes.code}`, secrets),
-    };
-  }
-
-  const startCmd = `systemctl daemon-reload && systemctl enable --now ${shellQuote(unitName)} && systemctl is-active ${shellQuote(unitName)}`;
-  const startRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: startCmd, options });
-  if (startRes.code !== 0) {
-    await rollbackBin();
-    return {
-      ...plan,
-      arch: unameMachine,
-      rustTriple: target.rustTriples[0],
-      action: 'start_service',
-      status: 'failed',
-      reason: 'service_activate_failed',
-      error: redactSecrets(startRes.stderr || startRes.stdout || `exit_${startRes.code}`, secrets),
-    };
-  }
-
-  if (hadBin) {
-    await sshExec({
-      hostIp: scanResult.ip,
-      remoteCommand: `rm -f ${shellQuote(backupPath)}`,
-      options,
-    });
-  }
-
-  return {
-    ...plan,
-    arch: unameMachine,
-    rustTriple: target.rustTriples[0],
-    edgeBinary: basename(localBinPath),
-    sha256: expectedSha256,
-    serviceActive: String(startRes.stdout ?? '').trim() === 'active',
-    action: 'provisioned',
-    status: 'ok',
-    reason: null,
-    error: null,
-  };
 }
 
 export function parseCliArgs(argv) {
@@ -1209,6 +1677,7 @@ export function parseCliArgs(argv) {
     json: false,
     apply: false,
     force: false,
+    allowUnknown: false,
     help: false,
     sshUser: null,
     sshKey: null,
@@ -1221,8 +1690,10 @@ export function parseCliArgs(argv) {
     stateDir: DEFAULT_STATE_DIR,
     unitName: DEFAULT_UNIT_NAME,
     driver: null,
+    kvmUrl: null,
     allowInsecureTls: false,
     allowNonLoopback: false,
+    allowedHosts: [],
     serverUrl: null,
     enrollTokenEnv: null,
     enrollFile: null,
@@ -1287,6 +1758,9 @@ export function parseCliArgs(argv) {
       case '--force':
         opts.force = true;
         break;
+      case '--allow-unknown':
+        opts.allowUnknown = true;
+        break;
       case '--ssh-user':
         opts.sshUser = validateSshUser(next());
         break;
@@ -1323,11 +1797,17 @@ export function parseCliArgs(argv) {
         opts.driver = d;
         break;
       }
+      case '--kvm-url':
+        opts.kvmUrl = next();
+        break;
       case '--allow-insecure-tls':
         opts.allowInsecureTls = true;
         break;
       case '--allow-non-loopback':
         opts.allowNonLoopback = true;
+        break;
+      case '--allowed-host':
+        opts.allowedHosts.push(next().trim().toLowerCase());
         break;
       case '--server-url':
         opts.serverUrl = normalizeServerOrigin(next());
@@ -1365,7 +1845,7 @@ function usage() {
     'Provisioning options (default is --dry-run; writes only with --apply / --confirm):',
     '  --dry-run                     Scan and print planned actions only (default)',
     '  --apply, --confirm            Execute SSH probe and atomic injection',
-    '  --force                       Allow replacing existing imcodes-edge/unit/credential',
+    '  --force                       Allow replacing existing imcodes-edge/unit/config/credential',
     '  --ssh-user <user>             SSH username',
     '  --ssh-key <path>              SSH private key file path',
     '  --ssh-password-env <VAR>      Environment variable holding SSH password (via sshpass -e)',
@@ -1377,13 +1857,16 @@ function usage() {
     '  --state-dir <dir>             Remote state dir (default: /var/lib/imcodes-node)',
     '  --unit-name <unit.service>    Systemd unit name (default: edge-ctl.service)',
     '  --driver <name>               Override aikvm.json driver',
+    '  --kvm-url <url>               Explicit KVM endpoint URL (validated against SSRF policy)',
+    '  --allowed-host <host>         Repeatable allowed non-loopback host for aikvm.json',
+    '  --allow-non-loopback          Allow non-loopback explicit --kvm-url in aikvm.json',
     '  --server-url <https://...>    IM.codes server origin for binding',
     '  --enroll-token-env <VAR>      Environment variable holding enrollment token',
     '  --enroll-file <path>          Local EnrollmentPayload JSON file',
   ].join('\n');
 }
 
-export async function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2), deps = {}) {
   const opts = parseCliArgs(argv);
   if (opts.help) {
     process.stdout.write(`${usage()}\n`);
@@ -1393,10 +1876,12 @@ export async function main(argv = process.argv.slice(2)) {
     autoLan: opts.autoLan,
     cidrs: opts.cidrs,
     ips: opts.ips,
+    interfaces: deps.interfaces,
   });
   if (targets.ips.length === 0) {
     throw new Error('no_targets_selected');
   }
+  const explicitSet = new Set(targets.explicitIps);
 
   const sshPassword = opts.sshPasswordEnv ? (process.env[opts.sshPasswordEnv] ?? '') : undefined;
   if (opts.sshPasswordEnv && !sshPassword) {
@@ -1412,51 +1897,80 @@ export async function main(argv = process.argv.slice(2)) {
     enrollFile: opts.enrollFile,
   });
 
-  const scanResults = await scanHosts(targets.ips, {
+  const scanFn = deps.scanHosts ?? scanHosts;
+  const provisionFn = deps.provisionHost ?? provisionHost;
+  const secrets = [sshPassword, enrollmentPayload?.enrollToken].filter(Boolean);
+
+  const scanResults = await scanFn(targets.ips, {
     ports: opts.ports,
     sshPort: opts.sshPort,
     concurrency: opts.concurrency,
     timeoutMs: opts.timeoutMs,
+    ...(deps.probeTcpBanner ? { probeTcpBanner: deps.probeTcpBanner } : {}),
+    ...(deps.httpGet ? { httpGet: deps.httpGet } : {}),
   });
 
   const provisionOptions = {
     ...opts,
     sshPassword,
     enrollmentPayload,
+    ...(deps.sshExec ? { sshExec: deps.sshExec } : {}),
   };
   const provisionResults = [];
   for (const host of scanResults) {
     if (host.sshOpen || host.detectedBackend !== 'unknown') {
-      provisionResults.push(await provisionHost(host, provisionOptions));
+      try {
+        provisionResults.push(
+          await provisionFn(host, {
+            ...provisionOptions,
+            explicitTarget: explicitSet.has(host.ip),
+          }),
+        );
+      } catch (err) {
+        provisionResults.push({
+          ip: host.ip,
+          detectedBackend: host.detectedBackend,
+          sshOpen: host.sshOpen,
+          action: 'error',
+          status: 'failed',
+          reason: 'provision_exception',
+          error: redactSecrets(err instanceof Error ? err.message : String(err), secrets),
+        });
+      }
     }
   }
 
-  const summary = {
-    mode: opts.apply ? 'apply' : 'dry_run',
-    cidrs: targets.cidrs,
-    scannedCount: scanResults.length,
-    hosts: scanResults,
-    actions: provisionResults,
-  };
-  const secrets = [sshPassword, enrollmentPayload?.enrollToken].filter(Boolean);
+  const summary = redactValue(
+    {
+      mode: opts.apply ? 'apply' : 'dry_run',
+      cidrs: targets.cidrs,
+      scannedCount: scanResults.length,
+      hosts: scanResults,
+      actions: provisionResults,
+    },
+    secrets,
+  );
   if (opts.json) {
-    process.stdout.write(`${redactSecrets(JSON.stringify(summary, null, 2), secrets)}\n`);
+    process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
   } else {
     const lines = [
       `Scanned ${summary.scannedCount} IP(s) in ${summary.mode} mode.`,
     ];
-    for (const h of scanResults) {
+    for (const h of summary.hosts) {
       if (h.error === 'unreachable') continue;
       lines.push(
         `- ${h.ip} backend=${h.detectedBackend} (${h.confidence}) ssh=${h.sshOpen ? 'open' : 'closed'}${h.httpUrl ? ` url=${h.httpUrl}` : ''}${h.httpTitle ? ` title="${h.httpTitle}"` : ''}`,
       );
     }
-    for (const a of provisionResults) {
+    for (const a of summary.actions) {
       lines.push(
-        `  action[${a.ip}]: ${a.status} (${a.action})${a.reason ? ` reason=${a.reason}` : ''}${a.error ? ` err=${a.error}` : ''}`,
+        `  action[${a.ip}]: ${a.status} (${a.action})${a.bindingStatus ? ` binding=${a.bindingStatus}` : ''}${a.reason ? ` reason=${a.reason}` : ''}${a.error ? ` err=${a.error}` : ''}`,
       );
+      if (a.nextStep) {
+        lines.push(`    next: ${a.nextStep}`);
+      }
     }
-    process.stdout.write(`${redactSecrets(lines.join('\n'), secrets)}\n`);
+    process.stdout.write(`${lines.join('\n')}\n`);
   }
   return 0;
 }

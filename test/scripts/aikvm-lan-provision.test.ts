@@ -7,12 +7,18 @@ import { join, resolve } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
   buildAikvmConfig,
+  buildEnrollmentPayload,
   buildSshArgs,
   classifyHtmlFingerprint,
   classifyKvmApiInfoPayload,
   classifyNanoKvmPayload,
+  defaultHttpGet,
   deriveAutoLanCidrs,
+  ENROLLMENT_BLOB_MAGIC,
+  ENROLLMENT_BLOB_VERSION,
   expandTargets,
+  hasEmbeddedEnrollmentTrailer,
+  main,
   mapRemoteArchToTarget,
   normalizeServerOrigin,
   parseCidr,
@@ -20,9 +26,11 @@ import {
   probeSingleHost,
   provisionHost,
   redactSecrets,
+  redactValue,
   renderLinuxSystemdUnit,
   scanHosts,
   shellQuote,
+  validateKvmEndpointUrl,
   validatePorts,
   validateRemotePath,
   validateSshUser,
@@ -37,6 +45,13 @@ function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function makeSyntheticEnrolledBinary(baseBytes: Buffer, payload: Record<string, unknown>): Buffer {
+  const jsonBytes = Buffer.from(JSON.stringify(payload), 'utf8');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32LE(jsonBytes.length, 0);
+  return Buffer.concat([baseBytes, jsonBytes, lenBuf, ENROLLMENT_BLOB_MAGIC, Buffer.from([ENROLLMENT_BLOB_VERSION])]);
 }
 
 function startMockHttpServer(handler: http.RequestListener): Promise<{ server: http.Server; port: number; close: () => Promise<void> }> {
@@ -97,16 +112,22 @@ describe('aikvm-lan-provision network boundaries and contract parity', () => {
       }),
     ).toThrow(/too_many_targets/);
 
-    expect(expandTargets({ ips: ['192.0.2.10', '192.0.2.10'] }).ips).toEqual(['192.0.2.10']);
+    expect(expandTargets({ ips: ['192.0.2.10', '192.0.2.10'] })).toMatchObject({
+      ips: ['192.0.2.10'],
+      explicitIps: ['192.0.2.10'],
+    });
     expect(() => expandTargets({ ips: ['0.0.0.0'] })).toThrow(/forbidden_ip/);
     expect(() => expandTargets({ ips: ['255.255.255.255'] })).toThrow(/forbidden_ip/);
     expect(() => expandTargets({ ips: ['not-an-ip'] })).toThrow(/invalid_ip/);
   });
 
-  it('rejects unsafe paths, unit names, ssh users, ports, host-key modes, concurrency, and raw secrets flags', () => {
+  it('rejects unsafe paths (including shared system dirs), unit names, ssh users, ports, host-key modes, concurrency, and raw secret flags', () => {
     expect(validateRemotePath('/usr/local/bin/imcodes-edge', 'bin_dest')).toBe('/usr/local/bin/imcodes-edge');
     expect(() => validateRemotePath('/usr/local/bin/edge;rm -rf /', 'bin_dest')).toThrow(/invalid_bin_dest/);
     expect(() => validateRemotePath('/var/lib/../etc/passwd', 'state_dir')).toThrow(/invalid_state_dir/);
+    expect(() => validateRemotePath('/var/lib', 'state_dir')).toThrow(/invalid_state_dir/);
+    expect(() => validateRemotePath('/tmp', 'state_dir')).toThrow(/invalid_state_dir/);
+    expect(() => validateRemotePath('/etc', 'state_dir')).toThrow(/invalid_state_dir/);
     expect(() => validateRemotePath('relative/path', 'state_dir')).toThrow(/invalid_state_dir/);
 
     expect(validateUnitName('edge-ctl.service')).toBe('edge-ctl.service');
@@ -137,7 +158,34 @@ describe('aikvm-lan-provision network boundaries and contract parity', () => {
     expect(parseCliArgs(['--ip', '127.0.0.1', '--apply']).apply).toBe(true);
   });
 
-  it('matches crates/imcodes-edge systemd unit, aikvm.json, and architecture triple contracts', () => {
+  it('produces aikvm.json accepted by crates/imcodes-edge validate_kvm_endpoint_url policy', () => {
+    // Discovered LAN box on standard port 443 omits LAN URL and relies on loopback autoDiscover.
+    const lanStandardCfg = buildAikvmConfig({ detectedBackend: 'onekvm', httpUrl: 'https://192.168.1.50:443' });
+    expect(lanStandardCfg).toEqual({
+      driver: 'onekvm',
+      autoDiscover: true,
+      allowInsecureTls: false,
+      allowNonLoopback: false,
+      allowedHosts: [],
+    });
+
+    // Discovered LAN box on custom port 9090 maps local URL to loopback and passes SSRF check.
+    const lanCustomCfg = buildAikvmConfig({ detectedBackend: 'onekvm', httpUrl: 'http://192.168.1.50:9090' });
+    expect(lanCustomCfg.url).toBe('http://127.0.0.1:9090');
+    expect(lanCustomCfg.autoDiscover).toBe(false);
+    expect(validateKvmEndpointUrl(lanCustomCfg.url, lanCustomCfg)).toBe('http://127.0.0.1:9090');
+
+    // Explicit non-loopback --kvm-url is rejected unless allowNonLoopback or allowedHosts permits it.
+    expect(() =>
+      buildAikvmConfig({ detectedBackend: 'onekvm' }, { kvmUrl: 'https://192.168.1.99:443' }),
+    ).toThrow(/kvm_url_ssrf_blocked/);
+    const explicitAllowed = buildAikvmConfig(
+      { detectedBackend: 'onekvm' },
+      { kvmUrl: 'https://192.168.1.99:443', allowedHosts: ['192.168.1.99'] },
+    );
+    expect(explicitAllowed.url).toBe('https://192.168.1.99');
+    expect(validateKvmEndpointUrl(explicitAllowed.url, explicitAllowed)).toBe('https://192.168.1.99');
+
     const unit = renderLinuxSystemdUnit(
       '/usr/local/bin/imcodes-edge',
       '/var/lib/imcodes-node/credential.json',
@@ -154,28 +202,37 @@ describe('aikvm-lan-provision network boundaries and contract parity', () => {
     expect(mapRemoteArchToTarget('aarch64')?.rustTriples[0]).toBe('aarch64-unknown-linux-musl');
     expect(mapRemoteArchToTarget('x86_64')?.rustTriples[0]).toBe('x86_64-unknown-linux-musl');
     expect(mapRemoteArchToTarget('mips64')).toBeNull();
-
-    const cfg = buildAikvmConfig({ detectedBackend: 'onekvm', httpUrl: 'https://192.168.1.50:443' });
-    expect(cfg).toEqual({
-      driver: 'onekvm',
-      autoDiscover: false,
-      allowInsecureTls: false,
-      allowNonLoopback: false,
-      allowedHosts: [],
-      url: 'https://192.168.1.50:443',
-    });
-
-    const autoCfg = buildAikvmConfig({ detectedBackend: 'unknown', httpUrl: null });
-    expect(autoCfg).toEqual({
-      driver: 'auto',
-      autoDiscover: true,
-      allowInsecureTls: false,
-      allowNonLoopback: false,
-      allowedHosts: [],
-    });
   });
 
-  it('keeps script source free of hardcoded credentials, default password lists, and shell execution', () => {
+  it('redacts structured JSON cleanly without breaking parsing and returns fixed error codes on malformed enroll files', () => {
+    const dir = makeTempDir('aikvm-redact-');
+    const numericPw = '123456';
+    const quotedSecret = 'pw"with\\quote\nline';
+    const structured = redactValue(
+      {
+        status: 'failed',
+        httpStatus: 500,
+        error: `bad auth ${numericPw} and ${quotedSecret} token=tok_abc_999`,
+      },
+      [numericPw, quotedSecret],
+    );
+    const jsonText = JSON.stringify(structured);
+    const reparsed = JSON.parse(jsonText);
+    expect(reparsed.httpStatus).toBe(500);
+    expect(reparsed.error).not.toContain(numericPw);
+    expect(reparsed.error).not.toContain(quotedSecret);
+    expect(reparsed.error).not.toContain('tok_abc_999');
+
+    const badEnrollPath = join(dir, 'bad-enroll.json');
+    writeFileSync(badEnrollPath, '{"serverUrl":"https://app.im.codes","enrollToken":"SECRET_NEVER_ECHO');
+    try {
+      buildEnrollmentPayload({ enrollFile: badEnrollPath });
+      expect.unreachable('expected enroll_file_invalid_json');
+    } catch (err) {
+      expect((err as Error).message).toBe('enroll_file_invalid_json');
+      expect((err as Error).message).not.toContain('SECRET_NEVER_ECHO');
+    }
+
     const src = readFileSync(join(REPO_ROOT, 'scripts/aikvm-lan-provision.mjs'), 'utf8');
     expect(src).not.toContain('execSync');
     expect(src).not.toContain('spawnSync');
@@ -188,8 +245,8 @@ describe('aikvm-lan-provision network boundaries and contract parity', () => {
   });
 });
 
-describe('aikvm-lan-provision HTTP fingerprinting against loopback mock servers', () => {
-  it('distinguishes One-KVM, PiKVM, NanoKVM, JetKVM, and non-KVM responses with bounded concurrency', async () => {
+describe('aikvm-lan-provision HTTP fingerprinting and bounded settlement', () => {
+  it('distinguishes One-KVM, PiKVM, NanoKVM, JetKVM, and non-KVM responses', async () => {
     expect(
       classifyKvmApiInfoPayload({ ok: true, result: { meta: { server: { host: 'pikvm-lab' } }, system: { kvmd: { version: '4.0' } } } }),
     ).toMatchObject({ detectedBackend: 'pikvm', confidence: 'high' });
@@ -237,39 +294,78 @@ describe('aikvm-lan-provision HTTP fingerprinting against loopback mock servers'
     });
 
     try {
-      const r1 = await probeSingleHost('127.0.0.1', {
-        ports: [oneKvmSrv.port],
-        sshPort: 22,
-        timeoutMs: 500,
+      expect(await probeSingleHost('127.0.0.1', { ports: [oneKvmSrv.port], sshPort: 22, timeoutMs: 500 })).toMatchObject({
+        detectedBackend: 'onekvm',
+        confidence: 'high',
+        fingerprint: 'kvmd_api_info:onekvm',
       });
-      expect(r1).toMatchObject({ detectedBackend: 'onekvm', confidence: 'high', fingerprint: 'kvmd_api_info:onekvm' });
-
-      const r2 = await probeSingleHost('127.0.0.1', {
-        ports: [nanoSrv.port],
-        sshPort: 22,
-        timeoutMs: 500,
+      expect(await probeSingleHost('127.0.0.1', { ports: [nanoSrv.port], sshPort: 22, timeoutMs: 500 })).toMatchObject({
+        detectedBackend: 'nanokvm',
+        confidence: 'high',
+        fingerprint: 'nanokvm_api_vm_info',
       });
-      expect(r2).toMatchObject({ detectedBackend: 'nanokvm', confidence: 'high', fingerprint: 'nanokvm_api_vm_info' });
-
-      const r3 = await probeSingleHost('127.0.0.1', {
-        ports: [jetSrv.port],
-        sshPort: 22,
-        timeoutMs: 500,
+      expect(await probeSingleHost('127.0.0.1', { ports: [jetSrv.port], sshPort: 22, timeoutMs: 500 })).toMatchObject({
+        detectedBackend: 'jetkvm',
+        confidence: 'medium',
+        httpTitle: 'JetKVM',
       });
-      expect(r3).toMatchObject({ detectedBackend: 'jetkvm', confidence: 'medium', httpTitle: 'JetKVM' });
-
-      const r4 = await probeSingleHost('127.0.0.1', {
-        ports: [nginxSrv.port],
-        sshPort: 22,
-        timeoutMs: 500,
+      expect(await probeSingleHost('127.0.0.1', { ports: [nginxSrv.port], sshPort: 22, timeoutMs: 500 })).toMatchObject({
+        detectedBackend: 'unknown',
+        confidence: 'none',
+        httpTitle: 'Welcome to nginx',
       });
-      expect(r4).toMatchObject({ detectedBackend: 'unknown', confidence: 'none', httpTitle: 'Welcome to nginx' });
     } finally {
       await Promise.all([oneKvmSrv.close(), nanoSrv.close(), jetSrv.close(), nginxSrv.close()]);
     }
   });
 
-  it('bounds concurrency and isolates per-host probe errors', async () => {
+  it('settles promptly on aborted mid-response, slow-drip endless stream, and oversized streaming body', async () => {
+    const abortSrv = await startMockHttpServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('{"partial":');
+      setTimeout(() => res.socket?.destroy(), 15);
+    });
+    const dripTimers: NodeJS.Timeout[] = [];
+    const dripSrv = await startMockHttpServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      const timer = setInterval(() => {
+        if (!res.destroyed) res.write('x');
+      }, 15);
+      dripTimers.push(timer);
+      res.on('close', () => clearInterval(timer));
+    });
+    const floodSrv = await startMockHttpServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.write('<html><title>One-KVM</title>');
+      res.write('A'.repeat(128 * 1024));
+      // Intentionally do not call res.end().
+    });
+
+    try {
+      const t0 = Date.now();
+      const abortRes = await defaultHttpGet(`http://127.0.0.1:${abortSrv.port}/api/info`, 250);
+      expect(abortRes.ok).toBe(false);
+      expect(Date.now() - t0).toBeLessThan(200);
+
+      const t1 = Date.now();
+      const dripRes = await defaultHttpGet(`http://127.0.0.1:${dripSrv.port}/api/info`, 120);
+      expect(dripRes.ok).toBe(false);
+      expect(dripRes.error).toBe('timeout');
+      expect(Date.now() - t1).toBeLessThan(400);
+
+      const t2 = Date.now();
+      const floodRes = await defaultHttpGet(`http://127.0.0.1:${floodSrv.port}/`, 500);
+      expect(floodRes.ok).toBe(true);
+      expect(floodRes.truncated).toBe(true);
+      expect(floodRes.body.length).toBeLessThanOrEqual(64 * 1024);
+      expect(Date.now() - t2).toBeLessThan(250);
+    } finally {
+      for (const timer of dripTimers) clearInterval(timer);
+      await Promise.all([abortSrv.close(), dripSrv.close(), floodSrv.close()]);
+    }
+  });
+
+  it('bounds concurrency and isolates per-host probe and provision exceptions', async () => {
     let active = 0;
     let peak = 0;
     const results = await scanHosts(['127.0.0.1', '127.0.0.2', '127.0.0.3', '127.0.0.4', '127.0.0.5'], {
@@ -282,66 +378,256 @@ describe('aikvm-lan-provision HTTP fingerprinting against loopback mock servers'
         peak = Math.max(peak, active);
         await new Promise((r) => setTimeout(r, 15));
         active -= 1;
-        if (url.includes('127.0.0.3')) {
-          throw new Error('simulated_failure');
-        }
-        return { ok: false, status: null, contentType: '', body: '', error: 'timeout' };
+        if (url.includes('127.0.0.3')) throw new Error('simulated_failure');
+        return { ok: false, status: null, contentType: '', body: '', error: 'timeout', truncated: false };
       },
     });
     expect(peak).toBeLessThanOrEqual(2);
     expect(results).toHaveLength(5);
     expect(results[2].error).toBe('simulated_failure');
     expect(results[0].error).toBe('unreachable');
+
+    // main() continues across hosts even when host 1 throws during provisioning.
+    const seen: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    let captured = '';
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      captured += String(chunk);
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      await main(['--ip', '192.168.1.10,192.168.1.11', '--apply', '--ssh-user', 'root', '--ssh-key', '/tmp/k', '--json'], {
+        scanHosts: async () => [
+          { ip: '192.168.1.10', detectedBackend: 'onekvm', confidence: 'high', sshOpen: true, httpUrl: null, httpStatus: null, httpTitle: null, fingerprint: null, sshBanner: null, error: null },
+          { ip: '192.168.1.11', detectedBackend: 'onekvm', confidence: 'high', sshOpen: true, httpUrl: null, httpStatus: null, httpTitle: null, fingerprint: null, sshBanner: null, error: null },
+        ],
+        provisionHost: async (h: { ip: string }) => {
+          seen.push(h.ip);
+          if (h.ip === '192.168.1.10') throw new Error('boom');
+          return { ip: h.ip, status: 'ok', action: 'provisioned' };
+        },
+      });
+    } finally {
+      process.stdout.write = origWrite;
+    }
+    expect(seen).toEqual(['192.168.1.10', '192.168.1.11']);
+    const parsed = JSON.parse(captured);
+    expect(parsed.actions[0]).toMatchObject({ ip: '192.168.1.10', status: 'failed', reason: 'provision_exception' });
+    expect(parsed.actions[1]).toMatchObject({ ip: '192.168.1.11', status: 'ok' });
   });
 });
 
-describe('aikvm-lan-provision safe SSH provisioning flow', () => {
-  it('defaults to --dry-run with zero SSH calls and skips already-provisioned hosts without --force', async () => {
+describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollment, and rollback', () => {
+  it('enforces explicit credentials, skips unrecognized batch hosts, and guards all written paths without --force', async () => {
     let sshCalls = 0;
-    const host = { ip: '192.168.1.50', detectedBackend: 'onekvm', sshOpen: true, httpUrl: 'https://192.168.1.50:443' };
+    const kvmHost = { ip: '192.168.1.50', detectedBackend: 'onekvm', sshOpen: true, httpUrl: 'https://192.168.1.50:443' };
+    const unknownHost = { ip: '192.168.1.51', detectedBackend: 'unknown', sshOpen: true, httpUrl: null };
 
-    const dry = await provisionHost(host, {
+    // dry-run -> zero SSH calls
+    expect(await provisionHost(kvmHost, {
       apply: false,
-      sshExec: async () => {
-        sshCalls += 1;
-        return { code: 0, stdout: '', stderr: '' };
-      },
-    });
-    expect(dry.status).toBe('planned');
-    expect(dry.action).toBe('dry_run');
+      sshExec: async () => { sshCalls += 1; return { code: 0, stdout: '', stderr: '' }; },
+    })).toMatchObject({ status: 'planned', action: 'dry_run' });
     expect(sshCalls).toBe(0);
 
-    const skipped = await provisionHost(host, {
+    // --ssh-user alone (no --ssh-key or --ssh-password) -> zero SSH calls
+    const noCred = await provisionHost(kvmHost, {
       apply: true,
       sshUser: 'root',
+      sshExec: async () => { sshCalls += 1; return { code: 0, stdout: '', stderr: '' }; },
+    });
+    expect(noCred).toMatchObject({ status: 'skipped', reason: 'missing_ssh_credentials' });
+    expect(noCred.nextStep).toContain('--ssh-key');
+    expect(sshCalls).toBe(0);
+
+    // Batch-discovered unknown SSH host -> zero SSH calls
+    expect(await provisionHost(unknownHost, {
+      apply: true,
+      explicitTarget: false,
+      sshUser: 'root',
+      sshKey: '/tmp/key',
+      sshExec: async () => { sshCalls += 1; return { code: 0, stdout: '', stderr: '' }; },
+    })).toMatchObject({ status: 'skipped', reason: 'unrecognized_host' });
+    expect(sshCalls).toBe(0);
+
+    // Pre-existing aikvm.json only OR active service only OR legacy enroll.json only -> skipped without --force
+    for (const extra of ['AIKVM=1', 'ACTIVE=active', 'LEGACY_ENROLL=1', 'IDENTITY=1', 'CRED=1', 'UNIT=1', 'BIN=1']) {
+      let calls = 0;
+      const base = ['ARCH=armv7l', 'BIN=0', 'UNIT=0', 'DEFAULT_UNIT=0', 'CRED=0', 'IDENTITY=0', 'AIKVM=0', 'LEGACY_ENROLL=0', 'STATE_EXISTS=1', 'ACTIVE=inactive'];
+      const line = base.map((l) => (l.startsWith(`${extra.split('=')[0]}=`) ? extra : l)).join('\n');
+      const res = await provisionHost(kvmHost, {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/key',
+        sshExec: async () => {
+          calls += 1;
+          return { code: 0, stdout: `${line}\n`, stderr: '' };
+        },
+      });
+      expect(res, extra).toMatchObject({ status: 'skipped', reason: 'already_provisioned' });
+      expect(calls).toBe(1);
+    }
+
+    // Explicit --ip unknown Linux host IS eligible to probe
+    const explicitUnknown = await provisionHost(unknownHost, {
+      apply: true,
+      explicitTarget: true,
+      sshUser: 'root',
+      sshKey: '/tmp/key',
       sshExec: async () => {
         sshCalls += 1;
-        return { code: 0, stdout: 'armv7l\nBIN=1\nUNIT=1\nCRED=1\nACTIVE=active\n', stderr: '' };
+        return { code: 0, stdout: 'ARCH=mips64\nBIN=0\nUNIT=0\nCRED=0\nACTIVE=inactive\n', stderr: '' };
       },
     });
-    expect(skipped).toMatchObject({ status: 'skipped', reason: 'already_provisioned', arch: 'armv7l' });
+    expect(explicitUnknown).toMatchObject({ status: 'skipped', reason: 'unsupported_arch:mips64' });
     expect(sshCalls).toBe(1);
-
-    const badArch = await provisionHost(host, {
-      apply: true,
-      sshUser: 'root',
-      sshExec: async () => ({ code: 0, stdout: 'mips64\nBIN=0\nUNIT=0\nCRED=0\nACTIVE=inactive\n', stderr: '' }),
-    });
-    expect(badArch).toMatchObject({ status: 'skipped', reason: 'unsupported_arch:mips64' });
   });
 
-  it('uploads matching arch binary with SHA-256 verification, writes aikvm.json/enroll/unit, cleans temp token, and redacts errors', async () => {
+  it('handles clean binary unbound status, synthetic embedded-trailer binary stripping, same-FS staging, and isolated --service-dir', async () => {
     const binDir = makeTempDir('aikvm-edge-bins-');
-    const fakeBin = Buffer.from('#!/bin/sh\necho imcodes-edge\n');
+    const cleanBin = Buffer.from('#!/bin/sh\necho clean-imcodes-edge\n');
+    const cleanSha = createHash('sha256').update(cleanBin).digest('hex');
+    writeFileSync(join(binDir, 'imcodes-edge-linux-armv7'), cleanBin);
+
+    // 1. Clean binary without enrollment -> status pending_binding, bindingStatus unbound, staged in /usr/local/bin (NOT /tmp).
+    const unboundCmds: string[] = [];
+    const unboundRes = await provisionHost(
+      { ip: '192.168.1.60', detectedBackend: 'onekvm', sshOpen: true, httpUrl: 'https://192.168.1.60:443' },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/id_ed25519',
+        edgeBinDir: binDir,
+        unitName: 'custom-kvm.service',
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          unboundCmds.push(remoteCommand);
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=1\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=1\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
+          }
+          if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${cleanSha}\n`, stderr: '' };
+          if (remoteCommand.includes('systemctl show')) {
+            return { code: 0, stdout: 'ActiveState=active\nMainPID=4242\nExecMainStartTimestampMonotonic=999\nCRED_OK=0\n', stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(unboundRes).toMatchObject({
+      status: 'pending_binding',
+      bindingStatus: 'unbound',
+      serviceActive: true,
+      serviceInstanceVerified: true,
+      reason: 'not_bound',
+    });
+    expect(unboundCmds.some((c) => c.includes('/usr/local/bin/.imcodes-edge-stage-'))).toBe(true);
+    expect(unboundCmds.some((c) => c.includes('/tmp/.imcodes-edge-'))).toBe(false);
+    // Pre-existing stateDir must NOT be chmod 0700'd.
+    expect(unboundCmds.some((c) => c.includes("chmod 0700 '/var/lib/imcodes-node'"))).toBe(false);
+
+    // 2. Synthetic binary with embedded IMCODESENROLLv1 trailer MUST run install with isolated --service-dir and verify trailer stripped.
+    const bundledBinDir = makeTempDir('aikvm-bundled-');
+    const embeddedSecret = 'tok_embedded_secret_value';
+    const bundledBin = makeSyntheticEnrolledBinary(cleanBin, {
+      serverUrl: 'https://app.im.codes',
+      enrollToken: embeddedSecret,
+      abiProfile: 'edge',
+    });
+    expect(hasEmbeddedEnrollmentTrailer(bundledBin)).toBe(true);
+    const bundledSha = createHash('sha256').update(bundledBin).digest('hex');
+    writeFileSync(join(bundledBinDir, 'imcodes-edge-linux-armv7'), bundledBin);
+
+    const bundledCmds: string[] = [];
+    const bundledRes = await provisionHost(
+      { ip: '192.168.1.61', detectedBackend: 'onekvm', sshOpen: true, httpUrl: 'https://192.168.1.61:443' },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/id_ed25519',
+        edgeBinDir: bundledBinDir,
+        unitName: 'custom-kvm.service',
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          bundledCmds.push(remoteCommand);
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=1\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
+          }
+          if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${bundledSha}\n`, stderr: '' };
+          if (remoteCommand.includes(' install ')) {
+            return { code: 0, stdout: JSON.stringify({ ok: true, binaryPath: '/usr/local/bin/imcodes-edge', servicePath: '/tmp/svc/edge-ctl.service', remoteDesktopInstalled: false }), stderr: '' };
+          }
+          if (remoteCommand.includes('TRAILER=')) return { code: 0, stdout: 'TRAILER=0\n', stderr: '' };
+          if (remoteCommand.includes('systemctl show')) {
+            return { code: 0, stdout: 'ActiveState=active\nMainPID=5151\nExecMainStartTimestampMonotonic=1234\nCRED_OK=1\n', stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(bundledRes).toMatchObject({
+      status: 'ok',
+      bindingStatus: 'bound',
+      embeddedEnrollment: true,
+      serviceInstanceVerified: true,
+      enrollmentCommitted: true,
+    });
+    expect(bundledCmds.some((c) => c.includes(' install ') && c.includes('--service-dir '))).toBe(true);
+    expect(bundledCmds.some((c) => c.includes('TRAILER='))).toBe(true);
+    // Secret never appears in any remote command line.
+    for (const c of bundledCmds) expect(c).not.toContain(embeddedSecret);
+
+    // 3. Old service stayed active with same MainPID/timestamp -> pending_verification (unverified), NOT ok.
+    const unchangedPid = await provisionHost(
+      { ip: '192.168.1.62', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        force: true,
+        sshUser: 'root',
+        sshKey: '/tmp/id_ed25519',
+        edgeBinDir: bundledBinDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=1\nUNIT=1\nDEFAULT_UNIT=1\nCRED=1\nIDENTITY=1\nAIKVM=1\nLEGACY_ENROLL=0\nSTATE_EXISTS=1\nACTIVE=active\nMainPID=777\nExecMainStartTimestampMonotonic=555\n',
+              stderr: '',
+            };
+          }
+          if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${bundledSha}\n`, stderr: '' };
+          if (remoteCommand.includes(' install ')) return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+          if (remoteCommand.includes('TRAILER=')) return { code: 0, stdout: 'TRAILER=0\n', stderr: '' };
+          if (remoteCommand.includes('systemctl show')) {
+            return { code: 0, stdout: 'ActiveState=active\nMainPID=777\nExecMainStartTimestampMonotonic=555\nCRED_OK=1\n', stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(unchangedPid).toMatchObject({
+      status: 'pending_verification',
+      bindingStatus: 'unverified',
+      serviceInstanceVerified: false,
+    });
+  });
+
+  it('rolls back bin/config/cred/identity/unit/service across enroll, write_unit, start_service, and reports rollback failure & enrollmentCommitted', async () => {
+    const binDir = makeTempDir('aikvm-rb-');
+    const fakeBin = Buffer.from('#!/bin/sh\necho rb\n');
     const sha256 = createHash('sha256').update(fakeBin).digest('hex');
     writeFileSync(join(binDir, 'imcodes-edge-linux-armv7'), fakeBin);
+    const secretToken = 'tok_rb_secret_987';
+    const sshPassword = 'pw_rb_secret_654';
 
-    const commands: Array<{ cmd: string; stdin?: string | Buffer }> = [];
-    const secretToken = 'tok_super_secret_enroll_value';
-    const sshPassword = 'pw_super_secret_value';
-
-    const ok = await provisionHost(
-      { ip: '192.168.1.60', detectedBackend: 'onekvm', sshOpen: true, httpUrl: 'https://192.168.1.60:443' },
+    // Failure after enrollment succeeded (write_unit fails) -> full rollback + enrollmentCommitted: true
+    const cmds: string[] = [];
+    const unitFail = await provisionHost(
+      { ip: '192.168.1.70', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
       {
         apply: true,
         force: true,
@@ -349,95 +635,96 @@ describe('aikvm-lan-provision safe SSH provisioning flow', () => {
         sshPassword,
         edgeBinDir: binDir,
         enrollmentPayload: { serverUrl: 'https://app.im.codes', enrollToken: secretToken, abiProfile: 'edge' },
-        sshExec: async ({ remoteCommand, stdin }: { remoteCommand: string; stdin?: string | Buffer }) => {
-          commands.push({ cmd: remoteCommand, stdin });
-          if (remoteCommand.startsWith('uname -m')) {
-            return { code: 0, stdout: 'armv7l\nBIN=1\nUNIT=0\nCRED=0\nACTIVE=inactive\n', stderr: '' };
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          cmds.push(remoteCommand);
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=1\nUNIT=1\nDEFAULT_UNIT=1\nCRED=1\nIDENTITY=1\nAIKVM=1\nLEGACY_ENROLL=0\nSTATE_EXISTS=1\nACTIVE=active\nMainPID=100\nExecMainStartTimestampMonotonic=200\n',
+              stderr: '',
+            };
           }
-          if (remoteCommand.includes('sha256sum')) {
-            return { code: 0, stdout: `${sha256}\n`, stderr: '' };
+          if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${sha256}\n`, stderr: '' };
+          if (remoteCommand.includes(' install ')) {
+            return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
           }
-          if (remoteCommand.includes('systemctl is-active')) {
-            return { code: 0, stdout: 'active\n', stderr: '' };
+          if (remoteCommand.includes('edge-ctl.service-') && remoteCommand.includes('chmod 0644')) {
+            return { code: 1, stdout: '', stderr: `unit write failed ${secretToken} ${sshPassword}` };
           }
           return { code: 0, stdout: '', stderr: '' };
         },
       },
     );
-
-    expect(ok).toMatchObject({
-      status: 'ok',
-      action: 'provisioned',
-      arch: 'armv7l',
-      rustTriple: 'armv7-unknown-linux-musleabihf',
-      sha256,
-      serviceActive: true,
+    expect(unitFail).toMatchObject({
+      status: 'failed',
+      reason: 'write_unit_failed',
+      enrollmentCommitted: true,
+      manualActionRequired: 'enrollment_may_have_been_redeemed_remotely',
+      rollbackStatus: 'ok',
     });
-    // Token never appears in any remote command line
-    for (const c of commands) {
-      expect(c.cmd).not.toContain(secretToken);
-      expect(c.cmd).not.toContain(sshPassword);
-    }
-    // Config, enroll temp cleanup, and canonical unit were written
-    expect(commands.some((c) => c.cmd.includes('aikvm.json') && typeof c.stdin === 'string' && c.stdin.includes('"driver": "onekvm"'))).toBe(true);
-    expect(commands.some((c) => c.cmd.includes('enroll.json') && c.cmd.startsWith('rm -f '))).toBe(true);
-    expect(commands.some((c) => c.cmd.includes('edge-ctl.service') && typeof c.stdin === 'string' && c.stdin.includes('ExecStart=/usr/local/bin/imcodes-edge --headless'))).toBe(true);
+    expect(unitFail.error).not.toContain(secretToken);
+    expect(unitFail.error).not.toContain(sshPassword);
+    const rbCmd = cmds.find((c) => c.includes('/bin') && c.includes('/aikvm.json') && c.includes('/credential.json') && c.includes('/public-identity.json') && c.includes('/unit') && c.includes('systemctl restart'));
+    expect(rbCmd).toBeDefined();
 
-    // SHA-256 mismatch aborts before touching destination binary and removes tmp upload
-    const mismatchCmds: string[] = [];
-    const mismatch = await provisionHost(
-      { ip: '192.168.1.61', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+    // Rollback failure itself is reported explicitly.
+    const rbFail = await provisionHost(
+      { ip: '192.168.1.71', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
       {
         apply: true,
         sshUser: 'root',
+        sshKey: '/tmp/k',
+        edgeBinDir: binDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
+          }
+          if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${sha256}\n`, stderr: '' };
+          if (remoteCommand.includes('systemctl daemon-reload') && remoteCommand.includes('systemctl restart')) {
+            return { code: 1, stdout: '', stderr: 'start boom' };
+          }
+          if (remoteCommand.includes('rm -f ') && remoteCommand.includes('systemctl disable')) {
+            return { code: 1, stdout: '', stderr: 'rollback boom' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(rbFail).toMatchObject({
+      status: 'failed',
+      reason: 'service_activate_failed',
+      rollbackStatus: 'failed',
+      rollbackError: 'rollback boom',
+    });
+
+    // SHA-256 mismatch aborts before mutating anything and cleans staged upload.
+    const mismatchCmds: string[] = [];
+    const mismatch = await provisionHost(
+      { ip: '192.168.1.72', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/k',
         edgeBinDir: binDir,
         sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
           mismatchCmds.push(remoteCommand);
-          if (remoteCommand.startsWith('uname -m')) {
-            return { code: 0, stdout: 'armv7l\nBIN=0\nUNIT=0\nCRED=0\nACTIVE=inactive\n', stderr: '' };
+          if (remoteCommand.includes('ARCH=')) {
+            return { code: 0, stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nCRED=0\nACTIVE=inactive\n', stderr: '' };
           }
-          if (remoteCommand.includes('sha256sum')) {
-            return { code: 0, stdout: `${'0'.repeat(64)}\n`, stderr: '' };
-          }
+          if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${'0'.repeat(64)}\n`, stderr: '' };
           return { code: 0, stdout: '', stderr: '' };
         },
       },
     );
     expect(mismatch).toMatchObject({ status: 'failed', reason: 'sha256_mismatch' });
-    expect(mismatchCmds.some((c) => c.startsWith('rm -f '))).toBe(true);
+    expect(mismatchCmds.some((c) => c.startsWith('rm -f ') && c.includes('.imcodes-edge-stage-'))).toBe(true);
     expect(mismatchCmds.some((c) => c.includes('mv -f ') && c.includes('/usr/local/bin/imcodes-edge'))).toBe(false);
 
-    // Secret redaction on enroll failure + rollback on fresh install
-    const failCmds: string[] = [];
-    const enrollFail = await provisionHost(
-      { ip: '192.168.1.62', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
-      {
-        apply: true,
-        sshUser: 'root',
-        sshPassword,
-        edgeBinDir: binDir,
-        enrollmentPayload: { serverUrl: 'https://app.im.codes', enrollToken: secretToken, abiProfile: 'edge' },
-        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
-          failCmds.push(remoteCommand);
-          if (remoteCommand.startsWith('uname -m')) {
-            return { code: 0, stdout: 'armv7l\nBIN=0\nUNIT=0\nCRED=0\nACTIVE=inactive\n', stderr: '' };
-          }
-          if (remoteCommand.includes('sha256sum')) {
-            return { code: 0, stdout: `${sha256}\n`, stderr: '' };
-          }
-          if (remoteCommand.includes(' install ')) {
-            return { code: 1, stdout: '', stderr: `failed with ${secretToken} and ${sshPassword}` };
-          }
-          return { code: 0, stdout: '', stderr: '' };
-        },
-      },
-    );
-    expect(enrollFail).toMatchObject({ status: 'failed', reason: 'enroll_failed' });
-    expect(enrollFail.error).not.toContain(secretToken);
-    expect(enrollFail.error).not.toContain(sshPassword);
-    expect(failCmds.some((c) => c === "rm -f '/usr/local/bin/imcodes-edge'")).toBe(true);
-
-    // SSH argv uses array args cleanly without raw password flags
+    // SSH argv uses array args cleanly without raw password flags.
     const sshArgs = buildSshArgs('192.168.1.60', {
       sshPort: 2222,
       sshUser: 'root',
