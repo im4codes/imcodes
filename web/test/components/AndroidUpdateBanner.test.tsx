@@ -294,7 +294,7 @@ describe('AndroidUpdateBanner', () => {
     win.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'android', isPluginAvailable: () => true };
     let isMetered = true;
     let installStatusListener: ((e: { sessionId: number; status: 'pending_user_action' | 'succeeded' | 'failed' | 'cancelled'; message?: string; requiresUserAction?: boolean }) => void) | null = null;
-    const confirmMock = vi.fn(async () => ({ launched: true }));
+    const confirmMock = vi.fn(async () => ({ status: 'confirmation_launched', method: 'package_installer' as const }));
     const installMock = vi.fn(async () => ({
       status: 'session_committed' as const,
       method: 'package_installer' as const,

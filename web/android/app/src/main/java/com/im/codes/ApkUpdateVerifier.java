@@ -16,6 +16,7 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Pure verification helpers for cached APK integrity, path containment,
@@ -32,6 +33,14 @@ final class ApkUpdateVerifier {
 
     private static final String EXPECTED_PATH_WITH_FCM = "/api/downloads/latest/android-with-fcm";
     private static final String EXPECTED_PATH_WITHOUT_FCM = "/api/downloads/latest/android-without-fcm";
+    private static final Pattern TRUSTED_CDN_APK_PATH = Pattern.compile(
+            "^/(?:master|dev)/android/imcodes-(?:with-fcm|without-fcm)-[^/]+\\.apk$",
+            Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern TRUSTED_SAME_ORIGIN_RELEASE_PATH = Pattern.compile(
+            "^/releases/(?:master|dev)/android/imcodes-(?:with-fcm|without-fcm)-[^/]+\\.apk$",
+            Pattern.CASE_INSENSITIVE
+    );
     private static final int HASH_BUFFER_BYTES = 32 * 1024;
 
     private ApkUpdateVerifier() {}
@@ -139,6 +148,7 @@ final class ApkUpdateVerifier {
     static HttpURLConnection openSafeHttpConnection(
             String initialUrl,
             String expectedFlavor,
+            String expectedServerOrigin,
             int maxRedirects,
             int connectTimeoutMs,
             int readTimeoutMs,
@@ -155,6 +165,9 @@ final class ApkUpdateVerifier {
             }
             if (!isUrlCompatibleWithFlavor(currentUrl, expectedFlavor)) {
                 throw new FlavorMismatchException("Download URL does not match installed flavor " + expectedFlavor);
+            }
+            if (!isTrustedDownloadHost(currentUrl, expectedServerOrigin, expectedFlavor)) {
+                throw new IOException("Untrusted APK download source");
             }
 
             URL url = new URL(currentUrl);
@@ -188,6 +201,9 @@ final class ApkUpdateVerifier {
                 }
                 if (!isUrlCompatibleWithFlavor(nextUrl, expectedFlavor)) {
                     throw new FlavorMismatchException("Redirect target does not match installed flavor " + expectedFlavor);
+                }
+                if (!isTrustedDownloadHost(nextUrl, expectedServerOrigin, expectedFlavor)) {
+                    throw new IOException("Untrusted APK redirect target");
                 }
                 currentUrl = nextUrl;
                 continue;
@@ -264,25 +280,73 @@ final class ApkUpdateVerifier {
         return VerificationResult.success();
     }
 
+    private static int effectivePort(URL url) {
+        int port = url.getPort();
+        if (port > 0) return port;
+        return "https".equalsIgnoreCase(url.getProtocol()) ? 443 : 80;
+    }
+
+    private static boolean hasValidSameOriginDownloadQuery(String rawQuery) {
+        if (rawQuery == null || rawQuery.isEmpty()) return true;
+        String[] pairs = rawQuery.split("&");
+        for (String pair : pairs) {
+            if (pair.isEmpty()) continue;
+            int eq = pair.indexOf('=');
+            String key = eq >= 0 ? pair.substring(0, eq) : pair;
+            String val = eq >= 0 ? pair.substring(eq + 1) : "";
+            if (!"channel".equals(key)) return false;
+            if (!"master".equals(val) && !"dev".equals(val)) return false;
+        }
+        return true;
+    }
+
     static boolean isTrustedDownloadHost(String rawUrl, String expectedServerOrigin) {
+        return isTrustedDownloadHost(rawUrl, expectedServerOrigin, null);
+    }
+
+    static boolean isTrustedDownloadHost(String rawUrl, String expectedServerOrigin, String expectedFlavor) {
         if (!isSafeDownloadUrl(rawUrl)) return false;
         try {
             URL parsed = new URL(rawUrl.trim());
+            String protocol = parsed.getProtocol() == null ? "" : parsed.getProtocol().trim().toLowerCase(Locale.US);
             String host = parsed.getHost() == null ? "" : parsed.getHost().trim().toLowerCase(Locale.US);
+            String path = parsed.getPath() == null ? "" : parsed.getPath();
             if (host.isEmpty()) return false;
-            boolean isHttps = "https".equalsIgnoreCase(parsed.getProtocol());
-            if ("dl.im.codes".equals(host)
-                    || host.endsWith(".r2.cloudflarestorage.com")
-                    || host.endsWith(".r2.dev")) {
-                return isHttps;
+            int port = effectivePort(parsed);
+
+            if (expectedFlavor != null && !isUrlCompatibleWithFlavor(rawUrl, expectedFlavor)) {
+                return false;
             }
+
+            // Explicit project CDN host: HTTPS on default port 443 and project APK artifact path only.
+            if ("dl.im.codes".equals(host)) {
+                return "https".equals(protocol)
+                        && port == 443
+                        && TRUSTED_CDN_APK_PATH.matcher(path).matches();
+            }
+
+            // Same-origin configured server download API / self-hosted release artifact only.
             if (expectedServerOrigin != null && !expectedServerOrigin.trim().isEmpty()) {
                 URL expectedUrl = new URL(expectedServerOrigin.trim());
+                String expectedProtocol = expectedUrl.getProtocol() == null
+                        ? ""
+                        : expectedUrl.getProtocol().trim().toLowerCase(Locale.US);
                 String expectedHost = expectedUrl.getHost() == null
                         ? ""
                         : expectedUrl.getHost().trim().toLowerCase(Locale.US);
-                if (!expectedHost.isEmpty() && expectedHost.equals(host)) {
-                    return isHttps || "127.0.0.1".equals(host) || "localhost".equals(host);
+                int expectedPort = effectivePort(expectedUrl);
+                if (!expectedHost.isEmpty()
+                        && expectedProtocol.equals(protocol)
+                        && expectedHost.equals(host)
+                        && expectedPort == port) {
+                    boolean schemeSafe = "https".equals(protocol)
+                            || ("http".equals(protocol) && ("127.0.0.1".equals(host) || "localhost".equals(host)));
+                    if (!schemeSafe) return false;
+                    String lowerPath = path.toLowerCase(Locale.US);
+                    if (EXPECTED_PATH_WITH_FCM.equals(lowerPath) || EXPECTED_PATH_WITHOUT_FCM.equals(lowerPath)) {
+                        return hasValidSameOriginDownloadQuery(parsed.getQuery());
+                    }
+                    return TRUSTED_SAME_ORIGIN_RELEASE_PATH.matcher(path).matches();
                 }
             }
             return false;

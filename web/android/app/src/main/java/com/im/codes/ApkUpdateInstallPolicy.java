@@ -67,6 +67,7 @@ final class ApkUpdateInstallPolicy {
     static final String INSTALL_STATE_PERMISSION_REQUIRED = "permission_required";
     static final String INSTALL_STATE_INSTALLING = "installing";
     static final String INSTALL_STATE_PENDING_USER_ACTION = "pending_user_action";
+    static final String INSTALL_STATE_FALLBACK_DEFERRED = "fallback_deferred";
     static final String INSTALL_STATE_CANCELLED = "cancelled";
     static final String INSTALL_STATE_FAILED = "failed";
 
@@ -88,6 +89,7 @@ final class ApkUpdateInstallPolicy {
         SUCCEEDED,
         CANCELLED_RETAIN_CACHE,
         FAILED_FALLBACK_ACTION_VIEW,
+        FAILED_FALLBACK_DEFERRED,
         FAILED_RETAIN_CACHE
     }
 
@@ -95,8 +97,12 @@ final class ApkUpdateInstallPolicy {
         NONE,
         COMPLETED_AND_CLEAN,
         RECOVER_DOWNLOADED,
+        RECOVER_INSTALLING,
         RECOVER_PENDING_USER_ACTION,
+        RECOVER_FALLBACK_DEFERRED,
         RECOVER_PERMISSION_REQUIRED,
+        RECOVER_CANCELLED,
+        RECOVER_FAILED,
         STALE_CLEAN
     }
 
@@ -107,6 +113,7 @@ final class ApkUpdateInstallPolicy {
         final String version;
         final long versionCode;
         final String installState;
+        final int sessionId;
 
         PersistedUpdateState(
                 String filePath,
@@ -114,7 +121,8 @@ final class ApkUpdateInstallPolicy {
                 long sizeBytes,
                 String version,
                 long versionCode,
-                String installState
+                String installState,
+                int sessionId
         ) {
             this.filePath = filePath;
             this.sha256 = sha256;
@@ -122,6 +130,7 @@ final class ApkUpdateInstallPolicy {
             this.version = version;
             this.versionCode = versionCode;
             this.installState = installState;
+            this.sessionId = sessionId;
         }
     }
 
@@ -181,6 +190,43 @@ final class ApkUpdateInstallPolicy {
                 : PendingActionHandling.DEFER_TO_FOREGROUND;
     }
 
+    static boolean isNetworkEligibleForAutoDownload(
+            boolean hasInternetCapability,
+            boolean isCellularTransport,
+            boolean isNotMeteredCapability,
+            boolean isActiveNetworkMetered
+    ) {
+        return hasInternetCapability
+                && !isCellularTransport
+                && isNotMeteredCapability
+                && !isActiveNetworkMetered;
+    }
+
+    static boolean isMatchingInstallCallback(
+            PersistedUpdateState saved,
+            int callbackSessionId,
+            String callbackSha256,
+            long callbackVersionCode,
+            String callbackFilePath
+    ) {
+        if (saved == null) {
+            return false;
+        }
+        if (saved.sessionId > 0 && callbackSessionId > 0 && saved.sessionId != callbackSessionId) {
+            return false;
+        }
+        if (callbackSha256 != null && saved.sha256 != null && !callbackSha256.equalsIgnoreCase(saved.sha256)) {
+            return false;
+        }
+        if (callbackVersionCode > 0L && saved.versionCode > 0L && callbackVersionCode != saved.versionCode) {
+            return false;
+        }
+        if (callbackFilePath != null && saved.filePath != null && !callbackFilePath.equals(saved.filePath)) {
+            return false;
+        }
+        return true;
+    }
+
     static StatusOutcome resolvePackageInstallerOutcome(
             int piStatus,
             boolean hasForegroundActivity,
@@ -201,7 +247,9 @@ final class ApkUpdateInstallPolicy {
                 && piStatus != PI_STATUS_FAILURE_CONFLICT
                 && piStatus != PI_STATUS_FAILURE_INCOMPATIBLE
                 && piStatus != PI_STATUS_FAILURE_STORAGE) {
-            return StatusOutcome.FAILED_FALLBACK_ACTION_VIEW;
+            return hasForegroundActivity
+                    ? StatusOutcome.FAILED_FALLBACK_ACTION_VIEW
+                    : StatusOutcome.FAILED_FALLBACK_DEFERRED;
         }
         return StatusOutcome.FAILED_RETAIN_CACHE;
     }
@@ -214,7 +262,8 @@ final class ApkUpdateInstallPolicy {
             long installedVersionCode,
             PersistedUpdateState saved,
             boolean cachedApkStillValid,
-            boolean canRequestPackageInstalls
+            boolean canRequestPackageInstalls,
+            boolean activeSystemSessionExists
     ) {
         if (saved == null || saved.versionCode <= 0L) {
             return RecoveryAction.NONE;
@@ -224,6 +273,18 @@ final class ApkUpdateInstallPolicy {
         }
         if (!cachedApkStillValid || saved.filePath == null || saved.filePath.trim().isEmpty()) {
             return RecoveryAction.STALE_CLEAN;
+        }
+        if (INSTALL_STATE_INSTALLING.equals(saved.installState)) {
+            return activeSystemSessionExists ? RecoveryAction.RECOVER_INSTALLING : RecoveryAction.RECOVER_FAILED;
+        }
+        if (INSTALL_STATE_CANCELLED.equals(saved.installState)) {
+            return RecoveryAction.RECOVER_CANCELLED;
+        }
+        if (INSTALL_STATE_FAILED.equals(saved.installState)) {
+            return RecoveryAction.RECOVER_FAILED;
+        }
+        if (INSTALL_STATE_FALLBACK_DEFERRED.equals(saved.installState)) {
+            return RecoveryAction.RECOVER_FALLBACK_DEFERRED;
         }
         if (INSTALL_STATE_PENDING_USER_ACTION.equals(saved.installState)) {
             return RecoveryAction.RECOVER_PENDING_USER_ACTION;

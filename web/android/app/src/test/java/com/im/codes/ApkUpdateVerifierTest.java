@@ -8,6 +8,7 @@ import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -159,6 +160,7 @@ public class ApkUpdateVerifierTest {
     public void openSafeHttpConnectionAllowsSameFlavorRedirectAndBlocksOppositeFlavorRedirectBeforeTransfer() throws Exception {
         AtomicInteger validTargetHits = new AtomicInteger(0);
         AtomicInteger wrongTargetHits = new AtomicInteger(0);
+        AtomicInteger redirectScenario = new AtomicInteger(0);
         ServerSocket server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
         Thread serverThread = new Thread(() -> {
             while (!server.isClosed()) {
@@ -176,9 +178,19 @@ public class ApkUpdateVerifierTest {
                     }
                     OutputStream out = client.getOutputStream();
                     if (target.startsWith("/api/downloads/latest/android-without-fcm")) {
-                        String loc = target.contains("swap=1")
-                                ? "/releases/master/android/imcodes-with-fcm-latest.apk"
-                                : "/releases/master/android/imcodes-without-fcm-latest.apk";
+                        int scenario = redirectScenario.get();
+                        final String loc;
+                        if (scenario == 1) {
+                            loc = "/releases/master/android/imcodes-with-fcm-latest.apk";
+                        } else if (scenario == 2) {
+                            loc = "https://other-tenant.r2.cloudflarestorage.com/app.apk";
+                        } else if (scenario == 3) {
+                            loc = "http://127.0.0.1:" + (server.getLocalPort() + 1) + "/api/downloads/latest/android-without-fcm";
+                        } else if (scenario == 4) {
+                            loc = "/evil/imcodes-without-fcm-latest.apk";
+                        } else {
+                            loc = "/releases/master/android/imcodes-without-fcm-latest.apk";
+                        }
                         byte[] resp = ("HTTP/1.1 302 Found\r\nLocation: " + loc + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                 .getBytes(StandardCharsets.US_ASCII);
                         out.write(resp);
@@ -214,6 +226,7 @@ public class ApkUpdateVerifierTest {
             HttpURLConnection okConn = ApkUpdateVerifier.openSafeHttpConnection(
                     base + "/api/downloads/latest/android-without-fcm",
                     ApkUpdateVerifier.FLAVOR_WITHOUT_FCM,
+                    base,
                     5,
                     5000,
                     5000,
@@ -238,6 +251,7 @@ public class ApkUpdateVerifierTest {
                 ApkUpdateVerifier.openSafeHttpConnection(
                         base + "/api/downloads/latest/android-with-fcm",
                         ApkUpdateVerifier.FLAVOR_WITHOUT_FCM,
+                        base,
                         5,
                         5000,
                         5000,
@@ -250,10 +264,12 @@ public class ApkUpdateVerifierTest {
             }
 
             // Negative case 2: redirect Location points to opposite flavor APK -> fails with 0 bytes fetched
+            redirectScenario.set(1);
             try {
                 ApkUpdateVerifier.openSafeHttpConnection(
-                        base + "/api/downloads/latest/android-without-fcm?swap=1",
+                        base + "/api/downloads/latest/android-without-fcm",
                         ApkUpdateVerifier.FLAVOR_WITHOUT_FCM,
+                        base,
                         5,
                         5000,
                         5000,
@@ -263,6 +279,26 @@ public class ApkUpdateVerifierTest {
                 fail("Expected FlavorMismatchException for redirect to opposite flavor APK");
             } catch (ApkUpdateVerifier.FlavorMismatchException expected) {
                 assertTrue(expected.getMessage().contains("withoutFcm"));
+            }
+
+            // Negative case 3: redirect Location to wildcard R2 tenant, wrong port, or untrusted same-origin path -> fails before connecting
+            for (int scenario : new int[] { 2, 3, 4 }) {
+                redirectScenario.set(scenario);
+                try {
+                    ApkUpdateVerifier.openSafeHttpConnection(
+                            base + "/api/downloads/latest/android-without-fcm",
+                            ApkUpdateVerifier.FLAVOR_WITHOUT_FCM,
+                            base,
+                            5,
+                            5000,
+                            5000,
+                            () -> false,
+                            conn -> {}
+                    );
+                    fail("Expected untrusted redirect rejection for scenario " + scenario);
+                } catch (IOException expected) {
+                    assertTrue(expected.getMessage().contains("Untrusted"));
+                }
             }
             assertEquals(0, wrongTargetHits.get());
         } finally {
@@ -295,9 +331,14 @@ public class ApkUpdateVerifierTest {
         assertFalse(emptySig.ok);
         assertEquals("signature_unavailable", emptySig.errorCode);
 
-        assertTrue(ApkUpdateVerifier.isTrustedDownloadHost("https://dl.im.codes/master/android/imcodes-with-fcm-latest.apk", "https://srv.imcodes.example"));
-        assertTrue(ApkUpdateVerifier.isTrustedDownloadHost("https://bucket.r2.cloudflarestorage.com/app.apk", "https://srv.imcodes.example"));
-        assertTrue(ApkUpdateVerifier.isTrustedDownloadHost("https://srv.imcodes.example/api/downloads/latest/android-with-fcm", "https://srv.imcodes.example"));
+        assertTrue(ApkUpdateVerifier.isTrustedDownloadHost("https://dl.im.codes/master/android/imcodes-with-fcm-latest.apk", "https://srv.imcodes.example", ApkUpdateVerifier.FLAVOR_WITH_FCM));
+        assertTrue(ApkUpdateVerifier.isTrustedDownloadHost("https://srv.imcodes.example/api/downloads/latest/android-with-fcm", "https://srv.imcodes.example", ApkUpdateVerifier.FLAVOR_WITH_FCM));
+        assertFalse(ApkUpdateVerifier.isTrustedDownloadHost("https://bucket.r2.cloudflarestorage.com/app.apk", "https://srv.imcodes.example"));
+        assertFalse(ApkUpdateVerifier.isTrustedDownloadHost("https://other.r2.dev/master/android/imcodes-with-fcm-latest.apk", "https://srv.imcodes.example"));
+        assertFalse(ApkUpdateVerifier.isTrustedDownloadHost("https://dl.im.codes:8443/master/android/imcodes-with-fcm-latest.apk", "https://srv.imcodes.example"));
+        assertFalse(ApkUpdateVerifier.isTrustedDownloadHost("https://srv.imcodes.example:8443/api/downloads/latest/android-with-fcm", "https://srv.imcodes.example"));
+        assertFalse(ApkUpdateVerifier.isTrustedDownloadHost("https://srv.imcodes.example/untrusted.apk", "https://srv.imcodes.example"));
+        assertFalse(ApkUpdateVerifier.isTrustedDownloadHost("https://srv.imcodes.example/api/downloads/latest/android-without-fcm", "https://srv.imcodes.example", ApkUpdateVerifier.FLAVOR_WITH_FCM));
         assertFalse(ApkUpdateVerifier.isTrustedDownloadHost("http://dl.im.codes/master/android/imcodes-with-fcm-latest.apk", "https://srv.imcodes.example"));
         assertFalse(ApkUpdateVerifier.isTrustedDownloadHost("https://evil.example/imcodes-with-fcm-latest.apk", "https://srv.imcodes.example"));
     }

@@ -14,6 +14,9 @@ import android.content.pm.ServiceInfo;
 import android.content.pm.Signature;
 import android.content.pm.SigningInfo;
 import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -69,6 +72,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
     private static final String PREF_VERSION = "version";
     private static final String PREF_VERSION_CODE = "version_code";
     private static final String PREF_INSTALL_STATE = "install_state";
+    private static final String PREF_SESSION_ID = "install_session_id";
 
     private static final String EVENT_PROGRESS = "apkDownloadProgress";
     private static final String EVENT_INSTALL_STATUS = "apkInstallStatusChanged";
@@ -78,6 +82,13 @@ public class AndroidApkUpdaterPlugin extends Plugin {
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final int BUFFER_BYTES = 32 * 1024;
     private static final long PROGRESS_EMIT_INTERVAL_MS = 150L;
+    private static final long NETWORK_RECHECK_INTERVAL_MS = 1_000L;
+
+    private static final class MeteredNetworkAbortException extends IOException {
+        MeteredNetworkAbortException(String message) {
+            super(message);
+        }
+    }
 
     private static volatile WeakReference<AndroidApkUpdaterPlugin> activeInstance = new WeakReference<>(null);
     private static volatile boolean hostInForeground = false;
@@ -135,7 +146,8 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         String[] installSources = readInstallSourcePackages(pm, packageName);
         boolean isPlayStoreManaged = ApkUpdateInstallPolicy.isPlayStoreInstaller(installSources[0], installSources[1]);
         boolean canInstall = canRequestPackageInstalls(context);
-        boolean isMetered = isActiveNetworkMetered(context);
+        boolean autoDownloadNetworkEligible = isNetworkEligibleForAutoDownload(context);
+        boolean isMetered = !autoDownloadNetworkEligible;
         boolean supportsUnprompted = ApkUpdateInstallPolicy.supportsUnpromptedPackageInstaller(Build.VERSION.SDK_INT)
                 && !isPlayStoreManaged;
 
@@ -149,6 +161,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         ret.put("installerPackageName", installSources[0]);
         ret.put("sdkInt", Build.VERSION.SDK_INT);
         ret.put("supportsUnpromptedUpdate", supportsUnprompted);
+        ret.put("isAutoDownloadNetworkEligible", autoDownloadNetworkEligible);
         ret.put("isMeteredConnection", isMetered);
         ret.put("isAppInForeground", hostInForeground);
 
@@ -177,9 +190,15 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         String expectedServerOrigin = call.getString("expectedServerOrigin");
         Long expectedSizeObj = readPositiveLong(call, "expectedSizeBytes");
         String version = call.getString("version", "update");
+        boolean automatic = Boolean.TRUE.equals(call.getBoolean("automatic", false));
+
+        if (automatic && !isNetworkEligibleForAutoDownload(context)) {
+            call.reject("Auto-download paused on cellular, metered, or unknown network", "metered_network");
+            return;
+        }
 
         if (rawUrl == null || !ApkUpdateVerifier.isSafeDownloadUrl(rawUrl)
-                || !ApkUpdateVerifier.isTrustedDownloadHost(rawUrl, expectedServerOrigin)) {
+                || !ApkUpdateVerifier.isTrustedDownloadHost(rawUrl, expectedServerOrigin, currentFlavor())) {
             call.reject("Invalid or untrusted APK download URL", "invalid_parameters");
             return;
         }
@@ -236,6 +255,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 expectedSha256,
                 expectedSizeBytes,
                 version,
+                automatic,
                 taskId,
                 cancelFlag
         ));
@@ -325,9 +345,10 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         );
 
         if (strategy == ApkUpdateInstallPolicy.InstallStrategy.PERMISSION_REQUIRED) {
-            updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_PERMISSION_REQUIRED);
+            updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_PERMISSION_REQUIRED, -1);
             boolean openSettingsOnMissing = Boolean.TRUE.equals(call.getBoolean("openSettingsOnMissing", false));
-            if (openSettingsOnMissing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            boolean settingsLaunched = false;
+            if (openSettingsOnMissing && hostInForeground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Intent settingsIntent = new Intent(
                         Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                         Uri.parse("package:" + context.getPackageName())
@@ -336,39 +357,70 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                     call.reject("Cannot open unknown app sources settings", "settings_unavailable");
                     return;
                 }
+                settingsLaunched = true;
             }
             JSObject ret = new JSObject();
             ret.put("status", "permission_required");
+            ret.put("launched", settingsLaunched);
             ret.put("requiresUserAction", true);
             call.resolve(ret);
             return;
         }
 
         if (strategy == ApkUpdateInstallPolicy.InstallStrategy.PACKAGE_INSTALLER_UNPROMPTED) {
-            try {
-                installWithPackageInstaller(context, canonicalTarget);
-                updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING);
+            ApkUpdateInstallPolicy.PersistedUpdateState existingSaved = readPersistedUpdateState(context);
+            if (existingSaved != null
+                    && existingSaved.sessionId > 0
+                    && ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING.equals(existingSaved.installState)
+                    && canonicalTarget.getPath().equals(existingSaved.filePath)
+                    && verifiedApkRecord != null
+                    && verifiedApkRecord.sha256.equalsIgnoreCase(existingSaved.sha256)
+                    && hasActivePackageInstallerSession(context, existingSaved.sessionId)) {
                 JSObject ret = new JSObject();
                 ret.put("status", "session_committed");
                 ret.put("method", "package_installer");
+                ret.put("sessionId", existingSaved.sessionId);
+                ret.put("requiresUserAction", false);
+                call.resolve(ret);
+                return;
+            }
+            try {
+                int sessionId = installWithPackageInstaller(context, canonicalTarget);
+                JSObject ret = new JSObject();
+                ret.put("status", "session_committed");
+                ret.put("method", "package_installer");
+                ret.put("sessionId", sessionId);
                 ret.put("requiresUserAction", false);
                 call.resolve(ret);
                 return;
             } catch (Exception ignored) {
+                updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_DOWNLOADED, -1);
                 // Fall back to ACTION_VIEW when PackageInstaller session setup or commit fails.
             }
         }
 
+        if (!hostInForeground) {
+            updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_FALLBACK_DEFERRED, -1);
+            JSObject ret = new JSObject();
+            ret.put("status", "deferred_to_foreground");
+            ret.put("method", "action_view");
+            ret.put("launched", false);
+            ret.put("requiresUserAction", true);
+            call.resolve(ret);
+            return;
+        }
+
         if (!launchActionViewInstaller(context, canonicalTarget)) {
-            updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_FAILED);
+            updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_FAILED, -1);
             call.reject("No package installer activity available", "installer_unavailable");
             return;
         }
 
-        updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION);
+        updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, -1);
         JSObject ret = new JSObject();
         ret.put("status", "installer_launched");
         ret.put("method", "action_view");
+        ret.put("launched", true);
         ret.put("requiresUserAction", true);
         call.resolve(ret);
     }
@@ -424,7 +476,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                         apkFile -> verifyApkArchive(context, apkFile)
                 );
                 if (check.ok && launchActionViewInstaller(context, targetFile.getCanonicalFile())) {
-                    updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION);
+                    updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, -1);
                     JSObject ret = new JSObject();
                     ret.put("status", "confirmation_launched");
                     ret.put("method", "action_view");
@@ -442,13 +494,30 @@ public class AndroidApkUpdaterPlugin extends Plugin {
     static void handlePackageInstallerStatusIntent(Context appContext, Intent statusIntent) {
         if (appContext == null || statusIntent == null) return;
 
+        int callbackSessionId = statusIntent.getIntExtra(
+                PackageInstaller.EXTRA_SESSION_ID,
+                statusIntent.getIntExtra(ApkUpdateInstallReceiver.EXTRA_SESSION_ID, -1)
+        );
         int piStatus = statusIntent.getIntExtra(
                 PackageInstaller.EXTRA_STATUS,
                 ApkUpdateInstallPolicy.PI_STATUS_FAILURE
         );
         String message = statusIntent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
         String filePath = statusIntent.getStringExtra(ApkUpdateInstallReceiver.EXTRA_FILE_PATH);
+        String callbackSha256 = statusIntent.getStringExtra(ApkUpdateInstallReceiver.EXTRA_SHA256);
+        long callbackVersionCode = statusIntent.getLongExtra(ApkUpdateInstallReceiver.EXTRA_VERSION_CODE, 0L);
         Intent confirmIntent = readExtraIntent(statusIntent);
+
+        ApkUpdateInstallPolicy.PersistedUpdateState saved = readPersistedUpdateState(appContext);
+        if (!ApkUpdateInstallPolicy.isMatchingInstallCallback(
+                saved,
+                callbackSessionId,
+                callbackSha256,
+                callbackVersionCode,
+                filePath
+        )) {
+            return;
+        }
 
         ApkUpdateInstallPolicy.StatusOutcome outcome = ApkUpdateInstallPolicy.resolvePackageInstallerOutcome(
                 piStatus,
@@ -463,22 +532,22 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 if (confirmIntent != null && plugin != null && plugin.launchIntentOnActivity(confirmIntent)) {
                     pendingConfirmationIntent = null;
                     pendingConfirmationFilePath = filePath;
-                    updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION);
-                    emitInstallStatusEvent(plugin, "pending_user_action", true, message, filePath, false);
+                    updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, callbackSessionId);
+                    emitInstallStatusEvent(plugin, "pending_user_action", true, message, filePath, false, callbackSessionId);
                     return;
                 }
                 pendingConfirmationIntent = confirmIntent;
                 pendingConfirmationFilePath = filePath;
-                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION);
-                emitInstallStatusEvent(plugin, "pending_user_action", false, message, filePath, false);
+                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, callbackSessionId);
+                emitInstallStatusEvent(plugin, "pending_user_action", false, message, filePath, false, callbackSessionId);
                 return;
 
             case PENDING_USER_ACTION_DEFERRED:
                 // Never call startActivity from backgrounded broadcast (Android 14+ BAL restriction).
                 pendingConfirmationIntent = confirmIntent;
                 pendingConfirmationFilePath = filePath;
-                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION);
-                emitInstallStatusEvent(plugin, "pending_user_action", false, message, filePath, false);
+                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, callbackSessionId);
+                emitInstallStatusEvent(plugin, "pending_user_action", false, message, filePath, false, callbackSessionId);
                 return;
 
             case SUCCEEDED:
@@ -488,14 +557,14 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 if (filePath != null) {
                     ApkUpdateVerifier.deleteQuietly(new File(filePath));
                 }
-                emitInstallStatusEvent(plugin, "succeeded", false, null, null, false);
+                emitInstallStatusEvent(plugin, "succeeded", false, null, null, false, callbackSessionId);
                 return;
 
             case CANCELLED_RETAIN_CACHE:
                 pendingConfirmationIntent = null;
                 pendingConfirmationFilePath = filePath;
-                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_CANCELLED);
-                emitInstallStatusEvent(plugin, "cancelled", false, message, filePath, false);
+                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_CANCELLED, -1);
+                emitInstallStatusEvent(plugin, "cancelled", false, message, filePath, false, callbackSessionId);
                 return;
 
             case FAILED_FALLBACK_ACTION_VIEW:
@@ -503,20 +572,27 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 pendingConfirmationFilePath = filePath;
                 if (hostInForeground && plugin != null && filePath != null
                         && plugin.launchVerifiedActionViewFallback(appContext, new File(filePath))) {
-                    updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION);
-                    emitInstallStatusEvent(plugin, "fallback_action_view", true, message, filePath, false);
+                    updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION, -1);
+                    emitInstallStatusEvent(plugin, "fallback_action_view", true, message, filePath, false, callbackSessionId);
                     return;
                 }
-                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_FAILED);
-                emitInstallStatusEvent(plugin, "failed", false, message, filePath, true);
+                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_FALLBACK_DEFERRED, -1);
+                emitInstallStatusEvent(plugin, "fallback_deferred", false, message, filePath, true, callbackSessionId);
+                return;
+
+            case FAILED_FALLBACK_DEFERRED:
+                pendingConfirmationIntent = null;
+                pendingConfirmationFilePath = filePath;
+                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_FALLBACK_DEFERRED, -1);
+                emitInstallStatusEvent(plugin, "fallback_deferred", false, message, filePath, true, callbackSessionId);
                 return;
 
             case FAILED_RETAIN_CACHE:
             default:
                 pendingConfirmationIntent = null;
                 pendingConfirmationFilePath = filePath;
-                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_FAILED);
-                emitInstallStatusEvent(plugin, "failed", false, message, filePath, false);
+                updatePersistedInstallState(appContext, ApkUpdateInstallPolicy.INSTALL_STATE_FAILED, -1);
+                emitInstallStatusEvent(plugin, "failed", false, message, filePath, false, callbackSessionId);
         }
     }
 
@@ -552,6 +628,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             String expectedSha256,
             long expectedSizeBytes,
             String version,
+            boolean automatic,
             long taskId,
             AtomicBoolean cancelFlag
     ) {
@@ -560,6 +637,10 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         try {
             if (isCancelledOrSuperseded(taskId, cancelFlag)) {
                 call.reject("APK download cancelled", "cancelled");
+                return;
+            }
+            if (automatic && !isNetworkEligibleForAutoDownload(context)) {
+                call.reject("Auto-download paused on cellular, metered, or unknown network", "metered_network");
                 return;
             }
 
@@ -583,7 +664,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                         return;
                     }
                     verifiedApkRecord = new ApkUpdateVerifier.VerifiedApkRecord(canonicalPath, expectedSha256, expectedSizeBytes);
-                    persistUpdateState(context, canonicalPath, expectedSha256, expectedSizeBytes, version, archiveVersionCode, ApkUpdateInstallPolicy.INSTALL_STATE_DOWNLOADED);
+                    persistUpdateState(context, canonicalPath, expectedSha256, expectedSizeBytes, version, archiveVersionCode, ApkUpdateInstallPolicy.INSTALL_STATE_DOWNLOADED, -1);
                 }
                 emitProgress(expectedSizeBytes, expectedSizeBytes, 100);
                 JSObject cachedRet = new JSObject();
@@ -594,7 +675,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 return;
             }
 
-            conn = openWithRedirects(rawUrl, expectedServerOrigin, taskId, cancelFlag);
+            conn = openWithRedirects(context, rawUrl, expectedServerOrigin, automatic, taskId, cancelFlag);
             if (isCancelledOrSuperseded(taskId, cancelFlag)) {
                 call.reject("APK download cancelled", "cancelled");
                 return;
@@ -617,6 +698,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             byte[] buffer = new byte[BUFFER_BYTES];
             long loadedBytes = 0L;
             long lastEmitAt = 0L;
+            long lastNetworkCheckAt = System.currentTimeMillis();
             int lastPercent = -1;
 
             try (InputStream in = new BufferedInputStream(conn.getInputStream());
@@ -627,6 +709,14 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                         call.reject("APK download cancelled", "cancelled");
                         return;
                     }
+                    long now = System.currentTimeMillis();
+                    if (automatic && now - lastNetworkCheckAt >= NETWORK_RECHECK_INTERVAL_MS) {
+                        lastNetworkCheckAt = now;
+                        if (!isNetworkEligibleForAutoDownload(context)) {
+                            call.reject("Auto-download paused on cellular, metered, or unknown network", "metered_network");
+                            return;
+                        }
+                    }
                     loadedBytes += read;
                     if (loadedBytes > expectedSizeBytes) {
                         call.reject("Downloaded APK exceeds expected size", "size_mismatch");
@@ -635,7 +725,6 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                     digest.update(buffer, 0, read);
                     out.write(buffer, 0, read);
 
-                    long now = System.currentTimeMillis();
                     int percent = totalBytes > 0L
                             ? (int) Math.min(100L, (loadedBytes * 100L) / totalBytes)
                             : 0;
@@ -689,7 +778,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                     return;
                 }
                 verifiedApkRecord = new ApkUpdateVerifier.VerifiedApkRecord(canonicalPath, actualSha256, loadedBytes);
-                persistUpdateState(context, canonicalPath, actualSha256, loadedBytes, version, archiveVersionCode, ApkUpdateInstallPolicy.INSTALL_STATE_DOWNLOADED);
+                persistUpdateState(context, canonicalPath, actualSha256, loadedBytes, version, archiveVersionCode, ApkUpdateInstallPolicy.INSTALL_STATE_DOWNLOADED, -1);
             }
 
             emitProgress(expectedSizeBytes, expectedSizeBytes, 100);
@@ -701,6 +790,9 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         } catch (ApkUpdateVerifier.FlavorMismatchException e) {
             ApkUpdateVerifier.deleteQuietly(finalFile);
             call.reject(e.getMessage(), "flavor_mismatch", e);
+        } catch (MeteredNetworkAbortException e) {
+            ApkUpdateVerifier.deleteQuietly(finalFile);
+            call.reject(e.getMessage(), "metered_network", e);
         } catch (Exception e) {
             ApkUpdateVerifier.deleteQuietly(finalFile);
             if (isCancelledOrSuperseded(taskId, cancelFlag)) {
@@ -723,7 +815,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         }
     }
 
-    private void installWithPackageInstaller(Context context, File canonicalTarget) throws Exception {
+    private int installWithPackageInstaller(Context context, File canonicalTarget) throws Exception {
         PackageManager pm = context.getPackageManager();
         PackageInstaller packageInstaller = pm.getPackageInstaller();
         PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
@@ -737,6 +829,25 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         int sessionId = packageInstaller.createSession(params);
         PackageInstaller.Session session = null;
         try {
+            long archiveVersionCode = readArchiveVersionCode(context, canonicalTarget);
+            ApkUpdateVerifier.VerifiedApkRecord record = verifiedApkRecord;
+            if (record != null) {
+                ApkUpdateInstallPolicy.PersistedUpdateState existing = readPersistedUpdateState(context);
+                String savedVersion = existing != null && existing.version != null ? existing.version : "update";
+                persistUpdateState(
+                        context,
+                        canonicalTarget.getPath(),
+                        record.sha256,
+                        record.sizeBytes,
+                        savedVersion,
+                        archiveVersionCode,
+                        ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING,
+                        sessionId
+                );
+            } else {
+                updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING, sessionId);
+            }
+
             session = packageInstaller.openSession(sessionId);
             long size = canonicalTarget.length();
             try (InputStream in = new BufferedInputStream(new FileInputStream(canonicalTarget));
@@ -752,11 +863,11 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             // Explicit BroadcastReceiver Intent + FLAG_MUTABLE satisfies API 34+ & API 35/36 statusReceiver rules.
             Intent statusIntent = new Intent(context, ApkUpdateInstallReceiver.class);
             statusIntent.setAction(ApkUpdateInstallReceiver.ACTION_INSTALL_STATUS);
+            statusIntent.putExtra(ApkUpdateInstallReceiver.EXTRA_SESSION_ID, sessionId);
             statusIntent.putExtra(ApkUpdateInstallReceiver.EXTRA_FILE_PATH, canonicalTarget.getPath());
-            if (verifiedApkRecord != null) {
-                statusIntent.putExtra(ApkUpdateInstallReceiver.EXTRA_SHA256, verifiedApkRecord.sha256);
+            if (record != null) {
+                statusIntent.putExtra(ApkUpdateInstallReceiver.EXTRA_SHA256, record.sha256);
             }
-            long archiveVersionCode = readArchiveVersionCode(context, canonicalTarget);
             if (archiveVersionCode > 0L) {
                 statusIntent.putExtra(ApkUpdateInstallReceiver.EXTRA_VERSION_CODE, archiveVersionCode);
             }
@@ -768,7 +879,9 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                     ApkUpdateInstallPolicy.resolveStatusPendingIntentFlags(Build.VERSION.SDK_INT)
             );
             session.commit(statusPendingIntent.getIntentSender());
+            return sessionId;
         } catch (Throwable t) {
+            updatePersistedInstallState(context, ApkUpdateInstallPolicy.INSTALL_STATE_DOWNLOADED, -1);
             if (session != null) {
                 try {
                     session.abandon();
@@ -959,20 +1072,27 @@ public class AndroidApkUpdaterPlugin extends Plugin {
     }
 
     private HttpURLConnection openWithRedirects(
+            Context context,
             String initialUrl,
             String expectedServerOrigin,
+            boolean automatic,
             long taskId,
             AtomicBoolean cancelFlag
     ) throws IOException {
         return ApkUpdateVerifier.openSafeHttpConnection(
                 initialUrl,
                 currentFlavor(),
+                expectedServerOrigin,
                 MAX_REDIRECTS,
                 CONNECT_TIMEOUT_MS,
                 READ_TIMEOUT_MS,
                 () -> isCancelledOrSuperseded(taskId, cancelFlag),
                 conn -> {
-                    if (!ApkUpdateVerifier.isTrustedDownloadHost(conn.getURL().toString(), expectedServerOrigin)) {
+                    if (automatic && !isNetworkEligibleForAutoDownload(context)) {
+                        conn.disconnect();
+                        throw new MeteredNetworkAbortException("Auto-download paused on cellular, metered, or unknown network");
+                    }
+                    if (!ApkUpdateVerifier.isTrustedDownloadHost(conn.getURL().toString(), expectedServerOrigin, currentFlavor())) {
                         conn.disconnect();
                         throw new IOException("Untrusted APK redirect host");
                     }
@@ -1001,13 +1121,17 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             boolean launched,
             String message,
             String filePath,
-            boolean fallbackRecommended
+            boolean fallbackRecommended,
+            int sessionId
     ) {
         if (plugin == null) return;
         JSObject data = new JSObject();
         data.put("status", status);
         data.put("launched", launched);
         data.put("fallbackRecommended", fallbackRecommended);
+        if (sessionId > 0) {
+            data.put("sessionId", sessionId);
+        }
         if (message != null && !message.trim().isEmpty()) {
             data.put("message", message.trim());
         }
@@ -1048,13 +1172,16 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             fileValid = false;
         }
 
+        boolean activeSession = hasActivePackageInstallerSession(context, saved.sessionId);
         ApkUpdateInstallPolicy.RecoveryAction action = ApkUpdateInstallPolicy.reconcileRecoveredState(
                 installedVersionCode,
                 saved,
                 fileValid,
-                canInstall
+                canInstall,
+                activeSession
         );
 
+        final String recoveredState;
         switch (action) {
             case COMPLETED_AND_CLEAN:
             case STALE_CLEAN:
@@ -1067,29 +1194,51 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 }
                 return null;
 
+            case RECOVER_INSTALLING:
+                recoveredState = ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING;
+                break;
+
             case RECOVER_PENDING_USER_ACTION:
+                recoveredState = ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION;
+                break;
+
+            case RECOVER_FALLBACK_DEFERRED:
+                recoveredState = ApkUpdateInstallPolicy.INSTALL_STATE_FALLBACK_DEFERRED;
+                break;
+
             case RECOVER_PERMISSION_REQUIRED:
-            case RECOVER_DOWNLOADED: {
-                String recoveredState = action == ApkUpdateInstallPolicy.RecoveryAction.RECOVER_PENDING_USER_ACTION
-                        ? ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION
-                        : (action == ApkUpdateInstallPolicy.RecoveryAction.RECOVER_PERMISSION_REQUIRED
-                                ? ApkUpdateInstallPolicy.INSTALL_STATE_PERMISSION_REQUIRED
-                                : ApkUpdateInstallPolicy.INSTALL_STATE_DOWNLOADED);
-                JSObject obj = new JSObject();
-                obj.put("filePath", verifiedApkRecord != null ? verifiedApkRecord.canonicalPath : saved.filePath);
-                obj.put("sha256", saved.sha256);
-                obj.put("sizeBytes", saved.sizeBytes);
-                obj.put("version", saved.version);
-                obj.put("versionCode", saved.versionCode);
-                obj.put("installState", recoveredState);
-                obj.put("hasPendingConfirmationIntent", pendingConfirmationIntent != null);
-                return obj;
-            }
+                recoveredState = ApkUpdateInstallPolicy.INSTALL_STATE_PERMISSION_REQUIRED;
+                break;
+
+            case RECOVER_CANCELLED:
+                recoveredState = ApkUpdateInstallPolicy.INSTALL_STATE_CANCELLED;
+                break;
+
+            case RECOVER_FAILED:
+                recoveredState = ApkUpdateInstallPolicy.INSTALL_STATE_FAILED;
+                break;
+
+            case RECOVER_DOWNLOADED:
+                recoveredState = ApkUpdateInstallPolicy.INSTALL_STATE_DOWNLOADED;
+                break;
 
             case NONE:
             default:
                 return null;
         }
+
+        JSObject obj = new JSObject();
+        obj.put("filePath", verifiedApkRecord != null ? verifiedApkRecord.canonicalPath : saved.filePath);
+        obj.put("sha256", saved.sha256);
+        obj.put("sizeBytes", saved.sizeBytes);
+        obj.put("version", saved.version);
+        obj.put("versionCode", saved.versionCode);
+        obj.put("installState", recoveredState);
+        if (saved.sessionId > 0) {
+            obj.put("sessionId", saved.sessionId);
+        }
+        obj.put("hasPendingConfirmationIntent", pendingConfirmationIntent != null);
+        return obj;
     }
 
     private void restoreVerifiedRecordFromPrefs(Context context, File targetFile) {
@@ -1112,7 +1261,8 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             long sizeBytes,
             String version,
             long versionCode,
-            String installState
+            String installState,
+            int sessionId
     ) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         prefs.edit()
@@ -1122,13 +1272,20 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 .putString(PREF_VERSION, version)
                 .putLong(PREF_VERSION_CODE, versionCode)
                 .putString(PREF_INSTALL_STATE, installState)
+                .putInt(PREF_SESSION_ID, sessionId)
                 .apply();
     }
 
-    private static void updatePersistedInstallState(Context context, String installState) {
+    private static void updatePersistedInstallState(Context context, String installState, int sessionId) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         if (!prefs.contains(PREF_FILE_PATH)) return;
-        prefs.edit().putString(PREF_INSTALL_STATE, installState).apply();
+        SharedPreferences.Editor editor = prefs.edit().putString(PREF_INSTALL_STATE, installState);
+        if (sessionId > 0) {
+            editor.putInt(PREF_SESSION_ID, sessionId);
+        } else {
+            editor.remove(PREF_SESSION_ID);
+        }
+        editor.apply();
     }
 
     private static ApkUpdateInstallPolicy.PersistedUpdateState readPersistedUpdateState(Context context) {
@@ -1139,6 +1296,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         String version = prefs.getString(PREF_VERSION, null);
         long versionCode = prefs.getLong(PREF_VERSION_CODE, 0L);
         String installState = prefs.getString(PREF_INSTALL_STATE, ApkUpdateInstallPolicy.INSTALL_STATE_NONE);
+        int sessionId = prefs.getInt(PREF_SESSION_ID, -1);
         if (filePath == null || sha256 == null || sizeBytes <= 0L || versionCode <= 0L) {
             return null;
         }
@@ -1148,7 +1306,8 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 sizeBytes,
                 version,
                 versionCode,
-                installState
+                installState,
+                sessionId
         );
     }
 
@@ -1178,10 +1337,54 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         return ApkUpdateInstallPolicy.isPlayStoreInstaller(sources[0], sources[1]);
     }
 
-    private static boolean isActiveNetworkMetered(Context context) {
+    private static boolean hasActivePackageInstallerSession(Context context, int sessionId) {
+        if (sessionId <= 0) return false;
+        try {
+            PackageInstaller installer = context.getPackageManager().getPackageInstaller();
+            return installer.getSessionInfo(sessionId) != null;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean isNetworkEligibleForAutoDownload(Context context) {
         try {
             ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-            return cm != null && cm.isActiveNetworkMetered();
+            if (cm == null) {
+                return false;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network activeNetwork = cm.getActiveNetwork();
+                if (activeNetwork == null) {
+                    return false;
+                }
+                NetworkCapabilities caps = cm.getNetworkCapabilities(activeNetwork);
+                if (caps == null) {
+                    return false;
+                }
+                boolean hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                boolean isCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+                boolean isNotMetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+                boolean cmMetered = cm.isActiveNetworkMetered();
+                return ApkUpdateInstallPolicy.isNetworkEligibleForAutoDownload(
+                        hasInternet,
+                        isCellular,
+                        isNotMetered,
+                        cmMetered
+                );
+            }
+            NetworkInfo activeInfo = cm.getActiveNetworkInfo();
+            if (activeInfo == null || !activeInfo.isConnected()) {
+                return false;
+            }
+            boolean isCellular = activeInfo.getType() == ConnectivityManager.TYPE_MOBILE;
+            return ApkUpdateInstallPolicy.isNetworkEligibleForAutoDownload(
+                    true,
+                    isCellular,
+                    !cm.isActiveNetworkMetered(),
+                    cm.isActiveNetworkMetered()
+            );
         } catch (Exception ignored) {
             return false;
         }
@@ -1225,7 +1428,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 }
             });
             return true;
-        } catch (ActivityNotFoundException | SecurityException | RuntimeException e) {
+        } catch (RuntimeException e) {
             return false;
         }
     }

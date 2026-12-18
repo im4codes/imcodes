@@ -110,8 +110,57 @@ public class ApkUpdateInstallPolicyTest {
         assertEquals(ApkUpdateInstallPolicy.StatusOutcome.FAILED_FALLBACK_ACTION_VIEW, fallbackOutcome);
         assertTrue(ApkUpdateInstallPolicy.shouldRetainVerifiedApkAfterOutcome(fallbackOutcome));
 
+        // Background PackageInstaller failure with ACTION_VIEW allowed defers fallback safely to foreground
+        ApkUpdateInstallPolicy.StatusOutcome bgFallbackOutcome = ApkUpdateInstallPolicy.resolvePackageInstallerOutcome(
+                ApkUpdateInstallPolicy.PI_STATUS_FAILURE,
+                false,
+                true
+        );
+        assertEquals(ApkUpdateInstallPolicy.StatusOutcome.FAILED_FALLBACK_DEFERRED, bgFallbackOutcome);
+        assertTrue(ApkUpdateInstallPolicy.shouldRetainVerifiedApkAfterOutcome(bgFallbackOutcome));
+
         assertFalse(ApkUpdateInstallPolicy.shouldRetainVerifiedApkAfterOutcome(
                 ApkUpdateInstallPolicy.StatusOutcome.SUCCEEDED
+        ));
+    }
+
+    @Test
+    public void networkEligibilityRejectsUnmeteredCellularMeteredWifiAndUnknownNetworks() {
+        assertTrue(ApkUpdateInstallPolicy.isNetworkEligibleForAutoDownload(true, false, true, false));
+        // Unmetered cellular MUST still be blocked from auto-downloading
+        assertFalse(ApkUpdateInstallPolicy.isNetworkEligibleForAutoDownload(true, true, true, false));
+        // Metered Wi-Fi or missing NOT_METERED capability MUST be blocked
+        assertFalse(ApkUpdateInstallPolicy.isNetworkEligibleForAutoDownload(true, false, false, false));
+        assertFalse(ApkUpdateInstallPolicy.isNetworkEligibleForAutoDownload(true, false, true, true));
+        // Unknown / no internet MUST fail closed
+        assertFalse(ApkUpdateInstallPolicy.isNetworkEligibleForAutoDownload(false, false, true, false));
+    }
+
+    @Test
+    public void staleInstallCallbacksAreRejectedAcrossSessionIdsAndVersions() {
+        ApkUpdateInstallPolicy.PersistedUpdateState activeV5 = new ApkUpdateInstallPolicy.PersistedUpdateState(
+                "/cache/apk-updates/imcodes-1.5.apk",
+                "a".repeat(64),
+                12345L,
+                "1.5",
+                5L,
+                ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING,
+                202
+        );
+        assertTrue(ApkUpdateInstallPolicy.isMatchingInstallCallback(
+                activeV5, 202, "a".repeat(64), 5L, "/cache/apk-updates/imcodes-1.5.apk"
+        ));
+        assertFalse(ApkUpdateInstallPolicy.isMatchingInstallCallback(
+                activeV5, 199, "a".repeat(64), 5L, "/cache/apk-updates/imcodes-1.5.apk"
+        ));
+        assertFalse(ApkUpdateInstallPolicy.isMatchingInstallCallback(
+                activeV5, 202, "b".repeat(64), 5L, "/cache/apk-updates/imcodes-1.5.apk"
+        ));
+        assertFalse(ApkUpdateInstallPolicy.isMatchingInstallCallback(
+                activeV5, 202, "a".repeat(64), 4L, "/cache/apk-updates/imcodes-1.5.apk"
+        ));
+        assertFalse(ApkUpdateInstallPolicy.isMatchingInstallCallback(
+                null, 202, "a".repeat(64), 5L, "/cache/apk-updates/imcodes-1.5.apk"
         ));
     }
 
@@ -123,11 +172,60 @@ public class ApkUpdateInstallPolicyTest {
                 12345L,
                 "1.5",
                 5L,
-                ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION
+                ApkUpdateInstallPolicy.INSTALL_STATE_PENDING_USER_ACTION,
+                101
         );
         assertEquals(
                 ApkUpdateInstallPolicy.RecoveryAction.RECOVER_PENDING_USER_ACTION,
-                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, pendingV5, true, true)
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, pendingV5, true, true, false)
+        );
+
+        ApkUpdateInstallPolicy.PersistedUpdateState installingV5 = new ApkUpdateInstallPolicy.PersistedUpdateState(
+                "/cache/apk-updates/imcodes-1.5.apk",
+                "a".repeat(64),
+                12345L,
+                "1.5",
+                5L,
+                ApkUpdateInstallPolicy.INSTALL_STATE_INSTALLING,
+                102
+        );
+        // Active PackageInstaller session prevents duplicate session creation on restart
+        assertEquals(
+                ApkUpdateInstallPolicy.RecoveryAction.RECOVER_INSTALLING,
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, installingV5, true, true, true)
+        );
+        // Vanished session degrades to manual retry without auto-re-submit loop
+        assertEquals(
+                ApkUpdateInstallPolicy.RecoveryAction.RECOVER_FAILED,
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, installingV5, true, true, false)
+        );
+
+        ApkUpdateInstallPolicy.PersistedUpdateState cancelledV5 = new ApkUpdateInstallPolicy.PersistedUpdateState(
+                "/cache/apk-updates/imcodes-1.5.apk",
+                "a".repeat(64),
+                12345L,
+                "1.5",
+                5L,
+                ApkUpdateInstallPolicy.INSTALL_STATE_CANCELLED,
+                -1
+        );
+        assertEquals(
+                ApkUpdateInstallPolicy.RecoveryAction.RECOVER_CANCELLED,
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, cancelledV5, true, true, false)
+        );
+
+        ApkUpdateInstallPolicy.PersistedUpdateState deferredV5 = new ApkUpdateInstallPolicy.PersistedUpdateState(
+                "/cache/apk-updates/imcodes-1.5.apk",
+                "a".repeat(64),
+                12345L,
+                "1.5",
+                5L,
+                ApkUpdateInstallPolicy.INSTALL_STATE_FALLBACK_DEFERRED,
+                -1
+        );
+        assertEquals(
+                ApkUpdateInstallPolicy.RecoveryAction.RECOVER_FALLBACK_DEFERRED,
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, deferredV5, true, true, false)
         );
 
         ApkUpdateInstallPolicy.PersistedUpdateState failedV5 = new ApkUpdateInstallPolicy.PersistedUpdateState(
@@ -136,23 +234,24 @@ public class ApkUpdateInstallPolicyTest {
                 12345L,
                 "1.5",
                 5L,
-                ApkUpdateInstallPolicy.INSTALL_STATE_FAILED
+                ApkUpdateInstallPolicy.INSTALL_STATE_FAILED,
+                -1
         );
         assertEquals(
-                ApkUpdateInstallPolicy.RecoveryAction.RECOVER_DOWNLOADED,
-                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, failedV5, true, true)
+                ApkUpdateInstallPolicy.RecoveryAction.RECOVER_FAILED,
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, failedV5, true, true, false)
         );
 
         // If process was terminated during PackageInstaller replacement and app restarted at versionCode 5 -> completed!
         assertEquals(
                 ApkUpdateInstallPolicy.RecoveryAction.COMPLETED_AND_CLEAN,
-                ApkUpdateInstallPolicy.reconcileRecoveredState(5L, failedV5, true, true)
+                ApkUpdateInstallPolicy.reconcileRecoveredState(5L, failedV5, true, true, false)
         );
 
         // Missing/corrupted APK file cleans stale persisted record
         assertEquals(
                 ApkUpdateInstallPolicy.RecoveryAction.STALE_CLEAN,
-                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, failedV5, false, true)
+                ApkUpdateInstallPolicy.reconcileRecoveredState(4L, failedV5, false, true, false)
         );
     }
 }

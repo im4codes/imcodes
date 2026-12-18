@@ -12,6 +12,7 @@ import {
   installDownloadedAndroidApk,
   isAndroidApkAutoInstallBlockedByForeground,
   isAndroidAutoUpdateEnabled,
+  isAndroidConnectionMetered,
   isCapacitorAndroid,
   isSafeFlavorResolvedUrl,
   isTrustedApkDownloadOrigin,
@@ -186,6 +187,7 @@ describe('android-apk-updater', () => {
       expectedSizeBytes: 9000,
       version: '1.2',
       expectedServerOrigin: 'https://srv.imcodes.example',
+      automatic: true,
     });
     expect(installDownloadedApkMock).toHaveBeenCalledTimes(1);
     expect(installDownloadedApkMock).toHaveBeenLastCalledWith({
@@ -577,6 +579,7 @@ describe('android-apk-updater', () => {
       expectedSizeBytes: 12_345,
       version: '1.3',
       expectedServerOrigin: 'https://srv.imcodes.example',
+      automatic: false,
     });
   });
 
@@ -1084,9 +1087,15 @@ describe('android-apk-updater', () => {
     expect((await checkForAndroidApkUpdates()).state).toBe('unavailable');
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // 2. Trusted origin validation rejects evil.example redirect targets
+    // 2. Trusted origin validation rejects evil.example, wildcard R2 tenants, wrong ports, and untrusted same-origin paths
     expect(isTrustedApkDownloadOrigin('https://dl.im.codes/master/android/imcodes-with-fcm-latest.apk', 'https://srv.imcodes.example')).toBe(true);
+    expect(isTrustedApkDownloadOrigin('https://srv.imcodes.example/api/downloads/latest/android-with-fcm', 'https://srv.imcodes.example', 'withFcm')).toBe(true);
     expect(isTrustedApkDownloadOrigin('https://evil.example/imcodes-with-fcm-latest.apk', 'https://srv.imcodes.example')).toBe(false);
+    expect(isTrustedApkDownloadOrigin('https://other-tenant.r2.cloudflarestorage.com/master/android/imcodes-with-fcm-latest.apk', 'https://srv.imcodes.example')).toBe(false);
+    expect(isTrustedApkDownloadOrigin('https://other.r2.dev/master/android/imcodes-with-fcm-latest.apk', 'https://srv.imcodes.example')).toBe(false);
+    expect(isTrustedApkDownloadOrigin('https://srv.imcodes.example:8443/api/downloads/latest/android-with-fcm', 'https://srv.imcodes.example')).toBe(false);
+    expect(isTrustedApkDownloadOrigin('https://dl.im.codes:8443/master/android/imcodes-with-fcm-latest.apk', 'https://srv.imcodes.example')).toBe(false);
+    expect(isTrustedApkDownloadOrigin('https://srv.imcodes.example/other/imcodes-with-fcm-latest.apk', 'https://srv.imcodes.example')).toBe(false);
 
     // 3. Process recovery restores pending_user_action without re-downloading and launches foreground confirm once
     resetAndroidApkUpdaterForTests();
@@ -1098,6 +1107,7 @@ describe('android-apk-updater', () => {
         flavor: 'withFcm',
         packageName: 'com.im.codes',
         canRequestPackageInstalls: true,
+        isAutoDownloadNetworkEligible: true,
         recoveredDownload: {
           filePath: '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk',
           sha256: WITH_FCM_SHA,
@@ -1126,5 +1136,369 @@ describe('android-apk-updater', () => {
 
     expect(await confirmPendingAndroidApkInstall()).toBe(true);
     expect(confirmMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('blocks auto-download on unmetered cellular/unknown network, aborts during async resolve/transfer on cellular switch, and retries on Wi-Fi recovery', async () => {
+    setAndroidBridge(true);
+    let networkEligible = true;
+    let connType: string | undefined = 'wifi';
+    const connListeners = new Set<() => void>();
+    const origNav = (globalThis as { navigator?: unknown }).navigator;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        ...(origNav && typeof origNav === 'object' ? origNav : {}),
+        connection: {
+          get type() { return connType; },
+          saveData: false,
+          addEventListener: (_ev: string, cb: () => void) => connListeners.add(cb),
+          removeEventListener: (_ev: string, cb: () => void) => connListeners.delete(cb),
+        },
+      },
+    });
+
+    try {
+      const downloadApk = vi.fn(async (opts: { expectedSha256: string; expectedSizeBytes: number }) => ({
+        filePath: '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk',
+        sha256: opts.expectedSha256,
+        sizeBytes: opts.expectedSizeBytes,
+      }));
+      const cancelDownloadMock = vi.fn(async () => ({ cancelled: true }));
+      const installMock = vi.fn(async () => ({ status: 'session_committed' as const, method: 'package_installer' as const, sessionId: 33 }));
+
+      setAndroidApkUpdaterPluginForTests({
+        getAppInfo: async () => ({
+          versionCode: 2,
+          versionName: '1.1',
+          flavor: 'withFcm',
+          packageName: 'com.im.codes',
+          canRequestPackageInstalls: true,
+          isAutoDownloadNetworkEligible: networkEligible,
+          isMeteredConnection: !networkEligible,
+        }),
+        downloadApk,
+        cancelDownload: cancelDownloadMock,
+        installDownloadedApk: installMock,
+        addListener: async () => ({ remove: async () => {} }),
+      });
+
+      let releaseResolve!: (res: Response) => void;
+      let resolveCount = 0;
+      vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/manifest')) {
+          return Promise.resolve(new Response(JSON.stringify(makeManifestPayload()), { status: 200 }));
+        }
+        resolveCount += 1;
+        if (resolveCount === 1) {
+          return new Promise<Response>((resolve) => { releaseResolve = resolve; });
+        }
+        return Promise.resolve(new Response(JSON.stringify({
+          ok: true,
+          mode: 'redirect',
+          url: 'https://dl.im.codes/master/android/imcodes-with-fcm-latest.apk',
+        }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      }));
+
+      // 1. Unmetered cellular & unknown network both fail closed (block auto-download)
+      connType = undefined;
+      expect(isAndroidConnectionMetered(null)).toBe(true);
+      connType = 'cellular';
+      networkEligible = true;
+      const cellRes = await checkForAndroidApkUpdates();
+      expect(cellRes.state).toBe('available');
+      expect(cellRes.isMeteredConnection).toBe(true);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(downloadApk).not.toHaveBeenCalled();
+
+      // 2. Switching to Wi-Fi triggers auto-download, then flipping to cellular during ?resolve=json aborts before native downloadApk!
+      const { startAndroidApkUpdateMonitoring } = await import('../src/android-apk-updater.js');
+      const stopMonitor = startAndroidApkUpdateMonitoring();
+      connType = 'wifi';
+      networkEligible = true;
+      for (const cb of connListeners) cb();
+      await vi.waitFor(() => {
+        expect(resolveCount).toBe(1);
+      });
+
+      networkEligible = false;
+      connType = 'cellular';
+      releaseResolve(new Response(JSON.stringify({
+        ok: true,
+        mode: 'redirect',
+        url: 'https://dl.im.codes/master/android/imcodes-with-fcm-latest.apk',
+      }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+      await vi.waitFor(() => {
+        expect(getAndroidApkUpdateStatus().state).toBe('available');
+        expect(getAndroidApkUpdateStatus().autoInstallDeferredReason).toBe('metered');
+      });
+      expect(downloadApk).not.toHaveBeenCalled();
+
+      // 3. Restoring Wi-Fi retries the SAME version automatically!
+      connType = 'wifi';
+      networkEligible = true;
+      for (const cb of connListeners) cb();
+      await vi.waitFor(() => {
+        expect(downloadApk).toHaveBeenCalledTimes(1);
+        expect(installMock).toHaveBeenCalledTimes(1);
+      });
+      stopMonitor();
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
+    }
+  });
+
+  it('enforces busy protection for real running session DOM and manual-download-to-recording transition, background deferral, session single-flight, stale callbacks, and process recovery', async () => {
+    setAndroidBridge(true);
+    let resolveInstallCall!: (res: { status: 'session_committed'; method: 'package_installer'; sessionId: number }) => void;
+    const installMock = vi.fn(() => new Promise<{ status: 'session_committed'; method: 'package_installer'; sessionId: number }>((resolve) => {
+      resolveInstallCall = resolve;
+    }));
+    const confirmMock = vi.fn(async () => ({ status: 'permission_required' }));
+    let installStatusListener: ((ev: AndroidApkInstallStatusEvent) => void) | null = null;
+
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        isAutoDownloadNetworkEligible: false,
+        isMeteredConnection: true,
+      }),
+      downloadApk: async (opts) => ({
+        filePath: '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk',
+        sha256: opts.expectedSha256,
+        sizeBytes: opts.expectedSizeBytes,
+      }),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: installMock,
+      confirmPendingUserAction: confirmMock,
+      addListener: async (ev, cb) => {
+        if (ev === 'apkInstallStatusChanged') {
+          installStatusListener = cb as (e: AndroidApkInstallStatusEvent) => void;
+        }
+        return { remove: async () => {} };
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/manifest')) {
+        return new Response(JSON.stringify(makeManifestPayload()), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        mode: 'redirect',
+        url: 'https://dl.im.codes/master/android/imcodes-with-fcm-latest.apk',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+
+    // 1. Real running session button (.shortcut-btn-stop.is-running) blocks auto-install even with no focused input!
+    const stopBtn = document.createElement('button');
+    stopBtn.className = 'shortcut-btn shortcut-btn-icon shortcut-btn-stop is-running';
+    document.body.appendChild(stopBtn);
+    try {
+      expect((await checkForAndroidApkUpdates()).state).toBe('available');
+      // Manual download click while running -> download completes, post-download install STILL respects busy guard!
+      const manualResult = await startAndroidApkDownload();
+      expect(manualResult.state).toBe('downloaded');
+      expect(manualResult.autoInstallDeferredReason).toBe('busy');
+      expect(installMock).not.toHaveBeenCalled();
+    } finally {
+      stopBtn.remove();
+    }
+
+    // 2. Concurrent background triggers before first await share ONE single-flight native install call
+    const bg1 = handleAndroidApkBackgroundTransition();
+    const bg2 = handleAndroidApkBackgroundTransition();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(installMock).toHaveBeenCalledTimes(1);
+    resolveInstallCall({ status: 'session_committed', method: 'package_installer', sessionId: 404 });
+    await Promise.all([bg1, bg2]);
+    expect(getAndroidApkUpdateStatus().state).toBe('installing');
+
+    // 3. Stale session callback (sessionId 100 != 404) is ignored and cannot fail current session
+    installStatusListener?.({ sessionId: 100, status: 'failed', message: 'old_session' });
+    expect(getAndroidApkUpdateStatus().state).toBe('installing');
+
+    // 4. Foreground pending_user_action with launched=true is NOT re-launched on next foreground resume
+    installStatusListener?.({
+      sessionId: 404,
+      status: 'pending_user_action',
+      launched: true,
+      filePath: '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk',
+    });
+    expect(getAndroidApkUpdateStatus().state).toBe('pending_user_action');
+    await handleAndroidApkForegroundResume();
+    expect(confirmMock).not.toHaveBeenCalled();
+
+    // 5. Explicit confirm when permission was revoked transitions cleanly to permission_required & returns false
+    expect(await confirmPendingAndroidApkInstall()).toBe(false);
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(getAndroidApkUpdateStatus().state).toBe('permission_required');
+
+    // 6. Recovery of cancelled / installing / fallback_deferred states preserves exact semantics
+    resetAndroidApkUpdaterForTests();
+    setAndroidBridge(true);
+    const installCheckSpy = vi.fn(async () => ({ status: 'installer_launched' as const }));
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        recoveredDownload: {
+          filePath: '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk',
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'cancelled',
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: installCheckSpy,
+      addListener: async () => ({ remove: async () => {} }),
+    });
+    const recCancelled = await checkForAndroidApkUpdates();
+    expect(recCancelled.state).toBe('downloaded');
+    expect(recCancelled.autoInstallDeferredReason).toBe('manual_only');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(installCheckSpy).not.toHaveBeenCalled();
+  });
+
+  it('defers background ACTION_VIEW and failed session fallback to foreground resume and keeps installing/failed recovery idempotent', async () => {
+    setAndroidBridge(true);
+    let callIdx = 0;
+    const installMock = vi.fn(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return {
+          status: 'deferred_to_foreground' as const,
+          method: 'action_view' as const,
+          launched: false,
+          requiresUserAction: true,
+        };
+      }
+      return {
+        status: 'installer_launched' as const,
+        method: 'action_view' as const,
+        launched: true,
+        requiresUserAction: true,
+      };
+    });
+
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withoutFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        sdkInt: 30,
+        isAutoDownloadNetworkEligible: true,
+      }),
+      downloadApk: async (opts) => ({
+        filePath: '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk',
+        sha256: opts.expectedSha256,
+        sizeBytes: opts.expectedSizeBytes,
+      }),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: installMock,
+      addListener: async () => ({ remove: async () => {} }),
+    });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/manifest')) {
+        return new Response(JSON.stringify(makeManifestPayload()), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        mode: 'redirect',
+        url: 'https://dl.im.codes/master/android/imcodes-without-fcm-latest.apk',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+
+    // 1. Download finishes while host is in background on API 30 -> deferred_to_foreground (never drops to dead error)
+    await handleAndroidApkBackgroundTransition();
+    await checkForAndroidApkUpdates();
+    await vi.waitFor(() => {
+      expect(getAndroidApkUpdateStatus().state).toBe('downloaded');
+      expect(getAndroidApkUpdateStatus().autoInstallDeferredReason).toBe('foreground_required');
+    });
+    expect(installMock).toHaveBeenCalledTimes(1);
+
+    // 2. Returning to foreground automatically resumes ACTION_VIEW once
+    await handleAndroidApkForegroundResume();
+    expect(installMock).toHaveBeenCalledTimes(2);
+    expect(installMock).toHaveBeenLastCalledWith({
+      filePath: '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk',
+      preferFallback: true,
+      openSettingsOnMissing: false,
+    });
+
+    // 3. Process kill while session active (`installing`) restores `installing` without duplicate commit
+    resetAndroidApkUpdaterForTests();
+    setAndroidBridge(true);
+    const dupInstallSpy = vi.fn();
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withoutFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        recoveredDownload: {
+          filePath: '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk',
+          sha256: WITHOUT_FCM_SHA,
+          sizeBytes: 9000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'installing',
+          sessionId: 505,
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: dupInstallSpy,
+      addListener: async () => ({ remove: async () => {} }),
+    });
+    const recInstalling = await checkForAndroidApkUpdates();
+    expect(recInstalling.state).toBe('installing');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(dupInstallSpy).not.toHaveBeenCalled();
+
+    // 4. Process recovery with `failed` preserves error + cached APK for manual retry without auto-loop
+    resetAndroidApkUpdaterForTests();
+    setAndroidBridge(true);
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withoutFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        recoveredDownload: {
+          filePath: '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk',
+          sha256: WITHOUT_FCM_SHA,
+          sizeBytes: 9000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'failed',
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: dupInstallSpy,
+      addListener: async () => ({ remove: async () => {} }),
+    });
+    const recFailed = await checkForAndroidApkUpdates();
+    expect(recFailed.state).toBe('error');
+    expect(recFailed.downloadedFilePath).toBe('/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk');
+    expect(dupInstallSpy).not.toHaveBeenCalled();
   });
 });

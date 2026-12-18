@@ -11,6 +11,7 @@ import android.content.Intent;
 public final class ApkUpdateInstallReceiver extends BroadcastReceiver {
 
     static final String ACTION_INSTALL_STATUS = "com.im.codes.ACTION_APK_INSTALL_STATUS";
+    static final String EXTRA_SESSION_ID = "com.im.codes.extra.SESSION_ID";
     static final String EXTRA_FILE_PATH = "com.im.codes.extra.APK_FILE_PATH";
     static final String EXTRA_SHA256 = "com.im.codes.extra.APK_SHA256";
     static final String EXTRA_VERSION_CODE = "com.im.codes.extra.APK_VERSION_CODE";
