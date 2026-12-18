@@ -698,11 +698,10 @@ impl OneKvmHidWsState {
             }
         }
         if guard.is_none() {
-            let conn = match open_ws_conn(base, config, cookie.as_deref()).await {
-                Ok(c) => c,
-                Err(WsConnectAttemptError::AuthRequired) => {
-                    let fresh_cookie = refresh_cookie().await?;
-                    open_ws_conn(base, config, fresh_cookie.as_deref())
+            let conn_res = match open_ws_conn(base, config, cookie.as_deref()).await {
+                Ok(c) => Ok(c),
+                Err(WsConnectAttemptError::AuthRequired) => match refresh_cookie().await {
+                    Ok(fresh_cookie) => open_ws_conn(base, config, fresh_cookie.as_deref())
                         .await
                         .map_err(|e| match e {
                             WsConnectAttemptError::AuthRequired => KvmError::new(
@@ -710,21 +709,26 @@ impl OneKvmHidWsState {
                                 "One-KVM HID WebSocket authentication failed",
                             ),
                             WsConnectAttemptError::Kvm(err) => err,
-                        })?
+                        }),
+                    Err(err) => Err(err),
+                },
+                Err(WsConnectAttemptError::Kvm(err)) => Err(err),
+            };
+            let conn = match conn_res {
+                Ok(c) if c.last_connect_status == ONEKVM_HID_STATUS_UNAVAILABLE => {
+                    drop(c);
+                    *self.health_cache.lock().await = None;
+                    return Err(KvmError::new(
+                        KVM_ERROR_KVM_UNAVAILABLE,
+                        "One-KVM HID reports unavailable (udc_not_configured or device offline)",
+                    ));
                 }
-                Err(WsConnectAttemptError::Kvm(err)) => {
+                Ok(c) => c,
+                Err(err) => {
                     *self.health_cache.lock().await = None;
                     return Err(err);
                 }
             };
-            if conn.last_connect_status == ONEKVM_HID_STATUS_UNAVAILABLE {
-                drop(conn);
-                *self.health_cache.lock().await = None;
-                return Err(KvmError::new(
-                    KVM_ERROR_KVM_UNAVAILABLE,
-                    "One-KVM HID reports unavailable (udc_not_configured or device offline)",
-                ));
-            }
             *guard = Some(conn);
         }
 
@@ -776,6 +780,7 @@ impl OneKvmHidWsState {
             if now >= deadline {
                 conn.closed = true;
                 guard.take();
+                *self.health_cache.lock().await = None;
                 return Err(KvmError::new(
                     KVM_ERROR_TIMEOUT,
                     "Timed out waiting for One-KVM HID command acknowledgement barrier",

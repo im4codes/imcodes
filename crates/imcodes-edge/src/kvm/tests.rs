@@ -10404,3 +10404,206 @@ async fn onekvm_v2_hid_recovers_from_stale_otg_eshutdown_without_caching_stale_t
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn onekvm_v2_hid_ws_disconnect_after_auth_retry_clears_positive_health_cache() {
+    struct AuthRetryMockState {
+        hid_status_online: bool,
+        allow_login: bool,
+        hid_status_hits: usize,
+        login_hits: usize,
+        ws_attempts: usize,
+        ws_frames_received: usize,
+    }
+    let state = Arc::new(StdMutex::new(AuthRetryMockState {
+        hid_status_online: true,
+        allow_login: true,
+        hid_status_hits: 0,
+        login_hits: 0,
+        ws_attempts: 0,
+        ws_frames_received: 0,
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let st_srv = Arc::clone(&state);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break; };
+            let st = Arc::clone(&st_srv);
+            tokio::spawn(async move {
+                let mut peek = [0u8; 4096];
+                let Ok(n) = stream.peek(&mut peek).await else { return; };
+                if n == 0 { return; }
+                let head_p = String::from_utf8_lossy(&peek[..n]);
+                if head_p.starts_with("GET /api/ws/hid ") {
+                    let attempt = {
+                        let mut g = st.lock().unwrap();
+                        g.ws_attempts += 1;
+                        g.ws_attempts
+                    };
+                    let has_refreshed_cookie = head_p.lines().any(|l| {
+                        l.to_ascii_lowercase().starts_with("cookie:")
+                            && l.contains("one_kvm_session=refreshed")
+                    });
+                    // Attempt 1 (initial) and Attempt 3 (Step 3 fresh 401 trigger) reject with 401.
+                    if !has_refreshed_cookie || attempt == 3 {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    // Retry with refreshed cookie: upgrade WebSocket cleanly, then immediately
+                    // disconnect before sending the greeting byte so `open_ws_conn` returns Kvm err.
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        let _ = ws.close(None).await;
+                    }
+                    return;
+                }
+
+                let mut buf = [0u8; 4096];
+                let rn = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..rn]);
+                let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+
+                if path == "/api/auth/login" && method == "POST" {
+                    let allow = {
+                        let mut g = st.lock().unwrap();
+                        g.login_hits += 1;
+                        g.allow_login
+                    };
+                    if allow {
+                        let body = b"{}";
+                        let h = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nSet-Cookie: one_kvm_session=refreshed; Path=/\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(h.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                    return;
+                }
+
+                let payload = match path {
+                    "/api/info" => json!({
+                        "version": "0.2.9",
+                        "platform": { "mode": "linux" },
+                        "capabilities": { "hid": { "available": true, "backend": "Otg" } }
+                    }),
+                    "/api/hid/status" => {
+                        let mut g = st.lock().unwrap();
+                        g.hid_status_hits += 1;
+                        if g.hid_status_online {
+                            json!({
+                                "available": true,
+                                "backend": "otg",
+                                "online": true,
+                                "error": null,
+                                "error_code": null,
+                                "otg": { "enabled": true, "gadget_active": true, "udc_state": "configured", "error": null }
+                            })
+                        } else {
+                            json!({
+                                "available": true,
+                                "backend": "otg",
+                                "online": false,
+                                "error": "UDC is not in configured state",
+                                "error_code": "udc_not_configured",
+                                "otg": { "enabled": true, "gadget_active": true, "udc_state": "not attached", "error": null }
+                            })
+                        }
+                    }
+                    _ => json!({}),
+                };
+                let bytes = serde_json::to_vec(&payload).unwrap();
+                let h = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(h.as_bytes()).await;
+                let _ = stream.write_all(&bytes).await;
+            });
+        }
+    });
+
+    let mut cfg = KvmConfig::with_explicit_url(&base_url);
+    cfg.driver = KVM_BACKEND_ONEKVM.to_string();
+    cfg.username = Some("admin".to_string());
+    cfg.password = Some("secret".to_string());
+    let driver = super::kvmd_driver::KvmdCompatDriver::new(cfg);
+
+    // 1. Seed positive TTL cache only after probe(). Wait until probe is done, then also ensure
+    // send_hid hits healthy GET (writing positive health_cache) before WS 401 -> login -> retry disconnect!
+    // Clear probe state by setting login allowed + hid_status_online=true, and force probe via send_hid:
+    // First call probes `/api/info` via `ensure_protocol_if_unknown` and `probe()`, wait: `driver.probe()`
+    // populates protocol=OneKvmV2 cleanly without expiring; use a fresh driver directly via `send_hid` or
+    // run `probe()` then disconnect once so `health_cache` starts empty before the healthy GET inside `send_hid`!
+    assert!(driver.probe().await.available);
+    driver.test_disconnect_onekvm_hid_ws().await;
+    let hits_before = state.lock().unwrap().hid_status_hits;
+
+    // Healthy GET inside `send_hid` caches `Ok(())`, initial WS returns 401, login refreshes cookie,
+    // retry WS upgrades and disconnects before greeting -> `send_hid` MUST return Err.
+    let err1 = driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert_eq!(err1.code, KVM_ERROR_KVM_UNAVAILABLE);
+    let (hits_after_first, logins_after_first, ws_after_first) = {
+        let g = state.lock().unwrap();
+        (g.hid_status_hits, g.login_hits, g.ws_attempts)
+    };
+    assert!(hits_after_first > hits_before, "first send_hid must GET /api/hid/status");
+    assert_eq!(logins_after_first, 1, "401 on initial WS must trigger cookie refresh login");
+    assert_eq!(ws_after_first, 2, "must attempt initial WS (401) + retry WS (disconnect)");
+
+    // 2. Flip HID status to unavailable within positive TTL and immediately send next HID command
+    // (WITHOUT calling test_disconnect_onekvm_hid_ws). Cache MUST have been cleared!
+    state.lock().unwrap().hid_status_online = false;
+    let err2 = driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert_eq!(err2.code, KVM_ERROR_KVM_UNAVAILABLE);
+    assert!(err2.message.contains("udc_not_configured"));
+    {
+        let g = state.lock().unwrap();
+        assert!(g.hid_status_hits > hits_after_first, "next command within TTL must re-probe /api/hid/status");
+        assert_eq!(g.ws_attempts, ws_after_first, "must reject before opening another WS when now unavailable");
+        assert_eq!(g.ws_frames_received, 0);
+    }
+
+    // 3. Also verify `refresh_cookie()` failing after WS 401 clears positive health_cache!
+    {
+        let mut g = state.lock().unwrap();
+        g.hid_status_online = true;
+        g.allow_login = false;
+    }
+    let hits_before_fail_login = state.lock().unwrap().hid_status_hits;
+    let err3 = driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert_eq!(err3.code, KVM_ERROR_AUTH_FAILED);
+    assert_eq!(state.lock().unwrap().login_hits, 2, "Step 3 must have hit 401 -> failed refresh_cookie");
+    let hits_after_fail_login = state.lock().unwrap().hid_status_hits;
+    assert!(hits_after_fail_login > hits_before_fail_login);
+
+    state.lock().unwrap().hid_status_online = false;
+    let err4 = driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert!(err4.message.contains("udc_not_configured"));
+    assert!(state.lock().unwrap().hid_status_hits > hits_after_fail_login);
+
+    srv.abort();
+}
