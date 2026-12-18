@@ -213,6 +213,7 @@ let downloadInFlight: Promise<AndroidApkUpdateStatus> | null = null;
 let installInFlight: Promise<'installer_launched' | 'session_committed' | 'permission_required' | 'deferred_to_foreground' | 'failed'> | null = null;
 let confirmInFlight: Promise<boolean> | null = null;
 let confirmInFlightKey: string | null = null;
+let lastAutoConfirmAttemptToken: string | null = null;
 let fallbackConsumeInFlight: Promise<boolean> | null = null;
 let installStatusListenerHandle: { remove: () => Promise<void> } | null = null;
 let installStatusListenerPlugin: AndroidApkUpdaterPlugin | null = null;
@@ -428,6 +429,7 @@ export function resetAndroidApkUpdaterForTests(): void {
   installInFlight = null;
   confirmInFlight = null;
   confirmInFlightKey = null;
+  lastAutoConfirmAttemptToken = null;
   fallbackConsumeInFlight = null;
   activeDownloadIsAutomatic = false;
   activeDownloadVersionKey = null;
@@ -1113,6 +1115,7 @@ function handleNativeInstallStatusEvent(event: AndroidApkInstallStatusEvent): vo
   }
   if (event.status === 'pending_user_action') {
     queuedFallbackForAttempt = null;
+    lastAutoConfirmAttemptToken = null;
     if (typeof event.sessionId === 'number' && event.sessionId > 0) {
       activeInstallSessionId = event.sessionId;
     }
@@ -1358,6 +1361,7 @@ function applyRecoveredDownloadSnapshot(params: {
         ? !rec.pendingActionShown
         : rec.hasPendingConfirmationIntent === true;
     const sessionActionKey = getPendingActionSessionKey(versionKey, recSessionId);
+    lastAutoConfirmAttemptToken = null;
     if (needsPresentation) {
       confirmedPendingActionKeys.delete(sessionActionKey);
     } else {
@@ -2303,7 +2307,8 @@ export async function installDownloadedAndroidApk(
 async function executeConfirmPendingAction(options: { automatic: boolean }): Promise<boolean> {
   const automatic = options.automatic;
   const versionKey = currentVersionKey();
-  const sessionActionKey = getPendingActionSessionKey(versionKey, activeInstallSessionId);
+  const capturedSessionId = activeInstallSessionId;
+  const sessionActionKey = getPendingActionSessionKey(versionKey, capturedSessionId);
 
   if (confirmInFlight && confirmInFlightKey === sessionActionKey) {
     return confirmInFlight;
@@ -2315,28 +2320,44 @@ async function executeConfirmPendingAction(options: { automatic: boolean }): Pro
     if (!pendingUserActionNeedsPresentation || confirmedPendingActionKeys.has(sessionActionKey)) {
       return false;
     }
+    const attemptToken = `${sessionActionKey}@${visibilityTransitionSeq}`;
+    if (lastAutoConfirmAttemptToken === attemptToken) {
+      return false;
+    }
     if (isAndroidApkAutoInstallBlockedByForeground().blocked) {
       return false;
     }
+    lastAutoConfirmAttemptToken = attemptToken;
   }
 
   const runGen = generation;
-  confirmedPendingActionKeys.add(sessionActionKey);
-  pendingUserActionNeedsPresentation = false;
+  const capturedLifecycleSeq = installLifecycleSeq;
+  const capturedFilePath = status.downloadedFilePath;
   confirmInFlightKey = sessionActionKey;
+
+  const isSameOpenPendingConfirmation = (): boolean =>
+    runGen === generation &&
+    installLifecycleSeq === capturedLifecycleSeq &&
+    status.state === 'pending_user_action' &&
+    currentVersionKey() === versionKey &&
+    status.downloadedFilePath === capturedFilePath &&
+    activeInstallSessionId === capturedSessionId;
 
   const runConfirm = (async (): Promise<boolean> => {
     const plugin = await getUpdaterPlugin();
-    if (!plugin || runGen !== generation) return false;
-    const filePath = status.downloadedFilePath ?? undefined;
-    autoInstallAttemptedKeys.add(versionKey);
+    if (!plugin || !isSameOpenPendingConfirmation()) return false;
+    const filePath = capturedFilePath ?? undefined;
 
     if (typeof plugin.confirmPendingUserAction === 'function') {
+      let confirmErrorCode = '';
+      let confirmErrorMsg = '';
+      let confirmThrew = false;
       try {
         const res = await plugin.confirmPendingUserAction(filePath ? { filePath } : undefined);
-        if (runGen !== generation) return false;
+        if (!isSameOpenPendingConfirmation()) return false;
         if (res?.status === 'permission_required') {
           installLifecycleSeq += 1;
+          autoInstallAttemptedKeys.add(versionKey);
           permissionPromptedKeys.add(versionKey);
           pendingUserActionNeedsPresentation = false;
           setStatus({
@@ -2349,6 +2370,8 @@ async function executeConfirmPendingAction(options: { automatic: boolean }): Pro
         }
         if (res?.status === 'confirmation_launched') {
           installLifecycleSeq += 1;
+          autoInstallAttemptedKeys.add(versionKey);
+          confirmedPendingActionKeys.add(sessionActionKey);
           pendingUserActionNeedsPresentation = false;
           setStatus({
             ...status,
@@ -2359,17 +2382,49 @@ async function executeConfirmPendingAction(options: { automatic: boolean }): Pro
           });
           return true;
         }
-      } catch {
-        if (runGen !== generation) return false;
-        // Fall back cleanly to verified ACTION_VIEW / installDownloadedApk if confirmation intent expired.
+      } catch (err) {
+        confirmThrew = true;
+        confirmErrorCode = extractErrorCode(err).toLowerCase();
+        confirmErrorMsg = extractErrorMessage(err).toLowerCase();
+        if (!isSameOpenPendingConfirmation()) return false;
+      }
+
+      if (
+        confirmThrew &&
+        (confirmErrorCode === 'foreground_required' || confirmErrorMsg.includes('foreground_required'))
+      ) {
+        // Native declined before showing confirmation because host backgrounded or activity wasn't foreground.
+        // Preserve unshown pending_user_action state for the next valid foreground resume instead of dropping it.
+        confirmedPendingActionKeys.delete(sessionActionKey);
+        pendingUserActionNeedsPresentation = true;
+        return false;
       }
     }
-    if (hostInBackground || (automatic && isAndroidApkAutoInstallBlockedByForeground().blocked)) {
-      if (automatic) {
-        pendingFallbackToForeground = true;
-      }
+
+    if (!isSameOpenPendingConfirmation()) return false;
+    const blockedBusy = automatic && isAndroidApkAutoInstallBlockedByForeground().blocked;
+    if (hostInBackground || blockedBusy) {
+      // Confirmation action expired/unavailable and now needs ACTION_VIEW fallback, but cannot launch right now:
+      // convert cleanly into a deferred ACTION_VIEW fallback state consumable on the next idle foreground resume.
+      installLifecycleSeq += 1;
+      autoInstallAttemptedKeys.add(versionKey);
+      confirmedPendingActionKeys.add(sessionActionKey);
+      pendingUserActionNeedsPresentation = false;
+      pendingFallbackToForeground = hostInBackground;
+      setStatus({
+        ...status,
+        state: 'downloaded',
+        installMethod: 'action_view',
+        autoInstallDeferredReason: hostInBackground ? 'foreground_required' : 'busy',
+        requiresUserConfirmation: true,
+        error: null,
+      });
       return false;
     }
+
+    autoInstallAttemptedKeys.add(versionKey);
+    confirmedPendingActionKeys.add(sessionActionKey);
+    pendingUserActionNeedsPresentation = false;
     const outcome = await installDownloadedAndroidApk({ automatic, preferFallback: true });
     return outcome === 'installer_launched' || outcome === 'session_committed';
   })().finally(() => {
@@ -2466,8 +2521,19 @@ export async function handleAndroidApkForegroundResume(): Promise<void> {
   if (status.state === 'permission_required' && status.downloadedFilePath) {
     const plugin = await getUpdaterPlugin();
     if (!plugin) return;
+    const prePermRunGen = generation;
+    const prePermLifecycleSeq = installLifecycleSeq;
+    const prePermFilePath = status.downloadedFilePath;
     try {
       const info = await plugin.getAppInfo();
+      if (
+        prePermRunGen !== generation ||
+        prePermLifecycleSeq !== installLifecycleSeq ||
+        status.state !== 'permission_required' ||
+        status.downloadedFilePath !== prePermFilePath
+      ) {
+        return;
+      }
       if (info.canRequestPackageInstalls) {
         installLifecycleSeq += 1;
         setStatus({ ...status, state: 'downloaded', requiresUserConfirmation: false, error: null });

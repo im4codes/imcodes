@@ -2561,4 +2561,298 @@ describe('android-apk-updater', () => {
     await handleAndroidApkForegroundResume();
     expect(confirmMock2).toHaveBeenCalledTimes(2);
   });
+
+  it('preserves unshown pending_user_action when backgrounded mid-confirm and retries once across subsequent foreground resumes without background fallback', async () => {
+    const cachedPath = '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk';
+
+    // 1. Native rejects foreground_required after host switches background mid-confirm:
+    //    no background ACTION_VIEW fallback, next resume shows ONCE, second resume does NOT repeat.
+    setAndroidBridge(true);
+    let rejectConfirmA!: (err: Error) => void;
+    let confirmACount = 0;
+    const confirmMockA = vi.fn(() => {
+      confirmACount += 1;
+      if (confirmACount === 1) {
+        return new Promise<{ status: string; method?: 'package_installer' | 'action_view' }>((_resolve, reject) => {
+          rejectConfirmA = reject;
+        });
+      }
+      return Promise.resolve({ status: 'confirmation_launched', method: 'package_installer' as const });
+    });
+    const fallbackSpyA = vi.fn();
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        isAppInForeground: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'pending_user_action',
+          sessionId: 501,
+          pendingActionShown: false,
+          hasPendingConfirmationIntent: false,
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: fallbackSpyA,
+      confirmPendingUserAction: confirmMockA,
+      addListener: async () => ({ remove: async () => {} }),
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(makeManifestPayload()), { status: 200 })));
+
+    await checkForAndroidApkUpdates({ force: true });
+    expect(confirmMockA).not.toHaveBeenCalled();
+
+    const resume1 = handleAndroidApkForegroundResume();
+    await vi.waitFor(() => expect(confirmMockA).toHaveBeenCalledTimes(1));
+    await handleAndroidApkBackgroundTransition();
+    rejectConfirmA(Object.assign(new Error('App must be in foreground'), { code: 'foreground_required' }));
+    await resume1;
+    expect(fallbackSpyA).not.toHaveBeenCalled();
+    expect(getAndroidApkUpdateStatus().state).toBe('pending_user_action');
+
+    await handleAndroidApkForegroundResume();
+    expect(confirmMockA).toHaveBeenCalledTimes(2);
+    expect(fallbackSpyA).not.toHaveBeenCalled();
+
+    await handleAndroidApkForegroundResume();
+    expect(confirmMockA).toHaveBeenCalledTimes(2);
+
+    // 2. Native intent expired (pending_action_unavailable) while host backgrounded mid-confirm:
+    //    never runs ACTION_VIEW in background; converts to foreground_required & launches preferFallback ONCE next resume.
+    resetAndroidApkUpdaterForTests();
+    setAndroidBridge(true);
+    let rejectConfirmB!: (err: Error) => void;
+    const confirmMockB = vi.fn(() => new Promise<{ status: string; method?: 'package_installer' | 'action_view' }>((_resolve, reject) => {
+      rejectConfirmB = reject;
+    }));
+    const fallbackSpyB = vi.fn(async () => ({
+      status: 'installer_launched' as const,
+      method: 'action_view' as const,
+      launched: true,
+      requiresUserAction: true,
+    }));
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        isAppInForeground: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'pending_user_action',
+          sessionId: 502,
+          pendingActionShown: false,
+          hasPendingConfirmationIntent: false,
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: fallbackSpyB,
+      confirmPendingUserAction: confirmMockB,
+      addListener: async () => ({ remove: async () => {} }),
+    });
+
+    await checkForAndroidApkUpdates({ force: true });
+    const resumeB1 = handleAndroidApkForegroundResume();
+    await vi.waitFor(() => expect(confirmMockB).toHaveBeenCalledTimes(1));
+    await handleAndroidApkBackgroundTransition();
+    rejectConfirmB(Object.assign(new Error('No recoverable pending installation action'), { code: 'pending_action_unavailable' }));
+    await resumeB1;
+    expect(fallbackSpyB).not.toHaveBeenCalled();
+    expect(getAndroidApkUpdateStatus().state).toBe('downloaded');
+    expect(getAndroidApkUpdateStatus().autoInstallDeferredReason).toBe('foreground_required');
+
+    await handleAndroidApkForegroundResume();
+    expect(fallbackSpyB).toHaveBeenCalledTimes(1);
+    expect(fallbackSpyB).toHaveBeenCalledWith(expect.objectContaining({ preferFallback: true }));
+
+    await handleAndroidApkForegroundResume();
+    expect(fallbackSpyB).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards stale confirmation resolve or rejection after cancelled or succeeded status arrives in-flight', async () => {
+    const cachedPath = '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk';
+
+    // 1. cancelled arrives while confirmPendingUserAction is pending -> resolves confirmation_launched -> ignored!
+    setAndroidBridge(true);
+    let statusCb: ((event: AndroidApkInstallStatusEvent) => void) | null = null;
+    let resolveConfirmA!: (res: { status: string; method?: 'package_installer' | 'action_view' }) => void;
+    const confirmMockA = vi.fn(() => new Promise<{ status: string; method?: 'package_installer' | 'action_view' }>((resolve) => {
+      resolveConfirmA = resolve;
+    }));
+    const fallbackSpyA = vi.fn();
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'pending_user_action',
+          sessionId: 501,
+          pendingActionShown: false,
+          hasPendingConfirmationIntent: false,
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: fallbackSpyA,
+      confirmPendingUserAction: confirmMockA,
+      addListener: async (name, cb) => {
+        if (name === 'apkInstallStatusChanged') {
+          statusCb = cb as (event: AndroidApkInstallStatusEvent) => void;
+        }
+        return { remove: async () => {} };
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(makeManifestPayload()), { status: 200 })));
+
+    await checkForAndroidApkUpdates({ force: true });
+    await vi.waitFor(() => expect(confirmMockA).toHaveBeenCalledTimes(1));
+
+    statusCb?.({ sessionId: 501, status: 'cancelled', filePath: cachedPath });
+    expect(getAndroidApkUpdateStatus().state).toBe('downloaded');
+    expect(getAndroidApkUpdateStatus().autoInstallDeferredReason).toBe('manual_only');
+
+    resolveConfirmA({ status: 'confirmation_launched', method: 'package_installer' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(getAndroidApkUpdateStatus().state).toBe('downloaded');
+    expect(getAndroidApkUpdateStatus().autoInstallDeferredReason).toBe('manual_only');
+    expect(fallbackSpyA).not.toHaveBeenCalled();
+
+    // 2. cancelled arrives while confirmPendingUserAction is pending -> rejects pending_action_unavailable -> NO fallback!
+    resetAndroidApkUpdaterForTests();
+    setAndroidBridge(true);
+    statusCb = null;
+    let rejectConfirmB!: (err: Error) => void;
+    const confirmMockB = vi.fn(() => new Promise<{ status: string; method?: 'package_installer' | 'action_view' }>((_resolve, reject) => {
+      rejectConfirmB = reject;
+    }));
+    const fallbackSpyB = vi.fn();
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'pending_user_action',
+          sessionId: 501,
+          pendingActionShown: false,
+          hasPendingConfirmationIntent: false,
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: fallbackSpyB,
+      confirmPendingUserAction: confirmMockB,
+      addListener: async (name, cb) => {
+        if (name === 'apkInstallStatusChanged') {
+          statusCb = cb as (event: AndroidApkInstallStatusEvent) => void;
+        }
+        return { remove: async () => {} };
+      },
+    });
+
+    await checkForAndroidApkUpdates({ force: true });
+    await vi.waitFor(() => expect(confirmMockB).toHaveBeenCalledTimes(1));
+
+    statusCb?.({ sessionId: 501, status: 'cancelled', filePath: cachedPath });
+    rejectConfirmB(Object.assign(new Error('No recoverable pending installation action'), { code: 'pending_action_unavailable' }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(getAndroidApkUpdateStatus().state).toBe('downloaded');
+    expect(getAndroidApkUpdateStatus().autoInstallDeferredReason).toBe('manual_only');
+    expect(fallbackSpyB).not.toHaveBeenCalled();
+
+    // 3. succeeded arrives while manual confirmPendingAndroidApkInstall is pending -> permission_required return is ignored!
+    resetAndroidApkUpdaterForTests();
+    setAndroidBridge(true);
+    statusCb = null;
+    let resolveConfirmC!: (res: { status: string; method?: 'package_installer' | 'action_view' }) => void;
+    const confirmMockC = vi.fn(() => new Promise<{ status: string; method?: 'package_installer' | 'action_view' }>((resolve) => {
+      resolveConfirmC = resolve;
+    }));
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        isAppInForeground: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'pending_user_action',
+          sessionId: 501,
+          pendingActionShown: true,
+          hasPendingConfirmationIntent: false,
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: vi.fn(),
+      confirmPendingUserAction: confirmMockC,
+      addListener: async (name, cb) => {
+        if (name === 'apkInstallStatusChanged') {
+          statusCb = cb as (event: AndroidApkInstallStatusEvent) => void;
+        }
+        return { remove: async () => {} };
+      },
+    });
+    await checkForAndroidApkUpdates({ force: true });
+    const manualC = confirmPendingAndroidApkInstall();
+    await vi.waitFor(() => expect(confirmMockC).toHaveBeenCalledTimes(1));
+
+    statusCb?.({ sessionId: 501, status: 'succeeded', filePath: cachedPath });
+    expect(getAndroidApkUpdateStatus().state).toBe('up_to_date');
+    resolveConfirmC({ status: 'permission_required' });
+    expect(await manualC).toBe(false);
+    expect(getAndroidApkUpdateStatus().state).toBe('up_to_date');
+  });
 });
