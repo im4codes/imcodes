@@ -18,6 +18,7 @@ import {
   ENROLLMENT_BLOB_VERSION,
   expandTargets,
   hasEmbeddedEnrollmentTrailer,
+  inspectEmbeddedEnrollmentTrailer,
   main,
   mapRemoteArchToTarget,
   normalizeServerOrigin,
@@ -47,11 +48,15 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function makeSyntheticEnrolledBinary(baseBytes: Buffer, payload: Record<string, unknown>): Buffer {
-  const jsonBytes = Buffer.from(JSON.stringify(payload), 'utf8');
+function makeSyntheticEnrolledBinary(
+  baseBytes: Buffer,
+  payload: Record<string, unknown> | Buffer,
+  { version = ENROLLMENT_BLOB_VERSION, bodyLenOverride }: { version?: number; bodyLenOverride?: number } = {},
+): Buffer {
+  const jsonBytes = Buffer.isBuffer(payload) ? payload : Buffer.from(JSON.stringify(payload), 'utf8');
   const lenBuf = Buffer.alloc(4);
-  lenBuf.writeUInt32LE(jsonBytes.length, 0);
-  return Buffer.concat([baseBytes, jsonBytes, lenBuf, ENROLLMENT_BLOB_MAGIC, Buffer.from([ENROLLMENT_BLOB_VERSION])]);
+  lenBuf.writeUInt32LE(bodyLenOverride ?? jsonBytes.length, 0);
+  return Buffer.concat([baseBytes, jsonBytes, lenBuf, ENROLLMENT_BLOB_MAGIC, Buffer.from([version])]);
 }
 
 function startMockHttpServer(handler: http.RequestListener): Promise<{ server: http.Server; port: number; close: () => Promise<void> }> {
@@ -504,13 +509,13 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
           if (remoteCommand.includes('ARCH=')) {
             return {
               code: 0,
-              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=1\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=1\nACTIVE=inactive\nMainPID=0\n',
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=1\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=1\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
               stderr: '',
             };
           }
           if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${cleanSha}\n`, stderr: '' };
           if (remoteCommand.includes('systemctl show')) {
-            return { code: 0, stdout: 'ActiveState=active\nMainPID=4242\nExecMainStartTimestampMonotonic=999\nCRED_OK=0\n', stderr: '' };
+            return { code: 0, stdout: 'ActiveState=active\nMainPID=4242\nExecMainStartTimestampMonotonic=999\nCRED_STATE=missing\n', stderr: '' };
           }
           return { code: 0, stdout: '', stderr: '' };
         },
@@ -528,7 +533,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
     // Pre-existing stateDir must NOT be chmod 0700'd.
     expect(unboundCmds.some((c) => c.includes("chmod 0700 '/var/lib/imcodes-node'"))).toBe(false);
 
-    // 2. Synthetic binary with embedded IMCODESENROLLv1 trailer MUST run install with isolated --service-dir and verify trailer stripped.
+    // 2. Synthetic binary with valid embedded IMCODESENROLLv1 trailer MUST run install with isolated --service-dir and verify trailer stripped.
     const bundledBinDir = makeTempDir('aikvm-bundled-');
     const embeddedSecret = 'tok_embedded_secret_value';
     const bundledBin = makeSyntheticEnrolledBinary(cleanBin, {
@@ -537,6 +542,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
       abiProfile: 'edge',
     });
     expect(hasEmbeddedEnrollmentTrailer(bundledBin)).toBe(true);
+    expect(inspectEmbeddedEnrollmentTrailer(bundledBin).state).toBe('valid');
     const bundledSha = createHash('sha256').update(bundledBin).digest('hex');
     writeFileSync(join(bundledBinDir, 'imcodes-edge-linux-armv7'), bundledBin);
 
@@ -554,7 +560,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
           if (remoteCommand.includes('ARCH=')) {
             return {
               code: 0,
-              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=1\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nACTIVE=inactive\nMainPID=0\n',
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=1\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
               stderr: '',
             };
           }
@@ -564,7 +570,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
           }
           if (remoteCommand.includes('TRAILER=')) return { code: 0, stdout: 'TRAILER=0\n', stderr: '' };
           if (remoteCommand.includes('systemctl show')) {
-            return { code: 0, stdout: 'ActiveState=active\nMainPID=5151\nExecMainStartTimestampMonotonic=1234\nCRED_OK=1\n', stderr: '' };
+            return { code: 0, stdout: 'ActiveState=active\nMainPID=5151\nExecMainStartTimestampMonotonic=1234\nCRED_STATE=claimed\n', stderr: '' };
           }
           return { code: 0, stdout: '', stderr: '' };
         },
@@ -575,16 +581,51 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
       bindingStatus: 'bound',
       embeddedEnrollment: true,
       serviceInstanceVerified: true,
+      enrollmentState: 'redeemed',
       enrollmentCommitted: true,
     });
     expect(bundledCmds.some((c) => c.includes(' install ') && c.includes('--service-dir '))).toBe(true);
     expect(bundledCmds.some((c) => c.includes('TRAILER='))).toBe(true);
-    // Secret never appears in any remote command line.
     for (const c of bundledCmds) expect(c).not.toContain(embeddedSecret);
 
-    // 3. Old service stayed active with same MainPID/timestamp -> pending_verification (unverified), NOT ok.
-    const unchangedPid = await provisionHost(
-      { ip: '192.168.1.62', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+    // 3. Invalid embedded trailer (bad version, bad length, broken JSON) MUST fail closed before locking/uploading.
+    const badTrailerDir = makeTempDir('aikvm-bad-trailer-');
+    for (const [label, bin, expectedReason] of [
+      ['version', makeSyntheticEnrolledBinary(cleanBin, { serverUrl: 'https://app.im.codes', enrollToken: 'tok1' }, { version: 2 }), 'unsupported_trailer_version'],
+      ['len-zero', makeSyntheticEnrolledBinary(cleanBin, { serverUrl: 'https://app.im.codes', enrollToken: 'tok1' }, { bodyLenOverride: 0 }), 'invalid_trailer_body_length'],
+      ['len-overflow', makeSyntheticEnrolledBinary(cleanBin, { serverUrl: 'https://app.im.codes', enrollToken: 'tok1' }, { bodyLenOverride: 999999 }), 'invalid_trailer_body_length'],
+      ['bad-json', makeSyntheticEnrolledBinary(cleanBin, Buffer.from('{"enrollToken":"BAD_TRAILER_SECRET')), 'invalid_trailer_json'],
+    ] as const) {
+      writeFileSync(join(badTrailerDir, 'imcodes-edge-linux-armv7'), bin);
+      let writes = 0;
+      const badRes = await provisionHost(
+        { ip: '192.168.1.63', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+        {
+          apply: true,
+          sshUser: 'root',
+          sshKey: '/tmp/id_ed25519',
+          edgeBinDir: badTrailerDir,
+          sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+            if (remoteCommand.includes('ARCH=')) {
+              return {
+                code: 0,
+                stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
+                stderr: '',
+              };
+            }
+            writes += 1;
+            return { code: 0, stdout: '', stderr: '' };
+          },
+        },
+      );
+      expect(badRes, label).toMatchObject({ status: 'failed', action: 'validate_binary', reason: expectedReason });
+      expect(JSON.stringify(badRes)).not.toContain('BAD_TRAILER_SECRET');
+      expect(writes).toBe(0);
+    }
+
+    // 4. Unclaimed credential is NOT reported as bound/ok; existing cred + embedded trailer reports reused_existing (enrollmentCommitted=false).
+    const unclaimedRes = await provisionHost(
+      { ip: '192.168.1.64', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
       {
         apply: true,
         force: true,
@@ -595,7 +636,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
           if (remoteCommand.includes('ARCH=')) {
             return {
               code: 0,
-              stdout: 'ARCH=armv7l\nBIN=1\nUNIT=1\nDEFAULT_UNIT=1\nCRED=1\nIDENTITY=1\nAIKVM=1\nLEGACY_ENROLL=0\nSTATE_EXISTS=1\nACTIVE=active\nMainPID=777\nExecMainStartTimestampMonotonic=555\n',
+              stdout: 'ARCH=armv7l\nBIN=1\nUNIT=1\nDEFAULT_UNIT=1\nCRED=1\nIDENTITY=1\nAIKVM=1\nLEGACY_ENROLL=0\nSTATE_EXISTS=1\nENABLED=enabled\nACTIVE=active\nMainPID=700\nExecMainStartTimestampMonotonic=100\n',
               stderr: '',
             };
           }
@@ -603,17 +644,139 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
           if (remoteCommand.includes(' install ')) return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
           if (remoteCommand.includes('TRAILER=')) return { code: 0, stdout: 'TRAILER=0\n', stderr: '' };
           if (remoteCommand.includes('systemctl show')) {
-            return { code: 0, stdout: 'ActiveState=active\nMainPID=777\nExecMainStartTimestampMonotonic=555\nCRED_OK=1\n', stderr: '' };
+            return { code: 0, stdout: 'ActiveState=active\nMainPID=800\nExecMainStartTimestampMonotonic=200\nCRED_STATE=unclaimed\n', stderr: '' };
           }
           return { code: 0, stdout: '', stderr: '' };
         },
       },
     );
-    expect(unchangedPid).toMatchObject({
-      status: 'pending_verification',
-      bindingStatus: 'unverified',
-      serviceInstanceVerified: false,
+    expect(unclaimedRes).toMatchObject({
+      status: 'pending_binding',
+      bindingStatus: 'unclaimed',
+      reason: 'credential_unclaimed',
+      enrollmentState: 'reused_existing',
+      enrollmentCommitted: false,
     });
+
+    // 5. Exit-0 restart where service stayed ActiveState=failed or unchanged old PID triggers rollback (NOT pending_verification with deleted backup).
+    const failedStartCmds: string[] = [];
+    const failedStart = await provisionHost(
+      { ip: '192.168.1.62', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        force: true,
+        sshUser: 'root',
+        sshKey: '/tmp/id_ed25519',
+        edgeBinDir: bundledBinDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          failedStartCmds.push(remoteCommand);
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=1\nUNIT=1\nDEFAULT_UNIT=1\nCRED=1\nIDENTITY=1\nAIKVM=1\nLEGACY_ENROLL=0\nSTATE_EXISTS=1\nENABLED=enabled\nACTIVE=active\nMainPID=777\nExecMainStartTimestampMonotonic=555\n',
+              stderr: '',
+            };
+          }
+          if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${bundledSha}\n`, stderr: '' };
+          if (remoteCommand.includes(' install ')) return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+          if (remoteCommand.includes('TRAILER=')) return { code: 0, stdout: 'TRAILER=0\n', stderr: '' };
+          if (remoteCommand.includes('systemctl show')) {
+            return { code: 0, stdout: 'ActiveState=failed\nMainPID=0\nExecMainStartTimestampMonotonic=555\nCRED_STATE=claimed\n', stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(failedStart).toMatchObject({
+      status: 'failed',
+      action: 'start_service',
+      reason: 'service_activate_failed',
+      rollbackStatus: 'ok',
+    });
+    expect(failedStartCmds.some((c) => c.startsWith('systemctl enable '))).toBe(true);
+    expect(failedStartCmds.some((c) => c.startsWith('systemctl restart '))).toBe(true);
+  });
+
+  it('re-probes inside multi-resource locks so a racing install cannot be overwritten without --force', async () => {
+    const binDir = makeTempDir('aikvm-race-');
+    const cleanBin = Buffer.from('#!/bin/sh\necho race\n');
+    const sha256 = createHash('sha256').update(cleanBin).digest('hex');
+    writeFileSync(join(binDir, 'imcodes-edge-linux-armv7'), cleanBin);
+
+    let probes = 0;
+    let uploads = 0;
+    const locks = new Set<string>();
+    const res = await provisionHost(
+      { ip: '192.168.1.80', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/k',
+        edgeBinDir: binDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          if (remoteCommand.includes('ARCH=')) {
+            probes += 1;
+            if (probes === 1) {
+              return {
+                code: 0,
+                stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
+                stderr: '',
+              };
+            }
+            // Another installer finished between pre-probe and lock acquisition!
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=1\nUNIT=1\nDEFAULT_UNIT=1\nCRED=1\nIDENTITY=1\nAIKVM=1\nLEGACY_ENROLL=0\nSTATE_EXISTS=1\nENABLED=enabled\nACTIVE=active\nMainPID=900\n',
+              stderr: '',
+            };
+          }
+          const mkMatch = remoteCommand.match(/&& mkdir '([^']+)'$/);
+          if (mkMatch) {
+            if (locks.has(mkMatch[1])) return { code: 1, stdout: '', stderr: 'exists' };
+            locks.add(mkMatch[1]);
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          const rmMatch = remoteCommand.match(/^rmdir '([^']+)'$/);
+          if (rmMatch) {
+            locks.delete(rmMatch[1]);
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${sha256}\n`, stderr: '' };
+          uploads += 1;
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(res).toMatchObject({ status: 'skipped', reason: 'already_provisioned' });
+    expect(probes).toBe(2);
+    expect(uploads).toBe(0);
+    expect(locks.size).toBe(0);
+
+    // Incomplete locked probe fails closed without mutating.
+    const incomplete = await provisionHost(
+      { ip: '192.168.1.81', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        sshUser: 'root',
+        sshKey: '/tmp/k',
+        edgeBinDir: binDir,
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          if (remoteCommand.includes('ARCH=')) {
+            probes += 1;
+            if (probes === 3) {
+              return {
+                code: 0,
+                stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\n',
+                stderr: '',
+              };
+            }
+            return { code: 0, stdout: 'ARCH=armv7l\nBIN=0\n', stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(incomplete).toMatchObject({ status: 'failed', reason: 'incomplete_probe_state' });
   });
 
   it('rolls back bin/config/cred/identity/unit/service across enroll, write_unit, start_service, and reports rollback failure & enrollmentCommitted', async () => {
@@ -640,7 +803,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
           if (remoteCommand.includes('ARCH=')) {
             return {
               code: 0,
-              stdout: 'ARCH=armv7l\nBIN=1\nUNIT=1\nDEFAULT_UNIT=1\nCRED=1\nIDENTITY=1\nAIKVM=1\nLEGACY_ENROLL=0\nSTATE_EXISTS=1\nACTIVE=active\nMainPID=100\nExecMainStartTimestampMonotonic=200\n',
+              stdout: 'ARCH=armv7l\nBIN=1\nUNIT=1\nDEFAULT_UNIT=1\nCRED=1\nIDENTITY=1\nAIKVM=1\nLEGACY_ENROLL=0\nSTATE_EXISTS=1\nENABLED=enabled\nACTIVE=active\nMainPID=100\nExecMainStartTimestampMonotonic=200\n',
               stderr: '',
             };
           }
@@ -664,10 +827,55 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
     });
     expect(unitFail.error).not.toContain(secretToken);
     expect(unitFail.error).not.toContain(sshPassword);
-    const rbCmd = cmds.find((c) => c.includes('/bin') && c.includes('/aikvm.json') && c.includes('/credential.json') && c.includes('/public-identity.json') && c.includes('/unit') && c.includes('systemctl restart'));
-    expect(rbCmd).toBeDefined();
+    expect(cmds.some((c) => c.includes('/.backup-') && c.includes('/bin'))).toBe(true);
+    expect(cmds.some((c) => c.includes('/.backup-') && c.includes('/aikvm.json'))).toBe(true);
+    expect(cmds.some((c) => c.includes('/.backup-') && c.includes('/credential.json'))).toBe(true);
+    expect(cmds.some((c) => c.includes('/.backup-') && c.includes('/public-identity.json'))).toBe(true);
+    expect(cmds.some((c) => c.includes('/.backup-') && c.includes('/unit'))).toBe(true);
+    expect(cmds.some((c) => c.startsWith('systemctl enable '))).toBe(true);
+    expect(cmds.some((c) => c.startsWith('systemctl restart '))).toBe(true);
 
-    // Rollback failure itself is reported explicitly.
+    // Independent enabled=true/active=false preserved on rollback; thrown sshExec after mutation still rolls back; cleanup warning reported.
+    const rbStateCmds: string[] = [];
+    const thrownRes = await provisionHost(
+      { ip: '192.168.1.73', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
+      {
+        apply: true,
+        force: true,
+        sshUser: 'root',
+        sshKey: '/tmp/k',
+        edgeBinDir: binDir,
+        enrollmentPayload: { serverUrl: 'https://app.im.codes', enrollToken: secretToken, abiProfile: 'edge' },
+        sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
+          rbStateCmds.push(remoteCommand);
+          if (remoteCommand.includes('ARCH=')) {
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=1\nUNIT=1\nDEFAULT_UNIT=1\nCRED=1\nIDENTITY=1\nAIKVM=1\nLEGACY_ENROLL=0\nSTATE_EXISTS=1\nENABLED=enabled\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
+          }
+          if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${sha256}\n`, stderr: '' };
+          if (remoteCommand.includes(' install ')) throw new Error(`ssh_drop_${secretToken}`);
+          if (remoteCommand.startsWith('rmdir ')) return { code: 1, stdout: '', stderr: 'rmdir busy' };
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    expect(thrownRes).toMatchObject({
+      status: 'failed',
+      reason: 'provision_exception',
+      enrollmentState: 'may_have_been_redeemed',
+      manualActionRequired: 'enrollment_may_have_been_redeemed_remotely',
+      rollbackStatus: 'ok',
+      cleanupStatus: 'warning',
+    });
+    expect(thrownRes.error).not.toContain(secretToken);
+    expect(rbStateCmds.some((c) => c.startsWith('systemctl enable '))).toBe(true);
+    expect(rbStateCmds.some((c) => c.startsWith('systemctl disable '))).toBe(false);
+    expect(rbStateCmds.some((c) => c.startsWith('systemctl restart '))).toBe(false);
+
+    // Rollback failure itself is reported explicitly and retains backupDir.
     const rbFail = await provisionHost(
       { ip: '192.168.1.71', detectedBackend: 'onekvm', sshOpen: true, httpUrl: null },
       {
@@ -679,7 +887,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
           if (remoteCommand.includes('ARCH=')) {
             return {
               code: 0,
-              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nACTIVE=inactive\nMainPID=0\n',
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
               stderr: '',
             };
           }
@@ -687,7 +895,7 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
           if (remoteCommand.includes('systemctl daemon-reload') && remoteCommand.includes('systemctl restart')) {
             return { code: 1, stdout: '', stderr: 'start boom' };
           }
-          if (remoteCommand.includes('rm -f ') && remoteCommand.includes('systemctl disable')) {
+          if (remoteCommand.startsWith('systemctl stop ')) {
             return { code: 1, stdout: '', stderr: 'rollback boom' };
           }
           return { code: 0, stdout: '', stderr: '' };
@@ -698,8 +906,9 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
       status: 'failed',
       reason: 'service_activate_failed',
       rollbackStatus: 'failed',
-      rollbackError: 'rollback boom',
     });
+    expect(rbFail.rollbackError).toContain('stop:rollback boom');
+    expect(rbFail.backupRetainedAt).toContain('/.backup-');
 
     // SHA-256 mismatch aborts before mutating anything and cleans staged upload.
     const mismatchCmds: string[] = [];
@@ -713,7 +922,11 @@ describe('aikvm-lan-provision safe SSH provisioning, overwrite guards, enrollmen
         sshExec: async ({ remoteCommand }: { remoteCommand: string }) => {
           mismatchCmds.push(remoteCommand);
           if (remoteCommand.includes('ARCH=')) {
-            return { code: 0, stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nCRED=0\nACTIVE=inactive\n', stderr: '' };
+            return {
+              code: 0,
+              stdout: 'ARCH=armv7l\nBIN=0\nUNIT=0\nDEFAULT_UNIT=0\nCRED=0\nIDENTITY=0\nAIKVM=0\nLEGACY_ENROLL=0\nSTATE_EXISTS=0\nENABLED=disabled\nACTIVE=inactive\nMainPID=0\n',
+              stderr: '',
+            };
           }
           if (remoteCommand.includes('sha256sum')) return { code: 0, stdout: `${'0'.repeat(64)}\n`, stderr: '' };
           return { code: 0, stdout: '', stderr: '' };

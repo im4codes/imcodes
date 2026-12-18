@@ -414,20 +414,54 @@ export function validateKvmEndpointUrl(rawUrl, { allowNonLoopback = false, allow
   return parsed.toString().replace(/\/$/, '');
 }
 
-export function hasEmbeddedEnrollmentTrailer(bytes) {
-  if (!Buffer.isBuffer(bytes) && !(bytes instanceof Uint8Array)) return false;
+export function inspectEmbeddedEnrollmentTrailer(bytes) {
+  if (!Buffer.isBuffer(bytes) && !(bytes instanceof Uint8Array)) {
+    return { state: 'none' };
+  }
   const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (buf.length < ENROLLMENT_FOOTER_LEN) return false;
+  if (buf.length < ENROLLMENT_FOOTER_LEN) {
+    return { state: 'none' };
+  }
   const footerStart = buf.length - ENROLLMENT_FOOTER_LEN;
-  const version = buf[buf.length - 1];
-  if (version !== ENROLLMENT_BLOB_VERSION) return false;
   const magic = buf.subarray(footerStart + 4, buf.length - 1);
-  if (!magic.equals(ENROLLMENT_BLOB_MAGIC)) return false;
+  if (!magic.equals(ENROLLMENT_BLOB_MAGIC)) {
+    return { state: 'none' };
+  }
+  const version = buf[buf.length - 1];
+  if (version !== ENROLLMENT_BLOB_VERSION) {
+    return { state: 'invalid', error: 'unsupported_trailer_version' };
+  }
   const bodyLen = buf.readUInt32LE(footerStart);
   if (bodyLen === 0 || bodyLen > ENROLLMENT_BLOB_MAX_BODY_BYTES || bodyLen > footerStart) {
-    return false;
+    return { state: 'invalid', error: 'invalid_trailer_body_length' };
   }
-  return true;
+  let parsed;
+  try {
+    const rawJson = buf.subarray(bodyStartFor(footerStart, bodyLen), footerStart).toString('utf8');
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return { state: 'invalid', error: 'invalid_trailer_json' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { state: 'invalid', error: 'invalid_trailer_payload' };
+  }
+  try {
+    normalizeServerOrigin(parsed.serverUrl);
+  } catch {
+    return { state: 'invalid', error: 'invalid_trailer_payload' };
+  }
+  if (typeof parsed.enrollToken !== 'string' || !parsed.enrollToken.trim() || parsed.enrollToken.length > 4096) {
+    return { state: 'invalid', error: 'invalid_trailer_payload' };
+  }
+  return { state: 'valid' };
+}
+
+function bodyStartFor(footerStart, bodyLen) {
+  return footerStart - bodyLen;
+}
+
+export function hasEmbeddedEnrollmentTrailer(bytes) {
+  return inspectEmbeddedEnrollmentTrailer(bytes).state === 'valid';
 }
 
 export function shellQuote(value) {
@@ -1131,11 +1165,99 @@ function parseInstallJsonResponse(stdout) {
   return tryParseJson(String(stdout ?? '').trim());
 }
 
+function shortHash(value) {
+  return createHash('sha256').update(String(value)).digest('hex').slice(0, 12);
+}
+
+function buildProbeCommand({ binDest, unitPath, defaultUnitPath, credentialPath, identityPath, aikvmConfigPath, legacyEnrollPath, stateDir, unitName }) {
+  return [
+    'printf "ARCH=%s\\n" "$(uname -m)"',
+    `printf "BIN=%s\\n" "$(test -e ${shellQuote(binDest)} && echo 1 || echo 0)"`,
+    `printf "UNIT=%s\\n" "$(test -e ${shellQuote(unitPath)} && echo 1 || echo 0)"`,
+    `printf "DEFAULT_UNIT=%s\\n" "$(test -e ${shellQuote(defaultUnitPath)} && echo 1 || echo 0)"`,
+    `printf "CRED=%s\\n" "$(test -e ${shellQuote(credentialPath)} && echo 1 || echo 0)"`,
+    `printf "IDENTITY=%s\\n" "$(test -e ${shellQuote(identityPath)} && echo 1 || echo 0)"`,
+    `printf "AIKVM=%s\\n" "$(test -e ${shellQuote(aikvmConfigPath)} && echo 1 || echo 0)"`,
+    `printf "LEGACY_ENROLL=%s\\n" "$(test -e ${shellQuote(legacyEnrollPath)} && echo 1 || echo 0)"`,
+    `printf "STATE_EXISTS=%s\\n" "$(test -e ${shellQuote(stateDir)} && echo 1 || echo 0)"`,
+    `printf "ENABLED=%s\\n" "$(command -v systemctl >/dev/null 2>&1 && systemctl is-enabled ${shellQuote(unitName)} 2>/dev/null || echo unknown)"`,
+    `printf "ACTIVE=%s\\n" "$(command -v systemctl >/dev/null 2>&1 && systemctl is-active ${shellQuote(unitName)} 2>/dev/null || echo unknown)"`,
+    `if command -v systemctl >/dev/null 2>&1; then systemctl show -p MainPID -p ExecMainStartTimestampMonotonic ${shellQuote(unitName)} 2>/dev/null || true; fi`,
+  ].join('; ');
+}
+
+function buildCredentialStateCommand(credentialPath) {
+  const qCred = shellQuote(credentialPath);
+  return [
+    `if test ! -s ${qCred}; then echo CRED_STATE=missing;`,
+    `elif command -v python3 >/dev/null 2>&1; then python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); ok=bool(str(d.get("serverId","")).strip() and str(d.get("token","")).strip()); cs=d.get("claimState"); print("CRED_STATE=" + ("invalid" if not ok else ("unclaimed" if cs=="unclaimed" else "claimed")))' ${qCred} 2>/dev/null || echo CRED_STATE=invalid;`,
+    `elif grep -q '"serverId"[[:space:]]*:[[:space:]]*"[^"]' ${qCred} && grep -q '"token"[[:space:]]*:[[:space:]]*"[^"]' ${qCred}; then if grep -q '"claimState"[[:space:]]*:[[:space:]]*"unclaimed"' ${qCred}; then echo CRED_STATE=unclaimed; else echo CRED_STATE=claimed; fi;`,
+    `else echo CRED_STATE=invalid; fi`,
+  ].join(' ');
+}
+
+const REQUIRED_PROBE_KEYS = Object.freeze([
+  'ARCH',
+  'BIN',
+  'UNIT',
+  'CRED',
+  'IDENTITY',
+  'AIKVM',
+  'LEGACY_ENROLL',
+  'STATE_EXISTS',
+  'ENABLED',
+  'ACTIVE',
+]);
+
+function parseProbeSnapshot(stdout, { requireComplete = false } = {}) {
+  const kv = parseKeyValues(stdout);
+  if (requireComplete) {
+    const missing = REQUIRED_PROBE_KEYS.filter((k) => !kv.has(k));
+    if (missing.length > 0) {
+      return { ok: false, missing };
+    }
+  }
+  const activeState = kv.get('ACTIVE') ?? 'unknown';
+  const enabledState = kv.get('ENABLED') ?? 'unknown';
+  return {
+    ok: true,
+    unameMachine: kv.get('ARCH') ?? '',
+    hadBin: kv.get('BIN') === '1',
+    hadUnit: kv.get('UNIT') === '1',
+    hadDefaultUnit: kv.get('DEFAULT_UNIT') === '1',
+    hadCred: kv.get('CRED') === '1',
+    hadIdentity: kv.get('IDENTITY') === '1',
+    hadAikvm: kv.get('AIKVM') === '1',
+    hadLegacyEnroll: kv.get('LEGACY_ENROLL') === '1',
+    stateExisted: kv.get('STATE_EXISTS') === '1',
+    enabledState,
+    hadEnabled: enabledState === 'enabled' || enabledState === 'enabled-runtime',
+    activeState,
+    hadActive: activeState === 'active' || activeState === 'activating' || activeState === 'reloading',
+    prevMainPid: kv.get('MainPID') ?? '',
+    prevStartTs: kv.get('ExecMainStartTimestampMonotonic') ?? '',
+  };
+}
+
+function hasAnyExistingArtifact(snap) {
+  return (
+    snap.hadBin
+    || snap.hadUnit
+    || snap.hadCred
+    || snap.hadIdentity
+    || snap.hadAikvm
+    || snap.hadLegacyEnroll
+    || snap.hadActive
+    || snap.hadEnabled
+  );
+}
+
 export async function provisionHost(scanResult, options = {}) {
   const apply = Boolean(options.apply);
   const binDest = validateRemotePath(options.binDest ?? DEFAULT_BIN_DEST, 'bin_dest');
   const binDir = pathPosix.dirname(binDest);
   const stateDir = validateRemotePath(options.stateDir ?? DEFAULT_STATE_DIR, 'state_dir');
+  const stateParentDir = pathPosix.dirname(stateDir);
   const unitName = validateUnitName(options.unitName ?? DEFAULT_UNIT_NAME);
   const unitPath = `${DEFAULT_SYSTEMD_DIR}/${unitName}`;
   const defaultUnitPath = `${DEFAULT_SYSTEMD_DIR}/${DEFAULT_UNIT_NAME}`;
@@ -1204,65 +1326,48 @@ export async function provisionHost(scanResult, options = {}) {
   validateSshUser(options.sshUser);
   const sshExec = options.sshExec ?? defaultSshExec;
 
-  // 1. Read-only pre-flight probe: arch, every destination we could touch, and current systemd instance identity.
-  const probeCmd = [
-    'printf "ARCH=%s\\n" "$(uname -m)"',
-    `printf "BIN=%s\\n" "$(test -e ${shellQuote(binDest)} && echo 1 || echo 0)"`,
-    `printf "UNIT=%s\\n" "$(test -e ${shellQuote(unitPath)} && echo 1 || echo 0)"`,
-    `printf "DEFAULT_UNIT=%s\\n" "$(test -e ${shellQuote(defaultUnitPath)} && echo 1 || echo 0)"`,
-    `printf "CRED=%s\\n" "$(test -e ${shellQuote(credentialPath)} && echo 1 || echo 0)"`,
-    `printf "IDENTITY=%s\\n" "$(test -e ${shellQuote(identityPath)} && echo 1 || echo 0)"`,
-    `printf "AIKVM=%s\\n" "$(test -e ${shellQuote(aikvmConfigPath)} && echo 1 || echo 0)"`,
-    `printf "LEGACY_ENROLL=%s\\n" "$(test -e ${shellQuote(legacyEnrollPath)} && echo 1 || echo 0)"`,
-    `printf "STATE_EXISTS=%s\\n" "$(test -e ${shellQuote(stateDir)} && echo 1 || echo 0)"`,
-    `printf "ACTIVE=%s\\n" "$(command -v systemctl >/dev/null 2>&1 && systemctl is-active ${shellQuote(unitName)} 2>/dev/null || echo unknown)"`,
-    `if command -v systemctl >/dev/null 2>&1; then systemctl show -p MainPID -p ExecMainStartTimestampMonotonic ${shellQuote(unitName)} 2>/dev/null || true; fi`,
-  ].join('; ');
+  // 1. Read-only pre-flight probe (fail fast on unreachable/unsupported arch before locking).
+  const probeCmd = buildProbeCommand({
+    binDest,
+    unitPath,
+    defaultUnitPath,
+    credentialPath,
+    identityPath,
+    aikvmConfigPath,
+    legacyEnrollPath,
+    stateDir,
+    unitName,
+  });
 
-  const probeRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: probeCmd, options });
-  if (probeRes.code !== 0) {
+  const preProbeRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: probeCmd, options });
+  if (preProbeRes.code !== 0) {
     return {
       ...plan,
       action: 'probe',
       status: 'failed',
       reason: 'ssh_probe_failed',
-      error: redactSecrets(probeRes.stderr || `exit_${probeRes.code}`, secrets),
+      error: redactSecrets(preProbeRes.stderr || `exit_${preProbeRes.code}`, secrets),
     };
   }
 
-  const kv = parseKeyValues(probeRes.stdout);
-  const unameMachine = kv.get('ARCH') ?? '';
-  const target = mapRemoteArchToTarget(unameMachine);
-  if (!target) {
+  const preSnap = parseProbeSnapshot(preProbeRes.stdout, { requireComplete: false });
+  const preTarget = mapRemoteArchToTarget(preSnap.unameMachine);
+  if (!preTarget) {
     return {
       ...plan,
-      arch: unameMachine || 'unknown',
+      arch: preSnap.unameMachine || 'unknown',
       action: 'skipped',
       status: 'skipped',
-      reason: `unsupported_arch:${unameMachine || 'unknown'}`,
+      reason: `unsupported_arch:${preSnap.unameMachine || 'unknown'}`,
       error: null,
     };
   }
-
-  const hadBin = kv.get('BIN') === '1';
-  const hadUnit = kv.get('UNIT') === '1';
-  const hadCred = kv.get('CRED') === '1';
-  const hadIdentity = kv.get('IDENTITY') === '1';
-  const hadAikvm = kv.get('AIKVM') === '1';
-  const hadLegacyEnroll = kv.get('LEGACY_ENROLL') === '1';
-  const stateExisted = kv.get('STATE_EXISTS') === '1';
-  const hadActive = kv.get('ACTIVE') === 'active';
-  const prevMainPid = kv.get('MainPID') ?? '';
-  const prevStartTs = kv.get('ExecMainStartTimestampMonotonic') ?? '';
-
-  const hasExisting =
-    hadBin || hadUnit || hadCred || hadIdentity || hadAikvm || hadLegacyEnroll || hadActive;
-  if (hasExisting && !options.force) {
+  if (hasAnyExistingArtifact(preSnap) && !options.force) {
     return {
       ...plan,
-      arch: unameMachine,
-      rustTriple: target.rustTriples[0],
-      existingServiceActive: hadActive,
+      arch: preSnap.unameMachine,
+      rustTriple: preTarget.rustTriples[0],
+      existingServiceActive: preSnap.hadActive,
       action: 'skipped',
       status: 'skipped',
       reason: 'already_provisioned',
@@ -1270,28 +1375,49 @@ export async function provisionHost(scanResult, options = {}) {
     };
   }
 
-  // 2. Match binary by arch and hash locally.
-  const localBinPath = resolveEdgeBinaryForTarget(target, {
+  // 2. Match binary by arch, hash locally, and validate any embedded enrollment trailer BEFORE touching remote.
+  const localBinPath = resolveEdgeBinaryForTarget(preTarget, {
     edgeBin: options.edgeBin,
     edgeBinDir: options.edgeBinDir,
   });
   if (!localBinPath) {
     return {
       ...plan,
-      arch: unameMachine,
-      rustTriple: target.rustTriples[0],
+      arch: preSnap.unameMachine,
+      rustTriple: preTarget.rustTriples[0],
       action: 'failed',
       status: 'failed',
-      reason: `missing_edge_binary:${target.rustTriples[0]}`,
+      reason: `missing_edge_binary:${preTarget.rustTriples[0]}`,
       error: null,
     };
   }
   const { sha256: expectedSha256, bytes: binBytes } = computeFileSha256(localBinPath);
-  const embeddedEnrollment = hasEmbeddedEnrollmentTrailer(binBytes);
+  const trailerInfo = inspectEmbeddedEnrollmentTrailer(binBytes);
+  if (trailerInfo.state === 'invalid') {
+    return {
+      ...plan,
+      arch: preSnap.unameMachine,
+      rustTriple: preTarget.rustTriples[0],
+      action: 'validate_binary',
+      status: 'failed',
+      reason: trailerInfo.error,
+      error: null,
+    };
+  }
+  const embeddedEnrollment = trailerInfo.state === 'valid';
   const willRunInstaller = Boolean(options.enrollmentPayload) || embeddedEnrollment;
 
   const nonce = randomBytes(6).toString('hex');
-  const lockDir = `${binDir}/.imcodes-edge-provision.lock`;
+  // Sorted multi-resource locks cover binDest, stateDir, and unitPath independently to avoid cross-path races.
+  const resourceLocks = Array.from(
+    new Set([
+      `${binDir}/.imcodes-edge-bin-${shortHash(binDest)}.lock`,
+      `${stateParentDir}/.imcodes-edge-state-${shortHash(stateDir)}.lock`,
+      `${DEFAULT_SYSTEMD_DIR}/.${unitName}.provision.lock`,
+    ]),
+  ).sort();
+  const acquiredLocks = [];
+
   // Stage in the SAME directory/filesystem as binDest so mv -f is truly atomic.
   const stagedBin = `${binDir}/.imcodes-edge-stage-${nonce}.tmp`;
   const tmpAikvm = `${stateDir}/.aikvm-${nonce}.tmp`;
@@ -1300,179 +1426,324 @@ export async function provisionHost(scanResult, options = {}) {
   const tmpUnit = `${DEFAULT_SYSTEMD_DIR}/.${unitName}-${nonce}.tmp`;
   const backupDir = `${stateDir}/.backup-${nonce}`;
 
-  // 3. Acquire per-device lock (portable mkdir atomic lock).
-  const lockRes = await sshExec({
-    hostIp: scanResult.ip,
-    remoteCommand: `mkdir -p ${shellQuote(binDir)} && mkdir ${shellQuote(lockDir)}`,
-    options,
-  });
-  if (lockRes.code !== 0) {
-    return {
-      ...plan,
-      arch: unameMachine,
-      rustTriple: target.rustTriples[0],
-      action: 'lock',
-      status: 'failed',
-      reason: 'device_locked',
-      error: redactSecrets(lockRes.stderr || `exit_${lockRes.code}`, secrets),
-    };
-  }
-
-  let mutationStarted = false;
-  let backupCreated = false;
-  let enrollmentCommitted = false;
-  let unitWritten = false;
-  let serviceStarted = false;
-
-  const releaseLock = async () => {
-    await sshExec({
+  // 3. Acquire per-resource locks in deterministic order.
+  for (const lockPath of resourceLocks) {
+    const parent = pathPosix.dirname(lockPath);
+    const lockRes = await sshExec({
       hostIp: scanResult.ip,
-      remoteCommand: `rmdir ${shellQuote(lockDir)} 2>/dev/null || true`,
+      remoteCommand: `mkdir -p ${shellQuote(parent)} && mkdir ${shellQuote(lockPath)}`,
       options,
     });
+    if (lockRes.code !== 0) {
+      for (let i = acquiredLocks.length - 1; i >= 0; i -= 1) {
+        await sshExec({
+          hostIp: scanResult.ip,
+          remoteCommand: `rmdir ${shellQuote(acquiredLocks[i])}`,
+          options,
+        }).catch(() => {});
+      }
+      return {
+        ...plan,
+        arch: preSnap.unameMachine,
+        rustTriple: preTarget.rustTriples[0],
+        action: 'lock',
+        status: 'failed',
+        reason: 'device_locked',
+        error: redactSecrets(lockRes.stderr || `exit_${lockRes.code}`, secrets),
+      };
+    }
+    acquiredLocks.push(lockPath);
+  }
+
+  let snap = null;
+  let unameMachine = preSnap.unameMachine;
+  let target = preTarget;
+  let mutationStarted = false;
+  let backupCreated = false;
+  let enrollmentState = 'none';
+  let enrollmentCommitted = false;
+  let enrollmentMayHaveRedeemed = false;
+  let unitWritten = false;
+  let unitEnabledByUs = false;
+  let serviceStartedByUs = false;
+  let tempsMayExist = false;
+  const cleanupWarnings = [];
+
+  const releaseLocks = async () => {
+    for (let i = acquiredLocks.length - 1; i >= 0; i -= 1) {
+      const lockPath = acquiredLocks[i];
+      try {
+        const res = await sshExec({
+          hostIp: scanResult.ip,
+          remoteCommand: `rmdir ${shellQuote(lockPath)}`,
+          options,
+        });
+        if (res.code !== 0) {
+          cleanupWarnings.push(`lock_release_failed:${basename(lockPath)}`);
+        }
+      } catch {
+        cleanupWarnings.push(`lock_release_exception:${basename(lockPath)}`);
+      }
+    }
   };
 
   const cleanupTemps = async () => {
-    await sshExec({
-      hostIp: scanResult.ip,
-      remoteCommand: `rm -f ${shellQuote(stagedBin)} ${shellQuote(tmpEnroll)} ${shellQuote(tmpAikvm)} ${shellQuote(tmpUnit)} && rm -rf ${shellQuote(tmpServiceDir)}`,
-      options,
-    });
+    if (!tempsMayExist) return;
+    try {
+      const res = await sshExec({
+        hostIp: scanResult.ip,
+        remoteCommand: `rm -f ${shellQuote(stagedBin)} ${shellQuote(tmpEnroll)} ${shellQuote(tmpAikvm)} ${shellQuote(tmpUnit)} && rm -rf ${shellQuote(tmpServiceDir)}`,
+        options,
+      });
+      if (res.code !== 0) {
+        cleanupWarnings.push('temp_cleanup_failed');
+      }
+    } catch {
+      cleanupWarnings.push('temp_cleanup_exception');
+    }
   };
 
   const rollbackAll = async () => {
-    if (!mutationStarted) return { status: 'not_needed', error: null };
-    const cmds = [];
-    if (hadBin) {
-      cmds.push(`test -f ${shellQuote(`${backupDir}/bin`)} && mv -f ${shellQuote(`${backupDir}/bin`)} ${shellQuote(binDest)}`);
+    if (!mutationStarted || !snap) return { status: 'not_needed', error: null };
+    const rbErrors = [];
+    const runStep = async (label, cmd) => {
+      try {
+        const res = await sshExec({ hostIp: scanResult.ip, remoteCommand: cmd, options });
+        if (res.code !== 0) {
+          rbErrors.push(`${label}:${redactSecrets(res.stderr || res.stdout || `exit_${res.code}`, secrets)}`);
+        }
+      } catch (err) {
+        rbErrors.push(`${label}:${redactSecrets(err instanceof Error ? err.message : String(err), secrets)}`);
+      }
+    };
+
+    if (snap.hadBin) {
+      await runStep('bin', `test -f ${shellQuote(`${backupDir}/bin`)} && mv -f ${shellQuote(`${backupDir}/bin`)} ${shellQuote(binDest)}`);
     } else {
-      cmds.push(`rm -f ${shellQuote(binDest)}`);
+      await runStep('bin', `rm -f ${shellQuote(binDest)}`);
     }
-    if (hadAikvm) {
-      cmds.push(`test -f ${shellQuote(`${backupDir}/aikvm.json`)} && mv -f ${shellQuote(`${backupDir}/aikvm.json`)} ${shellQuote(aikvmConfigPath)}`);
+    if (snap.hadAikvm) {
+      await runStep('aikvm', `test -f ${shellQuote(`${backupDir}/aikvm.json`)} && mv -f ${shellQuote(`${backupDir}/aikvm.json`)} ${shellQuote(aikvmConfigPath)}`);
     } else {
-      cmds.push(`rm -f ${shellQuote(aikvmConfigPath)}`);
+      await runStep('aikvm', `rm -f ${shellQuote(aikvmConfigPath)}`);
     }
-    if (hadCred) {
-      cmds.push(`test -f ${shellQuote(`${backupDir}/credential.json`)} && mv -f ${shellQuote(`${backupDir}/credential.json`)} ${shellQuote(credentialPath)}`);
+    if (snap.hadCred) {
+      await runStep('cred', `test -f ${shellQuote(`${backupDir}/credential.json`)} && mv -f ${shellQuote(`${backupDir}/credential.json`)} ${shellQuote(credentialPath)}`);
     } else {
-      cmds.push(`rm -f ${shellQuote(credentialPath)}`);
+      await runStep('cred', `rm -f ${shellQuote(credentialPath)}`);
     }
-    if (hadIdentity) {
-      cmds.push(`test -f ${shellQuote(`${backupDir}/public-identity.json`)} && mv -f ${shellQuote(`${backupDir}/public-identity.json`)} ${shellQuote(identityPath)}`);
+    if (snap.hadIdentity) {
+      await runStep('identity', `test -f ${shellQuote(`${backupDir}/public-identity.json`)} && mv -f ${shellQuote(`${backupDir}/public-identity.json`)} ${shellQuote(identityPath)}`);
     } else {
-      cmds.push(`rm -f ${shellQuote(identityPath)}`);
+      await runStep('identity', `rm -f ${shellQuote(identityPath)}`);
     }
-    if (hadUnit) {
-      cmds.push(`test -f ${shellQuote(`${backupDir}/unit`)} && mv -f ${shellQuote(`${backupDir}/unit`)} ${shellQuote(unitPath)}`);
+    if (snap.hadUnit) {
+      await runStep('unit', `test -f ${shellQuote(`${backupDir}/unit`)} && mv -f ${shellQuote(`${backupDir}/unit`)} ${shellQuote(unitPath)}`);
     } else if (unitWritten) {
-      cmds.push(`rm -f ${shellQuote(unitPath)}`);
+      await runStep('unit', `rm -f ${shellQuote(unitPath)}`);
     }
-    if (hadUnit || unitWritten) {
-      cmds.push('systemctl daemon-reload');
+    if (snap.hadUnit || unitWritten) {
+      await runStep('daemon_reload', 'systemctl daemon-reload');
     }
-    if (hadActive) {
-      cmds.push(`systemctl restart ${shellQuote(unitName)}`);
-    } else if (serviceStarted) {
-      cmds.push(`systemctl disable --now ${shellQuote(unitName)}`);
+    if (snap.hadEnabled) {
+      await runStep('enable', `systemctl enable ${shellQuote(unitName)}`);
+    } else if (unitEnabledByUs) {
+      await runStep('disable', `systemctl disable ${shellQuote(unitName)}`);
     }
-    const rbRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: cmds.join(' && '), options });
-    if (rbRes.code !== 0) {
+    if (snap.hadActive) {
+      await runStep('restart', `systemctl restart ${shellQuote(unitName)}`);
+    } else if (serviceStartedByUs) {
+      await runStep('stop', `systemctl stop ${shellQuote(unitName)}`);
+    }
+
+    if (rbErrors.length > 0) {
       return {
         status: 'failed',
-        error: redactSecrets(rbRes.stderr || rbRes.stdout || `exit_${rbRes.code}`, secrets),
+        backupRetainedAt: backupCreated ? backupDir : null,
+        error: rbErrors.join('; '),
       };
     }
     if (backupCreated) {
-      await sshExec({
-        hostIp: scanResult.ip,
-        remoteCommand: `rm -rf ${shellQuote(backupDir)}`,
-        options,
-      });
+      await runStep('remove_backup', `rm -rf ${shellQuote(backupDir)}`);
+      if (rbErrors.length > 0) {
+        return {
+          status: 'failed',
+          backupRetainedAt: backupDir,
+          error: rbErrors.join('; '),
+        };
+      }
     }
     return { status: 'ok', error: null };
   };
 
+  const withCleanupMeta = (obj) =>
+    cleanupWarnings.length > 0 ? { ...obj, cleanupStatus: 'warning', cleanupWarnings: [...cleanupWarnings] } : obj;
+
+  const finalizeFailure = async ({ action, reason, error = null }) => {
+    const rb = await rollbackAll();
+    await cleanupTemps();
+    await releaseLocks();
+    const effectiveEnrollmentState =
+      enrollmentState === 'none' && enrollmentMayHaveRedeemed
+        ? 'may_have_been_redeemed'
+        : enrollmentState;
+    return withCleanupMeta({
+      ...plan,
+      arch: unameMachine,
+      rustTriple: target?.rustTriples?.[0],
+      action,
+      status: 'failed',
+      reason,
+      enrollmentState: effectiveEnrollmentState,
+      enrollmentCommitted,
+      ...(enrollmentCommitted || enrollmentMayHaveRedeemed
+        ? { manualActionRequired: 'enrollment_may_have_been_redeemed_remotely' }
+        : {}),
+      rollbackStatus: rb.status,
+      ...(rb.backupRetainedAt ? { backupRetainedAt: rb.backupRetainedAt } : {}),
+      ...(rb.error ? { rollbackError: rb.error } : {}),
+      error: error ? redactSecrets(error, secrets) : null,
+    });
+  };
+
+  let lockedExited = false;
   try {
-    // 4. Upload staged binary into target's filesystem directory via stdin (0700).
-    const uploadCmd = `umask 077 && cat > ${shellQuote(stagedBin)} && chmod 0700 ${shellQuote(stagedBin)}`;
-    const uploadRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: uploadCmd, stdin: binBytes, options });
-    if (uploadRes.code !== 0) {
-      return {
+    // 4. Authoritative locked re-probe: ALL overwrite guards & rollback baselines come strictly from inside the lock.
+    const lockedProbeRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: probeCmd, options });
+    if (lockedProbeRes.code !== 0) {
+      lockedExited = true;
+      await releaseLocks();
+      return withCleanupMeta({
         ...plan,
         arch: unameMachine,
         rustTriple: target.rustTriples[0],
-        action: 'upload',
+        action: 'probe',
         status: 'failed',
-        reason: 'upload_failed',
-        error: redactSecrets(uploadRes.stderr || `exit_${uploadRes.code}`, secrets),
-      };
+        reason: 'locked_probe_failed',
+        error: redactSecrets(lockedProbeRes.stderr || `exit_${lockedProbeRes.code}`, secrets),
+      });
+    }
+    const parsedSnap = parseProbeSnapshot(lockedProbeRes.stdout, { requireComplete: true });
+    if (!parsedSnap.ok) {
+      lockedExited = true;
+      await releaseLocks();
+      return withCleanupMeta({
+        ...plan,
+        arch: unameMachine,
+        rustTriple: target.rustTriples[0],
+        action: 'probe',
+        status: 'failed',
+        reason: 'incomplete_probe_state',
+        error: null,
+      });
+    }
+    snap = parsedSnap;
+    unameMachine = snap.unameMachine;
+    const lockedTarget = mapRemoteArchToTarget(unameMachine);
+    if (!lockedTarget) {
+      lockedExited = true;
+      await releaseLocks();
+      return withCleanupMeta({
+        ...plan,
+        arch: unameMachine || 'unknown',
+        action: 'skipped',
+        status: 'skipped',
+        reason: `unsupported_arch:${unameMachine || 'unknown'}`,
+        error: null,
+      });
+    }
+    if (lockedTarget.rustTriples[0] !== preTarget.rustTriples[0]) {
+      lockedExited = true;
+      await releaseLocks();
+      return withCleanupMeta({
+        ...plan,
+        arch: unameMachine,
+        rustTriple: lockedTarget.rustTriples[0],
+        action: 'probe',
+        status: 'failed',
+        reason: 'arch_changed_under_lock',
+        error: null,
+      });
+    }
+    target = lockedTarget;
+
+    if (hasAnyExistingArtifact(snap) && !options.force) {
+      lockedExited = true;
+      await releaseLocks();
+      return withCleanupMeta({
+        ...plan,
+        arch: unameMachine,
+        rustTriple: target.rustTriples[0],
+        existingServiceActive: snap.hadActive,
+        action: 'skipped',
+        status: 'skipped',
+        reason: 'already_provisioned',
+        error: null,
+      });
     }
 
-    // 5. Verify remote SHA-256 before mutating anything.
+    // 5. Upload staged binary into target's filesystem directory via stdin (0700).
+    tempsMayExist = true;
+    const uploadCmd = `umask 077 && cat > ${shellQuote(stagedBin)} && chmod 0700 ${shellQuote(stagedBin)}`;
+    const uploadRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: uploadCmd, stdin: binBytes, options });
+    if (uploadRes.code !== 0) {
+      lockedExited = true;
+      return await finalizeFailure({
+        action: 'upload',
+        reason: 'upload_failed',
+        error: uploadRes.stderr || `exit_${uploadRes.code}`,
+      });
+    }
+
+    // 6. Verify remote SHA-256 before mutating anything.
     const verifyCmd = `if command -v sha256sum >/dev/null 2>&1; then sha256sum ${shellQuote(stagedBin)} | awk '{print $1}'; else openssl dgst -sha256 ${shellQuote(stagedBin)} | awk '{print $NF}'; fi`;
     const verifyRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: verifyCmd, options });
     const remoteSha256 = String(verifyRes.stdout ?? '').trim().toLowerCase().split(/\s+/)[0] ?? '';
     if (verifyRes.code !== 0 || !SHA256_HEX_RE.test(remoteSha256) || remoteSha256 !== expectedSha256) {
-      return {
-        ...plan,
-        arch: unameMachine,
-        rustTriple: target.rustTriples[0],
-        action: 'verify',
-        status: 'failed',
-        reason: 'sha256_mismatch',
-        error: null,
-      };
+      lockedExited = true;
+      return await finalizeFailure({ action: 'verify', reason: 'sha256_mismatch' });
     }
 
-    // 6. Prepare stateDir (chmod 0700 ONLY if newly created by us) and full backup snapshot before mutating.
+    // 7. Prepare stateDir (chmod 0700 ONLY if newly created by us) and full backup snapshot before mutating.
     const prepCmds = [];
-    if (!stateExisted) {
+    if (!snap.stateExisted) {
       prepCmds.push(`mkdir -p ${shellQuote(stateDir)} && chmod 0700 ${shellQuote(stateDir)}`);
     }
     prepCmds.push(`mkdir -p ${shellQuote(backupDir)} && chmod 0700 ${shellQuote(backupDir)}`);
-    if (hadBin) prepCmds.push(`cp -pf ${shellQuote(binDest)} ${shellQuote(`${backupDir}/bin`)}`);
-    if (hadAikvm) prepCmds.push(`cp -pf ${shellQuote(aikvmConfigPath)} ${shellQuote(`${backupDir}/aikvm.json`)}`);
-    if (hadCred) prepCmds.push(`cp -pf ${shellQuote(credentialPath)} ${shellQuote(`${backupDir}/credential.json`)}`);
-    if (hadIdentity) prepCmds.push(`cp -pf ${shellQuote(identityPath)} ${shellQuote(`${backupDir}/public-identity.json`)}`);
-    if (hadUnit) prepCmds.push(`cp -pf ${shellQuote(unitPath)} ${shellQuote(`${backupDir}/unit`)}`);
+    if (snap.hadBin) prepCmds.push(`cp -pf ${shellQuote(binDest)} ${shellQuote(`${backupDir}/bin`)}`);
+    if (snap.hadAikvm) prepCmds.push(`cp -pf ${shellQuote(aikvmConfigPath)} ${shellQuote(`${backupDir}/aikvm.json`)}`);
+    if (snap.hadCred) prepCmds.push(`cp -pf ${shellQuote(credentialPath)} ${shellQuote(`${backupDir}/credential.json`)}`);
+    if (snap.hadIdentity) prepCmds.push(`cp -pf ${shellQuote(identityPath)} ${shellQuote(`${backupDir}/public-identity.json`)}`);
+    if (snap.hadUnit) prepCmds.push(`cp -pf ${shellQuote(unitPath)} ${shellQuote(`${backupDir}/unit`)}`);
     const prepRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: prepCmds.join(' && '), options });
     if (prepRes.code !== 0) {
-      return {
-        ...plan,
-        arch: unameMachine,
-        rustTriple: target.rustTriples[0],
+      lockedExited = true;
+      return await finalizeFailure({
         action: 'backup',
-        status: 'failed',
         reason: 'backup_failed',
-        error: redactSecrets(prepRes.stderr || `exit_${prepRes.code}`, secrets),
-      };
+        error: prepRes.stderr || `exit_${prepRes.code}`,
+      });
     }
     backupCreated = true;
     mutationStarted = true;
 
-    // 7. Write aikvm.json (0600, atomic replace within stateDir).
+    // 8. Write aikvm.json (0600, atomic replace within stateDir).
     const aikvmJson = `${JSON.stringify(plannedAikvmConfig, null, 2)}\n`;
     const writeCfgCmd = `umask 077 && cat > ${shellQuote(tmpAikvm)} && chmod 0600 ${shellQuote(tmpAikvm)} && mv -f ${shellQuote(tmpAikvm)} ${shellQuote(aikvmConfigPath)}`;
     const cfgRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: writeCfgCmd, stdin: aikvmJson, options });
     if (cfgRes.code !== 0) {
-      const rb = await rollbackAll();
-      return {
-        ...plan,
-        arch: unameMachine,
-        rustTriple: target.rustTriples[0],
+      lockedExited = true;
+      return await finalizeFailure({
         action: 'write_config',
-        status: 'failed',
         reason: 'write_aikvm_config_failed',
-        rollbackStatus: rb.status,
-        ...(rb.error ? { rollbackError: rb.error } : {}),
-        error: redactSecrets(cfgRes.stderr || `exit_${cfgRes.code}`, secrets),
-      };
+        error: cfgRes.stderr || `exit_${cfgRes.code}`,
+      });
     }
 
-    // 8. Install binary (and redeem enrollment if explicit payload OR embedded trailer is present).
-    //    When running the installer, pass an isolated --service-dir so --no-os-register NEVER touches
-    //    a pre-existing /etc/systemd/system/edge-ctl.service, and Rust copies a clean binary without trailer.
+    // 9. Install binary (and redeem enrollment if explicit payload OR fresh embedded trailer).
+    //    Matches crates/imcodes-edge/src/cli.rs:1013-1014:
+    //    should_redeem = explicit_payload.is_some() || (!cred.exists() && embedded_payload.is_some()).
+    const expectedToRedeem = Boolean(options.enrollmentPayload) || (!snap.hadCred && embeddedEnrollment);
     let installJson = null;
     if (willRunInstaller) {
       if (options.enrollmentPayload) {
@@ -1480,21 +1751,18 @@ export async function provisionHost(scanResult, options = {}) {
         const writeEnrollCmd = `umask 077 && cat > ${shellQuote(tmpEnroll)} && chmod 0600 ${shellQuote(tmpEnroll)}`;
         const writeEnrollRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: writeEnrollCmd, stdin: enrollJson, options });
         if (writeEnrollRes.code !== 0) {
-          const rb = await rollbackAll();
-          return {
-            ...plan,
-            arch: unameMachine,
-            rustTriple: target.rustTriples[0],
+          lockedExited = true;
+          return await finalizeFailure({
             action: 'enroll',
-            status: 'failed',
             reason: 'write_enroll_payload_failed',
-            rollbackStatus: rb.status,
-            ...(rb.error ? { rollbackError: rb.error } : {}),
-            error: redactSecrets(writeEnrollRes.stderr || `exit_${writeEnrollRes.code}`, secrets),
-          };
+            error: writeEnrollRes.stderr || `exit_${writeEnrollRes.code}`,
+          });
         }
       }
 
+      if (expectedToRedeem) {
+        enrollmentMayHaveRedeemed = true;
+      }
       const installArgs = [
         `${shellQuote(stagedBin)} install`,
         ...(options.enrollmentPayload ? [`--enroll-file ${shellQuote(tmpEnroll)}`] : []),
@@ -1508,21 +1776,26 @@ export async function provisionHost(scanResult, options = {}) {
       const enrollCmd = `mkdir -p ${shellQuote(tmpServiceDir)} && chmod 0700 ${shellQuote(tmpServiceDir)} && ${installArgs.join(' ')}`;
       const enrollRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: enrollCmd, options });
       if (enrollRes.code !== 0) {
-        const rb = await rollbackAll();
-        return {
-          ...plan,
-          arch: unameMachine,
-          rustTriple: target.rustTriples[0],
+        enrollmentState = expectedToRedeem ? 'may_have_been_redeemed' : 'failed';
+        lockedExited = true;
+        return await finalizeFailure({
           action: 'enroll',
-          status: 'failed',
           reason: 'enroll_failed',
-          rollbackStatus: rb.status,
-          ...(rb.error ? { rollbackError: rb.error } : {}),
-          error: redactSecrets(enrollRes.stderr || enrollRes.stdout || `exit_${enrollRes.code}`, secrets),
-        };
+          error: enrollRes.stderr || enrollRes.stdout || `exit_${enrollRes.code}`,
+        });
       }
       installJson = parseInstallJsonResponse(enrollRes.stdout);
-      enrollmentCommitted = Boolean(installJson?.ok === true);
+      if (installJson?.ok === true) {
+        if (expectedToRedeem) {
+          enrollmentState = 'redeemed';
+          enrollmentCommitted = true;
+        } else {
+          enrollmentState = 'reused_existing';
+          enrollmentMayHaveRedeemed = false;
+        }
+      } else {
+        enrollmentState = expectedToRedeem ? 'may_have_been_redeemed' : 'unknown';
+      }
 
       // Verify clean binary was installed without embedded enrollment trailer.
       if (embeddedEnrollment) {
@@ -1530,120 +1803,111 @@ export async function provisionHost(scanResult, options = {}) {
         const trailerRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: trailerCheckCmd, options });
         const trailerKv = parseKeyValues(trailerRes.stdout);
         if (trailerRes.code !== 0 || trailerKv.get('TRAILER') !== '0') {
-          const rb = await rollbackAll();
-          return {
-            ...plan,
-            arch: unameMachine,
-            rustTriple: target.rustTriples[0],
+          lockedExited = true;
+          return await finalizeFailure({
             action: 'verify_clean_bin',
-            status: 'failed',
             reason: 'embedded_enrollment_not_stripped',
-            enrollmentCommitted,
-            ...(enrollmentCommitted ? { manualActionRequired: 'enrollment_may_have_been_redeemed_remotely' } : {}),
-            rollbackStatus: rb.status,
-            ...(rb.error ? { rollbackError: rb.error } : {}),
-            error: null,
-          };
+          });
         }
       }
     } else {
+      enrollmentState = snap.hadCred ? 'reused_existing' : 'none';
       const installBinCmd = `chmod 0755 ${shellQuote(stagedBin)} && mv -f ${shellQuote(stagedBin)} ${shellQuote(binDest)}`;
       const installBinRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: installBinCmd, options });
       if (installBinRes.code !== 0) {
-        const rb = await rollbackAll();
-        return {
-          ...plan,
-          arch: unameMachine,
-          rustTriple: target.rustTriples[0],
+        lockedExited = true;
+        return await finalizeFailure({
           action: 'install_bin',
-          status: 'failed',
           reason: 'install_binary_failed',
-          rollbackStatus: rb.status,
-          ...(rb.error ? { rollbackError: rb.error } : {}),
-          error: redactSecrets(installBinRes.stderr || `exit_${installBinRes.code}`, secrets),
-        };
+          error: installBinRes.stderr || `exit_${installBinRes.code}`,
+        });
       }
     }
 
-    // 9. Install canonical systemd unit (0644, atomic replace within /etc/systemd/system).
+    // 10. Install canonical systemd unit (0644, atomic replace within /etc/systemd/system).
     const unitBody = renderLinuxSystemdUnit(binDest, credentialPath, stateDir);
     const writeUnitCmd = `cat > ${shellQuote(tmpUnit)} && chmod 0644 ${shellQuote(tmpUnit)} && mv -f ${shellQuote(tmpUnit)} ${shellQuote(unitPath)}`;
     const unitRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: writeUnitCmd, stdin: unitBody, options });
     if (unitRes.code !== 0) {
-      const rb = await rollbackAll();
-      return {
-        ...plan,
-        arch: unameMachine,
-        rustTriple: target.rustTriples[0],
+      lockedExited = true;
+      return await finalizeFailure({
         action: 'write_unit',
-        status: 'failed',
         reason: 'write_unit_failed',
-        enrollmentCommitted,
-        ...(enrollmentCommitted ? { manualActionRequired: 'enrollment_may_have_been_redeemed_remotely' } : {}),
-        rollbackStatus: rb.status,
-        ...(rb.error ? { rollbackError: rb.error } : {}),
-        error: redactSecrets(unitRes.stderr || `exit_${unitRes.code}`, secrets),
-      };
+        error: unitRes.stderr || `exit_${unitRes.code}`,
+      });
     }
     unitWritten = true;
 
-    // 10. Reload, enable/restart, and inspect actual service instance + binding state (never echoing secrets).
+    // 11. Reload, enable, restart, and inspect actual service instance + structured secret-free credential state.
     const startCmd = [
       'systemctl daemon-reload',
       `systemctl enable ${shellQuote(unitName)}`,
       `systemctl restart ${shellQuote(unitName)}`,
       `systemctl show -p ActiveState -p MainPID -p ExecMainStartTimestampMonotonic ${shellQuote(unitName)}`,
-      `printf "CRED_OK=%s\\n" "$(test -s ${shellQuote(credentialPath)} && grep -q '\"serverId\"' ${shellQuote(credentialPath)} && grep -q '\"token\"' ${shellQuote(credentialPath)} && echo 1 || echo 0)"`,
+      buildCredentialStateCommand(credentialPath),
     ].join(' && ');
-    serviceStarted = true;
+    unitEnabledByUs = !snap.hadEnabled;
+    serviceStartedByUs = !snap.hadActive;
     const startRes = await sshExec({ hostIp: scanResult.ip, remoteCommand: startCmd, options });
     if (startRes.code !== 0) {
-      const rb = await rollbackAll();
-      return {
-        ...plan,
-        arch: unameMachine,
-        rustTriple: target.rustTriples[0],
+      lockedExited = true;
+      return await finalizeFailure({
         action: 'start_service',
-        status: 'failed',
         reason: 'service_activate_failed',
-        enrollmentCommitted,
-        ...(enrollmentCommitted ? { manualActionRequired: 'enrollment_may_have_been_redeemed_remotely' } : {}),
-        rollbackStatus: rb.status,
-        ...(rb.error ? { rollbackError: rb.error } : {}),
-        error: redactSecrets(startRes.stderr || startRes.stdout || `exit_${startRes.code}`, secrets),
-      };
+        error: startRes.stderr || startRes.stdout || `exit_${startRes.code}`,
+      });
     }
 
     const postKv = parseKeyValues(startRes.stdout);
-    const serviceActive = postKv.get('ActiveState') === 'active';
+    const activeState = postKv.get('ActiveState') ?? 'unknown';
+    const serviceActive = activeState === 'active';
     const newMainPid = postKv.get('MainPID') ?? '';
     const newStartTs = postKv.get('ExecMainStartTimestampMonotonic') ?? '';
     const pidValid = /^\d+$/.test(newMainPid) && Number(newMainPid) > 0;
-    const instanceChanged = !hadActive || newMainPid !== prevMainPid || (Boolean(newStartTs) && newStartTs !== prevStartTs);
+    const instanceChanged = !snap.hadActive || newMainPid !== snap.prevMainPid || (Boolean(newStartTs) && newStartTs !== snap.prevStartTs);
     const serviceInstanceVerified = serviceActive && pidValid && instanceChanged;
-    const credOk = postKv.get('CRED_OK') === '1';
 
-    let bindingStatus = 'unbound';
-    if (credOk && (!willRunInstaller || installJson?.ok === true) && serviceInstanceVerified) {
-      bindingStatus = 'bound';
-    } else if (willRunInstaller || credOk || hadCred) {
-      bindingStatus = 'unverified';
+    // Treat exit-0 with failed/inactive service or unchanged old PID as activation failure and roll back.
+    if (!serviceInstanceVerified) {
+      lockedExited = true;
+      return await finalizeFailure({
+        action: 'start_service',
+        reason: 'service_activate_failed',
+        error: `active_state=${activeState},main_pid=${newMainPid || 'unknown'},instance_changed=${instanceChanged}`,
+      });
     }
 
-    await sshExec({
+    const credState = postKv.get('CRED_STATE') ?? 'unverified';
+    let bindingStatus = 'unverified';
+    let finalStatus = 'pending_verification';
+    let finalReason = 'binding_or_instance_unverified';
+    if (credState === 'unclaimed') {
+      bindingStatus = 'unclaimed';
+      finalStatus = 'pending_binding';
+      finalReason = 'credential_unclaimed';
+    } else if (credState === 'missing' && !willRunInstaller) {
+      bindingStatus = 'unbound';
+      finalStatus = 'pending_binding';
+      finalReason = 'not_bound';
+    } else if (credState === 'claimed' && (!willRunInstaller || installJson?.ok === true)) {
+      bindingStatus = 'bound';
+      finalStatus = 'ok';
+      finalReason = null;
+    }
+
+    const rmBackupRes = await sshExec({
       hostIp: scanResult.ip,
       remoteCommand: `rm -rf ${shellQuote(backupDir)}`,
       options,
     });
+    if (rmBackupRes.code !== 0) {
+      cleanupWarnings.push('backup_cleanup_failed');
+    }
+    lockedExited = true;
+    await cleanupTemps();
+    await releaseLocks();
 
-    const finalStatus =
-      bindingStatus === 'bound' && serviceInstanceVerified
-        ? 'ok'
-        : bindingStatus === 'unbound'
-          ? 'pending_binding'
-          : 'pending_verification';
-
-    return {
+    return withCleanupMeta({
       ...plan,
       arch: unameMachine,
       rustTriple: target.rustTriples[0],
@@ -1653,15 +1917,28 @@ export async function provisionHost(scanResult, options = {}) {
       serviceActive,
       serviceInstanceVerified,
       bindingStatus,
+      enrollmentState,
       enrollmentCommitted,
       action: 'provisioned',
       status: finalStatus,
-      reason: finalStatus === 'ok' ? null : (finalStatus === 'pending_binding' ? 'not_bound' : 'binding_or_instance_unverified'),
+      reason: finalReason,
       error: null,
-    };
+    });
+  } catch (err) {
+    if (!lockedExited) {
+      lockedExited = true;
+      return await finalizeFailure({
+        action: 'exception',
+        reason: 'provision_exception',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    throw err;
   } finally {
-    await cleanupTemps().catch(() => {});
-    await releaseLock().catch(() => {});
+    if (!lockedExited) {
+      await cleanupTemps();
+      await releaseLocks();
+    }
   }
 }
 
