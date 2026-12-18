@@ -4,11 +4,11 @@ use super::driver::{
 };
 use super::one_kvm_v2::{
     build_atx_power_body, build_msd_images_subpath, classify_onekvm_msd_status,
-    extract_mounted_image_ids, extract_msd_filename_from_url, is_onekvm_v2_info_payload,
+    extract_mounted_targets, extract_msd_filename_from_url, is_onekvm_v2_info_payload,
     map_atx_http_error, map_onekvm_download_failure, map_onekvm_http_error,
     onekvm_msd_action_plan_requires_image, parse_json_or_empty, populate_onekvm_probe,
     project_onekvm_atx_status, project_onekvm_msd_response, resolve_onekvm_image_id,
-    OneKvmHidWsState, OneKvmMsdDownloadWatcher, WsConnectAttemptError,
+    OneKvmHidWsState, OneKvmMsdDownloadWatcher, OneKvmUnmountTarget, WsConnectAttemptError,
 };
 use super::video::{
     parse_jpeg_dimensions, pump_mjpeg_response, read_first_mjpeg_frame, wait_stop_signal,
@@ -846,6 +846,9 @@ impl KvmdCompatDriver {
                 .request_onekvm_json(Method::GET, "/api/hid/status", None, t, "One-KVM HID")
                 .await
                 .ok();
+            if let Some(ref hs) = hid_st {
+                self.onekvm_hid_ws.record_hid_status_probe(hs).await;
+            }
             let msd_st = self
                 .request_onekvm_json(Method::GET, "/api/msd/status", None, t, "One-KVM MSD")
                 .await
@@ -1021,10 +1024,26 @@ impl KvmdCompatDriver {
             let cookie = self.session_cookie.lock().await.clone();
             return self
                 .onekvm_hid_ws
-                .send_command_with_auth(&base, &self.config, cookie, cmd, || async {
-                    self.try_cookie_login(&base).await?;
-                    Ok(self.session_cookie.lock().await.clone())
-                })
+                .send_command_with_auth(
+                    &base,
+                    &self.config,
+                    cookie,
+                    cmd,
+                    || async {
+                        self.try_cookie_login(&base).await?;
+                        Ok(self.session_cookie.lock().await.clone())
+                    },
+                    || async {
+                        self.request_onekvm_json(
+                            Method::GET,
+                            "/api/hid/status",
+                            None,
+                            Duration::from_millis(2_000),
+                            "One-KVM HID status",
+                        )
+                        .await
+                    },
+                )
                 .await;
         }
         let timeout = Duration::from_millis(3_000);
@@ -1314,27 +1333,41 @@ impl KvmdCompatDriver {
                     self.fetch_onekvm_msd_projected(Some(("response", res))).await
                 }
                 KVM_MSD_ACTION_UNMOUNT => {
-                    let target_ids = if let Some(requested) = req.image.as_deref() {
-                        let images = self
-                            .request_onekvm_json(
-                                Method::GET,
-                                "/api/msd/images",
-                                None,
-                                Duration::from_millis(4_000),
-                                "One-KVM MSD images",
-                            )
-                            .await?;
-                        let id = resolve_onekvm_image_id(&images, requested).ok_or_else(|| {
-                            KvmError::new(
-                                KVM_ERROR_MSD_NOT_FOUND,
-                                format!("MSD image '{requested}' not found"),
-                            )
-                        })?;
-                        vec![id]
+                    let targets = if let Some(requested) = req.image.as_deref() {
+                        let mounted = extract_mounted_targets(&msd_val);
+                        let matched_drive = mounted.iter().find(|t| match t {
+                            OneKvmUnmountTarget::Drive(Some(id)) => {
+                                id == requested || requested.eq_ignore_ascii_case("drive")
+                            }
+                            OneKvmUnmountTarget::Drive(None) => {
+                                requested.eq_ignore_ascii_case("drive")
+                            }
+                            _ => false,
+                        });
+                        if let Some(drive_target) = matched_drive {
+                            vec![drive_target.clone()]
+                        } else {
+                            let images = self
+                                .request_onekvm_json(
+                                    Method::GET,
+                                    "/api/msd/images",
+                                    None,
+                                    Duration::from_millis(4_000),
+                                    "One-KVM MSD images",
+                                )
+                                .await?;
+                            let id = resolve_onekvm_image_id(&images, requested).ok_or_else(|| {
+                                KvmError::new(
+                                    KVM_ERROR_MSD_NOT_FOUND,
+                                    format!("MSD image '{requested}' not found"),
+                                )
+                            })?;
+                            vec![OneKvmUnmountTarget::Image(id)]
+                        }
                     } else {
-                        extract_mounted_image_ids(&msd_val)
+                        extract_mounted_targets(&msd_val)
                     };
-                    if target_ids.is_empty() {
+                    if targets.is_empty() {
                         return Ok(project_onekvm_msd_response(
                             &msd_val,
                             None,
@@ -1342,21 +1375,41 @@ impl KvmdCompatDriver {
                         ));
                     }
                     let mut last_res = Value::Null;
-                    for id in &target_ids {
-                        let path = build_msd_images_subpath(id, "/mount");
-                        last_res = self
-                            .request_onekvm_json(
-                                Method::DELETE,
-                                &path,
-                                None,
-                                Duration::from_millis(5_000),
-                                "One-KVM MSD unmount",
-                            )
-                            .await?;
+                    let mut unmounted_labels = Vec::new();
+                    for target in &targets {
+                        match target {
+                            OneKvmUnmountTarget::Image(id) => {
+                                let path = build_msd_images_subpath(id, "/mount");
+                                last_res = self
+                                    .request_onekvm_json(
+                                        Method::DELETE,
+                                        &path,
+                                        None,
+                                        Duration::from_millis(5_000),
+                                        "One-KVM MSD unmount image",
+                                    )
+                                    .await?;
+                                unmounted_labels.push(id.clone());
+                            }
+                            OneKvmUnmountTarget::Drive(id_opt) => {
+                                last_res = self
+                                    .request_onekvm_json(
+                                        Method::DELETE,
+                                        "/api/msd/drive/mount",
+                                        None,
+                                        Duration::from_millis(5_000),
+                                        "One-KVM MSD unmount drive",
+                                    )
+                                    .await?;
+                                unmounted_labels.push(
+                                    id_opt.clone().unwrap_or_else(|| "drive".to_string()),
+                                );
+                            }
+                        }
                     }
                     self.fetch_onekvm_msd_projected(Some((
                         "unmounted",
-                        json!({ "ids": target_ids, "response": last_res }),
+                        json!({ "ids": unmounted_labels, "response": last_res }),
                     )))
                     .await
                 }

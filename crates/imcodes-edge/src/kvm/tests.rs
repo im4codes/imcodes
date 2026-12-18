@@ -7264,14 +7264,24 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                         .unwrap_or("")
                         .to_string();
                     if !is_hid {
-                        let mut rx = msd_tx.subscribe();
                         let Ok(mut ws_stream) = tokio_tungstenite::accept_async(stream).await else {
                             return;
                         };
+                        let mut rx: Option<tokio::sync::broadcast::Receiver<Value>> = None;
                         loop {
                             tokio::select! {
                                 msg = ws_stream.next() => {
                                     match msg {
+                                        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) => {
+                                            if let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) {
+                                                let has_topic = v.get("type").and_then(|t| t.as_str()) == Some("subscribe")
+                                                    && v.get("payload").and_then(|p| p.get("topics")).and_then(|t| t.as_array())
+                                                        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("msd.download_progress")));
+                                                if has_topic && rx.is_none() {
+                                                    rx = Some(msd_tx.subscribe());
+                                                }
+                                            }
+                                        }
                                         Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(p))) => {
                                             let _ = ws_stream.send(tokio_tungstenite::tungstenite::Message::Pong(p)).await;
                                         }
@@ -7279,7 +7289,12 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                                         _ => {}
                                     }
                                 }
-                                ev = rx.recv() => {
+                                ev = async {
+                                    match rx.as_mut() {
+                                        Some(r) => r.recv().await,
+                                        None => std::future::pending().await,
+                                    }
+                                } => {
                                     if let Ok(val) = ev {
                                         let _ = ws_stream.send(tokio_tungstenite::tungstenite::Message::Text(val.to_string().into())).await;
                                     }
@@ -7568,7 +7583,7 @@ async fn onekvm_v2_probe_auth_fallback_snapshot_stream_ws_hid_msd_and_atx() {
                         let cdrom = req_v.get("cdrom").and_then(|v| v.as_bool()).unwrap_or(true);
                         let mut g = st.lock().unwrap();
                         g.msd_actions.push(format!("mount:{body_str}"));
-                        g.mounted_media = vec![json!({ "id": "img_1", "name": "boot.iso", "cdrom": cdrom })];
+                        g.mounted_media = vec![json!({ "id": "img_1", "name": "boot.iso", "kind": "image", "cdrom": cdrom })];
                         (200, json!({ "mounted": true }))
                     }
                     ("DELETE", "/api/msd/images/img_1/mount") => {
@@ -8377,13 +8392,19 @@ async fn onekvm_v2_hid_ws_delayed_rejection_close_and_missing_greeting_fail_clos
                     return;
                 }
                 let mut tmp = [0u8; 4096];
-                let _ = stream.read(&mut tmp).await;
-                let b = serde_json::to_vec(&json!({
-                    "version": "0.2.9",
-                    "platform": { "mode": "linux" },
-                    "capabilities": { "hid": { "available": true } }
-                }))
-                .unwrap();
+                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                let head_http = String::from_utf8_lossy(&tmp[..n]);
+                let req_path = head_http.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let b = if req_path == "/api/hid/status" {
+                    serde_json::to_vec(&json!({ "available": true, "backend": "otg", "online": true })).unwrap()
+                } else {
+                    serde_json::to_vec(&json!({
+                        "version": "0.2.9",
+                        "platform": { "mode": "linux" },
+                        "capabilities": { "hid": { "available": true } }
+                    }))
+                    .unwrap()
+                };
                 let h = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", b.len());
                 let _ = stream.write_all(h.as_bytes()).await;
                 let _ = stream.write_all(&b).await;
@@ -8438,6 +8459,8 @@ async fn onekvm_v2_msd_download_id_wait_early_complete_and_failure_propagation()
         DelayedComplete,
         EarlyCompleteBeforePostReply,
         DelayedFailure,
+        EarlyFailureBeforePostReply,
+        UnrelatedDownloadIdleTimeout,
     }
     #[derive(Default)]
     struct DlState {
@@ -8449,7 +8472,7 @@ async fn onekvm_v2_msd_download_id_wait_early_complete_and_failure_propagation()
         mode: Some(DlMode::DelayedComplete),
         ..Default::default()
     }));
-    let (ev_tx, _) = tokio::sync::broadcast::channel::<Value>(16);
+    let (ev_tx, _) = tokio::sync::broadcast::channel::<Value>(32);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -8473,17 +8496,38 @@ async fn onekvm_v2_msd_download_id_wait_early_complete_and_failure_propagation()
                 if n0 == 0 { return; }
                 let head_p = String::from_utf8_lossy(&peek[..n0]);
                 if head_p.starts_with("GET /api/ws ") {
-                    let mut rx = ev_c.subscribe();
                     let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                    // Upstream One-KVM registers broadcast receiver ONLY AFTER reading the subscribe message,
+                    // intentionally delayed here so only a client waiting for the WS barrier catches instant events.
+                    let mut rx: Option<tokio::sync::broadcast::Receiver<Value>> = None;
                     loop {
                         tokio::select! {
                             msg = ws.next() => {
                                 match msg {
+                                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) => {
+                                        if let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) {
+                                            let sub_ok = v.get("type").and_then(|t| t.as_str()) == Some("subscribe")
+                                                && v.get("payload").and_then(|p| p.get("topics")).and_then(|t| t.as_array())
+                                                    .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("msd.download_progress")));
+                                            if sub_ok && rx.is_none() {
+                                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                                rx = Some(ev_c.subscribe());
+                                            }
+                                        }
+                                    }
+                                    Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(p))) => {
+                                        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Pong(p)).await;
+                                    }
                                     Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None | Some(Err(_)) => break,
                                     _ => {}
                                 }
                             }
-                            ev = rx.recv() => {
+                            ev = async {
+                                match rx.as_mut() {
+                                    Some(r) => r.recv().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => {
                                 if let Ok(v) = ev {
                                     let _ = ws.send(tokio_tungstenite::tungstenite::Message::Text(v.to_string().into())).await;
                                 }
@@ -8556,6 +8600,25 @@ async fn onekvm_v2_msd_download_id_wait_early_complete_and_failure_propagation()
                                     }));
                                 });
                             }
+                            DlMode::EarlyFailureBeforePostReply => {
+                                let _ = ev_c.send(json!({
+                                    "event": "msd.download_progress",
+                                    "data": { "download_id": dl_id, "status": "failed", "error_code": "MSD_EARLY_FAIL" }
+                                }));
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                            }
+                            DlMode::UnrelatedDownloadIdleTimeout => {
+                                let ev_bg = ev_c.clone();
+                                tokio::spawn(async move {
+                                    for _ in 0..8 {
+                                        tokio::time::sleep(Duration::from_millis(45)).await;
+                                        let _ = ev_bg.send(json!({
+                                            "event": "msd.download_progress",
+                                            "data": { "download_id": "unrelated_other_dl", "status": "downloading", "progress_pct": 50.0 }
+                                        }));
+                                    }
+                                });
+                            }
                         }
                         (200, json!({ "download_id": dl_id, "status": "started" }))
                     }
@@ -8572,7 +8635,7 @@ async fn onekvm_v2_msd_download_id_wait_early_complete_and_failure_propagation()
     let mut cfg = KvmConfig::with_explicit_url(&base_url);
     cfg.driver = KVM_BACKEND_ONEKVM.to_string();
     let driver = super::kvmd_driver::KvmdCompatDriver::new(cfg)
-        .with_write_remote_timeouts(Duration::from_secs(2), Duration::from_secs(4));
+        .with_write_remote_timeouts(Duration::from_millis(180), Duration::from_millis(800));
     assert!(driver.probe().await.available);
 
     // 1. Delayed completion waits until WS terminal event & exposes listed image.
@@ -8587,7 +8650,7 @@ async fn onekvm_v2_msd_download_id_wait_early_complete_and_failure_propagation()
         .unwrap();
     assert_eq!(res1["storage"]["images"][0]["name"], json!("delayed.iso"));
 
-    // 2. Early completion emitted BEFORE POST returns download_id still succeeds cleanly.
+    // 2. Early completion emitted BEFORE POST returns download_id still succeeds despite delayed server subscribe.
     st.lock().unwrap().mode = Some(DlMode::EarlyCompleteBeforePostReply);
     let res2 = driver
         .msd(super::driver::KvmMsdRequest {
@@ -8612,6 +8675,291 @@ async fn onekvm_v2_msd_download_id_wait_early_complete_and_failure_propagation()
         .await
         .unwrap_err();
     assert!(err3.message.contains("MSD_REMOTE_DOWNLOAD_FAILED"));
+
+    // 4. Early failure emitted BEFORE POST returns download_id is not lost.
+    st.lock().unwrap().mode = Some(DlMode::EarlyFailureBeforePostReply);
+    let err4 = driver
+        .msd(super::driver::KvmMsdRequest {
+            action: "upload_url".to_string(),
+            image: Some("early-fail.iso".to_string()),
+            url: Some("https://example.com/early-fail.iso".to_string()),
+            mode: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err4.message.contains("MSD_EARLY_FAIL"));
+
+    // 5. Progress events for unrelated download_ids do NOT refresh idle timeout.
+    st.lock().unwrap().mode = Some(DlMode::UnrelatedDownloadIdleTimeout);
+    let t_start = std::time::Instant::now();
+    let err5 = driver
+        .msd(super::driver::KvmMsdRequest {
+            action: "upload_url".to_string(),
+            image: Some("stalled.iso".to_string()),
+            url: Some("https://example.com/stalled.iso".to_string()),
+            mode: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err5.code, KVM_ERROR_TIMEOUT);
+    assert!(t_start.elapsed() < Duration::from_millis(450), "unrelated events must not extend idle deadline");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn onekvm_v2_hid_udc_not_configured_rejects_even_with_ws_greeting_zero_and_recovers() {
+    use futures_util::{SinkExt, StreamExt};
+
+    #[derive(Default)]
+    struct UdcMockState {
+        udc_attached: bool,
+        ws_frames_received: usize,
+    }
+    let state = Arc::new(StdMutex::new(UdcMockState {
+        udc_attached: false,
+        ws_frames_received: 0,
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let st_srv = Arc::clone(&state);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break; };
+            let st = Arc::clone(&st_srv);
+            tokio::spawn(async move {
+                let mut peek = [0u8; 4096];
+                let Ok(n) = stream.peek(&mut peek).await else { return; };
+                if n == 0 { return; }
+                let head_p = String::from_utf8_lossy(&peek[..n]);
+                if head_p.starts_with("GET /api/ws/hid ") {
+                    // Mimic upstream One-KVM 0.2.9: always sends greeting byte 0 and replies Pong even when UDC is not attached.
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                    let _ = ws.send(tokio_tungstenite::tungstenite::Message::Binary(vec![0u8].into())).await;
+                    while let Some(Ok(msg)) = ws.next().await {
+                        match msg {
+                            tokio_tungstenite::tungstenite::Message::Binary(_) => {
+                                st.lock().unwrap().ws_frames_received += 1;
+                            }
+                            tokio_tungstenite::tungstenite::Message::Ping(p) => {
+                                let _ = ws.send(tokio_tungstenite::tungstenite::Message::Pong(p)).await;
+                            }
+                            tokio_tungstenite::tungstenite::Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                let mut buf = [0u8; 4096];
+                let rn = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..rn]);
+                let path = head.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let attached = st.lock().unwrap().udc_attached;
+                let payload = match path {
+                    "/api/info" => json!({
+                        "version": "0.2.9",
+                        "platform": { "mode": "linux" },
+                        "capabilities": { "hid": { "available": true, "backend": "Otg" } }
+                    }),
+                    "/api/hid/status" => {
+                        if attached {
+                            json!({
+                                "available": true,
+                                "backend": "otg",
+                                "online": true,
+                                "error": null,
+                                "error_code": null,
+                                "otg": { "enabled": true, "udc_state": "configured" }
+                            })
+                        } else {
+                            json!({
+                                "available": true,
+                                "backend": "otg",
+                                "online": false,
+                                "error": "UDC is not in configured state",
+                                "error_code": "udc_not_configured",
+                                "otg": { "enabled": true, "udc_state": "not attached" }
+                            })
+                        }
+                    }
+                    _ => json!({}),
+                };
+                let bytes = serde_json::to_vec(&payload).unwrap();
+                let h = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", bytes.len());
+                let _ = stream.write_all(h.as_bytes()).await;
+                let _ = stream.write_all(&bytes).await;
+            });
+        }
+    });
+
+    let mut cfg = KvmConfig::with_explicit_url(&base_url);
+    cfg.driver = KVM_BACKEND_ONEKVM.to_string();
+    let driver = create_kvm_driver(cfg);
+    assert!(driver.probe().await.available);
+
+    // UDC is not attached (`online: false`, `error_code: udc_not_configured`), even though WS would greet 0 and reply Pong:
+    // send_hid must fail clearly with KVM_ERROR_KVM_UNAVAILABLE instead of returning Ok.
+    let err = driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, KVM_ERROR_KVM_UNAVAILABLE);
+    assert!(err.message.contains("udc_not_configured"), "unexpected error: {}", err.message);
+    assert_eq!(state.lock().unwrap().ws_frames_received, 0);
+
+    // Once UDC attaches (`online: true`, `udc_state: configured`), subsequent send_hid recovers automatically.
+    state.lock().unwrap().udc_attached = true;
+    driver
+        .send_hid(KvmHidCommand::Key { key: "Enter".to_string(), action: KvmInputAction::Click })
+        .await
+        .unwrap();
+    assert!(state.lock().unwrap().ws_frames_received >= 2);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn onekvm_v2_msd_unmount_routes_image_vs_drive_and_mixed_mounts() {
+    #[derive(Default)]
+    struct MountState {
+        mounted_media: Vec<Value>,
+        actions: Vec<String>,
+    }
+    let state = Arc::new(StdMutex::new(MountState {
+        mounted_media: vec![json!({
+            "id": "drive",
+            "name": "Virtual USB Drive",
+            "kind": "drive",
+            "cdrom": false
+        })],
+        actions: Vec::new(),
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let st_srv = Arc::clone(&state);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break; };
+            let st = Arc::clone(&st_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let rn = stream.read(&mut buf).await.unwrap_or(0);
+                if rn == 0 { return; }
+                let head = String::from_utf8_lossy(&buf[..rn]).to_string();
+                let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let body_val = match (method, path) {
+                    ("GET", "/api/info") => json!({
+                        "version": "0.2.9",
+                        "platform": { "mode": "linux", "otg": { "available": true } },
+                        "capabilities": { "msd": { "available": true } }
+                    }),
+                    ("GET", "/api/msd/status") => {
+                        let mounted = st.lock().unwrap().mounted_media.clone();
+                        json!({
+                            "available": true,
+                            "state": {
+                                "available": true,
+                                "disk_mode": "multi",
+                                "mounted_count": mounted.len(),
+                                "mounted_media": mounted
+                            }
+                        })
+                    }
+                    ("GET", "/api/msd/images") => json!([{ "id": "img_1", "name": "boot.iso", "size": 1024 }]),
+                    ("DELETE", "/api/msd/drive/mount") => {
+                        let mut g = st.lock().unwrap();
+                        g.actions.push("DELETE /api/msd/drive/mount".to_string());
+                        g.mounted_media.retain(|m| m.get("kind").and_then(|k| k.as_str()) != Some("drive"));
+                        json!({ "unmounted": true })
+                    }
+                    ("DELETE", "/api/msd/images/img_1/mount") => {
+                        let mut g = st.lock().unwrap();
+                        g.actions.push("DELETE /api/msd/images/img_1/mount".to_string());
+                        g.mounted_media.retain(|m| m.get("id").and_then(|i| i.as_str()) != Some("img_1"));
+                        json!({ "unmounted": true })
+                    }
+                    ("DELETE", p) if p.starts_with("/api/msd/images/") => {
+                        // Upstream image unmount handler ignores kind=drive while still returning 200 OK.
+                        st.lock().unwrap().actions.push(format!("DELETE {p}"));
+                        json!({ "unmounted": false })
+                    }
+                    _ => json!({}),
+                };
+                let bytes = serde_json::to_vec(&body_val).unwrap();
+                let h = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", bytes.len());
+                let _ = stream.write_all(h.as_bytes()).await;
+                let _ = stream.write_all(&bytes).await;
+            });
+        }
+    });
+
+    let mut cfg = KvmConfig::with_explicit_url(&base_url);
+    cfg.driver = KVM_BACKEND_ONEKVM.to_string();
+    let driver = create_kvm_driver(cfg);
+    assert!(driver.probe().await.available);
+
+    // 1. Virtual USB drive only: projected as connected, generic unmount hits /api/msd/drive/mount.
+    let before_drive = driver
+        .msd(super::driver::KvmMsdRequest { action: "list".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap();
+    assert_eq!(before_drive["drive"]["connected"], json!(true));
+    let after_drive = driver
+        .msd(super::driver::KvmMsdRequest { action: "unmount".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap();
+    assert_eq!(after_drive["drive"]["connected"], json!(false));
+    assert_eq!(state.lock().unwrap().actions, vec!["DELETE /api/msd/drive/mount"]);
+
+    // 2. Image only: generic unmount hits /api/msd/images/img_1/mount.
+    state.lock().unwrap().actions.clear();
+    state.lock().unwrap().mounted_media = vec![json!({
+        "id": "img_1",
+        "name": "boot.iso",
+        "kind": "image",
+        "cdrom": true
+    })];
+    let after_img = driver
+        .msd(super::driver::KvmMsdRequest { action: "unmount".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap();
+    assert_eq!(after_img["drive"]["connected"], json!(false));
+    assert_eq!(state.lock().unwrap().actions, vec!["DELETE /api/msd/images/img_1/mount"]);
+
+    // 3. Mixed mount (drive + image): generic unmount unmounts BOTH via their respective endpoints.
+    state.lock().unwrap().actions.clear();
+    state.lock().unwrap().mounted_media = vec![
+        json!({ "id": "drive", "name": "Virtual USB Drive", "kind": "drive", "cdrom": false }),
+        json!({ "id": "img_1", "name": "boot.iso", "kind": "image", "cdrom": true }),
+    ];
+    let after_mixed = driver
+        .msd(super::driver::KvmMsdRequest { action: "unmount".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap();
+    assert_eq!(after_mixed["drive"]["connected"], json!(false));
+    assert_eq!(after_mixed["state"]["mounted_media"], json!([]));
+    {
+        let acts = &state.lock().unwrap().actions;
+        assert!(acts.contains(&"DELETE /api/msd/drive/mount".to_string()));
+        assert!(acts.contains(&"DELETE /api/msd/images/img_1/mount".to_string()));
+    }
+
+    // 4. Empty unmount remains idempotent.
+    state.lock().unwrap().actions.clear();
+    let empty_res = driver
+        .msd(super::driver::KvmMsdRequest { action: "unmount".to_string(), image: None, url: None, mode: None })
+        .await
+        .unwrap();
+    assert_eq!(empty_res["drive"]["connected"], json!(false));
+    assert!(state.lock().unwrap().actions.is_empty());
 
     srv.abort();
 }
