@@ -1532,42 +1532,42 @@ fn open_dir_fd_at(
 }
 
 #[cfg(unix)]
-fn open_trusted_owned_dir_nofollow(
-    dir: &Path,
+fn open_trusted_owned_dir_nofollow_from<F>(
+    mut cur_fd: std::os::fd::OwnedFd,
+    segments: &[&std::ffi::OsStr],
     euid: u32,
+    top_symlink_uid: u32,
     check_forbidden_system_inode: bool,
-) -> Option<std::os::fd::OwnedFd> {
+    mut open_dir_at: F,
+) -> Option<std::os::fd::OwnedFd>
+where
+    F: FnMut(
+        Option<std::os::fd::RawFd>,
+        &std::ffi::OsStr,
+        bool,
+    ) -> Result<std::os::fd::OwnedFd, std::io::Error>,
+{
     use std::ffi::CString;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
 
-    if !dir.is_absolute() {
-        return None;
-    }
-    let mut segments = Vec::new();
-    for comp in dir.components() {
-        match comp {
-            Component::RootDir => {}
-            Component::Normal(seg) if !seg.is_empty() => segments.push(seg),
-            _ => return None,
-        }
-    }
     if segments.is_empty() {
         return None;
     }
 
-    let mut cur_fd = open_dir_fd_at(None, std::ffi::OsStr::new("/"), true).ok()?;
     for (idx, seg) in segments.iter().enumerate() {
         let is_last = idx + 1 == segments.len();
-        let child_fd = match open_dir_fd_at(Some(cur_fd.as_raw_fd()), seg, true) {
+        let child_fd = match open_dir_at(Some(cur_fd.as_raw_fd()), seg, true) {
             Ok(fd) => fd,
             Err(err)
                 if !is_last
                     && idx == 0
-                    && err.raw_os_error() == Some(libc::ELOOP) =>
+                    && matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) =>
             {
-                // Allow root-owned top-level OS symlinks such as macOS /etc -> private/etc.
+                // Allow root-owned top-level OS symlinks such as macOS /etc -> private/etc
+                // and /var -> private/var. XNU openat(O_DIRECTORY | O_NOFOLLOW) returns ENOTDIR
+                // on symlinks while Linux returns ELOOP; non-symlinks (e.g. regular files)
+                // fail the fstatat(AT_SYMLINK_NOFOLLOW) S_IFLNK + st_uid check below.
                 let c_seg = CString::new(seg.as_bytes()).ok()?;
                 let mut sym_st: libc::stat = unsafe { std::mem::zeroed() };
                 if unsafe {
@@ -1582,11 +1582,11 @@ fn open_trusted_owned_dir_nofollow(
                     return None;
                 }
                 if (sym_st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFLNK as u32
-                    || sym_st.st_uid != 0
+                    || sym_st.st_uid != top_symlink_uid
                 {
                     return None;
                 }
-                open_dir_fd_at(Some(cur_fd.as_raw_fd()), seg, false).ok()?
+                open_dir_at(Some(cur_fd.as_raw_fd()), seg, false).ok()?
             }
             Err(_) => return None,
         };
@@ -1621,6 +1621,40 @@ fn open_trusted_owned_dir_nofollow(
     }
 
     Some(cur_fd)
+}
+
+#[cfg(unix)]
+fn open_trusted_owned_dir_nofollow(
+    dir: &Path,
+    euid: u32,
+    check_forbidden_system_inode: bool,
+) -> Option<std::os::fd::OwnedFd> {
+    use std::path::Component;
+
+    if !dir.is_absolute() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for comp in dir.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) if !seg.is_empty() => segments.push(seg),
+            _ => return None,
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+
+    let root_fd = open_dir_fd_at(None, std::ffi::OsStr::new("/"), true).ok()?;
+    open_trusted_owned_dir_nofollow_from(
+        root_fd,
+        &segments,
+        euid,
+        0,
+        check_forbidden_system_inode,
+        open_dir_fd_at,
+    )
 }
 
 #[cfg(unix)]
@@ -6915,6 +6949,138 @@ mod tests {
             fs::metadata(&fifo_file).unwrap().permissions().mode() & 0o777,
             0o600
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_trusted_owned_dir_nofollow_accepts_top_level_symlink_enotdir_and_eloop_but_rejects_regular_files_and_nested_symlinks() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("rd_top_sym_{}", Uuid::new_v4()));
+        let private_dir = root.join("private");
+        let target_parent = private_dir.join("etc");
+        let imcodes_dir = target_parent.join("imcodes");
+        fs::create_dir_all(&imcodes_dir).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&target_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&imcodes_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let top_symlink = root.join("etc");
+        symlink("private/etc", &top_symlink).unwrap();
+
+        let regular_file = root.join("regular_top");
+        atomic_write_bytes(&regular_file, b"not_a_dir", false).unwrap();
+
+        let nested_parent = root.join("nested_parent");
+        fs::create_dir_all(&nested_parent).unwrap();
+        fs::set_permissions(&nested_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let nested_symlink = nested_parent.join("sym");
+        symlink(&target_parent, &nested_symlink).unwrap();
+
+        let euid = unsafe { libc::geteuid() };
+
+        // 1. Top-level symlink when openat(O_DIRECTORY | O_NOFOLLOW) returns ELOOP (Linux) succeeds.
+        let r_fd = open_dir_fd_at(None, root.as_os_str(), true).unwrap();
+        let segs_top = [OsStr::new("etc"), OsStr::new("imcodes")];
+        let opened_eloop = open_trusted_owned_dir_nofollow_from(
+            r_fd,
+            &segs_top,
+            euid,
+            euid,
+            false,
+            open_dir_fd_at,
+        );
+        assert!(opened_eloop.is_some(), "top-level symlink must succeed on ELOOP");
+
+        // 2. Top-level symlink when openat(O_DIRECTORY | O_NOFOLLOW) returns ENOTDIR (macOS XNU) succeeds.
+        let r_fd = open_dir_fd_at(None, root.as_os_str(), true).unwrap();
+        let opened_enotdir = open_trusted_owned_dir_nofollow_from(
+            r_fd,
+            &segs_top,
+            euid,
+            euid,
+            false,
+            |pfd, rel, nofollow| {
+                if nofollow && rel == OsStr::new("etc") {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                open_dir_fd_at(pfd, rel, nofollow)
+            },
+        );
+        assert!(opened_enotdir.is_some(), "top-level symlink must succeed when kernel returns ENOTDIR");
+
+        // 3. Regular file at idx == 0 returns ENOTDIR from kernel and MUST be rejected by fstatat S_IFLNK check.
+        let r_fd = open_dir_fd_at(None, root.as_os_str(), true).unwrap();
+        let segs_reg = [OsStr::new("regular_top"), OsStr::new("imcodes")];
+        let opened_reg = open_trusted_owned_dir_nofollow_from(
+            r_fd,
+            &segs_reg,
+            euid,
+            euid,
+            false,
+            open_dir_fd_at,
+        );
+        assert!(opened_reg.is_none(), "regular file at idx == 0 must be rejected");
+
+        // 4. Top-level symlink whose uid != top_symlink_uid (e.g. non-root symlink when root=0 expected) is rejected.
+        if euid != 0 {
+            let r_fd = open_dir_fd_at(None, root.as_os_str(), true).unwrap();
+            let opened_wrong_uid = open_trusted_owned_dir_nofollow_from(
+                r_fd,
+                &segs_top,
+                euid,
+                0,
+                false,
+                open_dir_fd_at,
+            );
+            assert!(opened_wrong_uid.is_none(), "non-root top-level symlink must be rejected when top_symlink_uid == 0");
+        }
+
+        // 5. Top-level symlink as the trailing (is_last == true) segment must be rejected.
+        let r_fd = open_dir_fd_at(None, root.as_os_str(), true).unwrap();
+        let segs_last_sym = [OsStr::new("etc")];
+        let opened_last_sym = open_trusted_owned_dir_nofollow_from(
+            r_fd,
+            &segs_last_sym,
+            euid,
+            euid,
+            false,
+            open_dir_fd_at,
+        );
+        assert!(opened_last_sym.is_none(), "trailing symlink at idx == 0 must be rejected");
+
+        // 6. Non-top-level (idx > 0) symlink must be rejected regardless of ELOOP or ENOTDIR.
+        let r_fd = open_dir_fd_at(None, root.as_os_str(), true).unwrap();
+        let segs_nested = [OsStr::new("nested_parent"), OsStr::new("sym"), OsStr::new("imcodes")];
+        let opened_nested_eloop = open_trusted_owned_dir_nofollow_from(
+            r_fd,
+            &segs_nested,
+            euid,
+            euid,
+            false,
+            open_dir_fd_at,
+        );
+        assert!(opened_nested_eloop.is_none(), "idx > 0 symlink must be rejected on ELOOP");
+
+        let r_fd = open_dir_fd_at(None, root.as_os_str(), true).unwrap();
+        let opened_nested_enotdir = open_trusted_owned_dir_nofollow_from(
+            r_fd,
+            &segs_nested,
+            euid,
+            euid,
+            false,
+            |pfd, rel, nofollow| {
+                if nofollow && rel == OsStr::new("sym") {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                open_dir_fd_at(pfd, rel, nofollow)
+            },
+        );
+        assert!(opened_nested_enotdir.is_none(), "idx > 0 symlink must be rejected on ENOTDIR");
 
         let _ = fs::remove_dir_all(&root);
     }
