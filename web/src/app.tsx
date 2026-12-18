@@ -10973,6 +10973,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (abortController.signal.aborted && !(err instanceof SharedOpenTimeoutError)) {
         return 'superseded';
       }
+      const forwardOverlayEpoch = getEffectiveDismissOverlayEpoch();
       setSharedEntriesError(formatSharedAccessError(err, trans));
       const activeNavSeq = (
         options?.workspaceReqSeq !== undefined
@@ -10998,7 +10999,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           && !deniedSharedEntryIdsRef.current.has(fallbackBeforeServer.id),
         );
         if (canTryFallback && fallbackBeforeServer) {
-          const forwardOverlayEpoch = getEffectiveDismissOverlayEpoch();
           const nextAttempted = new Set(options?.attemptedEntryIds ?? []);
           nextAttempted.add(entry.id);
           return handleOpenSharedEntry(fallbackBeforeServer, {
@@ -11097,7 +11097,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               toEntry: directSubRecovery,
               serverId: entry.serverId,
             });
-            const forwardOverlayEpoch = getEffectiveDismissOverlayEpoch();
             if (openGeneration === sharedOpenGenerationRef.current) {
               sharedOpenIntentRef.current = null;
               sharedOpenAbortRef.current = null;
@@ -11201,7 +11200,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               nextNavSeq = undefined;
             }
           }
-          const forwardOverlayEpoch = getEffectiveDismissOverlayEpoch();
           if (openGeneration === sharedOpenGenerationRef.current) {
             sharedOpenIntentRef.current = null;
             sharedOpenAbortRef.current = null;

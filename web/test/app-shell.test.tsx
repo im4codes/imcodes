@@ -6591,6 +6591,147 @@ describe('App shell', () => {
       viewFallback.unmount();
     }, 30_000);
 
+    it('forwards overlay dismissal epoch through coalesced explicit click into 400 invalid_body fallback while blocking stale epoch on re-opened Settings', async () => {
+      const { ApiError } = await import('../src/api.js');
+      const sharedServerEntry = {
+        id: 'share-srv-400',
+        serverId: 'srv-shared',
+        serverName: 'Shared Server',
+        role: 'participant' as const,
+        status: 'active' as const,
+        targetLabel: 'Shared Server',
+        target: { kind: 'server' as const, serverId: 'srv-shared' },
+      };
+      const sharedMainFallbackEntry = {
+        id: 'share-main-400-fallback',
+        serverId: 'srv-shared',
+        serverName: 'Shared Server',
+        role: 'participant' as const,
+        status: 'active' as const,
+        targetLabel: 'Restricted Beta',
+        target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+      };
+      const makeSharedResult = (entry: typeof sharedServerEntry | typeof sharedMainFallbackEntry) => ({
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target: entry.target,
+        coverage: {
+          effectiveRole: 'participant' as const,
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [entry.id],
+          primaryShareId: entry.id,
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_beta_brain', title: 'Restricted Beta', state: 'running', agentType: 'claude-code' },
+        ],
+        subSessions: [],
+      });
+
+      seedLogin('srv-1');
+      discoverSharedEntriesMock.mockResolvedValue([sharedMainFallbackEntry]);
+      installApi();
+      openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string }) => {
+        if (target.kind === 'main') return makeSharedResult(sharedMainFallbackEntry);
+        return makeSharedResult(sharedServerEntry);
+      });
+
+      const { App } = await importApp();
+      const view = render(<App />);
+      await expectActive('deck_alpha_brain');
+
+      // 1. Open restricted main share first so lastSharedEntryIdByServerRef remembers share-main-400-fallback, then return to srv-1
+      const restrictedBtn = (await screen.findByText('Restricted Beta')).closest('button')!;
+      fireEvent.click(restrictedBtn);
+      await expectActive('deck_beta_brain');
+      fireEvent.click(screen.getByTestId('server-icon-srv-1'));
+      await expectActive('deck_alpha_brain');
+
+      // 2. Discover whole-server share via focus refresh
+      discoverSharedEntriesMock.mockResolvedValue([sharedMainFallbackEntry, sharedServerEntry]);
+      const realDateNow = Date.now;
+      let fakeNow = realDateNow() + 20_000;
+      Date.now = () => fakeNow;
+      try {
+        await act(async () => {
+          window.dispatchEvent(new Event('focus'));
+        });
+      } finally {
+        Date.now = realDateNow;
+      }
+      await screen.findByTestId('server-icon-srv-shared');
+
+      // 3. External hash route opens whole-server share with fallbackEntry=sharedMainFallbackEntry -> open Settings -> coalesce click -> 400 invalid_body fallback closes Settings
+      openSharedEntryMock.mockClear();
+      let rejectPrimary400!: (err: Error) => void;
+      openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string }) => {
+        if (target.kind === 'server') {
+          return new Promise((_, reject) => {
+            rejectPrimary400 = reject;
+          });
+        }
+        return makeSharedResult(sharedMainFallbackEntry);
+      });
+
+      await act(async () => {
+        history.replaceState(null, '', '/#/srv-shared/deck_beta_brain');
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledWith(sharedServerEntry.target));
+
+      fireEvent.click(screen.getByText('server-settings'));
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('server-icon-srv-shared'));
+      expect(openSharedEntryMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        rejectPrimary400(new ApiError(400, JSON.stringify({ error: 'invalid_body' })));
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledWith(sharedMainFallbackEntry.target));
+      await waitFor(() => expect(screen.queryByTestId('settings-page-overlay')).toBeNull());
+      await expectActive('deck_beta_brain');
+
+      // 4. Repeat coalesced 400 fallback while closing & re-opening Settings mid-flight -> stale epoch is blocked so re-opened Settings stays open
+      fireEvent.click(screen.getByTestId('server-icon-srv-1'));
+      await expectActive('deck_alpha_brain');
+      openSharedEntryMock.mockClear();
+      let rejectReopen400!: (err: Error) => void;
+      openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string }) => {
+        if (target.kind === 'server') {
+          return new Promise((_, reject) => {
+            rejectReopen400 = reject;
+          });
+        }
+        return makeSharedResult(sharedMainFallbackEntry);
+      });
+
+      await act(async () => {
+        history.replaceState(null, '', '/#/srv-shared/deck_beta_brain');
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledWith(sharedServerEntry.target));
+
+      fireEvent.click(screen.getByText('server-settings'));
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('server-icon-srv-shared'));
+      expect(openSharedEntryMock).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByText('settings-back'));
+      await waitFor(() => expect(screen.queryByTestId('settings-page-overlay')).toBeNull());
+      fireEvent.click(screen.getByText('server-settings'));
+      expect(await screen.findByTestId('settings-page-overlay')).toBeTruthy();
+
+      await act(async () => {
+        rejectReopen400(new ApiError(400, JSON.stringify({ error: 'invalid_body' })));
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledWith(sharedMainFallbackEntry.target));
+      await expectActive('deck_beta_brain');
+      expect(screen.getByTestId('settings-page-overlay')).toBeTruthy();
+      view.unmount();
+    }, 30_000);
+
     it('defaults mobile server dropdown to Servers on every open and connects direct remote desktop nodes from the Remote tab', async () => {
       const originalUA = navigator.userAgent;
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
