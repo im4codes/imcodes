@@ -1,10 +1,10 @@
 use super::driver::{KvmCapturedFrame, KvmDriver};
 use super::encoder::{
-    build_ffmpeg_args, compute_encoder_plan, probe_ffmpeg_capabilities,
-    probe_host_system_ffmpeg_cached, read_mem_available_mib, AnnexBAccessUnit, DeviceProbeEnv,
-    EncoderOutputEvent, EncoderPlan, FfmpegCapabilities, FfmpegEncoderProcess, HostProfile,
-    KvmEncoderBackend, KvmEncoderOptions, KvmFrameMimeType, KvmVideoCodec, OverloadDecision,
-    OverloadMonitor, MAX_IN_FLIGHT_ENCODE_FRAMES,
+    compute_encoder_plan, probe_ffmpeg_capabilities, probe_host_system_ffmpeg_cached,
+    read_mem_available_mib, AnnexBAccessUnit, DeviceProbeEnv, EncoderOutputEvent, EncoderPlan,
+    EncoderProgressState, FfmpegCapabilities, HostProfile, KvmEncoderBackend, KvmEncoderOptions,
+    KvmFrameMimeType, KvmH264EncoderProcess, KvmVideoCodec, OverloadDecision, OverloadMonitor,
+    MAX_IN_FLIGHT_ENCODE_FRAMES,
 };
 use super::{
     is_non_empty_bounded_utf16, KvmError, KVM_CAPABILITY_VIDEO_H264, KVM_ERROR_AUTH_FAILED,
@@ -41,7 +41,7 @@ pub(crate) const DEFAULT_ENCODER_COLD_START_STALL_GRACE: Duration = Duration::fr
 
 pub(crate) fn compute_encoder_stall_limit(
     min_interval: Duration,
-    encoder_proc: Option<&FfmpegEncoderProcess>,
+    encoder_proc: Option<&dyn EncoderProgressState>,
 ) -> Duration {
     let base = min_interval.saturating_mul(3).max(DEFAULT_ENCODER_STEADY_STALL_MIN);
     if encoder_proc.is_some_and(|proc| !proc.has_emitted_au()) {
@@ -53,7 +53,7 @@ pub(crate) fn compute_encoder_stall_limit(
 
 pub(crate) fn compute_encoder_write_timeout(
     base_write_timeout: Duration,
-    encoder_proc: Option<&FfmpegEncoderProcess>,
+    encoder_proc: Option<&dyn EncoderProgressState>,
 ) -> Duration {
     if encoder_proc.is_some_and(|proc| !proc.has_emitted_au() && proc.in_flight_count() >= 1) {
         base_write_timeout.max(DEFAULT_ENCODER_COLD_START_STALL_GRACE)
@@ -1481,12 +1481,12 @@ impl FrameEmitter {
         Some(Duration::from_millis((1_000 / target_fps).max(1)))
     }
 
-    async fn stall_limit(&self, encoder_proc: Option<&FfmpegEncoderProcess>) -> Duration {
+    async fn stall_limit(&self, encoder_proc: Option<&KvmH264EncoderProcess>) -> Duration {
         let min_interval = self
             .min_interval_ms()
             .await
             .unwrap_or_else(|| Duration::from_millis(1_000 / KVM_LIMIT_MIN_FPS));
-        compute_encoder_stall_limit(min_interval, encoder_proc)
+        compute_encoder_stall_limit(min_interval, encoder_proc.map(|p| p as &dyn EncoderProgressState))
     }
 
     async fn emit_mjpeg_frame(
@@ -1644,7 +1644,7 @@ impl FrameEmitter {
 
     async fn trip_to_mjpeg(
         &mut self,
-        encoder_proc: &mut Option<FfmpegEncoderProcess>,
+        encoder_proc: &mut Option<KvmH264EncoderProcess>,
         overload: &mut OverloadMonitor,
         auth_rx: &watch::Receiver<bool>,
         out_tx: &mpsc::UnboundedSender<Value>,
@@ -1710,7 +1710,7 @@ impl FrameEmitter {
     async fn emit_if_accepted(
         &mut self,
         frame: KvmCapturedFrame,
-        encoder_proc: &mut Option<FfmpegEncoderProcess>,
+        encoder_proc: &mut Option<KvmH264EncoderProcess>,
         ffmpeg_bin: Option<&str>,
         write_timeout: Duration,
         overload: &mut OverloadMonitor,
@@ -1787,7 +1787,10 @@ impl FrameEmitter {
 
         if self.active_plan.codec == KvmVideoCodec::H264 {
             // Check in-flight encoder stall or full queue before feeding more work.
-            let stall_limit = compute_encoder_stall_limit(min_interval, encoder_proc.as_ref());
+            let stall_limit = compute_encoder_stall_limit(
+                min_interval,
+                encoder_proc.as_ref().map(|p| p as &dyn EncoderProgressState),
+            );
             if let Some(ref proc) = encoder_proc {
                 let stalled = proc.in_flight_count() >= MAX_IN_FLIGHT_ENCODE_FRAMES
                     || proc
@@ -1802,7 +1805,7 @@ impl FrameEmitter {
                             out_tx,
                             caps,
                             backend_id,
-                            "FFmpeg encoder stalled; falling back to MJPEG passthrough",
+                            "H.264 encoder stalled; falling back to MJPEG passthrough",
                         )
                         .await
                 {
@@ -1871,64 +1874,50 @@ impl FrameEmitter {
         }
 
         if self.force_idr_on_next_change {
-            shutdown_encoder(encoder_proc).await;
-            if !self.is_current_session().await {
-                return false;
+            let handled_in_place = encoder_proc
+                .as_ref()
+                .is_some_and(|p| p.request_keyframe());
+            if !handled_in_place {
+                shutdown_encoder(encoder_proc).await;
+                if !self.is_current_session().await {
+                    return false;
+                }
             }
             self.force_idr_on_next_change = false;
         }
 
         if encoder_proc.is_none() {
-            if let Some(bin) = ffmpeg_bin {
-                let args = build_ffmpeg_args(&self.active_plan);
-                match FfmpegEncoderProcess::spawn(bin, &args) {
-                    Ok(proc) => {
-                        *encoder_proc = Some(proc);
-                    }
-                    Err(err) => {
-                        if !self
-                            .trip_to_mjpeg(
-                                encoder_proc,
-                                overload,
-                                auth_rx,
-                                out_tx,
-                                caps,
-                                backend_id,
-                                &err,
-                            )
-                            .await
-                        {
-                            return false;
-                        }
-                        return self
-                            .emit_mjpeg_frame(frame.jpeg_bytes, width, height, fingerprint, false)
-                            .await;
-                    }
+            match KvmH264EncoderProcess::spawn(&self.active_plan, ffmpeg_bin) {
+                Ok(proc) => {
+                    *encoder_proc = Some(proc);
                 }
-            } else {
-                if !self
-                    .trip_to_mjpeg(
-                        encoder_proc,
-                        overload,
-                        auth_rx,
-                        out_tx,
-                        caps,
-                        backend_id,
-                        "FFmpeg binary missing; falling back to MJPEG passthrough",
-                    )
-                    .await
-                {
-                    return false;
+                Err(err) => {
+                    if !self
+                        .trip_to_mjpeg(
+                            encoder_proc,
+                            overload,
+                            auth_rx,
+                            out_tx,
+                            caps,
+                            backend_id,
+                            &err,
+                        )
+                        .await
+                    {
+                        return false;
+                    }
+                    return self
+                        .emit_mjpeg_frame(frame.jpeg_bytes, width, height, fingerprint, false)
+                        .await;
                 }
-                return self
-                    .emit_mjpeg_frame(frame.jpeg_bytes, width, height, fingerprint, false)
-                    .await;
             }
         }
 
         if let Some(ref mut proc) = encoder_proc {
-            let effective_write_timeout =
-                compute_encoder_write_timeout(write_timeout, Some(proc));
+            let effective_write_timeout = compute_encoder_write_timeout(
+                write_timeout,
+                Some(proc as &dyn EncoderProgressState),
+            );
             match proc
                 .write_jpeg(&frame.jpeg_bytes, raw_dims, effective_write_timeout)
                 .await
@@ -1981,9 +1970,9 @@ fn scaled_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u3
     (out_w, out_h)
 }
 
-async fn recv_encoder_event(proc_opt: &mut Option<FfmpegEncoderProcess>) -> Option<EncoderOutputEvent> {
+async fn recv_encoder_event(proc_opt: &mut Option<KvmH264EncoderProcess>) -> Option<EncoderOutputEvent> {
     match proc_opt {
-        Some(proc) => proc.out_rx.recv().await,
+        Some(proc) => proc.recv_event().await,
         None => std::future::pending::<Option<EncoderOutputEvent>>().await,
     }
 }
@@ -1998,7 +1987,7 @@ async fn optional_sleep_until(deadline: Option<tokio::time::Instant>) {
 #[allow(clippy::too_many_arguments)]
 async fn handle_encoder_event(
     enc_event: Option<EncoderOutputEvent>,
-    encoder_proc: &mut Option<FfmpegEncoderProcess>,
+    encoder_proc: &mut Option<KvmH264EncoderProcess>,
     emitter: &mut FrameEmitter,
     overload: &mut OverloadMonitor,
     h264_aus_emitted: &mut u64,
@@ -2083,7 +2072,7 @@ async fn handle_encoder_event(
                         out_tx,
                         caps,
                         backend_id,
-                        "FFmpeg encoder exited unexpectedly; falling back to MJPEG passthrough",
+                        "H.264 encoder exited unexpectedly; falling back to MJPEG passthrough",
                     )
                     .await
             } else {
@@ -2093,7 +2082,7 @@ async fn handle_encoder_event(
     }
 }
 
-async fn shutdown_encoder(proc_opt: &mut Option<FfmpegEncoderProcess>) {
+async fn shutdown_encoder(proc_opt: &mut Option<KvmH264EncoderProcess>) {
     if let Some(proc) = proc_opt.take() {
         proc.shutdown().await;
     }
@@ -2148,7 +2137,7 @@ async fn run_video_capture_loop(
         active_plan: initial_plan,
         overload_fps_cap: None,
     };
-    let mut encoder_proc: Option<FfmpegEncoderProcess> = None;
+    let mut encoder_proc: Option<KvmH264EncoderProcess> = None;
     let mut h264_aus_emitted = 0u64;
 
     let mut backoff = timings.retry_min;
@@ -2411,7 +2400,7 @@ async fn run_video_capture_loop(
                                 &out_tx_err,
                                 &caps_for_err,
                                 &backend_id,
-                                "FFmpeg encoder stalled; falling back to MJPEG passthrough",
+                                "H.264 encoder stalled; falling back to MJPEG passthrough",
                             ).await {
                                 break 'outer;
                             }
@@ -2531,7 +2520,7 @@ async fn run_video_capture_loop(
                             &out_tx_err,
                             &caps_for_err,
                             &backend_id,
-                            "FFmpeg encoder stalled; falling back to MJPEG passthrough",
+                            "H.264 encoder stalled; falling back to MJPEG passthrough",
                         ).await {
                             break 'outer;
                         }

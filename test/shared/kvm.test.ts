@@ -380,6 +380,7 @@ describe('shared/kvm protocol contract', () => {
     expect(strConsts.get('KVM_FRAME_MIME_JPEG')).toBe(KVM_FRAME_MIME_TYPE.JPEG);
     expect(strConsts.get('KVM_FRAME_MIME_H264')).toBe(KVM_FRAME_MIME_TYPE.H264);
     expect(strConsts.get('KVM_ENCODER_BACKEND_MJPEG_PASSTHROUGH')).toBe(KVM_ENCODER_BACKEND.MJPEG_PASSTHROUGH);
+    expect(strConsts.get('KVM_ENCODER_BACKEND_NATIVE_V4L2M2M')).toBe(KVM_ENCODER_BACKEND.NATIVE_V4L2M2M);
     expect(strConsts.get('KVM_ENCODER_BACKEND_FFMPEG_V4L2M2M')).toBe(KVM_ENCODER_BACKEND.FFMPEG_V4L2M2M);
     expect(strConsts.get('KVM_ENCODER_BACKEND_FFMPEG_VAAPI')).toBe(KVM_ENCODER_BACKEND.FFMPEG_VAAPI);
     expect(strConsts.get('KVM_ENCODER_BACKEND_FFMPEG_QSV')).toBe(KVM_ENCODER_BACKEND.FFMPEG_QSV);
@@ -395,6 +396,7 @@ describe('shared/kvm protocol contract', () => {
     expect(KVM_FRAME_MIME_TYPES).toEqual(['image/jpeg', 'video/h264']);
     expect(KVM_ENCODER_BACKENDS).toEqual([
       'mjpeg_passthrough',
+      'native_v4l2m2m',
       'ffmpeg_v4l2m2m',
       'ffmpeg_vaapi',
       'ffmpeg_qsv',
@@ -407,6 +409,7 @@ describe('shared/kvm protocol contract', () => {
     expect(isKvmVideoCodec('vp9')).toBe(false);
     expect(isKvmFrameMimeType(KVM_FRAME_MIME_TYPE.H264)).toBe(true);
     expect(isKvmFrameMimeType('image/png')).toBe(false);
+    expect(isKvmEncoderBackend(KVM_ENCODER_BACKEND.NATIVE_V4L2M2M)).toBe(true);
     expect(isKvmEncoderBackend(KVM_ENCODER_BACKEND.FFMPEG_LIBX264)).toBe(true);
     expect(isKvmEncoderBackend('x265')).toBe(false);
     expect(isKvmPerformanceTier(KVM_PERFORMANCE_TIER.CONSTRAINED)).toBe(true);

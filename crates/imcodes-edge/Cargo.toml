@@ -36,6 +36,7 @@ hkdf = "0.12"
 hmac = "0.12"
 aes-gcm = "0.10"
 rand = "0.8"
+zune-jpeg = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

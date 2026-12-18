@@ -8,3 +8,9 @@ lto = true
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.zune-core]
+opt-level = 3

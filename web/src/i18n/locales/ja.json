@@ -6953,6 +6953,7 @@
     "backend_v4l2_hid": "V4L2 + HID",
     "backend_custom": "カスタム KVM",
     "encoder_mjpeg_passthrough": "MJPEG パススルー",
+    "encoder_native_v4l2m2m": "ネイティブ V4L2 M2M",
     "encoder_ffmpeg_v4l2m2m": "FFmpeg V4L2 M2M",
     "encoder_ffmpeg_vaapi": "FFmpeg VA-API",
     "encoder_ffmpeg_qsv": "FFmpeg Quick Sync",

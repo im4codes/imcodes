@@ -5,6 +5,7 @@ pub mod hid;
 pub mod kvmd_driver;
 pub mod msd;
 pub mod one_kvm_v2;
+pub mod v4l2_m2m;
 pub mod video;
 #[cfg(test)]
 mod tests;
@@ -85,6 +86,7 @@ pub const KVM_FRAME_MIME_JPEG: &str = "image/jpeg";
 pub const KVM_FRAME_MIME_H264: &str = "video/h264";
 
 pub const KVM_ENCODER_BACKEND_MJPEG_PASSTHROUGH: &str = "mjpeg_passthrough";
+pub const KVM_ENCODER_BACKEND_NATIVE_V4L2M2M: &str = "native_v4l2m2m";
 pub const KVM_ENCODER_BACKEND_FFMPEG_V4L2M2M: &str = "ffmpeg_v4l2m2m";
 pub const KVM_ENCODER_BACKEND_FFMPEG_VAAPI: &str = "ffmpeg_vaapi";
 pub const KVM_ENCODER_BACKEND_FFMPEG_QSV: &str = "ffmpeg_qsv";

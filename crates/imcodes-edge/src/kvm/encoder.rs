@@ -2,8 +2,8 @@ use super::{
     KVM_ENCODER_BACKEND_FFMPEG_LIBX264, KVM_ENCODER_BACKEND_FFMPEG_OPENH264,
     KVM_ENCODER_BACKEND_FFMPEG_QSV, KVM_ENCODER_BACKEND_FFMPEG_V4L2M2M,
     KVM_ENCODER_BACKEND_FFMPEG_VAAPI, KVM_ENCODER_BACKEND_FFMPEG_VIDEOTOOLBOX,
-    KVM_ENCODER_BACKEND_MJPEG_PASSTHROUGH, KVM_FRAME_MIME_H264, KVM_FRAME_MIME_JPEG,
-    KVM_LIMIT_MAX_BITRATE_KBPS, KVM_LIMIT_MAX_FPS, KVM_LIMIT_MAX_FRAME_BYTES,
+    KVM_ENCODER_BACKEND_MJPEG_PASSTHROUGH, KVM_ENCODER_BACKEND_NATIVE_V4L2M2M, KVM_FRAME_MIME_H264,
+    KVM_FRAME_MIME_JPEG, KVM_LIMIT_MAX_BITRATE_KBPS, KVM_LIMIT_MAX_FPS, KVM_LIMIT_MAX_FRAME_BYTES,
     KVM_LIMIT_MAX_IMAGE_DIMENSION, KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MIN_FPS,
     KVM_LIMIT_MIN_STREAM_DIMENSION, KVM_PERFORMANCE_TIER_CONSTRAINED,
     KVM_PERFORMANCE_TIER_STANDARD, KVM_VIDEO_CODEC_AUTO, KVM_VIDEO_CODEC_H264,
@@ -80,6 +80,7 @@ impl KvmFrameMimeType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvmEncoderBackend {
     MjpegPassthrough,
+    NativeV4l2m2m,
     FfmpegV4l2m2m,
     FfmpegVaapi,
     FfmpegQsv,
@@ -92,6 +93,7 @@ impl KvmEncoderBackend {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::MjpegPassthrough => KVM_ENCODER_BACKEND_MJPEG_PASSTHROUGH,
+            Self::NativeV4l2m2m => KVM_ENCODER_BACKEND_NATIVE_V4L2M2M,
             Self::FfmpegV4l2m2m => KVM_ENCODER_BACKEND_FFMPEG_V4L2M2M,
             Self::FfmpegVaapi => KVM_ENCODER_BACKEND_FFMPEG_VAAPI,
             Self::FfmpegQsv => KVM_ENCODER_BACKEND_FFMPEG_QSV,
@@ -104,7 +106,8 @@ impl KvmEncoderBackend {
     pub fn is_hardware(self) -> bool {
         matches!(
             self,
-            Self::FfmpegV4l2m2m
+            Self::NativeV4l2m2m
+                | Self::FfmpegV4l2m2m
                 | Self::FfmpegVaapi
                 | Self::FfmpegQsv
                 | Self::FfmpegVideotoolbox
@@ -113,7 +116,7 @@ impl KvmEncoderBackend {
 
     pub fn ffmpeg_encoder_name(self) -> Option<&'static str> {
         match self {
-            Self::MjpegPassthrough => None,
+            Self::MjpegPassthrough | Self::NativeV4l2m2m => None,
             Self::FfmpegV4l2m2m => Some("h264_v4l2m2m"),
             Self::FfmpegVaapi => Some("h264_vaapi"),
             Self::FfmpegQsv => Some("h264_qsv"),
@@ -259,28 +262,39 @@ impl DeviceProbeEnv {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FfmpegCapabilities {
     pub ffmpeg_bin: Option<String>,
     pub selected_h264: Option<KvmEncoderBackend>,
     pub available_h264_encoders: Vec<KvmEncoderBackend>,
     pub vaapi_device: Option<String>,
-}
-
-impl Default for FfmpegCapabilities {
-    fn default() -> Self {
-        Self {
-            ffmpeg_bin: None,
-            selected_h264: None,
-            available_h264_encoders: Vec::new(),
-            vaapi_device: None,
-        }
-    }
+    pub v4l2_m2m_device: Option<String>,
+    pub hw_mjpeg_decoders: Vec<String>,
 }
 
 impl FfmpegCapabilities {
     pub fn is_h264_available(&self) -> bool {
-        self.ffmpeg_bin.is_some() && self.selected_h264.is_some()
+        match self.selected_h264 {
+            Some(KvmEncoderBackend::NativeV4l2m2m) => self.v4l2_m2m_device.is_some(),
+            Some(_) => self.ffmpeg_bin.is_some(),
+            None => false,
+        }
+    }
+
+    pub fn hw_mjpeg_decoder_for(&self, backend: KvmEncoderBackend) -> Option<&str> {
+        match backend {
+            KvmEncoderBackend::FfmpegVaapi => self
+                .hw_mjpeg_decoders
+                .iter()
+                .find(|d| *d == "mjpeg_vaapi" || *d == "vaapi")
+                .map(String::as_str),
+            KvmEncoderBackend::FfmpegQsv => self
+                .hw_mjpeg_decoders
+                .iter()
+                .find(|d| *d == "mjpeg_qsv")
+                .map(String::as_str),
+            _ => None,
+        }
     }
 }
 
@@ -293,7 +307,7 @@ const CANDIDATE_H264_ENCODERS: &[KvmEncoderBackend] = &[
     KvmEncoderBackend::FfmpegOpenh264,
 ];
 
-pub fn parse_ffmpeg_encoders_output(raw: &str) -> Vec<String> {
+fn parse_ffmpeg_codec_list_output(raw: &str) -> Vec<String> {
     let mut names = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim_start();
@@ -323,6 +337,26 @@ pub fn parse_ffmpeg_encoders_output(raw: &str) -> Vec<String> {
         }
     }
     names
+}
+
+pub fn parse_ffmpeg_encoders_output(raw: &str) -> Vec<String> {
+    parse_ffmpeg_codec_list_output(raw)
+}
+
+pub fn parse_ffmpeg_decoders_output(raw: &str) -> Vec<String> {
+    parse_ffmpeg_codec_list_output(raw)
+}
+
+pub fn parse_ffmpeg_hwaccels_output(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.ends_with(':')
+                && line.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 pub fn select_best_h264_backend(
@@ -356,7 +390,7 @@ where
             KvmEncoderBackend::FfmpegQsv => !cfg!(target_os = "linux") || !env.vaapi_render_nodes.is_empty(),
             KvmEncoderBackend::FfmpegVideotoolbox => env.is_macos,
             KvmEncoderBackend::FfmpegLibx264 | KvmEncoderBackend::FfmpegOpenh264 => true,
-            KvmEncoderBackend::MjpegPassthrough => false,
+            KvmEncoderBackend::MjpegPassthrough | KvmEncoderBackend::NativeV4l2m2m => false,
         };
         if !device_precondition_ok {
             continue;
@@ -460,6 +494,119 @@ fn is_ffmpeg_probe_fatal_stderr(stderr: &str) -> bool {
     .any(|needle| stderr.contains(needle))
 }
 
+const SMOKE_PROBE_JPEG_128X128: &[u8] = &[
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x02, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xFF, 0xFE, 0x00, 0x10, 0x4C, 0x61, 0x76, 0x63, 0x36, 0x30, 0x2E, 0x33,
+    0x31, 0x2E, 0x31, 0x30, 0x32, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x08, 0x28, 0x28, 0x2F, 0x28,
+    0x2F, 0x37, 0x37, 0x37, 0x37, 0x37, 0x37, 0x41, 0x3C, 0x41, 0x43, 0x43, 0x43, 0x41, 0x41, 0x41,
+    0x41, 0x43, 0x43, 0x43, 0x48, 0x48, 0x48, 0x55, 0x55, 0x55, 0x48, 0x48, 0x48, 0x43, 0x43, 0x48,
+    0x48, 0x50, 0x50, 0x55, 0x55, 0x5C, 0x5F, 0x5C, 0x57, 0x57, 0x55, 0x57, 0x5F, 0x5F, 0x64, 0x64,
+    0x64, 0x78, 0x78, 0x73, 0x73, 0x8C, 0x8C, 0x91, 0xAC, 0xAC, 0xCF, 0xFF, 0xC4, 0x00, 0x4B, 0x00,
+    0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x80, 0x00,
+    0x80, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x0C, 0x03,
+    0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3F, 0x00, 0x9F, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7F, 0xFF, 0xD9,
+];
+
+fn frame_mpjpeg_payload(jpeg: &[u8]) -> Vec<u8> {
+    let header = format!(
+        "--ffmpegframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+        jpeg.len()
+    );
+    let mut out = Vec::with_capacity(header.len() + jpeg.len() + 2);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(jpeg);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+async fn run_live_flush_probe(ffmpeg_bin: &str, args: Vec<String>, initial_payload: &[u8]) -> bool {
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return false;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return false;
+    };
+    let mut stderr = child.stderr.take();
+
+    let probe_fut = async {
+        if stdin.write_all(initial_payload).await.is_err() || stdin.flush().await.is_err() {
+            return false;
+        }
+        // Keep stdin open to confirm the encoder flushes Frame 1 live without buffering until
+        // Frame 2 or EOF (required for static KVM screens).
+        let mut demuxer = FlvH264Demuxer::new();
+        let mut buf = [0u8; 16 * 1024];
+        let mut err_buf = [0u8; 4096];
+        let mut stderr_open = stderr.is_some();
+        let mut stderr_acc = String::new();
+        loop {
+            tokio::select! {
+                res = stdout.read(&mut buf) => {
+                    match res {
+                        Ok(0) | Err(_) => return false,
+                        Ok(n) => match demuxer.push_bytes(&buf[..n]) {
+                            Ok(aus) if !aus.is_empty() => return true,
+                            Ok(_) => continue,
+                            Err(_) => return false,
+                        },
+                    }
+                }
+                res = async {
+                    if let Some(ref mut err_rx) = stderr {
+                        err_rx.read(&mut err_buf).await
+                    } else {
+                        std::future::pending().await
+                    }
+                }, if stderr_open => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            stderr_open = false;
+                        }
+                        Ok(n) => {
+                            if stderr_acc.len() < 16 * 1024 {
+                                stderr_acc.push_str(&String::from_utf8_lossy(&err_buf[..n]));
+                            }
+                            if is_ffmpeg_probe_fatal_stderr(&stderr_acc) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let ok = tokio::time::timeout(LIVE_FLUSH_PROBE_TIMEOUT, probe_fut)
+        .await
+        .unwrap_or(false);
+    drop(stdin);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    ok
+}
+
 async fn smoke_probe_encoder(
     ffmpeg_bin: &str,
     backend: KvmEncoderBackend,
@@ -528,101 +675,146 @@ async fn smoke_probe_encoder(
         "flv".into(),
         "pipe:1".into(),
     ]);
-    let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let Ok(mut child) = cmd.spawn() else {
-        return false;
-    };
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return false;
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return false;
-    };
-    let mut stderr = child.stderr.take();
-
     let dummy_raw_frame = vec![0u8; 128 * 128 * 3 / 2];
-    let probe_fut = async {
-        if stdin.write_all(&dummy_raw_frame).await.is_err() || stdin.flush().await.is_err() {
-            return false;
-        }
-        // Keep stdin open to confirm the encoder flushes Frame 1 live without buffering until
-        // Frame 2 or EOF (required for static KVM screens).
-        let mut demuxer = FlvH264Demuxer::new();
-        let mut buf = [0u8; 16 * 1024];
-        let mut err_buf = [0u8; 4096];
-        let mut stderr_open = stderr.is_some();
-        let mut stderr_acc = String::new();
-        loop {
-            tokio::select! {
-                res = stdout.read(&mut buf) => {
-                    match res {
-                        Ok(0) | Err(_) => return false,
-                        Ok(n) => match demuxer.push_bytes(&buf[..n]) {
-                            Ok(aus) if !aus.is_empty() => return true,
-                            Ok(_) => continue,
-                            Err(_) => return false,
-                        },
-                    }
-                }
-                res = async {
-                    if let Some(ref mut err_rx) = stderr {
-                        err_rx.read(&mut err_buf).await
-                    } else {
-                        std::future::pending().await
-                    }
-                }, if stderr_open => {
-                    match res {
-                        Ok(0) | Err(_) => {
-                            stderr_open = false;
-                        }
-                        Ok(n) => {
-                            if stderr_acc.len() < 16 * 1024 {
-                                stderr_acc.push_str(&String::from_utf8_lossy(&err_buf[..n]));
-                            }
-                            if is_ffmpeg_probe_fatal_stderr(&stderr_acc) {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    run_live_flush_probe(ffmpeg_bin, args, &dummy_raw_frame).await
+}
+
+async fn smoke_probe_hw_mjpeg_encoder(
+    ffmpeg_bin: &str,
+    backend: KvmEncoderBackend,
+    hw_decoder_mode: &str,
+    vaapi_device: Option<&str>,
+) -> bool {
+    let Some(enc_name) = backend.ffmpeg_encoder_name() else {
+        return false;
     };
-    let ok = tokio::time::timeout(LIVE_FLUSH_PROBE_TIMEOUT, probe_fut)
-        .await
-        .unwrap_or(false);
-    drop(stdin);
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    ok
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    match backend {
+        KvmEncoderBackend::FfmpegVaapi => {
+            if let Some(dev) = vaapi_device {
+                args.push("-vaapi_device".into());
+                args.push(dev.to_string());
+            }
+            args.extend([
+                "-hwaccel".into(),
+                "vaapi".into(),
+                "-hwaccel_output_format".into(),
+                "vaapi".into(),
+            ]);
+            if hw_decoder_mode == "mjpeg_vaapi" {
+                args.extend(["-c:v".into(), "mjpeg_vaapi".into()]);
+            }
+            args.extend(["-f".into(), "mpjpeg".into(), "-i".into(), "pipe:0".into()]);
+            args.extend([
+                "-vf".into(),
+                "scale_vaapi=w='min(128,iw)':h='min(128,ih)':force_original_aspect_ratio=decrease:format=nv12".into(),
+            ]);
+        }
+        KvmEncoderBackend::FfmpegQsv => {
+            args.extend([
+                "-hwaccel".into(),
+                "qsv".into(),
+                "-hwaccel_output_format".into(),
+                "qsv".into(),
+                "-c:v".into(),
+                "mjpeg_qsv".into(),
+                "-f".into(),
+                "mpjpeg".into(),
+                "-i".into(),
+                "pipe:0".into(),
+                "-vf".into(),
+                "scale_qsv=w='trunc(iw*min(1,min(128/iw,128/ih))/2)*2':h='trunc(ih*min(1,min(128/iw,128/ih))/2)*2':format=nv12".into(),
+            ]);
+        }
+        _ => return false,
+    }
+    args.extend([
+        "-c:v".into(),
+        enc_name.to_string(),
+        "-metadata".into(),
+        "comment=imcodes_smoke_probe".into(),
+        "-flush_packets".into(),
+        "1".into(),
+        "-f".into(),
+        "flv".into(),
+        "pipe:1".into(),
+    ]);
+    let payload = frame_mpjpeg_payload(SMOKE_PROBE_JPEG_128X128);
+    run_live_flush_probe(ffmpeg_bin, args, &payload).await
 }
 
 pub async fn probe_ffmpeg_capabilities(
     opts: &KvmEncoderOptions,
     env: &DeviceProbeEnv,
 ) -> FfmpegCapabilities {
-    let Some(ffmpeg_bin) = resolve_ffmpeg_executable(opts.ffmpeg_path.as_deref()) else {
-        return FfmpegCapabilities::default();
+    let nodes_for_native = env.v4l2_nodes.clone();
+    let v4l2_m2m_device = if nodes_for_native.is_empty() {
+        None
+    } else {
+        tokio::task::spawn_blocking(move || super::v4l2_m2m::probe_native_v4l2_m2m_device(&nodes_for_native))
+            .await
+            .ok()
+            .flatten()
     };
-    let mut list_cmd = Command::new(&ffmpeg_bin);
-    list_cmd.args(["-hide_banner", "-encoders"]);
-    let Some((true, stdout)) = run_command_with_timeout(list_cmd, None, PROBE_TIMEOUT).await else {
-        return FfmpegCapabilities::default();
-    };
-    let listed = parse_ffmpeg_encoders_output(&String::from_utf8_lossy(&stdout));
+
+    let mut available_h264_encoders = Vec::new();
+    if v4l2_m2m_device.is_some() {
+        available_h264_encoders.push(KvmEncoderBackend::NativeV4l2m2m);
+    }
+
     let vaapi_device = env
         .vaapi_render_nodes
         .first()
         .map(|p| p.to_string_lossy().to_string());
+
+    let Some(ffmpeg_bin) = resolve_ffmpeg_executable(opts.ffmpeg_path.as_deref()) else {
+        let selected_h264 = available_h264_encoders.first().copied();
+        return FfmpegCapabilities {
+            ffmpeg_bin: None,
+            selected_h264,
+            available_h264_encoders,
+            vaapi_device,
+            v4l2_m2m_device,
+            hw_mjpeg_decoders: Vec::new(),
+        };
+    };
+
+    let mut list_enc_cmd = Command::new(&ffmpeg_bin);
+    list_enc_cmd.args(["-hide_banner", "-encoders"]);
+    let mut list_dec_cmd = Command::new(&ffmpeg_bin);
+    list_dec_cmd.args(["-hide_banner", "-decoders"]);
+    let mut list_hw_cmd = Command::new(&ffmpeg_bin);
+    list_hw_cmd.args(["-hide_banner", "-hwaccels"]);
+
+    let (enc_res, dec_res, hw_res) = tokio::join!(
+        run_command_with_timeout(list_enc_cmd, None, PROBE_TIMEOUT),
+        run_command_with_timeout(list_dec_cmd, None, PROBE_TIMEOUT),
+        run_command_with_timeout(list_hw_cmd, None, PROBE_TIMEOUT),
+    );
+    let Some((true, enc_stdout)) = enc_res else {
+        let selected_h264 = available_h264_encoders.first().copied();
+        return FfmpegCapabilities {
+            ffmpeg_bin: None,
+            selected_h264,
+            available_h264_encoders,
+            vaapi_device,
+            v4l2_m2m_device,
+            hw_mjpeg_decoders: Vec::new(),
+        };
+    };
+    let listed = parse_ffmpeg_encoders_output(&String::from_utf8_lossy(&enc_stdout));
+    let listed_decoders = dec_res
+        .filter(|(ok, _)| *ok)
+        .map(|(_, out)| parse_ffmpeg_decoders_output(&String::from_utf8_lossy(&out)))
+        .unwrap_or_default();
+    let listed_hwaccels = hw_res
+        .filter(|(ok, _)| *ok)
+        .map(|(_, out)| parse_ffmpeg_hwaccels_output(&String::from_utf8_lossy(&out)))
+        .unwrap_or_default();
 
     let prefiltered = select_working_h264_backends(&listed, env, |_| true);
     let probes = prefiltered.iter().map(|&backend| {
@@ -634,16 +826,52 @@ pub async fn probe_ffmpeg_capabilities(
         }
     });
     let results = futures_util::future::join_all(probes).await;
-    let available_h264_encoders: Vec<KvmEncoderBackend> = results
+    let ffmpeg_encoders: Vec<KvmEncoderBackend> = results
         .into_iter()
         .filter_map(|(b, ok)| if ok { Some(b) } else { None })
         .collect();
+    available_h264_encoders.extend(ffmpeg_encoders.iter().copied());
+
+    let mut hw_mjpeg_decoders = Vec::new();
+    if ffmpeg_encoders.contains(&KvmEncoderBackend::FfmpegVaapi) {
+        let vaapi_mode = if listed_decoders.iter().any(|d| d == "mjpeg_vaapi") {
+            Some("mjpeg_vaapi")
+        } else if listed_hwaccels.iter().any(|h| h == "vaapi")
+            && (listed_decoders.is_empty() || listed_decoders.iter().any(|d| d == "mjpeg"))
+        {
+            Some("vaapi")
+        } else {
+            None
+        };
+        if let Some(mode) = vaapi_mode {
+            if smoke_probe_hw_mjpeg_encoder(
+                &ffmpeg_bin,
+                KvmEncoderBackend::FfmpegVaapi,
+                mode,
+                vaapi_device.as_deref(),
+            )
+            .await
+            {
+                hw_mjpeg_decoders.push(mode.to_string());
+            }
+        }
+    }
+    if ffmpeg_encoders.contains(&KvmEncoderBackend::FfmpegQsv)
+        && listed_decoders.iter().any(|d| d == "mjpeg_qsv")
+        && smoke_probe_hw_mjpeg_encoder(&ffmpeg_bin, KvmEncoderBackend::FfmpegQsv, "mjpeg_qsv", None)
+            .await
+    {
+        hw_mjpeg_decoders.push("mjpeg_qsv".to_string());
+    }
+
     let selected_h264 = available_h264_encoders.first().copied();
     FfmpegCapabilities {
         ffmpeg_bin: Some(ffmpeg_bin),
         selected_h264,
         available_h264_encoders,
         vaapi_device,
+        v4l2_m2m_device,
+        hw_mjpeg_decoders,
     }
 }
 
@@ -679,6 +907,8 @@ pub struct EncoderPlan {
     pub max_bitrate_kbps: u32,
     pub threads: Option<usize>,
     pub vaapi_device: Option<String>,
+    pub v4l2_m2m_device: Option<String>,
+    pub hw_mjpeg_decoder: Option<String>,
 }
 
 pub fn compute_encoder_plan(
@@ -725,6 +955,8 @@ pub fn compute_encoder_plan(
                 .clamp(KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MAX_BITRATE_KBPS),
             threads: None,
             vaapi_device: None,
+            v4l2_m2m_device: None,
+            hw_mjpeg_decoder: None,
         };
     };
 
@@ -749,12 +981,26 @@ pub fn compute_encoder_plan(
                 .map(|b| b.min(cap_bitrate))
                 .unwrap_or(2_000)
                 .clamp(KVM_LIMIT_MIN_BITRATE_KBPS, cap_bitrate),
-            threads: Some(host.cpu_cores.clamp(1, 4)),
+            threads: if backend == KvmEncoderBackend::NativeV4l2m2m {
+                let env_override = std::env::var("IMCODES_KVM_DECODE_THREADS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .map(|n| n.clamp(1, 4));
+                Some(env_override.unwrap_or_else(|| host.cpu_cores.saturating_sub(1).clamp(2, 3)))
+            } else {
+                Some(host.cpu_cores.clamp(1, 4))
+            },
             vaapi_device: if backend == KvmEncoderBackend::FfmpegVaapi {
                 caps.vaapi_device.clone()
             } else {
                 None
             },
+            v4l2_m2m_device: if backend == KvmEncoderBackend::NativeV4l2m2m {
+                caps.v4l2_m2m_device.clone()
+            } else {
+                None
+            },
+            hw_mjpeg_decoder: caps.hw_mjpeg_decoder_for(backend).map(str::to_string),
         };
     }
 
@@ -790,6 +1036,8 @@ pub fn compute_encoder_plan(
                 .clamp(KVM_LIMIT_MIN_BITRATE_KBPS, CONSTRAINED_SW_MAX_BITRATE_KBPS),
             threads: Some(CONSTRAINED_SW_THREADS),
             vaapi_device: None,
+            v4l2_m2m_device: None,
+            hw_mjpeg_decoder: None,
         };
     }
 
@@ -816,6 +1064,8 @@ pub fn compute_encoder_plan(
             .clamp(KVM_LIMIT_MIN_BITRATE_KBPS, cap_bitrate),
         threads: Some(threads),
         vaapi_device: None,
+        v4l2_m2m_device: None,
+        hw_mjpeg_decoder: None,
     }
 }
 
@@ -838,19 +1088,46 @@ pub fn build_ffmpeg_args(plan: &EncoderPlan) -> Vec<String> {
             args.push(dev.clone());
         }
     }
-    let hw_threads = plan
-        .backend
-        .is_hardware()
-        .then_some(plan.threads)
-        .flatten()
-        .filter(|&t| t > 1);
-    if let Some(t) = hw_threads {
+
+    let use_hw_vaapi_mjpeg = plan.backend == KvmEncoderBackend::FfmpegVaapi
+        && matches!(plan.hw_mjpeg_decoder.as_deref(), Some("mjpeg_vaapi" | "vaapi"));
+    let use_hw_qsv_mjpeg = plan.backend == KvmEncoderBackend::FfmpegQsv
+        && plan.hw_mjpeg_decoder.as_deref() == Some("mjpeg_qsv");
+
+    if use_hw_vaapi_mjpeg {
         args.extend([
-            "-thread_type".to_string(),
-            "slice".to_string(),
-            "-threads".to_string(),
-            t.to_string(),
+            "-hwaccel".to_string(),
+            "vaapi".to_string(),
+            "-hwaccel_output_format".to_string(),
+            "vaapi".to_string(),
         ]);
+        if plan.hw_mjpeg_decoder.as_deref() == Some("mjpeg_vaapi") {
+            args.extend(["-c:v".to_string(), "mjpeg_vaapi".to_string()]);
+        }
+    } else if use_hw_qsv_mjpeg {
+        args.extend([
+            "-hwaccel".to_string(),
+            "qsv".to_string(),
+            "-hwaccel_output_format".to_string(),
+            "qsv".to_string(),
+            "-c:v".to_string(),
+            "mjpeg_qsv".to_string(),
+        ]);
+    } else {
+        let hw_threads = plan
+            .backend
+            .is_hardware()
+            .then_some(plan.threads)
+            .flatten()
+            .filter(|&t| t > 1);
+        if let Some(t) = hw_threads {
+            args.extend([
+                "-thread_type".to_string(),
+                "slice".to_string(),
+                "-threads".to_string(),
+                t.to_string(),
+            ]);
+        }
     }
     args.extend([
         "-f".to_string(),
@@ -858,31 +1135,50 @@ pub fn build_ffmpeg_args(plan: &EncoderPlan) -> Vec<String> {
         "-i".to_string(),
         "pipe:0".to_string(),
     ]);
-    if plan.backend.is_hardware() {
-        if let Some(t) = hw_threads {
-            args.extend(["-filter_threads".to_string(), t.to_string()]);
-        }
-        args.extend(["-sws_flags".to_string(), "fast_bilinear".to_string()]);
-    }
-
-    // Constrain BOTH width and height simultaneously across every aspect ratio (5:4, portrait,
-    // ultra-wide, or custom maxWidth/maxHeight), preserving aspect ratio without upscaling, and
-    // clamping final dimensions to even integers <= max_width / max_height for YUV420p H.264.
-    let scale_expr = format!(
-        "scale='min({},iw)':'min({},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        plan.max_width, plan.max_height
-    );
-    if plan.backend == KvmEncoderBackend::FfmpegVaapi {
-        args.extend(["-vf".to_string(), format!("{scale_expr},format=nv12,hwupload")]);
-    } else if plan.backend == KvmEncoderBackend::FfmpegV4l2m2m {
-        args.extend(["-vf".to_string(), format!("{scale_expr},format=nv12")]);
-    } else {
+    if use_hw_vaapi_mjpeg {
         args.extend([
             "-vf".to_string(),
-            scale_expr,
-            "-pix_fmt".to_string(),
-            "yuv420p".to_string(),
+            format!(
+                "scale_vaapi=w='min({},iw)':h='min({},ih)':force_original_aspect_ratio=decrease:format=nv12",
+                plan.max_width, plan.max_height
+            ),
         ]);
+    } else if use_hw_qsv_mjpeg {
+        args.extend([
+            "-vf".to_string(),
+            format!(
+                "scale_qsv=w='trunc(iw*min(1,min({w}/iw,{h}/ih))/2)*2':h='trunc(ih*min(1,min({w}/iw,{h}/ih))/2)*2':format=nv12",
+                w = plan.max_width,
+                h = plan.max_height
+            ),
+        ]);
+    } else {
+        if plan.backend.is_hardware() {
+            if let Some(t) = plan.threads.filter(|&t| t > 1) {
+                args.extend(["-filter_threads".to_string(), t.to_string()]);
+            }
+            args.extend(["-sws_flags".to_string(), "fast_bilinear".to_string()]);
+        }
+
+        // Constrain BOTH width and height simultaneously across every aspect ratio (5:4, portrait,
+        // ultra-wide, or custom maxWidth/maxHeight), preserving aspect ratio without upscaling, and
+        // clamping final dimensions to even integers <= max_width / max_height for YUV420p H.264.
+        let scale_expr = format!(
+            "scale='min({},iw)':'min({},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            plan.max_width, plan.max_height
+        );
+        if plan.backend == KvmEncoderBackend::FfmpegVaapi {
+            args.extend(["-vf".to_string(), format!("{scale_expr},format=nv12,hwupload")]);
+        } else if plan.backend == KvmEncoderBackend::FfmpegV4l2m2m {
+            args.extend(["-vf".to_string(), format!("{scale_expr},format=nv12")]);
+        } else {
+            args.extend([
+                "-vf".to_string(),
+                scale_expr,
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
     }
 
     let gop = (plan.fps.max(1) * 2).clamp(2, 30);
@@ -951,7 +1247,7 @@ pub fn build_ffmpeg_args(plan: &EncoderPlan) -> Vec<String> {
                 br,
             ]);
         }
-        KvmEncoderBackend::MjpegPassthrough => {}
+        KvmEncoderBackend::MjpegPassthrough | KvmEncoderBackend::NativeV4l2m2m => {}
     }
 
     args.extend([
@@ -1994,5 +2290,119 @@ impl Drop for FfmpegEncoderProcess {
             let _ = child.start_kill();
             let _ = child.try_wait();
         }
+    }
+}
+
+pub enum KvmH264EncoderProcess {
+    Ffmpeg(FfmpegEncoderProcess),
+    NativeV4l2m2m(super::v4l2_m2m::NativeV4l2m2mEncoderProcess),
+}
+
+impl KvmH264EncoderProcess {
+    pub fn spawn(plan: &EncoderPlan, ffmpeg_bin: Option<&str>) -> Result<Self, String> {
+        if plan.backend == KvmEncoderBackend::NativeV4l2m2m {
+            let dev = plan
+                .v4l2_m2m_device
+                .as_deref()
+                .ok_or_else(|| "V4L2 M2M device missing for native_v4l2m2m backend".to_string())?;
+            return super::v4l2_m2m::NativeV4l2m2mEncoderProcess::spawn(dev, plan)
+                .map(Self::NativeV4l2m2m);
+        }
+        let bin = ffmpeg_bin.ok_or_else(|| {
+            "FFmpeg binary missing; falling back to MJPEG passthrough".to_string()
+        })?;
+        let args = build_ffmpeg_args(plan);
+        FfmpegEncoderProcess::spawn(bin, &args).map(Self::Ffmpeg)
+    }
+
+    pub fn has_emitted_au(&self) -> bool {
+        match self {
+            Self::Ffmpeg(p) => p.has_emitted_au(),
+            Self::NativeV4l2m2m(p) => p.has_emitted_au(),
+        }
+    }
+
+    pub fn request_keyframe(&self) -> bool {
+        match self {
+            Self::Ffmpeg(_) => false,
+            Self::NativeV4l2m2m(p) => p.request_keyframe(),
+        }
+    }
+
+    pub fn record_au_completed(&mut self) -> (Option<Duration>, Option<(u32, u32)>) {
+        match self {
+            Self::Ffmpeg(p) => p.record_au_completed(),
+            Self::NativeV4l2m2m(p) => p.record_au_completed(),
+        }
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        match self {
+            Self::Ffmpeg(p) => p.in_flight_count(),
+            Self::NativeV4l2m2m(p) => p.in_flight_count(),
+        }
+    }
+
+    pub fn oldest_in_flight_elapsed(&self) -> Option<Duration> {
+        match self {
+            Self::Ffmpeg(p) => p.oldest_in_flight_elapsed(),
+            Self::NativeV4l2m2m(p) => p.oldest_in_flight_elapsed(),
+        }
+    }
+
+    pub fn in_flight_stall_deadline(&self, stall_limit: Duration) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Ffmpeg(p) => p.in_flight_stall_deadline(stall_limit),
+            Self::NativeV4l2m2m(p) => p.in_flight_stall_deadline(stall_limit),
+        }
+    }
+
+    pub async fn write_jpeg(
+        &mut self,
+        bytes: &[u8],
+        raw_dims: Option<(u32, u32)>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        match self {
+            Self::Ffmpeg(p) => p.write_jpeg(bytes, raw_dims, timeout).await,
+            Self::NativeV4l2m2m(p) => p.write_jpeg(bytes, raw_dims, timeout).await,
+        }
+    }
+
+    pub async fn recv_event(&mut self) -> Option<EncoderOutputEvent> {
+        match self {
+            Self::Ffmpeg(p) => p.out_rx.recv().await,
+            Self::NativeV4l2m2m(p) => p.out_rx.recv().await,
+        }
+    }
+
+    pub async fn shutdown(self) {
+        match self {
+            Self::Ffmpeg(p) => p.shutdown().await,
+            Self::NativeV4l2m2m(p) => p.shutdown().await,
+        }
+    }
+}
+
+pub(crate) trait EncoderProgressState {
+    fn has_emitted_au(&self) -> bool;
+    fn in_flight_count(&self) -> usize;
+}
+
+impl EncoderProgressState for FfmpegEncoderProcess {
+    fn has_emitted_au(&self) -> bool {
+        self.has_emitted_au()
+    }
+    fn in_flight_count(&self) -> usize {
+        self.in_flight_count()
+    }
+}
+
+impl EncoderProgressState for KvmH264EncoderProcess {
+    fn has_emitted_au(&self) -> bool {
+        self.has_emitted_au()
+    }
+    fn in_flight_count(&self) -> usize {
+        self.in_flight_count()
     }
 }
