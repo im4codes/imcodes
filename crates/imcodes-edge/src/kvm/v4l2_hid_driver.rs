@@ -1,4 +1,6 @@
 use super::ch9329::{discover_ch9329_client, Ch9329Client, CH9329_DEFAULT_BAUD};
+use super::jetkvm_driver::JetKvmDriver;
+use super::nanokvm_driver::NanoKvmDriver;
 use super::driver::{
     KvmCapturedFrame, KvmConfig, KvmDiagnostics, KvmDriver, KvmHidCommand, KvmInputAction,
     KvmMsdRequest, KvmProbeResult, KvmSubsystemDiagnostic,
@@ -1152,7 +1154,12 @@ impl DirectHidController {
         self.kbd.clear_fd();
         self.rel.clear_fd();
         self.abs.clear_fd();
-        self.ch9329 = None;
+        if let Some((_, client)) = self.ch9329.take() {
+            // Transport failed or disconnected: clear cached key/button state and close without hanging.
+            self.kbd_state.release_all();
+            self.mouse_state.buttons = 0;
+            client.close_without_release();
+        }
     }
 }
 
@@ -1575,6 +1582,7 @@ impl V4l2HidDriver {
 
     #[cfg(test)]
     pub(crate) fn set_ch9329_for_test(&self, path: PathBuf, client: Ch9329Client) {
+        client.mark_active();
         if let Ok(mut h) = self.hid_state.lock() {
             h.ch9329 = Some((path, client));
         }
@@ -1641,12 +1649,16 @@ impl V4l2HidDriver {
         let mut ch9329_path = self.hid_state.lock().ok().and_then(|h| h.ch9329_path());
         if !has_hidg && ch9329_path.is_none() && cfg!(target_os = "linux") {
             let baud = self.config.hid_serial_baud.unwrap_or(CH9329_DEFAULT_BAUD);
-            if let Some((path, client)) =
+            if let Some((path, client, info)) =
                 discover_ch9329_client(self.config.hid_serial_device.as_deref(), baud)
             {
-                ch9329_path = Some(path.clone());
-                if let Ok(mut h) = self.hid_state.lock() {
-                    h.ch9329 = Some((path, client));
+                if info.usb_connected {
+                    ch9329_path = Some(path.clone());
+                    if let Ok(mut h) = self.hid_state.lock() {
+                        h.ch9329 = Some((path, client));
+                    }
+                } else {
+                    client.close_without_release();
                 }
             }
         }
@@ -1673,7 +1685,7 @@ impl V4l2HidDriver {
         if let Ok(mut f) = self.chosen_capture_format.write() {
             *f = video_info.as_ref().map(|v| v.chosen_format);
         }
-        let (hid_devs, ch9329_path) = tokio::task::spawn_blocking({
+        let (hid_devs, ch9329_path, ch9329_usb_disconnected) = tokio::task::spawn_blocking({
             let this_hid_state = Arc::clone(&self.hid_state);
             let sysfs_hidg = self.sysfs_hidg_root.clone();
             let sysfs_gadget = self.sysfs_gadget_root.clone();
@@ -1686,18 +1698,62 @@ impl V4l2HidDriver {
                 let has_hidg = devs.keyboard.is_some()
                     || devs.mouse_rel.is_some()
                     || devs.mouse_abs.is_some();
-                let mut ch_path = this_hid_state.lock().ok().and_then(|h| h.ch9329_path());
-                if !has_hidg && ch_path.is_none() && cfg!(target_os = "linux") {
-                    if let Some((path, client)) =
+                let mut ch_path: Option<PathBuf> = None;
+                let mut ch_usb_disconnected: Option<PathBuf> = None;
+                if has_hidg {
+                    return (devs, None, None);
+                }
+                // Re-check any already-cached CH9329 handle via bounded GET_INFO (never leaves
+                // unplugged/disconnected adapters advertised as ready, and never touches held keys).
+                let existing_ok = if let Ok(mut h) = this_hid_state.lock() {
+                    let probe_status = if let Some((ref path, ref client)) = h.ch9329 {
+                        Some((path.clone(), client.probe_chip_info(Duration::from_millis(350))))
+                    } else {
+                        None
+                    };
+                    match probe_status {
+                        Some((path, Ok(info))) if info.usb_connected => {
+                            ch_path = Some(path);
+                            true
+                        }
+                        Some((path, Ok(_))) => {
+                            ch_usb_disconnected = Some(path);
+                            if let Some((_, dead)) = h.ch9329.take() {
+                                h.kbd_state.release_all();
+                                h.mouse_state.buttons = 0;
+                                dead.close_without_release();
+                            }
+                            false
+                        }
+                        Some((_, Err(_))) => {
+                            if let Some((_, dead)) = h.ch9329.take() {
+                                h.kbd_state.release_all();
+                                h.mouse_state.buttons = 0;
+                                dead.close_without_release();
+                            }
+                            false
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if !existing_ok && ch_usb_disconnected.is_none() && cfg!(target_os = "linux") {
+                    if let Some((path, client, info)) =
                         discover_ch9329_client(serial_dev.as_deref(), serial_baud)
                     {
-                        ch_path = Some(path.clone());
-                        if let Ok(mut h) = this_hid_state.lock() {
-                            h.ch9329 = Some((path, client));
+                        if info.usb_connected {
+                            ch_path = Some(path.clone());
+                            if let Ok(mut h) = this_hid_state.lock() {
+                                h.ch9329 = Some((path, client));
+                            }
+                        } else {
+                            ch_usb_disconnected = Some(path);
+                            client.close_without_release();
                         }
                     }
                 }
-                (devs, ch_path)
+                (devs, ch_path, ch_usb_disconnected)
             }
         })
         .await
@@ -1781,6 +1837,15 @@ impl V4l2HidDriver {
                 mode: Some("ch9329".to_string()),
                 code: None,
                 detail: Some(p.display().to_string()),
+            }
+        } else if let Some(ref p) = ch9329_usb_disconnected {
+            hints.push(KVM_DIAG_HINT_CH9329_SERIAL_HID.to_string());
+            hints.push(KVM_DIAG_HINT_HID_DEVICE_MISSING.to_string());
+            KvmSubsystemDiagnostic {
+                status: KVM_DIAG_STATUS_WARNING.to_string(),
+                mode: Some("ch9329".to_string()),
+                code: Some(KVM_ERROR_HID_UNAVAILABLE.to_string()),
+                detail: Some(format!("{} (USB disconnected)", p.display())),
             }
         } else {
             hints.push(KVM_DIAG_HINT_HID_DEVICE_MISSING.to_string());
@@ -2038,7 +2103,40 @@ impl KvmDriver for V4l2HidDriver {
                     .and_then(|h| h.ch9329_path())
                     .is_none();
             if needs_discovery {
-                self.refresh_hid_and_msd();
+                let sysfs_hidg = self.sysfs_hidg_root.clone();
+                let sysfs_gadget = self.sysfs_gadget_root.clone();
+                let dev_root = self.dev_root.clone();
+                let serial_dev = self.config.hid_serial_device.clone();
+                let serial_baud = self.config.hid_serial_baud.unwrap_or(CH9329_DEFAULT_BAUD);
+                let discovered_hid = Arc::clone(&self.discovered_hid);
+                let hid_state_disc = Arc::clone(&self.hid_state);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let devs =
+                        discover_hid_devices_from_sysfs(&sysfs_hidg, Some(&sysfs_gadget), &dev_root);
+                    let has_hidg = devs.keyboard.is_some()
+                        || devs.mouse_rel.is_some()
+                        || devs.mouse_abs.is_some();
+                    if !has_hidg && cfg!(target_os = "linux") {
+                        if let Some((path, client, info)) =
+                            discover_ch9329_client(serial_dev.as_deref(), serial_baud)
+                        {
+                            if info.usb_connected {
+                                if let Ok(mut h) = hid_state_disc.lock() {
+                                    h.ch9329 = Some((path, client));
+                                }
+                            } else {
+                                client.close_without_release();
+                            }
+                        }
+                    }
+                    if let Ok(mut g) = discovered_hid.write() {
+                        *g = devs.clone();
+                    }
+                    if let Ok(mut h) = hid_state_disc.lock() {
+                        h.sync_paths(&devs);
+                    }
+                })
+                .await;
             }
             let hid_state = Arc::clone(&self.hid_state);
             let res = tokio::task::spawn_blocking(move || {
@@ -2128,18 +2226,22 @@ impl KvmDriver for V4l2HidDriver {
 }
 
 // ============================================================================
-// Auto Driver (`driver = "auto"`): tries `kvmd` first, falls back to `v4l2_hid`
+// Auto Driver (`driver = "auto"`): tries `kvmd`, then `nanokvm`, `jetkvm`, `v4l2_hid`
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoBackendSelection {
     Kvmd,
+    NanoKvm,
+    JetKvm,
     V4l2Hid,
 }
 
 pub struct AutoKvmDriver {
     config: KvmConfig,
     kvmd: KvmdCompatDriver,
+    nanokvm: NanoKvmDriver,
+    jetkvm: JetKvmDriver,
     v4l2_hid: V4l2HidDriver,
     selected: Arc<RwLock<Option<AutoBackendSelection>>>,
     probe_mutex: Arc<Mutex<()>>,
@@ -2149,6 +2251,8 @@ impl AutoKvmDriver {
     pub fn new(config: KvmConfig) -> Self {
         Self {
             kvmd: KvmdCompatDriver::new(config.clone()),
+            nanokvm: NanoKvmDriver::new(config.clone()),
+            jetkvm: JetKvmDriver::new(config.clone()),
             v4l2_hid: V4l2HidDriver::new(config.clone()),
             config,
             selected: Arc::new(RwLock::new(None)),
@@ -2173,41 +2277,68 @@ impl AutoKvmDriver {
     }
 
     pub async fn probe_impl(&self) -> KvmProbeResult {
-        let kvmd_probe = self.kvmd.probe().await;
-        if kvmd_probe.available {
-            if let Ok(mut g) = self.selected.write() {
-                *g = Some(AutoBackendSelection::Kvmd);
-            }
-            return kvmd_probe;
-        }
-        let can_try_v4l2_hid = cfg!(target_os = "linux")
+        let allow_third_party = self.config.explicit_url.is_some();
+        let allow_v4l2_fallback = cfg!(target_os = "linux")
             && self.config.auto_discover
             && self.config.explicit_url.is_none();
-        if can_try_v4l2_hid {
-            let v4l2_probe = self.v4l2_hid.probe().await;
-            if v4l2_probe.available {
-                if let Ok(mut g) = self.selected.write() {
-                    *g = Some(AutoBackendSelection::V4l2Hid);
-                }
-                return v4l2_probe;
-            }
-        }
+        let (sel, result) = resolve_auto_probe_all(
+            &self.kvmd,
+            allow_third_party.then_some(&self.nanokvm as &dyn KvmDriver),
+            allow_third_party.then_some(&self.jetkvm as &dyn KvmDriver),
+            &self.v4l2_hid,
+            allow_v4l2_fallback,
+        )
+        .await;
         if let Ok(mut g) = self.selected.write() {
-            *g = None;
+            *g = sel;
         }
-        kvmd_probe
+        result
     }
 }
 
-/// Helper for unit testing `auto` fallback between `kvmd` and `v4l2_hid` cleanly across any OS.
-pub(crate) async fn resolve_auto_probe_pair(
+/// Shared cross-OS `auto` backend resolution:
+/// 1. `kvmd` wins when available or when it returns a concrete `auth_failed`.
+/// 2. If `explicit_url` is set, tries `nanokvm` then `jetkvm` (preserving positive auth/webrtc IDs).
+/// 3. Otherwise falls back to local `v4l2_hid` when permitted.
+pub(crate) async fn resolve_auto_probe_all(
     kvmd: &dyn KvmDriver,
+    nanokvm: Option<&dyn KvmDriver>,
+    jetkvm: Option<&dyn KvmDriver>,
     v4l2_hid: &dyn KvmDriver,
     allow_v4l2_fallback: bool,
 ) -> (Option<AutoBackendSelection>, KvmProbeResult) {
     let kvmd_probe = kvmd.probe().await;
     if kvmd_probe.available {
         return (Some(AutoBackendSelection::Kvmd), kvmd_probe);
+    }
+    let kvmd_auth_failed = kvmd_probe
+        .diagnostic_error
+        .as_ref()
+        .is_some_and(|e| e.code == super::KVM_ERROR_AUTH_FAILED);
+    if kvmd_auth_failed {
+        return (None, kvmd_probe);
+    }
+    let mut identified_failure: Option<KvmProbeResult> = None;
+    if let Some(nk) = nanokvm {
+        let nk_probe = nk.probe().await;
+        if nk_probe.available {
+            return (Some(AutoBackendSelection::NanoKvm), nk_probe);
+        }
+        if NanoKvmDriver::is_positive_identification(&nk_probe) {
+            identified_failure = Some(nk_probe);
+        }
+    }
+    if let Some(jk) = jetkvm {
+        let jk_probe = jk.probe().await;
+        if jk_probe.available {
+            return (Some(AutoBackendSelection::JetKvm), jk_probe);
+        }
+        if identified_failure.is_none() && JetKvmDriver::is_positive_identification(&jk_probe) {
+            identified_failure = Some(jk_probe);
+        }
+    }
+    if let Some(id_probe) = identified_failure {
+        return (None, id_probe);
     }
     if allow_v4l2_fallback {
         let v4l2_probe = v4l2_hid.probe().await;
@@ -2218,9 +2349,21 @@ pub(crate) async fn resolve_auto_probe_pair(
     (None, kvmd_probe)
 }
 
+/// Helper for unit testing `auto` fallback between `kvmd` and `v4l2_hid` cleanly across any OS.
+#[allow(dead_code)]
+pub(crate) async fn resolve_auto_probe_pair(
+    kvmd: &dyn KvmDriver,
+    v4l2_hid: &dyn KvmDriver,
+    allow_v4l2_fallback: bool,
+) -> (Option<AutoBackendSelection>, KvmProbeResult) {
+    resolve_auto_probe_all(kvmd, None, None, v4l2_hid, allow_v4l2_fallback).await
+}
+
 impl KvmDriver for AutoKvmDriver {
     fn driver_id(&self) -> &'static str {
         match self.current_selection() {
+            Some(AutoBackendSelection::NanoKvm) => self.nanokvm.driver_id(),
+            Some(AutoBackendSelection::JetKvm) => self.jetkvm.driver_id(),
             Some(AutoBackendSelection::V4l2Hid) => self.v4l2_hid.driver_id(),
             Some(AutoBackendSelection::Kvmd) | None => self.kvmd.driver_id(),
         }
@@ -2228,6 +2371,8 @@ impl KvmDriver for AutoKvmDriver {
 
     fn backend_id(&self) -> String {
         match self.current_selection() {
+            Some(AutoBackendSelection::NanoKvm) => self.nanokvm.backend_id(),
+            Some(AutoBackendSelection::JetKvm) => self.jetkvm.backend_id(),
             Some(AutoBackendSelection::V4l2Hid) => self.v4l2_hid.backend_id(),
             Some(AutoBackendSelection::Kvmd) | None => self.kvmd.backend_id(),
         }
@@ -2244,6 +2389,8 @@ impl KvmDriver for AutoKvmDriver {
     fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
         Box::pin(async move {
             match self.ensure_selected().await {
+                AutoBackendSelection::NanoKvm => self.nanokvm.snapshot().await,
+                AutoBackendSelection::JetKvm => self.jetkvm.snapshot().await,
                 AutoBackendSelection::V4l2Hid => self.v4l2_hid.snapshot().await,
                 AutoBackendSelection::Kvmd => self.kvmd.snapshot().await,
             }
@@ -2257,6 +2404,8 @@ impl KvmDriver for AutoKvmDriver {
     ) -> BoxFuture<'_, Result<(), KvmError>> {
         Box::pin(async move {
             match self.ensure_selected().await {
+                AutoBackendSelection::NanoKvm => self.nanokvm.start_stream(frame_tx, stop_rx).await,
+                AutoBackendSelection::JetKvm => self.jetkvm.start_stream(frame_tx, stop_rx).await,
                 AutoBackendSelection::V4l2Hid => self.v4l2_hid.start_stream(frame_tx, stop_rx).await,
                 AutoBackendSelection::Kvmd => self.kvmd.start_stream(frame_tx, stop_rx).await,
             }
@@ -2280,9 +2429,11 @@ impl KvmDriver for AutoKvmDriver {
                 AutoBackendSelection::V4l2Hid => {
                     self.v4l2_hid.start_h264_stream(sample_tx, stop_rx).await
                 }
-                AutoBackendSelection::Kvmd => Err(KvmError::new(
+                AutoBackendSelection::Kvmd
+                | AutoBackendSelection::NanoKvm
+                | AutoBackendSelection::JetKvm => Err(KvmError::new(
                     crate::kvm::KVM_ERROR_DRIVER_NOT_IMPLEMENTED,
-                    "kvmd driver does not use raw H.264 V4L2 capture stream",
+                    "Selected backend does not use raw H.264 V4L2 capture stream",
                 )),
             }
         })
@@ -2291,6 +2442,8 @@ impl KvmDriver for AutoKvmDriver {
     fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
         Box::pin(async move {
             match self.ensure_selected().await {
+                AutoBackendSelection::NanoKvm => self.nanokvm.send_hid(cmd).await,
+                AutoBackendSelection::JetKvm => self.jetkvm.send_hid(cmd).await,
                 AutoBackendSelection::V4l2Hid => self.v4l2_hid.send_hid(cmd).await,
                 AutoBackendSelection::Kvmd => self.kvmd.send_hid(cmd).await,
             }
@@ -2300,6 +2453,8 @@ impl KvmDriver for AutoKvmDriver {
     fn msd(&self, req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
         Box::pin(async move {
             match self.ensure_selected().await {
+                AutoBackendSelection::NanoKvm => self.nanokvm.msd(req).await,
+                AutoBackendSelection::JetKvm => self.jetkvm.msd(req).await,
                 AutoBackendSelection::V4l2Hid => self.v4l2_hid.msd(req).await,
                 AutoBackendSelection::Kvmd => self.kvmd.msd(req).await,
             }
@@ -2309,6 +2464,8 @@ impl KvmDriver for AutoKvmDriver {
     fn atx(&self, action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
         Box::pin(async move {
             match self.ensure_selected().await {
+                AutoBackendSelection::NanoKvm => self.nanokvm.atx(action).await,
+                AutoBackendSelection::JetKvm => self.jetkvm.atx(action).await,
                 AutoBackendSelection::V4l2Hid => self.v4l2_hid.atx(action).await,
                 AutoBackendSelection::Kvmd => self.kvmd.atx(action).await,
             }

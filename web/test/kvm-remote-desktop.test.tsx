@@ -1714,6 +1714,21 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       expect(panel.textContent).toContain('kvm.diag_hint_constrained_encoder');
     });
 
+    // Case 3: UNAVAILABLE state propagates msg.backend and clears stale diagnostics when omitted
+    sockets[0]!.triggerJson({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.UNAVAILABLE,
+      backend: KVM_BACKEND.NANOKVM,
+      capabilities: [],
+      error: KVM_ERROR.KVM_UNAVAILABLE,
+      message: 'Backend offline',
+    });
+    await waitFor(() => {
+      const panel = getByTestId('kvm-diag-panel');
+      expect(panel.textContent).toContain('kvm.backend_nanokvm');
+      expect(panel.textContent).not.toContain('/dev/ttyUSB0');
+    });
+
     // Toggle closes panel
     fireEvent.click(getByTestId('kvm-diag-toggle'));
     expect(queryByTestId('kvm-diag-panel')).toBeNull();

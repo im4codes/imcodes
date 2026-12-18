@@ -691,6 +691,68 @@ describe('KvmRouter unit behavior', () => {
       vi.useRealTimers();
     }
   });
+
+  it('forwards lastState backend and diagnostics to authorized late-joining START when backend is unavailable', async () => {
+    const { router, browserSent } = setupRouter({
+      ownerId: 'owner-1',
+      execEnabled: true,
+      shares: {},
+      capabilities: [],
+    });
+    const ws = new MockWs();
+
+    router.handleDaemon({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.UNAVAILABLE,
+      capabilities: [],
+      backend: KVM_BACKEND.V4L2_HID,
+      error: KVM_ERROR.KVM_UNAVAILABLE,
+      message: 'No V4L2 capture device',
+      diagnostics: {
+        video: {
+          status: 'unavailable',
+          mode: 'v4l2',
+          code: KVM_ERROR.CAPTURE_DEVICE_NOT_FOUND,
+        },
+        hints: ['wrong_port_or_no_capture'],
+      },
+    }, 1);
+
+    await router.handleBrowser(ws as never, 'owner-1', {
+      type: KVM_MSG.START,
+      viewerId: 'v-late-unavail',
+      codec: KVM_VIDEO_CODEC.AUTO,
+      requestId: 'req-late-unavail',
+    });
+
+    const reply = browserSent.get(ws)?.find((m) => m.requestId === 'req-late-unavail');
+    expect(reply).toMatchObject({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.UNAVAILABLE,
+      backend: KVM_BACKEND.V4L2_HID,
+      error: KVM_ERROR.KVM_UNAVAILABLE,
+      diagnostics: {
+        video: { code: KVM_ERROR.CAPTURE_DEVICE_NOT_FOUND },
+        hints: ['wrong_port_or_no_capture'],
+      },
+    });
+
+    // Unauthorized caller must NOT receive backend/diagnostics when unavailable
+    const unauthWs = new MockWs();
+    await router.handleBrowser(unauthWs as never, 'stranger-1', {
+      type: KVM_MSG.START,
+      viewerId: 'v-unauth-unavail',
+      codec: KVM_VIDEO_CODEC.AUTO,
+      requestId: 'req-unauth-unavail',
+    });
+    const unauthReply = browserSent.get(unauthWs)?.find((m) => m.requestId === 'req-unauth-unavail');
+    expect(unauthReply).toMatchObject({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.UNAVAILABLE,
+      error: KVM_ERROR.TARGET_FORBIDDEN,
+    });
+    expect(unauthReply?.diagnostics).toBeUndefined();
+  });
 });
 
 describe('WsBridge AIKVM integration', () => {

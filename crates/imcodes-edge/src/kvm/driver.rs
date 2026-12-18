@@ -538,6 +538,22 @@ pub(crate) fn build_kvm_http_client(
         .unwrap_or_else(|_| Client::new())
 }
 
+/// Builds a streaming HTTP client with bounded connect and idle read timeouts
+/// and no total-body deadline, so long-lived MJPEG streams are never cut off mid-stream.
+pub(crate) fn build_kvm_stream_http_client(
+    allow_insecure_tls: bool,
+    connect_timeout: Duration,
+    idle_read_timeout: Duration,
+) -> Client {
+    Client::builder()
+        .redirect(Policy::none())
+        .danger_accept_invalid_certs(allow_insecure_tls)
+        .connect_timeout(connect_timeout)
+        .read_timeout(idle_read_timeout)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
 pub(crate) fn map_kvm_http_connect_error(err: &reqwest::Error, context: &str) -> KvmError {
     if err.is_timeout() {
         KvmError::new(KVM_ERROR_TIMEOUT, format!("{context} timed out: {err}"))

@@ -189,6 +189,36 @@ pub const KVM_DIAG_LIMIT_MAX_MODE_CHARS: usize = 64;
 pub const KVM_DIAG_LIMIT_MAX_DETAIL_CHARS: usize = 256;
 pub const KVM_DIAG_LIMIT_MAX_HINTS: usize = 16;
 
+/// Maps newly introduced granular error codes to categories accepted by baseline
+/// `960667a3` `validateKvmOutboundMessage` so older servers never drop outbound frames.
+pub(crate) fn legacy_wire_error_code(code: &str) -> &'static str {
+    match code {
+        KVM_ERROR_NO_SIGNAL | KVM_ERROR_WEBRTC_SESSION_REQUIRED => KVM_ERROR_STREAMER_UNAVAILABLE,
+        KVM_ERROR_CAPTURE_DEVICE_NOT_FOUND | KVM_ERROR_BACKEND_UNREACHABLE => {
+            KVM_ERROR_KVM_UNAVAILABLE
+        }
+        KVM_ERROR_INVALID_REQUEST => KVM_ERROR_INVALID_REQUEST,
+        KVM_ERROR_KVM_UNAVAILABLE => KVM_ERROR_KVM_UNAVAILABLE,
+        KVM_ERROR_KVM_NOT_CONFIGURED => KVM_ERROR_KVM_NOT_CONFIGURED,
+        KVM_ERROR_DRIVER_NOT_IMPLEMENTED => KVM_ERROR_DRIVER_NOT_IMPLEMENTED,
+        KVM_ERROR_AUTH_FAILED => KVM_ERROR_AUTH_FAILED,
+        KVM_ERROR_SSRF_BLOCKED => KVM_ERROR_SSRF_BLOCKED,
+        KVM_ERROR_INVALID_URL => KVM_ERROR_INVALID_URL,
+        KVM_ERROR_INVALID_URL_SCHEME => KVM_ERROR_INVALID_URL_SCHEME,
+        KVM_ERROR_PATH_TRAVERSAL => KVM_ERROR_PATH_TRAVERSAL,
+        KVM_ERROR_MSD_UNAVAILABLE_NON_OTG => KVM_ERROR_MSD_UNAVAILABLE_NON_OTG,
+        KVM_ERROR_MSD_BUSY => KVM_ERROR_MSD_BUSY,
+        KVM_ERROR_MSD_NOT_FOUND => KVM_ERROR_MSD_NOT_FOUND,
+        KVM_ERROR_ATX_UNAVAILABLE => KVM_ERROR_ATX_UNAVAILABLE,
+        KVM_ERROR_HID_UNAVAILABLE => KVM_ERROR_HID_UNAVAILABLE,
+        KVM_ERROR_STREAMER_UNAVAILABLE => KVM_ERROR_STREAMER_UNAVAILABLE,
+        KVM_ERROR_FRAME_TOO_LARGE => KVM_ERROR_FRAME_TOO_LARGE,
+        KVM_ERROR_TIMEOUT => KVM_ERROR_TIMEOUT,
+        KVM_ERROR_HTTP_ERROR => KVM_ERROR_HTTP_ERROR,
+        _ => KVM_ERROR_KVM_UNAVAILABLE,
+    }
+}
+
 pub const KVM_OCU_TOOL_SCREENSHOT: &str = "screenshot";
 pub const KVM_OCU_TOOL_ACCESSIBILITY_TREE: &str = "accessibility_tree";
 pub const KVM_OCU_TOOL_KVM_MSD: &str = "kvm_msd";
@@ -496,6 +526,15 @@ impl KvmPlugin {
                 if loop_this.conn_gen.load(Ordering::Acquire) != my_gen || !*auth_rx.borrow() {
                     return;
                 }
+                let probe_sig = |p: &KvmProbeResult| -> (bool, Option<String>, Vec<String>, Option<Value>) {
+                    (
+                        p.available,
+                        p.backend.clone(),
+                        p.to_capability_vec(),
+                        p.diagnostics.as_ref().map(|d| d.to_json()),
+                    )
+                };
+                let mut last_sig = probe_sig(&probed);
                 if probed.available {
                     let mut state_msg = json!({
                         "type": KVM_MSG_STATE,
@@ -515,6 +554,23 @@ impl KvmPlugin {
                         obj.insert("diagnostics".to_string(), diag.to_json());
                     }
                     let _ = out_tx.send(state_msg);
+                } else if loop_this.driver.has_explicit_configuration() {
+                    let err = probed.diagnostic_error.clone().unwrap_or_else(|| {
+                        KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "AIKVM backend is not available")
+                    });
+                    let backend = probed
+                        .backend
+                        .clone()
+                        .unwrap_or_else(|| loop_this.driver.backend_id());
+                    let _ = out_tx.send(build_state_error_reply(
+                        KVM_STREAM_STATE_UNAVAILABLE,
+                        probed.to_capability_vec(),
+                        &backend,
+                        None,
+                        err.code,
+                        &err.message,
+                        probed.diagnostics.as_ref(),
+                    ));
                 }
 
                 let mut empty_backoff = loop_this
@@ -556,7 +612,73 @@ impl KvmPlugin {
                     if loop_this.conn_gen.load(Ordering::Acquire) != my_gen || !*auth_rx.borrow() {
                         break;
                     }
-                    let _ = loop_this.probe_capabilities().await;
+                    let next_probed = loop_this.probe_capabilities().await;
+                    if loop_this.conn_gen.load(Ordering::Acquire) != my_gen || !*auth_rx.borrow() {
+                        break;
+                    }
+                    let next_sig = probe_sig(&next_probed);
+                    if next_sig != last_sig {
+                        last_sig = next_sig;
+                        if next_probed.available {
+                            // Preserve actual live stream state so re-probe updates never overwrite streaming with idle.
+                            let snap = loop_this.video.current_state_snapshot().await;
+                            let mut state_msg = json!({
+                                "type": KVM_MSG_STATE,
+                                "state": if snap.streaming { KVM_STREAM_STATE_STREAMING } else { KVM_STREAM_STATE_IDLE },
+                                "capabilities": next_probed.to_capability_vec(),
+                                "viewerCount": snap.viewer_count,
+                                "performanceTier": snap.performance_tier,
+                            });
+                            if snap.streaming {
+                                if let Some(obj) = state_msg.as_object_mut() {
+                                    obj.insert("fps".to_string(), json!(snap.fps));
+                                    if !snap.codec.is_empty() {
+                                        obj.insert("codec".to_string(), json!(snap.codec));
+                                    }
+                                    if !snap.encoder.is_empty() {
+                                        obj.insert("encoder".to_string(), json!(snap.encoder));
+                                    }
+                                    if let Some((w, h)) = snap.dims {
+                                        obj.insert("width".to_string(), json!(w));
+                                        obj.insert("height".to_string(), json!(h));
+                                    }
+                                }
+                            }
+                            if let (Some(backend), Some(obj)) =
+                                (next_probed.backend.as_deref(), state_msg.as_object_mut())
+                            {
+                                obj.insert("backend".to_string(), json!(backend));
+                            }
+                            if let (Some(diag), Some(obj)) =
+                                (next_probed.diagnostics.as_ref(), state_msg.as_object_mut())
+                            {
+                                obj.insert("diagnostics".to_string(), diag.to_json());
+                            }
+                            let _ = out_tx.send(state_msg);
+                        } else if loop_this.driver.has_explicit_configuration()
+                            || loop_this.video.viewer_count().await > 0
+                        {
+                            let err = next_probed.diagnostic_error.clone().unwrap_or_else(|| {
+                                KvmError::new(
+                                    KVM_ERROR_KVM_UNAVAILABLE,
+                                    "AIKVM backend is not available",
+                                )
+                            });
+                            let backend = next_probed
+                                .backend
+                                .clone()
+                                .unwrap_or_else(|| loop_this.driver.backend_id());
+                            let _ = out_tx.send(build_state_error_reply(
+                                KVM_STREAM_STATE_UNAVAILABLE,
+                                next_probed.to_capability_vec(),
+                                &backend,
+                                None,
+                                err.code,
+                                &err.message,
+                                next_probed.diagnostics.as_ref(),
+                            ));
+                        }
+                    }
                 }
             });
             *task_slot = Some(handle);
@@ -723,7 +845,15 @@ impl KvmPlugin {
                     )
                     .await
                 {
-                    Ok(state_msg) => {
+                    Ok(mut state_msg) => {
+                        if let Some(obj) = state_msg.as_object_mut() {
+                            if let Some(ref backend) = probed.backend {
+                                obj.insert("backend".to_string(), json!(backend));
+                            }
+                            if let Some(ref diag) = probed.diagnostics {
+                                obj.insert("diagnostics".to_string(), diag.to_json());
+                            }
+                        }
                         if is_current_conn() {
                             let _ = out_tx.send(state_msg);
                         }
@@ -1117,12 +1247,13 @@ fn build_state_error_reply(
     message: &str,
     diagnostics: Option<&driver::KvmDiagnostics>,
 ) -> Value {
+    let wire_code = legacy_wire_error_code(code);
     let mut obj = Map::new();
     obj.insert("type".to_string(), json!(KVM_MSG_STATE));
     obj.insert("state".to_string(), json!(state));
     obj.insert("capabilities".to_string(), json!(capabilities));
     obj.insert("backend".to_string(), json!(backend));
-    obj.insert("error".to_string(), json!(code));
+    obj.insert("error".to_string(), json!(wire_code));
     obj.insert(
         "message".to_string(),
         json!(truncate_utf16_units(message, KVM_LIMIT_MAX_ERROR_MESSAGE_CHARS)),
@@ -1131,7 +1262,30 @@ fn build_state_error_reply(
         obj.insert("requestId".to_string(), json!(id));
     }
     if let Some(diag) = diagnostics {
-        obj.insert("diagnostics".to_string(), diag.to_json());
+        let mut owned = diag.clone();
+        if wire_code != code && owned.backend.is_none() {
+            owned.backend = Some(driver::KvmSubsystemDiagnostic {
+                status: KVM_DIAG_STATUS_ERROR.to_string(),
+                mode: Some(backend.to_string()),
+                code: Some(code.to_string()),
+                detail: Some(message.to_string()),
+            });
+        }
+        obj.insert("diagnostics".to_string(), owned.to_json());
+    } else if wire_code != code {
+        obj.insert(
+            "diagnostics".to_string(),
+            driver::KvmDiagnostics {
+                backend: Some(driver::KvmSubsystemDiagnostic {
+                    status: KVM_DIAG_STATUS_ERROR.to_string(),
+                    mode: Some(backend.to_string()),
+                    code: Some(code.to_string()),
+                    detail: Some(message.to_string()),
+                }),
+                ..Default::default()
+            }
+            .to_json(),
+        );
     }
     Value::Object(obj)
 }
@@ -1168,7 +1322,7 @@ fn build_error_reply(msg_type: &str, req: &Value, code: &str, message: &str) -> 
     let mut obj = Map::new();
     obj.insert("type".to_string(), json!(msg_type));
     obj.insert("ok".to_string(), json!(false));
-    obj.insert("error".to_string(), json!(code));
+    obj.insert("error".to_string(), json!(legacy_wire_error_code(code)));
     obj.insert(
         "message".to_string(),
         json!(truncate_utf16_units(message, KVM_LIMIT_MAX_ERROR_MESSAGE_CHARS)),

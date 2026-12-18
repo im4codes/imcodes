@@ -2880,6 +2880,45 @@ fn emit_video_streaming_state(
     }
 }
 
+pub(crate) struct VideoStreamStateSnapshot {
+    pub streaming: bool,
+    pub viewer_count: usize,
+    pub fps: u64,
+    pub codec: &'static str,
+    pub encoder: &'static str,
+    pub performance_tier: &'static str,
+    pub dims: Option<(u32, u32)>,
+}
+
+impl KvmVideoController {
+    pub(crate) async fn current_state_snapshot(&self) -> VideoStreamStateSnapshot {
+        let st = self.state.lock().await;
+        let viewer_count = st.viewers.len();
+        let streaming = st.runtime.is_some();
+        let (fps, codec, encoder, performance_tier) = if let Some(ref rt) = st.runtime {
+            (
+                rt.actual_fps,
+                rt.actual_codec.as_str(),
+                rt.actual_backend.as_str(),
+                rt.performance_tier.as_str(),
+            )
+        } else {
+            (0, "", "", self.performance_tier_str())
+        };
+        drop(st);
+        let dims = self.latest_dimensions().await;
+        VideoStreamStateSnapshot {
+            streaming,
+            viewer_count,
+            fps,
+            codec,
+            encoder,
+            performance_tier,
+            dims,
+        }
+    }
+}
+
 fn emit_video_error_state(
     auth_rx: &watch::Receiver<bool>,
     out_tx: &mpsc::UnboundedSender<Value>,
@@ -2888,14 +2927,33 @@ fn emit_video_error_state(
     err: &KvmError,
 ) {
     if *auth_rx.borrow() {
-        let _ = out_tx.send(json!({
+        let wire_code = super::legacy_wire_error_code(err.code);
+        let mut payload = json!({
             "type": KVM_MSG_STATE,
             "state": KVM_STREAM_STATE_ERROR,
             "capabilities": capabilities,
             "backend": backend,
-            "error": err.code,
+            "error": wire_code,
             "message": err.message,
-        }));
+        });
+        if wire_code != err.code {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "diagnostics".to_string(),
+                    super::driver::KvmDiagnostics {
+                        video: Some(super::driver::KvmSubsystemDiagnostic {
+                            status: super::KVM_DIAG_STATUS_ERROR.to_string(),
+                            mode: None,
+                            code: Some(err.code.to_string()),
+                            detail: Some(err.message.clone()),
+                        }),
+                        ..Default::default()
+                    }
+                    .to_json(),
+                );
+            }
+        }
+        let _ = out_tx.send(payload);
     }
 }
 
@@ -2928,9 +2986,20 @@ async fn send_frame_or_stop(
 
 /// Shared streaming HTTP `multipart/x-mixed-replace` MJPEG parser reused by MJPEG-based drivers.
 pub async fn pump_mjpeg_response(
+    resp: Response,
+    frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    pump_mjpeg_response_with_idle_timeout(resp, frame_tx, stop_rx, None).await;
+}
+
+/// Streams multipart MJPEG frames while enforcing an optional per-chunk idle read timeout
+/// without imposing a total-body deadline on healthy continuous streams.
+pub async fn pump_mjpeg_response_with_idle_timeout(
     mut resp: Response,
     frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
     mut stop_rx: watch::Receiver<bool>,
+    idle_timeout: Option<Duration>,
 ) {
     if *stop_rx.borrow() {
         return;
@@ -2944,12 +3013,40 @@ pub async fn pump_mjpeg_response(
     let mut parser = MultipartMjpegParser::new(&boundary);
 
     loop {
+        let next_chunk = async {
+            if let Some(limit) = idle_timeout {
+                match tokio::time::timeout(limit, resp.chunk()).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err(KvmError::new(
+                            super::KVM_ERROR_TIMEOUT,
+                            "MJPEG stream idle read timed out",
+                        ));
+                    }
+                }
+            } else {
+                resp.chunk().await
+            }
+            .map_err(|e| {
+                if e.is_timeout() {
+                    KvmError::new(
+                        super::KVM_ERROR_TIMEOUT,
+                        "MJPEG stream idle read timed out",
+                    )
+                } else {
+                    KvmError::new(
+                        KVM_ERROR_STREAMER_UNAVAILABLE,
+                        "MJPEG stream disconnected",
+                    )
+                }
+            })
+        };
         tokio::select! {
             biased;
             _ = wait_stop_signal(&mut stop_rx) => {
                 break;
             }
-            chunk_res = resp.chunk() => {
+            chunk_res = next_chunk => {
                 match chunk_res {
                     Ok(Some(chunk)) => {
                         let events = parser.push_bytes(&chunk);
@@ -2970,16 +3067,8 @@ pub async fn pump_mjpeg_response(
                         }
                     }
                     Ok(None) => break,
-                    Err(_) => {
-                        let _ = send_frame_or_stop(
-                            &frame_tx,
-                            &mut stop_rx,
-                            Err(KvmError::new(
-                                KVM_ERROR_STREAMER_UNAVAILABLE,
-                                "MJPEG stream disconnected",
-                            )),
-                        )
-                        .await;
+                    Err(err) => {
+                        let _ = send_frame_or_stop(&frame_tx, &mut stop_rx, Err(err)).await;
                         break;
                     }
                 }

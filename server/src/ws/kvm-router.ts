@@ -720,6 +720,34 @@ export class KvmRouter {
       return;
     }
     if (!this.hooks.daemonSupportsKvm() || !hasKvmMessageCapability(this.effectiveCapabilities(), msg)) {
+      if (msg.type === KVM_MSG.START && (this.lastState?.diagnostics || this.lastState?.backend)) {
+        const summaryPayload = { type: msg.type, codec: msg.codec ?? null, fps: msg.fps ?? null };
+        const gateDecision = await this.evaluateGatedAction(
+          userId,
+          msg.type,
+          describeActionPayload(JSON.stringify(summaryPayload)),
+        );
+        if (this.isSocketInvalidated(socket, ctx.entrySocketEpoch)) return;
+        if (this.getUserRevokeEpoch(userId) !== ctx.entryUserRevokeEpoch) {
+          this.sendActionError(socket, msg.type, KVM_ERROR.AUTHORITY_REVOKED, 'KVM access revoked', msg.requestId);
+          return;
+        }
+        if (!gateDecision.allowed) {
+          this.audit('kvm.action_denied', { userId, type: msg.type, code: gateDecision.code });
+          this.sendActionError(socket, msg.type, gateDecision.code, 'KVM access denied', msg.requestId);
+          return;
+        }
+        this.sendStateError(
+          socket,
+          KVM_STREAM_STATE.UNAVAILABLE,
+          KVM_ERROR.KVM_UNAVAILABLE,
+          this.lastState.message ?? 'required KVM capability is not advertised by controlled node',
+          msg.requestId,
+          this.lastState.backend,
+          this.lastState.diagnostics,
+        );
+        return;
+      }
       this.sendActionError(
         socket,
         msg.type,
@@ -857,6 +885,18 @@ export class KvmRouter {
     }
 
     if (!this.hooks.daemonSupportsKvm() || !hasKvmMessageCapability(this.effectiveCapabilities(), msg)) {
+      if (msg.type === KVM_MSG.START && (this.lastState?.diagnostics || this.lastState?.backend)) {
+        this.sendStateError(
+          socket,
+          KVM_STREAM_STATE.UNAVAILABLE,
+          KVM_ERROR.KVM_UNAVAILABLE,
+          this.lastState.message ?? 'required KVM capability unavailable',
+          msg.requestId,
+          this.lastState.backend,
+          this.lastState.diagnostics,
+        );
+        return;
+      }
       this.sendActionError(socket, msg.type, KVM_ERROR.KVM_UNAVAILABLE, 'required KVM capability unavailable', msg.requestId);
       return;
     }
@@ -1394,13 +1434,17 @@ export class KvmRouter {
     error: KvmErrorCode,
     message: string,
     requestId?: string,
+    backend?: KvmStateMessage['backend'],
+    diagnostics?: KvmStateMessage['diagnostics'],
   ): void {
     const reply: KvmStateMessage = {
       type: KVM_MSG.STATE,
       state,
       capabilities: this.effectiveCapabilities(),
+      ...(backend ? { backend } : {}),
       error,
       message,
+      ...(diagnostics ? { diagnostics } : {}),
       ...(requestId ? { requestId } : {}),
     };
     this.hooks.sendBrowser(socket, reply as unknown as Record<string, unknown>);

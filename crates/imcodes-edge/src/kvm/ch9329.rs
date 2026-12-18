@@ -1,5 +1,6 @@
 use super::{KvmError, KVM_ERROR_HID_UNAVAILABLE, KVM_ERROR_INVALID_REQUEST, KVM_ERROR_TIMEOUT};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -376,28 +377,38 @@ impl Ch9329Transport for LinuxCh9329SerialTransport {
     fn disconnect(&mut self) {
         #[cfg(target_os = "linux")]
         {
-            if self.file.is_some() {
-                let _ = self.write_frame(&encode_keyboard_release_all_frame());
-                let _ = self.write_frame(&encode_mouse_release_all_frame());
-                self.file = None;
-            }
+            self.file = None;
         }
     }
 }
 
 pub struct Ch9329Client {
     transport: Arc<StdMutex<Box<dyn Ch9329Transport>>>,
+    armed: AtomicBool,
+    released: AtomicBool,
 }
 
 impl Ch9329Client {
     pub fn new(transport: Box<dyn Ch9329Transport>) -> Self {
         Self {
             transport: Arc::new(StdMutex::new(transport)),
+            armed: AtomicBool::new(false),
+            released: AtomicBool::new(false),
         }
     }
 
     pub fn open_linux(path: PathBuf, baud: u32) -> Result<Self, KvmError> {
         Ok(Self::new(Box::new(LinuxCh9329SerialTransport::new(path, baud)?)))
+    }
+
+    /// Marks this client as an active HID session so disconnect/drop emits one release-all pair.
+    /// Probe-only clients remain disarmed and never write keyboard/mouse frames to unidentified ports.
+    pub fn mark_active(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
     }
 
     pub fn device_label(&self) -> String {
@@ -488,9 +499,21 @@ impl Ch9329Client {
     }
 
     pub fn disconnect(&self) {
+        let should_release =
+            self.armed.load(Ordering::Acquire) && !self.released.swap(true, Ordering::AcqRel);
         if let Ok(mut t) = self.transport.lock() {
-            let _ = t.write_frame(&encode_keyboard_release_all_frame());
-            let _ = t.write_frame(&encode_mouse_release_all_frame());
+            if should_release {
+                let _ = t.write_frame(&encode_keyboard_release_all_frame());
+                let _ = t.write_frame(&encode_mouse_release_all_frame());
+            }
+            t.disconnect();
+        }
+    }
+
+    /// Closes the underlying transport without sending release frames (used when device disconnected).
+    pub fn close_without_release(&self) {
+        self.released.store(true, Ordering::Release);
+        if let Ok(mut t) = self.transport.lock() {
             t.disconnect();
         }
     }
@@ -523,17 +546,21 @@ pub fn list_serial_hid_candidates(dev_root: &Path) -> Vec<PathBuf> {
 
 /// Probes explicit `serial_dev` first; otherwise probes `/dev/ttyUSB*` / `/dev/ttyACM*`
 /// only when a caller has already verified `/dev/hidg*` is absent.
+/// Failed candidates remain disarmed and only close (never emit HID release frames).
 pub fn discover_ch9329_client(
     explicit_dev: Option<&str>,
     baud: u32,
-) -> Option<(PathBuf, Ch9329Client)> {
+) -> Option<(PathBuf, Ch9329Client, Ch9329ChipInfo)> {
     let valid_baud = validate_ch9329_baud(baud).ok()?;
     if let Some(raw) = explicit_dev.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(raw);
         if p.exists() {
             if let Ok(client) = Ch9329Client::open_linux(p.clone(), valid_baud) {
-                if client.probe_chip_info(PROBE_TIMEOUT).is_ok() {
-                    return Some((p, client));
+                if let Ok(info) = client.probe_chip_info(PROBE_TIMEOUT) {
+                    if info.usb_connected {
+                        client.mark_active();
+                    }
+                    return Some((p, client, info));
                 }
             }
         }
@@ -541,8 +568,11 @@ pub fn discover_ch9329_client(
     }
     for cand in list_serial_hid_candidates(Path::new(DEFAULT_DEV_ROOT)) {
         if let Ok(client) = Ch9329Client::open_linux(cand.clone(), valid_baud) {
-            if client.probe_chip_info(PROBE_TIMEOUT).is_ok() {
-                return Some((cand, client));
+            if let Ok(info) = client.probe_chip_info(PROBE_TIMEOUT) {
+                if info.usb_connected {
+                    client.mark_active();
+                }
+                return Some((cand, client, info));
             }
         }
     }
@@ -674,6 +704,7 @@ mod tests {
             let info = client.probe_chip_info(Duration::from_millis(200)).unwrap();
             assert_eq!(info.version, 0x30);
             assert!(info.usb_connected);
+            client.mark_active();
 
             client
                 .send_keyboard_report([0x02, 0, 0x04, 0, 0, 0, 0, 0])
@@ -681,13 +712,35 @@ mod tests {
             client.send_abs_mouse(0x01, 16_384, 16_384, 0).unwrap();
             client.send_rel_mouse(0x00, 5, -5, 1).unwrap();
             client.release_all().unwrap();
+            // Calling disconnect twice + drop must emit release-all only once.
+            client.disconnect();
+            client.disconnect();
         }
         let st = state.lock().unwrap();
         assert!(st.disconnected);
-        // probe + kb + abs + rel + release_all(2) + drop disconnect release_all(2)
+        // probe + kb + abs + rel + release_all(2) + single disconnect release_all(2)
         assert_eq!(st.written.len(), 8);
         assert_eq!(st.written[0], encode_get_info_frame());
         assert_eq!(st.written[6], encode_keyboard_release_all_frame());
         assert_eq!(st.written[7], encode_mouse_release_all_frame());
+    }
+
+    #[test]
+    fn failed_probe_candidate_only_sends_get_info_and_never_emits_hid_frames_on_drop() {
+        let state = Arc::new(StdMutex::new(MockSerialState {
+            written: Vec::new(),
+            read_chunks: VecDeque::new(),
+            disconnected: false,
+        }));
+        {
+            let probe = Ch9329Client::new(Box::new(MockSerialTransport {
+                state: Arc::clone(&state),
+            }));
+            assert!(probe.probe_chip_info(Duration::from_millis(30)).is_err());
+        }
+        let st = state.lock().unwrap();
+        assert!(st.disconnected);
+        assert_eq!(st.written.len(), 1, "unidentified serial port must ONLY receive GET_INFO");
+        assert_eq!(st.written[0], encode_get_info_frame());
     }
 }

@@ -1055,7 +1055,14 @@ export function KvmRemoteDesktopView({
               {snapshot.connectionState === 'reconnecting'
                 ? t('common.reconnecting')
                 : (snapshot.error
-                    ? formatKvmErrorMessage(snapshot.error, snapshot.message, 'kvm.connecting', t)
+                    ? formatKvmErrorMessage(
+                        (snapshot.error === KVM_ERROR.KVM_UNAVAILABLE || snapshot.error === KVM_ERROR.STREAMER_UNAVAILABLE)
+                          ? (snapshot.diagnostics?.video?.code ?? snapshot.diagnostics?.backend?.code ?? snapshot.error)
+                          : snapshot.error,
+                        snapshot.message,
+                        'kvm.connecting',
+                        t,
+                      )
                     : t('kvm.connecting'))}
             </span>
             {(snapshot.connectionState === 'error'

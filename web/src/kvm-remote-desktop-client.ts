@@ -733,11 +733,12 @@ export class KvmRemoteDesktopClient {
       this.updateSnapshot({
         streamState: msg.state,
         ...(nextCaps ? { capabilities: nextCaps, hasLiveCapabilities: true } : {}),
+        ...(msg.backend ? { backend: msg.backend } : {}),
         requestedCodec: nextRequestedCodec,
         firstFramePresented: false,
         error: errCode ?? KVM_ERROR.OFFLINE,
         message: msg.message ?? null,
-        ...(msg.diagnostics !== undefined ? { diagnostics: msg.diagnostics } : {}),
+        diagnostics: msg.diagnostics ?? null,
       });
       if (!this.disposed && !this.manualDisconnected) {
         this.scheduleReconnect();
@@ -776,7 +777,7 @@ export class KvmRemoteDesktopClient {
       ...(typeof msg.viewerCount === 'number' ? { viewerCount: msg.viewerCount } : {}),
       error: errCode,
       message: msg.message ?? null,
-      ...(msg.diagnostics !== undefined ? { diagnostics: msg.diagnostics } : {}),
+      diagnostics: msg.diagnostics ?? null,
       reconnectAttempt: 0,
     });
 

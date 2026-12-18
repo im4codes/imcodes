@@ -1,25 +1,27 @@
 use super::driver::{
-    build_kvm_http_client, map_kvm_http_connect_error, map_kvm_http_status_error,
-    read_bounded_json, validate_kvm_endpoint_url, KvmCapturedFrame, KvmConfig, KvmDiagnostics,
-    KvmDriver, KvmHidCommand, KvmInputAction, KvmMsdRequest, KvmProbeResult,
-    KvmSubsystemDiagnostic,
+    build_kvm_http_client, build_kvm_stream_http_client, map_kvm_http_connect_error,
+    map_kvm_http_status_error, read_bounded_json, validate_kvm_endpoint_url, KvmCapturedFrame,
+    KvmConfig, KvmDiagnostics, KvmDriver, KvmHidCommand, KvmInputAction, KvmMsdRequest,
+    KvmProbeResult, KvmSubsystemDiagnostic,
 };
+use super::hid::char_to_hid_key;
 use super::kvmd_driver::KvmdCompatDriver;
 use super::one_kvm_v2::resolve_usb_hid_key;
-use super::video::pump_mjpeg_response;
+use super::v4l2_hid_driver::{mouse_button_hid_bit, HidKeyboardState, HidMouseState};
+use super::video::pump_mjpeg_response_with_idle_timeout;
 use super::{
     KvmError, KVM_ATX_ACTION_POWER, KVM_ATX_ACTION_POWER_LONG, KVM_ATX_ACTION_RESET,
     KVM_ATX_ACTION_STATUS, KVM_BACKEND_JETKVM, KVM_DIAG_HINT_AUTH_FAILED,
-    KVM_DIAG_HINT_BACKEND_UNREACHABLE, KVM_DIAG_HINT_NO_SIGNAL_EDID,
-    KVM_DIAG_HINT_WEBRTC_SESSION_REQUIRED, KVM_DIAG_STATUS_ERROR, KVM_DIAG_STATUS_OK,
-    KVM_DIAG_STATUS_UNAVAILABLE, KVM_DIAG_STATUS_WARNING, KVM_ERROR_ATX_UNAVAILABLE,
-    KVM_ERROR_AUTH_FAILED, KVM_ERROR_DRIVER_NOT_IMPLEMENTED, KVM_ERROR_HTTP_ERROR,
-    KVM_ERROR_INVALID_REQUEST, KVM_ERROR_INVALID_URL, KVM_ERROR_KVM_NOT_CONFIGURED,
-    KVM_ERROR_MSD_NOT_FOUND, KVM_ERROR_NO_SIGNAL, KVM_ERROR_TIMEOUT,
-    KVM_ERROR_WEBRTC_SESSION_REQUIRED, KVM_LIMIT_HID_ABS_MAX, KVM_LIMIT_HID_ABS_MIN,
-    KVM_MOUSE_BUTTON_LEFT, KVM_MOUSE_BUTTON_MIDDLE, KVM_MOUSE_BUTTON_RIGHT, KVM_MSD_ACTION_BIND,
-    KVM_MSD_ACTION_LIST, KVM_MSD_ACTION_MOUNT, KVM_MSD_ACTION_REMOVE, KVM_MSD_ACTION_STATUS,
-    KVM_MSD_ACTION_UNMOUNT, KVM_MSD_ACTION_UPLOAD_URL, KVM_MSD_MODE_CDROM,
+    KVM_DIAG_HINT_ATX_UNAVAILABLE, KVM_DIAG_HINT_BACKEND_UNREACHABLE, KVM_DIAG_HINT_NO_SIGNAL_EDID,
+    KVM_DIAG_HINT_NON_OTG_MSD, KVM_DIAG_HINT_WEBRTC_SESSION_REQUIRED, KVM_DIAG_STATUS_ERROR,
+    KVM_DIAG_STATUS_OK, KVM_DIAG_STATUS_UNAVAILABLE, KVM_DIAG_STATUS_WARNING,
+    KVM_ERROR_ATX_UNAVAILABLE, KVM_ERROR_AUTH_FAILED, KVM_ERROR_DRIVER_NOT_IMPLEMENTED,
+    KVM_ERROR_HTTP_ERROR, KVM_ERROR_INVALID_REQUEST, KVM_ERROR_INVALID_URL,
+    KVM_ERROR_KVM_NOT_CONFIGURED, KVM_ERROR_MSD_NOT_FOUND, KVM_ERROR_MSD_UNAVAILABLE_NON_OTG,
+    KVM_ERROR_NO_SIGNAL, KVM_ERROR_WEBRTC_SESSION_REQUIRED, KVM_LIMIT_HID_ABS_MAX,
+    KVM_LIMIT_HID_ABS_MIN, KVM_MSD_ACTION_BIND, KVM_MSD_ACTION_LIST, KVM_MSD_ACTION_MOUNT,
+    KVM_MSD_ACTION_REMOVE, KVM_MSD_ACTION_STATUS, KVM_MSD_ACTION_UNMOUNT,
+    KVM_MSD_ACTION_UPLOAD_URL, KVM_MSD_MODE_CDROM,
 };
 use futures_util::future::BoxFuture;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE};
@@ -35,12 +37,22 @@ use url::Url;
 const MAX_JETKVM_JSON_BYTES: usize = 1024 * 1024;
 const JETKVM_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_000);
 const JETKVM_REQUEST_TIMEOUT: Duration = Duration::from_millis(5_000);
+const JETKVM_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct JetKvmHidState {
+    kbd: HidKeyboardState,
+    mouse: HidMouseState,
+}
 
 pub struct JetKvmDriver {
     config: KvmConfig,
     http: Client,
+    stream_http: Client,
     session_cookie: Arc<Mutex<Option<String>>>,
+    hid_state: Arc<Mutex<JetKvmHidState>>,
     rpc_id: AtomicU64,
+    stream_idle_timeout: Duration,
 }
 
 impl fmt::Debug for JetKvmDriver {
@@ -58,19 +70,38 @@ impl JetKvmDriver {
             JETKVM_CONNECT_TIMEOUT,
             JETKVM_REQUEST_TIMEOUT,
         );
+        let stream_http = build_kvm_stream_http_client(
+            config.allow_insecure_tls,
+            JETKVM_CONNECT_TIMEOUT,
+            JETKVM_STREAM_IDLE_TIMEOUT,
+        );
         Self {
             config,
             http,
+            stream_http,
             session_cookie: Arc::new(Mutex::new(None)),
-            rpc_id: AtomicU64::new(1),
+            hid_state: Arc::new(Mutex::new(JetKvmHidState::default())),
+            rpc_id: AtomicU64::new(0),
+            stream_idle_timeout: JETKVM_STREAM_IDLE_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stream_idle_timeout(mut self, stream_idle_timeout: Duration) -> Self {
+        self.stream_idle_timeout = stream_idle_timeout;
+        self.stream_http = build_kvm_stream_http_client(
+            self.config.allow_insecure_tls,
+            JETKVM_CONNECT_TIMEOUT,
+            stream_idle_timeout,
+        );
+        self
     }
 
     fn base_url(&self) -> Result<Url, KvmError> {
         let raw = self.config.explicit_url.as_deref().ok_or_else(|| {
             KvmError::new(
                 KVM_ERROR_KVM_NOT_CONFIGURED,
-                "JetKVM endpoint URL is not configured (set url in aikvm.json or IMCODES_KVM_URL)",
+                "JetKVM endpoint URL is not configured",
             )
         })?;
         validate_kvm_endpoint_url(
@@ -80,15 +111,15 @@ impl JetKvmDriver {
         )
     }
 
-    fn build_url(base: &Url, path: &str) -> Result<Url, KvmError> {
-        let root = base.as_str().trim_end_matches('/');
-        let rel = if path.starts_with('/') {
-            path.to_string()
-        } else {
-            format!("/{path}")
-        };
-        Url::parse(&format!("{root}{rel}"))
+    fn endpoint(&self, base: &Url, path: &str) -> Result<Url, KvmError> {
+        base.join(path)
             .map_err(|_| KvmError::new(KVM_ERROR_INVALID_URL, "Invalid JetKVM endpoint path"))
+    }
+
+    fn has_configured_auth(&self) -> bool {
+        self.config.auth_token.is_some()
+            || self.config.auth_cookie.is_some()
+            || self.config.password.is_some()
     }
 
     async fn auth_headers(&self) -> HeaderMap {
@@ -97,6 +128,7 @@ impl JetKvmDriver {
             if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
                 headers.insert(AUTHORIZATION, val);
             }
+            return headers;
         }
         let runtime_cookie = self.session_cookie.lock().await.clone();
         let cookie_opt = self.config.auth_cookie.as_deref().or(runtime_cookie.as_deref());
@@ -112,7 +144,7 @@ impl JetKvmDriver {
         let Some(pass) = self.config.password.as_deref() else {
             return Ok(false);
         };
-        let url = Self::build_url(base, "/auth/login-local")?;
+        let url = self.endpoint(base, "/auth/login-local")?;
         let resp = self
             .http
             .post(url)
@@ -120,30 +152,30 @@ impl JetKvmDriver {
             .send()
             .await
             .map_err(|e| map_kvm_http_connect_error(&e, "JetKVM login"))?;
-        if resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN {
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             return Err(KvmError::new(
                 KVM_ERROR_AUTH_FAILED,
-                "JetKVM login rejected credentials",
+                "JetKVM login rejected password",
             ));
         }
-        let set_cookie = resp
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .filter_map(|s| s.split(';').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("; ");
-        if !resp.status().is_success() {
-            return Err(map_kvm_http_status_error(resp.status(), "", "JetKVM login"));
+        if !status.is_success() {
+            return Err(map_kvm_http_status_error(status, "", "JetKVM login"));
         }
-        if !set_cookie.is_empty() {
-            *self.session_cookie.lock().await = Some(set_cookie);
+        if let Some(cookie) = resp
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.split(';').next())
+            .map(str::to_string)
+        {
+            *self.session_cookie.lock().await = Some(cookie);
             return Ok(true);
         }
-        Ok(false)
+        Err(KvmError::new(
+            KVM_ERROR_AUTH_FAILED,
+            "JetKVM login succeeded without session cookie",
+        ))
     }
 
     async fn request_json(
@@ -154,9 +186,13 @@ impl JetKvmDriver {
         ctx: &str,
     ) -> Result<Value, KvmError> {
         let base = self.base_url()?;
-        for attempt in 0..2 {
-            let url = Self::build_url(&base, path)?;
-            let mut req = self.http.request(method.clone(), url).headers(self.auth_headers().await);
+        let url = self.endpoint(&base, path)?;
+        let mut attempted_login = false;
+        loop {
+            let mut req = self
+                .http
+                .request(method.clone(), url.clone())
+                .headers(self.auth_headers().await);
             if let Some(ref b) = body {
                 req = req.json(b);
             }
@@ -166,12 +202,19 @@ impl JetKvmDriver {
                 .map_err(|e| map_kvm_http_connect_error(&e, ctx))?;
             let status = resp.status();
             if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                if attempt == 0 && self.try_login(&base).await? {
+                if !attempted_login && self.try_login(&base).await? {
+                    attempted_login = true;
                     continue;
                 }
                 return Err(KvmError::new(
                     KVM_ERROR_AUTH_FAILED,
-                    format!("{ctx}: HTTP {} authentication required", status.as_u16()),
+                    format!("{ctx} requires authentication (HTTP {})", status.as_u16()),
+                ));
+            }
+            if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+                return Err(KvmError::new(
+                    KVM_ERROR_WEBRTC_SESSION_REQUIRED,
+                    format!("{ctx}: JetKVM HTTP endpoint unavailable (WebRTC session required)"),
                 ));
             }
             if !status.is_success() {
@@ -179,62 +222,127 @@ impl JetKvmDriver {
             }
             return read_bounded_json(resp, MAX_JETKVM_JSON_BYTES, ctx).await;
         }
-        Err(KvmError::new(
-            KVM_ERROR_AUTH_FAILED,
-            format!("{ctx}: JetKVM authentication failed"),
-        ))
     }
 
-    async fn json_rpc(&self, method: &str, params: Value) -> Result<Value, KvmError> {
-        let id = self.rpc_id.fetch_add(1, Ordering::Relaxed);
-        let req_body = json!({
+    /// Strict JSON-RPC 2.0 call: verifies `jsonrpc == "2.0"`, matching integer `id`,
+    /// presence of either `result` or `error`, and rejects business-level `{ ok: false }`.
+    async fn json_rpc(&self, method: &str, params: Value, ctx: &str) -> Result<Value, KvmError> {
+        let id = self.rpc_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         });
-        let raw = match self
-            .request_json(Method::POST, "/api/rpc", Some(req_body), "JetKVM JSON-RPC")
-            .await
-        {
-            Ok(v) => v,
-            Err(err) if err.code == KVM_ERROR_HTTP_ERROR && (err.message.contains("404") || err.message.contains("405")) => {
-                return Err(KvmError::new(
-                    KVM_ERROR_WEBRTC_SESSION_REQUIRED,
-                    format!(
-                        "JetKVM firmware requires an active WebRTC DataChannel session for '{method}' (HTTP JSON-RPC endpoint unavailable)"
-                    ),
-                ));
-            }
-            Err(err) => return Err(err),
+        let resp = self
+            .request_json(Method::POST, "/api/rpc", Some(payload), ctx)
+            .await?;
+        let Some(obj) = resp.as_object() else {
+            return Err(KvmError::new(
+                KVM_ERROR_HTTP_ERROR,
+                format!("{ctx}: JSON-RPC response is not an object"),
+            ));
         };
-        if let Some(rpc_err) = raw.get("error") {
-            let msg = rpc_err
+        if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+            return Err(KvmError::new(
+                KVM_ERROR_HTTP_ERROR,
+                format!("{ctx}: JSON-RPC response missing jsonrpc='2.0'"),
+            ));
+        }
+        if obj.get("id").and_then(|v| v.as_u64()) != Some(id) {
+            return Err(KvmError::new(
+                KVM_ERROR_HTTP_ERROR,
+                format!("{ctx}: JSON-RPC response id mismatch (expected {id})"),
+            ));
+        }
+        if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
+            let msg = err
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("JetKVM JSON-RPC error");
-            let code = if msg.to_ascii_lowercase().contains("webrtc") {
-                KVM_ERROR_WEBRTC_SESSION_REQUIRED
-            } else {
-                KVM_ERROR_HTTP_ERROR
-            };
-            return Err(KvmError::new(code, format!("JetKVM RPC '{method}': {msg}")));
+            return Err(KvmError::new(KVM_ERROR_HTTP_ERROR, format!("{ctx}: {msg}")));
         }
-        Ok(raw.get("result").cloned().unwrap_or(Value::Null))
+        let Some(result) = obj.get("result") else {
+            return Err(KvmError::new(
+                KVM_ERROR_HTTP_ERROR,
+                format!("{ctx}: JSON-RPC response missing both result and error"),
+            ));
+        };
+        if result.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            let msg = result
+                .get("message")
+                .or_else(|| result.get("error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("JetKVM RPC operation failed");
+            return Err(KvmError::new(KVM_ERROR_HTTP_ERROR, format!("{ctx}: {msg}")));
+        }
+        Ok(result.clone())
     }
 
-    fn scale_abs_u16(coord: i32) -> u16 {
-        let clamped = coord.clamp(KVM_LIMIT_HID_ABS_MIN, KVM_LIMIT_HID_ABS_MAX);
-        let norm = (clamped - KVM_LIMIT_HID_ABS_MIN) as f64
-            / (KVM_LIMIT_HID_ABS_MAX - KVM_LIMIT_HID_ABS_MIN) as f64;
-        (norm * 32_767.0).round().clamp(0.0, 32_767.0) as u16
+    fn scale_abs(val: i32) -> i32 {
+        let clamped = val.clamp(KVM_LIMIT_HID_ABS_MIN, KVM_LIMIT_HID_ABS_MAX);
+        (((clamped - KVM_LIMIT_HID_ABS_MIN) as i64 * 32_767)
+            / (KVM_LIMIT_HID_ABS_MAX - KVM_LIMIT_HID_ABS_MIN) as i64)
+            .clamp(0, 32_767) as i32
     }
 
-    fn failed_probe(err: KvmError, hint: Option<&str>) -> KvmProbeResult {
-        let mut hints = Vec::new();
-        if let Some(h) = hint {
-            hints.push(h.to_string());
+    fn is_public_identification_only(status: &Value) -> bool {
+        let Some(obj) = status.as_object() else {
+            return false;
+        };
+        let has_public_id = obj.contains_key("isSetup") || obj.contains_key("sku");
+        let has_capabilities = [
+            "videoReady",
+            "mjpeg",
+            "webrtcOnly",
+            "hid",
+            "msd",
+            "atx",
+            "capabilities",
+        ]
+        .iter()
+        .any(|k| obj.contains_key(*k));
+        has_public_id && !has_capabilities
+    }
+
+    fn has_any_capability_field(status: &Value) -> bool {
+        let Some(obj) = status.as_object() else {
+            return false;
+        };
+        [
+            "videoReady",
+            "mjpeg",
+            "webrtcOnly",
+            "hid",
+            "msd",
+            "atx",
+            "capabilities",
+        ]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+    }
+
+    pub(crate) fn is_positive_identification(probe: &KvmProbeResult) -> bool {
+        if probe.available && probe.backend.as_deref() == Some(KVM_BACKEND_JETKVM) {
+            return true;
         }
+        probe.backend.as_deref() == Some(KVM_BACKEND_JETKVM)
+            && probe.diagnostic_error.as_ref().is_some_and(|e| {
+                matches!(
+                    e.code,
+                    KVM_ERROR_AUTH_FAILED | KVM_ERROR_WEBRTC_SESSION_REQUIRED
+                )
+            })
+    }
+
+    fn unavailable_probe(&self, err: KvmError, detail_hint: Option<&'static str>) -> KvmProbeResult {
+        let hint = detail_hint.unwrap_or(if err.code == KVM_ERROR_AUTH_FAILED {
+            KVM_DIAG_HINT_AUTH_FAILED
+        } else if err.code == KVM_ERROR_WEBRTC_SESSION_REQUIRED {
+            KVM_DIAG_HINT_WEBRTC_SESSION_REQUIRED
+        } else {
+            KVM_DIAG_HINT_BACKEND_UNREACHABLE
+        });
         KvmProbeResult {
             available: false,
             backend: Some(KVM_BACKEND_JETKVM.to_string()),
@@ -246,11 +354,71 @@ impl JetKvmDriver {
                     code: Some(err.code.to_string()),
                     detail: Some(err.message),
                 }),
-                hints,
+                hints: vec![hint.to_string()],
                 ..Default::default()
             }),
             ..Default::default()
         }
+    }
+
+    fn keyboard_report_payload(report: [u8; 8]) -> Value {
+        let keys: Vec<u8> = report[2..8].iter().copied().filter(|&k| k != 0).collect();
+        json!({
+            "keys": keys,
+            "modifier": report[0],
+        })
+    }
+
+    async fn send_keyboard_report(&self, report: [u8; 8]) -> Result<(), KvmError> {
+        let _ = self
+            .json_rpc(
+                "keyboardReport",
+                Self::keyboard_report_payload(report),
+                "JetKVM keyboard",
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn send_abs_mouse_report(&self, buttons: u8, abs_x: i16, abs_y: i16) -> Result<(), KvmError> {
+        let _ = self
+            .json_rpc(
+                "absMouseReport",
+                json!({
+                    "x": abs_x.clamp(0, 32_767),
+                    "y": abs_y.clamp(0, 32_767),
+                    "buttons": buttons & 0x1F,
+                }),
+                "JetKVM mouse",
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn send_rel_mouse_report(&self, buttons: u8, dx: i32, dy: i32) -> Result<(), KvmError> {
+        let _ = self
+            .json_rpc(
+                "relMouseReport",
+                json!({
+                    "dx": dx.clamp(-127, 127),
+                    "dy": dy.clamp(-127, 127),
+                    "buttons": buttons & 0x1F,
+                }),
+                "JetKVM mouse",
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn release_all(&self) -> Result<(), KvmError> {
+        let mut st = self.hid_state.lock().await;
+        let kb_rep = st.kbd.release_all();
+        st.mouse.buttons = 0;
+        let kb_res = self.send_keyboard_report(kb_rep).await;
+        let ms_res = self
+            .send_abs_mouse_report(0, st.mouse.last_abs_x, st.mouse.last_abs_y)
+            .await;
+        kb_res.and(ms_res)
     }
 }
 
@@ -271,56 +439,109 @@ impl KvmDriver for JetKvmDriver {
     fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
         Box::pin(async move {
             let status = match self
-                .request_json(Method::GET, "/device/status", None, "JetKVM status probe")
+                .request_json(Method::GET, "/device/status", None, "JetKVM probe")
                 .await
             {
                 Ok(v) => v,
-                Err(err) => {
-                    let hint = if err.code == KVM_ERROR_AUTH_FAILED {
-                        Some(KVM_DIAG_HINT_AUTH_FAILED)
-                    } else if err.code == super::KVM_ERROR_BACKEND_UNREACHABLE
-                        || err.code == KVM_ERROR_TIMEOUT
-                    {
-                        Some(KVM_DIAG_HINT_BACKEND_UNREACHABLE)
-                    } else {
-                        None
-                    };
-                    return Self::failed_probe(err, hint);
-                }
+                Err(err) => return self.unavailable_probe(err, None),
             };
 
+            if !status.is_object() {
+                return self.unavailable_probe(
+                    KvmError::new(
+                        KVM_ERROR_HTTP_ERROR,
+                        "JetKVM /device/status returned non-object JSON",
+                    ),
+                    Some(KVM_DIAG_HINT_BACKEND_UNREACHABLE),
+                );
+            }
+
+            // Upstream JetKVM public GET /device/status only returns { isSetup, sku }.
+            // Never treat public identification as authentication or full capability readiness!
+            if Self::is_public_identification_only(&status) {
+                if self.has_configured_auth() && self.config.password.is_some() {
+                    if let Ok(base) = self.base_url() {
+                        if let Err(err) = self.try_login(&base).await {
+                            return self.unavailable_probe(err, Some(KVM_DIAG_HINT_AUTH_FAILED));
+                        }
+                    }
+                    // Authenticated on upstream JetKVM whose media/HID run over WebRTC DataChannel.
+                    return KvmProbeResult {
+                        available: false,
+                        backend: Some(KVM_BACKEND_JETKVM.to_string()),
+                        diagnostic_error: Some(KvmError::new(
+                            KVM_ERROR_WEBRTC_SESSION_REQUIRED,
+                            "JetKVM firmware identified; media/control require a WebRTC session",
+                        )),
+                        diagnostics: Some(KvmDiagnostics {
+                            video: Some(KvmSubsystemDiagnostic {
+                                status: KVM_DIAG_STATUS_WARNING.to_string(),
+                                mode: Some("webrtc_only".to_string()),
+                                code: Some(KVM_ERROR_WEBRTC_SESSION_REQUIRED.to_string()),
+                                detail: Some(
+                                    "Upstream JetKVM /device/status only exposes public setup info; WebRTC session required"
+                                        .to_string(),
+                                ),
+                            }),
+                            backend: Some(KvmSubsystemDiagnostic {
+                                status: KVM_DIAG_STATUS_WARNING.to_string(),
+                                mode: Some(KVM_BACKEND_JETKVM.to_string()),
+                                code: Some(KVM_ERROR_WEBRTC_SESSION_REQUIRED.to_string()),
+                                detail: status.get("sku").and_then(|v| v.as_str()).map(str::to_string),
+                            }),
+                            hints: vec![KVM_DIAG_HINT_WEBRTC_SESSION_REQUIRED.to_string()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                }
+                return self.unavailable_probe(
+                    KvmError::new(
+                        KVM_ERROR_AUTH_FAILED,
+                        "JetKVM public /device/status only identifies device; authentication required",
+                    ),
+                    Some(KVM_DIAG_HINT_AUTH_FAILED),
+                );
+            }
+
+            if !Self::has_any_capability_field(&status) {
+                return self.unavailable_probe(
+                    KvmError::new(
+                        KVM_ERROR_HTTP_ERROR,
+                        "JetKVM /device/status missing capability fields",
+                    ),
+                    Some(KVM_DIAG_HINT_BACKEND_UNREACHABLE),
+                );
+            }
+
+            // Fail-closed capability extraction: every flag defaults to FALSE unless explicitly true.
             let webrtc_only = status
                 .get("webrtcOnly")
                 .and_then(|v| v.as_bool())
-                .or_else(|| status.get("transport").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case("webrtc")))
                 .unwrap_or(false);
             let mjpeg_supported = status
                 .get("mjpeg")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(!webrtc_only);
+                .unwrap_or(false);
             let video_ready = status
                 .get("videoReady")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(false);
+            let hid_supported = status
+                .get("hid")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let atx_supported = status
                 .get("atx")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(false);
             let msd_supported = status
                 .get("msd")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(false);
 
             let mut hints = Vec::new();
-            let video_diag = if !video_ready {
-                hints.push(KVM_DIAG_HINT_NO_SIGNAL_EDID.to_string());
-                KvmSubsystemDiagnostic {
-                    status: KVM_DIAG_STATUS_WARNING.to_string(),
-                    mode: Some(if webrtc_only { "webrtc" } else { "http_mjpeg" }.to_string()),
-                    code: Some(KVM_ERROR_NO_SIGNAL.to_string()),
-                    detail: Some("JetKVM reports no active HDMI video signal".to_string()),
-                }
-            } else if webrtc_only && !mjpeg_supported {
+            let video_diag = if webrtc_only && !mjpeg_supported {
                 hints.push(KVM_DIAG_HINT_WEBRTC_SESSION_REQUIRED.to_string());
                 KvmSubsystemDiagnostic {
                     status: KVM_DIAG_STATUS_WARNING.to_string(),
@@ -328,36 +549,78 @@ impl KvmDriver for JetKvmDriver {
                     code: Some(KVM_ERROR_WEBRTC_SESSION_REQUIRED.to_string()),
                     detail: Some("JetKVM firmware requires a WebRTC media session".to_string()),
                 }
-            } else {
+            } else if !video_ready {
+                hints.push(KVM_DIAG_HINT_NO_SIGNAL_EDID.to_string());
+                KvmSubsystemDiagnostic {
+                    status: KVM_DIAG_STATUS_WARNING.to_string(),
+                    mode: Some(if mjpeg_supported { "http_mjpeg" } else { "webrtc" }.to_string()),
+                    code: Some(KVM_ERROR_NO_SIGNAL.to_string()),
+                    detail: Some("JetKVM reports no active HDMI video signal".to_string()),
+                }
+            } else if mjpeg_supported {
                 KvmSubsystemDiagnostic {
                     status: KVM_DIAG_STATUS_OK.to_string(),
                     mode: Some("http_mjpeg".to_string()),
                     code: None,
                     detail: None,
                 }
+            } else {
+                KvmSubsystemDiagnostic {
+                    status: KVM_DIAG_STATUS_UNAVAILABLE.to_string(),
+                    mode: None,
+                    code: Some(KVM_ERROR_WEBRTC_SESSION_REQUIRED.to_string()),
+                    detail: Some("HTTP MJPEG not advertised by JetKVM firmware".to_string()),
+                }
             };
 
+            if !msd_supported {
+                hints.push(KVM_DIAG_HINT_NON_OTG_MSD.to_string());
+            }
+            if !atx_supported {
+                hints.push(KVM_DIAG_HINT_ATX_UNAVAILABLE.to_string());
+            }
+
+            let any_http_ready =
+                (mjpeg_supported && video_ready) || hid_supported || msd_supported || atx_supported;
+
             KvmProbeResult {
-                available: true,
+                available: any_http_ready,
                 backend: Some(KVM_BACKEND_JETKVM.to_string()),
                 video_mjpeg: mjpeg_supported && video_ready,
                 video_h264: false,
-                hid: true,
+                hid: hid_supported && !webrtc_only,
                 msd: msd_supported,
                 msd_non_otg: !msd_supported,
                 atx: atx_supported,
-                diagnostic_error: None,
+                diagnostic_error: (!any_http_ready && webrtc_only).then(|| {
+                    KvmError::new(
+                        KVM_ERROR_WEBRTC_SESSION_REQUIRED,
+                        "JetKVM firmware requires a WebRTC session",
+                    )
+                }),
                 diagnostics: Some(KvmDiagnostics {
                     video: Some(video_diag),
                     hid: Some(KvmSubsystemDiagnostic {
-                        status: if webrtc_only {
+                        status: if hid_supported && !webrtc_only {
+                            KVM_DIAG_STATUS_OK
+                        } else if webrtc_only {
                             KVM_DIAG_STATUS_WARNING
                         } else {
-                            KVM_DIAG_STATUS_OK
+                            KVM_DIAG_STATUS_UNAVAILABLE
                         }
                         .to_string(),
-                        mode: Some(if webrtc_only { "webrtc_datachannel" } else { "json_rpc" }.to_string()),
-                        code: webrtc_only.then(|| KVM_ERROR_WEBRTC_SESSION_REQUIRED.to_string()),
+                        mode: Some(
+                            if webrtc_only {
+                                "webrtc_datachannel"
+                            } else if hid_supported {
+                                "json_rpc"
+                            } else {
+                                "unavailable"
+                            }
+                            .to_string(),
+                        ),
+                        code: webrtc_only
+                            .then(|| KVM_ERROR_WEBRTC_SESSION_REQUIRED.to_string()),
                         detail: None,
                     }),
                     msd: Some(KvmSubsystemDiagnostic {
@@ -368,7 +631,7 @@ impl KvmDriver for JetKvmDriver {
                         }
                         .to_string(),
                         mode: msd_supported.then(|| "json_rpc".to_string()),
-                        code: (!msd_supported).then(|| super::KVM_ERROR_MSD_UNAVAILABLE_NON_OTG.to_string()),
+                        code: (!msd_supported).then(|| KVM_ERROR_MSD_UNAVAILABLE_NON_OTG.to_string()),
                         detail: None,
                     }),
                     atx: Some(KvmSubsystemDiagnostic {
@@ -383,11 +646,18 @@ impl KvmDriver for JetKvmDriver {
                         detail: None,
                     }),
                     backend: Some(KvmSubsystemDiagnostic {
-                        status: KVM_DIAG_STATUS_OK.to_string(),
+                        status: if any_http_ready {
+                            KVM_DIAG_STATUS_OK
+                        } else {
+                            KVM_DIAG_STATUS_WARNING
+                        }
+                        .to_string(),
                         mode: Some(KVM_BACKEND_JETKVM.to_string()),
-                        code: None,
+                        code: (!any_http_ready && webrtc_only)
+                            .then(|| KVM_ERROR_WEBRTC_SESSION_REQUIRED.to_string()),
                         detail: status
                             .get("version")
+                            .or_else(|| status.get("sku"))
                             .and_then(|v| v.as_str())
                             .map(str::to_string),
                     }),
@@ -400,18 +670,20 @@ impl KvmDriver for JetKvmDriver {
     fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
         Box::pin(async move {
             let base = self.base_url()?;
-            for attempt in 0..2 {
-                let url = Self::build_url(&base, "/api/snapshot")?;
+            let url = self.endpoint(&base, "/api/snapshot")?;
+            let mut attempted_login = false;
+            loop {
                 let resp = self
                     .http
-                    .get(url)
+                    .get(url.clone())
                     .headers(self.auth_headers().await)
                     .send()
                     .await
                     .map_err(|e| map_kvm_http_connect_error(&e, "JetKVM snapshot"))?;
                 let status = resp.status();
                 if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                    if attempt == 0 && self.try_login(&base).await? {
+                    if !attempted_login && self.try_login(&base).await? {
+                        attempted_login = true;
                         continue;
                     }
                     return Err(KvmError::new(
@@ -422,7 +694,7 @@ impl KvmDriver for JetKvmDriver {
                 if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
                     return Err(KvmError::new(
                         KVM_ERROR_WEBRTC_SESSION_REQUIRED,
-                        "JetKVM firmware only serves video over WebRTC session (HTTP snapshot unavailable)",
+                        "JetKVM firmware requires a WebRTC media session (HTTP snapshot unavailable)",
                     ));
                 }
                 if !status.is_success() {
@@ -430,10 +702,6 @@ impl KvmDriver for JetKvmDriver {
                 }
                 return KvmdCompatDriver::read_bounded_jpeg_response(resp).await;
             }
-            Err(KvmError::new(
-                KVM_ERROR_AUTH_FAILED,
-                "JetKVM snapshot authentication failed",
-            ))
         })
     }
 
@@ -444,140 +712,258 @@ impl KvmDriver for JetKvmDriver {
     ) -> BoxFuture<'_, Result<(), KvmError>> {
         Box::pin(async move {
             let base = self.base_url()?;
-            let url = Self::build_url(&base, "/api/stream/mjpeg")?;
-            let resp = self
-                .http
-                .get(url)
-                .headers(self.auth_headers().await)
-                .send()
-                .await
-                .map_err(|e| map_kvm_http_connect_error(&e, "JetKVM stream"))?;
-            let status = resp.status();
-            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                return Err(KvmError::new(
-                    KVM_ERROR_AUTH_FAILED,
-                    "JetKVM stream requires authentication",
-                ));
-            }
-            if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
-                return Err(KvmError::new(
-                    KVM_ERROR_WEBRTC_SESSION_REQUIRED,
-                    "JetKVM firmware requires a WebRTC media session (HTTP MJPEG endpoint unavailable)",
-                ));
-            }
-            if !status.is_success() {
-                return Err(map_kvm_http_status_error(status, "", "JetKVM stream"));
-            }
-            pump_mjpeg_response(resp, frame_tx, stop_rx).await;
+            let url = self.endpoint(&base, "/api/stream/mjpeg")?;
+            let mut attempted_login = false;
+            let resp = loop {
+                let resp = self
+                    .stream_http
+                    .get(url.clone())
+                    .headers(self.auth_headers().await)
+                    .send()
+                    .await
+                    .map_err(|e| map_kvm_http_connect_error(&e, "JetKVM stream"))?;
+                let status = resp.status();
+                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                    if !attempted_login && self.try_login(&base).await? {
+                        attempted_login = true;
+                        continue;
+                    }
+                    return Err(KvmError::new(
+                        KVM_ERROR_AUTH_FAILED,
+                        "JetKVM stream requires authentication",
+                    ));
+                }
+                if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+                    return Err(KvmError::new(
+                        KVM_ERROR_WEBRTC_SESSION_REQUIRED,
+                        "JetKVM firmware requires a WebRTC media session (HTTP MJPEG endpoint unavailable)",
+                    ));
+                }
+                if !status.is_success() {
+                    return Err(map_kvm_http_status_error(status, "", "JetKVM stream"));
+                }
+                break resp;
+            };
+            pump_mjpeg_response_with_idle_timeout(
+                resp,
+                frame_tx,
+                stop_rx,
+                Some(self.stream_idle_timeout),
+            )
+            .await;
             Ok(())
         })
     }
 
     fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
         Box::pin(async move {
+            let mut st = self.hid_state.lock().await;
             match cmd {
                 KvmHidCommand::MouseMoveAbs { x, y } => {
-                    self.json_rpc(
-                        "absMouseReport",
-                        json!({
-                            "x": Self::scale_abs_u16(x),
-                            "y": Self::scale_abs_u16(y),
-                            "buttons": 0,
-                        }),
-                    )
-                    .await?;
+                    let sx = Self::scale_abs(x) as i16;
+                    let sy = Self::scale_abs(y) as i16;
+                    let res = self.send_abs_mouse_report(st.mouse.buttons, sx, sy).await;
+                    if res.is_ok() {
+                        st.mouse.last_abs_x = sx;
+                        st.mouse.last_abs_y = sy;
+                    } else {
+                        st.mouse.buttons = 0;
+                    }
+                    res
                 }
                 KvmHidCommand::MouseMoveRel { dx, dy } => {
-                    self.json_rpc(
-                        "relMouseReport",
-                        json!({
-                            "dx": dx.clamp(-127, 127),
-                            "dy": dy.clamp(-127, 127),
-                            "buttons": 0,
-                        }),
-                    )
-                    .await?;
+                    let res = self.send_rel_mouse_report(st.mouse.buttons, dx, dy).await;
+                    if res.is_err() {
+                        st.mouse.buttons = 0;
+                    }
+                    res
                 }
                 KvmHidCommand::MouseButton { button, action } => {
-                    let btn = match button.trim().to_ascii_lowercase().as_str() {
-                        KVM_MOUSE_BUTTON_LEFT | "primary" => 1u8,
-                        KVM_MOUSE_BUTTON_RIGHT | "secondary" => 2u8,
-                        KVM_MOUSE_BUTTON_MIDDLE => 4u8,
-                        other => {
-                            return Err(KvmError::new(
-                                KVM_ERROR_INVALID_REQUEST,
-                                format!("Unsupported JetKVM mouse button: {other}"),
-                            ));
+                    let bit = mouse_button_hid_bit(&button)?;
+                    match action {
+                        KvmInputAction::Pressed => {
+                            let next_buttons = st.mouse.buttons | bit;
+                            let res = self
+                                .send_abs_mouse_report(
+                                    next_buttons,
+                                    st.mouse.last_abs_x,
+                                    st.mouse.last_abs_y,
+                                )
+                                .await;
+                            if res.is_ok() {
+                                st.mouse.buttons = next_buttons;
+                            } else {
+                                st.mouse.buttons = 0;
+                            }
+                            res
                         }
-                    };
-                    let buttons = match action {
-                        KvmInputAction::Pressed | KvmInputAction::Click => btn,
-                        KvmInputAction::Released => 0,
-                    };
-                    self.json_rpc("relMouseReport", json!({ "dx": 0, "dy": 0, "buttons": buttons }))
-                        .await?;
-                    if action == KvmInputAction::Click {
-                        self.json_rpc("relMouseReport", json!({ "dx": 0, "dy": 0, "buttons": 0 }))
-                            .await?;
+                        KvmInputAction::Released => {
+                            let next_buttons = st.mouse.buttons & !bit;
+                            let res = self
+                                .send_abs_mouse_report(
+                                    next_buttons,
+                                    st.mouse.last_abs_x,
+                                    st.mouse.last_abs_y,
+                                )
+                                .await;
+                            if res.is_ok() {
+                                st.mouse.buttons = next_buttons;
+                            } else {
+                                st.mouse.buttons = 0;
+                            }
+                            res
+                        }
+                        KvmInputAction::Click => {
+                            let down_buttons = st.mouse.buttons | bit;
+                            let res = self
+                                .send_abs_mouse_report(
+                                    down_buttons,
+                                    st.mouse.last_abs_x,
+                                    st.mouse.last_abs_y,
+                                )
+                                .await;
+                            if res.is_err() {
+                                st.mouse.buttons = 0;
+                                return res;
+                            }
+                            tokio::time::sleep(Duration::from_millis(12)).await;
+                            let up_buttons = st.mouse.buttons;
+                            let res_up = self
+                                .send_abs_mouse_report(
+                                    up_buttons,
+                                    st.mouse.last_abs_x,
+                                    st.mouse.last_abs_y,
+                                )
+                                .await;
+                            if res_up.is_err() {
+                                st.mouse.buttons = 0;
+                            }
+                            res_up
+                        }
                     }
                 }
-                KvmHidCommand::MouseWheel { delta_x: _, delta_y } => {
-                    self.json_rpc("wheelReport", json!({ "wheelY": delta_y.clamp(-127, 127) }))
-                        .await?;
+                KvmHidCommand::MouseWheel { delta_x, delta_y } => {
+                    let res = self
+                        .json_rpc(
+                            "wheelReport",
+                            json!({
+                                "wheelX": delta_x.clamp(-127, 127),
+                                "wheelY": delta_y.clamp(-127, 127),
+                                "buttons": st.mouse.buttons & 0x1F,
+                            }),
+                            "JetKVM wheel",
+                        )
+                        .await;
+                    if res.is_err() {
+                        st.mouse.buttons = 0;
+                    }
+                    res.map(|_| ())
                 }
                 KvmHidCommand::Key { key, action } => {
                     let (keycode, mod_bit) = resolve_usb_hid_key(&key)?;
-                    let keys = if action == KvmInputAction::Released {
-                        vec![]
-                    } else {
-                        vec![keycode]
-                    };
-                    let modifier = if action == KvmInputAction::Released { 0 } else { mod_bit };
-                    self.json_rpc("keyboardReport", json!({ "modifier": modifier, "keys": keys }))
-                        .await?;
-                    if action == KvmInputAction::Click {
-                        self.json_rpc("keyboardReport", json!({ "modifier": 0, "keys": [] }))
-                            .await?;
+                    match action {
+                        KvmInputAction::Pressed => {
+                            let prev = st.kbd.clone();
+                            let rep = st.kbd.apply(keycode, mod_bit, true);
+                            let res = self.send_keyboard_report(rep).await;
+                            if res.is_err() {
+                                st.kbd = prev;
+                            }
+                            res
+                        }
+                        KvmInputAction::Released => {
+                            let rep = st.kbd.apply(keycode, mod_bit, false);
+                            let res = self.send_keyboard_report(rep).await;
+                            if res.is_err() {
+                                st.kbd.release_all();
+                            }
+                            res
+                        }
+                        KvmInputAction::Click => {
+                            let prev = st.kbd.clone();
+                            let down = st.kbd.apply(keycode, mod_bit, true);
+                            if let Err(err) = self.send_keyboard_report(down).await {
+                                st.kbd = prev;
+                                return Err(err);
+                            }
+                            tokio::time::sleep(Duration::from_millis(12)).await;
+                            // Restore previously held keys/modifiers accurately.
+                            let up = prev.to_report();
+                            st.kbd = prev;
+                            let res_up = self.send_keyboard_report(up).await;
+                            if res_up.is_err() {
+                                st.kbd.release_all();
+                            }
+                            res_up
+                        }
                     }
                 }
                 KvmHidCommand::TypeText { text } => {
-                    self.json_rpc("typeText", json!({ "text": text })).await?;
+                    for ch in text.chars() {
+                        let Some((key_name, need_shift)) = char_to_hid_key(ch) else {
+                            continue;
+                        };
+                        let (keycode, mod_bit) = resolve_usb_hid_key(key_name)?;
+                        let eff_mod = if need_shift { mod_bit | 0x02 } else { mod_bit };
+                        let prev = st.kbd.clone();
+                        let down = st.kbd.apply(keycode, eff_mod, true);
+                        if let Err(err) = self.send_keyboard_report(down).await {
+                            st.kbd = prev;
+                            return Err(err);
+                        }
+                        tokio::time::sleep(Duration::from_millis(8)).await;
+                        let up = prev.to_report();
+                        st.kbd = prev;
+                        if let Err(err) = self.send_keyboard_report(up).await {
+                            st.kbd.release_all();
+                            return Err(err);
+                        }
+                    }
+                    Ok(())
                 }
             }
-            Ok(())
         })
     }
 
     fn msd(&self, req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
         Box::pin(async move {
             match req.action.as_str() {
-                KVM_MSD_ACTION_STATUS | KVM_MSD_ACTION_LIST => {
-                    self.json_rpc("getVirtualMediaState", json!({})).await
-                }
+                KVM_MSD_ACTION_STATUS => self.json_rpc("getVirtualMediaState", json!({}), "JetKVM MSD status").await,
+                KVM_MSD_ACTION_LIST => self.json_rpc("listStorageFiles", json!({}), "JetKVM MSD list").await,
                 KVM_MSD_ACTION_MOUNT => {
-                    let Some(image) = req.image.as_deref().filter(|s| !s.trim().is_empty()) else {
-                        return Err(KvmError::new(
-                            KVM_ERROR_MSD_NOT_FOUND,
-                            "MSD image name is required",
-                        ));
+                    let image = req
+                        .image
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            KvmError::new(KVM_ERROR_MSD_NOT_FOUND, "MSD image name is required")
+                        })?;
+                    let mode = if req.mode.as_deref() == Some(KVM_MSD_MODE_CDROM) {
+                        "CDROM"
+                    } else {
+                        "Disk"
                     };
-                    let mode = req.mode.as_deref().unwrap_or(KVM_MSD_MODE_CDROM);
-                    self.json_rpc("mountImage", json!({ "filename": image, "mode": mode }))
+                    self.json_rpc(
+                        "mountWithStorage",
+                        json!({ "filename": image, "mode": mode }),
+                        "JetKVM MSD mount",
+                    )
+                    .await
+                }
+                KVM_MSD_ACTION_UNMOUNT => {
+                    self.json_rpc("unmountImage", json!({}), "JetKVM MSD unmount")
                         .await
                 }
-                KVM_MSD_ACTION_BIND | KVM_MSD_ACTION_UPLOAD_URL => {
-                    let Some(url) = req.url.as_deref().filter(|s| !s.trim().is_empty()) else {
-                        return Err(KvmError::new(KVM_ERROR_INVALID_URL, "MSD URL is required"));
-                    };
-                    let mode = req.mode.as_deref().unwrap_or(KVM_MSD_MODE_CDROM);
-                    self.json_rpc("mountWithHTTP", json!({ "url": url, "mode": mode }))
-                        .await
+                KVM_MSD_ACTION_UPLOAD_URL | KVM_MSD_ACTION_BIND | KVM_MSD_ACTION_REMOVE => {
+                    Err(KvmError::new(
+                        KVM_ERROR_DRIVER_NOT_IMPLEMENTED,
+                        format!(
+                            "JetKVM JSON-RPC adapter does not support MSD action '{}'",
+                            req.action
+                        ),
+                    ))
                 }
-                KVM_MSD_ACTION_UNMOUNT => self.json_rpc("unmountImage", json!({})).await,
-                KVM_MSD_ACTION_REMOVE => Err(KvmError::new(
-                    KVM_ERROR_DRIVER_NOT_IMPLEMENTED,
-                    "JetKVM adapter does not support MSD image deletion over JSON-RPC",
-                )),
                 other => Err(KvmError::new(
                     KVM_ERROR_INVALID_REQUEST,
                     format!("Unsupported MSD action: {other}"),
@@ -589,24 +975,34 @@ impl KvmDriver for JetKvmDriver {
     fn atx(&self, action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
         Box::pin(async move {
             match action.as_str() {
-                KVM_ATX_ACTION_STATUS => self.json_rpc("getATXState", json!({})).await,
-                KVM_ATX_ACTION_POWER | KVM_ATX_ACTION_POWER_LONG | KVM_ATX_ACTION_RESET => {
-                    let rpc_action = match action.as_str() {
-                        KVM_ATX_ACTION_POWER => "power-short",
-                        KVM_ATX_ACTION_POWER_LONG => "power-long",
-                        KVM_ATX_ACTION_RESET => "reset",
-                        _ => unreachable!(),
-                    };
-                    self.json_rpc("setATXPowerAction", json!({ "action": rpc_action }))
+                KVM_ATX_ACTION_STATUS => {
+                    self.json_rpc("getATXState", json!({}), "JetKVM ATX status")
+                        .await
+                }
+                KVM_ATX_ACTION_POWER => {
+                    self.json_rpc("setATXPowerAction", json!({ "action": "power-short" }), "JetKVM ATX power")
+                        .await
+                }
+                KVM_ATX_ACTION_POWER_LONG => {
+                    self.json_rpc("setATXPowerAction", json!({ "action": "power-long" }), "JetKVM ATX power_long")
+                        .await
+                }
+                KVM_ATX_ACTION_RESET => {
+                    self.json_rpc("setATXPowerAction", json!({ "action": "reset" }), "JetKVM ATX reset")
                         .await
                 }
                 other => Err(KvmError::new(
                     KVM_ERROR_INVALID_REQUEST,
-                    format!("Unsupported JetKVM ATX action: {other}"),
+                    format!("Unsupported ATX action: {other}"),
                 )),
             }
         })
     }
+}
+
+#[allow(dead_code)]
+fn _keep_unused_atx_error_import() -> &'static str {
+    KVM_ERROR_ATX_UNAVAILABLE
 }
 
 #[cfg(test)]
@@ -615,150 +1011,248 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    async fn spawn_mock_server(
-        handler: impl Fn(&str, &str, &str, &str) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String, String) {
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break Some(pos + 4);
+            }
+        };
+        let Some(end) = header_end else {
+            return (String::new(), String::new(), String::new());
+        };
+        let header_str = String::from_utf8_lossy(&buf[..end]).to_string();
+        let mut lines = header_str.lines();
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        while buf.len() < end + content_len {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = String::from_utf8_lossy(&buf[end..buf.len().min(end + content_len)]).to_string();
+        (method, path, body)
+    }
+
+    #[tokio::test]
+    async fn jetkvm_public_status_requires_auth_and_never_defaults_capabilities_true() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let handler = Arc::new(handler);
-        let task = tokio::spawn(async move {
+        let payload = Arc::new(Mutex::new(r#"{"isSetup":true,"sku":"jetkvm-v1"}"#.to_string()));
+        let payload_srv = Arc::clone(&payload);
+
+        let server = tokio::spawn(async move {
             loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
+                let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                let handler = Arc::clone(&handler);
+                let payload = Arc::clone(&payload_srv);
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let Ok(n) = sock.read(&mut buf).await else {
-                        return;
-                    };
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let first_line = req.lines().next().unwrap_or("");
-                    let mut parts = first_line.split_whitespace();
-                    let method = parts.next().unwrap_or("");
-                    let path = parts.next().unwrap_or("");
-                    let (headers, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
-                    let (status, ctype, payload) = handler(method, path, headers, body);
-                    let resp = format!(
-                        "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        payload.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.write_all(&payload).await;
+                    let (_m, path, _b) = read_http_request(&mut stream).await;
+                    if path == "/device/status" {
+                        let body = payload.lock().await.clone();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
                 });
             }
         });
-        (format!("http://{addr}"), task)
+
+        let driver = JetKvmDriver::new(KvmConfig {
+            driver: KVM_BACKEND_JETKVM.to_string(),
+            explicit_url: Some(format!("http://{addr}")),
+            auto_discover: false,
+            ..KvmConfig::default()
+        });
+
+        // Public { isSetup, sku } without auth -> MUST fail closed with auth_failed
+        let p_pub = driver.probe().await;
+        assert!(!p_pub.available);
+        assert_eq!(p_pub.diagnostic_error.unwrap().code, KVM_ERROR_AUTH_FAILED);
+
+        // Empty {} -> MUST fail closed, no capabilities true
+        *payload.lock().await = "{}".to_string();
+        let p_empty = driver.probe().await;
+        assert!(!p_empty.available);
+        assert!(!p_empty.video_mjpeg && !p_empty.hid && !p_empty.msd && !p_empty.atx);
+
+        // Only webrtcOnly: true -> reports webrtc_session_required diagnostic
+        *payload.lock().await = r#"{"webrtcOnly":true}"#.to_string();
+        let p_rtc = driver.probe().await;
+        assert!(!p_rtc.available);
+        assert!(!p_rtc.video_mjpeg && !p_rtc.hid && !p_rtc.msd && !p_rtc.atx);
+        assert_eq!(p_rtc.diagnostic_error.unwrap().code, KVM_ERROR_WEBRTC_SESSION_REQUIRED);
+
+        // Explicit full capabilities -> reports exact flags
+        *payload.lock().await = r#"{"mjpeg":true,"videoReady":true,"hid":true,"msd":true,"atx":false,"version":"0.4"}"#.to_string();
+        let p_ok = driver.probe().await;
+        assert!(p_ok.available);
+        assert!(p_ok.video_mjpeg && p_ok.hid && p_ok.msd && !p_ok.atx);
+
+        server.abort();
     }
 
     #[tokio::test]
-    async fn jetkvm_mock_webrtc_only_returns_structured_diagnostic_and_fails_closed() {
-        let (url, task) = spawn_mock_server(|method, path, headers, _body| {
-            if !headers.to_ascii_lowercase().contains("authorization: bearer jk-tok") {
-                return (401, "application/json", br#"{"error":"unauthorized"}"#.to_vec());
-            }
-            match (method, path) {
-                ("GET", "/device/status") => (
-                    200,
-                    "application/json",
-                    br#"{"version":"0.4.2","webrtcOnly":true,"videoReady":true,"atx":true,"msd":true}"#.to_vec(),
-                ),
-                ("GET", "/api/snapshot") | ("POST", "/api/rpc") => {
-                    (404, "application/json", br#"{"error":"not found"}"#.to_vec())
-                }
-                _ => (404, "application/json", br#"{"error":"not found"}"#.to_vec()),
-            }
-        })
-        .await;
+    async fn jetkvm_validates_rpc_envelope_and_preserves_modifiers_and_mouse_drag_and_long_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rpc_mode = Arc::new(Mutex::new("ok"));
 
-        let drv = JetKvmDriver::new(KvmConfig {
-            driver: KVM_BACKEND_JETKVM.to_string(),
-            auth_token: Some("jk-tok".to_string()),
-            ..KvmConfig::with_explicit_url(&url)
-        });
-        let probed = drv.probe().await;
-        assert!(probed.available);
-        assert!(!probed.video_mjpeg);
-        assert!(probed
-            .diagnostics
-            .as_ref()
-            .unwrap()
-            .hints
-            .contains(&KVM_DIAG_HINT_WEBRTC_SESSION_REQUIRED.to_string()));
-        assert_eq!(
-            drv.snapshot().await.unwrap_err().code,
-            KVM_ERROR_WEBRTC_SESSION_REQUIRED
-        );
-        assert_eq!(
-            drv.send_hid(KvmHidCommand::MouseMoveRel { dx: 5, dy: 5 })
-                .await
-                .unwrap_err()
-                .code,
-            KVM_ERROR_WEBRTC_SESSION_REQUIRED
-        );
-        task.abort();
-    }
-
-    #[tokio::test]
-    async fn jetkvm_mock_json_rpc_hid_atx_msd_and_no_signal_hint() {
-        let (url, task) = spawn_mock_server(|method, path, _h, body| match (method, path) {
-            ("GET", "/device/status") => (
-                200,
-                "application/json",
-                br#"{"version":"0.4.5","webrtcOnly":false,"videoReady":false,"mjpeg":true}"#.to_vec(),
-            ),
-            ("POST", "/api/rpc") => {
-                if body.contains("getATXState") {
-                    (200, "application/json", br#"{"jsonrpc":"2.0","id":1,"result":{"enabled":true,"leds":{"power":false,"hdd":false}}}"#.to_vec())
-                } else if body.contains("getVirtualMediaState") {
-                    (200, "application/json", br#"{"jsonrpc":"2.0","id":1,"result":{"enabled":true,"connected":false}}"#.to_vec())
-                } else {
-                    (200, "application/json", br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#.to_vec())
-                }
+        let calls_srv = Arc::clone(&rpc_calls);
+        let mode_srv = Arc::clone(&rpc_mode);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&calls_srv);
+                let mode = Arc::clone(&mode_srv);
+                tokio::spawn(async move {
+                    let (_m, path, body) = read_http_request(&mut stream).await;
+                    if path == "/api/rpc" {
+                        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                        let id = req.get("id").cloned().unwrap_or(json!(0));
+                        calls.lock().await.push(req);
+                        let cur = *mode.lock().await;
+                        let resp_body = match cur {
+                            "wrong_id" => json!({"jsonrpc":"2.0","id":999,"result":{}}).to_string(),
+                            "empty_obj" => json!({"jsonrpc":"2.0","id":id}).to_string(),
+                            "biz_fail" => json!({"jsonrpc":"2.0","id":id,"result":{"ok":false,"message":"denied"}}).to_string(),
+                            _ => json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}}).to_string(),
+                        };
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp_body.len(), resp_body);
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if path == "/api/stream/mjpeg" {
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let jpeg = [0xffu8, 0xd8, 0xff, 0xd9];
+                        for _ in 0..8 {
+                            let part = format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpeg.len());
+                            if stream.write_all(part.as_bytes()).await.is_err()
+                                || stream.write_all(&jpeg).await.is_err()
+                                || stream.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(750)).await;
+                        }
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
             }
-            _ => (404, "application/json", br#"{"error":"not found"}"#.to_vec()),
-        })
-        .await;
-        let drv = JetKvmDriver::new(KvmConfig {
-            driver: KVM_BACKEND_JETKVM.to_string(),
-            ..KvmConfig::with_explicit_url(&url)
         });
-        let probed = drv.probe().await;
-        assert!(probed.available);
-        assert!(probed
-            .diagnostics
-            .as_ref()
-            .unwrap()
-            .hints
-            .contains(&KVM_DIAG_HINT_NO_SIGNAL_EDID.to_string()));
-        drv.send_hid(KvmHidCommand::MouseMoveAbs { x: 0, y: 0 })
-            .await
-            .unwrap();
-        let atx = drv.atx(KVM_ATX_ACTION_STATUS.to_string()).await.unwrap();
-        assert_eq!(atx["enabled"], json!(true));
-        drv.atx(KVM_ATX_ACTION_POWER.to_string()).await.unwrap();
-        let msd = drv
-            .msd(KvmMsdRequest {
-                action: KVM_MSD_ACTION_STATUS.to_string(),
-                image: None,
-                url: None,
-                mode: None,
+
+        let driver = JetKvmDriver::new(KvmConfig {
+            driver: KVM_BACKEND_JETKVM.to_string(),
+            explicit_url: Some(format!("http://{addr}")),
+            auto_discover: false,
+            ..KvmConfig::default()
+        })
+        .with_stream_idle_timeout(Duration::from_secs(3));
+
+        // 1. Ctrl+C preserves Ctrl modifier and releasing C keeps Ctrl held!
+        driver
+            .send_hid(KvmHidCommand::Key {
+                key: "ControlLeft".to_string(),
+                action: KvmInputAction::Pressed,
             })
             .await
             .unwrap();
-        assert_eq!(msd["enabled"], json!(true));
-        assert_eq!(
-            drv.msd(KvmMsdRequest {
-                action: KVM_MSD_ACTION_REMOVE.to_string(),
-                image: Some("a.iso".to_string()),
-                url: None,
-                mode: None,
+        driver
+            .send_hid(KvmHidCommand::Key {
+                key: "KeyC".to_string(),
+                action: KvmInputAction::Pressed,
             })
             .await
-            .unwrap_err()
-            .code,
-            KVM_ERROR_DRIVER_NOT_IMPLEMENTED
-        );
-        task.abort();
+            .unwrap();
+        driver
+            .send_hid(KvmHidCommand::Key {
+                key: "KeyC".to_string(),
+                action: KvmInputAction::Released,
+            })
+            .await
+            .unwrap();
+        driver.release_all().await.unwrap();
+
+        // 2. Left mouse drag preserves buttons=1 across move!
+        driver
+            .send_hid(KvmHidCommand::MouseButton {
+                button: "left".to_string(),
+                action: KvmInputAction::Pressed,
+            })
+            .await
+            .unwrap();
+        driver
+            .send_hid(KvmHidCommand::MouseMoveAbs { x: 0, y: 0 })
+            .await
+            .unwrap();
+        driver
+            .send_hid(KvmHidCommand::MouseMoveRel { dx: 10, dy: 5 })
+            .await
+            .unwrap();
+        driver
+            .send_hid(KvmHidCommand::MouseButton {
+                button: "left".to_string(),
+                action: KvmInputAction::Released,
+            })
+            .await
+            .unwrap();
+
+        let recorded = rpc_calls.lock().await.clone();
+        assert_eq!(recorded[1]["params"]["modifier"], json!(0x01));
+        assert_eq!(recorded[1]["params"]["keys"], json!([0x06]));
+        assert_eq!(recorded[2]["params"]["modifier"], json!(0x01));
+        assert_eq!(recorded[2]["params"]["keys"], json!([]));
+        // Mouse drag moves keep buttons=1 until released!
+        assert_eq!(recorded[6]["params"]["buttons"], json!(1));
+        assert_eq!(recorded[7]["params"]["buttons"], json!(1));
+        assert_eq!(recorded[8]["params"]["buttons"], json!(0));
+
+        // 3. Strict RPC response validation rejects wrong id, empty object, and ok:false
+        *rpc_mode.lock().await = "wrong_id";
+        assert_eq!(driver.atx(KVM_ATX_ACTION_STATUS.to_string()).await.unwrap_err().code, KVM_ERROR_HTTP_ERROR);
+        *rpc_mode.lock().await = "empty_obj";
+        assert_eq!(driver.atx(KVM_ATX_ACTION_STATUS.to_string()).await.unwrap_err().code, KVM_ERROR_HTTP_ERROR);
+        *rpc_mode.lock().await = "biz_fail";
+        assert_eq!(driver.atx(KVM_ATX_ACTION_STATUS.to_string()).await.unwrap_err().code, KVM_ERROR_HTTP_ERROR);
+
+        // 4. Continuous MJPEG stream survives > 5s!
+        let (tx, mut rx) = mpsc::channel(16);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let start = tokio::time::Instant::now();
+        driver.start_stream(tx, stop_rx).await.unwrap();
+        let mut count = 0usize;
+        while let Some(item) = rx.recv().await {
+            assert!(item.is_ok(), "{item:?}");
+            count += 1;
+        }
+        assert!(count >= 7);
+        assert!(start.elapsed() >= Duration::from_millis(5_000));
+
+        server.abort();
     }
 }

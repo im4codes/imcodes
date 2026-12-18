@@ -1029,7 +1029,16 @@ async fn dynamic_reprobe_updates_msd_on_same_connection_and_unimplemented_surfac
         &out_tx,
         &auth_rx,
     );
-    let mount_reply = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    let mount_reply = timeout(Duration::from_secs(2), async {
+        loop {
+            let msg = out_rx.recv().await.unwrap();
+            if msg.get("requestId") == Some(&json!("msd-dyn-1")) {
+                break msg;
+            }
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(mount_reply["ok"], json!(true), "mount failed: {mount_reply}");
     plugin.on_disconnected().await;
     server_handle.abort();
@@ -12666,12 +12675,17 @@ async fn kvm_plugin_routes_accessibility_tree_via_ui_bridge_and_guards_action_ba
 
 #[tokio::test]
 async fn v4l2_hid_ch9329_fallback_routes_hid_reports_non_otg_msd_and_diagnostics() {
-    use super::ch9329::{Ch9329Client, Ch9329Transport, CH9329_CMD_SEND_KB_GENERAL_DATA, CH9329_CMD_SEND_MS_ABS_DATA};
+    use super::ch9329::{
+        encode_frame, Ch9329Client, Ch9329Transport, CH9329_CMD_SEND_KB_GENERAL_DATA,
+        CH9329_CMD_SEND_MS_ABS_DATA, CH9329_RESP_GET_INFO,
+    };
     use super::driver::{KvmHidCommand, KvmInputAction, KvmMsdRequest};
     use super::v4l2_hid_driver::V4l2HidDriver;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct RecordingCh9329 {
         frames: Arc<StdMutex<Vec<Vec<u8>>>>,
+        usb_connected: Arc<AtomicBool>,
     }
     impl Ch9329Transport for RecordingCh9329 {
         fn device_label(&self) -> String {
@@ -12681,8 +12695,12 @@ async fn v4l2_hid_ch9329_fallback_routes_hid_reports_non_otg_msd_and_diagnostics
             self.frames.lock().unwrap().push(frame.to_vec());
             Ok(())
         }
-        fn read_bytes(&mut self, _buf: &mut [u8], _timeout: Duration) -> Result<usize, KvmError> {
-            Ok(0)
+        fn read_bytes(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<usize, KvmError> {
+            let connected = if self.usb_connected.load(Ordering::Acquire) { 0x01 } else { 0x00 };
+            let resp = encode_frame(0x00, CH9329_RESP_GET_INFO, &[0x31, connected, 0x00]).unwrap();
+            let n = resp.len().min(buf.len());
+            buf[..n].copy_from_slice(&resp[..n]);
+            Ok(n)
         }
         fn disconnect(&mut self) {}
     }
@@ -12698,8 +12716,10 @@ async fn v4l2_hid_ch9329_fallback_routes_hid_reports_non_otg_msd_and_diagnostics
     }
 
     let frames = Arc::new(StdMutex::new(Vec::<Vec<u8>>::new()));
+    let usb_connected = Arc::new(AtomicBool::new(true));
     let client = Ch9329Client::new(Box::new(RecordingCh9329 {
         frames: Arc::clone(&frames),
+        usb_connected: Arc::clone(&usb_connected),
     }));
     let cfg = KvmConfig {
         driver: KVM_BACKEND_V4L2_HID.to_string(),
@@ -12756,6 +12776,249 @@ async fn v4l2_hid_ch9329_fallback_routes_hid_reports_non_otg_msd_and_diagnostics
     assert!(sent.iter().any(|f| f.get(3) == Some(&CH9329_CMD_SEND_MS_ABS_DATA)));
     assert!(sent.iter().any(|f| f.get(3) == Some(&CH9329_CMD_SEND_KB_GENERAL_DATA)));
     drop(sent);
+
+    // Unplugging USB target flips probe to unavailable/warning instead of staying falsely ready!
+    usb_connected.store(false, Ordering::Release);
+    let disconnected_probe = driver.probe().await;
+    assert!(!disconnected_probe.hid, "disconnected CH9329 must not stay ready");
+    let disc_diag = disconnected_probe.diagnostics.unwrap();
+    assert_eq!(
+        disc_diag.hid.as_ref().map(|d| d.status.as_str()),
+        Some(KVM_DIAG_STATUS_WARNING)
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn round2_auto_mode_selects_third_party_backends_preserves_kvmd_auth_and_legacy_wire_errors() {
+    use super::driver::{
+        KvmCapturedFrame, KvmDiagnostics, KvmDriver, KvmHidCommand, KvmMsdRequest,
+        KvmProbeResult, KvmSubsystemDiagnostic,
+    };
+    use super::v4l2_hid_driver::{resolve_auto_probe_all, AutoBackendSelection};
+    use futures_util::future::BoxFuture;
+
+    struct StaticProbeDriver {
+        id: &'static str,
+        probe: KvmProbeResult,
+    }
+    impl KvmDriver for StaticProbeDriver {
+        fn driver_id(&self) -> &'static str { self.id }
+        fn backend_id(&self) -> String { self.id.to_string() }
+        fn has_explicit_configuration(&self) -> bool { true }
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            let p = self.probe.clone();
+            Box::pin(async move { p })
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            Box::pin(async { Err(KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "unused")) })
+        }
+        fn start_stream(&self, _tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>, _rx: watch::Receiver<bool>) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Err(KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "unused")) })
+        }
+        fn send_hid(&self, _cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    let down = |id: &'static str, code: &'static str| StaticProbeDriver {
+        id,
+        probe: KvmProbeResult {
+            available: false,
+            backend: Some(id.to_string()),
+            diagnostic_error: Some(KvmError::new(code, "down")),
+            ..Default::default()
+        },
+    };
+    let up = |id: &'static str| StaticProbeDriver {
+        id,
+        probe: KvmProbeResult {
+            available: true,
+            backend: Some(id.to_string()),
+            video_mjpeg: true,
+            ..Default::default()
+        },
+    };
+
+    // 1. KVMD wins when available
+    let (sel, _) = resolve_auto_probe_all(&up("kvmd"), Some(&up("nanokvm")), Some(&up("jetkvm")), &up("v4l2_hid"), true).await;
+    assert_eq!(sel, Some(AutoBackendSelection::Kvmd));
+
+    // 2. KVMD auth_failed is NOT swallowed by third-party probes
+    let (sel, res) = resolve_auto_probe_all(&down("kvmd", KVM_ERROR_AUTH_FAILED), Some(&up("nanokvm")), Some(&up("jetkvm")), &up("v4l2_hid"), true).await;
+    assert_eq!(sel, None);
+    assert_eq!(res.diagnostic_error.unwrap().code, KVM_ERROR_AUTH_FAILED);
+
+    // 3. Auto selects NanoKVM when KVMD doesn't match
+    let (sel, res) = resolve_auto_probe_all(&down("kvmd", KVM_ERROR_HTTP_ERROR), Some(&up("nanokvm")), Some(&up("jetkvm")), &down("v4l2_hid", KVM_ERROR_KVM_UNAVAILABLE), false).await;
+    assert_eq!(sel, Some(AutoBackendSelection::NanoKvm));
+    assert_eq!(res.backend.as_deref(), Some("nanokvm"));
+
+    // 4. Auto selects JetKVM when neither KVMD nor NanoKVM matches
+    let (sel, res) = resolve_auto_probe_all(&down("kvmd", KVM_ERROR_HTTP_ERROR), Some(&down("nanokvm", KVM_ERROR_HTTP_ERROR)), Some(&up("jetkvm")), &down("v4l2_hid", KVM_ERROR_KVM_UNAVAILABLE), false).await;
+    assert_eq!(sel, Some(AutoBackendSelection::JetKvm));
+    assert_eq!(res.backend.as_deref(), Some("jetkvm"));
+
+    // 5. Auto preserves JetKVM positive auth_failed identification instead of generic kvmd error
+    let (sel, res) = resolve_auto_probe_all(&down("kvmd", KVM_ERROR_HTTP_ERROR), Some(&down("nanokvm", KVM_ERROR_HTTP_ERROR)), Some(&down("jetkvm", KVM_ERROR_AUTH_FAILED)), &down("v4l2_hid", KVM_ERROR_KVM_UNAVAILABLE), false).await;
+    assert_eq!(sel, None);
+    assert_eq!(res.backend.as_deref(), Some("jetkvm"));
+    assert_eq!(res.diagnostic_error.unwrap().code, KVM_ERROR_AUTH_FAILED);
+
+    // 6. Auto falls back to local v4l2_hid when allowed and no URL configured
+    let (sel, _) = resolve_auto_probe_all(&down("kvmd", KVM_ERROR_KVM_UNAVAILABLE), None, None, &up("v4l2_hid"), true).await;
+    assert_eq!(sel, Some(AutoBackendSelection::V4l2Hid));
+
+    // 7. Legacy wire error mapping keeps baseline-accepted top-level codes while preserving granular code in diagnostics
+    for granular in [
+        KVM_ERROR_NO_SIGNAL,
+        KVM_ERROR_CAPTURE_DEVICE_NOT_FOUND,
+        KVM_ERROR_BACKEND_UNREACHABLE,
+        KVM_ERROR_WEBRTC_SESSION_REQUIRED,
+    ] {
+        let reply = build_state_error_reply(
+            KVM_STREAM_STATE_UNAVAILABLE,
+            vec![],
+            KVM_BACKEND_V4L2_HID,
+            Some("r1"),
+            granular,
+            "detail",
+            None,
+        );
+        let top = reply["error"].as_str().unwrap();
+        assert!(
+            matches!(top, KVM_ERROR_KVM_UNAVAILABLE | KVM_ERROR_STREAMER_UNAVAILABLE),
+            "unexpected legacy wire code for {granular}: {top}"
+        );
+        assert_eq!(reply["diagnostics"]["backend"]["code"], json!(granular));
+
+        let err_reply = build_error_reply(KVM_MSG_MSD, &json!({"requestId":"r2"}), granular, "detail");
+        assert!(matches!(
+            err_reply["error"].as_str().unwrap(),
+            KVM_ERROR_KVM_UNAVAILABLE | KVM_ERROR_STREAMER_UNAVAILABLE
+        ));
+    }
+
+    // 8. Live KvmPlugin START success carries diagnostics and re-probe preserves streaming state!
+    struct DynamicDiagDriver {
+        available: Arc<std::sync::atomic::AtomicBool>,
+        mode: Arc<StdMutex<&'static str>>,
+    }
+    impl KvmDriver for DynamicDiagDriver {
+        fn driver_id(&self) -> &'static str { KVM_BACKEND_V4L2_HID }
+        fn backend_id(&self) -> String { KVM_BACKEND_V4L2_HID.to_string() }
+        fn has_explicit_configuration(&self) -> bool { true }
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            let avail = self.available.load(std::sync::atomic::Ordering::Acquire);
+            let mode = *self.mode.lock().unwrap();
+            Box::pin(async move {
+                KvmProbeResult {
+                    available: avail,
+                    backend: Some(KVM_BACKEND_V4L2_HID.to_string()),
+                    video_mjpeg: avail,
+                    video_h264: false,
+                    hid: avail,
+                    msd: false,
+                    msd_non_otg: true,
+                    atx: false,
+                    diagnostic_error: (!avail).then(|| KvmError::new(KVM_ERROR_CAPTURE_DEVICE_NOT_FOUND, "missing")),
+                    diagnostics: Some(KvmDiagnostics {
+                        hid: Some(KvmSubsystemDiagnostic {
+                            status: KVM_DIAG_STATUS_OK.to_string(),
+                            mode: Some(mode.to_string()),
+                            code: None,
+                            detail: None,
+                        }),
+                        ..Default::default()
+                    }),
+                }
+            })
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            Box::pin(async { Ok(KvmCapturedFrame { jpeg_bytes: minimal_jpeg_with_dimensions(640, 480), width: Some(640), height: Some(480) }) })
+        }
+        fn start_stream(&self, tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>, mut stop: watch::Receiver<bool>) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async move {
+                let _ = tx.send(Ok(KvmCapturedFrame { jpeg_bytes: minimal_jpeg_with_dimensions(640, 480), width: Some(640), height: Some(480) })).await;
+                let _ = stop.changed().await;
+                Ok(())
+            })
+        }
+        fn send_hid(&self, _cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> { Box::pin(async { Ok(()) }) }
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> { Box::pin(async { Err(KvmError::new(KVM_ERROR_MSD_UNAVAILABLE_NON_OTG, "no otg")) }) }
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> { Box::pin(async { Err(KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "no atx")) }) }
+    }
+
+    let avail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mode = Arc::new(StdMutex::new("hidg"));
+    let plugin = Arc::new(KvmPlugin::from_driver(Arc::new(DynamicDiagDriver {
+        available: Arc::clone(&avail),
+        mode: Arc::clone(&mode),
+    })));
+    plugin.set_probe_interval_for_test(Duration::from_millis(80));
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (_auth_tx, auth_rx) = watch::channel(true);
+    plugin.on_authenticated(out_tx.clone(), auth_rx.clone());
+    // Consume initial idle state
+    let init = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(init["state"], json!(KVM_STREAM_STATE_IDLE));
+    assert_eq!(init["diagnostics"]["hid"]["mode"], json!("hidg"));
+
+    // Late-joining START success MUST include diagnostics + backend
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-late", "requestId": "req-late", "codec": "mjpeg" }),
+        &out_tx,
+        &auth_rx,
+    );
+    let started = timeout(Duration::from_secs(2), async {
+        loop {
+            let msg = out_rx.recv().await.unwrap();
+            if msg.get("requestId") == Some(&json!("req-late")) {
+                break msg;
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(started["state"], json!(KVM_STREAM_STATE_STREAMING));
+    assert_eq!(started["backend"], json!(KVM_BACKEND_V4L2_HID));
+    assert_eq!(started["diagnostics"]["hid"]["mode"], json!("hidg"));
+
+    // Changing diagnostics during re-probe pushes update preserving state=="streaming"!
+    *mode.lock().unwrap() = "ch9329";
+    let updated = timeout(Duration::from_secs(2), async {
+        loop {
+            let msg = out_rx.recv().await.unwrap();
+            if msg.get("type") == Some(&json!(KVM_MSG_STATE))
+                && msg["diagnostics"]["hid"]["mode"] == json!("ch9329")
+            {
+                break msg;
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(updated["state"], json!(KVM_STREAM_STATE_STREAMING));
+
+    // Becoming unavailable emits unavailable with legacy-safe top-level error + granular diagnostic
+    avail.store(false, std::sync::atomic::Ordering::Release);
+    let unavail = timeout(Duration::from_secs(2), async {
+        loop {
+            let msg = out_rx.recv().await.unwrap();
+            if msg.get("type") == Some(&json!(KVM_MSG_STATE))
+                && msg["state"] == json!(KVM_STREAM_STATE_UNAVAILABLE)
+            {
+                break msg;
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(unavail["error"], json!(KVM_ERROR_KVM_UNAVAILABLE));
+    assert_eq!(unavail["diagnostics"]["backend"]["code"], json!(KVM_ERROR_CAPTURE_DEVICE_NOT_FOUND));
+
+    plugin.on_disconnected().await;
 }
 
