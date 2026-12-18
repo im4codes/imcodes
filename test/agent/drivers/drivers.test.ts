@@ -12,6 +12,7 @@ import {
   isOpenCodeCallerElevated,
   isOpenCodeCallerElevatedAsync,
   OPENCODE_PRIVILEGE_PROBE_TIMEOUT_MS,
+  quoteShellBinary,
   resolveOpenCodeCliAsync,
   resolveOpenCodeCliSync,
 } from '../../../src/agent/opencode-cli-path.js';
@@ -784,6 +785,9 @@ describe('OpenCodeDriver', () => {
   });
 
   it('falls back to bundled daemon-runtime opencode CLI (including elevated callers) while preferring PATH and home_bin', async () => {
+    const hostPlatform = process.platform;
+    const binName = hostPlatform === 'win32' ? 'opencode.exe' : 'opencode';
+    const nodeName = hostPlatform === 'win32' ? 'node.exe' : 'node';
     const root = mkdtempSync(path.join(tmpdir(), 'imcodes-opencode-bundled-'));
     try {
       const runtimeDir = path.join(root, 'daemon-runtime');
@@ -798,24 +802,24 @@ describe('OpenCodeDriver', () => {
 
       writeFileSync(path.join(currentDir, 'package', 'package.json'), '{"name":"imcodes"}\n');
       writeFileSync(path.join(currentDir, 'package', 'dist', 'src', 'index.js'), '// entry\n');
-      const bundledBin = path.join(runtimeDir, 'bin', 'opencode');
-      const currentBin = path.join(currentDir, 'bin', 'opencode');
+      const bundledBin = path.join(runtimeDir, 'bin', binName);
+      const currentBin = path.join(currentDir, 'bin', binName);
       writeFileSync(bundledBin, '#!/bin/sh\necho "BUNDLED_OC"\n', { mode: 0o755 });
       writeFileSync(currentBin, '#!/bin/sh\necho "CURRENT_OC"\n', { mode: 0o755 });
       chmodSync(bundledBin, 0o755);
       chmodSync(currentBin, 0o755);
 
-      const execPathInRuntime = path.join(runtimeDir, 'bin', 'node');
-      const execPathInCurrent = path.join(currentDir, 'bin', 'node');
+      const execPathInRuntime = path.join(runtimeDir, 'bin', nodeName);
+      const execPathInCurrent = path.join(currentDir, 'bin', nodeName);
 
-      // 1. Elevated POSIX caller skips ~/.opencode/bin but STILL resolves bundled daemon-runtime/bin/opencode
-      const homeBin = path.join(homeDir, '.opencode', 'bin', 'opencode');
+      // 1. Elevated caller skips ~/.opencode/bin but STILL resolves bundled daemon-runtime/bin/opencode
+      const homeBin = path.join(homeDir, '.opencode', 'bin', binName);
       writeFileSync(homeBin, '#!/bin/sh\necho "HOME_OC"\n', { mode: 0o755 });
       chmodSync(homeBin, 0o755);
       expect(resolveOpenCodeCliSync({
         env: { PATH: '' },
         homeDir,
-        platform: 'linux',
+        platform: hostPlatform,
         execPath: execPathInRuntime,
         isElevated: true,
       })).toEqual({
@@ -826,7 +830,7 @@ describe('OpenCodeDriver', () => {
       await expect(resolveOpenCodeCliAsync({
         env: { PATH: '' },
         homeDir,
-        platform: 'linux',
+        platform: hostPlatform,
         execPath: execPathInCurrent,
         isElevated: true,
       })).resolves.toEqual({
@@ -838,14 +842,14 @@ describe('OpenCodeDriver', () => {
       // 2. Elevated caller rejects attacker-supplied IMCODES_DAEMON_RUNTIME_DIR env override
       const attackerRuntime = path.join(root, 'attacker-runtime');
       mkdirSync(path.join(attackerRuntime, 'bin'), { recursive: true });
-      const attackerBin = path.join(attackerRuntime, 'bin', 'opencode');
+      const attackerBin = path.join(attackerRuntime, 'bin', binName);
       writeFileSync(attackerBin, '#!/bin/sh\n', { mode: 0o755 });
       chmodSync(attackerBin, 0o755);
       expect(resolveOpenCodeCliSync({
         env: { PATH: '', IMCODES_DAEMON_RUNTIME_DIR: attackerRuntime },
         homeDir,
-        platform: 'linux',
-        execPath: '/nonexistent/usr/bin/node',
+        platform: hostPlatform,
+        execPath: hostPlatform === 'win32' ? 'C:\\nonexistent\\node.exe' : '/nonexistent/usr/bin/node',
         isElevated: true,
       }).source).toBe('missing');
 
@@ -853,7 +857,7 @@ describe('OpenCodeDriver', () => {
       expect(resolveOpenCodeCliSync({
         env: { PATH: '' },
         homeDir,
-        platform: 'linux',
+        platform: hostPlatform,
         execPath: execPathInRuntime,
         isElevated: false,
       })).toEqual({
@@ -861,13 +865,13 @@ describe('OpenCodeDriver', () => {
         resolvedPath: homeBin,
         source: 'home_bin',
       });
-      const pathBin = path.join(pathDir, 'opencode');
+      const pathBin = path.join(pathDir, binName);
       writeFileSync(pathBin, '#!/bin/sh\n', { mode: 0o755 });
       chmodSync(pathBin, 0o755);
       expect(resolveOpenCodeCliSync({
         env: { PATH: pathDir },
         homeDir,
-        platform: 'linux',
+        platform: hostPlatform,
         execPath: execPathInRuntime,
         isElevated: false,
       })).toEqual({
@@ -884,10 +888,10 @@ describe('OpenCodeDriver', () => {
         const launchFromBundled = driver.buildLaunchCommand('deck_proj_w1', {
           env: { PATH: '' },
           homeDir,
-          platform: 'linux',
+          platform: hostPlatform,
           isElevated: true,
         });
-        expect(launchFromBundled).toBe(`'${bundledBin}'`);
+        expect(launchFromBundled).toBe(quoteShellBinary(bundledBin, hostPlatform));
       } finally {
         Object.defineProperty(process, 'execPath', { value: origExecPath, configurable: true });
       }
@@ -895,14 +899,14 @@ describe('OpenCodeDriver', () => {
       // 5. Non-daemon-runtime system Node (/usr/bin/node) never treats arbitrary sibling opencode as bundled_runtime
       const sysDir = path.join(root, 'usr', 'bin');
       mkdirSync(sysDir, { recursive: true });
-      const sysOpencode = path.join(sysDir, 'opencode');
+      const sysOpencode = path.join(sysDir, binName);
       writeFileSync(sysOpencode, '#!/bin/sh\n', { mode: 0o755 });
       chmodSync(sysOpencode, 0o755);
       expect(resolveOpenCodeCliSync({
         env: { PATH: '' },
         homeDir,
-        platform: 'linux',
-        execPath: path.join(sysDir, 'node'),
+        platform: hostPlatform,
+        execPath: path.join(sysDir, nodeName),
         isElevated: false,
       }).source).toBe('missing');
 
