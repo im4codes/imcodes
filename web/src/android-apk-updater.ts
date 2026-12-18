@@ -2067,27 +2067,39 @@ export async function installDownloadedAndroidApk(
   if (installInFlight) return installInFlight;
 
   const isAutomatic = options?.automatic === true;
+  const preferFallback = options?.preferFallback === true;
   const versionKey = currentVersionKey();
 
   if (isAutomatic) {
     const fgCheck = isAndroidApkAutoInstallBlockedByForeground();
     if (fgCheck.blocked) {
-      setStatus({
-        ...status,
-        state: 'downloaded',
-        autoInstallDeferredReason: 'busy',
-        error: null,
-      });
+      if (preferFallback || pendingFallbackToForeground || status.installMethod === 'action_view') {
+        pendingFallbackToForeground = true;
+        setStatus({
+          ...status,
+          state: 'downloaded',
+          installMethod: 'action_view',
+          autoInstallDeferredReason: 'foreground_required',
+          requiresUserConfirmation: true,
+          error: null,
+        });
+      } else {
+        setStatus({
+          ...status,
+          state: 'downloaded',
+          autoInstallDeferredReason: 'busy',
+          error: null,
+        });
+      }
       return 'failed';
     }
-    if (autoInstallAttemptedKeys.has(versionKey) && !options?.preferFallback) {
+    if (autoInstallAttemptedKeys.has(versionKey) && !preferFallback) {
       return 'failed';
     }
   }
 
   // Claim single-flight synchronously BEFORE any await so concurrent lifecycle handlers cannot race.
   const runGen = generation;
-  const preferFallback = options?.preferFallback === true;
   const attemptSeq = ++installAttemptSeq;
   activeInstallAttemptSeq = attemptSeq;
   activeAttemptPreferFallback = preferFallback;
@@ -2404,18 +2416,19 @@ async function executeConfirmPendingAction(options: { automatic: boolean }): Pro
     if (!isSameOpenPendingConfirmation()) return false;
     const blockedBusy = automatic && isAndroidApkAutoInstallBlockedByForeground().blocked;
     if (hostInBackground || blockedBusy) {
-      // Confirmation action expired/unavailable and now needs ACTION_VIEW fallback, but cannot launch right now:
-      // convert cleanly into a deferred ACTION_VIEW fallback state consumable on the next idle foreground resume.
+      // Confirmation action expired/unavailable and now needs foreground-only ACTION_VIEW fallback:
+      // convert cleanly into foreground_required + pendingFallbackToForeground=true so background
+      // transitions never run PackageInstaller and the next idle foreground runs preferFallback=true once.
       installLifecycleSeq += 1;
       autoInstallAttemptedKeys.add(versionKey);
       confirmedPendingActionKeys.add(sessionActionKey);
       pendingUserActionNeedsPresentation = false;
-      pendingFallbackToForeground = hostInBackground;
+      pendingFallbackToForeground = true;
       setStatus({
         ...status,
         state: 'downloaded',
         installMethod: 'action_view',
-        autoInstallDeferredReason: hostInBackground ? 'foreground_required' : 'busy',
+        autoInstallDeferredReason: 'foreground_required',
         requiresUserConfirmation: true,
         error: null,
       });
@@ -2453,7 +2466,8 @@ export async function handleAndroidApkBackgroundTransition(): Promise<void> {
     }
     if (
       status.autoInstallDeferredReason === 'manual_only' ||
-      status.autoInstallDeferredReason === 'foreground_required'
+      status.autoInstallDeferredReason === 'foreground_required' ||
+      pendingFallbackToForeground
     ) {
       return;
     }

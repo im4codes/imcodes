@@ -2855,4 +2855,134 @@ describe('android-apk-updater', () => {
     expect(await manualC).toBe(false);
     expect(getAndroidApkUpdateStatus().state).toBe('up_to_date');
   });
+
+  it('defers expired pending_user_action to foreground_required preferFallback when busy starts mid-confirm across backgrounding and foreground resume', async () => {
+    const cachedPath = '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk';
+
+    // Branch A: busy starts while confirmPendingUserAction (sessionId=502) is in-flight,
+    // rejects pending_action_unavailable, transfer finishes, host backgrounds (0 ordinary installs!),
+    // then next idle foreground resume calls preferFallback=true ONCE.
+    setAndroidBridge(true);
+    let rejectConfirmA!: (err: Error) => void;
+    const confirmMockA = vi.fn(() => new Promise<{ status: string; method?: 'package_installer' | 'action_view' }>((_resolve, reject) => {
+      rejectConfirmA = reject;
+    }));
+    const installSpyA = vi.fn(async () => ({
+      status: 'installer_launched' as const,
+      method: 'action_view' as const,
+      launched: true,
+      requiresUserAction: true,
+    }));
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'pending_user_action',
+          sessionId: 502,
+          pendingActionShown: false,
+          hasPendingConfirmationIntent: false,
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: installSpyA,
+      confirmPendingUserAction: confirmMockA,
+      addListener: async () => ({ remove: async () => {} }),
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(makeManifestPayload()), { status: 200 })));
+
+    await checkForAndroidApkUpdates({ force: true });
+    await vi.waitFor(() => expect(confirmMockA).toHaveBeenCalledTimes(1));
+
+    const releaseTransferA = acquireBackgroundTransferKeepAlive();
+    rejectConfirmA(Object.assign(new Error('No recoverable pending installation action'), { code: 'pending_action_unavailable' }));
+    await vi.waitFor(() => {
+      expect(getAndroidApkUpdateStatus().state).toBe('downloaded');
+      expect(getAndroidApkUpdateStatus().autoInstallDeferredReason).toBe('foreground_required');
+    });
+    expect(installSpyA).not.toHaveBeenCalled();
+
+    releaseTransferA();
+    await handleAndroidApkBackgroundTransition();
+    expect(installSpyA).not.toHaveBeenCalled();
+
+    await handleAndroidApkForegroundResume();
+    expect(installSpyA).toHaveBeenCalledTimes(1);
+    expect(installSpyA).toHaveBeenCalledWith(expect.objectContaining({ preferFallback: true }));
+
+    // Branch B: same mid-confirm busy -> ends transfer -> directly calls handleAndroidApkForegroundResume in foreground ->
+    // calls preferFallback=true ONCE (never drops preferFallback back to ordinary PackageInstaller).
+    resetAndroidApkUpdaterForTests();
+    setAndroidBridge(true);
+    let rejectConfirmB!: (err: Error) => void;
+    const confirmMockB = vi.fn(() => new Promise<{ status: string; method?: 'package_installer' | 'action_view' }>((_resolve, reject) => {
+      rejectConfirmB = reject;
+    }));
+    const installSpyB = vi.fn(async () => ({
+      status: 'installer_launched' as const,
+      method: 'action_view' as const,
+      launched: true,
+      requiresUserAction: true,
+    }));
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+        supportsUnpromptedUpdate: true,
+        isAutoDownloadNetworkEligible: true,
+        isMeteredConnection: false,
+        recoveredDownload: {
+          filePath: cachedPath,
+          sha256: WITH_FCM_SHA,
+          sizeBytes: 10_000,
+          version: '1.2',
+          versionCode: 3,
+          installState: 'pending_user_action',
+          sessionId: 502,
+          pendingActionShown: false,
+          hasPendingConfirmationIntent: false,
+        },
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: installSpyB,
+      confirmPendingUserAction: confirmMockB,
+      addListener: async () => ({ remove: async () => {} }),
+    });
+
+    await checkForAndroidApkUpdates({ force: true });
+    await vi.waitFor(() => expect(confirmMockB).toHaveBeenCalledTimes(1));
+
+    const releaseTransferB = acquireBackgroundTransferKeepAlive();
+    rejectConfirmB(Object.assign(new Error('No recoverable pending installation action'), { code: 'pending_action_unavailable' }));
+    await vi.waitFor(() => {
+      expect(getAndroidApkUpdateStatus().state).toBe('downloaded');
+      expect(getAndroidApkUpdateStatus().autoInstallDeferredReason).toBe('foreground_required');
+    });
+
+    // While still busy in foreground, resume must not launch yet
+    await handleAndroidApkForegroundResume();
+    expect(installSpyB).not.toHaveBeenCalled();
+
+    releaseTransferB();
+    await handleAndroidApkForegroundResume();
+    await handleAndroidApkForegroundResume();
+    expect(installSpyB).toHaveBeenCalledTimes(1);
+    expect(installSpyB).toHaveBeenCalledWith(expect.objectContaining({ preferFallback: true }));
+  });
 });
