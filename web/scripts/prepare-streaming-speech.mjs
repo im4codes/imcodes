@@ -7,7 +7,9 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const hfOrigin = (process.env.HF_ENDPOINT || 'https://huggingface.co').replace(/\/+$/, '');
+const HF_DEFAULT_ORIGIN = 'https://huggingface.co';
+const HF_MIRROR_ORIGIN = 'https://hf-mirror.com';
+const hfOrigin = (process.env.HF_ENDPOINT || HF_DEFAULT_ORIGIN).replace(/\/+$/, '');
 export const MODEL_REVISION = '9012f07ac1ce43c7e9fbd3afd8cad90fe147f88e';
 export const IOS_MODEL_REVISION = 'bc441bd1e4295c1f42d9879f056049a925b6e013';
 const modelBase = `${hfOrigin}/goodpixelltd/qwen3-asr-0.6b-int4-sherpa-onnx/resolve/${MODEL_REVISION}`;
@@ -55,8 +57,11 @@ export async function prepareSpeechAssets(root, download = fetch, assets = SPEEC
     // Per-process staging allows parallel CI platforms; only verified bytes publish.
     const pending = new URL(`${relative}.${process.pid}.part`, root);
     for (let attempt = 0; ; attempt++) {
+      const requestUrl = !process.env.HF_ENDPOINT && attempt > 0 && url.startsWith(`${HF_DEFAULT_ORIGIN}/`)
+        ? `${HF_MIRROR_ORIGIN}${url.slice(HF_DEFAULT_ORIGIN.length)}`
+        : url;
       try {
-        const response = await download(url, { signal: AbortSignal.timeout(600_000) });
+        const response = await download(requestUrl, { signal: AbortSignal.timeout(600_000) });
         if (!response.ok || !response.body) throw new Error(`Speech asset HTTP ${response.status}: ${relative}`);
         await pipeline(Readable.fromWeb(response.body), createWriteStream(pending, { flags: 'w' }));
         if (!await matchesAsset(pending, hash, size)) throw new Error(`Speech asset checksum/size mismatch: ${relative}`);

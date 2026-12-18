@@ -167,6 +167,24 @@ describe('Qwen3-ASR mobile assets', () => {
     await expect(prepareSpeechAssets(url, vi.fn(), [['models/hotwords.txt', null, digest, bytes.length]])).rejects.toThrow('Bundled speech asset');
     await expect(prepareSpeechAssets(url, async () => new Response('', { status: 503 }), [asset])).rejects.toThrow('HTTP 503');
   });
+  it('falls back to hf-mirror.com when default huggingface.co fails and HF_ENDPOINT is unset', async () => {
+    const url = await setup();
+    const seenUrls: string[] = [];
+    const fetcher = vi.fn(async (reqUrl: string) => {
+      seenUrls.push(reqUrl);
+      if (reqUrl.startsWith('https://huggingface.co/')) throw new TypeError('fetch failed');
+      return new Response(bytes);
+    });
+    const prev = process.env.HF_ENDPOINT;
+    delete process.env.HF_ENDPOINT;
+    try {
+      await prepareSpeechAssets(url, fetcher, [['ios-models/config.json', 'https://huggingface.co/repo/config.json', digest, bytes.length]]);
+    } finally {
+      if (prev !== undefined) process.env.HF_ENDPOINT = prev;
+    }
+    expect(seenUrls).toEqual(['https://huggingface.co/repo/config.json', 'https://hf-mirror.com/repo/config.json']);
+    expect(await matchesAsset(join(root, 'ios-models/config.json'), digest, bytes.length)).toBe(true);
+  });
   it('retires all obsolete transducer/punctuation assets only after the replacement verifies', async () => {
     const url = await setup(); await mkdir(join(root, 'models'));
     const obsolete = ['encoder.int8.onnx', 'decoder.onnx', 'decoder.int8.onnx', 'joiner.int8.onnx', 'punct.int8.onnx', 'tokens.txt', 'bpe.vocab'];
