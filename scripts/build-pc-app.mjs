@@ -2864,11 +2864,13 @@ export async function runBuildPcApp(opts, deps = {}) {
 
   const childEnv = buildPcAppNodeExeEnv(process.env);
   childEnv.IMCODES_PC_APP_TARGET_PLATFORM = opts.platform;
+  if (opts.platform === 'darwin') childEnv.IMCODES_PC_APP_MAC_STAGE_DIR = staged.stageDir;
   if (opts.requireSign) childEnv.IMCODES_PC_APP_REQUIRE_SIGNING = '1';
   if (opts.requireNotarize) childEnv.IMCODES_PC_APP_REQUIRE_NOTARIZE = '1';
 
   // Propagate strict signing/notary enforcement to hooks running in-process.
   process.env.IMCODES_PC_APP_TARGET_PLATFORM = opts.platform;
+  if (opts.platform === 'darwin') process.env.IMCODES_PC_APP_MAC_STAGE_DIR = staged.stageDir;
   if (opts.requireSign) process.env.IMCODES_PC_APP_REQUIRE_SIGNING = '1';
   if (opts.requireNotarize) process.env.IMCODES_PC_APP_REQUIRE_NOTARIZE = '1';
   delete process.env.IMCODES_REQUIRE_COMPUTER_USE_HELPER;

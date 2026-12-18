@@ -7,6 +7,15 @@ on:
         description: PC App V1 release version (optional; defaults to channel auto-version)
         required: false
         type: string
+      macos_runner:
+        description: macOS runner target (self-hosted prefers mini/m3; macos-26 for GitHub fallback)
+        required: false
+        default: self-hosted
+        type: choice
+        options:
+          - self-hosted
+          - mini
+          - macos-26
   workflow_run:
     workflows:
       - 'CI'
@@ -168,13 +177,13 @@ jobs:
           )
         )
       }}
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'macos-26' && 'macos-26' || (github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'mini' && fromJSON('["self-hosted","macOS","ARM64","mini"]') || fromJSON('["self-hosted","macOS","ARM64"]')) }}
     outputs:
       bundled_artifacts_sha256: ${{ steps.resolve_bundle_sha.outputs.bundled_artifacts_sha256 }}
     concurrency:
       group: "${{ github.event_name == 'workflow_run' && format('build-pc-app-macos-{0}', github.event.workflow_run.head_branch) || format('build-pc-app-macos-{0}', github.run_id) }}"
       cancel-in-progress: false
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -182,7 +191,7 @@ jobs:
       - name: Record macOS Xcode toolchain
         run: xcodebuild -version
       - name: Ensure Metal toolchain for mlx-swift shaders
-        run: xcodebuild -downloadComponent MetalToolchain || true
+        run: xcrun -sdk macosx metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain || true
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}

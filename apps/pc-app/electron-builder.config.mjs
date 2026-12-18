@@ -11,6 +11,7 @@ export const REPO_ROOT = resolve(THIS_DIR, '..', '..');
 export const PC_APP_BUNDLE_ID = 'codes.im.pc';
 export const PC_APP_PRODUCT_NAME = 'IM.codes';
 export const DEFAULT_PC_APP_UPDATE_URL = 'https://dl.im.codes/pc-app';
+export const PC_APP_AFTER_PACK_HOOK = resolve(PC_APP_DIR, 'scripts', 'after-pack.mjs');
 export const PC_APP_AFTER_SIGN_HOOK = resolve(PC_APP_DIR, 'scripts', 'after-sign.mjs');
 export const PC_APP_WIN_SIGN_HOOK = resolve(PC_APP_DIR, 'scripts', 'win-sign.mjs');
 export const PC_APP_MAC_ENTITLEMENTS = resolve(PC_APP_DIR, 'build', 'entitlements.mac.plist');
@@ -109,6 +110,7 @@ export function createPcAppElectronBuilderConfig({
   version,
   env = process.env,
   updateUrl = resolvePcAppUpdateUrl(env),
+  afterPackHook = PC_APP_AFTER_PACK_HOOK,
   afterSignHook = PC_APP_AFTER_SIGN_HOOK,
   winSignHook = PC_APP_WIN_SIGN_HOOK,
 } = {}) {
@@ -126,9 +128,17 @@ export function createPcAppElectronBuilderConfig({
     ...(shouldIncludeMlxBinary ? [PC_APP_MAC_MLX_BINARY] : []),
     ...(shouldIncludeDaemonRuntime ? [PC_APP_MAC_DAEMON_RUNTIME_NODE] : []),
   ];
-  const macX64ArchFiles = shouldIncludeDaemonRuntime
-    ? `{${PC_APP_MAC_MLX_BINARY},${PC_APP_MAC_DAEMON_RUNTIME_GLOB}}`
-    : PC_APP_MAC_MLX_BINARY;
+  const macX64ArchFiles = PC_APP_MAC_MLX_BINARY;
+  const macExtraStageResource = macArch === 'universal' && shouldIncludeDaemonRuntime
+    ? {
+      from: macStageDir,
+      to: '.',
+      filter: ['**/*', '!daemon-runtime', '!daemon-runtime/**'],
+    }
+    : {
+      from: macStageDir,
+      to: '.',
+    };
   return {
     appId: PC_APP_BUNDLE_ID,
     productName: PC_APP_PRODUCT_NAME,
@@ -153,6 +163,7 @@ export function createPcAppElectronBuilderConfig({
       'build/icon.png',
       'package.json',
     ],
+    afterPack: afterPackHook,
     afterSign: afterSignHook,
     mac: {
       icon: PC_APP_MAC_ICON,
@@ -180,10 +191,7 @@ export function createPcAppElectronBuilderConfig({
       // Never enable electron-builder's @electron/notarize or duplicate dmg notarization.
       notarize: false,
       extraResources: [
-        {
-          from: macStageDir,
-          to: '.',
-        },
+        macExtraStageResource,
         {
           from: PC_APP_MAC_LPROJ_DIR,
           to: '.',

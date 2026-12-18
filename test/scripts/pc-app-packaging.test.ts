@@ -1269,7 +1269,8 @@ Write-Output 'REMOVE_HELPER_OK'
     expect(macBuildStep?.run).toContain('--require-mlx');
     const winBuildStep = parsed.jobs['build-windows'].steps?.find((s) => s.name?.includes('Windows PC App .exe'));
     expect(winBuildStep?.env?.IMCODES_PC_APP_UPDATE_URL).toBe('${{ needs.check-shell.outputs.update_url }}');
-    expect(parsed.jobs['build-macos']['runs-on']).toBe('macos-26');
+    expect(String(parsed.jobs['build-macos']['runs-on'])).toContain('self-hosted');
+    expect(String(parsed.jobs['build-macos']['runs-on'])).toContain('macos-26');
     expect(parsed.jobs['build-macos'].steps?.some((s) => s.run?.includes('xcodebuild -version'))).toBe(true);
     expect(parsed.jobs['build-macos'].steps?.some((s) => s.run?.includes('xcodebuild -downloadComponent MetalToolchain'))).toBe(true);
     expect(parsed.jobs['build-macos']['timeout-minutes']).toBeGreaterThan(0);
@@ -3117,7 +3118,7 @@ exit 0
     expect(stdout).toContain('BUILD_PC_APP_NATIVE_IMPORT_OK');
   });
 
-  it('stages, merges (macOS universal), configures electron-builder, and smoke-verifies bundled daemon-runtime across win32, darwin, and linux', () => {
+  it('stages, merges (macOS universal), configures electron-builder, and smoke-verifies bundled daemon-runtime across win32, darwin, and linux', async () => {
     const work = makeTempDir('imcodes-pc-daemon-runtime-');
 
     const createDaemonRuntimeFixture = (dir: string, osKind: 'win32' | 'darwin' | 'linux', extraTag = '') => {
@@ -3207,8 +3208,41 @@ exit 0
       env: {},
     });
     expect(macCfg.mac.binaries).toContain(PC_APP_MAC_DAEMON_RUNTIME_NODE);
-    expect(macCfg.mac.x64ArchFiles).toContain(PC_APP_MAC_DAEMON_RUNTIME_GLOB);
+    expect(macCfg.mac.x64ArchFiles).toBe(PC_APP_MAC_MLX_BINARY);
+    expect(macCfg.mac.extraResources[0]).toMatchObject({
+      from: macStageWithRuntime,
+      to: '.',
+      filter: ['**/*', '!daemon-runtime', '!daemon-runtime/**'],
+    });
     expect(macCfg.linux.extraResources).toBeDefined();
+
+    const { default: afterPack } = await import('../../apps/pc-app/scripts/after-pack.mjs');
+    const prevMacStageDir = process.env.IMCODES_PC_APP_MAC_STAGE_DIR;
+    process.env.IMCODES_PC_APP_MAC_STAGE_DIR = macStageWithRuntime;
+    try {
+      const uniOutDir = join(work, 'after-pack-universal');
+      mkdirSync(join(uniOutDir, 'IM.codes.app', 'Contents', 'Resources'), { recursive: true });
+      await afterPack({
+        electronPlatformName: 'darwin',
+        arch: 4,
+        appOutDir: uniOutDir,
+        packager: { appInfo: { productFilename: 'IM.codes' } },
+      });
+      expect(existsSync(join(uniOutDir, 'IM.codes.app', 'Contents', 'Resources', 'daemon-runtime', 'bin', 'imcodes'))).toBe(true);
+
+      const armOutDir = join(work, 'after-pack-arm64');
+      mkdirSync(join(armOutDir, 'IM.codes.app', 'Contents', 'Resources'), { recursive: true });
+      await afterPack({
+        electronPlatformName: 'darwin',
+        arch: 3,
+        appOutDir: armOutDir,
+        packager: { appInfo: { productFilename: 'IM.codes' } },
+      });
+      expect(existsSync(join(armOutDir, 'IM.codes.app', 'Contents', 'Resources', 'daemon-runtime'))).toBe(false);
+    } finally {
+      if (prevMacStageDir === undefined) delete process.env.IMCODES_PC_APP_MAC_STAGE_DIR;
+      else process.env.IMCODES_PC_APP_MAC_STAGE_DIR = prevMacStageDir;
+    }
 
     const armDir = createDaemonRuntimeFixture(join(work, 'uni-arm64'), 'darwin', 'arm64');
     const x64Dir = createDaemonRuntimeFixture(join(work, 'uni-x64'), 'darwin', 'x64');
