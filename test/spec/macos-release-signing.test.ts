@@ -439,6 +439,41 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
     } finally {
       stderrSpy.mockRestore();
     }
+
+    // Default backoff must not silently skip waits even when PATH is empty
+    const hadOrigPath = Object.prototype.hasOwnProperty.call(process.env, 'PATH');
+    const origPath = process.env.PATH;
+    const waitSpy = vi.spyOn(Atomics, 'wait').mockImplementation(() => 'timed-out');
+    const quietStderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    process.env.PATH = '';
+    try {
+      let attempts = 0;
+      const out = runCodesignWithTimestampRetry(
+        'codesign',
+        ['--force', '--timestamp', '--sign', 'ABC', '/tmp/bin'],
+        {},
+        {
+          retryDelaysSeconds: [2],
+          run: () => {
+            attempts += 1;
+            if (attempts === 1) {
+              const err = new Error('codesign failed') as Error & { stderr?: string };
+              err.stderr = 'The timestamp service is not available.';
+              throw err;
+            }
+            return 'ok';
+          },
+        },
+      );
+      expect(out).toBe('ok');
+      expect(attempts).toBe(2);
+      expect(waitSpy).toHaveBeenCalledWith(expect.any(Int32Array), 0, 0, 2000);
+    } finally {
+      if (hadOrigPath) process.env.PATH = origPath;
+      else delete process.env.PATH;
+      waitSpy.mockRestore();
+      quietStderr.mockRestore();
+    }
   });
 
   it('fails immediately without retrying on non-TSA codesign errors', () => {

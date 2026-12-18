@@ -433,8 +433,15 @@ export function isTransientCodesignTimestampFailure(error) {
   return CODESIGN_TIMESTAMP_TRANSIENT_FAILURE.test(diagnostic);
 }
 
+const SLEEP_WAIT_ARRAY = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
 function defaultSleepSeconds(seconds) {
-  if (seconds > 0) execFileSync('sleep', [String(seconds)]);
+  if (!(seconds > 0)) return;
+  if (SLEEP_WAIT_ARRAY) {
+    Atomics.wait(SLEEP_WAIT_ARRAY, 0, 0, Math.round(seconds * 1000));
+    return;
+  }
+  execFileSync('/bin/sleep', [String(seconds)]);
 }
 
 function defaultRunCodesign(tool, args, options = {}) {

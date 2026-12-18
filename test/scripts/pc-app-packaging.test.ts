@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -61,6 +62,7 @@ import {
   buildMacosSpeechMlxHelper,
   buildPcAppNodeExeEnv,
   buildWindowsSpeechHelper,
+  DEFAULT_DARWIN_SYSTEM_PATH,
   DEFAULT_SPEECH_MLX_PKG_DIR,
   ensureWindowsStagedDaemonRuntimeSigned,
   fetchVerifiedDaemonRuntimeFromR2,
@@ -4355,7 +4357,7 @@ exit 0
     const work = mkdtempSync(join(tmpdir(), 'pc-app-codesign-shim-test-'));
     tempDirs.push(work);
 
-    // 1. Recursion guard checks and default binary contract
+    // 1. Recursion guard checks and default binary contract (including symlink/dir/realpath/wrapper aliases)
     expect(DEFAULT_MACOS_CODESIGN_BIN).toBe('/usr/bin/codesign');
     expect(resolveCodesignToolPath({})).toBe('/usr/bin/codesign');
     expect(() => resolveCodesignToolPath({ IMCODES_CODESIGN_BIN: 'codesign' })).toThrow(/recursion/i);
@@ -4365,6 +4367,21 @@ exit 0
         IMCODES_CODESIGN_SHIM_DIR: join(work, 'shim-bin'),
       }),
     ).toThrow(/recursive/i);
+
+    const shimLinkTargetDir = join(work, 'real-dir');
+    mkdirSync(shimLinkTargetDir, { recursive: true });
+    const shimDirAlias = join(work, 'alias-dir');
+    symlinkSync(shimLinkTargetDir, shimDirAlias);
+    expect(() =>
+      resolveCodesignToolPath({
+        IMCODES_CODESIGN_BIN: join(shimLinkTargetDir, 'codesign'),
+        IMCODES_CODESIGN_SHIM_DIR: shimDirAlias,
+      }),
+    ).toThrow(/recursive/i);
+
+    const directShimSymlink = join(work, 'shim-mjs-alias');
+    symlinkSync(MACOS_CODESIGN_RETRY_SHIM_SCRIPT, directShimSymlink);
+    expect(() => resolveCodesignToolPath({ IMCODES_CODESIGN_BIN: directShimSymlink })).toThrow(/recursive/i);
 
     // 2. End-to-end executable shim wrapper inside PATH handles transient TSA errors & args with spaces
     const fakeBinDir = join(work, 'fake-codesign');
@@ -4481,15 +4498,44 @@ exit 0
       expect(JSON.parse(readFileSync(statePath, 'utf8')).calls).toBe(1);
     }
 
-    // 4. Restores PATH & removes temp dir when fn throws (and preserves initially undefined PATH)
+    // 4. Restores PATH & removes temp dir when fn throws (preserves system default search path while unset PATH is overridden)
     const emptyEnv: Record<string, string | undefined> = {};
     let thrownShimDir = '';
     await expect(
       withMacosCodesignRetryShim(
         'darwin',
-        async ({ shimDir }: { shimDir: string }) => {
+        async ({ shimDir, shimPath }: { shimDir: string; shimPath: string }) => {
           thrownShimDir = shimDir;
-          expect(emptyEnv.PATH).toBe(shimDir);
+          expect(emptyEnv.PATH).toBe(`${shimDir}:${DEFAULT_DARWIN_SYSTEM_PATH}`);
+          expect(spawnSync('sleep', ['0'], { env: emptyEnv as NodeJS.ProcessEnv }).status).toBe(0);
+
+          // Realpath / symlink / wrapper-marker aliases must be rejected by resolveCodesignToolPath
+          const physicalWrapper = realpathSync(shimPath);
+          const wrapperSymlink = join(work, 'wrapper-symlink');
+          symlinkSync(physicalWrapper, wrapperSymlink);
+          expect(() =>
+            resolveCodesignToolPath({
+              IMCODES_CODESIGN_BIN: physicalWrapper,
+              IMCODES_CODESIGN_SHIM_DIR: shimDir,
+            }),
+          ).toThrow(/recursive/i);
+          expect(() =>
+            resolveCodesignToolPath({
+              IMCODES_CODESIGN_BIN: wrapperSymlink,
+              IMCODES_CODESIGN_SHIM_DIR: shimDir,
+            }),
+          ).toThrow(/recursive/i);
+          expect(() =>
+            resolveCodesignToolPath({
+              IMCODES_CODESIGN_BIN: physicalWrapper,
+            }),
+          ).toThrow(/recursive/i);
+          expect(() =>
+            resolveCodesignToolPath({
+              IMCODES_CODESIGN_BIN: wrapperSymlink,
+            }),
+          ).toThrow(/recursive/i);
+
           throw new Error('simulated electron-builder boom');
         },
         { env: emptyEnv },

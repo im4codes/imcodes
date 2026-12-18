@@ -94,6 +94,7 @@ import { parseImcodesVersion } from '../shared/imcodes-version.ts';
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, '..');
 export const MACOS_CODESIGN_RETRY_SHIM_SCRIPT = join(SCRIPT_DIR, 'macos-codesign-retry-shim.mjs');
+export const DEFAULT_DARWIN_SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
 export const DEFAULT_NODE_EXE_DIR = join(REPO_ROOT, 'dist-node-exe');
 export const DEFAULT_TMUX_DIR = join(DEFAULT_NODE_EXE_DIR, 'bundled-tmux-macos');
 export const DEFAULT_SPEECH_SWIFT_SRC = join(PC_APP_DIR, 'native', 'imcodes-speech.swift');
@@ -2875,18 +2876,23 @@ export async function withMacosCodesignRetryShim(platform, fn, deps = {}) {
   const shimScriptPath = deps.shimScriptPath ?? MACOS_CODESIGN_RETRY_SHIM_SCRIPT;
   const hadPath = Object.prototype.hasOwnProperty.call(env, 'PATH');
   const prevPath = env.PATH;
+  const fallbackBasePath =
+    typeof prevPath === 'string' && prevPath.length > 0
+      ? prevPath
+      : (deps.defaultPath ?? DEFAULT_DARWIN_SYSTEM_PATH);
 
   try {
     mkdirSync(binDir, { recursive: true });
     const wrapper = [
       '#!/bin/sh',
+      '# IMCODES_CODESIGN_RETRY_SHIM_WRAPPER',
       `export IMCODES_CODESIGN_SHIM_DIR=${quoteShellSingleArg(binDir)}`,
       `exec ${quoteShellSingleArg(nodeExecPath)} ${quoteShellSingleArg(shimScriptPath)} "$@"`,
       '',
     ].join('\n');
     writeFileSync(shimBinPath, wrapper, { mode: 0o755 });
     chmodSync(shimBinPath, 0o755);
-    env.PATH = prevPath ? `${binDir}${delimiter}${prevPath}` : binDir;
+    env.PATH = `${binDir}${delimiter}${fallbackBasePath}`;
     return await fn({ shimDir: binDir, shimPath: shimBinPath });
   } finally {
     if (hadPath) {
