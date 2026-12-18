@@ -749,7 +749,7 @@ pub fn compute_encoder_plan(
                 .map(|b| b.min(cap_bitrate))
                 .unwrap_or(2_000)
                 .clamp(KVM_LIMIT_MIN_BITRATE_KBPS, cap_bitrate),
-            threads: None,
+            threads: Some(host.cpu_cores.clamp(1, 4)),
             vaapi_device: if backend == KvmEncoderBackend::FfmpegVaapi {
                 caps.vaapi_device.clone()
             } else {
@@ -838,12 +838,32 @@ pub fn build_ffmpeg_args(plan: &EncoderPlan) -> Vec<String> {
             args.push(dev.clone());
         }
     }
+    let hw_threads = plan
+        .backend
+        .is_hardware()
+        .then_some(plan.threads)
+        .flatten()
+        .filter(|&t| t > 1);
+    if let Some(t) = hw_threads {
+        args.extend([
+            "-thread_type".to_string(),
+            "slice".to_string(),
+            "-threads".to_string(),
+            t.to_string(),
+        ]);
+    }
     args.extend([
         "-f".to_string(),
         "mpjpeg".to_string(),
         "-i".to_string(),
         "pipe:0".to_string(),
     ]);
+    if plan.backend.is_hardware() {
+        if let Some(t) = hw_threads {
+            args.extend(["-filter_threads".to_string(), t.to_string()]);
+        }
+        args.extend(["-sws_flags".to_string(), "fast_bilinear".to_string()]);
+    }
 
     // Constrain BOTH width and height simultaneously across every aspect ratio (5:4, portrait,
     // ultra-wide, or custom maxWidth/maxHeight), preserving aspect ratio without upscaling, and

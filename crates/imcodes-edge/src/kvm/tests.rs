@@ -10607,3 +10607,255 @@ async fn onekvm_v2_hid_ws_disconnect_after_auth_retry_clears_positive_health_cac
 
     srv.abort();
 }
+
+#[test]
+fn hardware_encoder_plan_and_args_use_slice_threads_and_fast_bilinear() {
+    use super::encoder::{
+        build_ffmpeg_args, compute_encoder_plan, FfmpegCapabilities, HostProfile,
+        KvmEncoderBackend, KvmVideoCodec,
+    };
+
+    let make_host = |cpu_cores: usize| HostProfile {
+        cpu_cores,
+        arch: "armv7".to_string(),
+        mem_total_mib: Some(1024),
+        mem_available_mib: Some(512),
+    };
+    let make_caps = |backend: KvmEncoderBackend| FfmpegCapabilities {
+        ffmpeg_bin: Some("/usr/bin/ffmpeg".to_string()),
+        selected_h264: Some(backend),
+        available_h264_encoders: vec![backend, KvmEncoderBackend::FfmpegLibx264],
+        vaapi_device: (backend == KvmEncoderBackend::FfmpegVaapi)
+            .then(|| "/dev/dri/renderD128".to_string()),
+    };
+
+    // 1. CPU core clamping: 0 -> 1, 1 -> 1, 4 -> 4, 8 -> 4
+    for (cores, expected) in [(0usize, 1usize), (1, 1), (4, 4), (8, 4)] {
+        let plan = compute_encoder_plan(
+            &make_host(cores),
+            &make_caps(KvmEncoderBackend::FfmpegV4l2m2m),
+            Some(KvmVideoCodec::H264),
+            15,
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(plan.threads, Some(expected), "cores={cores}");
+    }
+
+    // 2. 4-core V4L2M2M injects slice threads before pipe:0 and filter_threads + fast_bilinear before -vf
+    let v4l2_plan_4 = compute_encoder_plan(
+        &make_host(4),
+        &make_caps(KvmEncoderBackend::FfmpegV4l2m2m),
+        Some(KvmVideoCodec::H264),
+        15,
+        None,
+        None,
+        None,
+        false,
+    );
+    let v4l2_args_4 = build_ffmpeg_args(&v4l2_plan_4);
+    let pos_slice = v4l2_args_4
+        .windows(4)
+        .position(|w| w == ["-thread_type", "slice", "-threads", "4"])
+        .expect("4-core HW args must include -thread_type slice -threads 4");
+    let pos_input = v4l2_args_4
+        .windows(4)
+        .position(|w| w == ["-f", "mpjpeg", "-i", "pipe:0"])
+        .expect("must include -f mpjpeg -i pipe:0");
+    let pos_filter = v4l2_args_4
+        .windows(4)
+        .position(|w| w == ["-filter_threads", "4", "-sws_flags", "fast_bilinear"])
+        .expect("4-core HW args must include -filter_threads 4 -sws_flags fast_bilinear");
+    let pos_vf = v4l2_args_4.iter().position(|a| a == "-vf").unwrap();
+    let pos_cv = v4l2_args_4.iter().position(|a| a == "-c:v").unwrap();
+    assert!(pos_slice < pos_input, "decode slice threads must precede -f mpjpeg -i pipe:0: {v4l2_args_4:?}");
+    assert!(pos_input < pos_filter && pos_filter < pos_vf, "filter_threads + fast_bilinear must sit between input and -vf: {v4l2_args_4:?}");
+    assert!(!v4l2_args_4[pos_cv..].iter().any(|a| a == "-threads"), "must not inject encoder -threads for HW: {v4l2_args_4:?}");
+    assert!(v4l2_args_4[pos_vf + 1].ends_with(",format=nv12"));
+
+    // 3. 0-core / 1-core boundary: no -threads / -thread_type / -filter_threads, keeps -sws_flags fast_bilinear
+    for cores in [0usize, 1] {
+        let plan = compute_encoder_plan(
+            &make_host(cores),
+            &make_caps(KvmEncoderBackend::FfmpegV4l2m2m),
+            Some(KvmVideoCodec::H264),
+            15,
+            None,
+            None,
+            None,
+            false,
+        );
+        let args = build_ffmpeg_args(&plan);
+        assert!(!args.iter().any(|a| a == "-threads" || a == "-thread_type" || a == "-filter_threads"), "cores={cores} args={args:?}");
+        assert!(args.windows(2).any(|w| w == ["-sws_flags", "fast_bilinear"]), "cores={cores} args={args:?}");
+    }
+
+    // 4. VAAPI keeps -vaapi_device before decode slice threads and format=nv12,hwupload intact
+    let vaapi_plan = compute_encoder_plan(
+        &make_host(4),
+        &make_caps(KvmEncoderBackend::FfmpegVaapi),
+        Some(KvmVideoCodec::H264),
+        15,
+        None,
+        None,
+        None,
+        false,
+    );
+    let vaapi_args = build_ffmpeg_args(&vaapi_plan);
+    let vaapi_dev_pos = vaapi_args
+        .windows(2)
+        .position(|w| w == ["-vaapi_device", "/dev/dri/renderD128"])
+        .unwrap();
+    let vaapi_slice_pos = vaapi_args
+        .windows(4)
+        .position(|w| w == ["-thread_type", "slice", "-threads", "4"])
+        .unwrap();
+    let vaapi_input_pos = vaapi_args.windows(4).position(|w| w == ["-f", "mpjpeg", "-i", "pipe:0"]).unwrap();
+    let vaapi_filter_pos = vaapi_args
+        .windows(4)
+        .position(|w| w == ["-filter_threads", "4", "-sws_flags", "fast_bilinear"])
+        .unwrap();
+    let vaapi_vf_pos = vaapi_args.iter().position(|a| a == "-vf").unwrap();
+    assert!(vaapi_dev_pos < vaapi_slice_pos);
+    assert!(vaapi_slice_pos < vaapi_input_pos);
+    assert!(vaapi_input_pos < vaapi_filter_pos);
+    assert!(vaapi_filter_pos < vaapi_vf_pos);
+    assert!(vaapi_args[vaapi_vf_pos + 1].ends_with(",format=nv12,hwupload"));
+
+    // 5. Other HW backends (QSV, VideoToolbox) also get decode/filter optimizations while keeping -pix_fmt yuv420p
+    for hw_other in [KvmEncoderBackend::FfmpegQsv, KvmEncoderBackend::FfmpegVideotoolbox] {
+        let plan = compute_encoder_plan(
+            &make_host(4),
+            &make_caps(hw_other),
+            Some(KvmVideoCodec::H264),
+            15,
+            None,
+            None,
+            None,
+            false,
+        );
+        let args = build_ffmpeg_args(&plan);
+        assert!(args.windows(4).any(|w| w == ["-thread_type", "slice", "-threads", "4"]), "{hw_other:?} args={args:?}");
+        assert!(args.windows(4).any(|w| w == ["-filter_threads", "4", "-sws_flags", "fast_bilinear"]), "{hw_other:?} args={args:?}");
+        assert!(args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]), "{hw_other:?} args={args:?}");
+    }
+
+    // 6. Software encoders remain untouched (no -thread_type / -filter_threads / -sws_flags)
+    for sw in [KvmEncoderBackend::FfmpegLibx264, KvmEncoderBackend::FfmpegOpenh264] {
+        let plan = compute_encoder_plan(
+            &make_host(4),
+            &make_caps(sw),
+            Some(KvmVideoCodec::H264),
+            15,
+            None,
+            None,
+            None,
+            false,
+        );
+        let args = build_ffmpeg_args(&plan);
+        assert!(!args.iter().any(|a| a == "-thread_type" || a == "-filter_threads" || a == "-sws_flags"), "{sw:?} args={args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_ffmpeg_slice_threads_and_fast_bilinear_flush_first_frame_with_open_stdin() {
+    use super::encoder::{
+        build_ffmpeg_args, compute_encoder_plan, resolve_ffmpeg_executable, EncoderOutputEvent,
+        FfmpegCapabilities, FfmpegEncoderProcess, HostProfile, KvmEncoderBackend, KvmVideoCodec,
+    };
+
+    let Some(ffmpeg_bin) = resolve_ffmpeg_executable(None) else {
+        return;
+    };
+
+    // Generate a real 1920x1080 JPEG frame to exercise full slice MJPEG decode + fast_bilinear nv12 filter.
+    let out = std::process::Command::new(&ffmpeg_bin)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=1920x1080",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ffmpeg jpeg gen failed: {}", String::from_utf8_lossy(&out.stderr));
+    let jpeg_1080p = out.stdout;
+
+    let host_4core = HostProfile {
+        cpu_cores: 4,
+        arch: "armv7".to_string(),
+        mem_total_mib: Some(1024),
+        mem_available_mib: Some(512),
+    };
+    let hw_caps = FfmpegCapabilities {
+        ffmpeg_bin: Some(ffmpeg_bin.clone()),
+        selected_h264: Some(KvmEncoderBackend::FfmpegV4l2m2m),
+        available_h264_encoders: vec![KvmEncoderBackend::FfmpegV4l2m2m],
+        vaapi_device: None,
+    };
+    let hw_plan = compute_encoder_plan(&host_4core, &hw_caps, Some(KvmVideoCodec::H264), 15, None, None, None, false);
+    let hw_args = build_ffmpeg_args(&hw_plan);
+    let vf_idx = hw_args.iter().position(|a| a == "-vf").unwrap();
+
+    // Reuse the exact generated HW input + filter prefix through -vf (including -thread_type slice,
+    // -threads 4, -filter_threads 4, -sws_flags fast_bilinear, format=nv12), encoding with libx264
+    // so real FFmpeg runs on any host while verifying single-frame open-stdin immediate flush.
+    let mut live_args = hw_args[..=vf_idx + 1].to_vec();
+    live_args.extend([
+        "-c:v".to_string(),
+        "libx264".to_string(),
+        "-preset".to_string(),
+        "ultrafast".to_string(),
+        "-tune".to_string(),
+        "zerolatency".to_string(),
+        "-profile:v".to_string(),
+        "baseline".to_string(),
+        "-g".to_string(),
+        "30".to_string(),
+        "-keyint_min".to_string(),
+        "30".to_string(),
+        "-b:v".to_string(),
+        "2000k".to_string(),
+        "-maxrate".to_string(),
+        "2000k".to_string(),
+        "-bufsize".to_string(),
+        "4000k".to_string(),
+        "-an".to_string(),
+        "-sn".to_string(),
+        "-dn".to_string(),
+        "-flush_packets".to_string(),
+        "1".to_string(),
+        "-f".to_string(),
+        "flv".to_string(),
+        "pipe:1".to_string(),
+    ]);
+
+    let mut proc = FfmpegEncoderProcess::spawn(&ffmpeg_bin, &live_args).unwrap();
+    proc.write_jpeg(&jpeg_1080p, Some((1920, 1080)), Duration::from_secs(2))
+        .await
+        .unwrap();
+    let ev = timeout(Duration::from_secs(4), proc.out_rx.recv())
+        .await
+        .expect("single static 1080p frame with -thread_type slice must flush immediately without waiting for frame 2 or EOF")
+        .unwrap();
+    let au = match ev {
+        EncoderOutputEvent::AccessUnit { au, .. } => au,
+        other => panic!("expected first H.264 AccessUnit before EOF, got {other:?}"),
+    };
+    assert!(au.keyframe);
+    assert_eq!((au.width, au.height), (Some(1920), Some(1080)));
+    proc.shutdown().await;
+}
