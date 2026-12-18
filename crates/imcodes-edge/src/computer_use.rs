@@ -292,7 +292,7 @@ fn is_kvm_hardware_tool(tool: &str) -> bool {
 }
 
 fn is_kvm_routable_ocu_tool(tool: &str) -> bool {
-    tool == KVM_OCU_TOOL_SCREENSHOT || is_action_tool(tool)
+    tool == KVM_OCU_TOOL_SCREENSHOT || tool == "action_batch" || is_action_tool(tool)
 }
 
 fn is_action_batch_step_tool(tool: &str) -> bool {
@@ -1212,19 +1212,33 @@ impl ComputerUseManager {
         tool: &str,
         args: &Map<String, Value>,
         timeout_dur: Duration,
-        cancel_rx: watch::Receiver<u64>,
+        mut cancel_rx: watch::Receiver<u64>,
     ) -> ComputerUseResultPayload {
         let (_auth_tx, auth_rx) = watch::channel(true);
         let expected_conn_gen = self.kvm_plugin.as_ref().map(|k| k.current_conn_gen());
-        self.run_kvm_tool(
-            tool,
-            args,
-            Instant::now() + timeout_dur,
-            cancel_rx,
-            auth_rx,
-            expected_conn_gen,
-        )
-        .await
+        let deadline = Instant::now() + timeout_dur;
+        if tool == "action_batch" {
+            return match run_ocu_action_batch(
+                ActionBatchBackend::Kvm {
+                    manager: self,
+                    auth_rx,
+                    expected_conn_gen,
+                },
+                args,
+                deadline,
+                &mut cancel_rx,
+            )
+            .await
+            {
+                Ok((payload, _)) => payload,
+                Err(e) => {
+                    let timed_out = e.contains("timeout");
+                    ComputerUseResultPayload::failure(e, timed_out)
+                }
+            };
+        }
+        self.run_kvm_tool(tool, args, deadline, cancel_rx, auth_rx, expected_conn_gen)
+            .await
     }
 
     async fn run_kvm_tool(
@@ -1382,6 +1396,26 @@ impl ComputerUseManager {
                 .is_some_and(|k| k.is_kvm_enabled() || k.has_intentional_diagnostic_failure())
             && !self.has_desktop_ocu_helper().await
         {
+            if req.tool == "action_batch" {
+                return match run_ocu_action_batch(
+                    ActionBatchBackend::Kvm {
+                        manager: self,
+                        auth_rx,
+                        expected_conn_gen: expected_kvm_conn_gen,
+                    },
+                    &req.arguments,
+                    deadline,
+                    &mut cancel_rx,
+                )
+                .await
+                {
+                    Ok((payload, _)) => payload,
+                    Err(e) => {
+                        let timed_out = e.contains("timeout");
+                        ComputerUseResultPayload::failure(e, timed_out)
+                    }
+                };
+            }
             return self
                 .run_kvm_tool(
                     &req.tool,
@@ -1786,7 +1820,14 @@ impl ComputerUseManager {
 
         let client = guard.as_mut().unwrap();
         if tool == "action_batch" {
-            return match run_ocu_action_batch(client, args, deadline, &mut cancel_rx).await {
+            return match run_ocu_action_batch(
+                ActionBatchBackend::Desktop(client),
+                args,
+                deadline,
+                &mut cancel_rx,
+            )
+            .await
+            {
                 Ok((payload, client_broken)) => {
                     if client_broken {
                         if let Some(mut broken) = guard.take() {
@@ -12397,8 +12438,111 @@ fn check_foreground_guard(
     None
 }
 
+enum ActionBatchBackend<'a> {
+    Desktop(&'a mut OcuMcpClient),
+    Kvm {
+        manager: &'a ComputerUseManager,
+        auth_rx: watch::Receiver<bool>,
+        expected_conn_gen: Option<u64>,
+    },
+}
+
+impl ActionBatchBackend<'_> {
+    fn is_kvm(&self) -> bool {
+        matches!(self, Self::Kvm { .. })
+    }
+
+    fn is_kvm_authority_lost(&self) -> bool {
+        match self {
+            Self::Desktop(_) => false,
+            Self::Kvm {
+                manager,
+                auth_rx,
+                expected_conn_gen,
+            } => {
+                let Some(kvm) = manager.kvm_plugin.as_ref() else {
+                    return true;
+                };
+                !*auth_rx.borrow()
+                    || expected_conn_gen.is_some_and(|g| g != kvm.current_conn_gen())
+            }
+        }
+    }
+
+    async fn wait_authority_lost(&self) {
+        match self {
+            Self::Desktop(_) => std::future::pending::<()>().await,
+            Self::Kvm {
+                manager,
+                auth_rx,
+                expected_conn_gen,
+            } => {
+                let Some(kvm) = manager.kvm_plugin.as_ref() else {
+                    return;
+                };
+                let mut auth = auth_rx.clone();
+                let mut conn_watch = kvm.subscribe_conn_gen();
+                if !*auth.borrow()
+                    || expected_conn_gen.is_some_and(|g| g != *conn_watch.borrow())
+                {
+                    return;
+                }
+                tokio::select! {
+                    _ = async {
+                        while *auth.borrow() {
+                            if auth.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    } => {}
+                    _ = async {
+                        if let Some(expected) = *expected_conn_gen {
+                            while *conn_watch.borrow() == expected {
+                                if conn_watch.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+            }
+        }
+    }
+}
+
+enum ActionBatchWaitAbort {
+    Deadline,
+    Cancelled,
+    BackendLost(&'static str),
+}
+
+async fn sleep_for_action_batch_backend(
+    dur: Duration,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+    backend: &ActionBatchBackend<'_>,
+) -> Result<(), ActionBatchWaitAbort> {
+    if backend.is_kvm_authority_lost() {
+        return Err(ActionBatchWaitAbort::BackendLost(
+            crate::kvm::KVM_ERROR_KVM_UNAVAILABLE,
+        ));
+    }
+    tokio::select! {
+        res = sleep_with_deadline_and_cancel(dur, deadline, cancel_rx) => match res {
+            Ok(()) => Ok(()),
+            Err(BatchWaitAbort::Deadline) => Err(ActionBatchWaitAbort::Deadline),
+            Err(BatchWaitAbort::Cancelled) => Err(ActionBatchWaitAbort::Cancelled),
+        },
+        _ = backend.wait_authority_lost() => Err(ActionBatchWaitAbort::BackendLost(
+            crate::kvm::KVM_ERROR_KVM_UNAVAILABLE,
+        )),
+    }
+}
+
 async fn run_ocu_action_batch(
-    client: &mut OcuMcpClient,
+    mut backend: ActionBatchBackend<'_>,
     args: &Map<String, Value>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
@@ -12419,8 +12563,11 @@ async fn run_ocu_action_batch(
         Err(code) => return Ok((ComputerUseResultPayload::failure(code, false), false)),
     };
 
-    let need_guard =
-        stop_on_window_change || expected_app.is_some() || expected_window_title.is_some();
+    let need_guard = if backend.is_kvm() {
+        expected_app.is_some() || expected_window_title.is_some()
+    } else {
+        stop_on_window_change || expected_app.is_some() || expected_window_title.is_some()
+    };
     let need_window_title = stop_on_window_change || expected_window_title.is_some();
 
     let mut baseline: Option<ForegroundContext> = None;
@@ -12439,6 +12586,16 @@ async fn run_ocu_action_batch(
             cancelled = true;
             stopped_early = true;
             stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+            failed_step_index = Some(idx);
+            break;
+        }
+        if backend.is_kvm_authority_lost() {
+            client_broken = true;
+            stopped_early = true;
+            stop_reason = Some(format!(
+                "step_failed:{idx}:{}",
+                crate::kvm::KVM_ERROR_KVM_UNAVAILABLE
+            ));
             failed_step_index = Some(idx);
             break;
         }
@@ -12476,19 +12633,33 @@ async fn run_ocu_action_batch(
             args.get("stepDelayMs"),
         ));
         if step_delay_ms > 0 {
-            match sleep_with_deadline_and_cancel(Duration::from_millis(step_delay_ms), deadline, cancel_rx).await {
+            match sleep_for_action_batch_backend(
+                Duration::from_millis(step_delay_ms),
+                deadline,
+                cancel_rx,
+                &backend,
+            )
+            .await
+            {
                 Ok(()) => {}
-                Err(BatchWaitAbort::Deadline) => {
+                Err(ActionBatchWaitAbort::Deadline) => {
                     stopped_early = true;
                     timed_out = true;
                     stop_reason = Some("deadline_exceeded".to_string());
                     failed_step_index = Some(idx);
                     break;
                 }
-                Err(BatchWaitAbort::Cancelled) => {
+                Err(ActionBatchWaitAbort::Cancelled) => {
                     cancelled = true;
                     stopped_early = true;
                     stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                    failed_step_index = Some(idx);
+                    break;
+                }
+                Err(ActionBatchWaitAbort::BackendLost(code)) => {
+                    client_broken = true;
+                    stopped_early = true;
+                    stop_reason = Some(format!("step_failed:{idx}:{code}"));
                     failed_step_index = Some(idx);
                     break;
                 }
@@ -12502,39 +12673,51 @@ async fn run_ocu_action_batch(
         let step_target_app = optional_nonempty_str(raw_step_args, "app").or(explicit_target_app);
 
         if need_guard {
-            match probe_foreground_context(client, need_window_title, deadline, cancel_rx).await {
-                Ok(current_ctx) => {
-                    latest_ctx = current_ctx.clone();
-                    if let Some(reason) = check_foreground_guard(
-                        &current_ctx,
-                        baseline.as_ref(),
-                        stop_on_window_change,
-                        expected_app,
-                        step_target_app,
-                        expected_window_title,
-                    ) {
-                        stopped_early = true;
-                        stop_reason = Some(reason);
-                        failed_step_index = Some(idx);
-                        break;
-                    }
-                    if baseline.is_none() {
-                        baseline = Some(current_ctx);
+            match &mut backend {
+                ActionBatchBackend::Desktop(client) => {
+                    match probe_foreground_context(client, need_window_title, deadline, cancel_rx).await {
+                        Ok(current_ctx) => {
+                            latest_ctx = current_ctx.clone();
+                            if let Some(reason) = check_foreground_guard(
+                                &current_ctx,
+                                baseline.as_ref(),
+                                stop_on_window_change,
+                                expected_app,
+                                step_target_app,
+                                expected_window_title,
+                            ) {
+                                stopped_early = true;
+                                stop_reason = Some(reason);
+                                failed_step_index = Some(idx);
+                                break;
+                            }
+                            if baseline.is_none() {
+                                baseline = Some(current_ctx);
+                            }
+                        }
+                        Err((err, broken)) => {
+                            if err == "authority_revoked" {
+                                cancelled = true;
+                                client_broken |= broken;
+                                stopped_early = true;
+                                stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                                failed_step_index = Some(idx);
+                                break;
+                            }
+                            client_broken |= broken;
+                            stopped_early = true;
+                            timed_out |= err.contains("timeout") || remaining_until(deadline).is_zero();
+                            stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
                     }
                 }
-                Err((err, broken)) => {
-                    if err == "authority_revoked" {
-                        cancelled = true;
-                        client_broken |= broken;
-                        stopped_early = true;
-                        stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
-                        failed_step_index = Some(idx);
-                        break;
-                    }
-                    client_broken |= broken;
+                ActionBatchBackend::Kvm { .. } => {
+                    // Explicit expectedApp / expectedWindowTitle requires foreground UIA context,
+                    // which is unavailable on pre-UIA KVM links — fail closed.
                     stopped_early = true;
-                    timed_out |= err.contains("timeout") || remaining_until(deadline).is_zero();
-                    stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                    stop_reason = Some(format!("step_failed:{idx}:foreground_context_unavailable"));
                     failed_step_index = Some(idx);
                     break;
                 }
@@ -12551,19 +12734,33 @@ async fn run_ocu_action_batch(
                     break;
                 }
             };
-            match sleep_with_deadline_and_cancel(Duration::from_millis(ms), deadline, cancel_rx).await {
+            match sleep_for_action_batch_backend(
+                Duration::from_millis(ms),
+                deadline,
+                cancel_rx,
+                &backend,
+            )
+            .await
+            {
                 Ok(()) => {}
-                Err(BatchWaitAbort::Deadline) => {
+                Err(ActionBatchWaitAbort::Deadline) => {
                     stopped_early = true;
                     timed_out = true;
                     stop_reason = Some("deadline_exceeded".to_string());
                     failed_step_index = Some(idx);
                     break;
                 }
-                Err(BatchWaitAbort::Cancelled) => {
+                Err(ActionBatchWaitAbort::Cancelled) => {
                     cancelled = true;
                     stopped_early = true;
                     stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                    failed_step_index = Some(idx);
+                    break;
+                }
+                Err(ActionBatchWaitAbort::BackendLost(code)) => {
+                    client_broken = true;
+                    stopped_early = true;
+                    stop_reason = Some(format!("step_failed:{idx}:{code}"));
                     failed_step_index = Some(idx);
                     break;
                 }
@@ -12580,7 +12777,7 @@ async fn run_ocu_action_batch(
         }
         if step_tool == "drag" {
             if let Some(dur) = step_args.get("duration_ms") {
-                if !cfg!(windows) {
+                if !backend.is_kvm() && !cfg!(windows) {
                     stopped_early = true;
                     stop_reason = Some(format!("step_failed:{idx}:drag_duration_unsupported_platform"));
                     failed_step_index = Some(idx);
@@ -12599,192 +12796,271 @@ async fn run_ocu_action_batch(
             }
         }
 
-        let helper_tool = helper_tool_name(step_tool);
-        let forwarded = forwarded_ocu_args(step_tool, &step_args);
-        let mut retry_cancel = cancel_rx.clone();
-        let step_call_res: Result<Value, String> = tokio::select! {
-            res = async {
-                let mut res = client
-                    .request(
-                        "tools/call",
-                        json!({ "name": helper_tool, "arguments": forwarded }),
-                        deadline,
-                    )
-                    .await?;
-                if is_action_tool(step_tool) && is_no_app_state_error(&res) {
-                    if let Some(app_name) = optional_nonempty_str(&step_args, "app") {
-                        let _ = client
+        match &mut backend {
+            ActionBatchBackend::Desktop(client) => {
+                let helper_tool = helper_tool_name(step_tool);
+                let forwarded = forwarded_ocu_args(step_tool, &step_args);
+                let mut retry_cancel = cancel_rx.clone();
+                let step_call_res: Result<Value, String> = tokio::select! {
+                    res = async {
+                        let mut res = client
                             .request(
                                 "tools/call",
-                                json!({
-                                    "name": "get_app_state",
-                                    "arguments": {
-                                        "app": app_name,
-                                        "text_limit": 1_000,
-                                        "max_tree_nodes": 1_500,
-                                        "max_tree_depth": 80,
-                                    }
-                                }),
+                                json!({ "name": helper_tool, "arguments": forwarded }),
                                 deadline,
                             )
                             .await?;
-                        if need_guard {
-                            let recheck = probe_foreground_context(client, need_window_title, deadline, &mut retry_cancel)
-                                .await
-                                .map_err(|(err, _)| err)?;
-                            if let Some(reason) = check_foreground_guard(
-                                &recheck,
-                                baseline.as_ref(),
-                                stop_on_window_change,
-                                expected_app,
-                                step_target_app,
-                                expected_window_title,
-                            ) {
-                                return Err(reason);
+                        if is_action_tool(step_tool) && is_no_app_state_error(&res) {
+                            if let Some(app_name) = optional_nonempty_str(&step_args, "app") {
+                                let _ = client
+                                    .request(
+                                        "tools/call",
+                                        json!({
+                                            "name": "get_app_state",
+                                            "arguments": {
+                                                "app": app_name,
+                                                "text_limit": 1_000,
+                                                "max_tree_nodes": 1_500,
+                                                "max_tree_depth": 80,
+                                            }
+                                        }),
+                                        deadline,
+                                    )
+                                    .await?;
+                                if need_guard {
+                                    let recheck = probe_foreground_context(client, need_window_title, deadline, &mut retry_cancel)
+                                        .await
+                                        .map_err(|(err, _)| err)?;
+                                    if let Some(reason) = check_foreground_guard(
+                                        &recheck,
+                                        baseline.as_ref(),
+                                        stop_on_window_change,
+                                        expected_app,
+                                        step_target_app,
+                                        expected_window_title,
+                                    ) {
+                                        return Err(reason);
+                                    }
+                                }
+                                if remaining_until(deadline).is_zero() {
+                                    return Err("deadline_exceeded".to_string());
+                                }
+                                res = client
+                                    .request(
+                                        "tools/call",
+                                        json!({ "name": helper_tool, "arguments": forwarded_ocu_args(step_tool, &step_args) }),
+                                        deadline,
+                                    )
+                                    .await?;
                             }
                         }
-                        if remaining_until(deadline).is_zero() {
-                            return Err("deadline_exceeded".to_string());
-                        }
-                        res = client
-                            .request(
-                                "tools/call",
-                                json!({ "name": helper_tool, "arguments": forwarded_ocu_args(step_tool, &step_args) }),
-                                deadline,
-                            )
-                            .await?;
-                    }
-                }
-                Ok::<Value, String>(res)
-            } => res,
-            _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
-        };
+                        Ok::<Value, String>(res)
+                    } => res,
+                    _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
+                };
 
-        let step_res = match step_call_res {
-            Ok(v) => v,
-            Err(err) => {
-                if err == "authority_revoked" {
-                    cancelled = true;
-                    client_broken = true;
+                let step_res = match step_call_res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if err == "authority_revoked" {
+                            cancelled = true;
+                            client_broken = true;
+                            stopped_early = true;
+                            stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                        // Preserve completedSteps so callers know 0..idx succeeded before transport/step error.
+                        if !err.starts_with("window_changed")
+                            && !err.starts_with("unexpected_")
+                            && !err.starts_with("foreground_")
+                        {
+                            client_broken = true;
+                        }
+                        stopped_early = true;
+                        timed_out |= err.contains("timeout") || remaining_until(deadline).is_zero();
+                        stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                };
+
+                if step_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                    let err_detail = extract_mcp_text(&step_res);
+                    let detail = if err_detail.trim().is_empty() {
+                        "step_failed".to_string()
+                    } else {
+                        err_detail.trim().chars().take(160).collect::<String>()
+                    };
                     stopped_early = true;
-                    stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                    stop_reason = Some(format!("step_failed:{idx}:{detail}"));
                     failed_step_index = Some(idx);
                     break;
                 }
-                // Preserve completedSteps so callers know 0..idx succeeded before transport/step error.
-                if !err.starts_with("window_changed")
-                    && !err.starts_with("unexpected_")
-                    && !err.starts_with("foreground_")
-                {
-                    client_broken = true;
-                }
-                stopped_early = true;
-                timed_out |= err.contains("timeout") || remaining_until(deadline).is_zero();
-                stop_reason = Some(format!("step_failed:{idx}:{err}"));
-                failed_step_index = Some(idx);
-                break;
             }
-        };
-
-        if step_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
-            let err_detail = extract_mcp_text(&step_res);
-            let detail = if err_detail.trim().is_empty() {
-                "step_failed".to_string()
-            } else {
-                err_detail.trim().chars().take(160).collect::<String>()
-            };
-            stopped_early = true;
-            stop_reason = Some(format!("step_failed:{idx}:{detail}"));
-            failed_step_index = Some(idx);
-            break;
+            ActionBatchBackend::Kvm {
+                manager,
+                auth_rx,
+                expected_conn_gen,
+            } => {
+                let step_payload = manager
+                    .run_kvm_tool(
+                        step_tool,
+                        &step_args,
+                        deadline,
+                        cancel_rx.clone(),
+                        auth_rx.clone(),
+                        *expected_conn_gen,
+                    )
+                    .await;
+                if !step_payload.ok {
+                    let err = step_payload.error.as_deref().unwrap_or("step_failed");
+                    if err == "authority_revoked" || cancel_rx.has_changed().unwrap_or(false) {
+                        cancelled = true;
+                        client_broken = true;
+                        stopped_early = true;
+                        stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                    if err.contains(crate::kvm::KVM_ERROR_KVM_UNAVAILABLE) {
+                        client_broken = true;
+                    }
+                    stopped_early = true;
+                    timed_out |= step_payload.timed_out
+                        || err.contains("timeout")
+                        || remaining_until(deadline).is_zero();
+                    let detail: String = err.trim().chars().take(160).collect();
+                    stop_reason = Some(format!("step_failed:{idx}:{detail}"));
+                    failed_step_index = Some(idx);
+                    break;
+                }
+            }
         }
         completed_steps += 1;
     }
 
     let mut post_state_raw: Option<Value> = None;
+    let mut extra_content: Vec<Value> = Vec::new();
+    let mut state_truncated = false;
     if return_state_after != "none"
         && !cancelled
         && !client_broken
         && !timed_out
         && remaining_until(deadline) > Duration::from_millis(100)
     {
-        if (!stopped_early || latest_ctx.app.is_none())
-            && remaining_until(deadline) > Duration::from_millis(150)
-        {
-            match probe_foreground_context(client, false, deadline, cancel_rx).await {
-                Ok(post_ctx) if post_ctx.app.is_some() => {
-                    latest_ctx.app = post_ctx.app;
-                    if post_ctx.app_id.is_some() {
-                        latest_ctx.app_id = post_ctx.app_id;
-                    }
-                    if post_ctx.window_title.is_some() {
-                        latest_ctx.window_title = post_ctx.window_title;
+        match &mut backend {
+            ActionBatchBackend::Desktop(client) => {
+                if (!stopped_early || latest_ctx.app.is_none())
+                    && remaining_until(deadline) > Duration::from_millis(150)
+                {
+                    match probe_foreground_context(client, false, deadline, cancel_rx).await {
+                        Ok(post_ctx) if post_ctx.app.is_some() => {
+                            latest_ctx.app = post_ctx.app;
+                            if post_ctx.app_id.is_some() {
+                                latest_ctx.app_id = post_ctx.app_id;
+                            }
+                            if post_ctx.window_title.is_some() {
+                                latest_ctx.window_title = post_ctx.window_title;
+                            }
+                        }
+                        Err((err, broken)) => {
+                            client_broken |= broken;
+                            if err == "authority_revoked" {
+                                cancelled = true;
+                                if !stopped_early {
+                                    stop_reason = Some("authority_revoked".to_string());
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                Err((err, broken)) => {
-                    client_broken |= broken;
-                    if err == "authority_revoked" {
+                if !cancelled && !client_broken && remaining_until(deadline) > Duration::from_millis(100) {
+                    let target_app = latest_ctx.app.as_deref().or(batch_app);
+                    let state_res = tokio::select! {
+                        res = fetch_trailing_app_state(client, target_app, args, deadline) => Ok(res),
+                        _ = wait_cancel_changed(cancel_rx) => Err(()),
+                    };
+                    match state_res {
+                        Ok(Ok(raw_state)) => {
+                            if latest_ctx.window_title.is_none() || !stopped_early {
+                                let parsed_post = parse_foreground_from_app_state(&extract_mcp_text(&raw_state));
+                                if parsed_post.app.is_some() {
+                                    latest_ctx.app = parsed_post.app;
+                                }
+                                if parsed_post.window_title.is_some() {
+                                    latest_ctx.window_title = parsed_post.window_title;
+                                }
+                            }
+                            post_state_raw = Some(raw_state);
+                        }
+                        Ok(Err(_)) => {
+                            client_broken = true;
+                        }
+                        Err(()) => {
+                            cancelled = true;
+                            client_broken = true;
+                            if !stopped_early {
+                                stop_reason = Some("authority_revoked".to_string());
+                            }
+                        }
+                    }
+                }
+                if !cancelled {
+                    if let Some(raw_state) = post_state_raw {
+                        let mut norm_args = args.clone();
+                        if return_state_after == "snapshot" {
+                            norm_args.insert("includeImage".to_string(), json!(true));
+                        }
+                        norm_args.insert("includeState".to_string(), json!(true));
+                        let mut state_payload = normalize_ocu_result("get_app_state", &norm_args, &raw_state);
+                        compress_desktop_images_if_needed(&mut state_payload, &norm_args, deadline, cancel_rx).await;
+                        if cancel_rx.has_changed().unwrap_or(false) {
+                            cancelled = true;
+                            if !stopped_early {
+                                stop_reason = Some("authority_revoked".to_string());
+                            }
+                        } else if state_payload.ok {
+                            state_truncated |= state_payload.truncated;
+                            extra_content = state_payload.content;
+                        }
+                    }
+                }
+            }
+            ActionBatchBackend::Kvm {
+                manager,
+                auth_rx,
+                expected_conn_gen,
+            } => {
+                if !manager
+                    .kvm_plugin
+                    .as_ref()
+                    .is_none_or(|k| !*auth_rx.borrow() || expected_conn_gen.is_some_and(|g| g != k.current_conn_gen()))
+                {
+                    let snap_payload = manager
+                        .run_kvm_tool(
+                            KVM_OCU_TOOL_SCREENSHOT,
+                            args,
+                            deadline,
+                            cancel_rx.clone(),
+                            auth_rx.clone(),
+                            *expected_conn_gen,
+                        )
+                        .await;
+                    if snap_payload.error.as_deref() == Some("authority_revoked")
+                        || cancel_rx.has_changed().unwrap_or(false)
+                    {
                         cancelled = true;
+                        client_broken = true;
                         if !stopped_early {
                             stop_reason = Some("authority_revoked".to_string());
                         }
+                    } else if snap_payload.ok {
+                        state_truncated |= snap_payload.truncated;
+                        extra_content = snap_payload.content;
                     }
                 }
-                _ => {}
-            }
-        }
-        if !cancelled && !client_broken && remaining_until(deadline) > Duration::from_millis(100) {
-            let target_app = latest_ctx.app.as_deref().or(batch_app);
-            let state_res = tokio::select! {
-                res = fetch_trailing_app_state(client, target_app, args, deadline) => Ok(res),
-                _ = wait_cancel_changed(cancel_rx) => Err(()),
-            };
-            match state_res {
-                Ok(Ok(raw_state)) => {
-                    if latest_ctx.window_title.is_none() || !stopped_early {
-                        let parsed_post = parse_foreground_from_app_state(&extract_mcp_text(&raw_state));
-                        if parsed_post.app.is_some() {
-                            latest_ctx.app = parsed_post.app;
-                        }
-                        if parsed_post.window_title.is_some() {
-                            latest_ctx.window_title = parsed_post.window_title;
-                        }
-                    }
-                    post_state_raw = Some(raw_state);
-                }
-                Ok(Err(_)) => {
-                    client_broken = true;
-                }
-                Err(()) => {
-                    cancelled = true;
-                    client_broken = true;
-                    if !stopped_early {
-                        stop_reason = Some("authority_revoked".to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    let mut extra_content: Vec<Value> = Vec::new();
-    let mut state_truncated = false;
-    if !cancelled {
-        if let Some(raw_state) = post_state_raw {
-            let mut norm_args = args.clone();
-            if return_state_after == "snapshot" {
-                norm_args.insert("includeImage".to_string(), json!(true));
-            }
-            norm_args.insert("includeState".to_string(), json!(true));
-            let mut state_payload = normalize_ocu_result("get_app_state", &norm_args, &raw_state);
-            compress_desktop_images_if_needed(&mut state_payload, &norm_args, deadline, cancel_rx).await;
-            if cancel_rx.has_changed().unwrap_or(false) {
-                cancelled = true;
-                if !stopped_early {
-                    stop_reason = Some("authority_revoked".to_string());
-                }
-            } else if state_payload.ok {
-                state_truncated |= state_payload.truncated;
-                extra_content = state_payload.content;
             }
         }
     }
@@ -23661,5 +23937,590 @@ done
         let after_res = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
         assert_eq!(after_res["ok"], false);
         assert_eq!(after_res["error"], "browser_session_not_open");
+    }
+
+    fn minimal_test_jpeg_1280x720() -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46];
+        bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        bytes.extend_from_slice(&720u16.to_be_bytes());
+        bytes.extend_from_slice(&1280u16.to_be_bytes());
+        bytes.extend_from_slice(&[0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+        bytes.extend_from_slice(&[0xFF, 0xD9]);
+        bytes
+    }
+
+    struct MockBatchKvmDriver {
+        hid_ops: Arc<std::sync::Mutex<Vec<String>>>,
+        snap_calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail_on_hid_call: Arc<std::sync::atomic::AtomicUsize>,
+        oversized_snapshot: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl MockBatchKvmDriver {
+        fn new() -> Self {
+            Self {
+                hid_ops: Arc::new(std::sync::Mutex::new(Vec::new())),
+                snap_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail_on_hid_call: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                oversized_snapshot: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+    }
+
+    impl crate::kvm::driver::KvmDriver for MockBatchKvmDriver {
+        fn driver_id(&self) -> &'static str {
+            "mock_batch_kvm"
+        }
+        fn backend_id(&self) -> String {
+            "mock_kvm".to_string()
+        }
+        fn has_explicit_configuration(&self) -> bool {
+            true
+        }
+        fn probe(&self) -> futures_util::future::BoxFuture<'_, crate::kvm::driver::KvmProbeResult> {
+            Box::pin(async {
+                crate::kvm::driver::KvmProbeResult {
+                    available: true,
+                    backend: Some("mock_kvm".to_string()),
+                    video_mjpeg: true,
+                    hid: true,
+                    ..Default::default()
+                }
+            })
+        }
+        fn snapshot(
+            &self,
+        ) -> futures_util::future::BoxFuture<
+            '_,
+            Result<crate::kvm::driver::KvmCapturedFrame, crate::kvm::KvmError>,
+        > {
+            let snaps = Arc::clone(&self.snap_calls);
+            let oversized = Arc::clone(&self.oversized_snapshot);
+            Box::pin(async move {
+                snaps.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let jpeg_bytes = if oversized.load(std::sync::atomic::Ordering::Acquire) {
+                    let mut big = minimal_test_jpeg_1280x720();
+                    big.resize(COMPUTER_USE_MAX_IMAGE_BASE64_BYTES + 1024, 0xAB);
+                    big
+                } else {
+                    minimal_test_jpeg_1280x720()
+                };
+                Ok(crate::kvm::driver::KvmCapturedFrame {
+                    jpeg_bytes,
+                    width: Some(1280),
+                    height: Some(720),
+                })
+            })
+        }
+        fn start_stream(
+            &self,
+            _frame_tx: mpsc::Sender<
+                Result<crate::kvm::driver::KvmCapturedFrame, crate::kvm::KvmError>,
+            >,
+            _stop_rx: watch::Receiver<bool>,
+        ) -> futures_util::future::BoxFuture<'_, Result<(), crate::kvm::KvmError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn send_hid(
+            &self,
+            cmd: crate::kvm::driver::KvmHidCommand,
+        ) -> futures_util::future::BoxFuture<'_, Result<(), crate::kvm::KvmError>> {
+            let ops = Arc::clone(&self.hid_ops);
+            let fail_on = Arc::clone(&self.fail_on_hid_call);
+            Box::pin(async move {
+                let n = {
+                    let mut guard = ops.lock().unwrap();
+                    guard.push(format!("{cmd:?}"));
+                    guard.len()
+                };
+                let target = fail_on.load(std::sync::atomic::Ordering::Acquire);
+                if target > 0 && n == target {
+                    return Err(crate::kvm::KvmError::new(
+                        crate::kvm::KVM_ERROR_HID_UNAVAILABLE,
+                        "injected_hid_failure",
+                    ));
+                }
+                Ok(())
+            })
+        }
+        fn msd(
+            &self,
+            _req: crate::kvm::driver::KvmMsdRequest,
+        ) -> futures_util::future::BoxFuture<'_, Result<Value, crate::kvm::KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn atx(
+            &self,
+            _action: String,
+        ) -> futures_util::future::BoxFuture<'_, Result<Value, crate::kvm::KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    #[tokio::test]
+    async fn kvm_action_batch_executes_mixed_hid_sleep_delays_and_trailing_state_modes() {
+        use std::sync::atomic::Ordering;
+
+        assert!(is_kvm_routable_ocu_tool("action_batch"));
+
+        let driver = Arc::new(MockBatchKvmDriver::new());
+        let plugin = Arc::new(crate::kvm::KvmPlugin::from_driver(Arc::clone(&driver) as Arc<dyn crate::kvm::driver::KvmDriver>));
+        let mut mgr_inner = ComputerUseManager::new().with_kvm_plugin(Arc::clone(&plugin));
+        mgr_inner.test_force_missing_desktop_ocu = true;
+        let mgr = Arc::new(mgr_inner);
+
+        let (_ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+        let (auth_tx, auth_rx) = watch::channel(true);
+        plugin.on_authenticated(_ws_tx, auth_rx.clone());
+        let _idle = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv()).await.unwrap().unwrap();
+        let _keep_auth = auth_tx;
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        // 1. Mixed HID + sleep + drag (duration_ms) + stepDelayMs + delayBeforeMs with returnStateAfter="none"
+        //    and omitted stopOnWindowChange (defaults to true, must succeed on pre-UIA KVM).
+        let t0 = Instant::now();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_kvm_ab_none",
+                "tool": "action_batch",
+                "arguments": {
+                    "returnStateAfter": "none",
+                    "stepDelayMs": 10,
+                    "steps": [
+                        { "tool": "click", "arguments": { "x": 100, "y": 200 } },
+                        { "tool": "sleep", "arguments": { "ms": 30 } },
+                        { "tool": "drag", "delayBeforeMs": 10, "arguments": { "startX": 10, "startY": 10, "endX": 50, "endY": 50, "duration_ms": 500 } },
+                        { "tool": "type_text", "arguments": { "text": "hi" } },
+                        { "tool": "press_key", "arguments": { "key": "Enter" } }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_none = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(res_none["ok"], true, "{res_none}");
+        assert!(elapsed >= Duration::from_millis(45), "expected sleep+delays >= 45ms, got {elapsed:?}");
+        let summary_none: Value = serde_json::from_str(res_none["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary_none["ok"], true);
+        assert_eq!(summary_none["completedSteps"], 5);
+        assert_eq!(summary_none["totalSteps"], 5);
+        assert!(!res_none["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
+        let snaps_after_first = driver.snap_calls.load(Ordering::Acquire);
+        assert!(snaps_after_first <= 1, "at most 1 lazy frame_dims snapshot, got {snaps_after_first}");
+        // Run a second returnStateAfter="none" batch: cached dims mean 0 extra snapshots and 0 images.
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_kvm_ab_none_cached",
+                "tool": "action_batch",
+                "arguments": {
+                    "returnStateAfter": "none",
+                    "steps": [{ "tool": "click", "arguments": { "x": 120, "y": 220 } }]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_none_2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_none_2["ok"], true, "{res_none_2}");
+        assert!(!res_none_2["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
+        assert_eq!(driver.snap_calls.load(Ordering::Acquire), snaps_after_first);
+        let recorded = driver.hid_ops.lock().unwrap().clone();
+        assert!(recorded.iter().any(|op| op.contains("MouseMoveAbs")), "{recorded:?}");
+        assert!(recorded.iter().any(|op| op.contains("TypeText { text: \"hi\" }")), "{recorded:?}");
+        assert!(recorded.iter().any(|op| op.contains("Key { key: \"Enter\"")), "{recorded:?}");
+
+        // 2. returnStateAfter="snapshot" and default ("app_state") attach trailing compressed KVM screenshot.
+        for (idx, extra_arg) in [
+            json!({ "returnStateAfter": "snapshot" }),
+            json!({}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut batch_args = extra_arg;
+            batch_args.as_object_mut().unwrap().insert(
+                "steps".to_string(),
+                json!([
+                    { "tool": "move", "arguments": { "x": 300, "y": 400 } },
+                    { "tool": "click", "arguments": { "x": 300, "y": 400 } }
+                ]),
+            );
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": format!("corr_kvm_ab_snap_{idx}"),
+                    "tool": "action_batch",
+                    "arguments": batch_args,
+                    "timeoutMs": 5000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let res_snap = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(res_snap["ok"], true, "{res_snap}");
+            let items = res_snap["content"].as_array().unwrap();
+            assert!(items.iter().any(|c| c["type"] == "image" && c["mimeType"] == "image/jpeg"), "{res_snap}");
+        }
+        assert_eq!(driver.snap_calls.load(Ordering::Acquire), snaps_after_first + 2);
+
+        // 3. Oversized trailing snapshot must fail compression limit safely without breaking completed batch.
+        driver.oversized_snapshot.store(true, Ordering::Release);
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_kvm_ab_oversized_snap",
+                "tool": "action_batch",
+                "arguments": {
+                    "returnStateAfter": "snapshot",
+                    "steps": [{ "tool": "click", "arguments": { "x": 50, "y": 50 } }]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_over = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_over["ok"], true, "oversized trailing snapshot must not fail completed batch: {res_over}");
+        assert!(!res_over["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
+        driver.oversized_snapshot.store(false, Ordering::Release);
+
+        plugin.on_disconnected().await;
+    }
+
+    #[tokio::test]
+    async fn kvm_action_batch_fail_closed_guards_deadline_cancel_auth_and_coexistence() {
+        use std::sync::atomic::Ordering;
+
+        let driver = Arc::new(MockBatchKvmDriver::new());
+        let plugin = Arc::new(crate::kvm::KvmPlugin::from_driver(Arc::clone(&driver) as Arc<dyn crate::kvm::driver::KvmDriver>));
+        let mut mgr_inner = ComputerUseManager::new().with_kvm_plugin(Arc::clone(&plugin));
+        mgr_inner.test_force_missing_desktop_ocu = true;
+        let mgr = Arc::new(mgr_inner);
+
+        let (_ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+        let (auth_tx, auth_rx) = watch::channel(true);
+        plugin.on_authenticated(_ws_tx, auth_rx.clone());
+        let _idle = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv()).await.unwrap().unwrap();
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        // 1. Explicit expectedApp / expectedWindowTitle fails closed on pre-UIA KVM without running steps.
+        for (tag, guard_field, guard_val) in [
+            ("app", "expectedApp", "Safari"),
+            ("title", "expectedWindowTitle", "Inbox"),
+        ] {
+            let hid_before = driver.hid_ops.lock().unwrap().len();
+            let snap_before = driver.snap_calls.load(Ordering::Acquire);
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": format!("corr_kvm_guard_{tag}"),
+                    "tool": "action_batch",
+                    "arguments": {
+                        guard_field: guard_val,
+                        "returnStateAfter": "none",
+                        "steps": [{ "tool": "click", "arguments": { "x": 10, "y": 10 } }]
+                    },
+                    "timeoutMs": 3000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let res = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(res["ok"], false, "{res}");
+            assert_eq!(res["error"], "step_failed:0:foreground_context_unavailable", "{res}");
+            assert_eq!(driver.hid_ops.lock().unwrap().len(), hid_before);
+            assert_eq!(driver.snap_calls.load(Ordering::Acquire), snap_before);
+        }
+
+        // 2. Failing HID step stops batch early and records failedStepIndex & completedSteps.
+        let hid_before = driver.hid_ops.lock().unwrap().len();
+        driver.fail_on_hid_call.store(hid_before + 3, Ordering::Release); // fail on step 1 (after step 0 move+press+release -> step 1 key)
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_kvm_step_fail",
+                "tool": "action_batch",
+                "arguments": {
+                    "returnStateAfter": "none",
+                    "steps": [
+                        { "tool": "press_key", "arguments": { "key": "a" } },
+                        { "tool": "press_key", "arguments": { "key": "b" } },
+                        { "tool": "press_key", "arguments": { "key": "c" } }
+                    ]
+                },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_fail = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_fail["ok"], false, "{res_fail}");
+        let err_str = res_fail["error"].as_str().unwrap();
+        assert!(err_str.starts_with("step_failed:1:hid_unavailable"), "{res_fail}");
+        let summary_fail: Value = serde_json::from_str(res_fail["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary_fail["completedSteps"], 1);
+        assert_eq!(summary_fail["failedStepIndex"], 1);
+        driver.fail_on_hid_call.store(0, Ordering::Release);
+
+        // 3. Deadline timeout during sleep aborts with deadline_exceeded and skips trailing snapshot.
+        let snap_before_to = driver.snap_calls.load(Ordering::Acquire);
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_kvm_deadline",
+                "tool": "action_batch",
+                "arguments": {
+                    "returnStateAfter": "snapshot",
+                    "steps": [
+                        { "tool": "press_key", "arguments": { "key": "x" } },
+                        { "tool": "sleep", "arguments": { "ms": 2000 } }
+                    ]
+                },
+                "timeoutMs": 1000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_to = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_to["ok"], false, "{res_to}");
+        assert_eq!(res_to["timedOut"], true, "{res_to}");
+        assert_eq!(res_to["error"], "deadline_exceeded", "{res_to}");
+        assert_eq!(driver.snap_calls.load(Ordering::Acquire), snap_before_to);
+
+        // 4. Mid-delay/sleep cancellation via cancel_tx returns authority_revoked immediately without step 2 or snapshot.
+        let snap_before_cancel = driver.snap_calls.load(Ordering::Acquire);
+        let mgr_c = Arc::clone(&mgr);
+        let tx_c = out_tx.clone();
+        let auth_c = auth_rx.clone();
+        let t_cancel = Instant::now();
+        let h_cancel = tokio::spawn(async move {
+            mgr_c
+                .dispatch(
+                    json!({
+                        "type": "computer.use",
+                        "correlationId": "corr_kvm_cancel",
+                        "tool": "action_batch",
+                        "arguments": {
+                            "returnStateAfter": "snapshot",
+                            "steps": [
+                                { "tool": "press_key", "arguments": { "key": "y" } },
+                                { "tool": "sleep", "arguments": { "ms": 2000 } },
+                                { "tool": "press_key", "arguments": { "key": "z" } }
+                            ]
+                        },
+                        "timeoutMs": 5000
+                    }),
+                    tx_c,
+                    auth_c,
+                )
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let next_gen = mgr.cancel_tx.borrow().wrapping_add(1);
+        let _ = mgr.cancel_tx.send(next_gen);
+        h_cancel.await.unwrap();
+        let res_cancel = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert!(t_cancel.elapsed() < Duration::from_millis(1_000));
+        assert_eq!(res_cancel["ok"], false, "{res_cancel}");
+        assert_eq!(res_cancel["error"], "step_failed:1:authority_revoked", "{res_cancel}");
+        assert_eq!(driver.snap_calls.load(Ordering::Acquire), snap_before_cancel);
+
+        // 5. Concurrent conn_gen change mid-sleep (via on_disconnected) aborts immediately with kvm_unavailable.
+        let snap_before_conngen = driver.snap_calls.load(Ordering::Acquire);
+        let hid_before_conngen = driver.hid_ops.lock().unwrap().len();
+        let mgr_cg = Arc::clone(&mgr);
+        let tx_cg = out_tx.clone();
+        let auth_cg = auth_rx.clone();
+        let t_cg = Instant::now();
+        let h_cg = tokio::spawn(async move {
+            mgr_cg
+                .dispatch(
+                    json!({
+                        "type": "computer.use",
+                        "correlationId": "corr_kvm_conngen_drop",
+                        "tool": "action_batch",
+                        "arguments": {
+                            "returnStateAfter": "snapshot",
+                            "steps": [
+                                { "tool": "press_key", "arguments": { "key": "k" } },
+                                { "tool": "sleep", "arguments": { "ms": 2000 } },
+                                { "tool": "press_key", "arguments": { "key": "m" } }
+                            ]
+                        },
+                        "timeoutMs": 5000
+                    }),
+                    tx_cg,
+                    auth_cg,
+                )
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        plugin.on_disconnected().await;
+        h_cg.await.unwrap();
+        let res_cg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert!(t_cg.elapsed() < Duration::from_millis(1_000));
+        assert_eq!(res_cg["ok"], false, "{res_cg}");
+        assert_eq!(res_cg["error"], "step_failed:1:kvm_unavailable", "{res_cg}");
+        assert_eq!(driver.snap_calls.load(Ordering::Acquire), snap_before_conngen);
+        assert!(
+            !driver.hid_ops.lock().unwrap()[hid_before_conngen..]
+                .iter()
+                .any(|op| op.contains("Key { key: \"m\"")),
+            "step 2 must not execute after conn_gen drop"
+        );
+
+        // 6. Concurrent auth_rx drop mid-sleep aborts execute() immediately with kvm_unavailable.
+        let (_ws_tx2, mut ws_rx2) = mpsc::unbounded_channel();
+        plugin.on_authenticated(_ws_tx2, auth_rx.clone());
+        let _idle2 = tokio::time::timeout(Duration::from_secs(2), ws_rx2.recv()).await.unwrap().unwrap();
+        let snap_before_auth = driver.snap_calls.load(Ordering::Acquire);
+        let hid_before_auth = driver.hid_ops.lock().unwrap().len();
+        let req_auth = validate_computer_use_frame(&json!({
+            "type": "computer.use",
+            "correlationId": "corr_kvm_auth_drop",
+            "tool": "action_batch",
+            "arguments": {
+                "returnStateAfter": "snapshot",
+                "steps": [
+                    { "tool": "press_key", "arguments": { "key": "q" } },
+                    { "tool": "sleep", "arguments": { "ms": 2000 } },
+                    { "tool": "press_key", "arguments": { "key": "r" } }
+                ]
+            },
+            "timeoutMs": 5000
+        }))
+        .unwrap();
+        let mgr_a = Arc::clone(&mgr);
+        let cancel_a = mgr.cancel_tx.subscribe();
+        let auth_a = auth_rx.clone();
+        let conn_gen_a = Some(plugin.current_conn_gen());
+        let t_auth = Instant::now();
+        let h_auth = tokio::spawn(async move {
+            mgr_a
+                .execute(
+                    req_auth,
+                    Instant::now() + Duration::from_secs(5),
+                    cancel_a,
+                    auth_a,
+                    conn_gen_a,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = auth_tx.send(false);
+        let res_auth = tokio::time::timeout(Duration::from_secs(2), h_auth).await.unwrap().unwrap();
+        assert!(t_auth.elapsed() < Duration::from_millis(1_000));
+        assert!(!res_auth.ok);
+        assert_eq!(res_auth.error.as_deref(), Some("step_failed:1:kvm_unavailable"));
+        assert_eq!(driver.snap_calls.load(Ordering::Acquire), snap_before_auth);
+        assert!(
+            !driver.hid_ops.lock().unwrap()[hid_before_auth..]
+                .iter()
+                .any(|op| op.contains("Key { key: \"r\"")),
+            "step 2 must not execute after auth_rx drop"
+        );
+
+        plugin.on_disconnected().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn desktop_helper_coexistence_routes_action_batch_to_desktop_instead_of_kvm() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("imcodes_ocu_coexist_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("desktop.log");
+        let stub = dir.join("fake-ocu.sh");
+        let script = format!(
+            r#"#!/bin/sh
+LOG="{log}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"fake-ocu","version":"1.0"}}}}}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      tool=$(printf '%s' "$line" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+      printf '%s\n' "$tool" >> "$LOG"
+      if [ "$tool" = "list_apps" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Notes\\"}}"}}]}}}}\n' "$id"
+      elif [ "$tool" = "get_app_state" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"App: Notes\\nWindow: Notes"}}]}}}}\n' "$id"
+      else
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"ok"}}]}}}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#,
+            log = log_file.display()
+        );
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prev = std::env::var_os("IMCODES_COMPUTER_USE_EXE");
+        std::env::set_var("IMCODES_COMPUTER_USE_EXE", &stub);
+
+        let driver = Arc::new(MockBatchKvmDriver::new());
+        let plugin = Arc::new(crate::kvm::KvmPlugin::from_driver(Arc::clone(&driver) as Arc<dyn crate::kvm::driver::KvmDriver>));
+        let mut mgr_inner = ComputerUseManager::new().with_kvm_plugin(Arc::clone(&plugin));
+        mgr_inner.test_allow_headless_linux_ocu = true;
+        let mgr = Arc::new(mgr_inner);
+
+        let (_ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        plugin.on_authenticated(_ws_tx, auth_rx.clone());
+        let _idle = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv()).await.unwrap().unwrap();
+
+        let hid_before = driver.hid_ops.lock().unwrap().len();
+        let snap_before = driver.snap_calls.load(Ordering::Acquire);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_coexist_ab",
+                "tool": "action_batch",
+                "arguments": {
+                    "returnStateAfter": "none",
+                    "steps": [{ "tool": "click", "arguments": { "x": 10, "y": 10 } }]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx,
+            auth_rx,
+        )
+        .await;
+        let res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(driver.hid_ops.lock().unwrap().len(), hid_before);
+        assert_eq!(driver.snap_calls.load(Ordering::Acquire), snap_before);
+        let desktop_log = std::fs::read_to_string(&log_file).unwrap();
+        assert!(desktop_log.contains("click"), "expected desktop helper to receive click: {desktop_log}");
+
+        if let Some(p) = prev {
+            std::env::set_var("IMCODES_COMPUTER_USE_EXE", p);
+        } else {
+            std::env::remove_var("IMCODES_COMPUTER_USE_EXE");
+        }
+        plugin.on_disconnected().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
