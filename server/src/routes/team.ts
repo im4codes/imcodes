@@ -6,7 +6,10 @@ import type { Database } from '../db/client.js';
 import { randomHex } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
 import { mutateAndRevalidateMachineGroupAccess } from '../ws/machine-group-revalidation.js';
-import { pauseRevokedSharedCronJobs } from '../security/server-share-boundary.js';
+import {
+  acquireMachineGroupShareBoundaryLockTx,
+  pauseRevokedSharedCronJobs,
+} from '../security/server-share-boundary.js';
 import {
   assertEnterpriseSchemaGuardInTx,
   getLoadedEnterpriseServerPlugin,
@@ -251,6 +254,8 @@ teamRoutes.post('/join/:token', requireAuth(), async (c) => {
     | { kind: 'ok'; team_id: string; role: string };
   try {
     invite = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      // Serialize team membership additions against account-wide supervision default writes via epoch lock.
+      await acquireMachineGroupShareBoundaryLockTx(tx, 'update');
       const dispatch = await runTeamPluginInTx(tx, {
         teamId: null,
         inviteToken: token,
@@ -323,6 +328,8 @@ teamRoutes.post('/:id/join', requireAuth(), async (c) => {
     | { kind: 'ok'; role: string };
   try {
     invite = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      // Serialize team membership additions against account-wide supervision default writes via epoch lock.
+      await acquireMachineGroupShareBoundaryLockTx(tx, 'update');
       const dispatch = await runTeamPluginInTx(tx, {
         teamId,
         inviteToken: body.token,
@@ -533,6 +540,8 @@ teamRoutes.post('/:id/member', requireAuth(), async (c) => {
     | { kind: 'ok'; created: boolean; member: { user_id: string; username: string | null; display_name: string | null; role: string } };
   try {
     txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      // Serialize team membership additions against account-wide supervision default writes via epoch lock.
+      await acquireMachineGroupShareBoundaryLockTx(tx, 'update');
       await assertEnterpriseSchemaGuardInTx(tx, getLoadedEnterpriseServerPlugin());
       // Only a manager of THIS team may add to it. Checked before the lookup so a
       // non-manager cannot use this route to probe which usernames exist.

@@ -13,7 +13,11 @@ import {
 } from '../enterprise-host.js';
 import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import { alignedSessionIssuedAt, evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
-import { listServerPrivateDeviceBlocksForUser, pauseRevokedSharedCronJobs } from '../security/server-share-boundary.js';
+import {
+  acquireServerShareBoundaryLockTx,
+  listServerPrivateDeviceBlocksForUser,
+  pauseRevokedSharedCronJobs,
+} from '../security/server-share-boundary.js';
 import { getDbSessionsByServer, getSubSessionsByServer } from '../db/queries.js';
 import { sanitizeServerRemarkForRead } from '../../../shared/server-remark.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
@@ -580,6 +584,8 @@ tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
     | { kind: 'target_unavailable' };
   try {
     txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      // Serialize direct share creation/upsert with account-wide supervision default writes for this server.
+      await acquireServerShareBoundaryLockTx(tx, serverId);
       const authz = await authorizeTabShareGrantInTx(tx, {
         actorUserId: userId,
         serverId,

@@ -1,6 +1,7 @@
 import type { Database } from './client.js';
 import { assertEnterpriseSchemaGuardInTx, getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { isActorAndServerOwnerActive } from '../security/user-status.js';
+import { acquireServerShareBoundaryLockTx } from '../security/server-share-boundary.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
   buildShareAuditIdempotencyKey,
@@ -174,6 +175,7 @@ export async function createOrUpdateShare(
     now: number;
   },
 ): Promise<ShareMutationRow> {
+  await acquireServerShareBoundaryLockTx(db, params.target.serverId);
   await validateShareExecGrant(db, params.target, params.role, params.execGranted);
   const { table } = tableForTarget(params.target);
   const targetColumn = params.target.kind === 'main' ? 'session_name' : 'sub_session_id';
@@ -274,6 +276,9 @@ export async function updateShare(
   if (!identity) return null;
   const { table } = tableForTarget(identity.target);
   return db.transaction(async (tx) => {
+    // Acquire per-server share-boundary lock before row locks to match canonical lock order
+    // and serialize share renewals/escalations against account-wide supervision writes.
+    await acquireServerShareBoundaryLockTx(tx, params.serverId);
     const current = await tx.queryOne<DbShareMutationRow>(
       `SELECT ${mutationProjection(identity.target)} FROM ${table} WHERE id = $1 AND server_id = $2 FOR UPDATE`,
       [params.shareId, params.serverId],

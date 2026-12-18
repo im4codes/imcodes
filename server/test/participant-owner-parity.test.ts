@@ -52,6 +52,8 @@ vi.mock('../src/db/tab-sharing.js', async () => {
 });
 
 vi.mock('../src/security/server-share-boundary.js', () => ({
+  acquireMachineGroupShareBoundaryLockTx: vi.fn(async () => {}),
+  acquireServerShareBoundaryLockTx: vi.fn(async () => {}),
   isSharedOrContributedServer: (...args: unknown[]) => mockIsSharedOrContributedServer(...args as []),
   isWholeServerShareUser: vi.fn(async () => true),
   pauseRevokedSharedCronJobs: vi.fn(async () => {}),

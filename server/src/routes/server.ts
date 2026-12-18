@@ -41,6 +41,8 @@ import {
 } from '../../../shared/cli-control.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
 import {
+  acquireMachineGroupShareBoundaryLockTx,
+  acquireServerShareBoundaryLockTx,
   canManageOwnPrivateDevicePolicy,
   getServerPrivateDeviceBlock,
   hasActivePersonalShareGrants,
@@ -1796,6 +1798,12 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
   const defaults = normalizeSupervisorDefaultConfig(parsed);
   const overrideKey = supervisorServerOverridePrefKey(serverId);
   const committed = await withOwnerSupervisionPrefsTransaction(c.env.DB, authed.auth.userId, async (tx) => {
+    // Acquire shared-boundary locks BEFORE reading share eligibility or preferences so
+    // concurrent desk-binding/team-member commits (epoch) and direct share grants/renewals
+    // (per-server advisory lock) strictly serialize with this transaction's Read Committed snapshot.
+    // Lock order: supervision-defaults advisory -> machine_group_invalidation_epoch (FOR SHARE) -> server-share-boundary advisory.
+    await acquireMachineGroupShareBoundaryLockTx(tx, 'share');
+    await acquireServerShareBoundaryLockTx(tx, serverId);
     const isSharedHost = await isSharedOrContributedServer(tx, serverId);
     const canWriteAccount = !isSharedHost && !isParticipant;
     const accountUpdateFailureReason = isParticipant

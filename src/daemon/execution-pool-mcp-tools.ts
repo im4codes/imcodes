@@ -496,10 +496,16 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     const meta = deps.getDefaultsMeta?.(caller) ?? null;
     const writableScope = turnAccess.kind === 'participant'
       ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
-      : (meta?.writableScope ?? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT);
-    const getNotice = (turnAccess.kind === 'participant' || writableScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE)
+      : (meta?.writableScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+        ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+        : SUPERVISION_DEFAULTS_SCOPE.DEVICE);
+    const getNotice = turnAccess.kind === 'participant'
       ? deviceOnlyGetNotice(turnAccess.kind)
-      : undefined;
+      : (meta?.writableScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
+        ? deviceOnlyGetNotice('owner')
+        : (meta?.writableScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+          ? undefined
+          : 'Server write scope is unconfirmed; execution_pool_get conservatively reports writableScope="device" until metadata refreshes from the server.'));
     return poolOutput(defaults, context.probe, context.knowledge, {
       ...(meta?.scope ? { scope: meta.scope } : {}),
       ...(meta?.deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: meta.deviceOverrideEnabled } : {}),
@@ -586,9 +592,14 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       ?? (hasPoolOrPolicyChange && savedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
         ? true
         : undefined);
+    const confirmedWritableScope = writeResult !== null
+      ? writeResult.writableScope
+      : (resultMeta?.writableScope ?? preMeta?.writableScope);
     const writableScope = turnAccess.kind === 'participant'
       ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
-      : (resultMeta?.writableScope ?? preMeta?.writableScope ?? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT);
+      : (confirmedWritableScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+        ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+        : SUPERVISION_DEFAULTS_SCOPE.DEVICE);
     const downgradedFromAccount = Boolean(
       participantDowngradedFromAccount
       || writeResult?.accountUpdateFailed

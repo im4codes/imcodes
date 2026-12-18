@@ -1325,6 +1325,80 @@ describe('execution pool MCP tools', () => {
     expect(fallbackSet).not.toHaveBeenCalled();
   });
 
+  it('conservatively reports writableScope="device" when server metadata omits writableScope or is cleared by push', async () => {
+    try {
+      __resetSupervisorDefaultsCacheForTests();
+      const baseAccount = defaults();
+      vi.spyOn(bindFlow, 'loadCredentials').mockResolvedValue({
+        workerUrl: 'http://127.0.0.1:9',
+        serverId: 's-old-meta',
+        token: 'tok-test',
+      } as any);
+      // Old server returns valid defaults on GET without writableScope/supportedScopes capability fields.
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+        defaults: baseAccount,
+        revision: 1,
+      })));
+      await refreshSupervisorDefaultsCache();
+      expect(getCachedSupervisorDefaultsMeta()).toBeNull();
+
+      const handlers = createExecutionPoolMcpToolHandlers(caller, {
+        getDefaults: () => getCachedSupervisorDefaults() ?? baseAccount,
+        getDefaultsMeta: () => getCachedSupervisorDefaultsMeta(),
+        setDefaultsWithResult: async (_caller, mutate) => {
+          const updated = mutate(baseAccount);
+          return {
+            defaults: updated,
+            effectiveDefaults: updated,
+            scope: 'device',
+            savedScope: 'device',
+            deviceOverrideEnabled: true,
+          };
+        },
+        isProjectBrain: () => true,
+        resolveTurnAccess: async () => ({ kind: 'owner' }),
+      });
+
+      await expect(handlers.execution_pool_get()).resolves.toMatchObject({
+        status: 'ok',
+        writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+        notice: expect.stringContaining('unconfirmed'),
+      });
+      await expect(handlers.execution_pool_set({ concurrencyCap: 4 })).resolves.toMatchObject({
+        status: 'ok',
+        concurrencyCap: 4,
+        writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      });
+
+      // Even if preMeta previously said 'account', a write response omitting writableScope stays conservative ('device').
+      const stalePreMetaHandlers = createExecutionPoolMcpToolHandlers(caller, {
+        getDefaults: () => baseAccount,
+        getDefaultsMeta: () => ({ scope: 'account', deviceOverrideEnabled: false, writableScope: 'account' }),
+        setDefaultsWithResult: async (_caller, mutate) => {
+          const updated = mutate(baseAccount);
+          return {
+            defaults: updated,
+            effectiveDefaults: updated,
+            scope: 'account',
+            savedScope: 'account',
+            deviceOverrideEnabled: false,
+          };
+        },
+        isProjectBrain: () => true,
+        resolveTurnAccess: async () => ({ kind: 'owner' }),
+      });
+      await expect(stalePreMetaHandlers.execution_pool_set({ concurrencyCap: 5, scope: 'account' })).resolves.toMatchObject({
+        status: 'ok',
+        concurrencyCap: 5,
+        writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      });
+    } finally {
+      __resetSupervisorDefaultsCacheForTests();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
   it('passes execution_pool_set auditSource with caller sessionName and projectName through setDefaultsWithResult', async () => {
     let saved = defaults();
     const setDefaultsWithResult = vi.fn(async (_caller, mutate) => {

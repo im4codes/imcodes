@@ -45,6 +45,7 @@ import {
   parseImcodesVersion,
 } from '../../../shared/imcodes-version.js';
 import { supportsControlledNodeWorkerRefresh } from '../../../shared/controlled-node-worker-refresh.js';
+import { acquireMachineGroupShareBoundaryLockTx } from '../security/server-share-boundary.js';
 import {
   assertEnterpriseSchemaGuardInTx,
   getLoadedEnterpriseServerPlugin,
@@ -746,6 +747,8 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
   const plugin = getLoadedEnterpriseServerPlugin();
   try {
     await mutateAndRevalidateMachineGroupAccess(c.env.DB, { serverId }, async (tx) => {
+      // Ensure epoch row lock is acquired even when running without the distributed invalidation runtime.
+      await acquireMachineGroupShareBoundaryLockTx(tx, 'update');
       await assertEnterpriseSchemaGuardInTx(tx, plugin);
 
       // Only the machine's own owner may file it, and only while it is live.

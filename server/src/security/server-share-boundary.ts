@@ -66,6 +66,54 @@ export async function hasActivePersonalShareGrants(
 }
 
 /**
+ * Coordinate share-boundary readers and machine-group/team-membership writers on the
+ * singleton `machine_group_invalidation_epoch` row lock so shared/contributed state
+ * transitions cannot commit concurrently with an account-wide supervision write.
+ *
+ * Canonical lock order:
+ *   supervision-defaults advisory lock -> machine_group_invalidation_epoch -> server-share-boundary advisory lock -> row locks.
+ */
+export async function acquireMachineGroupShareBoundaryLockTx(
+  tx: Database,
+  mode: 'share' | 'update',
+): Promise<void> {
+  if (
+    typeof (tx as { queryOne?: unknown })?.queryOne !== 'function'
+    || typeof (tx as { query?: unknown })?.query !== 'function'
+  ) {
+    return;
+  }
+  const epochReg = await tx.queryOne<{ rel?: string | null }>(
+    "SELECT to_regclass('machine_group_invalidation_epoch') AS rel",
+  );
+  if (!epochReg || !('rel' in epochReg) || epochReg.rel !== null) {
+    const clause = mode === 'update' ? 'FOR UPDATE' : 'FOR SHARE';
+    await tx.query(`SELECT revision FROM machine_group_invalidation_epoch WHERE singleton = TRUE ${clause}`);
+  }
+}
+
+/**
+ * Serialize per-server direct share grants/renewals (`server_shares`, `session_shares`,
+ * `sub_session_shares`) against account-wide supervision default writes on the same server.
+ *
+ * Must be acquired AFTER `machine_group_invalidation_epoch` (when both are taken) and
+ * BEFORE any `servers` / `*_shares` / `user_preferences` writes.
+ */
+export async function acquireServerShareBoundaryLockTx(
+  tx: Database,
+  serverId: string,
+): Promise<void> {
+  const trimmed = serverId.trim();
+  if (!trimmed || typeof (tx as { queryOne?: unknown })?.queryOne !== 'function') {
+    return;
+  }
+  await tx.queryOne(
+    'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+    [JSON.stringify(['server-share-boundary', trimmed])],
+  );
+}
+
+/**
  * Determine whether `serverId` is currently exposed to any user other than its owner:
  * active server/session/sub-session shares or membership in a machine group containing non-owner users.
  * Returns `false` safely when given a minimal unit-test mock DB without `query`.
