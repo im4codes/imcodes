@@ -1334,7 +1334,7 @@ fn parse_and_extract_macos_component_set_staged(
         return Err("macos_dest_dir_symlink_refused".to_string());
     }
     let stage_guard = StagingDirGuard::new(dest_dir.to_path_buf());
-    set_unix_mode_if_non_symlink(dest_dir, 0o755);
+    set_unix_dir_mode_if_non_symlink(dest_dir, 0o755);
 
     let mut offset = manifest_end;
     for (comp, ident) in ordered {
@@ -1393,7 +1393,7 @@ pub fn parse_and_extract_macos_component_set(
     Ok((manifest, set_sha))
 }
 
-fn set_unix_mode_if_non_symlink(path: &Path, mode: u32) {
+fn set_unix_mode_with_kind(path: &Path, mode: u32, require_dir: bool) {
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -1402,12 +1402,11 @@ fn set_unix_mode_if_non_symlink(path: &Path, mode: u32) {
         let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
             return;
         };
-        let raw_fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if require_dir {
+            flags |= libc::O_DIRECTORY;
+        }
+        let raw_fd = unsafe { libc::open(c_path.as_ptr(), flags) };
         if raw_fd < 0 {
             return;
         }
@@ -1416,8 +1415,12 @@ fn set_unix_mode_if_non_symlink(path: &Path, mode: u32) {
         if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
             return;
         }
-        let kind = st.st_mode as u32 & libc::S_IFMT as u32;
-        if kind != libc::S_IFREG as u32 && kind != libc::S_IFDIR as u32 {
+        let expected_kind = if require_dir {
+            libc::S_IFDIR as u32
+        } else {
+            libc::S_IFREG as u32
+        };
+        if (st.st_mode as u32 & libc::S_IFMT as u32) != expected_kind {
             return;
         }
         if (st.st_mode as u32 & 0o7777) != mode {
@@ -1426,8 +1429,16 @@ fn set_unix_mode_if_non_symlink(path: &Path, mode: u32) {
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, mode);
+        let _ = (path, mode, require_dir);
     }
+}
+
+fn set_unix_dir_mode_if_non_symlink(path: &Path, mode: u32) {
+    set_unix_mode_with_kind(path, mode, true);
+}
+
+fn set_unix_file_mode_if_non_symlink(path: &Path, mode: u32) {
+    set_unix_mode_with_kind(path, mode, false);
 }
 
 #[cfg(unix)]
@@ -1504,7 +1515,7 @@ fn open_dir_fd_at(
     let c_rel = CString::new(rel.as_bytes()).map_err(|_| {
         std::io::Error::from_raw_os_error(libc::EINVAL)
     })?;
-    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC;
     if nofollow {
         flags |= libc::O_NOFOLLOW;
     }
@@ -1686,22 +1697,18 @@ fn ensure_macos_store_permissions(
     let _ = state_dir;
 
     if let Some(sidecar_root) = store_root.parent() {
-        set_unix_mode_if_non_symlink(sidecar_root, 0o755);
+        set_unix_dir_mode_if_non_symlink(sidecar_root, 0o755);
     }
-    set_unix_mode_if_non_symlink(store_root, 0o755);
-    set_unix_mode_if_non_symlink(releases_dir, 0o755);
+    set_unix_dir_mode_if_non_symlink(store_root, 0o755);
+    set_unix_dir_mode_if_non_symlink(releases_dir, 0o755);
     if let Some(rel_dir) = release_dir {
-        set_unix_mode_if_non_symlink(rel_dir, 0o755);
+        set_unix_dir_mode_if_non_symlink(rel_dir, 0o755);
         let manifest = rel_dir.join(REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME);
-        if manifest.is_file() {
-            set_unix_mode_if_non_symlink(&manifest, 0o644);
-        }
+        set_unix_file_mode_if_non_symlink(&manifest, 0o644);
     }
     for selector_name in ["current", "last-known-good"] {
         let sel_path = store_root.join(selector_name);
-        if sel_path.is_file() {
-            set_unix_mode_if_non_symlink(&sel_path, 0o644);
-        }
+        set_unix_file_mode_if_non_symlink(&sel_path, 0o644);
     }
 }
 
@@ -6866,9 +6873,46 @@ mod tests {
         let symlink_selector = root.join("selector_link");
         atomic_write_bytes(&secret_target, b"secret", false).unwrap();
         symlink(&secret_target, &symlink_selector).unwrap();
-        set_unix_mode_if_non_symlink(&symlink_selector, 0o644);
+        set_unix_file_mode_if_non_symlink(&symlink_selector, 0o644);
         assert_eq!(
             fs::metadata(&secret_target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // FIFOs passed as directory or regular-file targets must return immediately without blocking and keep their mode.
+        let fifo_root = root.join("fifo_case");
+        fs::create_dir_all(&fifo_root).unwrap();
+        fs::set_permissions(&fifo_root, fs::Permissions::from_mode(0o755)).unwrap();
+        let fifo_dir = fifo_root.join("fifo_dir");
+        let fifo_file = fifo_root.join("fifo_file");
+        let c_fifo_dir = std::ffi::CString::new(fifo_dir.as_os_str().as_encoded_bytes()).unwrap();
+        let c_fifo_file = std::ffi::CString::new(fifo_file.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo_dir.as_ptr(), 0o600) }, 0);
+        assert_eq!(unsafe { libc::mkfifo(c_fifo_file.as_ptr(), 0o600) }, 0);
+        fs::set_permissions(&fifo_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&fifo_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_root_bg = fifo_root.clone();
+        let fifo_dir_bg = fifo_dir.clone();
+        let fifo_file_bg = fifo_file.clone();
+        let bg = std::thread::spawn(move || {
+            set_unix_dir_mode_if_non_symlink(&fifo_dir_bg, 0o755);
+            set_unix_file_mode_if_non_symlink(&fifo_file_bg, 0o644);
+            ensure_macos_store_permissions(&fifo_root_bg, &fifo_dir_bg, &fifo_dir_bg, Some(&fifo_dir_bg));
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "FIFO permission check blocked past timeout"
+        );
+        bg.join().unwrap();
+        assert_eq!(
+            fs::metadata(&fifo_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&fifo_file).unwrap().permissions().mode() & 0o777,
             0o600
         );
 
