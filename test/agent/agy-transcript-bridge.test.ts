@@ -1,27 +1,58 @@
 import {afterEach,describe,expect,it,vi} from 'vitest';
-import {mkdtemp,mkdir,writeFile,appendFile,rename,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import path from 'node:path';
+import {EventEmitter} from 'node:events';
+import {statSync} from 'node:fs';
+import {mkdtemp,mkdir,writeFile,appendFile,rename,rm,truncate} from 'node:fs/promises';import {tmpdir} from 'node:os';import path from 'node:path';
 const streamGate=vi.hoisted(()=>({pauseNext:false,entered:false,release:undefined as undefined|(()=>void),reads:0}));
 const watchGate=vi.hoisted(()=>({
   dropDirectoryEvents:false,
+  emulateHealthyWatcherOnHostEnospc:false,
+  forceWatchError:undefined as string|undefined,
   fileWatchCount:0,
   fileWatcherCloses:0,
   dirWatchCount:0,
   dirWatcherCloses:0,
+  watchFileCount:0,
+  unwatchFileCount:0,
+  activeWatchFilePaths:new Set<string>(),
+  lastFileWatcher:undefined as EventEmitter|undefined,
+  lastDirWatcher:undefined as EventEmitter|undefined,
   lastFileWatchOpts:undefined as unknown,
 }));
 vi.mock('node:fs',async original=>{
   const actual=await original<typeof import('node:fs')>();
+  const makeWatchError=(code:string,target:string)=>{
+    const err=new Error(`${code}: simulated watch failure, watch '${target}'`) as NodeJS.ErrnoException;
+    err.code=code;
+    return err;
+  };
+  const createStatBackedWatcher=(target:string,isDir:boolean,listener?:(eventType:'rename'|'change',file:string)=>void)=>{
+    const emitter=new EventEmitter() as ReturnType<typeof actual.watch>;
+    const watchCb=(curr:any,prev:any)=>{
+      if(curr.ctimeMs===prev.ctimeMs&&curr.mtimeMs===prev.mtimeMs&&curr.size===prev.size&&curr.ino===prev.ino&&curr.nlink===prev.nlink)return;
+      const eventType: 'rename'|'change'=(!isDir&&(curr.ino!==prev.ino||curr.nlink!==prev.nlink))?'rename':'change';
+      listener?.(eventType,path.basename(target));
+    };
+    actual.watchFile(target,{persistent:false,interval:25},watchCb);
+    emitter.close=()=>{actual.unwatchFile(target,watchCb);};
+    emitter.ref=()=>emitter;
+    emitter.unref=()=>emitter;
+    return emitter;
+  };
   return {
     ...actual,
     watch:((filename:Parameters<typeof actual.watch>[0],options?:any,listener?:any)=>{
       const cb=typeof options==='function'?options:listener;
       const opts=typeof options==='function'?undefined:options;
-      const isTranscriptFile=String(filename).endsWith('transcript_full.jsonl');
+      const target=String(filename);
+      const isTranscriptFile=target.endsWith('transcript_full.jsonl');
       if(isTranscriptFile){
         watchGate.fileWatchCount++;
         watchGate.lastFileWatchOpts=opts;
       }else{
         watchGate.dirWatchCount++;
+      }
+      if(watchGate.forceWatchError){
+        throw makeWatchError(watchGate.forceWatchError,target);
       }
       const wrapped=cb
         ?(eventType:'rename'|'change',changedFile:string|Buffer|null)=>{
@@ -29,9 +60,20 @@ vi.mock('node:fs',async original=>{
             (cb as any)(eventType,changedFile);
           }
         :undefined;
-      const watcher=opts!==undefined
-        ?actual.watch(filename,opts,wrapped as any)
-        :actual.watch(filename,wrapped as any);
+      let watcher:ReturnType<typeof actual.watch>;
+      try{
+        watcher=opts!==undefined
+          ?actual.watch(filename,opts,wrapped as any)
+          :actual.watch(filename,wrapped as any);
+      }catch(err:any){
+        if(watchGate.emulateHealthyWatcherOnHostEnospc&&(err?.code==='ENOSPC'||err?.code==='EMFILE')){
+          watcher=createStatBackedWatcher(target,!isTranscriptFile,wrapped as any);
+        }else{
+          throw err;
+        }
+      }
+      if(isTranscriptFile)watchGate.lastFileWatcher=watcher;
+      else watchGate.lastDirWatcher=watcher;
       const origClose=watcher.close.bind(watcher);
       let closed=false;
       watcher.close=()=>{
@@ -44,6 +86,16 @@ vi.mock('node:fs',async original=>{
       };
       return watcher;
     }) as typeof actual.watch,
+    watchFile:((filename:Parameters<typeof actual.watchFile>[0],options?:any,listener?:any)=>{
+      watchGate.watchFileCount++;
+      watchGate.activeWatchFilePaths.add(String(filename));
+      return actual.watchFile(filename,options,listener);
+    }) as typeof actual.watchFile,
+    unwatchFile:((filename:Parameters<typeof actual.unwatchFile>[0],listener?:any)=>{
+      watchGate.unwatchFileCount++;
+      watchGate.activeWatchFilePaths.delete(String(filename));
+      return actual.unwatchFile(filename,listener);
+    }) as typeof actual.unwatchFile,
     createReadStream:(...args:Parameters<typeof actual.createReadStream>)=>{
       const stream=actual.createReadStream(...args);
       streamGate.reads++;
@@ -59,7 +111,20 @@ vi.mock('node:fs',async original=>{
 });
 import {AgyTranscriptBridge,agyTranscriptFile} from '../../src/agent/agy-transcript-bridge.js';
 const roots:string[]=[],bridges:AgyTranscriptBridge[]=[];
-afterEach(async()=>{watchGate.dropDirectoryEvents=false;streamGate.pauseNext=false;streamGate.entered=false;streamGate.release?.();streamGate.release=undefined;for(const b of bridges.splice(0))b.close();for(const p of roots.splice(0))await rm(p,{recursive:true,force:true});});
+afterEach(async()=>{
+  watchGate.dropDirectoryEvents=false;
+  watchGate.emulateHealthyWatcherOnHostEnospc=false;
+  watchGate.forceWatchError=undefined;
+  watchGate.lastFileWatcher=undefined;
+  watchGate.lastDirWatcher=undefined;
+  watchGate.activeWatchFilePaths.clear();
+  streamGate.pauseNext=false;
+  streamGate.entered=false;
+  streamGate.release?.();
+  streamGate.release=undefined;
+  for(const b of bridges.splice(0))b.close();
+  for(const p of roots.splice(0))await rm(p,{recursive:true,force:true});
+});
 const row=(step_index:number,content='reply',status='DONE')=>JSON.stringify({step_index,type:'PLANNER_RESPONSE',status,content})+'\n';
 const waitOpts={timeout:5000,interval:50};
 describe('AG native transcript event bridge',()=>{
@@ -118,6 +183,7 @@ describe('AG native transcript event bridge',()=>{
    expect(cb.mock.calls.map(([r])=>r.step_index)).toEqual([1,2]);
  });
  it('delivers consecutive appends, file rotation, close and resume via non-recursive file watcher when directory FSEvents are silent',async()=>{
+   watchGate.emulateHealthyWatcherOnHostEnospc=true;
    const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-native-'));roots.push(home);
    const file=agyTranscriptFile(home,'fsevents-silent')!;
    const baseFileWatches=watchGate.fileWatchCount;
@@ -231,6 +297,228 @@ describe('AG native transcript event bridge',()=>{
      [7,'GENERIC','ERROR'],
      [8,'GENERIC','DONE'],
    ]);
+ });
+
+ it('falls back to fs.watchFile on ENOSPC/EMFILE and watcher errors, recovers when fs.watch succeeds, and unwatchFiles cleanly on recovery and close',async()=>{
+   const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-watch-fallback-'));roots.push(home);
+   const file=agyTranscriptFile(home,'enospc-fallback')!;
+
+   // 1. Forced ENOSPC before dir/file exist must arm watchFile fallback (works identically on healthy & ENOSPC hosts).
+   watchGate.forceWatchError='ENOSPC';
+   const baseWatchFile=watchGate.watchFileCount;
+   const baseUnwatchFile=watchGate.unwatchFileCount;
+   const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+   await b.start(false);
+   expect(watchGate.watchFileCount-baseWatchFile).toBe(1);
+   expect(watchGate.activeWatchFilePaths.has(file)).toBe(true);
+
+   // Directory/file creation, appends, and rotation must all deliver via watchFile fallback.
+   await mkdir(path.dirname(file),{recursive:true});
+   await writeFile(file,row(0,'created-under-enospc'));
+   await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(1),waitOpts);
+   await appendFile(file,row(1,'appended-under-enospc'));
+   await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(2),waitOpts);
+   await rename(file,file+'.old');
+   await writeFile(file,row(0,'created-under-enospc')+row(2,'rotated-under-enospc'));
+   await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(3),waitOpts);
+   expect(cb.mock.calls.map(([r])=>r.content)).toEqual([
+     'created-under-enospc',
+     'appended-under-enospc',
+     'rotated-under-enospc',
+   ]);
+
+   // 2. When fs.watch recovers on subsequent flush, unwatchFile must detach the fallback listener (no polling while healthy).
+   watchGate.forceWatchError=undefined;
+   watchGate.emulateHealthyWatcherOnHostEnospc=true;
+   await b.flush();
+   expect(watchGate.unwatchFileCount).toBeGreaterThan(baseUnwatchFile);
+   expect(watchGate.activeWatchFilePaths.has(file)).toBe(false);
+
+   // 3. While fs.watch is healthy, starting a new bridge must NOT activate watchFile.
+   const file2=agyTranscriptFile(home,'healthy-then-error')!;
+   await mkdir(path.dirname(file2),{recursive:true});
+   await writeFile(file2,row(0,'baseline'));
+   const healthyBaseWatchFile=watchGate.watchFileCount;
+   const cb2=vi.fn(),b2=new AgyTranscriptBridge(file2,cb2);bridges.push(b2);
+   await b2.start(false);
+   expect(watchGate.watchFileCount).toBe(healthyBaseWatchFile);
+
+   // Emit watcher error on both dir & file watchers under subsequent EMFILE: must fall back to watchFile cleanly.
+   watchGate.forceWatchError='EMFILE';
+   watchGate.lastDirWatcher?.emit('error',new Error('dir watcher error'));
+   watchGate.lastFileWatcher?.emit('error',new Error('file watcher error'));
+   await vi.waitFor(()=>expect(watchGate.watchFileCount).toBeGreaterThan(healthyBaseWatchFile),waitOpts);
+   await appendFile(file2,row(1,'after-watcher-error'));
+   await vi.waitFor(()=>expect(cb2).toHaveBeenCalledTimes(1),waitOpts);
+   expect(cb2.mock.calls[0][0].content).toBe('after-watcher-error');
+
+   // 4. close() must always detach watchFile cleanly; resume() under ENOSPC re-arms and close() detaches again.
+   b2.close();
+   expect(watchGate.activeWatchFilePaths.has(file2)).toBe(false);
+   await appendFile(file2,row(2,'while-closed'));
+   await new Promise(r=>setTimeout(r,220));
+   expect(cb2).toHaveBeenCalledTimes(1);
+
+   await b2.resume();
+   expect(cb2).toHaveBeenCalledTimes(2);
+   expect(watchGate.activeWatchFilePaths.has(file2)).toBe(true);
+   b2.close();
+   expect(watchGate.activeWatchFilePaths.has(file2)).toBe(false);
+ });
+
+ it('rewinds trailing RUNNING rows for same-inode in-place terminal overwrites (larger and smaller) across PLANNER_RESPONSE and GENERIC without spinning',async()=>{
+   const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-inplace-'));roots.push(home);
+   const file=agyTranscriptFile(home,'inplace-rewrite')!;await mkdir(path.dirname(file),{recursive:true});
+
+   const initLine=JSON.stringify({step_index:10,type:'USER_INPUT',status:'DONE',source:'USER_EXPLICIT',content:'hello'})+'\n';
+   const runningPlanner=JSON.stringify({step_index:11,type:'PLANNER_RESPONSE',status:'RUNNING',content:'partial'})+'\n';
+   await writeFile(file,initLine+runningPlanner);
+   const origIno=statSync(file).ino;
+
+   const events:Array<{row:any;incarnation?:string}>=[];
+   const b=new AgyTranscriptBridge(file,(r,cursor)=>events.push({row:r,incarnation:cursor?.incarnation}));
+   bridges.push(b);
+   await b.start(true);
+   expect(events.map(e=>[e.row.step_index,e.row.status])).toEqual([[10,'DONE']]);
+
+   // Repeated flushes while trailing row remains RUNNING must not emit or spin.
+   const readsBeforeNoop=streamGate.reads;
+   await b.flush();
+   expect(events).toHaveLength(1);
+   expect(streamGate.reads-readsBeforeNoop).toBe(1);
+
+   // In-place overwrite on same inode with LARGER content (size > previous offset).
+   const doneLargerPlanner=JSON.stringify({step_index:11,type:'PLANNER_RESPONSE',status:'DONE',content:'partial -> complete much longer final answer'})+'\n';
+   await writeFile(file,initLine+doneLargerPlanner);
+   expect(statSync(file).ino).toBe(origIno);
+   await b.flush();
+   expect(events.map(e=>[e.row.step_index,e.row.status,e.row.content])).toEqual([
+     [10,'DONE','hello'],
+     [11,'DONE','partial -> complete much longer final answer'],
+   ]);
+   expect(events[1].incarnation?.endsWith(':0')).toBe(true);
+
+   // Trailing GENERIC ask_question RUNNING -> same-inode SMALLER CANCELED overwrite (no truncationEpoch bump).
+   const baseContent=initLine+doneLargerPlanner;
+   const runningAsk=JSON.stringify({step_index:12,type:'GENERIC',status:'RUNNING',content:'awaiting user choice'})+'\n';
+   await writeFile(file,baseContent+runningAsk);
+   await b.flush();
+   expect(events).toHaveLength(2);
+
+   const canceledAsk=JSON.stringify({step_index:12,type:'GENERIC',status:'CANCELED',content:'cancelled'})+'\n';
+   await truncate(file,Buffer.byteLength(baseContent+canceledAsk,'utf8'));
+   await writeFile(file,baseContent+canceledAsk);
+   expect(statSync(file).ino).toBe(origIno);
+   await b.flush();
+   expect(events[2]).toMatchObject({
+     row:{step_index:12,type:'GENERIC',status:'CANCELED',content:'cancelled'},
+   });
+   expect(events[2].incarnation?.endsWith(':0')).toBe(true);
+
+   // Trailing GENERIC background-task RUNNING emitted once, not duplicated on noop flush, then updated in-place to DONE.
+   const afterCancel=baseContent+canceledAsk;
+   const runningBg=JSON.stringify({step_index:13,type:'GENERIC',status:'RUNNING',content:'Tool is running as a background task with task id: bg-1'})+'\n';
+   await writeFile(file,afterCancel+runningBg);
+   await b.flush();
+   expect(events[3]).toMatchObject({row:{step_index:13,type:'GENERIC',status:'RUNNING'}});
+   await b.flush();
+   expect(events).toHaveLength(4);
+
+   const doneBg=JSON.stringify({step_index:13,type:'GENERIC',status:'DONE',content:'Tool finished cleanly with full summary'})+'\n';
+   await writeFile(file,afterCancel+doneBg);
+   await b.flush();
+   expect(events[4]).toMatchObject({row:{step_index:13,type:'GENERIC',status:'DONE',content:'Tool finished cleanly with full summary'}});
+
+   // Superseded in-flight GENERIC rows (background task and ordinary pending GENERIC/ask_question)
+   // followed by a committed USER_INPUT DONE must still deliver their terminal transitions once across
+   // equal-size, larger-size, smaller-size same-inode overwrites and inode rotation without spinning.
+   const afterBg=afterCancel+doneBg;
+   const supersededBgRunning=JSON.stringify({step_index:14,type:'GENERIC',status:'RUNNING',content:'Tool is running as a background task with task id: bg-14'})+'\n';
+   const supersededAskRunning=JSON.stringify({step_index:15,type:'GENERIC',status:'RUNNING',content:'awaiting choice...'})+'\n';
+   const committedInput=JSON.stringify({step_index:16,type:'USER_INPUT',status:'DONE',source:'USER_EXPLICIT',content:'next prompt'})+'\n';
+   await writeFile(file,afterBg+supersededBgRunning+supersededAskRunning+committedInput);
+   await b.flush();
+   expect(events.map(e=>[e.row.step_index,e.row.type,e.row.status])).toEqual([
+     [10,'USER_INPUT','DONE'],
+     [11,'PLANNER_RESPONSE','DONE'],
+     [12,'GENERIC','CANCELED'],
+     [13,'GENERIC','RUNNING'],
+     [13,'GENERIC','DONE'],
+     [14,'GENERIC','RUNNING'],
+     [16,'USER_INPUT','DONE'],
+   ]);
+
+   // Unchanged-file flushes do not duplicate step 14 RUNNING, replay step 16, or schedule spin loops.
+   const eventsBeforeNoop=events.length;
+   await b.flush();
+   await new Promise(r=>setTimeout(r,80));
+   expect(events).toHaveLength(eventsBeforeNoop);
+
+   // Equal-size same-inode overwrite of step 14 background task RUNNING -> DONE (pad content to exact byte match).
+   const eqBase=JSON.stringify({step_index:14,type:'GENERIC',status:'DONE',content:'bg14 '})+'\n';
+   const targetLen=Buffer.byteLength(supersededBgRunning,'utf8');
+   const eqContent='bg14 '+'x'.repeat(Math.max(0,targetLen-Buffer.byteLength(eqBase,'utf8')));
+   const eqBgDone=JSON.stringify({step_index:14,type:'GENERIC',status:'DONE',content:eqContent})+'\n';
+   expect(Buffer.byteLength(eqBgDone,'utf8')).toBe(targetLen);
+   await writeFile(file,afterBg+eqBgDone+supersededAskRunning+committedInput);
+   expect(statSync(file).ino).toBe(origIno);
+   await b.flush();
+   expect(events[eventsBeforeNoop]).toMatchObject({
+     row:{step_index:14,type:'GENERIC',status:'DONE',content:eqContent},
+   });
+
+   // Larger-size same-inode overwrite of step 15 ordinary GENERIC RUNNING -> DONE.
+   const largerAskDone=JSON.stringify({step_index:15,type:'GENERIC',status:'DONE',content:'User answered option A with extensive follow-up details'})+'\n';
+   await writeFile(file,afterBg+eqBgDone+largerAskDone+committedInput);
+   expect(statSync(file).ino).toBe(origIno);
+   await b.flush();
+   expect(events[eventsBeforeNoop+1]).toMatchObject({
+     row:{step_index:15,type:'GENERIC',status:'DONE',content:'User answered option A with extensive follow-up details'},
+   });
+
+   // Open GENERIC RUNNING step before USER_INPUT also survives smaller same-inode truncation AND inode rotation,
+   // while PLANNER_RESPONSE RUNNING -> ERROR/CANCELED remains excluded by allowTerminalErrorOrCancel.
+   const committedBlock=afterBg+eqBgDone+largerAskDone+committedInput;
+   const openBg17=JSON.stringify({step_index:17,type:'GENERIC',status:'RUNNING',content:'Tool is running as a background task with task id: bg-17 pad-1234567890'})+'\n';
+   const plannerRunning18=JSON.stringify({step_index:18,type:'PLANNER_RESPONSE',status:'RUNNING',content:'thinking'})+'\n';
+   const committed19=JSON.stringify({step_index:19,type:'USER_INPUT',status:'DONE',source:'USER_EXPLICIT',content:'after 17'})+'\n';
+   await writeFile(file,committedBlock+openBg17+plannerRunning18+committed19);
+   await b.flush();
+   expect(events.slice(eventsBeforeNoop+2).map(e=>[e.row.step_index,e.row.type,e.row.status])).toEqual([
+     [17,'GENERIC','RUNNING'],
+     [19,'USER_INPUT','DONE'],
+   ]);
+
+   // Smaller same-inode truncation updating step 17 -> DONE while step 18 PLANNER_RESPONSE -> ERROR is excluded.
+   const smallerDone17=JSON.stringify({step_index:17,type:'GENERIC',status:'DONE',content:'ok'})+'\n';
+   const plannerErr18=JSON.stringify({step_index:18,type:'PLANNER_RESPONSE',status:'ERROR',content:'filtered'})+'\n';
+   const smallerPayload=committedBlock+smallerDone17+plannerErr18+committed19;
+   await truncate(file,Buffer.byteLength(smallerPayload,'utf8'));
+   await writeFile(file,smallerPayload);
+   expect(statSync(file).ino).toBe(origIno);
+   await b.flush();
+   expect(events.slice(eventsBeforeNoop+4).map(e=>[e.row.step_index,e.row.type,e.row.status])).toEqual([
+     [17,'GENERIC','DONE'],
+   ]);
+
+   // Inode rotation: open step 20 GENERIC RUNNING + committed step 21 -> rotated new inode updates step 20 -> CANCELED.
+   const openAsk20=JSON.stringify({step_index:20,type:'GENERIC',status:'RUNNING',content:'ask 20'})+'\n';
+   const committed21=JSON.stringify({step_index:21,type:'USER_INPUT',status:'DONE',source:'USER_EXPLICIT',content:'after 20'})+'\n';
+   await writeFile(file,smallerPayload+openAsk20+committed21);
+   await b.flush();
+   expect(events[events.length-1]).toMatchObject({row:{step_index:21,type:'USER_INPUT',status:'DONE'}});
+
+   await rename(file,file+'.rot');
+   const rotatedCancel20=JSON.stringify({step_index:20,type:'GENERIC',status:'CANCELED',content:'user canceled 20'})+'\n';
+   await writeFile(file,smallerPayload+rotatedCancel20+committed21);
+   expect(statSync(file).ino).not.toBe(origIno);
+   await b.flush();
+   expect(events[events.length-1]).toMatchObject({row:{step_index:20,type:'GENERIC',status:'CANCELED',content:'user canceled 20'}});
+
+   // Once no GENERIC RUNNING steps remain open, repeated flushes perform zero stream reads.
+   const readsAfterAllClosed=streamGate.reads;
+   await b.flush();
+   expect(streamGate.reads).toBe(readsAfterAllClosed);
  });
 
 });

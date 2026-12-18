@@ -1,4 +1,4 @@
-import { watch, type FSWatcher, createReadStream, statSync } from 'node:fs';
+import { watch, watchFile, unwatchFile, type FSWatcher, createReadStream, statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -17,6 +17,7 @@ export interface AgyStepUsage {
 export interface AgyTranscriptCursor {
   incarnation: string;
   byteOffset: number;
+  trackedGenericCompletion?: boolean;
 }
 const BACKGROUND_TASK_RUNNING_RE = /Tool is running as a background task with task id:/i;
 const isFiniteNonNegative = (value: unknown): value is number =>
@@ -67,6 +68,23 @@ export class AgyTranscriptBridge {
   private latestUsage?: AgyStepUsage;
   private watched?: { dir: string; ino: number; dev: number };
   private fileWatched?: { ino: number; dev: number };
+  private statFallbackArmed = false;
+  private readonly openGenericSteps = new Map<number, { emittedRunning: boolean; byteOffset?: number }>();
+  private readonly onStatChange = (
+    curr: { ctimeMs: number; mtimeMs: number; size: number; ino: number; nlink: number },
+    prev: { ctimeMs: number; mtimeMs: number; size: number; ino: number; nlink: number },
+  ): void => {
+    if (this.closed) return;
+    if (
+      curr.ctimeMs !== prev.ctimeMs
+      || curr.mtimeMs !== prev.mtimeMs
+      || curr.size !== prev.size
+      || curr.ino !== prev.ino
+      || curr.nlink !== prev.nlink
+    ) {
+      this.schedule();
+    }
+  };
 
   constructor(readonly file: string, private readonly onRow: (row: AgyTranscriptRow, cursor?: AgyTranscriptCursor) => void) {}
   get isClosed(): boolean { return this.closed; }
@@ -101,6 +119,42 @@ export class AgyTranscriptBridge {
     this.fileWatched = undefined;
   }
 
+  private armStatFallback(): void {
+    if (this.closed || this.statFallbackArmed) return;
+    this.statFallbackArmed = true;
+    watchFile(this.file, { persistent: false, interval: 150 }, this.onStatChange);
+  }
+
+  private disarmStatFallback(): void {
+    if (!this.statFallbackArmed) return;
+    this.statFallbackArmed = false;
+    unwatchFile(this.file, this.onStatChange);
+  }
+
+  private trackOpenGenericStep(stepIndex: number, emittedRunning: boolean, byteOffset: number): void {
+    const existing = this.openGenericSteps.get(stepIndex);
+    if (existing) {
+      existing.byteOffset = byteOffset;
+      if (emittedRunning) existing.emittedRunning = true;
+      return;
+    }
+    if (this.openGenericSteps.size >= 64) {
+      const oldest = this.openGenericSteps.keys().next().value;
+      if (oldest !== undefined) this.openGenericSteps.delete(oldest);
+    }
+    this.openGenericSteps.set(stepIndex, { emittedRunning, byteOffset });
+  }
+
+  private resolveScanStart(): number {
+    let scanStart = this.offset;
+    for (const entry of this.openGenericSteps.values()) {
+      if (entry.byteOffset !== undefined && entry.byteOffset < scanStart) {
+        scanStart = entry.byteOffset;
+      }
+    }
+    return scanStart;
+  }
+
   private async armFile(): Promise<boolean> {
     if (this.closed) return false;
     let info: Awaited<ReturnType<typeof stat>>;
@@ -127,12 +181,19 @@ export class AgyTranscriptBridge {
       const watcher = watch(this.file, { persistent: false }, (eventType) => {
         if (eventType === 'rename' && this.fileWatcher === watcher) {
           this.closeFileWatcher();
+          if (!this.closed && !this.watcher) {
+            this.armStatFallback();
+          }
         }
         this.schedule();
       });
       watcher.on('error', () => {
         if (this.fileWatcher === watcher) {
           this.closeFileWatcher();
+          if (!this.closed && !this.watcher) {
+            this.armStatFallback();
+          }
+          this.schedule();
         }
       });
       try {
@@ -148,9 +209,13 @@ export class AgyTranscriptBridge {
       }
       this.fileWatcher = watcher;
       this.fileWatched = { ino, dev };
+      this.disarmStatFallback();
       return true;
     } catch {
       this.closeFileWatcher();
+      if (!this.closed && !this.watcher) {
+        this.armStatFallback();
+      }
       return false;
     }
   }
@@ -169,6 +234,7 @@ export class AgyTranscriptBridge {
       if (this.closed || !identity) return;
       if (dir !== target) this.closeFileWatcher();
       if (dir === this.watched?.dir && Number(identity.ino) === this.watched.ino && Number(identity.dev) === this.watched.dev) {
+        this.disarmStatFallback();
         if (dir === target) await this.armFile();
         return;
       }
@@ -180,15 +246,30 @@ export class AgyTranscriptBridge {
           () => this.schedule(),
         );
         this.watcher = watcher;
+        this.disarmStatFallback();
         watcher.on('error', () => {
           if (this.watcher === watcher) {
             this.watcher.close();
             this.watcher = undefined;
             this.watched = undefined;
+            if (!this.closed && !this.fileWatcher) {
+              this.armStatFallback();
+            }
+            this.schedule();
           }
         });
         this.schedule();
-      } catch { this.watcher = undefined; this.watched = undefined; return; }
+      } catch {
+        this.watcher = undefined;
+        this.watched = undefined;
+        if (dir === target) {
+          await this.armFile();
+        }
+        if (!this.closed && !this.watcher && !this.fileWatcher) {
+          this.armStatFallback();
+        }
+        return;
+      }
       if (dir === target) {
         await this.armFile();
         return;
@@ -244,36 +325,81 @@ export class AgyTranscriptBridge {
       if (this.inode === undefined || this.dev !== dev || this.inode !== ino) {
         this.truncationEpoch = 0;
         this.offset = 0; this.parsedBytes = 0; this.partial = ''; this.decoder = new StringDecoder('utf8');
+        for (const entry of this.openGenericSteps.values()) entry.byteOffset = undefined;
       } else if (size < this.offset) {
         this.truncationEpoch += 1;
         this.offset = 0; this.parsedBytes = 0; this.partial = ''; this.decoder = new StringDecoder('utf8');
+        for (const entry of this.openGenericSteps.values()) entry.byteOffset = undefined;
       }
       this.dev = dev;
       this.inode = ino;
-      if (size <= this.offset) return;
+      const scanStart = this.resolveScanStart();
+      if (size <= scanStart) return;
+      if (scanStart < this.offset) {
+        this.parsedBytes = scanStart;
+        this.partial = '';
+        this.decoder = new StringDecoder('utf8');
+      }
       const incarnation = `${dev}:${ino}:${this.truncationEpoch}`;
       const end = size;
-      for await (const bytes of createReadStream(this.file, { start: this.offset, end: end - 1, highWaterMark: 64 * 1024 })) {
+      let trailingRunningOffset: number | undefined;
+      for await (const bytes of createReadStream(this.file, { start: scanStart, end: end - 1, highWaterMark: 64 * 1024 })) {
         if (this.closed) return;
         this.partial += this.decoder.write(bytes as Buffer);
         let lineEnd: number;
         while ((lineEnd = this.partial.indexOf('\n')) >= 0) {
           const line = this.partial.slice(0, lineEnd); this.partial = this.partial.slice(lineEnd + 1);
-          const rowByteEnd = this.parsedBytes + Buffer.byteLength(line, 'utf8') + 1;
+          const rowByteStart = this.parsedBytes;
+          const rowByteEnd = rowByteStart + Buffer.byteLength(line, 'utf8') + 1;
           this.parsedBytes = rowByteEnd;
           let row: AgyTranscriptRow;
           try { row = JSON.parse(line) as AgyTranscriptRow; } catch { continue; }
-          if (!Number.isSafeInteger(row.step_index) || row.step_index <= this.lastStep) continue;
+          if (!Number.isSafeInteger(row.step_index)) continue;
           const normalizedStatus = typeof row.status === 'string' ? row.status.trim().toUpperCase() : '';
           const allowTerminalErrorOrCancel = (
             row.type === 'SYSTEM_ERROR'
             || row.type === 'GENERIC'
           ) && isAgyTranscriptFailureStatus(normalizedStatus);
+          const existingOpenGeneric = row.type === 'GENERIC' ? this.openGenericSteps.get(row.step_index) : undefined;
+          const isTerminalStatus = normalizedStatus === 'DONE' || allowTerminalErrorOrCancel;
+          const isTrackedRunningGenericCompletion = Boolean(existingOpenGeneric && isTerminalStatus);
+          if (row.step_index <= this.lastStep && !isTrackedRunningGenericCompletion) {
+            if (row.type === 'GENERIC' && normalizedStatus === 'RUNNING' && existingOpenGeneric) {
+              existingOpenGeneric.byteOffset = rowByteStart;
+            }
+            continue;
+          }
           const allowRunningBackgroundTask = row.type === 'GENERIC'
             && normalizedStatus === 'RUNNING'
             && BACKGROUND_TASK_RUNNING_RE.test(row.content ?? '');
-          if (normalizedStatus !== 'DONE' && !allowRunningBackgroundTask && !allowTerminalErrorOrCancel) continue;
-          this.lastStep = row.step_index;
+          if (normalizedStatus !== 'DONE' && !allowRunningBackgroundTask && !allowTerminalErrorOrCancel) {
+            if (row.type === 'GENERIC' && normalizedStatus === 'RUNNING') {
+              this.trackOpenGenericStep(row.step_index, existingOpenGeneric?.emittedRunning ?? false, rowByteStart);
+            }
+            if (normalizedStatus === 'RUNNING' && trailingRunningOffset === undefined) {
+              trailingRunningOffset = rowByteStart;
+            }
+            continue;
+          }
+          let trackedGenericCompletion = false;
+          if (isTrackedRunningGenericCompletion) {
+            this.openGenericSteps.delete(row.step_index);
+            trackedGenericCompletion = true;
+            if (trailingRunningOffset === rowByteStart) trailingRunningOffset = undefined;
+          } else if (allowRunningBackgroundTask) {
+            const alreadyEmitted = existingOpenGeneric?.emittedRunning === true;
+            this.trackOpenGenericStep(row.step_index, true, rowByteStart);
+            if (trailingRunningOffset === undefined) {
+              trailingRunningOffset = rowByteStart;
+            }
+            if (alreadyEmitted) {
+              this.lastStep = Math.max(this.lastStep, row.step_index);
+              continue;
+            }
+          } else {
+            trailingRunningOffset = undefined;
+          }
+          this.lastStep = Math.max(this.lastStep, row.step_index);
           if (isAgyCompactionTranscriptRow(row)) {
             this.latestUsage = undefined;
           } else if (
@@ -288,10 +414,23 @@ export class AgyTranscriptBridge {
               ...(isFiniteNonNegative(row.output_tokens) ? { output_tokens: row.output_tokens } : {}),
             };
           }
-          if (!this.closed && !baseline) this.onRow(row, { incarnation, byteOffset: rowByteEnd });
+          if (!this.closed && !baseline) {
+            this.onRow(row, {
+              incarnation,
+              byteOffset: rowByteEnd,
+              ...(trackedGenericCompletion ? { trackedGenericCompletion: true } : {}),
+            });
+          }
         }
       }
-      this.offset = end;
+      if (trailingRunningOffset !== undefined) {
+        this.offset = trailingRunningOffset;
+        this.parsedBytes = trailingRunningOffset;
+        this.partial = '';
+        this.decoder = new StringDecoder('utf8');
+      } else {
+        this.offset = end;
+      }
     } catch {
       // Missing during creation/rotation is retried only on a filesystem event
       // or explicit native boundary; no timer retry and no invented output.
@@ -301,6 +440,7 @@ export class AgyTranscriptBridge {
     this.closed = true;
     this.watcher?.close(); this.watcher = undefined; this.watched = undefined;
     this.closeFileWatcher();
+    this.disarmStatFallback();
     if (this.timer) clearTimeout(this.timer); this.timer = undefined;
   }
 }

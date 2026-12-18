@@ -1516,4 +1516,139 @@ describe('AG captured native foreground ownership', () => {
     expect(Date.now() - startedAt).toBeLessThan(500);
     expect(owner.getTerminalError(1)?.content).toContain('5-hour third-party usage limit reached');
   });
+
+  it('attributes G2 interactiveResume via resolveAggregateGeneration when G1 already settled early prose before reactive ask_question and G1 settles last', async () => {
+    const owner = new AgyForegroundOwnership(50);
+    owner.beginTurn();
+    owner.register(1, 'start multi-step workflow', false, 50);
+    owner.observe(row(10, 'USER_INPUT', '<USER_REQUEST>start multi-step workflow</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    // G1 emits interim prose without tool calls, resolving G1.output early while G1 RPC stays open.
+    expect(owner.observe(row(11, 'PLANNER_RESPONSE', 'Interim prose output'), 150)).toBe(true);
+    expect((await owner.output(1))?.step_index).toBe(11);
+
+    // Reactive wakeup emits ask_question after G1.output already resolved, setting interactiveAnchor.
+    owner.observe(ask(12, 'Should I proceed with G2?'), 200);
+    expect(owner.hasInteractiveContinuation()).toBe(true);
+
+    // G2 is registered via shared turn continuation (deliverActiveAcpPrompt), creating interactiveResume for G2.
+    owner.register(2, 'Yes, proceed', true, 200);
+    expect(owner.hasInteractiveContinuation()).toBe(false);
+
+    // Even when G2 settles before binding and G1 settles last (fallbackGeneration=1), resolveAggregateGeneration(1) selects G2.
+    const target = owner.resolveAggregateGeneration(1);
+    expect(target).toBe(2);
+    expect(owner.settle(target)).toBeUndefined();
+
+    // Native answer continuation lands after step 12 without needing a new USER_INPUT and attributes to G2.
+    expect(owner.observe(row(13, 'PLANNER_RESPONSE', 'G2 resumed final answer'), 260)).toBe(true);
+    const out = await owner.output(target);
+    expect(out?.step_index).toBe(13);
+    expect(out?.content).toBe('G2 resumed final answer');
+    owner.releaseTurn();
+
+    // Existing G1 -> G2 companion/out-of-order absorption remains unchanged when G1 is incomplete without interactiveResume.
+    const absorbed = new AgyForegroundOwnership(50);
+    absorbed.beginTurn();
+    absorbed.register(1, 'first', false, 50);
+    absorbed.observe(row(20, 'USER_INPUT', '<USER_REQUEST>first</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    absorbed.register(2, 'companion', true, 120);
+    expect(absorbed.hasBoundSuccessor(2)).toBe(false);
+    expect(absorbed.resolveAggregateGeneration(2)).toBe(1);
+    absorbed.observe(row(21, 'PLANNER_RESPONSE', 'shared completion'), 180);
+    expect((await absorbed.output(1))?.content).toBe('shared completion');
+    absorbed.releaseTurn();
+  });
+
+  it('keeps timed-out G2 interactiveResume fail-closed against stale G1 output while recovering valid G2 on onDeadlineFlush', async () => {
+    // 1. No G2 output + empty flush: must return undefined and invalidate G2 rather than reviving G1 step 11.
+    const emptyOwner = new AgyForegroundOwnership(20);
+    emptyOwner.beginTurn();
+    emptyOwner.register(1, 'start', false, 50);
+    emptyOwner.observe(row(10, 'USER_INPUT', '<USER_REQUEST>start</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    emptyOwner.observe(row(11, 'PLANNER_RESPONSE', 'G1 BEFORE QUESTION'), 150);
+    expect((await emptyOwner.output(1))?.step_index).toBe(11);
+    emptyOwner.observe(ask(12, 'Proceed?'), 200);
+    emptyOwner.register(2, 'Proceed', true, 200);
+    expect(emptyOwner.resolveAggregateGeneration(1)).toBe(2);
+    let flushes = 0;
+    expect(await emptyOwner.output(2, async () => { flushes += 1; })).toBeUndefined();
+    expect(flushes).toBe(1);
+    // Subsequent resolution cannot return completed G1 step 11 to satisfy failed G2.
+    expect(emptyOwner.settle(2)).toBeUndefined();
+    emptyOwner.releaseTurn();
+
+    // 2. Foreign-only output flushed at deadline: must stay fail-closed (undefined).
+    const foreignOwner = new AgyForegroundOwnership(20);
+    foreignOwner.beginTurn();
+    foreignOwner.register(1, 'start', false, 50);
+    foreignOwner.observe(row(10, 'USER_INPUT', '<USER_REQUEST>start</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    foreignOwner.observe(row(11, 'PLANNER_RESPONSE', 'G1 BEFORE QUESTION'), 150);
+    expect((await foreignOwner.output(1))?.step_index).toBe(11);
+    foreignOwner.observe(ask(12, 'Proceed?'), 200);
+    foreignOwner.register(2, 'Proceed', true, 200);
+    expect(await foreignOwner.output(2, async () => {
+      foreignOwner.observe(row(13, 'USER_INPUT', '<USER_REQUEST>unrelated foreign prompt</USER_REQUEST>', 'USER_EXPLICIT'), 250);
+      foreignOwner.observe(row(14, 'PLANNER_RESPONSE', 'FOREIGN OUTPUT'), 300);
+    })).toBeUndefined();
+    foreignOwner.releaseTurn();
+
+    // 3. Valid G2 PLANNER_RESPONSE (no USER_INPUT) visible inside onDeadlineFlush: returns G2 before invalidation.
+    const validOwner = new AgyForegroundOwnership(20);
+    validOwner.beginTurn();
+    validOwner.register(1, 'start', false, 50);
+    validOwner.observe(row(10, 'USER_INPUT', '<USER_REQUEST>start</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    validOwner.observe(row(11, 'PLANNER_RESPONSE', 'G1 BEFORE QUESTION'), 150);
+    expect((await validOwner.output(1))?.step_index).toBe(11);
+    validOwner.observe(ask(12, 'Proceed?'), 200);
+    validOwner.register(2, 'Proceed', true, 200);
+    const recovered = await validOwner.output(2, async () => {
+      validOwner.observe(row(13, 'PLANNER_RESPONSE', 'G2 FINAL FLUSH ANSWER'), 260);
+    });
+    expect(recovered?.step_index).toBe(13);
+    expect(recovered?.content).toBe('G2 FINAL FLUSH ANSWER');
+    validOwner.releaseTurn();
+  });
+
+  it('skips onDeadlineFlush on early SYSTEM_ERROR and preserves SYSTEM_ERROR observed during onDeadlineFlush', async () => {
+    // 1. Early SYSTEM_ERROR wakes output(gen, onDeadlineFlush) immediately without calling onDeadlineFlush.
+    const earlyOwner = new AgyForegroundOwnership(5_000);
+    earlyOwner.beginTurn();
+    earlyOwner.register(1, 'continue work');
+    earlyOwner.observe(row(10, 'USER_INPUT', '<USER_REQUEST>continue work</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    earlyOwner.settle(1);
+    let earlyFlushes = 0;
+    const startedAt = Date.now();
+    const earlyPromise = earlyOwner.output(1, async () => { earlyFlushes += 1; });
+    setTimeout(() => {
+      earlyOwner.observe(
+        { step_index: 11, type: 'SYSTEM_ERROR', status: 'ERROR', content: '5-hour third-party usage limit reached. Resets in 1h23m31s.' },
+        200,
+      );
+    }, 10);
+    await expect(earlyPromise).resolves.toBeUndefined();
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(earlyFlushes).toBe(0);
+    expect(earlyOwner.getTerminalError(1)?.content).toContain('5-hour third-party usage limit reached');
+    earlyOwner.releaseTurn();
+
+    // 2. SYSTEM_ERROR read during onDeadlineFlush returns undefined and stays readable via getTerminalError, even if a tool call was observed in the same flush.
+    const flushOwner = new AgyForegroundOwnership(20);
+    flushOwner.beginTurn();
+    flushOwner.register(1, 'run check');
+    flushOwner.observe(row(20, 'USER_INPUT', '<USER_REQUEST>run check</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    flushOwner.settle(1);
+    let flushes = 0;
+    const flushOut = await flushOwner.output(1, async () => {
+      flushes += 1;
+      flushOwner.observe({ ...row(21, 'PLANNER_RESPONSE', ''), tool_calls: [{ name: 'run_command' }] }, 150);
+      flushOwner.observe(
+        { step_index: 22, type: 'SYSTEM_ERROR', status: 'ERROR', content: '429 rate limit exceeded during tool loop' },
+        200,
+      );
+    });
+    expect(flushes).toBe(1);
+    expect(flushOut).toBeUndefined();
+    expect(flushOwner.getTerminalError(1)?.content).toContain('429 rate limit exceeded');
+    flushOwner.releaseTurn();
+  });
 });
