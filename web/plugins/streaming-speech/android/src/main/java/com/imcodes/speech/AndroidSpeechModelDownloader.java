@@ -274,52 +274,58 @@ public final class AndroidSpeechModelDownloader {
     private volatile VerifiedManifestStamp cachedVerifiedStamp = null;
 
     public static AndroidSpeechModelDownloader getInstance(Context context) {
-        if (sharedInstance != null) {
+        if (context == null) {
             return sharedInstance;
         }
         synchronized (AndroidSpeechModelDownloader.class) {
-            if (sharedInstance == null) {
-                Context appCtx = context.getApplicationContext();
-                if (appCtx == null) {
-                    appCtx = context;
-                }
-                AndroidSpeechModelManifest loadedManifest = null;
-                try {
-                    loadedManifest = AndroidSpeechModelManifest.loadFromContext(appCtx);
-                } catch (IOException ignored) {
-                    loadedManifest = null;
-                }
-                File noBackup = appCtx.getNoBackupFilesDir();
-                File cacheDir = new File(
-                    noBackup,
-                    loadedManifest != null ? loadedManifest.cacheDir : SpeechModelExtractor.MODEL_CACHE_DIR
-                );
-                final Context ctxRef = appCtx;
-                AndroidSpeechModelDownloader created = new AndroidSpeechModelDownloader(
-                    cacheDir,
-                    loadedManifest,
-                    () -> detectNetworkType(ctxRef),
-                    dir -> queryAvailableSpaceBytes(dir),
-                    path -> ctxRef.getAssets().open(path),
-                    new ForegroundKeepAlive() {
-                        @Override
-                        public void start(long generation, int progressPct) {
-                            SpeechModelDownloadService.start(ctxRef, generation, progressPct);
-                        }
-
-                        @Override
-                        public void stop(long generation) {
-                            SpeechModelDownloadService.stop(ctxRef, generation);
-                        }
-                    },
-                    null,
-                    false,
-                    AndroidSpeechModelManifest.shouldPreferChinaMirror(),
-                    computeDefaultReserveBytes(loadedManifest)
-                );
-                created.registerDefaultNetworkCallback(ctxRef);
-                sharedInstance = created;
+            Context appCtx = context.getApplicationContext();
+            if (appCtx == null) {
+                appCtx = context;
             }
+            File noBackup = appCtx.getNoBackupFilesDir();
+            if (sharedInstance != null && noBackup != null
+                && noBackup.equals(sharedInstance.cacheRoot != null ? sharedInstance.cacheRoot.getParentFile() : null)) {
+                return sharedInstance;
+            }
+            if (sharedInstance != null) {
+                sharedInstance.shutdown();
+                sharedInstance = null;
+            }
+            AndroidSpeechModelManifest loadedManifest = null;
+            try {
+                loadedManifest = AndroidSpeechModelManifest.loadFromContext(appCtx);
+            } catch (IOException ignored) {
+                loadedManifest = null;
+            }
+            File cacheDir = new File(
+                noBackup,
+                loadedManifest != null ? loadedManifest.cacheDir : SpeechModelExtractor.MODEL_CACHE_DIR
+            );
+            final Context ctxRef = appCtx;
+            AndroidSpeechModelDownloader created = new AndroidSpeechModelDownloader(
+                cacheDir,
+                loadedManifest,
+                () -> detectNetworkType(ctxRef),
+                dir -> queryAvailableSpaceBytes(dir),
+                path -> ctxRef.getAssets().open(path),
+                new ForegroundKeepAlive() {
+                    @Override
+                    public void start(long generation, int progressPct) {
+                        SpeechModelDownloadService.start(ctxRef, generation, progressPct);
+                    }
+
+                    @Override
+                    public void stop(long generation) {
+                        SpeechModelDownloadService.stop(ctxRef, generation);
+                    }
+                },
+                null,
+                false,
+                AndroidSpeechModelManifest.shouldPreferChinaMirror(),
+                computeDefaultReserveBytes(loadedManifest)
+            );
+            created.registerDefaultNetworkCallback(ctxRef);
+            sharedInstance = created;
             return sharedInstance;
         }
     }

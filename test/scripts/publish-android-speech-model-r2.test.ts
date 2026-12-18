@@ -185,23 +185,44 @@ describe('publish-android-speech-model-r2', () => {
     expect(first.skipped).toHaveLength(0);
     expect(first.verifiedCount).toBe(9);
 
-    // Build Android APK manifest with CONTROLLED_NODE_ARTIFACT_R2_PREFIX and confirm exact URL alignment!
+    // Build Android APK manifest with CONTROLLED_NODE_ARTIFACT_R2_BASE_URL + CONTROLLED_NODE_ARTIFACT_R2_PREFIX
+    // and verify custom-origin URL alignment between publish verification and both APK manifests!
+    const customOrigin = 'https://cdn-custom.example.com';
+    const customPublished = await publishAndroidSpeechModelToR2({
+      modelsDir,
+      env: {
+        R2_ACCOUNT_ID: 'acc123',
+        R2_BUCKET: 'imcodes-dl',
+        R2_ACCESS_KEY_ID: 'ak123',
+        R2_SECRET_ACCESS_KEY: 'sk123',
+        R2_PREFIX: `/${prefix}/`,
+        R2_BASE_URL: customOrigin,
+      },
+      retryDelaySeconds: 0,
+      runAws,
+      sha256FileFn,
+      verifyRemoteContentFn,
+    });
     const stagePlugin = mkdtempSync(join(tmpdir(), 'imcodes-android-prefix-'));
     tempDirs.push(stagePlugin);
     mkdirSync(join(stagePlugin, 'models'), { recursive: true });
     for (const notice of ANDROID_SPEECH_NOTICE_ASSETS) {
       writeFileSync(join(stagePlugin, 'models', notice), notice === 'hotwords.txt' ? '' : `notice:${notice}\n`);
     }
+    const prevBaseUrl = process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL;
     const prevPrefix = process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX;
+    process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL = customOrigin;
     process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX = prefix;
     try {
       const prepared = await prepareAndroidManifestAssets(stagePlugin);
-      expect(prepared.manifest.r2BaseUrl).toBe(first.publicBaseUrl);
+      expect(prepared.manifest.r2BaseUrl).toBe(customPublished.publicBaseUrl);
       expect(prepared.manifest.r2PathPrefix).toBe(expectedKeyPrefix.replace(/\/$/u, ''));
       expect(prepared.manifest.r2BaseUrl).toBe(
-        `https://dl.im.codes/${prefix}/speech-models/android/qwen3-asr-0.6b-int4/${ANDROID_SPEECH_MODEL_REVISION}`,
+        `${customOrigin}/${prefix}/speech-models/android/qwen3-asr-0.6b-int4/${ANDROID_SPEECH_MODEL_REVISION}`,
       );
     } finally {
+      if (prevBaseUrl === undefined) delete process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL;
+      else process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL = prevBaseUrl;
       if (prevPrefix === undefined) delete process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX;
       else process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX = prevPrefix;
     }
@@ -304,6 +325,11 @@ describe('publish-android-speech-model-r2', () => {
     expect(stepsText).toContain('prepare-streaming-speech.mjs --android');
     expect(stepsText).toContain('publish-android-speech-model-r2.mjs');
 
+    const publishSteps = publishWf.jobs?.['publish-r2']?.steps ?? [];
+    const publishRunStep = publishSteps.find((s) => (s.run ?? '').includes('publish-android-speech-model-r2.mjs'));
+    expect(publishRunStep?.env?.R2_BASE_URL).toBe("${{ vars.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL || 'https://dl.im.codes' }}");
+    expect(publishRunStep?.env?.R2_PREFIX).toBe('${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}');
+
     const ciRaw = readFileSync(resolve('.github/workflows/ci.yml'), 'utf8');
     const ciParsed = parseYaml(ciRaw) as {
       jobs: Record<string, { steps: Array<{ name?: string; env?: Record<string, string>; run?: string }> }>;
@@ -311,6 +337,8 @@ describe('publish-android-speech-model-r2', () => {
     const androidSteps = ciParsed.jobs['android-release']!.steps;
     const withFcmStep = androidSteps.find((s) => s.name?.includes('withFcmRelease'));
     const withoutFcmStep = androidSteps.find((s) => s.name?.includes('withoutFcmRelease'));
+    expect(withFcmStep?.env?.ANDROID_SPEECH_R2_BASE_URL).toBe("${{ vars.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL || 'https://dl.im.codes' }}");
+    expect(withoutFcmStep?.env?.ANDROID_SPEECH_R2_BASE_URL).toBe("${{ vars.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL || 'https://dl.im.codes' }}");
     expect(withFcmStep?.env?.ANDROID_SPEECH_R2_PREFIX).toBe('${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}');
     expect(withoutFcmStep?.env?.ANDROID_SPEECH_R2_PREFIX).toBe('${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}');
 

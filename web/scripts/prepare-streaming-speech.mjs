@@ -133,7 +133,11 @@ export async function prepareAndroidManifestAssets(pluginRoot) {
   }
 
   const manifest = buildAndroidSpeechModelManifest({
-    r2BaseUrl: process.env.ANDROID_SPEECH_R2_BASE_URL || process.env.R2_BASE_URL || undefined,
+    r2BaseUrl:
+      process.env.ANDROID_SPEECH_R2_BASE_URL
+      || process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL
+      || process.env.R2_BASE_URL
+      || undefined,
     r2Prefix:
       process.env.ANDROID_SPEECH_R2_PREFIX
       || process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX

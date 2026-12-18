@@ -2330,6 +2330,116 @@ public class Harness {
   } finally {
     unbundledPlugin.destroy();
   }
+
+  // Verified slimmed-APK cache read-only contract: ensureExtracted / start() must NOT overwrite hotwords.txt
+  // or invalidate isModelReadyFast(), leaving available() and consecutive start() calls working!
+  final java.io.File slimVerifiedPrivateDir = new java.io.File(System.getProperty("java.io.tmpdir"), "slim-verified-speech-" + System.nanoTime());
+  final java.util.Map<String, byte[]> slimPayloads = new java.util.LinkedHashMap<>();
+  try {
+    com.getcapacitor.Plugin.Assets baseAssets = new com.getcapacitor.Plugin.Assets();
+    for (String fn : com.imcodes.speech.SpeechModelExtractor.MODEL_FILES) {
+      java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+      try (java.io.InputStream is = baseAssets.open(fn)) {
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = is.read(buf)) >= 0) baos.write(buf, 0, n);
+      }
+      slimPayloads.put(fn, baos.toByteArray());
+    }
+    java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-256");
+    StringBuilder filesJson = new StringBuilder("[");
+    long totalManifestBytes = 0L;
+    boolean firstEntry = true;
+    for (java.util.Map.Entry<String, byte[]> e : slimPayloads.entrySet()) {
+      if (!firstEntry) filesJson.append(',');
+      firstEntry = false;
+      byte[] digest = sha.digest(e.getValue());
+      StringBuilder hex = new StringBuilder();
+      for (byte b : digest) hex.append(String.format(java.util.Locale.US, "%02x", b & 0xff));
+      totalManifestBytes += e.getValue().length;
+      filesJson.append("{\\"path\\":\\"").append(e.getKey()).append("\\",\\"sha256\\":\\"").append(hex)
+        .append("\\",\\"size\\":").append(e.getValue().length)
+        .append(",\\"bundledInApk\\":").append("hotwords.txt".equals(e.getKey())).append('}');
+    }
+    filesJson.append(']');
+    final String slimManifestJson = "{\\"schemaVersion\\":1,\\"revision\\":\\"test-slim-rev-1\\",\\"cacheDir\\":\\"qwen3-asr-test-slim-rev-1\\",\\"totalBytes\\":"
+      + totalManifestBytes + ",\\"files\\":" + filesJson + "}";
+    final java.io.File slimCacheRoot = new java.io.File(slimVerifiedPrivateDir, "qwen3-asr-test-slim-rev-1");
+    new java.io.File(slimCacheRoot, "tokenizer").mkdirs();
+    for (java.util.Map.Entry<String, byte[]> e : slimPayloads.entrySet()) {
+      java.io.File target = new java.io.File(slimCacheRoot, e.getKey());
+      try (java.io.FileOutputStream fos = new java.io.FileOutputStream(target)) {
+        fos.write(e.getValue());
+      }
+      if ("hotwords.txt".equals(e.getKey())) {
+        target.setLastModified(10_000L);
+      }
+    }
+    final com.getcapacitor.Plugin.Context slimCtx = new com.getcapacitor.Plugin.Context() {
+      @Override public java.io.File getNoBackupFilesDir(){ return slimVerifiedPrivateDir; }
+      @Override public com.getcapacitor.Plugin.Assets getAssets(){
+        return new com.getcapacitor.Plugin.Assets() {
+          @Override public java.io.InputStream open(String p) throws java.io.IOException {
+            if ("hotwords.txt".equals(p)) return super.open(p);
+            if ("speech-model-manifest.json".equals(p)) return new java.io.ByteArrayInputStream(slimManifestJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            throw new java.io.FileNotFoundException(p);
+          }
+        };
+      }
+    };
+    com.imcodes.speech.AndroidSpeechModelDownloader slimDl = com.imcodes.speech.AndroidSpeechModelDownloader.getInstance(slimCtx);
+    check(slimDl.ensureExistingCacheVerified(),
+      "expected existing slim cache verified: supported=" + slimDl.hasLoadedManifest()
+        + " cacheRoot=" + slimDl.getCacheRoot()
+        + " expected=" + slimCacheRoot
+        + " status=" + slimDl.getStatus().status
+        + " err=" + slimDl.getStatus().error);
+    check(slimDl.isModelReadyFast(), "expected slim cache fast-ready before ensureExtracted");
+
+    java.io.File cachedHotwords = new java.io.File(slimCacheRoot, "hotwords.txt");
+    long hotwordsMtimeBefore = cachedHotwords.lastModified();
+    check(hotwordsMtimeBefore == 10_000L, "expected deterministic hotwords mtime 10000 before load, got " + hotwordsMtimeBefore);
+
+    Subject verifiedSlimPlugin = new Subject() {
+      @Override public Context getContext(){ return slimCtx; }
+    };
+    try {
+      AudioRecord.chunksPerStart = 1;
+      PluginCall availBefore = new PluginCall();
+      verifiedSlimPlugin.available(availBefore);
+      await(availBefore.done);
+      check(availBefore.error == null && availBefore.value != null && availBefore.value.contains("available=true"),
+        "expected available=true on verified slim cache, got " + availBefore.value);
+
+      java.io.File resolvedRoot = com.imcodes.speech.SpeechModelExtractor.ensureExtracted(slimCtx);
+      check(resolvedRoot.equals(slimCacheRoot), "expected ensureExtracted to return downloader cacheRoot");
+      check(cachedHotwords.lastModified() == hotwordsMtimeBefore,
+        "ensureExtracted must not rewrite hotwords.txt on slimmed APKs; mtime changed from " + hotwordsMtimeBefore + " to " + cachedHotwords.lastModified());
+      check(slimDl.isModelReadyFast(), "isModelReadyFast must stay true after ensureExtracted");
+
+      for (int run = 1; run <= 2; run++) {
+        PluginCall sCall = new PluginCall();
+        verifiedSlimPlugin.start(sCall);
+        await(sCall.done);
+        check(sCall.error == null, "slim verified start #" + run + " failed: " + sCall.error);
+        PluginCall stopCall = new PluginCall();
+        verifiedSlimPlugin.stop(stopCall);
+        await(stopCall.done);
+        check(stopCall.error == null, "slim verified stop #" + run + " failed: " + stopCall.error);
+        PluginCall availAfter = new PluginCall();
+        verifiedSlimPlugin.available(availAfter);
+        await(availAfter.done);
+        check(availAfter.error == null && availAfter.value != null && availAfter.value.contains("available=true"),
+          "expected available=true after slim start #" + run + ", got " + availAfter.value);
+      }
+      check(cachedHotwords.lastModified() == hotwordsMtimeBefore,
+        "consecutive starts must preserve hotwords.txt mtime");
+    } finally {
+      verifiedSlimPlugin.destroy();
+    }
+  } finally {
+    // slimVerifiedPrivateDir resides under -Djava.io.tmpdir (test root), cleaned in afterEach.
+  }
   System.out.println("OFFLINE_MODEL_PLUGIN_OK");
   SpeechGainTest.main(new String[0]);
  }

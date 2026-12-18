@@ -257,13 +257,8 @@ public final class SpeechModelExtractor {
             if (!downloader.isModelReadyFast() && !downloader.ensureExistingCacheVerified()) {
                 throw new IOException("Offline speech model is not downloaded");
             }
-            File cacheRoot = downloader.getCacheRoot();
-            try {
-                extractAssetFileIfPresent(cacheRoot, name -> effective.getAssets().open(name), "hotwords.txt");
-            } catch (IOException ignored) {
-                // Downloaded hotwords.txt already verified on disk.
-            }
-            return cacheRoot;
+            // Slimmed APKs treat the verified downloader cache as read-only; hotwords.txt is read directly from APK assets.
+            return downloader.getCacheRoot();
         }
         return ensureExtracted(effective.getNoBackupFilesDir(), name -> effective.getAssets().open(name));
     }
@@ -354,13 +349,6 @@ public final class SpeechModelExtractor {
             // Keep tiny optional hotwords.txt synchronized even when large weights are cached.
             extractAssetFile(root, opener, "hotwords.txt");
         }
-    }
-
-    private static void extractAssetFileIfPresent(File root, AssetOpener opener, String name) throws IOException {
-        try (InputStream ignored = opener.open(name)) {
-            // Confirmed asset exists in APK; refresh cache copy cleanly.
-        }
-        extractAssetFile(root, opener, name);
     }
 
     private static void extractAssetFile(File root, AssetOpener opener, String name) throws IOException {

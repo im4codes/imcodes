@@ -106,8 +106,15 @@ export async function publishAndroidSpeechModelToR2(options = {}) {
   const bucket = normalizeTrimmed(options.bucket ?? env.R2_BUCKET);
   const accessKeyId = normalizeTrimmed(options.accessKeyId ?? env.R2_ACCESS_KEY_ID);
   const secretAccessKey = normalizeTrimmed(options.secretAccessKey ?? env.R2_SECRET_ACCESS_KEY);
-  const r2Prefix = normalizeTrimmed(options.r2Prefix ?? env.R2_PREFIX ?? env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX);
-  const r2BaseUrl = normalizeTrimmed(options.r2BaseUrl ?? env.R2_BASE_URL) || DEFAULT_ANDROID_SPEECH_MODEL_R2_BASE_URL;
+  const r2Prefix =
+    normalizeTrimmed(options.r2Prefix)
+    || normalizeTrimmed(env.R2_PREFIX)
+    || normalizeTrimmed(env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX);
+  const r2BaseUrl =
+    normalizeTrimmed(options.r2BaseUrl)
+    || normalizeTrimmed(env.R2_BASE_URL)
+    || normalizeTrimmed(env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL)
+    || DEFAULT_ANDROID_SPEECH_MODEL_R2_BASE_URL;
   const verifyPublicUrl = options.verifyPublicUrl ?? (normalizeTrimmed(env.VERIFY_PUBLIC_URL) === '1');
   const fetchFn = options.fetchFn ?? globalThis.fetch;
   const force = Boolean(options.force);
