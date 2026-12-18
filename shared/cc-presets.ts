@@ -328,7 +328,7 @@ export const RETIRED_DEFAULT_CC_PRESET_INIT_MESSAGE =
 export const BYOK_OCU_WEB_SEARCH_GUIDANCE = [
   'Web search for third-party API / BYOK sessions: when the current model or provider lacks a built-in web search tool, do NOT use curl/fetch to scrape search engines or claim web search is unavailable.',
   'Instead use IM.codes built-in local headless incognito OCU browser tools (`computer_use_call` with `machine="local"`):',
-  '1) Open search URL directly with `tool="browser_open"`, `arguments={ url: "https://www.bing.com/search?q=<URL-encoded query>", headless: true }` (fallback to `"https://duckduckgo.com/?q=<URL-encoded query>"` when unreachable/blocked).',
+  '1) Open search URL directly with `tool="browser_open"`, `arguments={ url: "https://www.bing.com/search?q=<URL-encoded query>", headless: true }` (fallback to `"https://lite.duckduckgo.com/lite/?q=<URL-encoded query>"` when unreachable/blocked).',
   '2) Read results with `tool="browser_snapshot"` (`arguments={}`) or inspect links via `tool="browser_navigate"` (`arguments={ url: "..." }`).',
   '3) Close when finished with `tool="browser_close"` (`arguments={}`).',
 ].join('\n');
