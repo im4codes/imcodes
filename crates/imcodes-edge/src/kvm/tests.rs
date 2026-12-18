@@ -12343,3 +12343,214 @@ async fn v4l2_hid_msd_atx_ssrf_and_auto_fallback_contracts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn gadget_endpoint_plan_replaces_hid3_with_acm_within_budget() {
+    let plan = super::v4l2_hid_driver::plan_gadget_endpoints(true, true, true, true, true, 6);
+    assert!(plan.fits_budget);
+    assert!(plan.include_acm);
+    assert!(!plan.include_gser);
+    assert_eq!(plan.used_ep_slots, 6);
+
+    let tight = super::v4l2_hid_driver::plan_gadget_endpoints(true, true, true, true, true, 5);
+    assert!(tight.fits_budget);
+    assert!(tight.include_acm);
+    assert!(!tight.include_mouse_rel);
+    assert!(tight.include_mouse_abs);
+    assert!(tight.include_msd);
+    assert!(!tight.include_gser);
+    assert_eq!(tight.used_ep_slots, 5);
+
+    let very_tight = super::v4l2_hid_driver::plan_gadget_endpoints(true, false, true, true, true, 4);
+    assert!(very_tight.fits_budget);
+    assert!(!very_tight.include_acm);
+    assert!(very_tight.include_gser);
+    assert_eq!(very_tight.used_ep_slots, 4);
+
+    let disabled = super::v4l2_hid_driver::plan_gadget_endpoints(true, true, true, true, false, 6);
+    assert!(!disabled.include_acm);
+    assert!(!disabled.include_gser);
+    assert_eq!(disabled.used_ep_slots, 4);
+}
+
+#[test]
+fn bootstrap_usb_gadget_creates_acm_usb0_and_discovers_ttygs() {
+    let base = std::env::temp_dir().join(format!(
+        "imcodes-kvm-acm-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let gadget_root = base.join("usb_gadget");
+    let udc_root = base.join("udc");
+    let dev_root = base.join("dev");
+    std::fs::create_dir_all(&gadget_root).unwrap();
+    std::fs::create_dir_all(udc_root.join("dummy_udc")).unwrap();
+    std::fs::create_dir_all(&dev_root).unwrap();
+
+    let outcome = super::v4l2_hid_driver::bootstrap_usb_gadget_if_missing_with_options(
+        &gadget_root,
+        &udc_root,
+        None,
+        super::v4l2_hid_driver::GadgetBootstrapOptions {
+            enable_ui_serial: true,
+            max_ep_slots: super::v4l2_hid_driver::DEFAULT_UDC_EP_SLOTS,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        outcome,
+        super::v4l2_hid_driver::GadgetBootstrapOutcome::Created
+    );
+    let acm_dir = gadget_root.join("imcodes-kvm/functions/acm.usb0");
+    assert!(acm_dir.is_dir());
+    assert!(gadget_root.join("imcodes-kvm/configs/c.1/acm.usb0").exists());
+    assert!(!gadget_root.join("imcodes-kvm/functions/hid.usb3").exists());
+
+    std::fs::write(acm_dir.join("port_num"), "0\n").unwrap();
+    std::fs::write(dev_root.join("ttyGS0"), "").unwrap();
+    assert_eq!(
+        super::v4l2_hid_driver::discover_ui_serial_device(Some(&gadget_root), &dev_root),
+        Some(dev_root.join("ttyGS0"))
+    );
+
+    // Calling again preserves existing gadget.
+    let second = super::v4l2_hid_driver::bootstrap_usb_gadget_if_missing(
+        &gadget_root,
+        &udc_root,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        second,
+        super::v4l2_hid_driver::GadgetBootstrapOutcome::ExistingGadgetPreserved
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn kvm_plugin_routes_accessibility_tree_via_ui_bridge_and_guards_action_batch() {
+    use futures_util::future::BoxFuture;
+    use imcodes_aikvm_bridge::protocol::{BridgeResponse, TreeLimits, UiNode};
+    use super::driver::{KvmCapturedFrame, KvmMsdRequest};
+    use super::usb_ui_bridge::{SerialBridgeTransport, UsbUiBridgeClient, KVM_ERROR_UI_BRIDGE_UNAVAILABLE};
+
+    struct StubDriver {
+        res: KvmProbeResult,
+    }
+    impl KvmDriver for StubDriver {
+        fn driver_id(&self) -> &'static str {
+            "stub"
+        }
+        fn backend_id(&self) -> String {
+            "stub".to_string()
+        }
+        fn has_explicit_configuration(&self) -> bool {
+            true
+        }
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            let r = self.res.clone();
+            Box::pin(async move { r })
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            Box::pin(async { Err(KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "no video")) })
+        }
+        fn start_stream(
+            &self,
+            _frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+            _stop_rx: watch::Receiver<bool>,
+        ) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Err(KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "no stream")) })
+        }
+        fn send_hid(&self, _cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    struct StaticTransport {
+        ok: bool,
+    }
+    impl SerialBridgeTransport for StaticTransport {
+        fn device_label(&self) -> String {
+            "/dev/ttyGS-test".to_string()
+        }
+        fn roundtrip(
+            &self,
+            _request_frame: &[u8],
+            request_id: &str,
+            _timeout: Duration,
+        ) -> Result<BridgeResponse, KvmError> {
+            if !self.ok {
+                return Err(KvmError::new(
+                    KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                    "imcodes-aikvm-bridge not running",
+                ));
+            }
+            Ok(BridgeResponse::ok_tree(
+                request_id.to_string(),
+                true,
+                Some("notepad.exe".to_string()),
+                Some("Untitled - Notepad".to_string()),
+                Some(4242),
+                UiNode {
+                    role: "window".into(),
+                    name: "Untitled - Notepad".into(),
+                    class_name: "Notepad".into(),
+                    automation_id: String::new(),
+                    pid: Some(4242),
+                    enabled: true,
+                    focused: true,
+                    offscreen: false,
+                    bounds: None,
+                    children: vec![],
+                },
+                TreeLimits::default(),
+                false,
+            ))
+        }
+    }
+
+    let mut plugin = KvmPlugin::from_driver(Arc::new(StubDriver {
+        res: KvmProbeResult {
+            available: true,
+            backend: Some("stub".to_string()),
+            hid: true,
+            ..Default::default()
+        },
+    }));
+    plugin.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(Arc::new(
+        StaticTransport { ok: true },
+    ))));
+    let ok_res = plugin
+        .execute_ocu_tool(KVM_OCU_TOOL_ACCESSIBILITY_TREE, &Map::new())
+        .await;
+    assert!(ok_res.ok, "{ok_res:?}");
+    let txt = ok_res.content[0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(txt).unwrap();
+    assert_eq!(parsed["app"], "notepad.exe");
+    assert_eq!(parsed["uiAccess"], true);
+
+    plugin.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(Arc::new(
+        StaticTransport { ok: false },
+    ))));
+    let err_res = plugin
+        .execute_ocu_tool(KVM_OCU_TOOL_ACCESSIBILITY_TREE, &Map::new())
+        .await;
+    assert!(!err_res.ok);
+    assert!(
+        err_res
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("imcodes-aikvm-bridge"),
+        "{err_res:?}"
+    );
+}
+

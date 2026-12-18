@@ -1103,6 +1103,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "imcodes-aikvm-bridge"
+version = "0.1.2"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "imcodes-edge"
 version = "0.1.2"
 dependencies = [
@@ -1116,6 +1124,7 @@ dependencies = [
  "hmac 0.12.1",
  "icu_normalizer",
  "icu_properties",
+ "imcodes-aikvm-bridge",
  "libc",
  "rand 0.8.8",
  "reqwest",

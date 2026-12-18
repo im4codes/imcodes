@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/imcodes-edge"]
+members = ["crates/imcodes-edge", "crates/imcodes-aikvm-bridge"]
 resolver = "2"
 
 [profile.release]

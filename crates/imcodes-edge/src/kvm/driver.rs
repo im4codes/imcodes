@@ -47,6 +47,8 @@ pub struct KvmFileConfig {
     pub gadget_path: Option<String>,
     #[serde(default)]
     pub auto_create_gadget: bool,
+    pub ui_serial_dev: Option<String>,
+    pub enable_ui_serial: Option<bool>,
     pub atx_power_gpio: Option<String>,
     pub atx_reset_gpio: Option<String>,
     pub atx_power_led: Option<String>,
@@ -69,6 +71,8 @@ pub struct KvmConfig {
     pub msd_dir: Option<String>,
     pub gadget_path: Option<String>,
     pub auto_create_gadget: bool,
+    pub ui_serial_dev: Option<String>,
+    pub enable_ui_serial: bool,
     pub atx_power_gpio: Option<String>,
     pub atx_reset_gpio: Option<String>,
     pub atx_power_led: Option<String>,
@@ -92,6 +96,8 @@ impl Default for KvmConfig {
             msd_dir: None,
             gadget_path: None,
             auto_create_gadget: false,
+            ui_serial_dev: None,
+            enable_ui_serial: true,
             atx_power_gpio: None,
             atx_reset_gpio: None,
             atx_power_led: None,
@@ -227,6 +233,16 @@ impl KvmConfig {
                     if parsed.auto_create_gadget {
                         cfg.auto_create_gadget = true;
                     }
+                    if let Some(usd) = parsed
+                        .ui_serial_dev
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        cfg.ui_serial_dev = Some(usd);
+                    }
+                    if let Some(eus) = parsed.enable_ui_serial {
+                        cfg.enable_ui_serial = eus;
+                    }
                     cfg.atx_power_gpio = parsed.atx_power_gpio.filter(|s| !s.trim().is_empty());
                     cfg.atx_reset_gpio = parsed.atx_reset_gpio.filter(|s| !s.trim().is_empty());
                     cfg.atx_power_led = parsed.atx_power_led.filter(|s| !s.trim().is_empty());
@@ -297,6 +313,12 @@ impl KvmConfig {
         }
         if let Some(ag) = parse_env_bool(read_first_env(&["IMCODES_KVM_AUTO_GADGET"])) {
             cfg.auto_create_gadget = ag;
+        }
+        if let Some(usd) = read_first_env(&[super::usb_ui_bridge::ENV_KVM_UI_SERIAL_DEV]) {
+            cfg.ui_serial_dev = Some(usd);
+        }
+        if let Some(eus) = parse_env_bool(read_first_env(&["IMCODES_KVM_ENABLE_UI_SERIAL"])) {
+            cfg.enable_ui_serial = eus;
         }
         if let Some(p) = read_first_env(&["IMCODES_KVM_ATX_POWER_GPIO"]) {
             cfg.atx_power_gpio = Some(p);
@@ -470,6 +492,9 @@ pub trait KvmDriver: Send + Sync {
     fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>>;
     fn msd(&self, req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>>;
     fn atx(&self, action: String) -> BoxFuture<'_, Result<Value, KvmError>>;
+    fn ui_serial_dev(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 pub struct UnimplementedKvmDriver {

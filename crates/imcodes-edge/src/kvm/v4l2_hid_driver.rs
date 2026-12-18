@@ -85,6 +85,154 @@ pub struct DiscoveredHidDevices {
     pub mouse_rel: Option<PathBuf>,
     pub mouse_abs: Option<PathBuf>,
     pub msd_lun_dir: Option<PathBuf>,
+    pub ui_serial_dev: Option<PathBuf>,
+}
+
+/// Endpoint budget model for USB composite gadgets on constrained UDCs (e.g. `dwc2` `EPs: 7`,
+/// where `ep0` is control and `ep1..ep6` provide 6 bidirectional/shared slots).
+pub const DEFAULT_UDC_EP_SLOTS: usize = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GadgetEndpointPlan {
+    pub include_keyboard: bool,
+    pub include_mouse_rel: bool,
+    pub include_mouse_abs: bool,
+    pub include_msd: bool,
+    pub include_acm: bool,
+    pub include_gser: bool,
+    pub used_ep_slots: usize,
+    pub used_in_eps: usize,
+    pub used_out_eps: usize,
+    pub fits_budget: bool,
+}
+
+/// Reads non-zero `g_tx_fifo_size[1..15]` entries from Linux debugfs for `dwc2` UDCs when
+/// available, so gadget planning never triggers `dwc2_hsotg_ep_enable: No suitable fifo found`.
+pub fn detect_udc_tx_fifo_count(udc_name: &str) -> Option<usize> {
+    let params_path = Path::new("/sys/kernel/debug/usb").join(udc_name).join("params");
+    let raw = fs::read_to_string(params_path).ok()?;
+    let count = raw
+        .lines()
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            let k = k.trim();
+            if !k.starts_with("g_tx_fifo_size[") || k == "g_tx_fifo_size[0]" {
+                return None;
+            }
+            let size = v.trim().parse::<usize>().ok()?;
+            (size > 0).then_some(size)
+        })
+        .count();
+    (count > 0).then_some(count)
+}
+
+/// Plans USB ConfigFS gadget functions replacing unused `hid.usb3` (consumer control) with
+/// CDC-ACM (`acm.usb0`, standard Windows `usbser.sys` `COMx`) when the endpoint budget permits,
+/// or falling back to `gser.usb0` (`usb_f_serial`) if only 1 extra data EP pair fits.
+pub fn plan_gadget_endpoints(
+    include_keyboard: bool,
+    include_mouse_rel: bool,
+    include_mouse_abs: bool,
+    include_msd: bool,
+    enable_ui_serial: bool,
+    max_ep_slots: usize,
+) -> GadgetEndpointPlan {
+    let mut keep_mouse_rel = include_mouse_rel;
+    let msd_slots = usize::from(include_msd);
+
+    // On 5-TX-FIFO dwc2 controllers (e.g. Amlogic c9040000.usb with g_tx_fifo_size[1..5]),
+    // CDC-ACM needs 2 TX FIFOs (notify IN + bulk IN) and MSD needs 1 TX FIFO. When both MSD and
+    // UI serial are enabled on a 5-slot budget, prefer absolute mouse over relative mouse so
+    // keyboard + abs mouse + MSD + built-in Windows CDC-ACM serial all fit cleanly.
+    if enable_ui_serial
+        && max_ep_slots == 5
+        && include_keyboard
+        && include_mouse_rel
+        && include_mouse_abs
+        && include_msd
+    {
+        keep_mouse_rel = false;
+    }
+
+    let hid_count = usize::from(include_keyboard)
+        + usize::from(keep_mouse_rel)
+        + usize::from(include_mouse_abs);
+    let base_slots = hid_count + msd_slots;
+    let base_in = hid_count + msd_slots;
+    let base_out = msd_slots;
+
+    // CDC-ACM (`acm.usb0`) uses 1 interrupt IN + 1 bulk IN + 1 bulk OUT (2 EP/TX-FIFO slots on dwc2).
+    // Generic serial (`gser.usb0`) uses 1 bulk IN + 1 bulk OUT (1 EP/TX-FIFO slot on dwc2).
+    // Never bind serial when more than 3 HID devices are present (hid.usb3 must stay omitted).
+    let (include_acm, include_gser, extra_slots, extra_in, extra_out) =
+        if enable_ui_serial && hid_count <= 3 {
+            if base_slots + 2 <= max_ep_slots {
+                (true, false, 2, 2, 1)
+            } else if base_slots + 1 <= max_ep_slots {
+                (false, true, 1, 1, 1)
+            } else {
+                (false, false, 0, 0, 0)
+            }
+        } else {
+            (false, false, 0, 0, 0)
+        };
+
+    let used_ep_slots = base_slots + extra_slots;
+    GadgetEndpointPlan {
+        include_keyboard,
+        include_mouse_rel: keep_mouse_rel,
+        include_mouse_abs,
+        include_msd,
+        include_acm,
+        include_gser,
+        used_ep_slots,
+        used_in_eps: base_in + extra_in,
+        used_out_eps: base_out + extra_out,
+        fits_budget: used_ep_slots <= max_ep_slots,
+    }
+}
+
+/// Discovers `/dev/ttyGS<n>` exported by a ConfigFS `acm.*` or `gser.*` serial function.
+pub fn discover_ui_serial_device(
+    usb_gadget_root: Option<&Path>,
+    dev_root: &Path,
+) -> Option<PathBuf> {
+    if let Some(gadget_root) = usb_gadget_root {
+        if let Ok(gadgets) = fs::read_dir(gadget_root) {
+            let mut gadget_dirs: Vec<PathBuf> = gadgets
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            gadget_dirs.sort();
+            for gdir in gadget_dirs {
+                let funcs_dir = gdir.join("functions");
+                if !funcs_dir.is_dir() {
+                    continue;
+                }
+                if let Ok(funcs) = fs::read_dir(&funcs_dir) {
+                    let mut names: Vec<(String, PathBuf)> = funcs
+                        .flatten()
+                        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                        .filter(|(n, _)| n.starts_with("acm.") || n.starts_with("gser."))
+                        .collect();
+                    names.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (_, fp) in names {
+                        if let Some(port_num) = read_trimmed_file(&fp.join("port_num")) {
+                            if let Ok(idx) = port_num.parse::<u32>() {
+                                let cand = dev_root.join(format!("ttyGS{idx}"));
+                                if cand.exists() {
+                                    return Some(cand);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let fallback = dev_root.join("ttyGS0");
+    fallback.exists().then_some(fallback)
 }
 
 /// Classifies a USB HID gadget function from its HID Report Descriptor plus optional sysfs
@@ -306,6 +454,8 @@ pub fn discover_hid_devices_from_sysfs(
         }
     }
 
+    out.ui_serial_dev = discover_ui_serial_device(usb_gadget_root, dev_root);
+
     out
 }
 
@@ -316,13 +466,43 @@ pub enum GadgetBootstrapOutcome {
     NoUdc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GadgetBootstrapOptions {
+    pub enable_ui_serial: bool,
+    pub max_ep_slots: usize,
+}
+
+impl Default for GadgetBootstrapOptions {
+    fn default() -> Self {
+        Self {
+            enable_ui_serial: true,
+            max_ep_slots: DEFAULT_UDC_EP_SLOTS,
+        }
+    }
+}
+
 /// Optionally creates a clean `imcodes-kvm` ConfigFS USB gadget (keyboard, rel mouse, abs mouse,
-/// `mass_storage.usb0`) when NO existing gadget is present under `usb_gadget_root`. Never modifies
-/// or removes existing gadgets (such as `one-kvm`). Intentionally omits `hid.usb3` consumer device.
+/// `mass_storage.usb0`, and optional `acm.usb0` / `gser.usb0` USB serial) when NO existing gadget
+/// is present under `usb_gadget_root`. Never modifies or removes existing gadgets (such as `one-kvm`).
+/// Intentionally omits `hid.usb3` consumer device to stay within constrained UDC endpoint budgets.
 pub fn bootstrap_usb_gadget_if_missing(
     usb_gadget_root: &Path,
     udc_root: &Path,
     role_switch_root: Option<&Path>,
+) -> std::io::Result<GadgetBootstrapOutcome> {
+    bootstrap_usb_gadget_if_missing_with_options(
+        usb_gadget_root,
+        udc_root,
+        role_switch_root,
+        GadgetBootstrapOptions::default(),
+    )
+}
+
+pub fn bootstrap_usb_gadget_if_missing_with_options(
+    usb_gadget_root: &Path,
+    udc_root: &Path,
+    role_switch_root: Option<&Path>,
+    options: GadgetBootstrapOptions,
 ) -> std::io::Result<GadgetBootstrapOutcome> {
     if usb_gadget_root.is_dir() {
         let has_existing = fs::read_dir(usb_gadget_root)?
@@ -392,8 +572,15 @@ pub fn bootstrap_usb_gadget_if_missing(
         Ok(())
     };
 
+    let effective_ep_slots = detect_udc_tx_fifo_count(&udc_name)
+        .map(|fifo| options.max_ep_slots.min(fifo))
+        .unwrap_or(options.max_ep_slots);
+    let plan = plan_gadget_endpoints(true, true, true, true, options.enable_ui_serial, effective_ep_slots);
+
     write_hid_fn("hid.usb0", "1", "1", "8", BOOT_KEYBOARD_REPORT_DESC)?;
-    write_hid_fn("hid.usb1", "2", "1", "4", REL_MOUSE_REPORT_DESC)?;
+    if plan.include_mouse_rel {
+        write_hid_fn("hid.usb1", "2", "1", "4", REL_MOUSE_REPORT_DESC)?;
+    }
     write_hid_fn("hid.usb2", "2", "0", "6", ABS_MOUSE_REPORT_DESC)?;
 
     let msd_fn = gadget.join("functions/mass_storage.usb0");
@@ -408,6 +595,25 @@ pub fn bootstrap_usb_gadget_if_missing(
         std::os::unix::fs::symlink(&msd_fn, &msd_link)?;
         #[cfg(not(unix))]
         fs::create_dir_all(&msd_link)?;
+    }
+
+    let serial_fn_name = if plan.include_acm {
+        Some("acm.usb0")
+    } else if plan.include_gser {
+        Some("gser.usb0")
+    } else {
+        None
+    };
+    if let Some(fn_name) = serial_fn_name {
+        let serial_fn = gadget.join("functions").join(fn_name);
+        fs::create_dir_all(&serial_fn)?;
+        let serial_link = gadget.join("configs/c.1").join(fn_name);
+        if !serial_link.exists() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&serial_fn, &serial_link)?;
+            #[cfg(not(unix))]
+            fs::create_dir_all(&serial_link)?;
+        }
     }
 
     fs::write(gadget.join("UDC"), udc_name.as_bytes())?;
@@ -1257,10 +1463,14 @@ impl V4l2HidDriver {
             return;
         }
         *done = true;
-        let _ = bootstrap_usb_gadget_if_missing(
+        let _ = bootstrap_usb_gadget_if_missing_with_options(
             &self.sysfs_gadget_root,
             &self.sysfs_udc_root,
             Some(&self.sysfs_usb_role_root),
+            GadgetBootstrapOptions {
+                enable_ui_serial: self.config.enable_ui_serial,
+                max_ep_slots: DEFAULT_UDC_EP_SLOTS,
+            },
         );
     }
 
@@ -1579,6 +1789,21 @@ impl KvmDriver for V4l2HidDriver {
     fn atx(&self, action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
         Box::pin(async move { execute_direct_atx_action(&self.config, &action).await })
     }
+
+    fn ui_serial_dev(&self) -> Option<PathBuf> {
+        self.config
+            .ui_serial_dev
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                self.discovered_hid
+                    .read()
+                    .ok()
+                    .and_then(|g| g.ui_serial_dev.clone())
+            })
+    }
 }
 
 // ============================================================================
@@ -1767,5 +1992,15 @@ impl KvmDriver for AutoKvmDriver {
                 AutoBackendSelection::Kvmd => self.kvmd.atx(action).await,
             }
         })
+    }
+
+    fn ui_serial_dev(&self) -> Option<PathBuf> {
+        self.config
+            .ui_serial_dev
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.v4l2_hid.ui_serial_dev())
     }
 }

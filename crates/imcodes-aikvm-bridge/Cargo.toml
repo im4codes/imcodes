@@ -1,0 +1,23 @@
+[package]
+name = "imcodes-aikvm-bridge"
+version = "0.1.2"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+description = "Transparent user-space Windows UI Automation bridge for IM.codes AIKVM over USB serial"
+
+[lib]
+name = "imcodes_aikvm_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "imcodes-aikvm-bridge"
+path = "src/main.rs"
+
+[features]
+default = []
+uiaccess = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -292,7 +292,10 @@ fn is_kvm_hardware_tool(tool: &str) -> bool {
 }
 
 fn is_kvm_routable_ocu_tool(tool: &str) -> bool {
-    tool == KVM_OCU_TOOL_SCREENSHOT || tool == "action_batch" || is_action_tool(tool)
+    tool == KVM_OCU_TOOL_SCREENSHOT
+        || tool == crate::kvm::KVM_OCU_TOOL_ACCESSIBILITY_TREE
+        || tool == "action_batch"
+        || is_action_tool(tool)
 }
 
 fn is_action_batch_step_tool(tool: &str) -> bool {
@@ -12713,13 +12716,58 @@ async fn run_ocu_action_batch(
                         }
                     }
                 }
-                ActionBatchBackend::Kvm { .. } => {
-                    // Explicit expectedApp / expectedWindowTitle requires foreground UIA context,
-                    // which is unavailable on pre-UIA KVM links — fail closed.
-                    stopped_early = true;
-                    stop_reason = Some(format!("step_failed:{idx}:foreground_context_unavailable"));
-                    failed_step_index = Some(idx);
-                    break;
+                ActionBatchBackend::Kvm { manager, .. } => {
+                    // Query foreground context via USB serial UIA bridge when available; fail closed
+                    // with `foreground_context_unavailable` on pre-UIA or disconnected KVM links.
+                    let fg_res = match manager.kvm_plugin.as_ref() {
+                        Some(kvm) => {
+                            let probe_budget = remaining_until(deadline).min(Duration::from_millis(1_500));
+                            if probe_budget.is_zero() {
+                                Err(crate::kvm::KvmError::new(
+                                    crate::kvm::KVM_ERROR_TIMEOUT,
+                                    "deadline exceeded",
+                                ))
+                            } else {
+                                kvm.probe_foreground_context(probe_budget).await
+                            }
+                        }
+                        None => Err(crate::kvm::KvmError::new(
+                            crate::kvm::KVM_ERROR_KVM_UNAVAILABLE,
+                            "kvm plugin absent",
+                        )),
+                    };
+                    match fg_res {
+                        Ok((app, window_title)) => {
+                            let current_ctx = ForegroundContext {
+                                app: Some(app),
+                                app_id: None,
+                                window_title,
+                            };
+                            latest_ctx = current_ctx.clone();
+                            if let Some(reason) = check_foreground_guard(
+                                &current_ctx,
+                                baseline.as_ref(),
+                                stop_on_window_change,
+                                expected_app,
+                                step_target_app,
+                                expected_window_title,
+                            ) {
+                                stopped_early = true;
+                                stop_reason = Some(reason);
+                                failed_step_index = Some(idx);
+                                break;
+                            }
+                            if baseline.is_none() {
+                                baseline = Some(current_ctx);
+                            }
+                        }
+                        Err(_) => {
+                            stopped_early = true;
+                            stop_reason = Some(format!("step_failed:{idx}:foreground_context_unavailable"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                    }
                 }
             }
         }

@@ -16,18 +16,22 @@ on:
       - master
     paths:
       - 'crates/imcodes-edge/**'
+      - 'crates/imcodes-aikvm-bridge/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/build-edge-node.mjs'
+      - 'scripts/build-aikvm-bridge-installer.mjs'
       - 'vitest.edge.config.ts'
       - 'test/node/*.integration.test.ts'
       - '.github/workflows/build-edge-node.yml'
   pull_request:
     paths:
       - 'crates/imcodes-edge/**'
+      - 'crates/imcodes-aikvm-bridge/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/build-edge-node.mjs'
+      - 'scripts/build-aikvm-bridge-installer.mjs'
       - 'vitest.edge.config.ts'
       - 'test/node/*.integration.test.ts'
       - '.github/workflows/build-edge-node.yml'
@@ -209,6 +213,22 @@ jobs:
           AR_armv7_unknown_linux_musleabihf: arm-linux-gnueabihf-ar
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER: arm-linux-gnueabihf-gcc
         run: node scripts/build-edge-node.mjs --target "${{ matrix.target }}" --out-dir dist-node-exe
+      - name: Build & sign IM.codes AIKVM Bridge (exe + portable + Inno Setup installer)
+        if: matrix.target == 'win-x64'
+        shell: pwsh
+        env:
+          IMCODES_BUILD_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $isccPath = @('C:\Program Files (x86)\Inno Setup 6\ISCC.exe', 'C:\Program Files\Inno Setup 6\ISCC.exe') | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $isccPath -and (Get-Command choco -ErrorAction SilentlyContinue)) {
+            choco install innosetup --no-progress -y | Out-Null
+            $isccPath = @('C:\Program Files (x86)\Inno Setup 6\ISCC.exe', 'C:\Program Files\Inno Setup 6\ISCC.exe') | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          }
+          $argsList = @('scripts/build-aikvm-bridge-installer.mjs', '--out-dir', 'dist-aikvm-bridge', '--with-portable', '--require-iscc')
+          if ($isccPath) { $argsList += @('--iscc-path', $isccPath) }
+          node @argsList
+          & .\scripts\windows-sign-release-artifact.ps1 -Mode Verify -ArtifactPath 'dist-aikvm-bridge\imcodes-aikvm-bridge.exe' -SigningMode azure -ExpectedSignerIdentity 'azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69'
+          & .\scripts\windows-sign-release-artifact.ps1 -Mode Verify -ArtifactPath 'dist-aikvm-bridge\imcodes-aikvm-bridge-setup.exe' -SigningMode azure -ExpectedSignerIdentity 'azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69'
       - name: Verify and notarize macOS edge executable
         if: runner.os == 'macOS'
         env:
@@ -249,6 +269,20 @@ jobs:
           path: |
             dist-node-exe/${{ matrix.artifact }}
             dist-node-exe/${{ matrix.artifact }}.manifest.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload AIKVM Bridge Windows artifacts
+        if: matrix.target == 'win-x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: imcodes-aikvm-bridge-win-x64
+          path: |
+            dist-aikvm-bridge/imcodes-aikvm-bridge.exe
+            dist-aikvm-bridge/imcodes-aikvm-bridge.exe.manifest.json
+            dist-aikvm-bridge/imcodes-aikvm-bridge-portable.exe
+            dist-aikvm-bridge/imcodes-aikvm-bridge-portable.exe.manifest.json
+            dist-aikvm-bridge/imcodes-aikvm-bridge-setup.exe
+            dist-aikvm-bridge/imcodes-aikvm-bridge-setup.exe.manifest.json
           if-no-files-found: error
           retention-days: 30
       - name: Upload macOS edge app bundle artifact

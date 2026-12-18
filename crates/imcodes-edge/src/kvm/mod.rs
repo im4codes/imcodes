@@ -5,6 +5,7 @@ pub mod hid;
 pub mod kvmd_driver;
 pub mod msd;
 pub mod one_kvm_v2;
+pub mod usb_ui_bridge;
 pub mod v4l2_capture;
 pub mod v4l2_hid_driver;
 pub mod v4l2_m2m;
@@ -162,6 +163,7 @@ pub const KVM_ERROR_TIMEOUT: &str = "timeout";
 pub const KVM_ERROR_HTTP_ERROR: &str = "http_error";
 
 pub const KVM_OCU_TOOL_SCREENSHOT: &str = "screenshot";
+pub const KVM_OCU_TOOL_ACCESSIBILITY_TREE: &str = "accessibility_tree";
 pub const KVM_OCU_TOOL_KVM_MSD: &str = "kvm_msd";
 pub const KVM_OCU_TOOL_KVM_ATX: &str = "kvm_atx";
 
@@ -213,6 +215,7 @@ pub struct KvmPlugin {
     hid: Arc<KvmHidController>,
     msd: Arc<KvmMsdController>,
     atx: Arc<KvmAtxController>,
+    ui_bridge: Arc<usb_ui_bridge::UsbUiBridgeClient>,
     probed: Arc<RwLock<KvmProbeResult>>,
     cap_watch_tx: watch::Sender<u64>,
     probe_lock: Arc<Mutex<()>>,
@@ -264,6 +267,7 @@ impl KvmPlugin {
         ));
         let msd = Arc::new(KvmMsdController::new(Arc::clone(&driver)));
         let atx = Arc::new(KvmAtxController::new(Arc::clone(&driver)));
+        let ui_bridge = Arc::new(usb_ui_bridge::UsbUiBridgeClient::new(driver.ui_serial_dev()));
         let (cap_watch_tx, _) = watch::channel(0u64);
         Self {
             driver,
@@ -271,6 +275,7 @@ impl KvmPlugin {
             hid,
             msd,
             atx,
+            ui_bridge,
             probed: Arc::new(RwLock::new(KvmProbeResult::default())),
             cap_watch_tx,
             probe_lock: Arc::new(Mutex::new(())),
@@ -838,6 +843,25 @@ impl KvmPlugin {
         self.execute_ocu_tool_cancellable(tool, args, None, None).await
     }
 
+    pub fn ui_bridge_client(&self) -> Arc<usb_ui_bridge::UsbUiBridgeClient> {
+        Arc::clone(&self.ui_bridge)
+    }
+
+    pub async fn probe_foreground_context(
+        &self,
+        timeout: Duration,
+    ) -> Result<(String, Option<String>), KvmError> {
+        if let Some(dev) = self.driver.ui_serial_dev() {
+            self.ui_bridge.set_discovered_dev(Some(dev));
+        }
+        self.ui_bridge.probe_foreground_context(timeout).await
+    }
+
+    #[cfg(test)]
+    pub fn set_ui_bridge_for_test(&mut self, client: Arc<usb_ui_bridge::UsbUiBridgeClient>) {
+        self.ui_bridge = client;
+    }
+
     pub async fn execute_ocu_tool_cancellable(
         &self,
         tool: &str,
@@ -901,6 +925,29 @@ impl KvmPlugin {
                     vec![json!({ "type": "text", "text": val.to_string() })],
                     false,
                 ),
+                Err(err) => ComputerUseResultPayload::failure(
+                    format!("{}: {}", err.code, err.message),
+                    err.code == KVM_ERROR_TIMEOUT,
+                ),
+            };
+        }
+
+        if tool == KVM_OCU_TOOL_ACCESSIBILITY_TREE {
+            if let Some(dev) = self.driver.ui_serial_dev() {
+                self.ui_bridge.set_discovered_dev(Some(dev));
+            }
+            return match self
+                .ui_bridge
+                .get_ui_tree(args, Duration::from_secs(5))
+                .await
+            {
+                Ok(resp) => {
+                    let text = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+                    ComputerUseResultPayload::success(
+                        vec![json!({ "type": "text", "text": text })],
+                        resp.truncated,
+                    )
+                }
                 Err(err) => ComputerUseResultPayload::failure(
                     format!("{}: {}", err.code, err.message),
                     err.code == KVM_ERROR_TIMEOUT,

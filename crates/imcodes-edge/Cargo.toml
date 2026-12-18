@@ -15,6 +15,7 @@ name = "imcodes-edge"
 path = "src/main.rs"
 
 [dependencies]
+imcodes-aikvm-bridge = { path = "../imcodes-aikvm-bridge" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "time", "io-util", "fs", "sync", "signal"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots", "handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
