@@ -1396,11 +1396,32 @@ pub fn parse_and_extract_macos_component_set(
 fn set_unix_mode_if_non_symlink(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if !meta.file_type().is_symlink() {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-            }
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return;
+        };
+        let raw_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return;
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return;
+        }
+        let kind = st.st_mode as u32 & libc::S_IFMT as u32;
+        if kind != libc::S_IFREG as u32 && kind != libc::S_IFDIR as u32 {
+            return;
+        }
+        if (st.st_mode as u32 & 0o7777) != mode {
+            let _ = unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) };
         }
     }
     #[cfg(not(unix))]
@@ -1410,64 +1431,239 @@ fn set_unix_mode_if_non_symlink(path: &Path, mode: u32) {
 }
 
 #[cfg(unix)]
+const FORBIDDEN_MACOS_SYSTEM_DIRS: &[&str] = &[
+    "/",
+    "/etc",
+    "/private",
+    "/private/etc",
+    "/var",
+    "/private/var",
+    "/tmp",
+    "/private/tmp",
+    "/Library",
+    "/Library/Application Support",
+    "/Users",
+    "/System",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/opt",
+    "/root",
+    "/home",
+    "/Volumes",
+    "/Applications",
+];
+
+#[cfg(unix)]
 fn is_forbidden_system_dir(path: &Path) -> bool {
-    const FORBIDDEN_PATHS: &[&str] = &[
-        "/",
-        "/etc",
-        "/private",
-        "/private/etc",
-        "/var",
-        "/private/var",
-        "/tmp",
-        "/private/tmp",
-        "/Library",
-        "/Library/Application Support",
-        "/Users",
-        "/System",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/opt",
-        "/root",
-        "/home",
-        "/Volumes",
-        "/Applications",
-    ];
-    FORBIDDEN_PATHS.iter().any(|p| path == Path::new(p))
+    FORBIDDEN_MACOS_SYSTEM_DIRS
+        .iter()
+        .any(|p| path == Path::new(p))
+}
+
+#[cfg(unix)]
+fn is_forbidden_system_dir_inode(dev: libc::dev_t, ino: libc::ino_t) -> bool {
+    use std::ffi::CString;
+    FORBIDDEN_MACOS_SYSTEM_DIRS.iter().any(|sys_path| {
+        let Ok(c_path) = CString::new(*sys_path) else {
+            return false;
+        };
+        let mut sys_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::stat(c_path.as_ptr(), &mut sys_st) } == 0
+            && sys_st.st_dev == dev
+            && sys_st.st_ino == ino
+        {
+            return true;
+        }
+        let mut sys_lst: libc::stat = unsafe { std::mem::zeroed() };
+        let lstat_ok = unsafe { libc::lstat(c_path.as_ptr(), &mut sys_lst) } == 0;
+        lstat_ok && sys_lst.st_dev == dev && sys_lst.st_ino == ino
+    })
 }
 
 #[cfg(unix)]
 fn is_safe_macos_state_parent_candidate(parent: &Path) -> bool {
-    if parent.as_os_str().is_empty() || is_forbidden_system_dir(parent) {
+    if !parent.is_absolute() || is_forbidden_system_dir(parent) {
         return false;
     }
     let Some(name) = parent.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if !matches!(name, "imcodes" | ".imcodes" | "IM.codes") {
+    matches!(name, "imcodes" | ".imcodes" | "IM.codes")
+}
+
+#[cfg(unix)]
+fn open_dir_fd_at(
+    parent_fd: Option<std::os::fd::RawFd>,
+    rel: &std::ffi::OsStr,
+    nofollow: bool,
+) -> Result<std::os::fd::OwnedFd, std::io::Error> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let c_rel = CString::new(rel.as_bytes()).map_err(|_| {
+        std::io::Error::from_raw_os_error(libc::EINVAL)
+    })?;
+    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let raw = unsafe {
+        match parent_fd {
+            Some(pfd) => libc::openat(pfd, c_rel.as_ptr(), flags),
+            None => libc::open(c_rel.as_ptr(), flags),
+        }
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
+}
+
+#[cfg(unix)]
+fn open_trusted_owned_dir_nofollow(
+    dir: &Path,
+    euid: u32,
+    check_forbidden_system_inode: bool,
+) -> Option<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    if !dir.is_absolute() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for comp in dir.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) if !seg.is_empty() => segments.push(seg),
+            _ => return None,
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+
+    let mut cur_fd = open_dir_fd_at(None, std::ffi::OsStr::new("/"), true).ok()?;
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        let child_fd = match open_dir_fd_at(Some(cur_fd.as_raw_fd()), seg, true) {
+            Ok(fd) => fd,
+            Err(err)
+                if !is_last
+                    && idx == 0
+                    && err.raw_os_error() == Some(libc::ELOOP) =>
+            {
+                // Allow root-owned top-level OS symlinks such as macOS /etc -> private/etc.
+                let c_seg = CString::new(seg.as_bytes()).ok()?;
+                let mut sym_st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(
+                        cur_fd.as_raw_fd(),
+                        c_seg.as_ptr(),
+                        &mut sym_st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+                {
+                    return None;
+                }
+                if (sym_st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFLNK as u32
+                    || sym_st.st_uid != 0
+                {
+                    return None;
+                }
+                open_dir_fd_at(Some(cur_fd.as_raw_fd()), seg, false).ok()?
+            }
+            Err(_) => return None,
+        };
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(child_fd.as_raw_fd(), &mut st) } != 0 {
+            return None;
+        }
+        if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFDIR as u32 {
+            return None;
+        }
+        if is_last {
+            if st.st_uid != euid || (st.st_mode as u32 & 0o022) != 0 {
+                return None;
+            }
+            if check_forbidden_system_inode
+                && is_forbidden_system_dir_inode(st.st_dev, st.st_ino)
+            {
+                return None;
+            }
+        } else {
+            if st.st_uid != euid && st.st_uid != 0 {
+                return None;
+            }
+            if (st.st_mode as u32 & 0o022) != 0
+                && !(st.st_uid == 0 && (st.st_mode as u32 & libc::S_ISVTX as u32) != 0)
+            {
+                return None;
+            }
+        }
+        cur_fd = child_fd;
+    }
+
+    Some(cur_fd)
+}
+
+#[cfg(unix)]
+fn apply_trusted_owned_dir_0755_fd(
+    fd: &std::os::fd::OwnedFd,
+    euid: u32,
+    check_forbidden_system_inode: bool,
+) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
         return false;
     }
-    if let Ok(canon) = fs::canonicalize(parent) {
-        if is_forbidden_system_dir(&canon) {
-            return false;
-        }
+    if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFDIR as u32
+        || st.st_uid != euid
+        || (st.st_mode as u32 & 0o022) != 0
+    {
+        return false;
+    }
+    if check_forbidden_system_inode && is_forbidden_system_dir_inode(st.st_dev, st.st_ino) {
+        return false;
+    }
+    if (st.st_mode as u32 & 0o777) != 0o755
+        && unsafe { libc::fchmod(fd.as_raw_fd(), 0o755 as libc::mode_t) } != 0
+    {
+        return false;
     }
     true
 }
 
 #[cfg(unix)]
-fn ensure_trusted_owned_dir_0755(dir: &Path, euid: u32) {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if !meta.file_type().is_symlink()
-            && meta.is_dir()
-            && meta.uid() == euid
-            && (meta.mode() & 0o022) == 0
-            && (meta.mode() & 0o777) != 0o755
-        {
-            set_unix_mode_if_non_symlink(dir, 0o755);
-        }
-    }
+fn ensure_trusted_owned_dir_0755_with_hook<F>(
+    dir: &Path,
+    euid: u32,
+    check_forbidden_system_inode: bool,
+    after_open: F,
+) -> bool
+where
+    F: FnOnce(),
+{
+    let Some(fd) = open_trusted_owned_dir_nofollow(dir, euid, check_forbidden_system_inode) else {
+        return false;
+    };
+    after_open();
+    apply_trusted_owned_dir_0755_fd(&fd, euid, check_forbidden_system_inode)
+}
+
+#[cfg(unix)]
+fn ensure_trusted_owned_dir_0755(
+    dir: &Path,
+    euid: u32,
+    check_forbidden_system_inode: bool,
+) -> bool {
+    ensure_trusted_owned_dir_0755_with_hook(dir, euid, check_forbidden_system_inode, || {})
 }
 
 fn ensure_macos_store_permissions(
@@ -1481,10 +1677,10 @@ fn ensure_macos_store_permissions(
         let euid = unsafe { libc::geteuid() };
         if let Some(state_parent) = state_dir.parent() {
             if is_safe_macos_state_parent_candidate(state_parent) {
-                ensure_trusted_owned_dir_0755(state_parent, euid);
+                let _ = ensure_trusted_owned_dir_0755(state_parent, euid, true);
             }
         }
-        ensure_trusted_owned_dir_0755(state_dir, euid);
+        let _ = ensure_trusted_owned_dir_0755(state_dir, euid, true);
     }
     #[cfg(not(unix))]
     let _ = state_dir;
@@ -6508,6 +6704,7 @@ mod tests {
         let releases_dir = store_root.join("releases");
         let rel_dir = releases_dir.join("sha256-test");
         fs::create_dir_all(&rel_dir).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&imcodes_parent, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -6569,6 +6766,7 @@ mod tests {
         let sym_root = root.join("sym_case");
         fs::create_dir_all(real_target.join("node")).unwrap();
         fs::create_dir_all(&sym_root).unwrap();
+        fs::set_permissions(&sym_root, fs::Permissions::from_mode(0o755)).unwrap();
         let sym_imcodes = sym_root.join("imcodes");
         symlink(&real_target, &sym_imcodes).unwrap();
         fs::set_permissions(&real_target, fs::Permissions::from_mode(0o700)).unwrap();
@@ -6584,6 +6782,94 @@ mod tests {
         assert_eq!(
             fs::metadata(&real_target).unwrap().permissions().mode() & 0o777,
             0o700
+        );
+
+        // Untrusted group/world-writable non-sticky upper dir must reject parent chmod even if imcodes is 0700 owned by euid.
+        let writable_upper = root.join("untrusted_writable_upper");
+        let writable_imcodes = writable_upper.join("imcodes");
+        let writable_state = writable_imcodes.join("node");
+        let writable_store = writable_state
+            .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+            .join("darwin-arm64");
+        let writable_releases = writable_store.join("releases");
+        fs::create_dir_all(&writable_releases).unwrap();
+        fs::set_permissions(&writable_imcodes, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&writable_state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&writable_upper, fs::Permissions::from_mode(0o775)).unwrap();
+
+        ensure_macos_store_permissions(&writable_state, &writable_store, &writable_releases, None);
+
+        assert_eq!(
+            fs::metadata(&writable_imcodes).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Symlink ancestor above "imcodes" must be rejected and real target left untouched.
+        let real_upper = root.join("real_upper");
+        let real_upper_imcodes = real_upper.join("imcodes");
+        let real_upper_state = real_upper_imcodes.join("node");
+        let real_upper_store = real_upper_state
+            .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+            .join("darwin-arm64");
+        let real_upper_releases = real_upper_store.join("releases");
+        fs::create_dir_all(&real_upper_releases).unwrap();
+        fs::set_permissions(&real_upper, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&real_upper_imcodes, fs::Permissions::from_mode(0o700)).unwrap();
+        let sym_upper = root.join("sym_upper");
+        symlink(&real_upper, &sym_upper).unwrap();
+        let sym_upper_state = sym_upper.join("imcodes").join("node");
+        let sym_upper_store = sym_upper_state
+            .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+            .join("darwin-arm64");
+        let sym_upper_releases = sym_upper_store.join("releases");
+
+        ensure_macos_store_permissions(&sym_upper_state, &sym_upper_store, &sym_upper_releases, None);
+
+        assert_eq!(
+            fs::metadata(&real_upper_imcodes).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Post-open replacement race: after opening the directory descriptor, swapping the path
+        // to a symlink pointing to victim_0700 must never fchmod victim_0700.
+        let race_root = root.join("race_case");
+        let race_imcodes = race_root.join("imcodes");
+        let race_moved = race_root.join("imcodes_original");
+        let race_victim = race_root.join("victim_0700");
+        fs::create_dir_all(&race_imcodes).unwrap();
+        fs::create_dir_all(&race_victim).unwrap();
+        fs::set_permissions(&race_root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&race_imcodes, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&race_victim, fs::Permissions::from_mode(0o700)).unwrap();
+        let euid = unsafe { libc::geteuid() };
+        let ok = ensure_trusted_owned_dir_0755_with_hook(&race_imcodes, euid, true, || {
+            fs::rename(&race_imcodes, &race_moved).unwrap();
+            symlink(&race_victim, &race_imcodes).unwrap();
+        });
+        assert!(ok);
+        assert_eq!(
+            fs::metadata(&race_victim).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&race_moved).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // System-directory inode rejection bound to stat/fstat inode check, and trailing file symlink refusal.
+        let mut etc_st: libc::stat = unsafe { std::mem::zeroed() };
+        let c_etc = std::ffi::CString::new("/etc").unwrap();
+        if unsafe { libc::stat(c_etc.as_ptr(), &mut etc_st) } == 0 {
+            assert!(is_forbidden_system_dir_inode(etc_st.st_dev, etc_st.st_ino));
+        }
+        let secret_target = root.join("secret_0600");
+        let symlink_selector = root.join("selector_link");
+        atomic_write_bytes(&secret_target, b"secret", false).unwrap();
+        symlink(&secret_target, &symlink_selector).unwrap();
+        set_unix_mode_if_non_symlink(&symlink_selector, 0o644);
+        assert_eq!(
+            fs::metadata(&secret_target).unwrap().permissions().mode() & 0o777,
+            0o600
         );
 
         let _ = fs::remove_dir_all(&root);
