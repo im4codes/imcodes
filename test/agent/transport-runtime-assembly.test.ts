@@ -1680,7 +1680,8 @@ describe('BYOK OCU web-search guidance', () => {
       expect(payload.systemText, providerId).toContain(BYOK_OCU_WEB_SEARCH_GUIDANCE);
       expect(payload.sessionSystemText, providerId).toContain('https://www.google.com/search?q=');
       expect(payload.sessionSystemText, providerId).toContain('https://duckduckgo.com/?q=');
-      expect(payload.sessionSystemText, providerId).toContain('https://cn.bing.com/search?q=');
+      expect(payload.sessionSystemText, providerId).toContain('https://www.bing.com/search?q=');
+      expect(payload.sessionSystemText, providerId).not.toContain('cn.bing.com');
       expect(payload.sessionSystemText, providerId).toContain('browser_open');
       expect(payload.sessionSystemText, providerId).toContain('browser_snapshot');
       expect(payload.sessionSystemText, providerId).toContain('browser_navigate');
