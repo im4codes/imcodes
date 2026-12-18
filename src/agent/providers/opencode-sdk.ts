@@ -333,6 +333,7 @@ export interface OpenCodeSdkRuntimeStartResult {
 
 export interface OpenCodeSdkRuntimeHooks {
   start(options: OpenCodeSdkStartOptions): Promise<OpenCodeSdkRuntimeStartResult>;
+  includeSystemCliFallback?: boolean;
 }
 
 interface McpToolDescriptor {
@@ -2851,6 +2852,9 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
       const nextResolution = await resolveOpenCodeTransport({
         hookOverridden: openCodeSdkRuntimeHooks.start !== defaultOpenCodeSdkStart,
         config: this.connectConfig,
+        ...(openCodeSdkRuntimeHooks.includeSystemCliFallback !== undefined
+          ? { includeSystemFallback: openCodeSdkRuntimeHooks.includeSystemCliFallback }
+          : {}),
       });
       if (
         nextResolution.mode !== OPENCODE_TRANSPORT_MODES.V1_CLI
@@ -2973,6 +2977,9 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         hookOverridden: openCodeSdkRuntimeHooks.start !== defaultOpenCodeSdkStart,
         config,
         signal: abort.signal,
+        ...(openCodeSdkRuntimeHooks.includeSystemCliFallback !== undefined
+          ? { includeSystemFallback: openCodeSdkRuntimeHooks.includeSystemCliFallback }
+          : {}),
       });
       if (abort.signal.aborted) {
         throw providerError(PROVIDER_ERROR_CODES.CANCELLED, 'OpenCode connect cancelled', true);

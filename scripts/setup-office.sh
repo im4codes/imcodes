@@ -650,12 +650,22 @@ upgrade_collabora_compose() {
         compose_exec=("${COMPOSE_CMD[@]}")
       fi
 
-      local rendered
-      if ! rendered="$("${compose_exec[@]}" "${env_args[@]}" -f "$base_compose" -f "$tmp" config 2>/dev/null)"; then
+      local rendered render_err_file
+      render_err_file="$(mktemp 2>/dev/null || printf '%s' /dev/null)"
+      if ! rendered="$("${compose_exec[@]}" "${env_args[@]}" -f "$base_compose" -f "$tmp" config 2>"$render_err_file")"; then
+        local render_err=""
+        if [ "$render_err_file" != "/dev/null" ]; then
+          render_err="$(cat "$render_err_file" 2>/dev/null || true)"
+          rm -f "$render_err_file"
+        fi
         rm -f "$tmp"
         echo "Error: candidate configuration failed compose config validation; preserving $compose_file." >&2
+        if [ -n "$render_err" ]; then
+          printf '%s\n' "$render_err" >&2
+        fi
         exit 1
       fi
+      [ "$render_err_file" = "/dev/null" ] || rm -f "$render_err_file"
       if [ -z "$rendered" ] || ! printf '%s\n' "$rendered" | grep -F 'collabora:' >/dev/null; then
         rm -f "$tmp"
         echo "Error: candidate configuration does not contain collabora service; preserving $compose_file." >&2

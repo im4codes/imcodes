@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
+import { TIMELINE_HISTORY_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
 import {
   COMPUTER_USE_BATCH_RETRY_DELAY_DEFAULT_MS,
   COMPUTER_USE_BATCH_RETRY_DELAY_MAX_MS,
@@ -692,7 +693,7 @@ describe('computer use protocol', () => {
       'aborted',
       'authority_revoked',
       'auth_failed: KVM HID print authentication failed',
-      'deadline_exceeded',
+      TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED,
       'browser_timeout',
       'invalid_selector: [bad',
       'invalid_selector: #timeout[',

@@ -505,8 +505,8 @@ if [ "$1" = "compose" ] && [[ "$*" == *" config"* ]]; then
       exit 1
     fi
   done
-  REAL_DOCKER="$(which -a docker 2>/dev/null | grep -v "$0" | head -n 1 || true)"
-  if [ -n "$REAL_DOCKER" ] && [ -x "$REAL_DOCKER" ]; then
+  REAL_DOCKER="$(which -a docker 2>/dev/null | grep -Fv -- "$0" | head -n 1 || true)"
+  if [ -n "$REAL_DOCKER" ] && [ -x "$REAL_DOCKER" ] && "$REAL_DOCKER" compose version >/dev/null 2>&1; then
     "$REAL_DOCKER" "$@"
     exit $?
   fi
@@ -1327,7 +1327,25 @@ services:
         env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
       });
       expect(resInvalid.status).not.toBe(0);
+      expect(resInvalid.stderr).toContain('yaml: syntax error');
       expect(readFileSync(collabComposePath, 'utf8')).toBe(invalidOverlay);
+
+      // Simulate a host docker binary whose compose plugin is unavailable (e.g. headless runner without ~/.docker/cli-plugins)
+      const noComposeBin = join(tmpRoot, 'no-compose-bin');
+      mkdirSync(noComposeBin, { recursive: true });
+      const stubDocker = join(noComposeBin, 'docker');
+      writeFileSync(
+        stubDocker,
+        '#!/usr/bin/env bash\necho "docker: unknown command: docker compose" >&2\nexit 1\n',
+      );
+      chmodSync(stubDocker, 0o755);
+      writeFileSync(collabComposePath, readFileSync(join(repoRoot, 'docker-compose.collabora.yml'), 'utf8'));
+      const resNoComposePlugin = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${noComposeBin}:${process.env.PATH}` },
+      });
+      expect(resNoComposePlugin.status, resNoComposePlugin.stderr).toBe(0);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

@@ -1,5 +1,6 @@
 import { DAEMON_COMMAND_TYPES } from './daemon-command-types.js';
 import { DAEMON_MSG } from './daemon-events.js';
+import { TIMELINE_HISTORY_ERROR_REASONS } from './timeline-history-errors.js';
 import {
   isSessionResourceOwnerIdentity,
   type SessionResourceOwnerIdentity,
@@ -281,7 +282,7 @@ export function isHardNonRetryableBatchError(rawError: string, errorCode?: strin
   if (code === 'aborted'
     || code === 'cancelled'
     || code === 'authority_revoked'
-    || code === 'deadline_exceeded'
+    || code === TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED
     || code === 'browser_timeout'
     || code === 'aborterror'
     || code === 'auth_failed'

@@ -348,6 +348,35 @@ describe('macOS remote-desktop build spike contract', () => {
       expect(undefinedSymbols).toMatch(/___ubsan_handle_/u);
       if ((process.arch === 'arm64' ? 'arm64' : 'x86_64') !== binaryArch) return;
 
+      const probeSource = resolve(directory, 'session_type_probe.mm');
+      const probeOutput = resolve(directory, 'session_type_probe');
+      writeFileSync(
+        probeSource,
+        `#include <iostream>
+#include "macos_session_identity.h"
+int main() {
+  namespace macos = imcodes::remote_desktop::macos;
+  const auto obs = macos::ObserveMacosSessionIdentity();
+  std::cout << macos::ClassifyMacosSessionType(obs);
+  return 0;
+}
+`,
+      );
+      const probeCompile = await runNative('xcrun', [
+        '--sdk', 'macosx', 'clang++', '-std=c++20', '-fobjc-arc',
+        '-Wall', '-Wextra', '-Werror',
+        '-arch', binaryArch, '-mmacosx-version-min=12.3',
+        '-Werror=unguarded-availability-new',
+        '-I', NATIVE,
+        probeSource,
+        resolve(NATIVE, 'macos_session_identity.mm'),
+        '-framework', 'CoreFoundation', '-framework', 'CoreGraphics',
+        '-framework', 'Foundation', '-lbsm',
+        '-o', probeOutput,
+      ], {});
+      expect(probeCompile.status, `${probeCompile.stdout}\n${probeCompile.stderr}`).toBe(0);
+      const sessionType = (await runNativeOrThrow(probeOutput, [], {})).trim();
+
       const worker = resolve(directory, 'imcodes-remote-desktop-worker');
       writeFileSync(worker, '#!/bin/sh\nprintf "worker:%s\\n" "$*"\n');
       chmodSync(worker, 0o755);
@@ -359,8 +388,17 @@ describe('macOS remote-desktop build spike contract', () => {
           IMCODES_REMOTE_DESKTOP_WORKER_GENERATION: '7',
         },
       });
-      expect(normal.status, normal.stderr).toBe(0);
-      expect(normal.stdout).toContain('worker:--macos-remote-desktop-launch-agent generation-7');
+      if (sessionType === 'Aqua' || sessionType === 'LoginWindow') {
+        expect(normal.status, normal.stderr).toBe(0);
+        expect(normal.stdout).toContain('worker:--macos-remote-desktop-launch-agent generation-7');
+      } else {
+        // Headless/background runners are outside Aqua and LoginWindow, so the
+        // launch agent must fail closed rather than guessing a session surface.
+        expect(sessionType).toBe('');
+        expect(normal.status).not.toBe(0);
+        expect(normal.stderr).toContain('macos_launch_agent_session_type_unclassified');
+        expect(normal.stdout).not.toContain('worker:');
+      }
 
       const verifier = await runNative(output, ['--imcodes-verify-peer-v1'], {});
       expect(verifier.status).toBe(64);

@@ -92,6 +92,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
   const tempDirs: string[] = [];
   const originalV1Start = openCodeV1RuntimeHooks.start;
   const originalSdkStart = openCodeSdkRuntimeHooks.start;
+  const originalSdkIncludeSystemCliFallback = openCodeSdkRuntimeHooks.includeSystemCliFallback;
   const savedEnv: Record<string, string | undefined> = {};
 
   function mkTemp(prefix = 'oc-cli-test-'): string {
@@ -111,6 +112,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
   afterEach(() => {
     openCodeV1RuntimeHooks.start = originalV1Start;
     openCodeSdkRuntimeHooks.start = originalSdkStart;
+    openCodeSdkRuntimeHooks.includeSystemCliFallback = originalSdkIncludeSystemCliFallback;
     resetOpenCodeCliCache();
     for (const [key, val] of Object.entries(savedEnv)) {
       if (val === undefined) delete process.env[key];
@@ -4985,10 +4987,12 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
 
     const prevPath = process.env.PATH;
     const prevHome = process.env.HOME;
+    const prevIncludeSystemCliFallback = openCodeSdkRuntimeHooks.includeSystemCliFallback;
     process.env.IMCODES_HOME = stateHome;
     process.env.XDG_DATA_HOME = xdgData;
     process.env.HOME = fakeHome;
     process.env.PATH = '';
+    openCodeSdkRuntimeHooks.includeSystemCliFallback = false;
 
     let pUpgrade: OpenCodeSdkProvider | null = null;
     let pExplicitEmb: OpenCodeSdkProvider | null = null;
@@ -5299,6 +5303,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       await pUpgrade?.disconnect().catch(() => {});
       await pExplicitEmb?.disconnect().catch(() => {});
       await pGrad?.disconnect().catch(() => {});
+      openCodeSdkRuntimeHooks.includeSystemCliFallback = prevIncludeSystemCliFallback;
       if (prevPath === undefined) delete process.env.PATH;
       else process.env.PATH = prevPath;
       if (prevHome === undefined) delete process.env.HOME;

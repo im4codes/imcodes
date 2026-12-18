@@ -59,7 +59,9 @@ describe('native voice latency and CI regression locks', () => {
   it('runs the Swift package XCTest target on a dynamically discovered simulator and requires actual passing tests', () => {
     const workflow = read('.github/workflows/mobile-speech.yml');
     const run = workflow.slice(workflow.indexOf('- name: Run StreamingSpeechPluginTests'), workflow.indexOf('- name: Verify iOS app bundle'));
-    expect(workflow).toContain('runs-on: macos-26');
+    expect(workflow).toContain(
+      `runs-on: \${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64"]') }}`,
+    );
     expect(run).toContain('working-directory: web/plugins/streaming-speech');
     expect(run).toContain('set -euo pipefail');
     expect(run).toContain('xcrun simctl list devices available --json');
