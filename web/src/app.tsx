@@ -20422,6 +20422,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   selectAggregateTabRef.current = selectAggregateTab;
 
   const enterWorkspaceAggregateView = useCallback(() => {
+    const wasAggregateView = aggregateViewActiveRef.current;
     setMobileSidebarOpen(false);
     dismissAppLevelNavigationOverlays();
     closeMobileServerMenu();
@@ -20440,39 +20441,73 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!initialAuthVerificationPendingRef.current && !sharedEntriesLoadedRef.current) {
       void refreshSharedEntriesRef.current?.({ silent: true, coalesceInFlight: true });
     }
+    const lastTarget = lastAggregateTargetRef.current ?? readWorkspaceAggregateLastTarget(serverPreferenceScopeRef.current);
     const tabs = resolvedAggregateTabsRef.current;
-    if (tabs.length === 0) {
-      setPendingWorkspaceDiscoveryTarget(null);
-      return;
-    }
     const curServer = selectedServerIdRef.current;
     const curSession = activeSessionRef.current;
     const currentMatched = curServer && curSession
       ? tabs.find((t) => t.serverId === curServer && t.sessionName === curSession && !t.serverMissing)
       : undefined;
-    if (currentMatched) {
+    // When returning from a single server / dashboard / task mode, NEVER let
+    // the single server's active session overwrite the Workspace's own saved
+    // tab memory. Only when already inside Workspace do we keep the currently
+    // displayed Workspace tab on a repeated click.
+    if (wasAggregateView && currentMatched) {
       setPendingWorkspaceDiscoveryTarget(null);
       setRememberedAggregateTarget({ serverId: currentMatched.serverId, sessionName: currentMatched.sessionName });
       return;
     }
-    const lastTarget = lastAggregateTargetRef.current ?? readWorkspaceAggregateLastTarget(serverPreferenceScopeRef.current);
-    const rawLastTab = lastTarget
-      ? tabs.find((t) => t.serverId === lastTarget.serverId && t.sessionName === lastTarget.sessionName)
-      : undefined;
-    if (rawLastTab) {
-      if (isWorkspaceTabPendingDiscoveryOrSync(rawLastTab)) {
+    if (lastTarget) {
+      if (!workspaceAggregateHydratedRef.current) {
         setPendingWorkspaceDiscoveryTarget({
-          serverId: rawLastTab.serverId,
-          sessionName: rawLastTab.sessionName,
+          serverId: lastTarget.serverId,
+          sessionName: lastTarget.sessionName,
           source: 'reopen',
         });
         return;
       }
-      if (!rawLastTab.serverMissing) {
-        setPendingWorkspaceDiscoveryTarget(null);
-        selectAggregateTabRef.current(rawLastTab);
+      const rawLastTab = tabs.find((t) => t.serverId === lastTarget.serverId && t.sessionName === lastTarget.sessionName);
+      if (rawLastTab) {
+        if (isWorkspaceTabPendingDiscoveryOrSync(rawLastTab)) {
+          setPendingWorkspaceDiscoveryTarget({
+            serverId: rawLastTab.serverId,
+            sessionName: rawLastTab.sessionName,
+            source: 'reopen',
+          });
+          return;
+        }
+        if (!rawLastTab.serverMissing) {
+          const isLastShared = rawLastTab.isSharedIn || isWorkspaceSharedServer(rawLastTab.serverId);
+          const alreadyAtLast = curServer === rawLastTab.serverId
+            && curSession === rawLastTab.sessionName
+            && (!isLastShared || selectedShareTargetRef.current !== null);
+          setPendingWorkspaceDiscoveryTarget(null);
+          if (alreadyAtLast) {
+            if (!lastAggregateTargetRef.current) {
+              setRememberedAggregateTarget({ serverId: rawLastTab.serverId, sessionName: rawLastTab.sessionName });
+            }
+            return;
+          }
+          selectAggregateTabRef.current(rawLastTab);
+          return;
+        }
+      } else if (hasWorkspaceAggregateItem(workspaceAggregateItemsRef.current, lastTarget.serverId, lastTarget.sessionName)) {
+        setPendingWorkspaceDiscoveryTarget({
+          serverId: lastTarget.serverId,
+          sessionName: lastTarget.sessionName,
+          source: 'reopen',
+        });
         return;
       }
+    }
+    if (tabs.length === 0) {
+      setPendingWorkspaceDiscoveryTarget(null);
+      return;
+    }
+    if (currentMatched) {
+      setPendingWorkspaceDiscoveryTarget(null);
+      setRememberedAggregateTarget({ serverId: currentMatched.serverId, sessionName: currentMatched.sessionName });
+      return;
     }
     const target = tabs.find((t) => !t.serverMissing && !t.sessionMissing && t.serverOnline)
       ?? tabs.find((t) => !t.serverMissing && !t.sessionMissing)
@@ -20490,7 +20525,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (target && !target.serverMissing) {
       selectAggregateTabRef.current(target);
     }
-  }, [closeMobileServerMenu, dismissAppLevelNavigationOverlays, isWorkspaceTabPendingDiscoveryOrSync, loadServers, setAggregateViewActive, setPendingWorkspaceDiscoveryTarget, setRememberedAggregateTarget, setWorkspaceFailedTarget]);
+  }, [closeMobileServerMenu, dismissAppLevelNavigationOverlays, isWorkspaceSharedServer, isWorkspaceTabPendingDiscoveryOrSync, loadServers, setAggregateViewActive, setPendingWorkspaceDiscoveryTarget, setRememberedAggregateTarget, setWorkspaceFailedTarget]);
 
   const handleRemoveWorkspaceAggregateTab = useCallback((tab: ResolvedWorkspaceAggregateTab) => {
     bumpWorkspaceExternalSyncEpoch();

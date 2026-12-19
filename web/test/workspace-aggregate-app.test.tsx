@@ -4661,4 +4661,278 @@ describe('App Workspace Aggregate integration', () => {
     });
     viewB.unmount();
   }, 30_000);
+
+  describe('independent Workspace Aggregate active tab memory', () => {
+    it('restores cross-server Workspace tab A after switching to single server B (also in Workspace) and preserves both memories', async () => {
+      const { readWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
+      const { readServerSession } = await import('../src/server-tab-state.js');
+      const { App } = await import('../src/app.js');
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+
+      // Enter Workspace and confirm srv-1:deck_alpha_brain is active & remembered.
+      fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+      });
+
+      // Leave Workspace into single server srv-2 (mini), select deck_beta_brain (which is ALSO in Workspace).
+      fireEvent.click(screen.getByRole('button', { name: 'mini' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+        expect(screen.getByTestId('session-pane-deck_decoy_brain').getAttribute('data-active')).toBe('true');
+      });
+      fireEvent.click(screen.getByRole('tab', { name: /Beta/i }));
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+      });
+      expect(readServerSession('srv-2')).toBe('deck_beta_brain');
+
+      // Return to Workspace -> MUST restore srv-1:deck_alpha_brain, NOT overwrite with srv-2:deck_beta_brain!
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+      });
+      // Bidirectional isolation: srv-2 single-server memory stays deck_beta_brain.
+      expect(readServerSession('srv-2')).toBe('deck_beta_brain');
+    }, 20_000);
+
+    it('restores same-server Workspace tab A after selecting same-server listed tab B in single-server mode', async () => {
+      const now = Date.now();
+      srv1SessionsState.push(
+        { name: 'deck_alpha2_brain', project_name: 'alpha2', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'Alpha2' },
+      );
+      serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+        v: {
+          version: 1,
+          items: [
+            { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+            { serverId: 'srv-1', sessionName: 'deck_alpha2_brain', serverName: 'k1-srv', label: 'Alpha2', project: 'alpha2', agentType: 'claude-code', addedAt: 2 },
+          ],
+        },
+        t: now,
+      }));
+      const { readWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
+      const { readServerSession } = await import('../src/server-tab-state.js');
+      const { App } = await import('../src/app.js');
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+
+      // Enter Workspace -> deck_alpha_brain is active & remembered.
+      fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+
+      // Switch to single server srv-1 and click Alpha2 (also in Workspace).
+      fireEvent.click(screen.getByRole('button', { name: 'k1-srv' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      });
+      fireEvent.click(screen.getByRole('tab', { name: /Alpha2/i }));
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_alpha2_brain').getAttribute('data-active')).toBe('true');
+      });
+      expect(readServerSession('srv-1')).toBe('deck_alpha2_brain');
+
+      // Return to Workspace -> MUST restore deck_alpha_brain while preserving srv-1 memory as deck_alpha2_brain.
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+      });
+      expect(readServerSession('srv-1')).toBe('deck_alpha2_brain');
+    }, 20_000);
+
+    it('restores Workspace tab A after visiting an unlisted tab on single server and keeps single-server memory intact', async () => {
+      const { readWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
+      const { readServerSession } = await import('../src/server-tab-state.js');
+      const { App } = await import('../src/app.js');
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+      fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'mini' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_decoy_brain').getAttribute('data-active')).toBe('true');
+      });
+      fireEvent.click(screen.getByRole('tab', { name: /Decoy/i }));
+      await waitFor(() => {
+        expect(readServerSession('srv-2')).toBe('deck_decoy_brain');
+      });
+
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+      });
+      expect(readServerSession('srv-2')).toBe('deck_decoy_brain');
+    }, 20_000);
+
+    it('falls back safely when the remembered Workspace tab has been removed from Workspace items', async () => {
+      const now = Date.now();
+      const {
+        readWorkspaceAggregateLastTarget,
+        writeWorkspaceAggregateLastTarget,
+      } = await import('../src/workspace-aggregate.js');
+      writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_removed_brain' });
+      serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+        v: {
+          version: 1,
+          items: [
+            { serverId: 'srv-2', sessionName: 'deck_beta_brain', serverName: 'mini', label: 'Beta', project: 'beta', agentType: 'codex-sdk', addedAt: 1 },
+          ],
+        },
+        t: now,
+      }));
+      localStorage.setItem('rcc_server', 'srv-2');
+      localStorage.setItem('rcc_session', 'deck_beta_brain');
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+      });
+      fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+      });
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-2',
+        sessionName: 'deck_beta_brain',
+      });
+    }, 20_000);
+
+    it('preserves an offline (non-missing) remembered Workspace tab when returning from an online listed tab', async () => {
+      const now = Date.now();
+      const baseFetch = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/api/server')) {
+          return makeJsonResponse({
+            servers: [
+              { id: 'srv-1', name: 'k1-srv', status: 'offline', lastHeartbeatAt: now - 600_000, createdAt: now },
+              { id: 'srv-2', name: 'mini', status: 'online', lastHeartbeatAt: now, createdAt: now },
+            ],
+          });
+        }
+        return baseFetch(input, init);
+      });
+      const {
+        readWorkspaceAggregateLastTarget,
+        writeWorkspaceAggregateLastTarget,
+      } = await import('../src/workspace-aggregate.js');
+      writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
+      localStorage.setItem('rcc_server', 'srv-2');
+      localStorage.setItem('rcc_session', 'deck_beta_brain');
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace-count').textContent).toBe('2');
+      });
+
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      });
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+      });
+    }, 20_000);
+
+    it('does not overwrite lastTarget while Workspace hydration is still pending on return from a single server', async () => {
+      const now = Date.now();
+      let releasePref!: () => void;
+      const prefGate = new Promise<void>((resolve) => { releasePref = resolve; });
+      const baseFetch = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes(`/api/preferences/${encodeURIComponent(WORKSPACE_AGGREGATE_PREF_KEY)}`)) {
+          await prefGate;
+        }
+        return baseFetch(input, init);
+      });
+      const {
+        readWorkspaceAggregateLastTarget,
+        writeWorkspaceAggregateLastTarget,
+      } = await import('../src/workspace-aggregate.js');
+      writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
+      localStorage.setItem('rcc_server', 'srv-2');
+      localStorage.setItem('rcc_session', 'deck_beta_brain');
+      // Seed local synced-preference cache so the Workspace button has tabs while server hydration is still pending.
+      localStorage.setItem(`rcc_sync_user-ws-1:${WORKSPACE_AGGREGATE_PREF_KEY}`, JSON.stringify({
+        v: {
+          version: 1,
+          items: [
+            { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+            { serverId: 'srv-2', sessionName: 'deck_beta_brain', serverName: 'mini', label: 'Beta', project: 'beta', agentType: 'codex-sdk', addedAt: 2 },
+          ],
+        },
+        t: now,
+      }));
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+      });
+
+      // Return to Workspace while server pref hydration is still blocked.
+      fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      });
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+      });
+
+      releasePref();
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+      });
+      expect(now).toBeGreaterThan(0);
+    }, 20_000);
+  });
 });
