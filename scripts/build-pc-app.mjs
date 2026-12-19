@@ -642,12 +642,69 @@ export function resolveWinVcRedistDirs({
   return candidates;
 }
 
-export function collectRequiredWinCrtDlls(sourceDirs, destDir, existingLower = new Set()) {
+const PE_MACHINE_AMD64 = 0x8664;
+const PE_MACHINE_ARM64 = 0xaa64;
+const PE_MACHINE_ARM64EC = 0xa641;
+
+/**
+ * Read the PE COFF header Machine field (uint16 LE) without loading the full binary.
+ * Returns `null` when the file is unreadable or not a valid PE image.
+ */
+export function readPeMachine(filePath) {
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+    const dosHeader = Buffer.alloc(0x40);
+    if (readSync(fd, dosHeader, 0, dosHeader.length, 0) < dosHeader.length) {
+      return null;
+    }
+    if (dosHeader[0] !== 0x4d || dosHeader[1] !== 0x5a) {
+      return null;
+    }
+    const peOffset = dosHeader.readUInt32LE(0x3c);
+    if (peOffset < 0x40) {
+      return null;
+    }
+    const peHeader = Buffer.alloc(6);
+    if (readSync(fd, peHeader, 0, peHeader.length, peOffset) < peHeader.length) {
+      return null;
+    }
+    if (
+      peHeader[0] !== 0x50
+      || peHeader[1] !== 0x45
+      || peHeader[2] !== 0x00
+      || peHeader[3] !== 0x00
+    ) {
+      return null;
+    }
+    return peHeader.readUInt16LE(4);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors on read-only handles.
+      }
+    }
+  }
+}
+
+export function collectRequiredWinCrtDlls(sourceDirs, destDir, existingLower = new Set(), options = {}) {
+  const { arch = null, strictPeDirs = null } = options;
+  const expectedMachines = arch === 'arm64'
+    ? new Set([PE_MACHINE_ARM64, PE_MACHINE_ARM64EC])
+    : arch === 'x64'
+      ? new Set([PE_MACHINE_AMD64])
+      : null;
+  const strictSet = strictPeDirs ? new Set(strictPeDirs.filter(Boolean).map((d) => resolve(d))) : null;
   const canonicalByLower = new Map(REQUIRED_WIN_CRT_DLLS.map((name) => [name.toLowerCase(), name]));
   const seen = new Set(existingLower);
   const copied = [];
   for (const dir of sourceDirs) {
     if (!dir || !existsSync(dir)) continue;
+    const requireVerifiedPe = strictSet?.has(resolve(dir)) ?? false;
     let entries;
     try {
       entries = readdirSync(dir).sort((a, b) => a.localeCompare(b, 'en'));
@@ -662,6 +719,14 @@ export function collectRequiredWinCrtDlls(sourceDirs, destDir, existingLower = n
       const srcPath = join(dir, entry);
       const info = inspectRegularFile(srcPath);
       if (!info.isFile || info.size <= 0) continue;
+      if (expectedMachines) {
+        const machine = readPeMachine(srcPath);
+        if (machine === null) {
+          if (requireVerifiedPe) continue;
+        } else if (!expectedMachines.has(machine)) {
+          continue;
+        }
+      }
       seen.add(lower);
       const destDll = join(destDir, canonical);
       if (resolve(srcPath) !== resolve(destDll)) {
@@ -846,7 +911,12 @@ export function buildWindowsSpeechHelper({
     // so SDK-adjacent DLLs never shadow arch-scoped VC++ redistributable directories.
     const runtimeDlls = collectDllsFromDirs(extraDirs, destDir, requiredCrtLower);
     const vcRedistDirs = resolveWinVcRedistDirs({ arch, env, execFn, hostPlatform, hostArch });
-    const crtDlls = collectRequiredWinCrtDlls([...vcRedistDirs, ...crtFallbackDirs], destDir);
+    const crtDlls = collectRequiredWinCrtDlls(
+      [...vcRedistDirs, ...crtFallbackDirs],
+      destDir,
+      new Set(),
+      { arch, strictPeDirs: requireWinAsr ? crtFallbackDirs : [] },
+    );
     return [...runtimeDlls, ...crtDlls];
   };
   const prebuiltPath = env.IMCODES_WIN_SPEECH_BIN_PATH?.trim();

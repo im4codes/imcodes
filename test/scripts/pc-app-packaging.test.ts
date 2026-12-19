@@ -71,6 +71,7 @@ import {
   MACOS_CODESIGN_RETRY_SHIM_SCRIPT,
   mergeUniversalMacosDaemonRuntime,
   parseBuildPcAppArgs,
+  readPeMachine,
   renderMacosPcAppDistributionXml,
   renderMacosPcAppPostinstallScript,
   REQUIRED_WIN_ASR_DLLS,
@@ -2870,6 +2871,187 @@ exit 0
       'msvcp140d_1.dll',
       'vccorlib140.dll',
     ]);
+
+    // Round 3 P0 counterexample: prebuilt companion fallback must verify PE Machine against target arch
+    const makeFakePe = (machine: number, tag: string): Buffer => {
+      const buf = Buffer.alloc(0x80 + tag.length);
+      buf[0] = 0x4d; // 'M'
+      buf[1] = 0x5a; // 'Z'
+      buf.writeUInt32LE(0x40, 0x3c); // e_lfanew
+      buf[0x40] = 0x50; // 'P'
+      buf[0x41] = 0x45; // 'E'
+      buf.writeUInt16LE(machine, 0x44);
+      buf.write(tag, 0x80, 'utf8');
+      return buf;
+    };
+    const peArm64Redist = join(work, 'pe-arm64-redist');
+    const peArm64Crt = join(peArm64Redist, 'arm64', 'Microsoft.VC143.CRT');
+    const pePrebuiltX64Dir = join(work, 'pe-prebuilt-x64');
+    const pePrebuiltArm64Dir = join(work, 'pe-prebuilt-arm64');
+    mkdirSync(peArm64Crt, { recursive: true });
+    mkdirSync(pePrebuiltX64Dir, { recursive: true });
+    mkdirSync(pePrebuiltArm64Dir, { recursive: true });
+    const pePrebuiltX64Exe = join(pePrebuiltX64Dir, 'imcodes-speech-win.exe');
+    const pePrebuiltArm64Exe = join(pePrebuiltArm64Dir, 'imcodes-speech-win.exe');
+    writeFileSync(pePrebuiltX64Exe, makeFakePe(0xaa64, 'arm64-helper'));
+    writeFileSync(pePrebuiltArm64Exe, makeFakePe(0xaa64, 'arm64-helper'));
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      writeFileSync(join(peArm64Crt, crtDll), makeFakePe(0xaa64, `arm64-redist-${crtDll}`));
+      writeFileSync(join(pePrebuiltX64Dir, crtDll), makeFakePe(0x8664, `x64-stale-${crtDll}`));
+      writeFileSync(join(pePrebuiltArm64Dir, crtDll), makeFakePe(0xaa64, `arm64-companion-${crtDll}`));
+    }
+    expect(readPeMachine(join(pePrebuiltX64Dir, 'vcruntime140.dll'))).toBe(0x8664);
+    expect(readPeMachine(join(peArm64Crt, 'vcruntime140.dll'))).toBe(0xaa64);
+    expect(readPeMachine(join(destDir, 'vcruntime140.dll'))).toBeNull();
+
+    // Full ARM64 redist -> all 4 outputs are 0xAA64
+    const peFullOut = join(work, 'pe-arm64-full-out');
+    buildWindowsSpeechHelper({
+      outDir: peFullOut,
+      arch: 'arm64',
+      requireWinAsr: true,
+      hostPlatform: 'win32',
+      hostArch: 'x64',
+      env: {
+        IMCODES_WIN_SPEECH_BIN_PATH: pePrebuiltX64Exe,
+        IMCODES_ONNXRUNTIME_WIN_DIR: mixedSdk,
+        VCToolsRedistDir: peArm64Redist,
+      },
+    });
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      expect(readPeMachine(join(peFullOut, crtDll))).toBe(0xaa64);
+    }
+
+    // Partial missing ARM64 redist (only msvcp140_1.dll removed) with x64 companion in prebuiltDir MUST fail closed
+    rmSync(join(peArm64Crt, 'msvcp140_1.dll'));
+    expect(() =>
+      buildWindowsSpeechHelper({
+        outDir: join(work, 'pe-arm64-partial-fail-out'),
+        arch: 'arm64',
+        requireWinAsr: true,
+        hostPlatform: 'win32',
+        hostArch: 'x64',
+        env: {
+          IMCODES_WIN_SPEECH_BIN_PATH: pePrebuiltX64Exe,
+          IMCODES_ONNXRUNTIME_WIN_DIR: mixedSdk,
+          VCToolsRedistDir: peArm64Redist,
+        },
+      }),
+    ).toThrow(/msvcp140_1\.dll.*--require-win-asr/);
+
+    // Non-PE dummy file in prebuiltDir MUST also fail closed under requireWinAsr
+    writeFileSync(join(pePrebuiltX64Dir, 'msvcp140_1.dll'), 'MZ-not-a-real-pe', 'utf8');
+    expect(() =>
+      buildWindowsSpeechHelper({
+        outDir: join(work, 'pe-arm64-nonpe-fail-out'),
+        arch: 'arm64',
+        requireWinAsr: true,
+        hostPlatform: 'win32',
+        hostArch: 'x64',
+        env: {
+          IMCODES_WIN_SPEECH_BIN_PATH: pePrebuiltX64Exe,
+          IMCODES_ONNXRUNTIME_WIN_DIR: mixedSdk,
+          VCToolsRedistDir: peArm64Redist,
+        },
+      }),
+    ).toThrow(/msvcp140_1\.dll.*--require-win-asr/);
+
+    // Entire ARM64 redist missing with x64 companions in prebuiltDir MUST fail closed for all 4 CRTs
+    expect(() =>
+      buildWindowsSpeechHelper({
+        outDir: join(work, 'pe-arm64-all-missing-out'),
+        arch: 'arm64',
+        requireWinAsr: true,
+        hostPlatform: 'win32',
+        hostArch: 'x64',
+        env: {
+          IMCODES_WIN_SPEECH_BIN_PATH: pePrebuiltX64Exe,
+          IMCODES_ONNXRUNTIME_WIN_DIR: mixedSdk,
+        },
+      }),
+    ).toThrow(/vcruntime140\.dll.*vcruntime140_1\.dll.*msvcp140\.dll.*msvcp140_1\.dll.*--require-win-asr/);
+
+    // Same-arch ARM64 companion in prebuiltDir fills the missing msvcp140_1.dll cleanly
+    const peCompanionOut = join(work, 'pe-arm64-companion-out');
+    buildWindowsSpeechHelper({
+      outDir: peCompanionOut,
+      arch: 'arm64',
+      requireWinAsr: true,
+      hostPlatform: 'win32',
+      hostArch: 'x64',
+      env: {
+        IMCODES_WIN_SPEECH_BIN_PATH: pePrebuiltArm64Exe,
+        IMCODES_ONNXRUNTIME_WIN_DIR: mixedSdk,
+        VCToolsRedistDir: peArm64Redist,
+      },
+    });
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      expect(readPeMachine(join(peCompanionOut, crtDll))).toBe(0xaa64);
+    }
+
+    // Official ARM64EC (0xA641) companion is accepted for arm64 target and rejected for x64 target
+    const peArm64EcDir = join(work, 'pe-arm64ec-dir');
+    mkdirSync(peArm64EcDir, { recursive: true });
+    const peArm64EcExe = join(peArm64EcDir, 'imcodes-speech-win.exe');
+    writeFileSync(peArm64EcExe, makeFakePe(0xaa64, 'arm64-helper'));
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      writeFileSync(join(peArm64EcDir, crtDll), makeFakePe(0xa641, `arm64ec-${crtDll}`));
+    }
+    const peArm64EcOut = join(work, 'pe-arm64ec-out');
+    buildWindowsSpeechHelper({
+      outDir: peArm64EcOut,
+      arch: 'arm64',
+      requireWinAsr: true,
+      hostPlatform: 'win32',
+      hostArch: 'x64',
+      env: {
+        IMCODES_WIN_SPEECH_BIN_PATH: peArm64EcExe,
+        IMCODES_ONNXRUNTIME_WIN_DIR: mixedSdk,
+        VCToolsRedistDir: peArm64Redist,
+      },
+    });
+    expect(readPeMachine(join(peArm64EcOut, 'msvcp140_1.dll'))).toBe(0xa641);
+
+    // Mismatched 0x8664 placed in redist dir does NOT occupy the name; falls through to valid 0xAA64 companion
+    writeFileSync(join(peArm64Crt, 'msvcp140_1.dll'), makeFakePe(0x8664, 'bad-x64-in-arm64-redist'));
+    const peFallthroughOut = join(work, 'pe-arm64-fallthrough-out');
+    buildWindowsSpeechHelper({
+      outDir: peFallthroughOut,
+      arch: 'arm64',
+      requireWinAsr: true,
+      hostPlatform: 'win32',
+      hostArch: 'x64',
+      env: {
+        IMCODES_WIN_SPEECH_BIN_PATH: pePrebuiltArm64Exe,
+        IMCODES_ONNXRUNTIME_WIN_DIR: mixedSdk,
+        VCToolsRedistDir: peArm64Redist,
+      },
+    });
+    expect(readPeMachine(join(peFallthroughOut, 'msvcp140_1.dll'))).toBe(0xaa64);
+
+    // Symmetric x64 guard: ARM64 companion in prebuiltDir is rejected for x64 target
+    const peX64Sdk = join(work, 'pe-x64-sdk');
+    mkdirSync(join(peX64Sdk, 'build', 'native', 'include'), { recursive: true });
+    mkdirSync(join(peX64Sdk, 'runtimes', 'win-x64', 'native'), { recursive: true });
+    mkdirSync(join(peX64Sdk, 'bin', 'x64-win'), { recursive: true });
+    writeFileSync(join(peX64Sdk, 'build', 'native', 'include', 'onnxruntime_cxx_api.h'), '// ort\n', 'utf8');
+    writeFileSync(join(peX64Sdk, 'build', 'native', 'include', 'dml_provider_factory.h'), '// dml\n', 'utf8');
+    writeFileSync(join(peX64Sdk, 'runtimes', 'win-x64', 'native', 'onnxruntime.lib'), 'LIB-x64', 'utf8');
+    writeFileSync(join(peX64Sdk, 'runtimes', 'win-x64', 'native', 'onnxruntime.dll'), 'MZ-x64-ort', 'utf8');
+    writeFileSync(join(peX64Sdk, 'bin', 'x64-win', 'DirectML.dll'), 'MZ-x64-dml', 'utf8');
+    expect(() =>
+      buildWindowsSpeechHelper({
+        outDir: join(work, 'pe-x64-reject-arm64-out'),
+        arch: 'x64',
+        requireWinAsr: true,
+        hostPlatform: 'linux',
+        hostArch: 'x64',
+        env: {
+          IMCODES_WIN_SPEECH_BIN_PATH: pePrebuiltArm64Exe,
+          IMCODES_ONNXRUNTIME_WIN_DIR: peX64Sdk,
+        },
+      }),
+    ).toThrow(/vcruntime140\.dll.*msvcp140_1\.dll.*--require-win-asr/);
   });
 
   it('builds elevated macOS .pkg with localSystem domain, no-op edge postinstall (no silent pre-binding), and latest-mac.yml updater parity', () => {
