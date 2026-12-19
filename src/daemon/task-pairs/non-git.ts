@@ -35,6 +35,8 @@ const MANIFEST_VERSION = 1;
 const JOURNAL_VERSION = 2;
 /** File times of a cloned file and its source can differ by filesystem rounding: within this they are "unchanged". */
 const MTIME_TOLERANCE_MS = 2;
+/** Classic racy-clean window: a file whose mtime is close to when the manifest was taken is verified by content. */
+const RACY_CLEAN_WINDOW_MS = 2_000;
 /** More files than this and the project is not cloned (in-place instead): the walk itself would be the cost. */
 export const COW_CLONE_MAX_FILES = 400_000;
 const REVIEW_FILE_MAX_BYTES = 8 * 1024 * 1024;
@@ -60,6 +62,9 @@ export interface CowManifestEntry {
   /** Clone side right after cloning: a later difference means the pair touched the file. */
   cloneSize?: number;
   cloneMtimeMs?: number;
+  cloneMtimeNs?: string;
+  cloneCtimeNs?: string;
+  cloneIno?: string;
   cloneMode?: number;
 }
 
@@ -178,14 +183,14 @@ export async function probeCopyOnWrite(projectRoot: string, targetDir: string, e
   }
 }
 
-interface WalkEntry { rel: string; kind: 'dir' | 'file' | 'link'; size: number; mtimeMs: number; mode: number }
+interface WalkEntry { rel: string; kind: 'dir' | 'file' | 'link'; size: number; mtimeMs: number; mode: number; mtimeNs?: string; ctimeNs?: string; ino?: string }
 
 /**
  * Every directory, file and link of `root` (excluded names, `.git`, `skipDir` and the daemon's own top-level dirs left out);
  * stops past `maxFiles`. `dirty` holds the directories (`''` is the root) whose subtree had something left out: only a
  * directory that is NOT dirty can be cloned as one unit.
  */
-async function walk(root: string, skipDir: string | undefined, maxFiles: number, skipInternal: boolean): Promise<{ entries: WalkEntry[]; files: number; dirty: Set<string> } | { tooMany: true }> {
+async function walk(root: string, skipDir: string | undefined, maxFiles: number, skipInternal: boolean, includeFileFingerprint = false): Promise<{ entries: WalkEntry[]; files: number; dirty: Set<string> } | { tooMany: true }> {
   const entries: WalkEntry[] = [];
   const dirty = new Set<string>();
   const markDirty = (relDir: string) => {
@@ -217,8 +222,22 @@ async function walk(root: string, skipDir: string | undefined, maxFiles: number,
         entries.push({ rel, kind: 'link', size: 0, mtimeMs: info.mtimeMs, mode: info.mode & 0o777 });
         files += 1;
       } else if (dirent.isFile()) {
-        const info = await lstat(absolute);
-        entries.push({ rel, kind: 'file', size: info.size, mtimeMs: info.mtimeMs, mode: info.mode & 0o777 });
+        if (includeFileFingerprint) {
+          const info = await lstat(absolute, { bigint: true });
+          entries.push({
+            rel,
+            kind: 'file',
+            size: Number(info.size),
+            mtimeMs: Number(info.mtimeNs) / 1_000_000,
+            mode: Number(info.mode) & 0o777,
+            mtimeNs: info.mtimeNs.toString(),
+            ctimeNs: info.ctimeNs.toString(),
+            ino: info.ino.toString(),
+          });
+        } else {
+          const info = await lstat(absolute);
+          entries.push({ rel, kind: 'file', size: info.size, mtimeMs: info.mtimeMs, mode: info.mode & 0o777 });
+        }
         files += 1;
       } else {
         markDirty(relDir); // sockets, fifos and devices are not project content
@@ -308,8 +327,19 @@ export async function createCowClone(
     }
     for (const entry of walked.entries) {
       if (entry.kind === 'file') {
-        const cloned = await lstat(abs(target, entry.rel));
-        entries[entry.rel] = { kind: 'file', size: entry.size, mtimeMs: entry.mtimeMs, mode: entry.mode, cloneSize: cloned.size, cloneMtimeMs: cloned.mtimeMs, cloneMode: cloned.mode & 0o777 };
+        const cloned = await lstat(abs(target, entry.rel), { bigint: true });
+        entries[entry.rel] = {
+          kind: 'file',
+          size: entry.size,
+          mtimeMs: entry.mtimeMs,
+          mode: entry.mode,
+          cloneSize: Number(cloned.size),
+          cloneMtimeMs: Number(cloned.mtimeNs) / 1_000_000,
+          cloneMtimeNs: cloned.mtimeNs.toString(),
+          cloneCtimeNs: cloned.ctimeNs.toString(),
+          cloneIno: cloned.ino.toString(),
+          cloneMode: Number(cloned.mode) & 0o777,
+        };
         logicalBytes += entry.size;
       } else if (entry.kind === 'link' && !skipped.includes(entry.rel)) {
         entries[entry.rel] = { kind: 'link', size: 0, mtimeMs: entry.mtimeMs, mode: entry.mode, target: await readlink(abs(root, entry.rel)) };
@@ -362,7 +392,7 @@ async function projectMatchesBase(abs: string, entry: CowManifestEntry): Promise
 export async function computeCowChanges(taskDir: string, manifest?: CowManifest): Promise<CowChange[] | undefined> {
   const base = manifest ?? await readCowManifest(taskDir);
   if (!base) return undefined;
-  const current = await walk(taskDir, undefined, Number.MAX_SAFE_INTEGER, true).catch(() => undefined);
+  const current = await walk(taskDir, undefined, Number.MAX_SAFE_INTEGER, true, true).catch(() => undefined);
   if (!current || 'tooMany' in current) return undefined;
   const changes: CowChange[] = [];
   const present = new Set<string>();
@@ -376,7 +406,14 @@ export async function computeCowChanges(taskDir: string, manifest?: CowManifest)
       if (entry.kind !== before.kind || target !== before.target) changes.push({ path: entry.rel, kind: 'modified', isLink: entry.kind === 'link', sizeBefore: before.size, sizeAfter: entry.size });
       continue;
     }
-    const untouched = entry.size === before.cloneSize && before.cloneMtimeMs !== undefined && sameMtime(entry.mtimeMs, before.cloneMtimeMs);
+    const sizeSame = entry.size === before.cloneSize;
+    const inoSame = before.cloneIno === undefined || entry.ino === before.cloneIno;
+    const exactTimeAvailable = before.cloneMtimeNs !== undefined && before.cloneCtimeNs !== undefined;
+    const timeSame = exactTimeAvailable
+      ? entry.mtimeNs === before.cloneMtimeNs && entry.ctimeNs === before.cloneCtimeNs
+      : before.cloneMtimeMs !== undefined && sameMtime(entry.mtimeMs, before.cloneMtimeMs);
+    const racy = before.cloneMtimeMs !== undefined && Math.abs(base.createdAt - before.cloneMtimeMs) <= RACY_CLEAN_WINDOW_MS;
+    const untouched = sizeSame && inoSame && timeSame && !racy;
     const modeChanged = before.cloneMode !== undefined && entry.mode !== before.cloneMode;
     if (untouched && !modeChanged) continue;
     const original = join(base.projectRoot, ...parts(entry.rel));

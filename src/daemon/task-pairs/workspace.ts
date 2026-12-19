@@ -44,7 +44,7 @@ import { isSessionBusy } from './pool.js';
 import { resolveSupervisionAssignmentWorktree, resolveSupervisionWorktreesRoot } from '../supervision-worktree-inspector.js';
 import { initProjectRepo, isImcodesInitRepo, nonGitRootRefusal } from './git-init.js';
 import { createCowClone, probeCopyOnWrite, readCowManifest, type CloneEngine, type CloneFile } from './non-git.js';
-import { ensureSupervisionAssignmentWorktree } from '../supervision-worktree-provision.js';
+import { ensureSupervisionAssignmentWorktree, SUPERVISION_GIT_TIMEOUT_MS } from '../supervision-worktree-provision.js';
 import {
   countTaskPairCommitsNotInAnyBranch,
   inspectSupervisionGitWorktree,
@@ -55,7 +55,7 @@ import {
 } from '../supervision-worktree-gc.js';
 import { imcodesStateDir } from '../../util/imcodes-state-dir.js';
 
-const GIT_PROBE_TIMEOUT_MS = 5_000;
+const GIT_PROBE_TIMEOUT_MS = SUPERVISION_GIT_TIMEOUT_MS;
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 
 export function gitBranch(repoPath: string): Promise<string | undefined> {

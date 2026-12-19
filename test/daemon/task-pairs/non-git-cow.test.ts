@@ -187,6 +187,62 @@ describe('changed files and the review (manifest based, no git)', () => {
     expect(changes!.find((c) => c.path === 'src/a.ts')).toMatchObject({ sizeBefore: 20, sizeAfter: 22 });
   });
 
+  it('CAUSAL: same-size edits with identical mtime (fresh racy window, old file via ctimeNs/ino, and legacy manifest) are always detected', async () => {
+    makeProject();
+    // Make src/deep/b.ts and README.md strictly older than the 2s racy-clean window before cloning.
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(join(project, 'src', 'deep', 'b.ts'), oldTime, oldTime);
+    utimesSync(join(project, 'README.md'), oldTime, oldTime);
+    utimesSync(join(project, 'crlf.txt'), oldTime, oldTime);
+    await clone();
+    const manifest = (await readCowManifest(taskDir))!;
+    expect(manifest.entries['src/a.ts']?.cloneMtimeNs).toMatch(/^\d+$/);
+    expect(manifest.entries['src/a.ts']?.cloneCtimeNs).toMatch(/^\d+$/);
+    expect(manifest.entries['src/a.ts']?.cloneIno).toMatch(/^\d+$/);
+
+    // 1. Fresh file inside racy window: same byte length, forced identical mtime.
+    const freshClonePath = join(taskDir, 'src', 'a.ts');
+    const freshStat = statSync(freshClonePath);
+    writeFileSync(freshClonePath, 'export const a = 2;\n');
+    utimesSync(freshClonePath, freshStat.atime, freshStat.mtime);
+
+    // 2. Old file outside racy window (in-place write): same byte length, forced identical mtime.
+    const oldInPlacePath = join(taskDir, 'src', 'deep', 'b.ts');
+    const oldInPlaceStat = statSync(oldInPlacePath);
+    writeFileSync(oldInPlacePath, 'export const b = 3;\n');
+    utimesSync(oldInPlacePath, oldInPlaceStat.atime, oldInPlaceStat.mtime);
+
+    // 3. Old file outside racy window (atomic temp+rename): same byte length, forced identical mtime.
+    const oldRenamePath = join(taskDir, 'README.md');
+    const oldRenameStat = statSync(oldRenamePath);
+    const oldRenameContent = readFileSync(oldRenamePath, 'utf8');
+    const tmpPath = join(taskDir, 'README.md.tmp');
+    writeFileSync(tmpPath, oldRenameContent.slice(0, -1).replace(/./, (ch) => (ch === 'x' ? 'y' : 'x')) + oldRenameContent.slice(-1));
+    renameSync(tmpPath, oldRenamePath);
+    utimesSync(oldRenamePath, oldRenameStat.atime, oldRenameStat.mtime);
+
+    // crlf.txt stays untouched (old file): must NOT be reported.
+    const changes = await computeCowChanges(taskDir, manifest);
+    expect(changes!.map((c) => `${c.kind}:${c.path}`)).toEqual([
+      'modified:README.md',
+      'modified:src/a.ts',
+      'modified:src/deep/b.ts',
+    ]);
+
+    // 4. Legacy manifest without nanosecond/inode fields still catches fresh same-size same-mtime edit via racy-clean check.
+    const legacyManifest = {
+      ...manifest,
+      entries: Object.fromEntries(
+        Object.entries(manifest.entries).map(([rel, entry]) => {
+          const { cloneMtimeNs: _m, cloneCtimeNs: _c, cloneIno: _i, ...legacy } = entry;
+          return [rel, legacy];
+        }),
+      ),
+    };
+    const legacyChanges = await computeCowChanges(taskDir, legacyManifest);
+    expect(legacyChanges!.map((c) => c.path)).toContain('src/a.ts');
+  });
+
   it('nothing edited -> no changes; the daemon directories and heavy dirs the pair created are not part of the work', async () => {
     makeProject();
     await clone();
