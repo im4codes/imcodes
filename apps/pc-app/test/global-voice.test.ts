@@ -2303,4 +2303,77 @@ describe('createPcAppGlobalVoice', () => {
 
     await controller.dispose();
   });
+
+  it('logs Windows hotkey helper NTSTATUS exits (-1073741515 / unsigned equivalent), dedupes repeats, and skips normal teardown', async () => {
+    vi.useFakeTimers();
+    try {
+      const userDataDir = makeTempDir('imcodes-gv-hotkey-ntstatus-');
+      const procs: FakeHelperProcess[] = [];
+      const logs: string[] = [];
+      const controller = createPcAppGlobalVoice({
+        platform: 'win32',
+        userDataDir,
+        iconPath: null,
+        getLocale: () => 'en',
+        getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
+        getSpeechHelperPath: () => 'C:\\IM.codes\\resources\\imcodes-speech-win.exe',
+        voice: {
+          startListening: vi.fn(async () => ({ ok: true })),
+          stopListening: vi.fn(async () => {}),
+        },
+        spawnHelper: () => {
+          const fake = createFakeHelper();
+          procs.push(fake);
+          return fake.proc;
+        },
+        log: (msg) => logs.push(msg),
+      });
+
+      await controller.setEnabled(true);
+      controller.start();
+      expect(procs).toHaveLength(1);
+
+      // 1. Signed -1073741515 logs 0xC0000135 STATUS_DLL_NOT_FOUND without negative hex and restarts
+      procs[0]!.emitExit(-1073741515, null);
+      expect(logs).toEqual([
+        'hotkey helper exit code=-1073741515 (0xC0000135 STATUS_DLL_NOT_FOUND) signal=null',
+      ]);
+      expect(logs[0]).not.toContain('-0x');
+
+      // 2. Repeated identical -1073741515 exit within 60s is deduped
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(procs).toHaveLength(2);
+      procs[1]!.emitExit(-1073741515, null);
+      expect(logs).toHaveLength(1);
+
+      // 3. Unsigned equivalent 3221225781 also formats cleanly as 0xC0000135 STATUS_DLL_NOT_FOUND
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(procs).toHaveLength(3);
+      procs[2]!.emitExit(3221225781, null);
+      expect(logs).toHaveLength(2);
+      expect(logs[1]).toBe(
+        'hotkey helper exit code=3221225781 (0xC0000135 STATUS_DLL_NOT_FOUND) signal=null',
+      );
+
+      // 4. Spawn/process error event logs NTSTATUS code
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(procs).toHaveLength(4);
+      const err = Object.assign(new Error('spawn failed'), { code: -1073741515 });
+      procs[3]!.proc.emit('error', err);
+      expect(logs).toHaveLength(3);
+      expect(logs[2]).toContain('hotkey helper failed code=-1073741515 (0xC0000135 STATUS_DLL_NOT_FOUND)');
+
+      // 5. Normal teardown (setEnabled(false) -> SIGTERM) does NOT log a spurious error
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(procs).toHaveLength(5);
+      const countBeforeStop = logs.length;
+      await controller.setEnabled(false);
+      procs[4]!.emitExit(null, 'SIGTERM');
+      expect(logs).toHaveLength(countBeforeStop);
+
+      await controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -501,13 +501,17 @@ jobs:
             if ($dumpbin) {
               foreach ($dllName in @("onnxruntime.dll", "DirectML.dll")) {
                 $dllPath = Join-Path $env:ORT_WIN_NATIVE $dllName
-                $deps = (& $dumpbin /nologo /dependents $dllPath) -join "`n"
+                $rawDeps = & $dumpbin /nologo /dependents $dllPath 2>&1
+                if ($LASTEXITCODE -ne 0) {
+                  throw "dumpbin /dependents failed for $dllName (exit $LASTEXITCODE): $($rawDeps -join "`n")"
+                }
+                $deps = $rawDeps -join "`n"
                 Write-Host "=== $dllName dependents ==="
                 Write-Host $deps
-                $matches = [regex]::Matches($deps, "(?im)^\s*((?:vcruntime|msvcp|concrt|vccorlib)\d*(?:_\d+)?d?\.dll)\s*$")
+                $matches = [regex]::Matches($deps, "(?im)^\s*([a-z0-9._+-]+\.dll)\s*$")
                 foreach ($m in $matches) {
                   $dep = $m.Groups[1].Value.ToLowerInvariant()
-                  if ($allowed -notcontains $dep) {
+                  if ($dep -match "^(?:vcruntime|msvcp|concrt|vccorlib)\d+" -and ($allowed -notcontains $dep)) {
                     throw "Unexpected MSVC CRT DLL import $dep in $dllName (not in bundled allowlist)"
                   }
                 }

@@ -8,6 +8,93 @@ import { normalizePcAppLocale, tPcApp, type PcAppLocale } from './i18n.js';
 import type { MatchPcAppMenuShortcutOptions, PcAppBeforeInputEventInput } from './menu.js';
 import type { PcAppVoiceEvent } from './voice-ipc.js';
 
+const WIN_NTSTATUS_HINTS: Readonly<Record<number, string>> = {
+  0xC0000135: 'STATUS_DLL_NOT_FOUND',
+  0xC0000139: 'STATUS_ENTRYPOINT_NOT_FOUND',
+  0xC0000142: 'STATUS_DLL_INIT_FAILED',
+  0xC000007B: 'STATUS_INVALID_IMAGE_FORMAT',
+  0xC0000005: 'STATUS_ACCESS_VIOLATION',
+  0xC0000409: 'STATUS_STACK_BUFFER_OVERRUN',
+};
+
+export function isWinNtStatusCode(code: number | null | undefined, platform: NodeJS.Platform): code is number {
+  return (
+    platform === 'win32'
+    && typeof code === 'number'
+    && Number.isFinite(code)
+    && (Math.trunc(code) < 0 || Math.trunc(code) > 0xFFFF)
+  );
+}
+
+export function formatSpeechHelperExitCode(
+  code: number | null | undefined,
+  signal?: NodeJS.Signals | null,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (typeof code === 'number' && Number.isFinite(code)) {
+    const intCode = Math.trunc(code);
+    if (isWinNtStatusCode(intCode, platform)) {
+      const unsigned = intCode >>> 0;
+      const hex = `0x${unsigned.toString(16).toUpperCase().padStart(8, '0')}`;
+      const hint = WIN_NTSTATUS_HINTS[unsigned];
+      return hint ? `${intCode} (${hex} ${hint})` : `${intCode} (${hex})`;
+    }
+    return String(intCode);
+  }
+  if (signal) {
+    return `signal=${signal}`;
+  }
+  return 'null';
+}
+
+export function createRateLimitedHelperErrorLogger(
+  appendLog: (message: string) => void,
+  platform: NodeJS.Platform,
+  dedupeMs = 60_000,
+): {
+  logInvocationError: (label: string, err: unknown) => void;
+  logExit: (label: string, code: number | null | undefined, signal?: NodeJS.Signals | null) => void;
+} {
+  const lastLogTimestamps = new Map<string, number>();
+  const emitOnce = (dedupeKey: string, line: string): void => {
+    const now = Date.now();
+    const lastTs = lastLogTimestamps.get(dedupeKey);
+    if (lastTs !== undefined && now - lastTs < dedupeMs) return;
+    lastLogTimestamps.set(dedupeKey, now);
+    appendLog(line);
+  };
+  return {
+    logInvocationError: (label, err) => {
+      const rec = err && typeof err === 'object' ? (err as { code?: unknown; signal?: unknown; message?: unknown }) : null;
+      const rawCode = rec?.code;
+      const codeText = typeof rawCode === 'number'
+        ? formatSpeechHelperExitCode(rawCode, null, platform)
+        : typeof rawCode === 'string' && rawCode.trim()
+          ? rawCode.trim()
+          : 'unknown';
+      const signalText = typeof rec?.signal === 'string' && rec.signal.trim() ? rec.signal.trim() : 'null';
+      const rawMsg = typeof rec?.message === 'string'
+        ? rec.message
+        : err instanceof Error
+          ? err.message
+          : String(err ?? '');
+      const msg = rawMsg.replaceAll('\r', ' ').replaceAll('\n', ' ').trim().slice(0, 240);
+      emitOnce(
+        `${label}|${codeText}|${signalText}`,
+        `${label} failed code=${codeText} signal=${signalText}${msg ? ` message=${msg}` : ''}`,
+      );
+    },
+    logExit: (label, code, signal = null) => {
+      const codeText = formatSpeechHelperExitCode(code, null, platform);
+      const signalText = signal ?? 'null';
+      emitOnce(
+        `${label}|exit|${codeText}|${signalText}`,
+        `${label} exit code=${codeText} signal=${signalText}`,
+      );
+    },
+  };
+}
+
 export const GLOBAL_VOICE_LEVEL_MIN_INTERVAL_MS = 66;
 export const GLOBAL_VOICE_TAB_DOUBLE_TAP_MS = 300;
 export const GLOBAL_VOICE_RECENT_MESSAGES_MAX = 5;
@@ -1058,6 +1145,10 @@ type PendingStartCompletion =
  */
 export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalVoiceController {
   const isSupportedPlatform = deps.platform === 'darwin' || deps.platform === 'win32';
+  const helperErrorLogger = createRateLimitedHelperErrorLogger(
+    (message) => deps.log?.(message),
+    deps.platform,
+  );
   const store = new PcAppGlobalVoiceStore(deps.userDataDir);
   const stored = store.load();
   let enabled = isSupportedPlatform ? (stored ?? true) : false;
@@ -2001,9 +2092,20 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
         }
       };
 
-      proc.once('exit', scheduleRestart);
-      proc.once('error', scheduleRestart);
-    } catch {
+      proc.once('exit', (code, signal) => {
+        if (procEpoch === hotkeyProcEpoch && !disposed && enabled && started && ((code !== null && code !== 0) || signal !== null)) {
+          helperErrorLogger.logExit('hotkey helper', code, signal);
+        }
+        scheduleRestart();
+      });
+      proc.once('error', (err) => {
+        if (procEpoch === hotkeyProcEpoch && !disposed && enabled && started) {
+          helperErrorLogger.logInvocationError('hotkey helper', err);
+        }
+        scheduleRestart();
+      });
+    } catch (err) {
+      helperErrorLogger.logInvocationError('hotkey helper', err);
       hotkeyProc = null;
     }
   };

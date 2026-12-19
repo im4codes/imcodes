@@ -2683,6 +2683,193 @@ exit 0
     expect(copied.map((p: string) => p.split(/[\\/]/).pop())).toEqual(['vcruntime140.dll']);
     expect(readFileSync(join(destDir, 'vcruntime140.dll'), 'utf8')).toBe('MZ-vcruntime140');
     expect(existsSync(join(destDir, 'vcruntime140d.dll'))).toBe(false);
+
+    // P0 #1 counterexample: ARM64 build with mixed x64+arm64 SDK must NEVER pull CRT or DirectML from x64 SDK,
+    // and authoritative VCToolsRedistDir/arm64 wins over stale CRTs beside prebuilt helper.
+    const mixedSdk = join(work, 'mixed-sdk');
+    mkdirSync(join(mixedSdk, 'build', 'native', 'include'), { recursive: true });
+    mkdirSync(join(mixedSdk, 'runtimes', 'win-arm64', 'native'), { recursive: true });
+    mkdirSync(join(mixedSdk, 'runtimes', 'win-x64', 'native'), { recursive: true });
+    mkdirSync(join(mixedSdk, 'bin', 'arm64-win'), { recursive: true });
+    mkdirSync(join(mixedSdk, 'bin', 'x64-win'), { recursive: true });
+    writeFileSync(join(mixedSdk, 'build', 'native', 'include', 'onnxruntime_cxx_api.h'), '// ort\n', 'utf8');
+    writeFileSync(join(mixedSdk, 'build', 'native', 'include', 'dml_provider_factory.h'), '// dml\n', 'utf8');
+    writeFileSync(join(mixedSdk, 'runtimes', 'win-arm64', 'native', 'onnxruntime.lib'), 'LIB-arm64', 'utf8');
+    writeFileSync(join(mixedSdk, 'runtimes', 'win-arm64', 'native', 'onnxruntime.dll'), 'MZ-arm64-ort', 'utf8');
+    writeFileSync(join(mixedSdk, 'runtimes', 'win-arm64', 'native', 'onnxruntime_providers_shared.dll'), 'MZ-arm64-shared', 'utf8');
+    writeFileSync(join(mixedSdk, 'bin', 'arm64-win', 'DirectML.dll'), 'MZ-arm64-dml', 'utf8');
+    writeFileSync(join(mixedSdk, 'bin', 'x64-win', 'DirectML.dll'), 'MZ-x64-dml', 'utf8');
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      writeFileSync(join(mixedSdk, 'runtimes', 'win-x64', 'native', crtDll), `X64-SDK-${crtDll}`, 'utf8');
+      writeFileSync(join(newArm64Crt, crtDll), `ARM64-REDIST-${crtDll}`, 'utf8');
+    }
+    const arm64SrcDir = join(work, 'arm64-src');
+    mkdirSync(arm64SrcDir, { recursive: true });
+    writeFileSync(join(arm64SrcDir, 'CMakeLists.txt'), 'cmake_minimum_required(VERSION 3.20)\n', 'utf8');
+    const arm64Out = join(work, 'arm64-out');
+    const arm64Built = buildWindowsSpeechHelper({
+      srcDir: arm64SrcDir,
+      outDir: arm64Out,
+      arch: 'arm64',
+      requireWinAsr: true,
+      hostPlatform: 'win32',
+      hostArch: 'x64',
+      env: {
+        IMCODES_ONNXRUNTIME_WIN_DIR: mixedSdk,
+        VCToolsRedistDir: join(redistRoot, '14.42.34433'),
+        SystemRoot: sysRoot,
+      },
+      execFn: (_cmd: string, args: string[]) => {
+        if (args.includes('--build')) {
+          mkdirSync(join(arm64SrcDir, 'build', 'Release'), { recursive: true });
+          writeFileSync(join(arm64SrcDir, 'build', 'Release', 'imcodes-speech-win.exe'), 'MZ-arm64-bin', 'utf8');
+        }
+      },
+    });
+    expect(arm64Built).not.toBeNull();
+    expect(readFileSync(join(arm64Out, 'DirectML.dll'), 'utf8')).toBe('MZ-arm64-dml');
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      expect(readFileSync(join(arm64Out, crtDll), 'utf8')).toBe(`ARM64-REDIST-${crtDll}`);
+    }
+
+    // ARM64 prebuilt helper with stale x64 CRTs beside it still uses authoritative VCToolsRedistDir/arm64
+    const arm64PrebuiltDir = join(work, 'arm64-prebuilt');
+    mkdirSync(arm64PrebuiltDir, { recursive: true });
+    const arm64PrebuiltExe = join(arm64PrebuiltDir, 'imcodes-speech-win.exe');
+    writeFileSync(arm64PrebuiltExe, 'MZ-arm64-prebuilt', 'utf8');
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      writeFileSync(join(arm64PrebuiltDir, crtDll), `STALE-X64-${crtDll}`, 'utf8');
+    }
+    // P0 #2 counterexample: suffixed debug CRT DLLs must be excluded while keeping valid provider DLL
+    const debugDecoys = [
+      'msvcp140d.dll',
+      'msvcp140d_1.dll',
+      'MSVCP140D_2.DLL',
+      'vcruntime140d_1.dll',
+      'vcruntime140d_threads.dll',
+      'msvcp140d_atomic_wait.dll',
+      'vcruntime140_1d.dll',
+      'concrt140d.dll',
+      'DirectML.Debug.dll',
+    ];
+    for (const dbg of debugDecoys) {
+      writeFileSync(join(arm64PrebuiltDir, dbg), `DBG-${dbg}`, 'utf8');
+    }
+    const arm64PrebuiltOut = join(work, 'arm64-prebuilt-out');
+    const arm64Prebuilt = buildWindowsSpeechHelper({
+      outDir: arm64PrebuiltOut,
+      arch: 'arm64',
+      requireWinAsr: true,
+      hostPlatform: 'win32',
+      hostArch: 'x64',
+      env: {
+        IMCODES_WIN_SPEECH_BIN_PATH: arm64PrebuiltExe,
+        IMCODES_ONNXRUNTIME_WIN_DIR: mixedSdk,
+        VCToolsRedistDir: join(redistRoot, '14.42.34433'),
+        SystemRoot: sysRoot,
+      },
+    });
+    expect(arm64Prebuilt).not.toBeNull();
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      expect(readFileSync(join(arm64PrebuiltOut, crtDll), 'utf8')).toBe(`ARM64-REDIST-${crtDll}`);
+    }
+    for (const dbg of debugDecoys) {
+      expect(existsSync(join(arm64PrebuiltOut, dbg)), `${dbg} must not be copied`).toBe(false);
+    }
+    expect(existsSync(join(arm64PrebuiltOut, 'onnxruntime_providers_shared.dll'))).toBe(true);
+
+    // stagePcAppResources also blocks suffixed debug CRT DLLs even if passed directly
+    const directStageDir = join(work, 'direct-stage-dbg');
+    const fakeDaemon = join(work, 'fake-imcodes.exe');
+    writeFileSync(fakeDaemon, 'MZ-daemon', 'utf8');
+    stagePcAppResources({
+      platform: 'win32',
+      nodeExePath: fakeDaemon,
+      winSpeechBinPath: arm64PrebuiltExe,
+      winSpeechRuntimeDlls: [
+        ...arm64Prebuilt!.runtimeDlls,
+        ...debugDecoys.map((dbg) => join(arm64PrebuiltDir, dbg)),
+      ],
+      stageDir: directStageDir,
+      hostPlatform: 'darwin',
+      requireWinAsr: true,
+    });
+    for (const dbg of debugDecoys) {
+      expect(existsSync(join(directStageDir, dbg)), `${dbg} must not be staged`).toBe(false);
+    }
+    expect(existsSync(join(directStageDir, 'onnxruntime_providers_shared.dll'))).toBe(true);
+
+    // ARM64 build missing arm64 redist dir MUST fail closed (never borrow x64 SDK CRTs or x64 System32)
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      writeFileSync(join(sysRoot, 'System32', crtDll), `SYS32-X64-${crtDll}`, 'utf8');
+    }
+    expect(() =>
+      buildWindowsSpeechHelper({
+        srcDir: arm64SrcDir,
+        outDir: join(work, 'arm64-missing-redist-out'),
+        arch: 'arm64',
+        requireWinAsr: true,
+        hostPlatform: 'win32',
+        hostArch: 'x64',
+        env: {
+          IMCODES_ONNXRUNTIME_WIN_DIR: mixedSdk,
+          SystemRoot: sysRoot,
+        },
+        execFn: (_cmd: string, args: string[]) => {
+          if (args.includes('--build')) {
+            mkdirSync(join(arm64SrcDir, 'build', 'Release'), { recursive: true });
+            writeFileSync(join(arm64SrcDir, 'build', 'Release', 'imcodes-speech-win.exe'), 'MZ-arm64-bin', 'utf8');
+          }
+        },
+      }),
+    ).toThrow(/vcruntime140\.dll.*msvcp140\.dll.*--require-win-asr/);
+
+    // P0 #3 counterexample: verify actual build-pc-app.yml dumpbin regex & $LASTEXITCODE check
+    const wfYml = readFileSync('.github/workflows/build-pc-app.yml', 'utf8');
+    expect(wfYml).toContain('if ($LASTEXITCODE -ne 0)');
+    const dllExtractMatch = wfYml.match(/\[regex\]::Matches\(\$deps,\s*"([^"]+)"\)/);
+    const familyMatch = wfYml.match(/\$dep -match "([^"]+)"/);
+    expect(dllExtractMatch).not.toBeNull();
+    expect(familyMatch).not.toBeNull();
+    const dllExtractRe = new RegExp(dllExtractMatch![1]!.replace(/^\(\?im\)/, ''), 'gim');
+    const familyRe = new RegExp(familyMatch![1]!, 'i');
+    const allowedSet = new Set(REQUIRED_WIN_CRT_DLLS.map((n) => n.toLowerCase()));
+    const findUnexpectedCrts = (sample: string): string[] => {
+      const unexpected: string[] = [];
+      for (const m of sample.matchAll(dllExtractRe)) {
+        const dep = m[1]!.toLowerCase();
+        if (familyRe.test(dep) && !allowedSet.has(dep)) {
+          unexpected.push(dep);
+        }
+      }
+      return unexpected;
+    };
+    const validSample = [
+      '  Image has the following dependencies:',
+      '    KERNEL32.dll',
+      '    ADVAPI32.dll',
+      '    api-ms-win-crt-runtime-l1-1-0.dll',
+      '    vcruntime140.dll',
+      '    VCRUNTIME140_1.DLL',
+      '    msvcp140.dll',
+      '    msvcp140_1.dll',
+    ].join('\n');
+    expect(findUnexpectedCrts(validSample)).toEqual([]);
+    const unexpectedSample = [
+      validSample,
+      '    vcruntime140_threads.dll',
+      '    msvcp140_atomic_wait.dll',
+      '    concrt140.dll',
+      '    msvcp140d_1.dll',
+      '    vccorlib140.dll',
+    ].join('\n');
+    expect(findUnexpectedCrts(unexpectedSample)).toEqual([
+      'vcruntime140_threads.dll',
+      'msvcp140_atomic_wait.dll',
+      'concrt140.dll',
+      'msvcp140d_1.dll',
+      'vccorlib140.dll',
+    ]);
   });
 
   it('builds elevated macOS .pkg with localSystem domain, no-op edge postinstall (no silent pre-binding), and latest-mac.yml updater parity', () => {

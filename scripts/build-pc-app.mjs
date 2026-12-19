@@ -524,7 +524,7 @@ export const REQUIRED_WIN_ASR_DLLS = [
   ...REQUIRED_WIN_CRT_DLLS,
 ];
 
-const DEBUG_WIN_CRT_DLL_RE = /^(?:vcruntime140|msvcp140|concrt140|vccorlib140)(?:_\d+)?d\.dll$/i;
+const DEBUG_WIN_CRT_DLL_RE = /^(?:vcruntime|msvcp|concrt|vccorlib)\d+(?:d(?=[_.])|_[a-z0-9_]*d(?=[_.])).*\.dll$/i;
 
 function isDisallowedWinRuntimeDll(name) {
   const lower = String(name || '').toLowerCase();
@@ -682,8 +682,8 @@ function findFirstRegularFile(candidates) {
   return '';
 }
 
-function collectDllsFromDirs(sourceDirs, destDir) {
-  const seen = new Set();
+function collectDllsFromDirs(sourceDirs, destDir, skipLower = new Set()) {
+  const seen = new Set(skipLower);
   const copied = [];
   for (const dir of sourceDirs) {
     if (!dir || !existsSync(dir)) continue;
@@ -769,12 +769,12 @@ function assertValidWinAsrSdk(ortSdkDir, arch = 'x64') {
   const headerPath = findFirstRegularFile(includeDirs.map((d) => join(d, 'onnxruntime_cxx_api.h')));
   const dmlHeaderPath = findFirstRegularFile(includeDirs.map((d) => join(d, 'dml_provider_factory.h')));
   const rid = arch === 'arm64' ? 'win-arm64' : 'win-x64';
+  const libArchDir = arch === 'arm64' ? 'arm64' : 'x64';
   const importLibPath = absSdkDir
     ? findFirstRegularFile([
         join(absSdkDir, 'runtimes', rid, 'native', 'onnxruntime.lib'),
-        join(absSdkDir, 'runtimes', 'win-x64', 'native', 'onnxruntime.lib'),
         join(absSdkDir, 'lib', 'onnxruntime.lib'),
-        join(absSdkDir, 'build', 'native', 'lib', arch === 'arm64' ? 'arm64' : 'x64', 'onnxruntime.lib'),
+        join(absSdkDir, 'build', 'native', 'lib', libArchDir, 'onnxruntime.lib'),
       ])
     : '';
   if (!absSdkDir || !headerPath || !dmlHeaderPath || !importLibPath) {
@@ -830,21 +830,23 @@ export function buildWindowsSpeechHelper({
   const rawSdkDir = env.IMCODES_ONNXRUNTIME_WIN_DIR?.trim() || env.ONNXRUNTIME_DIR?.trim() || '';
   const ortSdkDir = requireWinAsr ? assertValidWinAsrSdk(rawSdkDir, arch) : (rawSdkDir ? resolve(rawSdkDir) : '');
   const rid = arch === 'arm64' ? 'win-arm64' : 'win-x64';
+  const dmlArchDir = arch === 'arm64' ? 'arm64-win' : 'x64-win';
   const sdkDllDirs = ortSdkDir
     ? [
         join(ortSdkDir, 'runtimes', rid, 'native'),
-        join(ortSdkDir, 'runtimes', 'win-x64', 'native'),
-        join(ortSdkDir, 'bin', 'x64-win'),
+        join(ortSdkDir, 'bin', dmlArchDir),
         join(ortSdkDir, 'lib'),
         join(ortSdkDir, 'bin'),
         env.IMCODES_DIRECTML_DLL_DIR?.trim(),
       ].filter(Boolean)
     : (env.IMCODES_DIRECTML_DLL_DIR?.trim() ? [env.IMCODES_DIRECTML_DLL_DIR.trim()] : []);
-  const collectBundleDlls = (extraDirs, destDir) => {
-    const runtimeDlls = collectDllsFromDirs(extraDirs, destDir);
-    const existingLower = new Set(runtimeDlls.map((p) => p.split(/[\\/]/).pop().toLowerCase()));
+  const requiredCrtLower = new Set(REQUIRED_WIN_CRT_DLLS.map((name) => name.toLowerCase()));
+  const collectBundleDlls = (extraDirs, destDir, crtFallbackDirs = []) => {
+    // Keep required MSVC CRT selection strictly separated from generic SDK/companion DLL copying
+    // so SDK-adjacent DLLs never shadow arch-scoped VC++ redistributable directories.
+    const runtimeDlls = collectDllsFromDirs(extraDirs, destDir, requiredCrtLower);
     const vcRedistDirs = resolveWinVcRedistDirs({ arch, env, execFn, hostPlatform, hostArch });
-    const crtDlls = collectRequiredWinCrtDlls(vcRedistDirs, destDir, existingLower);
+    const crtDlls = collectRequiredWinCrtDlls([...vcRedistDirs, ...crtFallbackDirs], destDir);
     return [...runtimeDlls, ...crtDlls];
   };
   const prebuiltPath = env.IMCODES_WIN_SPEECH_BIN_PATH?.trim();
@@ -853,7 +855,8 @@ export function buildWindowsSpeechHelper({
     mkdirSync(absOutDir, { recursive: true });
     const destBin = join(absOutDir, 'imcodes-speech-win.exe');
     cpSync(prebuiltPath, destBin);
-    const runtimeDlls = collectBundleDlls([dirname(resolve(prebuiltPath)), ...sdkDllDirs], absOutDir);
+    const prebuiltDir = dirname(resolve(prebuiltPath));
+    const runtimeDlls = collectBundleDlls([prebuiltDir, ...sdkDllDirs], absOutDir, [prebuiltDir]);
     if (requireWinAsr) {
       assertRequiredWinAsrDlls(runtimeDlls, absOutDir);
     }
