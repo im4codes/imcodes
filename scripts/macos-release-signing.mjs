@@ -8,8 +8,20 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import {
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { macosArtifactCanCarryNotarizationTicket } from '../src/node/macos-apple-trust.mjs';
 
 export const DEFAULT_MACOS_RELEASE_KEYCHAIN_FILENAME = 'imcodes-macos-release-signing.keychain-db';
@@ -221,31 +233,102 @@ function assertSafeLockDirStat(lockDir) {
   return stat;
 }
 
-function reclaimStaleLockDir(lockDir, ownerPath, expectedToken) {
-  // Brief jitter + re-read reduces the chance of two waiters reclaiming at once
-  // or racing with a brand-new owner that just acquired the lock.
-  sleepMs(10 + randomBytes(1)[0] % 20);
+const HOLDER_FILENAME_RE = /^holder\.(\d+)\.[^/]+\.json$/u;
+
+function parseHolderPidFromName(name) {
+  const match = HOLDER_FILENAME_RE.exec(name);
+  if (!match) return null;
+  const pid = Number.parseInt(match[1], 10);
+  return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+function unlinkExactFileIgnoringMissing(filePath) {
   try {
-    assertSafeLockDirStat(lockDir);
+    unlinkSync(filePath);
   } catch (error) {
-    if (error?.code === 'ENOENT') return;
+    if (error?.code !== 'ENOENT') throw error;
+  }
+}
+
+function tryRemoveEmptyLockDir(lockDir) {
+  try {
+    rmdirSync(lockDir);
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTEMPTY' || error?.code === 'EBUSY' || error?.code === 'EEXIST') {
+      return;
+    }
     throw error;
   }
-  const currentOwner = readLockOwner(ownerPath);
-  if (expectedToken) {
-    if (currentOwner?.token !== expectedToken) return;
-    if (isProcessAlive(currentOwner.pid)) return;
-  } else if (currentOwner && isProcessAlive(currentOwner.pid)) {
-    return;
-  }
-  const stalePath = `${lockDir}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
+}
+
+function ensureSafeLockDir(lockDir) {
   try {
-    renameSync(lockDir, stalePath);
+    mkdirSync(lockDir, { mode: 0o700 });
   } catch (error) {
-    if (error?.code === 'ENOENT') return;
+    if (error?.code !== 'EEXIST') throw error;
+  }
+  return assertSafeLockDirStat(lockDir);
+}
+
+function inspectAndReclaimStaleLockEntries(lockDir, staleOwnerGraceMs) {
+  let entries;
+  try {
+    entries = readdirSync(lockDir);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { liveHolderPid: undefined, shouldWait: false };
     throw error;
   }
-  rmSync(stalePath, { recursive: true, force: true });
+  let liveHolderPid;
+  let shouldWait = false;
+  for (const name of entries) {
+    const entryPath = join(lockDir, name);
+    let entryStat;
+    try {
+      entryStat = lstatSync(entryPath);
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      throw error;
+    }
+    if (entryStat.isSymbolicLink() || !entryStat.isFile()) {
+      throw new Error(`macOS keychain search-list lock contains unexpected entry: ${entryPath}`);
+    }
+    const owner = readLockOwner(entryPath);
+    const pid = (owner && Number.isInteger(owner.pid) && owner.pid > 0)
+      ? owner.pid
+      : parseHolderPidFromName(name);
+    if (pid !== null) {
+      if (isProcessAlive(pid)) {
+        liveHolderPid = pid;
+        shouldWait = true;
+      } else {
+        // Unlink ONLY this exact immutable observed entry; never rename or
+        // recursively delete the shared lock directory.
+        unlinkExactFileIgnoringMissing(entryPath);
+      }
+      continue;
+    }
+    if (Date.now() - entryStat.mtimeMs >= staleOwnerGraceMs) {
+      unlinkExactFileIgnoringMissing(entryPath);
+    } else {
+      shouldWait = true;
+    }
+  }
+  if (entries.length > 0 && !shouldWait) {
+    tryRemoveEmptyLockDir(lockDir);
+  }
+  return { liveHolderPid, shouldWait };
+}
+
+function publishHolderFileAtomically(lockDir, holderName, payload) {
+  const holderPath = join(lockDir, holderName);
+  const tempPath = join(dirname(lockDir), `.${basename(lockDir)}.${holderName}.tmp`);
+  writeFileSync(tempPath, payload, { mode: 0o600, flag: 'wx' });
+  try {
+    linkSync(tempPath, holderPath);
+  } finally {
+    unlinkExactFileIgnoringMissing(tempPath);
+  }
+  return holderPath;
 }
 
 export function withKeychainSearchListLock(fn, options = {}) {
@@ -253,73 +336,76 @@ export function withKeychainSearchListLock(fn, options = {}) {
   const timeoutMs = options.timeoutMs ?? DEFAULT_KEYCHAIN_LOCK_TIMEOUT_MS;
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_KEYCHAIN_LOCK_POLL_INTERVAL_MS;
   const staleOwnerGraceMs = options.staleOwnerGraceMs ?? DEFAULT_KEYCHAIN_LOCK_STALE_OWNER_GRACE_MS;
-  const ownerPath = join(lockDir, 'owner.json');
-  const token = `${process.pid}-${Date.now()}-${randomBytes(8).toString('hex')}`;
+  const token = `${Date.now()}-${randomBytes(8).toString('hex')}`;
+  const holderName = `holder.${process.pid}.${token}.json`;
+  const holderPayload = JSON.stringify({ pid: process.pid, token, createdAt: Date.now() });
   const deadline = Date.now() + timeoutMs;
   let lastHolderPid;
-  let acquired = false;
+  let holderPath;
 
-  while (!acquired) {
+  while (!holderPath) {
     try {
-      mkdirSync(lockDir, { mode: 0o700 });
-      try {
-        writeFileSync(
-          ownerPath,
-          JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }),
-          { mode: 0o600 },
-        );
-      } catch (writeError) {
-        rmSync(lockDir, { recursive: true, force: true });
-        throw writeError;
-      }
-      acquired = true;
+      ensureSafeLockDir(lockDir);
     } catch (error) {
-      if (error?.code !== 'EEXIST') {
+      if (error?.code === 'ENOENT') continue;
+      throw error;
+    }
+    const { liveHolderPid, shouldWait } = inspectAndReclaimStaleLockEntries(lockDir, staleOwnerGraceMs);
+    if (liveHolderPid !== undefined) {
+      lastHolderPid = liveHolderPid;
+    }
+    if (!shouldWait) {
+      let publishedPath;
+      try {
+        publishedPath = publishHolderFileAtomically(lockDir, holderName, holderPayload);
+      } catch (error) {
+        if (error?.code === 'ENOENT') continue;
         throw error;
       }
-      let dirStat;
+      let entries;
       try {
-        dirStat = assertSafeLockDirStat(lockDir);
-      } catch (statError) {
-        if (statError?.code === 'ENOENT') continue;
-        throw statError;
+        entries = readdirSync(lockDir);
+      } catch (error) {
+        unlinkExactFileIgnoringMissing(publishedPath);
+        if (error?.code === 'ENOENT') continue;
+        throw error;
       }
-      const owner = readLockOwner(ownerPath);
-      if (owner && Number.isInteger(owner.pid) && owner.pid > 0) {
-        lastHolderPid = owner.pid;
-        if (!isProcessAlive(owner.pid)) {
-          reclaimStaleLockDir(lockDir, ownerPath, typeof owner.token === 'string' ? owner.token : undefined);
-          continue;
-        }
-      } else if (Date.now() - dirStat.mtimeMs >= staleOwnerGraceMs) {
-        reclaimStaleLockDir(lockDir, ownerPath, undefined);
-        continue;
+      if (entries.length === 1 && entries[0] === holderName) {
+        holderPath = publishedPath;
+        break;
       }
-      if (Date.now() >= deadline) {
-        const holderNote = lastHolderPid ? ` (holder pid=${lastHolderPid})` : '';
-        throw new Error(
-          `Timed out waiting ${timeoutMs}ms for macOS keychain search-list lock ${lockDir}${holderNote}`,
-        );
-      }
-      sleepMs(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
+      // Lost simultaneous publication race or a stale entry reappeared: unlink
+      // ONLY our own holder file, never a sibling's file or the shared dir.
+      unlinkExactFileIgnoringMissing(publishedPath);
+      tryRemoveEmptyLockDir(lockDir);
     }
+    if (Date.now() >= deadline) {
+      const holderNote = lastHolderPid ? ` (holder pid=${lastHolderPid})` : '';
+      throw new Error(
+        `Timed out waiting ${timeoutMs}ms for macOS keychain search-list lock ${lockDir}${holderNote}`,
+      );
+    }
+    const jitterMs = shouldWait ? 0 : (randomBytes(1)[0] % Math.max(2, pollIntervalMs));
+    const waitMs = Math.min(Math.max(1, pollIntervalMs + jitterMs), Math.max(1, deadline - Date.now()));
+    sleepMs(waitMs);
   }
 
   try {
     return fn();
   } finally {
-    const owner = readLockOwner(ownerPath);
-    if (owner?.token === token) {
-      rmSync(lockDir, { recursive: true, force: true });
-    }
+    unlinkExactFileIgnoringMissing(holderPath);
+    tryRemoveEmptyLockDir(lockDir);
   }
 }
 
 export function assertSigningMaterialRemoved(input) {
-  const { keychainListOutput, remainingPaths, searchListUpdateError } = input;
+  const { keychainListOutput, remainingPaths, fileRemovalErrors, searchListUpdateError } = input;
   const leftovers = [];
   if (Array.isArray(remainingPaths) && remainingPaths.length > 0) {
     leftovers.push(...remainingPaths);
+  }
+  if (Array.isArray(fileRemovalErrors) && fileRemovalErrors.length > 0) {
+    leftovers.push(...fileRemovalErrors);
   }
   const keychainPath = input.keychainPath;
   if (typeof keychainPath === 'string' && keychainPath.length > 0
@@ -1032,24 +1118,33 @@ export function removeSigningMaterial(input) {
     } catch {
       // Already gone, or never created: the assertion below is the real gate.
     }
-    const remainingPaths = [keychainPath, `${keychainPath}.p12`, ...extraPaths]
-      .filter((path) => {
-        try {
-          readFileSync(path);
-          return true;
-        } catch {
-          return false;
-        }
-      });
-    for (const path of remainingPaths) rmSync(path, { force: true });
-    const stillPresent = remainingPaths.filter((path) => {
+    const candidatePaths = Array.from(new Set(
+      [keychainPath, `${keychainPath}.p12`, ...extraPaths]
+        .filter((path) => typeof path === 'string' && path.length > 0),
+    ));
+    const fileRemovalErrors = [];
+    for (const path of candidatePaths) {
       try {
-        readFileSync(path);
-        return true;
-      } catch {
-        return false;
+        unlinkSync(path);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') {
+          const reason = error?.code ?? (error instanceof Error ? error.message : String(error));
+          fileRemovalErrors.push(`unlink failed for ${path} (${reason})`);
+        }
       }
-    });
+    }
+    const stillPresent = [];
+    for (const path of candidatePaths) {
+      try {
+        lstatSync(path);
+        stillPresent.push(path);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') {
+          const reason = error?.code ?? (error instanceof Error ? error.message : String(error));
+          fileRemovalErrors.push(`verify failed for ${path} (${reason})`);
+        }
+      }
+    }
     const listed = parseKeychainSearchList(
       runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
     );
@@ -1066,6 +1161,7 @@ export function removeSigningMaterial(input) {
       keychainPath,
       keychainListOutput: runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
       remainingPaths: stillPresent,
+      fileRemovalErrors,
       searchListUpdateError,
     });
   }, {

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -1236,8 +1236,10 @@ describe('concurrent macOS signing keychain isolation', () => {
 
       // Aged malformed owner.json recovery
       mkdirSync(lockDir, { mode: 0o700 });
-      writeFileSync(join(lockDir, 'owner.json'), '{not-json');
+      const malformedOwner = join(lockDir, 'owner.json');
+      writeFileSync(malformedOwner, '{not-json');
       const oldTime = new Date(Date.now() - 10_000);
+      utimesSync(malformedOwner, oldTime, oldTime);
       utimesSync(lockDir, oldTime, oldTime);
       const recoveredMalformed = withKeychainSearchListLock(() => 'recovered-malformed', {
         lockDir,
@@ -1290,6 +1292,281 @@ describe('concurrent macOS signing keychain isolation', () => {
       ).toThrow(/boom inside lock/u);
       expect(existsSync(lockDir)).toBe(false);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps dead-PID stale lock recovery strictly mutually exclusive when two processes race on the same dead lock', async () => {
+    const { spawn, spawnSync } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-kc-stale-race-'));
+    try {
+      const deadChild = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+      expect(deadChild.pid).toBeGreaterThan(0);
+
+      const lockDir = join(dir, 'shared.lock');
+      const deadHolderName = `holder.${deadChild.pid}.dead-gen-1.json`;
+      const deadHolderPath = join(lockDir, deadHolderName);
+      mkdirSync(lockDir, { mode: 0o700 });
+      writeFileSync(
+        deadHolderPath,
+        JSON.stringify({ pid: deadChild.pid, token: 'dead-gen-1', createdAt: 0 }),
+        { mode: 0o600 },
+      );
+
+      const loginKeychain = '/Users/ci-runner/Library/Keychains/login.keychain-db';
+      const searchListPath = join(dir, 'search-list.json');
+      writeFileSync(searchListPath, JSON.stringify([loginKeychain]), 'utf8');
+      const kcA = join(dir, 'job-a.keychain-db');
+      const kcB = join(dir, 'job-b.keychain-db');
+      writeFileSync(kcA, 'fake-a', 'utf8');
+      writeFileSync(searchListPath, JSON.stringify([kcA, loginKeychain]), 'utf8');
+
+      const aPausedBeforeReclaim = join(dir, 'a-paused');
+      const allowAResume = join(dir, 'a-resume');
+      const bEnteredCs = join(dir, 'b-entered');
+      const eventsPath = join(dir, 'events.jsonl');
+      const moduleUrl = pathToFileURL(join(process.cwd(), 'scripts', 'macos-release-signing.mjs')).href;
+
+      // Process A intercepts fs.unlinkSync on the observed dead holder file via
+      // syncBuiltinESMExports and pauses right before unlinking it. While A is
+      // paused, Process B runs unmodified importSigningIdentity to reclaim the
+      // same dead lock, enter its critical section, and verify mutual exclusion.
+      const scriptA = `
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        const deadHolderPath = process.argv[1];
+        const aPaused = process.argv[2];
+        const allowResume = process.argv[3];
+        const lockDir = process.argv[4];
+        const kcA = process.argv[5];
+        const searchListPath = process.argv[6];
+        const eventsPath = process.argv[7];
+        const bEntered = process.argv[8];
+        const origUnlink = fs.unlinkSync;
+        const origRmdir = fs.rmdirSync;
+        const wait = new Int32Array(new SharedArrayBuffer(4));
+        let pausedOnce = false;
+        fs.unlinkSync = function (p) {
+          if (!pausedOnce && String(p) === deadHolderPath) {
+            pausedOnce = true;
+            fs.writeFileSync(aPaused, '1');
+            const deadline = Date.now() + 5000;
+            while (!fs.existsSync(allowResume) && Date.now() < deadline) {
+              Atomics.wait(wait, 0, 0, 10);
+            }
+          }
+          return origUnlink.call(this, p);
+        };
+        let pausedRmdirOnce = false;
+        fs.rmdirSync = function (p) {
+          if (!pausedRmdirOnce && String(p) === lockDir) {
+            pausedRmdirOnce = true;
+            fs.writeFileSync(aPaused + '.rmdir', '1');
+          }
+          return origRmdir.call(this, p);
+        };
+        syncBuiltinESMExports();
+        const { removeSigningMaterial } = await import(${JSON.stringify(moduleUrl)});
+        removeSigningMaterial({
+          keychainPath: kcA,
+          lockDir,
+          lockTimeoutMs: 5000,
+          lockPollIntervalMs: 10,
+          runCommand: (_tool, args) => {
+            const list = JSON.parse(fs.readFileSync(searchListPath, 'utf8'));
+            if (args[0] === 'delete-keychain') {
+              fs.appendFileSync(eventsPath, JSON.stringify({
+                actor: 'A',
+                kind: 'enter',
+                sawBActive: fs.existsSync(bEntered),
+              }) + '\\n');
+              return '';
+            }
+            if (args[0] === 'list-keychains' && args[3] === '-s') {
+              fs.writeFileSync(searchListPath, JSON.stringify(args.slice(4)));
+              return '';
+            }
+            if (args[0] === 'list-keychains') {
+              return list.map((e) => '    "' + e + '"').join('\\n') + '\\n';
+            }
+            return '';
+          },
+        });
+        fs.appendFileSync(eventsPath, JSON.stringify({ actor: 'A', kind: 'exit' }) + '\\n');
+      `;
+
+      const scriptB = `
+        import fs from 'node:fs';
+        import { importSigningIdentity } from ${JSON.stringify(moduleUrl)};
+        const lockDir = process.argv[1];
+        const kcB = process.argv[2];
+        const searchListPath = process.argv[3];
+        const eventsPath = process.argv[4];
+        const bEntered = process.argv[5];
+        const allowAResume = process.argv[6];
+        const wait = new Int32Array(new SharedArrayBuffer(4));
+        importSigningIdentity({
+          pkcs12Base64: Buffer.from('b').toString('base64'),
+          pkcs12Password: 'fake-p12',
+          keychainPassword: 'fake-kc',
+          keychainPath: kcB,
+          teamId: ${JSON.stringify(TEAM)},
+          lockDir,
+          lockTimeoutMs: 5000,
+          lockPollIntervalMs: 10,
+          runCommand: (_tool, args) => {
+            const list = JSON.parse(fs.readFileSync(searchListPath, 'utf8'));
+            if (args[0] === 'create-keychain') {
+              fs.writeFileSync(bEntered, '1');
+              fs.appendFileSync(eventsPath, JSON.stringify({ actor: 'B', kind: 'enter' }) + '\\n');
+              fs.writeFileSync(kcB, 'fake-b');
+              fs.writeFileSync(searchListPath, JSON.stringify([kcB, ...list]));
+              // Let A resume while B is actively inside its critical section.
+              fs.writeFileSync(allowAResume, '1');
+              Atomics.wait(wait, 0, 0, 220);
+              return '';
+            }
+            if (args[0] === 'list-keychains' && args[3] === '-s') {
+              fs.writeFileSync(searchListPath, JSON.stringify(args.slice(4)));
+              return '';
+            }
+            if (args[0] === 'list-keychains') {
+              return list.map((e) => '    "' + e + '"').join('\\n') + '\\n';
+            }
+            if (args[0] === 'find-identity') {
+              fs.rmSync(bEntered, { force: true });
+              fs.appendFileSync(eventsPath, JSON.stringify({ actor: 'B', kind: 'exit' }) + '\\n');
+              return '  1) ' + 'B'.repeat(40) + ' "Developer ID Application: Lei Sun (${TEAM})"\\n     1 valid identities found\\n';
+            }
+            return '';
+          },
+        });
+      `;
+
+      const waitForExit = (child: ReturnType<typeof spawn>, label: string) =>
+        new Promise<void>((res, rej) => {
+          let stderr = '';
+          child.stderr?.on('data', (chunk) => { stderr += String(chunk); });
+          child.on('error', rej);
+          child.on('close', (code) => {
+            if (code === 0) res();
+            else rej(new Error(`child ${label} exited ${code}: ${stderr}`));
+          });
+        });
+
+      const procA = spawn(
+        process.execPath,
+        ['--input-type=module', '-e', scriptA, deadHolderPath, aPausedBeforeReclaim, allowAResume, lockDir, kcA, searchListPath, eventsPath, bEnteredCs],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+      const pauseDeadline = Date.now() + 5000;
+      while (!existsSync(aPausedBeforeReclaim) && Date.now() < pauseDeadline) {
+        Atomics.wait(waitBuf, 0, 0, 10);
+      }
+      expect(existsSync(aPausedBeforeReclaim)).toBe(true);
+
+      const procB = spawn(
+        process.execPath,
+        ['--input-type=module', '-e', scriptB, lockDir, kcB, searchListPath, eventsPath, bEnteredCs, allowAResume],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+
+      await Promise.all([waitForExit(procA, 'A'), waitForExit(procB, 'B')]);
+
+      const events = readFileSync(eventsPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { actor: string; kind: string; sawBActive?: boolean });
+      expect(events).toEqual([
+        { actor: 'B', kind: 'enter' },
+        { actor: 'B', kind: 'exit' },
+        { actor: 'A', kind: 'enter', sawBActive: false },
+        { actor: 'A', kind: 'exit' },
+      ]);
+      // Sibling keychain B and login keychain remain intact; A is gone.
+      expect(JSON.parse(readFileSync(searchListPath, 'utf8'))).toEqual([kcB, loginKeychain]);
+      expect(existsSync(kcA)).toBe(false);
+      expect(existsSync(kcB)).toBe(true);
+      expect(existsSync(lockDir)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('unlinks unreadable signing files and fails closed when deletion or verification fails even with an empty search list', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-kc-unreadable-'));
+    const lockedParent = join(dir, 'locked-parent');
+    try {
+      const lockDir = join(dir, 'cleanup.lock');
+      const unreadableRemovable = join(dir, 'unreadable.keychain-db');
+      writeFileSync(unreadableRemovable, 'non-sensitive-placeholder', 'utf8');
+      chmodSync(unreadableRemovable, 0o000);
+
+      // Mode 000 in writable parent dir: MUST be unlinked and removed cleanly.
+      removeSigningMaterial({
+        keychainPath: unreadableRemovable,
+        lockDir,
+        runCommand: (_tool: string, args: string[]) => {
+          if (args[0] === 'delete-keychain') throw new Error('security delete-keychain failed');
+          if (args[0] === 'list-keychains') return '';
+          return '';
+        },
+      });
+      expect(existsSync(unreadableRemovable)).toBe(false);
+      expect(existsSync(lockDir)).toBe(false);
+
+      // Mode 000 in unwritable parent dir (when non-root): delete fails & list is empty -> MUST fail loudly and release lock.
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+        mkdirSync(lockedParent, { mode: 0o700 });
+        const unremovableKeychain = join(lockedParent, 'imcodes-macos-release-signing.keychain-db');
+        writeFileSync(unremovableKeychain, 'non-sensitive-placeholder', 'utf8');
+        chmodSync(unremovableKeychain, 0o000);
+        chmodSync(lockedParent, 0o500);
+
+        let searchList = [unremovableKeychain];
+        expect(() =>
+          removeSigningMaterial({
+            keychainPath: unremovableKeychain,
+            lockDir,
+            runCommand: (_tool: string, args: string[]) => {
+              if (args[0] === 'delete-keychain') throw new Error('security delete-keychain failed');
+              if (args[0] === 'list-keychains' && args[3] === '-s') {
+                searchList = args.slice(4);
+                return '';
+              }
+              if (args[0] === 'list-keychains') {
+                return searchList.map((e) => `    "${e}"`).join('\n');
+              }
+              return '';
+            },
+          }),
+        ).toThrow(/macOS release-signing material cleanup was incomplete.*unlink failed/u);
+        expect(searchList).toEqual([]);
+        expect(existsSync(lockDir)).toBe(false);
+        chmodSync(lockedParent, 0o700);
+        expect(existsSync(unremovableKeychain)).toBe(true);
+      }
+
+      // Unexpected directory at candidate path: MUST NOT be recursively deleted and MUST fail loudly.
+      const dirKeychain = join(dir, 'unexpected-dir.keychain-db');
+      mkdirSync(dirKeychain, { mode: 0o700 });
+      writeFileSync(join(dirKeychain, 'keep.txt'), 'preserve', 'utf8');
+      expect(() =>
+        removeSigningMaterial({
+          keychainPath: dirKeychain,
+          lockDir,
+          runCommand: (_tool: string, args: string[]) => {
+            if (args[0] === 'delete-keychain') throw new Error('security delete-keychain failed');
+            if (args[0] === 'list-keychains') return '';
+            return '';
+          },
+        }),
+      ).toThrow(/macOS release-signing material cleanup was incomplete.*unexpected-dir\.keychain-db/u);
+      expect(existsSync(join(dirKeychain, 'keep.txt'))).toBe(true);
+      expect(existsSync(lockDir)).toBe(false);
+    } finally {
+      try { chmodSync(lockedParent, 0o700); } catch { /* ignore */ }
       rmSync(dir, { recursive: true, force: true });
     }
   });
