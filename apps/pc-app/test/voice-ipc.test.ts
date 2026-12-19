@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PcAppSpeechModelManifest, PcAppSpeechVariant } from '../src/speech-models.js';
 import {
   createPcAppVoiceController,
+  formatSpeechHelperExitCode,
   normalizePcAppVoiceHotwordsContext,
   PC_APP_VOICE_CHANNELS,
   resolvePrivacySettingsUrl,
@@ -330,6 +331,129 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
 
     expect(resolvePrivacySettingsUrl('win32', 'microphone')).toBe('ms-settings:privacy-microphone');
     expect(resolvePrivacySettingsUrl('win32', 'speech')).toBeNull();
+  });
+
+  it('formats and logs Windows NTSTATUS speech-helper exit codes (0xC0000135) without negative hex', async () => {
+    expect(formatSpeechHelperExitCode(-1073741515, null, 'win32')).toBe('-1073741515 (0xC0000135 STATUS_DLL_NOT_FOUND)');
+    expect(formatSpeechHelperExitCode(3221225781, null, 'win32')).toBe('3221225781 (0xC0000135 STATUS_DLL_NOT_FOUND)');
+    expect(formatSpeechHelperExitCode(-1073741819, null, 'win32')).toBe('-1073741819 (0xC0000005 STATUS_ACCESS_VIOLATION)');
+    expect(formatSpeechHelperExitCode(-12345, null, 'win32')).toBe('-12345 (0xFFFFCFC7)');
+    expect(formatSpeechHelperExitCode(1, null, 'win32')).toBe('1');
+    expect(formatSpeechHelperExitCode(-1073741515, null, 'darwin')).toBe('-1073741515');
+    expect(formatSpeechHelperExitCode(null, 'SIGKILL', 'win32')).toBe('signal=SIGKILL');
+
+    const logDir = path.join(tempDir, 'win-ntstatus-log');
+    mkdirSync(logDir, { recursive: true });
+    const sentEvents: PcAppVoiceEvent[] = [];
+    const fakeProc = createFakeChildProcess();
+    const probeErr = Object.assign(new Error('Command failed: imcodes-speech-win.exe probe'), {
+      code: -1073741515,
+      signal: null,
+    });
+    const voice = createPcAppVoiceController({
+      platform: 'win32',
+      arch: 'x64',
+      userDataDir: logDir,
+      winSpeechHelperPath: 'C:\\IM.codes\\resources\\imcodes-speech-win.exe',
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/session/1',
+      sendToRenderer: (event) => sentEvents.push(event),
+      runHelperAsync: async () => {
+        throw probeErr;
+      },
+      spawnHelper: () => fakeProc as unknown as ChildProcess,
+    });
+
+    await voice.getSpeechModelStatus();
+    const logAfterProbe = readFileSync(path.join(logDir, 'voice.log'), 'utf8');
+    expect(logAfterProbe).toContain('local speech probe failed');
+    expect(logAfterProbe).toContain('-1073741515 (0xC0000135 STATUS_DLL_NOT_FOUND)');
+    expect(logAfterProbe).not.toContain('-0x');
+
+    // Repeated devices failure with same code logs once (deduped)
+    await voice.getInputDevices();
+    await voice.getInputDevices();
+    const logAfterDevices = readFileSync(path.join(logDir, 'voice.log'), 'utf8');
+    const devicesMatches = logAfterDevices.match(/helper devices failed/g) ?? [];
+    expect(devicesMatches).toHaveLength(1);
+    expect(logAfterDevices).toContain('0xC0000135 STATUS_DLL_NOT_FOUND');
+
+    // Also verify Windows helper exit event surfaces NTSTATUS when stderr is empty
+    const weights = Buffer.from('win-ntstatus-weights');
+    const sha = createHash('sha256').update(weights).digest('hex');
+    const winExitDir = path.join(tempDir, 'win-exit-event');
+    mkdirSync(winExitDir, { recursive: true });
+    const exitEvents: PcAppVoiceEvent[] = [];
+    const exitProc = createFakeChildProcess();
+    const handlers = new Map<string, (ev: PcAppIpcInvokeEventLike, ...args: unknown[]) => Promise<unknown> | unknown>();
+    const mainWc = { id: 'win-main-wc' };
+    const winVoice = createPcAppVoiceController({
+      platform: 'win32',
+      arch: 'x64',
+      userDataDir: winExitDir,
+      winSpeechHelperPath: 'C:\\IM.codes\\resources\\imcodes-speech-win.exe',
+      useResidentMlxWorker: false,
+      isMainWebContents: (sender) => sender === mainWc,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/session/1',
+      sendToRenderer: (_ch, payload) => exitEvents.push(payload),
+      manifests: {
+        '0.6b': {
+          choice: 'qwen3-0.6b',
+          variant: '0.6b',
+          repoId: 'csukuangfj2/test-win-0.6b',
+          revision: 'win06',
+          files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+        },
+        '1.7b': {
+          choice: 'qwen3-1.7b',
+          variant: '1.7b',
+          repoId: 'ilmina/test-win-1.7b',
+          revision: 'win17',
+          files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+        },
+      },
+      mirrorOrigins: ['https://hf-mirror.com'],
+      fetchModel: async () => new Response(new Uint8Array(weights), { status: 200 }),
+      runHelperAsync: async () => JSON.stringify({
+        ok: true,
+        gpuName: 'CPU',
+        vramMb: 0,
+        provider: 'cpu',
+        localAsrSupported: true,
+      }),
+      spawnHelper: () => exitProc as unknown as ChildProcess,
+    });
+    winVoice.registerIpc({
+      handle: (ch, fn) => handlers.set(ch, fn),
+      removeHandler: (ch) => handlers.delete(ch),
+    });
+    await winVoice.setSpeechModel('qwen3-0.6b');
+    await vi.waitFor(() => {
+      expect(winVoice.getSpeechModelStatusSync().state).toBe('ready');
+    });
+    const ev: PcAppIpcInvokeEventLike = {
+      sender: mainWc,
+      senderFrame: { url: 'https://app.im.codes/session/1' },
+    };
+    const startRes = await handlers.get(PC_APP_VOICE_CHANNELS.startListening)!(ev, {});
+    expect(startRes).toEqual({ ok: true });
+    exitProc.emit('exit', -1073741515, null);
+    expect(exitEvents[0]).toEqual({
+      type: 'error',
+      code: 'helper_exited',
+      message: 'Speech helper exited with code -1073741515 (0xC0000135 STATUS_DLL_NOT_FOUND)',
+    });
+    const exitLog = readFileSync(path.join(winExitDir, 'voice.log'), 'utf8');
+    expect(exitLog).toContain('helper exit code=-1073741515 (0xC0000135 STATUS_DLL_NOT_FOUND)');
+
+    await winVoice.dispose();
+    await voice.dispose();
   });
 
   if (process.platform === 'darwin') {

@@ -62,6 +62,7 @@ import {
   buildMacosSpeechMlxHelper,
   buildPcAppNodeExeEnv,
   buildWindowsSpeechHelper,
+  collectRequiredWinCrtDlls,
   DEFAULT_DARWIN_SYSTEM_PATH,
   DEFAULT_SPEECH_MLX_PKG_DIR,
   ensureWindowsStagedDaemonRuntimeSigned,
@@ -72,8 +73,11 @@ import {
   parseBuildPcAppArgs,
   renderMacosPcAppDistributionXml,
   renderMacosPcAppPostinstallScript,
+  REQUIRED_WIN_ASR_DLLS,
+  REQUIRED_WIN_CRT_DLLS,
   resealMacosAppSpeechHelper,
   resolveElectronBuilderMacAppPath,
+  resolveWinVcRedistDirs,
   runBuildPcApp,
   stagePcAppResources,
   updateMacosLatestYamlWithPkg,
@@ -620,20 +624,33 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     const winSpeechExe = join(work, 'win-bin', 'imcodes-speech-win.exe');
     const winSpeechDll = join(work, 'win-bin', 'onnxruntime.dll');
     const winDirectMlDll = join(work, 'win-bin', 'DirectML.dll');
+    const winVcRedistRoot = join(work, 'vc-redist');
+    const winVcX64Crt = join(winVcRedistRoot, 'x64', 'Microsoft.VC143.CRT');
     mkdirSync(join(work, 'win-bin'), { recursive: true });
+    mkdirSync(winVcX64Crt, { recursive: true });
     writeFileSync(winExe, 'MZ-fake-exe', 'utf8');
     writeFileSync(winSpeechExe, 'MZ-speech-win', 'utf8');
     writeFileSync(winSpeechDll, 'MZ-ort-dll', 'utf8');
     writeFileSync(winDirectMlDll, 'MZ-dml-dll', 'utf8');
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      writeFileSync(join(winVcX64Crt, crtDll), `MZ-${crtDll}`, 'utf8');
+    }
+    writeFileSync(join(winVcX64Crt, 'vcruntime140d.dll'), 'MZ-debug-vcrt', 'utf8');
+    writeFileSync(join(winVcX64Crt, 'msvcp140d.dll'), 'MZ-debug-msvcp', 'utf8');
 
     const builtWinSpeech = buildWindowsSpeechHelper({
       outDir: join(work, 'out-win-speech'),
-      env: { IMCODES_WIN_SPEECH_BIN_PATH: winSpeechExe },
+      env: { IMCODES_WIN_SPEECH_BIN_PATH: winSpeechExe, VCToolsRedistDir: winVcRedistRoot },
     });
     expect(builtWinSpeech).not.toBeNull();
     expect(existsSync(builtWinSpeech!.binPath)).toBe(true);
     expect(builtWinSpeech!.runtimeDlls.some((p) => p.endsWith('onnxruntime.dll'))).toBe(true);
     expect(builtWinSpeech!.runtimeDlls.some((p) => p.endsWith('DirectML.dll'))).toBe(true);
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      expect(builtWinSpeech!.runtimeDlls.some((p) => p.endsWith(crtDll))).toBe(true);
+    }
+    expect(existsSync(join(work, 'out-win-speech', 'vcruntime140d.dll'))).toBe(false);
+    expect(existsSync(join(work, 'out-win-speech', 'msvcp140d.dll'))).toBe(false);
 
     const stagedWin = stagePcAppResources({
       platform: 'win32',
@@ -648,6 +665,11 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     expect(existsSync(join(work, 'stage-win', 'imcodes-speech-win.exe'))).toBe(true);
     expect(existsSync(join(work, 'stage-win', 'onnxruntime.dll'))).toBe(true);
     expect(existsSync(join(work, 'stage-win', 'DirectML.dll'))).toBe(true);
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      expect(existsSync(join(work, 'stage-win', crtDll))).toBe(true);
+    }
+    expect(existsSync(join(work, 'stage-win', 'vcruntime140d.dll'))).toBe(false);
+    expect(existsSync(join(work, 'stage-win', 'msvcp140d.dll'))).toBe(false);
 
     // Non-win32 host skips Windows mt.exe manifest rewrite safely
     const nonWinExec = vi.fn();
@@ -2241,7 +2263,7 @@ exit 0
       }),
     ).toThrow(/--require-win-asr/);
 
-    // 3. buildWindowsSpeechHelper stages DLLs deduplicated across runtimes/win-x64/native and bin/x64-win, excludes DirectML.Debug.dll, passes IMCODES_REQUIRE_ONNXRUNTIME=ON
+    // 3. buildWindowsSpeechHelper stages DLLs deduplicated across runtimes/win-x64/native and bin/x64-win, excludes DirectML.Debug.dll & debug CRTs, bundles 4 MSVC CRT DLLs, passes IMCODES_REQUIRE_ONNXRUNTIME=ON
     const sdkDir = join(work, 'ort-win-sdk');
     mkdirSync(join(sdkDir, 'build', 'native', 'include'), { recursive: true });
     mkdirSync(join(sdkDir, 'runtimes', 'win-x64', 'native'), { recursive: true });
@@ -2255,12 +2277,27 @@ exit 0
     writeFileSync(join(sdkDir, 'bin', 'x64-win', 'DirectML.dll'), 'MZ-dml-bin', 'utf8');
     writeFileSync(join(sdkDir, 'bin', 'x64-win', 'DirectML.Debug.dll'), 'MZ-dml-debug', 'utf8');
 
+    const vcRedistRoot = join(work, 'vc-tools-redist');
+    const vcX64Crt = join(vcRedistRoot, 'x64', 'Microsoft.VC143.CRT');
+    const vcDebugCrt = join(vcRedistRoot, 'debug_nonredist', 'x64', 'Microsoft.VC143.DebugCRT');
+    mkdirSync(vcX64Crt, { recursive: true });
+    mkdirSync(vcDebugCrt, { recursive: true });
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      // Mix uppercase filename to verify case-insensitive matching & deterministic output casing
+      const fileName = crtDll === 'vcruntime140.dll' ? 'VCRUNTIME140.DLL' : crtDll;
+      writeFileSync(join(vcX64Crt, fileName), `MZ-${crtDll}`, 'utf8');
+    }
+    writeFileSync(join(vcX64Crt, 'vcruntime140d.dll'), 'MZ-debug-vcrt', 'utf8');
+    writeFileSync(join(vcX64Crt, 'msvcp140d.dll'), 'MZ-debug-msvcp', 'utf8');
+    writeFileSync(join(vcX64Crt, 'unrelated_mfc140.dll'), 'MZ-unrelated', 'utf8');
+    writeFileSync(join(vcDebugCrt, 'vcruntime140d.dll'), 'MZ-debug-nonredist', 'utf8');
+
     const cmakeInvocations: string[][] = [];
     const strictBuilt = buildWindowsSpeechHelper({
       srcDir,
       outDir: join(work, 'out-strict'),
       requireWinAsr: true,
-      env: { IMCODES_ONNXRUNTIME_WIN_DIR: sdkDir },
+      env: { IMCODES_ONNXRUNTIME_WIN_DIR: sdkDir, VCToolsRedistDir: vcRedistRoot },
       execFn: (_cmd: string, args: string[]) => {
         cmakeInvocations.push(args);
         if (args.includes('--build')) {
@@ -2274,12 +2311,36 @@ exit 0
     expect(strictBuilt).not.toBeNull();
     expect(strictBuilt!.runtimeDlls.map((p: string) => p.split(/[\\/]/).pop()).sort()).toEqual([
       'DirectML.dll',
+      'msvcp140.dll',
+      'msvcp140_1.dll',
       'onnxruntime.dll',
       'onnxruntime_providers_shared.dll',
+      'vcruntime140.dll',
+      'vcruntime140_1.dll',
     ]);
     // runtimes/win-x64/native takes precedence over duplicate in bin/x64-win
     expect(readFileSync(join(work, 'out-strict', 'onnxruntime.dll'), 'utf8')).toBe('MZ-ort-native');
     expect(existsSync(join(work, 'out-strict', 'DirectML.Debug.dll'))).toBe(false);
+    expect(existsSync(join(work, 'out-strict', 'vcruntime140d.dll'))).toBe(false);
+    expect(existsSync(join(work, 'out-strict', 'msvcp140d.dll'))).toBe(false);
+    expect(existsSync(join(work, 'out-strict', 'unrelated_mfc140.dll'))).toBe(false);
+
+    // Missing any required VC++ CRT DLL fails closed under requireWinAsr (even when ORT + DirectML exist)
+    expect(() =>
+      buildWindowsSpeechHelper({
+        srcDir,
+        outDir: join(work, 'out-missing-crt'),
+        requireWinAsr: true,
+        env: { IMCODES_ONNXRUNTIME_WIN_DIR: sdkDir },
+        hostPlatform: 'linux',
+        execFn: (_cmd: string, args: string[]) => {
+          if (args.includes('--build')) {
+            mkdirSync(join(srcDir, 'build', 'Release'), { recursive: true });
+            writeFileSync(join(srcDir, 'build', 'Release', 'imcodes-speech-win.exe'), 'MZ-win-asr', 'utf8');
+          }
+        },
+      }),
+    ).toThrow(/vcruntime140\.dll.*msvcp140\.dll.*--require-win-asr/);
 
     // Missing required DirectML.dll fails closed under requireWinAsr
     rmSync(join(sdkDir, 'bin', 'x64-win', 'DirectML.dll'));
@@ -2288,7 +2349,7 @@ exit 0
         srcDir,
         outDir: join(work, 'out-missing-dll'),
         requireWinAsr: true,
-        env: { IMCODES_ONNXRUNTIME_WIN_DIR: sdkDir },
+        env: { IMCODES_ONNXRUNTIME_WIN_DIR: sdkDir, VCToolsRedistDir: vcRedistRoot },
         execFn: (_cmd: string, args: string[]) => {
           if (args.includes('--build')) {
             mkdirSync(join(srcDir, 'build', 'Release'), { recursive: true });
@@ -2335,11 +2396,15 @@ exit 0
       env: {
         IMCODES_WIN_SPEECH_BIN_PATH: prebuiltExe,
         IMCODES_ONNXRUNTIME_WIN_DIR: sdkDir,
+        IMCODES_WIN_VCREDIST_DIR: vcX64Crt,
       },
     });
     expect(prebuiltWithValidSdk).not.toBeNull();
     expect(prebuiltWithValidSdk!.runtimeDlls.some((p: string) => p.endsWith('onnxruntime.dll'))).toBe(true);
     expect(prebuiltWithValidSdk!.runtimeDlls.some((p: string) => p.endsWith('DirectML.dll'))).toBe(true);
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      expect(prebuiltWithValidSdk!.runtimeDlls.some((p: string) => p.endsWith(crtDll))).toBe(true);
+    }
 
     // 3c. CMakeLists.txt must not reuse cached IMCODES_ORT_LIBRARY from SDK A when reconfiguring to header-only SDK B
     const cmakeProbe = spawnSync('cmake', ['--version'], { encoding: 'utf8' });
@@ -2446,6 +2511,19 @@ exit 0
 
     writeFileSync(join(winUnpacked, 'resources', 'DirectML.dll'), 'MZ-dml', 'utf8');
     expect(() =>
+      verifyPackagedWindowsDir(winUnpacked, { requireWinAsr: true }),
+    ).toThrow(/vcruntime140\.dll.*--require-win-asr/);
+
+    // Empty 0-byte CRT DLL still fails closed
+    for (const crtDll of REQUIRED_WIN_CRT_DLLS) {
+      writeFileSync(join(winUnpacked, 'resources', crtDll), crtDll === 'msvcp140_1.dll' ? '' : `MZ-${crtDll}`, 'utf8');
+    }
+    expect(() =>
+      verifyPackagedWindowsDir(winUnpacked, { requireWinAsr: true }),
+    ).toThrow(/msvcp140_1\.dll.*--require-win-asr/);
+
+    writeFileSync(join(winUnpacked, 'resources', 'msvcp140_1.dll'), 'MZ-msvcp140_1.dll', 'utf8');
+    expect(() =>
       verifyPackagedWindowsDir(winUnpacked, {
         requireWinAsr: true,
         platform: 'win32',
@@ -2512,6 +2590,99 @@ exit 0
     const winOrtStep = parsedWf.jobs['build-windows'].steps.find((s) => s.name === 'Download and verify ONNX Runtime DirectML Windows x64 SDK');
     expect(winOrtStep?.run).toContain('extract_nupkg "${ORT_NUPKG}" "${ORT_DIR}"');
     expect(winOrtStep?.run).toContain('extract_nupkg "${DML_NUPKG}" "${DML_DIR}"');
+    expect(winOrtStep?.run).toContain('dumpbin');
+    expect(REQUIRED_WIN_ASR_DLLS).toEqual([
+      'onnxruntime.dll',
+      'DirectML.dll',
+      'vcruntime140.dll',
+      'vcruntime140_1.dll',
+      'msvcp140.dll',
+      'msvcp140_1.dll',
+    ]);
+  });
+
+  it('resolves VC++ CRT redist dirs separately for x64 vs arm64, skips System32 for arm64, and handles failing vswhere gracefully', () => {
+    const work = makeTempDir();
+    const redistRoot = join(work, 'vs-install', 'VC', 'Redist', 'MSVC');
+    const oldX64Crt = join(redistRoot, '14.38.33130', 'x64', 'Microsoft.VC143.CRT');
+    const newX64Crt = join(redistRoot, '14.42.34433', 'x64', 'Microsoft.VC143.CRT');
+    const newArm64Crt = join(redistRoot, '14.42.34433', 'arm64', 'Microsoft.VC143.CRT');
+    const debugCrt = join(redistRoot, '14.42.34433', 'debug_nonredist', 'x64', 'Microsoft.VC143.DebugCRT');
+    const vswherePath = join(work, 'pf86', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
+    const sysRoot = join(work, 'Windows');
+    mkdirSync(oldX64Crt, { recursive: true });
+    mkdirSync(newX64Crt, { recursive: true });
+    mkdirSync(newArm64Crt, { recursive: true });
+    mkdirSync(debugCrt, { recursive: true });
+    mkdirSync(join(work, 'pf86', 'Microsoft Visual Studio', 'Installer'), { recursive: true });
+    mkdirSync(join(sysRoot, 'System32'), { recursive: true });
+    writeFileSync(vswherePath, 'MZ-vswhere', 'utf8');
+
+    const vsInstallDir = join(work, 'vs-install');
+    const x64Dirs = resolveWinVcRedistDirs({
+      arch: 'x64',
+      env: {
+        'ProgramFiles(x86)': join(work, 'pf86'),
+        SystemRoot: sysRoot,
+      },
+      hostPlatform: 'win32',
+      hostArch: 'x64',
+      execFn: () => `${vsInstallDir}\r\n`,
+    });
+    expect(x64Dirs).toEqual([newX64Crt, oldX64Crt, join(sysRoot, 'System32')]);
+
+    // arm64 must select arm64 redist dir and NEVER fall back to x64 System32
+    const arm64Dirs = resolveWinVcRedistDirs({
+      arch: 'arm64',
+      env: {
+        'ProgramFiles(x86)': join(work, 'pf86'),
+        SystemRoot: sysRoot,
+      },
+      hostPlatform: 'win32',
+      hostArch: 'x64',
+      execFn: () => `${vsInstallDir}\r\n`,
+    });
+    expect(arm64Dirs).toEqual([newArm64Crt]);
+    expect(arm64Dirs).not.toContain(join(sysRoot, 'System32'));
+    expect(arm64Dirs).not.toContain(newX64Crt);
+
+    // Failing vswhere.exe is handled gracefully without throwing
+    const fallbackDirs = resolveWinVcRedistDirs({
+      arch: 'x64',
+      env: {
+        'ProgramFiles(x86)': join(work, 'pf86'),
+        SystemRoot: sysRoot,
+      },
+      hostPlatform: 'win32',
+      hostArch: 'x64',
+      execFn: () => { throw new Error('EACCES: vswhere unreadable'); },
+    });
+    expect(fallbackDirs).toEqual([join(sysRoot, 'System32')]);
+
+    // Non-Windows host or throwing vswhere with arm64 returns []
+    const emptyArm64Dirs = resolveWinVcRedistDirs({
+      arch: 'arm64',
+      env: { 'ProgramFiles(x86)': join(work, 'pf86'), SystemRoot: sysRoot },
+      hostPlatform: 'linux',
+      hostArch: 'x64',
+      execFn: () => { throw new Error('ENOENT'); },
+    });
+    expect(emptyArm64Dirs).toEqual([]);
+
+    // collectRequiredWinCrtDlls skips 0-byte placeholders and picks valid DLL from later directory, deterministically cased
+    const emptyDir = join(work, 'crt-empty');
+    const goodDir = join(work, 'crt-good');
+    const destDir = join(work, 'crt-dest');
+    mkdirSync(emptyDir, { recursive: true });
+    mkdirSync(goodDir, { recursive: true });
+    mkdirSync(destDir, { recursive: true });
+    writeFileSync(join(emptyDir, 'vcruntime140.dll'), '', 'utf8');
+    writeFileSync(join(goodDir, 'VCRUNTIME140.DLL'), 'MZ-vcruntime140', 'utf8');
+    writeFileSync(join(goodDir, 'vcruntime140d.dll'), 'MZ-debug', 'utf8');
+    const copied = collectRequiredWinCrtDlls([emptyDir, goodDir], destDir);
+    expect(copied.map((p: string) => p.split(/[\\/]/).pop())).toEqual(['vcruntime140.dll']);
+    expect(readFileSync(join(destDir, 'vcruntime140.dll'), 'utf8')).toBe('MZ-vcruntime140');
+    expect(existsSync(join(destDir, 'vcruntime140d.dll'))).toBe(false);
   });
 
   it('builds elevated macOS .pkg with localSystem domain, no-op edge postinstall (no silent pre-binding), and latest-mac.yml updater parity', () => {

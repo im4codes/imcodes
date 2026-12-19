@@ -445,10 +445,50 @@ interface ChildMonitorFinalizeInfo {
   error?: Error;
 }
 
+const WIN_NTSTATUS_HINTS: Readonly<Record<number, string>> = {
+  0xC0000135: 'STATUS_DLL_NOT_FOUND',
+  0xC0000139: 'STATUS_ENTRYPOINT_NOT_FOUND',
+  0xC0000142: 'STATUS_DLL_INIT_FAILED',
+  0xC000007B: 'STATUS_INVALID_IMAGE_FORMAT',
+  0xC0000005: 'STATUS_ACCESS_VIOLATION',
+  0xC0000409: 'STATUS_STACK_BUFFER_OVERRUN',
+};
+
+function isWinNtStatusCode(code: number | null | undefined, platform: NodeJS.Platform): code is number {
+  return (
+    platform === 'win32'
+    && typeof code === 'number'
+    && Number.isFinite(code)
+    && (Math.trunc(code) < 0 || Math.trunc(code) > 0xFFFF)
+  );
+}
+
+export function formatSpeechHelperExitCode(
+  code: number | null | undefined,
+  signal?: NodeJS.Signals | null,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (typeof code === 'number' && Number.isFinite(code)) {
+    const intCode = Math.trunc(code);
+    if (isWinNtStatusCode(intCode, platform)) {
+      const unsigned = intCode >>> 0;
+      const hex = `0x${unsigned.toString(16).toUpperCase().padStart(8, '0')}`;
+      const hint = WIN_NTSTATUS_HINTS[unsigned];
+      return hint ? `${intCode} (${hex} ${hint})` : `${intCode} (${hex})`;
+    }
+    return String(intCode);
+  }
+  if (signal) {
+    return `signal=${signal}`;
+  }
+  return 'null';
+}
+
 function resolveChildMonitorFailureEvent(
   info: ChildMonitorFinalizeInfo,
   stderrText: string,
   allowExitFailure: boolean,
+  platform: NodeJS.Platform = process.platform,
 ): Extract<PcAppVoiceEvent, { type: 'error' }> | null {
   if (info.reason === 'abort') return null;
   if (allowExitFailure && info.error) {
@@ -459,10 +499,25 @@ function resolveChildMonitorFailureEvent(
     };
   }
   if (allowExitFailure && info.exited && ((info.code !== null && info.code !== 0) || info.signal !== null)) {
+    const showExitCode = isWinNtStatusCode(info.code, platform);
+    const formattedCode = showExitCode ? formatSpeechHelperExitCode(info.code, info.signal, platform) : '';
+    let message: string | undefined;
+    if (stderrText && formattedCode) {
+      const suffix = ` (exit ${formattedCode})`;
+      const maxStderr = Math.max(0, 512 - suffix.length);
+      const boundedStderr = stderrText.length > maxStderr
+        ? stderrText.slice(stderrText.length - maxStderr)
+        : stderrText;
+      message = `${boundedStderr}${suffix}`;
+    } else if (stderrText) {
+      message = stderrText;
+    } else if (formattedCode) {
+      message = `Speech helper exited with code ${formattedCode}`;
+    }
     return {
       type: 'error',
       code: 'helper_exited',
-      ...(stderrText ? { message: stderrText } : {}),
+      ...(message ? { message } : {}),
     };
   }
   if ((info.reason === 'drain_timeout' || info.reason === 'timeout') && info.exited && !info.stdoutEnded) {
@@ -870,6 +925,31 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     }
   };
 
+  const helperErrorLogTimestamps = new Map<string, number>();
+  const HELPER_ERROR_LOG_DEDUPE_MS = 60_000;
+  const logHelperInvocationError = (label: string, err: unknown): void => {
+    const rec = err && typeof err === 'object' ? (err as { code?: unknown; signal?: unknown; message?: unknown }) : null;
+    const rawCode = rec?.code;
+    const codeText = typeof rawCode === 'number'
+      ? formatSpeechHelperExitCode(rawCode, null, deps.platform)
+      : typeof rawCode === 'string' && rawCode.trim()
+        ? rawCode.trim()
+        : 'unknown';
+    const signalText = typeof rec?.signal === 'string' && rec.signal.trim() ? rec.signal.trim() : 'null';
+    const rawMsg = typeof rec?.message === 'string'
+      ? rec.message
+      : err instanceof Error
+        ? err.message
+        : String(err ?? '');
+    const msg = rawMsg.replaceAll('\r', ' ').replaceAll('\n', ' ').trim().slice(0, 240);
+    const dedupeKey = `${label}|${codeText}|${signalText}`;
+    const now = Date.now();
+    const lastTs = helperErrorLogTimestamps.get(dedupeKey);
+    if (lastTs !== undefined && now - lastTs < HELPER_ERROR_LOG_DEDUPE_MS) return;
+    helperErrorLogTimestamps.set(dedupeKey, now);
+    appendVoiceLog(`${label} failed code=${codeText} signal=${signalText}${msg ? ` message=${msg}` : ''}`);
+  };
+
   const resolveWinSpeechHelperPath = (): string | null => {
     if (!isWin32) return null;
     if (deps.winSpeechHelperPath) return deps.winSpeechHelperPath;
@@ -1268,7 +1348,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         cachedWinProvider = probeProvider;
         cachedWinAdapterIndex = probeProvider === 'cpu' ? null : probeAdapterIndex;
         cachedWinOnnxSupport = parsed.ok === true && parsed.localAsrSupported === true;
-      } catch {
+      } catch (err) {
+        logHelperInvocationError('local speech probe', err);
         if (!localBackendPermanentlyUnavailable && cachedWinOnnxSupport !== false) {
           cachedWinGpuName = null;
           cachedWinVramMb = 0;
@@ -1445,7 +1526,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         speechAvailable?: boolean;
       };
       return parsed;
-    } catch {
+    } catch (err) {
+      logHelperInvocationError(`helper ${args[0] ?? 'run'}`, err);
       return null;
     }
   };
@@ -2012,7 +2094,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           }
         },
         onExitObserved: (code, signal) => {
-          appendVoiceLog(`mlx serve exit variant=${worker.variant} code=${code ?? 'null'} signal=${signal ?? 'null'}`);
+          appendVoiceLog(`mlx serve exit variant=${worker.variant} code=${formatSpeechHelperExitCode(code, null, deps.platform)} signal=${signal ?? 'null'}`);
           if (worker.killTimer !== null) {
             clearTimeout(worker.killTimer);
             worker.killTimer = null;
@@ -2065,6 +2147,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
               info,
               worker.stderrBuffer.trim(),
               !wasStoppingBeforeExit,
+              deps.platform,
             );
             if (failure) {
               emitWorkerUtteranceEvent(utt, failure);
@@ -2852,7 +2935,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         }
       },
       onExitObserved: (code, signal) => {
-        appendVoiceLog(`helper exit code=${code ?? 'null'} signal=${signal ?? 'null'}`);
+        appendVoiceLog(`helper exit code=${formatSpeechHelperExitCode(code, null, deps.platform)} signal=${signal ?? 'null'}`);
         if (activeChild === child && activeStopTimer !== null) {
           clearTimeout(activeStopTimer);
           activeStopTimer = null;
@@ -2874,7 +2957,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           activeChildMonitor = null;
           emitRemoteProviderInfoChanged();
         }
-        const failure = resolveChildMonitorFailureEvent(info, stderrBuffer.trim(), true);
+        const failure = resolveChildMonitorFailureEvent(info, stderrBuffer.trim(), true, deps.platform);
         if (failure) {
           emitSafe(failure);
           emitSafe({ type: 'end' });
@@ -3020,7 +3103,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       }
       cachedInputDevices = next;
       deps.onInputDevicesChanged?.([...cachedInputDevices], selectedInputDevice);
-    } catch {
+    } catch (err) {
+      logHelperInvocationError('helper devices', err);
       // Keep cached devices on helper failure.
     }
     return [...cachedInputDevices];

@@ -483,6 +483,39 @@ jobs:
           test -f "${ORT_DIR}/runtimes/win-x64/native/onnxruntime.lib"
           test -f "${ORT_DIR}/runtimes/win-x64/native/onnxruntime.dll"
           test -f "${ORT_DIR}/runtimes/win-x64/native/DirectML.dll"
+          ORT_WIN_NATIVE="$(cygpath -w "${ORT_DIR}/runtimes/win-x64/native")" \
+            powershell.exe -NoProfile -NonInteractive -Command '
+            $ErrorActionPreference = "Stop"
+            $allowed = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll")
+            $vswhere = if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe" } else { "" }
+            $dumpbin = $null
+            if ($vswhere -and (Test-Path $vswhere)) {
+              $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+              if ($vsPath) {
+                $dumpbin = Get-ChildItem -Path (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } |
+                  Sort-Object FullName -Descending |
+                  Select-Object -First 1 -ExpandProperty FullName
+              }
+            }
+            if ($dumpbin) {
+              foreach ($dllName in @("onnxruntime.dll", "DirectML.dll")) {
+                $dllPath = Join-Path $env:ORT_WIN_NATIVE $dllName
+                $deps = (& $dumpbin /nologo /dependents $dllPath) -join "`n"
+                Write-Host "=== $dllName dependents ==="
+                Write-Host $deps
+                $matches = [regex]::Matches($deps, "(?im)^\s*((?:vcruntime|msvcp|concrt|vccorlib)\d*(?:_\d+)?d?\.dll)\s*$")
+                foreach ($m in $matches) {
+                  $dep = $m.Groups[1].Value.ToLowerInvariant()
+                  if ($allowed -notcontains $dep) {
+                    throw "Unexpected MSVC CRT DLL import $dep in $dllName (not in bundled allowlist)"
+                  }
+                }
+              }
+            } else {
+              Write-Warning "dumpbin.exe not found; skipping PE CRT import check"
+            }
+          '
           echo "IMCODES_ONNXRUNTIME_WIN_DIR=$(cygpath -w "${ORT_DIR}")" >> "${GITHUB_ENV}"
       - name: Setup Azure Artifact Signing
         uses: ./.github/actions/setup-azure-artifact-signing

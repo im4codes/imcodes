@@ -512,7 +512,166 @@ export function buildMacosSpeechMlxHelper({
   };
 }
 
-const REQUIRED_WIN_ASR_DLLS = ['onnxruntime.dll', 'DirectML.dll'];
+export const REQUIRED_WIN_CRT_DLLS = [
+  'vcruntime140.dll',
+  'vcruntime140_1.dll',
+  'msvcp140.dll',
+  'msvcp140_1.dll',
+];
+export const REQUIRED_WIN_ASR_DLLS = [
+  'onnxruntime.dll',
+  'DirectML.dll',
+  ...REQUIRED_WIN_CRT_DLLS,
+];
+
+const DEBUG_WIN_CRT_DLL_RE = /^(?:vcruntime140|msvcp140|concrt140|vccorlib140)(?:_\d+)?d\.dll$/i;
+
+function isDisallowedWinRuntimeDll(name) {
+  const lower = String(name || '').toLowerCase();
+  if (lower === 'directml.debug.dll') return true;
+  if (DEBUG_WIN_CRT_DLL_RE.test(lower)) return true;
+  return false;
+}
+
+function listNonDebugCrtSubdirs(archDir) {
+  if (!archDir || !existsSync(archDir)) return [];
+  try {
+    return readdirSync(archDir)
+      .filter((name) => /^microsoft\.vc\d*\.crt$/i.test(name))
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+      .map((name) => join(archDir, name));
+  } catch {
+    return [];
+  }
+}
+
+function listMsvcRedistVersionDirs(msvcRedistRoot) {
+  if (!msvcRedistRoot || !existsSync(msvcRedistRoot)) return [];
+  try {
+    return readdirSync(msvcRedistRoot)
+      .filter((name) => !/debug/i.test(name) && /^\d+(?:\.\d+)*$/.test(name))
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+      .map((name) => join(msvcRedistRoot, name));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Resolve candidate directories containing MSVC VC++ CRT redistributable DLLs
+ * for `arch` (`x64` or `arm64`), preferring:
+ *   1. `env.IMCODES_WIN_VCREDIST_DIR`
+ *   2. `env.VCToolsRedistDir` (`<arch>/Microsoft.VC*.CRT`)
+ *   3. `vswhere.exe` discovery (`VC/Redist/MSVC/<version>/<arch>/Microsoft.VC*.CRT`)
+ *   4. Windows `SystemRoot\System32` fallback (for `x64` on `x64` Windows hosts only)
+ */
+export function resolveWinVcRedistDirs({
+  arch = 'x64',
+  env = process.env,
+  execFn = execFileSync,
+  hostPlatform = process.platform,
+  hostArch = process.arch,
+} = {}) {
+  const targetArch = arch === 'arm64' ? 'arm64' : 'x64';
+  const candidates = [];
+  const seen = new Set();
+  const pushDir = (dir) => {
+    if (!dir) return;
+    const trimmed = String(dir).trim();
+    if (!trimmed) return;
+    const key = hostPlatform === 'win32' ? trimmed.toLowerCase() : trimmed;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(trimmed);
+  };
+
+  const overrideDir = env.IMCODES_WIN_VCREDIST_DIR?.trim();
+  if (overrideDir) {
+    pushDir(overrideDir);
+    for (const crtDir of listNonDebugCrtSubdirs(join(overrideDir, targetArch))) {
+      pushDir(crtDir);
+    }
+    for (const crtDir of listNonDebugCrtSubdirs(overrideDir)) {
+      pushDir(crtDir);
+    }
+  }
+
+  const vcToolsRedistDir = env.VCToolsRedistDir?.trim();
+  if (vcToolsRedistDir) {
+    for (const crtDir of listNonDebugCrtSubdirs(join(vcToolsRedistDir, targetArch))) {
+      pushDir(crtDir);
+    }
+  }
+
+  const programFilesX86 = env['ProgramFiles(x86)']?.trim() || env.ProgramFiles?.trim();
+  if (programFilesX86) {
+    const vswherePath = join(programFilesX86, 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
+    if (existsSync(vswherePath)) {
+      try {
+        const raw = String(
+          execFn(vswherePath, ['-all', '-products', '*', '-property', 'installationPath'], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            env,
+          }) ?? '',
+        );
+        for (const line of raw.split(/\r?\n/)) {
+          const installPath = line.trim();
+          if (!installPath) continue;
+          const msvcRedistRoot = join(installPath, 'VC', 'Redist', 'MSVC');
+          for (const versionDir of listMsvcRedistVersionDirs(msvcRedistRoot)) {
+            for (const crtDir of listNonDebugCrtSubdirs(join(versionDir, targetArch))) {
+              pushDir(crtDir);
+            }
+          }
+        }
+      } catch {
+        // Gracefully ignore missing/unreadable/failing vswhere.exe.
+      }
+    }
+  }
+
+  // Never mix host x64 System32 CRT DLLs into an arm64 package.
+  if (hostPlatform === 'win32' && targetArch === 'x64' && hostArch === 'x64') {
+    const systemRoot = env.SystemRoot?.trim() || env.WINDIR?.trim();
+    if (systemRoot) {
+      pushDir(join(systemRoot, 'System32'));
+    }
+  }
+
+  return candidates;
+}
+
+export function collectRequiredWinCrtDlls(sourceDirs, destDir, existingLower = new Set()) {
+  const canonicalByLower = new Map(REQUIRED_WIN_CRT_DLLS.map((name) => [name.toLowerCase(), name]));
+  const seen = new Set(existingLower);
+  const copied = [];
+  for (const dir of sourceDirs) {
+    if (!dir || !existsSync(dir)) continue;
+    let entries;
+    try {
+      entries = readdirSync(dir).sort((a, b) => a.localeCompare(b, 'en'));
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const lower = entry.toLowerCase();
+      if (isDisallowedWinRuntimeDll(lower)) continue;
+      const canonical = canonicalByLower.get(lower);
+      if (!canonical || seen.has(lower)) continue;
+      const srcPath = join(dir, entry);
+      const info = inspectRegularFile(srcPath);
+      if (!info.isFile || info.size <= 0) continue;
+      seen.add(lower);
+      const destDll = join(destDir, canonical);
+      if (resolve(srcPath) !== resolve(destDll)) {
+        cpSync(srcPath, destDll);
+      }
+      copied.push(destDll);
+    }
+  }
+  return copied;
+}
 
 function findFirstRegularFile(candidates) {
   for (const p of candidates) {
@@ -528,15 +687,23 @@ function collectDllsFromDirs(sourceDirs, destDir) {
   const copied = [];
   for (const dir of sourceDirs) {
     if (!dir || !existsSync(dir)) continue;
-    for (const entry of readdirSync(dir)) {
+    let entries;
+    try {
+      entries = readdirSync(dir).sort((a, b) => a.localeCompare(b, 'en'));
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
       const lower = entry.toLowerCase();
-      if (!lower.endsWith('.dll') || lower === 'directml.debug.dll') continue;
+      if (!lower.endsWith('.dll') || isDisallowedWinRuntimeDll(lower)) continue;
       if (seen.has(lower)) continue;
       const srcPath = join(dir, entry);
       if (!inspectRegularFile(srcPath).isFile) continue;
       seen.add(lower);
       const destDll = join(destDir, entry);
-      cpSync(srcPath, destDll);
+      if (resolve(srcPath) !== resolve(destDll)) {
+        cpSync(srcPath, destDll);
+      }
       copied.push(destDll);
     }
   }
@@ -573,7 +740,11 @@ function collectLinuxOrtLibsFromDirs(sourceDirs, destDir) {
 function assertRequiredWinAsrDlls(dllPaths, contextLabel) {
   const presentLower = new Set(
     dllPaths
-      .filter((p) => p && inspectRegularFile(p).isFile && inspectRegularFile(p).size > 0)
+      .filter((p) => {
+        if (!p) return false;
+        const info = inspectRegularFile(p);
+        return info.isFile && info.size > 0;
+      })
       .map((p) => p.split(/[\\/]/).pop().toLowerCase()),
   );
   const missing = REQUIRED_WIN_ASR_DLLS.filter((name) => !presentLower.has(name.toLowerCase()));
@@ -646,6 +817,8 @@ export function buildWindowsSpeechHelper({
   execFn = execFileSync,
   warnFn = (msg) => process.stderr.write(`${msg}\n`),
   env = process.env,
+  hostPlatform = process.platform,
+  hostArch = process.arch,
 } = {}) {
   const failOrWarn = (msg) => {
     if (requireWinAsr) {
@@ -667,13 +840,20 @@ export function buildWindowsSpeechHelper({
         env.IMCODES_DIRECTML_DLL_DIR?.trim(),
       ].filter(Boolean)
     : (env.IMCODES_DIRECTML_DLL_DIR?.trim() ? [env.IMCODES_DIRECTML_DLL_DIR.trim()] : []);
+  const collectBundleDlls = (extraDirs, destDir) => {
+    const runtimeDlls = collectDllsFromDirs(extraDirs, destDir);
+    const existingLower = new Set(runtimeDlls.map((p) => p.split(/[\\/]/).pop().toLowerCase()));
+    const vcRedistDirs = resolveWinVcRedistDirs({ arch, env, execFn, hostPlatform, hostArch });
+    const crtDlls = collectRequiredWinCrtDlls(vcRedistDirs, destDir, existingLower);
+    return [...runtimeDlls, ...crtDlls];
+  };
   const prebuiltPath = env.IMCODES_WIN_SPEECH_BIN_PATH?.trim();
   const absOutDir = resolve(outDir);
   if (prebuiltPath && existsSync(prebuiltPath)) {
     mkdirSync(absOutDir, { recursive: true });
     const destBin = join(absOutDir, 'imcodes-speech-win.exe');
     cpSync(prebuiltPath, destBin);
-    const runtimeDlls = collectDllsFromDirs([dirname(resolve(prebuiltPath)), ...sdkDllDirs], absOutDir);
+    const runtimeDlls = collectBundleDlls([dirname(resolve(prebuiltPath)), ...sdkDllDirs], absOutDir);
     if (requireWinAsr) {
       assertRequiredWinAsrDlls(runtimeDlls, absOutDir);
     }
@@ -713,7 +893,7 @@ export function buildWindowsSpeechHelper({
   mkdirSync(absOutDir, { recursive: true });
   const destBin = join(absOutDir, 'imcodes-speech-win.exe');
   cpSync(builtBin, destBin);
-  const runtimeDlls = collectDllsFromDirs(sdkDllDirs, absOutDir);
+  const runtimeDlls = collectBundleDlls(sdkDllDirs, absOutDir);
   if (requireWinAsr) {
     assertRequiredWinAsrDlls(runtimeDlls, absOutDir);
   }
@@ -1086,6 +1266,7 @@ export function stagePcAppResources({
       for (const dllPath of winSpeechRuntimeDlls ?? []) {
         if (dllPath && existsSync(dllPath)) {
           const dllName = dllPath.split(/[\\/]/).pop();
+          if (isDisallowedWinRuntimeDll(dllName)) continue;
           const destDll = join(absStageDir, dllName);
           if (resolve(dllPath) !== resolve(destDll)) {
             cpSync(dllPath, destDll);
