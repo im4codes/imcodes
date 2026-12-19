@@ -539,6 +539,26 @@ MfH264QualityDecision EvaluateMfH264QualityDecision(
                      own->fps == static_cast<int>(selection.frame_rate) &&
                      own->bitrate_bps == selection.bitrate_bps;
   decision.accepted = exact || (active_encoder_count > 1 && !closed);
+  if (!decision.accepted && !closed) {
+    // Expected asynchronous or policy-capped mismatches defer silently while
+    // genuine steady-state mismatches still surface quality_rejected.
+    const bool hw_fps_capped =
+        own->hardware_fps_capped &&
+        static_cast<int>(selection.frame_rate) > own->fps;
+    const bool hw_res_capped =
+        own->hardware_resolution_capped &&
+        static_cast<int>(selection.encoded_pixels.height) >
+            kSoftwareEncoderMaxHeight;
+    const bool sw_capped =
+        !own->hardware &&
+        (static_cast<int>(selection.encoded_pixels.height) >
+             kSoftwareEncoderMaxHeight ||
+         static_cast<int>(selection.frame_rate) > kSoftwareEncoderMaxFps ||
+         selection.bitrate_bps > kSoftwareEncoderMaxBitrateBps);
+    decision.deferred = own->reconfigure_pending ||
+                        own->legacy_intel_in_place || hw_fps_capped ||
+                        hw_res_capped || sw_capped;
+  }
   return decision;
 }
 
@@ -2906,12 +2926,22 @@ bool MfH264Encoder::HighResolutionTimerActiveForTest() const {
 
 void MfH264Encoder::PublishDiagnostics() const {
   diagnostics_ = {
-      initialized_,           hardware_,
-      quality_.id,            width_,
-      height_,                fps_,
-      bitrate_bps_,           d3d11_zero_copy_active_,
-      d3d11_zero_copy_frames_, cpu_fallback_frames_,
-      software_fallback_state_, software_fallback_seq_,
+      initialized_,
+      hardware_,
+      quality_.id,
+      width_,
+      height_,
+      fps_,
+      bitrate_bps_,
+      d3d11_zero_copy_active_,
+      d3d11_zero_copy_frames_,
+      cpu_fallback_frames_,
+      software_fallback_state_,
+      software_fallback_seq_,
+      reconfigure_pending_,
+      hardware_max_fps_ > 0,
+      hardware_resolution_capped_,
+      initialized_ && hardware_ && IsLegacyIntelHardwareMftLocked(),
   };
   std::lock_guard lock(g_diagnostics_mutex);
   g_diagnostics = diagnostics_;

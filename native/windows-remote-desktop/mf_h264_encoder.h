@@ -68,6 +68,10 @@ struct MfH264RuntimeDiagnostics {
   uint64_t cpu_fallback_frames = 0;
   SoftwareFallbackState software_fallback_state = SoftwareFallbackState::kNone;
   uint64_t software_fallback_seq = 0;
+  bool reconfigure_pending = false;
+  bool hardware_fps_capped = false;
+  bool hardware_resolution_capped = false;
+  bool legacy_intel_in_place = false;
 };
 
 struct MfH264PerformanceDiagnostics {
@@ -88,6 +92,7 @@ std::optional<MfH264RuntimeDiagnostics>
 GetMfH264RuntimeDiagnosticsForSession(std::string_view session_id);
 struct MfH264QualityDecision {
   bool accepted = false;
+  bool deferred = false;
   bool has_encoder_bitrate = false;
   uint32_t encoder_bitrate_bps = 0;
 };

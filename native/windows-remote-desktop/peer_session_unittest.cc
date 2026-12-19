@@ -1906,6 +1906,11 @@ TEST(PeerSessionTest,
 
 TEST(PeerSessionTest,
      SetQualityPreferenceAvoidsSpuriousAdapterFailureWhileKeepingClosedReject) {
+  ASSERT_TRUE(SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL)));
+  struct MfShutdownGuard {
+    ~MfShutdownGuard() { MFShutdown(); }
+  } mf_guard;
+
   InputArbiter input([](UINT count, LPINPUT, int) { return count; },
                      []() { return true; });
   auto noop_seq = []() -> DWORD { return 1; };
@@ -1916,24 +1921,42 @@ TEST(PeerSessionTest,
   std::vector<Json::Value> sent_frames;
   std::vector<Json::Value> emitted;
 
+  constexpr const char* kSessionId = "sess_quality_no_spurious_fail";
   auto session = PeerSessionTestAccessor::CreateReadySession(
       120'000, 60'000, &input, noop_seq, noop_clip,
       [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
       &sent_frames, kControlMode, 1, {}, true, {}, true, &emitted,
-      WindowsDefaultTransportLimits(), "sess_quality_no_spurious_fail");
+      WindowsDefaultTransportLimits(), kSessionId);
   PeerSessionTestAccessor::SetLastFailureForTest(*session, "prior.source",
                                                  "prior.detail");
 
-  // Initialize a single-viewer encoder so EvaluateMfH264QualityDecision runs
-  // against real session diagnostics that may lag behind set_quality_preference.
-  MfH264Encoder enc(/*prefer_hardware=*/false, "sess_quality_no_spurious_fail");
+  // Use MinimalSyncH264Transform + modern Intel probe (>= 7) so this test is
+  // self-contained and does not depend on host software MFTs or test ordering.
+  auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hooks->probe_intel_mfx_mft_major_version =
+      []() -> std::optional<uint32_t> { return 7u; };
+  hooks->activate_transform = [](bool,
+                                 Microsoft::WRL::ComPtr<IMFTransform>* out) {
+    Microsoft::WRL::ComPtr<MinimalSyncH264Transform> tx;
+    tx.Attach(new MinimalSyncH264Transform());
+    *out = tx;
+    return true;
+  };
+  QualityPreference init_pref;
+  init_pref.max_height = 0;
+  init_pref.max_fps = 30;
+  init_pref.max_bitrate_bps = 0;
+  SetMfH264QualityPreferenceForSession(kSessionId, init_pref);
+
+  MfH264Encoder enc(/*prefer_hardware=*/true, kSessionId);
+  enc.SetTestHooksForTest(hooks);
   MinimalEncodedCallback cb;
   ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
   webrtc::VideoCodec codec{};
   codec.codecType = webrtc::kVideoCodecH264;
   codec.width = 1600;
   codec.height = 900;
-  codec.startBitrate = 4'000;
+  codec.startBitrate = 12'000;
   codec.minBitrate = 350;
   codec.maxBitrate = 20'000;
   codec.maxFramerate = 30;
@@ -1944,48 +1967,75 @@ TEST(PeerSessionTest,
                 &codec, webrtc::VideoEncoder::Settings(
                             webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
             WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(enc.GetRuntimeDiagnostics().width, 1600);
+  ASSERT_EQ(enc.GetRuntimeDiagnostics().height, 900);
+  ASSERT_EQ(enc.GetRuntimeDiagnostics().fps, 30);
+  ASSERT_EQ(enc.GetRuntimeDiagnostics().bitrate_bps, 12'000'000u);
 
   ASSERT_TRUE(PeerSessionTestAccessor::SetDirectPathForTest(*session, true));
+  // Align transport viewer preference to 900p30@12Mbps before establishing
+  // the initial target so both sides agree on the baseline.
+  uint64_t seq = 1;
+  Json::Value baseline = BaseControlFrame(seq++, "set_quality_preference");
+  baseline["sessionId"] = kSessionId;
+  baseline["maxHeight"] = 0;
+  baseline["maxFps"] = 30;
+  baseline["maxBitrateBps"] = 0;
+  baseline["priority"] = "balanced";
+  PeerSessionTestAccessor::ReceiveControlData(*session, baseline);
   ASSERT_TRUE(PeerSessionTestAccessor::UpdateQualityTargetForTest(
       *session, 12'000'000, 1600, 900));
+  sent_frames.clear();
   emitted.clear();
   PeerSessionTestAccessor::SetLastFailureForTest(*session, "prior.source",
                                                  "prior.detail");
 
-  uint64_t seq = 1;
   for (const auto& [max_h, max_fps] :
-       std::vector<std::pair<int, int>>{{900, 30}, {720, 120}, {900, 30}}) {
+       std::vector<std::pair<int, int>>{{0, 30}, {720, 120}, {0, 30}}) {
+    const size_t sent_before = sent_frames.size();
     Json::Value pref = BaseControlFrame(seq++, "set_quality_preference");
-    pref["maxHeight"] = max_h == 900 ? 0 : max_h;
+    pref["sessionId"] = kSessionId;
+    pref["maxHeight"] = max_h;
     pref["maxFps"] = max_fps;
     pref["maxBitrateBps"] = 0;
     pref["priority"] = "balanced";
     PeerSessionTestAccessor::ReceiveControlData(*session, pref);
+    ASSERT_GT(sent_frames.size(), sent_before);
+    EXPECT_EQ(sent_frames.back()["type"].asString(), kQualityType);
   }
 
-  // Asynchronous mismatch on an open healthy peer must NOT emit adapter_failure
-  // or clobber last_failure_source_.
+  // Normal quality switches (including pending reconfigure on 720p120) must NOT
+  // emit adapter_failure or clobber last_failure_source_.
   EXPECT_TRUE(FilterWorkerDiags(emitted, "adapter_failure").empty());
   EXPECT_EQ(PeerSessionTestAccessor::LastFailureSourceForTest(*session),
             "prior.source");
   EXPECT_EQ(PeerSessionTestAccessor::LastFailureDetailForTest(*session),
             "prior.detail");
 
-  // Direct ApplyQuality on an open peer with mismatched async diagnostics also
-  // returns false (deferred) without emitting adapter_failure.
-  const common::QualitySelection mismatched{
-      "720p120", {1280, 720}, 120, 8'000'000, 12'000'000};
-  EXPECT_FALSE(PeerSessionTestAccessor::ApplyQualityForTest(*session, mismatched));
-  EXPECT_TRUE(FilterWorkerDiags(emitted, "adapter_failure").empty());
+  // Genuine unexpected mismatch on a steady-state open single-viewer encoder
+  // (no pending reconfigure, no legacy/HW/SW cap) must still emit
+  // adapter_failure("quality_rejected").
+  EXPECT_FALSE(enc.GetRuntimeDiagnostics().reconfigure_pending);
+  const common::QualitySelection unexpected_mismatch{
+      "900p30", {1600, 900}, 30, 4'000'000, 12'000'000};
+  EXPECT_FALSE(
+      PeerSessionTestAccessor::ApplyQualityForTest(*session, unexpected_mismatch));
+  auto open_failures = FilterWorkerDiags(emitted, "adapter_failure");
+  ASSERT_EQ(open_failures.size(), 1u);
+  EXPECT_EQ(open_failures[0]["source"].asString(), "mf_h264.quality_decision");
   EXPECT_EQ(PeerSessionTestAccessor::LastFailureSourceForTest(*session),
-            "prior.source");
+            "mf_h264.quality_decision");
+  EXPECT_EQ(PeerSessionTestAccessor::LastFailureDetailForTest(*session),
+            "quality_rejected");
 
   // On a closed peer, ApplyQuality still rejects with adapter_failure("closed").
+  emitted.clear();
   PeerSessionTestAccessor::SetClosedForTest(*session, true);
-  EXPECT_FALSE(PeerSessionTestAccessor::ApplyQualityForTest(*session, mismatched));
-  auto adapter_failures = FilterWorkerDiags(emitted, "adapter_failure");
-  ASSERT_EQ(adapter_failures.size(), 1u);
-  EXPECT_EQ(adapter_failures[0]["source"].asString(),
+  EXPECT_FALSE(
+      PeerSessionTestAccessor::ApplyQualityForTest(*session, unexpected_mismatch));
+  auto closed_failures = FilterWorkerDiags(emitted, "adapter_failure");
+  ASSERT_EQ(closed_failures.size(), 1u);
+  EXPECT_EQ(closed_failures[0]["source"].asString(),
             "mf_h264.quality_decision");
   EXPECT_EQ(PeerSessionTestAccessor::LastFailureSourceForTest(*session),
             "mf_h264.quality_decision");

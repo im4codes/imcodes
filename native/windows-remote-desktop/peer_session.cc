@@ -1226,9 +1226,9 @@ bool PeerSession::ApplyQuality(const common::QualitySelection& selection) {
   const MfH264QualityDecision decision = EvaluateMfH264QualityDecision(
       GetMfH264RuntimeDiagnosticsForSession(authority_.session_id),
       selection, GetMfH264ActiveEncoderCount(), closed_);
-  if (!decision.accepted && closed_) {
+  if (!decision.accepted && (closed_ || !decision.deferred)) {
     last_failure_source_ = "mf_h264.quality_decision";
-    last_failure_detail_ = "closed";
+    last_failure_detail_ = closed_ ? "closed" : "quality_rejected";
     Json::Value extra(Json::objectValue);
     extra["source"] = last_failure_source_;
     extra["preset"] = selection.preset_id;
