@@ -638,8 +638,20 @@ QualityPreference MfH264Encoder::EffectiveQualityPreferenceLocked(
         pref.max_bitrate_bps > kSoftwareEncoderMaxBitrateBps) {
       pref.max_bitrate_bps = kSoftwareEncoderMaxBitrateBps;
     }
-  } else if (hardware_max_fps_ > 0) {
-    pref.max_fps = ClampMaxFps(pref.max_fps, hardware_max_fps_);
+  } else {
+    const bool probe_legacy_intel_hw = IsLegacyIntelHardwareMft(
+        initialized_ ? hardware_
+                     : (prefer_hardware_ && !hardware_disqualified_),
+        ProbeIntelMfxMftMajorVersionLocked());
+    if (probe_legacy_intel_hw) {
+      const int legacy_fps_cap =
+          hardware_max_fps_ > 0
+              ? std::min(hardware_max_fps_, kLegacyIntelHardwareMftMaxFps)
+              : kLegacyIntelHardwareMftMaxFps;
+      pref.max_fps = ClampMaxFps(pref.max_fps, legacy_fps_cap);
+    } else if (hardware_max_fps_ > 0) {
+      pref.max_fps = ClampMaxFps(pref.max_fps, hardware_max_fps_);
+    }
   }
   return pref;
 }
@@ -676,24 +688,74 @@ void MfH264Encoder::ApplySoftwareResolutionCapLocked() {
 }
 
 void MfH264Encoder::ApplyEffectiveQualitySelectionLocked(
-    const QualitySelection& next,
-    bool update_pending_dimensions) {
+    const QualitySelection& next) {
   const bool in_software_mode = initialized_ && !hardware_;
   const uint32_t bounded_bitrate =
       in_software_mode
           ? std::min(next.bitrate_bps, kSoftwareEncoderMaxBitrateBps)
           : next.bitrate_bps;
+  const bool keep_legacy_hw_in_place =
+      initialized_ && transform_ && hardware_ &&
+      !ShouldRecreateHardwareMftForQualityChange(
+          hardware_, ProbeIntelMfxMftMajorVersionLocked());
+  if (keep_legacy_hw_in_place) {
+    // Legacy Intel MFTs (< 7.0) leak QuickSync sessions / deadlock inside
+    // libmfxhw64.dll across teardown/recreate on resolution switches. Keep the
+    // active hardware transform alive at its current dimensions, cap FPS at
+    // <= 60, and update GOP/bitrate in place.
+    const int legacy_fps_cap =
+        hardware_max_fps_ > 0
+            ? std::min(hardware_max_fps_, kLegacyIntelHardwareMftMaxFps)
+            : kLegacyIntelHardwareMftMaxFps;
+    const int target_fps = std::min(next.fps, legacy_fps_cap);
+    const bool fps_changed = target_fps != fps_;
+    const bool resolution_changed =
+        next.width != width_ || next.height != height_;
+    bitrate_bps_ = bounded_bitrate;
+    if (!resolution_changed) {
+      quality_.id = next.id;
+    }
+    quality_.width = width_;
+    quality_.height = height_;
+    quality_.fps = target_fps;
+    quality_.bitrate_bps = bounded_bitrate;
+    if (fps_changed) {
+      fps_ = target_fps;
+      VARIANT gop = UInt32Variant(static_cast<uint32_t>(fps_ * 2));
+      SetCodecValue(CODECAPI_AVEncMPVGOPSize, gop);
+      VariantClear(&gop);
+      SyncHighResolutionTimerLocked();
+    }
+    const uint32_t dynamic_bitrate = ComputeDynamicMftMeanBitrateBps(
+        bitrate_bps_, configured_mft_fps_, fps_, kMaxViewerVideoBitrateBps);
+    VARIANT bitrate = UInt32Variant(dynamic_bitrate);
+    SetCodecValue(CODECAPI_AVEncCommonMeanBitRate, bitrate);
+    VariantClear(&bitrate);
+    PublishDiagnostics();
+    return;
+  }
+
   const bool resolution_changed =
       next.width != width_ || next.height != height_;
   const bool fps_changed = next.fps != fps_;
   const bool can_update_fps_in_place =
-      !reconfigure_pending_ && initialized_ && transform_ &&
-      !resolution_changed;
-  reconfigure_pending_ = reconfigure_pending_ || resolution_changed ||
+      initialized_ && transform_ && !resolution_changed &&
+      !stream_change_reconfigure_pending_;
+  reconfigure_pending_ = stream_change_reconfigure_pending_ ||
+                         resolution_changed ||
                          (fps_changed && !can_update_fps_in_place);
+  bitrate_bps_ = bounded_bitrate;
+  if (reconfigure_pending_) {
+    // Do not overwrite active width_/height_/fps_ or push a mean bitrate
+    // scaled against the pending FPS onto the old transform before
+    // Reconfigure() rebuilds it. Reconfigure() re-derives the latest target
+    // from SelectEffectiveQualityLocked().
+    quality_.bitrate_bps = bounded_bitrate;
+    PublishDiagnostics();
+    return;
+  }
   quality_ = next;
   quality_.bitrate_bps = bounded_bitrate;
-  bitrate_bps_ = bounded_bitrate;
   if (can_update_fps_in_place) {
     fps_ = next.fps;
     if (fps_changed) {
@@ -702,10 +764,6 @@ void MfH264Encoder::ApplyEffectiveQualitySelectionLocked(
       VariantClear(&gop);
       SyncHighResolutionTimerLocked();
     }
-  } else if (update_pending_dimensions) {
-    width_ = next.width;
-    height_ = next.height;
-    fps_ = next.fps;
   }
   const uint32_t max_mean_bitrate = in_software_mode
                                         ? kSoftwareEncoderMaxBitrateBps
@@ -725,8 +783,7 @@ void MfH264Encoder::ApplyQualityPreference(const QualityPreference& preference) 
   const QualitySelection next = SelectEffectiveQualityLocked(
       reserved_bitrate_bps_ > 0 ? reserved_bitrate_bps_ : bitrate_bps_,
       !hardware_);
-  ApplyEffectiveQualitySelectionLocked(next,
-                                       /*update_pending_dimensions=*/true);
+  ApplyEffectiveQualitySelectionLocked(next);
 }
 
 bool MfH264Encoder::RequestSoftwareFallbackIfHardware() {
@@ -832,6 +889,7 @@ int MfH264Encoder::InitEncodeLocked(const webrtc::VideoCodec* codec_settings,
   SyncHighResolutionTimerLocked();
   force_keyframe_ = true;
   reconfigure_pending_ = false;
+  stream_change_reconfigure_pending_ = false;
   software_fallback_requested_.store(false, std::memory_order_release);
   software_fallback_state_ = SoftwareFallbackState::kNone;
   software_fallback_seq_ = 0;
@@ -871,6 +929,7 @@ int32_t MfH264Encoder::Release() {
   hardware_max_fps_ = 0;
   software_max_fps_ = 0;
   reconfigure_pending_ = false;
+  stream_change_reconfigure_pending_ = false;
   software_fallback_requested_.store(false, std::memory_order_release);
   last_encoded_timestamp_us_ = 0;
   SyncHighResolutionTimerLocked();
@@ -1272,8 +1331,7 @@ void MfH264Encoder::SetRates(const RateControlParameters& parameters) {
       granted_bps, initialized_ && !hardware_);
   // The viewer's cap (and a relayed route's ceiling) bound what is encoded,
   // not just which rung is picked.
-  ApplyEffectiveQualitySelectionLocked(next,
-                                       /*update_pending_dimensions=*/false);
+  ApplyEffectiveQualitySelectionLocked(next);
 }
 
 bool MfH264Encoder::d3d11_zero_copy_active() const {
@@ -1391,20 +1449,28 @@ bool MfH264Encoder::ActivateTransform(bool hardware) {
   return true;
 }
 
+std::optional<uint32_t> MfH264Encoder::ProbeIntelMfxMftMajorVersionLocked()
+    const {
+  return (test_hooks_ && test_hooks_->probe_intel_mfx_mft_major_version)
+             ? test_hooks_->probe_intel_mfx_mft_major_version()
+             : ProbeLoadedIntelMfxMftMajorVersion();
+}
+
+bool MfH264Encoder::IsLegacyIntelHardwareMftLocked() const {
+  return IsLegacyIntelHardwareMft(hardware_,
+                                  ProbeIntelMfxMftMajorVersionLocked());
+}
+
 bool MfH264Encoder::CanDrainTransformLocked() const {
   return transform_ && !FAILED(last_async_error_hr_) &&
-         !FAILED(last_output_error_hr_);
+         !FAILED(last_output_error_hr_) &&
+         ShouldDrainHardwareMftOnRelease(hardware_,
+                                         ProbeIntelMfxMftMajorVersionLocked());
 }
 
 bool MfH264Encoder::ShouldCallTransformShutdownLocked() const {
-  if (!hardware_) {
-    return true;
-  }
-  const std::optional<uint32_t> intel_major =
-      (test_hooks_ && test_hooks_->probe_intel_mfx_mft_major_version)
-          ? test_hooks_->probe_intel_mfx_mft_major_version()
-          : ProbeLoadedIntelMfxMftMajorVersion();
-  return ShouldCallHardwareMftShutdown(hardware_, intel_major);
+  return ShouldCallHardwareMftShutdown(hardware_,
+                                       ProbeIntelMfxMftMajorVersionLocked());
 }
 
 void MfH264Encoder::ReleaseTransformLocked(bool drain_output,
@@ -2154,6 +2220,13 @@ bool MfH264Encoder::ConfigureTransform() {
   if (!hardware_) {
     bitrate_bps_ = std::min(bitrate_bps_, kSoftwareEncoderMaxBitrateBps);
     quality_.bitrate_bps = bitrate_bps_;
+  } else if (IsLegacyIntelHardwareMftLocked() &&
+             fps_ > kLegacyIntelHardwareMftMaxFps) {
+    // Re-check after ActivateTransform(true) loaded the hardware MFT DLL so
+    // even the very first transform on legacy Intel (< 7.0) never configures
+    // MF_MT_FRAME_RATE above 60 fps.
+    fps_ = kLegacyIntelHardwareMftMaxFps;
+    quality_.fps = fps_;
   }
   const auto create_output_type = [&](uint32_t target_bitrate_bps,
                                       ComPtr<IMFMediaType>* out_type) -> bool {
@@ -2471,6 +2544,7 @@ bool MfH264Encoder::Reconfigure() {
     initialized_ = ConfigureEncoderForQualityLocked(false);
   }
   reconfigure_pending_ = false;
+  stream_change_reconfigure_pending_ = false;
   force_keyframe_ = true;
   last_encoded_timestamp_us_ = 0;
   SyncHighResolutionTimerLocked();
@@ -2486,6 +2560,7 @@ bool MfH264Encoder::RestartHardwareWithCurrentCapsLocked() {
   mft_d3d11_aware_ = false;
   scaled_i420_ = nullptr;
   consecutive_slow_hardware_frames_ = 0;
+  stream_change_reconfigure_pending_ = false;
   quality_ = SelectEffectiveQualityLocked(
       reserved_bitrate_bps_ > 0 ? reserved_bitrate_bps_ : bitrate_bps_, false);
   width_ = quality_.width;
@@ -2542,6 +2617,7 @@ bool MfH264Encoder::ActivateSoftwareFallbackLocked(const char* reason,
   hardware_ = false;
   scaled_i420_ = nullptr;
   consecutive_slow_hardware_frames_ = 0;
+  stream_change_reconfigure_pending_ = false;
   quality_ = SelectEffectiveQualityLocked(
       reserved_bitrate_bps_ > 0 ? reserved_bitrate_bps_ : bitrate_bps_, true);
   width_ = quality_.width;
@@ -2738,6 +2814,7 @@ int MfH264Encoder::DrainOutput(bool allow_stream_change_fallback) {
                    ? WEBRTC_VIDEO_CODEC_OK
                    : WEBRTC_VIDEO_CODEC_ERROR;
       reconfigure_pending_ = true;
+      stream_change_reconfigure_pending_ = true;
       return WEBRTC_VIDEO_CODEC_OK;
     }
     if (FAILED(hr) || !output.pSample) {

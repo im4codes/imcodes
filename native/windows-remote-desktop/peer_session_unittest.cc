@@ -45,6 +45,27 @@ namespace imcodes::rd {
 
 class PeerSessionTestAccessor {
  public:
+  static bool ApplyQualityForTest(PeerSession& session,
+                                  const common::QualitySelection& selection) {
+    return session.ApplyQuality(selection);
+  }
+  static void SetClosedForTest(PeerSession& session, bool closed) {
+    session.closed_ = closed;
+  }
+  static void SetLastFailureForTest(PeerSession& session,
+                                    std::string source,
+                                    std::string detail) {
+    session.last_failure_source_ = std::move(source);
+    session.last_failure_detail_ = std::move(detail);
+  }
+  static const std::string& LastFailureSourceForTest(
+      const PeerSession& session) {
+    return session.last_failure_source_;
+  }
+  static const std::string& LastFailureDetailForTest(
+      const PeerSession& session) {
+    return session.last_failure_detail_;
+  }
   static std::shared_ptr<PeerSession> CreateReadySession(
       int64_t expires_at_ms,
       int64_t lease_expires_at_ms,
@@ -1881,6 +1902,97 @@ TEST(PeerSessionTest,
     EXPECT_EQ(enc_target.Release(), WEBRTC_VIDEO_CODEC_OK);
     EXPECT_EQ(enc_other.Release(), WEBRTC_VIDEO_CODEC_OK);
   }
+}
+
+TEST(PeerSessionTest,
+     SetQualityPreferenceAvoidsSpuriousAdapterFailureWhileKeepingClosedReject) {
+  InputArbiter input([](UINT count, LPINPUT, int) { return count; },
+                     []() { return true; });
+  auto noop_seq = []() -> DWORD { return 1; };
+  auto noop_clip = [](DWORD) -> std::optional<std::u16string> {
+    return std::nullopt;
+  };
+  int64_t clock_ms = 10'000;
+  std::vector<Json::Value> sent_frames;
+  std::vector<Json::Value> emitted;
+
+  auto session = PeerSessionTestAccessor::CreateReadySession(
+      120'000, 60'000, &input, noop_seq, noop_clip,
+      [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+      &sent_frames, kControlMode, 1, {}, true, {}, true, &emitted,
+      WindowsDefaultTransportLimits(), "sess_quality_no_spurious_fail");
+  PeerSessionTestAccessor::SetLastFailureForTest(*session, "prior.source",
+                                                 "prior.detail");
+
+  // Initialize a single-viewer encoder so EvaluateMfH264QualityDecision runs
+  // against real session diagnostics that may lag behind set_quality_preference.
+  MfH264Encoder enc(/*prefer_hardware=*/false, "sess_quality_no_spurious_fail");
+  MinimalEncodedCallback cb;
+  ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+  webrtc::VideoCodec codec{};
+  codec.codecType = webrtc::kVideoCodecH264;
+  codec.width = 1600;
+  codec.height = 900;
+  codec.startBitrate = 4'000;
+  codec.minBitrate = 350;
+  codec.maxBitrate = 20'000;
+  codec.maxFramerate = 30;
+  codec.numberOfSimulcastStreams = 1;
+  codec.mode = webrtc::VideoCodecMode::kScreensharing;
+  codec.active = true;
+  ASSERT_EQ(enc.InitEncode(
+                &codec, webrtc::VideoEncoder::Settings(
+                            webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  ASSERT_TRUE(PeerSessionTestAccessor::SetDirectPathForTest(*session, true));
+  ASSERT_TRUE(PeerSessionTestAccessor::UpdateQualityTargetForTest(
+      *session, 12'000'000, 1600, 900));
+  emitted.clear();
+  PeerSessionTestAccessor::SetLastFailureForTest(*session, "prior.source",
+                                                 "prior.detail");
+
+  uint64_t seq = 1;
+  for (const auto& [max_h, max_fps] :
+       std::vector<std::pair<int, int>>{{900, 30}, {720, 120}, {900, 30}}) {
+    Json::Value pref = BaseControlFrame(seq++, "set_quality_preference");
+    pref["maxHeight"] = max_h == 900 ? 0 : max_h;
+    pref["maxFps"] = max_fps;
+    pref["maxBitrateBps"] = 0;
+    pref["priority"] = "balanced";
+    PeerSessionTestAccessor::ReceiveControlData(*session, pref);
+  }
+
+  // Asynchronous mismatch on an open healthy peer must NOT emit adapter_failure
+  // or clobber last_failure_source_.
+  EXPECT_TRUE(FilterWorkerDiags(emitted, "adapter_failure").empty());
+  EXPECT_EQ(PeerSessionTestAccessor::LastFailureSourceForTest(*session),
+            "prior.source");
+  EXPECT_EQ(PeerSessionTestAccessor::LastFailureDetailForTest(*session),
+            "prior.detail");
+
+  // Direct ApplyQuality on an open peer with mismatched async diagnostics also
+  // returns false (deferred) without emitting adapter_failure.
+  const common::QualitySelection mismatched{
+      "720p120", {1280, 720}, 120, 8'000'000, 12'000'000};
+  EXPECT_FALSE(PeerSessionTestAccessor::ApplyQualityForTest(*session, mismatched));
+  EXPECT_TRUE(FilterWorkerDiags(emitted, "adapter_failure").empty());
+  EXPECT_EQ(PeerSessionTestAccessor::LastFailureSourceForTest(*session),
+            "prior.source");
+
+  // On a closed peer, ApplyQuality still rejects with adapter_failure("closed").
+  PeerSessionTestAccessor::SetClosedForTest(*session, true);
+  EXPECT_FALSE(PeerSessionTestAccessor::ApplyQualityForTest(*session, mismatched));
+  auto adapter_failures = FilterWorkerDiags(emitted, "adapter_failure");
+  ASSERT_EQ(adapter_failures.size(), 1u);
+  EXPECT_EQ(adapter_failures[0]["source"].asString(),
+            "mf_h264.quality_decision");
+  EXPECT_EQ(PeerSessionTestAccessor::LastFailureSourceForTest(*session),
+            "mf_h264.quality_decision");
+  EXPECT_EQ(PeerSessionTestAccessor::LastFailureDetailForTest(*session),
+            "closed");
+
+  EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
 }
 
 }  // namespace

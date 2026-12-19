@@ -407,7 +407,17 @@ bool ShouldThrottleEncodedFrameInterval(int64_t frame_timestamp_us,
 bool ShouldAttemptHardwareEncoder(bool prefer_hardware,
                                   bool hardware_disqualified);
 inline constexpr uint32_t kIntelMfxSafeShutdownMinMajorVersion = 7;
+inline constexpr int kLegacyIntelHardwareMftMaxFps = 60;
+bool IsLegacyIntelHardwareMft(
+    bool hardware,
+    std::optional<uint32_t> intel_mfx_mft_major_version);
 bool ShouldCallHardwareMftShutdown(
+    bool hardware,
+    std::optional<uint32_t> intel_mfx_mft_major_version);
+bool ShouldDrainHardwareMftOnRelease(
+    bool hardware,
+    std::optional<uint32_t> intel_mfx_mft_major_version);
+bool ShouldRecreateHardwareMftForQualityChange(
     bool hardware,
     std::optional<uint32_t> intel_mfx_mft_major_version);
 // Scales CODECAPI_AVEncCommonMeanBitRate by configured_mft_fps / actual_fps

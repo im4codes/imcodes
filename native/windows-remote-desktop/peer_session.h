@@ -205,6 +205,8 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   bool ChannelsReady() const;
   bool InputReady() const;
   bool ApplyTransportBitratePolicy(bool direct);
+  QualityPreference EffectiveEncoderQualityPreference(
+      const QualityPreference& preference) const;
   void SyncEncoderQualityPreference();
   void SyncVideoSenderMaxFramerate();
   void SyncCaptureFrameRate();

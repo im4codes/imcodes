@@ -495,15 +495,29 @@ bool ShouldAttemptHardwareEncoder(bool prefer_hardware,
   return prefer_hardware && !hardware_disqualified;
 }
 
+bool IsLegacyIntelHardwareMft(
+    bool hardware,
+    std::optional<uint32_t> intel_mfx_mft_major_version) {
+  return hardware && intel_mfx_mft_major_version.has_value() &&
+         *intel_mfx_mft_major_version < kIntelMfxSafeShutdownMinMajorVersion;
+}
+
 bool ShouldCallHardwareMftShutdown(
     bool hardware,
     std::optional<uint32_t> intel_mfx_mft_major_version) {
-  if (!hardware) return true;
-  if (intel_mfx_mft_major_version.has_value() &&
-      *intel_mfx_mft_major_version < kIntelMfxSafeShutdownMinMajorVersion) {
-    return false;
-  }
-  return true;
+  return !IsLegacyIntelHardwareMft(hardware, intel_mfx_mft_major_version);
+}
+
+bool ShouldDrainHardwareMftOnRelease(
+    bool hardware,
+    std::optional<uint32_t> intel_mfx_mft_major_version) {
+  return !IsLegacyIntelHardwareMft(hardware, intel_mfx_mft_major_version);
+}
+
+bool ShouldRecreateHardwareMftForQualityChange(
+    bool hardware,
+    std::optional<uint32_t> intel_mfx_mft_major_version) {
+  return !IsLegacyIntelHardwareMft(hardware, intel_mfx_mft_major_version);
 }
 
 uint32_t ComputeDynamicMftMeanBitrateBps(uint32_t target_bitrate_bps,

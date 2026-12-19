@@ -184,10 +184,11 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
 
   bool ActivateTransform(bool hardware);
   bool ConfigureVideoProcessor();
+  std::optional<uint32_t> ProbeIntelMfxMftMajorVersionLocked() const;
+  bool IsLegacyIntelHardwareMftLocked() const;
   bool CanDrainTransformLocked() const;
   bool ShouldCallTransformShutdownLocked() const;
-  void ApplyEffectiveQualitySelectionLocked(const QualitySelection& next,
-                                            bool update_pending_dimensions);
+  void ApplyEffectiveQualitySelectionLocked(const QualitySelection& next);
   void ReleaseTransformLocked(bool drain_output,
                               size_t async_drain_attempts = 500);
   void ReleaseVideoProcessorLocked();
@@ -318,6 +319,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   bool async_drain_complete_ = false;
   bool force_keyframe_ = true;
   bool reconfigure_pending_ = false;
+  bool stream_change_reconfigure_pending_ = false;
   std::atomic<bool> software_fallback_requested_{false};
   SoftwareFallbackState software_fallback_state_ = SoftwareFallbackState::kNone;
   uint64_t software_fallback_seq_ = 0;

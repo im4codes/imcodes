@@ -696,18 +696,24 @@ bool PeerSession::ApplyTransportBitratePolicy(bool direct) {
   return true;
 }
 
-void PeerSession::SyncEncoderQualityPreference() {
+QualityPreference PeerSession::EffectiveEncoderQualityPreference(
+    const QualityPreference& preference) const {
   const bool direct =
       transport_core_.path() == common::TransportPath::kDirect;
   QualityPreference effective_preference =
-      NormalizeQualityPreference(transport_core_.viewer_preference());
+      NormalizeQualityPreference(preference);
   effective_preference.max_fps =
       EffectiveMaxFps(effective_preference.max_fps, direct);
   effective_preference.max_bitrate_bps = EffectiveBitrateCap(
       effective_preference.max_bitrate_bps, authority_.relay_bitrate_cap_bps,
       direct);
-  SetMfH264QualityPreferenceForSession(authority_.session_id,
-                                       effective_preference);
+  return effective_preference;
+}
+
+void PeerSession::SyncEncoderQualityPreference() {
+  SetMfH264QualityPreferenceForSession(
+      authority_.session_id,
+      EffectiveEncoderQualityPreference(transport_core_.viewer_preference()));
 }
 
 void PeerSession::SyncVideoSenderMaxFramerate() {
@@ -1220,9 +1226,9 @@ bool PeerSession::ApplyQuality(const common::QualitySelection& selection) {
   const MfH264QualityDecision decision = EvaluateMfH264QualityDecision(
       GetMfH264RuntimeDiagnosticsForSession(authority_.session_id),
       selection, GetMfH264ActiveEncoderCount(), closed_);
-  if (!decision.accepted) {
+  if (!decision.accepted && closed_) {
     last_failure_source_ = "mf_h264.quality_decision";
-    last_failure_detail_ = closed_ ? "closed" : "quality_rejected";
+    last_failure_detail_ = "closed";
     Json::Value extra(Json::objectValue);
     extra["source"] = last_failure_source_;
     extra["preset"] = selection.preset_id;
@@ -2053,13 +2059,19 @@ void PeerSession::HandleControl(const std::string& channel,
                               : priority == "resolution"
                                     ? QualityPriority::kResolution
                                     : QualityPriority::kBalanced;
+    // Push the viewer preference to the encoder before TransportSessionCore
+    // validates and invokes ApplyQuality(). If validation fails and
+    // TransportSessionCore rolls back viewer_preference_, restore the previous
+    // preference on the encoder immediately.
+    SetMfH264QualityPreferenceForSession(
+        authority_.session_id, EffectiveEncoderQualityPreference(preference));
     if (!transport_core_.SetQualityPreference(preference)) {
+      SyncEncoderQualityPreference();
       (void)SendControlRejected("set_quality_preference", kRejectQualityUnavailable);
       return;
     }
     const bool direct =
         transport_core_.path() == common::TransportPath::kDirect;
-    SyncEncoderQualityPreference();
     SyncCaptureFrameRate();
     const uint32_t ceiling = ViewerVideoBitrateCeiling(
         preference, direct, authority_.relay_bitrate_cap_bps);

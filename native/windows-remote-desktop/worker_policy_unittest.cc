@@ -721,20 +721,40 @@ TEST(WorkerPolicyTest, DelaysEmptyTopologyActionUntilGraceExceeded) {
 }
 
 TEST(WorkerPolicyTest, SkipsShutdownOnlyForLegacyIntelHardwareMft) {
-  // Software MFTs always run IMFShutdown even when legacy Intel DLLs exist.
+  // Software MFTs always run IMFShutdown, drain, and quality recreate even
+  // when legacy Intel DLLs exist.
+  EXPECT_FALSE(IsLegacyIntelHardwareMft(false, 6u));
+  EXPECT_FALSE(IsLegacyIntelHardwareMft(false, 0u));
+  EXPECT_FALSE(IsLegacyIntelHardwareMft(false, std::nullopt));
   EXPECT_TRUE(ShouldCallHardwareMftShutdown(false, 6u));
   EXPECT_TRUE(ShouldCallHardwareMftShutdown(false, 0u));
   EXPECT_TRUE(ShouldCallHardwareMftShutdown(false, std::nullopt));
+  EXPECT_TRUE(ShouldDrainHardwareMftOnRelease(false, 6u));
+  EXPECT_TRUE(ShouldDrainHardwareMftOnRelease(false, 0u));
+  EXPECT_TRUE(ShouldDrainHardwareMftOnRelease(false, std::nullopt));
+  EXPECT_TRUE(ShouldRecreateHardwareMftForQualityChange(false, 6u));
+  EXPECT_TRUE(ShouldRecreateHardwareMftForQualityChange(false, 0u));
+  EXPECT_TRUE(ShouldRecreateHardwareMftForQualityChange(false, std::nullopt));
 
-  // IvyBridge / legacy mfx_mft_h264ve_64.dll < 7.0 skips hardware IMFShutdown.
-  EXPECT_FALSE(ShouldCallHardwareMftShutdown(true, 6u));
-  EXPECT_FALSE(ShouldCallHardwareMftShutdown(true, 5u));
-  EXPECT_FALSE(ShouldCallHardwareMftShutdown(true, 0u));
+  // IvyBridge / legacy mfx_mft_h264ve_64.dll < 7.0 skips hardware IMFShutdown,
+  // drain, and quality-switch teardown/recreate.
+  for (const uint32_t major : {0u, 5u, 6u}) {
+    EXPECT_TRUE(IsLegacyIntelHardwareMft(true, major));
+    EXPECT_FALSE(ShouldCallHardwareMftShutdown(true, major));
+    EXPECT_FALSE(ShouldDrainHardwareMftOnRelease(true, major));
+    EXPECT_FALSE(ShouldRecreateHardwareMftForQualityChange(true, major));
+  }
 
-  // Modern Intel (>= 7.0) and non-Intel / unprobed hardware keep IMFShutdown.
-  EXPECT_TRUE(ShouldCallHardwareMftShutdown(true, 7u));
-  EXPECT_TRUE(ShouldCallHardwareMftShutdown(true, 10u));
-  EXPECT_TRUE(ShouldCallHardwareMftShutdown(true, std::nullopt));
+  // Modern Intel (>= 7.0) and non-Intel / unprobed hardware keep IMFShutdown,
+  // drain, and quality-switch recreate.
+  for (const std::optional<uint32_t> major :
+       {std::optional<uint32_t>(7u), std::optional<uint32_t>(10u),
+        std::optional<uint32_t>(std::nullopt)}) {
+    EXPECT_FALSE(IsLegacyIntelHardwareMft(true, major));
+    EXPECT_TRUE(ShouldCallHardwareMftShutdown(true, major));
+    EXPECT_TRUE(ShouldDrainHardwareMftOnRelease(true, major));
+    EXPECT_TRUE(ShouldRecreateHardwareMftForQualityChange(true, major));
+  }
 }
 
 TEST(WorkerPolicyTest, ScalesDynamicMftMeanBitrateWithinSafeBounds) {
